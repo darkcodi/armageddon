@@ -157,3 +157,39 @@ pub(super) fn read(conn: &Connection, seq: i64) -> Result<Option<CommitmentInput
         .exists(params![seq,event,&i.registration,i.workstream.as_str()])?;
     Ok(current.then_some(i))
 }
+
+#[test]
+fn commitments_use_bounded_indexed_pages_members_and_recovery() {
+    let s = crate::store::tests::blank();
+    let source = SOURCE.replace("{EVENT_COLUMNS}", EVENT_COLUMNS);
+    for (sql, expected) in [
+        (source.as_str(), "events_by_change"),
+        (LINK, "workstream_events_by_event"),
+        (super::PAGE, "commitment_page"),
+        (super::MEMBER, "sqlite_autoindex_commitment_intake"),
+        (super::RESERVED, "sqlite_autoindex_agent_ledger"),
+        (super::OUTSTANDING, "commitment_open"),
+    ] {
+        let mut stmt = s
+            .connection()
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        let values = vec![0; stmt.parameter_count()];
+        let plan = stmt
+            .query_map(rusqlite::params_from_iter(values), |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join("\n");
+        assert!(
+            plan.contains(expected)
+                && plan
+                    .lines()
+                    .all(|l| !l.starts_with("SCAN ") || l.contains("commitment_open"))
+                && !plan.contains("TEMP B-TREE"),
+            "{sql}\n{plan}"
+        );
+    }
+}

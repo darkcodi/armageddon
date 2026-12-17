@@ -14,6 +14,7 @@ mod autonomy_store;
 mod briefings;
 mod briefings_migration;
 mod bytes;
+mod commitments;
 mod countdowns;
 mod db;
 mod deferrals;

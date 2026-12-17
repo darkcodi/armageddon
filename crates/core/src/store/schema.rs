@@ -5,7 +5,7 @@
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
-    V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35,
+    V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -1893,4 +1893,107 @@ CREATE TABLE review_posts (
 ) STRICT;
 CREATE INDEX review_posts_by_change ON review_posts(bridge_id,subject,source);
 CREATE INDEX review_posts_by_generation ON review_posts(generation);
+"#;
+
+/// V36. A sent message may enter the queue only on first observation.
+/// Existing messages remain history. No prompt or answer is journalled.
+const V36: &str = r#"
+-- V27 used the empty blob for registrations already present on upgrade.
+-- Give each such registration its own stable private projection identity.
+CREATE TABLE commitment_alias (
+ bridge_id TEXT PRIMARY KEY REFERENCES bridges ON DELETE CASCADE,
+ registration BLOB NOT NULL CHECK(length(registration)=16)
+) STRICT;
+INSERT INTO commitment_alias SELECT bridge_id,randomblob(16) FROM bridges WHERE length(link_source)=0;
+
+-- Freeze legacy source-less links once. No replacement may inherit one.
+CREATE INDEX commitment_system ON hellos(json_extract(hello,'$.system'));
+CREATE TABLE commitment_legacy (
+ ref TEXT NOT NULL,workstream_id TEXT NOT NULL,
+ bridge_id TEXT NOT NULL REFERENCES bridges ON DELETE CASCADE,
+ registration BLOB NOT NULL,system TEXT NOT NULL,
+ PRIMARY KEY(ref,workstream_id),
+ FOREIGN KEY(ref,workstream_id) REFERENCES workstream_links(ref,workstream_id)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX commitment_legacy_system ON commitment_legacy(system,bridge_id);
+CREATE INDEX commitment_legacy_bridge ON commitment_legacy(bridge_id);
+CREATE VIEW commitment_owners AS
+ SELECT l.ref,l.workstream_id,b.bridge_id,
+  CASE WHEN length(b.link_source)=0 THEN a.registration ELSE b.link_source END AS registration,
+  json_extract(h.hello,'$.system') AS system
+ FROM workstream_links l JOIN hellos h ON json_extract(h.hello,'$.system')=substr(l.ref,1,instr(l.ref,':')-1)
+ JOIN bridges b ON b.bridge_id=h.bridge_id LEFT JOIN commitment_alias a ON a.bridge_id=b.bridge_id
+ WHERE l.source_bridge IS NULL AND b.removing=0 AND json_extract(h.hello,'$.account.id') IS NOT NULL
+  AND json_extract(h.hello,'$.system') IN ('slack','jira')
+  AND NOT EXISTS(SELECT 1 FROM hellos x WHERE json_extract(x.hello,'$.system')=json_extract(h.hello,'$.system')
+   AND x.bridge_id<>b.bridge_id)
+  AND NOT EXISTS(SELECT 1 FROM awaiting_hello x WHERE x.system=json_extract(h.hello,'$.system'));
+-- An older unqualified link also needs a surviving, unambiguous subject
+-- observation and no recorded loss of sender continuity.
+INSERT INTO commitment_legacy
+ SELECT o.* FROM commitment_owners o JOIN bridges b ON b.bridge_id=o.bridge_id
+ WHERE NOT EXISTS(SELECT 1 FROM attention_detached WHERE bridge_id=o.bridge_id)
+  AND EXISTS(SELECT 1 FROM events e WHERE e.subject=o.ref AND e.deleted=0)
+  AND NOT EXISTS(SELECT 1 FROM events e WHERE e.subject=o.ref
+   AND (e.bridge_id<>b.bridge_id OR e.link_source IS NOT b.link_source));
+CREATE TRIGGER commitment_link AFTER INSERT ON workstream_links WHEN NEW.source_bridge IS NULL
+BEGIN
+ INSERT INTO commitment_legacy SELECT * FROM commitment_owners WHERE ref=NEW.ref AND workstream_id=NEW.workstream_id;
+END;
+CREATE TRIGGER commitment_competitor AFTER INSERT ON hellos
+BEGIN DELETE FROM commitment_legacy WHERE system=json_extract(NEW.hello,'$.system') AND bridge_id<>NEW.bridge_id; END;
+CREATE TRIGGER commitment_switch AFTER UPDATE OF hello ON hellos
+WHEN json_extract(NEW.hello,'$.system') IS NOT json_extract(OLD.hello,'$.system')
+BEGIN DELETE FROM commitment_legacy WHERE system=json_extract(NEW.hello,'$.system') AND bridge_id<>NEW.bridge_id; END;
+
+CREATE TABLE commitment_runs (
+ run TEXT PRIMARY KEY REFERENCES agent_ledger(run_id),
+ digest BLOB NOT NULL CHECK(length(digest)=32),settings TEXT NOT NULL,
+ claimed_at INTEGER NOT NULL,members INTEGER NOT NULL CHECK(members BETWEEN 1 AND 25),
+ state TEXT NOT NULL CHECK(state IN ('claimed','abandoned','finished'))
+) STRICT;
+CREATE INDEX commitment_open ON commitment_runs(run) WHERE state='claimed';
+CREATE TABLE commitment_intake (
+ seq INTEGER PRIMARY KEY CHECK(seq>0),
+ event INTEGER NOT NULL UNIQUE REFERENCES events(rowid),
+ bridge_id TEXT NOT NULL,event_id TEXT NOT NULL,scope TEXT NOT NULL,kind TEXT NOT NULL,
+ registration BLOB NOT NULL CHECK(length(registration)=16),
+ workstream TEXT NOT NULL REFERENCES workstreams(id),
+ stage TEXT NOT NULL CHECK(stage IN ('intake','work','claimed')),
+ run TEXT REFERENCES commitment_runs(run),n INTEGER CHECK(n BETWEEN 0 AND 24),
+ CHECK((stage='claimed')=(run IS NOT NULL) AND (run IS NULL)=(n IS NULL)),
+ UNIQUE(bridge_id,event_id),UNIQUE(run,n)
+) STRICT;
+CREATE INDEX commitment_page ON commitment_intake(stage,seq);
+CREATE INDEX commitment_scope ON commitment_intake(bridge_id,scope);
+CREATE INDEX commitment_stream ON commitment_intake(workstream);
+CREATE TRIGGER commitment_cursor AFTER UPDATE OF cursor ON agent_intake
+BEGIN DELETE FROM commitment_intake WHERE stage='intake' AND seq<=NEW.cursor; END;
+CREATE TRIGGER commitment_off AFTER UPDATE OF enabled,removing,link_source ON bridges
+WHEN NEW.enabled=0 OR NEW.removing=1 OR NEW.link_source IS NOT OLD.link_source
+BEGIN
+ DELETE FROM commitment_intake WHERE bridge_id=NEW.bridge_id;
+ DELETE FROM commitment_legacy WHERE bridge_id=NEW.bridge_id AND NEW.link_source IS NOT OLD.link_source;
+END;
+CREATE TRIGGER commitment_undeclared AFTER DELETE ON hellos
+BEGIN DELETE FROM commitment_intake WHERE bridge_id=OLD.bridge_id; END;
+CREATE TRIGGER commitment_kinds AFTER UPDATE OF hello ON hellos
+WHEN json_extract(OLD.hello,'$.event_kinds') IS NOT json_extract(NEW.hello,'$.event_kinds')
+BEGIN DELETE FROM commitment_intake WHERE bridge_id=NEW.bridge_id
+ AND kind NOT IN (SELECT value FROM json_each(NEW.hello,'$.event_kinds')); END;
+CREATE TRIGGER commitment_unwatched AFTER DELETE ON scopes
+BEGIN DELETE FROM commitment_intake WHERE bridge_id=OLD.bridge_id AND scope=OLD.scope; END;
+CREATE TRIGGER commitment_closed AFTER UPDATE OF state ON workstreams WHEN NEW.state IN ('done','archived')
+BEGIN DELETE FROM commitment_intake WHERE workstream=NEW.id; END;
+CREATE TRIGGER commitment_overlap AFTER INSERT ON workstream_events
+WHEN EXISTS(SELECT 1 FROM workstreams WHERE id=NEW.workstream_id AND state NOT IN ('done','archived'))
+BEGIN DELETE FROM commitment_intake WHERE event=NEW.event AND workstream<>NEW.workstream_id; END;
+CREATE TRIGGER commitment_edit AFTER UPDATE OF event ON events
+WHEN EXISTS(SELECT 1 FROM commitment_intake WHERE event=OLD.rowid)
+ AND (NEW.change_seq<>OLD.change_seq OR NEW.subject<>OLD.subject OR NEW.scope IS NOT OLD.scope
+ OR NEW.occurred_at<>OLD.occurred_at OR NEW.request_id IS NOT OLD.request_id
+ OR NEW.link_source IS NOT OLD.link_source
+ OR json_extract(NEW.event,'$.actor.id','$.actor.is_me','$.actor.is_bot','$.truncated','$.text_format','$.edited_at')
+ IS NOT json_extract(OLD.event,'$.actor.id','$.actor.is_me','$.actor.is_bot','$.truncated','$.text_format','$.edited_at'))
+BEGIN DELETE FROM commitment_intake WHERE event=OLD.rowid; END;
 "#;

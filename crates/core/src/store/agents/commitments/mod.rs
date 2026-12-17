@@ -51,6 +51,18 @@ pub struct CommitmentBatch {
     pub digest: [u8; 32],
 }
 
+impl CommitmentBatch {
+    // Bind the ordered member list too. A source may be withdrawn
+    // between claim and settlement, leaving a hole in the live rows.
+    fn binding(&self) -> Result<[u8; 32], StoreError> {
+        use sha2::{Digest, Sha256};
+        let bytes =
+            serde_json::to_vec(&(&self.bridge, self.registration, &self.members, self.digest))
+                .map_err(|e| StoreError::decode("commitment batch", e))?;
+        Ok(Sha256::digest(bytes).into())
+    }
+}
+
 /// The adapter keeps (or reconstructs) this from Running. The database
 /// is authoritative even if the response to a claim is lost.
 #[derive(Clone, PartialEq, Eq)]
@@ -204,14 +216,22 @@ impl Store {
            VALUES(?1,?2,?3,?4,?5,'claimed')",
             params![
                 run,
-                &batch.digest,
+                &batch.binding()?,
                 settings,
                 ns(now.into())?,
                 limit(rows.len())
             ],
         )?;
         for (n, row) in (0i64..).zip(rows) {
-            if tx.prepare_cached("UPDATE commitment_intake SET stage='claimed',run=?2,n=?3 WHERE seq=?1 AND stage='work'")?.execute(params![row.seq,run,n])?!=1 {return Err(changed())}
+            let written = tx
+                .prepare_cached(
+                    "UPDATE commitment_intake SET stage='claimed',run=?2,n=?3
+                             WHERE seq=?1 AND stage='work'",
+                )?
+                .execute(params![row.seq, run, n])?;
+            if written != 1 {
+                return Err(changed());
+            }
         }
         tx.commit()?;
         Ok(CommitmentClaim {

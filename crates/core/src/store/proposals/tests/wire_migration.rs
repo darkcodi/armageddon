@@ -11,9 +11,35 @@ pub(super) fn through_v24(path: &std::path::Path) {
     crate::store::migrate(&mut conn, 24).unwrap();
 }
 
+macro_rules! undo_v36 {
+    () => {
+        "DROP TRIGGER commitment_link;
+DROP TRIGGER commitment_competitor;
+DROP TRIGGER commitment_switch;
+DROP TRIGGER commitment_cursor;
+DROP TRIGGER commitment_off;
+DROP TRIGGER commitment_undeclared;
+DROP TRIGGER commitment_kinds;
+DROP TRIGGER commitment_unwatched;
+DROP TRIGGER commitment_closed;
+DROP TRIGGER commitment_overlap;
+DROP TRIGGER commitment_edit;
+DROP TABLE commitment_intake;
+DROP TABLE commitment_runs;
+DROP VIEW commitment_owners;
+DROP TABLE commitment_legacy;
+DROP INDEX commitment_system;
+DROP TABLE commitment_alias;
+PRAGMA user_version = 35;"
+    };
+}
+pub(super) const UNDO_V36: &str = undo_v36!();
+
 macro_rules! undo_v35 {
     () => {
-        "DROP TABLE review_posts;
+        concat!(
+            undo_v36!(),
+            "DROP TABLE review_posts;
          DROP INDEX review_watching;
          ALTER TABLE watches DROP COLUMN review_bridge;
          ALTER TABLE watches DROP COLUMN review_key;
@@ -21,6 +47,7 @@ macro_rules! undo_v35 {
          ALTER TABLE watches DROP COLUMN review_posted;
          ALTER TABLE review_completions DROP COLUMN watch_key;
          PRAGMA user_version = 34;"
+        )
     };
 }
 pub(super) const UNDO_V35: &str = undo_v35!();

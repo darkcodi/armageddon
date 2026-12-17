@@ -2091,6 +2091,17 @@ CREATE TRIGGER fix_binding BEFORE UPDATE OF proposal ON fix_intake
 WHEN OLD.proposal IS NOT NULL AND OLD.proposal IS NOT NEW.proposal
 BEGIN SELECT RAISE(ABORT,'a proposed move keeps its original card'); END;
 
+-- Only a move which already has a card needs an Inbox update. Keep the
+-- mark in the invalidating transaction until its consumer takes it.
+CREATE TABLE fix_invalidations (
+ proposal TEXT PRIMARY KEY REFERENCES proposals(id)
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER fix_invalidated AFTER UPDATE OF stage ON fix_intake
+WHEN OLD.stage='proposed' AND NEW.stage='stale' AND OLD.proposal IS NOT NULL
+BEGIN
+ INSERT OR IGNORE INTO fix_invalidations(proposal) VALUES(OLD.proposal);
+END;
+
 -- Revalidate the committed result before either next step. Never
 -- reschedule a settled request on a correction or late success.
 CREATE TRIGGER fix_settlement AFTER UPDATE OF state ON requests

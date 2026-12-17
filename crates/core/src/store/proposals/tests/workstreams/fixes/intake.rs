@@ -88,6 +88,7 @@ fn v36_keeps_tied_observations_but_never_adopts_a_prior_success() {
             .unwrap();
         let (_dir, mut s) = reopen(s);
         start(&mut s);
+        assert_eq!(count(&s, "fix_invalidations"), 0);
         assert_eq!(s.linked_fix(seq).unwrap().is_some(), !tied);
         report(&mut s);
         assert!(!triage(&mut s));
@@ -485,8 +486,24 @@ fn a_late_invalidation_keeps_both_reads_and_the_original_card() {
             rusqlite::params![id.as_str(), seq],
         )
         .unwrap();
+    assert_eq!(count(&s, "fix_invalidations"), 0);
     observe(&mut s, other("08:58", "failed"));
     let (_dir, s) = reopen(s);
+    assert_eq!(count(&s, "fix_invalidations"), 1);
+    assert_eq!(
+        s.connection()
+            .execute(
+                "DELETE FROM fix_invalidations WHERE proposal=?1",
+                [id.as_str()]
+            )
+            .unwrap(),
+        1
+    );
+    // Rechecking an already stale card after consumption is quiet.
+    s.connection()
+        .execute("UPDATE fix_intake SET stage='stale' WHERE seq=?1", [seq])
+        .unwrap();
+    assert_eq!(count(&s, "fix_invalidations"), 0);
     assert_eq!(stage(&s, seq), "stale");
     assert!(
         s.connection()
@@ -662,4 +679,41 @@ fn an_off_worker_still_vetoes_a_tied_pipeline_and_never_promotes_uncommitted_wor
     off.begin_intake().unwrap();
     assert!(!triage(&mut off));
     assert_eq!(stage(&off, seq), "stale");
+}
+
+#[test]
+fn only_a_published_move_marks_the_inbox_and_rollback_restores_both_rows() {
+    let (mut s, seq) = ready();
+    let id = suggestion(&mut s, 1);
+    let db = s.connection();
+    db.execute_batch("SAVEPOINT before_card").unwrap();
+    db.execute("UPDATE fix_intake SET stage='stale' WHERE seq=?1", [seq])
+        .unwrap();
+    assert_eq!(count(&s, "fix_invalidations"), 0);
+    db.execute_batch("ROLLBACK TO before_card; RELEASE before_card")
+        .unwrap();
+
+    db.execute(
+        "UPDATE fix_intake SET stage='proposed',proposal=?1 WHERE seq=?2",
+        rusqlite::params![id.as_str(), seq],
+    )
+    .unwrap();
+    db.execute_batch("SAVEPOINT before_loss").unwrap();
+    db.execute("UPDATE fix_intake SET stage='stale' WHERE seq=?1", [seq])
+        .unwrap();
+    assert_eq!(count(&s, "fix_invalidations"), 1);
+    db.execute_batch("ROLLBACK TO before_loss; RELEASE before_loss")
+        .unwrap();
+    assert_eq!(stage(&s, seq), "proposed");
+    assert_eq!(count(&s, "fix_invalidations"), 0);
+
+    // A second reason to invalidate cannot displace an undrained mark.
+    db.execute(
+        "INSERT INTO fix_invalidations(proposal) VALUES(?1)",
+        [id.as_str()],
+    )
+    .unwrap();
+    enabled(&mut s, "jira", false);
+    assert_eq!(stage(&s, seq), "stale");
+    assert_eq!(count(&s, "fix_invalidations"), 1);
 }

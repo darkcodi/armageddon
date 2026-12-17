@@ -13,7 +13,9 @@ pub(super) fn through_v24(path: &std::path::Path) {
 
 macro_rules! undo_v37 {
     () => {
-        "DROP TRIGGER fix_binding;
+        "DROP TRIGGER fix_invalidated;
+DROP TABLE fix_invalidations;
+DROP TRIGGER fix_binding;
 DROP TRIGGER fix_settlement;
 DROP TRIGGER fix_cursor;
 DROP TRIGGER fix_off;

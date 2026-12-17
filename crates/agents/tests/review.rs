@@ -400,3 +400,132 @@ fn twenty_distinct_findings_fit_and_the_next_is_refused() {
         Some(ReviewError::Findings)
     );
 }
+
+fn cards(
+    s: &Story,
+    items: Value,
+) -> Result<Review<armageddon_agents::playbook::review::InlineCard>, ReviewError> {
+    let p = s.prepare()?;
+    let bytes = serde_json::to_vec(&json!({"review":p.prompt().nonce(), "items":items})).unwrap();
+    let packet = &card()["packet"];
+    let session = serde_json::from_value(packet["provenance"]["session"].clone()).unwrap();
+    let at = serde_json::from_value(packet["prepared_at"].clone()).unwrap();
+    p.finish_cards(&bytes, &session, at)
+}
+
+#[test]
+fn an_inline_packet_names_only_the_observed_lines_and_keeps_uncertainty() {
+    let s = story();
+    let nit = |line| {
+        json!({"kind":"nit","position":at(CLIENT,line,"new"),
+        "text":"Hidden nit","uncertainty":"Hidden reason"})
+    };
+    let review = cards(&s, json!([nit(114), issue(), nit(116)])).unwrap();
+    assert_eq!(review.request, s.request.event.id);
+    assert_eq!(review.bridge, s.object.bridge);
+    assert_eq!(review.object_read, s.object.call.request_id);
+    assert_eq!(review.diff_read, s.diff.call.request_id);
+    assert_eq!(review.head.as_str(), s.head);
+    assert_eq!((review.findings.len(), review.held), (1, 2));
+    let draft = &review.findings[0];
+    assert_eq!(json!(draft.comment), card()["payload"]);
+    let p = &draft.packet;
+    p.check().unwrap();
+    assert_eq!(json!(p.provenance), card()["packet"]["provenance"]);
+    assert_eq!(json!(p.prepared_at), card()["packet"]["prepared_at"]);
+    assert_eq!(
+        p.summary.as_deref(),
+        Some("1 finding, 2 nitpicks held back")
+    );
+    assert_eq!(json!(p.checked), json!([{"text":UNCERTAIN}]));
+    assert_eq!(p.sources.len(), 2);
+    for (i, label) in ["src/client.rs:118", "tests/retry.rs:12"]
+        .into_iter()
+        .enumerate()
+    {
+        let source = &p.sources[i];
+        assert_eq!(source.label, label);
+        assert_eq!(source.note, Some(format!("New side · {}", s.head)));
+        assert_eq!(source.r#ref.as_ref(), Some(&review.change));
+        assert_eq!(source.bridge.as_ref(), Some(&review.bridge));
+        assert_eq!(source.at, Some(s.diff.outcome.at));
+        assert!(source.url.is_none());
+    }
+    for private in [
+        "Hidden",
+        "omit-me",
+        "Pipeline passed",
+        "Single-threaded only",
+    ] {
+        assert!(!json!(p).to_string().contains(private));
+    }
+}
+
+#[test]
+fn separate_findings_keep_their_side_and_their_own_words_on_one_change() {
+    let mut s = story();
+    s.patch("@@ -118 +118 @@\n-before\n+after\n");
+    s.diff.outcome.at = serde_json::from_value(json!("2026-12-15T10:44:57Z")).unwrap();
+    let mut other = issue();
+    other["text"] = json!("Another issue.");
+    other["uncertainty"] = json!("Not measured.");
+    other["position"] = at(CLIENT, 118, "old");
+    other.as_object_mut().unwrap().remove("support");
+    let review = cards(&s, json!([other, issue()])).unwrap();
+    let [a, b] = review.findings.as_slice() else {
+        panic!()
+    };
+    assert_eq!(a.comment.change, b.comment.change);
+    assert_eq!(json!(b.comment), card()["payload"]);
+    assert_eq!(a.comment.text.as_str(), "Another issue.");
+    assert_eq!(a.packet.sources.len(), 1);
+    let src = &a.packet.sources[0];
+    let base = card()["context"]["diff"]["diff"]["base_sha"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(src.note, Some(format!("Old side · {base}")));
+    assert_eq!(src.at, Some(s.diff.outcome.at));
+    assert_eq!(json!(a.packet.checked), json!([{"text":"Not measured."}]));
+    assert_eq!(json!(b.packet.checked), json!([{"text":UNCERTAIN}]));
+    assert_eq!(a.packet.summary.as_deref(), Some("2 findings"));
+    assert_eq!(a.packet.summary, b.packet.summary);
+}
+
+#[test]
+fn no_inline_packet_for_a_nit_or_an_untrusted_extra_claim() {
+    let s = story();
+    let mut i = issue();
+    i["kind"] = json!("nit");
+    let r = cards(&s, json!([i])).unwrap();
+    assert_eq!(r.held, 1);
+    assert!(r.findings.is_empty());
+    assert!(cards(&s, json!([])).unwrap().findings.is_empty());
+    for field in ["verified", "packet", "url", "session", "claim"] {
+        let mut bad = issue();
+        bad[field] = json!(true);
+        assert_eq!(cards(&s, json!([bad])).err(), Some(ReviewError::Findings));
+    }
+}
+
+#[test]
+fn an_oversize_source_cannot_publish_a_partial_group_or_an_ambiguous_label() {
+    let mut s = story();
+    let mut i = issue();
+    i.as_object_mut().unwrap().remove("support");
+    let mut j = issue();
+    j["position"] = at(CLIENT, 114, "new");
+    for n in [197, 198] {
+        let path = "é".repeat(n);
+        s.diff.edit(|d| d["files"][1]["path"] = json!(path));
+        j["support"] = at(&path, 12, "new");
+        let r = cards(&s, json!([i, j]));
+        if n == 197 {
+            let drafts = r.unwrap().findings;
+            assert_eq!(drafts.len(), 2);
+            assert_eq!(drafts[1].packet.sources[1].label, format!("{path}:12"));
+        } else {
+            assert_eq!(r.err(), Some(ReviewError::Limit));
+        }
+    }
+}

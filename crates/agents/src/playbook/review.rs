@@ -2,6 +2,9 @@
 //! Only the reader of the original calls can say which MR a diff belongs to.
 //! The caller supplies the first accepted results and current intake facts.
 
+mod cards;
+pub use cards::InlineCard;
+
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -85,14 +88,14 @@ impl Read<'_> {
 }
 
 /// Keep the delivery and both reads with the drafts. A new head needs a new review.
-pub struct Review {
+pub struct Review<T = Finding> {
     pub bridge: BridgeId,
     pub request: EventId,
     pub object_read: RequestId,
     pub diff_read: RequestId,
     pub change: Ref,
     pub head: CommitSha,
-    pub findings: Vec<Finding>,
+    pub findings: Vec<T>,
     pub held: usize,
 }
 
@@ -104,6 +107,8 @@ pub struct Finding {
 }
 
 pub struct Prepared {
+    base: CommitSha,
+    diff_at: armageddon_proto::Timestamp,
     prompt: Built,
     basis: Review,
     files: HashMap<RepoPath, Vec<Hunk>>,
@@ -208,6 +213,8 @@ pub fn prepare(
         return Err(Limit);
     }
     Ok(Prepared {
+        base: patch.base_sha,
+        diff_at: diff.outcome.at,
         prompt,
         files,
         mask,

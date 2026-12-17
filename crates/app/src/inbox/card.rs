@@ -49,6 +49,8 @@ pub struct Investigation {
 /// What the card asks the Inbox to send for it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
+    /// An edit or call ended while a newer detail was waiting.
+    ResumeRefresh,
     /// Approve what the card shows: see [`Card::approval`].
     Approve,
     Investigate(Investigation),
@@ -126,6 +128,8 @@ mod menu;
 #[path = "preferences.rs"]
 mod preferences;
 pub(super) use preferences::PreferenceTarget;
+
+pub(super) const CHANGED: &str = "This proposal changed. Select it again to refresh.";
 
 pub struct Card {
     pub(super) owner: Option<gpui::WeakEntity<super::list::InboxView>>,
@@ -342,9 +346,15 @@ impl Card {
         }
         self.proposal.brief.state = brief.state.clone();
         self.proposal.brief.needs_you = brief.needs_you;
-        if revision_of(brief) > self.revision() {
+        if revision_of(brief) != self.revision() {
             self.outdated = true;
         }
+        cx.notify();
+    }
+
+    pub(super) fn detail_changed(&mut self, cx: &mut Context<Self>) {
+        self.outdated = true;
+        self.end_visit();
         cx.notify();
     }
 
@@ -364,6 +374,8 @@ impl Card {
             self.asked = Some(self.proposal.brief.state.clone());
             self.refusal = None;
             self.end_visit();
+        } else if self.outdated && !self.editing() {
+            cx.emit(Act::ResumeRefresh);
         }
         cx.notify();
     }
@@ -558,6 +570,9 @@ impl Card {
     /// Cancel: the text as it was, the buttons back.
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
         self.discard();
+        if self.outdated && !self.busy {
+            cx.emit(Act::ResumeRefresh);
+        }
         cx.notify();
     }
 
@@ -729,7 +744,7 @@ impl Card {
                 .into_any_element();
         }
         if let What::Suggestion(s) = &self.proposal.brief.what {
-            let take = self.ready(Method::SuggestionsAccept, cx);
+            let take = !self.outdated && self.ready(Method::SuggestionsAccept, cx);
             let accept = match s {
                 Suggestion::WorkstreamStart { .. } => "Start workstream",
                 Suggestion::RuleAdd { .. } => "Add rule",
@@ -1148,7 +1163,14 @@ impl Render for Card {
         let unsaved =
             self.paused(cx) || !self.editing() && !self.busy && self.recovered().is_some();
         let full = self.editable() && self.full();
-        let refusal = if full {
+        let refusal = if self.outdated {
+            let message = if unsaved {
+                "This proposal changed. Your unsaved edit can’t be applied."
+            } else {
+                CHANGED
+            };
+            Some((message.to_owned(), failed))
+        } else if full {
             Some((
                 "8 edits are waiting. Save or cancel one to edit another.".to_owned(),
                 failed,
@@ -1167,6 +1189,9 @@ impl Render for Card {
         };
         let refusal = refusal.map(|(words, color)| {
             h_flex()
+                .when(self.outdated, |r| {
+                    r.debug_selector(|| "detail-changed".into())
+                })
                 .when(self.feedback_saved, |r| {
                     r.debug_selector(|| "feedback-saved".into())
                 })

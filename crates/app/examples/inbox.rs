@@ -35,6 +35,17 @@ fn main() {
     let states = load("card-states.json");
     let mut all = load("cards.json");
     all.extend(states.clone());
+    // --mismatch: F8 pushes revision 2 for PAY-42. The first read
+    // is ahead of it and a deliberate reselect gets the right version.
+    let mismatch = std::env::args().any(|a| a == "--mismatch").then(|| {
+        let mut p = json!(
+            all.iter()
+                .find(|p| p.brief.id.as_str() == "prop_01JFP000000000000000000002")
+                .unwrap()
+        );
+        p["brief"]["what"]["revision"] = json!(2);
+        p
+    });
     fake.handle("proposals.get", move |r| {
         let p = all.iter().find(|p| p.brief.id.as_str() == r.params["id"])?;
         Some((Response::ok(r.id, p).ok()?, vec![]))
@@ -131,6 +142,17 @@ fn main() {
     gpui_platform::application()
         .with_assets(assets::Assets)
         .run(move |cx| {
+            if let Some(p) = mismatch {
+                let mut once = Some(p);
+                cx.observe_keystrokes(move |key, _, _| {
+                    if key.keystroke.key == "f8"
+                        && let Some(p) = once.take()
+                    {
+                        push_mismatch(&fake, p);
+                    }
+                })
+                .detach();
+            }
             gpui_component::init(cx);
             assets::load_fonts(cx).unwrap();
             theme::init(cx).unwrap();
@@ -151,4 +173,26 @@ fn main() {
             .detach();
             cx.activate(true);
         });
+}
+
+fn push_mismatch(fake: &FakeDaemon, p: serde_json::Value) {
+    use armageddon_proto::local_api::wire::encode_line;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let push = serde_json::json!({"topic":"inbox","seq":5121,
+        "data":{"change":"row","row":p["brief"]}});
+    let reads = AtomicUsize::new(0);
+    fake.handle("proposals.get", move |r| {
+        if r.params["id"] != p["brief"]["id"] {
+            return None;
+        }
+        let mut reply = p.clone();
+        match reads.fetch_add(1, Ordering::Relaxed) {
+            0 => reply["brief"]["what"]["revision"] = serde_json::json!(3),
+            1 => {}
+            _ => return None,
+        }
+        Some((Response::ok(r.id, &reply).ok()?, vec![]))
+    });
+    fake.send(&encode_line(&push).unwrap()).unwrap();
 }

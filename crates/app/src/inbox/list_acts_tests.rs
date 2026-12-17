@@ -1875,7 +1875,7 @@ fn withdraw_last_reply(behind: bool, cx: &mut TestAppContext) {
     assert!(card.read_with(cx, |c, _| !c.editing() && c.draft().is_none()));
     assert!(inbox.read_with(cx, |i, _| i.card().is_none()
         && i.selected().is_none()
-        && i.refetching.is_none()));
+        && i.fetching.is_none()));
     assert_eq!(rig.sent("proposals.get").len(), gets);
     assert_eq!(
         showing(&rig, cx),
@@ -2163,3 +2163,6 @@ mod palette;
 
 #[path = "menu_tests.rs"]
 mod menu;
+
+#[path = "refresh_tests.rs"]
+mod refresh;

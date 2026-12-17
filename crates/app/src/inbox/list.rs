@@ -276,6 +276,27 @@ pub(super) fn open_to_triage(state: &ProposalState) -> bool {
     matches!(state, ProposalState::Pending | ProposalState::Stale { .. })
 }
 
+/// Only a push for this proposal or a fresh snapshot changes the version.
+/// The revision alone would miss a second push at the same revision.
+#[derive(Clone, PartialEq)]
+struct Detail {
+    id: ProposalId,
+    revision: u32,
+    version: u64,
+}
+
+impl Detail {
+    fn current(id: &ProposalId, cx: &App) -> Option<Self> {
+        let store = Store::global(cx)?;
+        let inbox = store.read(cx).inbox()?;
+        Some(Self {
+            id: id.clone(),
+            revision: revision_of(inbox.find(id)?),
+            version: inbox.version(id),
+        })
+    }
+}
+
 pub struct InboxView {
     groups: group::Groups,
     filters: filters::Filters,
@@ -298,10 +319,9 @@ pub struct InboxView {
     fetching: Option<(ProposalId, Task<()>)>,
     /// `proposals.get`'s answers by id and revision: a card's body. Its state is the row's.
     cache: HashMap<(ProposalId, u32), Proposal>,
-    /// The newer revision of the card shown, on its way.
-    refetching: Option<(ProposalId, u32, Task<()>)>,
-    /// The card shown from the cache, read again.
-    checking: Option<(ProposalId, Task<()>)>,
+    /// The read outstanding or already tried without a matching detail.
+    /// Only the current selection needs a slot.
+    attempt: Option<Detail>,
     recovery: super::card::Recovery,
     /// Each id's last `save_draft`, numbered, and whether the daemon kept it. A read of that id
     /// waits for it: the daemon answers a connection's calls in any order.
@@ -363,8 +383,7 @@ impl InboxView {
             _card_acts: None,
             fetching: None,
             cache: HashMap::new(),
-            refetching: None,
-            checking: None,
+            attempt: None,
             recovery: Default::default(),
             saving: HashMap::new(),
             saves: 0,
@@ -605,6 +624,7 @@ impl InboxView {
     /// Shows `card` as `id`'s, selected (`--card N`).
     pub fn show(&mut self, id: ProposalId, card: Entity<Card>, cx: &mut Context<Self>) {
         self.fetching = None;
+        self.attempt = None;
         self.failed = None;
         self.put_card(id.clone(), card, cx);
         self.ask = None;
@@ -632,7 +652,9 @@ impl InboxView {
             if this.shown_card().as_ref() != Some(&source) {
                 return;
             }
-            if let Act::OpenWorkstream(id) = act {
+            if let Act::ResumeRefresh = act {
+                this.sync_card(cx);
+            } else if let Act::OpenWorkstream(id) = act {
                 cx.emit(OpenWorkstream(id.clone(), source.entity_id()));
             } else if let Act::Investigate(target) = act {
                 if source.entity_id() == target.card {
@@ -778,49 +800,49 @@ impl InboxView {
         self.ask = None;
         self._card_acts = None;
         self.fetching = None;
-        self.refetching = None;
-        self.checking = None;
+        self.attempt = None;
         self.failed = None;
     }
 
-    /// The card shown takes its row's state at once. A newer revision of it is fetched, and
-    /// shown in its place once here, unless you are editing it: until then nothing approves.
+    /// Take the row's state immediately, including during an edit. A read
+    /// for a different revision cannot complete this one. Wait for evidence
+    /// from this row or an explicit reselect, never retry from its callback.
     fn sync_card(&mut self, cx: &mut Context<Self>) {
-        let Some((id, card)) = self.card.clone() else {
+        let Some(id) = self.selected().cloned() else {
             return;
         };
         let Some(row) = self.row_of(&id, cx) else {
             return;
         };
-        card.update(cx, |card, cx| card.set_state(&row, cx));
-        if !card.read(cx).outdated() {
+        let card = self.shown_card();
+        if let Some(c) = &card {
+            c.update(cx, |c, cx| c.set_state(&row, cx));
+        }
+        if self.attempt.is_some() {
+            self.request_detail(id, cx);
             return;
         }
-        let revision = revision_of(&row);
-        if let Some(proposal) = self.cache.get(&(id.clone(), revision)).cloned() {
-            if !card.read(cx).editing() {
-                let card = self.new_card(proposal, cx);
-                self.put_card(id, card, cx);
-                cx.notify();
-            }
-            return;
-        }
-        if self
-            .refetching
-            .as_ref()
-            .is_some_and(|(i, r, _)| i == &id && *r == revision)
-        {
-            return;
-        }
-        let Some(task) = self.read(id.clone(), cx, |this, got, cx| {
-            this.refetching = None;
-            if got.is_ok() {
-                this.sync_card(cx);
-            }
-        }) else {
+        let Some(card) = card.filter(|c| c.read(cx).outdated()) else {
             return;
         };
-        self.refetching = Some((id, revision, task));
+        let key = (id.clone(), revision_of(&row));
+        if let Some(p) = self.cache.get(&key).cloned() {
+            if !card.read(cx).editing() && !card.read(cx).busy() {
+                self.install_detail(id, p, cx);
+            }
+        } else {
+            self.request_detail(id, cx);
+        }
+    }
+
+    fn install_detail(&mut self, id: ProposalId, p: Proposal, cx: &mut Context<Self>) {
+        let details = self.shown_card().is_some_and(|c| c.read(cx).details_open());
+        let card = self.new_card(p, cx);
+        if details {
+            card.update(cx, |c, cx| c.show_details(true, cx));
+        }
+        self.put_card(id, card, cx);
+        cx.notify();
     }
 
     /// The card of the selected row, once it shows.
@@ -843,13 +865,15 @@ impl InboxView {
             return;
         }
         if self.selected() != Some(&id) {
+            if let Some((_, card)) = self.card.take() {
+                self.keep_draft(&card, cx);
+            }
+            self._card_acts = None;
+            self.fetching = None;
+            self.attempt = None;
+            self.failed = None;
             self.retained = None;
             self.retention = None;
-        }
-        if self.selected() != Some(&id)
-            && let Some((_, card)) = self.card.clone()
-        {
-            self.keep_draft(&card, cx);
         }
         self.ask = None;
         self.selected = Some(RowId::Proposal(id.clone()));
@@ -864,85 +888,85 @@ impl InboxView {
             self.scroll.scroll_to_item(self.item_of(inbox, ix));
         }
         cx.notify();
-        if self.card.as_ref().is_some_and(|(c, _)| c == &id)
-            || self.fetching.as_ref().is_some_and(|(f, _)| f == &id)
-        {
+        if self.fetching.as_ref().is_some_and(|(f, _)| f == &id) {
             return;
         }
-        self.failed = None;
-        let cached = self
+        if let Some(card) = self.shown_card() {
+            if card.read(cx).outdated() {
+                self.attempt = None;
+                self.request_detail(id, cx);
+            }
+            return;
+        }
+        self.attempt = None;
+        if let Some(cached) = self
             .row_of(&id, cx)
-            .and_then(|row| self.cache.get(&(id.clone(), revision_of(&row))).cloned());
-        if let Some(proposal) = cached {
-            self.fetching = None;
-            let card = self.new_card(proposal.clone(), cx);
-            self.put_card(id.clone(), card, cx);
-            self.check(id, proposal, cx);
+            .and_then(|row| self.cache.get(&(id.clone(), revision_of(&row))).cloned())
+        {
+            self.install_detail(id.clone(), cached, cx);
+        }
+        // Saved drafts can change without a new revision, so also check a
+        // card opened from the cache.
+        self.request_detail(id, cx);
+    }
+
+    fn request_detail(&mut self, id: ProposalId, cx: &mut Context<Self>) {
+        let Some(wanted) = Detail::current(&id, cx) else {
+            return;
+        };
+        if self.attempt.as_ref() == Some(&wanted) {
             return;
         }
-        let fetched = id.clone();
-        let Some(task) = self.read(id.clone(), cx, move |this, got, cx| {
-            if this.selected() != Some(&fetched) {
+        self.attempt = Some(wanted.clone());
+        self.failed = None;
+        let task = self.read(id.clone(), cx, move |v, got, cx| {
+            if v.filters.active()
+                || v.selected() != Some(&wanted.id)
+                || v.attempt.as_ref() != Some(&wanted)
+            {
                 return;
             }
-            this.fetching = None;
-            match got {
-                Ok(proposal) => {
-                    let card = this.new_card(proposal, cx);
-                    this.put_card(fetched, card, cx);
-                    this.sync_card(cx);
+            v.fetching = None;
+            cx.notify();
+            if Detail::current(&wanted.id, cx).as_ref() != Some(&wanted) {
+                return;
+            }
+            let card = v.shown_card();
+            let key = (wanted.id.clone(), wanted.revision);
+            let proposal = match got {
+                Ok(p) if p.brief.id == wanted.id && revision_of(&p.brief) == wanted.revision => p,
+                Ok(_) => {
+                    v.cache.remove(&key);
+                    if let Some(c) = card {
+                        c.update(cx, |c, cx| c.detail_changed(cx));
+                    } else {
+                        v.failed = Some((wanted.id, super::card::CHANGED.to_owned()));
+                    }
+                    return;
                 }
                 Err(e) => {
-                    this.card = None;
-                    this._card_acts = None;
-                    this.failed = Some((fetched, words::refused(&e)));
+                    if card.is_none() {
+                        v.failed = Some((wanted.id, words::refused(&e)));
+                    }
+                    return;
                 }
-            }
-            cx.notify();
-        }) else {
-            return;
-        };
-        self.fetching = Some((id, task));
-    }
-
-    /// A card shown from the cache is read again: a draft saved since, here or elsewhere, has
-    /// no revision of its own, so only `proposals.get` says it. The daemon's copy replaces the
-    /// card when it differs from `shown`, unless the card is being edited, a call from it is out
-    /// or another row is selected.
-    fn check(&mut self, id: ProposalId, shown: Proposal, cx: &mut Context<Self>) {
-        let checked = id.clone();
-        let Some(task) = self.read(id.clone(), cx, move |this, got, cx| {
-            this.checking = None;
-            let Ok(proposal) = got else {
-                return;
             };
-            let Some(card) = this
-                .shown_card()
-                .filter(|_| this.selected() == Some(&checked))
-            else {
-                return;
-            };
-            let (busy, details) = {
-                let c = card.read(cx);
-                (c.editing() || c.busy(), c.details_open())
-            };
-            if busy || proposal == shown {
+            v.attempt = None;
+            let same = v.cache.get(&key) == Some(&proposal);
+            v.cache.insert(key, proposal.clone());
+            if card.is_some_and(|c| {
+                let c = c.read(cx);
+                c.editing() || c.busy() || (same && !c.outdated())
+            }) {
                 return;
             }
-            let card = this.new_card(proposal, cx);
-            card.update(cx, |card, cx| card.show_details(details, cx));
-            this.put_card(checked, card, cx);
-            this.sync_card(cx);
-            cx.notify();
-        }) else {
-            return;
-        };
-        self.checking = Some((id, task));
+            v.install_detail(wanted.id, proposal, cx);
+        });
+        self.fetching = task.map(|task| (id, task));
     }
 
-    /// `proposals.get` of `id`, sent once a `save_draft` of it out now is answered, so its
-    /// answer has the draft; the answer goes into the cache unless a draft was saved since it
-    /// was asked, then to `then`.
+    /// Wait for the last save before requesting its draft. A newer save
+    /// cancels this read, even if its response has already been queued.
     fn read(
         &mut self,
         id: ProposalId,
@@ -961,15 +985,9 @@ impl InboxView {
             let got = store.update(cx, |store, _| store.get_proposal(&id));
             let got = got.await;
             this.update(cx, |this, cx| {
-                let since = this.saving.get(&id).map_or(0, |(n, _)| *n);
-                if let Ok(proposal) = &got
-                    && !this.filters.active()
-                    && since == asked
-                {
-                    let key = (proposal.brief.id.clone(), revision_of(&proposal.brief));
-                    this.cache.insert(key, proposal.clone());
+                if this.saving.get(&id).map_or(0, |(n, _)| *n) == asked {
+                    then(this, got, cx);
                 }
-                then(this, got, cx);
             })
             .ok();
         }))
@@ -984,6 +1002,10 @@ impl InboxView {
         let Some(store) = Store::global(cx) else {
             return;
         };
+        if self.fetching.as_ref().is_some_and(|(id, _)| id == &save.id) {
+            self.fetching = None;
+            self.attempt = None;
+        }
         // A save for a row already past the snapshot's bound mustn't put it back.
         let mark = store
             .read(cx)
@@ -1077,6 +1099,15 @@ impl InboxView {
         };
         let (id, state, busy, approval, suggestion, setup) = {
             let c = card.read(cx);
+            if matches!(act, Act::Approve | Act::Accept)
+                && (c.outdated()
+                    || Store::global(cx).is_none_or(|s| !s.read(cx).has_inbox_snapshot())
+                    || self.row_of(&c.proposal().brief.id, cx).is_none_or(|row| {
+                        revision_of(&row) != c.revision() || row.state != c.proposal().brief.state
+                    }))
+            {
+                return;
+            }
             if matches!(act, Act::Restore) && c.detached() {
                 return;
             }

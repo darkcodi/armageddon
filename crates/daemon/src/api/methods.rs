@@ -105,6 +105,8 @@ pub const fn serves(method: Method, dev: bool) -> bool {
     match method {
         // Only with `--dev`.
         Method::DevPropose => dev,
+        // An id alone cannot tell us which arrivals the person saw.
+        Method::WorkstreamsMarkLooked => false,
         Method::Hello
         | Method::BriefingsGet
         | Method::BriefingsSeen
@@ -167,7 +169,7 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         | Method::ProposalsRecheck
         | Method::WorkstreamsNote
         | Method::WorkstreamsWatch
-        | Method::WorkstreamsMarkLooked
+        | Method::WorkstreamsMarkShown
         | Method::WorkstreamsSetState
         | Method::CommitmentsAdd
         | Method::BridgesCheckAction
@@ -208,6 +210,7 @@ pub(super) async fn call(
                 "answered by the connection",
             ))
         }
+        Params::WorkstreamsMarkLooked(_) => Err(not_served(Method::WorkstreamsMarkLooked)),
         // M4's methods and Recheck (`super::proposals`). Each is named, so
         // a method added to proto stops the build here.
         params @ (Params::WorkstreamsList(_)
@@ -228,7 +231,7 @@ pub(super) async fn call(
         | Params::ProposalsRecheck(_)
         | Params::WorkstreamsNote(_)
         | Params::WorkstreamsWatch(_)
-        | Params::WorkstreamsMarkLooked(_)
+        | Params::WorkstreamsMarkShown(_)
         | Params::WorkstreamsSetState(_)
         | Params::CommitmentsAdd(_)
         | Params::BridgesCheckAction(_)

@@ -537,16 +537,36 @@ async fn a_subscriber_made_between_a_change_and_its_push_has_it_once() {
 async fn the_summary_is_pushed_only_when_it_changes() {
     let (h, mut app, _fake) = setup(Options::default()).await;
     let a = &mut app;
-    propose_with(
-        a,
-        params("k1", false, Some("PAY-42"), jiff::Timestamp::now()),
+    let mut p = params("k1", false, Some("PAY-42"), jiff::Timestamp::now());
+    p["workstream"]["links"] = json!(["slack:msg:D1:1.0"]);
+    propose_with(a, p).await;
+    assert_eq!(
+        h.push("b1", "/v1/events", &common::events(1..2)).await.0,
+        200
+    );
+    let mut sub = Sub::new(&h, "inbox").await;
+    let mut board = Sub::new(&h, "workstreams").await;
+    let ws = a.ok("workstreams.list", json!({})).await["workstreams"][0]["id"].clone();
+    // Mark seen changes the detail alone, even if the caller loses the answer.
+    let page = a.ok("workstreams.get", json!({"id": ws})).await;
+    let row = &page["since_looked"][0];
+    assert_eq!(row["revision"], 1);
+    let mut gone = h.app().await;
+    gone.send(
+        "workstreams.mark_shown",
+        json!({"id":ws, "shown":[{
+            "bridge":row["bridge"], "id":row["event"]["id"], "revision":row["revision"]
+        }]}),
     )
     .await;
-    let mut sub = Sub::new(&h, "inbox").await;
-    let ws = a.ok("workstreams.list", json!({})).await["workstreams"][0]["id"].clone();
-    // Marks the proposals; changes nothing the Inbox shows.
-    a.ok("workstreams.mark_looked", json!({"id": ws})).await;
-    let pushes = sub.check(&h, "a mark that changes nothing").await;
+    drop(gone);
+    until("marked despite disconnect", async || {
+        a.ok("workstreams.get", json!({"id": ws})).await["since_looked"].is_null()
+    })
+    .await;
+    let pushes = board.check(&h, "unchanged head").await;
+    assert!(pushes.is_empty(), "{pushes:?}");
+    let pushes = sub.check(&h, "unchanged inbox").await;
     assert!(pushes.is_empty(), "{pushes:?}");
     propose(a, "k2").await;
     let pushes = sub.check(&h, "a proposal").await;

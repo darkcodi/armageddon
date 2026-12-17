@@ -123,8 +123,8 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
         Params::WorkstreamsWatch(p) => {
             ok(&ctx.executor.add_watch(p).await.map_err(executor_error)?)
         }
-        Params::WorkstreamsMarkLooked(p) => {
-            change(ctx, None, move |s, now| s.mark_looked(&p, now)).await?;
+        Params::WorkstreamsMarkShown(p) => {
+            change(ctx, None, move |s, now| s.mark_shown(&p, now)).await?;
             ok(&Empty {})
         }
         Params::WorkstreamsSetState(p) => {

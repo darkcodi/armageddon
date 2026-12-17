@@ -10,6 +10,8 @@
 #[path = "api_m4/autonomy.rs"]
 mod autonomy;
 mod common;
+#[path = "api_m4/looked.rs"]
+mod looked;
 #[path = "api_m4/workstream.rs"]
 mod workstream;
 
@@ -214,9 +216,9 @@ async fn every_m4_method_answers_as_proto_reads_it_and_refuses_as_core_does() {
         )
         .await,
     );
-    let _: Empty = read(
-        "workstreams.mark_looked",
-        a.ok("workstreams.mark_looked", json!({"id": ws})).await,
+    assert_eq!(
+        a.err("workstreams.mark_looked", json!({"id": ws})).await["code"],
+        "unknown_method"
     );
     let head: WorkstreamHead = read(
         "workstreams.set_state",

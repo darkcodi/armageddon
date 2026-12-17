@@ -39,6 +39,7 @@
 mod activity;
 mod agent;
 mod approve;
+pub(super) mod ask;
 mod autonomy;
 mod countdown;
 mod dispositions;
@@ -58,6 +59,7 @@ mod workstreams;
 
 pub use agent::AgentProposed;
 pub(crate) use agent::OPEN;
+pub use ask::{AskContext, MAX_ASK_CONTEXT_BYTES};
 pub(super) use autonomy::revision as autonomy_revision;
 pub(super) use countdown::upgrade_countdowns;
 pub(super) use read::IN_INBOX;

@@ -4,6 +4,7 @@
 mod activity;
 mod activity_migration;
 mod agent;
+mod ask;
 mod asks_migration;
 mod attention;
 mod attention_migration;

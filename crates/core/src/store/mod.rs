@@ -46,8 +46,8 @@ pub use bridges::{CommandSpec, EnvValue, EnvVar, Mode, Registration};
 pub use events::{EventsReceipt, Revision, StoredEvent};
 pub use lapses::{BridgeLag, FLAP_NS};
 pub use proposals::{
-    AgentProposed, Approved, CallError, PayloadCheck, RecheckBasis, RecheckReply, WATCH_GRACE,
-    WATCH_LIFE,
+    AgentProposed, Approved, AskContext, CallError, MAX_ASK_CONTEXT_BYTES, PayloadCheck,
+    RecheckBasis, RecheckReply, WATCH_GRACE, WATCH_LIFE,
 };
 pub use report::ScopeNow;
 pub use requests::{

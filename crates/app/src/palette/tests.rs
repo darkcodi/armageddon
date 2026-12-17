@@ -351,6 +351,7 @@ fn read_only_omits_commands_that_need_more(cx: &mut TestAppContext) {
     type_into(cx, "pay-42");
     hit(cx);
     assert!(cx.debug_bounds("palette-watch").is_none());
+    assert!(cx.debug_bounds("palette-ask").is_none());
 }
 
 #[gpui::test]
@@ -378,7 +379,135 @@ fn too_long_never_goes_to_the_daemon(cx: &mut TestAppContext) {
     let (r, cx) = rig(id(1), |_| {}, |_| {}, cx);
     query(cx, &"é".repeat(201));
     assert!(cx.debug_bounds("palette-message").is_some());
+    assert!(cx.debug_bounds("palette-ask").is_none());
     assert!(r.sent(SEARCH).is_empty());
+}
+
+const ASK: &str = if cfg!(target_os = "macos") {
+    "cmd-enter"
+} else {
+    "ctrl-enter"
+};
+
+fn ask_rig(cx: &mut TestAppContext) -> (Rig, &mut VisualTestContext) {
+    let (r, cx) = rig(
+        id(1),
+        |_| {},
+        |d| {
+            d.answer_with("agents.assistant", Response::ok(0, &json!({})).unwrap());
+            d.silence("agents.ask");
+        },
+        cx,
+    );
+    cx.update(|w, _| w.activate_window());
+    cx.run_until_parked();
+    (r, cx)
+}
+
+fn ask_key(cx: &mut VisualTestContext, held: bool) {
+    let keystroke = gpui::Keystroke::parse(ASK).unwrap();
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: held,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(gpui::KeyUpEvent { keystroke });
+    cx.run_until_parked();
+}
+
+fn reviewing(r: &Rig, cx: &mut VisualTestContext) {
+    assert!(cx.debug_bounds("palette").is_none());
+    assert!(cx.debug_bounds("ask-panel").is_some());
+    until(cx, &[], |cx| cx.debug_bounds("ask-note").is_none());
+    assert!(r.sent("agents.ask").is_empty());
+    assert!(r.sent("workstreams.get").is_empty());
+}
+
+#[gpui::test]
+fn palette_ask_shortcut_requires_another_press_to_send(cx: &mut TestAppContext) {
+    let (r, cx) = ask_rig(cx);
+    query(cx, " Où en est PAY-42 ? ");
+    hit(cx);
+    ask_key(cx, true);
+    assert!(cx.debug_bounds("palette").is_some());
+    assert!(r.sent("agents.assistant").is_empty());
+    ask_key(cx, false);
+    reviewing(&r, cx);
+    ask_key(cx, true);
+    assert!(r.sent("agents.ask").is_empty());
+    assert!(cx.debug_bounds("ask-clear").is_some());
+    enter(cx);
+    assert!(r.fake.wait_for("agents.ask", 1));
+    let sent = r.sent("agents.ask");
+    assert_eq!(sent.len(), 1);
+    let turn = &sent[0].params["turn"];
+    assert_eq!(turn["text"], " Où en est PAY-42 ? ");
+    assert_eq!(turn["selection"]["id"], id(1).as_str());
+    assert_eq!(
+        turn["selection"]["revision"],
+        json!(r.row(1, cx).unwrap())["what"]["revision"]
+    );
+}
+
+#[gpui::test]
+fn palette_ask_footer_can_remove_context_and_edit_before_sending(cx: &mut TestAppContext) {
+    let (r, cx) = ask_rig(cx);
+    cx.simulate_resize(size(px(1024.), px(680.)));
+    query(cx, "pay-42");
+    hit(cx);
+    click(cx, "palette-ask");
+    reviewing(&r, cx);
+    cx.simulate_input("?");
+    click(cx, "ask-clear");
+    click(cx, "ask-submit");
+    assert!(r.fake.wait_for("agents.ask", 1));
+    assert_eq!(
+        r.sent("agents.ask")[0].params["turn"],
+        json!({"turn":"question","text":"pay-42?", "selection":{"selection":"none"}})
+    );
+}
+
+#[gpui::test]
+fn palette_ask_leaves_an_unfinished_question_alone(cx: &mut TestAppContext) {
+    let (r, cx) = ask_rig(cx);
+    click(cx, "ask-toggle");
+    reviewing(&r, cx);
+    cx.simulate_input("Original question");
+    cx.simulate_keystrokes("escape");
+    assert!(cx.debug_bounds("ask-panel").is_none());
+    query(cx, "pay-42");
+    hit(cx);
+    cx.simulate_keystrokes("tab tab");
+    enter(cx);
+    assert!(cx.debug_bounds("palette-message").is_some());
+    assert!(cx.debug_bounds("palette").is_some());
+    assert!(cx.debug_bounds("ask-panel").is_none());
+    cx.simulate_keystrokes("escape");
+    click(cx, "ask-toggle");
+    reviewing(&r, cx);
+    enter(cx);
+    assert!(r.fake.wait_for("agents.ask", 1));
+    assert_eq!(
+        r.sent("agents.ask")[0].params["turn"]["text"],
+        "Original question"
+    );
+}
+
+#[gpui::test]
+fn palette_ask_release_cannot_pick_up_a_new_query(cx: &mut TestAppContext) {
+    let (r, cx) = ask_rig(cx);
+    query(cx, "pay-42");
+    hit(cx);
+    let point = cx.debug_bounds("palette-ask").unwrap().center();
+    cx.simulate_mouse_down(point, gpui::MouseButton::Left, Default::default());
+    type_into(cx, "?");
+    hit(cx);
+    cx.simulate_mouse_up(point, gpui::MouseButton::Left, Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("palette").is_some());
+    assert!(r.sent("agents.assistant").is_empty());
+    click(cx, "palette-ask");
+    reviewing(&r, cx);
 }
 
 #[gpui::test]

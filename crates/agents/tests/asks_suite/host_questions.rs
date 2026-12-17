@@ -1386,9 +1386,16 @@ async fn at_rest_the_answer_must_fit_beside_the_first_turn() {
 }
 
 async fn two_answers_on_exit(lost_input: bool) {
+    const INPUT_LOST: &str = "input lost";
     let g = Gate::new();
     let steps = if lost_input {
-        vec![Step::LoseInput, Step::Gate(g.clone())]
+        vec![
+            Step::LoseInput,
+            Step::Emit(AgentEvent::Text {
+                text: INPUT_LOST.into(),
+            }),
+            Step::Gate(g.clone()),
+        ]
     } else {
         vec![Step::HoldExit(g.clone())]
     };
@@ -1400,7 +1407,15 @@ async fn two_answers_on_exit(lost_input: bool) {
         done.unwrap();
         keys.push(key);
     }
-    if !lost_input {
+    if lost_input {
+        // A launched run can take bridge requests before the fake has closed its input.
+        x.waits_for(INPUT_LOST, || {
+            x.entries(&id)
+                .iter()
+                .any(|e| matches!(e, EntryWhat::Words { text } if text == INPUT_LOST))
+        })
+        .await;
+    } else {
         x.waits_for("input closed", || {
             x.actions().contains(&HostAction::ClosedInput)
         })

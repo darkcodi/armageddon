@@ -288,41 +288,97 @@ async fn no_connection_by_the_deadline_is_reported_and_the_socket_is_gone() {
     assert!(!path.exists());
 }
 
-#[tokio::test]
+async fn still_listening(mut accepted: std::pin::Pin<&mut impl Future>) {
+    std::future::poll_fn(|cx| {
+        assert!(
+            accepted.as_mut().poll(cx).is_pending(),
+            "listener expired early"
+        );
+        std::task::Poll::Ready(())
+    })
+    .await;
+}
+
+/// Arm the bind timer, then leave the listener unpolled until both the
+/// registration and that timer are ready. Only the PID deadline is current.
+async fn delayed_listener(
+    parent: endpoint::ParentPid,
+    mut accepted: std::pin::Pin<&mut impl Future>,
+) {
+    still_listening(accepted.as_mut()).await;
+    tokio::time::advance(Duration::from_millis(400)).await;
+    parent.set(our_parent());
+    tokio::time::advance(Duration::from_millis(400)).await;
+    still_listening(accepted).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_deadline_runs_from_the_pid_once_it_is_given() {
     let d = dir();
     let e = quick(Endpoint::bind(d.path()).unwrap());
-    let parent = e.parent();
     let (path, secret) = (e.path().to_owned(), e.secret().to_owned());
-    let accepted = tokio::spawn(e.accept());
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    parent.set(our_parent());
-    // Past the bind's deadline, within the pid's.
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    let _c = connect_with(&path, format!("{secret}\n").as_bytes()).await;
-    tokio::time::timeout(WAIT, accepted)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    let parent = e.parent();
+    let mut accepted = std::pin::pin!(e.accept());
+    delayed_listener(parent, accepted.as_mut()).await;
+    // A blocking task keeps Tokio from auto-advancing past the remaining
+    // 200 ms while the OS makes the connection. Bound real I/O separately.
+    let (release, gate) = std::sync::mpsc::channel();
+    let mut watchdog = tokio::task::spawn_blocking(move || gate.recv_timeout(WAIT));
+    tokio::select! {
+        _ = &mut watchdog => panic!("local connection exceeded the real time limit"),
+        () = async {
+            let _peer = connect_with(&path, format!("{secret}\n").as_bytes()).await;
+            accepted.await.unwrap();
+        } => {}
+    }
+    release.send(()).unwrap();
+    watchdog.await.unwrap().unwrap();
+    assert!(!path.exists());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
+async fn a_late_poll_cannot_move_the_pid_deadline() {
+    let d = dir();
+    let e = quick(Endpoint::bind(d.path()).unwrap());
+    let path = e.path().to_owned();
+    let started = tokio::time::Instant::now();
+    let parent = e.parent();
+    let mut accepted = std::pin::pin!(e.accept());
+    delayed_listener(parent, accepted.as_mut()).await;
+    let end = tokio::time::timeout(WAIT, accepted).await.unwrap();
+    assert_eq!(end.err(), Some(End::NeverConnected));
+    assert_eq!(started.elapsed(), Duration::from_millis(1000));
+    assert!(!path.exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pid_at_the_bind_deadline_cannot_revive_the_listener() {
+    let d = dir();
+    let e = quick(Endpoint::bind(d.path()).unwrap());
+    let (path, parent) = (e.path().to_owned(), e.parent());
+    let mut accepted = std::pin::pin!(e.accept());
+    still_listening(accepted.as_mut()).await;
+    tokio::time::advance(Duration::from_millis(600)).await;
+    parent.set(our_parent());
+    let now = tokio::time::Instant::now();
+    let end = tokio::time::timeout(WAIT, accepted).await.unwrap();
+    assert_eq!(end.err(), Some(End::NeverConnected));
+    assert_eq!(now.elapsed(), Duration::ZERO);
+    assert!(!path.exists());
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_deadline_runs_from_the_pid_even_when_it_came_before_accept() {
     let d = dir();
     let e = quick(Endpoint::bind(d.path()).unwrap());
     let path = e.path().to_owned();
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::advance(Duration::from_millis(400)).await;
     e.parent().set(our_parent());
-    let started = Instant::now();
+    let started = tokio::time::Instant::now();
+    tokio::time::advance(Duration::from_millis(400)).await;
     let end = tokio::time::timeout(WAIT, e.accept()).await.unwrap();
     assert_eq!(end.err(), Some(End::NeverConnected));
-    // 600 ms from the pid, not from the bind (which would leave 200 ms).
-    assert!(
-        started.elapsed() >= Duration::from_millis(500),
-        "{:?}",
-        started.elapsed()
-    );
+    assert_eq!(started.elapsed(), Duration::from_millis(600));
     assert!(!path.exists());
 }
 

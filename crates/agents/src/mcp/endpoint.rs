@@ -282,18 +282,22 @@ impl Endpoint {
         let Some(listener) = self.listener.take() else {
             return Err(End::NeverConnected);
         };
-        let mut parent = self.parent.subscribe();
-        let given = |g: Option<Given>, bound_at: Instant| g.map_or(bound_at, |(_, at)| at);
-        let mut deadline = given(*parent.borrow(), self.bound_at) + self.deadline;
-        let mut pid_given = parent.borrow().is_some();
+        let mut given = *self.parent.borrow();
         let mut attempts: JoinSet<Option<UnixStream>> = JoinSet::new();
         let won = loop {
+            let deadline = given.map_or(self.bound_at, |(_, at)| at) + self.deadline;
             tokio::select! {
-                () = tokio::time::sleep_until(deadline) => break None,
-                changed = parent.changed(), if !pid_given => {
-                    pid_given = true;
-                    if changed.is_ok() {
-                        deadline = given(*parent.borrow(), self.bound_at) + self.deadline;
+                () = tokio::time::sleep_until(deadline) => {
+                    // Registration can only extend the bind timer. Check its timestamp
+                    // here so a timely PID wins even when the listener wakes late.
+                    if given.is_some() {
+                        break None;
+                    }
+                    given = *self.parent.borrow();
+                    if given.is_none_or(|(_, at)| {
+                        at >= deadline || at + self.deadline <= Instant::now()
+                    }) {
+                        break None;
                     }
                 }
                 conn = listener.accept() => {

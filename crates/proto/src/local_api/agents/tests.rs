@@ -365,6 +365,7 @@ fn largest_session() -> SessionBrief {
         id: SES.parse().unwrap(),
         role: AgentRole::Coder,
         automatic_review: false,
+        automatic_incident: false,
         workstream: Some(WorkstreamTitle {
             id: "ws_01JFW000000000000000000BMN".parse().unwrap(),
             title: worst(MAX_LABEL_CHARS),
@@ -1083,6 +1084,27 @@ fn automatic_review_is_explicit_even_for_the_same_reviewer_role() {
     assert_eq!(serde_json::to_value(&brief).unwrap(), bound);
     for unsupported in [json!("false"), json!(null), json!(42)] {
         bound["automatic_review"] = unsupported;
+        assert!(serde_json::from_value::<SessionBrief>(bound.clone()).is_err());
+    }
+}
+
+#[test]
+fn an_automatic_incident_is_distinct_from_an_interactive_investigation() {
+    let mut session = largest_session();
+    session.role = AgentRole::Investigator;
+    session.state = SessionState::Working { doing: None };
+    let old = serde_json::to_value(&session).unwrap();
+    assert!(old.get("automatic_incident").is_none());
+    assert_eq!(of::<SessionBrief>(old.clone()), session);
+
+    let mut bound = old;
+    bound["automatic_incident"] = json!(true);
+    let mut brief: SessionBrief = of(bound.clone());
+    brief.fit();
+    assert_ne!(brief, session);
+    assert_eq!(serde_json::to_value(&brief).unwrap(), bound);
+    for unsupported in [json!("false"), json!(null), json!(42)] {
+        bound["automatic_incident"] = unsupported;
         assert!(serde_json::from_value::<SessionBrief>(bound.clone()).is_err());
     }
 }

@@ -71,6 +71,7 @@ fn fitted(c: &CoreRecord, state: &SessionState) -> SessionState {
         id: c.id.clone(),
         role: c.role,
         automatic_review: false,
+        automatic_incident: false,
         workstream: None,
         model: c.model.clone(),
         state: state.clone(),

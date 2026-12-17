@@ -77,6 +77,10 @@ pub struct SessionBrief {
     /// messages, retry or go live. The reviewer role alone does not imply this.
     #[serde(default, skip_serializing_if = "crate::serde_util::is_default")]
     pub automatic_review: bool,
+    /// A single automatic alert investigation supports Stop and a pending search
+    /// permission. Ordinary Investigator sessions still accept follow-ups.
+    #[serde(default, skip_serializing_if = "crate::serde_util::is_default")]
+    pub automatic_incident: bool,
     /// "Checkout latency after v2.31.0"; `None` for a session in no workstream (the assistant).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workstream: Option<WorkstreamTitle>,

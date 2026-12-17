@@ -2,10 +2,10 @@
 //! objects come from it, by their ref, and never from the model. One the run never fetched is
 //! refused; one dropped past the run's bounds is refused with words to fetch it again.
 
-use armageddon_proto::Timestamp;
 use armageddon_proto::local_api::ids::SessionId;
 use armageddon_proto::local_api::proposals::ContextObject;
 use armageddon_proto::requests::ObjectResult;
+use armageddon_proto::{BridgeId, Timestamp};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::{AgentsError, conflict, invalid, known_session, ns};
@@ -220,6 +220,53 @@ impl Store {
         )?
         .execute(params![run_seq, n, total, dropped])?;
         Ok(())
+    }
+
+    /// Newest retained proposal object on this bridge, across the session's
+    /// runs. An event can have the same id and other bridges can use the
+    /// same ref. Stream the index backwards, decoding one object at a time.
+    pub fn fetched_object(
+        &self,
+        session: &SessionId,
+        bridge: &BridgeId,
+        name: &str,
+    ) -> Result<Result<ContextObject, Missing>, AgentsError> {
+        let seq = known_session(&self.conn, session)?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT object FROM agent_fetched
+             WHERE session_seq = ?1 AND ref = ?2 AND dropped = 0 AND kind = 'object'
+             ORDER BY seq DESC",
+        )?;
+        let mut rows = stmt.query(params![seq, name])?;
+        let mut other = false;
+        while let Some(row) = rows.next()? {
+            let json: String = row.get(0)?;
+            let context: ContextObject = serde_json::from_str(&json)
+                .map_err(|_| StoreError::decode("a fetched object", "invalid context"))?;
+            if context.object.r#ref.as_str() != name {
+                return Err(conflict("The fetched object has a different ref."));
+            }
+            if &context.bridge == bridge {
+                return Ok(Ok(context));
+            }
+            other = true;
+        }
+        // Dropping clears the entire object including its bridge. A
+        // tombstone can prompt a refetch but never supply context.
+        if self
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM agent_fetched
+             WHERE session_seq = ?1 AND ref = ?2 AND dropped = 1 AND kind = 'object'",
+            )?
+            .exists(params![seq, name])?
+        {
+            return Ok(Err(Missing::Dropped));
+        }
+        if other {
+            return Err(conflict("The fetched object belongs to another bridge."));
+        }
+        Ok(Err(Missing::Never))
     }
 
     /// What `session` fetched as `r#ref`, in any of its runs: the newest record kept, or why

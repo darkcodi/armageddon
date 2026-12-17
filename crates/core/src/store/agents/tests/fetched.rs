@@ -210,3 +210,78 @@ fn a_ref_is_found_while_any_run_keeps_it() {
     }
     assert_eq!(store.fetched(&s, "o1").unwrap(), Ok(object("first")));
 }
+
+const REF: &str = "slack:msg:D1:1.0";
+
+fn context(bridge: &str, title: &str) -> Fetched {
+    Fetched::Object(
+        json!({"bridge":bridge,"fetched_at":t("09:02"),
+        "object":{"ref":REF,"title":title}})
+        .to_string(),
+    )
+}
+
+#[test]
+fn context_finds_the_newest_object_for_each_bridge_even_with_a_newer_event() {
+    let mut store = Store::open_in_memory().unwrap();
+    let id = running(&mut store, 1, "run-1");
+    let other = running(&mut store, 2, "run-2");
+    let b1: BridgeId = "b1".parse().unwrap();
+    for f in [
+        context("b1", "old"),
+        context("b1", "current"),
+        context("b2", "other"),
+        Fetched::Event(8),
+    ] {
+        store.record_fetched("run-1", REF, &f, t("09:02")).unwrap();
+    }
+    assert_eq!(store.fetched(&id, REF).unwrap(), Ok(Fetched::Event(8)));
+    for (bridge, title) in [("b1", "current"), ("b2", "other")] {
+        let b = bridge.parse().unwrap();
+        let found = store.fetched_object(&id, &b, REF).unwrap().unwrap();
+        assert_eq!(found.bridge, b);
+        assert_eq!(found.object.title.as_deref(), Some(title));
+    }
+    assert_eq!(
+        store.fetched_object(&other, &b1, REF).unwrap(),
+        Err(Missing::Never)
+    );
+    assert!(matches!(
+        store.fetched_object(&id, &"b3".parse().unwrap(), REF),
+        Err(AgentsError::Conflict(_))
+    ));
+    store
+        .record_fetched("run-1", "other", &context("b1", "wrong ref"), t("09:02"))
+        .unwrap();
+    assert!(matches!(
+        store.fetched_object(&id, &b1, "other"),
+        Err(AgentsError::Conflict(_))
+    ));
+}
+
+#[test]
+fn an_evicted_object_leaves_only_a_refetch_hint_even_if_an_event_is_kept() {
+    let mut store = Store::open_in_memory().unwrap();
+    let id = running(&mut store, 1, "one");
+    let bridge = "b1".parse().unwrap();
+    store
+        .record_fetched("one", REF, &context("b1", "gone"), t("09:02"))
+        .unwrap();
+    store
+        .record_fetched("one", REF, &Fetched::Event(2), t("09:03"))
+        .unwrap();
+    let full = Fetched::Object("a".repeat(usize::try_from(MAX_FETCHED_BYTES).unwrap()));
+    store
+        .record_fetched("one", "large", &full, t("09:04"))
+        .unwrap();
+    assert_eq!(store.fetched(&id, REF).unwrap(), Ok(Fetched::Event(2)));
+    assert_eq!(
+        store.fetched_object(&id, &bridge, REF).unwrap(),
+        Err(Missing::Dropped)
+    );
+    store
+        .record_fetched("one", REF, &context("b1", "new"), t("09:05"))
+        .unwrap();
+    let found = store.fetched_object(&id, &bridge, REF).unwrap().unwrap();
+    assert_eq!(found.object.title.as_deref(), Some("new"));
+}

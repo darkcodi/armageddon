@@ -533,7 +533,7 @@ use armageddon_agents::fake::{Gate, Record};
 use armageddon_agents::host::{HostSessionId, LaunchFor};
 use armageddond::timer::ManualTimer;
 
-const OBJECT: &str = "slack:msg:C1:12";
+const OBJECT: &str = "slack:msg:D1:1.0";
 async fn bridge_fixture() -> (Harness, Fake, Arc<ManualTimer>) {
     let timer = Arc::new(ManualTimer::new(jiff::Timestamp::now()));
     let h = Harness::start(Options {
@@ -634,6 +634,47 @@ async fn concurrent_reads_share_a_request_then_the_same_key_can_read_again() {
     outcome(&h, &a, json!({"ref":OBJECT,"text":"first answer"})).await;
     until("the first answer", async || turns(&record).len() >= 2).await;
     assert!(turns(&record)[1].contains("first answer"));
+    // Event ids and object refs share a spelling. Event reads are
+    // recorded, but neither these nor a different bridge can hide the object.
+    let read = run
+        .tools
+        .events_get(
+            &run.run,
+            serde_json::from_value(json!({
+                "events":[{"bridge":"b1","id":OBJECT}]
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read.value()["events"][0]["id"], OBJECT);
+    let found = run
+        .tools
+        .events_search(
+            &run.run,
+            serde_json::from_value(json!({
+                "query":"ship","bridge":"b2"
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(found.value()["events"][0]["ref"]["id"], OBJECT);
+    let session = run.session.clone();
+    h.daemon()
+        .store()
+        .call(move |s| {
+            let row = s
+                .event_rowid(&"b2".parse().unwrap(), &OBJECT.parse().unwrap())?
+                .unwrap();
+            assert_eq!(
+                s.fetched(&session, OBJECT).unwrap(),
+                Ok(armageddon_core::store::Fetched::Event(row))
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
     let propose = async |name: &str, bridge: &str| {
         let args = json!({"bridge":bridge,"kind":"test.echo","payload":{"text":"echo"},
             "why_now":"Checked the release.","sources":[{"bridge":bridge,"id":question(1)["id"]}],
@@ -647,14 +688,14 @@ async fn concurrent_reads_share_a_request_then_the_same_key_can_read_again() {
         propose("slack:msg:C1:13", "b1").await,
         Err(ToolError::Invalid(_))
     ));
-    assert!(matches!(
-        propose(OBJECT, "b2").await,
-        Err(ToolError::Refused(_))
-    ));
     assert_eq!(
         propose(OBJECT, "b1").await.unwrap().words,
         DoneWords::ProposalSaved
     );
+    assert!(matches!(
+        propose(OBJECT, "b2").await,
+        Err(ToolError::Refused(_))
+    ));
     let second = object(run).await;
     assert_ne!(second, a);
     until("a new call for the same key", async || {

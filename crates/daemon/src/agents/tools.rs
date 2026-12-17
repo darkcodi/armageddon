@@ -16,11 +16,11 @@ use armageddon_agents::playbook::reply::REPLY_KINDS;
 use armageddon_agents::runtime::BoxFuture;
 use armageddon_core::clock::Clock;
 use armageddon_core::store::{
-    CallError, FETCH_AGAIN, Fetched, Missing, SearchQuery, Store, StoredEvent,
+    AgentsError, CallError, FETCH_AGAIN, Fetched, Missing, SearchQuery, Store, StoredEvent,
 };
 use armageddon_proto::ids::OpaqueId;
 use armageddon_proto::local_api::dev::{DevContext, DevPropose, Target};
-use armageddon_proto::local_api::proposals::{Author, ContextObject};
+use armageddon_proto::local_api::proposals::Author;
 use armageddon_proto::local_api::proposals::{GetProposal, Provenance, Source};
 use armageddon_proto::local_api::workstreams::{AddNote, GetWorkstream};
 use armageddon_proto::local_api::{NoticeKind, StateName};
@@ -172,14 +172,17 @@ impl Tools {
             return Err(invalid("Include the message being answered in sources."));
         }
         for name in &a.objects {
-            let json = match s.fetched(&rec.id, name.as_str()).map_err(unavailable)? {
-                Ok(Fetched::Object(json)) => json,
-                Err(Missing::Dropped) => return Err(invalid(FETCH_AGAIN)),
-                Err(Missing::Never) | Ok(Fetched::Event(_)) => {
+            let object = match s.fetched_object(&rec.id, &a.bridge, name.as_str()) {
+                Ok(Ok(object)) => object,
+                Ok(Err(Missing::Dropped)) => return Err(invalid(FETCH_AGAIN)),
+                Ok(Err(Missing::Never)) => {
                     return Err(invalid("This session has not fetched that object."));
                 }
+                Err(AgentsError::Conflict(_)) => {
+                    return Err(refused("This object does not match the ref and bridge."));
+                }
+                Err(_) => return Err(ToolError::Unavailable),
             };
-            let object: ContextObject = serde_json::from_str(&json).map_err(unavailable)?;
             if object.bridge != a.bridge || &object.object.r#ref != name {
                 return Err(refused("This object does not match the ref and bridge."));
             }

@@ -11,15 +11,38 @@ pub(super) fn through_v24(path: &std::path::Path) {
     crate::store::migrate(&mut conn, 24).unwrap();
 }
 
+macro_rules! undo_v41 {
+    () => {
+        "DROP TRIGGER incident_edited;
+DROP TRIGGER incident_read_closed;
+DROP TABLE incident_hits;
+DROP TABLE incident_reads;
+CREATE TRIGGER incident_edited AFTER UPDATE OF event ON events
+WHEN OLD.kind IN ('alert.fired','query.threshold_breached') AND (
+  OLD.link_source IS NOT NEW.link_source OR OLD.change_seq<>NEW.change_seq OR
+  json_remove(OLD.event,'$.observed_at','$.scan_id','$.raw') IS NOT
+  json_remove(NEW.event,'$.observed_at','$.scan_id','$.raw'))
+BEGIN
+ UPDATE incident_intake SET stage='stale' WHERE bridge_id=OLD.bridge_id AND event_id=OLD.id
+ AND stage IN ('intake','waiting','ready');
+END;
+PRAGMA user_version = 40;"
+    };
+}
+pub(super) const UNDO_V41: &str = undo_v41!();
+
 macro_rules! undo_v40 {
     () => {
-        "DROP TRIGGER incident_native_reserved;
+        concat!(
+            undo_v41!(),
+            "DROP TRIGGER incident_native_reserved;
 DROP TRIGGER incident_owner_fixed;
 DROP TABLE incident_sessions;
 DROP INDEX incident_unclaimed;
 DROP INDEX incident_ledger;
 ALTER TABLE incident_intake DROP COLUMN owner_digest;
 PRAGMA user_version = 39;"
+        )
     };
 }
 pub(super) const UNDO_V40: &str = undo_v40!();

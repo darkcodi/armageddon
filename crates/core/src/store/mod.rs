@@ -37,6 +37,9 @@ pub use agents::commitments::{
     CommitmentBatch, CommitmentClaim, CommitmentInput, CommitmentPage, CommitmentPick,
     MAX_COMMITMENT_BATCH, WorkQueued,
 };
+pub use agents::incident::session::request::{
+    IncidentConsent, IncidentGrant, IncidentReceipt, IncidentResolution,
+};
 pub use agents::incident::session::{
     IncidentClaim, IncidentClaimed, IncidentClosed, IncidentEnd, IncidentObservation,
     IncidentPending, IncidentPlan, IncidentStarted,
@@ -116,6 +119,7 @@ pub struct Store {
     conn: Connection,
     fix_intake_enabled: bool,
     incident_intake_enabled: bool,
+    incident_writer: Option<[u8; 16]>,
 }
 
 impl Store {
@@ -141,6 +145,7 @@ impl Store {
             conn,
             fix_intake_enabled: false,
             incident_intake_enabled: false,
+            incident_writer: None,
         })
     }
 

@@ -6,6 +6,7 @@
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
     V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V40,
+    V41,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -2480,4 +2481,55 @@ CREATE TRIGGER incident_ask_fixed BEFORE UPDATE OF ask ON incident_sessions WHEN
 BEGIN SELECT RAISE(ABORT,'fixed incident permission'); END;
 CREATE TRIGGER incident_closed_once BEFORE UPDATE ON incident_sessions WHEN OLD.terminal IS NOT NULL
 BEGIN SELECT RAISE(ABORT,'closed incident session'); END;
+"#;
+
+/// V41. One dispatch belongs to one live writer. Private receipt state is
+/// independent of the public queue, which continues accepting late finals.
+const V41: &str = r#"
+CREATE TABLE incident_reads (
+ request TEXT PRIMARY KEY REFERENCES requests(request_id),
+ session_id TEXT NOT NULL UNIQUE REFERENCES incident_sessions(session_id),
+ writer BLOB NOT NULL CHECK(length(writer)=16),
+ started INTEGER NOT NULL,
+ attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts BETWEEN 0 AND 4),
+ state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','ready','stale','failed','expired')),
+ received INTEGER, outcome TEXT CHECK(json_valid(outcome)),
+ CHECK ((state='ready')=(received IS NOT NULL) AND (state='ready')=(outcome IS NOT NULL))
+) STRICT, WITHOUT ROWID;
+CREATE TABLE incident_hits (
+ request TEXT NOT NULL REFERENCES incident_reads(request),
+ event_id TEXT NOT NULL, body TEXT NOT NULL CHECK(json_valid(body)),
+ PRIMARY KEY(request,event_id)
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER incident_read_fixed BEFORE UPDATE ON incident_reads
+WHEN OLD.state<>'pending' OR OLD.request<>NEW.request OR OLD.session_id<>NEW.session_id
+ OR OLD.writer<>NEW.writer OR OLD.started<>NEW.started OR OLD.attempts>NEW.attempts
+BEGIN SELECT RAISE(ABORT,'fixed incident read'); END;
+CREATE TRIGGER incident_read_closed AFTER UPDATE OF terminal ON incident_sessions
+WHEN NEW.terminal IS NOT NULL
+BEGIN
+ UPDATE incident_reads SET state='stale' WHERE session_id=NEW.session_id AND state='pending';
+END;
+CREATE TRIGGER incident_discard AFTER UPDATE OF state ON incident_reads
+WHEN NEW.state IN ('stale','failed','expired')
+BEGIN DELETE FROM incident_hits WHERE request=NEW.request; END;
+
+-- A search may repeat the very alert that prompted it. Only the
+-- transport tag for this generation's own read can come or go.
+DROP TRIGGER incident_edited;
+CREATE TRIGGER incident_edited AFTER UPDATE OF event ON events
+WHEN OLD.kind IN ('alert.fired','query.threshold_breached') AND (
+  OLD.link_source IS NOT NEW.link_source OR OLD.change_seq<>NEW.change_seq OR
+  json_remove(OLD.event,'$.observed_at','$.scan_id','$.raw','$.request_id') IS NOT
+  json_remove(NEW.event,'$.observed_at','$.scan_id','$.raw','$.request_id') OR
+  (OLD.request_id IS NOT NEW.request_id AND NOT EXISTS(
+    SELECT 1 FROM incident_sessions i JOIN incident_reads d ON d.session_id=i.session_id
+    WHERE i.generation=OLD.change_seq AND d.request=i.request AND d.attempts>0
+    AND d.state IN ('pending','ready') AND i.terminal IS NULL
+    AND (OLD.request_id IS NULL OR OLD.request_id=d.request)
+    AND (NEW.request_id IS NULL OR NEW.request_id=d.request))))
+BEGIN
+ UPDATE incident_intake SET stage='stale' WHERE bridge_id=OLD.bridge_id AND event_id=OLD.id
+ AND stage IN ('intake','waiting','ready');
+END;
 "#;

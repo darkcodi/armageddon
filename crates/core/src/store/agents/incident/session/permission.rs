@@ -56,6 +56,17 @@ pub(super) fn search_key(
     let Some(window) = sampling(e) else {
         return Ok(None);
     };
+    let (key, _) = frozen(c, e, m, p, window)?;
+    Ok(Some((key, window)))
+}
+
+pub(super) fn frozen(
+    c: &IncidentClaim,
+    e: &IncidentEvidence,
+    m: &IncidentSearch,
+    p: &IncidentPlan,
+    window: Window,
+) -> Result<(String, RequestCall), StoreError> {
     let call = RequestCall {
         request_id: p.request.clone(),
         kind: StandardRequestKind::Search.into(),
@@ -74,7 +85,7 @@ pub(super) fn search_key(
         "incident-search-v1",
         &c.workstream,
         &c.session,
-        call,
+        &call,
         (c.settings_revision, &c.role, ask),
         (&c.key.bridge, c.registration, &c.scope, &c.key.subject),
         (
@@ -98,13 +109,54 @@ pub(super) fn search_key(
         ),
     ))
     .map_err(|_| corrupt())?;
-    Ok(Some((
+    Ok((
         format!(
             "incident-{}",
             crate::token::base64url(&Sha256::digest(bytes))
         ),
-        window,
-    )))
+        call,
+    ))
+}
+
+pub(super) fn matches_prompt(
+    c: &IncidentClaim,
+    m: &IncidentSearch,
+    what: &AskWhat,
+    from: Timestamp,
+    to: Timestamp,
+) -> Result<bool, StoreError> {
+    let AskWhat::Permission(p) = what else {
+        return Ok(false);
+    };
+    let Call::Bridge {
+        bridge,
+        kind,
+        params: line,
+        why,
+    } = &p.call
+    else {
+        return Ok(false);
+    };
+    let expected = jcs::to_string(&params(c, m)).map_err(|_| corrupt())?;
+
+    let reason = format!(
+        "Check {} for {} ({}), every 60 seconds from {} up to but excluding {}. Saved search revision {}.",
+        c.key.subject,
+        m.config.metric.as_str(),
+        m.config.unit.as_str(),
+        from,
+        to,
+        m.revision
+    );
+    Ok(!(p.always_allow.is_some()
+        || p.display_name.is_some()
+        || p.tool.is_cut()
+        || p.tool.text != "mcp__armageddon__bridge_request"
+        || bridge != &c.key.bridge
+        || kind.standard() != Some(StandardRequestKind::Search)
+        || line != &expected
+        || why.is_cut()
+        || why.text != reason))
 }
 
 const PERMISSION: &str =
@@ -139,30 +191,6 @@ pub(in crate::store::agents) fn check(
     if let Some(a) = new {
         let e = current(conn, &c, now)?.ok_or_else(reject)?;
         let m = e.mapping.as_ref().ok_or_else(reject)?;
-        let AskWhat::Permission(p) = &a.what else {
-            return Err(reject());
-        };
-        let Call::Bridge {
-            bridge,
-            kind,
-            params: line,
-            why,
-        } = &p.call
-        else {
-            return Err(reject());
-        };
-        let expected = jcs::to_string(&params(&c, m)).map_err(|_| corrupt())?;
-        let from = from_ns(row.get(4)?);
-        let to = from_ns(row.get(5)?);
-        let reason = format!(
-            "Check {} for {} ({}), every 60 seconds from {} up to but excluding {}. Saved search revision {}.",
-            c.key.subject,
-            m.config.metric.as_str(),
-            m.config.unit.as_str(),
-            from,
-            to,
-            m.revision
-        );
         if !e.settings.investigator_ask.contains(&c.key.bridge)
             || now >= deadline
             || !matches!(saved.state, SessionState::Working { doing: None })
@@ -172,15 +200,7 @@ pub(in crate::store::agents) fn check(
             || a.by_rule
             || a.rule.is_some()
             || a.key != row.get::<_, String>(3)?
-            || p.always_allow.is_some()
-            || p.display_name.is_some()
-            || p.tool.is_cut()
-            || p.tool.text != "mcp__armageddon__bridge_request"
-            || bridge != &c.key.bridge
-            || kind.standard() != Some(StandardRequestKind::Search)
-            || line != &expected
-            || why.is_cut()
-            || why.text != reason
+            || !matches_prompt(&c, m, &a.what, from_ns(row.get(4)?), from_ns(row.get(5)?))?
         {
             return Err(reject());
         }

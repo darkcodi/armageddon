@@ -44,7 +44,7 @@ const SETTLED: &str = "SELECT 1 FROM incident_sessions i JOIN agent_ledger l ON 
  WHERE i.session_id=?1 AND l.session=?2 AND l.role='investigator' AND l.most=0
  AND l.usd=0 AND l.session_total=0 AND l.estimated=0 AND l.failed=?3 AND l.charged_at>=l.at AND l.charged_at<=?4";
 
-fn ask(conn: &Connection, c: &IncidentClaim) -> Result<Option<AskRow>, AgentsError> {
+pub(super) fn ask(conn: &Connection, c: &IncidentClaim) -> Result<Option<AskRow>, AgentsError> {
     let seq = known_session(conn, &c.session)?;
     let mut stmt = conn.prepare_cached(ASK)?;
     let mut rows = stmt.query([seq])?;

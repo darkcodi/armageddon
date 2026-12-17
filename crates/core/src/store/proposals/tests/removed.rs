@@ -6,10 +6,10 @@ use std::collections::BTreeSet;
 
 use armageddon_proto::local_api::autonomy::Level;
 use armageddon_proto::local_api::proposals::{
-    ApproveGroup, CancelCountdown, Defer, DeferProposal, WatchFor,
+    ApproveGroup, CancelCountdown, Defer, DeferProposal, DismissProposal, RestoreProposal, WatchFor,
 };
 use armageddon_proto::local_api::{
-    ApiErrorCode, ProposalId, ProposalState, StateName, WorkstreamId,
+    ApiErrorCode, ProposalConflict, ProposalId, ProposalState, StateName, WorkstreamId,
 };
 use armageddon_proto::{IdempotencyKey, Ref};
 
@@ -437,9 +437,43 @@ fn replace_slack(store: &mut Store, created: &str) {
         .unwrap();
 }
 
+#[track_caller]
+fn removed_conflict(store: &mut Store, id: &ProposalId, state: StateName) {
+    let changes = store.connection().total_changes();
+    let error = refused(store.restore(&RestoreProposal { id: id.clone() }, t("11:42")));
+    assert_eq!(error.code, ApiErrorCode::Conflict);
+    assert_eq!(
+        error.message,
+        "This proposal belonged to a removed bridge and can’t be restored."
+    );
+    assert_eq!(
+        error.details.conflicts,
+        [ProposalConflict {
+            id: id.clone(),
+            revision: Some(1),
+            state,
+        }]
+    );
+    assert_eq!(store.connection().total_changes(), changes);
+}
+
+#[test]
+fn show_anyway_explains_a_missing_bridge_before_and_after_startup_withdrawal() {
+    let mut store = world();
+    let id = reply(&mut store, "hidden");
+    force(&mut store, &id, &fixture("hidden"), t("11:20"));
+    // A missing registration before startup has marked the card.
+    store
+        .connection()
+        .execute("DELETE FROM bridges WHERE bridge_id = 'slack'", [])
+        .unwrap();
+    removed_conflict(&mut store, &id, StateName::Hidden);
+    store.withdraw_orphans(t("11:42")).unwrap();
+    removed_conflict(&mut store, &id, StateName::Withdrawn);
+}
+
 #[test]
 fn a_dismissed_unattempted_card_stays_with_its_registration() {
-    use armageddon_proto::local_api::proposals::{DismissProposal, RestoreProposal};
     for created in ["11:18", "08:00", "11:40"] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("removed.db");
@@ -457,10 +491,9 @@ fn a_dismissed_unattempted_card_stays_with_its_registration() {
             Executed::default()
         );
         let before = dump(&store);
-        let restored = store.restore(&RestoreProposal { id: id.clone() }, t("11:42"));
+        removed_conflict(&mut store, &id, StateName::Dismissed);
         let attempted = store.approve(&approve_params(&store, &id), t("11:43"));
         assert_eq!(refused(attempted).code, ApiErrorCode::Conflict);
-        assert_eq!(refused(restored).code, ApiErrorCode::Conflict);
         assert_eq!(dump(&store), before);
         assert_eq!(count(&store, "actions"), 0);
         sending(&mut store, "fresh", t("11:44"));

@@ -1,10 +1,10 @@
 //! Putting away a card never erases the result of its latest attempt.
-use armageddon_proto::local_api::ApiErrorCode;
 use armageddon_proto::local_api::activity::{Happened, ListActivity};
 use armageddon_proto::local_api::proposals::{
     AnswerUnknown, ApproveGroup, CheckedBy, Defer, DeferProposal, DismissProposal, ListProposals,
     ProposalFilter, RejectProposal, RestoreProposal,
 };
+use armageddon_proto::local_api::{ApiErrorCode, ProposalConflict};
 
 use super::table::{Setup, set_up};
 use super::*;
@@ -267,10 +267,24 @@ fn a_canceled_retry_countdown_was_never_an_attempt() {
     assert_eq!(store.next_wake().unwrap(), None);
 }
 
-fn cannot_restore(store: &mut Store, id: &ProposalId) {
+const REMOVED: &str = "This proposal belonged to a removed bridge and can’t be restored.";
+
+#[track_caller]
+fn cannot_restore(store: &mut Store, id: &ProposalId, message: &str) {
     let before = dump(store);
-    let result = store.restore(&RestoreProposal { id: id.clone() }, t("11:50"));
-    assert_eq!(refused(result).code, ApiErrorCode::Conflict);
+    let changes = store.connection().total_changes();
+    let error = refused(store.restore(&RestoreProposal { id: id.clone() }, t("11:50")));
+    assert_eq!(error.code, ApiErrorCode::Conflict);
+    assert_eq!(error.message, message);
+    assert_eq!(
+        error.details.conflicts,
+        [ProposalConflict {
+            id: id.clone(),
+            state: card(store, id).name(),
+            revision: Some(1),
+        }]
+    );
+    assert_eq!(store.connection().total_changes(), changes);
     assert_eq!(dump(store), before);
 }
 
@@ -290,16 +304,36 @@ fn a_disposition_cannot_reopen_an_old_registrations_attempt() {
         restore(&mut store, &id),
         ProposalState::Failed { .. }
     ));
+    cannot_restore(&mut store, &id, &format!("{id} is failed at revision 1"));
     dismiss(&mut store, &id);
     let untried = reply(&mut store, "untried");
     dismiss(&mut store, &untried);
     store.mark_bridge_removing(&slack).unwrap();
-    cannot_restore(&mut store, &id);
+    cannot_restore(
+        &mut store,
+        &id,
+        "This proposal can’t be restored while its bridge is being removed.",
+    );
     store.forget_bridge(&slack, t("11:46")).unwrap();
-    cannot_restore(&mut store, &untried);
-    cannot_restore(&mut store, &id);
+    cannot_restore(&mut store, &untried, REMOVED);
+    cannot_restore(&mut store, &id, REMOVED);
     store.insert_bridge(&registration).unwrap();
-    cannot_restore(&mut store, &id);
+    cannot_restore(&mut store, &id, REMOVED);
+}
+
+#[test]
+fn an_orphaned_attempt_alone_explains_the_refusal() {
+    let (mut store, id, _, _) = set_up(Setup::Failed);
+    dismiss(&mut store, &id);
+    // Older records can retain the removal on the action itself.
+    store
+        .connection()
+        .execute(
+            "UPDATE actions SET orphaned_at = 1 WHERE proposal_id = ?1",
+            [id.as_str()],
+        )
+        .unwrap();
+    cannot_restore(&mut store, &id, REMOVED);
 }
 
 #[test]
@@ -326,5 +360,5 @@ fn a_late_failure_deferred_after_removal_is_withdrawn_when_due() {
     assert_eq!(out.returned, std::slice::from_ref(&id));
     assert!(out.effects.is_empty() && out.changed.is_empty());
     assert!(matches!(card(&store, &id), ProposalState::Withdrawn { .. }));
-    cannot_restore(&mut store, &id);
+    cannot_restore(&mut store, &id, REMOVED);
 }

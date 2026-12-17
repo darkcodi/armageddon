@@ -5,8 +5,10 @@ use armageddon_proto::Timestamp;
 use armageddon_proto::local_api::proposals::{
     Defer, DeferProposal, DismissProposal, RejectProposal, RestoreProposal, SaveDraft, SendFeedback,
 };
-use armageddon_proto::local_api::{ProposalBrief, ProposalId, ProposalState, StateName};
-use rusqlite::{TransactionBehavior, params};
+use armageddon_proto::local_api::{
+    ApiError, ApiErrorCode, ProposalBrief, ProposalId, ProposalState, StateName,
+};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use super::{
     APPROVABLE, CallError, Happened, Kind, Row, add_activity, answer, conflict, countdown, invalid,
@@ -44,6 +46,15 @@ const RESTORABLE: [StateName; 4] = [
     StateName::Rejected,
     StateName::Dismissed,
 ];
+
+const REMOVED: &str = "This proposal belonged to a removed bridge and can’t be restored.";
+const REMOVING: &str = "This proposal can’t be restored while its bridge is being removed.";
+
+fn bridge_conflict(row: &Row, message: &str) -> CallError {
+    let mut error = ApiError::new(ApiErrorCode::Conflict, message);
+    error.details.conflicts.push(row.conflict());
+    CallError::Refused(error)
+}
 
 /// How a disposition treats a suggestion.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -189,19 +200,28 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let row = load_or_not_found(&tx, &params.id)?;
-        if row.orphaned || !RESTORABLE.contains(&row.state.name()) {
+        // Removal can already have withdrawn the card. The original registration
+        // is gone even if another bridge now has the same id.
+        if row.orphaned {
+            return Err(bridge_conflict(&row, REMOVED));
+        }
+        if !RESTORABLE.contains(&row.state.name()) {
             return Err(conflict(vec![row.conflict()]));
         }
-        if let Kind::Action { bridge, .. } = &row.what
-            && !tx
-                .prepare_cached("SELECT 1 FROM bridges WHERE bridge_id = ?1 AND removing = 0")?
-                .exists([bridge.as_str()])?
-        {
-            return Err(conflict(vec![row.conflict()]));
+        if let Kind::Action { bridge, .. } = &row.what {
+            match tx
+                .prepare_cached("SELECT removing FROM bridges WHERE bridge_id = ?1")?
+                .query_row([bridge.as_str()], |r| r.get(0))
+                .optional()?
+            {
+                None => return Err(bridge_conflict(&row, REMOVED)),
+                Some(true) => return Err(bridge_conflict(&row, REMOVING)),
+                Some(false) => {}
+            }
         }
         let (state, orphaned) = super::stale::back(&tx, &row)?;
         if orphaned {
-            return Err(conflict(vec![row.conflict()]));
+            return Err(bridge_conflict(&row, REMOVED));
         }
         set_state(&tx, &row.id, &state, now)?;
         let brief = answer(&tx, &row.id)?;

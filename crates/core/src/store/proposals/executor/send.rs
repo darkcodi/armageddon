@@ -61,7 +61,7 @@ pub(super) fn send(
         super::answers::not_delivered(a, now);
         return Ok(());
     }
-    if let Some(finding) = check::before_sending(conn, a)? {
+    if let Some(finding) = check::before_sending(conn, a, now)? {
         a.finding = Some(finding);
         if sent.reached == 0 {
             never_began(a, now);

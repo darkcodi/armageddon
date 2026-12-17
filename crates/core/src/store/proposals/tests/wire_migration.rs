@@ -11,9 +11,36 @@ pub(super) fn through_v24(path: &std::path::Path) {
     crate::store::migrate(&mut conn, 24).unwrap();
 }
 
+macro_rules! undo_v42 {
+    () => {
+        "DROP TRIGGER incident_post_ended;
+DROP TABLE incident_posts;
+DROP TRIGGER incident_edited;
+CREATE TRIGGER incident_edited AFTER UPDATE OF event ON events
+WHEN OLD.kind IN ('alert.fired','query.threshold_breached') AND (
+  OLD.link_source IS NOT NEW.link_source OR OLD.change_seq<>NEW.change_seq OR
+  json_remove(OLD.event,'$.observed_at','$.scan_id','$.raw','$.request_id') IS NOT
+  json_remove(NEW.event,'$.observed_at','$.scan_id','$.raw','$.request_id') OR
+  (OLD.request_id IS NOT NEW.request_id AND NOT EXISTS(
+    SELECT 1 FROM incident_sessions i JOIN incident_reads d ON d.session_id=i.session_id
+    WHERE i.generation=OLD.change_seq AND d.request=i.request AND d.attempts>0
+    AND d.state IN ('pending','ready') AND i.terminal IS NULL
+    AND (OLD.request_id IS NULL OR OLD.request_id=d.request)
+    AND (NEW.request_id IS NULL OR NEW.request_id=d.request))))
+BEGIN
+ UPDATE incident_intake SET stage='stale' WHERE bridge_id=OLD.bridge_id AND event_id=OLD.id
+ AND stage IN ('intake','waiting','ready');
+END;
+PRAGMA user_version = 41;"
+    };
+}
+pub(super) const UNDO_V42: &str = undo_v42!();
+
 macro_rules! undo_v41 {
     () => {
-        "DROP TRIGGER incident_edited;
+        concat!(
+            undo_v42!(),
+            "DROP TRIGGER incident_edited;
 DROP TRIGGER incident_corrected;
 DROP TRIGGER incident_writer_fixed;
 ALTER TABLE incident_sessions DROP COLUMN writer;
@@ -30,6 +57,7 @@ BEGIN
  AND stage IN ('intake','waiting','ready');
 END;
 PRAGMA user_version = 40;"
+        )
     };
 }
 pub(super) const UNDO_V41: &str = undo_v41!();

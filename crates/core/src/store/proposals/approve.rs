@@ -17,7 +17,8 @@ use armageddon_proto::{
 use jiff::SignedDuration;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-use super::autonomy::{level_of, readable_target};
+use super::autonomy::readable_target;
+use super::incident::guard;
 use super::{
     APPROVABLE, Approved, CallError, Happened, Kind, PayloadCheck, Row, add_activity, answer,
     approver_str, conflict, invalid, invalid_all, load, load_or_not_found, not_found, ns, revision,
@@ -214,6 +215,9 @@ fn approve_row(
     else {
         return Err(StoreError::decode("proposal", "a suggestion approved").into());
     };
+    if kind.as_str() == "message.send" && guard::changed(conn, &row.id, now)?.is_some() {
+        return Err(conflict(vec![row.conflict()]));
+    }
     if let ProposalState::CountingDown { approval, .. } = &row.state {
         countdown::withdraw(
             conn,
@@ -226,7 +230,7 @@ fn approve_row(
         return reserve(conn, row, Approver::You, now, out);
     }
     let payload = revision(conn, &row.id, *n)?.payload;
-    match level_of(conn, bridge, kind, &payload)?.level {
+    match guard::level(conn, &row.id, bridge, kind, &payload)? {
         Level::Countdown { seconds } => {
             countdown::start(conn, row, Approver::You, seconds, now, out)
         }
@@ -307,8 +311,10 @@ impl Store {
             .check(bridge, kind, &params.payload)
             .map_err(invalid_all)?;
         let base = revision(&tx, &row.id, *n)?;
-        if kind.as_str() == "ticket.transition"
-            && !super::fixes::keeps_target(&tx, &row.id, &params.payload)?
+        if (kind.as_str() == "ticket.transition"
+            && !super::fixes::keeps_target(&tx, &row.id, &params.payload)?)
+            || (kind.as_str() == "message.send"
+                && !guard::keeps_target(&tx, &row.id, &params.payload)?)
         {
             return Err(conflict(vec![row.conflict()]));
         }

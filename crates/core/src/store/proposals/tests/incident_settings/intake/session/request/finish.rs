@@ -533,3 +533,4 @@ fn no_callback_after_source_loss_resolution_or_a_bad_charge() {
         assert_eq!(count(&s, "proposals"), 0);
     }
 }
+mod guards;

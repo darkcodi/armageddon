@@ -87,7 +87,7 @@ pub(super) fn back(
         return Ok((state, row.orphaned || orphaned));
     }
     Ok((
-        fix_change(conn, row, now)?
+        playbook_change(conn, row, now)?
             .or(changed(conn, row)?)
             .unwrap_or(ProposalState::Pending),
         row.orphaned,
@@ -149,14 +149,25 @@ fn mark(
     Ok(())
 }
 
+/// A retired incident points at its original search.
 /// A newer pipeline, conflicting workstream or lost permission can
 /// retire a move without changing the ticket. Use the original pipeline
 /// as the stale evidence while the triggering revision is available.
-fn fix_change(
+fn playbook_change(
     conn: &Connection,
     row: &Row,
     now: jiff::Timestamp,
 ) -> Result<Option<ProposalState>, StoreError> {
+    if matches!(&row.what,Kind::Action{kind,..} if kind.as_str()=="message.send") {
+        return Ok(
+            super::incident::guard::changed(conn, &row.id, now)?.map(|changed| {
+                ProposalState::Stale {
+                    since: now.into(),
+                    changed,
+                }
+            }),
+        );
+    }
     if !matches!(&row.what, Kind::Action { kind, .. } if kind.as_str()=="ticket.transition") {
         return Ok(None);
     }
@@ -180,13 +191,13 @@ fn fix_change(
 /// Check the durable decision even if the receipt is in a later batch.
 /// An outstanding attempt keeps its outcome. A deferred card checks
 /// the same decision on return.
-pub(super) fn mark_fix(
+pub(super) fn mark_playbook(
     conn: &Connection,
     row: &Row,
     now: jiff::Timestamp,
     out: &mut Executed,
 ) -> Result<bool, StoreError> {
-    let Some(state) = fix_change(conn, row, now)? else {
+    let Some(state) = playbook_change(conn, row, now)? else {
         return Ok(false);
     };
     mark(conn, row, &state, now, out)?;
@@ -210,7 +221,7 @@ pub(in crate::store) fn invalidated_fixes(
                 ProposalState::Pending | ProposalState::CountingDown { .. }
             )
         {
-            mark_fix(conn, &row, now, out)?;
+            mark_playbook(conn, &row, now, out)?;
         }
         conn.prepare_cached("DELETE FROM fix_invalidations WHERE proposal=?1")?
             .execute([id.as_str()])?;

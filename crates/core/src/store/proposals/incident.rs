@@ -1,5 +1,6 @@
 //! Check the deterministic adapter's projection against the writer snapshot.
 //! Only the chart and two typed citations belong in proposal context.
+pub(super) mod guard;
 use super::{
     CallError, PayloadCheck,
     agent::insert_card,
@@ -392,6 +393,8 @@ pub(in crate::store) fn publish(
         now,
     )
     .map_err(failed)?;
+    tx.execute("INSERT INTO incident_posts(generation,proposal,bridge,scope,target) VALUES(?1,?2,?3,?4,?5)",
+        rusqlite::params![i64::try_from(c.key.generation).map_err(|_|invalid())?,id.as_str(),channel.bridge.as_str(),channel.scope.as_str(),channel.to.as_str()])?;
     workstreams::touch(tx, &c.workstream, now)?;
     out.executed.touched(&c.workstream);
     go(tx, &id, &made, now, &mut out.executed).map_err(failed)?;

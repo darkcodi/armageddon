@@ -6,7 +6,7 @@
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
     V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V40,
-    V41,
+    V41, V42,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -2543,6 +2543,43 @@ WHEN OLD.kind IN ('alert.fired','query.threshold_breached') AND (
     SELECT 1 FROM incident_sessions i JOIN incident_reads d ON d.session_id=i.session_id
     WHERE i.generation=OLD.change_seq AND d.request=i.request AND d.attempts>0
     AND d.state IN ('pending','ready') AND i.terminal IS NULL
+    AND (OLD.request_id IS NULL OR OLD.request_id=d.request)
+    AND (NEW.request_id IS NULL OR NEW.request_id=d.request))))
+BEGIN
+ UPDATE incident_intake SET stage='stale' WHERE bridge_id=OLD.bridge_id AND event_id=OLD.id
+ AND stage IN ('intake','waiting','ready');
+END;
+"#;
+
+/// V42. Only a successful publication binds a post. V39 already latches
+/// source, role, mapping, workstream and alert changes. Reuse the indexed
+/// invalidations queue for bounded Inbox refreshes across both playbooks.
+const V42: &str = r#"
+CREATE TABLE incident_posts (
+ generation INTEGER PRIMARY KEY REFERENCES incident_sessions(generation),
+ proposal TEXT NOT NULL UNIQUE REFERENCES proposals(id),
+ bridge TEXT NOT NULL, scope TEXT NOT NULL, target TEXT NOT NULL
+) STRICT;
+CREATE TRIGGER incident_post_fixed BEFORE UPDATE ON incident_posts
+BEGIN SELECT RAISE(ABORT,'fixed incident post'); END;
+CREATE TRIGGER incident_post_ended AFTER UPDATE OF stage ON incident_intake
+WHEN OLD.stage='ready' AND NEW.stage<>'ready'
+BEGIN
+ INSERT OR IGNORE INTO fix_invalidations(proposal)
+ SELECT proposal FROM incident_posts WHERE generation=OLD.seq;
+END;
+-- A late echo of our own attempted request remains transport metadata
+-- after the session ends. Never ignore a change to the actual observation.
+DROP TRIGGER incident_edited;
+CREATE TRIGGER incident_edited AFTER UPDATE OF event ON events
+WHEN OLD.kind IN ('alert.fired','query.threshold_breached') AND (
+  OLD.link_source IS NOT NEW.link_source OR OLD.change_seq<>NEW.change_seq OR
+  json_remove(OLD.event,'$.observed_at','$.scan_id','$.raw','$.request_id') IS NOT
+  json_remove(NEW.event,'$.observed_at','$.scan_id','$.raw','$.request_id') OR
+  (OLD.request_id IS NOT NEW.request_id AND NOT EXISTS(
+    SELECT 1 FROM incident_sessions i JOIN incident_reads d ON d.session_id=i.session_id
+    WHERE i.generation=OLD.change_seq AND d.request=i.request AND d.attempts>0
+    AND d.state IN ('pending','ready')
     AND (OLD.request_id IS NULL OR OLD.request_id=d.request)
     AND (NEW.request_id IS NULL OR NEW.request_id=d.request))))
 BEGIN

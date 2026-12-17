@@ -3,7 +3,7 @@
 
 use armageddon_proto::local_api::recent::CheckAction;
 use armageddon_proto::{BridgeId, IdempotencyKey, Timestamp};
-use rusqlite::{TransactionBehavior, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use super::send::send;
 use super::{ActionState, Calling, WakeFor, Why, ask, finish, keys, load, posts};
@@ -32,12 +32,64 @@ impl Store {
         call: u32,
         post: bool,
     ) -> Result<bool, StoreError> {
-        Ok(self.conn.prepare_cached(CURRENT_CALL)?.exists(params![
+        self.current_call(bridge, key, call, post, None)
+    }
+
+    /// Check a queued action immediately after obtaining capacity. The
+    /// clockless method refuses incident POSTs. Checks of attempted work
+    /// remain available after the incident or permission ends.
+    pub fn action_call_current_at(
+        &self,
+        bridge: &BridgeId,
+        key: &IdempotencyKey,
+        call: u32,
+        post: bool,
+        now: jiff::Timestamp,
+    ) -> Result<bool, StoreError> {
+        self.current_call(bridge, key, call, post, Some(now))
+    }
+
+    fn current_call(
+        &self,
+        bridge: &BridgeId,
+        key: &IdempotencyKey,
+        call: u32,
+        post: bool,
+        now: Option<jiff::Timestamp>,
+    ) -> Result<bool, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let current = tx.prepare_cached(CURRENT_CALL)?.exists(params![
             key.as_str(),
             bridge.as_str(),
             call,
             post
-        ])?)
+        ])?;
+        if !current || !post {
+            return Ok(current);
+        }
+        let bound: Option<(String, String)> = tx
+            .prepare_cached(
+                "SELECT p.proposal,a.by FROM approvals a
+ JOIN incident_posts p ON p.proposal=a.proposal_id WHERE a.idempotency_key=?1",
+            )?
+            .query_row([key.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((id, by)) = bound else {
+            return Ok(true);
+        };
+        use armageddon_proto::local_api::Approver;
+        let by = match by.as_str() {
+            "you" => Approver::You,
+            "auto" => Approver::Auto,
+            "countdown" => Approver::Countdown,
+            _ => return Ok(false),
+        };
+        super::super::incident::guard::allowed(
+            &tx,
+            &super::super::checked("incident proposal", id)?,
+            by,
+            now,
+        )
     }
 
     /// The earliest wake of any action with no call in flight, a live countdown's end, a
@@ -62,7 +114,12 @@ impl Store {
             workstreams::next(&self.conn)?,
             crate::store::lapses::next(&self.conn)?,
             crate::store::agents::triage::next(&self.conn)?,
-            if self.incident_intake_enabled {
+            if self.incident_intake_enabled
+                || self
+                    .conn
+                    .prepare_cached("SELECT 1 FROM incident_posts LIMIT 1")?
+                    .exists([])?
+            {
                 crate::store::agents::incident::next(&self.conn)?
             } else {
                 None
@@ -86,14 +143,19 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut out = Executed::default();
+        if self.incident_intake_enabled
+            || tx
+                .prepare_cached("SELECT 1 FROM incident_posts LIMIT 1")?
+                .exists([])?
+        {
+            crate::store::agents::incident::expire(&tx, now)?;
+        }
         super::super::invalidated_fixes(&tx, now, &mut out)?;
         countdown::due(&tx, now, &mut out)?;
         workstreams::due(&tx, now, &mut out)?;
         crate::store::lapses::due(&tx, now, &mut out)?;
         crate::store::agents::triage::due(&tx, now)?;
-        if self.incident_intake_enabled {
-            crate::store::agents::incident::expire(&tx, now)?;
-        }
+
         let now = Timestamp::from(now);
         let due = keys(
             &tx,

@@ -24,7 +24,7 @@ use jiff::SignedDuration;
 use rusqlite::{Connection, TransactionBehavior, params};
 
 use super::approve::{DEADLINE, send_approved};
-use super::autonomy::level_of;
+use super::incident::guard;
 use super::{
     CallError, Kind, Row, answer, approver_str, checked, conflict, load, load_or_not_found, ns,
     revision, set_state,
@@ -182,7 +182,12 @@ fn recheck_policy(
             return Err(StoreError::decode("countdown", "missing action approval"));
         };
         let payload = revision(conn, &id, approval.revision)?.payload;
-        let level = level_of(conn, bridge, kind, &payload)?.level;
+        let level = if now.is_none() {
+            // V20 repairs historical policy approvals before incidents exist.
+            super::autonomy::level_of(conn, bridge, kind, &payload)?.level
+        } else {
+            guard::level(conn, &id, bridge, kind, &payload)?
+        };
         if !matches!(level, Level::Countdown { .. }) {
             withdraw(
                 conn,
@@ -227,7 +232,7 @@ pub(super) fn due(
             withdraw(conn, &id, &key, &gone, now, out)?;
             continue;
         }
-        if super::stale::mark_fix(conn, &row, now, out)? {
+        if super::stale::mark_playbook(conn, &row, now, out)? {
             continue;
         }
         let approved = revision(conn, &id, approval.revision)?;
@@ -239,7 +244,7 @@ pub(super) fn due(
             || check_preview_fields(kind, &approved.payload).is_err()
             || (approval.by == Approver::Countdown
                 && !matches!(
-                    level_of(conn, bridge, kind, &approved.payload)?.level,
+                    guard::level(conn, &id, bridge, kind, &approved.payload)?,
                     Level::Countdown { .. }
                 ))
         {

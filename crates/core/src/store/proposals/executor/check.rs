@@ -18,12 +18,32 @@ use crate::store::StoreError;
 use crate::store::time::from_ns;
 
 /// The first precondition the store shows broken, in SPEC's order, or `None`.
-pub(super) fn before_sending(conn: &Connection, a: &Action) -> Result<Option<Finding>, StoreError> {
+pub(super) fn before_sending(
+    conn: &Connection,
+    a: &Action,
+    now: Timestamp,
+) -> Result<Option<Finding>, StoreError> {
     let kind: String = conn
         .prepare_cached("SELECT kind FROM proposals WHERE id = ?1")?
         .query_row([a.proposal.as_str()], |row| row.get(0))?;
     let kind: ActionKind = checked("action kind", &kind)?;
     let revision = super::super::revision(conn, &a.proposal, a.revision)?;
+    if kind.as_str() == "message.send"
+        && !super::super::incident::guard::allowed(
+            conn,
+            &a.proposal,
+            a.approval.by,
+            Some(now.as_jiff()),
+        )?
+    {
+        return Ok(Some(Finding {
+            precondition: "the incident"
+                .try_into()
+                .map_err(|_| StoreError::decode("incident", "invalid guard"))?,
+            found: None,
+            changed_at: None,
+        }));
+    }
     if kind.as_str() == "ticket.transition" && super::super::fixes::retired(conn, &a.proposal)? {
         // A local playbook guard. The two bridge preconditions and the
         // approved bytes remain unchanged.

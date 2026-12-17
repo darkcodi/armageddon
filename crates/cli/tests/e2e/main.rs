@@ -18,6 +18,7 @@ mod dana;
 mod decide;
 mod dropped;
 mod first_start;
+mod focus_day;
 mod found;
 mod harness;
 mod heard;

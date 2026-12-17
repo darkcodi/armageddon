@@ -45,6 +45,7 @@ pub(super) struct Palette {
     control: Option<Control>,
     detail: Option<usize>,
     message: Option<&'static str>,
+    ask_problem: Option<&'static str>,
     task: Option<Task<()>>,
     next: Option<Cursor>,
     scroll: ScrollHandle,
@@ -59,6 +60,7 @@ enum Control {
     Bridge,
     Date,
     Results,
+    Ask,
     Source,
 }
 
@@ -171,6 +173,7 @@ impl Shell {
             detail: None,
             control: None,
             message: None,
+            ask_problem: None,
             task: None,
             next: None,
             scroll: ScrollHandle::new(),
@@ -181,7 +184,7 @@ impl Shell {
         self.refresh_search(false, cx);
     }
 
-    fn close_palette(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_palette(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = self.palette.take() {
             if p.input.focus_handle(cx).is_focused(w) && !focus::modal(w, cx) {
                 p.previous

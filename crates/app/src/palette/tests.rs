@@ -511,6 +511,55 @@ fn palette_ask_release_cannot_pick_up_a_new_query(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn palette_ask_keeps_a_dropped_chip_and_never_overwrites_a_pending_turn(cx: &mut TestAppContext) {
+    let (r, cx) = ask_rig(cx);
+    click(cx, "ask-toggle");
+    reviewing(&r, cx);
+    click(cx, "ask-clear");
+    click(cx, "search-tool");
+    type_into(cx, "pay-42");
+    hit(cx);
+    cx.simulate_keystrokes("shift-tab");
+    enter(cx);
+    reviewing(&r, cx);
+    assert!(cx.debug_bounds("ask-clear").is_none());
+    enter(cx);
+    assert!(r.fake.wait_for("agents.ask", 1));
+    click(cx, "search-tool");
+    type_into(cx, "something else");
+    hit(cx);
+    ask_key(cx, false);
+    assert!(cx.debug_bounds("palette").is_some());
+    assert!(cx.debug_bounds("palette-message").is_some());
+    let calls = r.sent("agents.ask");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].params["turn"],
+        json!({"turn":"question","text":"pay-42","selection":{"selection":"none"}})
+    );
+}
+
+#[gpui::test]
+fn palette_ask_before_search_replies_needs_no_match(cx: &mut TestAppContext) {
+    let (r, cx) = ask_rig(cx);
+    r.fake.silence(SEARCH);
+    query(cx, "What am I blocking?");
+    assert!(r.fake.wait_for(SEARCH, 1));
+    ask_key(cx, false);
+    reviewing(&r, cx);
+    r.fake
+        .send(&encode_line(&Response::ok(r.sent(SEARCH)[0].id, &hits()).unwrap()).unwrap())
+        .unwrap();
+    enter(cx);
+    assert!(r.fake.wait_for("agents.ask", 1));
+    assert_eq!(
+        r.sent("agents.ask")[0].params["turn"]["text"],
+        "What am I blocking?"
+    );
+    assert!(r.sent("workstreams.get").is_empty());
+}
+
+#[gpui::test]
 fn restart_requires_its_own_press_after_a_focus_change(cx: &mut TestAppContext) {
     let (r, cx) = rig(id(4), |_| {}, |_| {}, cx);
     cx.simulate_keystrokes(OPEN);

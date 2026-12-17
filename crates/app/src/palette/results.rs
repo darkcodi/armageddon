@@ -181,11 +181,15 @@ impl Palette {
             ),
             Control::Source => ("palette-source", "Open in source".into()),
             Control::Results => ("palette-results", "Show all results".into()),
+            Control::Ask => (
+                "palette-ask",
+                format!("Ask about “{}”", visible(&self.text)),
+            ),
         };
         let t = cx.theme();
         let generation = self.stamp();
         h_flex()
-            .id(tag)
+            .id((tag, self.generation as usize))
             .debug_selector(move || tag.into())
             .cursor_pointer()
             .h(px(36.))
@@ -195,10 +199,16 @@ impl Palette {
             .hover(|s| s.bg(t.secondary_hover))
             .when(self.control == Some(c), |s| s.bg(t.secondary_hover))
             .when(c == Control::Results, |s| {
-                s.flex_1().child(icon("search", 16, t.muted_foreground))
+                s.flex_none().child(icon("search", 16, t.muted_foreground))
+            })
+            .when(c == Control::Ask, |s| {
+                s.min_w_0()
+                    .flex_1()
+                    .child(icon("message-circle", 16, t.muted_foreground))
             })
             .child(
                 text(13., 400, t.foreground, label)
+                    .min_w_0()
                     .truncate()
                     .max_w(px(260.)),
             )
@@ -206,7 +216,24 @@ impl Palette {
                 matches!(c, Control::Bridge | Control::Date | Control::Section),
                 |s| s.child(icon("chevron-right", 12, t.muted_foreground)),
             )
-            .when(self.control == Some(c), |s| s.child(key("↩", cx)))
+            .when(c == Control::Ask, |s| {
+                let modifier = if cfg!(target_os = "macos") {
+                    "⌘"
+                } else {
+                    "Ctrl"
+                };
+                s.child(
+                    h_flex()
+                        .flex_none()
+                        .ml_auto()
+                        .gap(px(4.))
+                        .child(key(modifier, cx))
+                        .child(key("↩", cx)),
+                )
+            })
+            .when(c != Control::Ask && self.control == Some(c), |s| {
+                s.child(key("↩", cx))
+            })
             .on_click(cx.listener(move |s, _, w, cx| s.filter_press(c, generation, w, cx)))
             .into_any_element()
     }
@@ -263,13 +290,22 @@ impl Palette {
             .border_1()
             .border_color(t.border)
             .child(head)
-            .capture_key_down(cx.listener(move |s, e: &gpui::KeyDownEvent, _, _| {
+            .capture_key_down(cx.listener(move |s, e: &gpui::KeyDownEvent, w, cx| {
                 if let Some(p) = &mut s.palette {
-                    p.held = generation != p.stamp()
+                    let blocked = generation != p.stamp()
                         || selection != (p.selected, p.control)
                         || e.is_held
-                        || e.keystroke.modifiers.modified()
                         || e.prefer_character_input;
+                    p.held = blocked || e.keystroke.modifiers.modified();
+                    if e.keystroke.key == "enter"
+                        && e.keystroke.modifiers == gpui::Modifiers::secondary_key(cx)
+                    {
+                        w.prevent_default();
+                        cx.stop_propagation();
+                        if !blocked {
+                            s.filter_press(Control::Ask, generation, w, cx);
+                        }
+                    }
                 }
             }))
             .on_action(cx.listener(|s, _: &PreviousRow, _, cx| s.move_search(false, cx)))
@@ -300,12 +336,14 @@ impl Palette {
                 );
             }
         } else {
-            let controls = h_flex()
-                .p(px(8.))
-                .flex_none()
-                .children(self.controls().iter().map(|c| self.control(*c, cx)));
+            let controls = || {
+                h_flex()
+                    .p(px(8.))
+                    .flex_none()
+                    .children(self.controls().iter().map(|c| self.control(*c, cx)))
+            };
             if full {
-                panel = panel.child(controls);
+                panel = panel.child(controls());
             }
             let list = v_flex()
                 .id(SharedString::from(format!("hits-{}", self.generation)))
@@ -322,7 +360,7 @@ impl Palette {
                         .map(|(i, r)| self.row(i, r, cx)),
                 );
             panel = panel.child(list);
-            if let Some(message) = self.message {
+            if let Some(message) = self.ask_problem.or(self.message) {
                 panel = panel.child(
                     text(13., 400, t.muted_foreground, message)
                         .debug_selector(|| "palette-message".into())
@@ -331,14 +369,7 @@ impl Palette {
                 );
             }
             if !full && !self.controls().is_empty() {
-                panel = panel.child(
-                    h_flex()
-                        .p(px(8.))
-                        .border_t_1()
-                        .border_color(t.border)
-                        .flex_none()
-                        .child(self.control(Control::Results, cx)),
-                );
+                panel = panel.child(controls().border_t_1().border_color(t.border));
             }
         }
         div()

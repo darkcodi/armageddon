@@ -21,6 +21,11 @@ use gpui_component::Root;
 fn main() {
     let dir = tempfile::tempdir().unwrap();
     let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+    fake.answer_with(
+        "agents.assistant",
+        Response::ok(0, &serde_json::json!({})).unwrap(),
+    );
+    fake.silence("agents.ask");
     let cards = armageddon::fixture::load(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/app/cards.json"),
     )

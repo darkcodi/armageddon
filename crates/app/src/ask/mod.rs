@@ -156,6 +156,10 @@ impl Shell {
         if !self.can_offer_workstream(cx) || !keys::new_workstream_allowed(w) {
             return;
         }
+        self.open_ask(w, cx);
+    }
+
+    fn open_ask(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let chip = self.ask_context(cx);
         let panel = self.ask.get_or_insert_with(|| Panel::new(w, cx));
         panel.previous = w.focused(cx);
@@ -170,6 +174,41 @@ impl Shell {
         }
         self.sync_ask(cx);
         cx.notify();
+    }
+
+    /// Search hands over editable text only. Keep an existing visit's choice
+    /// of context, including a chip the person explicitly removed.
+    pub(super) fn prefill_ask(
+        &mut self,
+        text: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        if !w.is_window_active() || !self.can_offer_workstream(cx) {
+            return Err("Finish the current edit before opening Ask.");
+        }
+        if let Some(p) = &self.ask {
+            if p.sending || p.pending.is_some() {
+                return Err("Check the previous question in Ask first.");
+            }
+            if p.evidence.is_some() {
+                return Err("Go back to the conversation in Ask first.");
+            }
+            if !p.input.read(cx).value().is_empty() {
+                return Err("Finish or clear the draft in Ask first.");
+            }
+        }
+        self.close_palette(w, cx);
+        if !self.ask_open() {
+            self.open_ask(w, cx);
+        }
+        if let Some(p) = &mut self.ask {
+            p.route += 1;
+            p.held = true;
+            p.input.update(cx, |i, cx| i.set_value(text, w, cx));
+            p.input.focus_handle(cx).focus(w, cx);
+        }
+        Ok(())
     }
 
     pub(super) fn ask_key(

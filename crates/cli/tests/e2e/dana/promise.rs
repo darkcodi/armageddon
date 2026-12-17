@@ -91,6 +91,21 @@ async fn summaries(e: &E2e) -> Vec<LedgerEntry> {
         .collect()
 }
 
+// A charge can precede settlement. In particular, an empty workstream
+// before a decline commits would look just like a successful decline.
+fn settled(e: &E2e, run: &str, posted: &str) -> bool {
+    super::read_db(e)
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM commitment_runs
+                            WHERE run=?1 AND members=1 AND state='finished')
+                AND NOT EXISTS (SELECT 1 FROM commitment_intake
+                                WHERE bridge_id='slack' AND event_id=?2)",
+            [run, posted],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_approved_promise_is_to_dana_once() {
     story(true).await;
@@ -222,25 +237,24 @@ async fn story(accept: bool) {
     assert_eq!(counts["duplicates"], 1);
     assert_eq!(event(&mut app, posted).await.event, mine);
 
-    let charge = e
+    let (run, charge) = e
         .until(
             "workstreams",
             "one settled Summarize call for the scanned reply",
             async |_| {
                 let rows = summaries(&e).await;
                 assert!(rows.len() <= 1);
-                rows.first()?.charge
+                let summary = rows.first()?;
+                let charge = summary.charge?;
+                let run = &summary.reservation.run;
+                settled(&e, run, posted).then(|| (run.clone(), charge))
             },
         )
         .await;
     assert!(!charge.failed && !charge.estimated);
     assert_eq!(charge.usd, 1000);
-    let page = e
-        .until("workstreams", "the promise decision", async |api| {
-            let page = stream(api, ws).await;
-            (page.commitments.len() == usize::from(accept)).then_some(page)
-        })
-        .await;
+    let page = stream(&mut app, ws).await;
+    assert_eq!(page.commitments.len(), usize::from(accept));
     if accept {
         let item = &page.commitments[0];
         assert_eq!(item.to.as_ref(), Some(&dana));
@@ -262,7 +276,10 @@ async fn story(accept: bool) {
     e.boot_with_agents(config(&e)).await;
     let mut app = e.api().await;
     assert_eq!(stream(&mut app, ws).await.commitments, page.commitments);
-    assert_eq!(summaries(&e).await.len(), 1);
+    let rows = summaries(&e).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].reservation.run, run);
+    assert!(settled(&e, &run, posted));
     e.stop().await;
     assert_eq!(
         std::fs::read_to_string(e.path("log/promise")).unwrap(),

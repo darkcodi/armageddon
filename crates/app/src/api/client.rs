@@ -177,6 +177,7 @@ pub struct Client {
     tried: bool,
     watched: HashMap<Topic, Watch>,
     data: Data,
+    pub(crate) activity: crate::activity::data::Feed,
     pub(crate) sessions: crate::agents::data::Sessions,
     /// When the data was last true: `None` while live, or when nothing is known.
     known_at: Option<Timestamp>,
@@ -236,6 +237,7 @@ impl Client {
             tried: false,
             watched,
             data: Data::default(),
+            activity: Default::default(),
             sessions: Default::default(),
             known_at: None,
             known: false,
@@ -491,6 +493,7 @@ impl Client {
         self.watched.remove(topic);
         self.refused.remove(topic);
         match topic {
+            Topic::Activity => self.activity = Default::default(),
             Topic::Agents => self.sessions.list_snapshot(None),
             Topic::Agent(_) => self.sessions.session_snapshot(None),
             _ => {}
@@ -686,7 +689,8 @@ impl Client {
                 self.data.inbox = Some(InboxState::snapshot(*inbox, self.data.inbox.as_ref()));
             }
             Snapshot::Workstreams(list) => self.data.workstreams = Some(list),
-            Snapshot::Activity(_) | Snapshot::Notifications(_) | Snapshot::Briefings(_) => {}
+            Snapshot::Activity(page) => self.activity.snapshot(page),
+            Snapshot::Notifications(_) | Snapshot::Briefings(_) => {}
         }
         if let Some(watch) = self.watched.get_mut(&topic) {
             watch.seq = Some(subscribed.seq);
@@ -720,7 +724,7 @@ impl Client {
             return self.resubscribe(&push.topic);
         };
         watch.seq = Some(push.seq);
-        if apply(&mut self.data, &mut self.sessions, data) {
+        if apply(&mut self.data, &mut self.sessions, &mut self.activity, data) {
             self.resubscribe(&push.topic);
         }
         self.generation += 1;
@@ -728,7 +732,12 @@ impl Client {
 }
 
 /// One change, applied to what is known. True if we need a fresh snapshot.
-fn apply(data: &mut Data, sessions: &mut crate::agents::data::Sessions, change: PushData) -> bool {
+fn apply(
+    data: &mut Data,
+    sessions: &mut crate::agents::data::Sessions,
+    activity: &mut crate::activity::data::Feed,
+    change: PushData,
+) -> bool {
     match change {
         PushData::Bridges(BridgesChange::Changed { bridge }) => {
             match data.bridges.iter_mut().find(|b| b.id == bridge.id) {
@@ -789,7 +798,8 @@ fn apply(data: &mut Data, sessions: &mut crate::agents::data::Sessions, change: 
         }
         PushData::Agents(change) => return sessions.change(change),
         PushData::Agent(id, change) => sessions.push(&id, change),
-        PushData::Activity(_) | PushData::Notifications(_) | PushData::Briefings(_) => {}
+        PushData::Activity(item) => activity.push(item),
+        PushData::Notifications(_) | PushData::Briefings(_) => {}
     }
     false
 }

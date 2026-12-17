@@ -73,6 +73,7 @@ pub struct Shell {
     /// The Inbox: its list and its card, in the content.
     inbox: Entity<InboxView>,
     agents: Option<Entity<crate::agents::Agents>>,
+    activity: Option<Entity<crate::activity::Activity>>,
     _focus_lost: Option<Subscription>,
 }
 
@@ -103,6 +104,7 @@ impl Shell {
             revealed: None,
             inbox: cx.new(InboxView::new),
             agents: None,
+            activity: None,
             _focus_lost: None,
         };
         shell.row_focus = shell.rows().iter().map(|_| cx.focus_handle()).collect();
@@ -173,9 +175,16 @@ impl Shell {
     pub fn first_focus(&self, cx: &App) -> FocusHandle {
         if self.place == Place::Inbox {
             self.inbox.read(cx).list_focus()
+        } else if let Some(activity) = &self.activity {
+            activity.read(cx).focus.clone()
         } else {
             self.focus.clone()
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn activity(&self) -> Option<Entity<crate::activity::Activity>> {
+        self.activity.clone()
     }
 
     pub fn place(&self) -> Place {
@@ -229,11 +238,12 @@ impl Shell {
 
     fn go(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
         self.place = place;
+        self.activity = (place == Place::Activity).then(|| cx.new(crate::activity::Activity::new));
         self.agents = (place == Place::Agents).then(|| cx.new(crate::agents::Agents::new));
         self.inbox
             .update(cx, |inbox, cx| inbox.set_shown(place == Place::Inbox, cx));
         self.overlay_open = false;
-        if place == Place::Inbox {
+        if matches!(place, Place::Inbox | Place::Activity) {
             // The Inbox's keys work at once: J and K, A, E…
             window.focus(&self.first_focus(cx), cx);
         } else if let Some(ix) = self.rows().iter().position(|r| *r == Row::Place(place))
@@ -324,7 +334,7 @@ impl Shell {
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
         if self.overlay_open {
             self.overlay_open = false;
-            self.focus.focus(window, cx);
+            self.first_focus(cx).focus(window, cx);
             cx.notify();
         } else if self
             .agents
@@ -564,6 +574,14 @@ impl Render for Shell {
         let narrow = Self::is_narrow(window);
         // Out of the layout (narrow, or hidden), the toggle sits on the content's first bar.
         let beside = !narrow && self.sidebar_shown;
+        if let Some(activity) = &self.activity {
+            activity.update(cx, |v, cx| {
+                if v.after_toggle == beside {
+                    v.after_toggle = !beside;
+                    cx.notify();
+                }
+            });
+        }
         self.inbox
             .update(cx, |inbox, cx| inbox.set_after_toggle(!beside, cx));
         let sidebar = self
@@ -581,6 +599,7 @@ impl Render for Shell {
             .bg(cx.theme().background)
             .when(self.place == Place::Inbox, |s| s.child(self.inbox.clone()))
             .children(self.agents.clone())
+            .children(self.activity.clone())
             .child(
                 div()
                     .absolute()

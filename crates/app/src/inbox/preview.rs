@@ -396,7 +396,7 @@ pub fn event_blocks(f: &Facts, e: &Event) -> Vec<Block> {
 }
 
 /// An event's message, as its source shows it: drawn as text, your own @handle tinted.
-fn context_message(f: &Facts, e: &Event, cx: &App) -> AnyElement {
+pub(crate) fn context_message(f: &Facts, e: &Event, cx: &App) -> AnyElement {
     let blocks = event_blocks(f, e);
     let body = rich(&blocks, 13., cx.theme().muted_foreground, cx);
     let (handle, name) = actor_names(e.actor.as_ref());

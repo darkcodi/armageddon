@@ -1,5 +1,6 @@
 //! The Armageddon app: a thin client of the daemon, drawn with GPUI (plan §3.6).
 
+mod activity;
 mod agents;
 pub mod api;
 pub mod app;

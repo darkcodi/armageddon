@@ -1,0 +1,198 @@
+//! Only the state of an action is historical. The other fields of its
+//! brief, including the gist and destination, can belong to a later edit.
+use crate::{
+    agents::words::visible,
+    identity::source_display_name,
+    inbox::{title::first_name, words::span},
+};
+use armageddon_proto::local_api::{
+    activity::{ActivityItem, Happened, Lag},
+    proposals::{Approval, Approver, ProposalState as State, What},
+};
+
+pub(super) fn approval(state: &State) -> Option<&Approval> {
+    match state {
+        State::Sending { approval, .. }
+        | State::Sent { approval, .. }
+        | State::Failed { approval, .. }
+        | State::NotSent { approval, .. }
+        | State::Unknown { approval, .. }
+        | State::Expired { approval, .. }
+        | State::CountingDown { approval, .. } => Some(approval),
+        _ => None,
+    }
+}
+
+pub(super) fn approved(by: Approver) -> &'static str {
+    match by {
+        Approver::You => "Approved by you",
+        Approver::Auto => "Approved automatically",
+        Approver::Countdown => "Approved by countdown",
+    }
+}
+
+pub(super) fn status(state: &State) -> &'static str {
+    match state {
+        State::Pending => "Pending",
+        State::Stale { .. } => "Stale",
+        State::Deferred { .. } => "Deferred",
+        State::CountingDown { .. } => "Counting down",
+        State::Sending { .. } => "Sending",
+        State::Sent { .. } => "Sent",
+        State::Failed { .. } => "Failed",
+        State::NotSent { .. } => "Not sent",
+        State::Expired { .. } => "Expired",
+        State::Unknown { .. } => "Outcome unknown",
+        State::Hidden { .. } => "Hidden",
+        State::Rejected { .. } => "Rejected",
+        State::Dismissed { .. } => "Dismissed",
+        State::Accepted { .. } => "Accepted",
+        State::Withdrawn { .. } => "Withdrawn",
+    }
+}
+
+pub(super) struct Line {
+    pub icon: &'static str,
+    pub title: String,
+    pub meta: String,
+    pub state: String,
+}
+
+pub(super) fn line(row: &ActivityItem, now: jiff::Timestamp) -> Line {
+    match &row.item {
+        Happened::Action { proposal, answered } => {
+            let state = &proposal.state;
+            let (subject, source) = match &proposal.what {
+                What::Action(a) => (
+                    match a.kind.as_str() {
+                        "message.reply" => "Reply",
+                        "message.send" => "Message",
+                        "message.react" => "Reaction",
+                        "ticket.comment" | "change.comment" => "Comment",
+                        "ticket.transition" => "Ticket move",
+                        "ticket.assign" => "Assignment",
+                        "change.approve" => "Approval",
+                        _ => "Action",
+                    },
+                    source_display_name(a.bridge.as_str()),
+                ),
+                _ => ("Action", String::new()),
+            };
+            let sent = matches!(state, State::Sent { .. });
+            let title = if sent && matches!(subject, "Reply" | "Message" | "Comment") {
+                format!("{subject} posted")
+            } else {
+                format!("{subject} · {}", status(state))
+            };
+            let who = match approval(state).map(|a| a.by) {
+                Some(Approver::You) => "You",
+                Some(Approver::Auto) => "Auto",
+                Some(Approver::Countdown) => "Countdown",
+                None => "Action",
+            };
+            let outcome = answered
+                .as_ref()
+                .filter(|a| !a.by.is_me && matches!(state, State::Sent {at, ..} if a.at >= *at))
+                .map_or_else(
+                    || status(state).to_owned(),
+                    |a| format!("Answered by {}", visible(&first_name(&a.by))),
+                );
+            Line {
+                icon: if sent {
+                    "send"
+                } else if matches!(state, State::Failed { .. }) {
+                    "circle-x"
+                } else {
+                    "clock"
+                },
+                title,
+                meta: format!("{who} · {source}"),
+                state: outcome,
+            }
+        }
+        Happened::Disposition { proposal } => {
+            let subject = crate::inbox::title::title(
+                &armageddon_proto::local_api::proposals::Proposal {
+                    brief: proposal.clone(),
+                    action: None,
+                },
+                None,
+            );
+            Line {
+                icon: if matches!(proposal.state, State::Hidden { .. }) {
+                    "eye-off"
+                } else {
+                    "x"
+                },
+                title: visible(&subject),
+                meta: "Decision · current status".into(),
+                state: status(&proposal.state).into(),
+            }
+        }
+        Happened::Event { event: found } => {
+            let e = &found.event;
+            let title = e
+                .title
+                .as_deref()
+                .or_else(|| e.text.as_ref().map(|t| t.as_str()))
+                .or(e.subject_title.as_deref())
+                .unwrap_or_else(|| e.kind.as_str());
+            let mut meta = source_display_name(found.bridge.as_str());
+            if let Some(location) = &e.location {
+                meta.push_str(&format!(" · {}", visible(&location.label)));
+            }
+            Line {
+                icon: if e.kind.as_str().ends_with(".failed") {
+                    "circle-x"
+                } else {
+                    "bell"
+                },
+                title: visible(title),
+                meta,
+                state: String::new(),
+            }
+        }
+        Happened::Source {
+            bridge,
+            lag,
+            from,
+            until,
+            unwatched,
+            scope,
+        } => {
+            let source = source_display_name(bridge.as_str());
+            let description = match lag {
+                Lag::Stale => "stale",
+                Lag::Degraded => "degraded",
+                Lag::Failing => "failing",
+                Lag::Failed => "failed",
+            };
+            let duration = span(
+                until
+                    .as_ref()
+                    .map_or(now, |t| t.as_jiff())
+                    .as_second()
+                    .saturating_sub(from.as_jiff().as_second())
+                    .max(0),
+            );
+            let ended = until.is_some();
+            Line {
+                icon: "circle-dashed",
+                title: format!(
+                    "{source} {} {description}",
+                    if ended { "was" } else { "is" }
+                ),
+                meta: scope.as_ref().map_or(duration.clone(), |s| {
+                    format!("{} · {duration}", visible(s.as_str()))
+                }),
+                state: if *unwatched {
+                    "No longer watched".into()
+                } else if ended {
+                    "Recovered".into()
+                } else {
+                    format!("Still {description}")
+                },
+            }
+        }
+    }
+}

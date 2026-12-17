@@ -71,6 +71,8 @@ pub const SHELL: &str = "Shell";
 const GO_KEYS: &str = "Shell && !Input";
 /// The key context of a list of rows that Up and Down move through.
 pub const ROWS: &str = "Rows";
+/// The history list has navigation keys and no proposal actions.
+pub const ACTIVITY: &str = "ActivityList";
 /// The key context of the Inbox's list.
 pub const INBOX_LIST: &str = "InboxList";
 /// The key context of the Inbox's card; `editing` while its text is a field.
@@ -108,6 +110,11 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("enter", Choose, Some(ROWS)),
         KeyBinding::new("space", Choose, Some(ROWS)),
         KeyBinding::new("escape", Dismiss, Some(SHELL)),
+        KeyBinding::new("j", NextCard, Some(ACTIVITY)),
+        KeyBinding::new("down", NextCard, Some(ACTIVITY)),
+        KeyBinding::new("k", PreviousCard, Some(ACTIVITY)),
+        KeyBinding::new("up", PreviousCard, Some(ACTIVITY)),
+        KeyBinding::new("enter", OpenCard, Some(ACTIVITY)),
         KeyBinding::new("j", NextCard, Some(INBOX_LIST)),
         KeyBinding::new("down", NextCard, Some(INBOX_LIST)),
         KeyBinding::new("k", PreviousCard, Some(INBOX_LIST)),

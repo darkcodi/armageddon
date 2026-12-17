@@ -48,6 +48,7 @@ pub struct CoreStore {
     pub(super) commitments: bool,
     pub(super) incident_carry: Option<Arc<dyn crate::executor::Carry>>,
     reviews: Option<Arc<review::Writer>>,
+    investigations: Option<Arc<incident::Writer>>,
     store: StoreHandle,
     changes: Arc<Changes>,
 }
@@ -71,6 +72,18 @@ impl From<CoreError> for Refused {
 }
 
 impl CoreStore {
+    #[allow(
+        dead_code,
+        reason = "startup installs the writer in the integration change"
+    )]
+    pub(super) fn enable_investigations(
+        &mut self,
+        registry: Arc<crate::registry::Registry>,
+        timer: Arc<dyn crate::timer::Timer>,
+    ) {
+        self.investigations = Some(Arc::new(incident::Writer::new(self, registry, timer)));
+    }
+
     pub(super) fn enable_review(
         &mut self,
         data: std::path::PathBuf,
@@ -99,6 +112,7 @@ impl CoreStore {
             store,
             changes,
             reviews: None,
+            investigations: None,
             commitments: false,
             incident_carry: None,
         }
@@ -257,6 +271,12 @@ fn now() -> jiff::Timestamp {
 }
 
 impl HostStore for CoreStore {
+    fn incidents(&self) -> Option<&dyn armageddon_agents::host::incident::IncidentStore> {
+        self.investigations
+            .as_deref()
+            .map(|w| w as &dyn armageddon_agents::host::incident::IncidentStore)
+    }
+
     fn reviews(&self) -> Option<&dyn armageddon_agents::host::review::ReviewStore> {
         self.reviews
             .as_deref()
@@ -303,6 +323,9 @@ impl HostStore for CoreStore {
             let Some(stored) = s.agent_session_record(&id)? else {
                 return Ok(None);
             };
+            if let Some(binding) = s.incident_claim(&id)? {
+                return Ok(Some(incident::session(s, stored, binding)?));
+            }
             let record = from_core(stored).map_err(Refused::Host)?;
             assistant::check_marker(&record, s.assistant()?.session.as_ref() == Some(&id))?;
             if record.setup.role == Role::Reviewer
@@ -460,6 +483,13 @@ impl HostStore for CoreStore {
         a: NewAsk,
         next: Option<SessionRecord>,
     ) -> BoxFuture<'_, Result<AskSaved, StoreError>> {
+        if let Some(record) = next.as_ref().filter(|r| r.is_incident()) {
+            return incident::permission(
+                self.investigations.as_deref(),
+                incident::Permission::Ask(Box::new(a)),
+                record.clone(),
+            );
+        }
         Box::pin(async move {
             let next = Next::of_some(next)?;
             let a = new_ask(a);
@@ -482,6 +512,13 @@ impl HostStore for CoreStore {
         at: Timestamp,
         next: SessionRecord,
     ) -> BoxFuture<'_, Result<AskSaved, StoreError>> {
+        if next.is_incident() {
+            return incident::permission(
+                self.investigations.as_deref(),
+                incident::Permission::Answer(id, answer, at),
+                next,
+            );
+        }
         Box::pin(async move {
             let next = Next::of(&next)?;
             self.write(move |s, c| {
@@ -521,6 +558,13 @@ impl HostStore for CoreStore {
         at: Timestamp,
         next: Option<SessionRecord>,
     ) -> BoxFuture<'_, Result<AskSaved, StoreError>> {
+        if let Some(record) = next.as_ref().filter(|r| r.is_incident()) {
+            return incident::permission(
+                self.investigations.as_deref(),
+                incident::Permission::Expire(id, at),
+                record.clone(),
+            );
+        }
         Box::pin(async move {
             let next = Next::of_some(next)?;
             self.write(move |s, c| {

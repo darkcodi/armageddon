@@ -20,7 +20,6 @@ fn inconsistent() -> AgentsError {
 
 /// Inside claim_incident's factory, compare every host field with the
 /// transaction's evidence before reducing the claim to a session and text.
-#[cfg_attr(not(test), expect(dead_code, reason = "for the V40 claim writer"))]
 pub(super) fn queued(
     claim: &job::Claim,
     record: &SessionRecord,
@@ -107,7 +106,6 @@ pub(super) fn expand(c: IncidentClaim) -> Result<job::Claim, AgentsError> {
 /// reconciles state and times, which would silently repair a mixed receipt.
 /// For an interrupted run only the state and clock may have moved. Core
 /// independently checks the waiting row and the host checks the run on exit.
-#[cfg_attr(not(test), expect(dead_code, reason = "for the V40 recovery writer"))]
 pub(super) fn pending(p: IncidentPending) -> Result<job::Pending, AgentsError> {
     let claim = expand(p.claim)?;
     let mut record = claim.record();

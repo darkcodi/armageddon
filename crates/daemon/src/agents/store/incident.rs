@@ -20,6 +20,10 @@ use armageddon_proto::{
 };
 
 mod record;
+mod writer;
+pub(super) use writer::{Permission, Writer, permission, session};
+#[cfg(test)]
+mod writer_tests;
 
 #[cfg(test)]
 mod tests;
@@ -133,10 +137,6 @@ fn source(i: &Incident) -> SavedSearch {
 }
 
 /// Build the host's identity only. The writer is responsible for recording it.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the upcoming V40 claim writer")
-)]
 pub(super) fn claim(
     key: job::IncidentKey,
     candidate: job::Candidate,
@@ -170,10 +170,6 @@ pub(super) fn claim(
 
 /// Rebuild from fresh evidence. Claim::matches checks the stored owner,
 /// observation, settings and source but has no generation field in Snapshot.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the upcoming V40 incident writer")
-)]
 pub(super) fn snapshot(
     claim: &job::Claim,
     evidence: IncidentEvidence,

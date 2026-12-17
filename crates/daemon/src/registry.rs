@@ -1016,6 +1016,10 @@ impl Registry {
         Some(self.links.status(id, &registered))
     }
 
+    pub(crate) fn live_secret_check(&self) -> impl Fn(&str) -> bool + use<> {
+        self.supervisor.live_secret_check()
+    }
+
     /// The bridges' calls: health, settings, requests.
     pub fn links(&self) -> &Arc<Links> {
         &self.links

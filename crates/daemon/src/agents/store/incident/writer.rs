@@ -1,0 +1,451 @@
+//! The single-writer boundary for automatic investigations. V40 owns a
+//! session, a zero-cost run and at most one permission. No search transport.
+use super::super::{CoreStore, new_ask, saved};
+use super::{job, record};
+use crate::{
+    agents::record::to_core, changes::Changes, executor::facts_match, registry::Registry,
+    store::StoreHandle, timer::Timer,
+};
+use armageddon_agents::host::{AskSaved, HostSessionId, NewAsk, SessionRecord, StoreError};
+use armageddon_core::{
+    store::{self, AgentsError, IncidentClaim, IncidentEnd, IncidentEvidence, Store},
+    token::mask_all,
+};
+use armageddon_proto::{
+    BridgeId, Timestamp,
+    local_api::{
+        agents::{
+            Failure, SessionState,
+            asks::{Answer, AskBrief, PermissionChoice},
+        },
+        ids::AskId,
+    },
+};
+use std::sync::Arc;
+
+fn invalid() -> AgentsError {
+    AgentsError::Conflict("Inconsistent investigation.".into())
+}
+fn unavailable() -> StoreError {
+    StoreError::Failed("Investigation unavailable.".into())
+}
+
+pub(in crate::agents::store) struct Writer {
+    pub(super) store: StoreHandle,
+    pub(super) changes: Arc<Changes>,
+    pub(super) timer: Arc<dyn Timer>,
+    pub(super) access: Access,
+}
+#[derive(Clone)]
+pub(super) enum Access {
+    Live(Arc<Registry>),
+    #[cfg(test)]
+    Fixture(
+        Arc<dyn Fn(&BridgeId) -> bool + Send + Sync>,
+        fn(&str) -> bool,
+    ),
+}
+
+// Take the durable declarations in this writer job. The claim factory can
+// then check the exact live source and optional route without reentering SQL.
+struct Guard<'a> {
+    published: Box<dyn Fn(&BridgeId) -> bool + 'a>,
+    secret: Box<dyn Fn(&str) -> bool + 'a>,
+}
+
+impl Access {
+    fn guard(&self, s: &Store) -> Result<Guard<'_>, AgentsError> {
+        match self {
+            Self::Live(registry) => {
+                let regs = s.bridges()?;
+                let hellos = s.hellos()?;
+                Ok(Guard {
+                    secret: Box::new(registry.live_secret_check()),
+                    published: Box::new(move |id| {
+                        let Some(bridge) = registry.get(id) else {
+                            return false;
+                        };
+                        let reg = &bridge.registration;
+                        if !reg.enabled
+                            || reg.removing
+                            || bridge.error.is_some()
+                            || !regs.contains(reg)
+                        {
+                            return false;
+                        }
+                        let Some(known) = registry.links().review_hello(reg) else {
+                            return false;
+                        };
+                        let Some(row) = hellos.iter().find(|h| &h.bridge == id) else {
+                            return false;
+                        };
+                        facts_match(&known, row)
+                            && known.state == row.hello.state
+                            && known.base_url == row.hello.base_url
+                            && !matches!(&reg.mode, store::Mode::Url(url)
+                                if url.endpoint("") != known.base_url.endpoint(""))
+                    }),
+                })
+            }
+            #[cfg(test)]
+            Self::Fixture(check, secret) => Ok(Guard {
+                published: Box::new(|id| check(id)),
+                secret: Box::new(*secret),
+            }),
+        }
+    }
+}
+
+impl Guard<'_> {
+    fn clean(&self, text: &str) -> bool {
+        !(self.secret)(text) && mask_all(text) == text && !text.contains("armb_[redacted]")
+    }
+
+    fn permits(&self, e: &IncidentEvidence) -> bool {
+        let clean = |text: &str| self.clean(text);
+        let id = &e.key.bridge;
+        (self.published)(id)
+            && [
+                id.as_str(),
+                e.key.subject.as_str(),
+                e.scope.as_str(),
+                e.trigger.event.id.as_str(),
+            ]
+            .into_iter()
+            .all(clean)
+            && e.mapping.as_ref().is_none_or(|m| {
+                let c = &m.config;
+                clean(c.query.as_str())
+                    && clean(c.metric.as_str())
+                    && clean(c.unit.as_str())
+                    && c.channel.as_ref().is_none_or(|ch| {
+                        (self.published)(&ch.bridge)
+                            && [
+                                ch.bridge.as_str(),
+                                ch.scope.as_str(),
+                                ch.to.as_str(),
+                                ch.account.as_str(),
+                            ]
+                            .into_iter()
+                            .all(clean)
+                    })
+            })
+    }
+    fn current(&self, s: &Store, c: &IncidentClaim, now: Timestamp) -> Result<bool, AgentsError> {
+        let Some(e) = s.incident_evidence(&c.key, now.as_jiff())? else {
+            return Ok(false);
+        };
+        if !self.permits(&e) {
+            return Ok(false);
+        }
+        let claim = record::expand(c.clone())?;
+        Ok(record::queued(&claim, &claim.record(), &e, now, &self.secret).is_ok())
+    }
+}
+
+impl Writer {
+    pub(in crate::agents::store) fn new(
+        api: &CoreStore,
+        registry: Arc<Registry>,
+        timer: Arc<dyn Timer>,
+    ) -> Self {
+        Self {
+            store: api.store.clone(),
+            changes: api.changes.clone(),
+            timer,
+            access: Access::Live(registry),
+        }
+    }
+    fn write<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Store, &Changes, &Access, Timestamp) -> Result<T, AgentsError>
+        + Send
+        + 'static,
+    ) -> job::Write<'_, T> {
+        let changes = self.changes.clone();
+        let timer = self.timer.clone();
+        let access = self.access.clone();
+        Box::pin(async move {
+            self.store
+                .call(move |s| Ok(f(s, &changes, &access, timer.now().into())))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .ok_or_else(unavailable)
+        })
+    }
+}
+
+fn receipt(s: &Store, c: &job::Claim) -> Result<IncidentClaim, AgentsError> {
+    let owner = s
+        .incident_claim(&c.candidate.session)?
+        .ok_or_else(invalid)?;
+    if &record::expand(owner.clone())? != c {
+        return Err(invalid());
+    }
+    Ok(owner)
+}
+
+// Session reads verify the full private JSON before any ordinary reconciliation.
+// Only the independent waiting row can restore the fitted permission brief.
+pub(in crate::agents::store) fn session(
+    s: &Store,
+    stored: store::StoredSession,
+    c: IncidentClaim,
+) -> Result<SessionRecord, AgentsError> {
+    let claim = record::expand(c)?;
+    let mut r = stored.record;
+    if let SessionState::NeedsYou { ask } = &mut r.state {
+        let row = s.ask_row(&ask.id)?.ok_or_else(invalid)?;
+        if !row.needs_you || row.session != r.id || **ask != AskBrief::of(&row) {
+            return Err(invalid());
+        }
+        ask.what = row.what;
+    }
+    let mut expected = claim.record();
+    if !matches!(r.state, SessionState::Queued { .. }) {
+        expected.state = r.state.clone();
+        expected.running_since = r.running_since;
+        expected.ran_ms = r.ran_ms;
+        expected.cost_micros = r.cost_micros;
+        expected.ended_at = r.ended_at;
+    }
+    if stored.live_pid.is_some()
+        || expected.check_incident_marker(true).is_err()
+        || to_core(&expected).map_err(|_| invalid())? != r
+    {
+        return Err(invalid());
+    }
+    Ok(expected)
+}
+
+fn previous(s: &Store, c: &IncidentClaim) -> Result<SessionRecord, AgentsError> {
+    session(
+        s,
+        s.agent_session_record(&c.session)?.ok_or_else(invalid)?,
+        c.clone(),
+    )
+}
+
+fn deadline(at: Timestamp, alert: Timestamp) -> Result<Timestamp, AgentsError> {
+    let add = |t: Timestamp, seconds| {
+        t.as_jiff()
+            .checked_add(jiff::SignedDuration::from_secs(seconds))
+            .map_err(|_| invalid())
+    };
+    Ok(add(at, 300)?.min(add(alert, 1800)?).into())
+}
+
+impl job::IncidentStore for Writer {
+    fn claim(
+        &self,
+        key: job::IncidentKey,
+        candidate: job::Candidate,
+    ) -> job::Write<'_, job::Claimed> {
+        self.write(move |s, changes, access, now| {
+            let guard = access.guard(s)?;
+            let k = store::IncidentKey {
+                bridge: key.bridge.clone(),
+                subject: key.subject.clone(),
+                generation: key.generation,
+            };
+            let mut expected = None;
+            let result = s.claim_incident(&k, &candidate.role, now, |e| {
+                if !guard.permits(e) {
+                    return Err(invalid());
+                }
+                let c = super::claim(key, candidate.clone(), e, now).ok_or_else(invalid)?;
+                let r = record::queued(&c, &c.record(), e, now, &guard.secret)?;
+                expected = Some(c);
+                Ok(r)
+            })?;
+            match result {
+                store::IncidentClaimed::Existing(id) => {
+                    let c = s.incident_claim(&id)?.ok_or_else(invalid)?;
+                    if c.key != k || c.session != id {
+                        return Err(invalid());
+                    }
+                    previous(s, &c)?;
+                    Ok(job::Claimed::Existing(id))
+                }
+                store::IncidentClaimed::New(c, saved) => {
+                    changes.session(&saved.asks);
+                    let actual = record::expand(*c)?;
+                    if Some(&actual) != expected.as_ref() {
+                        return Err(invalid());
+                    }
+                    Ok(job::Claimed::New(Box::new(actual)))
+                }
+            }
+        })
+    }
+
+    fn begin(&self, b: job::Begin) -> job::Write<'_, Option<job::Snapshot>> {
+        self.write(move |s, changes, access, now| {
+            let c = &b.run.claim;
+            let owner = receipt(s, c)?;
+            let mut expected = c.record();
+            if previous(s, &owner)? != expected {
+                return Err(invalid());
+            }
+            expected.state = SessionState::Working { doing: None };
+            expected.running_since = b.record.running_since;
+            if expected != b.record || expected.check_incident_marker(true).is_err() {
+                return Err(invalid());
+            }
+            let guard = access.guard(s)?;
+            let deadline = deadline(now, c.alert.at)?;
+            if deadline <= now || !guard.current(s, &owner, now)? {
+                return Ok(None);
+            }
+            let request = armageddon_core::ids::request_id(now.as_jiff()).map_err(|_| invalid())?;
+            let plan = owner.mapping_id.as_ref().map(|_| store::IncidentPlan {
+                request: request.clone(),
+                deadline,
+            });
+            let r = to_core(&expected).map_err(|_| invalid())?;
+            let Some(started) = s.begin_incident(&owner, &b.run.id.0, &r, now, plan.as_ref())?
+            else {
+                return Ok(None);
+            };
+            changes.session(&started.saved.asks);
+            // A lost or inconsistent reply after commit must be recovered as
+            // an open run, never reported to the host as an unstarted claim.
+            let view = super::snapshot(c, started.evidence, now, r.id, request, deadline)
+                .ok_or_else(invalid)?;
+            Ok(Some(view))
+        })
+    }
+
+    fn reserve(&self, _: job::Reservation) -> job::Write<'_, Option<job::Dispatch>> {
+        Box::pin(async { Err(unavailable()) })
+    }
+    fn resolve<'a>(&'a self, _: &'a job::Dispatch) -> job::Write<'a, bool> {
+        Box::pin(async { Err(unavailable()) })
+    }
+    fn pending(
+        &self,
+        after: Option<HostSessionId>,
+        limit: usize,
+    ) -> job::Write<'_, Vec<job::Pending>> {
+        self.write(move |s, _, _, _| {
+            s.pending_incidents(after.as_ref(), limit)?
+                .into_iter()
+                .map(record::pending)
+                .collect()
+        })
+    }
+
+    fn finish(&self, f: job::Finish) -> job::Write<'_, ()> {
+        self.write(move |s, changes, access, now| {
+            let c = receipt(s, &f.claim)?;
+            let old = previous(s, &c)?;
+            let mut expected = f.claim.record();
+            expected.ended_at = f.record.ended_at;
+            expected.ran_ms = f.record.ran_ms;
+            expected.cost_micros = Some(0);
+            expected.state = f.record.state.clone();
+            if expected != f.record || expected.check_incident_marker(true).is_err() {
+                return Err(invalid());
+            }
+            let mut end = match f.outcome {
+                job::Outcome::Observed => IncidentEnd::Observed,
+                job::Outcome::Denied => IncidentEnd::Denied,
+                job::Outcome::Expired => IncidentEnd::Expired,
+                job::Outcome::Stopped => IncidentEnd::Stopped,
+                job::Outcome::Interrupted => IncidentEnd::Interrupted,
+                job::Outcome::Failed => IncidentEnd::Failed,
+                job::Outcome::Searched(_) => return Err(invalid()),
+            };
+            let mut r = to_core(&expected).map_err(|_| invalid())?;
+            let mut fallback = None;
+            if matches!(
+                end,
+                IncidentEnd::Observed | IncidentEnd::Denied | IncidentEnd::Expired
+            ) {
+                expected.state = SessionState::Failed {
+                    why: Failure::Error {
+                        text: "Could not complete this investigation.".into(),
+                    },
+                    retry: false,
+                };
+                let failed = to_core(&expected).map_err(|_| invalid())?;
+                if old.ended_at.is_none() && !access.guard(s)?.current(s, &c, now)? {
+                    end = IncidentEnd::Failed;
+                    r = failed;
+                } else {
+                    fallback = Some(failed);
+                }
+            }
+            let closed = s.close_incident(
+                &c,
+                f.run.as_ref().map(|r| r.0.as_str()),
+                end,
+                &r,
+                fallback.as_ref(),
+                now,
+            )?;
+            if let Some(saved) = closed.saved {
+                changes.session(&saved.asks);
+                for entry in closed.entries {
+                    changes.entry(&c.session, entry)
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+pub(in crate::agents::store) enum Permission {
+    Ask(Box<NewAsk>),
+    Answer(AskId, Answer, Timestamp),
+    Expire(AskId, Timestamp),
+}
+
+pub(in crate::agents::store) fn permission(
+    writer: Option<&Writer>,
+    op: Permission,
+    next: SessionRecord,
+) -> job::Write<'_, AskSaved> {
+    let Some(writer) = writer else {
+        return Box::pin(async { Err(unavailable()) });
+    };
+    writer.write(move |s, changes, access, now| {
+        let c = s.incident_claim(&next.id)?.ok_or_else(invalid)?;
+        let mut expected = previous(s, &c)?;
+        if expected.running_since.is_none() || next.check_incident_marker(true).is_err() {
+            return Err(invalid());
+        }
+        expected.state = next.state.clone();
+        if expected != next {
+            return Err(invalid());
+        }
+        let r = to_core(&next).map_err(|_| invalid())?;
+        if !matches!(op, Permission::Expire(..)) {
+            let guard = access.guard(s)?;
+            if !guard.current(s, &c, now)? {
+                return Err(invalid());
+            }
+            if let Permission::Answer(
+                _,
+                Answer::Permission(PermissionChoice::DenyAndExplain { words }),
+                _,
+            ) = &op
+                && !guard.clean(words)
+            {
+                return Err(invalid());
+            }
+        }
+        let result = match op {
+            Permission::Ask(a) => s.ask_incident(&new_ask(*a), &r, now)?,
+            Permission::Answer(id, answer, at) if at <= now => {
+                // Preserve command time, recheck the frozen deadline at writer time.
+                s.answer_incident_at(&id, &answer, at, &r, now)?
+            }
+            Permission::Expire(id, at) if at <= now => s.expire_incident(&id, at, &r)?,
+            _ => return Err(invalid()),
+        };
+        changes.session(&result.changes);
+        Ok(saved(result))
+    })
+}

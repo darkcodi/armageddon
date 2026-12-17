@@ -198,6 +198,40 @@ fn partial_scan_preserves_both_gaps_and_no_mapping_is_observation_only() {
     assert!(s.open_agent_sessions().unwrap().is_empty());
 }
 
+pub(super) fn plan(v: &job::Snapshot) -> Plan<'_> {
+    let p = v.search.as_ref().unwrap();
+    let unit = match p.unit {
+        Unit::Milliseconds => "ms",
+        Unit::Percent => "%",
+    };
+    Plan {
+        workstream: &v.workstream,
+        settings: &v.settings,
+        deadline: p.deadline,
+        series: SavedSeries {
+            source: &p.source,
+            revision: p.revision,
+            unit: p.unit,
+            spec: SeriesSpec {
+                trigger: &v.current,
+                session: &v.session,
+                request: &p.request,
+                query: &p.query,
+                limit: 50,
+                window: Window::new(t(19), t(24)).unwrap(),
+                metric: &p.metric,
+                unit,
+                span_seconds: 60,
+            },
+        },
+        route: p.channel.as_ref().map(|channel| ConfiguredRoute {
+            source: &p.source,
+            revision: p.revision,
+            channel,
+        }),
+    }
+}
+
 #[test]
 fn configured_search_uses_exact_settings_route_and_permission() {
     for ask in [false, true] {
@@ -226,37 +260,12 @@ fn configured_search_uses_exact_settings_route_and_permission() {
         }
         // Exercise the public plan against this fixture's known contiguous
         // window. Host owns window selection and any later authorization.
-        let unit = if ask { "ms" } else { "%" };
+
         assert!(matches!(
             (p.unit, ask),
             (Unit::Milliseconds, true) | (Unit::Percent, false)
         ));
-        let plan = Plan {
-            workstream: &v.workstream,
-            settings: &v.settings,
-            deadline: p.deadline,
-            series: SavedSeries {
-                source: &p.source,
-                revision: p.revision,
-                unit: p.unit,
-                spec: SeriesSpec {
-                    trigger: &v.current,
-                    session: &v.session,
-                    request: &p.request,
-                    query: &p.query,
-                    limit: 50,
-                    window: Window::new(t(19), t(24)).unwrap(),
-                    metric: &p.metric,
-                    unit,
-                    span_seconds: 60,
-                },
-            },
-            route: p.channel.as_ref().map(|channel| ConfiguredRoute {
-                source: &p.source,
-                revision: p.revision,
-                channel,
-            }),
-        };
+        let plan = plan(&v);
         let id = || "ask_00000000000000000000000001".try_into().unwrap();
         assert!(plan.prepare((!ask).then(id)).is_err());
         let prepared = plan.prepare(ask.then(id)).unwrap();

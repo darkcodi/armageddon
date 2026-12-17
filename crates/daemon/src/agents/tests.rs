@@ -344,7 +344,7 @@ fn a_stored_nonce_is_exactly_sixteen_hex_pairs() {
 }
 
 // Queue one store call behind a held writer, then lose the waiting task before the commit.
-async fn drop_waiter(handle: &crate::store::StoreHandle, call: impl Future) {
+pub(super) async fn drop_waiter(handle: &crate::store::StoreHandle, call: impl Future) {
     let (release, gate) = std::sync::mpsc::channel();
     let (entered, ready) = tokio::sync::oneshot::channel();
     let writer = handle.clone();

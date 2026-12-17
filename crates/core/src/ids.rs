@@ -60,6 +60,12 @@ pub(crate) fn review_mapping_id(now: Timestamp) -> Result<ReviewMappingId, Rando
     prefixed("repo_", now)
 }
 
+pub(crate) fn incident_mapping_id(
+    now: Timestamp,
+) -> Result<armageddon_proto::local_api::IncidentMappingId, RandomError> {
+    prefixed("inc_", now)
+}
+
 pub fn deferral_id(now: Timestamp) -> Result<DeferralId, RandomError> {
     prefixed("def_", now)
 }

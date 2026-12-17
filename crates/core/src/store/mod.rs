@@ -16,6 +16,7 @@ mod bridges;
 mod briefings;
 mod events;
 mod fixes;
+mod incident_settings;
 mod lapses;
 mod proposals;
 mod report;

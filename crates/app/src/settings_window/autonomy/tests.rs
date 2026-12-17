@@ -228,7 +228,7 @@ async fn add_only_a_declared_unused_scope_and_update_the_exact_override(cx: &mut
     click(cx, "apply");
     o.done(cx).await;
     let first = json!({"revision":"old","change":{"op":"set","bridge":"slack","kind":"message.reply","scope":"channel:C0456","level":"ask"}});
-    assert_eq!(o.writes(), [first.clone()]);
+    assert_eq!(o.writes(), std::slice::from_ref(&first));
     click(cx, "reload");
     o.done(cx).await;
     click(cx, "override-0");

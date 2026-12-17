@@ -436,6 +436,16 @@ fn the_inbox_carries_the_newest_hundred_asks() {
     assert_eq!((more, count), (3, 103));
     all.reverse();
     assert_eq!(shown, all[..100]);
+    let zone = jiff::tz::TimeZone::UTC;
+    let focus = store
+        .start_focus(&Default::default(), j("12:00"), &zone)
+        .unwrap();
+    assert_eq!(focus.held, 103);
+    let focused = store.inbox_in(j("12:00"), &zone).unwrap();
+    assert_eq!(focused.summary.focus, Some(focus));
+    assert_eq!(focused.summary.needs_you, 103);
+    assert_eq!(focused.asks_more, 3);
+    assert_eq!(ids(&focused.asks), shown);
 }
 
 /// A run's end withdraws its waiting permission requests, whose process is gone, and writes

@@ -15,9 +15,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::{
     CallError, Kind, ROW_COLUMNS, brief, invalid, load_or_not_found, ns, read_revision, read_row,
 };
+use crate::attention::Calendar;
 use crate::coverage::Health;
+use crate::store::attention;
 use crate::store::time::from_ns;
 use crate::store::{Store, StoreError};
+use jiff::tz::TimeZone;
 
 /// The states the Inbox carries: those waiting on you, and those counting down or sending.
 pub(super) const IN_INBOX: &str = "('pending', 'stale', 'unknown', 'failed', 'not_sent', 'expired', \
@@ -117,25 +120,53 @@ impl Store {
         Ok(page)
     }
 
-    /// The `inbox` snapshot at `now`: its rows newest first, suggestions after the rest (DESIGN:
-    /// "suggestions last"), so they are the first left out past the bound; then [`Inbox::fit`]. `midnight` is
-    /// the start of today on the machine's calendar, which the daemon knows and core doesn't.
+    /// Compatibility for callers supplying the machine's midnight for decided_today.
+    /// Use [`Store::inbox_in`] to supply one zone for the entire snapshot.
+    pub fn inbox(&self, now: jiff::Timestamp, midnight: Timestamp) -> Result<Inbox, StoreError> {
+        self.snapshot(now, &TimeZone::system(), Some(midnight))
+    }
+
+    /// The `inbox` snapshot at `now`, newest first, suggestions last. Compute the
+    /// full counts before fitting rows and asks to their wire bounds.
     ///
     /// `behind` holds the scopes coverage finds stale or failing; the daemon adds the bridges
     /// its runtime finds degraded or failed (I5).
     ///
     /// The agents' asks waiting for you, newest first, beside the rows; `needs_you` counts
     /// them with the proposals that need you.
-    pub fn inbox(&self, now: jiff::Timestamp, midnight: Timestamp) -> Result<Inbox, StoreError> {
+    pub fn inbox_in(&self, now: jiff::Timestamp, zone: &TimeZone) -> Result<Inbox, StoreError> {
+        self.snapshot(now, zone, None)
+    }
+
+    fn snapshot(
+        &self,
+        now: jiff::Timestamp,
+        zone: &TimeZone,
+        midnight: Option<Timestamp>,
+    ) -> Result<Inbox, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut focus = attention::observe(&tx, now)?.0;
+        let settings = attention::read(&tx)?;
+        let calendar = Calendar::new(&settings, zone);
+        let today = calendar.date(now);
+        let midnight = midnight
+            .or_else(|| calendar.start_of_day(today).map(Timestamp::from))
+            .ok_or(StoreError::Clock(now.into()))?;
+        let rules = attention::Rules::new(&settings, today)?;
         let mut stmt = self.conn.prepare_cached(&inbox_rows())?;
         let mut rows = stmt.query([i64::try_from(MAX_INBOX_ROWS).unwrap_or(i64::MAX)])?;
         let mut briefs = Vec::new();
         while let Some(row) = rows.next()? {
-            briefs.push(brief(&self.conn, &read_row(row)?)?);
+            let mut item = brief(&tx, &read_row(row)?)?;
+            item.breaks_through = rules.reason(&tx, &item.id)?;
+            briefs.push(item);
         }
         let total = self.count(&format!("state_name IN {IN_INBOX}"), [])?;
         let shown = u32::try_from(briefs.len()).unwrap_or(u32::MAX);
         let (asks, waiting) = crate::store::agents::asks::inbox(&self.conn)?;
+        if let Some(active) = &mut focus {
+            active.held = rules.held(&tx, waiting)?;
+        }
         let asks_shown = u32::try_from(asks.len()).unwrap_or(u32::MAX);
         let mut inbox = Inbox::new(
             briefs,
@@ -152,12 +183,12 @@ impl Store {
                 },
                 behind: self.behind(now)?,
                 watching: self.watching()?,
-                // Focus is M5's: off until core keeps it.
-                focus: None,
+                focus,
             },
         );
         inbox.asks = asks;
         inbox.asks_more = waiting.saturating_sub(asks_shown);
+        tx.commit()?;
         inbox.fit();
         Ok(inbox)
     }

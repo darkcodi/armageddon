@@ -11,6 +11,7 @@
 //! its transaction leaves nothing behind.
 
 mod agents;
+mod attention;
 mod bridges;
 mod events;
 mod lapses;
@@ -36,6 +37,7 @@ pub use agents::{
     NewAsk, RunEnded, RunOf, RunOutcome, Saved, SessionRecord, StoredSession, StoredTriage,
     TRIAGE_KEPT_NS, TriageWrite,
 };
+pub use attention::NoticeAttention;
 pub use bridges::{CommandSpec, EnvValue, EnvVar, Mode, Registration};
 pub use events::{EventsReceipt, Revision, StoredEvent};
 pub use lapses::{BridgeLag, FLAP_NS};

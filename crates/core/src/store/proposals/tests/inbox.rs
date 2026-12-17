@@ -12,8 +12,9 @@ use super::*;
 /// makes exactly 1,000, so a fit that fails fails the test and can't grow.
 #[test]
 fn a_thousand_maximal_rows_fit_a_line() {
-    let store = world();
-    let wide = "\u{1F600}".repeat(200);
+    let mut store = world();
+    // Six bytes per character in JSON. Hit the byte cap before the row cap.
+    let wide = "\u{1}".repeat(200);
     let actor = json!({"id": "U".repeat(500), "name": wide, "display_name": wide});
     let place = json!({"label": wide, "ref": format!("slack:channel:{}", "C".repeat(400)),
         "url": format!("https://x/{}", "a".repeat(2_000))});
@@ -65,6 +66,28 @@ fn a_thousand_maximal_rows_fit_a_line() {
         1_000
     );
     assert_eq!(inbox.summary.needs_you, 1_000);
+    let failed = fixture_states()
+        .into_iter()
+        .find(|b| matches!(b.state, ProposalState::Failed { .. }))
+        .unwrap();
+    let mut state = serde_json::to_value(failed.state).unwrap();
+    state["error"]["message"] = json!("\u{1}".repeat(500));
+    state["error"]["field"] = json!(wide);
+    conn.execute(
+        "UPDATE proposals SET state_name='failed',state=?1",
+        [state.to_string()],
+    )
+    .unwrap();
+    suggestion(&mut store, 1);
+    let zone = jiff::tz::TimeZone::UTC;
+    let active = store
+        .start_focus(&Default::default(), t("11:25"), &zone)
+        .unwrap();
+    let after = store.inbox_in(t("11:26"), &zone).unwrap();
+    assert!(after.more > 1);
+    assert_eq!(after.summary.needs_you, 1001);
+    assert_eq!(active.held, 1001);
+    assert_eq!(after.summary.focus, Some(active));
 }
 
 #[test]

@@ -131,7 +131,7 @@ fn invalid(path: &str, message: impl Into<String>) -> CallError {
 }
 
 /// `invalid_params` with every problem, at the first one's path.
-fn invalid_all(problems: Vec<Problem>) -> CallError {
+pub(super) fn invalid_all(problems: Vec<Problem>) -> CallError {
     let path = problems.first().map(|p| p.path.clone());
     let message = problems
         .iter()
@@ -408,7 +408,7 @@ fn brief(conn: &Connection, row: &Row) -> Result<ProposalBrief, StoreError> {
         why_now: row.why_now.clone(),
         needs_you: row.state.needs_you(),
         state: row.state.clone(),
-        // The break-through rules are M5's: none until core keeps them.
+        // The Inbox adds the reason using its clock and time zone.
         breaks_through: None,
     })
 }

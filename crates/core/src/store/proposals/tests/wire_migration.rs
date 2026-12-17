@@ -4,9 +4,27 @@ use crate::store::NewRequest;
 use crate::store::schema::MIGRATIONS;
 use rusqlite::Connection;
 
-macro_rules! undo_v17 {
+macro_rules! undo_v18 {
     () => {
         "
+    DROP TRIGGER attention_on_removal;
+    DROP TRIGGER attention_duplicate;
+    DROP TABLE attention_refreshed;
+    DROP TABLE attention_detached;
+    DROP INDEX commitments_by_due;
+    DROP TABLE attention_sources;
+    DROP TABLE attention_people;
+    DROP TABLE attention;
+    PRAGMA user_version = 17;"
+    };
+}
+pub(super) const UNDO_V18: &str = undo_v18!();
+
+macro_rules! undo_v17 {
+    () => {
+        concat!(
+            undo_v18!(),
+            "
     DROP TRIGGER actions_require_registration;
     DROP TRIGGER approvals_require_registration;
     DROP TRIGGER proposals_orphaned_once;
@@ -14,6 +32,7 @@ macro_rules! undo_v17 {
     DROP INDEX proposals_by_registration;
     ALTER TABLE proposals DROP COLUMN orphaned;
     PRAGMA user_version = 16;"
+        )
     };
 }
 pub(super) const UNDO_V17: &str = undo_v17!();

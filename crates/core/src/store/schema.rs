@@ -4,7 +4,7 @@
 
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
 pub const MIGRATIONS: &[&str] = &[
-    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17,
+    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -1207,4 +1207,81 @@ BEGIN SELECT RAISE(ABORT, 'an orphaned proposal cannot be approved'); END;
 CREATE TRIGGER actions_require_registration BEFORE INSERT ON actions
 WHEN (SELECT orphaned FROM proposals WHERE id = NEW.proposal_id) = 1
 BEGIN SELECT RAISE(ABORT, 'an orphaned proposal cannot be sent'); END;
+"#;
+
+/// V18. Attention settings, first run and one interval of Focus. The two eligibility
+/// instants keep a change of schedule from inventing a briefing in the past.
+/// People and context links leave with their source registration. Old events stay
+/// searchable, so remember the last change at removal even across id reuse.
+const V18: &str = r#"
+CREATE TABLE attention (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (revision BETWEEN 0 AND 4294967295),
+  settings TEXT,
+  settings_changed_at INTEGER,
+  first_run_done_at INTEGER,
+  morning_since INTEGER,
+  evening_since INTEGER,
+  focus_start INTEGER,
+  focus_end INTEGER,
+  CHECK ((focus_start IS NULL AND focus_end IS NULL) OR
+         (focus_start IS NOT NULL AND focus_end IS NOT NULL AND focus_start < focus_end))
+) STRICT;
+INSERT INTO attention (singleton) VALUES (1);
+
+CREATE TABLE attention_people (
+  position INTEGER PRIMARY KEY,
+  bridge_id TEXT NOT NULL REFERENCES bridges (bridge_id) ON DELETE CASCADE,
+  actor_id TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  UNIQUE (bridge_id, actor_id)
+) STRICT;
+
+CREATE TABLE attention_sources (
+  proposal_id TEXT NOT NULL REFERENCES proposals (id),
+  position INTEGER NOT NULL,
+  bridge_id TEXT NOT NULL REFERENCES bridges (bridge_id) ON DELETE CASCADE,
+  event_id TEXT NOT NULL,
+  PRIMARY KEY (proposal_id, position)
+) STRICT;
+CREATE INDEX attention_by_bridge ON attention_sources (bridge_id);
+CREATE INDEX commitments_by_due ON commitments (workstream_id, due) WHERE due IS NOT NULL;
+CREATE TABLE attention_detached (
+  bridge_id TEXT PRIMARY KEY,
+  last_change INTEGER NOT NULL
+) STRICT;
+-- SPEC §10.2 refreshes metadata on a duplicate without taking a change
+-- sequence. Remember only those old events seen again on this registration.
+CREATE TABLE attention_refreshed (
+  bridge_id TEXT NOT NULL REFERENCES bridges (bridge_id) ON DELETE CASCADE,
+  event_id TEXT NOT NULL,
+  PRIMARY KEY (bridge_id, event_id)
+) STRICT;
+CREATE TRIGGER attention_duplicate AFTER UPDATE OF event ON events
+WHEN NEW.change_seq = OLD.change_seq AND NEW.change_seq <=
+  (SELECT last_change FROM attention_detached WHERE bridge_id = NEW.bridge_id)
+BEGIN
+  INSERT OR IGNORE INTO attention_refreshed (bridge_id, event_id)
+    SELECT bridge_id, NEW.id FROM bridges WHERE bridge_id = NEW.bridge_id AND removing = 0;
+END;
+CREATE TRIGGER attention_on_removal AFTER DELETE ON bridges
+BEGIN
+  UPDATE attention SET revision = revision + 1 WHERE singleton = 1 AND revision < 4294967295;
+  INSERT INTO attention_detached (bridge_id, last_change)
+    VALUES (OLD.bridge_id, (SELECT last FROM event_changes WHERE only = 1))
+    ON CONFLICT (bridge_id) DO UPDATE SET last_change = excluded.last_change;
+END;
+
+-- As in proposals.get, a manual edit inherits the last revision with context.
+-- V17 has no cross-bridge removal history. Exclude evidence predating the
+-- registration still on file. Future removals use the cascade and change seq.
+INSERT INTO attention_sources (proposal_id, position, bridge_id, event_id)
+SELECT p.id, j.key, b.bridge_id, e.id FROM proposals p
+JOIN revisions r ON r.proposal_id = p.id AND r.n =
+  (SELECT n FROM revisions WHERE proposal_id = p.id AND n <= p.revision
+     AND packet IS NOT NULL ORDER BY n DESC LIMIT 1)
+JOIN json_each(r.context, '$.events') j
+JOIN bridges b ON b.bridge_id = json_extract(j.value, '$.bridge') AND b.removing = 0
+JOIN events e ON e.bridge_id = b.bridge_id AND e.id = json_extract(j.value, '$.event.id')
+WHERE p.orphaned = 0 AND r.created_at >= b.created_at AND e.revised_at >= b.created_at;
 "#;

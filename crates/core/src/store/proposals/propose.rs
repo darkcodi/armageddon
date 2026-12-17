@@ -264,7 +264,7 @@ pub(super) fn add_revision(
         at,
         agent_key
     ])?;
-    Ok(())
+    crate::store::attention::sources(tx, id, &made.context)
 }
 
 /// Does what `level` says with the pending proposal `id`: at *Ask* nothing; at *Countdown* it

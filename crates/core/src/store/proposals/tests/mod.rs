@@ -5,6 +5,8 @@ mod activity;
 mod activity_migration;
 mod agent;
 mod asks_migration;
+mod attention;
+mod attention_migration;
 mod autonomy;
 mod autonomy_model;
 mod bytes;

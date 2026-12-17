@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use armageddon_proto::local_api::proposals::{
-    AcceptSuggestion, AnswerUnknown, CancelCountdown as CancelCountdownCall, Defer, DeferProposal,
-    DismissProposal, RejectProposal, RestoreProposal, SaveDraft, SendFeedback,
+    AcceptSuggestion, AnswerUnknown, CancelCountdown as CancelCountdownCall, DeferProposal,
+    DismissProposal, RejectProposal, RestoreProposal, SaveDraft,
 };
 use futures::FutureExt as _;
 use futures::future::{LocalBoxFuture, Shared};
@@ -35,14 +35,14 @@ use crate::api::client::CallError;
 use crate::api::inbox::InboxState;
 use crate::api::store::{Pill, Store};
 use crate::clock::Clock;
-use crate::inbox::card::{Act, Approval, Card, Size as CardSize, revision_of, tomorrow_nine};
+use crate::inbox::card::{Act, Approval, Card, Size as CardSize, revision_of};
 use crate::inbox::look::{cut, preview_box};
 use crate::inbox::state_line;
 use crate::inbox::title::{broadcast, reply, title};
 use crate::inbox::words;
 use crate::keys::{
-    self, CancelCountdown, DeferMenu, DeferTomorrow, Dismiss, DismissCard, EditCard, NextCard,
-    OpenBridges, OpenCard, PreviousCard, RejectCard, ToggleDetails,
+    self, CancelCountdown, Dismiss, EditCard, NextCard, OpenBridges, OpenCard, PreviousCard,
+    ToggleDetails,
 };
 use crate::shell::BAR_HEIGHT;
 use crate::theme::States;
@@ -261,14 +261,14 @@ fn short_title(proposal: &Proposal, hello: Option<&HelloFacts>) -> String {
     }
 }
 
-/// An action's answer: the row as it now is, or nothing to put (feedback).
-type Answer = LocalBoxFuture<'static, Result<Option<ProposalBrief>, CallError>>;
+/// An action’s answer contains the updated row.
+type Answer = LocalBoxFuture<'static, Result<ProposalBrief, CallError>>;
 
 fn brief<F>(call: F) -> Answer
 where
     F: std::future::Future<Output = Result<ProposalBrief, CallError>> + 'static,
 {
-    call.map(|r| r.map(Some)).boxed_local()
+    call.boxed_local()
 }
 
 /// Whether a card's state still takes Defer, Reject and Dismiss: waiting for you, or stale.
@@ -425,6 +425,20 @@ impl InboxView {
                 _ => None,
             })
             .collect()
+    }
+
+    pub(super) fn allows_preference(&self, card: gpui::EntityId, inbox: &InboxState) -> bool {
+        self.shown
+            && !self.filters.active()
+            && !self.filters.menu
+            && self.shown_card().is_some_and(|c| c.entity_id() == card)
+            && self
+                .selected()
+                .is_some_and(|id| !self.groups.pending(id) && !self.groups.deciding.contains(id))
+            && self
+                .order(inbox)
+                .iter()
+                .any(|r| Some(r) == self.selected.as_ref())
     }
 
     pub(crate) fn can_answer(
@@ -609,7 +623,11 @@ impl InboxView {
         {
             previous.update(cx, |c, _| c.end_visit());
         }
-        card.update(cx, |c, _| c.recovery = self.recovery.clone());
+        let owner = cx.weak_entity();
+        card.update(cx, |c, _| {
+            c.owner = Some(owner);
+            c.recovery = self.recovery.clone();
+        });
         self._card_acts = Some(cx.subscribe(&card, |this, source, act: &Act, cx| {
             if this.shown_card().as_ref() != Some(&source) {
                 return;
@@ -1005,8 +1023,52 @@ impl InboxView {
         self.saving.insert(id, (self.saves, task.shared()));
     }
 
+    // Use the physical key like Approve. A binding would repeat on the next card.
+    fn preference_key(
+        &mut self,
+        target: super::card::PreferenceTarget,
+        key: &gpui::KeyDownEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let k = &key.keystroke;
+        if key.is_held
+            || key.prefer_character_input
+            || !matches!(k.key.as_str(), "d" | "r" | "x")
+            || !(self.focus.is_focused(w)
+                || w.focused(cx).is_some_and(|f| self.card_holds(&f, w, cx)))
+        {
+            return;
+        }
+        let Some(card) = self.shown_card() else {
+            return;
+        };
+        if card.read(cx).preference_target(card.entity_id(), cx) != Some(target)
+            || !Store::global(cx).is_some_and(|s| {
+                s.read(cx)
+                    .inbox()
+                    .is_some_and(|i| self.allows_preference(card.entity_id(), i))
+            })
+        {
+            return;
+        }
+        if k.key != "x" && !open_to_triage(&card.read(cx).proposal().brief.state) {
+            return;
+        }
+        if k.key == "d" && k.modifiers == gpui::Modifiers::shift() {
+            card.update(cx, |c, cx| c.open_defer(w, cx));
+        } else if k.modifiers == gpui::Modifiers::none() {
+            match k.key.as_str() {
+                "d" => card.update(cx, |c, cx| c.defer_tomorrow(cx)),
+                "r" => self.act(Act::Reject, cx),
+                "x" => self.act(Act::Dismiss, cx),
+                _ => {}
+            }
+        }
+    }
+
     /// Sends what the card asks. Approve sends what it shows (see [`Card::approval`]); Defer,
-    /// Reject, Dismiss and feedback only while it waits for you. The answer replaces the row at
+    /// Reject and Dismiss only while it waits for you. The answer replaces the row at
     /// once, unless the Inbox heard newer of it since; a refusal shows on the card and changes
     /// nothing in the list.
     fn act(&mut self, act: Act, cx: &mut Context<Self>) {
@@ -1076,14 +1138,6 @@ impl InboxView {
                 Act::Reject if triage => brief(s.call(&RejectProposal { id, reason: None })),
                 Act::Dismiss if dismissable => brief(s.call(&DismissProposal { id })),
                 Act::Restore if restorable => brief(s.call(&RestoreProposal { id })),
-                Act::NotLikeThis if triage => s
-                    .call(&SendFeedback {
-                        id,
-                        not_like_this: true,
-                        text: None,
-                    })
-                    .map(|r| r.map(|_| None))
-                    .boxed_local(),
                 Act::CancelCountdown if matches!(state, ProposalState::CountingDown { .. }) => {
                     brief(s.call(&CancelCountdownCall { id }))
                 }
@@ -1167,7 +1221,7 @@ impl InboxView {
                         }
                     });
                 }
-                if let (Ok(Some(brief)), Some(store)) = (got, Store::global(cx)) {
+                if let (Ok(brief), Some(store)) = (got, Store::global(cx)) {
                     store.update(cx, |store, cx| store.answer_row(brief, mark, cx));
                 }
             });
@@ -1241,9 +1295,9 @@ impl InboxView {
             self.follow(cx);
             cx.notify();
         } else if let Some(card) = self.shown_card()
-            && card.update(cx, |c, cx| c.dismiss_menu(cx))
+            && card.read(cx).menu_open()
         {
-            window.focus(&card.focus_handle(cx), cx);
+            card.update(cx, |c, cx| c.dismiss_menu(window, cx));
         } else if let Some(bar) = &self.ask
             && bar.update(cx, |b, cx| b.dismiss(cx))
         {
@@ -1941,6 +1995,9 @@ impl Render for InboxView {
             other => self.empty(other, narrow, window, cx),
         };
         let target = self.investigation_target(cx);
+        let preference = self
+            .shown_card()
+            .and_then(|card| card.read(cx).preference_target(card.entity_id(), cx));
         // With no rows, the content itself takes the list's focus, so the window's keys still
         // reach the shell.
         div()
@@ -1956,7 +2013,12 @@ impl Render for InboxView {
                         }
                         return;
                     }
-                    this.approval_key(key, window, cx);
+                    if let Some(target) = preference {
+                        this.preference_key(target, key, window, cx);
+                    }
+                    if !this.shown_card().is_some_and(|c| c.read(cx).menu_open()) {
+                        this.approval_key(key, window, cx);
+                    }
                     if let Some(target) = target {
                         this.investigate_key(target, key, window, cx);
                     }
@@ -1982,17 +2044,6 @@ impl Render for InboxView {
                     card.update(cx, |card, cx| card.begin_edit(target, window, cx));
                 }
             }))
-            .on_action(cx.listener(|this, _: &DeferTomorrow, _, cx| {
-                let at = tomorrow_nine(Clock::current(cx), &TimeZone::system());
-                this.act(Act::Defer(Defer::Time { at: at.into() }), cx);
-            }))
-            .on_action(cx.listener(|this, _: &DeferMenu, _, cx| {
-                if let Some(card) = this.shown_card() {
-                    card.update(cx, |card, cx| card.open_defer(cx));
-                }
-            }))
-            .on_action(cx.listener(|this, _: &RejectCard, _, cx| this.act(Act::Reject, cx)))
-            .on_action(cx.listener(|this, _: &DismissCard, _, cx| this.act(Act::Dismiss, cx)))
             .on_action(cx.listener(|this, _: &ToggleDetails, _, cx| {
                 if let Some(card) = this.shown_card() {
                     card.update(cx, |card, cx| card.toggle_details(cx));

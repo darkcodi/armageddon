@@ -33,12 +33,8 @@ actions!(
         NextCard,
         PreviousCard,
         OpenCard,
-        /// The card's bindings (DESIGN §Keyboard): E, D, ⇧D, R, X, Space and C.
+        /// The card's bindings (DESIGN §Keyboard): E, Space and C. The decision keys check for repeat on the raw event.
         EditCard,
-        DeferTomorrow,
-        DeferMenu,
-        RejectCard,
-        DismissCard,
         ToggleDetails,
         CancelCountdown,
         /// Close what is over the window: the narrow layout's sidebar.
@@ -93,7 +89,10 @@ pub const INBOX_ASK: &str = "InboxAsk";
 /// The key context of the Inbox's card; `editing` while its text is a field.
 pub const INBOX_CARD: &str = "InboxCard";
 /// Where a card's letter keys act: on the list, and on the card unless you are typing in it.
-const CARD_KEYS: [&str; 2] = ["InboxList && !GroupHeading", "InboxCard && !editing"];
+const CARD_KEYS: [&str; 2] = [
+    "InboxList && !GroupHeading",
+    "InboxCard && !editing && !InboxMenu",
+];
 /// The key context of a bridge's log, whose lines ⌘⇧C copies.
 pub const LOG: &str = "BridgeLog";
 
@@ -178,10 +177,6 @@ pub fn bind(cx: &mut App) {
     for context in CARD_KEYS {
         cx.bind_keys([
             KeyBinding::new("e", EditCard, Some(context)),
-            KeyBinding::new("d", DeferTomorrow, Some(context)),
-            KeyBinding::new("shift-d", DeferMenu, Some(context)),
-            KeyBinding::new("r", RejectCard, Some(context)),
-            KeyBinding::new("x", DismissCard, Some(context)),
             KeyBinding::new("space", ToggleDetails, Some(context)),
             KeyBinding::new("c", CancelCountdown, Some(context)),
         ]);

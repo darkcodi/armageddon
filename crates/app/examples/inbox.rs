@@ -111,6 +111,15 @@ fn main() {
             );
         }
     }
+    if std::env::args().any(|a| a == "--refuse-feedback") {
+        fake.answer_with(
+            "proposals.feedback",
+            Response::error(
+                0,
+                ApiError::new(ApiErrorCode::Forbidden, "diagnostic-canary"),
+            ),
+        );
+    }
     let config = Config {
         socket: Ok(fake.path().to_owned()),
         cache: None,

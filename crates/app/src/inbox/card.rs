@@ -61,8 +61,6 @@ pub enum Act {
     AnswerUnknown(bool),
     /// A suggestion's main button.
     Accept,
-    /// ⋯ › Don't bring me things like this.
-    NotLikeThis,
     /// *Restore* or *Show anyway*: back to pending.
     Restore,
 }
@@ -74,14 +72,6 @@ pub enum Approval {
     Approve(Approve),
     EditAndApprove(EditAndApprove),
 }
-
-/// The Defer menu's items, in order.
-const DEFER_IDS: [&str; 4] = [
-    "defer-hour",
-    "defer-tomorrow",
-    "defer-replies",
-    "defer-monday",
-];
 
 /// Tomorrow at 9:00 in `tz` (`D`).
 pub fn tomorrow_nine(now: Timestamp, tz: &TimeZone) -> Timestamp {
@@ -97,9 +87,8 @@ pub fn monday_nine(now: Timestamp, tz: &TimeZone) -> Timestamp {
 }
 
 fn nine_on(day: jiff::civil::Date, now: Timestamp, tz: &TimeZone) -> Timestamp {
-    day.at(9, 0, 0, 0)
-        .to_zoned_datetime(tz.clone())
-        .map(|z| z.timestamp())
+    tz.to_ambiguous_timestamp(day.at(9, 0, 0, 0))
+        .unambiguous()
         .unwrap_or(now)
 }
 
@@ -132,7 +121,16 @@ pub enum Size {
 mod draft;
 pub(super) use draft::Recovery;
 
+#[path = "menu.rs"]
+mod menu;
+#[path = "preferences.rs"]
+mod preferences;
+pub(super) use preferences::PreferenceTarget;
+
 pub struct Card {
+    pub(super) owner: Option<gpui::WeakEntity<super::list::InboxView>>,
+    menu_focus: menu::Controls,
+    feedback_saved: bool,
     sender: Option<draft::Sender>,
     edit_connection: Option<u64>,
     reservation: Option<draft::Base>,
@@ -235,6 +233,9 @@ impl Card {
         });
         check_reply_destination(&mut proposal, reply_base.as_ref());
         Self {
+            owner: None,
+            menu_focus: menu::Controls::new(cx),
+            feedback_saved: false,
             sender: bridge.map(draft::Sender::from),
             edit_connection: None,
             reservation: None,
@@ -263,7 +264,7 @@ impl Card {
             edit: None,
             details_focus: cx.focus_handle(),
             risk_focus: cx.focus_handle(),
-            more_focus: cx.focus_handle(),
+            more_focus: cx.focus_handle().tab_stop(true),
             focus: cx.focus_handle(),
         }
     }
@@ -307,6 +308,9 @@ impl Card {
             self.hello = b.hello.clone();
         }
         if brief.state != self.proposal.brief.state {
+            self.feedback_saved = false;
+            self.menu = false;
+            self.defer_open = false;
             self.refusal = None;
         }
         if matches!(brief.state, ProposalState::Withdrawn { .. }) {
@@ -356,6 +360,7 @@ impl Card {
     pub fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
         self.busy = busy;
         if busy {
+            self.feedback_saved = false;
             self.asked = Some(self.proposal.brief.state.clone());
             self.refusal = None;
             self.end_visit();
@@ -452,22 +457,6 @@ impl Card {
         }))
     }
 
-    /// Defer's choices, in the menu's order: for an hour, until tomorrow 9:00 (`D`), until the
-    /// person it answers replies (a message, when their message is in its context), until
-    /// Monday.
-    pub fn defer_choices(&self, now: Timestamp, tz: &TimeZone) -> Vec<(String, Defer)> {
-        let at = |t: Timestamp| Defer::Time { at: t.into() };
-        let mut choices = vec![
-            ("For 1 hour".to_owned(), at(now + 1.hour())),
-            ("Until tomorrow 9:00".to_owned(), at(tomorrow_nine(now, tz))),
-        ];
-        if let Some((name, watch)) = self.reply_watch() {
-            choices.push((format!("Until {name} replies"), Defer::Event(watch)));
-        }
-        choices.push(("Until Monday".to_owned(), at(monday_nine(now, tz))));
-        choices
-    }
-
     /// The watch "Until Dana replies" sets: the next reply in the thread of Dana's message.
     fn reply_watch(&self) -> Option<(String, WatchFor)> {
         let What::Action(action) = &self.proposal.brief.what else {
@@ -520,19 +509,6 @@ impl Card {
             ..self.view
         };
         cx.notify();
-    }
-
-    pub(super) fn dismiss_menu(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.menu {
-            return false;
-        }
-        if self.defer_open {
-            self.defer_open = false;
-        } else {
-            self.menu = false;
-        }
-        cx.notify();
-        true
     }
 
     /// ⋯'s menu is open.
@@ -753,27 +729,14 @@ impl Card {
                 .into_any_element();
         }
         if let What::Suggestion(s) = &self.proposal.brief.what {
+            let take = self.ready(Method::SuggestionsAccept, cx);
             let accept = match s {
                 Suggestion::WorkstreamStart { .. } => "Start workstream",
                 Suggestion::RuleAdd { .. } => "Add rule",
                 Suggestion::BridgeSetup { .. } => "Open settings",
             };
-            let dismiss = self.ready(Method::ProposalsDismiss, cx);
-            let take = self.ready(Method::SuggestionsAccept, cx);
             return row
-                .child(
-                    ui::button(
-                        SharedString::from(format!("{id}-not-now")),
-                        "Not now",
-                        ButtonKind::Secondary,
-                        main,
-                        Self::state_of(dismiss),
-                        cx,
-                    )
-                    .when(dismiss, |b| {
-                        b.on_click(cx.listener(|_, _, _, cx| cx.emit(Act::Dismiss)))
-                    }),
-                )
+                .child(self.not_now(cx))
                 .child(
                     ui::button(
                         SharedString::from(format!("{id}-accept")),
@@ -824,47 +787,11 @@ impl Card {
             .into_any_element()
     }
 
-    /// ⋯, and its menu while open.
-    fn more(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let id = self.proposal.brief.id.as_str().to_owned();
-        let surface = cx.theme().background;
-        let more = ui::icon_button_sized(
-            SharedString::from(format!("{id}-more")),
-            "ellipsis",
-            IconSize::Large,
-            &self.more_focus,
-            surface,
-            window,
-            cx,
-        )
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.menu = !this.menu;
-            this.defer_open = false;
-            cx.notify();
-        }));
-        let menu = self.menu.then(|| self.more_menu(cx));
-        div()
-            .relative()
-            .debug_selector(move || format!("{id}-more"))
-            .child(more)
-            .children(menu)
-            .into_any_element()
-    }
-
-    /// Opens ⋯ with Defer's choices showing (⇧D).
-    pub fn open_defer(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.proposal.brief.state, ProposalState::Withdrawn { .. }) {
-            return;
-        }
-        self.menu = true;
-        self.defer_open = true;
-        cx.notify();
-    }
-
     /// Even if we come back to this same cached card, an old press or
     /// reply must no longer be able to open a session.
     pub(super) fn end_visit(&mut self) {
         self.visit += 1;
+        self.feedback_saved = false;
         self.menu = false;
         self.defer_open = false;
     }
@@ -918,167 +845,6 @@ impl Card {
                 version: inbox.version(&brief.id),
             },
         )
-    }
-
-    /// Walk me through comes with Ask, Feedback… with its own field.
-    fn more_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme().clone();
-        let subtle = States::current(cx).foreground_subtle.0;
-        let raw = if self.view.raw {
-            "Show preview"
-        } else {
-            "Show raw"
-        };
-        let operate = self.ready(Method::ProposalsDefer, cx);
-        let item = |id: &'static str,
-                    glyph: Option<&'static str>,
-                    words: String,
-                    key: Option<&'static str>| {
-            h_flex()
-                .id(id)
-                .h(px(28.))
-                .px(px(8.))
-                .gap(px(8.))
-                .rounded(px(6.))
-                .items_center()
-                .hover(|s| s.bg(theme.accent))
-                .children(glyph.map(|g| icon(g, 16, theme.muted_foreground)))
-                .child(text(13., 400, theme.popover_foreground, words))
-                .children(key.map(|k| div().ml_auto().pl(px(24.)).child(text(12., 400, subtle, k))))
-        };
-        let sep = || div().h(px(1.)).mx(px(8.)).my(px(4.)).bg(theme.border);
-        let act = |act: Act| {
-            cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, _, cx| {
-                this.menu = false;
-                this.defer_open = false;
-                cx.emit(act.clone());
-                cx.notify();
-            })
-        };
-        let mut menu = v_flex()
-            .id("more-menu")
-            .min_w(px(244.))
-            .p(px(4.))
-            .rounded(px(10.))
-            .bg(theme.popover)
-            .shadow_lg()
-            .border_1()
-            .border_color(theme.border)
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.menu = false;
-                this.defer_open = false;
-                cx.notify();
-            }))
-            .child(
-                item("show-raw", None, raw.to_owned(), None).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.view.raw = !this.view.raw;
-                        this.menu = false;
-                        cx.notify();
-                    },
-                )),
-            );
-        let decided = matches!(self.proposal.brief.what, What::Action(_))
-            && !matches!(
-                self.proposal.brief.state,
-                ProposalState::Pending | ProposalState::Stale { .. }
-            );
-        let investigate = self.investigation(cx.entity_id(), cx);
-        if let Some(target) = investigate {
-            menu = menu.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "investigate-{}-{}-{}",
-                        target.card, target.visit, target.version
-                    )))
-                    .child(
-                        item(
-                            "investigate",
-                            Some("search-code"),
-                            "Investigate further…".to_owned(),
-                            Some("I"),
-                        )
-                        .debug_selector(|| "investigate".into())
-                        .focusable()
-                        .tab_stop(true)
-                        .bg(theme.popover)
-                        .focus_ring(cx)
-                        .on_click(act(Act::Investigate(target))),
-                    ),
-            );
-        }
-        if let Some(ws) = &self.proposal.brief.workstream
-            && !self.editing()
-        {
-            menu = menu.child(
-                item("open-stream", None, "Open workstream".into(), None)
-                    .debug_selector(|| "open-stream".into())
-                    .focusable()
-                    .tab_stop(true)
-                    .bg(theme.popover)
-                    .focus_ring(cx)
-                    .on_click(act(Act::OpenWorkstream(ws.id.clone()))),
-            );
-        }
-        if operate && !decided {
-            menu = menu
-                .child(sep())
-                .child(
-                    item("defer", Some("clock"), "Defer".to_owned(), None)
-                        .when(self.defer_open, |s| s.bg(theme.accent))
-                        .child(div().ml_auto().child(icon("chevron-right", 12, subtle)))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.defer_open = !this.defer_open;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    item("reject", Some("x"), "Reject".to_owned(), Some("R"))
-                        .on_click(act(Act::Reject)),
-                )
-                .child(
-                    item("dismiss", Some("archive"), "Dismiss".to_owned(), Some("X"))
-                        .on_click(act(Act::Dismiss)),
-                )
-                .child(sep())
-                .child(
-                    item(
-                        "not-like-this",
-                        Some("eye-off"),
-                        "Don't bring me things like this".to_owned(),
-                        None,
-                    )
-                    .on_click(act(Act::NotLikeThis)),
-                );
-        }
-        let defer = (self.defer_open && operate && !decided).then(|| {
-            let now = Clock::current(cx);
-            let choices = self.defer_choices(now, &TimeZone::system());
-            v_flex()
-                .id("defer-menu")
-                .absolute()
-                .top(px(if investigate.is_some() { 69. } else { 41. }))
-                .right(px(248.))
-                .min_w(px(220.))
-                .p(px(4.))
-                .rounded(px(10.))
-                .bg(theme.popover)
-                .shadow_lg()
-                .border_1()
-                .border_color(theme.border)
-                .children(choices.into_iter().enumerate().map(|(i, (words, until))| {
-                    let key = (i == 1).then_some("D");
-                    item(DEFER_IDS[i.min(DEFER_IDS.len() - 1)], None, words, key)
-                        .on_click(act(Act::Defer(until)))
-                }))
-        });
-        div()
-            .absolute()
-            .top(px(36.))
-            .right_0()
-            .child(menu)
-            .children(defer)
-            .into_any_element()
     }
 
     fn details(&self, f: &Facts, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1392,6 +1158,8 @@ impl Render for Card {
                 "Unsaved edit. Kept only until this window closes.".to_owned(),
                 failed,
             ))
+        } else if self.feedback_saved {
+            Some(("Feedback saved".to_owned(), theme.muted_foreground))
         } else if starting {
             Some(("Investigating…".to_owned(), theme.muted_foreground))
         } else {
@@ -1399,6 +1167,9 @@ impl Render for Card {
         };
         let refusal = refusal.map(|(words, color)| {
             h_flex()
+                .when(self.feedback_saved, |r| {
+                    r.debug_selector(|| "feedback-saved".into())
+                })
                 .when(full, |r| r.debug_selector(|| "recovery-full".into()))
                 .when(unsaved, |r| r.debug_selector(|| "unsaved-edit".into()))
                 .w_full()

@@ -552,7 +552,7 @@ fn each_action_calls_its_method_with_the_rows_id(cx: &mut TestAppContext) {
     until(cx, &[], |cx| rig.card_ready(cx));
     cx.simulate_keystrokes("d");
     rig.after("proposals.defer", 1, cx);
-    let at = tomorrow_nine(cards().now, &TimeZone::system());
+    let at = crate::inbox::card::tomorrow_nine(cards().now, &TimeZone::system());
     assert_eq!(
         rig.sent("proposals.defer")[0].params,
         json!({"id": id(2), "until": {"on": "time", "at": armageddon_proto::Timestamp::from(at)}})
@@ -560,14 +560,15 @@ fn each_action_calls_its_method_with_the_rows_id(cx: &mut TestAppContext) {
 
     inbox.update(cx, |i, cx| i.select(id(4), cx));
     until(cx, &[], |cx| rig.card_ready(cx));
-    rig.card(cx).update(cx, |_, cx| cx.emit(Act::NotLikeThis));
+    more::click(cx, "prop_01JFP000000000000000000004-more");
+    more::click(cx, "not-like-this");
     rig.after("proposals.feedback", 1, cx);
     assert_eq!(
         rig.sent("proposals.feedback")[0].params,
         json!({"id": id(4), "not_like_this": true})
     );
 
-    inbox.update(cx, |i, cx| i.select(id(7), cx));
+    click_row(7, cx);
     until(cx, &[], |cx| rig.card_ready(cx));
     // A on a suggestion accepts it: its main button.
     cx.simulate_keystrokes("a");
@@ -921,16 +922,8 @@ fn a_stale_card_approves_nothing_but_still_rejects(cx: &mut TestAppContext) {
 #[gpui::test]
 fn until_dana_replies_defers_on_her_reply(cx: &mut TestAppContext) {
     let (rig, cx) = rig(id(1), |_| {}, |_| {}, cx);
-    let card = rig.card(cx);
-    let until = card.read_with(cx, |c, _| {
-        c.defer_choices(cards().now, &TimeZone::UTC)
-            .into_iter()
-            .find(|(label, _)| label == "Until Dana replies")
-            .map(|(_, until)| until)
-    });
-    card.update(cx, |_, cx| {
-        cx.emit(Act::Defer(until.expect("Until Dana replies")))
-    });
+    cx.simulate_keystrokes("shift-d");
+    more::click(cx, "defer-replies");
     rig.after("proposals.defer", 1, cx);
     assert_eq!(
         rig.sent("proposals.defer")[0].params,
@@ -2163,8 +2156,10 @@ mod group;
 #[path = "focus_tests.rs"]
 mod focus;
 
+#[path = "draft_tests.rs"]
+mod drafts;
 #[path = "../palette/tests.rs"]
 mod palette;
 
-#[path = "draft_tests.rs"]
-mod drafts;
+#[path = "menu_tests.rs"]
+mod menu;

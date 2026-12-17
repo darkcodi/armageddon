@@ -3,7 +3,8 @@
 //!
 //! The task connects (on the background executor), lets the client say hello and subscribe,
 //! then pumps: it awaits the connection's channel, drains whatever else is queued, and applies
-//! the batch in one update and one notify. When the connection ends, or none can be made, it
+//! the batch in one update. Views get one notify for state changes and a separate
+//! [`Notification`] for each fresh notice. When the connection ends, or none can be made, it
 //! waits (0.25, 0.5, 1, 2, then 5 s at most) and tries again, for as long as the app runs.
 //! Start, or a hello answered, starts the waits over.
 //!
@@ -23,7 +24,7 @@ use armageddon_proto::local_api::coverage::{CoverageReport, GetCoverage};
 use armageddon_proto::local_api::paths::{self, PathError};
 use armageddon_proto::local_api::proposals::{GetProposal, Proposal};
 use armageddon_proto::local_api::{
-    ApiError, ApiErrorCode, Call, Capability, Method, ProposalBrief, ProposalId, Topic,
+    ApiError, ApiErrorCode, Call, Capability, Method, Notice, ProposalBrief, ProposalId, Topic,
 };
 use armageddon_proto::settings::{SettingsPut, SettingsPutReply};
 use futures::future::Either;
@@ -183,6 +184,17 @@ pub struct Store {
     _supervisor: Option<Task<()>>,
     _starting: Option<Task<()>>,
 }
+
+/// A moment on the live socket. Before acting on delayed work, check that
+/// the store's client still has this connection.
+#[derive(Clone, PartialEq)]
+pub struct Notification {
+    pub connection: u64,
+    pub seq: u64,
+    pub notice: Notice,
+}
+
+impl gpui::EventEmitter<Notification> for Store {}
 
 /// The app's one store.
 pub struct StoreHandle(pub Entity<Store>);
@@ -631,6 +643,32 @@ impl Store {
         cx.notify();
     }
 
+    /// A read batch belongs to one socket. If it ends here (including by
+    /// timeout), its notices must not reach a listener on the next connection.
+    fn batch(&mut self, batch: Vec<Event>, cx: &mut Context<Self>) -> Flow {
+        let now = Clock::current(cx);
+        let mut notices = Vec::new();
+        for event in batch {
+            if self.client.handle_with_notices(event, now, |seq, notice| {
+                notices.push((seq, notice));
+            }) == Flow::Closed
+            {
+                return Flow::Closed;
+            }
+        }
+        let flow = self.client.expire(now);
+        if let Some(connection) = self.client.connection() {
+            for (seq, notice) in notices {
+                cx.emit(Notification {
+                    connection,
+                    seq,
+                    notice,
+                });
+            }
+        }
+        flow
+    }
+
     /// After the client changed: draw, note a start that worked, and keep the cache.
     fn changed(&mut self, cx: &mut Context<Self>) {
         let generation = self.client.generation();
@@ -807,17 +845,7 @@ async fn supervise(
                         Either::Right(_) => Vec::new(),
                     };
                     let Ok(flow) = this.update(cx, |this, cx| {
-                        let now = Clock::current(cx);
-                        let mut flow = Flow::Open;
-                        for event in batch {
-                            flow = this.client.handle(event, now);
-                            if flow == Flow::Closed {
-                                break;
-                            }
-                        }
-                        if flow == Flow::Open {
-                            flow = this.client.expire(now);
-                        }
+                        let flow = this.batch(batch, cx);
                         was_live |= this.client.live();
                         this.changed(cx);
                         flow
@@ -935,6 +963,135 @@ pub(crate) mod tests {
     fn live(store: &Store) -> bool {
         let data = store.client().data();
         store.client().live() && data.bridges.len() == 5 && data.coverage.len() == 8
+    }
+
+    #[gpui::test]
+    async fn fresh_notices_are_events_once_in_order_even_after_reconnecting(
+        cx: &mut TestAppContext,
+    ) {
+        use super::super::conn::Why;
+        use armageddon_proto::local_api::Subscribed;
+        use armageddon_proto::local_api::wire::{Incoming, Lagged, Push, encode_line};
+
+        let dir = tempfile::tempdir().unwrap();
+        cached(dir.path(), now());
+        let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+        let store = open(config(dir.path(), never()), cx);
+        let (send, received) = flume::unbounded();
+        let _listener = cx.update(|cx| {
+            cx.new(|cx: &mut Context<()>| {
+                cx.subscribe(&store, move |_, source, event: &Notification, cx| {
+                    assert_eq!(
+                        source.read(cx).client().connection(),
+                        Some(event.connection)
+                    );
+                    send.send(event.clone()).unwrap();
+                })
+                .detach();
+            })
+        });
+        // The cache can populate the sidebar before either subscription is ready.
+        let ready = |s: &Store| {
+            s.client().has_snapshot(&Topic::Bridges)
+                && s.client().has_snapshot(&Topic::Notifications)
+        };
+        until(&store, cx, ready).await;
+        let connection = store.read_with(cx, |s, _| s.client().connection().unwrap());
+        let subscribed = |r: &&armageddon_proto::local_api::wire::Request| {
+            r.method == "subscribe" && r.params["topic"] == "notifications"
+        };
+        assert!(fake.wait(|calls| calls.iter().filter(subscribed).count() == 1));
+        let pushes: Vec<Push> = fake
+            .goldens()
+            .pushes("notifications")
+            .iter()
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        let mut burst = Vec::new();
+        for push in &pushes {
+            burst.extend(encode_line(push).unwrap());
+            burst.extend(encode_line(push).unwrap());
+        }
+        // Same content at a new sequence is a new event.
+        let mut next = pushes[0].clone();
+        next.seq = pushes.last().unwrap().seq + 1;
+        burst.extend(encode_line(&next).unwrap());
+        // A later line on the same socket lets us check what was emitted,
+        // including a missing event, without waiting for that event itself.
+        let after = &fake.goldens().pushes("bridges")[0];
+        let caught_up = |s: &Store| s.client().seq(&Topic::Bridges) == Some(413);
+        burst.extend(after);
+        fake.send(&burst).unwrap();
+        until(&store, cx, caught_up).await;
+        for push in pushes.iter().chain([&next]) {
+            let event = received.try_recv().unwrap();
+            assert_eq!((event.connection, event.seq), (connection, push.seq));
+            assert_eq!(
+                event.notice,
+                serde_json::from_value::<Notice>(push.data.clone()).unwrap()
+            );
+        }
+
+        // A subscribe left unanswered on the old socket must not rewind or
+        // advance the new one, even if its reply arrives after the new [].
+        fake.silence("subscribe");
+        store.update(cx, |s, cx| {
+            s.batch(
+                vec![Event::Line(Incoming::Lagged(Lagged {
+                    topic: Topic::Notifications,
+                    missed: 1,
+                }))],
+                cx,
+            );
+        });
+        assert!(fake.wait(|calls| calls.iter().filter(subscribed).count() == 2));
+        let old_id = fake.received().iter().filter(subscribed).nth(1).unwrap().id;
+        fake.hang_up();
+        until(&store, cx, |s| s.client().offline()).await;
+        assert!(received.is_empty());
+        fake.speak("subscribe");
+        let empty = |seq| Subscribed {
+            topic: Topic::Notifications,
+            seq,
+            snapshot: json!([]),
+        };
+        let stale = encode_line(&Response::ok(old_id, &empty(100)).unwrap()).unwrap();
+        next.seq = 1;
+        let first = encode_line(&next).unwrap();
+        fake.handle("subscribe", move |request| {
+            (request.params["topic"] == "notifications").then(|| {
+                (
+                    Response::ok(request.id, &empty(0)).unwrap(),
+                    vec![stale.clone(), first.clone()],
+                )
+            })
+        });
+        cx.executor().advance_clock(Duration::from_millis(250));
+        until(&store, cx, ready).await;
+        assert!(fake.wait(|calls| calls.iter().filter(subscribed).count() == 3));
+        fake.send(after).unwrap();
+        until(&store, cx, caught_up).await;
+        let event = received.try_recv().unwrap();
+        assert_ne!(event.connection, connection);
+        assert_eq!(event.seq, 1);
+        assert_eq!(
+            event.notice,
+            serde_json::from_value::<Notice>(next.data.clone()).unwrap()
+        );
+
+        // Force EOF into the very same batch, independent of thread scheduling.
+        next.seq = 2;
+        store.update(cx, |s, cx| {
+            assert_eq!(
+                s.batch(
+                    vec![Event::Line(Incoming::Push(next)), Event::Closed(Why::Eof)],
+                    cx
+                ),
+                Flow::Closed
+            );
+        });
+        cx.run_until_parked();
+        assert!(received.is_empty());
     }
 
     /// The API examples' bridges and coverage in the cache at `dir`, true at `at`.

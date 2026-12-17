@@ -27,7 +27,7 @@ use armageddon_proto::local_api::wire::{
 use armageddon_proto::local_api::workstreams::WorkstreamList;
 use armageddon_proto::local_api::{
     Bridge, BridgesChange, Call, Capability, ClientHello, ClientKind, CoverageChange,
-    DecideRefused, HelloResult, Method, ProposalBrief, PushData, ScopeSummary, Snapshot,
+    DecideRefused, HelloResult, Method, Notice, ProposalBrief, PushData, ScopeSummary, Snapshot,
     Subscribed, Topic, WorkstreamsChange,
 };
 use futures::channel::oneshot;
@@ -177,6 +177,9 @@ pub struct Client {
     /// A connection was tried, and failed or ended.
     tried: bool,
     watched: HashMap<Topic, Watch>,
+    /// The notices hub survives lag and resubscription. An older snapshot on
+    /// this connection must never make a moment deliverable twice.
+    notices_through: u64,
     data: Data,
     pub(crate) activity: crate::activity::data::Feed,
     pub(crate) sessions: crate::agents::data::Sessions,
@@ -205,12 +208,13 @@ impl Client {
     pub fn with_clock(version: impl Into<String>, clock: Monotonic) -> Self {
         // Always watched: the bridges, for the sidebar's health line and Settings' nav, and
         // every scope's coverage, both of which the cache keeps; the Inbox and the
-        // workstreams, for the main window.
+        // workstreams, for the main window, and notices even with no page open.
         let watched = [
             Topic::Bridges,
             Topic::Coverage,
             Topic::Inbox,
             Topic::Workstreams,
+            Topic::Notifications,
         ]
         .into_iter()
         .map(|topic| {
@@ -237,6 +241,7 @@ impl Client {
             updated: None,
             tried: false,
             watched,
+            notices_through: 0,
             data: Data::default(),
             activity: Default::default(),
             sessions: Default::default(),
@@ -366,15 +371,26 @@ impl Client {
         }
     }
 
-    /// Applies one event from the connection, at `now`.
+    /// Applies one event to client state, ignoring transient notices.
     pub fn handle(&mut self, event: Event, now: Timestamp) -> Flow {
+        self.handle_with_notices(event, now, |_, _| {})
+    }
+
+    /// Deliver a fresh notice directly to the current batch. No later call
+    /// can retrieve it from the client, even before the next push.
+    pub(super) fn handle_with_notices(
+        &mut self,
+        event: Event,
+        now: Timestamp,
+        notice: impl FnOnce(u64, Notice),
+    ) -> Flow {
         if self.conn.is_none() {
             return Flow::Closed;
         }
         match event {
             Event::Line(Incoming::Reply(response)) => self.reply(response, now),
             Event::Line(Incoming::Push(push)) => {
-                self.push(push);
+                self.push(push, notice);
                 Flow::Open
             }
             Event::Line(Incoming::Lagged(Lagged { topic, .. })) => {
@@ -404,6 +420,7 @@ impl Client {
     fn close_quietly(&mut self) {
         self.conn = None;
         self.hello = None;
+        self.notices_through = 0;
         // Every waiting caller gets `Disconnected` as its sender goes.
         self.pending.clear();
         self.asked.clear();
@@ -581,6 +598,11 @@ impl Client {
 
     /// The topic's seq is lost: throw it away and take a fresh snapshot.
     fn resubscribe(&mut self, topic: &Topic) {
+        // A gap may be followed by lagged from the same subscription. Don't
+        // replace a pending subscribe or interrupt a refusal's backoff.
+        if topic == &Topic::Notifications && !self.has_snapshot(topic) {
+            return;
+        }
         if self.watched.contains_key(topic) && self.live() {
             self.subscribe(topic.clone());
             // Decision controls must go read-only during the gap itself.
@@ -644,7 +666,19 @@ impl Client {
         if !self.watched.contains_key(&topic) {
             return;
         }
-        let subscribed: Subscribed = match response.result::<Subscribe>() {
+        let result = response.result::<Subscribe>().and_then(|subscribed| {
+            if (topic == Topic::Notifications || subscribed.topic == Topic::Notifications)
+                && (subscribed.topic != topic
+                    || !subscribed.snapshot.as_array().is_some_and(Vec::is_empty))
+            {
+                return Err(ApiError::new(
+                    ApiErrorCode::Internal,
+                    "unexpected topic snapshot",
+                ));
+            }
+            Ok(subscribed)
+        });
+        let subscribed: Subscribed = match result {
             Ok(subscribed) => subscribed,
             Err(e) => {
                 super::log(format_args!("couldn't subscribe to {topic}: {}", e.code));
@@ -674,6 +708,7 @@ impl Client {
                 return;
             }
         };
+        let mut seq = subscribed.seq;
         match snapshot {
             Snapshot::Agents(list) => self.sessions.list_snapshot(Some(*list)),
             Snapshot::Agent(id, session) if id == session.head.id => {
@@ -691,20 +726,28 @@ impl Client {
             }
             Snapshot::Workstreams(list) => self.data.workstreams = Some(list),
             Snapshot::Activity(page) => self.activity.snapshot(page),
-            Snapshot::Notifications(_) | Snapshot::Briefings(_) => {}
+            Snapshot::Notifications(_) => {
+                self.notices_through = self.notices_through.max(seq);
+                seq = self.notices_through;
+            }
+            Snapshot::Briefings(_) => {}
         }
         if let Some(watch) = self.watched.get_mut(&topic) {
-            watch.seq = Some(subscribed.seq);
+            watch.seq = Some(seq);
         }
         self.generation += 1;
     }
 
-    fn push(&mut self, push: Push) {
+    fn push(&mut self, push: Push, notice: impl FnOnce(u64, Notice)) {
         let Some(watch) = self.watched.get_mut(&push.topic) else {
             return;
         };
+        if push.topic == Topic::Notifications {
+            // Even a skipped notice is in the past when we resubscribe.
+            self.notices_through = self.notices_through.max(push.seq);
+        }
         let Some(seq) = watch.seq else {
-            // Before its snapshot: the snapshot will hold it.
+            // Before its snapshot: the snapshot covers it.
             return;
         };
         if push.seq <= seq {
@@ -725,6 +768,10 @@ impl Client {
             return self.resubscribe(&push.topic);
         };
         watch.seq = Some(push.seq);
+        if let PushData::Notifications(n) = data {
+            notice(push.seq, *n);
+            return;
+        }
         if apply(&mut self.data, &mut self.sessions, &mut self.activity, data) {
             self.resubscribe(&push.topic);
         }
@@ -1073,6 +1120,105 @@ mod tests {
             .iter()
             .filter(|r| r.method == "subscribe" && r.params["topic"] == topic)
             .count()
+    }
+
+    fn lagged() -> Event {
+        Event::Line(Incoming::Lagged(Lagged {
+            topic: Topic::Notifications,
+            missed: 1,
+        }))
+    }
+
+    #[test]
+    fn notices_skip_gaps_and_coalesce_lagged_even_with_an_older_snapshot() {
+        use super::super::cache;
+        let mut rig = Rig::new();
+        let topic = Topic::Notifications;
+        let first: Push =
+            serde_json::from_slice(&rig.fake.goldens().pushes("notifications")[0]).unwrap();
+        let push = |seq| {
+            Event::Line(Incoming::Push(Push {
+                seq,
+                ..first.clone()
+            }))
+        };
+        let sent = rig.client.sent(Method::Subscribe);
+        let mut seen = Vec::new();
+        let mut accept = |client: &mut Client, event| {
+            assert_eq!(
+                client.handle_with_notices(event, now(), |n, _| seen.push(n)),
+                Flow::Open
+            );
+        };
+        assert_eq!(rig.seq(&topic), None);
+        accept(&mut rig.client, push(61));
+        assert!(rig.settled());
+        assert_eq!(rig.seq(&topic), Some(61));
+        let cached = cache::encode(rig.client.data(), now()).unwrap();
+        // Only 62 arrives intact. While a replacement is pending, a burst
+        // from the old subscription must neither show nor subscribe again.
+        for e in [
+            push(61),
+            push(62),
+            push(62),
+            push(64),
+            lagged(),
+            push(65),
+            lagged(),
+        ] {
+            accept(&mut rig.client, e);
+        }
+        assert_eq!(rig.seq(&topic), None);
+        assert_eq!(rig.client.sent(Method::Subscribe), sent + 1);
+        assert!(rig.settled());
+        // The fake returns its original [] at 61. Nothing through 65 can replay.
+        for n in 62..=66 {
+            accept(&mut rig.client, push(n));
+        }
+        accept(&mut rig.client, lagged());
+        accept(&mut rig.client, lagged());
+        assert!(rig.settled());
+        assert_eq!(rig.client.sent(Method::Subscribe), sent + 2);
+        accept(
+            &mut rig.client,
+            Event::Line(Incoming::Push(Push {
+                seq: 67,
+                data: json!({}),
+                ..first.clone()
+            })),
+        );
+        assert!(rig.settled());
+        accept(&mut rig.client, push(67));
+        accept(&mut rig.client, push(68));
+        assert_eq!(rig.seq(&topic), Some(68));
+        assert_eq!(seen, [62, 66, 68]);
+        assert_eq!(subscribes(&rig.fake, "notifications"), 4);
+        assert_eq!(cache::encode(rig.client.data(), now()).unwrap(), cached);
+    }
+
+    #[test]
+    fn a_nonempty_notice_snapshot_is_refused_and_lag_cannot_skip_backoff() {
+        let mut rig = Rig::with(|fake| {
+            let push: Push =
+                serde_json::from_slice(&fake.goldens().pushes("notifications")[0]).unwrap();
+            fake.handle("subscribe", move |request| {
+                (request.params["topic"] == "notifications").then(|| {
+                    let snapshot = Subscribed {
+                        topic: Topic::Notifications,
+                        seq: 61,
+                        snapshot: json!([push.data]),
+                    };
+                    (Response::ok(request.id, &snapshot).unwrap(), vec![])
+                })
+            });
+        });
+        let topic = Topic::Notifications;
+        assert!(rig.pump_until(|c| c.refused(&topic).is_some() || c.has_snapshot(&topic)));
+        assert!(rig.client.refused(&topic).is_some());
+        let sent = rig.client.sent(Method::Subscribe);
+        rig.client.handle(lagged(), now());
+        assert_eq!(rig.client.sent(Method::Subscribe), sent);
+        assert_eq!(rig.seq(&topic), None);
     }
 
     #[test]

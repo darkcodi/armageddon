@@ -588,15 +588,30 @@ fn apply(
     (what, out)
 }
 
+/// Each input starts on its own connection, with the exact keys and in-flight
+/// calls we checked for this state. Copying the database keeps real commits
+/// and rollbacks in the executor without migrating and populating it 408 times.
+fn copy_setup(source: &Store) -> Store {
+    use rusqlite::backup::{Backup, StepResult};
+
+    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    {
+        let backup = Backup::new(source.connection(), &mut conn).unwrap();
+        assert!(matches!(backup.step(-1).unwrap(), StepResult::Done));
+    }
+    Store::init(conn).unwrap()
+}
+
 #[test]
 fn every_state_against_every_input() {
     for setup in SETUPS {
-        let (store, _, key, _) = set_up(setup);
-        assert_eq!(state(&store, &key), starts(setup), "{setup:?} sets up");
+        let (seed, id, key, now) = set_up(setup);
+        assert_eq!(state(&seed, &key), starts(setup), "{setup:?} sets up");
+        let before = dump(&seed);
         for input in INPUTS {
             let case = format!("{setup:?} × {input:?}");
-            let (mut store, id, key, now) = set_up(setup);
-            let before = dump(&store);
+            let mut store = copy_setup(&seed);
+            assert_eq!(dump(&store), before, "{case} starts on a fresh copy");
             let (out, executed) = apply(&mut store, &id, &key, input, now);
             let (state_after, calls) = expect(setup, input);
             assert_eq!(state(&store, &key), state_after, "{case}: {executed:?}");

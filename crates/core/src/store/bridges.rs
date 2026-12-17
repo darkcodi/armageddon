@@ -270,6 +270,7 @@ impl Store {
         Ok(changed == 1)
     }
 
+    /// Permanently marks its action proposals, including decided cards and sends in flight.
     /// Deletes the bridge's registration, its hello, its scopes, and its autonomy levels and
     /// overrides, so a bridge added again under the id starts at *Ask*. Its events and scan
     /// reports stay; with no declared scopes, its coverage is archived. Each of its proposals
@@ -299,7 +300,8 @@ impl Store {
 
     /// What [`Store::forget_bridge`] withdraws and ends, for each bridge that has proposals but
     /// no registration any more: one removed before its proposals were withdrawn with it. Run
-    /// at start; a second run finds nothing to do.
+    /// at start. Also withdraws old waiting cards identified at upgrade, even if
+    /// their bridge id is registered again. A second run finds nothing to do.
     pub fn withdraw_orphans(&mut self, now: jiff::Timestamp) -> Result<Executed, StoreError> {
         let tx = self
             .conn
@@ -308,6 +310,7 @@ impl Store {
         for id in super::proposals::orphans(&tx)? {
             forget_what_waits(&tx, &id, now, &mut out)?;
         }
+        super::proposals::withdraw_marked(&tx, now, &mut out)?;
         tx.commit()?;
         Ok(out)
     }

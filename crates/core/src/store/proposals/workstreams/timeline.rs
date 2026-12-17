@@ -299,7 +299,7 @@ impl Stream {
             while let Some(row) = rows.next()? {
                 let proposal = read_row(row)?;
                 let key = Key {
-                    at: row.get(13)?,
+                    at: row.get("state_at")?,
                     rank: ACTION,
                     id: proposal.seq,
                 };

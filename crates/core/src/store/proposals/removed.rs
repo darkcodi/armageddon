@@ -31,15 +31,19 @@ pub(in crate::store) fn forget(
         "UPDATE actions SET orphaned_at = ?2 WHERE bridge_id = ?1 AND orphaned_at IS NULL",
     )?
     .execute(params![bridge.as_str(), ns(Timestamp::from(now))?])?;
+    // Only this registration's cards. A late answer on an older registration
+    // stays as it is when its replacement is removed.
     let ids: Vec<String> = conn
         .prepare_cached(
             "SELECT id FROM proposals
-             WHERE bridge_id = ?1 AND state_name IN ('pending', 'stale', 'deferred', 'hidden',
+             WHERE bridge_id = ?1 AND orphaned = 0 AND state_name IN ('pending', 'stale', 'deferred', 'hidden',
                'counting_down', 'failed', 'not_sent', 'expired', 'sending')
              ORDER BY seq",
         )?
         .query_map([bridge.as_str()], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
+    conn.prepare_cached("UPDATE proposals SET orphaned = 1 WHERE bridge_id = ?1 AND orphaned = 0")?
+        .execute([bridge.as_str()])?;
     for id in ids {
         let id: ProposalId = checked("proposal id", id)?;
         withdraw(conn, &id, now, out)?;
@@ -49,6 +53,27 @@ pub(in crate::store) fn forget(
             &format!("DELETE FROM {table} WHERE bridge_id = ?1"),
             [bridge.as_str()],
         )?;
+    }
+    Ok(())
+}
+
+/// An upgrade can identify old cards even when the bridge id has since been
+/// registered again. Withdraw just those cards, leaving the new registration
+/// and all settled outcomes alone.
+pub(in crate::store) fn withdraw_marked(
+    conn: &Connection,
+    now: jiff::Timestamp,
+    out: &mut Executed,
+) -> Result<(), StoreError> {
+    let ids = conn
+        .prepare_cached(
+            "SELECT id FROM proposals WHERE orphaned = 1 AND state_name IN
+        ('pending', 'stale', 'deferred', 'hidden', 'counting_down', 'sending') ORDER BY seq",
+        )?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for id in ids {
+        withdraw(conn, &checked("proposal id", id)?, now, out)?;
     }
     Ok(())
 }

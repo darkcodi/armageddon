@@ -31,7 +31,7 @@ pub(super) const BY_AGENT_KEY: &str = "SELECT proposal_id FROM revisions WHERE a
 /// The session's open card for an action: its kind and target on its bridge.
 pub(super) const OPEN_OF: &str = "SELECT id FROM proposals
      WHERE agent_session = ?1 AND kind = ?2 AND target IS ?3 AND bridge_id = ?4
-       AND state_name IN {OPEN}
+       AND orphaned = 0 AND state_name IN {OPEN}
      ORDER BY seq DESC LIMIT 1";
 
 pub(super) const SESSION: &str = "SELECT seq, role, workstream_id, proposes_bridge, ended_at

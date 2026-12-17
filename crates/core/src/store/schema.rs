@@ -4,7 +4,7 @@
 
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
 pub const MIGRATIONS: &[&str] = &[
-    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16,
+    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -1172,4 +1172,39 @@ BEGIN SELECT RAISE(ABORT, 'a request keeps its session and key'); END;
 CREATE TRIGGER requests_agent_end BEFORE UPDATE OF agent_ended_at, agent_error ON requests
 WHEN OLD.agent_ended_at IS NOT NULL
 BEGIN SELECT RAISE(ABORT, 'a request keeps its first resolution'); END;
+"#;
+
+/// V17. A card belongs to the registration it was made for, before any attempt and
+/// across every retry. Removal sets the mark once, regardless of the clock.
+///
+/// V16 kept only the current registration and the actions' marks. At upgrade an
+/// orphaned action on any revision is conclusive. Otherwise require the card to
+/// be strictly newer than the registration. A tie can retire a genuine card. A
+/// replacement backdated by clock rollback to before an unattempted card cannot
+/// be distinguished from its original registration.
+const V17: &str = r#"
+ALTER TABLE proposals ADD COLUMN orphaned INTEGER NOT NULL DEFAULT 0
+  CHECK (orphaned = 0 OR (orphaned = 1 AND bridge_id IS NOT NULL));
+UPDATE proposals SET orphaned = 1
+ WHERE bridge_id IS NOT NULL AND (
+   NOT EXISTS (SELECT 1 FROM bridges b WHERE b.bridge_id = proposals.bridge_id
+               AND b.removing = 0 AND b.created_at < proposals.created_at)
+   OR EXISTS (SELECT 1 FROM actions a WHERE a.proposal_id = proposals.id
+              AND a.orphaned_at IS NOT NULL));
+UPDATE actions SET orphaned_at = CAST(unixepoch('now', 'subsec') * 1000000000 AS INTEGER)
+ WHERE orphaned_at IS NULL AND proposal_id IN (SELECT id FROM proposals WHERE orphaned = 1);
+
+CREATE INDEX proposals_by_registration ON proposals (bridge_id, orphaned);
+CREATE INDEX proposals_orphaned_waiting ON proposals (seq)
+  WHERE orphaned = 1 AND state_name IN
+    ('pending', 'stale', 'deferred', 'hidden', 'counting_down', 'sending');
+CREATE TRIGGER proposals_orphaned_once BEFORE UPDATE OF orphaned ON proposals
+WHEN OLD.orphaned = 1 AND NEW.orphaned IS NOT 1
+BEGIN SELECT RAISE(ABORT, 'a proposal stays with its original registration'); END;
+CREATE TRIGGER approvals_require_registration BEFORE INSERT ON approvals
+WHEN (SELECT orphaned FROM proposals WHERE id = NEW.proposal_id) = 1
+BEGIN SELECT RAISE(ABORT, 'an orphaned proposal cannot be approved'); END;
+CREATE TRIGGER actions_require_registration BEFORE INSERT ON actions
+WHEN (SELECT orphaned FROM proposals WHERE id = NEW.proposal_id) = 1
+BEGIN SELECT RAISE(ABORT, 'an orphaned proposal cannot be sent'); END;
 "#;

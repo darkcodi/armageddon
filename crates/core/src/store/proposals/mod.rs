@@ -56,7 +56,7 @@ mod workstreams;
 
 pub use agent::AgentProposed;
 pub(crate) use agent::OPEN;
-pub(in crate::store) use removed::{forget as forget_actions, orphans};
+pub(in crate::store) use removed::{forget as forget_actions, orphans, withdraw_marked};
 pub(in crate::store) use suggest::needs_settings;
 pub(in crate::store) use workstreams::Arrived;
 pub use workstreams::{WATCH_GRACE, WATCH_LIFE};
@@ -221,6 +221,7 @@ struct Row {
     why_now: Option<String>,
     what: Kind,
     state: ProposalState,
+    orphaned: bool,
 }
 
 impl Row {
@@ -241,7 +242,7 @@ impl Row {
 }
 
 const ROW_COLUMNS: &str = "seq, id, workstream_id, created_at, about, place, cause, why_now, \
-                           bridge_id, kind, suggestion, revision, state";
+                           bridge_id, kind, suggestion, revision, state, orphaned";
 
 fn decode<T>(what: &'static str, text: Option<String>) -> Result<Option<T>, StoreError>
 where
@@ -289,6 +290,7 @@ fn read_row(row: &rusqlite::Row<'_>) -> Result<Row, StoreError> {
         why_now: row.get(7)?,
         what,
         state: serde_json::from_str(&state).map_err(|e| StoreError::decode("state", e))?,
+        orphaned: row.get(13)?,
     })
 }
 

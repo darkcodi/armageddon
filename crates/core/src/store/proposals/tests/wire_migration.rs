@@ -4,7 +4,22 @@ use crate::store::NewRequest;
 use crate::store::schema::MIGRATIONS;
 use rusqlite::Connection;
 
-pub(super) const UNDO_V16: &str = "
+macro_rules! undo_v17 {
+    () => {
+        "
+    DROP TRIGGER actions_require_registration;
+    DROP TRIGGER approvals_require_registration;
+    DROP TRIGGER proposals_orphaned_once;
+    DROP INDEX proposals_orphaned_waiting;
+    DROP INDEX proposals_by_registration;
+    ALTER TABLE proposals DROP COLUMN orphaned;
+    PRAGMA user_version = 16;"
+    };
+}
+pub(super) const UNDO_V17: &str = undo_v17!();
+pub(super) const UNDO_V16: &str = concat!(
+    undo_v17!(),
+    "
     DROP TRIGGER requests_agent_end;
     DROP TRIGGER requests_agent_binding;
     DROP INDEX requests_agent_calls;
@@ -17,7 +32,8 @@ pub(super) const UNDO_V16: &str = "
     DROP TRIGGER agent_settings_on_removal;
     DROP TABLE agent_investigator_ask;
     DROP TABLE agent_settings;
-    PRAGMA user_version = 15;";
+    PRAGMA user_version = 15;"
+);
 
 #[test]
 fn a_v15_database_keeps_every_row_and_gives_no_request_an_agent() {

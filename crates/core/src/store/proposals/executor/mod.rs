@@ -279,7 +279,8 @@ struct Action {
 const ACTION_COLUMNS: &str = "a.idempotency_key, a.proposal_id, a.bridge_id, a.revision, a.state, \
      a.call, a.calling, a.wake_at, a.wake_for, a.misses, a.heard_at, a.outcome, a.outcomes, \
      a.unknown_by, a.settled_at, a.finding, a.answered, a.answered_at, a.asks, a.last_ask_at, \
-     p.by, p.at, p.deadline, a.acked_at, a.orphaned_at IS NOT NULL";
+     p.by, p.at, p.deadline, a.acked_at, a.orphaned_at IS NOT NULL OR NOT EXISTS \
+     (SELECT 1 FROM bridges b WHERE b.bridge_id = a.bridge_id AND b.removing = 0)";
 
 fn checked<T>(what: &'static str, text: &str) -> Result<T, StoreError>
 where

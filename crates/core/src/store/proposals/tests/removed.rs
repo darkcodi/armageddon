@@ -418,3 +418,91 @@ fn approving_on_a_bridge_being_removed_is_refused_and_writes_nothing() {
         .approve(&approve_params(&store, &two), t("11:24"))
         .unwrap();
 }
+
+fn replace_slack(store: &mut Store, created: &str) {
+    let slack = bridge("slack");
+    let mut registration = store
+        .bridges()
+        .unwrap()
+        .into_iter()
+        .find(|b| b.id == slack)
+        .unwrap();
+    store.forget_bridge(&slack, t("11:34")).unwrap();
+    registration.created_at = t(created).into();
+    store.insert_bridge(&registration).unwrap();
+    store
+        .set_hello(&slack, &hello("slack", world_kinds("slack")), t(created))
+        .unwrap();
+}
+
+#[test]
+fn a_dismissed_unattempted_card_stays_with_its_registration() {
+    use armageddon_proto::local_api::proposals::{DismissProposal, RestoreProposal};
+    for created in ["11:18", "08:00", "11:40"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("removed.db");
+        let mut store = Store::open(&path).unwrap();
+        populate(&mut store);
+        let id = reply(&mut store, "put-away");
+        store
+            .dismiss(&DismissProposal { id: id.clone() }, t("11:30"))
+            .unwrap();
+        replace_slack(&mut store, created);
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(
+            store.withdraw_orphans(t("11:41")).unwrap(),
+            Executed::default()
+        );
+        let before = dump(&store);
+        let restored = store.restore(&RestoreProposal { id: id.clone() }, t("11:42"));
+        let attempted = store.approve(&approve_params(&store, &id), t("11:43"));
+        assert_eq!(refused(attempted).code, ApiErrorCode::Conflict);
+        assert_eq!(refused(restored).code, ApiErrorCode::Conflict);
+        assert_eq!(dump(&store), before);
+        assert_eq!(count(&store, "actions"), 0);
+        sending(&mut store, "fresh", t("11:44"));
+    }
+}
+
+#[test]
+fn a_late_failure_cannot_be_retried_on_the_replacement() {
+    let mut store = world();
+    let (id, key, _) = sending(&mut store, "sending", t("11:20"));
+    replace_slack(&mut store, "08:00");
+    let outcome = super::results::outcome(&key, armageddon_proto::ActionStatus::Failed, t("11:21"));
+    let (_, out) = store
+        .outcome_pushed(&bridge("slack"), outcome, t("11:40"))
+        .unwrap();
+    assert!(called(&out).is_empty());
+    let failure = state(&store, &id);
+    assert!(matches!(failure, ProposalState::Failed { .. }));
+    let new = reply(&mut store, "fresh");
+    let fresh = approve_params(&store, &new);
+    let old = approve_params(&store, &id);
+    let edit = edit_params(&store, &id, get(&store, &id).action.unwrap().payload);
+    let before = dump(&store);
+    assert_eq!(
+        refused(store.approve(&old, t("11:42"))).code,
+        ApiErrorCode::Conflict
+    );
+    assert_eq!(
+        refused(store.edit_and_approve(&edit, &Accept, t("11:42"))).code,
+        ApiErrorCode::Conflict
+    );
+    assert_eq!(
+        refused(store.approve_group(
+            &ApproveGroup {
+                items: vec![fresh.clone(), old]
+            },
+            t("11:42")
+        ))
+        .code,
+        ApiErrorCode::Conflict
+    );
+    assert_eq!(dump(&store), before);
+    assert_eq!(count(&store, "actions"), 1);
+    assert_eq!(store.action_state(&key).unwrap(), Some(failure));
+    let done = store.approve(&fresh, t("11:43")).unwrap();
+    assert!(matches!(&done.effects[..], [Effect::Post { key: next, .. }] if *next != key));
+}

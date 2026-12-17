@@ -189,7 +189,7 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let row = load_or_not_found(&tx, &params.id)?;
-        if !RESTORABLE.contains(&row.state.name()) {
+        if row.orphaned || !RESTORABLE.contains(&row.state.name()) {
             return Err(conflict(vec![row.conflict()]));
         }
         if let Kind::Action { bridge, .. } = &row.what

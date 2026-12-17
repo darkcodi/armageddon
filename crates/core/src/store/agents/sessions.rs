@@ -382,7 +382,7 @@ pub(super) const DRAFTER: &str =
 pub(super) const DONE_DRAFTER: &str = "SELECT s.id FROM agent_sessions s
      WHERE s.thread = ?1 AND s.state_name = 'done'
        AND EXISTS (SELECT 1 FROM proposals p
-                   WHERE p.agent_session = s.seq AND p.state_name IN {OPEN})
+                   WHERE p.agent_session = s.seq AND p.orphaned = 0 AND p.state_name IN {OPEN})
      ORDER BY s.ended_at DESC, s.seq DESC LIMIT 1";
 
 pub(super) const CURRENT: &str =

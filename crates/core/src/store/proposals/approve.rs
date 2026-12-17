@@ -47,7 +47,7 @@ fn approvable(
     else {
         return Ok(Err(Refusal::Suggestion));
     };
-    if !APPROVABLE.contains(&row.state.name()) || revision != *n {
+    if row.orphaned || !APPROVABLE.contains(&row.state.name()) || revision != *n {
         return Ok(Err(Refusal::Conflict));
     }
     let stored = super::revision(conn, &row.id, *n)?;
@@ -278,7 +278,7 @@ impl Store {
         else {
             return Err(suggestion_refused("id"));
         };
-        if !APPROVABLE.contains(&row.state.name()) || params.base_revision != *n {
+        if row.orphaned || !APPROVABLE.contains(&row.state.name()) || params.base_revision != *n {
             return Err(conflict(vec![row.conflict()]));
         }
         check_preview_fields(kind, &params.payload).map_err(|p| invalid_all(vec![p]))?;

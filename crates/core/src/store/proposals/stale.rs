@@ -65,11 +65,14 @@ pub(super) fn changed(conn: &Connection, row: &Row) -> Result<Option<ProposalSta
 /// A change to the target never erases evidence of what happened on this revision.
 pub(super) fn back(conn: &Connection, row: &Row) -> Result<(ProposalState, bool), StoreError> {
     if let Kind::Action { revision, .. } = &row.what
-        && let Some(last) = super::executor::last_card(conn, &row.id, *revision)?
+        && let Some((state, orphaned)) = super::executor::last_card(conn, &row.id, *revision)?
     {
-        return Ok(last);
+        return Ok((state, row.orphaned || orphaned));
     }
-    Ok((changed(conn, row)?.unwrap_or(ProposalState::Pending), false))
+    Ok((
+        changed(conn, row)?.unwrap_or(ProposalState::Pending),
+        row.orphaned,
+    ))
 }
 
 /// An event `bridge` brought, stored as `rowid`: a new revision of it, or its tombstone, stales

@@ -188,9 +188,18 @@ pub(super) fn due(
         if approval.idempotency_key != key {
             return Err(StoreError::decode("countdown", "another approval's").into());
         }
-        let Kind::Action { kind, .. } = &row.what else {
+        let Kind::Action { bridge, kind, .. } = &row.what else {
             return Err(StoreError::decode("countdown", "a suggestion").into());
         };
+        if row.orphaned
+            || !conn
+                .prepare_cached("SELECT 1 FROM bridges WHERE bridge_id = ?1 AND removing = 0")?
+                .exists([bridge.as_str()])?
+        {
+            let gone = ProposalState::Withdrawn { at: now.into() };
+            withdraw(conn, &id, &key, &gone, now, out)?;
+            continue;
+        }
         let approved = revision(conn, &id, approval.revision)?;
         if check_preview_fields(kind, &approved.payload).is_err() {
             withdraw(conn, &id, &key, &ProposalState::Pending, now, out)?;

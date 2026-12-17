@@ -18,6 +18,8 @@ use armageddon_proto::local_api::ids::{AskId, WorkstreamId};
 use armageddon_proto::local_api::proposals::AgentRole;
 use armageddon_proto::time::Timestamp;
 
+use serde::{Deserialize, Serialize};
+
 use crate::mcp::{Proposes, RunRef};
 use crate::model::{Role, SessionId};
 use crate::prompt::Nonce;
@@ -29,7 +31,8 @@ use armageddon_proto::vocab::RequestKind;
 pub use armageddon_proto::local_api::ids::SessionId as HostSessionId;
 
 /// How a session's turn ends when it went well.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Ends {
     /// A playbook's run: done once its turn ends.
     Done,
@@ -38,7 +41,7 @@ pub enum Ends {
 }
 
 /// What a session is started with. Every run of it is made from this again.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionSetup {
     pub role: Role,
     /// Its folder, which the daemon made.
@@ -64,20 +67,40 @@ pub struct SessionSetup {
 }
 
 /// A thread: its bridge and its subject.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ThreadKey {
     pub bridge: BridgeId,
     pub subject: Ref,
 }
 
 /// A message to send as a run's turn.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Turn {
+    #[serde(with = "stored_text")]
     pub text: String,
     pub kind: TurnKind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A turn may itself contain JSON. Escaping a 4 MiB string of backslashes a second time
+/// would fill core's 8 MiB before we wrote the rest of the record. Only the stored copy is
+/// base64. The runtime and transcript see the original text.
+mod stored_text {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(text: &str, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&STANDARD.encode(text))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+        let text = String::deserialize(d)?;
+        let bytes = STANDARD.decode(text).map_err(D::Error::custom)?;
+        String::from_utf8(bytes).map_err(D::Error::custom)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TurnKind {
     /// The first turn a playbook wrote.
     First,
@@ -127,7 +150,7 @@ pub const QUESTION_ANSWERED: &str = "The person answered your question.";
 /// A `bridge_request`'s answer, as the session's turn.
 pub const BRIDGE_ANSWERED: &str = "The answer to your bridge request came.";
 
-/// A `bridge_request` answer too large to keep while the session waits for you.
+/// A `bridge_request` answer too large to keep.
 pub const ANSWER_TOO_LARGE: &str = "The answer to your bridge request was too large to keep. \
                                     Ask for less if you still need it.";
 
@@ -154,6 +177,16 @@ pub const MAX_BRIDGE_WAITS: usize = 8;
 
 /// The most of one `bridge_request` answer kept in a held turn, as JSON, in bytes.
 pub const MAX_HELD_ANSWER_BYTES: usize = 512 * 1024;
+
+/// Core's host JSON limit. The daemon checks the two agree at compile time.
+pub const MAX_HOST_BYTES: usize = 8 * 1024 * 1024;
+
+/// A bridge answer given at rest, as JSON: SPEC's most for a request's result (§18). Past it,
+/// [`ANSWER_TOO_LARGE`].
+pub const MAX_BRIDGE_ANSWER_BYTES: usize = 4 * 1024 * 1024;
+/// The turn that carries one, escaped and framed: past it, [`ANSWER_TOO_LARGE`] too. Well
+/// within the record's bound in the daemon's store (core's 8 MiB).
+pub const MAX_BRIDGE_TURN_BYTES: usize = MAX_BRIDGE_ANSWER_BYTES + 64 * 1024;
 
 /// The most a session's held turn ([`SessionRecord::queued_turn`]) grows to, in bytes: well
 /// under the store's bound on the host's record.
@@ -222,7 +255,7 @@ impl Turn {
 /// The question a session waits on: a copy of what its ask's row holds, written with the
 /// state that names it and cleared in the write that ends it. A record names one only while
 /// NeedsYou (the store's write path makes sure: [`SessionRecord::sealed`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WaitingQuestion {
     pub id: AskId,
     /// Its ask's key: the same `ask_user` call again is this question.
@@ -243,7 +276,7 @@ impl WaitingQuestion {
 
 /// A `bridge_request` the session asked and waits on while Idle: the daemon delivers its
 /// answer as the session's next turn.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BridgeWait {
     /// The request's key: asking again with it is never a second request.
     pub key: String,
@@ -252,7 +285,7 @@ pub struct BridgeWait {
 }
 
 /// A session as the store keeps it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionRecord {
     pub id: HostSessionId,
     /// Claude Code's id for the conversation: every run of the session resumes it.
@@ -309,7 +342,7 @@ impl SessionRecord {
 }
 
 /// A tool call under way: its transcript row.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenTool {
     pub n: u64,
     pub call: ToolCall,

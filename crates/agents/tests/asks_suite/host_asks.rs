@@ -3,10 +3,7 @@
 //! store holds, whatever the store refuses on the way.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod asks_world;
-mod common;
-
-use asks_world::*;
+use super::world::*;
 
 fn names(state: &SessionState) -> Option<AskId> {
     match state {
@@ -110,11 +107,9 @@ async fn always_allow_makes_its_rule_and_the_next_matching_call_is_allowed_by_it
             (request(2), PermissionAnswer::AllowOnce)
         ]
     );
-    let rules = x.store.rules();
-    assert_eq!(rules.len(), 1);
     assert_eq!(
-        (rules[0].workstream.clone(), rules[0].role),
-        (ws(), Role::Coder)
+        x.store.agent_rules(ws(), Role::Coder).await.unwrap().len(),
+        1
     );
     // Asked once: the second was the rule's, kept answered, and never needed you.
     let needed = x.store.states(&id).iter().filter_map(names).count();
@@ -236,7 +231,7 @@ async fn an_expired_request_is_denied_and_a_later_answer_hears_when() {
             tool_done(1, true),
             result("ok"),
         ]])],
-        MemoryStore::default(),
+        TestStore::default(),
         Duration::from_millis(50),
     )
     .await;
@@ -260,7 +255,7 @@ async fn an_expired_request_is_denied_and_a_later_answer_hears_when() {
 
 #[tokio::test]
 async fn an_expiry_the_store_refuses_is_tried_again_and_the_prompt_waits_meanwhile() {
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     store.refuse_next("expire_ask", 1);
     let x = world_with(
         vec![turns(vec![vec![
@@ -284,7 +279,7 @@ async fn an_expiry_the_store_refuses_is_tried_again_and_the_prompt_waits_meanwhi
 
 #[tokio::test]
 async fn an_answer_while_the_expiry_is_refused_is_sent_and_never_denied() {
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     store.refuse_next("expire_ask", usize::MAX);
     let x = world_with(
         vec![turns(vec![vec![
@@ -341,7 +336,7 @@ async fn a_request_claude_code_withdraws_leaves_the_session_working() {
 #[tokio::test]
 async fn a_withdrawal_the_store_refuses_is_tried_again_and_an_answer_meanwhile_hears_it_withdrawn()
 {
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     store.refuse_next("withdraw_ask", usize::MAX);
     let gate = Gate::default();
     let x = world_with(
@@ -384,7 +379,7 @@ async fn a_withdrawal_the_store_refuses_is_tried_again_and_an_answer_meanwhile_h
 
 #[tokio::test]
 async fn a_request_that_cant_be_kept_is_denied_at_once_and_the_session_works_on() {
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     store.refuse_next("ask", 1);
     let x = world_with(
         vec![turns(vec![vec![
@@ -437,7 +432,7 @@ async fn a_message_while_a_request_waits_is_refused_and_stop_withdraws_it() {
 
 #[tokio::test]
 async fn a_runs_end_the_store_refuses_is_tried_again_until_it_lands() {
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     store.refuse_next("end_run", usize::MAX);
     let x = world_with(vec![turns(vec![vec![result("ok")]])], store, HOUR).await;
     let id = x.start().await;
@@ -527,7 +522,7 @@ async fn a_request_that_comes_as_the_run_stops_is_kept_and_withdrawn() {
 /// write, and into the transcript once.
 #[tokio::test]
 async fn a_runs_end_withdraws_what_its_withdrawal_couldnt() {
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     store.refuse_next("withdraw_ask", usize::MAX);
     let x = world_with(
         vec![turns(vec![vec![
@@ -558,7 +553,7 @@ async fn a_runs_end_withdraws_what_its_withdrawal_couldnt() {
 /// rests), and that move withdraws the ask.
 #[tokio::test]
 async fn a_run_that_ends_well_while_its_withdrawal_is_refused_rests() {
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     store.refuse_next("withdraw_ask", usize::MAX);
     let x = world_with(
         vec![turns(vec![vec![
@@ -589,7 +584,7 @@ async fn a_run_that_ends_well_while_its_withdrawal_is_refused_rests() {
 /// the same run is a new episode, and waits 5 s again.
 #[tokio::test(start_paused = true)]
 async fn each_episode_of_refused_withdrawals_starts_at_the_first_wait() {
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     store.refuse_next("withdraw_ask", 3);
     let (gate, held) = (Gate::default(), Gate::default());
     let x = world_backoff(

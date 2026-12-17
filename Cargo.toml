@@ -37,6 +37,8 @@ ashpd = { version = "=0.13.13", default-features = false, features = ["async-io"
 # The daemon's HTTP for bridges, the bridge SDK's server (armageddon-bridge, feature `sdk`), and
 # the fake bridge in the bridge client's tests.
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
+# Stored agent turns have to fit a second JSON encoding even if every byte needs escaping.
+base64 = "=0.22.1"
 # macOS: AppKit and Foundation, at the versions GPUI's macOS backend builds.
 block2 = "=0.6.2"
 # armctl's arguments.

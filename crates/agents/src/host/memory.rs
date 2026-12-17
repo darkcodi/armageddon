@@ -4,8 +4,10 @@
 //! proposals make the store's cards.
 
 mod asks;
+mod watched;
 
 pub use asks::{RuleRow, RunRow};
+pub use watched::{Base, Watched};
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

@@ -3,12 +3,9 @@
 //! your answer running the session again. Every wait reads the store's recorded history.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod asks_world;
-mod common;
-
+use super::world::*;
 use armageddon_agents::mcp::result::{DATA_NOTE, PERSON_NOTE};
 use armageddon_proto::local_api::agents::asks::{Question, QuestionAnswer};
-use asks_world::*;
 
 fn count(calls: &[&str], call: &str) -> usize {
     calls.iter().filter(|c| **c == call).count()
@@ -74,7 +71,7 @@ async fn a_question_waits_and_its_run_ends_with_the_session_needing_you() {
 #[tokio::test]
 async fn the_agent_hears_it_asked_only_once_the_store_has_the_question() {
     let g = Gate::default();
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     let x = world_with(vec![asking(&g)], store.clone(), HOUR).await;
     let id = x.start().await;
     x.launched(0).await;
@@ -151,6 +148,7 @@ async fn your_answer_during_the_run_is_its_next_message() {
         tokio::spawn(async move { host.answer_question(&ask, words("Rounded"), at).await })
     };
     // Its process takes the answer once its turn has ended.
+    x.answer_kept(&ask).await;
     g1.open();
     w(answering).await.unwrap().unwrap();
     // The same call again, now answered: the answer at once.
@@ -399,7 +397,7 @@ async fn a_message_after_a_failure_with_a_question_carries_its_line_first() {
 #[tokio::test]
 async fn a_runs_end_the_store_refuses_is_tried_until_it_keeps_the_question() {
     let g = Gate::default();
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     let x = world_with(vec![asking(&g)], store.clone(), HOUR).await;
     let id = x.start().await;
     x.ask_user(0, "Which total?", &[]).await.unwrap();
@@ -422,8 +420,8 @@ async fn seeded(
     dir: &std::path::Path,
     ended: bool,
     resumed: bool,
-) -> (MemoryStore, HostSessionId, AskId) {
-    let store = MemoryStore::default();
+) -> (TestStore, HostSessionId, AskId) {
+    let store = TestStore::default();
     let s: &dyn HostStore = &store;
     let at: armageddon_proto::time::Timestamp = "2027-01-10T10:00:00Z".parse().unwrap();
     let id = s.new_id().unwrap();
@@ -600,6 +598,10 @@ async fn a_bridge_answer_runs_the_waiting_session_with_it_as_data() {
     let x = world(vec![asking(&g), replies()]).await;
     let (id, key) = waiting_on_one(&x, &g).await;
     let r = x.store.record(&id).unwrap();
+    assert_eq!(
+        r.model,
+        armageddon_agents::RoleSpec::of(Role::Coder).default_model
+    );
     assert_eq!(r.bridge_waits.len(), 1);
     assert_eq!(r.bridge_waits[0].key, key.as_str());
     bridge_answered(&x, &id, &key, json!({"issues": ["PROJ-1: totals off"]}))
@@ -800,7 +802,7 @@ async fn a_request_the_daemon_cant_make_leaves_no_wait() {
 #[tokio::test]
 async fn a_restart_asks_each_wait_again_and_tells_of_one_lost() {
     let dir = Arc::new(tempfile::tempdir().unwrap());
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     let s: &dyn HostStore = &store;
     let at: armageddon_proto::time::Timestamp = "2027-01-10T10:00:00Z".parse().unwrap();
     let id = s.new_id().unwrap();
@@ -971,7 +973,7 @@ async fn a_drafters_events_while_a_question_waits_in_the_run_are_held_for_your_a
 #[tokio::test]
 async fn a_question_the_store_refuses_fails_the_tool_and_nothing_waits() {
     let g = Gate::default();
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     let x = world_with(vec![asking(&g)], store.clone(), HOUR).await;
     let id = x.start().await;
     x.launched(0).await;
@@ -989,7 +991,7 @@ async fn a_question_the_store_refuses_fails_the_tool_and_nothing_waits() {
 #[tokio::test]
 async fn an_answer_the_store_refuses_fails_and_nothing_runs() {
     let g = Gate::default();
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     let x = world_with(vec![asking(&g), replies()], store.clone(), HOUR).await;
     let (id, ask) = asked(&x, &g).await;
     store.refuse_next("answer_ask", 1);
@@ -1008,7 +1010,7 @@ async fn an_answer_the_store_refuses_fails_and_nothing_runs() {
 #[tokio::test]
 async fn a_wait_the_store_refuses_fails_the_tool_and_asks_no_bridge() {
     let g = Gate::default();
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     let x = world_with(vec![asking(&g)], store.clone(), HOUR).await;
     let id = x.start().await;
     x.launched(0).await;
@@ -1023,7 +1025,7 @@ async fn a_wait_the_store_refuses_fails_the_tool_and_asks_no_bridge() {
 #[tokio::test]
 async fn a_failed_requests_wait_the_store_wont_drop_breaks_the_run() {
     let g = Gate::default();
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     let x = world_with(
         vec![turns(vec![vec![Step::Gate(g.clone()), Step::Hang]])],
         store.clone(),
@@ -1062,7 +1064,7 @@ async fn a_failed_requests_wait_the_store_wont_drop_breaks_the_run() {
 #[tokio::test]
 async fn a_bridge_answer_the_store_refuses_at_rest_fails_and_keeps_the_wait() {
     let g = Gate::default();
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     let x = world_with(vec![asking(&g)], store.clone(), HOUR).await;
     let (id, _, keys) = question_and_waits(&x, &g, 1).await;
     store.refuse_next("save", 1);
@@ -1084,7 +1086,7 @@ async fn a_bridge_answer_the_store_refuses_at_rest_fails_and_keeps_the_wait() {
 #[tokio::test]
 async fn a_bridge_answer_the_store_refuses_in_a_run_breaks_it() {
     let g = Gate::default();
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     let x = world_with(
         vec![turns(vec![vec![Step::Gate(g.clone()), Step::Hang]])],
         store.clone(),
@@ -1163,7 +1165,7 @@ async fn the_store_refuses_a_record_whose_question_isnt_waiting() {
     assert_eq!(store.record(&id).unwrap().question, None);
 }
 
-async fn x_row(store: &MemoryStore, ask: &AskId) -> AskRow {
+async fn x_row(store: &TestStore, ask: &AskId) -> AskRow {
     HostStore::ask_row(store, ask.clone())
         .await
         .unwrap()
@@ -1199,6 +1201,7 @@ async fn your_answer_during_the_run_carries_what_was_held_for_it() {
         let at = x.wall_now();
         tokio::spawn(async move { host.answer_question(&ask, words("Exact"), at).await })
     };
+    x.answer_kept(&ask).await;
     g1.open();
     w(answering).await.unwrap().unwrap();
     g2.open();
@@ -1310,4 +1313,50 @@ async fn the_same_request_again_failing_keeps_the_first_ones_wait() {
     assert_eq!(sent.len(), 2);
     assert!(sent[1].starts_with(BRIDGE_ANSWERED));
     assert!(sent[1].contains("the ticket"));
+}
+
+/// The answer fits exactly, even though quoting its JSON again for the host record would
+/// double it. At one byte more only our line is sent. Both end the wait.
+#[tokio::test]
+async fn at_rest_the_largest_bridge_answer_survives_the_store_and_one_more_byte_does_not() {
+    const LIMIT: usize = 4 * 1024 * 1024;
+    for extra in [false, true] {
+        let g = Gate::default();
+        let x = world(vec![asking(&g), replies()]).await;
+        let (id, key) = waiting_on_one(&x, &g).await;
+        let mut answer = "\\".repeat((LIMIT - 2) / 2);
+        if extra {
+            answer.push('x');
+        }
+        bridge_answered(&x, &id, &key, json!(answer)).await.unwrap();
+        let r = x.at_rest(&id).await;
+        assert!(r.bridge_waits.is_empty());
+        let sent = x.sent();
+        assert_eq!(sent.len(), 2);
+        if extra {
+            assert!(sent[1].starts_with(ANSWER_TOO_LARGE));
+            assert!(sent[1].len() < 1024);
+        } else {
+            assert!(sent[1].starts_with(BRIDGE_ANSWERED));
+            assert!(sent[1].contains(&serde_json::to_string(&answer).unwrap()));
+        }
+    }
+}
+
+#[tokio::test]
+async fn at_rest_the_answer_must_fit_beside_the_first_turn() {
+    let g = Gate::default();
+    let x = world(vec![asking(&g), replies()]).await;
+    let mut setup = x.coder();
+    setup.first.text = "x".repeat(2 * 1024 * 1024);
+    let id = w(x.host.start(setup)).await.unwrap();
+    let (key, done) = x.bridge(0, "PROJ-1").await;
+    done.unwrap();
+    g.open();
+    assert_eq!(x.at_rest(&id).await.state, SessionState::Idle);
+    bridge_answered(&x, &id, &key, json!("x".repeat(4 * 1024 * 1024 - 2)))
+        .await
+        .unwrap();
+    assert!(x.at_rest(&id).await.bridge_waits.is_empty());
+    assert!(x.sent()[1].starts_with(ANSWER_TOO_LARGE));
 }

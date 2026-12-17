@@ -12,6 +12,7 @@ fake = []
 
 [dependencies]
 armageddon-proto.workspace = true
+base64.workspace = true
 getrandom.workspace = true
 jiff.workspace = true
 libc.workspace = true

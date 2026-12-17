@@ -41,9 +41,10 @@ pub use store::{
 };
 pub use store::{
     ANSWER_TOO_LARGE, ANSWERS_WITHDRAWN, AskChanges, AskSaved, BRIDGE_ANSWERED, Interrupted,
-    MAX_ASK_KEY_BYTES, MAX_BRIDGE_WAITS, MAX_HELD_ANSWER_BYTES, MAX_QUEUED_TURN_BYTES,
-    MAX_RULE_BYTES, NewAsk, ONE_QUESTION, QUESTION_ANSWERED, QUESTION_WITHDRAWN, RunOutcome,
-    TOO_MANY_REQUESTS, WaitingQuestion, agent_role,
+    MAX_ASK_KEY_BYTES, MAX_BRIDGE_ANSWER_BYTES, MAX_BRIDGE_TURN_BYTES, MAX_BRIDGE_WAITS,
+    MAX_HELD_ANSWER_BYTES, MAX_QUEUED_TURN_BYTES, MAX_RULE_BYTES, NewAsk, ONE_QUESTION,
+    QUESTION_ANSWERED, QUESTION_WITHDRAWN, RunOutcome, TOO_MANY_REQUESTS, WaitingQuestion,
+    agent_role,
 };
 pub use tools::{DaemonTools, HostRun, HostTools};
 
@@ -216,7 +217,12 @@ impl Host {
     ) -> Result<HostSessionId, HostError> {
         let p = &self.0.parts;
         let at = p.wall.now();
-        let model = setup.model.clone().unwrap_or_default();
+        // The role's model unless the setup names one: never empty, which the store refuses.
+        let model = setup.model.clone().unwrap_or_else(|| {
+            crate::roles::RoleSpec::of(setup.role)
+                .default_model
+                .to_owned()
+        });
         let record = SessionRecord {
             id: p.store.new_id()?,
             claude: crate::model::SessionId::random(),

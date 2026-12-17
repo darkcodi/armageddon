@@ -70,7 +70,8 @@ pub struct RunRecord {
 }
 
 /// What a run may propose.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case", tag = "proposes")]
 pub enum Proposes {
     /// Any action its role may propose: a session the person started.
     Any,

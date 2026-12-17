@@ -1,5 +1,6 @@
-//! The host with its runs' permission requests kept in a MemoryStore: the world the host's
-//! ask tests share.
+//! The host with its runs' asks kept in the store under test (`crate::store_under_test`): the
+//! world the host's ask and question tests share, over the MemoryStore here and over core's
+//! store in the daemon's tests.
 #![allow(
     dead_code,
     unused_imports,
@@ -12,12 +13,13 @@ pub use std::sync::Arc;
 pub use std::time::Duration;
 
 pub use crate::common::*;
+pub use crate::store_under_test::TestStore;
 pub use armageddon_agents::fake::{
     Asked, FakeRuntime, Gate, HostAction, ManualWall, Record, Script, Step,
 };
 pub use armageddon_agents::governor::{GovernedRuntime, Governor, Limit, Limits, MemoryLedger};
 pub use armageddon_agents::host::memory::{
-    FakeLauncher, FakeRequests, FakeTools, MemoryStore, RunRow,
+    FakeLauncher, FakeRequests, FakeTools, MemoryStore, RunRow, Watched,
 };
 pub use armageddon_agents::host::{
     ANSWER_TOO_LARGE, ANSWERS_WITHDRAWN, BRIDGE_ANSWERED, Backoff, BridgeWait, Ends, GO_ON, Host,
@@ -44,7 +46,7 @@ pub use serde_json::json;
 
 pub struct World {
     pub host: Host,
-    pub store: MemoryStore,
+    pub store: TestStore,
     pub record: Record,
     pub wall: ManualWall,
     pub launcher: Arc<FakeLauncher>,
@@ -126,10 +128,10 @@ pub fn request(n: u32) -> RequestId {
 }
 
 pub async fn world(scripts: Vec<Script>) -> World {
-    world_with(scripts, MemoryStore::default(), HOUR).await
+    world_with(scripts, TestStore::default(), HOUR).await
 }
 
-pub async fn world_with(scripts: Vec<Script>, store: MemoryStore, expire_after: Duration) -> World {
+pub async fn world_with(scripts: Vec<Script>, store: TestStore, expire_after: Duration) -> World {
     let dir = Arc::new(tempfile::tempdir().unwrap());
     world_in(scripts, store, expire_after, dir).await
 }
@@ -137,7 +139,7 @@ pub async fn world_with(scripts: Vec<Script>, store: MemoryStore, expire_after: 
 /// [`world_with`] in `dir`: a restart's, over a store seeded for it there.
 pub async fn world_in(
     scripts: Vec<Script>,
-    store: MemoryStore,
+    store: TestStore,
     expire_after: Duration,
     dir: Arc<tempfile::TempDir>,
 ) -> World {
@@ -154,7 +156,7 @@ pub async fn world_in(
 /// [`world_with`], with a backoff of its own for the run's store writes.
 pub async fn world_backoff(
     scripts: Vec<Script>,
-    store: MemoryStore,
+    store: TestStore,
     expire_after: Duration,
     backoff: Backoff,
 ) -> World {
@@ -167,7 +169,7 @@ pub async fn world_backoff(
 
 pub async fn world_at(
     scripts: Vec<Script>,
-    store: MemoryStore,
+    store: TestStore,
     expire_after: Duration,
     backoff: Backoff,
     dir: Arc<tempfile::TempDir>,
@@ -184,7 +186,7 @@ pub async fn world_at(
     let fake = FakeRuntime::new(scripts);
     let record = fake.record();
     let launcher = Arc::new(FakeLauncher::new(dir.path()));
-    let tools = FakeTools::new(store.clone());
+    let tools = FakeTools::new(MemoryStore::default());
     let mut config = PermissionConfig::new(expire_after);
     config.retry_first = Duration::from_millis(20);
     config.retry_most = Duration::from_millis(100);
@@ -465,6 +467,19 @@ impl World {
             }
         })
         .await
+    }
+
+    /// Waits until the session's task has kept your answer to `ask`, from the rows its writes
+    /// recorded: from then the session has it, whatever its process does next. A store whose
+    /// writes take time (core's, on its thread) would otherwise let a run's turn end first.
+    pub async fn answer_kept(&self, ask: &AskId) {
+        self.waits_for("the answer to be kept", || {
+            self.store
+                .asks()
+                .iter()
+                .any(|r| &r.id == ask && matches!(r.state, AskState::Answered { .. }))
+        })
+        .await;
     }
 
     /// Waits until the session's recorded history has a state `f` takes, after `from` states.

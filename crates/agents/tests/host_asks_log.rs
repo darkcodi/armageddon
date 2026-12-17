@@ -3,8 +3,15 @@
 //! lines with none.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "asks_suite/world.rs"]
 mod asks_world;
 mod common;
+
+mod store_under_test {
+    use armageddon_agents::host::memory::{MemoryStore, Watched};
+
+    pub type TestStore = Watched<MemoryStore>;
+}
 
 use armageddon_agents::host::transcript;
 use asks_world::*;

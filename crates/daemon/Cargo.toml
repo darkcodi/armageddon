@@ -13,6 +13,7 @@ publish.workspace = true
 pause-points = []
 
 [dependencies]
+armageddon-agents.workspace = true
 armageddon-bridge = { workspace = true, features = ["client"] }
 armageddon-core.workspace = true
 armageddon-proto.workspace = true
@@ -53,6 +54,10 @@ secret-service.workspace = true
 zbus.workspace = true
 
 [dev-dependencies]
+# Paused clocks, for the host's asks suite.
+tokio = { workspace = true, features = ["test-util"] }
+# The fakes, and the Watched store the host's asks suite runs over.
+armageddon-agents = { workspace = true, features = ["fake"] }
 regex.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true

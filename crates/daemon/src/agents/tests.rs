@@ -1,0 +1,305 @@
+//! The adapters on the daemon's store thread. The shared host suite is in tests/agents_asks.rs.
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use armageddon_agents::fake::ManualWall;
+use armageddon_agents::governor::{Charge, Entry, Governor, Ledger, Limits, Reservation, RunId};
+use armageddon_agents::host::{
+    Ends, HostStore, IntakeStore, SessionRecord, SessionSetup, StoreError, ThreadKey, TriageWrite,
+    Turn, TurnKind,
+};
+use armageddon_agents::mcp::Proposes;
+use armageddon_agents::prompt::Nonce;
+use armageddon_agents::{Budget, Role, SessionId};
+use armageddon_core::store::{AgentsError, MayPropose, Store, StoreError as CoreError};
+use armageddon_proto::local_api::agents::asks::AskState;
+use armageddon_proto::local_api::agents::{Held, SessionState};
+use armageddon_proto::{BridgeId, Timestamp};
+use jiff::tz::TimeZone;
+
+use super::{CoreLedger, CoreStore, errors, from_core, to_core};
+use crate::store::{StoreCallError, StoreThread};
+
+fn at() -> Timestamp {
+    "2026-12-16T12:00:00Z".parse().unwrap()
+}
+
+#[test]
+fn refusals_keep_their_kind_and_detail() {
+    use AgentsError as A;
+    use StoreError as E;
+    let current = armageddon_core::ids::session_id(at().into()).unwrap();
+    let state = AskState::Withdrawn { at: at() };
+    let db = CoreError::TooNew {
+        found: 42,
+        known: 41,
+    };
+    let why = db.to_string();
+    for (given, want) in [
+        (A::NotFound("run"), E::NotFound("run")),
+        (
+            A::DrafterBusy {
+                current: current.clone(),
+            },
+            E::DrafterBusy { current },
+        ),
+        (
+            A::AskEnded {
+                state: state.clone(),
+            },
+            E::AskEnded { state },
+        ),
+        (A::Conflict("busy".into()), E::Conflict("busy".into())),
+        (
+            A::Invalid {
+                path: "model",
+                message: "empty".into(),
+            },
+            E::Invalid("model: empty".into()),
+        ),
+        (A::Store(db), E::Failed(why)),
+    ] {
+        assert_eq!(errors::agents(given), want);
+    }
+    for e in [StoreCallError::Closed, StoreCallError::Panicked] {
+        let want = E::Failed(e.to_string());
+        assert_eq!(errors::call(e), want);
+    }
+}
+
+#[tokio::test]
+async fn a_drafters_record_round_trips_and_core_owns_the_state_and_times() {
+    let (thread, handle) = StoreThread::spawn(Store::open_in_memory().unwrap(), 8).unwrap();
+    let store = CoreStore::new(handle.clone());
+    let key = ThreadKey {
+        bridge: BridgeId::try_from("slack").unwrap(),
+        subject: "slack:msg:C1:1".try_into().unwrap(),
+    };
+    let event: armageddon_proto::ids::EventId = "slack:msg:C1:1".try_into().unwrap();
+    let first = Turn::of("start here", TurnKind::First);
+    let mut r = SessionRecord {
+        id: store.new_id().unwrap(),
+        claude: SessionId::random(),
+        setup: SessionSetup {
+            role: Role::Drafter,
+            cwd: "/data/runs/a".into(),
+            model: None,
+            prompt: Some("draft a reply".into()),
+            budget_usd: Some(0.5),
+            workstream: None,
+            first: first.clone(),
+            ends: Ends::Done,
+            proposes: Proposes::Reply {
+                bridge: key.bridge.clone(),
+                r#in: event.clone(),
+            },
+            thread: Some(key.clone()),
+            nonce: Some(Nonce::fixed([0xab; 16])),
+        },
+        model: "haiku".into(),
+        state: SessionState::Queued {
+            why: Held::AtOnce,
+            since: at(),
+        },
+        started_at: at(),
+        ended_at: None,
+        ran_ms: 0,
+        running_since: None,
+        cost_micros: None,
+        claude_started: false,
+        cut_mid_turn: false,
+        resumed_after_restart: false,
+        queued_turn: Some(first),
+        bridge_waits: vec![],
+        question: None,
+        open_tools: vec![],
+        given_through: Some(37),
+    };
+    store.save(r.clone(), at()).await.unwrap();
+    assert_eq!(
+        store.drafter_of(key.clone()).await.unwrap(),
+        Some(r.id.clone())
+    );
+    assert_eq!(store.open_sessions().await.unwrap(), [r.clone()]);
+    let id = r.id.clone();
+    let mut saved = handle
+        .call(move |s| s.agent_session_record(&id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        saved.record.thread.as_deref(),
+        Some("slack\nslack:msg:C1:1")
+    );
+    assert_eq!(
+        saved.record.proposes,
+        MayPropose::Reply {
+            bridge: key.bridge,
+            r#in: event
+        }
+    );
+    saved.record.state = SessionState::Stopped;
+    saved.record.ended_at = Some(at());
+    saved.record.ran_ms = 123;
+    saved.record.cost_micros = Some(456);
+    r.state = SessionState::Stopped;
+    r.ended_at = Some(at());
+    r.ran_ms = 123;
+    r.cost_micros = Some(456);
+    assert_eq!(from_core(saved).unwrap(), r);
+    r.model.clear();
+    assert!(matches!(to_core(&r), Err(StoreError::Invalid(_))));
+    drop((handle, store));
+    thread.join();
+}
+
+#[tokio::test]
+async fn the_intake_reads_new_events_and_moves_the_cursor_with_the_triage() {
+    let (thread, handle) = StoreThread::spawn(Store::open_in_memory().unwrap(), 8).unwrap();
+    let store = CoreStore::new(handle.clone());
+    let start = store.begin_intake().await.unwrap();
+    handle
+        .call(|s| {
+            let item = serde_json::from_value(serde_json::json!({
+                "id":"slack:msg:C1:1", "kind":"message.channel", "occurred_at":at(),
+                "scope":"c", "subject":"slack:msg:C1:1", "text":"hello"
+            }))
+            .unwrap();
+            s.ingest_events(&BridgeId::try_from("slack").unwrap(), &[item], at().into())?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let events = store.events_after(start, 1).await.unwrap();
+    assert_eq!(events.len(), 1);
+    let (seq, e) = &events[0];
+    assert!(*seq > start);
+    assert_eq!(e.bridge.as_str(), "slack");
+    assert_eq!(e.event.id.as_str(), "slack:msg:C1:1");
+    assert!(!e.history && !e.answered);
+    let write = TriageWrite {
+        at: at(),
+        through: *seq,
+        events: vec![*seq],
+        record: "{}".into(),
+    };
+    store.record_triage(write.clone()).await.unwrap();
+    assert_eq!(store.begin_intake().await.unwrap(), *seq);
+    assert!(matches!(
+        store.record_triage(write).await,
+        Err(StoreError::Conflict(_))
+    ));
+    drop((handle, store));
+    thread.join();
+}
+
+#[tokio::test]
+async fn a_dropped_reservation_closes_at_zero_even_if_its_insert_is_still_queued() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("ledger.db");
+    let (thread, handle) = StoreThread::spawn(Store::open(&db).unwrap(), 8).unwrap();
+    let ledger = Arc::new(CoreLedger::new(handle.clone()));
+    let now = jiff::Timestamp::from(at());
+    let wall = Arc::new(ManualWall::new(now, TimeZone::UTC));
+    let gov = Governor::open(Limits::proposed(), ledger.clone(), wall.clone())
+        .await
+        .unwrap();
+
+    // The writer cannot answer the reservation until the gate opens. Poll once with a free
+    // governor slot and a free queue slot, then drop the permit future while it awaits the row.
+    let (release, gate) = std::sync::mpsc::channel();
+    let (entered, ready) = tokio::sync::oneshot::channel();
+    let held = tokio::spawn(async move {
+        handle
+            .call(move |_| {
+                entered.send(()).unwrap();
+                gate.recv_timeout(Duration::from_secs(10)).unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+    });
+    tokio::time::timeout(Duration::from_secs(10), ready)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::select! {
+        biased;
+        _ = gov.permit(Role::Drafter, Some(Budget::usd(0.5).unwrap())) => panic!("writer held"),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(gov.status().total.running, 0);
+    release.send(()).unwrap();
+    held.await.unwrap();
+    drop((gov, ledger));
+    // The drop guard's charge owns the last handle. Join off the runtime so it can finish.
+    tokio::task::spawn_blocking(move || thread.join())
+        .await
+        .unwrap();
+
+    let (thread, handle) = StoreThread::spawn(Store::open(&db).unwrap(), 8).unwrap();
+    let ledger = Arc::new(CoreLedger::new(handle));
+    let gov = Governor::open(Limits::proposed(), ledger.clone(), wall)
+        .await
+        .unwrap();
+    let entries = ledger.since(now).await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].reservation.most, Some(500_000));
+    assert_eq!(
+        entries[0].charge,
+        Some(Charge {
+            usd: 0,
+            at: now,
+            failed: false,
+            session_total: None,
+            estimated: false
+        })
+    );
+    assert_eq!(gov.status().total.spent_usd, 0.0);
+
+    let reservation = Reservation {
+        id: RunId::random(),
+        role: Role::Coder,
+        most: None,
+        at: now,
+        session: Some("conversation".into()),
+    };
+    let charge = Charge {
+        usd: 17,
+        at: now,
+        failed: true,
+        session_total: Some(42),
+        estimated: true,
+    };
+    ledger.reserve(reservation.clone()).await.unwrap();
+    ledger.charge(reservation.id.clone(), charge).await.unwrap();
+    assert_eq!(
+        ledger.session_total("conversation".into()).await.unwrap(),
+        Some(42)
+    );
+    assert!(ledger.since(now).await.unwrap().contains(&Entry {
+        reservation,
+        charge: Some(charge)
+    }));
+    drop((gov, ledger));
+    thread.join();
+}
+
+#[test]
+fn stored_turns_refuse_malformed_base64_and_non_utf8() {
+    for text in ["!", "/w=="] {
+        let turn = serde_json::json!({"text": text, "kind": "first"});
+        assert!(serde_json::from_value::<Turn>(turn).is_err());
+    }
+}
+
+#[test]
+fn a_stored_nonce_is_exactly_sixteen_hex_pairs() {
+    let nonce = Nonce::fixed([0xab; 16]);
+    assert_eq!(serde_json::to_value(nonce).unwrap(), "ab".repeat(16));
+    for malformed in ["+1".repeat(16), "ff".repeat(15), "é".repeat(16)] {
+        assert!(serde_json::from_value::<Nonce>(malformed.into()).is_err());
+    }
+}

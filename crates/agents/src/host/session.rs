@@ -32,9 +32,9 @@ use super::asks::{
 use super::launch::LaunchFor;
 use super::store::{
     ANSWER_TOO_LARGE, ANSWERS_WITHDRAWN, AskChanges, BRIDGE_ANSWERED, BridgeWait, Ends,
-    HostSessionId, MAX_BRIDGE_WAITS, MAX_HELD_ANSWER_BYTES, NewAsk, ONE_QUESTION, OpenTool,
-    QUESTION_ANSWERED, QUESTION_WITHDRAWN, RunOutcome, SessionRecord, StoreError,
-    TOO_MANY_REQUESTS, Turn, TurnKind, WaitingQuestion,
+    HostSessionId, MAX_BRIDGE_ANSWER_BYTES, MAX_BRIDGE_TURN_BYTES, MAX_BRIDGE_WAITS,
+    MAX_HELD_ANSWER_BYTES, NewAsk, ONE_QUESTION, OpenTool, QUESTION_ANSWERED, QUESTION_WITHDRAWN,
+    RunOutcome, SessionRecord, StoreError, TOO_MANY_REQUESTS, Turn, TurnKind, WaitingQuestion,
 };
 use super::tools::HostRun;
 use super::transcript::{cut, cut_short, outcome, tool_call, words};
@@ -217,9 +217,20 @@ fn answer_turn(rec: &SessionRecord, q: &Question, a: &QuestionAnswer) -> Result<
     Ok(Turn::of(text, TurnKind::Answer))
 }
 
+/// The answer and the first turn must fit together. Count the record as stored, including
+/// any turn already held, then the most the new text and its separator add in base64.
+/// Leave room for the turn's fields and the change from Idle or Done to Queued.
+fn room_for_answer(rec: &SessionRecord, turn: &Turn) -> bool {
+    let Some(extra) = base64::encoded_len(turn.text.len() + 2, true) else {
+        return false;
+    };
+    serde_json::to_vec(rec).is_ok_and(|r| r.len() + extra + 1024 <= super::store::MAX_HOST_BYTES)
+}
+
 /// A bridge's answer, as the session's turn: our line, then the request and its answer in
-/// a data block (I4). Held for a later turn, an answer over [`MAX_HELD_ANSWER_BYTES`], or one
-/// the held turn has no room for, is our line alone: the wait still ends.
+/// a data block (I4). Our line alone, and the wait still ends, for an answer past its bound:
+/// held for a later turn, over [`MAX_HELD_ANSWER_BYTES`] or with no room in the held turn; at
+/// rest, over [`MAX_BRIDGE_ANSWER_BYTES`], or its turn over [`MAX_BRIDGE_TURN_BYTES`].
 fn bridge_turn(rec: &SessionRecord, wait: &BridgeWait, answer: &Data, held: bool) -> Turn {
     let request = serde_json::json!({"bridge": wait.bridge, "kind": wait.kind});
     let small = || {
@@ -233,14 +244,23 @@ fn bridge_turn(rec: &SessionRecord, wait: &BridgeWait, answer: &Data, held: bool
         Turn::of(text, TurnKind::Bridge)
     };
     let size = data_json(answer.value()).map_or(usize::MAX, |j| j.len());
-    if held && size > MAX_HELD_ANSWER_BYTES {
+    // Held for your answer, it shares the held turn's bound; at rest, it is the run's turn.
+    let most = if held {
+        MAX_HELD_ANSWER_BYTES
+    } else {
+        MAX_BRIDGE_ANSWER_BYTES
+    };
+    if size > most {
         return small();
     }
     let data = Data::from(serde_json::json!({"request": request, "answer": answer.value()}));
     match with_data(rec, BRIDGE_ANSWERED, DATA_NOTE, &data) {
         Ok(text) => {
             let turn = Turn::of(text, TurnKind::Bridge);
-            if held && !rec.holds(&turn) {
+            if (held && !rec.holds(&turn))
+                || turn.text.len() > MAX_BRIDGE_TURN_BYTES
+                || (!held && !room_for_answer(rec, &turn))
+            {
                 small()
             } else {
                 turn

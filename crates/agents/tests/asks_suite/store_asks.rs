@@ -1,10 +1,11 @@
-//! The MemoryStore keeps core's rules for asks, runs and sessions: core's own cases
-//! (crates/core's `store/agents/tests/asks.rs`), ported. The host's tests run against it, so
-//! what it allows is what core allows. Not ported: the Inbox's counts and the table's own
-//! checks, which the MemoryStore has no counterpart for.
+//! The store under test keeps core's rules for asks, runs and sessions: core's own cases
+//! (crates/core's `store/agents/tests/asks.rs`), ported, run over the MemoryStore and over
+//! core's store itself. Not ported: the Inbox's counts and the table's own checks, which the
+//! MemoryStore has no counterpart for.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use armageddon_agents::host::memory::MemoryStore;
+use crate::store_under_test::TestStore;
+use armageddon_agents::host::memory::Base;
 use armageddon_agents::host::{
     Ends, HostSessionId, HostStore, NewAsk, RunOutcome, SessionRecord, SessionSetup, StoreError,
     Turn, TurnKind,
@@ -83,7 +84,7 @@ fn record(n: u32, role: Role, workstream: Option<&WorkstreamId>) -> SessionRecor
 
 /// Session `n` of `role`, working in `ws` since 09:00 with a run under way.
 async fn working(
-    store: &MemoryStore,
+    store: &TestStore,
     n: u32,
     role: Role,
     ws: Option<&WorkstreamId>,
@@ -187,16 +188,16 @@ fn ids(rows: &[AskRow]) -> Vec<String> {
     rows.iter().map(|a| a.id.to_string()).collect()
 }
 
-fn state(store: &MemoryStore, r: &SessionRecord) -> SessionState {
+fn state(store: &TestStore, r: &SessionRecord) -> SessionState {
     store.record(&r.id).unwrap().state
 }
 
-async fn row(store: &MemoryStore, id: &AskId) -> AskRow {
+async fn row(store: &TestStore, id: &AskId) -> AskRow {
     store.ask_row(id.clone()).await.unwrap().unwrap()
 }
 
 /// The asks that wait, by id.
-fn waiting(store: &MemoryStore) -> Vec<String> {
+fn waiting(store: &TestStore) -> Vec<String> {
     store
         .asks()
         .iter()
@@ -224,7 +225,7 @@ fn invalid_at<T: std::fmt::Debug>(out: Result<T, StoreError>) -> String {
 /// `AskEnded` with when, and the same key again answers the first ask and writes nothing.
 #[tokio::test]
 async fn an_ask_is_answered_once() {
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     let w = ws(1);
     let r = working(&store, 1, Role::Coder, Some(&w)).await;
     let ask = new_ask(&r, 1, question(), "09:05");
@@ -287,7 +288,7 @@ async fn an_ask_is_answered_once() {
 /// it changes nothing.
 #[tokio::test]
 async fn an_answer_must_be_the_asks_own() {
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     let r = working(&store, 1, Role::Assistant, None).await;
     let q = new_ask(&r, 1, question(), "09:05");
     store.ask(q.clone(), Some(needing(&r, &q))).await.unwrap();
@@ -324,7 +325,7 @@ async fn an_answer_must_be_the_asks_own() {
     assert_eq!(row(&store, &q.id).await.state, AskState::Waiting);
     assert_eq!(state(&store, &r), needing(&r, &q).state);
 
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     let r = working(&store, 1, Role::Assistant, None).await;
     let p = new_ask(&r, 1, permission("ls", false), "09:05");
     store.ask(p.clone(), Some(needing(&r, &p))).await.unwrap();
@@ -365,7 +366,7 @@ async fn an_answer_must_be_the_asks_own() {
 /// answer's write: an answer that fails leaves no rule and the ask waiting.
 #[tokio::test]
 async fn always_allow_makes_its_rule_with_the_answer() {
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     let w = ws(1);
     let r = working(&store, 1, Role::Coder, Some(&w)).await;
     let p = new_ask(&r, 1, permission("cargo test -p billing", true), "09:05");
@@ -411,10 +412,7 @@ async fn always_allow_makes_its_rule_with_the_answer() {
             .unwrap()
             .is_empty()
     );
-    let rules = store.rules();
-    assert_eq!(rules.len(), 1);
-    assert_eq!(rules[0].made_at, t("09:06"));
-    assert_eq!(rules[0].ask, p.id);
+    assert_eq!(store.inner().rule_origins(), [(p.id, t("09:06"))]);
 }
 
 /// What an ask carries is checked before it is kept: its key, what it asks whole, a rule
@@ -422,7 +420,7 @@ async fn always_allow_makes_its_rule_with_the_answer() {
 /// before, and a session needing you when it waits.
 #[tokio::test]
 async fn an_ask_is_checked_before_it_is_kept() {
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     let r = working(&store, 1, Role::Assistant, None).await;
     let good = new_ask(&r, 1, question(), "09:05");
 
@@ -522,7 +520,7 @@ async fn an_ask_is_checked_before_it_is_kept() {
 /// its session isn't moved, and it can't be answered again.
 #[tokio::test]
 async fn an_ask_answered_by_rule_never_waits() {
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     let w = ws(1);
     let r = working(&store, 1, Role::Coder, Some(&w)).await;
     let mut a = new_ask(&r, 1, permission("cargo test -p billing", true), "09:05");
@@ -552,7 +550,7 @@ async fn an_ask_answered_by_rule_never_waits() {
 /// already answered isn't touched.
 #[tokio::test]
 async fn a_runs_end_withdraws_its_permission_requests() {
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     let a = working(&store, 1, Role::Assistant, None).await;
     let b = working(&store, 2, Role::Assistant, None).await;
     let p = new_ask(&a, 1, permission("ls", false), "09:05");
@@ -650,7 +648,7 @@ async fn a_runs_end_withdraws_its_permission_requests() {
 /// An ask it doesn't name ends with no record, and the session names its own still.
 #[tokio::test]
 async fn a_session_never_needs_you_for_an_ended_ask() {
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     let mut asked = Vec::new();
     for n in 1..=3 {
         let r = working(&store, n, Role::Assistant, None).await;
@@ -716,7 +714,7 @@ async fn a_session_never_needs_you_for_an_ended_ask() {
 #[tokio::test]
 async fn a_restart_withdraws_permission_requests_and_keeps_questions() {
     for host_moves_to in [queued("09:30"), failed()] {
-        let store = MemoryStore::default();
+        let store = TestStore::default();
         let a = working(&store, 1, Role::Assistant, None).await;
         let b = working(&store, 2, Role::Assistant, None).await;
         let p = new_ask(&a, 1, permission("ls", false), "09:05");
@@ -770,7 +768,7 @@ async fn a_restart_withdraws_permission_requests_and_keeps_questions() {
 /// `AskEnded` with when, a withdrawal or an expiry changes nothing. A question never expires.
 #[tokio::test]
 async fn the_first_end_of_an_ask_wins() {
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     let r = working(&store, 1, Role::Assistant, None).await;
     let p = new_ask(&r, 1, permission("ls", false), "09:05");
     store.ask(p.clone(), Some(needing(&r, &p))).await.unwrap();
@@ -842,7 +840,7 @@ async fn the_first_end_of_an_ask_wins() {
 /// every ask still waiting.
 #[tokio::test]
 async fn a_session_may_wait_on_two_asks() {
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     let r = working(&store, 1, Role::Assistant, None).await;
     let p1 = new_ask(&r, 1, permission("ls", false), "09:05");
     let p2 = new_ask(&r, 2, permission("ls -l", false), "09:05");
@@ -868,7 +866,7 @@ async fn a_session_may_wait_on_two_asks() {
     // Both waiting, one answered or expired with the session working again: the other is
     // withdrawn in that call.
     for expire in [false, true] {
-        let store = MemoryStore::default();
+        let store = TestStore::default();
         let r = working(&store, 1, Role::Assistant, None).await;
         store.ask(p1.clone(), Some(needing(&r, &p1))).await.unwrap();
         store.ask(p2.clone(), None).await.unwrap();
@@ -898,7 +896,7 @@ async fn a_session_may_wait_on_two_asks() {
     }
 
     // Both waiting, then stopped: both withdrawn, with the stop.
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     let r = working(&store, 1, Role::Assistant, None).await;
     store.ask(p1.clone(), Some(needing(&r, &p1))).await.unwrap();
     store.ask(p2.clone(), Some(needing(&r, &p2))).await.unwrap();
@@ -914,7 +912,7 @@ async fn a_session_may_wait_on_two_asks() {
 /// Opening live from a question withdraws it: you answer it in the terminal.
 #[tokio::test]
 async fn live_from_a_question_withdraws_it() {
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     let r = working(&store, 1, Role::Assistant, None).await;
     let q = new_ask(&r, 1, question(), "09:05");
     store.ask(q.clone(), Some(needing(&r, &q))).await.unwrap();
@@ -944,7 +942,7 @@ async fn live_from_a_question_withdraws_it() {
 /// another session's is refused, and nothing is written.
 #[tokio::test]
 async fn a_session_names_only_its_own_waiting_ask() {
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     let a = working(&store, 1, Role::Assistant, None).await;
     let b = working(&store, 2, Role::Assistant, None).await;
     let pa = new_ask(&a, 1, permission("ls", false), "09:05");
@@ -980,7 +978,7 @@ async fn a_session_names_only_its_own_waiting_ask() {
 /// kept, and the session is as it was.
 #[tokio::test]
 async fn an_ask_and_its_session_are_one_write() {
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     let r = working(&store, 1, Role::Assistant, None).await;
     let r = moved(&r, SessionState::Idle, "09:04");
     store.save(r.clone(), t("09:04")).await.unwrap();
@@ -998,7 +996,7 @@ async fn an_ask_and_its_session_are_one_write() {
 /// made with never changes.
 #[tokio::test]
 async fn a_session_moves_only_as_core_allows() {
-    let store = MemoryStore::default();
+    let store = TestStore::default();
     let r = working(&store, 1, Role::Assistant, None).await;
     let p = new_ask(&r, 1, permission("ls", false), "09:05");
     store.ask(p.clone(), Some(needing(&r, &p))).await.unwrap();
@@ -1026,4 +1024,29 @@ async fn a_session_moves_only_as_core_allows() {
         "09:00",
     );
     assert!(refused(store.save(fresh, t("09:00")).await).contains("not yet made"));
+}
+
+#[tokio::test]
+async fn a_record_cannot_name_a_permission_already_answered_by_rule_as_its_question() {
+    let store = TestStore::default();
+    let r = working(&store, 1, Role::Coder, Some(&ws(1))).await;
+    let q = new_ask(&r, 1, question(), "09:05");
+    let mut next = needing(&r, &q);
+    store.ask(q.clone(), Some(next.clone())).await.unwrap();
+    let mut p = new_ask(&r, 2, permission("cargo test", true), "09:06");
+    p.by_rule = true;
+    let AskWhat::Question(question) = q.what else {
+        panic!("question")
+    };
+    next.question = Some(armageddon_agents::host::WaitingQuestion {
+        id: p.id.clone(),
+        key: q.key,
+        question,
+        asked_at: q.asked_at,
+    });
+    assert!(matches!(
+        store.ask(p.clone(), Some(next)).await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(store.ask_row(p.id).await.unwrap().is_none());
 }

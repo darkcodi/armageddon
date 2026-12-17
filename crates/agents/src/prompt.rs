@@ -56,6 +56,24 @@ impl fmt::Display for Nonce {
     }
 }
 
+/// As its 32 hex digits.
+impl Serialize for Nonce {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Nonce {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        if text.len() != 32 || !text.as_bytes().iter().all(u8::is_ascii_hexdigit) {
+            return Err(serde::de::Error::custom("a nonce is 32 hex digits"));
+        }
+        let value = u128::from_str_radix(&text, 16).map_err(serde::de::Error::custom)?;
+        Ok(Self(value.to_be_bytes()))
+    }
+}
+
 impl fmt::Debug for Nonce {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Nonce({self})")

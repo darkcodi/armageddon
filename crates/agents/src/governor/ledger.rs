@@ -23,6 +23,11 @@ impl RunId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// A run's id as the daemon's ledger kept it.
+    pub fn kept(id: String) -> Self {
+        Self(id)
+    }
 }
 
 /// A run's reservation, written before it starts.

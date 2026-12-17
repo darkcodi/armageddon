@@ -736,10 +736,13 @@ pub enum ProposalState {
     },
     /// A proposal whose facts went away before you decided: a suggestion whose bridge no longer
     /// needs settings or whose ticket was linked another way, or an action whose bridge was
-    /// removed, so it can never be sent. Neither decided nor sent, it leaves the Inbox and is in
+    /// removed or changed senders. Neither decided nor sent, it leaves the Inbox and is in
     /// no filter.
     Withdrawn {
         at: Timestamp,
+        /// Older actions were withdrawn only on removal. Suggestions leave this absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bridge_change: Option<super::wire::BridgeChange>,
     },
 }
 

@@ -317,7 +317,13 @@ fn a_keyring_value_unknown_or_out_of_place_reads_and_says_only_what_it_may() {
 #[test]
 fn bridge_changes_and_sender_withdrawals_round_trip() {
     use armageddon_proto::local_api::ProposalState;
-    for why in ["removed", "removing", "sender_changed", "newer_reason"] {
+    for why in [
+        "removed",
+        "removing",
+        "sender_changed",
+        "upgrade_review",
+        "newer_reason",
+    ] {
         same::<ApiError>(
             &json!({"code":"conflict","message":"log only","bridge_change":why}),
             why,
@@ -325,7 +331,7 @@ fn bridge_changes_and_sender_withdrawals_round_trip() {
     }
     let mut state = json!({"state":"withdrawn","at":"2026-12-15T23:28:00Z"});
     same::<ProposalState>(&state, "older withdrawal");
-    state["sender_changed"] = json!(true);
+    state["bridge_change"] = json!("sender_changed");
     same::<ProposalState>(&state, "sender changed");
 }
 

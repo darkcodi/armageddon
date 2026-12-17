@@ -292,6 +292,10 @@ pub struct ErrorDetails {
     /// environment values couldn't be preserved. See [`ApiError::regeneration_recovery`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regeneration_recovery: Option<RegenerationRecovery>,
+    /// A proposal can no longer use its original bridge. Read with
+    /// [`ApiError::bridge_change`] to check the error code too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_change: Option<BridgeChange>,
     /// `conflict` on proposals: each one that isn't as the call expected, with its current
     /// revision and state. A group's approval lists every one that differs.
     #[serde(
@@ -315,6 +319,16 @@ pub struct ProposalConflict {
 }
 
 impl ApiError {
+    /// Restore reports a conflict. An approval while the bridge is being
+    /// removed is unavailable. Other errors do not establish either fact.
+    pub fn bridge_change(&self) -> Option<&BridgeChange> {
+        match (&self.code, self.details.bridge_change.as_ref()) {
+            (ApiErrorCode::Conflict, why) => why,
+            (ApiErrorCode::Unavailable, why @ Some(BridgeChange::Removing)) => why,
+            _ => None,
+        }
+    }
+
     pub fn new(code: ApiErrorCode, message: impl Into<String>) -> Self {
         Self::with(code, message, ErrorDetails::default())
     }
@@ -403,6 +417,18 @@ impl ApiError {
             _ => None,
         }
     }
+}
+
+/// A change to the source of an action. Contains no diagnostic text or account details.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BridgeChange {
+    Removed,
+    Removing,
+    SenderChanged,
+    UpgradeReview,
+    #[serde(untagged)]
+    Other(String),
 }
 
 /// What a command bridge needs before its token can be regenerated. The app words

@@ -34,7 +34,8 @@ fn quiet(e: &E2e, f: &Fixture) {
 }
 
 async fn pending(e: &E2e, f: &Fixture, api: &mut Api, inbox: &mut m4::Inbox) -> Proposal {
-    let (session, stream) = f.binding(e);
+    let binding = f.binding(e);
+    let (session, stream) = &binding;
     inbox
         .until("one on-call message after the checked search", |rows| {
             rows.values().any(|row| row["what"]["type"] == "action")
@@ -54,22 +55,16 @@ async fn pending(e: &E2e, f: &Fixture, api: &mut Api, inbox: &mut m4::Inbox) -> 
     let ws = p.brief.workstream.as_ref().unwrap();
     assert_eq!(ws.id.as_str(), stream);
     assert_eq!(ws.title, "Investigate search/checkout-p95");
-    let view = wait::session(e, false).await;
-    assert_eq!(view.head.id.as_str(), session);
+    let view = completed(e, &binding, f.permission.as_ref(), Some(&p.brief.id)).await;
     assert_eq!(view.head.workstream, p.brief.workstream);
-    let mut calls = view.entries.iter().filter_map(|entry| match &entry.what {
-        EntryWhat::Tool {
-            call: ToolCall::ProposeAction { proposal: Some(id) },
-            outcome: Some(outcome),
-            ..
-        } => {
-            assert_eq!(outcome.status, OutcomeStatus::Ok);
-            Some(id)
-        }
-        _ => None,
-    });
-    assert_eq!(calls.next(), Some(&p.brief.id));
-    assert!(calls.next().is_none());
+    peer::verify(
+        e,
+        session,
+        f.permission.as_ref().map(|p| p.id.as_str()),
+        true,
+    )
+    .await;
+    assert!(!json!(p).to_string().contains(QUERY));
     // The app renders "Post in #checkout-oncall" only when place and
     // the exact payload destination agree.
     let What::Action(a) = &p.brief.what else {
@@ -103,7 +98,7 @@ async fn pending(e: &E2e, f: &Fixture, api: &mut Api, inbox: &mut m4::Inbox) -> 
             [
                 p.brief.id.as_str(),
                 TO,
-                &session,
+                session,
                 f.result.call.request_id.as_str(),
                 mapping.id.as_str(),
             ],

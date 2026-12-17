@@ -4,9 +4,10 @@ use super::*;
 
 const SOCKET: &str = "ARMAGEDDON_E2E_INCIDENT_SOCKET";
 const SESSION: &str = "ARMAGEDDON_E2E_INCIDENT_SESSION";
+const FINISHED: &str = "ARMAGEDDON_E2E_INCIDENT_FINISHED";
 const ASK: &str = "ARMAGEDDON_E2E_INCIDENT_ASK";
 
-pub(super) async fn verify(e: &E2e, session: &str, ask: Option<&str>) {
+pub(super) async fn verify(e: &E2e, session: &str, ask: Option<&str>, finished: bool) {
     let reader = e.path("incident-reader");
     if !reader.exists() {
         std::fs::copy(std::env::current_exe().unwrap(), &reader).unwrap();
@@ -23,6 +24,9 @@ pub(super) async fn verify(e: &E2e, session: &str, ask: Option<&str>) {
             "--nocapture",
         ])
         .kill_on_drop(true);
+    if finished {
+        command.env(FINISHED, "1");
+    }
     if let Some(id) = ask {
         command.env(ASK, id);
     }
@@ -69,15 +73,20 @@ async fn reader() {
             .await["error"]["code"],
         "forbidden"
     );
+    let finished = std::env::var_os(FINISHED).is_some();
     let check = |v: Value| {
         let text = v.to_string();
         assert!(!text.contains(QUERY));
-        assert!(withheld(&v) > 0);
+        assert_eq!(withheld(&v), usize::from(ask.is_some()));
+        if finished {
+            assert!(text.contains(REPORT));
+        }
         if let Some(id) = &ask {
             assert!(text.contains(id));
         }
     };
-    if let Some(id) = &ask {
+    if !finished {
+        let id = ask.as_ref().unwrap();
         check(
             api.ok("agents.waiting", json!({"session":session,"ask":id}))
                 .await,

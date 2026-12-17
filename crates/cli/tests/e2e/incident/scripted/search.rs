@@ -6,7 +6,7 @@ use armageddon_proto::local_api::{
     AgentSession,
     agents::{
         asks::{Answer, AskRow, AskState, PermissionChoice},
-        transcript::{EntryWhat, OutcomeStatus, ToolCall},
+        transcript::{EntryWhat, ToolCall},
     },
 };
 use serde_json::Value;
@@ -33,7 +33,7 @@ async fn allow(
     mock: &PrivateMock,
 ) -> AskRow {
     let mut row = wait::permission(e, api, saved, alert).await;
-    peer::verify(e, row.session.as_str(), Some(row.id.as_str())).await;
+    peer::verify(e, row.session.as_str(), Some(row.id.as_str()), false).await;
     assert!(mock.calls.of("POST", "/v1/requests").is_empty());
     assert_eq!(
         read_db(e)
@@ -174,11 +174,19 @@ fn frozen(
     (session, stream)
 }
 
+// V42 reports the count, unit and latest point. The full series remains
+// in the frozen receipt and, with a destination, in review context only.
+const REPORT: &str = concat!(
+    "Splunk reported an alert at 2026-12-15T11:02:00Z. Current status is unknown. ",
+    "Observed 2 samples for Checkout p95 (ms). Latest sample was 701.5 at ",
+    "2026-12-15T11:03:00Z. Partial scan coverage."
+);
+
 async fn completed(
     e: &E2e,
     binding: &(String, String),
     permission: Option<&AskRow>,
-    result: &Search,
+    post: Option<&armageddon_proto::local_api::ProposalId>,
 ) -> AgentSession {
     let view = wait::session(e, false).await;
     assert_eq!(view.head.id.as_str(), binding.0);
@@ -186,51 +194,41 @@ async fn completed(
         view.head.workstream.as_ref().unwrap().id.as_str(),
         binding.1
     );
+    assert_eq!(
+        view.head.state,
+        armageddon_proto::local_api::SessionState::Done {
+            summary: Some("Search completed.".into())
+        }
+    );
     assert_eq!(view.head.cost_micros, Some(0));
+    assert_eq!(view.head.ended_at, Some(END.parse().unwrap()));
     assert!(wait::inbox(e).await.is_empty());
-    let mut entries = view.entries.iter().map(|entry| &entry.what);
+    assert!(!json!(view).to_string().contains(QUERY));
+    // agents.get returns newest first.
+    let mut entries = view.entries.iter().rev().map(|entry| &entry.what);
     if let Some(row) = permission {
+        assert_eq!(row.session, view.head.id);
+        assert_eq!(entries.next(), Some(&wait::closed(e, row)));
+    }
+    assert_eq!(
+        entries.next(),
+        Some(&EntryWhat::Words {
+            text: REPORT.into()
+        })
+    );
+    if let Some(id) = post {
         assert_eq!(
             entries.next(),
-            Some(&EntryWhat::Ask {
-                ask: Box::new(row.clone())
+            Some(&EntryWhat::Tool {
+                call: ToolCall::ProposeAction {
+                    proposal: Some(id.clone())
+                },
+                outcome: Some(Default::default()),
+                took_ms: None,
             })
         );
     }
-    let Some(EntryWhat::Tool {
-        call:
-            ToolCall::Bridge {
-                bridge,
-                kind,
-                params,
-                params_cut: false,
-            },
-        outcome: Some(outcome),
-        ..
-    }) = entries.next()
-    else {
-        panic!("the completed search")
-    };
-    assert_eq!(bridge.as_str(), "splunk");
-    assert_eq!(kind.as_str(), "search");
-    assert_eq!(params, &json!(result.call.params));
-    assert_eq!(outcome.status, OutcomeStatus::Ok);
-    assert_eq!(outcome.count, Some(2));
-    let Some(EntryWhat::Words { text }) = entries.next() else {
-        panic!("local report")
-    };
     assert!(entries.next().is_none());
-    assert!(text.len() <= 2048 && !text.contains(QUERY));
-    for fact in [
-        "Checkout p95",
-        "910 ms at 11:02 UTC",
-        "701.5 ms at 11:03 UTC",
-        "2026-12-15",
-        "Partial scan coverage from 11:00 UTC to 11:06 UTC",
-        "Current status is unknown.",
-    ] {
-        assert!(text.contains(fact), "missing {fact}");
-    }
     view
 }
 
@@ -326,12 +324,18 @@ async fn story(ask: bool) {
     assert_eq!(reply["accepted"], 1);
     assert_eq!(reply["rejected"], json!([]));
     assert_eq!(f.binding(&e), binding);
-    let before = completed(&e, &binding, f.permission.as_ref(), &f.result).await;
-    peer::verify(&e, &binding.0, None).await;
+    let before = completed(&e, &binding, f.permission.as_ref(), None).await;
+    peer::verify(
+        &e,
+        &binding.0,
+        f.permission.as_ref().map(|p| p.id.as_str()),
+        true,
+    )
+    .await;
     e.stop().await;
     e.boot_with_agents(config(&e)).await;
     assert_eq!(
-        completed(&e, &binding, f.permission.as_ref(), &f.result).await,
+        completed(&e, &binding, f.permission.as_ref(), None).await,
         before
     );
     assert_eq!(f.binding(&e), binding);

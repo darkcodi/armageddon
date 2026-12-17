@@ -168,6 +168,28 @@ pub(super) async fn permission(
     row
 }
 
+// The transcript keeps the decision but discards the query. Verify that
+// the durable permission still describes exactly the call that was shown.
+pub(super) fn closed(e: &E2e, row: &AskRow) -> EntryWhat {
+    let what: String = read_db(e)
+        .query_row(
+            "SELECT what FROM agent_asks WHERE id=?1 AND NOT needs_you AND rule IS NULL",
+            [row.id.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(serde_json::from_str::<AskWhat>(&what).unwrap(), row.what);
+    let mut ask = Box::new(row.clone());
+    let AskWhat::Permission(p) = &mut ask.what else {
+        panic!("expected a permission")
+    };
+    let Call::Bridge { params, .. } = &mut p.call else {
+        panic!("expected Splunk")
+    };
+    *params = "{}".into();
+    EntryWhat::Ask { ask }
+}
+
 async fn settled(
     e: &E2e,
     case: Case,
@@ -194,12 +216,7 @@ async fn settled(
             panic!("one closed permission")
         };
         assert_eq!(entry.at, row.asked_at);
-        assert_eq!(
-            entry.what,
-            EntryWhat::Ask {
-                ask: Box::new(row.clone())
-            }
-        );
+        assert_eq!(entry.what, closed(e, row));
         let lookup = json!({"session":row.session,"ask":row.id});
         assert_eq!(
             api.call("agents.waiting", lookup).await["error"]["code"],

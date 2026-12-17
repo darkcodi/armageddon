@@ -1,7 +1,7 @@
 //! A local command in Ask. Only explicit Operate calls change suggestions.
 //! Neither assistant text nor a selection of model-supplied IDs is a command.
 
-use super::{MAX_GROUP, MAX_LABEL_CHARS, ProposalId, Suggestion, Timestamp};
+use super::{MAX_GROUP, MAX_LABEL_CHARS, Problem, ProposalId, Suggestion, Timestamp};
 use crate::OpaqueId;
 use crate::ids::ascii_grammar;
 use crate::local_api::ids::DeferralId;
@@ -59,11 +59,43 @@ pub struct UndoDefer {
     pub id: DeferralId,
 }
 
-/// Read one receipt, or the last deferral in commit order when omitted.
+// An explicit null must not turn a targeted read into a lookup of the latest receipt.
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+/// Read by receipt id, by the original command key after a lost reply,
+/// or by commit order (latest) when both selectors are absent.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GetSuggestionDeferral {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub id: Option<DeferralId>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub key: Option<OpaqueId>,
+}
+
+impl GetSuggestionDeferral {
+    pub fn check(&self) -> Result<(), Vec<Problem>> {
+        if let Some(key) = &self.key {
+            if self.id.is_some() {
+                return Err(vec![Problem::new("key", "use either id or key")]);
+            }
+            if key.as_str().trim().is_empty() {
+                return Err(vec![Problem::new("key", "a nonempty command key")]);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// An absent receipt has no replacement. In particular an unknown id never

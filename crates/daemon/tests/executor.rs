@@ -1261,3 +1261,92 @@ async fn create_carries_the_withdrawal_in_the_writer_even_if_its_waiter_is_dropp
     assert!(changes.take_notices().is_empty());
     d.close().await;
 }
+
+#[tokio::test]
+async fn undo_and_defer_publish_and_rearm_inside_the_writer_after_the_waiter_leaves() {
+    use armageddon_proto::local_api::proposals::{DeferSuggestions, DeferralStatus, UndoDefer};
+
+    async fn abandon(d: &Daemon, call: impl Future) {
+        let (release, gate) = common::hold_writer(d.store.clone()).await;
+        tokio::select! {
+            biased;
+            _ = call => panic!("writer held"),
+            () = std::future::ready(()) => {}
+        }
+        release.send(()).unwrap();
+        gate.await.unwrap();
+        d.store.call(|_| Ok(())).await.unwrap();
+    }
+
+    let Setup { d, clock, fake, .. } = setup().await;
+    // Let the fake bridge's scopes go stale first. The single timer can
+    // then show the deferral's own wake and its cancellation on Undo.
+    clock.advance(HOUR);
+    armed(&d, |at| at.is_none()).await;
+    let now = clock.now();
+    let review = d
+        .store
+        .call(move |s| {
+            let events = [1, 2].map(|n| {
+                armageddon_proto::PerItem::Valid(
+                    serde_json::from_value(common::assigned(n)).unwrap(),
+                )
+            });
+            s.ingest_events(&id("b1"), &events, now)?;
+            Ok(
+                s.preview_defer_suggestions(now, &jiff::tz::TimeZone::system())
+                    .unwrap(),
+            )
+        })
+        .await
+        .unwrap();
+    let command = DeferSuggestions {
+        key: "disconnected".try_into().unwrap(),
+        revision: review.revision,
+        until: review.until,
+    };
+    let changes = &d.executor_changes;
+    changes.take();
+    changes.take_activity();
+    let quiet = || {
+        let dirty = changes.take();
+        assert!(dirty.is_empty(), "{dirty:?}");
+        assert_eq!(changes.take_activity(), Default::default());
+        assert!(changes.take_notices().is_empty());
+    };
+    abandon(&d, d.executor.defer_suggestions(command.clone())).await;
+    let dirty = changes.take();
+    assert!(
+        dirty.proposals && dirty.activity && !dirty.agents,
+        "{dirty:?}"
+    );
+    assert_eq!(changes.take_activity().named.len(), 2);
+    assert!(changes.take_notices().is_empty());
+    assert_eq!(armed(&d, |_| true).await, Some(command.until.as_jiff()));
+    let receipt = d.executor.defer_suggestions(command.clone()).await.unwrap();
+    assert_eq!(receipt.status, DeferralStatus::Active);
+    assert_eq!(receipt.items, review.items);
+    quiet();
+
+    let undo = UndoDefer { id: receipt.id };
+    abandon(&d, d.executor.undo_defer(undo.clone())).await;
+    let dirty = changes.take();
+    assert!(
+        dirty.proposals && dirty.activity && !dirty.agents,
+        "{dirty:?}"
+    );
+    let ids = review
+        .items
+        .into_iter()
+        .map(|row| row.id)
+        .collect::<Vec<_>>();
+    assert_eq!(changes.take_activity().of, ids);
+    assert!(changes.take_notices().is_empty());
+    assert_eq!(armed(&d, |_| true).await, None);
+    let undone = d.executor.undo_defer(undo).await.unwrap();
+    assert_eq!(undone.status, DeferralStatus::Undone);
+    assert_eq!(d.executor.defer_suggestions(command).await.unwrap(), undone);
+    quiet();
+    assert!(fake.action_calls().is_empty() && fake.requests().is_empty());
+    d.close().await;
+}

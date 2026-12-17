@@ -241,6 +241,14 @@ impl Conn {
                 // A serde diagnostic can quote rejected credential input.
                 if method == Method::BridgesEditConnection {
                     error.message = "Check the connection details.".into();
+                } else if matches!(
+                    method,
+                    Method::ProposalsPreviewDeferSuggestions
+                        | Method::ProposalsDeferSuggestions
+                        | Method::ProposalsSuggestionDeferral
+                        | Method::ProposalsUndoDefer
+                ) {
+                    error.message = "Check the suggestion deferral parameters.".into();
                 }
                 self.answer(Response::error(id, error)).await;
                 return;
@@ -734,6 +742,21 @@ mod tests {
         let denied = authorize(Method::WorkstreamsCreate, read).unwrap_err();
         assert_eq!(denied.code, ApiErrorCode::Forbidden);
         assert_eq!(denied.details.capability, Some(Capability::Operate));
+    }
+
+    #[test]
+    fn a_read_grant_can_review_suggestions_and_receipts_but_cannot_defer_or_undo() {
+        let read = &[Capability::Read];
+        assert!(authorize(Method::ProposalsPreviewDeferSuggestions, read).is_ok());
+        assert!(authorize(Method::ProposalsSuggestionDeferral, read).is_ok());
+        for method in [
+            Method::ProposalsDeferSuggestions,
+            Method::ProposalsUndoDefer,
+        ] {
+            let denied = authorize(method, read).unwrap_err();
+            assert_eq!(denied.code, ApiErrorCode::Forbidden);
+            assert_eq!(denied.details.capability, Some(Capability::Operate));
+        }
     }
 
     fn holds(bytes: &[u8], what: &[u8]) -> bool {

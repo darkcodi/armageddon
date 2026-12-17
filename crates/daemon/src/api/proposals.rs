@@ -1,9 +1,9 @@
-//! M4's methods: workstreams, proposals, autonomy, Activity, a bridge's Recent, suggestions and
+//! Workstreams, proposals, autonomy, Activity, a bridge's Recent, suggestions and
 //! `dev.propose` (plan §3.3), answered from core's store.
 //!
 //! - **Read** answers what the store holds now.
 //! - **Operate and Decide** change it in one store job each. A call core gives an `Executed`
-//!   for (an approval, `answer_unknown`, `defer`, `workstreams.create`, `workstreams.watch`,
+//!   for (an approval, `answer_unknown`, deferral or Undo, `workstreams.create`, `workstreams.watch`,
 //!   `autonomy.apply`, `suggestions.accept`, `bridges.check_action`, `dev.propose`) runs
 //!   through the [`Executor`](crate::executor), which carries it inside that same job (I2); the
 //!   rest mark the topics inside theirs. Either way a caller that goes away leaves nothing core
@@ -23,8 +23,9 @@
 use std::sync::Arc;
 
 use armageddon_core::store::{CallError, PayloadCheck, Store};
+use armageddon_proto::local_api::proposals::{SuggestionDeferral, SuggestionReceipt};
 use armageddon_proto::local_api::workstreams::{GetWorkstream, WorkstreamState};
-use armageddon_proto::local_api::{ApiError, ApiErrorCode, Empty, Params, ProposalId};
+use armageddon_proto::local_api::{ApiError, ApiErrorCode, DeferralId, Empty, Params, ProposalId};
 use jiff::tz::TimeZone;
 use serde::Serialize;
 use serde_json::Value;
@@ -33,7 +34,7 @@ use super::Ctx;
 use crate::executor::ExecutorError;
 use crate::store::StoreCallError;
 
-/// Answers one of M4's calls.
+/// Answer a proposal or workstream call.
 pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
     let check = || ctx.payloads.clone() as Arc<dyn PayloadCheck + Send + Sync>;
     match params {
@@ -54,6 +55,28 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
                 s.proposal_page_in(&p, timer.now(), &TimeZone::system())
             })
             .await?)
+        }
+        Params::ProposalsPreviewDeferSuggestions(_) => {
+            let timer = ctx.timer.clone();
+            let review = read(ctx, move |s| {
+                s.preview_defer_suggestions(timer.now(), &TimeZone::system())
+            })
+            .await
+            .map_err(deferral_error)?;
+            review.check().map_err(|_| invalid_deferral())?;
+            ok(&review)
+        }
+        Params::ProposalsSuggestionDeferral(p) => {
+            // Reading the receipt can latch expiry. Keep it on the writer.
+            let timer = ctx.timer.clone();
+            let id = p.id.clone();
+            let receipt = read(ctx, move |s| s.suggestion_deferral(&p, timer.now()))
+                .await
+                .map_err(deferral_error)?;
+            if let Some(r) = &receipt {
+                check_receipt(r, id.as_ref())?;
+            }
+            ok(&SuggestionDeferral { receipt })
         }
         Params::AutonomyGet(_) => {
             let registry = ctx.registry.clone();
@@ -91,6 +114,31 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
                 draft.finish(s, check.as_ref(), now)
             })
             .await?)
+        }
+        Params::ProposalsDeferSuggestions(p) => {
+            let until = p.until;
+            let r = ctx
+                .executor
+                .defer_suggestions(p)
+                .await
+                .map_err(executor_error)
+                .map_err(deferral_error)?;
+            check_receipt(&r, None)?;
+            if r.until != until {
+                return Err(invalid_deferral());
+            }
+            ok(&r)
+        }
+        Params::ProposalsUndoDefer(p) => {
+            let id = p.id.clone();
+            let r = ctx
+                .executor
+                .undo_defer(p)
+                .await
+                .map_err(executor_error)
+                .map_err(deferral_error)?;
+            check_receipt(&r, Some(&id))?;
+            ok(&r)
         }
         Params::ProposalsDefer(p) => ok(&ctx.executor.defer(p).await.map_err(executor_error)?),
         Params::ProposalsReject(p) => {
@@ -205,9 +253,32 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
             .await
             .map_err(executor_error)?),
         // `dev.propose` without `--dev`, which `methods::serves` refuses first (this guard is
-        // a second wall: a dev-only method that makes proposals); and anything not M4's, which
+        // a second wall: a dev-only method that makes proposals); and any other call, which
         // `methods::call` never sends here.
         params => Err(super::methods::not_served(params.method())),
+    }
+}
+
+fn check_receipt(r: &SuggestionReceipt, id: Option<&DeferralId>) -> Result<(), ApiError> {
+    if id.is_some_and(|id| id != &r.id) {
+        return Err(invalid_deferral());
+    }
+    r.check().map_err(|_| invalid_deferral())
+}
+
+fn invalid_deferral() -> ApiError {
+    ApiError::new(
+        ApiErrorCode::Internal,
+        "Could not verify the suggestion deferral.",
+    )
+}
+
+// A decoder diagnostic can include stored data. Keep typed refusals intact.
+fn deferral_error(error: ApiError) -> ApiError {
+    if error.code == ApiErrorCode::Internal {
+        invalid_deferral()
+    } else {
+        error
     }
 }
 
@@ -271,4 +342,31 @@ fn executor_error(e: ExecutorError) -> ApiError {
 
 fn store_error(e: StoreCallError) -> ApiError {
     ApiError::new(ApiErrorCode::Internal, e.to_string())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_deferral_receipt_must_match_the_selector_and_pass_the_wire_checks() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../fixtures/local_api/methods/proposals.defer_suggestions.json"
+        ))
+        .unwrap();
+        let mut receipt: SuggestionReceipt =
+            serde_json::from_value(fixture["response"]["result"].clone()).unwrap();
+        check_receipt(&receipt, Some(&receipt.id)).unwrap();
+        let other = "def_01JFP000000000000000000002".try_into().unwrap();
+        assert_eq!(
+            check_receipt(&receipt, Some(&other)).unwrap_err().code,
+            ApiErrorCode::Internal
+        );
+        receipt.items.clear();
+        assert_eq!(
+            check_receipt(&receipt, None).unwrap_err().code,
+            ApiErrorCode::Internal
+        );
+    }
 }

@@ -11,6 +11,8 @@
 mod common;
 #[path = "api_topics_m4/counts.rs"]
 mod counts;
+#[path = "api_topics_m4/undo.rs"]
+mod undo;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

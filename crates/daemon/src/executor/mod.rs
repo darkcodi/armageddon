@@ -56,7 +56,8 @@ use armageddon_proto::local_api::autonomy::{AppliedAutonomy, ApplyAutonomy, Auto
 use armageddon_proto::local_api::bridges::DaemonEvent;
 use armageddon_proto::local_api::dev::{DevPropose, Proposed};
 use armageddon_proto::local_api::proposals::{
-    AcceptSuggestion, Author, DeferProposal, GetProposal, Watch,
+    AcceptSuggestion, Author, DeferProposal, DeferSuggestions, GetProposal, SuggestionReceipt,
+    UndoDefer, Watch,
 };
 use armageddon_proto::local_api::proposals::{
     AnswerUnknown, Approve, ApproveGroup, ApproveWorkstream, EditAndApprove, GroupApproved,
@@ -401,6 +402,54 @@ impl Executor {
         self.on_proposal(move |s, now| s.defer(&params, now)).await
     }
 
+    /// Commit the complete review before publishing its Activity and wake.
+    pub async fn defer_suggestions(
+        &self,
+        params: DeferSuggestions,
+    ) -> Result<SuggestionReceipt, ExecutorError> {
+        self.deferral(move |s, now| {
+            s.defer_suggestions(&params, now, &jiff::tz::TimeZone::system())
+        })
+        .await
+    }
+
+    /// Restore all members of an active deferral together.
+    pub async fn undo_defer(&self, params: UndoDefer) -> Result<SuggestionReceipt, ExecutorError> {
+        self.deferral(move |s, now| s.undo_defer(&params, now))
+            .await
+    }
+
+    /// Defer names Activity items and a wake, without a proposal transition.
+    /// Mark the Inbox too. Replays and inactive Undo carry no changes at all.
+    async fn deferral<F>(&self, job: F) -> Result<SuggestionReceipt, ExecutorError>
+    where
+        F: FnOnce(&mut Store, jiff::Timestamp) -> Result<(SuggestionReceipt, Executed), CallError>
+            + Send
+            + 'static,
+    {
+        let me = self.me.clone();
+        let timer = self.timer.clone();
+        let answer = self
+            .store
+            .call(move |s| {
+                let now = timer.now();
+                Ok(job(s, now).map(|(receipt, out)| {
+                    if out != Executed::default()
+                        && let Some(me) = me.upgrade()
+                    {
+                        // Undo already marks the Inbox via returned.
+                        if out.returned.is_empty() {
+                            me.changes.proposals();
+                        }
+                        me.carry_at(out, now);
+                    }
+                    receipt
+                }))
+            })
+            .await?;
+        Ok(answer?)
+    }
+
     /// `workstreams.create`. Linking local subjects can withdraw suggestions.
     /// Publish those withdrawals and the new head together in the writer job.
     pub async fn create_workstream(
@@ -572,6 +621,10 @@ impl Executor {
     /// every method here does, so that what core recorded is carried even if nobody waits for
     /// the job any more. Never awaits.
     pub fn carry(&self, executed: Executed) {
+        self.carry_at(executed, self.timer.now());
+    }
+
+    fn carry_at(&self, executed: Executed, now: jiff::Timestamp) {
         let Executed {
             effects,
             changed,
@@ -619,7 +672,7 @@ impl Executor {
         {
             self.changes.workstreams();
         }
-        let at = self.timer.now().into();
+        let at = now.into();
         for change in &changed {
             let what = match change.to {
                 StateName::CountingDown => NoticeKind::CountdownStarted,

@@ -34,7 +34,7 @@
 //! | `attention.…` | `attention.set` | invalid settings, as checked by proto |
 //! | `minutes` | `focus.start` | outside 1 to 720 minutes |
 //!
-//! M4's (`super::proposals`), from core's and proto's checks:
+//! Proposals (`super::proposals`), from core's and proto's checks:
 //!
 //! | Path | Method | Why |
 //! | --- | --- | --- |
@@ -49,6 +49,7 @@
 //! | `id` | `approve`, `edit_and_approve`, `answer_unknown`, `save_draft`, `reject` | a suggestion: it sends nothing, and is dismissed rather than rejected |
 //! | `items[i].id` | `approve_group` | a suggestion |
 //! | `items` | `approve_workstream` | wrong number of cards or a repeated id |
+//! | `key` | `defer_suggestions`, `suggestion_deferral` | blank, or both id and key for receipt lookup |
 //! | `id` | `suggestions.accept` | an action: it is approved, not accepted |
 //! | `before` | `proposals.list`, `workstreams.timeline`, `activity.list`, `bridges.recent` | not a cursor this daemon gave |
 //! | `context`, `context.events[i]` | `dev.propose` | over its bounds, or an event the store hasn't |
@@ -109,11 +110,6 @@ pub const fn serves(method: Method, dev: bool) -> bool {
     match method {
         // Only with `--dev`.
         Method::DevPropose => dev,
-        // These calls require atomic deferral and durable receipts together.
-        Method::ProposalsPreviewDeferSuggestions
-        | Method::ProposalsDeferSuggestions
-        | Method::ProposalsUndoDefer
-        | Method::ProposalsSuggestionDeferral => false,
         // An id alone cannot tell us which arrivals the person saw.
         Method::WorkstreamsMarkLooked => false,
         Method::Hello
@@ -172,6 +168,10 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         | Method::ActivityList
         | Method::AutonomyGet
         | Method::BridgesRecent
+        | Method::ProposalsPreviewDeferSuggestions
+        | Method::ProposalsDeferSuggestions
+        | Method::ProposalsUndoDefer
+        | Method::ProposalsSuggestionDeferral
         | Method::ProposalsDefer
         | Method::ProposalsReject
         | Method::ProposalsDismiss
@@ -224,12 +224,8 @@ pub(super) async fn call(
                 "answered by the connection",
             ))
         }
-        params @ (Params::ProposalsPreviewDeferSuggestions(_)
-        | Params::ProposalsDeferSuggestions(_)
-        | Params::ProposalsUndoDefer(_)
-        | Params::ProposalsSuggestionDeferral(_)) => Err(not_served(params.method())),
         Params::WorkstreamsMarkLooked(_) => Err(not_served(Method::WorkstreamsMarkLooked)),
-        // M4's methods and Recheck (`super::proposals`). Each is named, so
+        // Proposal and workstream methods (`super::proposals`). Each is named, so
         // a method added to proto stops the build here.
         params @ (Params::WorkstreamsList(_)
         | Params::WorkstreamsGet(_)
@@ -239,6 +235,10 @@ pub(super) async fn call(
         | Params::ActivityList(_)
         | Params::AutonomyGet(_)
         | Params::BridgesRecent(_)
+        | Params::ProposalsPreviewDeferSuggestions(_)
+        | Params::ProposalsDeferSuggestions(_)
+        | Params::ProposalsUndoDefer(_)
+        | Params::ProposalsSuggestionDeferral(_)
         | Params::ProposalsDefer(_)
         | Params::ProposalsReject(_)
         | Params::ProposalsDismiss(_)

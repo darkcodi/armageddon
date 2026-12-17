@@ -642,3 +642,53 @@ async fn simultaneous_first_submissions_share_a_receipt_and_no_generic_tool_or_t
     assert_eq!(cli.err(ASK, request).await["code"], "forbidden");
     h.stop().await;
 }
+
+#[tokio::test]
+async fn undo_and_defer_survive_disconnect_without_an_assistant_turn_or_action() {
+    let mut h = Harness::prepare(Options::default());
+    let runs = start_panel(&mut h).await;
+    let bridge = Fake::start().await;
+    let mut app = h.app().await;
+    app.ok("bridges.register", url("b1", "B1", &bridge.url))
+        .await;
+    assert_eq!(
+        h.push("b1", "/v1/hello", &common::hello(&bridge.url))
+            .await
+            .0,
+        200
+    );
+    push(&h, &[common::assigned(1), common::assigned(2)]).await;
+    let mut inbox = common::topics::Sub::new(&h, "inbox").await;
+    assert_eq!(inbox.model.items.len(), 2);
+    let review = app
+        .ok("proposals.preview_defer_suggestions", json!({}))
+        .await;
+    let apply = json!({"key":"lost","revision":review["revision"],"until":review["until"]});
+    let lookup = "proposals.suggestion_deferral";
+    disconnect_after_dispatch(&h, "proposals.defer_suggestions", apply).await;
+    let mut active = Value::Null;
+    until("lost defer receipt", async || {
+        active = app.ok(lookup, json!({"key":"lost"})).await["receipt"].clone();
+        active["status"] == "active"
+    })
+    .await;
+    assert_eq!(active["items"], review["items"]);
+    inbox.check(&h, "disconnected defer").await;
+    assert!(inbox.model.items.is_empty());
+    let id = json!({"id":active["id"]});
+    disconnect_after_dispatch(&h, "proposals.undo_defer", id.clone()).await;
+    until("lost Undo receipt", async || {
+        app.ok(lookup, id.clone()).await["receipt"]["status"] == "undone"
+    })
+    .await;
+    inbox.check(&h, "disconnected Undo").await;
+    assert_eq!(inbox.model.items.len(), 2);
+    assert_eq!(app.ok(LOOKUP, json!({})).await, json!({}));
+    assert_eq!(
+        app.ok("agents.list", json!({})).await,
+        json!({"sessions":[]})
+    );
+    h.stop().await;
+    runs.check(0);
+    assert!(bridge.requests().is_empty() && bridge.action_calls().is_empty());
+}

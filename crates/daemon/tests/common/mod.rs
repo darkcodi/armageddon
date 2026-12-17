@@ -393,6 +393,15 @@ pub fn event(n: u32) -> Value {
     })
 }
 
+/// One distinct internal suggestion per assigned ticket.
+pub fn assigned(n: u32) -> Value {
+    let mut ticket = event(n);
+    ticket["kind"] = json!("ticket.assigned");
+    ticket["subject"] = json!(format!("jira:ticket:PAY-{n}"));
+    ticket["subject_title"] = json!(format!("Refunds {n}"));
+    ticket
+}
+
 pub fn events(range: std::ops::Range<u32>) -> Value {
     json!({ "events": range.map(event).collect::<Vec<_>>() })
 }

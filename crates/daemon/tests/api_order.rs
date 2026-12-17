@@ -63,30 +63,16 @@ async fn a_method_not_served_is_unknown_whatever_its_params_and_whoever_asks() {
         (Method::AgentsAssistant, Capability::Read),
         (Method::AgentsAsk, Capability::Decide),
         (Method::AgentsAskDetails, Capability::Read),
+        (Method::ProposalsPreviewDeferSuggestions, Capability::Read),
+        (Method::ProposalsSuggestionDeferral, Capability::Read),
+        (Method::ProposalsDeferSuggestions, Capability::Operate),
+        (Method::ProposalsUndoDefer, Capability::Operate),
     ] {
         assert_eq!(method.capability(), capability);
         assert!(serves(method, true) && serves(method, false));
     }
-    assert_eq!(
-        not_served,
-        [
-            "workstreams.mark_looked",
-            "dev.propose",
-            "proposals.preview_defer_suggestions",
-            "proposals.defer_suggestions",
-            "proposals.undo_defer",
-            "proposals.suggestion_deferral",
-        ]
-    );
+    assert_eq!(not_served, ["workstreams.mark_looked", "dev.propose"]);
     assert!(!serves(Method::WorkstreamsMarkLooked, true));
-    for method in [
-        Method::ProposalsPreviewDeferSuggestions,
-        Method::ProposalsDeferSuggestions,
-        Method::ProposalsUndoDefer,
-        Method::ProposalsSuggestionDeferral,
-    ] {
-        assert!(!serves(method, true));
-    }
     assert!(serves(Method::WorkstreamsCreate, false));
     assert_eq!(Method::WorkstreamsCreate.capability(), Capability::Operate);
     assert!(serves(Method::WorkstreamsMarkShown, false));

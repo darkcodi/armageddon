@@ -14,6 +14,8 @@ mod common;
 mod create;
 #[path = "api_m4/looked.rs"]
 mod looked;
+#[path = "api_m4/undo.rs"]
+mod undo;
 #[path = "api_m4/workstream.rs"]
 mod workstream;
 

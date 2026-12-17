@@ -529,3 +529,40 @@ fn an_oversize_source_cannot_publish_a_partial_group_or_an_ambiguous_label() {
         }
     }
 }
+
+#[test]
+fn an_end_marker_finishes_only_its_own_side() {
+    let mut s = story();
+    s.patch("@@ -1 +1,2 @@\n-old\n\\ No newline at end of file\n+new\n+more");
+    assert!(s.prepare().is_ok());
+    for patch in [
+        "@@ -1,2 +1 @@\n-old\n\\ No newline at end of file\n-more\n+new",
+        "@@ -1 +1,2 @@\n-old\n+new\n\\ No newline at end of file\n+more",
+        "@@ -1 +1,2 @@\n same\n\\ No newline at end of file\n+more",
+        "@@ -1 +1 @@\n-old\n+new\n\\ No newline at end of file\n@@ -3 +3 @@\n-x\n+y",
+    ] {
+        s.patch(patch);
+        assert_eq!(s.prepare().err(), Some(ReviewError::Diff));
+    }
+}
+
+#[test]
+fn masking_cannot_move_a_change_while_preserving_the_line_counts() {
+    fn moved(s: &str) -> Cow<'_, str> {
+        match s {
+            "@@ -1,2 +1,2 @@\n-old\n+new\n same" => "@@ -1,2 +1,2 @@\n same\n-old\n+new".into(),
+            _ => s.into(),
+        }
+    }
+    let mut s = story();
+    s.patch("@@ -1,2 +1,2 @@\n-old\n+new\n same");
+    assert!(s.prepare().is_ok());
+    let result = prepare(
+        &s.request,
+        &s.head.as_str().try_into().unwrap(),
+        s.object.read(),
+        s.diff.read(),
+        moved,
+    );
+    assert_eq!(result.err(), Some(ReviewError::Diff));
+}

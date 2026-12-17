@@ -44,6 +44,7 @@ pub mod local_api;
 pub mod outcomes;
 pub mod payloads;
 pub mod requests;
+pub mod review_diff;
 pub mod scans;
 pub mod schemas;
 pub mod settings;

@@ -5,19 +5,16 @@
 mod cards;
 pub use cards::InlineCard;
 
-use std::{
-    borrow::Cow,
-    collections::{HashMap, HashSet},
-    ops::Range,
-};
+use std::{borrow::Cow, collections::HashSet};
 
 use armageddon_proto::{
-    ActionText, BridgeId, CommitSha, EventId, Ref, RepoPath, RequestCall, RequestId,
-    RequestOutcome, StandardRequestKind,
+    ActionText, BridgeId, CommitSha, EventId, Ref, RequestCall, RequestId, RequestOutcome,
+    StandardRequestKind,
     events::ChangeState,
     local_api::proposals::MAX_PACKET_TEXT_CHARS,
-    payloads::{ChangeComment, Position, Side},
-    requests::{ChangeDiffResult, DiffFile, FileStatus, ObjectResult, RequestStatus},
+    payloads::{ChangeComment, Position},
+    requests::{ChangeDiffResult, ObjectResult, RequestStatus},
+    review_diff::{self, Index},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -31,8 +28,6 @@ use crate::{
 const MAX_READ: usize = 64 * 1024;
 const MAX_PROMPT: usize = 96 * 1024;
 const MAX_ANSWER: usize = 32 * 1024;
-const MAX_FILES: usize = 64;
-const MAX_ROWS: usize = 4096;
 const MAX_ITEMS: usize = 20;
 
 pub type Mask = fn(&str) -> Cow<'_, str>;
@@ -111,7 +106,7 @@ pub struct Prepared {
     diff_at: armageddon_proto::Timestamp,
     prompt: Built,
     basis: Review,
-    files: HashMap<RepoPath, Vec<Hunk>>,
+    files: Index,
     mask: Mask,
 }
 
@@ -151,36 +146,24 @@ pub fn prepare(
         return Err(Evidence);
     }
 
-    if patch.files.len() > MAX_FILES {
-        return Err(Limit);
-    }
-    let mut files = HashMap::new();
-    let mut remaining = MAX_ROWS;
+    let files = Index::new(&patch.files)?;
+    let mut masked = false;
     let mut bytes = MAX_PROMPT;
     for file in &mut patch.files {
         for path in std::iter::once(&file.path).chain(&file.old_path) {
-            let s = path.as_str();
-            if s.split('/').any(|part| matches!(part, "" | "." | ".."))
-                || s.chars().any(is_escaped)
-                || mask(s) != s
-            {
+            if mask(path.as_str()) != path.as_str() {
                 return Err(Diff);
             }
         }
-        let hunks = index(file, &mut remaining)?;
         let safe = mask(&file.diff);
         bytes = bytes.checked_sub(safe.len()).ok_or(Limit)?;
         if safe != file.diff {
             file.diff = safe.into_owned();
-            // Masking must preserve the positions the reviewer sees.
-            let mut limit = MAX_ROWS;
-            if index(file, &mut limit)? != hunks {
-                return Err(Diff);
-            }
+            masked = true;
         }
-        if files.insert(file.path.clone(), hunks).is_some() {
-            return Err(Diff);
-        }
+    }
+    if masked && Index::new(&patch.files)? != files {
+        return Err(Diff);
     }
     let data = json!({
         "change":change, "title":mr.title.as_deref().map(mask),
@@ -231,87 +214,13 @@ pub fn prepare(
     })
 }
 
-/// Index ranges only after counting physical rows. Header counts never drive
-/// allocation or iteration. Empty sides begin just after the line in the header.
-#[derive(PartialEq, Eq)]
-struct Hunk {
-    old: Range<u32>,
-    new: Range<u32>,
-}
-
-fn span(raw: &str, sign: char) -> Result<Range<u32>, ReviewError> {
-    let raw = raw.strip_prefix(sign).ok_or(Diff)?;
-    let (start, count) = raw.split_once(',').unwrap_or((raw, "1"));
-    let number = |s: &str| {
-        if !s.bytes().all(|c| c.is_ascii_digit()) {
-            return Err(Diff);
+impl From<review_diff::Error> for ReviewError {
+    fn from(err: review_diff::Error) -> Self {
+        match err {
+            review_diff::Error::Limit => Limit,
+            review_diff::Error::Invalid => Diff,
         }
-        s.parse::<u32>().map_err(|_| Diff)
-    };
-    let count = number(count)?;
-    let start = number(start)?
-        .checked_add(u32::from(count == 0))
-        .ok_or(Diff)?;
-    if start == 0 {
-        return Err(Diff);
     }
-    Ok(start..start.checked_add(count).ok_or(Diff)?)
-}
-
-fn index(file: &DiffFile, remaining: &mut usize) -> Result<Vec<Hunk>, ReviewError> {
-    let mut lines = file.diff.lines().peekable();
-    let mut hunks = Vec::new();
-    let (mut old_end, mut new_end) = (1, 1);
-    while let Some(header) = lines.next() {
-        let (positions, title) = header
-            .strip_prefix("@@ ")
-            .and_then(|s| s.split_once(" @@"))
-            .ok_or(Diff)?;
-        if !title.is_empty() && !title.starts_with(' ') {
-            return Err(Diff);
-        }
-        let (left, right) = positions.split_once(' ').ok_or(Diff)?;
-        let old = span(left, '-')?;
-        let new = span(right, '+')?;
-        if old.start.checked_sub(old_end).ok_or(Diff)?
-            != new.start.checked_sub(new_end).ok_or(Diff)?
-            || (file.status == FileStatus::Added && old != (1..1))
-            || (file.status == FileStatus::Deleted && new != (1..1))
-        {
-            return Err(Diff);
-        }
-
-        let (mut a, mut b) = (old.start, new.start);
-        let mut changed = false;
-        let mut after_row = false;
-        while let Some(line) = lines.next_if(|s| !s.starts_with("@@ ")) {
-            *remaining = remaining.checked_sub(1).ok_or(Limit)?;
-            if after_row && line == "\\ No newline at end of file" {
-                after_row = false;
-                continue;
-            }
-            let prefix = line.as_bytes().first().ok_or(Diff)?;
-            match prefix {
-                b' ' => {}
-                b'+' | b'-' => changed = true,
-                _ => return Err(Diff),
-            }
-            after_row = true;
-            if *prefix != b'+' {
-                a = a.checked_add(1).ok_or(Diff)?;
-            }
-            if *prefix != b'-' {
-                b = b.checked_add(1).ok_or(Diff)?;
-            }
-        }
-        if !changed || a != old.end || b != new.end {
-            return Err(Diff);
-        }
-        old_end = a;
-        new_end = b;
-        hunks.push(Hunk { old, new });
-    }
-    Ok(hunks)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -345,15 +254,7 @@ impl Prepared {
     }
 
     fn position(&self, loc: Position) -> Result<Position, ReviewError> {
-        let Position { path, line, side } = loc;
-        let file = self.files.get(&path).ok_or(Findings)?;
-        if !file.iter().any(|h| match side {
-            Side::Old => h.old.contains(&line.get()),
-            Side::New => h.new.contains(&line.get()),
-        }) {
-            return Err(Findings);
-        }
-        Ok(Position { path, line, side })
+        self.files.contains(&loc).then_some(loc).ok_or(Findings)
     }
 
     /// All or nothing. Only supplied issue text and uncertainty survive.

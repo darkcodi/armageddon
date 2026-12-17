@@ -3,6 +3,7 @@
 
 pub mod ask;
 pub mod commitments;
+pub mod incident;
 pub mod investigate;
 pub mod reply;
 pub mod review;

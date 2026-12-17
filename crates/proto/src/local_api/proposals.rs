@@ -57,8 +57,10 @@ use super::workstreams::{WorkstreamState, WorkstreamTitle};
 
 mod deferrals;
 mod preview;
+mod push;
 pub use deferrals::*;
 pub use preview::check_preview_fields;
+pub use push::*;
 
 /// A packet's `why_now`, in characters: the agents' own bound for it. At least one.
 pub const MAX_WHY_NOW_CHARS: usize = 200;
@@ -497,6 +499,10 @@ pub struct Context {
     /// For a change, only the files the proposal touches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<ContextDiff>,
+    /// For `git.push`, the whole commit against its base, from the commit objects. Never cut:
+    /// a push without it isn't approvable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push: Option<PushDiff>,
     /// Evidence, drawn under the preview and never sent: `message.send` carries text only.
     #[serde(
         default,
@@ -570,6 +576,15 @@ impl Context {
             &self.objects,
             &self.charts,
         );
+        if let Some(push) = &self.push
+            && let Err(found) = push.check()
+        {
+            problems.extend(
+                found
+                    .into_iter()
+                    .map(|p| Problem::new(format!("context.push.{}", p.path), p.message)),
+            );
+        }
         done(problems)
     }
 }
@@ -850,12 +865,17 @@ pub enum SendStep {
     Accepted,
 }
 
-/// Who settled an outcome: the bridge, or you answering *Did it post?*
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Who settled an outcome: the bridge, you answering *Did it post?*, or for `git.push` the
+/// remote's ref read after the push. A value this build doesn't know is kept as it came; the app
+/// words it as the bridge.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfirmedBy {
     Bridge,
     You,
+    Remote,
+    #[serde(untagged)]
+    Other(String),
 }
 
 /// Who found a precondition broken: the bridge (`precondition_failed`), or the daemon from
@@ -1230,6 +1250,29 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// A newer daemon's confirmation keeps the whole proposal readable, as it came.
+    #[test]
+    fn an_unknown_confirmation_round_trips_without_failing_the_state() {
+        let sent = |by: &str| {
+            serde_json::json!({"state": "sent", "approval": {"by": "you", "at": "2026-12-15T11:24:00Z",
+                "revision": 1, "idempotency_key": "act_01JFK000000000000000000001", "deadline": "2026-12-15T11:40:00Z"},
+                "at": "2026-12-15T11:24:05Z", "confirmed": by})
+        };
+        for (by, want) in [
+            ("bridge", ConfirmedBy::Bridge),
+            ("you", ConfirmedBy::You),
+            ("remote", ConfirmedBy::Remote),
+            ("mirror", ConfirmedBy::Other("mirror".into())),
+        ] {
+            let state: ProposalState = serde_json::from_value(sent(by)).unwrap();
+            let ProposalState::Sent { confirmed, .. } = &state else {
+                panic!("{by}")
+            };
+            assert_eq!(confirmed, &want);
+            assert_eq!(serde_json::to_value(&state).unwrap(), sent(by));
+        }
+    }
 
     fn again<T: Serialize + serde::de::DeserializeOwned>(value: Value) -> Value {
         let typed: T = serde_json::from_value(value.clone()).unwrap();

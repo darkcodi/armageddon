@@ -20,7 +20,7 @@
 //! | Answer | Budget | Left out, in order |
 //! | --- | --- | --- |
 //! | [`ProposalBrief`] | [`MAX_BRIEF_BYTES`] | nothing: its texts are cut, its payload is a [`gist`] |
-//! | [`Proposal`] | [`MAX_PROPOSAL_BYTES`] | the oldest context events, revisions older than the current one, charts, objects, the diff |
+//! | [`Proposal`] | [`MAX_PROPOSAL_BYTES`] | the oldest context events, revisions older than the current one, charts, objects, the diff; never a push's diff (`context.push`), which is the whole change approved |
 //! | [`Workstream`] | [`MAX_WORKSTREAM_BYTES`] | the oldest timeline items, the oldest events since you looked, the oldest notes |
 //! | [`Inbox`] | [`MAX_INBOX_BYTES`] | the oldest rows, counted in `more`; then the oldest asks, counted in `asks_more` |
 //! | An agents' list, a session: [`AgentList`](super::agents::AgentList), [`AgentSession`](super::agents::AgentSession) | [`MAX_PAGE_BYTES`] | the oldest ended sessions, then the oldest current ones (`current_more`); a session's oldest entries |
@@ -1052,7 +1052,7 @@ mod tests {
 
     use super::*;
     use crate::local_api::briefings::BriefingsDue;
-    use crate::local_api::proposals::MAX_PAYLOAD_BYTES;
+    use crate::local_api::proposals::{MAX_PAYLOAD_BYTES, MAX_PUSH_DIFF_BYTES, PushDiff};
     use crate::local_api::search::RefHit;
     use crate::local_api::topics::{Snapshot, Subscribed};
 
@@ -1387,6 +1387,27 @@ mod tests {
         assert!(action.context.cut);
         assert!(action.context.events.is_empty());
         assert_eq!(action.revisions.len() as u32 + action.revisions_more, 25);
+    }
+
+    /// A push's whole diff is what is approved: shedding never takes it, and the largest one
+    /// still fits beside everything else at its largest.
+    #[test]
+    fn the_largest_push_keeps_its_whole_diff() {
+        let mut proposal = proposal(30, 2_048, 25);
+        let line = |width: usize| json!({"new": 1, "text": "x".repeat(width)});
+        let push = |width| {
+            json!({"files": [{"path": "src/proration.rs", "status": "added",
+                "new_mode": "regular", "hunks": [{"lines": [line(width)]}]}]})
+        };
+        let base = json_len(&push(0));
+        let push: PushDiff = serde_json::from_value(push(MAX_PUSH_DIFF_BYTES - base)).unwrap();
+        assert_eq!(push.check(), Ok(()));
+        proposal.action.as_mut().unwrap().context.push = Some(push.clone());
+        assert!(proposal.fit());
+        assert!(json_len(&proposal) <= MAX_PROPOSAL_BYTES);
+        let context = proposal.action.unwrap().context;
+        assert_eq!(context.push, Some(push));
+        assert!(context.cut, "the rest shed around it");
     }
 
     /// The oldest events go first, and nothing else goes while they suffice.

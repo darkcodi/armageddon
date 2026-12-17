@@ -1,7 +1,7 @@
 use serde_json::Value;
 
 use crate::error::Problem;
-use crate::vocab::{ActionKind, StandardActionKind};
+use crate::vocab::{ActionKind, LocalActionKind, StandardActionKind};
 
 /// A standard proposal may contain only fields understood by this version of the app.
 /// Check the original JSON, including keys whose value is null. A round trip through the
@@ -10,12 +10,47 @@ use crate::vocab::{ActionKind, StandardActionKind};
 /// This is local to proposals. [`crate::StandardPayload::parse`] still checks the values
 /// and required fields and ignores extensions on the bridge wire (SPEC §§3, 5). A vendor
 /// payload has a full JSON preview and its own schema.
+///
+/// The daemon's own kinds ([`LocalActionKind`]) are checked the same way: `git.push`'s author
+/// and committer are its only nested objects.
 pub fn check_preview_fields(kind: &ActionKind, payload: &Value) -> Result<(), Problem> {
+    if let Some(kind) = kind.local() {
+        let (allowed, nested) = local_fields(kind);
+        return check_object("payload", payload, allowed, nested);
+    }
     let Some(kind) = kind.standard() else {
         return Ok(());
     };
-    check_object("payload", payload, fields(kind))
+    let nested: &[(&str, &[&str])] = match kind {
+        StandardActionKind::ChangeComment => &[("position", POSITION)],
+        _ => &[],
+    };
+    check_object("payload", payload, fields(kind), nested)
 }
+
+fn local_fields(kind: LocalActionKind) -> (&'static [&'static str], Nested) {
+    match kind {
+        LocalActionKind::GitPush => (
+            &[
+                "remote",
+                "branch",
+                "old",
+                "new",
+                "project",
+                "change",
+                "base",
+                "author",
+                "committer",
+                "message",
+            ],
+            &[("author", SIGNATURE), ("committer", SIGNATURE)],
+        ),
+    }
+}
+
+type Nested = &'static [(&'static str, &'static [&'static str])];
+
+const SIGNATURE: &[&str] = &["name", "email"];
 
 fn fields(kind: StandardActionKind) -> &'static [&'static str] {
     use StandardActionKind::*;
@@ -42,7 +77,12 @@ fn fields(kind: StandardActionKind) -> &'static [&'static str] {
 
 const POSITION: &[&str] = &["path", "line", "side"];
 
-fn check_object(path: &str, value: &Value, allowed: &[&str]) -> Result<(), Problem> {
+fn check_object(
+    path: &str,
+    value: &Value,
+    allowed: &[&str],
+    nested: &[(&str, &[&str])],
+) -> Result<(), Problem> {
     let Some(object) = value.as_object() else {
         return Err(Problem::new(path, "expected an object"));
     };
@@ -62,9 +102,11 @@ fn check_object(path: &str, value: &Value, allowed: &[&str]) -> Result<(), Probl
             return Err(Problem::new(at, "unknown field in a standard action"));
         }
         // Serde can also read structs from arrays and enum variants from objects.
-        // Only change.comment.position admits a nested object in a standard preview.
-        if key == "position" && !value.is_null() {
-            check_object("payload.position", value, POSITION)?;
+        // Only the kind's named nested objects admit one, holding only scalars.
+        if let Some((_, inner)) = nested.iter().find(|(name, _)| name == key)
+            && !value.is_null()
+        {
+            check_object(&format!("{path}.{key}"), value, inner, &[])?;
         } else if value.is_array() || value.is_object() {
             return Err(Problem::new(
                 format!("{path}.{key}"),
@@ -97,6 +139,41 @@ mod tests {
             if kind == StandardActionKind::ChangeComment {
                 check(&schema["$defs"]["Position"], POSITION);
             }
+        }
+        for &kind in LocalActionKind::ALL {
+            let path = format!("local-action/{kind}.json");
+            let schema = &files.iter().find(|f| f.path == path).unwrap().schema;
+            let (allowed, nested) = local_fields(kind);
+            check(schema, allowed);
+            for (_, inner) in nested {
+                check(&schema["$defs"]["Signature"], inner);
+            }
+        }
+    }
+
+    #[test]
+    fn a_push_has_only_its_fields_and_plain_identities() {
+        let kind = "git.push".try_into().unwrap();
+        let author = json!({"name": "Ana", "email": "ana@acme.dev"});
+        let ok = json!({"old": null, "author": author, "committer": author, "message": "Fix"});
+        assert_eq!(check_preview_fields(&kind, &ok), Ok(()));
+        for (payload, path) in [
+            (json!({"force": null}), "payload.force"),
+            (json!({"refspec": "+x:y"}), "payload.refspec"),
+            (
+                json!({"author": {"name": "Ana", "date": null}}),
+                "payload.author.date",
+            ),
+            (
+                json!({"committer": {"email": ["a@b"]}}),
+                "payload.committer.email",
+            ),
+            (json!({"author": ["Ana", "ana@acme.dev"]}), "payload.author"),
+            (json!({"message": {"subject": "Fix"}}), "payload.message"),
+            (json!({"position": {"path": "x"}}), "payload.position"),
+        ] {
+            let problem = check_preview_fields(&kind, &payload).unwrap_err();
+            assert_eq!(problem.path, path, "{payload}");
         }
     }
 

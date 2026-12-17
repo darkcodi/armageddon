@@ -987,6 +987,7 @@ fn unknown_fields_are_ignored_everywhere() {
         }
     }
     each_with_unknown::<Proposal>("objects/previews.json");
+    each_with_unknown::<Proposal>("objects/push-preview.json");
     each_with_unknown::<ProposalBrief>("objects/proposal-states.json");
     each_with_unknown::<Inbox>("objects/inbox-many.json");
     each_with_unknown::<SessionState>("objects/agent-states.json");
@@ -1382,14 +1383,38 @@ fn nothing_is_sent_that_the_other_side_must_refuse() {
     assert!(encode_line_capped(&exactly, 9).is_err());
 }
 
+/// Checks `payload` as `kind`'s, a standard kind's or the daemon's own, and answers the
+/// preconditions it may carry.
+fn payload_of(kind: &str, payload: &Value) -> Vec<&'static str> {
+    use armageddon_proto::local_action::GitPush;
+    use armageddon_proto::payloads::StandardPayload;
+    use armageddon_proto::{LocalActionKind, StandardActionKind};
+
+    if let Some(local) = LocalActionKind::parse(kind) {
+        match local {
+            LocalActionKind::GitPush => {
+                let push: GitPush = of(payload.clone());
+                assert_eq!(push.check(), Ok(()), "{kind}");
+            }
+        }
+        return local.preconditions().to_vec();
+    }
+    let standard = StandardActionKind::parse(kind).unwrap_or_else(|| panic!("{kind}"));
+    StandardPayload::parse(standard, payload).unwrap_or_else(|e| panic!("{kind}: {e:?}"));
+    standard
+        .preconditions()
+        .iter()
+        .map(|p| p.as_str())
+        .collect()
+}
+
 /// The vectors the app hashes against before it approves (I1): each is a standard kind's
-/// payload with preconditions that kind may carry, and its canonical body and hash are proto's.
+/// payload, or the daemon's own, with preconditions that kind may carry, and its canonical body
+/// and hash are proto's.
 #[test]
 fn the_payload_hash_vectors_are_protos_hashes() {
-    use armageddon_proto::StandardActionKind;
     use armageddon_proto::actions::Preconditions;
     use armageddon_proto::jcs::{PayloadHash, canonical_body};
-    use armageddon_proto::payloads::StandardPayload;
 
     let Value::Array(vectors) = read(&fixtures().join("objects/payload-hashes.json")) else {
         panic!("payload-hashes.json is a list");
@@ -1397,16 +1422,9 @@ fn the_payload_hash_vectors_are_protos_hashes() {
     assert!(vectors.len() >= 6);
     for vector in &vectors {
         let kind = vector["kind"].as_str().unwrap();
-        let standard = StandardActionKind::parse(kind).unwrap_or_else(|| panic!("{kind}"));
-        StandardPayload::parse(standard, &vector["payload"])
-            .unwrap_or_else(|e| panic!("{kind}: {e:?}"));
+        let declared = payload_of(kind, &vector["payload"]);
         let preconditions: Preconditions =
             serde_json::from_value(vector["preconditions"].clone()).unwrap();
-        let declared: Vec<&str> = standard
-            .preconditions()
-            .iter()
-            .map(|p| p.as_str())
-            .collect();
         for name in preconditions.as_map().keys() {
             assert!(
                 declared.contains(&name.as_str()),
@@ -1544,15 +1562,14 @@ fn every_row_in_the_fixtures_is_consistent() {
 /// carry; its row's gist is its payload's; and the hash vectors are these same cards'.
 #[test]
 fn every_proposal_hashes_what_it_shows() {
-    use armageddon_proto::StandardActionKind;
     use armageddon_proto::jcs::PayloadHash;
     use armageddon_proto::local_api::{What, gist};
-    use armageddon_proto::payloads::StandardPayload;
 
     let vectors = read(&fixtures().join("objects/payload-hashes.json"));
     let vectors = vectors.as_array().unwrap();
     let mut all = previews();
     all.push(of(result_of("proposals.get")));
+    all.push(of(read(&fixtures().join("objects/push-preview.json"))));
     let mut actions = 0;
     let mut matched = 0;
     for proposal in &all {
@@ -1571,9 +1588,7 @@ fn every_proposal_hashes_what_it_shows() {
             detail.payload_hash,
             "{id}"
         );
-        let kind = StandardActionKind::parse(brief.kind.as_str()).unwrap();
-        StandardPayload::parse(kind, &detail.payload).unwrap_or_else(|e| panic!("{id}: {e:?}"));
-        let declared: Vec<&str> = kind.preconditions().iter().map(|p| p.as_str()).collect();
+        let declared = payload_of(brief.kind.as_str(), &detail.payload);
         for name in detail.preconditions.as_map().keys() {
             assert!(declared.contains(&name.as_str()), "{id}: {name}");
         }
@@ -1596,7 +1611,7 @@ fn every_proposal_hashes_what_it_shows() {
             assert_eq!(hash.unwrap(), revision.payload_hash, "{id}");
         }
         if let Some(draft) = &detail.draft {
-            StandardPayload::parse(kind, &draft.payload).unwrap();
+            payload_of(brief.kind.as_str(), &draft.payload);
         }
         assert_eq!(detail.packet.check(), Ok(()), "{id}");
         assert_eq!(detail.context.check(), Ok(()), "{id}");
@@ -1618,8 +1633,32 @@ fn every_proposal_hashes_what_it_shows() {
             );
         }
     }
-    assert_eq!(actions, 6);
-    assert_eq!(matched, 6, "the vectors are the cards' own");
+    assert_eq!(actions, 7);
+    assert_eq!(matched, 7, "the vectors are the cards' own");
+}
+
+/// The push card names the branch it creates in its one precondition, and shows the whole
+/// commit it publishes: never cut, its files within their bounds.
+#[test]
+fn the_push_card_shows_all_it_publishes() {
+    use armageddon_proto::local_action::GitPush;
+    use armageddon_proto::local_api::What;
+
+    let card: Proposal = of(read(&fixtures().join("objects/push-preview.json")));
+    let What::Action(brief) = &card.brief.what else {
+        panic!("an action")
+    };
+    assert_eq!(brief.kind, armageddon_proto::LocalActionKind::GitPush);
+    let action = card.action.as_ref().unwrap();
+    let push: GitPush = of(action.payload.clone());
+    assert_eq!(
+        Value::Object(action.preconditions.as_map().clone()),
+        json!({"remote_ref_absent": format!("refs/heads/{}", push.branch.as_str())})
+    );
+    let diff = action.context.push.as_ref().unwrap();
+    assert_eq!(diff.check(), Ok(()));
+    assert!(!action.context.cut && diff.left_out.is_empty());
+    assert!(action.context.diff.is_none() && action.context.events.is_empty());
 }
 
 /// What the approvals send is what the proposals show: anything else is `conflict`.

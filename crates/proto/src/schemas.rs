@@ -16,6 +16,7 @@ use crate::error::ErrorBody;
 use crate::events::Event;
 use crate::hello::{Health, Hello, HelloResponse, StatusPush};
 use crate::limits;
+use crate::local_action::GitPush;
 use crate::outcomes::Outcome;
 use crate::payloads::{
     ChangeApprove, ChangeComment, ChangeOpen, MessageReact, MessageReply, MessageSend, TestEcho,
@@ -27,7 +28,7 @@ use crate::requests::{
 };
 use crate::scans::{CoverageResponse, ScanReport};
 use crate::settings::{SettingsGet, SettingsPut, SettingsPutReply};
-use crate::vocab::{StandardActionKind, StandardRequestKind};
+use crate::vocab::{LocalActionKind, StandardActionKind, StandardRequestKind};
 
 /// Where the files go, from the repository's root.
 pub const DIR: &str = "protocol/v1/schemas";
@@ -188,7 +189,27 @@ pub fn files() -> Vec<SchemaFile> {
     for kind in StandardRequestKind::ALL {
         files.extend(request_result(*kind));
     }
+    for kind in LocalActionKind::ALL {
+        files.push(local_action(*kind));
+    }
     files
+}
+
+/// The payload of one of the daemon's own action kinds (SPEC §15.2): never sent to a bridge.
+fn local_action(kind: LocalActionKind) -> SchemaFile {
+    let path = format!("local-action/{}.json", kind.as_str());
+    let about = format!(
+        "The payload of the daemon's own {} action: run by its executor, never sent to a bridge",
+        kind.as_str()
+    );
+    match kind {
+        LocalActionKind::GitPush => SchemaFile::new(
+            path,
+            &["15.2"],
+            about,
+            schemars::schema_for!(GitPush).to_value(),
+        ),
+    }
 }
 
 /// The payload of a standard action kind (SPEC §15.2).
@@ -324,7 +345,9 @@ can use it without a resolver.
 - **`settings_schema`** is any object here. The daemon checks it against §14's subset, and
   `armctl bridge check` shows the problems.
 - **Unknown fields** are allowed everywhere: no schema forbids them, and a reader ignores them
-  (§3). A newer minor version only adds.
+  (§3). A newer minor version only adds. A proposal's payload of a standard kind, or of the
+  daemon's own (`local-action/`), is the exception: the daemon refuses a field its schema
+  doesn't name.
 - **Body sizes** are limited too: {push} MiB for a push, {call} MiB for a call (§18).
 ",
         push = limits::MAX_PUSH_BODY_BYTES / MIB,
@@ -418,6 +441,10 @@ mod tests {
         }
         for kind in StandardRequestKind::ALL {
             assert!(paths.contains(&format!("request-params/{}.json", kind.as_str())));
+        }
+        for kind in LocalActionKind::ALL {
+            assert!(paths.contains(&format!("local-action/{}.json", kind.as_str())));
+            assert!(!paths.contains(&format!("action-payload/{}.json", kind.as_str())));
         }
         let results: Vec<&String> = paths
             .iter()

@@ -122,7 +122,19 @@ impl SetAutonomy {
     /// What the daemon refuses as `invalid_params`, at its path: *Auto* without the dialog's
     /// confirmation, and a countdown of 0 or over [`MAX_COUNTDOWN_SECONDS`].
     pub fn check(&self) -> Result<(), Problem> {
+        check_kind_level(&self.kind, self.level)?;
         check_level(self.level, self.confirmed)
+    }
+}
+
+/// The daemon's own kinds take only the levels they allow: `git.push` is Ask or Never.
+fn check_kind_level(kind: &ActionKind, level: Level) -> Result<(), Problem> {
+    match kind.local() {
+        Some(local) if !local.allows(level) => Err(Problem::new(
+            "level",
+            format!("{local} waits for each approval: ask or never"),
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -243,11 +255,16 @@ impl ApplyAutonomy {
         }
         let (needs_confirmation, confirmed) = match &self.change {
             AutonomyChange::Set {
-                level, confirmed, ..
+                kind,
+                level,
+                confirmed,
+                ..
             } => {
-                check_level(*level, *confirmed).map_err(|p| {
-                    ApplyError::Invalid(Problem::new(format!("change.{}", p.path), p.message))
-                })?;
+                check_kind_level(kind, *level)
+                    .and_then(|()| check_level(*level, *confirmed))
+                    .map_err(|p| {
+                        ApplyError::Invalid(Problem::new(format!("change.{}", p.path), p.message))
+                    })?;
                 (*level == Level::Auto, *confirmed)
             }
             AutonomyChange::Remove {
@@ -278,6 +295,53 @@ impl ApplyAutonomy {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn git_push_only_ever_asks_or_never_runs() {
+        let current = Autonomy {
+            revision: Some("r1".try_into().unwrap()),
+            ..Autonomy::default()
+        };
+        let apply = |kind: &str, level: Level, confirmed: bool| {
+            ApplyAutonomy {
+                revision: "r1".try_into().unwrap(),
+                change: AutonomyChange::Set {
+                    bridge: "gitlab".try_into().unwrap(),
+                    kind: kind.try_into().unwrap(),
+                    scope: None,
+                    level,
+                    confirmed,
+                },
+            }
+            .check_against(&current)
+        };
+        assert_eq!(apply("git.push", Level::Ask, false), Ok(()));
+        assert_eq!(apply("git.push", Level::Never, false), Ok(()));
+        for (level, confirmed) in [
+            (Level::Countdown { seconds: 30 }, false),
+            (Level::Auto, true),
+            (Level::Auto, false),
+        ] {
+            let Err(ApplyError::Invalid(p)) = apply("git.push", level, confirmed) else {
+                panic!("{level:?}")
+            };
+            assert_eq!(p.path, "change.level");
+        }
+        // Bridge kinds are unchanged.
+        assert_eq!(
+            apply("change.open", Level::Countdown { seconds: 30 }, false),
+            Ok(())
+        );
+        assert_eq!(apply("change.open", Level::Auto, true), Ok(()));
+        let legacy = SetAutonomy {
+            bridge: "gitlab".try_into().unwrap(),
+            kind: "git.push".try_into().unwrap(),
+            scope: None,
+            level: Level::Auto,
+            confirmed: true,
+        };
+        assert_eq!(legacy.check().unwrap_err().path, "level");
+    }
 
     #[test]
     fn previous_levels_round_trip_separately_from_effective_levels() {

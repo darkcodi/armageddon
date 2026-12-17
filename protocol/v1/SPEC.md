@@ -404,6 +404,7 @@ Errors: `422 invalid_hello`, with `error.problems: [{ "path": "scopes[1].id", "m
   in memory (a 46 MB peak at 256 KiB of string properties), so an over-size hello is refused
   before any schema is compiled, the problem at the schema that passes the bound;
 - a vendor action kind without a `payload_schema` (§15.4);
+- `git.push`, the daemon's own action, which no bridge declares (§15.2);
 - a standard action kind with a precondition §15.2 doesn't list for it;
 - an invalid schema, or a non-loopback `base_url`;
 - a `format: secret` in the settings schema where §14's subset doesn't reach it;
@@ -1114,7 +1115,18 @@ Each has its schema in `schemas/action-payload/<kind>.json`.
 
 `git.push` is not a bridge action kind. Publishing a branch is a local `git push`, which the
 daemon's executor runs itself, as an action of its own with its own approval; a bridge never
-declares it.
+declares it, and the daemon refuses a hello that does (`422 invalid_hello`, at
+`action_kinds[i].kind`). Its payload is in `schemas/local-action/git.push.json`, apart from the
+bridges' payloads.
+
+A push only creates a branch: `old` is `null`, and the executor runs
+`git push --porcelain --no-verify --atomic --force-with-lease=refs/heads/<branch>: <remote> <new>:refs/heads/<branch>`.
+The lease's empty expectation is a compare-and-swap that refuses a branch that already exists,
+and the refspec has no `+`. Just before it pushes, the executor checks that `new`'s only parent
+is `base` and that the commit's author, committer and message are the payload's. A branch found
+at the remote is the failed precondition `remote_ref_absent`, with the sha found there. A lost
+answer is settled by reading the remote's ref, never by pushing again. Its autonomy is *Ask* or
+*Never*: never a countdown, never on its own.
 
 ### 15.3 Request kinds
 

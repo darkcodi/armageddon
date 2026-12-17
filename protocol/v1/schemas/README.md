@@ -51,6 +51,7 @@ can use it without a resolver.
 | [`request-result/object.json`](request-result/object.json) | §13.4 | The result of an `object` request |
 | [`request-result/change.diff.json`](request-result/change.diff.json) | §13.4 | The result of a `change.diff` request |
 | [`request-result/test.ping.json`](request-result/test.ping.json) | §13.4 | The result of a `test.ping` request |
+| [`local-action/git.push.json`](local-action/git.push.json) | §15.2 | The payload of the daemon's own git.push action: run by its executor, never sent to a bridge |
 
 ## What the schemas don't say
 
@@ -64,5 +65,7 @@ can use it without a resolver.
 - **`settings_schema`** is any object here. The daemon checks it against §14's subset, and
   `armctl bridge check` shows the problems.
 - **Unknown fields** are allowed everywhere: no schema forbids them, and a reader ignores them
-  (§3). A newer minor version only adds.
+  (§3). A newer minor version only adds. A proposal's payload of a standard kind, or of the
+  daemon's own (`local-action/`), is the exception: the daemon refuses a field its schema
+  doesn't name.
 - **Body sizes** are limited too: 8 MiB for a push, 1 MiB for a call (§18).

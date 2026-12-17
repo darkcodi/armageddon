@@ -251,6 +251,73 @@ impl StandardActionKind {
     }
 }
 
+/// The daemon's own action kinds (SPEC §15.2): run by its executor, never sent to a bridge and
+/// never declared by one. Each has its payload in [`crate::local_action`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LocalActionKind {
+    /// Publishes one reviewed commit as a new branch.
+    GitPush,
+}
+
+impl LocalActionKind {
+    pub const ALL: &'static [Self] = &[Self::GitPush];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::GitPush => "git.push",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|k| k.as_str() == text)
+    }
+
+    /// The preconditions the daemon checks itself for this kind. None is sent to a bridge.
+    pub const fn preconditions(self) -> &'static [&'static str] {
+        match self {
+            Self::GitPush => &[REMOTE_REF_ABSENT],
+        }
+    }
+
+    /// Whether the person may give this kind `level`. `git.push` waits for each approval, or is
+    /// never prepared: never a countdown, never on its own.
+    pub const fn allows(self, level: crate::local_api::autonomy::Level) -> bool {
+        use crate::local_api::autonomy::Level;
+        match self {
+            Self::GitPush => matches!(level, Level::Ask | Level::Never),
+        }
+    }
+}
+
+/// `git.push`'s precondition: `refs/heads/<branch>` doesn't exist at the remote. The push's
+/// lease makes it atomic there; its found value is the sha the remote has.
+pub const REMOTE_REF_ABSENT: &str = "remote_ref_absent";
+
+impl fmt::Display for LocalActionKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<LocalActionKind> for ActionKind {
+    fn from(kind: LocalActionKind) -> Self {
+        Self(kind.as_str().to_owned())
+    }
+}
+
+impl PartialEq<LocalActionKind> for ActionKind {
+    fn eq(&self, other: &LocalActionKind) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl ActionKind {
+    /// The daemon's own kind this is, if it is one: never a bridge's.
+    pub fn local(&self) -> Option<LocalActionKind> {
+        LocalActionKind::parse(self.as_str())
+    }
+}
+
 standard_kinds! {
     /// The standard request kinds (SPEC §13.4), each with its params in [`crate::requests`].
     StandardRequestKind for RequestKind {

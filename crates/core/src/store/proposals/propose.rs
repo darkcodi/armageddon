@@ -204,6 +204,7 @@ pub(super) fn make_in_scope(
         objects: params.context.objects.clone(),
         diff: params.context.diff.as_deref().cloned(),
         charts: params.context.charts.clone(),
+        push: None,
         cut: false,
     };
     context.check().map_err(invalid_all)?;

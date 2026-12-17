@@ -207,6 +207,12 @@ impl Hello {
                     format!("{} is declared twice", declared.kind),
                 ));
             }
+            if let Some(local) = declared.kind.local() {
+                problems.push(Problem::new(
+                    format!("action_kinds[{i}].kind"),
+                    format!("{local} is the daemon's own action, never a bridge's (SPEC §15.2)"),
+                ));
+            }
             if declared.kind.vendor().is_some() && declared.payload_schema.is_none() {
                 problems.push(Problem::new(
                     format!("action_kinds[{i}].payload_schema"),
@@ -584,6 +590,22 @@ mod tests {
                 "settings_schema",
             ]
         );
+    }
+
+    /// Publishing a branch is the daemon's own action: a bridge declaring it is refused, even
+    /// with a schema, and no other kind is touched.
+    #[test]
+    fn a_bridge_never_declares_git_push() {
+        let mut value = hello();
+        value["action_kinds"] = json!([
+            {"kind": "test.echo", "label": "Test"},
+            {"kind": "git.push", "label": "Push", "payload_schema": {"type": "object"}},
+            {"kind": "change.open", "label": "Open", "preconditions": ["exists"]}
+        ]);
+        let problems = from_value::<Hello>(value).unwrap().check();
+        let paths: Vec<&str> = problems.iter().map(|p| p.path.as_str()).collect();
+        assert_eq!(paths, ["action_kinds[1].kind"]);
+        assert!(problems[0].message.contains("git.push"));
     }
 
     #[test]

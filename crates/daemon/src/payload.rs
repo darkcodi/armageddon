@@ -6,6 +6,9 @@
 //! the place. The message may quote a part of the payload, cut as the schema's check cuts it:
 //! the caller's own, answered only to it.
 //!
+//! The daemon's own kinds (`git.push`, §15.2) are no bridge's: none is served yet, so each is
+//! refused at `kind` whatever its payload.
+//!
 //! A vendor kind's schema is known once the daemon holds a hello of its bridge that passes its
 //! checks: said since it started, or on record from before and restored at start. Without one
 //! (a bridge registered that never said hello, or whose hello on record no longer passes), its
@@ -41,6 +44,12 @@ impl PayloadCheck for Payloads {
         kind: &ActionKind,
         payload: &Value,
     ) -> Result<(), Vec<Problem>> {
+        if let Some(local) = kind.local() {
+            return Err(vec![Problem::new(
+                "kind",
+                format!("{local} isn't served yet"),
+            )]);
+        }
         if let Some(standard) = kind.standard() {
             check_preview_fields(kind, payload).map_err(|p| vec![p])?;
             return StandardPayload::parse(standard, payload)

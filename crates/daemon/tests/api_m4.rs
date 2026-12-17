@@ -527,6 +527,44 @@ async fn preview_fields_are_checked_by_the_daemon_independently_of_the_store() {
     assert_eq!(problems[0].path, "payload.position.hidden");
 }
 
+/// The daemon's own `git.push` is no bridge's: refused whatever its payload, by the daemon's
+/// check and, before it, by the store, since no hello can declare it.
+#[tokio::test(flavor = "multi_thread")]
+async fn git_push_isnt_served_by_any_proposer() {
+    use armageddon_core::store::PayloadCheck;
+    use armageddond::payload::Payloads;
+
+    let Setup { mut app, fake, h } = setup(true).await;
+    let push: Value = serde_json::from_str(include_str!(
+        "../../../fixtures/local_api/objects/push-preview.json"
+    ))
+    .unwrap();
+    let payload = push["action"]["payload"].clone();
+    let check = Payloads::new(h.daemon().registry().links().clone());
+    let problems = check
+        .check(
+            &"b1".try_into().unwrap(),
+            &"git.push".try_into().unwrap(),
+            &payload,
+        )
+        .unwrap_err();
+    assert_eq!(
+        (problems[0].path.as_str(), problems[0].message.as_str()),
+        ("kind", "git.push isn't served yet")
+    );
+    let before = everything(&mut app, &fake).await;
+    let e = app
+        .err("dev.propose", dev_params("push", "git.push", payload))
+        .await;
+    assert_eq!(
+        (code(&e), e["path"].as_str()),
+        ("invalid_params", Some("kind")),
+        "{e}"
+    );
+    assert_eq!(everything(&mut app, &fake).await, before);
+    assert!(fake.action_calls().is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn preview_fields_never_echo_a_malformed_standard_value() {
     let Setup {

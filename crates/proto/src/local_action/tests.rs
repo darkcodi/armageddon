@@ -1,0 +1,210 @@
+use serde_json::{Value, json};
+
+use super::*;
+
+fn push() -> Value {
+    json!({
+        "remote": "ssh://git@gitlab.acme.dev/pay/api.git",
+        "branch": "armageddon/fix-5f1c",
+        "old": null,
+        "new": "b".repeat(40),
+        "project": "gitlab:project:pay/api",
+        "change": "gitlab:mr:pay/api!120",
+        "base": "a".repeat(40),
+        "author": {"name": "Ana Petrova", "email": "ana@acme.dev"},
+        "committer": {"name": "Ana Petrova", "email": "ana@acme.dev"},
+        "message": "Fix failing test_proration for !120\n\nCoder's report: rounds before prorating.\n",
+    })
+}
+
+fn paths(payload: Value) -> Vec<String> {
+    let push: GitPush = serde_json::from_value(payload).unwrap();
+    push.check()
+        .map_or_else(|p| p.into_iter().map(|p| p.path).collect(), |()| vec![])
+}
+
+fn with(path: &str, value: Value) -> Value {
+    let mut payload = push();
+    let mut at = &mut payload;
+    let mut parts = path.split('.').peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            at[part] = value;
+            break;
+        }
+        at = &mut at[part];
+    }
+    payload
+}
+
+#[test]
+fn a_reviewed_push_is_valid_and_keeps_its_null_old() {
+    assert_eq!(paths(push()), Vec::<String>::new());
+    let read: GitPush = serde_json::from_value(push()).unwrap();
+    assert_eq!(serde_json::to_value(&read).unwrap(), push());
+    // SHA-256 repositories have 64-digit ids.
+    let long = with("new", json!("c".repeat(64)));
+    assert_eq!(
+        paths(with("base", json!("d".repeat(64)))),
+        Vec::<String>::new()
+    );
+    assert_eq!(paths(long), Vec::<String>::new());
+}
+
+#[test]
+fn only_creating_a_branch_from_a_full_distinct_commit_is_allowed() {
+    assert_eq!(paths(with("old", json!("c".repeat(40)))), ["old"]);
+    assert_eq!(paths(with("new", json!("b".repeat(12)))), ["new"]);
+    assert_eq!(paths(with("new", json!("B".repeat(40)))), ["new"]);
+    assert_eq!(paths(with("base", json!("a".repeat(41)))), ["base"]);
+    assert_eq!(paths(with("new", json!("a".repeat(40)))), ["new"]);
+}
+
+#[test]
+fn the_change_is_an_mr_of_the_project() {
+    assert_eq!(
+        paths(with("project", json!("gitlab:mr:pay/api!120"))),
+        ["project"]
+    );
+    assert_eq!(
+        paths(with("change", json!("gitlab:mr:pay/web!120"))),
+        ["change"]
+    );
+    assert_eq!(
+        paths(with("change", json!("gitlab:issue:pay/api#120"))),
+        ["change"]
+    );
+    assert_eq!(
+        paths(with("change", json!("github:mr:pay/api!120"))),
+        ["change"]
+    );
+}
+
+#[test]
+fn identities_are_plain_names_and_addresses() {
+    for name in ["", " Ana", "Ana ", "Ana <a@b>", "Ana\nB", "Ana\u{7}"] {
+        assert_eq!(
+            paths(with("author.name", json!(name))),
+            ["author.name"],
+            "{name:?}"
+        );
+    }
+    let long = "é".repeat(MAX_LABEL_CHARS);
+    assert_eq!(
+        paths(with("committer.name", json!(long))),
+        Vec::<String>::new()
+    );
+    let over = "é".repeat(MAX_LABEL_CHARS + 1);
+    assert_eq!(
+        paths(with("committer.name", json!(over))),
+        ["committer.name"]
+    );
+    for email in ["", "a b@c", "<a@b>", "a@b\t", "a\u{0}@b"] {
+        assert_eq!(
+            paths(with("committer.email", json!(email))),
+            ["committer.email"],
+            "{email:?}"
+        );
+    }
+    let edge = format!("{}@b", "a".repeat(MAX_EMAIL_BYTES - 2));
+    assert_eq!(
+        paths(with("author.email", json!(edge))),
+        Vec::<String>::new()
+    );
+    let over = format!("{}@b", "a".repeat(MAX_EMAIL_BYTES - 1));
+    assert_eq!(paths(with("author.email", json!(over))), ["author.email"]);
+}
+
+#[test]
+fn a_message_is_bounded_text_with_line_feeds() {
+    for message in ["", " \n ", "a\rb", "a\u{1b}[31m", "tab\there"] {
+        assert_eq!(
+            paths(with("message", json!(message))),
+            ["message"],
+            "{message:?}"
+        );
+    }
+    let edge = "é".repeat(MAX_COMMIT_MESSAGE_CHARS);
+    assert_eq!(paths(with("message", json!(edge))), Vec::<String>::new());
+    let over = "é".repeat(MAX_COMMIT_MESSAGE_CHARS + 1);
+    assert_eq!(paths(with("message", json!(over))), ["message"]);
+}
+
+#[test]
+fn a_remote_is_ssh_or_https_without_secrets() {
+    for good in [
+        "ssh://git@gitlab.acme.dev/pay/api.git",
+        "ssh://git@gitlab.acme.dev:2222/pay/api.git",
+        "https://gitlab.acme.dev/pay/api.git",
+        "https://gitlab.acme.dev/pay/api%20x.git",
+        "ssh://git@[2001:db8::1]:22/pay/api.git",
+        "ssh://gitlab/pay/api",
+    ] {
+        assert!(RemoteUrl::try_from(good).is_ok(), "{good}");
+    }
+    for bad in [
+        "git@gitlab.acme.dev:pay/api.git",
+        "file:///tmp/remote.git",
+        "http://gitlab.acme.dev/pay/api.git",
+        "ext::sh -c touch% /tmp/x",
+        "SSH://gitlab.acme.dev/pay/api.git",
+        "https://ana:token@gitlab.acme.dev/pay/api.git",
+        "https://ana:@gitlab.acme.dev/pay/api.git",
+        "https://:x@gitlab.acme.dev/pay/api.git",
+        "https://ana%3Atoken@gitlab.acme.dev/pay/api.git",
+        "https://a@b@gitlab.acme.dev/pay/api.git",
+        "https://gitlab.acme.dev/pay/api.git#main",
+        "https://gitlab.acme.dev/pay/api.git?private_token=x",
+        "https://gitlab.acme.dev",
+        "https://gitlab.acme.dev/",
+        "https:///pay/api.git",
+        "https://gitlab.acme.dev:0/pay/api.git",
+        "https://gitlab.acme.dev:65536/pay/api.git",
+        "https://gitlab.acme.dev:022/pay/api.git",
+        "https://gitlab.acme.dev:/pay/api.git",
+        "https://gitlab_acme.dev/pay/api.git",
+        "https://[::1/pay/api.git",
+        "https://gitlab.acme.dev/pay api.git",
+        "https://gitlab.acme.dev/pay/\u{e9}.git",
+        "https://gitlab.acme.dev\\pay/api.git",
+    ] {
+        assert!(RemoteUrl::try_from(bad).is_err(), "{bad}");
+    }
+    let edge = format!("https://h/{}", "a".repeat(MAX_REMOTE_URL_BYTES - 10));
+    assert!(RemoteUrl::try_from(edge.as_str()).is_ok());
+    assert!(RemoteUrl::try_from(format!("{edge}a").as_str()).is_err());
+}
+
+#[test]
+fn git_push_takes_ask_or_never_and_checks_its_lease_itself() {
+    use crate::local_api::autonomy::Level;
+    use crate::vocab::{ActionKind, LocalActionKind, REMOTE_REF_ABSENT};
+    let kind = ActionKind::try_from("git.push").unwrap();
+    assert_eq!(kind.local(), Some(LocalActionKind::GitPush));
+    assert_eq!(kind.standard(), None);
+    assert_eq!(kind.vendor(), None);
+    let push = LocalActionKind::GitPush;
+    assert!(push.allows(Level::Ask) && push.allows(Level::Never));
+    assert!(!push.allows(Level::Auto));
+    assert!(!push.allows(Level::Countdown { seconds: 30 }));
+    assert_eq!(push.preconditions(), [REMOTE_REF_ABSENT]);
+    assert!(
+        crate::vocab::Precondition::ALL
+            .iter()
+            .all(|p| p.as_str() != REMOTE_REF_ABSENT)
+    );
+}
+
+/// The schema states these limits in words.
+#[test]
+fn the_described_limits_are_the_checked_ones() {
+    assert_eq!(
+        (
+            MAX_LABEL_CHARS,
+            MAX_EMAIL_BYTES,
+            MAX_COMMIT_MESSAGE_CHARS,
+            MAX_REMOTE_URL_BYTES
+        ),
+        (200, 254, 4_000, 2_048)
+    );
+}

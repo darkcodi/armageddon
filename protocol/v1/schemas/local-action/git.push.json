@@ -1,0 +1,107 @@
+{
+  "$comment": "SPEC §15.2. Generated from crates/proto by `cargo xtask schemas`; don't edit.",
+  "$defs": {
+    "BranchName": {
+      "description": "At most 512 bytes of UTF-8, no whitespace or control characters",
+      "maxLength": 512,
+      "pattern": "^[^\\x00-\\x20\\x7f-\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]+$",
+      "type": "string"
+    },
+    "CommitSha": {
+      "pattern": "^[0-9a-fA-F]{7,64}$",
+      "type": "string"
+    },
+    "Ref": {
+      "description": "system:type:key (SPEC §6.1), at most 512 bytes",
+      "maxLength": 512,
+      "pattern": "^[a-z][a-z0-9-]{0,31}:[a-z][a-z0-9_.-]{0,31}:[^\\x00-\\x20\\x7f-\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]+$",
+      "type": "string"
+    },
+    "RemoteUrl": {
+      "description": "ssh:// or https://: no password, query or fragment",
+      "maxLength": 2048,
+      "pattern": "^(ssh|https)://([^/@:%\\s]+@)?[^/@%\\s]+/[^\\s#?]+$",
+      "type": "string"
+    },
+    "Signature": {
+      "description": "A commit's author or committer, without the date.",
+      "properties": {
+        "email": {
+          "description": "1 to 254 bytes, no `<`, `>`, whitespace or control character.",
+          "type": "string"
+        },
+        "name": {
+          "description": "1 to 200 characters, no `<`, `>` or control character, nothing to trim.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "email"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`git.push`: publishes one reviewed commit as a new branch, created only.\n\nThe executor runs `git push --porcelain --no-verify --atomic --force-with-lease=refs/heads/<branch>: <remote> <new>:refs/heads/<branch>`. The lease's empty expectation makes \"the branch doesn't exist\" atomic at the remote, and the refspec has no `+`. Just before it pushes, the executor checks that `new`'s only parent is `base` and that its author, committer and message are these. A lost answer is settled by reading the remote's ref, never by a second push.\n\nIts approval binds this payload: `new` is the commit, so its tree, parent, identities, dates and message are bound with it.",
+  "properties": {
+    "author": {
+      "$ref": "#/$defs/Signature"
+    },
+    "base": {
+      "$ref": "#/$defs/CommitSha",
+      "description": "The verified head the commit is built on: `new`'s only parent."
+    },
+    "branch": {
+      "$ref": "#/$defs/BranchName",
+      "description": "The new branch."
+    },
+    "change": {
+      "$ref": "#/$defs/Ref",
+      "description": "The project's MR the commit fixes, e.g. `gitlab:mr:pay/api!120`."
+    },
+    "committer": {
+      "$ref": "#/$defs/Signature"
+    },
+    "message": {
+      "description": "The commit's message, byte for byte: 1 to 4000 characters, with no control character but a line feed.",
+      "type": "string"
+    },
+    "new": {
+      "$ref": "#/$defs/CommitSha",
+      "description": "The commit published: a full id, 40 or 64 lowercase hex digits."
+    },
+    "old": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CommitSha"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "What the branch is at now: `null`, it must not exist. Always `null` until updating a branch is supported."
+    },
+    "project": {
+      "$ref": "#/$defs/Ref",
+      "description": "The project, e.g. `gitlab:project:pay/api`."
+    },
+    "remote": {
+      "$ref": "#/$defs/RemoteUrl",
+      "description": "Where it goes, as the person entered it for the project."
+    }
+  },
+  "required": [
+    "remote",
+    "branch",
+    "new",
+    "project",
+    "change",
+    "base",
+    "author",
+    "committer",
+    "message"
+  ],
+  "title": "GitPush",
+  "type": "object"
+}

@@ -42,6 +42,7 @@ pub mod ids;
 pub mod incident_post;
 pub mod jcs;
 pub mod limits;
+pub mod local_action;
 pub mod local_api;
 pub mod outcomes;
 pub mod payloads;
@@ -81,6 +82,6 @@ pub use text::{
 };
 pub use time::Timestamp;
 pub use vocab::{
-    ActionKind, EventKind, Precondition, PreconditionName, RequestKind, StandardActionKind,
-    StandardEventKind, StandardRequestKind,
+    ActionKind, EventKind, LocalActionKind, Precondition, PreconditionName, RequestKind,
+    StandardActionKind, StandardEventKind, StandardRequestKind,
 };

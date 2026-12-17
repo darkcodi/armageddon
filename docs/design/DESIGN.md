@@ -266,6 +266,11 @@ Settings shows the same pill over its column. What was never known isn't shown a
 Inbox not yet read says "The Inbox shows once Armageddon is running", as Settings says "Settings
 show once Armageddon is running".
 
+At launch, if the service socket is missing or refuses the connection, the app tries once
+to start its matching enabled user service. If setup is needed, the pill offers *Set up…*.
+It opens *Install the Armageddon user service?* with *Cancel* focused. Only *Install and
+start* can install or enable the service. A different service file stays untouched.
+
 **Agents.** A permission request or question appears at the end of the transcript, in place of
 the message field, and as a card in the Inbox. *Open live* hands you the terminal; the agent
 pauses until *Hand back*.

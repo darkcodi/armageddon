@@ -112,8 +112,8 @@ protocol/v1/schemas/   generated from proto, committed, checked in CI
 - **Secrets**: the keyring only.
 - **Settings** live in the database and are edited in the Settings window. `config.toml` holds
   only what is needed before the database opens (data directory, port).
-- **Service**: a systemd user unit or a launchd agent, installed at first run. The app starts it
-  when it isn't running.
+- The app can start a matching enabled systemd user unit or launchd agent at launch.
+  Installing or enabling the service requires an explicit choice in the setup dialog.
 
 ### 3.3 The local API
 
@@ -971,7 +971,8 @@ Auto confirmation in `dialogs`.
   kind, briefing times.
 - Briefings, morning and end of day. They're built from counts and lists the daemon already has,
   so no model is needed, and shown as a sheet the first time the app opens each day.
-- First run: welcome, your first bridge, autonomy starting at Ask. It installs the service.
+- First run includes a welcome, the first bridge and autonomy starting at Ask. It offers
+  to install the user service when needed.
 
 **Frames**: `palette`, `focus`, `briefing`, `briefing-eod`, `settings-attention`,
 `first-run-1`, `first-run-2`, `first-run-3`.

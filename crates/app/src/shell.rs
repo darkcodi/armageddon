@@ -93,6 +93,7 @@ pub struct Shell {
     inbox: Entity<InboxView>,
     agents: Option<Entity<crate::agents::Agents>>,
     activity: Option<Entity<crate::activity::Activity>>,
+    pins: Option<Entity<crate::pins::Pins>>,
     streams: Option<Entity<Workstreams>>,
     _focus_lost: Option<Subscription>,
 }
@@ -134,6 +135,7 @@ impl Shell {
             inbox: cx.new(InboxView::new),
             agents: None,
             activity: None,
+            pins: None,
             streams: None,
             _focus_lost: None,
         };
@@ -364,6 +366,7 @@ impl Shell {
         self.hide_ask(cx);
         self.place = place;
         self.activity = (place == Place::Activity).then(|| cx.new(crate::activity::Activity::new));
+        self.pins = (place == Place::Pins).then(|| cx.new(crate::pins::Pins::new));
         self.link_read = None;
         self.agents = (place == Place::Agents).then(|| self.agent_view(window, cx));
         self.inbox
@@ -746,6 +749,7 @@ impl Render for Shell {
             .when(self.place == Place::Inbox, |s| s.child(self.inbox.clone()))
             .children(self.agents.clone())
             .children(self.activity.clone())
+            .children(self.pins.clone())
             .children(self.streams.clone())
             .child(
                 div()

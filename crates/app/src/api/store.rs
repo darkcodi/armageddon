@@ -604,6 +604,16 @@ impl Store {
         self.changed(cx);
     }
 
+    /// A pin as a press answered it: newer than the one known, it replaces it.
+    pub fn pin_answered(
+        &mut self,
+        pin: armageddon_proto::local_api::pins::Pin,
+        cx: &mut Context<Self>,
+    ) {
+        self.client.pin_answered(pin);
+        self.changed(cx);
+    }
+
     /// A page stopped showing `topic`.
     pub fn unwatch(&mut self, topic: &Topic, cx: &mut Context<Self>) {
         self.client.unwatch(topic);

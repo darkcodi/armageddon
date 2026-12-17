@@ -1,0 +1,116 @@
+//! The Pins page (G P) against the fake daemon: its `pins` snapshot, the frame's six pins.
+//! `--blocks` pins each block of `objects/pin-blocks.json` on its own; `--empty` has no pins;
+//! `--unserved` refuses the topic as today's daemon does.
+#![allow(clippy::unwrap_used)]
+use armageddon::{
+    api::{
+        fake::FakeDaemon,
+        store::{Config, Store, StoreHandle},
+    },
+    assets, chrome,
+    clock::Clock,
+    keys, motion,
+    shell::Shell,
+    theme,
+};
+use armageddon_proto::local_api::wire::{ApiError, ApiErrorCode, Response};
+use gpui::AppContext as _;
+use gpui_component::Root;
+use serde_json::{Value, json};
+
+fn main() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/local_api");
+    let arg = std::env::args().nth(1);
+    let pins: Option<Value> = match arg.as_deref() {
+        Some("--unserved") => None,
+        Some("--empty") => Some(json!([])),
+        Some("--blocks") => {
+            let blocks: Vec<Value> = serde_json::from_slice(
+                &std::fs::read(fixtures.join("objects/pin-blocks.json")).unwrap(),
+            )
+            .unwrap();
+            Some(Value::Array(
+                blocks
+                    .into_iter()
+                    .enumerate()
+                    .map(|(n, block)| {
+                        let kind = block["block"].as_str().unwrap().to_owned();
+                        let wide = matches!(kind.as_str(), "table" | "chart") && n < 9;
+                        json!({
+                            "id": format!("pin_01JFQ00000000000000BLOCK{n:02}"),
+                            "kind": "agent",
+                            "title": kind,
+                            "by": {"by": "agent", "role": "investigator",
+                                   "session": "ses_01JFN0000000000INVESTIGAT1"},
+                            "wide": wide,
+                            "version": 1,
+                            "updated_at": "2026-12-15T11:23:00Z",
+                            "waits_on_you": matches!(kind.as_str(), "choice") && block["chosen"].is_null()
+                                || kind == "buttons" && block["awaits"] == true && block["pressed"].is_null(),
+                            "blocks": [block],
+                        })
+                    })
+                    .collect(),
+            ))
+        }
+        _ => {
+            let golden: Value =
+                serde_json::from_slice(&std::fs::read(fixtures.join("objects/pins.json")).unwrap())
+                    .unwrap();
+            Some(golden)
+        }
+    };
+    fake.handle("subscribe", move |r| {
+        if r.params["topic"] != "pins" {
+            return None;
+        }
+        Some((
+            match &pins {
+                Some(pins) => Response::ok(
+                    r.id,
+                    &json!({"topic": "pins", "seq": 12, "snapshot": {"pins": pins}}),
+                )
+                .unwrap(),
+                None => Response::error(
+                    r.id,
+                    ApiError::new(ApiErrorCode::Unavailable, "pins aren't served yet"),
+                ),
+            },
+            vec![],
+        ))
+    });
+    let config = Config {
+        socket: Ok(fake.path().to_owned()),
+        cache: None,
+        backoff: vec![std::time::Duration::from_secs(1)],
+        start_patience: std::time::Duration::from_secs(10),
+        binary: None,
+        starter: std::sync::Arc::new(|| Err(std::io::Error::other("fixture"))),
+    };
+    gpui_platform::application()
+        .with_assets(assets::Assets)
+        .run(move |cx| {
+            gpui_component::init(cx);
+            assets::load_fonts(cx).unwrap();
+            theme::init(cx).unwrap();
+            keys::bind(cx);
+            motion::follow(cx);
+            let at = "2026-12-15T11:24:00Z";
+            cx.set_global(Clock::Fixed(at.parse().unwrap()));
+            let store = cx.new(|cx| Store::live(config, cx));
+            cx.set_global(StoreHandle(store));
+            armageddon::app::install_live(cx);
+            let options = chrome::options("Armageddon", 1440., 900., (1024., 680.), cx);
+            cx.open_window(options, |window, cx| {
+                let shell = cx.new(|cx| Shell::new(Default::default(), cx));
+                window.focus(&shell.read(cx).first_focus(cx), cx);
+                shell.update(cx, |s, cx| s.watch_focus(window, cx));
+                cx.new(|cx| Root::new(shell, window, cx))
+            })
+            .detach();
+            cx.activate(true);
+        });
+}

@@ -24,6 +24,7 @@ icon_assets!(
     Lucide,
     [
         Archive,
+        ArrowDown,
         ArrowRight,
         ArrowUp,
         ArrowUpRight,
@@ -72,6 +73,7 @@ icon_assets!(
         PenLine,
         Plus,
         Power,
+        RefreshCw,
         Reply,
         RotateCcwClock,
         RotateCw,

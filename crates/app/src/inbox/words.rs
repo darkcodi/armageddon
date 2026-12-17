@@ -223,6 +223,20 @@ fn lag(b: &Behind, bridges: &[Bridge], now: Timestamp) -> String {
     }
 }
 
+/// How `bridge` is behind, when it is: "GitLab is rate-limited". A pin's byline says it in
+/// place of the bridge's name.
+pub fn source_behind(
+    bridge: &armageddon_proto::BridgeId,
+    behind: &[Behind],
+    bridges: &[Bridge],
+    now: Timestamp,
+) -> Option<String> {
+    sources_behind(behind)
+        .into_iter()
+        .find(|b| b.bridge == *bridge)
+        .map(|b| lag(b, bridges, now))
+}
+
 /// `s` with its first letter small: a state's word inside a sentence.
 fn lower_first(s: &str) -> String {
     let mut chars = s.chars();

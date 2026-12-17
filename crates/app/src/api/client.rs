@@ -188,6 +188,9 @@ pub struct Client {
     data: Data,
     pub(crate) activity: crate::activity::data::Feed,
     pub(crate) sessions: crate::agents::data::Sessions,
+    /// Every pin, while the Pins page watches them: kept through a disconnect, so the page
+    /// still shows them, and dropped when it stops watching.
+    pub(crate) pins: Option<armageddon_proto::local_api::pins::PinList>,
     /// When the data was last true: `None` while live, or when nothing is known.
     known_at: Option<Timestamp>,
     /// Whether any data is known at all, live or cached.
@@ -252,6 +255,7 @@ impl Client {
             data: Data::default(),
             activity: Default::default(),
             sessions: Default::default(),
+            pins: None,
             known_at: None,
             known: false,
             generation: 0,
@@ -529,6 +533,7 @@ impl Client {
             Topic::Briefings => self.due = None,
             Topic::Agents => self.sessions.list_snapshot(None),
             Topic::Agent(_) => self.sessions.session_snapshot(None),
+            Topic::Pins => self.pins = None,
             _ => {}
         }
         // A quick return to the same page must not accept the old watch's answer.
@@ -548,6 +553,16 @@ impl Client {
                 },
                 Pending::Quiet,
             );
+        }
+    }
+
+    /// A pin as a press answered it: kept when it is newer than the one known, as a push that
+    /// follows would make it.
+    pub fn pin_answered(&mut self, pin: armageddon_proto::local_api::pins::Pin) {
+        if let Some(list) = &mut self.pins
+            && crate::pins::data::newer(list, pin)
+        {
+            self.generation += 1;
         }
     }
 
@@ -766,8 +781,7 @@ impl Client {
                 self.due = page.due;
                 self.due_epoch += 1;
             }
-            // The Pins page is a later item.
-            Snapshot::Pins(_) => {}
+            Snapshot::Pins(list) => self.pins = Some(*list),
         }
         if let Some(watch) = self.watched.get_mut(&topic) {
             watch.seq = Some(seq);
@@ -815,6 +829,13 @@ impl Client {
                 self.due_epoch += 1;
                 self.generation += 1;
             }
+            return;
+        }
+        if let PushData::Pins(change) = data {
+            if let Some(list) = &mut self.pins {
+                crate::pins::data::apply(list, change);
+            }
+            self.generation += 1;
             return;
         }
         if apply(&mut self.data, &mut self.sessions, &mut self.activity, data) {

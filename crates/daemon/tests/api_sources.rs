@@ -456,3 +456,50 @@ async fn a_bridge_turned_off_leaves_the_summary_and_turned_on_comes_back() {
     inbox.check(&h, "watched 15 minutes").await;
     h.stop_now().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn turning_on_warns_once_for_each_unread_lapse() {
+    let _breaking = BREAKING.lock().await;
+    let start = common::api::log().len();
+    let clock = Arc::new(ManualTimer::new(jiff::Timestamp::now()));
+    let (h, mut app, _fake) = setup(Options {
+        timer: clock.clone(),
+        ..Options::default()
+    })
+    .await;
+    clock.advance(Duration::from_secs(15 * 60 + 1));
+    h.daemon().executor().wake().await.unwrap();
+    app.ok("bridges.set_enabled", json!({"id": "b1", "enabled": false}))
+        .await;
+    // Damage both scopes' rows. Their words must fit on one line with the token masked.
+    store_sql(
+        &h,
+        "PRAGMA ignore_check_constraints = ON;
+        UPDATE lapses SET lag = 'armb_' || hex(zeroblob(32)) || char(10) || 'after' ||
+            hex(zeroblob(400)) || 'past-limit' WHERE scope IS NOT NULL;
+        PRAGMA ignore_check_constraints = OFF;",
+    );
+    app.ok("bridges.set_enabled", json!({"id": "b1", "enabled": true}))
+        .await;
+    let log = common::api::log();
+    for scope in ["dms", "mentions"] {
+        let prefix = format!("lapses: b1/{scope}: ");
+        let lines: Vec<_> = log
+            .get(start..)
+            .unwrap()
+            .lines()
+            .filter(|l| l.contains(&prefix))
+            .collect();
+        assert_eq!(lines.len(), 1, "{scope}: {lines:?}");
+        let line = lines[0];
+        assert!(
+            line.contains("WARN") && line.contains("armb_[redacted]"),
+            "{line}"
+        );
+        assert!(
+            line.contains("after") && !line.contains("past-limit"),
+            "{line}"
+        );
+    }
+    h.stop_now().await;
+}

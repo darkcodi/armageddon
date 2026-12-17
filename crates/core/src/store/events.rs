@@ -567,7 +567,7 @@ fn refresh(
 
 /// What full-text search reads of an event: its title, text, subject's title, actor's names and
 /// location's label.
-fn searchable(event: &Event) -> [Option<String>; 5] {
+pub(super) fn searchable(event: &Event) -> [Option<String>; 5] {
     let actor = event.actor.as_ref().map(|a| match &a.display_name {
         Some(display) => format!("{} {display}", a.name),
         None => a.name.clone(),

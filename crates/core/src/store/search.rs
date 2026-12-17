@@ -1,9 +1,21 @@
+//! Local sectioned search (query) and event-only full-text search.
+//!
 //! Full-text search over events: their title, text, subject's title, actor's names and
 //! location's label.
 //!
 //! What a person types is never an FTS5 query. Each word becomes a quoted string, and the words
 //! must all match, so `"`, `*`, `NEAR(`, `OR` and the like are plain words or nothing, and can
 //! neither fail nor widen a search.
+
+mod highlight;
+mod matching;
+mod pages;
+mod query;
+mod references;
+#[cfg(test)]
+mod tests;
+
+pub use query::SearchReader;
 
 use armageddon_proto::{BridgeId, EventKind, ScopeId, Timestamp};
 use rusqlite::params;

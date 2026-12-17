@@ -56,9 +56,11 @@ mod workstreams;
 
 pub use agent::AgentProposed;
 pub(crate) use agent::OPEN;
+pub(super) use read::IN_INBOX;
 pub(in crate::store) use removed::{forget as forget_actions, orphans, withdraw_marked};
 pub(in crate::store) use suggest::needs_settings;
 pub(in crate::store) use workstreams::Arrived;
+pub(super) use workstreams::read::{found, head as search_head};
 pub use workstreams::{WATCH_GRACE, WATCH_LIFE};
 
 use armageddon_proto::error::Problem;
@@ -414,7 +416,7 @@ fn brief(conn: &Connection, row: &Row) -> Result<ProposalBrief, StoreError> {
 }
 
 /// The brief of `id` as it now stands, fit to its bound: a call's answer.
-fn answer(conn: &Connection, id: &ProposalId) -> Result<ProposalBrief, StoreError> {
+pub(super) fn answer(conn: &Connection, id: &ProposalId) -> Result<ProposalBrief, StoreError> {
     let row = load(conn, id)?.ok_or_else(|| StoreError::decode("proposal", "gone"))?;
     let mut brief = brief(conn, &row)?;
     brief.fit();

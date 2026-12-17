@@ -21,7 +21,7 @@ use crate::store::{Store, StoreError};
 
 /// What the list and a page show of `id`; `None` when there is no such workstream. `needs_you`
 /// counts its proposals waiting on you and its sessions' asks waiting for you.
-pub(super) fn head(
+pub(in crate::store) fn head(
     conn: &Connection,
     id: &WorkstreamId,
 ) -> Result<Option<WorkstreamHead>, StoreError> {
@@ -49,7 +49,7 @@ pub(super) fn head(
 }
 
 /// A stored event as a page shows it: without `raw`.
-pub(super) fn found(row: &rusqlite::Row<'_>) -> Result<FoundEvent, StoreError> {
+pub(in crate::store) fn found(row: &rusqlite::Row<'_>) -> Result<FoundEvent, StoreError> {
     let stored = read_event(row)?;
     let mut event = stored.event;
     event.raw = None;

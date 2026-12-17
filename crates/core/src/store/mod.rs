@@ -2,7 +2,7 @@
 //! §11), with ingest, coverage and search as plain functions over it.
 //!
 //! [`Store`] owns one connection, and every write takes `&mut self`, so there is exactly one
-//! writer. Readers on other connections may come later (WAL lets them read while it writes).
+//! writer. [`SearchReader`] can read a WAL snapshot while it writes.
 //! Nothing here knows about HTTP or tasks; the time is always passed in, from the daemon's one
 //! clock ([`crate::clock`]).
 //!
@@ -48,7 +48,7 @@ pub use requests::{
     ResultCheck, StoredOutcome, StoredRequest,
 };
 pub use scans::{Coverage, ScansReceipt, StoredHello};
-pub use search::{DEFAULT_LIMIT, MAX_LIMIT, SearchQuery};
+pub use search::{DEFAULT_LIMIT, MAX_LIMIT, SearchQuery, SearchReader};
 
 /// How long a write waits for another connection's lock before it fails.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);

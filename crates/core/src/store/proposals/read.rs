@@ -23,7 +23,7 @@ use crate::store::{Store, StoreError};
 use jiff::tz::TimeZone;
 
 /// The states the Inbox carries: those waiting on you, and those counting down or sending.
-pub(super) const IN_INBOX: &str = "('pending', 'stale', 'unknown', 'failed', 'not_sent', 'expired', \
+pub(in crate::store) const IN_INBOX: &str = "('pending', 'stale', 'unknown', 'failed', 'not_sent', 'expired', \
                         'counting_down', 'sending')";
 
 /// The states the *Decided* filter shows, and `decided_today` counts.

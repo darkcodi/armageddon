@@ -121,7 +121,10 @@ fn the_committer_shows_only_when_it_isnt_the_author() {
 }
 
 /// The push as the Inbox's card, in a window, with the app fixtures' bridges and time.
-fn opened(cx: &mut TestAppContext, p: Proposal) -> (Entity<Card>, &mut VisualTestContext) {
+pub(crate) fn opened(
+    cx: &mut TestAppContext,
+    p: Proposal,
+) -> (Entity<Card>, &mut VisualTestContext) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/app");
     let fixture = crate::fixture::load(&dir.join("cards.json")).unwrap();
     cx.update(|cx| {

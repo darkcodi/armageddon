@@ -6,9 +6,9 @@ use std::rc::Rc;
 use armageddon_proto::local_api::proposals::{Defer, ProposalState, What};
 use armageddon_proto::local_api::wire::BridgeChange;
 use gpui::{
-    AnyElement, App, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    PathBuilder, Pixels, Point, SharedString, Styled as _, StyledText, TextRun, Window, canvas,
-    div, point, px,
+    AnyElement, App, ElementId, FontWeight, Hsla, InteractiveElement as _, InteractiveText,
+    IntoElement, ParentElement as _, PathBuilder, Pixels, Point, SharedString, Styled as _,
+    StyledText, TextRun, Window, canvas, div, point, px,
 };
 use gpui_component::{ActiveTheme as _, h_flex};
 use jiff::Timestamp;
@@ -53,8 +53,12 @@ pub struct Line {
     pub bold: String,
     /// Quieter: " unless you cancel".
     pub rest: String,
-    /// A link at its end: "Check in Slack".
+    /// Words at its end: "Check in Slack". A link when [`Line::opens_link`] says where to,
+    /// else as quiet as the rest: then they are an instruction.
     pub link: Option<String>,
+    /// The web page the words at its end open: what the action targets (the thread, ticket or
+    /// MR), as its bridge gave it. Never a URL an agent wrote.
+    pub opens_link: Option<String>,
     /// Its buttons, left to right.
     pub buttons: Vec<(String, ButtonKind)>,
     /// "View in Slack": a button that opens the sent message.
@@ -68,6 +72,7 @@ impl Line {
             bold: bold.into(),
             rest: rest.into(),
             link: None,
+            opens_link: None,
             buttons: Vec::new(),
             opens: false,
         }
@@ -182,6 +187,7 @@ pub fn line(f: &Facts) -> Option<Line> {
                 " The branch couldn't be read back · ",
             );
             line.link = Some(format!("Check in {source}"));
+            line.opens_link = target_url(f);
             line.button("No").button("Yes")
         }
         ProposalState::Unknown { .. } => {
@@ -191,6 +197,7 @@ pub fn line(f: &Facts) -> Option<Line> {
                 format!(" {source} didn't confirm · "),
             );
             line.link = Some(format!("Check in {source}"));
+            line.opens_link = target_url(f);
             line.button("No").button("Yes")
         }
         ProposalState::Stale { changed, .. } => {
@@ -285,9 +292,18 @@ pub fn line(f: &Facts) -> Option<Line> {
     {
         line.buttons.clear();
         line.link = None;
+        line.opens_link = None;
         line.rest = format!("{} · {why}", line.rest.trim_end_matches(" · "));
     }
     Some(line)
+}
+
+/// The web page of what the action targets: the place the daemon derived from the target's own
+/// bridge (its event's location, else its object's link), never the payload or packet an agent
+/// wrote. Only an absolute `http` or `https` URL (SPEC §19).
+fn target_url(f: &Facts) -> Option<String> {
+    let url = f.proposal.brief.place.as_ref()?.url.as_ref()?;
+    url.web().map(str::to_owned)
 }
 
 /// Pre-upgrade withdrawals of actions always meant removal. Never guess a
@@ -396,9 +412,28 @@ pub fn draw(
     };
     add(&line.bold, FontWeight::MEDIUM, theme.foreground);
     add(&line.rest, FontWeight::NORMAL, theme.muted_foreground);
+    let link_at = line.bold.len() + line.rest.len();
+    let link_color = match line.opens_link {
+        Some(_) => theme.link,
+        None => theme.muted_foreground,
+    };
     if let Some(link) = &line.link {
-        add(link, FontWeight::NORMAL, theme.link);
+        add(link, FontWeight::NORMAL, link_color);
     }
+    let link = line.link.as_ref().map(|l| link_at..link_at + l.len());
+    let styled = StyledText::new(SharedString::from(words)).with_runs(runs);
+    #[cfg(test)]
+    if let Some(range) = &link {
+        tests::drew_link(id, styled.layout().clone(), range.clone(), link_color);
+    }
+    let words: AnyElement = match (link, line.opens_link.clone()) {
+        (Some(range), Some(url)) => {
+            InteractiveText::new(ElementId::Name(format!("{id}-link").into()), styled)
+                .on_click(vec![range], move |_, _, cx| cx.open_url(&url))
+                .into_any_element()
+        }
+        _ => styled.into_any_element(),
+    };
     let buttons = line.buttons.iter().enumerate().map(|(i, (label, kind))| {
         let state = if ready {
             ButtonState::Ready
@@ -441,7 +476,7 @@ pub fn draw(
                 .min_w_0()
                 .text_size(px(13.))
                 .line_height(px(20.))
-                .child(StyledText::new(SharedString::from(words)).with_runs(runs)),
+                .child(words),
         )
         .children(more)
         .children(buttons)
@@ -723,5 +758,123 @@ mod tests {
                 "{state}: {buttons:?}"
             );
         }
+    }
+
+    thread_local! {
+        /// Each card's link words as last drawn: its text's layout, their range and colour.
+        static LINKS: std::cell::RefCell<std::collections::HashMap<String, Drawn>> =
+            Default::default();
+    }
+    type Drawn = (gpui::TextLayout, std::ops::Range<usize>, Hsla);
+
+    pub(super) fn drew_link(
+        id: &str,
+        layout: gpui::TextLayout,
+        range: std::ops::Range<usize>,
+        color: Hsla,
+    ) {
+        LINKS.with(|l| l.borrow_mut().insert(id.to_owned(), (layout, range, color)));
+    }
+
+    /// The link words' colour on card `id`, as last drawn.
+    fn link_color(id: &str) -> Option<Hsla> {
+        LINKS.with(|l| l.borrow().get(id).map(|d| d.2))
+    }
+
+    /// The middle of the link words' first letter on card `id`, as last drawn.
+    pub(crate) fn link_point(id: &str) -> Option<Point<Pixels>> {
+        LINKS.with(|l| {
+            let l = l.borrow();
+            let (layout, range, _) = l.get(id)?;
+            let at = layout.position_for_index(range.start)?;
+            Some(point(at.x + px(3.), at.y + layout.line_height() / 2.))
+        })
+    }
+
+    fn unknown_line(p: &Proposal) -> Line {
+        line(&Facts {
+            proposal: p,
+            hello: None,
+            now: "2026-12-15T11:24:00Z".parse().unwrap(),
+            tz: &TimeZone::UTC,
+        })
+        .unwrap()
+    }
+
+    fn with_place_url(mut p: Proposal, url: Option<&str>) -> Proposal {
+        let place = p.brief.place.as_mut().unwrap();
+        place.url = url.map(|u| serde_json::from_value(serde_json::json!(u)).unwrap());
+        p
+    }
+
+    /// "Check in Slack" opens the target's page as its bridge gave it, and only a web page.
+    #[test]
+    fn check_in_opens_only_the_targets_web_page() {
+        let unknown = states().remove(6);
+        assert!(matches!(unknown.brief.state, ProposalState::Unknown { .. }));
+        let l = unknown_line(&unknown);
+        assert_eq!(l.link.as_deref(), Some("Check in Slack"));
+        assert_eq!(
+            l.opens_link.as_deref(),
+            Some("https://acme.slack.com/archives/C0123")
+        );
+        for odd in [
+            None,
+            Some("slack://channel?id=C0123"),
+            Some("file:///etc/passwd"),
+        ] {
+            let l = unknown_line(&with_place_url(unknown.clone(), odd));
+            assert_eq!(l.link.as_deref(), Some("Check in Slack"), "{odd:?}");
+            assert_eq!(l.opens_link, None, "{odd:?}");
+        }
+        let mut no_place = unknown.clone();
+        no_place.brief.place = None;
+        assert_eq!(unknown_line(&no_place).opens_link, None);
+        // A push asks the same, of its MR.
+        let mut push = crate::inbox::push::tests::pushes().remove(0);
+        push.brief.state = unknown.brief.state.clone();
+        let l = unknown_line(&push);
+        assert_eq!(l.link.as_deref(), Some("Check in GitLab"));
+        assert_eq!(
+            l.opens_link.as_deref(),
+            Some("https://gitlab.acme.dev/pay/api/-/merge_requests/120")
+        );
+        // Nothing else opens a page from the line's words.
+        for (state, l, _) in lines() {
+            if state != "unknown" {
+                assert_eq!(l.and_then(|l| l.opens_link), None, "{state}");
+            }
+        }
+    }
+
+    /// Clicking the words opens exactly the target's page; without one they are quiet, and a
+    /// click there opens nothing.
+    #[gpui::test]
+    fn clicking_check_in_opens_the_target(cx: &mut gpui::TestAppContext) {
+        let p = states().remove(6);
+        let id = p.brief.id.as_str().to_owned();
+        let (_, cx) = crate::inbox::push::tests::opened(cx, p);
+        let at = link_point(&id).unwrap();
+        let link = cx.update(|_, cx| cx.theme().link);
+        assert_eq!(link_color(&id), Some(link));
+        assert_eq!(cx.opened_url(), None);
+        cx.simulate_click(at, gpui::Modifiers::none());
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://acme.slack.com/archives/C0123")
+        );
+    }
+
+    #[gpui::test]
+    fn check_in_without_a_page_is_quiet_and_opens_nothing(cx: &mut gpui::TestAppContext) {
+        let p = with_place_url(states().remove(6), None);
+        let id = p.brief.id.as_str().to_owned();
+        let (_, cx) = crate::inbox::push::tests::opened(cx, p);
+        let at = link_point(&id).unwrap();
+        let muted = cx.update(|_, cx| cx.theme().muted_foreground);
+        assert_eq!(link_color(&id), Some(muted));
+        cx.simulate_click(at, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url(), None);
     }
 }

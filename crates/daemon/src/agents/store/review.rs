@@ -7,15 +7,22 @@ use armageddon_agents::{
     git::review::{Binding, Mapping},
     host::{HostSessionId, SessionRecord, StoreError, TurnKind, review::*},
     mcp::RunRef,
+    playbook::review::{InlineCard, Review},
     triage::TriageEvent,
 };
 use armageddon_core::store::{self, AgentsError, Mode, Store};
 use armageddon_proto::BridgeId;
+use armageddon_proto::local_api::{
+    NoticeKind, StateName,
+    agents::{Failure, SessionState},
+    proposals::GetProposal,
+};
 
 use crate::{
     agents::record::{from_core, to_core},
-    changes::Changes,
+    changes::{Changes, Queued},
     executor::{Executor, facts_match},
+    payload::Payloads,
     registry::Registry,
     store::StoreHandle,
 };
@@ -300,18 +307,67 @@ impl ReviewStore for Writer {
         })
     }
 
-    fn finish_review(&self, finish: ReviewFinish) -> Write<'_, bool> {
-        self.write(move |s, _, _, changes| {
+    fn finish_review(&self, mut finish: ReviewFinish) -> Write<'_, bool> {
+        self.write(move |s, registry, executor, changes| {
             let claim = flatten(&finish.claim)?;
             let run = finish.run.as_ref().map(|r| r.0.as_str());
-            let record = record_for(&finish.claim, &finish.record)?;
             let end = match finish.outcome {
                 ReviewOutcome::Failed => store::ReviewEnd::Failed,
                 ReviewOutcome::Interrupted => store::ReviewEnd::Interrupted,
                 ReviewOutcome::Stopped => store::ReviewEnd::Stopped,
                 ReviewOutcome::Uncertain => store::ReviewEnd::Uncertain,
-                ReviewOutcome::Complete(_) => return Err(inconsistent()),
+                ReviewOutcome::Complete(cards) if published(s, registry, &claim.key.bridge)? => {
+                    let record = record_for(&finish.claim, &finish.record)?;
+                    let at = record.ended_at.ok_or_else(inconsistent)?;
+                    let check = Payloads::new(registry.links().clone());
+                    let result = s.finish_review(
+                        &claim,
+                        run.ok_or_else(inconsistent)?,
+                        &record,
+                        &batch(cards),
+                        check.as_ref(),
+                    )?;
+                    // The whole set is already committed. Publish in this writer
+                    // job even if the host stopped waiting for the receipt.
+                    if let Some(saved) = result.saved {
+                        changes.session(&saved.asks);
+                    }
+                    if result.result == store::ReviewResult::Published {
+                        for entry in result.entries {
+                            changes.entry(&claim.session, entry);
+                        }
+                        executor.carry(result.executed);
+                        if !result.proposals.is_empty() {
+                            changes.proposals();
+                            changes.workstreams();
+                        }
+                        for id in result.proposals {
+                            // A new countdown arms a wake, without a state
+                            // transition from an existing public proposal.
+                            if s.proposal(&GetProposal { id: id.clone() })
+                                .is_ok_and(|p| p.brief.state.name() == StateName::CountingDown)
+                            {
+                                changes.notice(Queued {
+                                    at,
+                                    what: NoticeKind::CountdownStarted,
+                                    proposal: id,
+                                });
+                            }
+                        }
+                    }
+                    return Ok(result.cleanup);
+                }
+                ReviewOutcome::Complete(_) => {
+                    finish.record.state = SessionState::Failed {
+                        why: Failure::Error {
+                            text: "Could not complete this review.".into(),
+                        },
+                        retry: false,
+                    };
+                    store::ReviewEnd::Failed
+                }
             };
+            let record = record_for(&finish.claim, &finish.record)?;
             let result = s.close_review(&claim, run, &record, end)?;
             if let Some(saved) = result.saved {
                 changes.session(&saved.asks);
@@ -335,6 +391,28 @@ impl ReviewStore for Writer {
 
     fn review_cleaned(&self, claim: ReviewClaim) -> Write<'_, ()> {
         self.write(move |s, _, _, _| s.review_cleaned(&flatten(&claim)?))
+    }
+}
+
+// Preserve the reader's own evidence identities. Core must compare
+// them with the claim and the original receipts at commit.
+fn batch(review: Review<InlineCard>) -> store::ReviewBatch {
+    store::ReviewBatch {
+        bridge: review.bridge,
+        request: review.request,
+        object_read: review.object_read,
+        diff_read: review.diff_read,
+        change: review.change,
+        head: review.head,
+        findings: review
+            .findings
+            .into_iter()
+            .map(|c| store::ReviewCard {
+                comment: c.comment,
+                packet: c.packet,
+            })
+            .collect(),
+        held: review.held,
     }
 }
 

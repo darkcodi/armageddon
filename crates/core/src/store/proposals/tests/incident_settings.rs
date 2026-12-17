@@ -294,3 +294,239 @@ fn an_unlisted_scope_channel_or_sender_is_not_a_selection() {
         deny(&mut s, &set(&v, cfg), InvalidParams);
     }
 }
+
+#[test]
+fn neither_a_replacement_nor_a_restored_sender_inherits_a_search() {
+    use IncidentProblem::*;
+    for (id, case, expected) in [
+        ("splunk", "replace", None),
+        ("slack", "replace", Some(DestinationUnavailable)),
+        ("splunk", "account", Some(RegistrationChanged)),
+        ("slack", "account", Some(SenderChanged)),
+        ("splunk", "scope", Some(MissingScope)),
+        ("slack", "scope", Some(MissingChannel)),
+        ("slack", "kind", Some(MissingChannel)),
+        ("slack", "send", Some(MissingChannel)),
+        ("splunk", "search", Some(SourceUnavailable)),
+        ("splunk", "alert", Some(SourceUnavailable)),
+    ] {
+        let mut s = ready();
+        let first = add(&mut s);
+        let b = bridge(id);
+        let original = if id == "splunk" { source() } else { slack() };
+        let mut changed = original.clone();
+        if case == "replace" {
+            let before = s
+                .bridges()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == b)
+                .unwrap();
+            s.forget_bridge(&b, t("11:18")).unwrap();
+            s.insert_bridge(&before).unwrap();
+        } else {
+            match case {
+                "account" => changed["account"]["id"] = json!("other"),
+                "scope" => changed["scopes"] = json!([]),
+                "kind" => changed["scopes"][1]["kind"] = json!("person"),
+                "send" => changed["action_kinds"] = json!([]),
+                "search" => changed["request_kinds"] = json!([]),
+                _ => changed["event_kinds"] = json!(["alert.resolved"]),
+            }
+            declare(&mut s, id, changed);
+        }
+        let interim = read(&s);
+        assert_eq!(
+            interim.saved.as_ref().and_then(|m| m.problem),
+            expected,
+            "{id} {case}"
+        );
+        declare(&mut s, id, original);
+        let restored = read(&s);
+        assert_ne!(first.revision, restored.revision);
+        deny(&mut s, &remove(&first), Conflict);
+        if expected.is_some() {
+            let stored = restored.saved.as_ref().unwrap();
+            assert_eq!(stored.problem, Some(RegistrationChanged), "{id} {case}");
+            assert_eq!(stored.config, first.saved.unwrap().config);
+            assert!(apply(&mut s, &remove(&restored)).saved.is_none());
+        } else {
+            assert!(restored.saved.is_none());
+        }
+    }
+}
+
+#[test]
+fn a_legacy_registration_uses_its_stable_private_alias() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("older.db");
+    let mut s = Store::open(&path).unwrap();
+    setup(&mut s);
+    s.connection()
+        .execute_batch(wire_migration::UNDO_V36)
+        .unwrap();
+    s.connection()
+        .execute("UPDATE bridges SET link_source=x''", [])
+        .unwrap();
+    drop(s);
+    let mut s = Store::open(&path).unwrap();
+    let first = add(&mut s);
+    assert!(
+        s.connection()
+            .query_row(
+                "SELECT s.registration=a.registration
+    AND s.channel_registration=d.registration AND a.registration<>d.registration
+    FROM incident_searches s JOIN commitment_alias a ON a.bridge_id=s.bridge_id
+    JOIN commitment_alias d ON d.bridge_id='slack'",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap()
+    );
+    drop(s);
+    assert_eq!(first, read(&Store::open(&path).unwrap()));
+}
+
+#[test]
+fn the_complete_channel_limit_and_one_more_never_leave_a_prefix() {
+    let mut s = ready();
+    let first = add(&mut s);
+    let mut reg = s
+        .bridges()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == bridge("slack"))
+        .unwrap();
+    let many = |n: usize| {
+        let mut h = slack();
+        h["scopes"] = json!(
+            (0..n)
+                .rev()
+                .map(|i| json!({
+                    "id":format!("channel:C{i:03}"),"kind":"channel","label":"Same label",
+                }))
+                .collect::<Vec<_>>()
+        );
+        h
+    };
+    for i in 0..6 {
+        let key = format!("slack-{i}");
+        reg.id = bridge(&key);
+        s.insert_bridge(&reg).unwrap();
+        declare(&mut s, &key, many(if i == 5 { 22 } else { 200 }));
+    }
+    let full = read(&s);
+    assert_eq!(full.channels.len(), 1024);
+    assert_eq!(full.source, IncidentSourceState::Ready);
+    assert_eq!(full.saved, first.saved);
+    declare(&mut s, "slack-5", many(23));
+    let blocked = read(&s);
+    assert_eq!(blocked.source, IncidentSourceState::TooManyDestinations);
+    assert!(blocked.channels.is_empty() && blocked.scopes.is_empty());
+    assert_eq!(blocked.saved.as_ref().unwrap().id, first.saved.unwrap().id);
+    deny(&mut s, &set(&blocked, config(&full)), Unavailable);
+    assert!(apply(&mut s, &remove(&blocked)).saved.is_none());
+}
+
+#[test]
+fn replacing_is_atomic_and_two_settings_writers_have_one_winner() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.db");
+    let mut left = Store::open(&path).unwrap();
+    setup(&mut left);
+    let initial = add(&mut left);
+    let a = set(&initial, config(&initial));
+    let b = remove(&initial);
+    left.connection()
+        .execute_batch(
+            "CREATE TEMP TRIGGER stop AFTER INSERT ON incident_searches
+   BEGIN SELECT raise(ABORT,'stop'); END;",
+        )
+        .unwrap();
+    assert!(matches!(
+        left.apply_incident_settings(&a, t("11:18")),
+        Err(CallError::Store(_))
+    ));
+    assert_eq!(read(&left), initial);
+    left.connection()
+        .execute_batch("DROP TRIGGER stop")
+        .unwrap();
+    let mut right = Store::open(&path).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let (x, y) = std::thread::scope(|pool| {
+        let other = pool.spawn(|| {
+            barrier.wait();
+            left.apply_incident_settings(&a, t("11:18"))
+        });
+        barrier.wait();
+        let result = right.apply_incident_settings(&b, t("11:18"));
+        (other.join().unwrap(), result)
+    });
+    let (winner, loser) = if x.is_ok() { (x, y) } else { (y, x) };
+    assert_eq!(refused(loser).code, Conflict);
+    assert_eq!(winner.unwrap(), read(&left));
+    assert_eq!(read(&left), read(&right));
+}
+
+#[test]
+fn a_reply_one_byte_over_budget_keeps_the_original_removal_handle() {
+    use armageddon_proto::local_api::bounds::json_len;
+    let mut s = ready();
+    let v = add(&mut s);
+    let q = GetIncidentSettings {
+        bridge: v.bridge.clone(),
+    };
+    let len = json_len(&v);
+    assert_eq!(s.incident_settings_with_budget(&q, len).unwrap(), v);
+    let short = s.incident_settings_with_budget(&q, len - 1).unwrap();
+    q.check_result(&short).unwrap();
+    assert_eq!(short.source, IncidentSourceState::Unavailable);
+    assert!(short.channels.is_empty() && short.scopes.is_empty());
+    assert_eq!(
+        short.saved.as_ref().unwrap().config,
+        v.saved.as_ref().unwrap().config
+    );
+    assert_eq!(remove(&short), remove(&v));
+    assert_eq!(
+        refused(s.incident_settings_with_budget(&q, 1)).code,
+        Unavailable
+    );
+    assert!(apply(&mut s, &remove(&short)).saved.is_none());
+}
+
+#[test]
+fn scope_ids_and_saved_subjects_are_independent_literals() {
+    let mut s = ready();
+    let v = read(&s);
+    let mut cfg = config(&v);
+    cfg.subject = "splunk:search:operations/explicit-name".try_into().unwrap();
+    let first = apply(&mut s, &set(&v, cfg.clone()));
+    assert_eq!(first.saved.unwrap().config, cfg);
+    let mut h = source();
+    h["event_kinds"] = json!(["query.threshold_breached"]);
+    declare(&mut s, "splunk", h);
+    let view = read(&s);
+    assert_eq!(view.source, IncidentSourceState::Ready);
+    assert_eq!(view.saved.unwrap().problem, None);
+}
+
+#[test]
+fn a_different_source_cannot_use_the_dialog_or_inherit_its_query() {
+    let mut s = ready();
+    let v = add(&mut s);
+    let mut op = remove(&v);
+    op.bridge = bridge("jira");
+    deny(&mut s, &op, Conflict);
+    let jira = s
+        .incident_settings(&GetIncidentSettings {
+            bridge: bridge("jira"),
+        })
+        .unwrap();
+    assert_eq!(jira.source, IncidentSourceState::Unsupported);
+    assert!(jira.saved.is_none());
+    deny(&mut s, &set(&jira, config(&v)), Unavailable);
+    s.mark_bridge_removing(&bridge("splunk")).unwrap();
+    let off = read(&s);
+    deny(&mut s, &set(&off, config(&v)), Unavailable);
+    assert!(apply(&mut s, &remove(&off)).saved.is_none());
+}

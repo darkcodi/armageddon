@@ -276,9 +276,17 @@ impl Store {
         &self,
         request: &GetIncidentSettings,
     ) -> Result<IncidentSettings, CallError> {
+        self.incident_settings_with_budget(request, MAX_INBOX_BYTES)
+    }
+
+    pub(in crate::store) fn incident_settings_with_budget(
+        &self,
+        request: &GetIncidentSettings,
+        budget: usize,
+    ) -> Result<IncidentSettings, CallError> {
         let tx = self.conn.unchecked_transaction()?;
         let token = revision(&tx, &request.bridge)?;
-        let view = snapshot(&tx, &request.bridge, token, MAX_INBOX_BYTES)?.view;
+        let view = snapshot(&tx, &request.bridge, token, budget)?.view;
         tx.commit()?;
         Ok(view)
     }
@@ -346,5 +354,42 @@ impl Store {
         request.check_result(&after).map_err(|_| unavailable())?;
         tx.commit()?;
         Ok(after)
+    }
+}
+
+#[test]
+fn incident_settings_look_up_one_registration_or_declared_slack_senders() {
+    let s = super::tests::blank();
+    for sql in [
+        SOURCE,
+        DESTINATION,
+        CHANNELS,
+        VERSION,
+        SAVED,
+        REMOVE,
+        INSERT,
+        "UPDATE incident_searches SET retired='channel' WHERE json_extract(config,'$.channel.bridge')=?1 AND retired IS NULL",
+    ] {
+        let mut st = s
+            .connection()
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        let plan = st
+            .query_map(
+                rusqlite::params_from_iter(vec![0; st.parameter_count()]),
+                |r| r.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join("\n");
+        assert!(
+            plan.contains("SEARCH ")
+                && !plan.contains("TEMP B-TREE")
+                && !plan
+                    .lines()
+                    .any(|l| l.starts_with("SCAN ") && !l.contains("VIRTUAL TABLE")),
+            "{sql}\n{plan}"
+        );
     }
 }

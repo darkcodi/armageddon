@@ -695,33 +695,32 @@ fn a_rows_cancel_stops_its_countdown(cx: &mut TestAppContext) {
     );
 }
 
+/// Only the Slack reply waits for you, with either fresh or lagging sources.
+fn one_reply(fake: &FakeDaemon, behind: bool) {
+    fake.handle("subscribe", move |request| {
+        if request.params["topic"] != "inbox" {
+            return None;
+        }
+        let mut answer = golden("topics/inbox.json")["response"].clone();
+        let snapshot = &mut answer["result"]["snapshot"];
+        snapshot["rows"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|r| r["id"] == json!(id(1)));
+        snapshot["asks"] = json!([]);
+        snapshot["needs_you"] = json!(1);
+        if !behind {
+            snapshot["behind"] = json!([]);
+        }
+        answer["id"] = json!(request.id);
+        Some((serde_json::from_value(answer).ok()?, Vec::new()))
+    });
+}
+
 /// The last row approved, sent and gone: the Inbox says what is left at once, with no card.
 #[gpui::test]
 fn the_last_row_gone_shows_what_is_left_at_once(cx: &mut TestAppContext) {
-    let (rig, cx) = rig(
-        id(1),
-        |_| {},
-        |fake| {
-            fake.handle("subscribe", |request| {
-                if request.params["topic"] != "inbox" {
-                    return None;
-                }
-                let mut answer = golden("topics/inbox.json")["response"].clone();
-                let snapshot = &mut answer["result"]["snapshot"];
-                let rows = snapshot["rows"].as_array().unwrap().clone();
-                snapshot["rows"] = json!(
-                    rows.into_iter()
-                        .filter(|r| r["id"] == json!(id(1)))
-                        .collect::<Vec<_>>()
-                );
-                snapshot["asks"] = json!([]);
-                snapshot["needs_you"] = json!(1);
-                answer["id"] = json!(request.id);
-                Some((serde_json::from_value(answer).ok()?, Vec::new()))
-            });
-        },
-        cx,
-    );
+    let (rig, cx) = rig(id(1), |_| {}, |fake| one_reply(fake, true), cx);
     assert_eq!(rig.rows(cx).len(), 1);
     cx.simulate_keystrokes("a");
     rig.after("proposals.approve", 1, cx);
@@ -974,13 +973,23 @@ fn draft_text(rig: &Rig, cx: &mut VisualTestContext) -> Option<String> {
     })
 }
 
-/// E on row 1, `KEPT` typed at the end, then a click on row 2: the edit is saved as the draft.
-fn edit_and_leave(rig: &Rig, cx: &mut VisualTestContext) {
+fn type_reply(rig: &Rig, cx: &mut VisualTestContext) {
     cx.simulate_keystrokes("e");
     cx.run_until_parked();
     cx.simulate_keystrokes("end");
     cx.simulate_input(KEPT);
     cx.run_until_parked();
+    assert!(rig.card(cx).read_with(cx, |c, cx| {
+        c.edited_payload(cx).unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .ends_with(KEPT)
+    }));
+}
+
+/// E on row 1, `KEPT` typed at the end, then a click on row 2: the edit is saved as the draft.
+fn edit_and_leave(rig: &Rig, cx: &mut VisualTestContext) {
+    type_reply(rig, cx);
     click_row(2, cx);
     assert!(rig.fake.wait_for("proposals.save_draft", 1));
 }
@@ -1399,6 +1408,64 @@ fn a_on_a_setup_suggestion_opens_its_bridge_even_refused(cx: &mut TestAppContext
     assert_eq!(refusal.as_deref(), Some("The bridge went away"));
 }
 
+/// Neither A nor an Accept already emitted by the button can reopen Settings after setup ends.
+fn setup_stays_closed(rig: &Rig, cx: &mut VisualTestContext) {
+    rig.fake.silence("suggestions.accept");
+    cx.simulate_keystrokes("a");
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| crate::app::settings_page(cx)), None);
+    rig.card(cx).update(cx, |_, cx| cx.emit(Act::Accept));
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| crate::app::settings_page(cx)), None);
+    assert!(!rig.card(cx).read_with(cx, |c, _| c.busy()));
+    assert!(rig.sent("suggestions.accept").is_empty());
+}
+
+#[gpui::test]
+fn a_withdrawn_setup_stays_closed(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(id(8), |_| {}, |_| {}, cx);
+    cx.update(|_, cx| crate::app::windows_for_tests(cx));
+    withdraw(&rig, 8, cx);
+    setup_stays_closed(&rig, cx);
+}
+
+#[gpui::test]
+fn a_dismissed_setup_stays_closed(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(id(8), |_| {}, |_| {}, cx);
+    cx.update(|_, cx| crate::app::windows_for_tests(cx));
+    let mut row = rig.row(8, cx).unwrap();
+    row.state = ProposalState::Dismissed {
+        at: "2026-12-15T23:28:00Z".parse().unwrap(),
+    };
+    row.needs_you = false;
+    rig.push(json!({"change":"removed","row":row}), cx);
+    assert!(rig.card(cx).read_with(cx, |c, _| matches!(
+        c.proposal().brief.state,
+        ProposalState::Dismissed { .. }
+    )));
+    setup_stays_closed(&rig, cx);
+}
+
+#[gpui::test]
+fn dismissing_a_pending_setup_leaves_settings_closed(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(id(8), |_| {}, |_| {}, cx);
+    cx.update(|_, cx| crate::app::windows_for_tests(cx));
+    cx.simulate_keystrokes("x");
+    assert!(rig.fake.wait_for("proposals.dismiss", 1));
+    assert_eq!(cx.update(|_, cx| crate::app::settings_page(cx)), None);
+    assert!(rig.sent("suggestions.accept").is_empty());
+}
+
+#[gpui::test]
+fn accept_does_nothing_on_a_pending_action(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(id(1), |_| {}, |_| {}, cx);
+    rig.fake.silence("suggestions.accept");
+    rig.card(cx).update(cx, |_, cx| cx.emit(Act::Accept));
+    cx.run_until_parked();
+    assert!(!rig.card(cx).read_with(cx, |c, _| c.busy()));
+    assert!(rig.sent("suggestions.accept").is_empty());
+}
+
 /// The Inbox's subscribe answered with no rows and no asks; `behind` kept or emptied.
 fn empty_inbox(fake: &FakeDaemon, behind: bool) {
     fake.handle("subscribe", move |request| empty_answer(request, behind));
@@ -1509,6 +1576,123 @@ fn an_unreadable_inbox_offline_reads_as_offline(cx: &mut TestAppContext) {
     refuse.store(false, Ordering::SeqCst);
     cx.executor().advance_clock(Duration::from_secs(1));
     until(cx, &[], |cx| showing(&rig, cx) == Shows::Quiet);
+}
+
+fn withdraw_last_reply(behind: bool, cx: &mut TestAppContext) {
+    let drafts = Drafts::default();
+    drafts.refuse.store(true, Ordering::SeqCst);
+    let (rig, cx) = rig(
+        id(1),
+        |_| {},
+        |fake| {
+            one_reply(fake, behind);
+            drafts.serve(fake);
+        },
+        cx,
+    );
+    let inbox = rig.inbox(cx);
+    let card = rig.card(cx);
+    type_reply(&rig, cx);
+    let gets = rig.sent("proposals.get").len();
+    let mut row = rig.row(1, cx).unwrap();
+    row.state = ProposalState::Withdrawn {
+        at: "2026-12-15T23:28:00Z".parse().unwrap(),
+    };
+    row.needs_you = false;
+    // A newer final revision must not start a read of the card we're dropping.
+    if behind && let What::Action(a) = &mut row.what {
+        a.revision += 1;
+    }
+    rig.push(json!({"change":"removed","row":row}), cx);
+    cx.run_until_parked();
+    assert_eq!(inbox.read_with(cx, |i, _| i.saves), 0, "started a save");
+    assert!(rig.sent("proposals.save_draft").is_empty());
+    assert!(card.read_with(cx, |c, _| !c.editing() && c.draft().is_none()));
+    assert!(inbox.read_with(cx, |i, _| i.card().is_none()
+        && i.selected().is_none()
+        && i.refetching.is_none()));
+    assert_eq!(rig.sent("proposals.get").len(), gets);
+    assert_eq!(
+        showing(&rig, cx),
+        if behind { Shows::Behind } else { Shows::Quiet }
+    );
+    assert!(cx.debug_bounds("inbox-rows").is_none());
+}
+
+#[gpui::test]
+fn withdrawing_the_last_edit_is_quiet_without_saving(cx: &mut TestAppContext) {
+    withdraw_last_reply(false, cx);
+}
+
+#[gpui::test]
+fn withdrawing_the_last_edit_shows_behind_without_saving(cx: &mut TestAppContext) {
+    withdraw_last_reply(true, cx);
+}
+
+/// Past the snapshot bound is still pending. Keep the draft, without putting the row back.
+fn evict_reply(last: bool, cx: &mut TestAppContext) {
+    let (rig, cx) = rig(
+        id(1),
+        |_| {},
+        |fake| {
+            if last {
+                one_reply(fake, false);
+            }
+            Drafts::default().serve(fake);
+        },
+        cx,
+    );
+    type_reply(&rig, cx);
+    let row = rig.row(1, cx).unwrap();
+    assert!(row.needs_you);
+    rig.push(json!({"change":"removed","row":row}), cx);
+    let inbox = rig.inbox(cx);
+    assert_eq!(inbox.read_with(cx, |i, _| i.saves), 1);
+    until(cx, &[], |cx| saved(&rig, cx));
+    let sent = rig.sent("proposals.save_draft");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].params["id"], json!(id(1)));
+    assert!(
+        sent[0].params["payload"]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with(KEPT)
+    );
+    assert!(rig.row(1, cx).is_none());
+    assert_eq!(selected(&rig, cx), (!last).then(|| id(2)));
+}
+
+#[gpui::test]
+fn evicting_a_pending_edit_saves_and_moves_to_the_next_row(cx: &mut TestAppContext) {
+    evict_reply(false, cx);
+}
+
+#[gpui::test]
+fn evicting_the_only_pending_edit_saves_and_leaves_the_list_empty(cx: &mut TestAppContext) {
+    evict_reply(true, cx);
+}
+
+#[gpui::test]
+fn closing_the_window_keeps_a_pending_edit(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(id(1), |_| {}, |_| {}, cx);
+    type_reply(&rig, cx);
+    drop(rig.shell);
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    assert!(rig.fake.wait_for("proposals.save_draft", 1));
+    let sent = rig
+        .fake
+        .received()
+        .into_iter()
+        .find(|r| r.method == "proposals.save_draft")
+        .unwrap();
+    assert_eq!(sent.params["id"], json!(id(1)));
+    assert!(
+        sent.params["payload"]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with(KEPT)
+    );
 }
 
 /// The topic takes `n`'s row out of the Inbox, withdrawn at 23:28 (its bridge removed), and

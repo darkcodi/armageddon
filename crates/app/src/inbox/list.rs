@@ -369,13 +369,16 @@ impl InboxView {
                 .is_some_and(|id| inbox.find(id).is_some());
             (order(inbox), kept)
         };
-        // No rows: no selection and no card. An edit left open is kept as its draft.
+        // No rows: no selection and no card. Apply a withdrawal before leaving the edit,
+        // without asking sync_card to fetch a revision we won't show.
         if order.is_empty() {
-            if let Some((_, card)) = self.card.clone() {
+            if let Some((id, card)) = self.card.take() {
+                if let Some(row) = self.row_of(&id, cx) {
+                    card.update(cx, |card, cx| card.set_state(&row, cx));
+                }
                 self.keep_draft(&card, cx);
             }
             self.selected = None;
-            self.card = None;
             self._card_acts = None;
             self.fetching = None;
             self.checking = None;
@@ -386,7 +389,10 @@ impl InboxView {
                 if let Some(ix) = order.iter().position(|r| r == id) {
                     self.at = ix;
                 } else if !kept && self.card.as_ref().is_none_or(|(c, _)| c == id) {
-                    self.card = None;
+                    // Past the snapshot's bound, a pending edit is still yours to keep.
+                    if let Some((_, card)) = self.card.take() {
+                        self.keep_draft(&card, cx);
+                    }
                     self._card_acts = None;
                     self.selected = None;
                     if let Some(next) = order.get(self.at.min(order.len().saturating_sub(1))) {
@@ -587,7 +593,12 @@ impl InboxView {
         let Some(store) = Store::global(cx) else {
             return;
         };
-        let mark = store.read(cx).inbox().map_or(0, |i| i.mark());
+        // A save for a row already past the snapshot's bound mustn't put it back.
+        let mark = store
+            .read(cx)
+            .inbox()
+            .filter(|i| i.find(&save.id).is_some())
+            .map(InboxState::mark);
         let call = store.update(cx, |store, _| store.call(&save));
         let id = save.id.clone();
         let kept = id.clone();
@@ -595,7 +606,9 @@ impl InboxView {
             let saved = call.await;
             let ok = saved.is_ok();
             if let Ok(brief) = saved {
-                store.update(cx, |store, cx| store.answer_row(brief, mark, cx));
+                if let Some(mark) = mark {
+                    store.update(cx, |store, cx| store.answer_row(brief, mark, cx));
+                }
                 this.update(cx, |this, _| this.cache.retain(|(i, _), _| i != &kept))
                     .ok();
             }
@@ -638,13 +651,6 @@ impl InboxView {
             Act::Reject if suggestion => Act::Dismiss,
             act => act,
         };
-        // Accepting a bridge's setup is asking for its settings: they open at once, whatever
-        // the accept's answer, which only marks the reminder seen.
-        if matches!(act, Act::Accept)
-            && let Some(bridge) = setup
-        {
-            crate::app::open_bridge_settings(bridge, cx);
-        }
         let Some(store) = Store::global(cx) else {
             return;
         };
@@ -659,6 +665,7 @@ impl InboxView {
                 | ProposalState::Dismissed { .. }
         );
         let approving = matches!(act, Act::Approve);
+        let accepting = matches!(act, Act::Accept);
         let mark = store.read(cx).inbox().map_or(0, |i| i.mark());
         let sent = store.update(cx, |s, _| -> Option<Answer> {
             Some(match act {
@@ -684,7 +691,7 @@ impl InboxView {
                 Act::AnswerUnknown(posted) if matches!(state, ProposalState::Unknown { .. }) => {
                     brief(s.call(&AnswerUnknown { id, posted }))
                 }
-                Act::Accept if matches!(state, ProposalState::Pending) => {
+                Act::Accept if suggestion && matches!(state, ProposalState::Pending) => {
                     brief(s.call(&AcceptSuggestion { id }))
                 }
                 _ => return None,
@@ -694,6 +701,10 @@ impl InboxView {
         let Some(answer) = sent else {
             return;
         };
+        // Only an eligible setup opens Settings. Don't wait for the daemon to mark it seen.
+        if accepting && let Some(bridge) = setup {
+            crate::app::open_bridge_settings(bridge, cx);
+        }
         Self::await_answer(Some(card), answer, approving, mark, cx);
     }
 

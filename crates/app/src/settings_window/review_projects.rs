@@ -119,6 +119,7 @@ struct Editor {
     replaced: bool,
 }
 
+const READ_FAILED: &str = "Couldn’t load the project list.";
 const REFUSED: &str =
     "The daemon refused this change. Reload and check the project and bare repository.";
 const CHANGED: &str = "Review projects changed. Reload and check the connection again.";
@@ -128,8 +129,7 @@ const UNSUPPORTED: &str = "This daemon doesn’t support review projects.";
 fn failure(e: CallError) -> &'static str {
     match e {
         CallError::Api(e) if e.code == ApiErrorCode::UnknownMethod => UNSUPPORTED,
-        CallError::Api(e) if e.code == ApiErrorCode::Conflict => CHANGED,
-        _ => "Couldn’t read review projects. Reload to try again.",
+        _ => READ_FAILED,
     }
 }
 
@@ -211,6 +211,7 @@ impl SettingsWindow {
             if p.unsupported == Some(*c) {
                 p.note = Some(UNSUPPORTED)
             } else {
+                p.note = None;
                 self.read_projects(None, w, cx)
             }
         }
@@ -245,8 +246,6 @@ impl SettingsWindow {
         // disabled) until a fresh pair of reads actually succeeds.
         if let Some(e) = &p.editor {
             e.cancel.focus(w, cx);
-        } else {
-            p.note = None;
         }
         let get = GetReviewProjects {
             bridge: b.id.clone(),
@@ -358,7 +357,22 @@ impl SettingsWindow {
                         p.disarm(UNSUPPORTED);
                     }
                     Err(CallError::Api(e)) if e.code == ApiErrorCode::Conflict => p.disarm(CHANGED),
-                    Err(CallError::Api(_)) => p.disarm(REFUSED),
+                    // Only definite refusals rule out a commit. An internal
+                    // failure or a code we don't know requires a fresh read.
+                    Err(CallError::Api(e))
+                        if matches!(
+                            e.code,
+                            ApiErrorCode::Forbidden
+                                | ApiErrorCode::NotFound
+                                | ApiErrorCode::InvalidParams
+                                | ApiErrorCode::Unavailable
+                                | ApiErrorCode::InvalidSettings
+                                | ApiErrorCode::HelloRequired
+                                | ApiErrorCode::UnsupportedVersion
+                        ) =>
+                    {
+                        p.disarm(REFUSED)
+                    }
                     _ => p.disarm(UNKNOWN),
                 }
                 cx.notify()

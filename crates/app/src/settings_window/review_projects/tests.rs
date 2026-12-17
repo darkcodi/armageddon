@@ -552,10 +552,16 @@ async fn a_reply_for_another_bridge_cannot_add_a_section_to_slack(cx: &mut TestA
 }
 
 #[gpui::test]
-async fn lead_a_write_reported_as_an_internal_failure_has_an_unknown_outcome(cx: &mut TestAppContext) {
+async fn lead_a_write_reported_as_an_internal_failure_has_an_unknown_outcome(
+    cx: &mut TestAppContext,
+) {
     let (o, cx) = open(cx, |d| {
-        d.answer_with(APPLY, Response::error(0, ApiError::new(ApiErrorCode::Internal, "private")));
-    }).await;
+        d.answer_with(
+            APPLY,
+            Response::error(0, ApiError::new(ApiErrorCode::Internal, "private")),
+        );
+    })
+    .await;
     enter(cx, PROJECT, DIRECTORY);
     click(cx, "project-confirm");
     o.done(cx).await;
@@ -574,14 +580,106 @@ async fn lead_a_disabled_bridge_can_reload_after_the_initial_read_fails(cx: &mut
             b["enabled"] = json!(false);
             b["hello"] = Value::Null;
         });
-        d.answer_with(READ, Response::error(0, ApiError::new(ApiErrorCode::Unavailable, "private")));
-    }).await;
+        d.answer_with(
+            READ,
+            Response::error(0, ApiError::new(ApiErrorCode::Unavailable, "private")),
+        );
+    })
+    .await;
     assert_eq!(o.calls(READ).len(), 1);
-    o.fake.answer_with(READ, Response::ok(0, &connected()).unwrap());
+    o.fake
+        .answer_with(READ, Response::ok(0, &connected()).unwrap());
     assert!(cx.debug_bounds("project-reload").is_some());
     click(cx, "project-reload");
     o.done(cx).await;
     assert!(cx.debug_bounds("project-add").is_none());
     assert!(cx.debug_bounds("project-remove").is_some());
+    assert!(o.calls(APPLY).is_empty());
+}
+
+#[gpui::test]
+async fn future_apply_error_keeps_the_draft_and_requires_a_deliberate_read(
+    cx: &mut TestAppContext,
+) {
+    let (o, cx) = open(cx, |d| {
+        d.answer_with(
+            APPLY,
+            Response::error(
+                0,
+                ApiError::new(ApiErrorCode::Other("new_code".into()), "private"),
+            ),
+        );
+    })
+    .await;
+    enter(cx, PROJECT, DIRECTORY);
+    cx.simulate_keystrokes("tab enter");
+    o.done(cx).await;
+    assert_eq!(o.view.read_with(cx, |v, _| v.projects.note), Some(UNKNOWN));
+    assert!(cx.debug_bounds("project-review").is_none());
+    assert!(cx.debug_bounds("project-confirm").is_none());
+    cx.simulate_keystrokes("tab");
+    key(cx, "enter", true);
+    key(cx, "space", true);
+    assert_eq!(o.calls(READ).len(), 4);
+    o.draft(cx);
+    key(cx, "enter", false);
+    o.done(cx).await;
+    key(cx, "enter", true);
+    o.draft(cx);
+    assert_eq!(o.calls(READ).len(), 6);
+    assert_eq!(o.calls(APPLY).len(), 1);
+    assert!(cx.debug_bounds("project-review").is_some());
+    assert!(cx.debug_bounds("project-confirm").is_none());
+}
+
+#[gpui::test]
+async fn a_disabled_bridge_only_keeps_recovery_while_its_listing_is_unknown(
+    cx: &mut TestAppContext,
+) {
+    let (o, cx) = open(cx, |d| {
+        declare(d, |b| {
+            b["enabled"] = json!(false);
+            b["hello"] = Value::Null;
+        });
+        d.answer_with(
+            READ,
+            Response::error(0, ApiError::new(ApiErrorCode::Internal, "private")),
+        );
+    })
+    .await;
+    assert!(cx.debug_bounds("project-add").is_none());
+    assert!(cx.debug_bounds("project-remove").is_none());
+    let empty = json!({"bridge":"gitlab","revision":"empty","projects":[]});
+    o.fake.silence(READ);
+    click(cx, "project-reload");
+    assert!(o.fake.wait_for(READ, 2));
+    assert!(cx.debug_bounds("review-projects").is_some());
+    assert!(cx.debug_bounds("project-reload").is_none());
+    let id = o
+        .fake
+        .received()
+        .into_iter()
+        .filter(|r| r.method == READ)
+        .nth(1)
+        .unwrap()
+        .id;
+    o.fake.answer_with(READ, Response::ok(0, &empty).unwrap());
+    let response = json!({"id":id,"result":empty});
+    o.fake.send(format!("{response}\n").as_bytes()).unwrap();
+    o.done(cx).await;
+    assert!(cx.debug_bounds("review-projects").is_none());
+    o.fake.answer_with(
+        READ,
+        Response::error(0, ApiError::new(ApiErrorCode::UnknownMethod, "private")),
+    );
+    cx.update(|w, cx| {
+        o.view.update(cx, |v, cx| {
+            v.show(Page::General, w, cx);
+            v.show(Page::Bridge("gitlab".parse().unwrap()), w, cx);
+        })
+    });
+    o.done(cx).await;
+    assert_eq!(o.calls(READ).len(), 4);
+    assert!(cx.debug_bounds("review-projects").is_none());
     assert!(o.calls(APPLY).is_empty());
 }

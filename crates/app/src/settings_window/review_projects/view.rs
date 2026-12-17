@@ -110,7 +110,10 @@ impl SettingsWindow {
             .as_ref()
             .map(|s| s.projects.clone())
             .unwrap_or_default();
-        if !declares(b) && rows.is_empty() {
+        // Without a current hello there can still be mappings to remove.
+        // A failed read tells us nothing about whether the list is empty.
+        let needs_read = p.owner.is_some() && matches!(p.note, Some(READ_FAILED | UNKNOWN));
+        if !declares(b) && rows.is_empty() && !needs_read {
             return None;
         }
         let ready = p.ready();

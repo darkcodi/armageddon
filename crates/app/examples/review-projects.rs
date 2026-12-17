@@ -10,11 +10,55 @@ use armageddon::{
     settings_window::{self, Page, SettingsWindow},
     theme,
 };
-use armageddon_proto::local_api::Response;
+use armageddon_proto::local_api::{ApiError, ApiErrorCode, Response};
 use gpui::{AppContext as _, Focusable as _};
 use gpui_component::Root;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::sync::Arc;
+
+// --unread shows a transient listing error on a disabled bridge. The next
+// read supplies its existing mapping, so Disconnect can be checked too.
+fn unread(fake: &FakeDaemon) {
+    let mut fixture: Value = serde_json::from_str(include_str!(
+        "../../../fixtures/local_api/methods/bridges.list.json"
+    ))
+    .unwrap();
+    let mut list = fixture["response"]["result"].take();
+    let b = list["bridges"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|b| b["id"] == "gitlab")
+        .unwrap();
+    b["enabled"] = json!(false);
+    b["hello"] = Value::Null;
+    b["status"] = json!({"state":"stopped","since":"2026-12-15T11:00:00Z"});
+    fake.answer_with("bridges.list", Response::ok(0, &list).unwrap());
+    fake.handle("subscribe", move |r| {
+        if r.params["topic"] != "bridges" {
+            return None;
+        }
+        Some((
+            Response::ok(
+                r.id,
+                &json!({"topic":"bridges","seq":412,"snapshot":list["bridges"]}),
+            )
+            .ok()?,
+            vec![],
+        ))
+    });
+    let first = std::sync::atomic::AtomicBool::new(true);
+    fake.handle("agents.review_projects", move |r| {
+        first
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+            .then(|| {
+                (
+                    Response::error(r.id, ApiError::new(ApiErrorCode::Unavailable, "fixture")),
+                    vec![],
+                )
+            })
+    });
+}
 
 fn main() {
     let dir = tempfile::tempdir().unwrap();
@@ -27,6 +71,15 @@ fn main() {
         "agents.review_projects",
         Response::ok(1, &fixture["response"]["result"].take()).unwrap(),
     );
+    if std::env::args().any(|a| a == "--unread") {
+        unread(&fake);
+    }
+    if std::env::args().any(|a| a == "--uncertain") {
+        fake.answer_with(
+            "agents.apply_review_project",
+            Response::error(0, ApiError::new(ApiErrorCode::Internal, "fixture")),
+        );
+    }
     let now = "2026-12-15T11:24:00Z";
     let config = Config {
         socket: Ok(fake.path().to_owned()),

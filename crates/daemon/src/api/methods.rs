@@ -737,11 +737,24 @@ mod tests {
     }
 
     #[test]
-    fn a_gone_item_or_secret_is_no_keyring_failure() {
+    fn a_missing_command_variable_reports_incomplete_without_disclosing_its_name() {
+        let (error, logged) = answered(RegistryError::SecretMissing("SLACK_TOKEN".into()));
+        assert_eq!(error.code, ApiErrorCode::Unavailable);
+        assert_eq!(error.keyring_failure(), Some(&KeyringFailure::Incomplete));
+        assert!(
+            !serde_json::to_string(&error)
+                .unwrap()
+                .contains("SLACK_TOKEN")
+        );
+        assert!(!logged.contains("SLACK_TOKEN"));
+        assert!(!logged.contains("keyring="), "{logged}");
+    }
+
+    #[test]
+    fn a_gone_item_or_disabled_bridge_is_no_keyring_failure() {
         let slack: BridgeId = "slack".parse().unwrap();
         for e in [
             RegistryError::TokenMissing(slack.clone()),
-            RegistryError::SecretMissing("SLACK_TOKEN".into()),
             RegistryError::Disabled(slack),
         ] {
             let (error, logged) = answered(e);

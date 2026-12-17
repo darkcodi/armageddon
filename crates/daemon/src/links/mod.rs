@@ -904,11 +904,25 @@ impl Links {
     /// A regenerated URL still shows the previous account until its first
     /// hello with the new token.
     pub(crate) fn approval_hello(&self, registration: &Registration) -> Option<Arc<Known>> {
+        self.published_hello(registration, false)
+    }
+
+    /// A new connection needs a live sender with a hello from this run.
+    pub(crate) fn review_hello(&self, registration: &Registration) -> Option<Arc<Known>> {
+        self.published_hello(registration, true)
+    }
+
+    fn published_hello(&self, registration: &Registration, connecting: bool) -> Option<Arc<Known>> {
         let bridges = lock(&self.bridges);
         let link = bridges.get(&registration.id)?;
         if link.url_mode != matches!(registration.mode, Mode::Url(_))
             || link.enabled != registration.enabled
             || link.regenerated_at.is_some()
+            || (connecting
+                && (!link.enabled
+                    || link.restored_url
+                    || link.unpublished
+                    || link.client.is_none()))
             || (link.enabled && !link.sender.as_ref().is_some_and(Authority::live))
         {
             return None;

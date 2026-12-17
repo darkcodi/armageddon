@@ -329,6 +329,8 @@ impl Conn {
         // Capture identity and wall time at dispatch. A later hello, disconnect,
         // or a slower earlier call must not change the morning's boundary.
         let action = (self.hello == Some(true)
+            // Reading directories needs Decide for privacy, but is passive.
+            && params.method() != Method::AgentsReviewProjects
             && matches!(
                 params.method().capability(),
                 Capability::Operate | Capability::Decide

@@ -112,8 +112,6 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         Method::DevPropose => dev,
         // An id alone cannot tell us which arrivals the person saw.
         Method::WorkstreamsMarkLooked => false,
-        // Keep the project directory private until the guarded store is in place.
-        Method::AgentsReviewProjects | Method::AgentsApplyReviewProject => false,
         Method::Hello
         | Method::BriefingsGet
         | Method::BriefingsSeen
@@ -130,6 +128,8 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         | Method::AgentsWaiting
         | Method::AgentsTranscript
         | Method::AgentsSettingsGet
+        | Method::AgentsReviewProjects
+        | Method::AgentsApplyReviewProject
         | Method::AgentsStop
         | Method::AgentsAnswerPermission
         | Method::AgentsAnswerQuestion
@@ -227,8 +227,6 @@ pub(super) async fn call(
             ))
         }
         Params::WorkstreamsMarkLooked(_) => Err(not_served(Method::WorkstreamsMarkLooked)),
-        Params::AgentsReviewProjects(_) => Err(not_served(Method::AgentsReviewProjects)),
-        Params::AgentsApplyReviewProject(_) => Err(not_served(Method::AgentsApplyReviewProject)),
         // Proposal and workstream methods (`super::proposals`). Each is named, so
         // a method added to proto stops the build here.
         params @ (Params::WorkstreamsList(_)
@@ -276,6 +274,8 @@ pub(super) async fn call(
         | Params::AgentsWaiting(_)
         | Params::AgentsTranscript(_)
         | Params::AgentsSettingsGet(_)
+        | Params::AgentsReviewProjects(_)
+        | Params::AgentsApplyReviewProject(_)
         | Params::AgentsStop(_)
         | Params::AgentsAnswerPermission(_)
         | Params::AgentsAnswerQuestion(_)

@@ -25,6 +25,7 @@ icon_assets!(
     [
         Archive,
         ArrowRight,
+        ArrowUp,
         ArrowUpRight,
         Bell,
         BellRing,
@@ -64,6 +65,7 @@ icon_assets!(
         Lock,
         LockOpen,
         Minus,
+        MessageCircle,
         MessageSquare,
         Moon,
         PanelLeft,

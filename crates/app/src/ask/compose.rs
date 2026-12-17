@@ -1,0 +1,251 @@
+use super::*;
+
+impl Panel {
+    pub(super) fn working(&self, cx: &App) -> bool {
+        self.read
+            .current(cx)
+            .is_some_and(|a| matches!(a.head.state, SessionState::Working { .. }))
+    }
+    pub(super) fn blocked(&self, cx: &App) -> Option<&'static str> {
+        let Some(store) = Store::global(cx) else {
+            return Some("Ask is unavailable.");
+        };
+        let s = store.read(cx);
+        let Some(connection) = s.client().connection() else {
+            return Some("Offline");
+        };
+        if self.unsupported == Some(connection) {
+            return Some("Ask is unavailable on this daemon.");
+        }
+        if self.read.error.is_some() {
+            return self.read.error;
+        }
+        if self.read.connection != Some(connection) || !self.read.discovered {
+            return Some("Connecting…");
+        }
+        if self.read.session.is_some() {
+            let Some(page) = self.read.current(cx) else {
+                return Some("Loading conversation…");
+            };
+            match page.head.state {
+                SessionState::Live { .. } => return Some("This session is live."),
+                SessionState::NeedsYou { .. } => {
+                    return Some("A decision is waiting in the Inbox.");
+                }
+                SessionState::Queued { .. } => return Some("Queued"),
+                _ => {}
+            }
+        }
+        if !s.can(Capability::Decide) {
+            return Some("Read only");
+        }
+        if self.sending {
+            return Some("Sending…");
+        }
+        if let Some(expected) = self
+            .pending
+            .as_ref()
+            .and_then(|q| q.expected_session.as_ref())
+            && self.read.session.as_ref() != Some(expected)
+        {
+            return Some("The assistant session changed. Delivery is uncertain.");
+        }
+        if self.pending.is_none()
+            && self
+                .input
+                .read(cx)
+                .value()
+                .chars()
+                .nth(MAX_QUESTION_CHARS)
+                .is_some()
+        {
+            return Some("Question too long.");
+        }
+        None
+    }
+}
+
+impl Shell {
+    pub(super) fn ask_send(&mut self, retry: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_ask(w, cx) {
+            return;
+        }
+        let Some(store) = Store::global(cx) else {
+            return;
+        };
+        let Some(p) = self.ask.as_ref().filter(|p| {
+            p.open && p.blocked(cx).is_none() && !p.working(cx) && p.evidence.is_none()
+        }) else {
+            return;
+        };
+        let request = match (&p.pending, retry) {
+            (Some(request), true) => request.clone(),
+            (None, false) => {
+                if p.chip.is_some() && p.chip != self.ask_context(cx) {
+                    return;
+                }
+                let mut bytes = [0; 16];
+                if getrandom::fill(&mut bytes).is_err() {
+                    if let Some(p) = &mut self.ask {
+                        p.error = Some("Couldn’t prepare the question.");
+                        cx.notify()
+                    }
+                    return;
+                }
+                let Ok(key) = format!("{:032x}", u128::from_be_bytes(bytes)).try_into() else {
+                    return;
+                };
+                Ask {
+                    key,
+                    expected_session: p.read.session.clone(),
+                    turn: AskTurn::Question {
+                        text: p.input.read(cx).value().to_string(),
+                        selection: p
+                            .chip
+                            .as_ref()
+                            .map_or(AskSelection::None, |c| c.selection.clone()),
+                    },
+                }
+            }
+            _ => return,
+        };
+        if request.check().is_err() {
+            return;
+        }
+        let Some(panel) = &mut self.ask else { return };
+        let connection = panel.read.connection;
+        panel.sending = true;
+        panel.pending = Some(request.clone());
+        panel.error = None;
+        panel.input.update(cx, |i, cx| i.set_disabled(true, cx));
+        let reply = store.update(cx, |s, _| s.call(&request));
+        cx.spawn_in(w, async move |shell, cx| {
+            let result = reply.await;
+            let _ = shell.update_in(cx, |s, w, cx| {
+                let Some(p) = s
+                    .ask
+                    .as_mut()
+                    .filter(|p| p.pending.as_ref() == Some(&request))
+                else {
+                    return;
+                };
+                p.sending = false;
+                match result {
+                    Ok(r) if matches_turn(&r, &request) => {
+                        p.pending = None;
+                        p.input.update(cx, |i, cx| {
+                            i.set_disabled(false, cx);
+                            i.set_value("", w, cx);
+                        });
+                        if p.open && p.read.session.as_ref() != Some(&r.session) {
+                            // An initial receipt can supply the first ID. After
+                            // a reconnect, rely on the new socket's own lookup.
+                            if p.read.connection == connection
+                                && p.read.discovered
+                                && p.read.session.is_none()
+                            {
+                                p.read.session = Some(r.session.clone());
+                                store.update(cx, |s, cx| s.watch(Topic::Agent(r.session), cx));
+                            } else {
+                                p.release(cx);
+                                s.sync_ask(cx);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let unknown =
+                            matches!(&e,CallError::Api(a) if a.code==ApiErrorCode::UnknownMethod);
+                        if unknown {
+                            p.unsupported = connection;
+                        }
+                        if !retry && (unknown || refused(&e)) {
+                            p.pending = None;
+                            p.input.update(cx, |i, cx| i.set_disabled(false, cx));
+                            p.error = Some(crate::api::words::call_error(&e));
+                        }
+                    }
+                    // Malformed success, timeouts and lost replies all keep
+                    // the original request frozen. Only Retry can resend it.
+                    Ok(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn ask_stop(
+        &mut self,
+        stamp: session::Stamp,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_ask(w, cx) {
+            return;
+        }
+        let Some(store) = Store::global(cx).filter(|s| s.read(cx).can(Capability::Operate)) else {
+            return;
+        };
+        let Some(p) = self
+            .ask
+            .as_mut()
+            .filter(|p| p.matches(stamp, cx) && !p.stopped && p.working(cx))
+        else {
+            return;
+        };
+        let Some(session) = p.read.session.clone() else {
+            return;
+        };
+        p.stopped = true;
+        let reply = store.update(cx, |s, _| {
+            s.call(&StopAgent {
+                session: session.clone(),
+            })
+        });
+        cx.spawn(async move |shell, cx| {
+            let result = reply.await;
+            let _ = shell.update(cx, |s, cx| {
+                if let Some(p) = s
+                    .ask
+                    .as_mut()
+                    .filter(|p| p.visit == stamp.visit && p.stopped)
+                    && !result.is_ok_and(|r| {
+                        r.id == session
+                            && r.role == AgentRole::Assistant
+                            && matches!(r.state, SessionState::Stopped)
+                    })
+                {
+                    p.error = Some("Couldn’t confirm Stop. Reopen Ask to check.");
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+}
+
+fn matches_turn(receipt: &AskReceipt, request: &Ask) -> bool {
+    request
+        .expected_session
+        .as_ref()
+        .is_none_or(|id| id == &receipt.session)
+        && matches!((&request.turn,&receipt.entry.what),
+            (AskTurn::Question{text,..},EntryWhat::You{text:you}) if text==you)
+}
+
+fn refused(e: &CallError) -> bool {
+    match e {
+        CallError::Busy | CallError::Offline | CallError::NotAllowed | CallError::TooLarge => true,
+        CallError::Api(a) => matches!(
+            a.code,
+            ApiErrorCode::InvalidParams
+                | ApiErrorCode::Forbidden
+                | ApiErrorCode::NotFound
+                | ApiErrorCode::Conflict
+                | ApiErrorCode::Unavailable
+        ),
+        _ => false,
+    }
+}

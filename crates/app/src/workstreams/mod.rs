@@ -186,6 +186,10 @@ impl Workstreams {
         self.issue = Some("That decision isn't available. Check the Inbox and Focus.".into());
         self.reload(cx);
     }
+    pub(crate) fn current_head(&self, cx: &App) -> Option<&WorkstreamHead> {
+        let head = &self.page.as_ref()?.head;
+        (self.fresh(cx) && self.id.as_ref() == Some(&head.id)).then_some(head)
+    }
     pub fn fresh(&self, cx: &App) -> bool {
         self.loaded.is_some() && self.loaded == version(cx) && !self.reading
     }

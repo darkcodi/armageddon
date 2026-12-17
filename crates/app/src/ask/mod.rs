@@ -1,0 +1,246 @@
+//! The persistent assistant shares the Agents transcript slot. Only a visible
+//! panel owns the subscription. The draft and any receipt in flight outlive it.
+use super::*;
+use crate::{agents::words::visible, api::client::CallError};
+use armageddon_proto::local_api::{
+    Capability, SessionId, Topic,
+    agents::{
+        AgentSession, SessionState, StopAgent,
+        assistant::*,
+        transcript::{EntryWhat, GetTranscript},
+    },
+    proposals::{AgentRole, What},
+    wire::ApiErrorCode,
+};
+use gpui::{FollowMode, ListAlignment, ListState};
+use gpui_component::input::{InputEvent, InputState};
+mod compose;
+mod routes;
+mod session;
+#[cfg(test)]
+mod tests;
+mod view;
+
+#[derive(Clone, PartialEq, Eq)]
+struct Chip {
+    selection: AskSelection,
+    label: String,
+}
+
+pub(super) struct Panel {
+    open: bool,
+    previous: Option<FocusHandle>,
+    input: Entity<InputState>,
+    chip: Option<Chip>,
+    held: bool,
+    // Replaced on every visit and every connection change.
+    visit: u64,
+    read: session::Read,
+    list: ListState,
+    pending: Option<Ask>,
+    sending: bool,
+    stopped: bool,
+    unsupported: Option<u64>,
+    error: Option<&'static str>,
+    evidence: Option<String>,
+    route: u64,
+}
+
+impl Panel {
+    fn new(w: &mut Window, cx: &mut Context<Shell>) -> Self {
+        let input = cx.new(|cx| InputState::new(w, cx).placeholder("Ask anything"));
+        cx.subscribe_in(&input, w, |s, _, event, w, cx| match event {
+            InputEvent::PressEnter { .. }
+                if s.ask.as_ref().is_some_and(|p| {
+                    p.open
+                        && !p.held
+                        && p.pending.is_none()
+                        && p.input.focus_handle(cx).is_focused(w)
+                }) =>
+            {
+                s.ask_send(false, w, cx)
+            }
+            InputEvent::Change => cx.notify(),
+            _ => {}
+        })
+        .detach();
+        let list = ListState::new(0, ListAlignment::Top, px(220.));
+        list.set_follow_mode(FollowMode::Tail);
+        Self {
+            open: false,
+            previous: None,
+            input,
+            chip: None,
+            held: false,
+            visit: 0,
+            read: Default::default(),
+            list,
+            pending: None,
+            sending: false,
+            stopped: false,
+            unsupported: None,
+            error: None,
+            evidence: None,
+            route: 0,
+        }
+    }
+    fn release(&mut self, cx: &mut App) {
+        self.visit += 1;
+        if let Some(id) = self.read.session.take()
+            && let Some(store) = Store::global(cx)
+        {
+            store.update(cx, |s, cx| s.unwatch(&Topic::Agent(id), cx));
+        }
+        self.read = Default::default();
+        self.list.reset(0);
+        self.evidence = None;
+        self.stopped = false;
+    }
+}
+
+impl Shell {
+    pub(super) fn watch_ask(&self, cx: &mut Context<Self>) {
+        cx.observe(&self.inbox, |s, _, cx| {
+            if s.ask_open() {
+                cx.notify()
+            }
+        })
+        .detach();
+        cx.on_release(|s, cx| {
+            if let Some(p) = &mut s.ask {
+                p.release(cx)
+            }
+        })
+        .detach();
+    }
+    pub(crate) fn ask_open(&self) -> bool {
+        self.ask.as_ref().is_some_and(|p| p.open)
+    }
+
+    fn can_ask(&self, w: &mut Window, cx: &mut App) -> bool {
+        w.is_window_active()
+            && !self.palette_open()
+            && !focus::modal(w, cx)
+            && self.can_offer_workstream(cx)
+    }
+    pub(super) fn hide_ask(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.ask
+            && p.open
+        {
+            p.open = false;
+            p.release(cx);
+            cx.notify();
+        }
+    }
+    fn toggle_ask(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_ask(w, cx) {
+            return;
+        }
+        if self.ask_open() {
+            let previous = self.ask.as_mut().and_then(|p| p.previous.take());
+            self.hide_ask(cx);
+            previous
+                .unwrap_or_else(|| self.first_focus(cx))
+                .focus(w, cx);
+            return;
+        }
+        if !keys::new_workstream_allowed(w) {
+            return;
+        }
+        let chip = self.ask_context(cx);
+        let panel = self.ask.get_or_insert_with(|| Panel::new(w, cx));
+        panel.previous = w.focused(cx);
+        panel.open = true;
+        if panel.pending.is_none() && panel.input.read(cx).value().is_empty() {
+            panel.chip = chip;
+        }
+        if !panel.sending && panel.pending.is_none() {
+            panel.input.focus_handle(cx).focus(w, cx)
+        } else {
+            self.focus.focus(w, cx)
+        }
+        self.sync_ask(cx);
+        cx.notify();
+    }
+
+    pub(super) fn ask_key(
+        &mut self,
+        e: &gpui::KeyDownEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let k = &e.keystroke;
+        if e.prefer_character_input || w.context_stack().iter().any(|c| c.contains("LivePanel")) {
+            return;
+        }
+        if k.key == "." && k.modifiers == gpui::Modifiers::secondary_key(cx) {
+            if !e.is_held {
+                self.toggle_ask(w, cx)
+            }
+            cx.stop_propagation();
+        } else if self.ask_open() && w.context_stack().iter().any(|c| c.contains("AskPanel")) {
+            if let Some(p) = &mut self.ask {
+                p.held = e.is_held;
+            }
+            if k.key == "escape" && !e.is_held && !self.palette_open() && !self.focus_menu_open() {
+                if let Some(p) = &mut self.ask
+                    && p.evidence.take().is_some()
+                {
+                    cx.notify()
+                } else {
+                    self.toggle_ask(w, cx)
+                }
+                cx.stop_propagation();
+            }
+            if e.is_held
+                && matches!(k.key.as_str(), "enter" | "space")
+                && !w
+                    .context_stack()
+                    .iter()
+                    .any(|c| c.contains("Input") && k.key == "space")
+            {
+                cx.stop_propagation()
+            }
+        }
+    }
+    fn ask_context(&self, cx: &App) -> Option<Chip> {
+        match self.place {
+            Place::Inbox => {
+                let i = self.inbox.read(cx);
+                let card = i.card()?.read(cx);
+                let proposal = card.proposal();
+                let b = &proposal.brief;
+                let What::Action(a) = &b.what else {
+                    return None;
+                };
+                if a.revision == 0
+                    || card.editing()
+                    || i.selected()? != &b.id
+                    || !i.can_open_decision(
+                        &crate::workstreams::Decision::Proposal(Box::new(b.clone())),
+                        cx,
+                    )
+                {
+                    return None;
+                }
+                Some(Chip {
+                    selection: AskSelection::Proposal {
+                        id: b.id.clone(),
+                        revision: a.revision,
+                    },
+                    label: visible(&crate::inbox::title::title(proposal, None)).replace('\n', " "),
+                })
+            }
+            Place::Workstream(_) | Place::Workstreams => {
+                let head = self.streams.as_ref()?.read(cx).current_head(cx)?;
+                Some(Chip {
+                    selection: AskSelection::Workstream {
+                        id: head.id.clone(),
+                    },
+                    label: visible(&head.title).replace('\n', " "),
+                })
+            }
+            _ => None,
+        }
+    }
+}

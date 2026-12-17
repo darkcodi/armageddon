@@ -13,6 +13,8 @@ use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 
 use crate::api::store::Store;
 use crate::workstreams::Workstreams;
+#[path = "ask/mod.rs"]
+mod ask;
 #[path = "briefing/mod.rs"]
 mod briefing;
 #[path = "focus.rs"]
@@ -76,6 +78,7 @@ pub struct Shell {
     focus: FocusHandle,
     toggle: FocusHandle,
     briefing: briefing::State,
+    ask: Option<ask::Panel>,
     attention: focus::Tool,
     palette: Option<palette::Palette>,
     search: FocusHandle,
@@ -100,6 +103,7 @@ impl Shell {
             cx.observe(store, |this, store, cx| {
                 let snapshot = store.read(cx).snapshot(&this.base);
                 this.set_snapshot(snapshot, cx);
+                this.sync_ask(cx);
             })
             .detach();
         }
@@ -118,6 +122,7 @@ impl Shell {
             focus: cx.focus_handle(),
             toggle: cx.focus_handle(),
             briefing: Default::default(),
+            ask: None,
             attention: focus::Tool::new(cx),
             palette: None,
             search: cx.focus_handle(),
@@ -170,6 +175,7 @@ impl Shell {
             .detach();
         }
         self.watch_streams(window, cx);
+        self.watch_ask(cx);
         self.watch_attention(window, cx);
         self.watch_palette(window, cx);
         self._focus_lost = Some(cx.on_focus_lost(window, Self::focus_lost));
@@ -280,6 +286,9 @@ impl Shell {
 
     /// Whether the sidebar shows now: beside the content, or over it when narrow.
     pub fn sidebar_visible(&self, window: &Window) -> bool {
+        if self.ask_open() {
+            return false;
+        }
         if self.triage || Self::is_narrow(window) {
             self.overlay_open
         } else {
@@ -299,6 +308,7 @@ impl Shell {
             .as_ref()
             .is_some_and(|a| a.read(cx).notice_has_session())
             || self.overlay_open
+            || self.ask_open()
             || self.palette_open()
             || self.focus_menu_open()
             || !self.may_leave_stream(cx)
@@ -337,6 +347,7 @@ impl Shell {
         if place != Place::Inbox && self.triage {
             self.set_triage(false, window, cx);
         }
+        self.hide_ask(cx);
         self.place = place;
         self.activity = (place == Place::Activity).then(|| cx.new(crate::activity::Activity::new));
         self.agents = (place == Place::Agents).then(|| cx.new(crate::agents::Agents::new));
@@ -392,6 +403,12 @@ impl Shell {
     }
 
     fn toggle_sidebar(&mut self, _: &ToggleSidebar, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ask_open() {
+            self.hide_ask(cx);
+            if !self.triage && !Self::is_narrow(window) {
+                self.sidebar_shown = false;
+            }
+        }
         if self.triage || Self::is_narrow(window) {
             self.overlay_open = !self.overlay_open;
         } else {
@@ -684,7 +701,7 @@ impl Render for Shell {
         self.reveal_focus(window);
         let narrow = self.triage || Self::is_narrow(window);
         // Out of the layout (narrow, or hidden), the toggle sits on the content's first bar.
-        let beside = !narrow && self.sidebar_shown;
+        let beside = !narrow && self.sidebar_visible(window);
         if let Some(activity) = &self.activity {
             activity.update(cx, |v, cx| {
                 if v.after_toggle == beside {
@@ -727,6 +744,7 @@ impl Render for Shell {
         let root = keys::tab_order(h_flex().id("shell"))
             .key_context(keys::SHELL)
             .track_focus(&self.focus)
+            .capture_key_down(cx.listener(Self::ask_key))
             .on_action(cx.listener(Self::show_palette))
             // A plain binding also fires on repeat. Inputs and terminals
             // keep their character events and the dialog owns its keys.
@@ -778,7 +796,8 @@ impl Render for Shell {
         } else {
             root.children(sidebar).child(content)
         };
-        let root = root.child(self.toggle_button(window, cx)).child(tools);
+        let root = root.child(self.toggle_button(window, cx));
+        let root = root.children(self.ask_panel(window, cx)).child(tools);
         if let Some(p) = &self.palette {
             return root.child(p.render(window, cx));
         }

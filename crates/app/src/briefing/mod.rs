@@ -115,6 +115,7 @@ impl Shell {
             && !self.overlay_open
             && !self.triage
             && !self.palette_open()
+            && !self.ask_open()
             && !self.focus_menu_open()
             && !w.has_active_dialog(cx)
             && self.inbox.read(cx).can_interrupt(cx)

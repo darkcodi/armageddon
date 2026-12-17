@@ -403,21 +403,27 @@ async fn an_earlier_stop_or_a_mismatched_finish_cannot_publish() {
     }
 }
 
-#[tokio::test]
-async fn one_scoped_countdown_notice_and_wake_follow_the_commit() {
-    use armageddon_proto::local_api::{NoticeKind, StateName, proposals::GetProposal};
-    let (mut f, finish) = captured(true, SERIES).await;
+async fn set_countdown(f: &Fixture) {
     f.api
         .store
         .call(|s| {
-            let set = serde_json::from_value(json!({"bridge":"slack","kind":"message.send",
-            "scope":"channel:C42","level":"countdown","seconds":600}))
+            let set = serde_json::from_value(json!({
+                "bridge":"slack", "kind":"message.send", "scope":"channel:C42",
+                "level":"countdown", "seconds":600
+            }))
             .unwrap();
             s.set_autonomy(&set, t(31).as_jiff()).unwrap();
             Ok(())
         })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn one_scoped_countdown_notice_and_wake_follow_the_commit() {
+    use armageddon_proto::local_api::{NoticeKind, StateName, proposals::GetProposal};
+    let (mut f, finish) = captured(true, SERIES).await;
+    set_countdown(&f).await;
     f.api.incidents().unwrap().finish(finish).await.unwrap();
     let mut notices = f.api.changes.take_notices();
     assert_eq!(notices.len(), 1);
@@ -438,6 +444,104 @@ async fn one_scoped_countdown_notice_and_wake_follow_the_commit() {
     assert!(f.carried.try_recv().is_err());
     assert_eq!(f.count("SELECT count(*) FROM actions"), 0);
     f.close().await;
+}
+
+#[tokio::test]
+async fn publication_and_invalidation_rearm_the_executor_and_refresh_the_same_workstream() {
+    use crate::executor::Executor;
+    for countdown in [true, false] {
+        let (f, finish) = captured(true, SERIES).await;
+        let work = finish.claim.workstream.clone();
+        let changes = &f.api.changes;
+        let executor = Executor::start(
+            f.api.store.clone(),
+            f.links.clone(),
+            f.supervisor.clone(),
+            f.clock.clone(),
+            changes.clone(),
+            Default::default(),
+        );
+        executor.wake().await.unwrap();
+        // The incident expires thirty minutes after the alert. A countdown
+        // created by the writer must replace this later wake.
+        let expiry = t(51).as_jiff();
+        timeout(WAIT, executor.armed_when(|at| at == Some(expiry)))
+            .await
+            .unwrap();
+        if countdown {
+            set_countdown(&f).await;
+        }
+        let writer = Writer {
+            store: f.api.store.clone(),
+            changes: changes.clone(),
+            timer: f.clock.clone(),
+            access: Access::Scripted(f.links.clone()),
+            carry: Some(executor.clone()),
+        };
+        changes.take();
+        changes.take_touched();
+        changes.take_activity();
+        crate::agents::tests::drop_waiter(&f.api.store, writer.finish(finish)).await;
+        let dirty = changes.take();
+        assert!(dirty.proposals && dirty.agents && dirty.workstreams);
+        assert_eq!(changes.take_touched(), [work.clone()].into());
+        let notices = changes.take_notices();
+        assert_eq!(notices.len(), usize::from(countdown));
+        let due = if countdown { t(42).as_jiff() } else { expiry };
+        timeout(WAIT, executor.armed_when(|at| at == Some(due)))
+            .await
+            .unwrap();
+        changes.take_activity();
+        if countdown {
+            let bridge = f.key.bridge.clone();
+            let ex = executor.clone();
+            f.api
+                .store
+                .call(move |s| {
+                    let resolved = serde_json::from_value(json!({
+                        "id":"splunk:resolved:32", "kind":"alert.resolved",
+                        "subject":"splunk:search:ops/p95", "scope":"saved:latency",
+                        "occurred_at":t(32)
+                    }))
+                    .unwrap();
+                    let receipt =
+                        s.ingest_events_with_changes(&bridge, &[resolved], t(32).as_jiff())?;
+                    assert!(receipt.response.rejected.is_empty());
+                    ex.carry(receipt.executed);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        } else {
+            f.clock.set(expiry);
+        }
+        timeout(
+            WAIT,
+            executor.armed_when(|at| at.is_none_or(|w| w > expiry)),
+        )
+        .await
+        .unwrap();
+        let dirty = changes.take();
+        assert!(dirty.proposals && dirty.workstreams && dirty.activity);
+        assert_eq!(changes.take_touched(), [work].into());
+        let activity = changes.take_activity();
+        assert_eq!(activity.of.len(), 1);
+        if countdown {
+            assert_eq!(activity.of[0], notices[0].proposal);
+        }
+        assert_eq!(
+            f.count("SELECT count(*) FROM proposals WHERE state_name='stale'"),
+            1
+        );
+        assert!(changes.take_notices().is_empty());
+        f.clock.set(t(52).as_jiff());
+        executor.wake().await.unwrap();
+        assert!(changes.take_activity().of.is_empty());
+        assert_eq!(f.count("SELECT count(*) FROM actions"), 0);
+        executor.shutdown().await;
+        drop((writer, executor));
+        f.close().await;
+    }
 }
 
 /// Neither settings route returns effects for the posts it retires. Without

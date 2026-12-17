@@ -1536,8 +1536,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// The daemon can't read its store: the Inbox says so in the daemon's words, never quiet and
-    /// with no rows, and asks again on the backoff; the next snapshot fills the list.
+    /// A failed read shows an Inbox error without the daemon's diagnostic. The next
+    /// snapshot after backoff fills the list.
     #[gpui::test]
     async fn a_refused_inbox_shows_its_words_then_the_list_once_it_answers(
         cx: &mut TestAppContext,
@@ -1551,7 +1551,7 @@ pub(crate) mod tests {
             (request.params["topic"] == "inbox"
                 && !once.swap(true, std::sync::atomic::Ordering::SeqCst))
             .then(|| {
-                let words = ApiError::new(ApiErrorCode::Internal, "the Inbox couldn't be read");
+                let words = ApiError::new(ApiErrorCode::Internal, "private diagnostic");
                 (Response::error(request.id, words), Vec::new())
             })
         });

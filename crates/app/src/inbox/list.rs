@@ -94,6 +94,7 @@ pub fn shows(store: &Store) -> Shows {
             armageddon_proto::local_api::ApiErrorCode::Forbidden => {
                 "You don’t have permission to read the Inbox"
             }
+            armageddon_proto::local_api::ApiErrorCode::Internal => "The Inbox couldn't be read",
             _ => crate::api::words::code(&refused.code),
         };
         return Shows::Unreadable(message.into());

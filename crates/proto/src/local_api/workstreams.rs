@@ -13,11 +13,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Problem;
 use crate::events::{Actor, Fields};
-use crate::ids::{BridgeId, EventId, Link, Ref};
+use crate::ids::{BridgeId, EventId, Link, OpaqueId, Ref, ascii_grammar};
+use crate::macros::checked_string;
 use crate::serde_util::{is_default, or_default};
 use crate::time::Timestamp;
 
-use super::bounds::{MAX_LABEL_CHARS, too_long};
+use super::bounds::{MAX_GOAL_CHARS, MAX_LABEL_CHARS, too_long};
 use super::events::FoundEvent;
 use super::ids::{CommitmentId, Cursor, NoteId, WorkstreamId};
 use super::proposals::{Author, ProposalBrief, Watch, WatchFor, check_actor, done, too_many};
@@ -54,10 +55,11 @@ pub enum WorkstreamState {
     Archived,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Priority {
     High,
+    #[default]
     Normal,
     Low,
 }
@@ -90,6 +92,9 @@ pub struct WorkstreamHead {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Workstream {
     pub head: WorkstreamHead,
+    /// The person's goal, up to [`MAX_GOAL_CHARS`] characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
     /// What it is about: "PAY-42 In Progress", "pay/api!123 passed · 1 of 2 approvals". At most
     /// [`MAX_LINKS`].
     #[serde(
@@ -217,6 +222,81 @@ pub enum TimelineItem {
     Action { proposal: ProposalBrief },
     /// Bot messages and other noise left out: "4 bot messages hidden".
     Hidden { count: u32, at: Timestamp },
+}
+
+checked_string! {
+    /// Opaque evidence for one live subject in local search. Copy it with its bridge and ref.
+    pub struct LinkRevision;
+    check = |value| {
+        fn allowed(b: u8) -> bool { b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-') }
+        ascii_grammar(value, "link revision", allowed, allowed, 128)
+    };
+    schema = {"type":"string","pattern":"^[A-Za-z0-9_-]{1,128}$"};
+}
+
+/// One explicit selection from a Refs hit. The bridge supplies the live chip.
+/// Events on all bridges still join by exact canonical ref (SPEC §6.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkstreamLink {
+    pub bridge: BridgeId,
+    #[serde(rename = "ref", deserialize_with = "selected_ref")]
+    pub r#ref: Ref,
+    pub revision: LinkRevision,
+}
+
+// A pasted URL in place of a canonical ref must not reach a diagnostic.
+fn selected_ref<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Ref, D::Error> {
+    Ref::deserialize(d).map_err(|_| serde::de::Error::custom("expected a canonical workstream ref"))
+}
+
+/// `workstreams.create` (Operate) starts a local workstream in Next and returns its head.
+/// Use a fresh client key per submission. A retry with identical normalized input
+/// returns the current head. Changed input for the same key or a stale selection
+/// conflicts. No request is sent to any bridge.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateWorkstream {
+    pub key: OpaqueId,
+    /// One nonblank line up to [`MAX_LABEL_CHARS`] characters. Stored trimmed.
+    pub title: String,
+    /// Up to [`MAX_GOAL_CHARS`] characters. Trimmed, with blank meaning absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    /// Normal if omitted.
+    #[serde(default)]
+    pub priority: Priority,
+    /// Zero to [`MAX_LINKS`] distinct refs, in display order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<WorkstreamLink>,
+}
+
+impl CreateWorkstream {
+    /// Validate before normalizing. The writer checks source evidence atomically.
+    pub fn check(&self) -> Result<(), Vec<Problem>> {
+        let mut problems = Vec::new();
+        not_empty(&mut problems, "key", self.key.as_str());
+        check_title(&mut problems, "title", &self.title);
+        if self.title.chars().any(crate::text::is_escaped) {
+            problems.push(Problem::new("title", "use one line of plain text"));
+        }
+        if let Some(goal) = &self.goal {
+            too_long(&mut problems, "goal", goal, MAX_GOAL_CHARS);
+            if goal
+                .chars()
+                .any(|c| c != '\n' && crate::text::is_escaped(c))
+            {
+                problems.push(Problem::new("goal", "use plain text and line breaks"));
+            }
+        }
+        too_many(&mut problems, "links", self.links.len(), MAX_LINKS);
+        if self.links.len() <= MAX_LINKS {
+            for (i, link) in self.links.iter().enumerate() {
+                if self.links[..i].iter().any(|l| l.r#ref == link.r#ref) {
+                    problems.push(Problem::new(format!("links[{i}].ref"), "duplicate ref"));
+                }
+            }
+        }
+        done(problems)
+    }
 }
 
 /// `workstreams.list`: every workstream, `done` and `archived` only when asked.

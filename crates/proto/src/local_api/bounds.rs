@@ -64,7 +64,7 @@ use super::workstreams::{
 pub const MAX_LABEL_CHARS: usize = 200;
 /// A chart's unit, in characters.
 pub const MAX_UNIT_CHARS: usize = 20;
-/// A suggestion's goal, in characters.
+/// A workstream or suggestion's goal, in characters.
 pub const MAX_GOAL_CHARS: usize = 500;
 /// The links a suggestion to start a workstream names.
 pub const MAX_SUGGESTION_LINKS: usize = 10;
@@ -524,6 +524,7 @@ impl Workstream {
 
     fn fit_with_budget(&mut self, budget: usize) -> bool {
         self.head.fit();
+        cut_opt(&mut self.goal, MAX_GOAL_CHARS);
         self.links.truncate(MAX_LINKS);
         self.links.iter_mut().for_each(fit_link);
         keep_counted(&mut self.decisions, MAX_DECISIONS, &mut self.decisions_more);

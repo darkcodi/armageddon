@@ -34,11 +34,11 @@ use crate::events::Actor;
 use crate::ids::{BridgeId, Link, Ref};
 use crate::time::Timestamp;
 
-use super::bounds::too_long;
+use super::bounds::{MAX_LINK_BYTES, too_long};
 use super::events::FoundEvent;
 use super::ids::Cursor;
 use super::proposals::{ProposalBrief, done, page_limit};
-use super::workstreams::{WorkstreamHead, WorkstreamTitle};
+use super::workstreams::{LinkRevision, WorkstreamHead, WorkstreamLink, WorkstreamTitle};
 
 /// A query, in characters.
 pub const MAX_QUERY_CHARS: usize = 200;
@@ -67,7 +67,8 @@ pub enum Section {
 /// full results view: that section, a page at a time.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchQuery {
-    /// What the person typed: at most [`MAX_QUERY_CHARS`], at least one word.
+    /// At least one word, at most [`MAX_QUERY_CHARS`] characters except for
+    /// [`Self::exact_url`] in an explicit Refs search.
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section: Option<Section>,
@@ -89,6 +90,42 @@ pub struct SearchQuery {
 }
 
 impl SearchQuery {
+    /// The links picker can paste one absolute HTTP(S) URL up to [`MAX_LINK_BYTES`].
+    /// Match it literally against current local subjects. Return each matching
+    /// bridge and ref separately. Never follow the link or choose among matches.
+    pub fn exact_url(&self) -> Option<&str> {
+        let text = self.text.as_str();
+        if self.section != Some(Section::Refs)
+            || text.len() > MAX_LINK_BYTES
+            || text.contains('\\')
+            || text.chars().any(crate::text::is_escaped)
+        {
+            return None;
+        }
+        Link::try_from(text).ok()?.web()?;
+        let authority = text.split_once("://")?.1.split(['/', '?', '#']).next()?;
+        if authority.contains('@') {
+            return None;
+        }
+        let host = if authority.ends_with(']') {
+            authority
+        } else if let Some((host, port)) = authority.rsplit_once(':') {
+            if !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            port.parse::<u16>().ok()?;
+            host
+        } else {
+            authority
+        };
+        if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            ip.parse::<std::net::Ipv6Addr>().ok()?;
+        } else if host.is_empty() || host.contains(['[', ']', ':', '%']) {
+            return None;
+        }
+        Some(text)
+    }
+
     /// Hits per section in the palette (1 to [`MAX_SECTION_LIMIT`], [`SECTION_LIMIT`] when
     /// `None`), or a page's size with a `section` ([`page_limit`]).
     pub fn limit(&self) -> u32 {
@@ -103,7 +140,21 @@ impl SearchQuery {
 
     pub fn check(&self) -> Result<(), Vec<Problem>> {
         let mut problems = Vec::new();
-        too_long(&mut problems, "text", &self.text, MAX_QUERY_CHARS);
+        if self.section == Some(Section::Refs)
+            && self
+                .text
+                .split_once("://")
+                .is_some_and(|(scheme, _)| !scheme.contains(':'))
+        {
+            if self.exact_url().is_none() {
+                problems.push(Problem::new(
+                    "text",
+                    "expected one bounded HTTP or HTTPS URL without credentials",
+                ));
+            }
+        } else {
+            too_long(&mut problems, "text", &self.text, MAX_QUERY_CHARS);
+        }
         if self.text.split_whitespace().next().is_none() {
             problems.push(Problem::new("text", "at least one word"));
         }
@@ -146,6 +197,10 @@ pub struct RefHit {
     #[serde(rename = "ref")]
     pub r#ref: Ref,
     pub bridge: BridgeId,
+    /// Present for a selectable live subject. A mention or retained object alone
+    /// cannot establish the owner of a workstream link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_revision: Option<LinkRevision>,
     /// The object's title, as the source gives it: "PAY-42 Refund rounding".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -155,6 +210,17 @@ pub struct RefHit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workstream: Option<WorkstreamTitle>,
     pub matched: Vec<String>,
+}
+
+impl RefHit {
+    /// Copy a selection for `workstreams.create` without inferring ownership.
+    pub fn workstream_link(&self) -> Option<WorkstreamLink> {
+        Some(WorkstreamLink {
+            bridge: self.bridge.clone(),
+            r#ref: self.r#ref.clone(),
+            revision: self.link_revision.clone()?,
+        })
+    }
 }
 
 /// `search.query`'s answer: each section in its order. Without a section asked for, each holds

@@ -152,6 +152,7 @@ fn result_again(method: Method, value: &Value) -> Value {
         Method::WorkstreamsWatch => of::<AddWatch>(value),
         Method::WorkstreamsMarkLooked => of::<MarkLooked>(value),
         Method::WorkstreamsMarkShown => of::<MarkShown>(value),
+        Method::WorkstreamsCreate => of::<CreateWorkstream>(value),
         Method::WorkstreamsSetState => of::<SetWorkstreamState>(value),
         Method::CommitmentsAdd => of::<AddCommitment>(value),
         Method::BridgesCheckAction => of::<CheckAction>(value),
@@ -883,6 +884,7 @@ fn every_method_needs_the_capability_of_plan_3_3() {
         ("workstreams.watch", Operate),
         ("workstreams.mark_looked", Operate),
         ("workstreams.mark_shown", Operate),
+        ("workstreams.create", Operate),
         ("workstreams.set_state", Operate),
         ("commitments.add", Operate),
         ("bridges.check_action", Operate),
@@ -3122,5 +3124,87 @@ mod autonomy_apply {
         for old in [remove, confirmed] {
             assert_eq!(old.check_against(&a), Err(ApplyError::Conflict));
         }
+    }
+}
+
+#[test]
+fn create_workstream_has_bounded_distinct_selections_and_local_defaults() {
+    use armageddon_proto::local_api::bounds::{MAX_GOAL_CHARS, MAX_LABEL_CHARS};
+    use armageddon_proto::local_api::workstreams::{
+        CreateWorkstream, MAX_LINKS, Priority, WorkstreamHead, WorkstreamState,
+    };
+    let mut create: CreateWorkstream = of(params_in("workstreams.create"));
+    create.check().unwrap();
+    let head: WorkstreamHead = of(result_of("workstreams.create"));
+    assert_eq!(head.state, WorkstreamState::Next);
+    assert_eq!(head.priority, Some(Priority::Normal));
+    let empty: CreateWorkstream =
+        serde_json::from_value(serde_json::json!({"key":"new","title":"Local"})).unwrap();
+    empty.check().unwrap();
+    assert_eq!(empty.priority, Priority::Normal);
+    assert!(empty.links.is_empty() && empty.goal.is_none());
+    create.title = "é".repeat(MAX_LABEL_CHARS);
+    create.goal = Some("星".repeat(MAX_GOAL_CHARS));
+    create.check().unwrap();
+    create.goal.as_mut().unwrap().push('!');
+    create.title.push('!');
+    create.links.push(create.links[0].clone());
+    create.links[1].bridge = "other".try_into().unwrap();
+    let problems = create.check().unwrap_err();
+    for path in ["title", "goal", "links[1].ref"] {
+        assert!(problems.iter().any(|p| p.path == path));
+    }
+    create.links.resize(MAX_LINKS + 1, create.links[0].clone());
+    assert!(
+        create
+            .check()
+            .unwrap_err()
+            .iter()
+            .any(|p| p.path == "links")
+    );
+    for title in [" ", "one\ntwo", "bad\u{202e}"] {
+        assert!(
+            CreateWorkstream {
+                title: title.into(),
+                ..empty.clone()
+            }
+            .check()
+            .is_err()
+        );
+    }
+    let mut bad = params_in("workstreams.create");
+    bad["links"][0]["ref"] = "https://private.example/path".into();
+    let error = serde_json::from_value::<CreateWorkstream>(bad).unwrap_err();
+    assert!(!error.to_string().contains("private"));
+}
+
+#[test]
+fn only_explicit_refs_can_search_one_long_exact_web_link() {
+    use armageddon_proto::local_api::bounds::MAX_LINK_BYTES;
+    use armageddon_proto::local_api::search::{MAX_QUERY_CHARS, SearchQuery, Section};
+    let mut q = SearchQuery {
+        text: format!("https://e/{}", "é".repeat((MAX_LINK_BYTES - 10) / 2)),
+        ..Default::default()
+    };
+    assert_eq!(q.text.len(), MAX_LINK_BYTES);
+    assert!(q.check().is_err());
+    q.section = Some(Section::Refs);
+    q.check().unwrap();
+    assert_eq!(q.exact_url(), Some(q.text.as_str()));
+    q.text.push('x');
+    assert!(q.check().is_err());
+    q.text = "x".repeat(MAX_QUERY_CHARS + 1);
+    assert!(q.check().is_err());
+    for url in [
+        "https://private@h",
+        "http:///private",
+        "http://e:private",
+        "file://private",
+        "https://e/ private",
+        "https://e/\u{202e}private",
+    ] {
+        q.text = url.into();
+        assert!(q.exact_url().is_none());
+        assert!(!format!("{:?}", q.check().unwrap_err()).contains("private"));
     }
 }

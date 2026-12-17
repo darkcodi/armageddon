@@ -11,9 +11,29 @@ pub(super) fn through_v24(path: &std::path::Path) {
     crate::store::migrate(&mut conn, 24).unwrap();
 }
 
+macro_rules! undo_v38 {
+    () => {
+        "DROP TRIGGER incident_registration;
+DROP TRIGGER incident_removed;
+DROP TRIGGER incident_undeclared;
+DROP TRIGGER incident_unwatched;
+DROP TRIGGER incident_channel_kind;
+DROP TRIGGER incident_declaration;
+DROP TRIGGER incident_saved;
+DROP TRIGGER incident_forgotten;
+DROP TRIGGER incident_retired;
+DROP TABLE incident_searches;
+DROP TABLE incident_epoch;
+PRAGMA user_version = 37;"
+    };
+}
+pub(super) const UNDO_V38: &str = undo_v38!();
+
 macro_rules! undo_v37 {
     () => {
-        "DROP TRIGGER fix_invalidated;
+        concat!(
+            undo_v38!(),
+            "DROP TRIGGER fix_invalidated;
 DROP TABLE fix_invalidations;
 DROP TRIGGER fix_binding;
 DROP TRIGGER fix_settlement;
@@ -31,6 +51,7 @@ DROP TABLE fix_pipelines;
 DROP INDEX fix_openings;
 DROP INDEX fix_tickets;
 PRAGMA user_version = 36;"
+        )
     };
 }
 pub(super) const UNDO_V37: &str = undo_v37!();

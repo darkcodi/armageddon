@@ -5,7 +5,7 @@
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
-    V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37,
+    V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -2192,4 +2192,86 @@ BEGIN
      AND f.stage NOT IN ('stale','failed','expired') AND f.workstream<>g.workstream_id)
  AND stage NOT IN ('stale','failed','expired');
 END;
+"#;
+
+/// V38. Settings only. No event, scope label or old query can create a
+/// mapping. A retired mapping is still editable by its exact id. Only a
+/// new Set can create another live generation, even on a clock tie.
+const V38: &str = r#"
+CREATE TABLE incident_epoch (
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+ generation INTEGER NOT NULL CHECK(generation>=0)
+) STRICT;
+INSERT INTO incident_epoch VALUES(1,0);
+CREATE TABLE incident_searches (
+ bridge_id TEXT PRIMARY KEY REFERENCES bridges ON DELETE CASCADE,
+ id TEXT NOT NULL UNIQUE,
+ generation INTEGER NOT NULL UNIQUE CHECK(generation>0),
+ saved_at INTEGER NOT NULL,
+ registration BLOB NOT NULL CHECK(length(registration)=16),
+ config TEXT NOT NULL CHECK(json_valid(config)),
+ channel_registration BLOB CHECK(length(channel_registration)=16),
+ retired TEXT CHECK(retired IN ('source','channel')),
+ CHECK((channel_registration IS NULL)=(json_extract(config,'$.channel.bridge') IS NULL))
+) STRICT;
+CREATE INDEX incident_destination ON incident_searches(json_extract(config,'$.channel.bridge'));
+
+-- A replaced registration cannot inherit a sender's settings. Keep a
+-- missing channel as a visible problem on the original Splunk mapping.
+CREATE TRIGGER incident_registration AFTER UPDATE OF enabled,removing,link_source ON bridges
+WHEN NEW.enabled=0 OR NEW.removing=1 OR OLD.link_source IS NOT NEW.link_source
+BEGIN
+ UPDATE incident_searches SET retired='source' WHERE bridge_id=NEW.bridge_id AND retired IS NULL;
+ UPDATE incident_searches SET retired='channel'
+  WHERE json_extract(config,'$.channel.bridge')=NEW.bridge_id AND retired IS NULL;
+END;
+CREATE TRIGGER incident_removed AFTER DELETE ON bridges
+BEGIN
+ UPDATE incident_searches SET retired='channel'
+  WHERE json_extract(config,'$.channel.bridge')=OLD.bridge_id AND retired IS NULL;
+END;
+CREATE TRIGGER incident_undeclared AFTER DELETE ON hellos
+BEGIN
+ UPDATE incident_searches SET retired='source' WHERE bridge_id=OLD.bridge_id AND retired IS NULL;
+ UPDATE incident_searches SET retired='channel'
+  WHERE json_extract(config,'$.channel.bridge')=OLD.bridge_id AND retired IS NULL;
+END;
+CREATE TRIGGER incident_unwatched AFTER DELETE ON scopes
+BEGIN
+ UPDATE incident_searches SET retired='source' WHERE bridge_id=OLD.bridge_id
+  AND json_extract(config,'$.scope')=OLD.scope AND retired IS NULL;
+ UPDATE incident_searches SET retired='channel' WHERE json_extract(config,'$.channel.bridge')=OLD.bridge_id
+  AND json_extract(config,'$.channel.scope')=OLD.scope AND retired IS NULL;
+END;
+CREATE TRIGGER incident_channel_kind AFTER UPDATE OF kind ON scopes
+WHEN OLD.kind='channel' AND NEW.kind<>'channel'
+BEGIN
+ UPDATE incident_searches SET retired='channel' WHERE json_extract(config,'$.channel.bridge')=OLD.bridge_id
+  AND json_extract(config,'$.channel.scope')=OLD.scope AND retired IS NULL;
+END;
+
+-- V22 and V31 already version sender, scopes, actions and requests.
+-- Also guard the event declarations and availability in this snapshot.
+CREATE TRIGGER incident_declaration AFTER UPDATE OF hello ON hellos
+WHEN json_extract(OLD.hello,'$.event_kinds','$.state','$.request_kinds','$.action_kinds') IS NOT
+     json_extract(NEW.hello,'$.event_kinds','$.state','$.request_kinds','$.action_kinds')
+BEGIN
+ UPDATE incident_epoch SET generation=generation+1;
+ UPDATE incident_searches SET retired='source' WHERE bridge_id=NEW.bridge_id AND retired IS NULL
+  AND (NOT EXISTS(SELECT 1 FROM json_each(NEW.hello,'$.request_kinds')
+       WHERE json_extract(value,'$.kind')='search')
+   OR NOT EXISTS(SELECT 1 FROM json_each(NEW.hello,'$.event_kinds')
+       WHERE value IN ('alert.fired','query.threshold_breached')));
+ UPDATE incident_searches SET retired='channel'
+  WHERE json_extract(config,'$.channel.bridge')=NEW.bridge_id AND retired IS NULL
+  AND NOT EXISTS(SELECT 1 FROM json_each(NEW.hello,'$.action_kinds')
+       WHERE json_extract(value,'$.kind')='message.send');
+END;
+CREATE TRIGGER incident_saved AFTER INSERT ON incident_searches
+BEGIN UPDATE incident_epoch SET generation=generation+1; END;
+CREATE TRIGGER incident_forgotten AFTER DELETE ON incident_searches
+BEGIN UPDATE incident_epoch SET generation=generation+1; END;
+CREATE TRIGGER incident_retired AFTER UPDATE OF retired ON incident_searches
+WHEN OLD.retired IS NOT NEW.retired
+BEGIN UPDATE incident_epoch SET generation=generation+1; END;
 "#;

@@ -22,6 +22,7 @@ mod edits;
 mod groups;
 mod head;
 mod inbox;
+mod incident_settings;
 mod invariants;
 mod lapse_watch;
 mod lapses;

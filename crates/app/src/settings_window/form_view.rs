@@ -1163,6 +1163,7 @@ impl FormView {
         let theme = cx.theme();
         let (fg, muted) = (theme.foreground, theme.muted_foreground);
         let label = v_flex()
+            .debug_selector(move || format!("settings-label-{ix}"))
             .flex_1()
             .min_w_0()
             .pt(px(4.))
@@ -1260,8 +1261,11 @@ impl FormView {
                     .into_any_element()
             }
         } else {
+            // Leave a third of the row for the label and gap on narrow pages.
+            // The field and its problems share the same column.
             v_flex()
                 .w(px(CONTROL))
+                .max_w(gpui::relative(2. / 3.))
                 .flex_none()
                 .gap(px(8.))
                 .child(control)
@@ -1937,6 +1941,92 @@ mod tests {
 
     fn saved(open: &Open, cx: &mut VisualTestContext) -> bool {
         open.form.read_with(cx, |f, _| !f.saving)
+    }
+
+    #[gpui::test]
+    async fn narrow_channels_stays_on_one_line_beside_the_list(cx: &mut TestAppContext) {
+        let (_open, cx) = slack(cx).await;
+        click(cx, "settings-replace-0");
+        for (w, h) in [(1440., 900.), (1024., 680.), (720., 600.)] {
+            cx.simulate_resize(gpui::size(px(w), px(h)));
+            cx.run_until_parked();
+            let label = cx.debug_bounds("settings-label-1").unwrap();
+            let first = cx.debug_bounds("settings-item-1-0").unwrap();
+            let secret = cx.debug_bounds("settings-secret-0").unwrap();
+            assert_eq!(first.left(), secret.left());
+            assert!(label.right() + px(12.) <= first.left() && first.right() < px(w));
+            assert_eq!(
+                label.size.height,
+                px(4. + ui::line_height(13.)),
+                "{label:?}"
+            );
+            if w >= 1024. {
+                assert_eq!(first.size.width, px(CONTROL));
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn narrow_tab_and_save_keep_the_problem_under_its_field(cx: &mut TestAppContext) {
+        use gpui::Focusable as _;
+        let (open, cx) = slack(cx).await;
+        cx.simulate_resize(gpui::size(px(720.), px(600.)));
+        cx.run_until_parked();
+        click(cx, "settings-replace-0");
+        let channel = open.form.read_with(cx, |f, _| f.items[&1][0].clone());
+        for _ in 0..3 {
+            cx.simulate_keystrokes("tab");
+            if cx.update(|w, cx| channel.focus_handle(cx).is_focused(w)) {
+                break;
+            }
+        }
+        assert!(cx.update(|w, cx| channel.focus_handle(cx).is_focused(w)));
+        cx.simulate_input("2");
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-s"
+        } else {
+            "ctrl-s"
+        });
+        cx.run_until_parked();
+        assert!(sent(&open.daemon, "bridges.settings_put").is_empty());
+        let problem = cx.debug_bounds("field-problem").unwrap();
+        let input = cx.debug_bounds("settings-secret-0").unwrap();
+        let next = cx.debug_bounds("settings-field-channels").unwrap();
+        assert_eq!(problem.left(), input.left());
+        assert!(problem.right() <= input.right());
+        assert!(input.bottom() < problem.top() && problem.bottom() < next.top());
+    }
+
+    #[gpui::test]
+    async fn narrow_long_title_and_description_fit_beside_the_input(cx: &mut TestAppContext) {
+        let (open, cx) = slack(cx).await;
+        cx.simulate_resize(gpui::size(px(720.), px(600.)));
+        let mut fixture: Value = serde_json::from_str(include_str!(
+            "../../../../fixtures/local_api/methods/bridges.settings_get.json"
+        ))
+        .unwrap();
+        fixture["response"]["result"]["schema"]["properties"] = json!({
+            "account": {"type":"string", "title":"Account used by this bridge for outgoing messages",
+            "description":"Use the name people see in the workspace."},
+            "channels": {"type":"array", "title":"Channels","items":{"type":"string"}}
+        });
+        open.daemon.answer_with(
+            "bridges.settings_get",
+            serde_json::from_value(fixture["response"].take()).unwrap(),
+        );
+        open.form.update_in(cx, |f, w, cx| f.reload(w, cx));
+        until(&open.form, cx, |f| {
+            f.form.as_ref().is_some_and(|f| f.find("account").is_some())
+        })
+        .await;
+        cx.run_until_parked();
+        let label = cx.debug_bounds("settings-label-0").unwrap();
+        let row = cx.debug_bounds("settings-field-account").unwrap();
+        let next = cx.debug_bounds("settings-field-channels").unwrap();
+        let control = cx.debug_bounds("settings-item-1-0").unwrap();
+        assert!(label.size.height > px(4. + ui::line_height(13.) + 2. + ui::line_height(12.)));
+        assert!(label.top() >= row.top() && label.bottom() <= row.bottom());
+        assert!(label.right() < control.left() && row.bottom() <= next.top());
     }
 
     /// Replace…, a new secret typed, then taken back with the field's ×: nothing to save.

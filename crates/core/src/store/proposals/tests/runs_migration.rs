@@ -74,6 +74,7 @@ fn a_version_11_database_gains_the_agents_tables() {
             .any(|(t, _, r)| t == "proposals" && r.len() == 2)
     );
 
+    super::wire_migration::through_v24(&path);
     let mut store = Store::open(&path).unwrap();
     assert_eq!(store.schema_version().unwrap(), Store::known_version());
     for (table, cols, before) in &kept {

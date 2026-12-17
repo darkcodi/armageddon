@@ -32,6 +32,7 @@ fn v18_keeps_its_schedule_and_only_known_current_watches() {
             kept.push((table, cols, data));
         }
     }
+    super::wire_migration::through_v24(&path);
     let mut store = Store::open(&path).unwrap();
     assert_eq!(
         schema(store.connection()),

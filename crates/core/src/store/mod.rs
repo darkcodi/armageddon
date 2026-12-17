@@ -114,7 +114,7 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
-        migrate(&mut conn)?;
+        migrate(&mut conn, Self::known_version())?;
         Ok(Self { conn })
     }
 
@@ -140,8 +140,7 @@ impl Store {
 /// When one of them rebuilds a table ([`schema::REBUILDS`]), the transaction runs with
 /// `foreign_keys` off, set before it begins, and commits only if `foreign_key_check` finds
 /// nothing; they are on again after, whatever happened.
-fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
-    let known = Store::known_version();
+fn migrate(conn: &mut Connection, known: i64) -> Result<(), StoreError> {
     let found: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if !(0..=known).contains(&found) {
         return Err(StoreError::TooNew { found, known });
@@ -150,22 +149,21 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
     if rebuilds {
         conn.pragma_update(None, "foreign_keys", false)?;
     }
-    let done = run_steps(conn, rebuilds);
+    let done = run_steps(conn, rebuilds, known);
     if rebuilds {
         conn.pragma_update(None, "foreign_keys", true)?;
     }
     done
 }
 
-fn run_steps(conn: &mut Connection, check: bool) -> Result<(), StoreError> {
+fn run_steps(conn: &mut Connection, check: bool, known: i64) -> Result<(), StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Read again inside the transaction: another process may have migrated meanwhile.
     let found: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    let known = Store::known_version();
     if !(0..=known).contains(&found) {
         return Err(StoreError::TooNew { found, known });
     }
-    for (done, step) in (1i64..)
+    for (done, step) in (1..=known)
         .zip(schema::MIGRATIONS)
         .skip_while(|(n, _)| *n <= found)
     {
@@ -174,6 +172,8 @@ fn run_steps(conn: &mut Connection, check: bool) -> Result<(), StoreError> {
             proposals::upgrade_targets(&tx)?;
         } else if done == 21 {
             proposals::upgrade_countdowns(&tx)?;
+        } else if done == 25 && (1..24).contains(&found) {
+            proposals::review_legacy_approvals(&tx)?;
         }
         tx.pragma_update(None, "user_version", done)?;
     }

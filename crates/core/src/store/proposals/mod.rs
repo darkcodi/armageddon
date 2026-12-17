@@ -53,6 +53,7 @@ mod stale;
 mod suggest;
 #[cfg(test)]
 pub(super) mod tests;
+mod upgrade;
 mod workstreams;
 
 pub use agent::AgentProposed;
@@ -66,6 +67,7 @@ pub(in crate::store) use removed::{
 };
 pub(super) use stale::upgrade_targets;
 pub(in crate::store) use suggest::needs_settings;
+pub(super) use upgrade::review_legacy_approvals;
 pub(in crate::store) use workstreams::Arrived;
 pub(super) use workstreams::read::{found, head as search_head};
 pub use workstreams::{WATCH_GRACE, WATCH_LIFE};

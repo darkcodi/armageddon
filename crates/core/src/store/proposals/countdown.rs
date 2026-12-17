@@ -221,7 +221,7 @@ pub(super) fn due(
                 .exists([bridge.as_str()])?
         {
             let gone = ProposalState::Withdrawn {
-                bridge_change: None,
+                bridge_change: super::removed::bridge_change(conn, &id)?,
                 at: now.into(),
             };
             withdraw(conn, &id, &key, &gone, now, out)?;

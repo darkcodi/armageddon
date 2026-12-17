@@ -113,6 +113,7 @@ fn a_version_8_database_keeps_every_row_and_gains_its_targets() {
         );
     }
 
+    super::wire_migration::through_v24(&path);
     let store = Store::open(&path).unwrap();
     let conn = store.connection();
     for (table, cols, rows_before) in &want {

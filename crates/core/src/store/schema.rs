@@ -5,7 +5,7 @@
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
-    V22, V23, V24,
+    V22, V23, V24, V25,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -1538,4 +1538,30 @@ ALTER TABLE proposals ADD COLUMN sender_changed INTEGER NOT NULL DEFAULT 0
 CREATE TRIGGER proposals_sender_once BEFORE UPDATE OF sender_changed ON proposals
 WHEN OLD.sender_changed = 1 AND NEW.sender_changed IS NOT 1
 BEGIN SELECT RAISE(ABORT, 'a proposal cannot return to its old sender'); END;
+"#;
+
+/// V25. Only a database opened directly from before V24 needs the review.
+/// The old rule remains as history after a decision. Empty scope denotes
+/// the base rule (a ScopeId is never empty). No row here grants authority.
+const V25: &str = r#"
+CREATE TABLE autonomy_review (
+  bridge_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  level TEXT NOT NULL CHECK (level IN ('auto','countdown')),
+  seconds INTEGER,
+  confirmed INTEGER NOT NULL,
+  set_at INTEGER NOT NULL,
+  pending INTEGER NOT NULL CHECK (pending IN (0,1)),
+  PRIMARY KEY (bridge_id, kind, scope)
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER retire_autonomy_review AFTER DELETE ON bridges
+BEGIN
+  UPDATE autonomy_review SET pending = 0 WHERE bridge_id = OLD.bridge_id AND pending = 1;
+END;
+ALTER TABLE proposals ADD COLUMN upgrade_review INTEGER NOT NULL DEFAULT 0
+  CHECK (upgrade_review = 0 OR (upgrade_review = 1 AND orphaned = 1 AND sender_changed = 0));
+CREATE TRIGGER proposals_review_once BEFORE UPDATE OF upgrade_review ON proposals
+WHEN OLD.upgrade_review = 1 AND NEW.upgrade_review IS NOT 1
+BEGIN SELECT RAISE(ABORT, 'a proposal stays with its original approval'); END;
 "#;

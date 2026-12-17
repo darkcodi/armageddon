@@ -247,7 +247,7 @@ fn watch_ended(store: &Store, id: &ProposalId) -> Option<String> {
 #[test]
 fn a_removed_bridges_waiting_proposals_are_withdrawn_and_what_may_have_gone_stays() {
     let mut store = world();
-    assert_retired(&mut store, |store, now| {
+    assert_retired(&mut store, None, |store, now| {
         store.forget_bridge(&bridge("slack"), now).unwrap()
     });
 }
@@ -272,11 +272,19 @@ fn a_sender_change_retires_only_its_own_proposals() {
         .0
         .proposal;
     let before = get(&store, &other);
-    assert_retired(&mut store, switch_sender);
+    assert_retired(
+        &mut store,
+        Some(armageddon_proto::local_api::wire::BridgeChange::SenderChanged),
+        switch_sender,
+    );
     assert_eq!(get(&store, &other), before);
 }
 
-fn assert_retired(store: &mut Store, retire: impl Fn(&mut Store, jiff::Timestamp) -> Executed) {
+fn assert_retired(
+    store: &mut Store,
+    bridge_change: Option<armageddon_proto::local_api::wire::BridgeChange>,
+    retire: impl Fn(&mut Store, jiff::Timestamp) -> Executed,
+) {
     let zoo = zoo(store);
     let before: Vec<ProposalState> = zoo.kept.iter().map(|id| state(store, id)).collect();
     let now = t("11:40");
@@ -284,7 +292,7 @@ fn assert_retired(store: &mut Store, retire: impl Fn(&mut Store, jiff::Timestamp
     assert!(out.effects.is_empty());
 
     let gone = ProposalState::Withdrawn {
-        bridge_change: None,
+        bridge_change,
         at: now.into(),
     };
     for id in zoo.withdrawn.iter().chain(&zoo.countdowns) {
@@ -303,6 +311,7 @@ fn assert_retired(store: &mut Store, retire: impl Fn(&mut Store, jiff::Timestamp
     assert_eq!(count(store, "countdowns"), 0);
 
     // The send nothing reached stops; the deferral's watch has ended.
+    assert_eq!(store.action_state(&zoo.undelivered).unwrap(), Some(gone));
     assert_eq!(
         action_row(store, &zoo.undelivered),
         ("not_sent".to_owned(), None, None)

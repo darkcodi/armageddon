@@ -704,7 +704,7 @@ fn anomaly(a: &Action, what: String, out: &mut Executed) {
 // The card.
 
 /// The card state this action gives.
-fn card(a: &Action) -> Result<ProposalState, StoreError> {
+fn card(conn: &Connection, a: &Action) -> Result<ProposalState, StoreError> {
     let approval = a.approval.clone();
     let settled = || {
         a.settled_at
@@ -800,6 +800,13 @@ fn card(a: &Action) -> Result<ProposalState, StoreError> {
             at: approval.deadline,
             approval,
         },
+        // A retirement can stop a reservation or a Post that never
+        // connected. There was no precondition failure to report. Show
+        // the same withdrawal in Activity as on the original card.
+        ActionState::NotSent if a.orphaned && a.finding.is_none() => ProposalState::Withdrawn {
+            at: settled()?,
+            bridge_change: super::removed::bridge_change(conn, &a.proposal)?,
+        },
         ActionState::NotSent => {
             let f = finding()?;
             ProposalState::NotSent {
@@ -863,7 +870,7 @@ fn finish(
     if approval_key(&current) != Some(&a.key) {
         return Ok(());
     }
-    let card = card(a)?;
+    let card = card(conn, a)?;
     if card != current {
         set_state(conn, &a.proposal, &card, now.as_jiff())?;
         out.changed.push(Changed {
@@ -906,7 +913,7 @@ pub(in crate::store::proposals) fn card_of(
     conn: &Connection,
     key: &IdempotencyKey,
 ) -> Result<Option<ProposalState>, StoreError> {
-    load(conn, key)?.map(|a| card(&a)).transpose()
+    load(conn, key)?.map(|a| card(conn, &a)).transpose()
 }
 
 /// Exactly one immutable Activity item per reservation. The sequence orders retries
@@ -940,13 +947,13 @@ pub(super) fn last_card(
     if action.revision != revision {
         return Ok(None);
     }
-    Ok(Some((card(&action)?, action.orphaned)))
+    Ok(Some((card(conn, &action)?, action.orphaned)))
 }
 
 impl crate::store::Store {
     /// The card state the action `key` gives, whether or not it is its proposal's current one:
     /// what its Activity item shows. `None` for a key no action has.
     pub fn action_state(&self, key: &IdempotencyKey) -> Result<Option<ProposalState>, StoreError> {
-        load(&self.conn, key)?.map(|a| card(&a)).transpose()
+        card_of(&self.conn, key)
     }
 }

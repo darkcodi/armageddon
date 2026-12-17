@@ -133,6 +133,7 @@ fn a_version_12_database_gains_the_asks_tables() {
         );
     }
 
+    super::wire_migration::through_v24(&path);
     let mut store = Store::open(&path).unwrap();
     assert_eq!(store.schema_version().unwrap(), Store::known_version());
     for (table, cols, before) in &kept {

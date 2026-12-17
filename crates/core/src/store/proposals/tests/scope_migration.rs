@@ -27,8 +27,9 @@ fn decision(store: &Store) -> Level {
     .level
 }
 
-fn upgrade(store: Store) -> Store {
+fn upgrade(mut store: Store) -> Store {
     store.connection().execute_batch(UNDO_V21).unwrap();
+    crate::store::migrate(&mut store.conn, 24).unwrap();
     Store::init(store.conn).unwrap()
 }
 
@@ -131,6 +132,7 @@ fn v20_reconciles_only_unproven_policy_deadlines_before_first_wake() {
     assert_eq!(schema(&old), schema(store.connection()));
     drop(store);
 
+    super::wire_migration::through_v24(&path);
     let store = Store::open(&path).unwrap();
     assert_eq!(snapshot(&store), history);
     assert_eq!(get(&store, &failed), actual);

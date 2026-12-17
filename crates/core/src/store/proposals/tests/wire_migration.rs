@@ -4,15 +4,39 @@ use crate::store::NewRequest;
 use crate::store::schema::MIGRATIONS;
 use rusqlite::Connection;
 
-macro_rules! undo_v24 {
+/// Check historical migration invariants at the V24 boundary before
+/// opening with V25. Direct upgrades are covered separately in upgrade.rs.
+pub(super) fn through_v24(path: &std::path::Path) {
+    let mut conn = Connection::open(path).unwrap();
+    crate::store::migrate(&mut conn, 24).unwrap();
+}
+
+macro_rules! undo_v25 {
     () => {
         "
+    DROP TRIGGER retire_autonomy_review;
+    DROP TABLE autonomy_review;
+    DROP TRIGGER proposals_review_once;
+    ALTER TABLE proposals DROP COLUMN upgrade_review;
+    PRAGMA user_version = 24;"
+    };
+}
+pub(super) const UNDO_V25: &str = undo_v25!();
+
+macro_rules! undo_v24 {
+    () => {
+        concat!(
+            undo_v25!(),
+            "
     DROP TABLE awaiting_hello;
     DROP TRIGGER proposals_sender_once;
     ALTER TABLE proposals DROP COLUMN sender_changed;
     PRAGMA user_version = 23;"
+        )
     };
 }
+
+pub(super) const UNDO_V24: &str = undo_v24!();
 
 macro_rules! undo_v23 {
     () => {
@@ -32,6 +56,8 @@ macro_rules! undo_v23 {
         )
     };
 }
+
+pub(super) const UNDO_V23: &str = undo_v23!();
 
 macro_rules! undo_v22 {
     () => {
@@ -246,6 +272,7 @@ fn v22_keyring_upgrade_preserves_every_row_including_a_removal_in_progress() {
     let before = history(&store);
     drop(store);
 
+    through_v24(&path);
     let mut store = Store::open(&path).unwrap();
     assert_eq!(history(&store), before);
     assert_eq!(store.recover_keyring().unwrap(), 0);
@@ -308,6 +335,7 @@ fn v23_last_sender_is_the_baseline_but_first_ever_hello_is_not_a_change() {
         };
         let before = history(&store);
         drop(store);
+        through_v24(&path);
         let mut store = Store::open(&path).unwrap();
         assert_eq!(history(&store), before);
         assert_eq!(get(&store, &card), armed);

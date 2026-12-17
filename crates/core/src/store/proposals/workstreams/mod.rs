@@ -411,7 +411,7 @@ fn undefer(
         )
     {
         state = ProposalState::Withdrawn {
-            bridge_change: None,
+            bridge_change: super::removed::bridge_change(conn, id)?,
             at: now.into(),
         };
     }

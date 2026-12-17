@@ -50,6 +50,7 @@ fn v19_reconciles_a_due_countdown_before_the_first_wake() {
     }
     assert_eq!(schema(&old), schema(store.connection()));
     drop(store);
+    super::wire_migration::through_v24(&path);
     let mut store = Store::open(&path).unwrap();
     assert_eq!(
         get(&store, &id).brief.state,
@@ -155,6 +156,7 @@ fn v19_keeps_proven_bases_and_outcomes_and_requires_review_when_unsure() {
     };
     let history = snapshot(&store);
     drop(store);
+    super::wire_migration::through_v24(&path);
     let store = Store::open(&path).unwrap();
     assert_eq!(
         schema(store.connection()),

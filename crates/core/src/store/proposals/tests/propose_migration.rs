@@ -156,6 +156,7 @@ fn a_version_13_database_gains_change_seqs_in_rowid_order() {
         );
     }
 
+    super::wire_migration::through_v24(&path);
     let mut store = Store::open(&path).unwrap();
     assert_eq!(store.schema_version().unwrap(), Store::known_version());
     for (table, cols, before) in &kept {
@@ -250,6 +251,7 @@ fn a_version_13_database_marks_its_orphaned_actions() {
     };
 
     let before = jiff::Timestamp::now().as_nanosecond();
+    super::wire_migration::through_v24(&path);
     let store = Store::open(&path).unwrap();
     let after = jiff::Timestamp::now().as_nanosecond();
     let conn = store.connection();

@@ -39,6 +39,7 @@ fn v17_keeps_all_records_and_backfills_the_last_packet_after_a_manual_edit() {
             kept.push((table, cols, data));
         }
     }
+    super::wire_migration::through_v24(&path);
     let store = Store::open(&path).unwrap();
     assert_eq!(
         schema(store.connection()),
@@ -104,6 +105,7 @@ fn upgrade(path: &std::path::Path) -> Store {
         .unwrap()
         .execute_batch(UNDO_V18)
         .unwrap();
+    super::wire_migration::through_v24(path);
     Store::open(path).unwrap()
 }
 

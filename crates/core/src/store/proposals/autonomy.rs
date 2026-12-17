@@ -333,6 +333,56 @@ pub(in crate::store) fn revision(conn: &Connection) -> Result<AutonomyRevision, 
 /// `autonomy.get`: each registered bridge not being removed, in the order they were added, each
 /// kind of its latest hello in the hello's order, `test.echo` left out; then the overrides of
 /// those kinds, in the same order, by scope.
+/// The review covers an exact rule only. The current registration can never
+/// inherit an old reminder after deletion and re-addition.
+const PREVIOUS: &str = "SELECT level, seconds FROM autonomy_review
+    WHERE bridge_id=?1 AND kind=?2 AND scope=?3 AND pending=1";
+
+fn previous(
+    conn: &Connection,
+    bridge: &BridgeId,
+    kind: &ActionKind,
+    scope: &str,
+) -> Result<Option<Level>, StoreError> {
+    let row: Option<(String, Option<u32>)> = conn
+        .prepare_cached(PREVIOUS)?
+        .query_row(params![bridge.as_str(), kind.as_str(), scope], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    row.map(|(level, seconds)| read_level(&level, seconds))
+        .transpose()
+}
+
+/// Never drop active rules. The added optional hints yield first on a large
+/// snapshot, and remain on disk for later reads as decisions are made.
+fn fit_review(snapshot: &mut AppliedAutonomy, budget: usize) {
+    use armageddon_proto::local_api::bounds::json_len;
+    if !snapshot.kinds.iter().any(|k| k.previous_level.is_some())
+        && !snapshot
+            .overrides
+            .iter()
+            .any(|o| o.previous_level.is_some())
+    {
+        return;
+    }
+    let mut excess = json_len(snapshot).saturating_sub(budget);
+    for hint in snapshot
+        .overrides
+        .iter_mut()
+        .map(|o| &mut o.previous_level)
+        .chain(snapshot.kinds.iter_mut().map(|k| &mut k.previous_level))
+        .rev()
+    {
+        if excess == 0 {
+            break;
+        }
+        if let Some(previous) = hint.take() {
+            excess = excess.saturating_sub(r#","previous_level":"#.len() + json_len(&previous));
+        }
+    }
+}
+
 fn read(conn: &Connection) -> Result<AppliedAutonomy, StoreError> {
     let mut stmt = conn.prepare_cached(
         "SELECT b.bridge_id, h.hello FROM bridges b JOIN hellos h USING (bridge_id)
@@ -358,6 +408,7 @@ fn read(conn: &Connection) -> Result<AppliedAutonomy, StoreError> {
                 bridge: bridge.clone(),
                 kind: kind.clone(),
                 level: kind_level(conn, &bridge, kind)?,
+                previous_level: previous(conn, &bridge, kind, "")?,
             });
             let mut stmt = conn.prepare_cached(
                 "SELECT scope, level, seconds FROM autonomy_overrides
@@ -365,16 +416,22 @@ fn read(conn: &Connection) -> Result<AppliedAutonomy, StoreError> {
             )?;
             let mut rows = stmt.query(params![bridge.as_str(), kind.as_str()])?;
             while let Some(row) = rows.next()? {
+                let scope: String = row.get(0)?;
                 overrides.push(Override {
                     bridge: bridge.clone(),
                     kind: kind.clone(),
-                    scope: checked("scope", row.get(0)?)?,
+                    previous_level: previous(conn, &bridge, kind, &scope)?,
+                    scope: checked("scope", scope)?,
                     level: read_level(&row.get::<_, String>(1)?, row.get(2)?)?,
                 });
             }
         }
         autonomy.overrides.extend(overrides);
     }
+    fit_review(
+        &mut autonomy,
+        armageddon_proto::local_api::bounds::MAX_PAGE_BYTES,
+    );
     Ok(autonomy)
 }
 
@@ -565,7 +622,57 @@ fn write(
             }
         }
     }
+    // V22 already rotates on the write, including a same-level Set.
+    let scope = match change {
+        AutonomyChange::Set { scope, .. } => scope.as_ref(),
+        AutonomyChange::Remove { scope, .. } => Some(scope),
+    };
+    conn.prepare_cached(
+        "UPDATE autonomy_review SET pending=0
+        WHERE bridge_id=?1 AND kind=?2 AND scope=?3 AND pending=1",
+    )?
+    .execute(params![
+        bridge.as_str(),
+        kind.as_str(),
+        scope.map_or("", ScopeId::as_str)
+    ])?;
     let mut out = Executed::default();
     countdown::recheck(conn, bridge, kind, now, &mut out)?;
     Ok((read(conn)?, out))
+}
+
+#[test]
+fn review_hints_fit_without_shedding_a_current_rule_or_changing_consent() {
+    use armageddon_proto::local_api::bounds::json_len;
+    let mut snapshot: AppliedAutonomy = serde_json::from_value(serde_json::json!({
+        "revision":"v1",
+        "kinds":[{"bridge":"jira","kind":"ticket.transition","level":"ask",
+                    "previous_level":{"level":"auto"}}],
+        "overrides":[{"bridge":"jira","kind":"ticket.transition","scope":"d","level":"never",
+                    "previous_level":{"level":"countdown","seconds":3600}}]
+    }))
+    .unwrap();
+    let full = snapshot.clone();
+    fit_review(&mut snapshot, json_len(&full));
+    assert_eq!(snapshot, full);
+    let mut less = full.clone();
+    less.kinds[0].previous_level = None;
+    fit_review(&mut snapshot, json_len(&less));
+    assert_eq!(snapshot, less);
+    less.overrides[0].previous_level = None;
+    fit_review(&mut snapshot, json_len(&less));
+    assert_eq!(snapshot, less);
+    let s = crate::store::tests::blank();
+    let plan: String = s
+        .connection()
+        .query_row(
+            &format!("EXPLAIN QUERY PLAN {PREVIOUS}"),
+            ["jira", "ticket.transition", "d"],
+            |r| r.get(3),
+        )
+        .unwrap();
+    assert!(
+        plan.contains("SEARCH autonomy_review USING PRIMARY KEY"),
+        "{plan}"
+    );
 }

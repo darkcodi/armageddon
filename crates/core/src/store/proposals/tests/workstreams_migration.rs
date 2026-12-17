@@ -164,6 +164,7 @@ fn a_version_7_database_keeps_every_row() {
         }
     }
 
+    super::wire_migration::through_v24(&path);
     let store = Store::open(&path).unwrap();
     assert_eq!(store.schema_version().unwrap(), Store::known_version());
     let conn = store.connection();

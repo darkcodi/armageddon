@@ -67,6 +67,10 @@ pub(in crate::store) fn sender_changed(
         "UPDATE proposals SET orphaned = 1, sender_changed = 1
          WHERE bridge_id = ?1 AND orphaned = 0",
     )?;
+    limit_authority(conn, bridge)
+}
+
+pub(super) fn limit_authority(conn: &Connection, bridge: &BridgeId) -> Result<(), StoreError> {
     conn.prepare_cached(
         "UPDATE autonomy_levels SET level = 'ask', seconds = NULL, confirmed = 0
          WHERE bridge_id = ?1 AND level IN ('auto', 'countdown')",
@@ -144,8 +148,27 @@ pub(in crate::store) fn orphans(conn: &Connection) -> Result<Vec<BridgeId>, Stor
     .collect()
 }
 
-/// `id`, an action of a removed bridge, withdrawn if it can't be sent any more.
-fn withdraw(
+/// Read the durable cause even if an old attempt was put away after
+/// detachment. No inference from the currently registered sender.
+pub(super) fn bridge_change(
+    conn: &Connection,
+    id: &ProposalId,
+) -> Result<Option<armageddon_proto::local_api::wire::BridgeChange>, StoreError> {
+    use armageddon_proto::local_api::wire::BridgeChange;
+    let (sender, review): (bool, bool) = conn
+        .prepare_cached("SELECT sender_changed, upgrade_review FROM proposals WHERE id = ?1")?
+        .query_row([id.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(if sender {
+        Some(BridgeChange::SenderChanged)
+    } else if review {
+        Some(BridgeChange::UpgradeReview)
+    } else {
+        None
+    })
+}
+
+/// Withdraw an unsendable proposal. Preserve anything that may have gone.
+pub(super) fn withdraw(
     conn: &Connection,
     id: &ProposalId,
     now: jiff::Timestamp,
@@ -158,7 +181,7 @@ fn withdraw(
         return Ok(());
     }
     let withdrawn = ProposalState::Withdrawn {
-        bridge_change: None,
+        bridge_change: bridge_change(conn, id)?,
         at: Timestamp::from(now),
     };
     match &row.state {

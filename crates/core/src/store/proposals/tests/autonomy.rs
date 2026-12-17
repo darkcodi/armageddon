@@ -164,6 +164,7 @@ fn a_level_and_an_override_are_kept_and_answered_whole() {
     let (answer, _) = set(&mut store, "slack", "message.react", None, countdown).unwrap();
     assert_eq!(answer, store.autonomy().unwrap(), "the whole Autonomy");
     assert!(answer.kinds.contains(&KindLevel {
+        previous_level: None,
         bridge: bridge("slack"),
         kind: kind("message.react"),
         level: countdown,
@@ -188,6 +189,7 @@ fn a_level_and_an_override_are_kept_and_answered_whole() {
     assert_eq!(
         answer.overrides,
         [Override {
+            previous_level: None,
             bridge: bridge("slack"),
             kind: kind("message.reply"),
             scope: scope("mentions"),
@@ -208,6 +210,7 @@ fn a_level_and_an_override_are_kept_and_answered_whole() {
         .unwrap()
         .0;
     assert!(slack_never.kinds.contains(&KindLevel {
+        previous_level: None,
         bridge: bridge("slack"),
         kind: kind("message.react"),
         level: Level::Ask,
@@ -387,6 +390,7 @@ fn a_kind_no_longer_declared_keeps_its_level_unlisted() {
     declare_scopes(&mut store);
     let autonomy = store.autonomy().unwrap();
     assert!(autonomy.kinds.contains(&KindLevel {
+        previous_level: None,
         bridge: bridge("slack"),
         kind: kind("message.send"),
         level: Level::Never,
@@ -495,6 +499,7 @@ fn a_bridge_added_again_starts_at_ask() {
     declare_scopes(&mut store);
     let autonomy = store.autonomy().unwrap();
     assert!(autonomy.kinds.contains(&KindLevel {
+        previous_level: None,
         bridge: bridge("jira"),
         kind: kind("ticket.transition"),
         level: Level::Ask,
@@ -502,6 +507,7 @@ fn a_bridge_added_again_starts_at_ask() {
     assert!(autonomy.overrides.is_empty());
     assert!(
         autonomy.kinds.contains(&KindLevel {
+            previous_level: None,
             bridge: bridge("slack"),
             kind: kind("message.send"),
             level: Level::Never,

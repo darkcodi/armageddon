@@ -104,6 +104,7 @@ fn v16_requires_a_strictly_older_registration_and_no_orphaned_attempt() {
             kept.push((table, rows(&conn, table, &cols), cols));
         }
     }
+    super::wire_migration::through_v24(&path);
     let mut store = Store::open(&path).unwrap();
     let conn = store.connection();
     assert_eq!(

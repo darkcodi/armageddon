@@ -201,6 +201,7 @@ fn v21_gains_a_stable_revision_without_changing_rules_or_countdowns() {
     let before = history(&store);
     drop(store);
 
+    super::wire_migration::through_v24(&path);
     let store = Store::open(&path).unwrap();
     assert_eq!(before, history(&store));
     assert_eq!(get(&store, &pending), original);

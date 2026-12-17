@@ -167,3 +167,14 @@ fn check_does_not_ask_about_an_unknown() {
         &store.check_action(&params, t("11:40")).unwrap()
     ));
 }
+
+#[test]
+fn a_queued_outcome_with_the_old_key_can_still_settle_the_question() {
+    let (mut store, key) = unknown();
+    let now = t("11:40");
+    let old = outcome(&key, ActionStatus::Succeeded, t("11:25"));
+    let (pushed, out) = store.outcome_pushed(&bridge("slack"), old, now).unwrap();
+    assert_eq!(pushed, crate::effects::Pushed::Recorded);
+    assert_eq!(state(&store, &key), ActionState::Succeeded);
+    assert!(!calls_out(&out));
+}

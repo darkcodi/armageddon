@@ -177,8 +177,10 @@ fn named(conn: &Connection, a: &Action, o: &ActionOutcome) -> Result<Finding, St
 }
 
 impl Store {
-    /// A bridge's pushed outcome for an action (`POST /v1/outcomes`). Only the bridge the
-    /// action went to can settle it: another's is `NotFound`.
+    /// A bridge's pushed outcome for an action (`POST /v1/outcomes`). A different bridge
+    /// id gets `NotFound`. Removing the registration stops outbound calls about the key,
+    /// but a bridge added back with its outbox intact can still push a queued outcome
+    /// bearing that key. It follows the same rules as any other late outcome.
     pub fn outcome_pushed(
         &mut self,
         bridge: &BridgeId,

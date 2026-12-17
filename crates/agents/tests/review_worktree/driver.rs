@@ -386,3 +386,31 @@ async fn dropping_the_consumer_leaves_the_lease_with_the_process() {
     assert!(x.lease("after").is_ok());
     assert!(!x.settings().exists());
 }
+
+#[tokio::test]
+async fn the_scripted_reader_checks_the_evidence_and_answers_the_live_prompt() {
+    let x = World::new().await;
+    let c = card();
+    let mut diff = c["context"]["diff"]["diff"].clone();
+    diff["head_sha"] = json!(x.repo.binding.head);
+    let issue = json!({"kind":"issue","text":c["payload"]["text"],
+        "position":c["payload"]["position"],"uncertainty":"Concurrent refill was not reproduced."});
+    let write = |expected: &Value| {
+        let script = json!({"checked_review":{"diff":expected,"items":[issue]}});
+        fs::write(&x.d.script, script.to_string()).unwrap();
+    };
+    let mut wrong = diff.clone();
+    wrong["head_sha"] = json!(c["context"]["diff"]["diff"]["head_sha"]);
+    write(&wrong);
+    assert!(x.run(evidence(&x.repo)).await.outcome.is_err());
+    write(&diff);
+    for _ in 0..2 {
+        // Fresh nonce per prompt. The script never receives a copy.
+        let review = x.run(evidence(&x.repo)).await.outcome.unwrap();
+        assert_eq!(review.findings.len(), 1);
+        assert_eq!(json!(review.findings[0].comment), c["payload"]);
+    }
+    let trace = fs::read_to_string(x.d.log.join("reader")).unwrap();
+    assert_eq!(trace, "start\nstart\nchecked\nstart\nchecked\n");
+    assert_eq!(fs::read_dir(&x.d.log).unwrap().count(), 1);
+}

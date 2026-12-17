@@ -6,7 +6,7 @@
 //!   `stdin.jsonl` (stream mode, a line as it arrives) or `stdin.txt` (inference), `pid`
 //!   (its own) and `child.pid` for a child it starts. The checked Ask script
 //!   writes only a launch count and fingerprints of opaque identifiers.
-//!   It skips the fake transcript below too.
+//!   The checked review records starts and matching inputs only. Both skip the fake transcript.
 //! - `CLAUDE_CONFIG_DIR`, when it names a folder that exists: a session writes its transcript where Claude Code does,
 //!   `projects/<the cwd's slug>/<id>.jsonl`, and, with `flush_on_term_ms`, once more when
 //!   it is sent SIGTERM. A slug over 200 characters is cut to 200 and given `-` and
@@ -45,6 +45,8 @@ struct Script {
     panel: bool,
     /// Scripted Ask acceptance. Only record launch checks, never the prompt.
     checked_panel: Option<CheckedPanel>,
+    /// GitLab !118. Get the nonce only from a real review turn.
+    checked_review: Option<CheckedReview>,
     /// What an inference call does (`--output-format json`).
     inference: Vec<Step>,
 }
@@ -213,6 +215,9 @@ fn run() -> Res<u8> {
         Some(p) => serde_json::from_slice(&fs::read(p)?)?,
         None => Script::default(),
     };
+    if let Some(review) = script.checked_review {
+        return review.answer(&args, &log);
+    }
     if let Some(panel) = script.checked_panel {
         return panel.answer(&args, &log);
     }
@@ -634,20 +639,80 @@ impl CheckedPanel {
             .append(true)
             .open(log.join("starts"))?;
         writeln!(starts, "launch")?;
-        let (session, model, system) = self.launch(args)?;
+        let (session, model, system) = Checked::Ask {
+            resume: self.resume,
+        }
+        .launch(args)?;
         println!(
             "{}",
             json!({"type":"system","subtype":"init","session_id":session,
             "tools":[],"mcp_servers":[],"model":model})
         );
-        let data = Self::read_turn(system)?;
+        let (_, data) = Checked::read_turn(system)?;
         self.respond(&data, session, log)
     }
+}
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckedReview {
+    diff: Value,
+    items: Vec<Value>,
+}
+
+impl CheckedReview {
+    fn answer(self, args: &[String], log: &Path) -> Res<u8> {
+        let mut trace = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log.join("reader"))?;
+        writeln!(trace, "start")?;
+        let (session, model, system) = Checked::Review.launch(args)?;
+        println!(
+            "{}",
+            json!({"type":"system","subtype":"init","session_id":session,
+            "tools":["Read","Grep","Glob"],"mcp_servers":[],"model":model})
+        );
+        let (nonce, data) = Checked::read_turn(system)?;
+        // Read the one known fixture path. No path from the prompt is opened.
+        let mut source = String::new();
+        File::open("src/client.rs")?
+            .take(8192)
+            .read_to_string(&mut source)?;
+        let row = source.lines().nth(117).ok_or("missing retry loop")?;
+        let file = &data["diff"]["files"][0];
+        if data["change"] != "gitlab:mr:pay/api!118"
+            || data["diff"] != self.diff
+            || file["path"] != "src/client.rs"
+            || !row.contains("self.budget.take()")
+            || !file["diff"]
+                .as_str()
+                .is_some_and(|d| d.lines().any(|s| s.strip_prefix('+') == Some(row)))
+            || Path::new(".git").try_exists()?
+        {
+            return Err("unexpected review evidence or checkout".into());
+        }
+        writeln!(trace, "checked")?;
+        let result = json!({"review":nonce,"items":self.items}).to_string();
+        println!(
+            "{}",
+            json!({"type":"result","subtype":"success","is_error":false,
+            "session_id":session,"result":result,"total_cost_usd":0.02})
+        );
+        Ok(0)
+    }
+}
+
+enum Checked {
+    Ask { resume: bool },
+    Review,
+}
+
+impl Checked {
     // Check the whole argv. Even an extra tool flag after an empty
     // --tools, or a hook in the settings file, must fail this script.
     fn launch<'a>(&self, args: &'a [String]) -> Res<(&'a str, &'a str, &'a str)> {
-        let mode = if self.resume {
+        let mode = if matches!(self, Self::Ask { resume: true }) {
             "--resume"
         } else {
             "--session-id"
@@ -663,7 +728,7 @@ impl CheckedPanel {
             mode,
         ] {
             if args.next() != Some(expected) {
-                return Err("wrong Ask invocation".into());
+                return Err("wrong invocation".into());
             }
         }
         let session = args
@@ -674,16 +739,23 @@ impl CheckedPanel {
             "--restricted",
             "--disable-slash-commands",
             "--tools",
-            "",
+            match self {
+                Self::Ask { .. } => "",
+                Self::Review => "Read,Grep,Glob",
+            },
             "--strict-mcp-config",
             "--permission-prompt-tool",
             "stdio",
-            "--include-partial-messages",
-            "--settings",
         ] {
             if args.next() != Some(expected) {
-                return Err("unexpected Ask tools or mode".into());
+                return Err("unexpected tools or mode".into());
             }
+        }
+        if matches!(self, Self::Ask { .. }) && args.next() != Some("--include-partial-messages") {
+            return Err("missing Ask streaming flag".into());
+        }
+        if args.next() != Some("--settings") {
+            return Err("missing settings flag".into());
         }
         let settings = args.next().ok_or("missing settings")?;
         let settings: Value =
@@ -692,7 +764,7 @@ impl CheckedPanel {
             != json!({"autoMemoryEnabled":false,"includeGitInstructions":false,"permissions":{"allow":[]}})
             || args.next() != Some("--model")
         {
-            return Err("unexpected Ask settings".into());
+            return Err("unexpected settings".into());
         }
         let model = args.next().ok_or("no model")?;
         if args.next() != Some("--system-prompt") {
@@ -704,12 +776,12 @@ impl CheckedPanel {
                 || args.next().and_then(|s| s.parse::<f64>().ok()).is_none()
                 || args.next().is_some())
         {
-            return Err("unexpected extra Ask arguments".into());
+            return Err("unexpected extra arguments".into());
         }
         Ok((session, model, system))
     }
 
-    fn read_turn(system: &str) -> Res<Value> {
+    fn read_turn(system: &str) -> Res<(String, Value)> {
         let mut input = std::io::stdin().lock().take(1024 * 1024);
         let mut line = String::new();
         input.read_line(&mut line)?;
@@ -722,9 +794,9 @@ impl CheckedPanel {
             .next()
             .and_then(|s| s.strip_prefix("<<<DATA "))
             .and_then(|s| s.strip_suffix(">>>"))
-            .ok_or("missing Ask data")?;
-        let data: Value = serde_json::from_str(lines.next().ok_or("missing Ask facts")?)
-            .map_err(|_| "bad Ask facts")?;
+            .ok_or("missing data")?;
+        let data: Value =
+            serde_json::from_str(lines.next().ok_or("missing facts")?).map_err(|_| "bad facts")?;
         if msg["type"] != "user"
             || msg["message"]["role"] != "user"
             || nonce.len() != 32
@@ -732,11 +804,13 @@ impl CheckedPanel {
             || lines.next() != Some(format!("<<<END DATA {nonce}>>>").as_str())
             || lines.next().is_some()
         {
-            return Err("invalid Ask framing".into());
+            return Err("invalid turn framing".into());
         }
-        Ok(data)
+        Ok((nonce.to_owned(), data))
     }
+}
 
+impl CheckedPanel {
     fn respond(self, data: &Value, session: &str, log: &Path) -> Res<u8> {
         use std::hash::{DefaultHasher, Hash, Hasher};
         if data["evidence"]["waits"].as_array().map(Vec::len) != Some(self.waits) {

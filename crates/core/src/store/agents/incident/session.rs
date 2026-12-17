@@ -1,6 +1,7 @@
 //! One permanent owner for an observed generation. No generic agent tools,
 //! turn or process. Recovery uses the original receipt even after removal.
 mod close;
+pub(in crate::store) mod finish;
 pub(in crate::store::agents) mod permission;
 pub(in crate::store) mod request;
 pub use close::{IncidentClosed, IncidentEnd, IncidentPending};

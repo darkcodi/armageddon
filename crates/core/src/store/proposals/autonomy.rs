@@ -149,6 +149,18 @@ pub(super) fn level_of(
     kind: &ActionKind,
     payload: &Value,
 ) -> Result<Decided, StoreError> {
+    scoped_level(conn, bridge, kind, payload, None)
+}
+
+/// A saved incident route explicitly binds its Slack channel to a declared
+/// scope even before the first message. Preserve stricter observed matches.
+pub(super) fn scoped_level(
+    conn: &Connection,
+    bridge: &BridgeId,
+    kind: &ActionKind,
+    payload: &Value,
+    exact: Option<&ScopeId>,
+) -> Result<Decided, StoreError> {
     let roles = roles(kind);
     let mut decision = Decided {
         level: kind_level(conn, bridge, kind)?,
@@ -159,14 +171,15 @@ pub(super) fn level_of(
     };
     let target = basis::target(kind, payload);
     let (current, uncertain) = match &target {
-        Some(target) => matching_overrides(conn, bridge, kind, target, *first, *last)?,
+        Some(target) => matching_overrides(conn, bridge, kind, target, *first, *last, exact)?,
         None => (None, None),
     };
     if let Some(best) = current {
         decision = best;
-    } else if conn
-        .prepare_cached(ANY_OVERRIDE)?
-        .exists(params![bridge.as_str(), kind.as_str()])?
+    } else if exact.is_none()
+        && conn
+            .prepare_cached(ANY_OVERRIDE)?
+            .exists(params![bridge.as_str(), kind.as_str()])?
     {
         // Until a scope has reported this target on this registration,
         // any exception might apply. Never stays Never.
@@ -201,6 +214,7 @@ fn matching_overrides(
     target: &armageddon_proto::Ref,
     first: Role,
     last: Role,
+    exact: Option<&ScopeId>,
 ) -> Result<(Option<Decided>, Option<Decided>), StoreError> {
     let mut stmt = conn.prepare_cached(OVERRIDES)?;
     let mut rows = stmt.query(params![
@@ -213,7 +227,11 @@ fn matching_overrides(
     let mut current: Option<Decided> = None;
     let mut uncertain: Option<Decided> = None;
     while let Some(row) = rows.next()? {
-        let Some(proven) = row.get::<_, Option<bool>>(3)? else {
+        let scope: String = row.get(0)?;
+        let Some(proven) = (exact.is_some_and(|v| v.as_str() == scope))
+            .then_some(true)
+            .or(row.get::<_, Option<bool>>(3)?)
+        else {
             continue;
         };
         let level = read_level(&row.get::<_, String>(1)?, row.get(2)?)?;

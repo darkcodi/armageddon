@@ -46,6 +46,7 @@ mod deferrals;
 mod dispositions;
 mod executor;
 mod fixes;
+pub(super) mod incident;
 mod propose;
 mod read;
 mod recent;

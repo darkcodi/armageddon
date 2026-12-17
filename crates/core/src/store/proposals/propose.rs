@@ -13,7 +13,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
 
 use super::approve::reserve;
-use super::autonomy::{level_of, never, readable_target};
+use super::autonomy::{never, readable_target, scoped_level};
 use super::{
     CallError, PayloadCheck, checked, countdown, invalid, invalid_all, load_or_not_found,
     not_found, ns, state_str, workstreams,
@@ -165,6 +165,14 @@ pub(super) fn make(
     params: &DevPropose,
     check: &dyn PayloadCheck,
 ) -> Result<Made, CallError> {
+    make_in_scope(tx, params, check, None)
+}
+pub(super) fn make_in_scope(
+    tx: &Connection,
+    params: &DevPropose,
+    check: &dyn PayloadCheck,
+    exact: Option<&armageddon_proto::ScopeId>,
+) -> Result<Made, CallError> {
     let registered = tx
         .prepare_cached("SELECT 1 FROM bridges WHERE bridge_id = ?1 AND removing = 0")?
         .exists([params.bridge.as_str()])?;
@@ -218,7 +226,7 @@ pub(super) fn make(
     let preconditions = jcs::to_string(&Value::Object(preconditions.as_map().clone()))
         .map_err(|e| invalid("context", e.to_string()))?;
     let (about, place) = party(tx, &params.bridge, &params.kind, &params.payload, &context)?;
-    let decided = level_of(tx, &params.bridge, &params.kind, &params.payload)?;
+    let decided = scoped_level(tx, &params.bridge, &params.kind, &params.payload, exact)?;
     if decided.level == Level::Never {
         return Err(never(tx, &params.bridge, &decided));
     }

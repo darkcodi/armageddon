@@ -104,7 +104,10 @@ pub(in crate::store) fn capture(
     Ok(())
 }
 
-fn valid(g: &IncidentGrant, hits: &[FoundEvent]) -> bool {
+pub(in crate::store::agents::incident::session) fn valid(
+    g: &IncidentGrant,
+    hits: &[FoundEvent],
+) -> bool {
     let Some(m) = g.evidence.mapping.as_ref() else {
         return false;
     };

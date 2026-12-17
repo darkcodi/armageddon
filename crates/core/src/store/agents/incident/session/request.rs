@@ -49,7 +49,7 @@ pub struct IncidentReceipt {
 const PLAN: &str =
     "SELECT i.binding,i.run,i.as_of,i.request,i.deadline,i.window_from,i.window_to,i.ask,i.search_key
  FROM incident_sessions i JOIN agent_ledger l ON l.run_id=i.ledger
- WHERE i.session_id=?1 AND i.request IS NOT NULL AND i.terminal IS NULL AND l.charged_at IS NULL";
+ WHERE i.session_id=?1 AND i.request IS NOT NULL AND i.terminal IS NULL AND (l.charged_at IS NOT NULL)=?2";
 
 fn covered(e: &IncidentEvidence, window: Window) -> bool {
     let mut next = window.from();
@@ -76,8 +76,18 @@ fn grant(
     started: Timestamp,
     now: Timestamp,
 ) -> Result<Option<IncidentGrant>, AgentsError> {
+    checked_grant(conn, session, started, now, false)
+}
+
+fn checked_grant(
+    conn: &Connection,
+    session: &SessionId,
+    started: Timestamp,
+    now: Timestamp,
+    charged: bool,
+) -> Result<Option<IncidentGrant>, AgentsError> {
     let mut stmt = conn.prepare_cached(PLAN)?;
-    let mut rows = stmt.query([session.as_str()])?;
+    let mut rows = stmt.query(params![session.as_str(), charged])?;
     let Some(row) = rows.next()? else {
         return Ok(None);
     };
@@ -323,39 +333,49 @@ impl Store {
         request: &RequestId,
         now: Timestamp,
     ) -> Result<IncidentResolution, AgentsError> {
-        use IncidentResolution::*;
         let tx = self.conn.unchecked_transaction()?;
-        let mut stmt = tx.prepare_cached(READ)?;
-        let mut rows = stmt.query(params![request.as_str(), session.as_str()])?;
-        let Some(row) = rows.next()? else {
-            return Ok(Stale);
-        };
-        let state: String = row.get(0)?;
-        match state.as_str() {
-            "failed" => return Ok(Failed),
-            "expired" => return Ok(Expired),
-            "stale" => return Ok(Stale),
-            "pending" if now >= from_ns(row.get(4)?) => return Ok(Expired),
-            _ => {}
-        }
-        let Some(g) = grant(&tx, session, from_ns(row.get(1)?), now)? else {
-            return Ok(Stale);
-        };
-        if g.call.request_id != *request || !matches_queue(&tx, &g)? {
-            return Ok(Stale);
-        }
-        if state == "pending" {
-            return Ok(Pending);
-        }
-        let received_at = from_ns(row.get(2)?);
-        if now < received_at || received_at >= g.call.deadline {
-            return Ok(Stale);
-        }
-        Ok(Ready(Box::new(IncidentReceipt {
-            grant: g,
-            received_at,
-            outcome: serde_json::from_str(&row.get::<_, String>(3)?).map_err(|_| corrupt())?,
-            hits: hits(&tx, request)?,
-        })))
+        resolution(&tx, session, request, now, false)
     }
+}
+
+pub(super) fn resolution(
+    tx: &Connection,
+    session: &SessionId,
+    request: &RequestId,
+    now: Timestamp,
+    charged: bool,
+) -> Result<IncidentResolution, AgentsError> {
+    use IncidentResolution::*;
+    let mut stmt = tx.prepare_cached(READ)?;
+    let mut rows = stmt.query(params![request.as_str(), session.as_str()])?;
+    let Some(row) = rows.next()? else {
+        return Ok(Stale);
+    };
+    let state: String = row.get(0)?;
+    match state.as_str() {
+        "failed" => return Ok(Failed),
+        "expired" => return Ok(Expired),
+        "stale" => return Ok(Stale),
+        "pending" if now >= from_ns(row.get(4)?) => return Ok(Expired),
+        _ => {}
+    }
+    let Some(g) = checked_grant(tx, session, from_ns(row.get(1)?), now, charged)? else {
+        return Ok(Stale);
+    };
+    if g.call.request_id != *request || !matches_queue(tx, &g)? {
+        return Ok(Stale);
+    }
+    if state == "pending" {
+        return Ok(Pending);
+    }
+    let received_at = from_ns(row.get(2)?);
+    if now < received_at || received_at >= g.call.deadline {
+        return Ok(Stale);
+    }
+    Ok(Ready(Box::new(IncidentReceipt {
+        grant: g,
+        received_at,
+        outcome: serde_json::from_str(&row.get::<_, String>(3)?).map_err(|_| corrupt())?,
+        hits: hits(tx, request)?,
+    })))
 }

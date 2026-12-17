@@ -106,7 +106,7 @@ impl IncidentEnd {
     }
 }
 
-fn valid_end(c: &IncidentClaim, r: &SessionRecord, end: IncidentEnd) -> bool {
+pub(super) fn valid_end(c: &IncidentClaim, r: &SessionRecord, end: IncidentEnd) -> bool {
     fixed(r, c)
         && r.state == end.state()
         && r.ended_at.is_some()
@@ -263,46 +263,67 @@ impl Store {
         } else {
             (r, end.outcome())
         };
-        let seq = known_session(&tx, &c.session)?;
-        let saved = if run.is_some() {
-            let done = runs::end_in(&tx, seq, outcome, at, Some(r))?;
-            Saved {
-                brief: done.session.ok_or_else(corrupt)?,
-                asks: done.asks,
-            }
-        } else {
-            let (mut brief, removed) = sessions::save_in(&tx, r, at)?;
-            if !removed.is_empty() {
-                return Err(corrupt().into());
-            }
-            brief.fit();
-            Saved {
-                brief,
-                asks: Default::default(),
-            }
-        };
-        let mut entries = Vec::new();
-        if let Some(row) = ask(&tx, c)? {
-            if row.needs_you {
-                return Err(corrupt().into());
-            }
-            let at = row.asked_at;
-            let what = EntryWhat::Ask { ask: Box::new(row) };
-            let n = entries::append_in(&tx, seq, at, &what)?;
-            let mut entry = Entry { n, at, what };
-            entry.fit();
-            entries.push(entry);
-        }
-        tx.execute(
-            "UPDATE incident_sessions SET terminal=?2 WHERE session_id=?1",
-            params![c.session.as_str(), digest],
-        )?;
+        let closed = complete(&tx, c, run.is_some(), r, outcome, digest)?;
         tx.commit()?;
-        Ok(IncidentClosed {
-            saved: Some(saved),
-            entries,
-        })
+        Ok(closed)
     }
+}
+
+pub(super) fn complete(
+    tx: &rusqlite::Transaction,
+    c: &IncidentClaim,
+    started: bool,
+    r: &SessionRecord,
+    outcome: RunOutcome,
+    digest: [u8; 32],
+) -> Result<IncidentClosed, AgentsError> {
+    let at = r.ended_at.ok_or_else(corrupt)?;
+    let seq = known_session(tx, &c.session)?;
+    let saved = if started {
+        let done = runs::end_in(tx, seq, outcome, at, Some(r))?;
+        Saved {
+            brief: done.session.ok_or_else(corrupt)?,
+            asks: done.asks,
+        }
+    } else {
+        let (mut brief, removed) = sessions::save_in(tx, r, at)?;
+        if !removed.is_empty() {
+            return Err(corrupt().into());
+        }
+        brief.fit();
+        Saved {
+            brief,
+            asks: Default::default(),
+        }
+    };
+    let mut entries = Vec::new();
+    if let Some(mut row) = ask(tx, c)? {
+        if row.needs_you {
+            return Err(corrupt().into());
+        }
+        // The saved permission is checked verbatim in agent_asks. The
+        // transcript only needs the decision and the saved-search label.
+        use armageddon_proto::local_api::agents::asks::{AskWhat, Call};
+        if let AskWhat::Permission(p) = &mut row.what
+            && let Call::Bridge { params, .. } = &mut p.call
+        {
+            *params = "{}".into();
+        }
+        let at = row.asked_at;
+        let what = EntryWhat::Ask { ask: Box::new(row) };
+        let n = entries::append_in(tx, seq, at, &what)?;
+        let mut entry = Entry { n, at, what };
+        entry.fit();
+        entries.push(entry);
+    }
+    tx.execute(
+        "UPDATE incident_sessions SET terminal=?2 WHERE session_id=?1",
+        params![c.session.as_str(), digest],
+    )?;
+    Ok(IncidentClosed {
+        saved: Some(saved),
+        entries,
+    })
 }
 
 #[test]

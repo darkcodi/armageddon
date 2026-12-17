@@ -23,6 +23,8 @@ mod record;
 mod writer;
 pub(super) use writer::{Permission, Writer, permission, session};
 #[cfg(test)]
+mod transport_tests;
+#[cfg(test)]
 mod writer_tests;
 
 #[cfg(test)]
@@ -172,7 +174,7 @@ pub(super) fn claim(
 /// observation, settings and source but has no generation field in Snapshot.
 pub(super) fn snapshot(
     claim: &job::Claim,
-    evidence: IncidentEvidence,
+    evidence: &IncidentEvidence,
     at: Timestamp,
     session: HostSessionId,
     request: RequestId,
@@ -181,35 +183,34 @@ pub(super) fn snapshot(
     if deadline <= at {
         return None;
     }
-    let current = current(&claim.key, &evidence, at)?;
-    let search = evidence.mapping.map(|m| job::Search {
-        revision: m.revision,
-        source: source(&current),
-        query: m.config.query.as_str().to_owned(),
-        metric: m.config.metric.as_str().to_owned(),
-        unit: match m.config.unit {
-            IncidentUnit::Milliseconds => Unit::Milliseconds,
-            IncidentUnit::Percent => Unit::Percent,
-        },
-        channel: m
-            .config
-            .channel
-            .zip(m.channel_registration)
-            .map(|(c, registration)| Channel {
-                bridge: c.bridge,
-                registration,
-                account: c.account,
-                scope: c.scope,
-                to: c.to,
-            }),
-        request,
-        deadline,
-    });
+    let current = current(&claim.key, evidence, at)?;
+    let search =
+        evidence.mapping.as_ref().map(|m| job::Search {
+            revision: m.revision,
+            source: source(&current),
+            query: m.config.query.as_str().to_owned(),
+            metric: m.config.metric.as_str().to_owned(),
+            unit: match m.config.unit {
+                IncidentUnit::Milliseconds => Unit::Milliseconds,
+                IncidentUnit::Percent => Unit::Percent,
+            },
+            channel: m.config.channel.clone().zip(m.channel_registration).map(
+                |(c, registration)| Channel {
+                    bridge: c.bridge,
+                    registration,
+                    account: c.account,
+                    scope: c.scope,
+                    to: c.to,
+                },
+            ),
+            request,
+            deadline,
+        });
     let view = job::Snapshot {
         session,
-        workstream: evidence.workstream,
+        workstream: evidence.workstream.clone(),
         current,
-        settings: evidence.settings,
+        settings: evidence.settings.clone(),
         search,
     };
     claim.matches(&view).then_some(view)

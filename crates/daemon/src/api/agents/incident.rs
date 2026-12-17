@@ -158,6 +158,7 @@ fn checked(
         // Removal depends only on V38's revision and exact mapping id. The
         // old config may have become private or its registrations retired.
         let after = s.apply_incident_settings(p, now())?;
+        registry.links().changes().recheck_reads();
         p.check_result(&after)
             .map_err(|_| CallError::Refused(internal()))?;
         after

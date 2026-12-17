@@ -152,7 +152,7 @@ pub struct Changes {
     pub(crate) reviews: Notify,
     pub(crate) fixes: Notify,
     pub(crate) ready_fixes: Notify,
-    fix_guards: std::sync::OnceLock<tokio::sync::watch::Sender<()>>,
+    read_guards: std::sync::OnceLock<tokio::sync::watch::Sender<()>>,
     pub(crate) commitments: Notify,
     pub(crate) ready_reviews: Notify,
     pub(crate) incidents: Notify,
@@ -176,7 +176,7 @@ impl Changes {
         if !receipt.ids.is_empty() {
             self.reviews.notify_one();
             self.fixes.notify_one();
-            self.recheck_fixes();
+            self.recheck_reads();
         }
         if let Some(tx) = self.answers.get() {
             for a in receipt.answers {
@@ -187,14 +187,14 @@ impl Changes {
 
     // All outstanding fixed reads can lose authority, even those still
     // waiting for publication or capacity on the other bridge.
-    pub(crate) fn fix_guards(&self) -> tokio::sync::watch::Receiver<()> {
-        self.fix_guards
+    pub(crate) fn read_guards(&self) -> tokio::sync::watch::Receiver<()> {
+        self.read_guards
             .get_or_init(|| tokio::sync::watch::Sender::new(()))
             .subscribe()
     }
 
-    pub(crate) fn recheck_fixes(&self) {
-        if let Some(tx) = self.fix_guards.get() {
+    pub(crate) fn recheck_reads(&self) {
+        if let Some(tx) = self.read_guards.get() {
             tx.send_replace(());
         }
     }
@@ -215,6 +215,7 @@ impl Changes {
 
     /// The bridge's coverage changed: a report stored, or the scopes a hello declares.
     pub fn coverage(&self, id: &BridgeId) {
+        self.recheck_reads();
         self.dirty().coverage.insert(id.clone());
         self.wake.notify_one();
     }
@@ -276,7 +277,7 @@ impl Changes {
 
     /// A workstream changed.
     pub fn workstreams(&self) {
-        self.recheck_fixes();
+        self.recheck_reads();
         self.dirty().workstreams = true;
         self.wake.notify_one();
     }

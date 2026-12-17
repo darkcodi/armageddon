@@ -159,7 +159,7 @@ pub(super) fn owner(e: &IncidentEvidence) -> job::Claim {
 fn view(c: &job::Claim, e: IncidentEvidence) -> Option<job::Snapshot> {
     snapshot(
         c,
-        e,
+        &e,
         t(25),
         SESSION.try_into().unwrap(),
         REQUEST.try_into().unwrap(),
@@ -350,7 +350,7 @@ fn changed_bindings_cannot_be_normalized_into_the_supplied_claim() {
     assert!(
         snapshot(
             &original,
-            e,
+            &e,
             t(25),
             "ses_00000000000000000000000002".try_into().unwrap(),
             REQUEST.try_into().unwrap(),
@@ -369,7 +369,7 @@ fn expired_or_malformed_evidence_never_becomes_an_unconfigured_observation() {
         assert!(
             snapshot(
                 &original,
-                evidence(&s, &k),
+                &evidence(&s, &k),
                 t(at),
                 SESSION.try_into().unwrap(),
                 REQUEST.try_into().unwrap(),
@@ -464,7 +464,7 @@ fn fresh_evidence_advances_time_without_bridging_a_failed_scan() {
     assert_eq!(e.coverage_from, t(18));
     let v = snapshot(
         &c,
-        e,
+        &e,
         at,
         SESSION.try_into().unwrap(),
         REQUEST.try_into().unwrap(),

@@ -130,7 +130,7 @@ pub(super) async fn call(
                 if !saved.investigator_ask.is_empty() {
                     executor.rearm();
                 }
-                links.changes().recheck_fixes();
+                links.changes().recheck_reads();
                 if let Some(running) = running
                     && running.publish(&saved, limits)
                 {

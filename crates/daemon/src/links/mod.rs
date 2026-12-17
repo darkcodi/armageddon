@@ -33,6 +33,7 @@ mod fixed;
 pub(crate) mod fixes;
 mod health;
 mod heard;
+pub(crate) mod incident_search;
 pub(crate) mod incidents;
 mod requests;
 pub(crate) mod reviews;

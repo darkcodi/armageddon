@@ -120,7 +120,7 @@ async fn revoked(links: &Links, owner: Owner, request: &RequestId) {
     if let Owner::Review(_) = owner {
         return std::future::pending().await;
     }
-    let mut guards = links.changes().fix_guards();
+    let mut guards = links.changes().read_guards();
     let mut publication = links.review_publication();
     while current(links, owner, request).await {
         tokio::select! {

@@ -1,5 +1,6 @@
 //! The single-writer boundary for automatic investigations. V40 owns a
-//! session, a zero-cost run and at most one permission. No search transport.
+//! session, a zero-cost run and at most one permission. V41 binds the search transport.
+mod transport;
 use super::super::{CoreStore, new_ask, saved};
 use super::{job, record};
 use crate::{
@@ -39,6 +40,8 @@ pub(in crate::agents::store) struct Writer {
 #[derive(Clone)]
 pub(super) enum Access {
     Live(Arc<Registry>),
+    #[cfg(test)]
+    Scripted(Arc<crate::links::Links>),
     #[cfg(test)]
     Fixture(
         Arc<dyn Fn(&BridgeId) -> bool + Send + Sync>,
@@ -87,6 +90,11 @@ impl Access {
                     }),
                 })
             }
+            #[cfg(test)]
+            Self::Scripted(links) => Ok(Guard {
+                published: Box::new(|id| links.sender_published(id)),
+                secret: Box::new(|_| false),
+            }),
             #[cfg(test)]
             Self::Fixture(check, secret) => Ok(Guard {
                 published: Box::new(|id| check(id)),
@@ -311,17 +319,17 @@ impl job::IncidentStore for Writer {
             changes.session(&started.saved.asks);
             // A lost or inconsistent reply after commit must be recovered as
             // an open run, never reported to the host as an unstarted claim.
-            let view = super::snapshot(c, started.evidence, now, r.id, request, deadline)
+            let view = super::snapshot(c, &started.evidence, now, r.id, request, deadline)
                 .ok_or_else(invalid)?;
             Ok(Some(view))
         })
     }
 
-    fn reserve(&self, _: job::Reservation) -> job::Write<'_, Option<job::Dispatch>> {
-        Box::pin(async { Err(unavailable()) })
+    fn reserve(&self, reservation: job::Reservation) -> job::Write<'_, Option<job::Dispatch>> {
+        self.reserve_search(reservation)
     }
-    fn resolve<'a>(&'a self, _: &'a job::Dispatch) -> job::Write<'a, bool> {
-        Box::pin(async { Err(unavailable()) })
+    fn resolve<'a>(&'a self, dispatch: &'a job::Dispatch) -> job::Write<'a, bool> {
+        Box::pin(self.resolve_search(dispatch))
     }
     fn pending(
         &self,

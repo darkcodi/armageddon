@@ -297,6 +297,10 @@ impl Store {
         cx.try_global::<StoreHandle>().map(|h| h.0.clone())
     }
 
+    pub(crate) fn sessions_mut(&mut self) -> &mut crate::agents::data::Sessions {
+        &mut self.client.sessions
+    }
+
     pub fn client(&self) -> &Client {
         &self.client
     }

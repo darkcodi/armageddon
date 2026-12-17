@@ -176,6 +176,7 @@ pub struct Client {
     tried: bool,
     watched: HashMap<Topic, Watch>,
     data: Data,
+    pub(crate) sessions: crate::agents::data::Sessions,
     /// When the data was last true: `None` while live, or when nothing is known.
     known_at: Option<Timestamp>,
     /// Whether any data is known at all, live or cached.
@@ -233,6 +234,7 @@ impl Client {
             tried: false,
             watched,
             data: Data::default(),
+            sessions: Default::default(),
             known_at: None,
             known: false,
             generation: 0,
@@ -480,6 +482,17 @@ impl Client {
         }
         self.watched.remove(topic);
         self.refused.remove(topic);
+        match topic {
+            Topic::Agents => self.sessions.list_snapshot(None),
+            Topic::Agent(_) => self.sessions.session_snapshot(None),
+            _ => {}
+        }
+        // A quick return to the same page must not accept the old watch's answer.
+        for pending in self.pending.values_mut() {
+            if matches!(pending, Pending::Subscribe(t) if t == topic) {
+                *pending = Pending::Quiet;
+            }
+        }
         if let Topic::BridgeLog(id) = topic {
             self.data.logs.remove(id);
             self.generation += 1;
@@ -646,6 +659,11 @@ impl Client {
             }
         };
         match snapshot {
+            Snapshot::Agents(list) => self.sessions.list_snapshot(Some(*list)),
+            Snapshot::Agent(id, session) if id == session.head.id => {
+                self.sessions.session_snapshot(Some(*session))
+            }
+            Snapshot::Agent(..) => return,
             Snapshot::Bridges(bridges) => self.data.bridges = bridges,
             Snapshot::Coverage(scopes) => self.data.coverage = scopes,
             Snapshot::BridgeLog(id, page) => {
@@ -656,12 +674,7 @@ impl Client {
                 self.data.inbox = Some(InboxState::snapshot(*inbox, self.data.inbox.as_ref()));
             }
             Snapshot::Workstreams(list) => self.data.workstreams = Some(list),
-            // M4's other topics, M6's and M5's: the app doesn't watch them yet.
-            Snapshot::Activity(_)
-            | Snapshot::Notifications(_)
-            | Snapshot::Agents(_)
-            | Snapshot::Agent(..)
-            | Snapshot::Briefings(_) => {}
+            Snapshot::Activity(_) | Snapshot::Notifications(_) | Snapshot::Briefings(_) => {}
         }
         if let Some(watch) = self.watched.get_mut(&topic) {
             watch.seq = Some(subscribed.seq);
@@ -695,13 +708,15 @@ impl Client {
             return self.resubscribe(&push.topic);
         };
         watch.seq = Some(push.seq);
-        apply(&mut self.data, data);
+        if apply(&mut self.data, &mut self.sessions, data) {
+            self.resubscribe(&push.topic);
+        }
         self.generation += 1;
     }
 }
 
-/// One change, applied to what is known.
-fn apply(data: &mut Data, change: PushData) {
+/// One change, applied to what is known. True if we need a fresh snapshot.
+fn apply(data: &mut Data, sessions: &mut crate::agents::data::Sessions, change: PushData) -> bool {
     match change {
         PushData::Bridges(BridgesChange::Changed { bridge }) => {
             match data.bridges.iter_mut().find(|b| b.id == bridge.id) {
@@ -738,6 +753,9 @@ fn apply(data: &mut Data, change: PushData) {
             }
         }
         PushData::Inbox(change) => {
+            if let armageddon_proto::local_api::inbox::InboxChange::AskRemoved { ask } = &change {
+                sessions.end_ask(&ask.session, &ask.id);
+            }
             if let Some(inbox) = &mut data.inbox {
                 inbox.apply(change);
             }
@@ -757,13 +775,11 @@ fn apply(data: &mut Data, change: PushData) {
                 }
             }
         }
-        // M4's other topics, M6's and M5's: the app doesn't watch them yet.
-        PushData::Activity(_)
-        | PushData::Notifications(_)
-        | PushData::Agents(_)
-        | PushData::Agent(..)
-        | PushData::Briefings(_) => {}
+        PushData::Agents(change) => return sessions.change(change),
+        PushData::Agent(id, change) => sessions.push(&id, change),
+        PushData::Activity(_) | PushData::Notifications(_) | PushData::Briefings(_) => {}
     }
+    false
 }
 
 /// The answer to a call, as its method's type.

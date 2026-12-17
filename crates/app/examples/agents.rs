@@ -1,0 +1,96 @@
+//! Agents frame harness. Run on a private screen. G A shows the list, the
+//! investigator opens the permission and the coder opens the question.
+//! Use `--question` for the question frame's later clock.
+#![allow(clippy::unwrap_used)]
+#[path = "../src/agents/fixtures.rs"]
+mod fixtures;
+
+use armageddon::{
+    api::{
+        fake::FakeDaemon,
+        store::{Config, Store, StoreHandle},
+    },
+    assets, chrome,
+    clock::Clock,
+    keys, motion,
+    shell::Shell,
+    theme,
+};
+use armageddon_proto::local_api::wire::Response;
+use gpui::{AppContext as _, Focusable as _};
+use gpui_component::Root;
+use serde_json::json;
+
+fn main() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+    let (coder, ask) = fixtures::coder();
+    let agent = fixtures::investigator();
+    let earlier = fixtures::read("topics/agents.json")["response"]["result"]["snapshot"].take();
+    let other = earlier["current"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(earlier["earlier"].as_array().unwrap())
+        .cloned()
+        .collect::<Vec<_>>();
+    let session = move |id: &str| {
+        if id == agent.head.id.as_str() {
+            return json!(agent);
+        }
+        if id == coder.head.id.as_str() {
+            return json!(coder);
+        }
+        json!({"head":other.iter().find(|s|s["id"]==id)})
+    };
+    let get = session.clone();
+    fake.handle("agents.get", move |r| {
+        Some((
+            Response::ok(r.id, &get(r.params["session"].as_str()?)).ok()?,
+            vec![],
+        ))
+    });
+    fake.handle("subscribe", move |r| {
+        let topic = r.params["topic"].as_str()?;
+        let id = topic.strip_prefix("agent:")?;
+        Some((
+            Response::ok(r.id, &json!({"topic":topic,"seq":1,"snapshot":session(id)})).ok()?,
+            vec![],
+        ))
+    });
+    fake.answer_with("agents.waiting", Response::ok(0, &ask).unwrap());
+    let config = Config {
+        socket: Ok(fake.path().to_owned()),
+        cache: None,
+        backoff: vec![std::time::Duration::from_secs(1)],
+        start_patience: std::time::Duration::from_secs(10),
+        binary: None,
+        starter: std::sync::Arc::new(|| Err(std::io::Error::other("fixture"))),
+    };
+    gpui_platform::application()
+        .with_assets(assets::Assets)
+        .run(move |cx| {
+            gpui_component::init(cx);
+            assets::load_fonts(cx).unwrap();
+            theme::init(cx).unwrap();
+            keys::bind(cx);
+            motion::follow(cx);
+            let at = if std::env::args().any(|a| a == "--question") {
+                "2026-12-15T11:26:30Z"
+            } else {
+                "2026-12-15T11:24:00Z"
+            };
+            cx.set_global(Clock::Fixed(at.parse().unwrap()));
+            let store = cx.new(|cx| Store::live(config, cx));
+            cx.set_global(StoreHandle(store));
+            let options = chrome::options("Armageddon", 1440., 900., (1024., 680.), cx);
+            cx.open_window(options, |window, cx| {
+                let shell = cx.new(|cx| Shell::new(Default::default(), cx));
+                window.focus(&shell.focus_handle(cx), cx);
+                shell.update(cx, |s, cx| s.watch_focus(window, cx));
+                cx.new(|cx| Root::new(shell, window, cx))
+            })
+            .detach();
+            cx.activate(true);
+        });
+}

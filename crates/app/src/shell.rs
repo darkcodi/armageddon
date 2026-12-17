@@ -72,6 +72,7 @@ pub struct Shell {
     revealed: Option<usize>,
     /// The Inbox: its list and its card, in the content.
     inbox: Entity<InboxView>,
+    agents: Option<Entity<crate::agents::Agents>>,
     _focus_lost: Option<Subscription>,
 }
 
@@ -101,6 +102,7 @@ impl Shell {
             scroll: ScrollHandle::new(),
             revealed: None,
             inbox: cx.new(InboxView::new),
+            agents: None,
             _focus_lost: None,
         };
         shell.row_focus = shell.rows().iter().map(|_| cx.focus_handle()).collect();
@@ -212,6 +214,7 @@ impl Shell {
 
     fn go(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
         self.place = place;
+        self.agents = (place == Place::Agents).then(|| cx.new(crate::agents::Agents::new));
         self.inbox
             .update(cx, |inbox, cx| inbox.set_shown(place == Place::Inbox, cx));
         self.overlay_open = false;
@@ -308,6 +311,12 @@ impl Shell {
             self.overlay_open = false;
             self.focus.focus(window, cx);
             cx.notify();
+        } else if self
+            .agents
+            .as_ref()
+            .is_some_and(|a| a.update(cx, |a, cx| a.back(cx)))
+        {
+            self.focus.focus(window, cx);
         } else {
             cx.propagate();
         }
@@ -413,7 +422,8 @@ impl Shell {
         let theme = cx.theme();
         let states = States::current(cx);
         let muted = theme.muted_foreground;
-        let selected = matches!(row, Row::Place(p) if p == self.place);
+        let selected = matches!(row, Row::Place(p) if p == self.place)
+            || matches!(row, Row::Place(Place::Workstream(i)) if self.agents.as_ref().and_then(|a| a.read(cx).workstream(cx)) == Some(self.snapshot.workstreams[i].id.as_str()));
         let focus = self.row_focus[ix]
             .clone()
             .tab_index(ix as isize)
@@ -555,6 +565,7 @@ impl Render for Shell {
             .h_full()
             .bg(cx.theme().background)
             .when(self.place == Place::Inbox, |s| s.child(self.inbox.clone()))
+            .children(self.agents.clone())
             .child(
                 div()
                     .absolute()

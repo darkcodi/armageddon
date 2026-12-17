@@ -1,0 +1,683 @@
+use super::{
+    ask::AskBar,
+    error, ready, state, transcript,
+    words::{self, Tone},
+};
+use crate::{
+    api::store::Store,
+    theme::States,
+    ui::{self, ButtonHeight, ButtonKind, ButtonState, FieldLook, text},
+};
+use armageddon_proto::local_api::{
+    AskId, Call, Capability, SessionId, Topic,
+    agents::{
+        AgentSession, GetAgent, RetryAgent, SessionState, StopAgent,
+        asks::{AskRow, GetWaitingAsk},
+        transcript::{EntryWhat, GetTranscript, SendMessage},
+    },
+};
+use gpui::{
+    AnyElement, App, Context, Entity, EventEmitter, FollowMode, IntoElement, ListAlignment,
+    ListState, Render, Window, div, list, prelude::*, px,
+};
+use gpui_component::{
+    ActiveTheme as _, h_flex,
+    input::{InputEvent, InputState},
+    v_flex,
+};
+
+pub struct Later;
+impl EventEmitter<Later> for Session {}
+
+struct Waiting {
+    id: AskId,
+    epoch: u64,
+    bar: Option<Entity<AskBar>>,
+    problem: Option<String>,
+}
+
+pub struct Session {
+    id: SessionId,
+    list: ListState,
+    numbers: Vec<u64>,
+    waiting: Option<Waiting>,
+    menu: bool,
+    error: Option<String>,
+    paging: bool,
+    busy: bool,
+    message: Entity<InputState>,
+}
+
+fn ask_id(s: &AgentSession) -> Option<&AskId> {
+    match &s.head.state {
+        SessionState::NeedsYou { ask } => Some(&ask.id),
+        _ => None,
+    }
+}
+
+pub fn matches_wait(row: &AskRow, id: &SessionId, ask: &AskId) -> bool {
+    &row.id == ask && &row.session == id && row.needs_you && row.state.needs_you()
+}
+
+fn get<'a>(id: &SessionId, cx: &'a App) -> Option<&'a AgentSession> {
+    Store::global(cx)?
+        .read(cx)
+        .client()
+        .sessions
+        .open
+        .as_ref()
+        .filter(|s| s.head.id == *id)
+}
+
+pub fn current(row: &AskRow, cx: &App) -> bool {
+    Store::global(cx).is_some_and(|s| s.read(cx).client().sessions.waiting(&row.session, &row.id))
+        && ready(&row.session, Capability::Decide, cx)
+}
+
+impl Session {
+    pub fn new(id: SessionId, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let message = cx.new(|cx| InputState::new(window, cx).placeholder("Message"));
+        cx.subscribe_in(&message, window, |this, _, event: &InputEvent, w, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.send(w, cx);
+            }
+        })
+        .detach();
+        let list = ListState::new(0, ListAlignment::Top, px(300.));
+        list.set_follow_mode(FollowMode::Tail);
+        let weak = cx.weak_entity();
+        // The event's visible range precedes the wheel movement. Read the
+        // resulting offset after GPUI has released its borrow of the list.
+        list.set_scroll_handler(move |_, _, cx| {
+            let weak = weak.clone();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |s, cx| {
+                    if s.list.logical_scroll_top().item_ix == 0 {
+                        s.older(cx);
+                    }
+                });
+            });
+        });
+        if let Some(store) = Store::global(cx) {
+            cx.observe(&store, |s, _, cx| s.sync(cx)).detach();
+            cx.on_release(|s, cx| {
+                if let Some(store) = Store::global(cx) {
+                    store.update(cx, |store, cx| {
+                        store.unwatch(&Topic::Agent(s.id.clone()), cx)
+                    });
+                }
+            })
+            .detach();
+            let answer = store.update(cx, |s, _| {
+                s.call(&GetAgent {
+                    session: id.clone(),
+                })
+            });
+            cx.spawn(async move |this, cx| {
+                let got = answer.await;
+                let _ = this.update(cx, |this, cx| {
+                    store.update(cx, |s, cx| {
+                        match got {
+                            Ok(page) if page.head.id == this.id => {
+                                s.sessions_mut().session_snapshot(Some(page))
+                            }
+                            Ok(_) => this.error = Some("Couldn't read this session".into()),
+                            Err(e) => this.error = Some(error(&e)),
+                        }
+                        s.watch(Topic::Agent(this.id.clone()), cx);
+                    });
+                    this.sync(cx);
+                });
+            })
+            .detach();
+        }
+        Self {
+            id,
+            list,
+            numbers: vec![],
+            waiting: None,
+            menu: false,
+            error: None,
+            paging: false,
+            busy: false,
+            message,
+        }
+    }
+
+    pub fn workstream<'a>(&self, cx: &'a App) -> Option<&'a str> {
+        Some(get(&self.id, cx)?.head.workstream.as_ref()?.id.as_str())
+    }
+
+    pub fn dismiss(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.menu {
+            self.menu = false;
+            cx.notify();
+            return true;
+        }
+        self.waiting
+            .as_ref()
+            .and_then(|w| w.bar.as_ref())
+            .is_some_and(|bar| bar.update(cx, |b, cx| b.dismiss(cx)))
+    }
+
+    fn sync(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        let Some(session) = get(&self.id, cx) else {
+            self.waiting = None;
+            return;
+        };
+        if self.list.item_count() == 0 {
+            self.error = None;
+        }
+        let numbers: Vec<_> = session.entries.iter().map(|e| e.n).collect();
+        let before = self.list.logical_scroll_top();
+        let anchor = self.numbers.get(before.item_ix);
+        let tail = self.list.is_following_tail() || self.list.item_count() == 0;
+        if self.numbers != numbers || self.list.item_count() == 0 {
+            self.list.reset(numbers.len() + 1);
+            if tail {
+                self.list.scroll_to_end();
+            } else if let Some(n) = anchor
+                && let Ok(i) = numbers.binary_search(n)
+            {
+                self.list.scroll_to(gpui::ListOffset {
+                    item_ix: i,
+                    ..before
+                });
+            }
+            self.numbers = numbers;
+        } else {
+            self.list.remeasure();
+        }
+        self.sync_ask(cx);
+    }
+
+    fn bar(row: AskRow, cx: &mut Context<Self>) -> Entity<AskBar> {
+        let bar = cx.new(|_| AskBar::new(row));
+        cx.subscribe(&bar, |_, _, _: &Later, cx| cx.emit(Later))
+            .detach();
+        bar
+    }
+
+    /// The host records only *ended* asks in history. The head is a cut summary.
+    /// Use a whole Inbox row or read the waiting ask even past the Inbox bound.
+    fn sync_ask(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = Store::global(cx) else {
+            return;
+        };
+        let s = store.read(cx);
+        let client = s.client();
+        let Some(session) = get(&self.id, cx) else {
+            return;
+        };
+        let Some(id) = ask_id(session).cloned() else {
+            self.waiting = None;
+            return;
+        };
+        let epoch = client.sessions.session_epoch;
+        if self
+            .waiting
+            .as_ref()
+            .is_some_and(|w| w.id != id || w.epoch != epoch)
+        {
+            self.waiting = None;
+        }
+        if !client.sessions.waiting(&self.id, &id) {
+            self.waiting = None;
+            return;
+        }
+        if !client.has_snapshot(&Topic::Agent(self.id.clone())) {
+            return;
+        }
+        let row = s
+            .inbox()
+            .filter(|_| client.has_snapshot(&Topic::Inbox))
+            .and_then(|i| i.asks.iter().find(|a| matches_wait(a, &self.id, &id)));
+        if let Some(wait) = &self.waiting
+            && (wait.bar.is_some() || row.is_none())
+        {
+            return;
+        }
+        let row = row.cloned();
+        self.waiting = Some(Waiting {
+            id: id.clone(),
+            epoch,
+            bar: row.map(|a| Self::bar(a, cx)),
+            problem: None,
+        });
+        if self.waiting.as_ref().is_some_and(|w| w.bar.is_some()) {
+            return;
+        }
+        let answer = store.update(cx, |s, _| {
+            s.call(&GetWaitingAsk {
+                session: self.id.clone(),
+                ask: id.clone(),
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let got = answer.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(wait) = &mut this.waiting else {
+                    return;
+                };
+                if wait.id != id
+                    || wait.epoch != epoch
+                    || wait.bar.is_some()
+                    || !store.read(cx).client().sessions.waiting(&this.id, &id)
+                    || store.read(cx).client().sessions.session_epoch != epoch
+                {
+                    return;
+                }
+                match got {
+                    Ok(row) if matches_wait(&row, &this.id, &id) => {
+                        wait.bar = Some(Self::bar(row, cx))
+                    }
+                    Ok(_) => wait.problem = Some("Couldn't verify the request".into()),
+                    Err(e) => wait.problem = Some(error(&e)),
+                }
+                this.list.remeasure();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn older(&mut self, cx: &mut Context<Self>) {
+        if self.paging || !ready(&self.id, Capability::Read, cx) {
+            return;
+        }
+        let Some(before) = get(&self.id, cx).and_then(|s| s.next.clone()) else {
+            return;
+        };
+        let Some(store) = Store::global(cx) else {
+            return;
+        };
+        let epoch = store.read(cx).client().sessions.session_epoch;
+        self.paging = true;
+        self.error = None;
+        let result = store.update(cx, |s, _| {
+            s.call(&GetTranscript {
+                session: self.id.clone(),
+                before: Some(before),
+                limit: Some(50),
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let result = result.await;
+            let _ = this.update(cx, |this, cx| {
+                this.paging = false;
+                if store.read(cx).client().sessions.session_epoch == epoch {
+                    match result {
+                        Ok(page) => store.update(cx, |s, _| s.sessions_mut().older(page)),
+                        Err(e) => this.error = Some(error(&e)),
+                    }
+                }
+                this.sync(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn action<C: Call + 'static>(&mut self, call: C, cx: &mut Context<Self>) {
+        if self.busy || !ready(&self.id, C::METHOD.capability(), cx) {
+            return;
+        }
+        let Some(store) = Store::global(cx) else {
+            return;
+        };
+        self.menu = false;
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        let result = store.update(cx, |s, _| s.call(&call));
+        cx.spawn(async move |this, cx| {
+            let result = result.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                this.error = result.err().map(|e| error(&e));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn can_message(&self, cx: &App) -> bool {
+        ready(&self.id, Capability::Decide, cx)
+            && get(&self.id, cx).is_some_and(|s| {
+                !matches!(
+                    s.head.state,
+                    SessionState::NeedsYou { .. }
+                        | SessionState::Live { .. }
+                        | SessionState::Queued { .. }
+                )
+            })
+    }
+
+    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || !self.can_message(cx) {
+            return;
+        }
+        let text = self.message.read(cx).value().to_string();
+        let call = SendMessage {
+            session: self.id.clone(),
+            text,
+        };
+        if call.check().is_err() {
+            self.error = Some("Enter a message of 1 to 20,000 characters".into());
+            cx.notify();
+            return;
+        }
+        let Some(store) = Store::global(cx) else {
+            return;
+        };
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        let result = store.update(cx, |s, _| s.call(&call));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = result.await;
+            let _ = this.update_in(cx, |this, w, cx| {
+                this.busy = false;
+                match result {
+                    Ok(_) => this.message.update(cx, |m, cx| m.set_value("", w, cx)),
+                    Err(e) => this.error = Some(error(&e)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn footer(&self, w: &Window, cx: &Context<Self>) -> AnyElement {
+        let mut footer = v_flex().w_full().pt(px(32.)).pb(px(48.));
+        if get(&self.id, cx).and_then(ask_id).is_some() {
+            if let Some(bar) = self.waiting.as_ref().and_then(|a| a.bar.as_ref()) {
+                return footer.child(bar.clone()).into_any_element();
+            }
+            if let Some(problem) = self.waiting.as_ref().and_then(|a| a.problem.as_ref()) {
+                footer = footer.child(ui::field_problem(problem.clone(), cx)).child(
+                    ui::button(
+                        "ask-reload",
+                        "Try again",
+                        ButtonKind::Secondary,
+                        ButtonHeight::Regular,
+                        ButtonState::Ready,
+                        cx,
+                    )
+                    .debug_selector(|| "ask-reload".into())
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.waiting = None;
+                        s.sync(cx)
+                    })),
+                );
+            } else {
+                footer = footer.child(text(
+                    13.,
+                    400,
+                    cx.theme().muted_foreground,
+                    "Loading the request…",
+                ));
+            }
+        } else {
+            let can = self.can_message(cx);
+            footer = footer.child(
+                h_flex()
+                    .w_full()
+                    .gap(px(8.))
+                    .debug_selector(|| "agent-message".into())
+                    .child(
+                        ui::text_field(
+                            &self.message,
+                            false,
+                            FieldLook {
+                                disabled: self.busy || !can,
+                                ..Default::default()
+                            },
+                            None,
+                            None,
+                            w,
+                            cx,
+                        )
+                        .flex_1(),
+                    )
+                    .child(
+                        ui::button(
+                            "agent-send",
+                            "Send",
+                            ButtonKind::Primary,
+                            ButtonHeight::Regular,
+                            state(self.busy, can),
+                            cx,
+                        )
+                        .debug_selector(|| "agent-send".into())
+                        .on_click(cx.listener(|s, _, w, cx| s.send(w, cx))),
+                    ),
+            );
+        }
+        footer.into_any_element()
+    }
+
+    fn head(&self, page: &AgentSession, cx: &Context<Self>) -> AnyElement {
+        let head = &page.head;
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let status = words::status(&head.state);
+        let retry = matches!(head.state, SessionState::Failed { retry: true, .. });
+        let stop = !head.state.ended() && !matches!(head.state, SessionState::Live { .. });
+        let title = v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(px(4.))
+            .child(text(22., 600, theme.foreground, words::role(head.role)))
+            .child(
+                h_flex()
+                    .gap(px(6.))
+                    .w_full()
+                    .min_w_0()
+                    .when_some(head.workstream.as_ref(), |l, ws| {
+                        l.child(
+                            crate::inbox::look::cut(
+                                13.,
+                                400,
+                                theme.foreground,
+                                words::visible(&ws.title),
+                            )
+                            .max_w_full(),
+                        )
+                        .child(text(13., 400, muted, "·"))
+                    })
+                    .child(
+                        crate::inbox::look::cut(13., 400, muted, words::model(head.model.as_str()))
+                            .max_w_full(),
+                    )
+                    .child(text(13., 400, muted, "·"))
+                    .when(status.tone == Tone::Needs, |l| {
+                        l.child(ui::dot(States::current(cx).needs_you.solid.0))
+                    })
+                    .child(
+                        text(13., 400, super::list::color(status.tone, cx), status.word)
+                            .flex_none(),
+                    ),
+            );
+        let controls = h_flex()
+            .gap(px(8.))
+            .when(page.next.is_some(), |v| {
+                v.child(
+                    ui::button(
+                        "older-entries",
+                        "Earlier entries",
+                        ButtonKind::Link,
+                        ButtonHeight::Regular,
+                        state(self.paging, ready(&self.id, Capability::Read, cx)),
+                        cx,
+                    )
+                    .debug_selector(|| "older-entries".into())
+                    .on_click(cx.listener(|s, _, _, cx| s.older(cx))),
+                )
+            })
+            .child(
+                h_flex()
+                    .h(px(28.))
+                    .px(px(12.))
+                    .gap(px(6.))
+                    .rounded(px(8.))
+                    .bg(theme.secondary)
+                    .child(ui::icon("square-terminal", 16, theme.foreground))
+                    .child(text(13., 500, theme.foreground, "Open live")),
+            )
+            .child(
+                ui::button(
+                    "session-menu",
+                    "…",
+                    ButtonKind::Plain,
+                    ButtonHeight::Regular,
+                    state(false, retry || stop),
+                    cx,
+                )
+                .debug_selector(|| "session-menu".into())
+                .on_click(cx.listener(|s, _, _, cx| {
+                    s.menu = !s.menu;
+                    s.list.remeasure();
+                    cx.notify();
+                })),
+            );
+        v_flex()
+            .w_full()
+            .flex_none()
+            .pt(px(40.))
+            .pb(px(32.))
+            .child(
+                h_flex()
+                    .items_start()
+                    .w_full()
+                    .gap(px(8.))
+                    .child(title)
+                    .child(controls),
+            )
+            .when(self.menu, |v| {
+                v.child(
+                    h_flex()
+                        .justify_end()
+                        .w_full()
+                        .when(stop, |h| {
+                            h.child(
+                                ui::button(
+                                    "agent-stop",
+                                    "Stop",
+                                    ButtonKind::PlainDanger,
+                                    ButtonHeight::Regular,
+                                    state(self.busy, ready(&self.id, Capability::Operate, cx)),
+                                    cx,
+                                )
+                                .debug_selector(|| "agent-stop".into())
+                                .on_click(cx.listener(
+                                    |s, _, _, cx| {
+                                        s.action(
+                                            StopAgent {
+                                                session: s.id.clone(),
+                                            },
+                                            cx,
+                                        )
+                                    },
+                                )),
+                            )
+                        })
+                        .when(retry, |h| {
+                            h.child(
+                                ui::button(
+                                    "agent-retry",
+                                    "Retry",
+                                    ButtonKind::Secondary,
+                                    ButtonHeight::Regular,
+                                    state(self.busy, ready(&self.id, Capability::Decide, cx)),
+                                    cx,
+                                )
+                                .debug_selector(|| "agent-retry".into())
+                                .on_click(cx.listener(
+                                    |s, _, _, cx| {
+                                        s.action(
+                                            RetryAgent {
+                                                session: s.id.clone(),
+                                            },
+                                            cx,
+                                        )
+                                    },
+                                )),
+                            )
+                        }),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn item(&self, i: usize, w: &Window, cx: &Context<Self>) -> AnyElement {
+        let Some(page) = get(&self.id, cx) else {
+            return div().into_any_element();
+        };
+        if i >= page.entries.len() {
+            return self.footer(w, cx);
+        }
+        let e = &page.entries[i];
+        let prev = i.checked_sub(1).and_then(|n| page.entries.get(n));
+        if matches!(&e.what, EntryWhat::Ask { ask } if ask.state.needs_you()) {
+            return div().into_any_element();
+        }
+        let body = transcript::entry(e, prev, cx);
+        if i == 0 && page.next.is_none() && e.n > 1 {
+            v_flex()
+                .child(text(
+                    12.,
+                    400,
+                    cx.theme().muted_foreground,
+                    "Earlier entries are no longer kept",
+                ))
+                .child(body)
+                .into_any_element()
+        } else {
+            body
+        }
+    }
+}
+
+impl Render for Session {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let weak = cx.weak_entity();
+        let mut column = v_flex().size_full().max_w(px(680.));
+        let problem = Store::global(cx).and_then(|s| {
+            s.read(cx)
+                .client()
+                .refused(&Topic::Agent(self.id.clone()))
+                .map(|e| crate::api::words::code(&e.code))
+        });
+        if let Some(issue) = problem.or(self.error.as_deref()) {
+            column = column.child(ui::field_problem(issue.to_owned(), cx));
+        }
+        if let Some(page) = get(&self.id, cx) {
+            column = column.child(self.head(page, cx)).child(
+                list(self.list.clone(), move |i, w, cx| {
+                    weak.update(cx, |s, cx| s.item(i, w, cx))
+                        .unwrap_or_else(|_| div().into_any_element())
+                })
+                .w_full()
+                .min_h_0()
+                .flex_1(),
+            );
+        } else if problem.is_none() && self.error.is_none() {
+            column = column.child(text(
+                13.,
+                400,
+                cx.theme().muted_foreground,
+                if self.list.item_count() == 0 {
+                    "Loading session…"
+                } else {
+                    "This session is no longer available"
+                },
+            ));
+        }
+        h_flex()
+            .size_full()
+            .justify_center()
+            .px(px(32.))
+            .child(column)
+    }
+}

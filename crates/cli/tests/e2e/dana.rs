@@ -1,5 +1,5 @@
-//! Dana's fresh mention from fixtures/scenarios/slack.toml. Only the model
-//! differs between the ordinary scripted test and the explicit live check.
+//! Dana's fresh mention from fixtures/scenarios/slack.toml. Both paths stop
+//! with a pending draft. Only the scripted test continues through approval.
 
 use std::ffi::OsString;
 use std::fs;
@@ -10,15 +10,19 @@ use std::time::Duration;
 use armageddon_agents::claude::{ClaudeInference, ClaudeRuntime};
 use armageddon_agents::governor::{GovernedInference, GovernedRuntime};
 use armageddon_agents::probe::{self, ProbeConfig};
+use armageddon_proto::local_api::proposals::Proposal;
 use armageddond::agents::{Config, Drivers, test_launcher};
 use armageddond::timer::SystemTimer;
 use serde_json::{Value, json};
 
-use crate::harness::{E2e, Played, armctl};
+use crate::harness::{Api, E2e, Played, armctl};
+use crate::m4::{get, key_of};
+use crate::relay::Relay;
 
 const MESSAGE: &str = "slack:msg:C0123:1734259200.000100";
 const THREAD: &str = "slack:msg:C0123:1734259000.000050";
 const TEXT: &str = "@zzz can you look at PAY-42 before the release?";
+const RECEIPT: &str = "slack:msg:C0123:1734260714.000300";
 
 type Env = Vec<(OsString, OsString)>;
 
@@ -64,7 +68,11 @@ async fn dana_scripted() {
     });
     fs::write(script, script_json.to_string()).unwrap();
     let program = PathBuf::from(env!("CARGO_BIN_EXE_armctl-fake-claude"));
-    let reply = check(&mut e, program, env, Duration::from_secs(45)).await;
+    let mut bridge = Played::start();
+    let port = reqwest::Url::parse(&bridge.url).unwrap().port().unwrap();
+    let calls = Relay::start(port);
+    bridge.url = format!("http://127.0.0.1:{}", calls.port);
+    let reply = check(&mut e, &bridge, program, env, Duration::from_secs(45)).await;
     assert_eq!(reply["action"]["payload"], draft["payload"]);
     assert!(
         fs::read_to_string(log.join("stdin.txt"))
@@ -78,6 +86,123 @@ async fn dana_scripted() {
     );
     let settings = PathBuf::from(fs::read_to_string(log.join("checked")).unwrap());
     assert!(!settings.parent().unwrap().exists());
+
+    // No new intake or model on either restart. The app peer alone decides.
+    e.boot().await;
+    let mut app = e.api().await;
+    let id = reply["brief"]["id"].as_str().unwrap();
+    let approved = review(&mut app, &e, &bridge, &calls, &reply).await;
+    let key = key_of(&approved);
+    e.until("activity", "Slack accepted the POST", async |api| {
+        let detail = get(api, id).await;
+        (detail["brief"]["state"]["step"] == "accepted").then_some(())
+    })
+    .await;
+
+    let posts = calls.of("POST", "/v1/actions");
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].path, "/v1/actions");
+    let post = posts[0].json();
+    assert_eq!(post["idempotency_key"], key);
+    assert_eq!(post["kind"], "message.reply");
+    assert_eq!(post["payload"], draft["payload"]);
+    assert_eq!(post["preconditions"], reply["action"]["preconditions"]);
+    assert_eq!(post["deadline"], approved["state"]["approval"]["deadline"]);
+
+    // Played answers 202. Push the matching receipt as that bridge.
+    let outcome = json!({
+        "type": "action", "status": "succeeded", "idempotency_key": key,
+        "at": jiff::Timestamp::now().to_string(), "receipt": {"ref": RECEIPT}
+    });
+    let (status, body) = e
+        .push(
+            &e.token("slack"),
+            "/v1/outcomes",
+            &json!({"outcomes":[outcome]}),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["accepted"], 1);
+    let sent = activity(&mut app, &approved).await;
+    drop(app);
+    e.restart().await;
+    let mut app = e.api().await;
+    // Replaying the original approval cannot reserve a second key.
+    let replay = app.call("proposals.approve", approval(&reply)).await;
+    assert_eq!(replay["error"]["code"], "conflict", "{replay}");
+    assert_eq!(activity(&mut app, &approved).await, sent);
+    assert_eq!(
+        get(&mut app, id).await["action"]["payload"],
+        draft["payload"]
+    );
+    drop(app);
+    e.stop().await;
+    assert_eq!(calls.of("POST", "/v1/actions").len(), 1);
+    assert_eq!(action_posts(&bridge), 1);
+    assert_eq!(
+        crate::reply::answers(&e, &key),
+        [("post".into(), Some("accepted".into()))]
+    );
+}
+
+/// Recompute the hash over exactly what the app reviewed, including preconditions.
+fn approval(detail: &Value) -> Value {
+    let proposal: Proposal = serde_json::from_value(detail.clone()).unwrap();
+    json!({
+        "id": proposal.brief.id,
+        "revision": detail["brief"]["what"]["revision"],
+        "payload_hash": proposal.payload_hash().unwrap().unwrap()
+    })
+}
+
+async fn review(app: &mut Api, e: &E2e, bridge: &Played, calls: &Relay, reply: &Value) -> Value {
+    let id = reply["brief"]["id"].as_str().unwrap();
+    let reviewed = get(app, id).await;
+    assert_eq!(reviewed, *reply);
+    assert_eq!(reviewed["brief"]["state"]["state"], "pending");
+    assert_eq!(reviewed["brief"]["about"]["name"], "Dana");
+    assert_eq!(reviewed["brief"]["why_now"], "Dana asked.");
+    let params = approval(&reviewed);
+    assert_eq!(params["payload_hash"], reviewed["action"]["payload_hash"]);
+
+    // A well-formed hash of different text, for this same id and revision.
+    let mut different = reviewed.clone();
+    different["action"]["payload"]["text"] = json!("Different words.");
+    let refused = app.call("proposals.approve", approval(&different)).await;
+    assert_eq!(refused["error"]["code"], "conflict", "{refused}");
+    assert_eq!(get(app, id).await, reviewed);
+    assert!(calls.of("POST", "/v1/actions").is_empty());
+    nothing_sent(e, bridge);
+
+    let approved = app.ok("proposals.approve", params).await;
+    assert_eq!(approved["id"], id);
+    assert_eq!(approved["what"], reviewed["brief"]["what"]);
+    assert_eq!(approved["state"]["approval"]["by"], "you");
+    assert_eq!(
+        approved["state"]["approval"]["revision"],
+        reviewed["brief"]["what"]["revision"]
+    );
+    approved
+}
+
+async fn activity(app: &mut Api, approved: &Value) -> Value {
+    let page = app.ok("activity.list", json!({"limit":50})).await;
+    let mut actions = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["item"]["type"] == "action");
+    let row = actions.next().expect("sent reply in Activity");
+    assert!(actions.next().is_none());
+    let proposal = &row["item"]["proposal"];
+    assert_eq!(proposal["id"], approved["id"]);
+    assert_eq!(proposal["what"], approved["what"]);
+    let state = &proposal["state"];
+    assert_eq!(state["state"], "sent");
+    assert_eq!(state["approval"], approved["state"]["approval"]);
+    assert_eq!(state["confirmed"], "bridge");
+    assert_eq!(state["receipt"]["ref"], RECEIPT);
+    row.clone()
 }
 
 fn live_paths(get: impl Fn(&str) -> Option<OsString>) -> Option<(PathBuf, PathBuf)> {
@@ -135,10 +260,23 @@ async fn dana_live() {
         probe::run(cfg).await.is_ok_and(|r| r.passed()),
         "full probe required"
     );
-    check(&mut e, program, env, Duration::from_secs(240)).await;
+    check(
+        &mut e,
+        &Played::start(),
+        program,
+        env,
+        Duration::from_secs(240),
+    )
+    .await;
 }
 
-async fn check(e: &mut E2e, program: PathBuf, env: Env, timeout: Duration) -> Value {
+async fn check(
+    e: &mut E2e,
+    bridge: &Played,
+    program: PathBuf,
+    env: Env,
+    timeout: Duration,
+) -> Value {
     let launcher = test_launcher(e.path("m"), armctl().into(), e.socket());
     e.boot_with_agents(Config::Injected(Box::new(move |gov| Drivers {
         runtime: Arc::new(GovernedRuntime::new(
@@ -153,7 +291,6 @@ async fn check(e: &mut E2e, program: PathBuf, env: Env, timeout: Duration) -> Va
     })))
     .await;
     let mut api = e.api().await;
-    let bridge = Played::start();
     api.ok(
         "bridges.register",
         json!({"id":"slack","name":"Slack",
@@ -234,14 +371,22 @@ async fn check(e: &mut E2e, program: PathBuf, env: Env, timeout: Duration) -> Va
             .iter()
             .any(|found| found["bridge"] == "slack" && found["event"]["id"] == MESSAGE)
     );
-    assert!(
-        !bridge
-            .calls
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|s| s.starts_with("POST /v1/actions"))
-    );
+    nothing_sent(e, bridge);
+    proposal
+}
+
+fn action_posts(bridge: &Played) -> usize {
+    bridge
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.starts_with("POST /v1/actions"))
+        .count()
+}
+
+fn nothing_sent(e: &E2e, bridge: &Played) {
+    assert_eq!(action_posts(bridge), 0);
     let db = rusqlite::Connection::open_with_flags(
         e.data().join("armageddon.db"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -253,5 +398,4 @@ async fn check(e: &mut E2e, program: PathBuf, env: Env, timeout: Duration) -> Va
             .unwrap();
         assert_eq!(count, 0, "{table}");
     }
-    proposal
 }

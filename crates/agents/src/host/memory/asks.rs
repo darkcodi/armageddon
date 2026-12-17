@@ -25,6 +25,14 @@ use super::{Inner, Write};
 use crate::mcp::RunRef;
 use crate::model::Role;
 
+impl super::MemoryStore {
+    /// Private provenance for a writer double, absent from the public row.
+    pub fn ask_key(&self, id: &AskId) -> Option<String> {
+        let g = self.lock();
+        g.ask_at(id).map(|i| g.asks[i].key.clone())
+    }
+}
+
 /// A run id, in bytes.
 const MAX_RUN_BYTES: usize = 128;
 

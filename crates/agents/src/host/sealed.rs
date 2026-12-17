@@ -27,6 +27,10 @@ fn sealed(r: Option<SessionRecord>) -> Option<SessionRecord> {
 }
 
 impl HostStore for Sealed {
+    fn incidents(&self) -> Option<&dyn super::incident::IncidentStore> {
+        self.0.incidents()
+    }
+
     fn reviews(&self) -> Option<&dyn super::review::ReviewStore> {
         self.0.reviews()
     }

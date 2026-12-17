@@ -108,6 +108,8 @@ pub enum TurnKind {
     Panel,
     /// Dedicated automatic review, never an ordinary session turn.
     Review,
+    /// A deterministic incident check, never an ordinary session turn.
+    Incident,
     /// The first turn a playbook wrote.
     First,
     /// Your message.
@@ -491,6 +493,10 @@ pub struct Interrupted {
 /// The daemon's store, for the host. Each call is one write or one read; none waits on
 /// anything but the store.
 pub trait HostStore: Send + Sync {
+    fn incidents(&self) -> Option<&dyn super::incident::IncidentStore> {
+        None
+    }
+
     fn reviews(&self) -> Option<&dyn super::review::ReviewStore> {
         None
     }

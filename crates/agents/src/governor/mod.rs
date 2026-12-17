@@ -292,8 +292,17 @@ impl Governor {
         most: Option<Budget>,
         session: Option<String>,
     ) -> Result<Permit, Refused> {
-        let sh = &self.shared;
         let most = most.map(|b| micros(b.as_usd()).unwrap_or(Micros::MAX));
+        self.reserve_for(role, most, session).await
+    }
+
+    async fn reserve_for(
+        &self,
+        role: Role,
+        most: Option<Micros>,
+        session: Option<String>,
+    ) -> Result<Permit, Refused> {
+        let sh = &self.shared;
         let (key, mut rx) = {
             let mut s = sh.today();
             if let Some(r) = s.never(role, most) {

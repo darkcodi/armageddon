@@ -58,6 +58,7 @@ pub(super) async fn run(shared: &Arc<Shared>) -> Result<(), HostError> {
     let now: armageddon_proto::time::Timestamp = p.wall.now().into();
     let panel = super::assistant::recover(shared).await?;
     let reviews = super::review::interrupt(shared).await?;
+    super::incident::interrupt(shared).await?;
     let interrupted = p.store.interrupt_runs().await?;
     for row in interrupted.asks.removed {
         let session: HostSessionId = row.session.clone();
@@ -71,7 +72,12 @@ pub(super) async fn run(shared: &Arc<Shared>) -> Result<(), HostError> {
         if shared.panel.owns(&rec.id) != rec.is_panel() {
             return Err(super::StoreError::Failed("Inconsistent Ask session".into()).into());
         }
-        if rec.is_panel() || rec.setup.first.kind == super::TurnKind::Review {
+        if rec.is_panel()
+            || matches!(
+                rec.setup.first.kind,
+                super::TurnKind::Review | super::TurnKind::Incident
+            )
+        {
             continue;
         }
 

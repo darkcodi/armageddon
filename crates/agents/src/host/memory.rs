@@ -118,9 +118,15 @@ pub struct Card {
 pub struct MemoryStore(
     Arc<Mutex<Inner>>,
     Option<Arc<dyn super::review::ReviewStore>>,
+    Option<Arc<dyn super::incident::IncidentStore>>,
 );
 
 impl MemoryStore {
+    pub fn with_incidents(mut self, store: Arc<dyn super::incident::IncidentStore>) -> Self {
+        self.2 = Some(store);
+        self
+    }
+
     pub fn with_reviews(mut self, store: Arc<dyn super::review::ReviewStore>) -> Self {
         self.1 = Some(store);
         self
@@ -141,7 +147,7 @@ impl MemoryStore {
         let mut inner = self.lock().clone();
         // A daemon of its own: it records again.
         inner.refuse_records = 0;
-        MemoryStore(Arc::new(Mutex::new(inner)), None)
+        MemoryStore(Arc::new(Mutex::new(inner)), None, None)
     }
 
     pub fn record(&self, id: &HostSessionId) -> Option<SessionRecord> {
@@ -368,6 +374,10 @@ impl Inner {
 }
 
 impl HostStore for MemoryStore {
+    fn incidents(&self) -> Option<&dyn super::incident::IncidentStore> {
+        self.2.as_deref()
+    }
+
     fn reviews(&self) -> Option<&dyn super::review::ReviewStore> {
         self.1.as_deref()
     }

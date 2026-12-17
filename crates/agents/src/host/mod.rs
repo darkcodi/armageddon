@@ -17,6 +17,7 @@ pub use assistant::{
 };
 
 pub use asks::Backoff;
+pub mod incident;
 pub mod intake;
 pub mod launch;
 mod live;
@@ -150,6 +151,7 @@ pub(crate) struct Shared {
     settings: SettingsSource,
     panel: assistant::Panel,
     reviews: review::Workers,
+    incidents: incident::Workers,
     live_pids: Arc<Mutex<std::collections::HashSet<u32>>>,
     parts: Parts,
     tasks: Mutex<HashMap<HostSessionId, mpsc::Sender<Cmd>>>,
@@ -243,6 +245,7 @@ impl Host {
             settings,
             panel: Default::default(),
             reviews: Default::default(),
+            incidents: Default::default(),
             live_pids: Default::default(),
             parts,
             tasks: Mutex::default(),
@@ -275,6 +278,9 @@ impl Host {
     ) -> Result<HostSessionId, HostError> {
         if *self.0.closing.borrow() {
             return Err(HostError::Gone);
+        }
+        if setup.first.kind == TurnKind::Incident {
+            return Err(HostError::Conflict("use the incident playbook"));
         }
         if setup.first.kind == TurnKind::Review {
             return Err(HostError::Conflict("use the review playbook"));

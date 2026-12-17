@@ -150,8 +150,31 @@ impl<R> GovernedRuntime<R> {
     }
 }
 
+/// Issued only by the incident worker. Neither this nor its admission can
+/// be converted into a runtime ticket, a generic permit or a model call.
+pub struct IncidentTicket(pub(crate) SessionId);
+
+pub struct IncidentSlot(Permit);
+
+impl IncidentSlot {
+    pub(crate) fn run(&self) -> &RunId {
+        self.0.id()
+    }
+
+    pub(crate) async fn finish(self, failed: bool) -> Result<(), super::LedgerError> {
+        self.0.settle(0, failed, Some(0), false).await
+    }
+}
+
 /// Sessions through the governor in two steps: object-safe, for the agent host.
 pub trait Admit: Send + Sync {
+    fn admit_incident(
+        &self,
+        _: IncidentTicket,
+    ) -> BoxFuture<'_, Result<IncidentSlot, RuntimeError>> {
+        Box::pin(async { Err(RuntimeError::Gone) })
+    }
+
     /// Build an interactive launch from this runtime's own program and
     /// environment. The app owns that process, outside headless admission.
     fn live_launch(&self, _spec: &SessionSpec) -> Result<crate::claude::LaunchSpec, RuntimeError> {
@@ -323,6 +346,23 @@ impl Drop for Admitted {
 }
 
 impl<R: AgentRuntime + 'static> Admit for GovernedRuntime<R> {
+    fn admit_incident(
+        &self,
+        ticket: IncidentTicket,
+    ) -> BoxFuture<'_, Result<IncidentSlot, RuntimeError>> {
+        Box::pin(async move {
+            self.governor
+                .reserve_for(
+                    Role::Investigator,
+                    Some(0),
+                    Some(ticket.0.as_str().to_owned()),
+                )
+                .await
+                .map(IncidentSlot)
+                .map_err(RuntimeError::Refused)
+        })
+    }
+
     fn live_launch(&self, spec: &SessionSpec) -> Result<crate::claude::LaunchSpec, RuntimeError> {
         self.inner.live_launch(spec)
     }

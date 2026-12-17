@@ -188,7 +188,13 @@ fn observe(conn: &Connection, seq: i64) -> Result<Option<Observations>, StoreErr
             .map_err(|e| StoreError::decode("ticket bridge", e))?,
         ticket: fix.ticket().clone(),
     };
-    Ok(Some(Observations { link,start,pipeline,gitlab,jira:jira_hello }))
+    Ok(Some(Observations {
+        link,
+        start,
+        pipeline,
+        gitlab,
+        jira: jira_hello,
+    }))
 }
 
 impl Store {

@@ -63,9 +63,16 @@ pub struct AdmittedCoder {
     pub(crate) cwd: std::path::PathBuf,
     pub(crate) system: String,
     pub(crate) gone: oneshot::Sender<()>,
+    pub(crate) gate: Option<crate::playbook::coder::gate::Gate>,
 }
 
 impl AdmittedCoder {
+    /// The launcher must start the editor through this gate
+    /// (Gate::command), in a process group of its own, and report its pid.
+    /// The editor execs only once the host has recorded who it is.
+    pub fn take_gate(&mut self) -> Option<crate::playbook::coder::gate::Gate> {
+        self.gate.take()
+    }
     pub fn ticket(&self) -> &crate::governor::Ticket {
         &self.ticket
     }

@@ -29,33 +29,34 @@ use std::{
 use tokio::sync::{Notify, mpsc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Push {
+pub(super) enum Push {
     None,
     Pending,
     Sent,
     Withdrawn,
 }
 
-struct Row {
-    kept: Kept,
-    finished: jiff::Timestamp,
+pub(super) struct Row {
+    pub(super) kept: Kept,
+    pub(super) finished: jiff::Timestamp,
     /// A change.open or drafting step still wants the checkout.
-    needed: bool,
-    push: Push,
-    withdrawn: Option<&'static str>,
-    cleaned: bool,
+    pub(super) needed: bool,
+    pub(super) push: Push,
+    pub(super) withdrawn: Option<&'static str>,
+    pub(super) cleaned: bool,
+    pub(super) settled: bool,
 }
 
 #[derive(Default)]
-struct Rows {
-    rows: Mutex<BTreeMap<HostSessionId, Row>>,
+pub(super) struct Rows {
+    pub(super) rows: Mutex<BTreeMap<HostSessionId, Row>>,
     /// Lose this many cleaned writes without committing them.
-    lose: Mutex<usize>,
+    pub(super) lose: Mutex<usize>,
     /// Hold the first page until released.
-    hold: Mutex<bool>,
-    held: Notify,
-    release: Notify,
-    cleaned: Notify,
+    pub(super) hold: Mutex<bool>,
+    pub(super) held: Notify,
+    pub(super) release: Notify,
+    pub(super) cleaned: Notify,
 }
 
 impl Rows {
@@ -78,7 +79,8 @@ impl CoderStore for Rows {
         Box::pin(async { Ok(None) })
     }
     fn claim(&self, _: Key, _: SessionId) -> Write<'_, Claimed> {
-        unused()
+        // Reached only by an unblocked host.
+        Box::pin(async { Ok(Claimed::Refused) })
     }
     fn checkpoint(&self, _: Claim, _: Snapshot) -> Write<'_, bool> {
         unused()
@@ -146,6 +148,25 @@ impl CoderStore for Rows {
             Ok(true)
         })
     }
+    fn spawned(&self, _: Claim, _: RunId, _: Editor) -> Write<'_, bool> {
+        unused()
+    }
+    fn settle(&self, c: Claim, run: Option<RunId>) -> Write<'_, bool> {
+        Box::pin(async move {
+            let mut rows = self.row(&c);
+            let r = rows.get_mut(c.session()).unwrap();
+            assert_eq!(r.kept.run, run);
+            if !matches!(
+                r.kept.phase,
+                Phase::Open { started: true } | Phase::Finished { uncertain: true }
+            ) {
+                return Ok(false);
+            }
+            r.kept.phase = Phase::Finished { uncertain: false };
+            r.settled = true;
+            Ok(true)
+        })
+    }
     fn cleaned(&self, c: Claim) -> Write<'_, ()> {
         Box::pin(async move {
             let mut rows = self.row(&c);
@@ -162,14 +183,14 @@ impl CoderStore for Rows {
     }
 }
 
-struct World {
-    f: Repo,
-    store: Arc<Rows>,
-    wall: Arc<ManualWall>,
-    host: CoderHost,
+pub(super) struct World {
+    pub(super) f: Repo,
+    pub(super) store: Arc<Rows>,
+    pub(super) wall: Arc<ManualWall>,
+    pub(super) host: CoderHost,
     /// Directories by session number.
-    dirs: BTreeMap<usize, PathBuf>,
-    claims: BTreeMap<usize, Claim>,
+    pub(super) dirs: BTreeMap<usize, PathBuf>,
+    pub(super) claims: BTreeMap<usize, Claim>,
 }
 
 fn claim(binding: &Binding) -> Claim {
@@ -187,7 +208,7 @@ fn claim(binding: &Binding) -> Claim {
     }
 }
 
-enum Disk {
+pub(super) enum Disk {
     /// Only the lock: the Creating checkpoint never committed.
     Lock,
     Creating,
@@ -195,7 +216,7 @@ enum Disk {
 }
 
 impl World {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let f = Repo::new();
         let wall = Arc::new(ManualWall::new(
             "2026-12-15T11:24:00Z".parse().unwrap(),
@@ -240,7 +261,7 @@ impl World {
         )
     }
 
-    async fn add(&mut self, n: usize, disk: Disk, phase: Phase) -> Option<Receipt> {
+    pub(super) async fn add(&mut self, n: usize, disk: Disk, phase: Phase) -> Option<Receipt> {
         let (source, binding) = other(&self.f, n);
         let (owner, made) = create(&self.f, &source, &binding, !matches!(disk, Disk::Lock)).await;
         let (snapshot, receipt) = match disk {
@@ -267,18 +288,21 @@ impl World {
                     snapshot,
                     phase,
                     commit: false,
+                    run: None,
+                    editor: None,
                 },
                 finished: self.wall.now(),
                 needed: false,
                 push: Push::None,
                 withdrawn: None,
                 cleaned: false,
+                settled: false,
             },
         );
         receipt
     }
 
-    fn edit(&self, n: usize, f: impl FnOnce(&mut Row)) {
+    pub(super) fn edit(&self, n: usize, f: impl FnOnce(&mut Row)) {
         f(self
             .store
             .rows()
@@ -286,11 +310,11 @@ impl World {
             .unwrap());
     }
 
-    fn get<T>(&self, n: usize, f: impl FnOnce(&Row) -> T) -> T {
+    pub(super) fn get<T>(&self, n: usize, f: impl FnOnce(&Row) -> T) -> T {
         f(&self.store.rows()[self.claims[&n].session()])
     }
 
-    fn exists(&self, n: usize) -> bool {
+    pub(super) fn exists(&self, n: usize) -> bool {
         self.dirs[&n].symlink_metadata().is_ok()
     }
 
@@ -303,7 +327,7 @@ impl World {
     }
 }
 
-const FINISHED: Phase = Phase::Finished { uncertain: false };
+pub(super) const FINISHED: Phase = Phase::Finished { uncertain: false };
 
 #[tokio::test]
 async fn restart_classifies_every_crash_point_and_removes_only_what_it_proves() {
@@ -314,11 +338,16 @@ async fn restart_classifies_every_crash_point_and_removes_only_what_it_proves() 
         .await;
     w.add(3, Disk::Prepared, Phase::Open { started: false })
         .await;
-    // An editor may still run.
+    // An editor may still run: its leader gone, a member of its group alive.
+    let mut procs = super::reconcile::Procs::default();
+    let orphaned = procs.orphaned();
     w.add(4, Disk::Prepared, Phase::Open { started: true })
         .await;
     w.add(5, Disk::Prepared, Phase::Finished { uncertain: true })
         .await;
+    for n in [4, 5] {
+        w.edit(n, |r| r.kept.editor = Some(orphaned));
+    }
     // A crash before the commit store was sealed and recorded, still drafting.
     w.add(6, Disk::Prepared, FINISHED).await;
     w.edit(6, |r| r.needed = true);
@@ -341,6 +370,7 @@ async fn restart_classifies_every_crash_point_and_removes_only_what_it_proves() 
     w.add(9, Disk::Prepared, FINISHED).await;
     w.add(10, Disk::Prepared, Phase::Open { started: true })
         .await;
+    w.edit(10, |r| r.kept.editor = Some(orphaned));
     let foreign = w.get(10, |r| r.kept.snapshot.clone());
     w.edit(9, |r| r.kept.snapshot = foreign);
     // No job at all.
@@ -352,6 +382,8 @@ async fn restart_classifies_every_crash_point_and_removes_only_what_it_proves() 
         found,
         Recovered {
             interrupted: 3,
+            settled: 0,
+            killed: 0,
             uncertain: 3,
             discarded: 1,
             unknown: 1,
@@ -455,10 +487,15 @@ async fn a_crash_during_removal_or_a_lost_reply_is_finished_by_the_next_sweep() 
         unlinks: 100,
         time: Duration::from_secs(60),
     };
-    assert_eq!(one.remove(&w.f.root, step), Ok(Progress::More));
+    assert_eq!(
+        super::cleanup::settled(|| one.remove(&w.f.root, step)),
+        Ok(Progress::More)
+    );
     // Retired, removed, then a crash before cleaned committed.
     let two = w.add(2, Disk::Prepared, Phase::Cleanup).await.unwrap();
-    while two.remove(&w.f.root, Step::DEFAULT).unwrap() == Progress::More {}
+    while super::cleanup::settled(|| two.remove(&w.f.root, Step::DEFAULT)).unwrap()
+        == Progress::More
+    {}
     // The first cleaned reply is lost.
     *w.store.lose.lock().unwrap() = 1;
 

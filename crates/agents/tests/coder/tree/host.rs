@@ -126,6 +126,7 @@ struct Record {
     cancelled: bool,
     stale: bool,
     terminal: Option<Outcome>,
+    editor: Option<Editor>,
 }
 struct Store {
     current: Mutex<Job>,
@@ -296,6 +297,22 @@ impl CoderStore for Store {
     fn cleaned(&self, _: Claim) -> Write<'_, ()> {
         panic!("no restart here")
     }
+    fn spawned(&self, c: Claim, run: RunId, editor: Editor) -> Write<'_, bool> {
+        Box::pin(async move {
+            let mut r = self.row();
+            assert!(r.owner.as_ref() == Some(&c) && r.run.as_ref() == Some(&run));
+            assert_eq!(editor, Editor::observe(std::process::id()).unwrap());
+            if self.fault == "refuse spawned" {
+                return Ok(false);
+            }
+            assert!(r.editor.replace(editor).is_none());
+            drop(r);
+            self.reply("lost spawned", true)
+        })
+    }
+    fn settle(&self, _: Claim, _: Option<RunId>) -> Write<'_, bool> {
+        panic!("no restart here")
+    }
 }
 
 struct World {
@@ -416,6 +433,14 @@ impl World {
             panic!("missing prompt")
         };
         ack.send(Ok(())).unwrap();
+        // The editor execs only after the writer holds its identity.
+        let gate = p.spec.take_gate().unwrap();
+        assert!(
+            wait(tokio::task::spawn_blocking(move || gate.opened()))
+                .await
+                .unwrap()
+        );
+        assert!(self.store.row().editor.is_some());
         let nonce = input
             .lines()
             .find_map(|l| l.strip_prefix("<<<DATA ")?.strip_suffix(">>>"))
@@ -837,5 +862,38 @@ async fn a_preparation_refused_or_failed_before_its_checkpoint_is_definite() {
         // Nothing could have started, so the host stays available.
         assert_eq!(wait(w.host.shutdown()).await, Ok(()), "{case}");
         assert!(w.peers.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn an_editor_whose_identity_is_not_recorded_never_execs() {
+    for case in ["refuse spawned", "lost spawned"] {
+        let mut w = World::new(case).await;
+        w.offer().await;
+        let mut p = wait(w.peers.recv()).await.unwrap();
+        let gate = p.spec.take_gate().unwrap();
+        // The release is dropped: the stub would exit without exec'ing.
+        assert!(
+            !wait(tokio::task::spawn_blocking(move || gate.opened()))
+                .await
+                .unwrap()
+        );
+        // A script that ignores the gate and reports anyway is still a failure.
+        let Some(Control::Send(input, ack)) = wait(p.commands.recv()).await else {
+            panic!("missing prompt")
+        };
+        ack.send(Ok(())).unwrap();
+        let nonce = input
+            .lines()
+            .find_map(|l| l.strip_prefix("<<<DATA ")?.strip_suffix(">>>"))
+            .unwrap();
+        fs::write(p.spec.cwd().join("plain"), "attempt").unwrap();
+        p.report(&answer(nonce, "changed")).await;
+        p.leader();
+        p.spec.writers_gone();
+        w.finished().await;
+        assert_eq!(w.outcome(), "failed", "{case}");
+        assert_eq!(w.store.row().editor.is_some(), case == "lost spawned");
+        w.released().await;
     }
 }

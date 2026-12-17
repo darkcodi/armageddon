@@ -42,7 +42,7 @@ impl AgentRuntime for Script {
                 events,
             })
             .ok()?;
-        Some(SessionHandle::new(tx, rx, None, None))
+        Some(SessionHandle::new(tx, rx, Some(std::process::id()), None))
     }
     fn capabilities(&self) -> RuntimeCaps {
         FakeRuntime::new([]).capabilities()

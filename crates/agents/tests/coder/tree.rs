@@ -527,5 +527,7 @@ mod host;
 mod cleanup;
 #[path = "tree/commit.rs"]
 mod commit;
+#[path = "tree/reconcile.rs"]
+mod reconcile;
 #[path = "tree/sweep.rs"]
 mod sweep;

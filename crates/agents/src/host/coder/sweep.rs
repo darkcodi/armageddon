@@ -22,6 +22,10 @@ const LISTED: usize = 100_000;
 pub struct Recovered {
     /// Open jobs that never began, closed as interrupted.
     pub interrupted: usize,
+    /// Started jobs whose editor is proven gone, finished as interrupted.
+    pub settled: usize,
+    /// Of those, editor groups that were still ours and had to be killed.
+    pub killed: usize,
     /// Jobs whose editor may still run: kept, and the host blocks new jobs.
     pub uncertain: usize,
     /// Commit stores no record names, removed.
@@ -110,6 +114,22 @@ fn owned(k: &Kept) -> bool {
         }
 }
 
+/// Some(killed) once no editor of this job can run, None while one may.
+/// Without an identity nothing ever exec'd: the gate only opens after it.
+async fn reconcile(k: &Kept) -> Option<bool> {
+    let Some(editor) = k.editor else {
+        return Some(false);
+    };
+    tokio::task::spawn_blocking(move || match editor.seen() {
+        Ok(Seen::Gone) => Some(false),
+        Ok(Seen::Ours) => editor.kill().then_some(true),
+        Ok(Seen::Ambiguous) | Err(_) => None,
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 enum Removal {
     Removed,
     Changed,
@@ -117,7 +137,13 @@ enum Removal {
     Stopped,
 }
 
+/// A lock reads as held for an instant while any thread of this process
+/// forks a child: the child shares the lock's open file until its exec. A
+/// live lease stays held across these retries.
+const BUSY: (usize, Duration) = (20, Duration::from_millis(10));
+
 async fn remove(shared: &Shared, k: &Kept) -> Removal {
+    let mut busy = 0;
     loop {
         if shared.sweep.closing() {
             return Removal::Stopped;
@@ -134,6 +160,10 @@ async fn remove(shared: &Shared, k: &Kept) -> Removal {
         match step {
             Ok(Ok(Progress::Done)) => return Removal::Removed,
             Ok(Ok(Progress::More)) => tokio::task::yield_now().await,
+            Ok(Err(git::Error::Busy)) if busy < BUSY.0 => {
+                busy += 1;
+                tokio::time::sleep(BUSY.1).await;
+            }
             Ok(Err(git::Error::Busy)) => return Removal::Busy,
             _ => return Removal::Changed,
         }
@@ -176,7 +206,15 @@ impl CoderHost {
                 seen.insert(k.claim.session().as_str().to_owned());
                 match k.phase {
                     Phase::Open { started: true } | Phase::Finished { uncertain: true } => {
-                        found.uncertain += 1;
+                        match reconcile(&k).await {
+                            Some(killed)
+                                if write(store.settle(k.claim.clone(), k.run.clone())).await? =>
+                            {
+                                found.settled += 1;
+                                found.killed += usize::from(killed);
+                            }
+                            _ => found.uncertain += 1,
+                        }
                     }
                     Phase::Open { started: false } => {
                         if write(store.interrupt(k.claim.clone())).await? {

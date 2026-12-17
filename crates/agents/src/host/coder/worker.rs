@@ -355,7 +355,7 @@ async fn execute(
     {
         return Err(Error::Uncertain);
     }
-    *started = Some(id);
+    *started = Some(id.clone());
     if *stop.borrow() {
         return Ok(Outcome::Stopped);
     }
@@ -375,11 +375,28 @@ async fn execute(
             signal,
         )
     });
-    let waiter = match timeout(DRAIN, launch).await {
+    let mut waiter = match timeout(DRAIN, launch).await {
         Ok(Ok(Ok(waiter))) => waiter,
         Ok(Ok(Err(driver::Error::Refused))) => return Ok(Outcome::Failed),
         _ => return Ok(Outcome::UncertainExit),
     };
+    // The editor execs only once the writer holds who it is. Otherwise it
+    // never runs: its stub exits, and the job is a definite failure.
+    let editor = waiter.leader().and_then(|pid| Editor::observe(pid).ok());
+    let released = match editor {
+        Some(editor) => {
+            write(shared.store.spawned(claim.clone(), id.clone(), editor)).await == Ok(true)
+                && waiter.release().is_ok()
+        }
+        None => false,
+    };
+    if !released {
+        return Ok(match waiter.wait().await {
+            Err(driver::Error::Settlement) => Outcome::Unsettled,
+            Err(_) => Outcome::UncertainExit,
+            Ok(_) => Outcome::Failed,
+        });
+    }
     match waiter.wait().await {
         Err(driver::Error::Settlement) => return Ok(Outcome::Unsettled),
         Err(_) => return Ok(Outcome::UncertainExit),

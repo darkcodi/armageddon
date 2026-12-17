@@ -13,6 +13,7 @@ use armageddon_proto::local_api::{agents::settings::MAX_ROLE_AT_ONCE, ids::Model
 use tokio::{sync::oneshot, time::timeout};
 
 use super::{
+    gate::{Release, gate},
     plan::MAX_RESULT,
     result::{Current, Editor, Exit},
 };
@@ -46,11 +47,27 @@ pub enum End {
     Stopped,
 }
 
-pub struct Waiter(oneshot::Receiver<Result<End, Error>>);
+pub struct Waiter {
+    end: oneshot::Receiver<Result<End, Error>>,
+    leader: Option<u32>,
+    gate: Option<Release>,
+}
 
 impl Waiter {
-    pub async fn wait(self) -> Result<End, Error> {
-        self.0.await.unwrap_or(Err(Error::Uncertain))
+    /// The editor's group leader, as the launcher reported it.
+    pub fn leader(&self) -> Option<u32> {
+        self.leader
+    }
+
+    /// Let the editor exec. Only after its identity is durable.
+    pub fn release(&mut self) -> std::io::Result<()> {
+        self.gate.take().map_or(Ok(()), Release::release)
+    }
+
+    /// An editor never released never execs: its stub exits.
+    pub async fn wait(mut self) -> Result<End, Error> {
+        drop(self.gate.take());
+        self.end.await.unwrap_or(Err(Error::Uncertain))
     }
 }
 
@@ -91,6 +108,7 @@ impl Driver {
             .transpose()
             .map_err(|_| Error::Refused)?;
         let (gone, proof) = oneshot::channel();
+        let (closed, release) = gate().map_err(|_| Error::Refused)?;
         let mut turn = Turn {
             native,
             model: role.model.clone(),
@@ -109,6 +127,7 @@ impl Driver {
             cwd: editor.cwd().into(),
             system: editor.prompt().system().into(),
             gone,
+            gate: Some(closed),
         };
         let input = editor.prompt().user().to_owned();
         let id = current.run.clone();
@@ -133,6 +152,7 @@ impl Driver {
             return Err(Error::Refused);
         };
         self.held().get_mut(&id).ok_or(Error::Uncertain)?.permit = Some(permit);
+        let leader = handle.pid();
         let (mut tx, rx) = oneshot::channel();
         let driver = self.clone();
         tokio::spawn(async move {
@@ -143,7 +163,11 @@ impl Driver {
             };
             let _ = tx.send(result);
         });
-        Ok(Waiter(rx))
+        Ok(Waiter {
+            end: rx,
+            leader,
+            gate: Some(release),
+        })
     }
 
     async fn settle(&self, id: &RunId, turn: Turn, end: End) -> Result<End, Error> {

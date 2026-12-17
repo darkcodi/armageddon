@@ -48,9 +48,24 @@ pub(super) async fn create(
     (owner, made)
 }
 
+/// One step, retried while Busy for a moment. A child that another test
+/// forks shares the lock's open file description until it execs, so its
+/// flock can read as held for that instant.
+pub(super) fn settled(
+    mut step: impl FnMut() -> Result<Progress, Error>,
+) -> Result<Progress, Error> {
+    for _ in 0..200 {
+        match step() {
+            Err(Error::Busy) => std::thread::sleep(Duration::from_millis(5)),
+            other => return other,
+        }
+    }
+    step()
+}
+
 pub(super) fn all(mut step: impl FnMut() -> Result<Progress, Error>) -> Result<usize, Error> {
     for n in 1..=1000 {
-        if step()? == Progress::Done {
+        if settled(&mut step)? == Progress::Done {
             return Ok(n);
         }
     }
@@ -216,7 +231,7 @@ async fn removal_is_bounded_and_a_crash_between_steps_resumes() {
     let mut steps = 0;
     let mut spilled = false;
     // Each step is a fresh call, as after a crash: nothing carries over.
-    while receipt.remove(&f.root, small).unwrap() == Progress::More {
+    while settled(|| receipt.remove(&f.root, small)).unwrap() == Progress::More {
         steps += 1;
         spilled |= fs::read_dir(&dir)
             .map(|d| {
@@ -383,7 +398,7 @@ async fn each_step_removes_no_more_than_its_budget() {
         time: Duration::from_secs(60),
     };
     let mut before = count(&dir);
-    while receipt.remove(&f.root, one).unwrap() == Progress::More {
+    while settled(|| receipt.remove(&f.root, one)).unwrap() == Progress::More {
         let now = count(&dir);
         assert!(before - now <= 1, "{before} to {now}");
         before = now;

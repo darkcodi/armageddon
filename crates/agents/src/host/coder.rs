@@ -1,7 +1,10 @@
 //! Private host for a single local Coder job at a time. No ordinary session
 //! records, public commands, tools, activation or automatic recovery.
+mod editor;
 mod sweep;
 mod worker;
+
+pub use editor::{Editor, Seen};
 
 pub use sweep::{RETAIN, Recovered, Swept};
 
@@ -151,6 +154,10 @@ pub struct Kept {
     pub phase: Phase,
     /// A commit of this checkout is recorded for a push.
     pub commit: bool,
+    /// The run begin committed, if it did.
+    pub run: Option<RunId>,
+    /// Who its editor was, recorded before it could exec.
+    pub editor: Option<Editor>,
 }
 
 pub type Write<'a, T> = BoxFuture<'a, std::result::Result<T, StoreError>>;
@@ -189,6 +196,13 @@ pub trait CoderStore: Send + Sync {
     fn retire(&self, claim: Claim, now: jiff::Timestamp, retain: Duration) -> Write<'_, bool>;
     /// The checkout is gone. Idempotent.
     fn cleaned(&self, claim: Claim) -> Write<'_, ()>;
+    /// Record who the editor of this started run is, once, before it can
+    /// exec. False when the job isn't that started run or already has one.
+    fn spawned(&self, claim: Claim, run: RunId, editor: Editor) -> Write<'_, bool>;
+    /// Restart only. Finish a started job whose editor is proven gone as
+    /// Interrupted: certain, no review, no commit, no push. False when it
+    /// moved meanwhile.
+    fn settle(&self, claim: Claim, run: Option<RunId>) -> Write<'_, bool>;
 }
 
 pub struct Config {

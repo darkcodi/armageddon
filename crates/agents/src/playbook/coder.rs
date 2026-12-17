@@ -4,6 +4,7 @@
 //! pipeline, authorize a run or establish authority over a repository.
 
 pub mod driver;
+pub mod gate;
 pub mod plan;
 pub mod result;
 

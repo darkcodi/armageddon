@@ -554,7 +554,30 @@ impl IntakeStore for CoreStore {
                 events: write.events,
                 record: write.record,
             };
-            self.write(move |s, _| Ok(s.record_triage(&w)?)).await
+            self.write(move |s, changes| {
+                // Only the deterministic rule over the committed range can
+                // select a review. Neither model input nor its verdict can.
+                let ids = s.record_triage_with_reviews(&w, |e| {
+                    use armageddon_agents::triage::{
+                        Playbook, Rule, Ruled, TriageEvent, Why, rule,
+                    };
+                    let event = TriageEvent {
+                        bridge: Some(e.event.bridge.clone()),
+                        event: e.event.event.clone(),
+                        workstream: e.workstream.as_ref().map(|w| w.title.clone()),
+                        answered: e.answered,
+                        history: e.history,
+                    };
+                    matches!(rule(&event), Ruled::Decided(v)
+                        if v.playbook == Some(Playbook::Review)
+                        && matches!(v.why, Why::Rule { rule: Rule::ReviewRequested }))
+                })?;
+                if !ids.is_empty() {
+                    changes.reviews.notify_one();
+                }
+                Ok(())
+            })
+            .await
         })
     }
 

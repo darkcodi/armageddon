@@ -32,6 +32,7 @@ mod calls;
 mod health;
 mod heard;
 mod requests;
+pub(crate) mod reviews;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -280,6 +281,7 @@ pub struct Links {
     keeper: Mutex<Option<JoinHandle<()>>>,
     /// Wakes the sweeper: a request with an earlier deadline than it sleeps for.
     sweep: Arc<Notify>,
+    review_publication: tokio::sync::watch::Sender<()>,
     sweeper: Mutex<Option<JoinHandle<()>>>,
     /// The bridges' tasks running: health loops and requests.
     tasks: Arc<AtomicUsize>,
@@ -332,6 +334,7 @@ impl Links {
             keep: Arc::new(Notify::new()),
             keeper: Mutex::new(None),
             sweep: Arc::new(Notify::new()),
+            review_publication: tokio::sync::watch::Sender::new(()),
             sweeper: Mutex::new(None),
             tasks: Arc::new(AtomicUsize::new(0)),
             closed: AtomicBool::new(false),
@@ -487,6 +490,7 @@ impl Links {
         if link.token.as_ref().map(Token::expose) != token.as_ref().map(Token::expose) {
             link.token = token;
             self.rebuild(link);
+            self.review_publication.send_replace(());
         }
         self.ensure_health(id, link);
     }
@@ -742,6 +746,7 @@ impl Links {
         }
         self.ensure_health(id, link);
         drop(bridges);
+        self.review_publication.send_replace(());
         self.config.changes.bridge(id);
         self.config.changes.coverage(id);
     }

@@ -453,8 +453,7 @@ async fn complete_sorted_snapshot_hides_repository_identity_and_storage_diagnost
         let tx = db.transaction().unwrap();
         for i in (0..MAX_REVIEW_PROJECTS).rev() {
             tx.execute(
-                "INSERT INTO review_projects
-                 (bridge_id,project,link_source,id,directory,repository)
+                "INSERT INTO review_projects(bridge_id,project,link_source,id,directory,repository)
                  SELECT bridge_id,?1,link_source,?2,?3,zeroblob(32) FROM bridges WHERE bridge_id='gitlab'",
                 rusqlite::params![format!("forge:project:pay/p{i:03}"),format!("repo_{i:026}"),dir],
             ).unwrap();

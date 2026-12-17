@@ -147,6 +147,7 @@ struct ActivityQueue {
 
 #[derive(Debug, Default)]
 pub struct Changes {
+    pub(crate) reviews: Notify,
     pub(crate) answers:
         std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<crate::agents::Pending>>,
     pub(crate) intake: std::sync::OnceLock<std::sync::Weak<armageddon_agents::host::Intake>>,
@@ -161,6 +162,11 @@ impl Changes {
     /// In the committing writer job. Only ids cross the channel. The
     /// request table retains the first resolution through shutdown.
     pub(crate) fn requests(&self, receipt: armageddon_core::store::RequestChanges) {
+        // Any first settlement can free a slot, including a manual request.
+        // Empty sweeps and duplicate outcomes must not keep the worker awake.
+        if !receipt.ids.is_empty() {
+            self.reviews.notify_one();
+        }
         if let Some(tx) = self.answers.get() {
             for a in receipt.answers {
                 let _ = tx.send(crate::agents::Pending::from(a));

@@ -129,20 +129,7 @@ impl Links {
         }
         self.sweep.notify_one();
 
-        let send = Send {
-            bridge: id.clone(),
-            kind: call.kind.clone(),
-            client: callable.client,
-            permits: callable.permits,
-            known: callable.known,
-            prepared,
-            deadline,
-            timer: self.timer.clone(),
-            store: self.store.clone(),
-            links: self.me.clone(),
-            changes: self.changes().clone(),
-            _counted: Counted::new(&self.tasks),
-        };
+        let send = Send::new(self, id, &call, callable, prepared);
         if let Some(link) = lock(&self.bridges).get_mut(id)
             && !self.closed()
         {
@@ -257,7 +244,7 @@ fn check(kind: &RequestKind, outcome: &RequestOutcome, schemas: &Schemas) -> Res
 }
 
 /// One request being sent.
-struct Send {
+pub(super) struct Send {
     bridge: BridgeId,
     kind: RequestKind,
     client: Arc<BridgeClient>,
@@ -274,6 +261,29 @@ struct Send {
 }
 
 impl Send {
+    pub(super) fn new(
+        links: &Links,
+        id: &BridgeId,
+        call: &RequestCall,
+        callable: super::Callable,
+        prepared: PreparedRequest,
+    ) -> Self {
+        Self {
+            bridge: id.clone(),
+            kind: call.kind.clone(),
+            client: callable.client,
+            permits: callable.permits,
+            known: callable.known,
+            prepared,
+            deadline: call.deadline.as_jiff(),
+            timer: links.timer.clone(),
+            store: links.store.clone(),
+            links: links.me.clone(),
+            changes: links.changes().clone(),
+            _counted: Counted::new(&links.tasks),
+        }
+    }
+
     /// The time left before the deadline, by the daemon's clock.
     fn left(&self) -> Duration {
         Duration::try_from(self.deadline.duration_since(self.timer.now())).unwrap_or_default()
@@ -292,11 +302,15 @@ impl Send {
             .send_request(&self.prepared, self.left(), &TokioPacer::start())
             .await;
         drop(permit);
+        self.record(sent.delivery).await;
+    }
+
+    pub(super) async fn record(self, delivery: RequestDelivery) {
         let id = self.prepared.id().clone();
         let bridge = self.bridge.clone();
         let now = self.timer.now();
         let changes = self.changes.clone();
-        let recorded = match sent.delivery {
+        let recorded = match delivery {
             RequestDelivery::Accepted => self.store.call(move |s| s.request_sent(&id, now)).await,
             RequestDelivery::Final(outcome) => {
                 let kind = self.kind.clone();

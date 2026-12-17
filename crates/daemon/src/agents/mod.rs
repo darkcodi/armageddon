@@ -66,6 +66,7 @@ pub(crate) struct Commands {
 pub(crate) struct Agents {
     pub commands: Commands,
     answers: tokio::task::JoinHandle<()>,
+    reviews: crate::links::reviews::Worker,
     intake: Arc<Intake>,
 }
 
@@ -199,10 +200,12 @@ impl Agents {
             },
             intake,
             answers,
+            reviews: crate::links::reviews::Worker::start(links),
         }))
     }
 
     pub(crate) async fn close(self) {
+        self.reviews.close().await;
         self.answers.abort();
         let _ = self.answers.await;
         self.intake.close().await;

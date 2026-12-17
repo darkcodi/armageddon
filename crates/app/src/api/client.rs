@@ -1065,6 +1065,7 @@ mod tests {
                 WorkstreamsMarkShown,
                 WorkstreamsCreate,
                 WorkstreamsSetState,
+                WorkstreamsMove,
                 CommitmentsAdd,
                 BridgesCheckAction,
                 DevPropose,

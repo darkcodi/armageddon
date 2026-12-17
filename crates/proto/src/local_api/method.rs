@@ -51,8 +51,8 @@ use super::topics::{Subscribe, Subscribed, Unsubscribe};
 use super::wire::{ApiError, ApiErrorCode, Request, params_as};
 use super::workstreams::{
     AddCommitment, AddNote, AddWatch, Commitment, CreateWorkstream, GetTimeline, GetWorkstream,
-    ListWorkstreams, MarkLooked, MarkShown, Note, SetWorkstreamState, TimelinePage, Workstream,
-    WorkstreamHead, WorkstreamList,
+    ListWorkstreams, MarkLooked, MarkShown, MoveWorkstream, Note, SetWorkstreamState, TimelinePage,
+    Workstream, WorkstreamHead, WorkstreamList,
 };
 use crate::settings::SettingsPutReply;
 
@@ -250,6 +250,8 @@ methods! {
     WorkstreamsMarkShown = "workstreams.mark_shown", Operate, MarkShown => Empty;
     WorkstreamsCreate = "workstreams.create", Operate, CreateWorkstream => WorkstreamHead;
     WorkstreamsSetState = "workstreams.set_state", Operate, SetWorkstreamState => WorkstreamHead;
+    /// Moves only the head the person saw: a changed one answers `conflict`.
+    WorkstreamsMove = "workstreams.move", Operate, MoveWorkstream => WorkstreamHead;
     CommitmentsAdd = "commitments.add", Operate, AddCommitment => Commitment;
     /// Asks the bridge for an action's outcome now; never sends it again.
     BridgesCheckAction = "bridges.check_action", Operate, CheckAction => RecentItem;

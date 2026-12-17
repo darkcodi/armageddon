@@ -25,7 +25,7 @@ briefings of Tuesday 15 December, and first run done.
 | Folder | Each file |
 | --- | --- |
 | `methods/` | One per method, named after it: `{"request": <line>, "response": <line>}` |
-| `errors/` | One per error code, named after it, and more of a code as `code.case.json` (a proposal's `conflict`, a group's, a session already live, an ask already answered, Attention's at a stale revision, a packet's `invalid_params`, a `git.push` level other than ask or never, an `unavailable` for each `keyring` value): `{"request": <line>, "response": <line>}` |
+| `errors/` | One per error code, named after it, and more of a code as `code.case.json` (a proposal's `conflict`, a group's, a session already live, an ask already answered, Attention's at a stale revision, a workstream moved from a board that changed, a packet's `invalid_params`, a `git.push` level other than ask or never, an `unavailable` for each `keyring` value): `{"request": <line>, "response": <line>}` |
 | `topics/` | One per topic: the `subscribe` request and response, then `"pushes"` in order; `lagged.json` holds a lagged line |
 | `objects/bridge-states.json` | Every `BridgeStatus`, each exit kind and each blocked reason, and `unreachable` by a refused token |
 | `objects/log-lines.json` | Both bridge streams, and every daemon event and stop reason |

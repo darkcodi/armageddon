@@ -455,11 +455,48 @@ impl MarkShown {
     }
 }
 
-/// `workstreams.set_state`: the ⋯ menu's *Mark done* and *Archive*, and a move between columns.
+/// `workstreams.set_state`: the ⋯ menu's *Mark done* and *Archive*. A move between the board's
+/// columns is [`MoveWorkstream`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetWorkstreamState {
     pub id: WorkstreamId,
     pub state: WorkstreamState,
+}
+
+/// `workstreams.move`: a drag from one of the board's columns to another, as the person saw it.
+///
+/// It moves only a workstream still in `from` whose head still has `updated_at`; any other
+/// answers `conflict` and moves nothing, so a drop on a board that changed under it is never
+/// applied to a newer head. `from` and `to` are each [`Next`](WorkstreamState::Next),
+/// [`Doing`](WorkstreamState::Doing) or [`Waiting`](WorkstreamState::Waiting), and differ.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveWorkstream {
+    pub id: WorkstreamId,
+    pub from: WorkstreamState,
+    pub to: WorkstreamState,
+    /// The [`WorkstreamHead::updated_at`] the person moved.
+    pub updated_at: Timestamp,
+}
+
+impl MoveWorkstream {
+    pub fn check(&self) -> Result<(), Vec<Problem>> {
+        let column = |state| {
+            matches!(
+                state,
+                WorkstreamState::Next | WorkstreamState::Doing | WorkstreamState::Waiting
+            )
+        };
+        let mut problems = Vec::new();
+        if !column(self.from) {
+            problems.push(Problem::new("from", "next, doing or waiting"));
+        }
+        if !column(self.to) {
+            problems.push(Problem::new("to", "next, doing or waiting"));
+        } else if self.from == self.to {
+            problems.push(Problem::new("to", "differs from from"));
+        }
+        done(problems)
+    }
 }
 
 /// `commitments.add`: something you promised, entered by hand: 1 to [`MAX_COMMITMENT_CHARS`]
@@ -508,6 +545,38 @@ mod tests {
 
     fn paths(result: Result<(), Vec<Problem>>) -> Vec<String> {
         result.unwrap_err().into_iter().map(|p| p.path).collect()
+    }
+
+    #[test]
+    fn a_move_is_between_two_different_columns_of_the_board() {
+        use WorkstreamState::*;
+        let check = |from, to| {
+            MoveWorkstream {
+                id: id(),
+                from,
+                to,
+                updated_at: "2026-12-15T11:24:00Z".parse().unwrap(),
+            }
+            .check()
+        };
+        let columns = [Next, Doing, Waiting];
+        for from in columns {
+            for to in columns {
+                if from == to {
+                    assert_eq!(paths(check(from, to)), ["to"]);
+                } else {
+                    assert_eq!(check(from, to), Ok(()));
+                }
+            }
+        }
+        for other in [Done, Archived] {
+            for column in columns {
+                assert_eq!(paths(check(other, column)), ["from"]);
+                assert_eq!(paths(check(column, other)), ["to"]);
+            }
+            assert_eq!(paths(check(other, other)), ["from", "to"]);
+        }
+        assert_eq!(paths(check(Done, Archived)), ["from", "to"]);
     }
 
     #[test]

@@ -79,6 +79,7 @@ async fn a_method_not_served_is_unknown_whatever_its_params_and_whoever_asks() {
         not_served,
         [
             "workstreams.mark_looked",
+            "workstreams.move",
             "dev.propose",
             "agents.coder_projects",
             "agents.apply_coder_project"
@@ -89,6 +90,8 @@ async fn a_method_not_served_is_unknown_whatever_its_params_and_whoever_asks() {
         assert_eq!(method.capability(), Capability::Decide);
     }
     assert!(!serves(Method::WorkstreamsMarkLooked, true));
+    assert!(!serves(Method::WorkstreamsMove, true));
+    assert_eq!(Method::WorkstreamsMove.capability(), Capability::Operate);
     assert!(serves(Method::WorkstreamsCreate, false));
     assert_eq!(Method::WorkstreamsCreate.capability(), Capability::Operate);
     assert!(serves(Method::WorkstreamsMarkShown, false));

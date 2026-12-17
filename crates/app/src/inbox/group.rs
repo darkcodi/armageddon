@@ -31,9 +31,30 @@ struct Pane {
     review: Option<Review>,
     busy: bool,
     read: Option<Task<()>>,
-    error: Option<String>,
+    error: Option<Failure>,
     scroll: ScrollHandle,
     focus: FocusHandle,
+}
+
+enum Failure {
+    Changed,
+    Message(String),
+}
+
+// Revealing held rows doesn't make the whole group eligible. Use live
+// membership so the hint goes away when Focus ends.
+fn held_by_focus(id: &WorkstreamId, cx: &App) -> bool {
+    let Some(store) = Store::global(cx) else {
+        return false;
+    };
+    let s = store.read(cx);
+    let Some(inbox) = s.inbox() else { return false };
+    s.has_inbox_snapshot()
+        && inbox.summary.focus.is_some()
+        && inbox
+            .rows
+            .iter()
+            .any(|r| r.workstream.as_ref().is_some_and(|w| &w.id == id) && !through(r))
 }
 
 impl Groups {
@@ -49,9 +70,15 @@ impl Groups {
             .evidence[0];
         (&item.heading, &item.identity, &item.payload)
     }
-    #[cfg(test)]
-    pub(super) fn error(&self) -> Option<&str> {
-        self.pane.as_ref()?.error.as_deref()
+    pub(super) fn error(&self, cx: &App) -> Option<&str> {
+        let pane = self.pane.as_ref()?;
+        match pane.error.as_ref()? {
+            Failure::Message(message) => Some(message),
+            Failure::Changed if held_by_focus(&pane.members.workstream, cx) => {
+                Some("Focus is holding decisions in this group. Review the group when Focus ends.")
+            }
+            Failure::Changed => Some(CHANGED),
+        }
     }
     #[cfg(test)]
     pub(super) fn ready(&self) -> bool {
@@ -84,7 +111,7 @@ impl Groups {
                 .any(|r| matches!(id, RowId::Proposal(i) if *i == r.id))
         })
     }
-    fn fail(&mut self, message: String) {
+    fn fail(&mut self, message: Failure) {
         if let Some(p) = &mut self.pane {
             p.read = None;
             p.error = Some(message);
@@ -245,7 +272,7 @@ impl InboxView {
             && self.groups.sending.is_none()
             && self.members(&p.members.workstream, cx).as_ref() != Some(p.members.as_ref())
         {
-            self.groups.fail(CHANGED.into());
+            self.groups.fail(Failure::Changed);
         }
     }
 
@@ -280,7 +307,7 @@ impl InboxView {
         }
         let m = p.members.clone();
         if self.members(&m.workstream, cx).as_ref() != Some(m.as_ref()) {
-            self.groups.fail(CHANGED.into());
+            self.groups.fail(Failure::Changed);
             cx.notify();
             return;
         }
@@ -307,7 +334,7 @@ impl InboxView {
                 let fresh = match got {
                     Ok(r) => r,
                     Err(e) => {
-                        v.groups.fail(e);
+                        v.groups.fail(Failure::Message(e));
                         return;
                     }
                 };
@@ -317,7 +344,7 @@ impl InboxView {
                     return;
                 };
                 if &fresh != displayed || v.filters.menu {
-                    v.groups.fail(CHANGED.into());
+                    v.groups.fail(Failure::Changed);
                     return;
                 }
                 let Some(mark) = store.read(cx).inbox().map(InboxState::mark) else {
@@ -357,7 +384,7 @@ impl InboxView {
                     };
                     this.update(cx, |v, cx| {
                         if v.groups.visit == visit {
-                            v.groups.fail(issue.clone());
+                            v.groups.fail(Failure::Message(issue.clone()));
                             cx.notify();
                         }
                     })
@@ -470,7 +497,7 @@ impl InboxView {
                 theme.muted_foreground,
                 format!("{n} decisions"),
             ));
-        if let Some(error) = &p.error {
+        if let Some(error) = self.groups.error(cx) {
             content = content.child(
                 div()
                     .w_full()

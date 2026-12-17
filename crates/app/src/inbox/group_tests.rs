@@ -116,7 +116,7 @@ fn issue(r: &Rig, cx: &mut VisualTestContext) -> String {
         v.read_with(cx, |v, _| !v.groups.sending())
     });
     assert!(cx.debug_bounds("approve-all").is_none());
-    v.read_with(cx, |v, _| v.groups.error().unwrap().to_owned())
+    v.read_with(cx, |v, cx| v.groups.error(cx).unwrap().to_owned())
 }
 
 #[gpui::test]

@@ -338,16 +338,18 @@ async fn crash_ending(point: PausePoint, outcome: &str, end: &str) {
 /// and the daemon has it `end`, as killed at `point`.
 fn done_once(crash: &Crash, state: &Path, point: PausePoint, end: &str) {
     let mut second = CrashDaemon::start(crash.root.path(), crash.port, None);
-    let ending = format!(" {end}@@");
-    let done = second.line(
-        |l| l.starts_with("@@changed ") && l.ends_with(&ending),
-        "the action is done",
-    );
-    let key = done
-        .strip_prefix("@@changed ")
-        .and_then(|l| l.strip_suffix(&ending))
-        .unwrap()
-        .to_owned();
+    let db = rusqlite::Connection::open_with_flags(
+        crash.root.path().join("data/armageddon.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let key = completed(&db, end, || {
+        let ending = format!(" {end}@@");
+        second.line(
+            |l| l.starts_with("@@changed ") && l.ends_with(&ending),
+            "the action is done",
+        )
+    });
     // The mock counts a key before it executes it, durably; it executed this one before it
     // pushed the outcome the daemon has just stored. Nothing else was sent: it executed this
     // key alone.
@@ -362,7 +364,7 @@ fn done_once(crash: &Crash, state: &Path, point: PausePoint, end: &str) {
     // Killed before its first call, it posts at the start, its first Post never made; after
     // it, the start asks instead (core counts asks in `asks`, beside its own loop's calls, and
     // the mock's hello to the new daemon may ask too).
-    let (calls, asks) = calls(&crash.root.path().join("data/armageddon.db"), &key);
+    let (calls, asks) = calls(&db, &key);
     let calls: Vec<&str> = calls.iter().map(String::as_str).collect();
     match point {
         PausePoint::Approved => assert_eq!(calls, ["post", "post"], "at {}", point.name()),
@@ -372,14 +374,40 @@ fn done_once(crash: &Crash, state: &Path, point: PausePoint, end: &str) {
         }
     }
     second.kill();
+    // A late observer must find the same committed outcome even when no
+    // more changes can arrive.
+    assert_eq!(completed(&db, end, || panic!("missed the outcome")), key);
+}
+
+/// Startup resumes actions before the child can subscribe to executor
+/// changes. Once READY arrives the receiver is in place, so check the
+/// committed card first. Only a later transition needs a notification.
+fn completed(db: &rusqlite::Connection, end: &str, wait: impl FnOnce() -> String) -> String {
+    use rusqlite::OptionalExtension as _;
+
+    let saved = || {
+        db.query_row(
+            "SELECT a.idempotency_key FROM actions a
+             JOIN proposals p ON p.id = a.proposal_id AND p.revision = a.revision
+             WHERE p.state_name = ?1",
+            [end],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .unwrap()
+    };
+    if let Some(key) = saved() {
+        return key;
+    }
+    let line = wait();
+    let key = saved().expect("the executor announced an uncommitted outcome");
+    assert_eq!(line, format!("@@changed {key} {end}@@"));
+    key
 }
 
 /// The kinds of the calls of the executor's own loop for `key`, in order, and how many asks
 /// it made besides.
-fn calls(database: &Path, key: &str) -> (Vec<String>, u32) {
-    let db =
-        rusqlite::Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .unwrap();
+fn calls(db: &rusqlite::Connection, key: &str) -> (Vec<String>, u32) {
     let mut statement = db
         .prepare("SELECT call FROM action_calls WHERE idempotency_key = ?1 ORDER BY n")
         .unwrap();

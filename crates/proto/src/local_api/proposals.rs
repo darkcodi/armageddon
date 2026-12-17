@@ -53,6 +53,7 @@ use super::autonomy::AutonomyRevision;
 use super::bounds::{MAX_LABEL_CHARS, json_len, too_long};
 use super::events::FoundEvent;
 use super::ids::{Cursor, ProposalId, RuleId, SessionId, WatchId, WorkstreamId};
+use super::rules::{FindingCategory, NewRule};
 use super::workstreams::{WorkstreamState, WorkstreamTitle};
 
 mod deferrals;
@@ -184,7 +185,7 @@ pub enum Suggestion {
     /// "Finish setting up Confluence": the bridge needs settings. Accepting opens them.
     #[serde(rename = "bridge.setup")]
     BridgeSetup { bridge: BridgeId },
-    /// "Hide findings like these?" Accepting records the rule; rules apply from M9.
+    /// "Hide findings like these?" Accepting records exactly `rule` ([`rules`](super::rules)).
     #[serde(rename = "rule.add")]
     RuleAdd {
         /// Agent text: the kind of finding it would hide.
@@ -192,6 +193,9 @@ pub enum Suggestion {
         /// How many like it you dismissed, and since when.
         dismissed: u32,
         since: Timestamp,
+        /// What accepting adds. The daemon always sets it; a card without it can't be accepted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rule: Option<NewRule>,
     },
 }
 
@@ -370,6 +374,10 @@ pub struct Packet {
     pub provenance: Provenance,
     /// "Drafted by Drafter 6 min ago".
     pub prepared_at: Timestamp,
+    /// What kind of finding it is, for a review finding: what a `hide` rule matches and what
+    /// dismissals are counted by ([`rules`](super::rules)). When in doubt, correctness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finding: Option<FindingCategory>,
 }
 
 /// One source a proposal rests on: "PAY-42 Refund rounding · In Progress".
@@ -474,6 +482,9 @@ impl Packet {
             self.alternatives.len(),
             MAX_ALTERNATIVES,
         );
+        if let Some(problem) = self.finding.as_ref().and_then(FindingCategory::problem) {
+            problems.push(Problem::new("packet.finding", problem));
+        }
         done(problems)
     }
 }
@@ -1183,7 +1194,7 @@ pub struct RestoreProposal {
 }
 
 /// `proposals.feedback`: *Don't bring me things like this*, and *Feedback…* in your words, at
-/// most [`MAX_FEEDBACK_CHARS`]. M9 turns it into rules.
+/// most [`MAX_FEEDBACK_CHARS`]. `not_like_this` counts toward a suggested rule ([`rules`](super::rules)).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendFeedback {
     pub id: ProposalId,
@@ -1238,7 +1249,7 @@ pub struct Recheck {
 }
 
 /// `suggestions.accept`: run a suggestion. Starting a workstream answers with the workstream in
-/// `accepted`; a rule is recorded and applies from M9; a bridge's setup is accepted as seen. On
+/// `accepted`; a rule card adds exactly its rule ([`rules`](super::rules)); a bridge's setup is accepted as seen. On
 /// an action it is `invalid_params` at `id`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcceptSuggestion {

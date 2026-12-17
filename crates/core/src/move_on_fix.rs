@@ -264,6 +264,7 @@ impl<'a> Fix<'a> {
                 name: "move-on-fix".try_into().ok()?,
             },
             prepared_at: at,
+            finding: None,
         };
         packet.check().ok()?;
         Some(Draft {

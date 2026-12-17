@@ -1,0 +1,22 @@
+{
+  "request": {
+    "id": 265,
+    "method": "memories.add",
+    "params": {
+      "text": "Priya owns the staging certificates"
+    }
+  },
+  "response": {
+    "id": 265,
+    "result": {
+      "id": "mem_01JFM0000000000000000PRIYA",
+      "text": "Priya owns the staging certificates",
+      "origin": {
+        "origin": "you_said",
+        "at": "2026-12-15T11:24:00Z"
+      },
+      "version": 1,
+      "updated_at": "2026-12-15T11:24:00Z"
+    }
+  }
+}

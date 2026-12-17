@@ -680,6 +680,7 @@ fn one_item_by_id_is_the_item_on_a_page() {
             Happened::Disposition { .. } => "disposition",
             Happened::Source { .. } => "source",
             Happened::Event { .. } => "event",
+            Happened::Rule { .. } => "rule",
         })
         .collect();
     assert_eq!(kinds, ["source", "disposition", "action"]);

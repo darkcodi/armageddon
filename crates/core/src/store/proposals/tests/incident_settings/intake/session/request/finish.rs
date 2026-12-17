@@ -200,6 +200,7 @@ fn card(
                 session: c.session.clone(),
             },
             prepared_at: g.now,
+            finding: None,
         },
         context: Context {
             charts: vec![chart],

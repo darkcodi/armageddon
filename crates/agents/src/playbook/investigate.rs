@@ -229,6 +229,7 @@ impl Evidence {
                 name,
                 dismissed,
                 since,
+                ..
             } => json!({
                 "suggestion":"rule.add", "name":self.excerpt(name.as_str(), MAX_LABEL_CHARS, omitted),
                 "dismissed":dismissed, "since":since

@@ -67,6 +67,7 @@ impl Prepared {
                     session: session.clone(),
                 },
                 prepared_at,
+                finding: None,
             };
             packet.check().map_err(|_| ReviewError::Limit)?;
             drafts.push(InlineCard {

@@ -677,6 +677,9 @@ impl ActivityItem {
             Happened::Disposition { proposal } => proposal.fit(),
             Happened::Event { event } => strip(event),
             Happened::Source { .. } => {}
+            Happened::Rule { rule, .. } => {
+                cut_text(&mut rule.name, MAX_LABEL_CHARS);
+            }
         }
     }
 }

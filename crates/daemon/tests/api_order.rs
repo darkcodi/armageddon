@@ -85,7 +85,19 @@ async fn a_method_not_served_is_unknown_whatever_its_params_and_whoever_asks() {
             "agents.apply_coder_project",
             "pins.list",
             "pins.unpin",
-            "pins.press"
+            "pins.press",
+            "rules.list",
+            "rules.history",
+            "rules.add",
+            "rules.edit",
+            "rules.set_enabled",
+            "rules.remove",
+            "rules.undo",
+            "memories.history",
+            "memories.add",
+            "memories.edit",
+            "memories.remove",
+            "memories.undo"
         ]
     );
     for method in [Method::AgentsCoderProjects, Method::AgentsApplyCoderProject] {

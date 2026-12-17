@@ -116,6 +116,19 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         Method::AgentsCoderProjects | Method::AgentsApplyCoderProject => false,
         // Pins' wire precedes their store.
         Method::PinsList | Method::PinsUnpin | Method::PinsPress => false,
+        // Rules' wire precedes their store.
+        Method::RulesList
+        | Method::RulesHistory
+        | Method::RulesAdd
+        | Method::RulesEdit
+        | Method::RulesSetEnabled
+        | Method::RulesRemove
+        | Method::RulesUndo
+        | Method::MemoriesHistory
+        | Method::MemoriesAdd
+        | Method::MemoriesEdit
+        | Method::MemoriesRemove
+        | Method::MemoriesUndo => false,
         Method::Hello
         | Method::BriefingsGet
         | Method::BriefingsSeen
@@ -240,6 +253,18 @@ pub(super) async fn call(
         Params::PinsList(_) => Err(not_served(Method::PinsList)),
         Params::PinsUnpin(_) => Err(not_served(Method::PinsUnpin)),
         Params::PinsPress(_) => Err(not_served(Method::PinsPress)),
+        Params::RulesList(_) => Err(not_served(Method::RulesList)),
+        Params::RulesHistory(_) => Err(not_served(Method::RulesHistory)),
+        Params::RulesAdd(_) => Err(not_served(Method::RulesAdd)),
+        Params::RulesEdit(_) => Err(not_served(Method::RulesEdit)),
+        Params::RulesSetEnabled(_) => Err(not_served(Method::RulesSetEnabled)),
+        Params::RulesRemove(_) => Err(not_served(Method::RulesRemove)),
+        Params::RulesUndo(_) => Err(not_served(Method::RulesUndo)),
+        Params::MemoriesHistory(_) => Err(not_served(Method::MemoriesHistory)),
+        Params::MemoriesAdd(_) => Err(not_served(Method::MemoriesAdd)),
+        Params::MemoriesEdit(_) => Err(not_served(Method::MemoriesEdit)),
+        Params::MemoriesRemove(_) => Err(not_served(Method::MemoriesRemove)),
+        Params::MemoriesUndo(_) => Err(not_served(Method::MemoriesUndo)),
         // Proposal and workstream methods (`super::proposals`). Each is named, so
         // a method added to proto stops the build here.
         params @ (Params::WorkstreamsList(_)

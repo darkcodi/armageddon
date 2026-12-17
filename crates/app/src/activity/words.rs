@@ -240,5 +240,20 @@ pub(super) fn line(row: &ActivityItem, now: jiff::Timestamp) -> Line {
                 },
             }
         }
+        // BRIEF's "Rule applied: 2 findings hidden". The Rules page's item words it finally.
+        Happened::Rule {
+            rule,
+            hidden,
+            shown,
+        } => Line {
+            icon: "eye-off",
+            title: "Rule applied".into(),
+            meta: visible(&rule.name),
+            state: match (hidden, shown) {
+                (0, n) => format!("{n} shown again"),
+                (n, 0) => format!("{n} hidden"),
+                (n, m) => format!("{n} hidden · {m} shown again"),
+            },
+        },
     }
 }

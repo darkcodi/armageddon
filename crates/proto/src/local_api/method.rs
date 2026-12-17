@@ -46,6 +46,11 @@ use super::proposals::{
     SuggestionDeferral, SuggestionPreview, SuggestionReceipt, UndoDefer,
 };
 use super::recent::{CheckAction, GetRecent, RecentItem, RecentPage};
+use super::rules::{
+    AddMemory, AddRule, EditMemory, EditRule, GetMemoryHistory, GetRuleHistory, ListRules, Memory,
+    MemoryHistory, RemoveMemory, RemoveRule, Rule, RuleBook, RuleHistory, SetRuleEnabled,
+    UndoMemory, UndoRule,
+};
 use super::search::{SearchHits, SearchQuery};
 use super::status::{GetStatus, Status};
 use super::topics::{Subscribe, Subscribed, Unsubscribe};
@@ -326,6 +331,20 @@ methods! {
     PinsUnpin = "pins.unpin", Operate, UnpinPin => Empty;
     /// Answers the pin's owner for you, as answering its question does.
     PinsPress = "pins.press", Decide, PressPin => Pin;
+    // M9: rules and memory. Every write decides: a rule decides what reaches you and what may
+    // be sent, and a memory reaches the drafter.
+    RulesList = "rules.list", Read, ListRules => RuleBook;
+    RulesHistory = "rules.history", Read, GetRuleHistory => RuleHistory;
+    RulesAdd = "rules.add", Decide, AddRule => Rule;
+    RulesEdit = "rules.edit", Decide, EditRule => Rule;
+    RulesSetEnabled = "rules.set_enabled", Decide, SetRuleEnabled => Rule;
+    RulesRemove = "rules.remove", Decide, RemoveRule => Rule;
+    RulesUndo = "rules.undo", Decide, UndoRule => Rule;
+    MemoriesHistory = "memories.history", Read, GetMemoryHistory => MemoryHistory;
+    MemoriesAdd = "memories.add", Decide, AddMemory => Memory;
+    MemoriesEdit = "memories.edit", Decide, EditMemory => Memory;
+    MemoriesRemove = "memories.remove", Decide, RemoveMemory => Memory;
+    MemoriesUndo = "memories.undo", Decide, UndoMemory => Memory;
 }
 
 impl fmt::Display for Method {

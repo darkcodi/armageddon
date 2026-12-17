@@ -411,7 +411,7 @@ impl Activity {
                     origin.push_str(&format!(" · ended at {}", when(end.as_jiff())));
                 }
             }
-            Happened::Disposition { .. } => {}
+            Happened::Disposition { .. } | Happened::Rule { .. } => {}
         }
         let id = row.id.clone();
         let revision = self.serial;

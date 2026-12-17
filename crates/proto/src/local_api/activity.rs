@@ -13,7 +13,7 @@ use crate::time::Timestamp;
 
 use super::events::FoundEvent;
 use super::ids::{ActivityId, Cursor};
-use super::proposals::ProposalBrief;
+use super::proposals::{ProposalBrief, RuleTitle};
 use super::workstreams::WorkstreamTitle;
 
 /// One item of Activity.
@@ -26,7 +26,7 @@ pub struct ActivityItem {
     pub item: Happened,
 }
 
-/// What happened. `{"type": "action", ...}`. M6 adds agents' runs and M9 rules applied.
+/// What happened. `{"type": "action", ...}`. M6 adds agents' runs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Happened {
@@ -60,6 +60,17 @@ pub enum Happened {
         /// bridge turned off or removed, or its scope no longer declared by the bridge's hello.
         #[serde(default, skip_serializing_if = "is_default")]
         unwatched: bool,
+    },
+    /// A rule hid proposals, or brought back those it hid: "Rule applied: 2 findings hidden".
+    /// One per re-evaluation, and one per agent run for what it hid as it arrived
+    /// ([`rules`](super::rules)). Under the Rules filter.
+    Rule {
+        rule: RuleTitle,
+        #[serde(default, skip_serializing_if = "is_default")]
+        hidden: u32,
+        /// Brought back when the rule was turned off, removed or undone.
+        #[serde(default, skip_serializing_if = "is_default")]
+        shown: u32,
     },
 }
 

@@ -1,0 +1,24 @@
+{
+  "request": {
+    "id": 267,
+    "method": "memories.remove",
+    "params": {
+      "id": "mem_01JFM000000000000000BRITSH",
+      "version": 1
+    }
+  },
+  "response": {
+    "id": 267,
+    "result": {
+      "id": "mem_01JFM000000000000000BRITSH",
+      "text": "Uses British spelling",
+      "origin": {
+        "origin": "learned",
+        "edits": 4
+      },
+      "version": 2,
+      "updated_at": "2026-12-15T11:24:00Z",
+      "removed": true
+    }
+  }
+}

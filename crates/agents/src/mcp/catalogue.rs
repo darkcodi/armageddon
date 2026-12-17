@@ -306,6 +306,7 @@ impl ProposeAction {
             alternatives: self.alternatives.clone(),
             provenance,
             prepared_at,
+            finding: None,
         }
     }
 }

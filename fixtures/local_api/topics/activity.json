@@ -479,6 +479,22 @@
           "until": "2026-12-15T11:23:30Z"
         }
       }
+    },
+    {
+      "topic": "activity",
+      "seq": 3303,
+      "data": {
+        "id": "actv_01JFA000000000000000000024",
+        "at": "2026-12-15T11:20:00Z",
+        "item": {
+          "type": "rule",
+          "rule": {
+            "id": "rule_01JFR000000000000000FORMAT",
+            "name": "Hide review findings about formatting"
+          },
+          "hidden": 2
+        }
+      }
     }
   ]
 }

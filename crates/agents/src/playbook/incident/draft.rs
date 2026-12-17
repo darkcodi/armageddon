@@ -368,6 +368,7 @@ pub fn draft(
             session: report.session.clone(),
         },
         prepared_at: current.as_of(),
+        finding: None,
     };
     let context = Context {
         charts: vec![chart],

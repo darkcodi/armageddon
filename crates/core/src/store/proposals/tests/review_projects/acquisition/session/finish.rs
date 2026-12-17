@@ -112,6 +112,7 @@ fn started(s: &mut Store, sides: &[&str], held: usize) -> Attempt {
                 session: c.session.clone(),
             },
             prepared_at: t("11:37").into(),
+            finding: None,
         };
         findings.push(ReviewCard { comment, packet });
     }

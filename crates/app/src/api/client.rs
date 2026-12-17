@@ -1127,7 +1127,19 @@ mod tests {
                 FirstRunDone,
                 PinsList,
                 PinsUnpin,
-                PinsPress
+                PinsPress,
+                RulesList,
+                RulesHistory,
+                RulesAdd,
+                RulesEdit,
+                RulesSetEnabled,
+                RulesRemove,
+                RulesUndo,
+                MemoriesHistory,
+                MemoriesAdd,
+                MemoriesEdit,
+                MemoriesRemove,
+                MemoriesUndo
             );
             let name = file.display();
             assert_eq!(result, golden["response"]["result"], "{name}: the result");

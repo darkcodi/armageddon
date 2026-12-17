@@ -136,6 +136,7 @@ impl RecheckBasis {
                 risk: None,
                 alternatives: vec![],
                 prepared_at: now.into(),
+                finding: None,
                 provenance: Provenance::Playbook {
                     name: checked("playbook", PLAYBOOK.into())?,
                 },

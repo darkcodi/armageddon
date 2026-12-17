@@ -54,6 +54,7 @@ pub mod paths;
 pub mod pins;
 pub mod proposals;
 pub mod recent;
+pub mod rules;
 pub mod search;
 pub mod status;
 pub mod topics;
@@ -76,7 +77,7 @@ pub use coverage::{ScopeCoverage, ScopeHealth, ScopeSummary, Segment};
 pub use hello::{ClientHello, ClientKind, DecideRefused, HelloResult};
 pub use ids::{
     ActivityId, AskId, CoderMappingId, CommitmentId, Cursor, DeferralId, IncidentMappingId, LiveId,
-    ModelName, NoteId, PinId, ProposalId, ReviewMappingId, RuleId, SessionId, WatchId,
+    MemoryId, ModelName, NoteId, PinId, ProposalId, ReviewMappingId, RuleId, SessionId, WatchId,
     WorkstreamId,
 };
 pub use inbox::{AskedKind, Behind, HealthKind, Inbox, InboxChange, Notice, NoticeKind, Summary};

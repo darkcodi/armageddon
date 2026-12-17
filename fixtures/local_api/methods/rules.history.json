@@ -1,0 +1,44 @@
+{
+  "request": {
+    "id": 257,
+    "method": "rules.history",
+    "params": {
+      "id": "rule_01JFR000000000000000SHORT3"
+    }
+  },
+  "response": {
+    "id": 257,
+    "result": {
+      "versions": [
+        {
+          "version": 2,
+          "name": "Keep Slack replies under three sentences",
+          "does": {
+            "does": "guide",
+            "bridge": "slack",
+            "kind": "message.reply"
+          },
+          "enabled": true,
+          "change": {
+            "change": "edited"
+          },
+          "at": "2026-12-04T16:30:00Z"
+        },
+        {
+          "version": 1,
+          "name": "Keep Slack replies short",
+          "does": {
+            "does": "guide",
+            "bridge": "slack",
+            "kind": "message.reply"
+          },
+          "enabled": true,
+          "change": {
+            "change": "added"
+          },
+          "at": "2026-12-02T09:10:00Z"
+        }
+      ]
+    }
+  }
+}

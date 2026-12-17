@@ -1,0 +1,32 @@
+{
+  "request": {
+    "id": 260,
+    "method": "rules.set_enabled",
+    "params": {
+      "id": "rule_01JFR000000000000000OPSASK",
+      "version": 2,
+      "enabled": true
+    }
+  },
+  "response": {
+    "id": 260,
+    "result": {
+      "id": "rule_01JFR000000000000000OPSASK",
+      "name": "Ask before moving OPS tickets",
+      "does": {
+        "does": "ask",
+        "bridge": "jira",
+        "kind": "ticket.transition",
+        "scope": "project:OPS"
+      },
+      "origin": {
+        "origin": "you_said",
+        "at": "2026-12-10T14:05:00Z"
+      },
+      "enabled": true,
+      "applied": 0,
+      "version": 3,
+      "updated_at": "2026-12-15T11:24:00Z"
+    }
+  }
+}

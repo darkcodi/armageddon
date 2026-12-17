@@ -54,10 +54,17 @@ checked_string! {
 }
 
 checked_string! {
-    /// A rule you set (M9 applies them): `rule_` and a ULID.
+    /// A rule of yours: `rule_` and a ULID.
     pub struct RuleId;
     check = |value| check_prefixed_ulid(value, "rule id", "rule_");
     schema = {"type": "string", "pattern": "^rule_[A-Za-z0-9]{26}$"};
+}
+
+checked_string! {
+    /// A memory, a fact for the drafter: `mem_` and a ULID.
+    pub struct MemoryId;
+    check = |value| check_prefixed_ulid(value, "memory id", "mem_");
+    schema = {"type": "string", "pattern": "^mem_[A-Za-z0-9]{26}$"};
 }
 
 checked_string! {

@@ -413,6 +413,10 @@ impl Holding {
 
 /// A daemon whose topics task the test holds.
 async fn held() -> (Harness, Client, Fake, Holding) {
+    held_with(Options::default()).await
+}
+
+async fn held_with(options: Options) -> (Harness, Client, Fake, Holding) {
     let (hold, held) = watch::channel(false);
     let (waiting_tx, waiting) = watch::channel(0);
     let (h, app, fake) = setup(Options {
@@ -420,7 +424,7 @@ async fn held() -> (Harness, Client, Fake, Holding) {
             held,
             waiting: Arc::new(waiting_tx),
         }),
-        ..Options::default()
+        ..options
     })
     .await;
     (h, app, fake, Holding { hold, waiting })
@@ -583,35 +587,48 @@ async fn after_a_burst_of_2000_changes_the_pushes_bring_a_subscriber_to_a_fresh_
     sub.check(&h, "the burst").await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+// One runtime thread keeps the forwarder from reading halfway through a batch.
+// The publisher sends every row and the summary synchronously in one poll.
+// api_topics also tests a slow socket against the full connection queue.
+#[tokio::test]
 async fn an_inbox_subscriber_past_capacity_is_told_lagged() {
-    let (h, mut app, _fake) = setup(Options {
-        topic_capacity: 8,
+    const CAPACITY: usize = 8;
+    let (h, mut app, _fake, hold) = held_with(Options {
+        topic_capacity: CAPACITY,
+        timer: Arc::new(ManualTimer::new(jiff::Timestamp::now())),
         ..Options::default()
     })
     .await;
-    let mut slow = h.client("armctl").await;
-    let start = slow.ok("subscribe", json!({"topic": "inbox"})).await["seq"]
-        .as_u64()
-        .unwrap();
-    // Each proposal is a row and a summary; the slow subscriber reads nothing meanwhile, until
-    // its socket and queue are full and the topic leaves it behind.
-    for i in 0..2000 {
-        let mut p = params(&format!("k{i}"), false, None, jiff::Timestamp::now());
-        p["packet"]["why_now"] = json!(format!("{i} {}", "x".repeat(190)));
-        propose_with(&mut app, p).await;
+    let mut slow = Sub::new(&h, "inbox").await;
+
+    // Seven rows and the changed summary fit exactly.
+    hold.send_replace(true);
+    for i in 1..CAPACITY {
+        propose(&mut app, &format!("first-{i}")).await;
     }
-    let mut last = start;
-    loop {
-        let line = slow.push().await;
-        if line["topic"] == "lagged" {
-            assert_eq!(line["data"]["topic"], "inbox", "{line}");
-            assert!(line["data"]["missed"].as_u64().unwrap() > 0, "{line}");
-            break;
-        }
-        assert_eq!(line["seq"].as_u64().unwrap(), last + 1, "{line}");
-        last += 1;
+    hold.send_replace(false);
+    let pushes = slow.check(&h, "exactly at capacity").await;
+    assert_eq!(pushes.len(), CAPACITY);
+
+    // One extra row loses the subscription. The client can recover all rows.
+    hold.send_replace(true);
+    for i in 0..CAPACITY {
+        propose(&mut app, &format!("second-{i}")).await;
     }
+    hold.send_replace(false);
+    let line = slow.c.push().await;
+    assert_eq!(line["topic"], "lagged", "{line}");
+    assert_eq!(line["data"]["topic"], "inbox", "{line}");
+    assert_eq!(line["data"]["missed"], CAPACITY + 1, "{line}");
+    let again = slow.c.ok("subscribe", json!({"topic": "inbox"})).await;
+    assert_eq!(
+        again["seq"],
+        slow.seq + u64::try_from(CAPACITY + 1).unwrap()
+    );
+    assert_eq!(
+        Model::of("inbox", &again["snapshot"]).items.len(),
+        CAPACITY * 2 - 1
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

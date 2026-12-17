@@ -466,3 +466,7 @@ again, between markers with the same n as before; answer names the newest messag
 person something. If the reply you proposed no longer answers every asking message, call \
 propose_action again as before, with the same bridge, kind and in, and a reply that does: it \
 replaces your proposal. Then end your turn.";
+
+mod redraft;
+pub use redraft::{AdmittedRedraft, RedraftRequest};
+pub use redraft::{Basis, Config, Draft, PreflightError, RedraftError, redraft};

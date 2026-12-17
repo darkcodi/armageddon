@@ -542,20 +542,36 @@ impl Inference for FakeInference {
         req: InferenceRequest,
         schema: Value,
     ) -> BoxFuture<'_, Result<Generated<Value>, InferenceError>> {
-        let r = req.check().map_err(InferenceError::from).and_then(|()| {
-            self.requests
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push((req, schema));
-            self.answers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .pop_front()
-                .unwrap_or(Err(InferenceError::Spawn(
-                    "the fake inference has no answer left".into(),
-                )))
-        });
+        let r = req
+            .check()
+            .map_err(InferenceError::from)
+            .and_then(|()| self.answer(req, schema));
         Box::pin(async move { r })
+    }
+
+    fn admitted_redraft(
+        &self,
+        admitted: crate::playbook::reply::AdmittedRedraft,
+    ) -> BoxFuture<'_, Answer> {
+        let (req, schema) = admitted.into_parts();
+        let r = self.answer(req, schema);
+        Box::pin(async move { r })
+    }
+}
+
+impl FakeInference {
+    fn answer(&self, req: InferenceRequest, schema: Value) -> Answer {
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((req, schema));
+        self.answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front()
+            .unwrap_or(Err(InferenceError::Spawn(
+                "the fake inference has no answer left".into(),
+            )))
     }
 }
 

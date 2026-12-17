@@ -49,20 +49,23 @@ impl ClaudeInference {
     }
 
     pub fn launch(&self, req: &InferenceRequest, schema: &Value) -> Result<LaunchSpec, SpecError> {
-        Ok(LaunchSpec {
+        Ok(self.command(req, argv::inference_args(req, schema)?))
+    }
+
+    fn command(&self, req: &InferenceRequest, args: Vec<String>) -> LaunchSpec {
+        LaunchSpec {
             program: self.program.clone(),
-            args: argv::inference_args(req, schema)?,
+            args,
             env: clean_env(self.parent_env.iter().cloned()),
             cwd: req.cwd.clone(),
-        })
+        }
     }
 
     async fn call(
         &self,
         req: InferenceRequest,
-        schema: Value,
+        launch: LaunchSpec,
     ) -> Result<Generated<Value>, InferenceError> {
-        let launch = self.launch(&req, &schema)?;
         // The version is read for every call: Claude Code updates under a running daemon,
         // and a record must name the one that answered.
         let (raw, version) = tokio::join!(
@@ -287,7 +290,21 @@ impl Inference for ClaudeInference {
         req: InferenceRequest,
         schema: Value,
     ) -> BoxFuture<'_, Result<Generated<Value>, InferenceError>> {
-        Box::pin(self.call(req, schema))
+        Box::pin(async move {
+            let launch = self.launch(&req, &schema)?;
+            self.call(req, launch).await
+        })
+    }
+
+    fn admitted_redraft(
+        &self,
+        admitted: crate::playbook::reply::AdmittedRedraft,
+    ) -> BoxFuture<'_, Result<Generated<Value>, InferenceError>> {
+        Box::pin(async move {
+            let (req, args) = argv::redraft_args(admitted)?;
+            let launch = self.command(&req, args);
+            self.call(req, launch).await
+        })
     }
 }
 

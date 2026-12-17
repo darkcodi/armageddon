@@ -1,8 +1,9 @@
 //! The command lines of plan §3.5, as pure functions, so the daemon, `armctl doctor
 //! --probe` and the app's Open live all run exactly the same flags.
 //!
-//! MCP is always a file. Session settings remain editable JSON here for the probe.
-//! The driver materializes them outside the working directory at spawn time.
+//! Sessions pass MCP and settings by separate private files. The probe can
+//! edit the settings JSON before spawn. One-shot calls have no MCP config
+//! and pass only their fixed auto-memory setting inline.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -171,6 +172,18 @@ pub fn schema_arg(schema: &Value) -> Result<String, SpecError> {
 /// One structured call's arguments. The prompt goes on stdin.
 pub fn inference_args(req: &InferenceRequest, schema: &Value) -> Result<Vec<String>, SpecError> {
     req.check()?;
+    structured_args(req, schema)
+}
+
+pub(super) fn redraft_args(
+    admitted: crate::playbook::reply::AdmittedRedraft,
+) -> Result<(InferenceRequest, Vec<String>), SpecError> {
+    let (req, schema) = admitted.into_parts();
+    let args = structured_args(&req, &schema)?;
+    Ok((req, args))
+}
+
+fn structured_args(req: &InferenceRequest, schema: &Value) -> Result<Vec<String>, SpecError> {
     let mut a: Vec<String> = ["-p", "--output-format", "json", "--json-schema"]
         .map(String::from)
         .into();

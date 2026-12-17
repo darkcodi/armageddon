@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 use super::day::{Micros, micros};
 use super::{Governor, Outcome, Permit, RunId, Waiting};
 use crate::model::{AgentEvent, Role, RuntimeCaps, SessionId};
+use crate::playbook::reply::{RedraftError, RedraftRequest};
 use crate::runtime::{
     AgentRuntime, BoxFuture, Generated, Inference, InferenceError, RuntimeError, SessionHandle,
 };
@@ -27,7 +28,41 @@ impl<I> GovernedInference<I> {
     }
 }
 
+/// During the writer check a reservation has been made but no call has
+/// started. In particular a timeout here costs zero, even with a budget.
+struct Unused(Option<Permit>);
+
+impl Drop for Unused {
+    fn drop(&mut self) {
+        if let Some(permit) = self.0.take() {
+            permit.unused();
+        }
+    }
+}
+
 impl<I: Inference> Inference for GovernedInference<I> {
+    fn redraft_json(
+        &self,
+        request: RedraftRequest,
+    ) -> BoxFuture<'_, Result<Generated<Value>, RedraftError>> {
+        Box::pin(async move {
+            let permit = self
+                .governor
+                .permit(Role::Drafter, request.budget())
+                .await
+                .map_err(|e| match e {
+                    super::Refused::Ledger(_) => RedraftError::Unavailable,
+                    _ => RedraftError::Refused,
+                })?;
+            let mut held = Unused(Some(permit));
+            let admitted = request.preflight().await?;
+            let permit = held.0.take().ok_or(RedraftError::Unavailable)?;
+            let result = self.inner.admitted_redraft(admitted).await;
+            finish_call(permit, &result).await;
+            result.map_err(Into::into)
+        })
+    }
+
     fn generate_json(
         &self,
         req: InferenceRequest,
@@ -42,17 +77,21 @@ impl<I: Inference> Inference for GovernedInference<I> {
                 .await
                 .map_err(InferenceError::Refused)?;
             let r = self.inner.generate_json(req, schema).await;
-            let outcome = match &r {
-                Ok(g) => Outcome::Ran { cost: g.cost_usd },
-                // Nothing ran: a missing or signed-out `claude` doesn't spend the day.
-                Err(InferenceError::Spec(_) | InferenceError::Spawn(_)) => Outcome::NothingRan,
-                Err(e) => Outcome::Failed { cost: e.cost_usd() },
-            };
-            // A charge that can't be written still counts in the governor.
-            let _ = permit.finish(outcome).await;
+            finish_call(permit, &r).await;
             r
         })
     }
+}
+
+async fn finish_call(permit: Permit, r: &Result<Generated<Value>, InferenceError>) {
+    let outcome = match r {
+        Ok(g) => Outcome::Ran { cost: g.cost_usd },
+        // Nothing ran: a missing or signed-out `claude` doesn't spend the day.
+        Err(InferenceError::Spec(_) | InferenceError::Spawn(_)) => Outcome::NothingRan,
+        Err(e) => Outcome::Failed { cost: e.cost_usd() },
+    };
+    // A charge that can't be written still counts in the governor.
+    let _ = permit.finish(outcome).await;
 }
 
 /// An [`AgentRuntime`] whose sessions each hold a permit for as long as their process

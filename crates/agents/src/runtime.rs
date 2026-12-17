@@ -9,6 +9,7 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::model::{AgentEvent, PermissionAnswer, RequestId, RuntimeCaps, Usage};
+use crate::playbook::reply::{AdmittedRedraft, RedraftError, RedraftRequest};
 use crate::spec::{InferenceRequest, SessionSpec, SpecError};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -31,6 +32,22 @@ pub trait AgentRuntime: Send + Sync {
 /// One structured call: Claude now, others later. Object-safe; [`generate`] is the typed
 /// way in.
 pub trait Inference: Send + Sync {
+    /// Only a governed inference accepts a playbook's redraft request.
+    fn redraft_json(
+        &self,
+        _request: RedraftRequest,
+    ) -> BoxFuture<'_, Result<Generated<Value>, RedraftError>> {
+        Box::pin(async { Err(RedraftError::Refused) })
+    }
+
+    /// Backend entry point. Only an admitted, preflighted request can reach it.
+    fn admitted_redraft(
+        &self,
+        _request: AdmittedRedraft,
+    ) -> BoxFuture<'_, Result<Generated<Value>, InferenceError>> {
+        Box::pin(async { Err(SpecError::NotInference(crate::Role::Drafter).into()) })
+    }
+
     /// Runs `req` and returns the output, which the runtime has checked against `schema`.
     fn generate_json(
         &self,

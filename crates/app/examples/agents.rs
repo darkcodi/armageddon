@@ -23,6 +23,9 @@ use gpui_component::Root;
 use serde_json::json;
 
 fn main() {
+    if std::env::args().any(|arg| arg == "--fixture-terminal") {
+        return fixture_terminal();
+    }
     let dir = tempfile::tempdir().unwrap();
     let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
     let (coder, ask) = fixtures::coder();
@@ -44,6 +47,19 @@ fn main() {
         }
         json!({"head":other.iter().find(|s|s["id"]==id)})
     };
+    // Open live runs only this fixture child in a private directory.
+    let live = fixtures::read("methods/agents.open_live.json")["response"]["result"]["live"].take();
+    let offer = json!({"live":live, "program":std::env::current_exe().unwrap(),
+        "args":["--fixture-terminal"], "cwd":dir.path(), "env":[]});
+    fake.answer_with("agents.open_live", Response::ok(0, &offer).unwrap());
+    fake.answer_with("agents.live_started", Response::ok(0, &json!({})).unwrap());
+    let back = session.clone();
+    fake.handle("agents.hand_back", move |r| {
+        Some((
+            Response::ok(r.id, &back(r.params["session"].as_str()?)["head"]).ok()?,
+            vec![],
+        ))
+    });
     let get = session.clone();
     fake.handle("agents.get", move |r| {
         Some((
@@ -102,6 +118,7 @@ fn main() {
             cx.set_global(Clock::Fixed(at.parse().unwrap()));
             let store = cx.new(|cx| Store::live(config, cx));
             cx.set_global(StoreHandle(store));
+            armageddon::app::install_live(cx);
             let options = chrome::options("Armageddon", 1440., 900., (1024., 680.), cx);
             cx.open_window(options, |window, cx| {
                 let shell = cx.new(|cx| Shell::new(Default::default(), cx));
@@ -112,4 +129,35 @@ fn main() {
             .detach();
             cx.activate(true);
         });
+}
+
+/// The agent-live frame's text through the real PTY. No command is run.
+fn fixture_terminal() {
+    use std::io::Write as _;
+    print!("\x1b[2mcoder · ~/src/pay/api · fix/minor-units\x1b[0m\n\n\x1b[94m›\x1b[0m cargo test -p billing\n\
+\x1b[2m   Compiling billing v0.14.0 (~/src/pay/api/billing)
+    Finished test profile [unoptimized + debuginfo] target(s) in 4.81s
+     Running unittests src/lib.rs\x1b[0m
+
+running 42 tests
+test invoice::tests::total_matches ... \x1b[92mok\x1b[0m
+test proration::tests::test_full_month ... \x1b[92mok\x1b[0m
+test proration::tests::test_partial_month ... \x1b[92mok\x1b[0m
+test proration::tests::test_proration ... \x1b[91mFAILED\x1b[0m
+
+failures:
+
+---- proration::tests::test_proration stdout ----
+thread 'proration::tests::test_proration' panicked at src/billing/proration.rs:112:9:
+assertion `left == right` failed
+  left: 9999
+ right: 10000
+
+test result: \x1b[91mFAILED\x1b[0m. 41 passed; 1 failed; 0 ignored; finished in 0.04s
+
+\x1b[94m›\x1b[0m \x1b[2mPaused by Armageddon: you're driving\x1b[0m
+
+\x1b[92m$\x1b[0m cargo test -p billing proration -- --nocapture");
+    let _ = std::io::stdout().flush();
+    let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
 }

@@ -1,9 +1,11 @@
-//! The Agents place. Its watches live only as long as their views.
+//! The Agents place. The app also watches the list for live handovers.
 pub(crate) mod ask;
 pub(crate) mod data;
 #[cfg(test)]
 mod fixtures;
 mod list;
+pub(crate) mod live;
+mod live_view;
 mod session;
 #[cfg(test)]
 mod tests;
@@ -65,6 +67,9 @@ impl Agents {
                 }
             })
             .detach();
+        }
+        if let Some(owner) = live::owner(cx) {
+            cx.observe(&owner, |_, _, cx| cx.notify()).detach();
         }
         let rows = ListState::new(0, ListAlignment::Top, px(200.));
         let weak = cx.weak_entity();

@@ -133,6 +133,9 @@ impl AskBar {
     }
 
     fn current(&self, cx: &Context<Self>) -> bool {
+        if super::live::blocked(&self.row.session, cx) {
+            return false;
+        }
         match &self.inbox {
             None => session::current(&self.row, cx),
             Some((owner, epoch)) => owner.upgrade().is_some_and(|view| {

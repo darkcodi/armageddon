@@ -1,12 +1,12 @@
 use super::{
     ask::AskBar,
-    error, ready, state, transcript,
+    error, live, ready, state, transcript,
     words::{self, Tone},
 };
 use crate::{
     api::store::Store,
     theme::States,
-    ui::{self, ButtonHeight, ButtonKind, ButtonState, FieldLook, text},
+    ui::{self, ButtonHeight, ButtonKind, ButtonState, FieldLook, StyledExt as _, text},
 };
 use armageddon_proto::local_api::{
     AskId, Call, Capability, SessionId, Topic,
@@ -37,8 +37,12 @@ struct Waiting {
 }
 
 pub struct Session {
-    focus: gpui::FocusHandle,
-    id: SessionId,
+    pub(super) focus: gpui::FocusHandle,
+    open_live: gpui::FocusHandle,
+    pub(super) controls: gpui::FocusHandle,
+    pub(super) in_terminal: bool,
+    pub(super) terminal_style: Option<armageddon_term::Style>,
+    pub(super) id: SessionId,
     list: ListState,
     numbers: Vec<u64>,
     waiting: Option<Waiting>,
@@ -60,7 +64,7 @@ pub fn matches_wait(row: &AskRow, id: &SessionId, ask: &AskId) -> bool {
     &row.id == ask && &row.session == id && row.needs_you && row.state.needs_you()
 }
 
-fn get<'a>(id: &SessionId, cx: &'a App) -> Option<&'a AgentSession> {
+pub(super) fn get<'a>(id: &SessionId, cx: &'a App) -> Option<&'a AgentSession> {
     Store::global(cx)?
         .read(cx)
         .client()
@@ -132,10 +136,26 @@ impl Session {
             })
             .detach();
         }
+        if let Some(owner) = live::owner(cx) {
+            cx.observe(&owner, |s, _, cx| {
+                s.list.remeasure();
+                cx.notify();
+            })
+            .detach();
+        }
+        let open_live = cx.focus_handle().tab_stop(true);
+        cx.on_focus(&open_live, window, |_, _, cx| cx.notify())
+            .detach();
+        cx.on_blur(&open_live, window, |_, _, cx| cx.notify())
+            .detach();
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         Self {
             focus,
+            open_live,
+            controls: cx.focus_handle().tab_stop(true),
+            in_terminal: false,
+            terminal_style: None,
             id,
             list,
             numbers: vec![],
@@ -327,7 +347,8 @@ impl Session {
     }
 
     fn action<C: Call + 'static>(&mut self, call: C, cx: &mut Context<Self>) {
-        if self.busy || !ready(&self.id, C::METHOD.capability(), cx) {
+        if self.busy || live::blocked(&self.id, cx) || !ready(&self.id, C::METHOD.capability(), cx)
+        {
             return;
         }
         let Some(store) = Store::global(cx) else {
@@ -350,7 +371,8 @@ impl Session {
     }
 
     fn can_message(&self, cx: &App) -> bool {
-        ready(&self.id, Capability::Decide, cx)
+        !live::blocked(&self.id, cx)
+            && ready(&self.id, Capability::Decide, cx)
             && get(&self.id, cx).is_some_and(|s| {
                 !matches!(
                     s.head.state,
@@ -465,14 +487,16 @@ impl Session {
         footer.into_any_element()
     }
 
-    fn head(&self, page: &AgentSession, cx: &Context<Self>) -> AnyElement {
-        let head = &page.head;
+    pub(super) fn title(
+        &self,
+        head: &armageddon_proto::local_api::agents::SessionBrief,
+        paused: bool,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let status = words::status(&head.state);
-        let retry = matches!(head.state, SessionState::Failed { retry: true, .. });
-        let stop = !head.state.ended() && !matches!(head.state, SessionState::Live { .. });
-        let title = v_flex()
+        v_flex()
             .flex_1()
             .min_w_0()
             .gap(px(4.))
@@ -499,14 +523,48 @@ impl Session {
                             .max_w_full(),
                     )
                     .child(text(13., 400, muted, "·"))
-                    .when(status.tone == Tone::Needs, |l| {
+                    .when(paused, |l| l.child(ui::icon("circle-pause", 14, muted)))
+                    .when(!paused && status.tone == Tone::Needs, |l| {
                         l.child(ui::dot(States::current(cx).needs_you.solid.0))
                     })
                     .child(
-                        text(13., 400, super::list::color(status.tone, cx), status.word)
-                            .flex_none(),
+                        text(
+                            13.,
+                            400,
+                            if paused {
+                                muted
+                            } else {
+                                super::list::color(status.tone, cx)
+                            },
+                            if paused { "Paused" } else { status.word },
+                        )
+                        .flex_none(),
                     ),
-            );
+            )
+    }
+
+    fn can_open(&self, cx: &App) -> bool {
+        !self.busy
+            && ready(&self.id, Capability::Decide, cx)
+            && get(&self.id, cx).is_some_and(|page| {
+                !matches!(
+                    page.head.state,
+                    SessionState::Live { .. } | SessionState::Queued { .. }
+                ) && !ask_id(page).is_some_and(|ask| {
+                    Store::global(cx).is_some_and(|s| s.read(cx).answering.contains_key(ask))
+                })
+            })
+            && live::owner(cx).is_some_and(|o| o.read(cx).can_open(&self.id, cx))
+    }
+
+    fn head(&self, page: &AgentSession, w: &Window, cx: &Context<Self>) -> AnyElement {
+        let head = &page.head;
+        let theme = cx.theme();
+        let title = self.title(head, false, cx);
+        let enabled = self.can_open(cx);
+        let opening = live::owner(cx).is_some_and(|o| o.read(cx).opening(&self.id));
+        let retry = matches!(head.state, SessionState::Failed { retry: true, .. });
+        let stop = !head.state.ended() && !matches!(head.state, SessionState::Live { .. });
         let controls = h_flex()
             .gap(px(8.))
             .when(page.next.is_some(), |v| {
@@ -525,13 +583,68 @@ impl Session {
             })
             .child(
                 h_flex()
+                    .id("open-live")
+                    .debug_selector(|| "open-live".into())
+                    .when(enabled, |b| {
+                        b.track_focus(&self.open_live)
+                            .tooltip(|w, cx| {
+                                gpui_component::tooltip::Tooltip::new(super::live_view::FOCUS_TIP)
+                                    .build(w, cx)
+                            })
+                            .focus_ring(cx)
+                            .cursor_pointer()
+                            .hover(|b| b.bg(theme.secondary_hover))
+                            .on_click(cx.listener(|s, _, w, cx| {
+                                if s.can_open(cx)
+                                    && let Some(owner) = live::owner(cx)
+                                {
+                                    s.menu = false;
+                                    s.error = None;
+                                    let view = cx.weak_entity();
+                                    owner.update(cx, |o, cx| o.open(s.id.clone(), view, w, cx));
+                                }
+                            }))
+                    })
+                    .when(
+                        enabled && self.open_live.is_focused(w) && w.last_input_was_keyboard(),
+                        |b| {
+                            b.relative().child(
+                                div()
+                                    .absolute()
+                                    .bottom(px(35.))
+                                    .right_0()
+                                    .rounded(px(6.))
+                                    .debug_selector(|| "live-focus-tip".into())
+                                    .px(px(10.))
+                                    .py(px(5.))
+                                    .bg(theme.popover)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .child(
+                                        text(
+                                            12.,
+                                            400,
+                                            theme.foreground,
+                                            super::live_view::FOCUS_TIP,
+                                        )
+                                        .whitespace_nowrap(),
+                                    ),
+                            )
+                        },
+                    )
+                    .when(!enabled, |b| b.opacity(0.5))
                     .h(px(28.))
                     .px(px(12.))
                     .gap(px(6.))
                     .rounded(px(8.))
                     .bg(theme.secondary)
                     .child(ui::icon("square-terminal", 16, theme.foreground))
-                    .child(text(13., 500, theme.foreground, "Open live")),
+                    .child(text(
+                        13.,
+                        500,
+                        theme.foreground,
+                        if opening { "Opening…" } else { "Open live" },
+                    )),
             )
             .child(
                 ui::button(
@@ -539,7 +652,7 @@ impl Session {
                     "…",
                     ButtonKind::Plain,
                     ButtonHeight::Regular,
-                    state(false, retry || stop),
+                    state(false, !live::blocked(&self.id, cx) && (retry || stop)),
                     cx,
                 )
                 .debug_selector(|| "session-menu".into())
@@ -648,7 +761,15 @@ impl Session {
 }
 
 impl Render for Session {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let owner = live::owner(cx);
+        if let Some(panel) = owner.as_ref().and_then(|o| o.read(cx).panel(&self.id, cx)) {
+            return self.live_panel(panel, w, cx);
+        }
+        if std::mem::take(&mut self.in_terminal) {
+            self.terminal_style = None;
+            self.focus.focus(w, cx);
+        }
         let weak = cx.weak_entity();
         let mut column = v_flex().size_full().max_w(px(680.));
         let problem = Store::global(cx).and_then(|s| {
@@ -657,11 +778,30 @@ impl Render for Session {
                 .refused(&Topic::Agent(self.id.clone()))
                 .map(|e| crate::api::words::code(&e.code))
         });
-        if let Some(issue) = problem.or(self.error.as_deref()) {
+        let live_issue = owner.as_ref().and_then(|o| o.read(cx).issue(&self.id));
+        if let Some(issue) = problem.or(live_issue).or(self.error.as_deref()) {
             column = column.child(ui::field_problem(issue.to_owned(), cx));
         }
+        if let Some(key) = owner.as_ref().and_then(|o| o.read(cx).retry(&self.id)) {
+            column = column.child(
+                ui::button(
+                    "retry-hand-back",
+                    "Hand back",
+                    ButtonKind::Secondary,
+                    ButtonHeight::Regular,
+                    state(false, ready(&self.id, Capability::Decide, cx)),
+                    cx,
+                )
+                .debug_selector(|| "retry-hand-back".into())
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    if let Some(owner) = live::owner(cx) {
+                        owner.update(cx, |s, cx| s.hand_back(&key, cx));
+                    }
+                })),
+            );
+        }
         if let Some(page) = get(&self.id, cx) {
-            column = column.child(self.head(page, cx)).child(
+            column = column.child(self.head(page, w, cx)).child(
                 list(self.list.clone(), move |i, w, cx| {
                     weak.update(cx, |s, cx| s.item(i, w, cx))
                         .unwrap_or_else(|_| div().into_any_element())
@@ -688,5 +828,6 @@ impl Render for Session {
             .justify_center()
             .px(px(32.))
             .child(column)
+            .into_any_element()
     }
 }

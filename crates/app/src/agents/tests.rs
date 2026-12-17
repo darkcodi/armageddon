@@ -187,6 +187,7 @@ fn list_for(
     let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
     let topic = format!("agent:{}", page.head.id.as_str());
     let selector = selector(&page);
+    fake.silence("agents.open_live");
     fake.answer_with("agents.get", Response::ok(0, &page).unwrap());
     if let Some(ask) = ask {
         fake.answer_with("agents.waiting", Response::ok(0, &ask).unwrap());
@@ -217,6 +218,7 @@ fn list_for(
         cx.set_global(Clock::Fixed("2026-12-15T11:26:30Z".parse().unwrap()));
         let store = cx.new(|cx| Store::live(config, cx));
         cx.set_global(StoreHandle(store));
+        live::install(cx);
     });
     let (_, cx) = cx.add_window_view(|window, cx| {
         let shell = crate::app::main_shell(Default::default(), window, cx);
@@ -533,6 +535,8 @@ fn read_alone_cannot_allow_or_stop(cx: &mut TestAppContext) {
         hello["result"]["capabilities"] = json!(["read"]);
         f.set_hello(serde_json::from_value(hello).unwrap());
     });
+    click(cx, "open-live");
+    assert!(rig.calls("agents.open_live").is_empty());
     click(cx, "allow-once");
     assert!(cx.debug_bounds("ask-busy").is_none());
     click(cx, "session-menu");
@@ -705,7 +709,7 @@ fn keyboard_choice(cx: &mut TestAppContext, index: usize) {
     );
     wait(cx, |cx| cx.debug_bounds("choice-1").is_some());
     rig.expect("agents.get", json!({"session":s.head.id}));
-    tabs(cx, 2 + index);
+    tabs(cx, 3 + index);
     activate(cx);
     assert!(cx.debug_bounds("ask-busy").is_some());
     rig.expect(
@@ -742,7 +746,7 @@ fn tab_to_retry_never_opens_the_row(cx: &mut TestAppContext) {
 fn a_key_held_across_replacement_does_not_answer_the_next_question(cx: &mut TestAppContext) {
     let (mut page, mut row) = fixtures::coder();
     let (rig, cx) = question(cx);
-    tabs(cx, 2);
+    tabs(cx, 3);
     enter(cx, true);
     row.id = whole().id;
     page.head.state = SessionState::NeedsYou {
@@ -796,3 +800,6 @@ fn tool_bridge_and_command_are_literal_and_include_the_reason() {
         "Outside the working folders · a\\u{202e}\nwhy"
     );
 }
+
+#[path = "live_tests.rs"]
+mod live_tests;

@@ -165,6 +165,7 @@ pub struct Client {
     /// Every call sent, in order: what the tests count on their own clock.
     #[cfg(test)]
     sent: Vec<Method>,
+    connection: u64,
     conn: Option<Conn>,
     next_id: u64,
     pending: HashMap<u64, Pending>,
@@ -226,6 +227,7 @@ impl Client {
             asked: HashMap::new(),
             #[cfg(test)]
             sent: Vec::new(),
+            connection: 0,
             conn: None,
             next_id: 1,
             pending: HashMap::new(),
@@ -309,6 +311,11 @@ impl Client {
         self.watched.get(topic).and_then(|w| w.seq)
     }
 
+    /// Live handovers belong to the authenticated socket that offered them.
+    pub(crate) fn connection(&self) -> Option<u64> {
+        self.live().then_some(self.connection)
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -340,6 +347,7 @@ impl Client {
     /// A connection opened: say hello on it.
     pub fn attach(&mut self, conn: Conn) {
         self.close_quietly();
+        self.connection += 1;
         self.conn = Some(conn);
         let hello = ClientHello::new(ClientKind::App, self.version.clone());
         if self.send(&hello, Pending::Hello).is_err() {

@@ -1,4 +1,4 @@
-//! Only the open Agents view holds sessions. None go into the disk cache.
+//! The app watches the list for live handovers. Only an open session needs its transcript. None go into the disk cache.
 
 use armageddon_proto::local_api::agents::{
     AgentList, AgentPage, AgentSession, AgentsChange, SessionBrief, SessionChange, SessionState,

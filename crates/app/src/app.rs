@@ -231,6 +231,22 @@ fn to_active_window(cx: &mut App, what: fn(&mut Window)) {
     });
 }
 
+/// Also used by the Agents example with a private socket.
+pub fn install_live(cx: &mut App) {
+    crate::agents::live::install(cx);
+    install_terminal_quit(cx);
+}
+
+pub(crate) fn install_terminal_quit(cx: &mut App) {
+    // GPUI times out quit futures. Reap synchronously before the socket
+    // goes away. This hook is process-wide, unlike a window's close.
+    cx.on_app_quit(|_| {
+        armageddon_term::end_all();
+        async {}
+    })
+    .detach();
+}
+
 pub fn start(launch: Launch, cx: &mut App) -> Result<()> {
     let fixture_run = launch.fixture.is_some();
     let card = match (&launch.card, &launch.fixture) {
@@ -269,6 +285,9 @@ pub fn start(launch: Launch, cx: &mut App) -> Result<()> {
         cx.new(|cx| Store::live(config, cx))
     };
     cx.set_global(StoreHandle(store));
+    if !fixture_run {
+        install_live(cx);
+    }
     // A fixture's run has no cache, so nothing to reopen and nothing of the person's to delete.
     let reopen = if fixture_run {
         None

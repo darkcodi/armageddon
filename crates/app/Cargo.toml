@@ -15,6 +15,7 @@ x11 = ["gpui_platform/x11"]
 anyhow.workspace = true
 armageddon-desktop.workspace = true
 armageddon-proto.workspace = true
+armageddon-term = { path = "../term" }
 flume.workspace = true
 futures.workspace = true
 gpui.workspace = true

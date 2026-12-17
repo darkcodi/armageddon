@@ -326,6 +326,7 @@ dependencies = [
  "anyhow",
  "armageddon-desktop",
  "armageddon-proto",
+ "armageddon-term",
  "flume",
  "futures",
  "gpui",

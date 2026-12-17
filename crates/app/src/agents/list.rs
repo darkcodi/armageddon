@@ -134,7 +134,7 @@ impl Agents {
     }
 
     fn retry(&mut self, id: SessionId, cx: &mut Context<Self>) {
-        if self.retrying.is_some() {
+        if self.retrying.is_some() || super::live::blocked(&id, cx) {
             return;
         }
         let Some(store) = Store::global(cx) else {
@@ -219,7 +219,8 @@ impl Agents {
                                     ButtonHeight::Small,
                                     state(
                                         self.retrying.as_ref() == Some(&id),
-                                        can && self.retrying.is_none(),
+                                        can && self.retrying.is_none()
+                                            && !super::live::blocked(&id, cx),
                                     ),
                                     cx,
                                 )

@@ -8,6 +8,8 @@ actions!(
     [
         /// Show or hide the sidebar.
         ToggleSidebar,
+        /// Move focus between the terminal and its controls without activating either.
+        FocusLiveControls,
         /// Open the Settings window.
         OpenSettings,
         /// Open the Settings window at Bridges.
@@ -141,6 +143,14 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("cmd-h", Hide, None),
         KeyBinding::new("alt-cmd-h", HideOthers, None),
     ]);
+    // The terminal owns Tab, Escape, Control and unmodified sequences. The
+    // platform modifier (Super on Linux) stays with the app.
+    cx.bind_keys([KeyBinding::new(
+        "cmd-f6",
+        FocusLiveControls,
+        Some("LivePanel"),
+    )]);
+    armageddon_term::init(cx, armageddon_term::keeps_cmd);
 }
 
 /// Tab and Shift-Tab through `element`'s window, in its tab order. Each window's root takes

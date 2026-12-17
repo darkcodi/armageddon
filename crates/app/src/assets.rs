@@ -168,10 +168,10 @@ pub const FONT_FILES: &[&[u8]] = &[
 
 /// The bundled fonts as GPUI takes them: on Linux, the emoji font too.
 pub fn fonts() -> Vec<Cow<'static, [u8]>> {
-    #[allow(unused_mut, reason = "only Linux adds the emoji font")]
     let mut fonts: Vec<_> = FONT_FILES.iter().map(|f| Cow::Borrowed(*f)).collect();
     #[cfg(target_os = "linux")]
     fonts.push(crate::emoji::prepare(crate::emoji::NOTO_COLOR_EMOJI));
+    fonts.extend(armageddon_term::fonts().map(Cow::Borrowed));
     fonts
 }
 

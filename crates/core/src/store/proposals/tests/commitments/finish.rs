@@ -6,7 +6,9 @@ use armageddon_proto::{
     IdempotencyKey,
     local_api::{
         WorkstreamId,
-        workstreams::{AddCommitment, Commitment, GetWorkstream},
+        workstreams::{
+            AddCommitment, Commitment, GetWorkstream, SetWorkstreamState, WorkstreamState,
+        },
     },
 };
 use jiff::tz::TimeZone;
@@ -323,4 +325,124 @@ fn abandoned_before_settlement_blocks_reuse_until_the_charge_takes_over() {
         s.claim_commitments(&b, &c.run, &c.settings, t("11:35"), batch)
             .is_err()
     );
+}
+
+#[test]
+fn closing_a_workstream_preserves_promises_already_recorded() {
+    for state in [WorkstreamState::Done, WorkstreamState::Archived] {
+        let mut s = ready();
+        report(&mut s, vec![sent(1)]);
+        let c = claim(&mut s);
+        charge(&mut s, "run", false);
+        let out = finish(&mut s, &c);
+        let id = out.workstreams[0].clone();
+        let before = list(&s, &id);
+        assert_eq!(before.len(), 1);
+        s.set_workstream_state(
+            &SetWorkstreamState {
+                id: id.clone(),
+                state,
+            },
+            t("11:37"),
+        )
+        .unwrap();
+        assert_eq!(list(&s, &id), before, "{state:?}");
+        assert_eq!(count(&s, "commitment_marks"), 0);
+        report(&mut s, vec![sent(2)]);
+        assert!(!triage(&mut s));
+        s.set_workstream_state(
+            &SetWorkstreamState {
+                id: id.clone(),
+                state: WorkstreamState::Next,
+            },
+            t("11:38"),
+        )
+        .unwrap();
+        assert_eq!(list(&s, &id), before);
+        assert!(s.commitment_work(None, 25).unwrap().is_none());
+        let mut edit = sent(1);
+        edit["text"] = json!("I cannot take this.");
+        let out = push(&mut s, "slack", vec![edit], t("11:38"));
+        assert_eq!(out.workstreams, vec![id.clone()]);
+        assert!(list(&s, &id).is_empty());
+        assert_eq!(count(&s, "commitment_marks"), 0);
+    }
+}
+
+#[test]
+fn closing_cancels_unclaimed_and_in_flight_work_even_when_reopened_before_finish() {
+    for state in [WorkstreamState::Done, WorkstreamState::Archived] {
+        let mut s = ready();
+        report(&mut s, vec![sent(1), sent(2)]);
+        assert!(triage(&mut s));
+        let rows = page(&s).rows;
+        let id = rows[0].workstream.clone();
+        let b = batch(&rows[..1]).unwrap();
+        reserve(&mut s, "running");
+        let c = s
+            .claim_commitments(&b, "running", &settings(&s), t("11:35"), batch)
+            .unwrap();
+        report(&mut s, vec![sent(3)]);
+        for state in [state, WorkstreamState::Doing] {
+            s.set_workstream_state(
+                &SetWorkstreamState {
+                    id: id.clone(),
+                    state,
+                },
+                t("11:35"),
+            )
+            .unwrap();
+        }
+        assert!(!triage(&mut s));
+        assert!(s.commitment_work(None, 25).unwrap().is_none());
+        charge(&mut s, "running", false);
+        assert_eq!(finish(&mut s, &c), Executed::default());
+        assert!(list(&s, &id).is_empty());
+        assert_eq!(count(&s, "commitment_marks"), 0);
+    }
+}
+
+#[test]
+fn archived_history_keeps_manual_promises_and_still_loses_invalid_recipients_and_sources() {
+    let mut s = world();
+    let (ws, key, call) = reply_source(&mut s, WORDS);
+    results::succeed(&mut s, &key, call);
+    report(&mut s, vec![posted()]);
+    let c = claim(&mut s);
+    charge(&mut s, "run", false);
+    finish(&mut s, &c);
+    let manual = s
+        .add_commitment(
+            &AddCommitment {
+                workstream: ws.clone(),
+                text: WORDS.into(),
+                to: None,
+                due: None,
+            },
+            t("11:36"),
+        )
+        .unwrap();
+    s.set_workstream_state(
+        &SetWorkstreamState {
+            id: ws.clone(),
+            state: WorkstreamState::Archived,
+        },
+        t("11:36"),
+    )
+    .unwrap();
+    assert!(list(&s, &ws).iter().any(|x| x.to.is_some()));
+    let mut target = results::message(DANA, "11:20", &[], "other", "Taking this?");
+    target["scope"] = json!("c");
+    let out = push(&mut s, "slack", vec![target], t("11:36"));
+    assert_eq!(out.workstreams, vec![ws.clone()]);
+    let now = list(&s, &ws);
+    assert_eq!(now.len(), 2);
+    assert!(now.iter().all(|x| x.to.is_none()));
+    assert_eq!(count(&s, "commitment_marks"), 0);
+    let mut gone = posted();
+    gone["deleted"] = json!(true);
+    let out = push(&mut s, "slack", vec![gone], t("11:36"));
+    assert_eq!(out.workstreams, vec![ws.clone()]);
+    assert_eq!(list(&s, &ws), vec![manual]);
+    assert_eq!(count(&s, "commitment_marks"), 0);
 }

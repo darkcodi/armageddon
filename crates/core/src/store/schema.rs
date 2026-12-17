@@ -2015,8 +2015,10 @@ BEGIN DELETE FROM commitment_intake WHERE bridge_id=NEW.bridge_id
  AND kind NOT IN (SELECT value FROM json_each(NEW.hello,'$.event_kinds')); END;
 CREATE TRIGGER commitment_unwatched AFTER DELETE ON scopes
 BEGIN DELETE FROM commitment_intake WHERE bridge_id=OLD.bridge_id AND scope=OLD.scope; END;
+-- Closing cancels extraction, but recorded promises remain part of
+-- the history and still follow later source and recipient invalidation.
 CREATE TRIGGER commitment_closed AFTER UPDATE OF state ON workstreams WHEN NEW.state IN ('done','archived')
-BEGIN DELETE FROM commitment_intake WHERE workstream=NEW.id; END;
+BEGIN DELETE FROM commitment_intake WHERE workstream=NEW.id AND stage<>'published'; END;
 CREATE TRIGGER commitment_overlap AFTER INSERT ON workstream_events
 WHEN EXISTS(SELECT 1 FROM workstreams WHERE id=NEW.workstream_id AND state NOT IN ('done','archived'))
 BEGIN DELETE FROM commitment_intake WHERE event=NEW.event AND workstream<>NEW.workstream_id; END;

@@ -270,6 +270,26 @@ fn suggestion_deferral_requires_the_reviewed_set_and_undo_names_one_receipt() {
 }
 
 #[test]
+fn a_lost_deferral_can_be_looked_up_by_key_without_selecting_latest() {
+    use armageddon_proto::local_api::proposals::GetSuggestionDeferral;
+    let key = params_in("proposals.defer_suggestions")["key"].clone();
+    let get = json!({"key":key});
+    assert_eq!(again::<GetSuggestionDeferral>(&get), get);
+    let query: GetSuggestionDeferral = of(get);
+    query.check().unwrap();
+    GetSuggestionDeferral::default().check().unwrap();
+    let mut both = params_in("proposals.undo_defer");
+    both["key"] = key;
+    let mixed: GetSuggestionDeferral = of(both);
+    assert_eq!(mixed.check().unwrap_err()[0].path, "key");
+    let blank: GetSuggestionDeferral = of(json!({"key":" "}));
+    assert_eq!(blank.check().unwrap_err()[0].path, "key");
+    for field in ["key", "id"] {
+        assert!(serde_json::from_value::<GetSuggestionDeferral>(json!({field:null})).is_err());
+    }
+}
+
+#[test]
 fn a_deferral_receipt_preserves_the_short_reviewed_labels_and_deadline() {
     use armageddon_proto::local_api::bounds::MAX_LABEL_CHARS;
     use armageddon_proto::local_api::proposals::*;

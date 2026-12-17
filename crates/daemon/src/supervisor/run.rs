@@ -53,7 +53,10 @@ impl Run {
     }
 
     fn event(&self, event: DaemonEvent) {
-        let at = self.cfg.clock.now();
+        self.event_at(self.cfg.clock.now(), event);
+    }
+
+    fn event_at(&self, at: jiff::Timestamp, event: DaemonEvent) {
         self.log
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -332,9 +335,13 @@ pub async fn bridge(mut run: Run) {
             .ok()
             .and_then(|d| ended_at.checked_add(d).ok())
             .unwrap_or(ended_at);
-        run.event(DaemonEvent::RestartScheduled {
-            at: restart_at.into(),
-        });
+        // Anchor the announcement to the same instant as the restart deadline.
+        run.event_at(
+            ended_at,
+            DaemonEvent::RestartScheduled {
+                at: restart_at.into(),
+            },
+        );
         run.set_state(RunState::Exited {
             exit,
             started_at,

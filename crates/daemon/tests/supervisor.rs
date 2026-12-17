@@ -16,7 +16,7 @@ use armageddon_core::bridge_run::env::inherited;
 use armageddon_core::bridge_run::log::{
     BridgeLine, DaemonEvent, Event, LogLine, MAX_BYTES, MAX_LINE, MAX_LINES,
 };
-use armageddon_core::clock::SystemClock;
+use armageddon_core::clock::{Clock, SystemClock};
 use armageddon_core::secrets::SecretValue;
 use armageddon_core::token::{REDACTED, Token};
 use armageddon_proto::local_api::LogLevel;
@@ -67,6 +67,10 @@ struct Fixture {
 }
 
 fn fixture(timing: Timing) -> Fixture {
+    with_clock(timing, Arc::new(SystemClock))
+}
+
+fn with_clock(timing: Timing, clock: Arc<dyn Clock>) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let sup = Supervisor::new(SupervisorConfig {
         daemon_url: URL.to_owned(),
@@ -74,7 +78,7 @@ fn fixture(timing: Timing) -> Fixture {
         records: dir.path().join("run/groups"),
         inherited_env: kv(&[("PATH", "/usr/bin:/bin"), ("HOME", "/home/test")]),
         timing,
-        clock: Arc::new(SystemClock),
+        clock,
         changes: Arc::new(armageddond::changes::Changes::new()),
     });
     Fixture { dir, sup }
@@ -606,8 +610,7 @@ async fn shutdown_stops_every_bridge_at_once() {
 
 // Restarts ---------------------------------------------------------------------
 
-/// The delays the supervisor announced, in ms: from each restart's time, less when it was
-/// logged (the same moment but for microseconds), to the nearest ms.
+/// Each announced restart time minus the time the supervisor scheduled it, in ms.
 fn delays(log: &[LogLine]) -> Vec<i64> {
     events(log)
         .iter()
@@ -670,7 +673,17 @@ async fn restarts_back_off_to_the_cap() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_run_resets_the_backoff() {
-    let f = fixture(quick());
+    // Make two separate reads of the wall clock observably different, as happens
+    // under load. The actual delays still run on the monotonic clock.
+    #[derive(Default)]
+    struct Step(std::sync::atomic::AtomicI64);
+    impl Clock for Step {
+        fn now(&self) -> jiff::Timestamp {
+            let ms = self.0.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+            jiff::Timestamp::from_millisecond(ms).unwrap()
+        }
+    }
+    let f = with_clock(quick(), Arc::new(Step::default()));
     // The fourth run lasts 600 ms, past the 500 ms reset; the others exit at once.
     let script = r#"f="$ARMAGEDDON_STATE_DIR/runs"; n=$(( $(cat "$f" 2>/dev/null || echo 0) + 1 )); echo $n > "$f"
                     if [ $n -eq 4 ]; then sleep 0.6; fi; exit 1"#;

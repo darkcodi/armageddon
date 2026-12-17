@@ -14,7 +14,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::Ctx;
-use crate::executor::facts_match;
+use crate::changes::Changes;
+use crate::executor::{Executor, facts_match};
 use crate::registry::Registry;
 use crate::supervisor::Supervisor;
 
@@ -78,6 +79,7 @@ async fn settings(
     let registry = ctx.registry.clone();
     let supervisor = ctx.supervisor.clone();
     let timer = ctx.timer.clone();
+    let executor = ctx.executor.clone();
     // Serialize Set with registration edits in stable order. Retain the
     // guards through the writer even if the connection disappears.
     let mut guards = Vec::new();
@@ -102,6 +104,7 @@ async fn settings(
                 s,
                 &registry,
                 &supervisor,
+                &executor,
                 &get,
                 edit.as_ref(),
                 || timer.now(),
@@ -116,10 +119,27 @@ async fn settings(
     serde_json::to_value(view).map_err(|_| internal())
 }
 
+/// In the writer job, after every other check. Removing or replacing a
+/// search retires the posts drafted from it, yet core returns no effects
+/// for that. Wake the executor to drain them now, not at its next timer.
+pub(crate) fn commit(
+    s: &mut Store,
+    p: &ApplyIncidentSettings,
+    now: jiff::Timestamp,
+    changes: &Changes,
+    executor: &Executor,
+) -> Result<IncidentSettings, CallError> {
+    let after = s.apply_incident_settings(p, now)?;
+    changes.recheck_reads();
+    executor.rearm();
+    Ok(after)
+}
+
 fn checked(
     s: &mut Store,
     registry: &Registry,
     supervisor: &Supervisor,
+    executor: &Executor,
     get: &GetIncidentSettings,
     edit: Option<&ApplyIncidentSettings>,
     now: impl FnOnce() -> jiff::Timestamp,
@@ -157,8 +177,7 @@ fn checked(
         }
         // Removal depends only on V38's revision and exact mapping id. The
         // old config may have become private or its registrations retired.
-        let after = s.apply_incident_settings(p, now())?;
-        registry.links().changes().recheck_reads();
+        let after = commit(s, p, now(), registry.links().changes(), executor)?;
         p.check_result(&after)
             .map_err(|_| CallError::Refused(internal()))?;
         after

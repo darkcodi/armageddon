@@ -9,7 +9,7 @@
 //! - **Stopping:** no new connection is accepted, the connections stop reading, and the calls in
 //!   flight get [`ApiConfig::call_grace`] to finish before they are aborted.
 
-mod agents;
+pub(crate) mod agents;
 mod attention;
 pub mod conn;
 pub mod live;

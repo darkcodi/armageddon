@@ -1,7 +1,7 @@
 //! Stored agent sessions are readable without a running model. Commands go only to
 //! the daemon's host, after the connection has checked the method's capability.
 
-pub(super) mod incident;
+pub(crate) mod incident;
 mod review;
 
 use armageddon_agents::host::{AskAdapter, Host, HostError, StoreError};
@@ -21,6 +21,9 @@ use std::sync::Arc;
 use super::{Ctx, peer::Verdict, permissions::PermissionView};
 use crate::agents::handovers::App;
 use crate::agents::investigate::Start;
+use crate::changes::Changes;
+use crate::executor::Executor;
+use armageddon_proto::local_api::agents::settings::{AgentSettings, PutAgentSettings};
 
 pub(super) struct Caller {
     app: Arc<App>,
@@ -126,11 +129,7 @@ pub(super) async fn call(
             let links = ctx.registry.links().clone();
             let executor = ctx.executor.clone();
             stored(ctx, move |s| {
-                let saved = s.put_agent_settings(&p)?;
-                if !saved.investigator_ask.is_empty() {
-                    executor.rearm();
-                }
-                links.changes().recheck_reads();
+                let saved = put_settings(s, &p, links.changes(), &executor)?;
                 if let Some(running) = running
                     && running.publish(&saved, limits)
                 {
@@ -298,6 +297,21 @@ fn command_error(e: HostError) -> ApiError {
         }
     };
     ApiError::new(code, e.to_string())
+}
+
+/// In the writer job. Any committed revision retires every ready incident
+/// (core's `incident_policy`), and an ask gate can retire a pending move,
+/// without returning effects. Wake the executor and fixed reads for both.
+pub(crate) fn put_settings(
+    s: &mut Store,
+    p: &PutAgentSettings,
+    changes: &Changes,
+    executor: &Executor,
+) -> Result<AgentSettings, AgentsError> {
+    let saved = s.put_agent_settings(p)?;
+    executor.rearm();
+    changes.recheck_reads();
+    Ok(saved)
 }
 
 async fn stored<T, F>(ctx: &Ctx, job: F) -> Result<Value, ApiError>

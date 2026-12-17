@@ -59,6 +59,7 @@ impl Call {
 struct Fixture {
     dir: tempfile::TempDir,
     thread: StoreThread,
+    supervisor: Arc<Supervisor>,
     api: Arc<CoreStore>,
     host: Host,
     key: job::IncidentKey,
@@ -145,7 +146,7 @@ impl Fixture {
             clock.clone(),
             store.clone(),
             Arc::new(StatusBoard::with_changes(changes.clone())),
-            supervisor,
+            supervisor.clone(),
         );
         links.add(&k.bridge, true, true, t(10).as_jiff());
         links.set_token(&k.bridge, Some(Token::generate().unwrap()));
@@ -209,6 +210,7 @@ impl Fixture {
         Self {
             dir,
             thread,
+            supervisor,
             api,
             host,
             key: claim.key,

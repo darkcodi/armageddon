@@ -439,3 +439,97 @@ async fn one_scoped_countdown_notice_and_wake_follow_the_commit() {
     assert_eq!(f.count("SELECT count(*) FROM actions"), 0);
     f.close().await;
 }
+
+/// Neither settings route returns effects for the posts it retires. Without
+/// its executor wake the card stays approvable until the next scan or timer.
+#[tokio::test]
+async fn removing_the_saved_search_retires_the_card_without_a_tick() {
+    retire_by_settings(true).await;
+}
+
+#[tokio::test]
+async fn any_settings_revision_retires_the_card_without_a_tick() {
+    retire_by_settings(false).await;
+}
+
+async fn retire_by_settings(remove: bool) {
+    use crate::executor::Executor;
+    use armageddon_core::clock::Clock as _;
+    use armageddon_proto::local_api::agents::incident::{
+        ApplyIncidentSettings, GetIncidentSettings, IncidentChange,
+    };
+    use armageddon_proto::local_api::agents::settings::PutAgentSettings;
+    let (f, finish) = captured(true, SERIES).await;
+    let changes = &f.api.changes;
+    let executor = Executor::start(
+        f.api.store.clone(),
+        f.links.clone(),
+        f.supervisor.clone(),
+        f.clock.clone(),
+        changes.clone(),
+        Default::default(),
+    );
+    let writer = Writer {
+        store: f.api.store.clone(),
+        changes: changes.clone(),
+        timer: f.clock.clone(),
+        access: Access::Scripted(f.links.clone()),
+        carry: Some(executor.clone()),
+    };
+    writer.finish(finish).await.unwrap();
+    // The pending card's only wake is its incident's expiry.
+    let expiry = t(51).as_jiff();
+    timeout(WAIT, executor.armed_when(|at| at == Some(expiry)))
+        .await
+        .unwrap();
+    assert_eq!(f.count("SELECT count(*) FROM incident_posts"), 1);
+    assert_eq!(
+        f.count("SELECT count(*) FROM proposals WHERE state_name='stale'"),
+        0
+    );
+    changes.take();
+    let bridge = f.key.bridge.clone();
+    let reads = f.links.changes().clone();
+    let ex = executor.clone();
+    let now = f.clock.now();
+    f.api
+        .store
+        .call(move |s| {
+            if remove {
+                let get = GetIncidentSettings { bridge };
+                let view = s.incident_settings(&get).unwrap();
+                let p = ApplyIncidentSettings {
+                    bridge: get.bridge,
+                    revision: view.revision,
+                    change: IncidentChange::Remove {
+                        id: view.saved.unwrap().id,
+                    },
+                };
+                crate::api::agents::incident::commit(s, &p, now, &reads, &ex).unwrap();
+            } else {
+                // A revision that leaves no ask gate still ends the
+                // incident's authority.
+                let mut settings = s.agent_settings().unwrap();
+                assert!(settings.investigator_ask.is_empty());
+                settings.total.per_day_micros = Some(5_000_000);
+                crate::api::agents::put_settings(s, &PutAgentSettings { settings }, &reads, &ex)
+                    .unwrap();
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    timeout(WAIT, executor.armed_when(|at| at != Some(expiry)))
+        .await
+        .unwrap();
+    assert_eq!(f.clock.now(), now);
+    assert_eq!(
+        f.count("SELECT count(*) FROM proposals WHERE state_name='stale'"),
+        1
+    );
+    assert!(changes.take().proposals);
+    assert_eq!(f.count("SELECT count(*) FROM actions"), 0);
+    executor.shutdown().await;
+    drop((writer, executor));
+    f.close().await;
+}

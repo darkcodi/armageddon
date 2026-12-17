@@ -8,8 +8,9 @@
 //! - **One call in flight per key.** `call` numbers them; an answer quotes its number, and one
 //!   for any other call (it died in a crash, or the action moved on) changes nothing.
 //! - **The same bytes every time.** A Post carries the body stored at reservation, read back.
-//! - **The same registration every time.** After removal no Post or Get goes out for the
-//!   key. A bridge added under the same id cannot say what happened to that action.
+//! - **The same registration every time.** After removal the executor starts no Post or Get
+//!   for the old key. A bridge added back under the same id with its outbox intact can still
+//!   push a queued outcome for that key ([`outcomes`]).
 //! - **Before every Post:** never at or after the deadline, and never when what the store
 //!   already knows breaks a precondition ([`check`]).
 //! - **A Post with no answer** is never assumed lost: a Get follows. `404` within the deadline

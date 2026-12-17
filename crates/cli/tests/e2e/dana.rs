@@ -300,7 +300,7 @@ async fn boot(e: &mut E2e, program: PathBuf, env: Env) {
 
 pub(super) async fn boot_scripted_review(e: &mut E2e, steps: &Value) {
     let (program, env) = scripted(e, steps);
-    e.boot_with_agents(Config::Injected(drivers(e, program, env)))
+    e.boot_with_agents(Config::InjectedReview(drivers(e, program, env)))
         .await;
 }
 

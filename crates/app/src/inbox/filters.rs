@@ -102,7 +102,9 @@ impl InboxView {
         cx: &mut Context<Self>,
     ) -> bool {
         use crate::notifications::Destination;
-        if self.writing_answer(cx)
+        // A group can open while View is waiting for a Decided page.
+        if self.groups.open()
+            || self.writing_answer(cx)
             || self.filters.menu
             || self
                 .shown_card()

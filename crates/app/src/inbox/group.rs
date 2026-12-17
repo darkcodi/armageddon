@@ -239,6 +239,18 @@ async fn read(store: &Entity<Store>, m: &Members, cx: &mut AsyncApp) -> Result<R
 }
 
 impl InboxView {
+    #[cfg(test)]
+    pub(crate) fn notice_review(
+        &self,
+    ) -> Option<(
+        u64,
+        armageddon_proto::local_api::proposals::ApproveWorkstream,
+    )> {
+        let pane = self.groups.pane.as_ref()?;
+        let review = pane.review.as_ref()?;
+        (!pane.busy).then(|| (self.groups.visit, review.request.clone()))
+    }
+
     fn members(&self, id: &WorkstreamId, cx: &App) -> Option<Members> {
         if !self.shown
             || self.triage

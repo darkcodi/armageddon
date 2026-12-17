@@ -6,7 +6,7 @@ use crate::{
     },
     app,
     clock::Clock,
-    inbox::list::RowId,
+    inbox::{group_fixtures, list::RowId},
     keys,
     settings_window::Page,
     shell::Shell,
@@ -14,10 +14,10 @@ use crate::{
 };
 use armageddon_proto::local_api::{
     Notice, NoticeKind, Topic,
-    proposals::{ProposalBrief, ProposalState, What},
+    proposals::{ApproveWorkstream, ProposalBrief, ProposalState, What},
     wire::{Push, Response, encode_line},
 };
-use gpui::{AnyWindowHandle, TestAppContext};
+use gpui::{AnyWindowHandle, TestAppContext, VisualTestContext};
 use gpui_component::Root;
 use serde_json::{Value, json};
 use std::{
@@ -93,9 +93,14 @@ struct Rig {
 
 impl Rig {
     async fn new(cx: &mut TestAppContext) -> Self {
+        Self::with_fake(cx, |_| {}).await
+    }
+
+    async fn with_fake(cx: &mut TestAppContext, setup: impl FnOnce(&FakeDaemon)) -> Self {
         cx.executor().allow_parking();
         let dir = tempfile::tempdir().unwrap();
         let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+        setup(&fake);
         let sink = Rc::new(Recorder::default());
         let (store, center) = cx.update(|cx| {
             gpui_component::init(cx);
@@ -189,13 +194,16 @@ impl Rig {
         self.shell
             .read_with(cx, |s, cx| s.inbox().read(cx).notice_selection().cloned())
     }
-    fn press(&self, window: AnyWindowHandle, key: &str, cx: &mut TestAppContext) {
+    fn focus_view(&self, window: AnyWindowHandle, cx: &mut TestAppContext) {
         let focus = self
             .center
             .read_with(cx, |c, _| c.current.as_ref().unwrap().focus.clone());
         cx.update_window(window, |_, w, cx| focus.focus(w, cx))
             .unwrap();
         cx.run_until_parked();
+    }
+    fn press(&self, window: AnyWindowHandle, key: &str, cx: &mut TestAppContext) {
+        self.focus_view(window, cx);
         cx.simulate_keystrokes(window, key);
         cx.run_until_parked();
     }
@@ -631,4 +639,168 @@ async fn no_open_window_delivers_only_a_requested_banner(cx: &mut TestAppContext
     assert!(rig.sink.bells.borrow().is_empty());
     assert!(rig.current(cx).is_none());
     assert!(cx.update(|cx| cx.windows().is_empty()));
+}
+
+async fn group_rig(cx: &mut TestAppContext) -> (Rig, ApproveWorkstream) {
+    let cards = crate::fixture::load(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/app/cards.json"),
+    )
+    .unwrap();
+    let mut many = group_fixtures::Many::new(cards.api.proposals);
+    many.broadcast();
+    let expected = serde_json::from_value(many.method["request"]["params"].take()).unwrap();
+    let rig = Rig::with_fake(cx, |f| many.serve(f)).await;
+    let inbox = rig.shell.read_with(cx, |s, _| s.inbox().clone());
+    inbox.update(cx, |v, cx| {
+        v.select("prop_01JFP000000000000000000001".parse().unwrap(), cx)
+    });
+    cx.condition(&inbox, |v, _| v.card().is_some()).await;
+    cx.run_until_parked();
+    (rig, expected)
+}
+
+impl Rig {
+    async fn open_review(&self, expected: &ApproveWorkstream, cx: &mut TestAppContext) -> u64 {
+        let mut main = VisualTestContext::from_window(self.main, cx);
+        let heading = main
+            .debug_bounds("review-ws_01JFW0000000000000000PAY42")
+            .unwrap();
+        main.simulate_click(heading.center(), Default::default());
+        let inbox = self.shell.read_with(cx, |s, _| s.inbox().clone());
+        cx.condition(&inbox, |v, _| v.notice_review().is_some())
+            .await;
+        cx.run_until_parked();
+        let (visit, request) = inbox.read_with(cx, |v, _| v.notice_review().unwrap());
+        assert_eq!(&request, expected);
+        visit
+    }
+
+    fn check_review(&self, visit: u64, expected: &ApproveWorkstream, cx: &mut TestAppContext) {
+        self.shell.read_with(cx, |s, cx| {
+            assert_eq!(
+                s.inbox().read(cx).notice_review(),
+                Some((visit, expected.clone()))
+            );
+        });
+        let mut main = VisualTestContext::from_window(self.main, cx);
+        assert!(main.debug_bounds("approve-all").is_some());
+        assert!(main.debug_bounds("channel-audience").is_some());
+        assert!(
+            !self
+                .fake
+                .received()
+                .iter()
+                .any(|r| r.method.contains("approve") || r.method.contains("answer"))
+        );
+    }
+
+    fn leave_review(&self, cx: &mut TestAppContext) {
+        cx.update_window(self.main, |_, w, cx| {
+            w.activate_window();
+            self.shell
+                .read(cx)
+                .inbox()
+                .read(cx)
+                .list_focus()
+                .focus(w, cx);
+        })
+        .unwrap();
+        cx.simulate_keystrokes(self.main, "escape");
+        cx.run_until_parked();
+        assert!(
+            VisualTestContext::from_window(self.main, cx)
+                .debug_bounds("approve-all")
+                .is_none()
+        );
+    }
+}
+
+#[gpui::test]
+async fn view_in_either_window_preserves_the_group_review(cx: &mut TestAppContext) {
+    let (rig, expected) = group_rig(cx).await;
+    let visit = rig.open_review(&expected, cx).await;
+    let before = rig.selection(cx);
+    for from_settings in [false, true] {
+        let source = if from_settings {
+            rig.settings(cx)
+        } else {
+            rig.main
+        };
+        rig.emit(notice(2), cx);
+        let stale = rig.current(cx).unwrap();
+        rig.emit(notice(0), cx);
+        let current = rig.current(cx).unwrap();
+        rig.focus_view(source, cx);
+        rig.center.update(cx, |c, cx| {
+            c.view(stale, cx);
+            c.dismiss(stale, cx);
+        });
+        assert!(rig.current(cx) == Some(current));
+        assert!(!rig.unavailable(cx));
+        cx.simulate_keystrokes(source, "enter");
+        cx.run_until_parked();
+        rig.check_review(visit, &expected, cx);
+        assert_eq!(rig.selection(cx), before);
+        assert!(rig.unavailable(cx));
+        assert_eq!(cx.read(|cx| cx.active_window()), Some(source));
+    }
+
+    rig.leave_review(cx);
+    let settings = rig.settings(cx);
+    rig.emit(notice(0), cx);
+    rig.press(settings, "space", cx);
+    let Notice::Asked { ask, .. } = notice(0) else {
+        panic!("expected an ask")
+    };
+    assert_eq!(rig.selection(cx), Some(RowId::Ask(ask.session, ask.id)));
+}
+
+#[gpui::test]
+async fn a_held_decided_reply_cannot_replace_a_group_review(cx: &mut TestAppContext) {
+    let (rig, expected) = group_rig(cx).await;
+    let settings = rig.settings(cx);
+    rig.fake.silence("proposals.list");
+    rig.emit(notice(2), cx);
+    rig.press(settings, "enter", cx);
+    assert!(rig.fake.wait_for("proposals.list", 1));
+    let call = rig
+        .fake
+        .received()
+        .into_iter()
+        .find(|r| r.method == "proposals.list")
+        .unwrap();
+    let visit = rig.open_review(&expected, cx).await;
+    let before = rig.selection(cx);
+    // The source is still focused and the Decided page matches. Only the
+    // group opened on the target since View requested this page.
+    let key = rig.current(cx).unwrap();
+    assert!(rig.center.update(cx, |c, cx| c.can_view(key, cx)));
+    let page = json!({"rows":[data(2)["proposal"]]});
+    rig.fake
+        .send(&encode_line(&Response::ok(call.id, &page).unwrap()).unwrap())
+        .unwrap();
+    cx.condition(&rig.center, |c, _| {
+        c.current.as_ref().is_none_or(|t| t.unavailable)
+    })
+    .await;
+    cx.run_until_parked();
+    rig.check_review(visit, &expected, cx);
+    assert_eq!(rig.selection(cx), before);
+    assert!(rig.unavailable(cx));
+    assert_eq!(cx.read(|cx| cx.active_window()), Some(settings));
+
+    rig.leave_review(cx);
+    rig.fake.speak("proposals.list");
+    rig.fake
+        .answer_with("proposals.list", Response::ok(0, &page).unwrap());
+    rig.emit(notice(2), cx);
+    rig.press(rig.main, "enter", cx);
+    cx.condition(&rig.center, |c, _| {
+        c.current.as_ref().is_none_or(|t| t.unavailable)
+    })
+    .await;
+    let Notice::About { proposal, .. } = notice(2) else {
+        panic!("expected a proposal")
+    };
+    assert_eq!(rig.selection(cx), Some(RowId::Proposal(proposal.id)));
 }

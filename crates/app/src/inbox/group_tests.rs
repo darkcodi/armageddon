@@ -1,8 +1,6 @@
 //! Group decisions through the actual Inbox and private socket.
 use super::*;
-#[path = "group_fixtures.rs"]
-mod fixtures;
-use fixtures::Many;
+use crate::inbox::group_fixtures::Many;
 const METHOD: &str = "proposals.approve_workstream";
 const DIAGNOSTIC: &str = "diagnostic-canary";
 const PAY: &str = "review-ws_01JFW0000000000000000PAY42";

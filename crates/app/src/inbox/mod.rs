@@ -5,6 +5,8 @@ pub mod card;
 pub mod chart;
 pub mod details;
 pub mod flow;
+#[cfg(test)]
+pub(crate) mod group_fixtures;
 pub mod list;
 pub mod look;
 pub mod markdown;
@@ -13,3 +15,6 @@ pub mod reactions;
 pub mod state_line;
 pub mod title;
 pub mod words;
+
+#[cfg(test)]
+use crate::api::fake::FakeDaemon;

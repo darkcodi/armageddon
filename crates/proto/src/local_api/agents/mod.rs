@@ -71,6 +71,10 @@ pub const MAX_FAILURE_CHARS: usize = 500;
 pub struct SessionBrief {
     pub id: SessionId,
     pub role: AgentRole,
+    /// A single automatic review can be inspected or stopped. It cannot accept
+    /// messages, retry or go live. The reviewer role alone does not imply this.
+    #[serde(default, skip_serializing_if = "crate::serde_util::is_default")]
+    pub automatic_review: bool,
     /// "Checkout latency after v2.31.0"; `None` for a session in no workstream (the assistant).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workstream: Option<WorkstreamTitle>,

@@ -265,6 +265,7 @@ fn brief(conn: &Connection, r: &SessionRecord) -> Result<SessionBrief, StoreErro
     Ok(SessionBrief {
         id: r.id.clone(),
         role: r.role,
+        automatic_review: false,
         workstream: workstream_title(conn, r.workstream.as_ref())?,
         model: r.model.clone(),
         state: r.state.clone(),
@@ -281,6 +282,7 @@ fn fitted(r: &SessionRecord) -> SessionState {
     let mut b = SessionBrief {
         id: r.id.clone(),
         role: r.role,
+        automatic_review: false,
         workstream: None,
         model: r.model.clone(),
         state: r.state.clone(),

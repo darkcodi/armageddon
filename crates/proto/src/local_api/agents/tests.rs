@@ -364,6 +364,7 @@ fn largest_session() -> SessionBrief {
     SessionBrief {
         id: SES.parse().unwrap(),
         role: AgentRole::Coder,
+        automatic_review: false,
         workstream: Some(WorkstreamTitle {
             id: "ws_01JFW000000000000000000BMN".parse().unwrap(),
             title: worst(MAX_LABEL_CHARS),
@@ -1061,5 +1062,27 @@ mod assistant_wire {
         let page: AskDetails = of(json!({"session":SES,"details":details}));
         assert!(json_len(&page) <= MAX_ASK_DETAILS_BYTES);
         assert!(json_len(&page) < super::MAX_LINE);
+    }
+}
+
+#[test]
+fn automatic_review_is_explicit_even_for_the_same_reviewer_role() {
+    let mut session = largest_session();
+    session.role = AgentRole::Reviewer;
+    session.workstream = None;
+    session.state = SessionState::Working { doing: None };
+    let old = serde_json::to_value(&session).unwrap();
+    assert!(old.get("automatic_review").is_none());
+    assert_eq!(of::<SessionBrief>(old.clone()), session);
+
+    let mut bound = old.clone();
+    bound["automatic_review"] = json!(true);
+    let mut brief: SessionBrief = of(bound.clone());
+    brief.fit();
+    assert_ne!(brief, session);
+    assert_eq!(serde_json::to_value(&brief).unwrap(), bound);
+    for unsupported in [json!("false"), json!(null), json!(42)] {
+        bound["automatic_review"] = unsupported;
+        assert!(serde_json::from_value::<SessionBrief>(bound.clone()).is_err());
     }
 }

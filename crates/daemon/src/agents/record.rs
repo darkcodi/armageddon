@@ -70,6 +70,7 @@ fn fitted(c: &CoreRecord, state: &SessionState) -> SessionState {
     let mut brief = SessionBrief {
         id: c.id.clone(),
         role: c.role,
+        automatic_review: false,
         workstream: None,
         model: c.model.clone(),
         state: state.clone(),

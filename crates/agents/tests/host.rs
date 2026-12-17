@@ -19,7 +19,7 @@ use armageddon_agents::host::{
     ANSWER_LOST, BridgeWait, Ends, GO_ON, Host, HostError, HostSessionId, OpenTool, Parts,
     RESTARTED, Reasked, SessionRecord, SessionSetup, TRY_AGAIN, Turn, TurnKind,
 };
-use armageddon_agents::host::{Backoff, PermissionParts};
+use armageddon_agents::host::{Backoff, PermissionParts, SettingsSource};
 use armageddon_agents::mcp::Proposes;
 use armageddon_agents::permissions::{PermissionConfig, PreAllowed};
 use armageddon_agents::{AgentEvent, Role, RunResult, SessionId};
@@ -59,6 +59,16 @@ async fn world_with(
     store: MemoryStore,
     reasked: Reasked,
 ) -> World {
+    configured(limits, scripts, store, reasked, None).await
+}
+
+async fn configured(
+    limits: Limits,
+    scripts: Vec<Script>,
+    store: MemoryStore,
+    reasked: Reasked,
+    settings: Option<SettingsSource>,
+) -> World {
     let wall = ManualWall::new("2027-01-10T11:00:00Z".parse().unwrap(), TimeZone::UTC);
     let ledger = MemoryLedger::default();
     let gov = Governor::open(limits, Arc::new(ledger.clone()), Arc::new(wall.clone()))
@@ -69,7 +79,7 @@ async fn world_with(
     let dir = tempfile::tempdir().unwrap();
     let launcher = Arc::new(FakeLauncher::new(dir.path()));
     let requests = Arc::new(FakeRequests::new(reasked));
-    let host = w(Host::open(Parts {
+    let parts = Parts {
         store: Arc::new(store.clone()),
         runtime: Arc::new(GovernedRuntime::new(fake, gov)),
         launcher: launcher.clone(),
@@ -84,7 +94,13 @@ async fn world_with(
                 most: Duration::from_millis(100),
             },
         },
-    }))
+    };
+    let host = w(async {
+        match settings {
+            Some(s) => Host::open_with_settings(parts, s).await,
+            None => Host::open(parts).await,
+        }
+    })
     .await
     .unwrap();
     World {
@@ -1260,5 +1276,76 @@ async fn the_tools_must_connect_and_stay_until_the_turn_ends() {
             SessionState::Failed { why, retry: true }
         );
         assert!(x.actions().contains(&HostAction::Stopped));
+    }
+}
+
+#[tokio::test]
+async fn settings_one_snapshot_per_run_drives_admission_launch_and_the_record() {
+    use armageddon_agents::host::agent_role;
+    use armageddon_proto::local_api::agents::settings::RoleSettings;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let x = configured(
+        Limits::new(Limit::new(2)),
+        (0..4)
+            .map(|_| turns(vec![vec![result("ok", 0.02)]]))
+            .collect(),
+        MemoryStore::default(),
+        Reasked::Lost,
+        Some(Arc::new(move |role| {
+            assert_eq!(role, Role::Drafter);
+            let (model, per_run_micros) = match count.fetch_add(1, Ordering::SeqCst) {
+                0 => ("sonnet", Some(130_000)),
+                1 => ("opus", None),
+                2 => ("haiku", Some(210_000)),
+                _ => return None,
+            };
+            Some(RoleSettings {
+                role: agent_role(role),
+                model: model.try_into().unwrap(),
+                per_run_micros,
+                at_once: 1,
+                per_day_micros: None,
+            })
+        })),
+    )
+    .await;
+    let mut original = setup(Ends::Idle);
+    original.model = Some("initial".into());
+    let id = w(x.host.start(original.clone())).await.unwrap();
+    for (i, (model, most)) in [
+        ("sonnet", Some(130_000)),
+        ("opus", None),
+        ("haiku", Some(210_000)),
+        ("initial", Some(500_000)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if i > 0 {
+            w(x.host.message(&id, "another turn")).await.unwrap();
+        }
+        let r = x.at_rest(&id).await;
+        assert_eq!(r.model, model);
+        assert_eq!(r.setup, original);
+        assert_eq!(calls.load(Ordering::SeqCst), i + 1);
+        let (spec, resumed) = x
+            .actions()
+            .into_iter()
+            .filter_map(|a| match a {
+                HostAction::Started { spec, resumed } => Some((spec, resumed)),
+                _ => None,
+            })
+            .nth(i)
+            .unwrap();
+        assert_eq!(resumed, i > 0);
+        assert_eq!(spec.id, r.claude);
+        assert_eq!(spec.model(), model);
+        assert_eq!(
+            spec.budget.map(|b| b.as_usd()),
+            most.map(armageddon_agents::governor::day::usd)
+        );
+        assert_eq!(x.ledger.entries()[i].reservation.most, most);
     }
 }

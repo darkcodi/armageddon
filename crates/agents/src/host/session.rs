@@ -23,7 +23,7 @@ use armageddon_proto::local_api::agents::asks::{
 };
 use armageddon_proto::local_api::ids::AskId;
 use armageddon_proto::time::Timestamp;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use super::asks::{
@@ -52,7 +52,7 @@ use crate::prompt::{Nonce, PromptError, data_json};
 use crate::roles::{DirKind, RoleSpec};
 use crate::runtime::SessionHandle;
 use crate::spec::{Budget, SessionSpec};
-use armageddon_proto::local_api::agents::transcript::{EntryWhat, ResumedWhy, ToolCall};
+use armageddon_proto::local_api::agents::transcript::{Entry, EntryWhat, ResumedWhy, ToolCall};
 use armageddon_proto::local_api::agents::{
     Failure, Held, MAX_FAILURE_CHARS, MAX_SUMMARY_CHARS, SessionState,
 };
@@ -119,8 +119,6 @@ struct Running {
     /// The calls under way, in the order they began: their rows, and when they began.
     tools: Vec<(String, u64, ToolCall, Instant)>,
     stopping: Vec<Reply>,
-    /// A message that came once the input was closed: the next run's turn.
-    next: Option<Turn>,
     /// The store refused a write: the run is stopped, and fails.
     broken: Option<StoreError>,
     /// Its permission requests: the person's answers go to Claude Code through this.
@@ -228,38 +226,29 @@ fn answer_turn(rec: &SessionRecord, q: &Question, a: &QuestionAnswer) -> Result<
     Ok(Turn::of(text, TurnKind::Answer))
 }
 
-enum Destination<'a> {
+enum Destination {
     /// The session is waiting for the person or admission.
     Held,
-    /// The answer starts a new run.
-    AtRest,
-    /// A closed or failed input leaves this answer after the run's unsent turns.
-    Running(Option<&'a Turn>),
+    /// Input is closed or may fail. The next run receives this turn.
+    Next,
 }
 
-impl Destination<'_> {
+impl Destination {
     fn fits(&self, rec: &SessionRecord, turn: &Turn) -> bool {
         // The answered wait is gone. Leave room for every remaining fallback, even if
         // several more answers arrive while the same process is exiting.
         let notices = rec.bridge_waits.len() * NOTICE_BYTES;
-        let before = |t: &Turn| t.text.len() + 2;
-        let pending = match self {
-            Self::Held => return rec.holds(turn),
-            Self::AtRest => rec.queued_turn.as_ref().map_or(0, before),
-            Self::Running(next) => next.map_or(0, before),
-        };
+        if matches!(self, Self::Held) {
+            return rec.holds(turn);
+        }
+        let pending = rec.queued_turn.as_ref().map_or(0, |t| t.text.len() + 2);
         let added = turn.text.len() + notices;
         if pending + added > MAX_BRIDGE_TURN_BYTES {
             return false;
         }
-        // The record already counts the first turn and queued_turn, but not run.next.
-        // Allow for the separator, the turn fields and the change to Queued.
-        let unsaved = if matches!(self, Self::Running(_)) {
-            pending
-        } else {
-            0
-        };
-        let Some(extra) = base64::encoded_len(unsaved + added + 2, true) else {
+        // The record includes both the first turn and all unsent text.
+        // Leave space for the separator, turn fields and the change to Queued.
+        let Some(extra) = base64::encoded_len(added + 2, true) else {
             return false;
         };
         serde_json::to_vec(rec)
@@ -274,7 +263,7 @@ fn bridge_turn(
     rec: &SessionRecord,
     wait: &BridgeWait,
     answer: &Data,
-    destination: Destination<'_>,
+    destination: Destination,
 ) -> Turn {
     let request = serde_json::json!({"bridge": wait.bridge, "kind": wait.kind});
     let small = || {
@@ -427,6 +416,25 @@ impl Task {
             .await
     }
 
+    async fn append_message(
+        &self,
+        text: &str,
+        reply: oneshot::Sender<Entry>,
+    ) -> Result<(), StoreError> {
+        let at = self.now();
+        let what = EntryWhat::You {
+            text: text.to_owned(),
+        };
+        let n = self
+            .shared
+            .parts
+            .store
+            .append(self.id.clone(), at, what.clone())
+            .await?;
+        let _ = reply.send(Entry { n, at, what });
+        Ok(())
+    }
+
     async fn main(mut self, begin: Begin) {
         let mut kept = match begin {
             Begin::Load => None,
@@ -519,20 +527,23 @@ impl Task {
                 }
                 _ => self.stopped(rec, vec![reply]).await,
             },
-            Cmd::Message(text, reply) => match &rec.state {
+            Cmd::Message(text, entry, reply) => match &rec.state {
                 SessionState::Idle
                 | SessionState::Done { .. }
                 | SessionState::Failed { .. }
                 | SessionState::Stopped => {
-                    if let Err(e) = self.append(EntryWhat::You { text: text.clone() }).await {
+                    let turn = Turn::you(text);
+                    // A previous message may still be unsent after a failed
+                    // launch. Keep it ahead of the new one.
+                    if !rec.holds(&turn) || !Destination::Next.fits(&rec, &turn) {
+                        let _ = reply.send(Err(HostError::Full));
+                        return Some(rec);
+                    }
+                    if let Err(e) = self.append_message(&turn.text, entry).await {
                         let _ = reply.send(Err(e.into()));
                         return None;
                     }
-                    // After a failure's line, if it left one: yours follows it.
-                    rec.queued_turn = Some(match rec.queued_turn.take() {
-                        Some(t) if t.kind == TurnKind::Withdrawn => t.join(Turn::you(text)),
-                        _ => Turn::you(text),
-                    });
+                    hold(&mut rec, turn);
                     self.run(rec, Some(reply)).await
                 }
                 SessionState::NeedsYou { .. } => {
@@ -667,7 +678,13 @@ impl Task {
             return self.fail(rec, Failure::Error { text }, true).await;
         }
         let resumed = rec.claude_started;
-        let budget = match rec.setup.budget_usd.map(Budget::usd).transpose() {
+        // A permit reserves this budget. A settings change during the wait
+        // applies only to the next run, never to this permit's launch.
+        let (model, dollars) = match self.shared.snapshot(rec.setup.role) {
+            Some((model, dollars)) => (Some(model), dollars),
+            None => (rec.setup.model.clone(), rec.setup.budget_usd),
+        };
+        let budget = match dollars.map(Budget::usd).transpose() {
             Ok(b) => b,
             Err(e) => return self.fail(rec, couldnt_start(&e.to_string()), false).await,
         };
@@ -815,12 +832,13 @@ impl Task {
             role: rec.setup.role,
             id: rec.claude.clone(),
             cwd: rec.setup.cwd.clone(),
-            model: rec.setup.model.clone(),
+            model,
             prompt: rec.setup.prompt.clone(),
             budget,
             mcp_config: launch.mcp_config.clone(),
             hook: launch.hook.clone(),
         };
+        rec.model = spec.model().to_owned();
         let handle = match admitted.start(spec).await {
             Ok(h) => h,
             Err(e) => {
@@ -851,7 +869,11 @@ impl Task {
                 api_socket: launch.api_socket.clone(),
             },
         );
-        let turn = rec.queued_turn.take().map(|t| t.text).unwrap_or_default();
+        let Some(turn) = rec.queued_turn.take() else {
+            return self
+                .fail_run(rec, couldnt_start("missing first turn"), true)
+                .await;
+        };
         rec.state = SessionState::Working { doing: None };
         rec.claude_started = true;
         rec.running_since = Some(self.now());
@@ -862,7 +884,6 @@ impl Task {
             last: None,
             tools: Vec::new(),
             stopping: Vec::new(),
-            next: None,
             broken: None,
             perms,
             asks: RunAsks::default(),
@@ -874,12 +895,18 @@ impl Task {
             expiring: Episode::new("expiring a permission request"),
             served,
         };
-        if let Err(HostError::Store(e)) = self.save(&rec).await {
-            run.broken = Some(e);
-            let _ = handle.stop().await;
-        } else {
-            // A send that fails finds the process gone: its Exited comes next.
-            let _ = handle.send(turn).await;
+        let mut first_failed = false;
+        if let Err(e) = self.write(&rec).await {
+            rec.queued_turn = Some(turn);
+            self.broke(&mut run, &handle, e).await;
+        } else if handle.send(turn.text.clone()).await.is_err() {
+            // The process never accepted the turn. Its exit fails the run
+            // as before. Retry must use the original text, not a "go on".
+            first_failed = true;
+            rec.queued_turn = Some(turn);
+            if let Err(e) = self.write(&rec).await {
+                self.broke(&mut run, &handle, e).await;
+            }
         }
         // Every branch reads a channel, so a branch that loses the race loses nothing: each
         // is cancellation-safe. `asks` is read in every state, stopping included: the driver
@@ -917,13 +944,13 @@ impl Task {
                         // driver; its Exited is read next.
                         let _ = handle.stop().await;
                     }
-                    Some(Cmd::Message(text, r)) => {
+                    Some(Cmd::Message(text, entry, r)) => {
                         let sent = if matches!(rec.state, SessionState::NeedsYou { .. }) {
                             // Claude Code waits on the request, or the agent on your answer:
                             // a turn now would go before it.
                             Err(HostError::Conflict(answer_first(&rec)))
                         } else {
-                            self.message(&mut run, &handle, text).await
+                            self.message(&mut rec, &mut run, &handle, text, entry).await
                         };
                         let _ = r.send(sent);
                     }
@@ -1022,7 +1049,7 @@ impl Task {
             .ran_ms
             .saturating_add(u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX));
         rec.running_since = None;
-        let cut_mid_turn = run.turns_out > 0;
+        let cut_mid_turn = first_failed || run.turns_out > 0;
         rec.cut_mid_turn = cut_mid_turn;
         if !run.stopping.is_empty() {
             rec.state = SessionState::Stopped;
@@ -1058,8 +1085,7 @@ impl Task {
                 )
                 .await;
         }
-        if let Some(t) = run.next.take() {
-            rec.queued_turn = Some(t);
+        if !first_failed && rec.queued_turn.is_some() && rec.question.is_none() {
             rec.state = SessionState::Queued {
                 why: Held::AtOnce,
                 since: self.now(),
@@ -1777,7 +1803,14 @@ impl Task {
         };
         let turn = answer_turn(rec, &q.question, &a)?;
         let mut next = moved_off(rec, &run.asks, ask).unwrap_or_else(|| rec.clone());
-        let held = next.queued_turn.take();
+        // Once input is closed the answer and its place after any
+        // unsent messages can be kept in the same transaction.
+        let to_send = if run.closing {
+            hold(&mut next, turn);
+            None
+        } else {
+            Some(joined(next.queued_turn.take(), turn))
+        };
         let saved = self
             .shared
             .parts
@@ -1786,13 +1819,11 @@ impl Task {
             .await?;
         *rec = next;
         run.asks.forget(&saved.changes.removed);
-        let turn = joined(held, turn);
-        if !run.closing && handle.send(turn.text.clone()).await.is_ok() {
-            run.turns_out += 1;
-        } else {
-            run.next = Some(joined(run.next.take(), turn));
-        }
-        Ok(self.ended_asks(&saved.changes.removed).await.err())
+        let failed = match to_send {
+            Some(turn) => self.send_or_hold(rec, run, handle, turn).await.err(),
+            None => None,
+        };
+        Ok(failed.or(self.ended_asks(&saved.changes.removed).await.err()))
     }
 
     /// Your answer to the question a session at rest waits on: kept with the session queued
@@ -1871,21 +1902,21 @@ impl Task {
             *rec = next;
             return Ok(());
         };
-        if next.question.is_some() {
-            let turn = bridge_turn(&next, &wait, data, Destination::Held);
+        let destination = if next.question.is_some() {
+            Destination::Held
+        } else {
+            Destination::Next
+        };
+        let turn = bridge_turn(&next, &wait, data, destination);
+        if next.question.is_some() || run.closing || next.queued_turn.is_some() {
             hold(&mut next, turn);
             self.save(&next).await?;
             *rec = next;
             return Ok(());
         }
-        let turn = bridge_turn(&next, &wait, data, Destination::Running(run.next.as_ref()));
         self.save(&next).await?;
         *rec = next;
-        if !run.closing && handle.send(turn.text.clone()).await.is_ok() {
-            run.turns_out += 1;
-        } else {
-            run.next = Some(joined(run.next.take(), turn));
-        }
+        self.send_or_hold(rec, run, handle, turn).await?;
         Ok(())
     }
 
@@ -1915,7 +1946,7 @@ impl Task {
         };
         match rec.state {
             SessionState::Idle | SessionState::Done { .. } => {
-                let turn = bridge_turn(&rec, &wait, data, Destination::AtRest);
+                let turn = bridge_turn(&rec, &wait, data, Destination::Next);
                 hold(&mut rec, turn);
                 self.run(rec, Some(reply)).await
             }
@@ -1930,20 +1961,42 @@ impl Task {
         }
     }
 
-    /// Your message while the process runs: its next turn, or, once its input is closed, the
-    /// next run's.
+    /// The record is the single ordered queue for a closing or broken
+    /// input. Never let later turns overtake an unsent one. A successful
+    /// send leaves nothing for a restart to send again.
+    async fn send_or_hold(
+        &self,
+        rec: &mut SessionRecord,
+        run: &mut Running,
+        handle: &SessionHandle,
+        turn: Turn,
+    ) -> Result<(), StoreError> {
+        if !run.closing && rec.queued_turn.is_none() && handle.send(turn.text.clone()).await.is_ok()
+        {
+            run.turns_out += 1;
+        } else {
+            let mut next = rec.clone();
+            hold(&mut next, turn);
+            self.write(&next).await?;
+            *rec = next;
+        }
+        Ok(())
+    }
+
     async fn message(
         &self,
+        rec: &mut SessionRecord,
         run: &mut Running,
         handle: &SessionHandle,
         text: String,
+        entry: oneshot::Sender<Entry>,
     ) -> Result<(), HostError> {
-        self.append(EntryWhat::You { text: text.clone() }).await?;
-        if !run.closing && handle.send(text.clone()).await.is_ok() {
-            run.turns_out += 1;
-        } else {
-            run.next = Some(joined(run.next.take(), Turn::you(text)));
+        let turn = Turn::you(text);
+        if !rec.holds(&turn) || !Destination::Next.fits(rec, &turn) {
+            return Err(HostError::Full);
         }
+        self.append_message(&turn.text, entry).await?;
+        self.send_or_hold(rec, run, handle, turn).await?;
         Ok(())
     }
 
@@ -1957,24 +2010,21 @@ impl Task {
         turn: Turn,
         through: i64,
     ) -> Result<(), HostError> {
-        // While a question waits, held for your answer's turn: never sent before it.
-        if rec.question.is_some() {
-            if !rec.holds(&turn) {
-                return Err(HostError::Full);
-            }
-            let mut next = rec.clone();
+        if !rec.holds(&turn) || !Destination::Next.fits(rec, &turn) {
+            return Err(HostError::Full);
+        }
+        let mut next = rec.clone();
+        // Save held events with their cursor, including while a question waits.
+        if rec.question.is_some() || run.closing || rec.queued_turn.is_some() {
             give(&mut next, turn, through);
             self.save(&next).await?;
             *rec = next;
             return Ok(());
         }
-        rec.given_through = Some(rec.given_through.map_or(through, |g| g.max(through)));
-        self.save(rec).await?;
-        if !run.closing && handle.send(turn.text.clone()).await.is_ok() {
-            run.turns_out += 1;
-        } else {
-            run.next = Some(joined(run.next.take(), turn));
-        }
+        next.given_through = Some(rec.given_through.map_or(through, |g| g.max(through)));
+        self.save(&next).await?;
+        *rec = next;
+        self.send_or_hold(rec, run, handle, turn).await?;
         Ok(())
     }
 

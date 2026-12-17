@@ -17,7 +17,7 @@ pub use armageddon_agents::fake::{
 };
 pub use armageddon_agents::governor::{GovernedRuntime, Governor, Limit, Limits, MemoryLedger};
 pub use armageddon_agents::host::memory::{FakeLauncher, FakeRequests, FakeTools, MemoryStore};
-pub use armageddon_agents::host::{Backoff, PermissionParts};
+pub use armageddon_agents::host::{Backoff, PermissionParts, SettingsSource};
 pub use armageddon_agents::host::{
     DrafterConfig, EventWorkstream, Host, HostError, HostSessionId, Intake, IntakeParts, Parts,
     Reasked, SessionRecord, StoredEvent, ThreadKey, Turn,
@@ -63,6 +63,23 @@ pub fn roomy() -> Limits {
 /// A daemon on `store`: its host (the restart rule run) and its intake, told how far the
 /// store's events go.
 pub async fn world(store: MemoryStore, scripts: Vec<Script>, answers: Vec<Value>) -> World {
+    configured(
+        store,
+        scripts,
+        answers,
+        None,
+        armageddon_agents::triage::MAX_EVENTS,
+    )
+    .await
+}
+
+pub async fn configured(
+    store: MemoryStore,
+    scripts: Vec<Script>,
+    answers: Vec<Value>,
+    settings: Option<SettingsSource>,
+    max_events: usize,
+) -> World {
     let wall = ManualWall::new("2026-12-15T09:30:00Z".parse().unwrap(), TimeZone::UTC);
     let ledger = MemoryLedger::default();
     let gov = Governor::open(roomy(), Arc::new(ledger.clone()), Arc::new(wall.clone()))
@@ -73,7 +90,7 @@ pub async fn world(store: MemoryStore, scripts: Vec<Script>, answers: Vec<Value>
     let dir = tempfile::tempdir().unwrap();
     let launcher = Arc::new(FakeLauncher::new(dir.path()));
     let tools = FakeTools::new(store.clone());
-    let host = w(Host::open(Parts {
+    let parts = Parts {
         store: Arc::new(store.clone()),
         runtime: Arc::new(GovernedRuntime::new(fake, gov)),
         launcher: launcher.clone(),
@@ -88,7 +105,13 @@ pub async fn world(store: MemoryStore, scripts: Vec<Script>, answers: Vec<Value>
                 most: Duration::from_millis(100),
             },
         },
-    }))
+    };
+    let host = w(async {
+        match settings {
+            Some(s) => Host::open_with_settings(parts, s).await,
+            None => Host::open(parts).await,
+        }
+    })
     .await
     .unwrap();
     let inference = FakeInference::new(answers.into_iter().map(FakeInference::value));
@@ -97,7 +120,10 @@ pub async fn world(store: MemoryStore, scripts: Vec<Script>, answers: Vec<Value>
         IntakeParts {
             store: Arc::new(store.clone()),
             inference: Arc::new(inference.clone()),
-            triage: TriageConfig::new(dir.path().to_owned()),
+            triage: TriageConfig {
+                max_events,
+                ..TriageConfig::new(dir.path().to_owned())
+            },
             drafter: DrafterConfig {
                 cwd: "/data/drafters".into(),
                 model: None,

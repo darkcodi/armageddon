@@ -848,3 +848,59 @@ async fn retry_after_a_refused_record_keeps_the_two_bridges_distinct() {
     a.open();
     b.open();
 }
+
+#[tokio::test(start_paused = true)]
+async fn settings_are_refreshed_for_each_part_of_a_split_burst_and_its_replay_record() {
+    use armageddon_agents::host::agent_role;
+    use armageddon_proto::local_api::agents::settings::RoleSettings;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let count = AtomicUsize::new(0);
+    let gate = Gate::new();
+    let x = configured(
+        MemoryStore::default(),
+        vec![drafter(&gate)],
+        vec![asks(1), asks(1), asks(1)],
+        Some(Arc::new(move |role| {
+            if role != Role::Triage {
+                return None;
+            }
+            let (model, per_run_micros) = match count.fetch_add(1, Ordering::SeqCst) {
+                0 => ("haiku", Some(120_000)),
+                1 => ("sonnet", None),
+                _ => return None,
+            };
+            Some(RoleSettings {
+                role: agent_role(role),
+                model: model.try_into().unwrap(),
+                per_run_micros,
+                at_once: 1,
+                per_day_micros: None,
+            })
+        })),
+        1,
+    )
+    .await;
+    for n in 1..=3 {
+        x.add(ask(n, THREAD_A));
+    }
+    x.until("the burst", |w| w.store.cursor() == Some(3)).await;
+    let calls = x.inference.requests();
+    let records = x.store.triages();
+    assert_eq!(records.len(), 1);
+    let record: armageddon_agents::triage::TriageRecord =
+        serde_json::from_str(&records[0].record).unwrap();
+    assert_eq!(calls.len(), 3);
+    for (i, (model, budget)) in [
+        (Some("haiku"), Some(0.12)),
+        (Some("sonnet"), None),
+        (None, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(calls[i].0.model.as_deref(), model);
+        assert_eq!(calls[i].0.budget.map(|b| b.as_usd()), budget);
+        assert_eq!(record.calls[i].model_asked.as_deref(), model);
+    }
+    gate.open();
+}

@@ -43,7 +43,9 @@ use crate::playbook::reply::{self, Asking, ReplyGroup, ReplyRun};
 use crate::prompt::Nonce;
 use crate::runtime::Inference;
 use crate::triage::collector::MAX_EVENTS;
-use crate::triage::{Collector, RecordEvent, Ruled, TriageConfig, TriageEvent, rule, triage};
+use crate::triage::{
+    Collector, RecordEvent, Ruled, TriageConfig, TriageEvent, rule, triage_with_settings,
+};
 
 /// How long the intake waits before reading again after it failed, doubling each time it
 /// fails again before a record lands, to at most [`MAX_RETRY`].
@@ -305,7 +307,14 @@ impl Task {
                 false
             }
         });
-        let triaged = triage(self.parts.inference.as_ref(), &self.parts.triage, burst, at).await;
+        let triaged = triage_with_settings(
+            self.parts.inference.as_ref(),
+            &self.parts.triage,
+            burst,
+            at,
+            || self.host.0.snapshot(crate::model::Role::Triage),
+        )
+        .await;
         let asking: Vec<Asking> = triaged
             .verdicts
             .iter()

@@ -48,10 +48,12 @@ pub use store::{
 };
 pub use tools::{DaemonTools, HostRun, HostTools};
 
+use crate::model::Role;
 use armageddon_proto::local_api::agents::asks::{
     Answer, AskState, PermissionChoice, QuestionAnswer,
 };
-use armageddon_proto::local_api::agents::transcript::MAX_MESSAGE_CHARS;
+use armageddon_proto::local_api::agents::settings::RoleSettings;
+use armageddon_proto::local_api::agents::transcript::{Entry, MAX_MESSAGE_CHARS};
 use armageddon_proto::local_api::agents::{Held, SessionState};
 use armageddon_proto::local_api::ids::AskId;
 use armageddon_proto::time::Timestamp;
@@ -135,7 +137,11 @@ pub fn sealed(store: Arc<dyn HostStore>) -> Arc<dyn HostStore> {
 #[derive(Clone)]
 pub struct Host(Arc<Shared>);
 
+/// Read synchronously once per reservation, including each triage call.
+pub type SettingsSource = Arc<dyn Fn(Role) -> Option<RoleSettings> + Send + Sync>;
+
 pub(crate) struct Shared {
+    settings: SettingsSource,
     parts: Parts,
     tasks: Mutex<HashMap<HostSessionId, mpsc::Sender<Cmd>>>,
     // Only submissions with no successful acknowledgement yet. Sessions
@@ -156,7 +162,7 @@ pub(crate) type Reply = oneshot::Sender<Result<(), HostError>>;
 pub(crate) enum Cmd {
     Stop(Reply),
     Retry(Reply),
-    Message(String, Reply),
+    Message(String, oneshot::Sender<Entry>, Reply),
     /// A drafter's thread has new events: the turn, and the last seq it gives.
     More(Turn, i64, Reply),
     /// The person's answer to an ask of the session, at a time.
@@ -170,7 +176,7 @@ impl Cmd {
         let tx = match self {
             Cmd::Stop(tx)
             | Cmd::Retry(tx)
-            | Cmd::Message(_, tx)
+            | Cmd::Message(_, _, tx)
             | Cmd::More(_, _, tx)
             | Cmd::Answer(_, _, _, tx)
             | Cmd::Bridge(_, _, tx) => tx,
@@ -188,6 +194,15 @@ pub(crate) enum Begin {
 }
 
 impl Shared {
+    fn snapshot(&self, role: Role) -> Option<(String, Option<f64>)> {
+        (self.settings)(role).map(|s| {
+            (
+                s.model.as_str().to_owned(),
+                s.per_run_micros.map(crate::governor::day::usd),
+            )
+        })
+    }
+
     fn submissions(&self) -> MutexGuard<'_, HashMap<armageddon_proto::RequestId, usize>> {
         self.submissions
             .lock()
@@ -201,10 +216,20 @@ impl Shared {
 
 impl Host {
     /// The host, after the restart rule has run over every session left open.
-    pub async fn open(mut parts: Parts) -> Result<Self, HostError> {
+    pub async fn open(parts: Parts) -> Result<Self, HostError> {
+        Self::open_with_settings(parts, Arc::new(|_| None)).await
+    }
+
+    /// Some replaces both model and per-run budget. None uses the original
+    /// setup. The governor owns concurrency and daily limits separately.
+    pub async fn open_with_settings(
+        mut parts: Parts,
+        settings: SettingsSource,
+    ) -> Result<Self, HostError> {
         parts.store = sealed(parts.store);
         let tools = Arc::new(HostTools::new(Arc::clone(&parts.tools)));
         let host = Host(Arc::new(Shared {
+            settings,
             parts,
             tasks: Mutex::default(),
             submissions: Mutex::default(),
@@ -286,6 +311,12 @@ impl Host {
 
     /// `agents.message`: the next turn while it works; a new run, resumed, once it rests.
     pub async fn message(&self, id: &HostSessionId, text: &str) -> Result<(), HostError> {
+        self.message_entry(id, text).await.map(|_| ())
+    }
+
+    /// Return this command's exact transcript row, even when another
+    /// identical message has already landed by the time the caller wakes.
+    pub async fn message_entry(&self, id: &HostSessionId, text: &str) -> Result<Entry, HostError> {
         if text.trim().is_empty() {
             return Err(HostError::Invalid("a message has words"));
         }
@@ -293,7 +324,11 @@ impl Host {
             return Err(HostError::Invalid("a message is at most 20,000 characters"));
         }
         let text = text.to_owned();
-        self.command(id, |r| Cmd::Message(text, r)).await
+        // The row is ready at append. Wait for the ordinary command
+        // acknowledgement first, so later send/save errors still win.
+        let (tx, entry) = oneshot::channel();
+        self.command(id, |r| Cmd::Message(text, tx, r)).await?;
+        entry.await.map_err(|_| HostError::Gone)
     }
 
     /// A drafter's thread has new events, up to seq `given_through`: `turn` goes to its

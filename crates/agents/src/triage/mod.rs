@@ -378,6 +378,18 @@ pub async fn triage(
     events: Vec<TriageEvent>,
     at: Timestamp,
 ) -> Triaged {
+    triage_with_settings(inference, cfg, events, at, || None).await
+}
+
+/// A burst may be split into several model calls. Refresh between calls,
+/// keeping the requested model in the record used for replay.
+pub(crate) async fn triage_with_settings(
+    inference: &dyn Inference,
+    cfg: &TriageConfig,
+    events: Vec<TriageEvent>,
+    at: Timestamp,
+    snapshot: impl Fn() -> Option<(String, Option<f64>)>,
+) -> Triaged {
     let events = dedup(events);
     let mut verdicts: HashMap<EventKey, Verdict> = HashMap::new();
     let mut skipped = Vec::new();
@@ -408,7 +420,7 @@ pub async fn triage(
         record.too_large.push(id);
     }
     for part in parts {
-        let (call, got) = call(inference, cfg, &part).await;
+        let (call, got) = call(inference, cfg, &part, snapshot()).await;
         verdicts.extend(got);
         record.calls.push(call);
     }
@@ -520,11 +532,16 @@ async fn call(
     inference: &dyn Inference,
     cfg: &TriageConfig,
     part: &Part,
+    snapshot: Option<(String, Option<f64>)>,
 ) -> (CallRecord, Vec<(EventKey, Verdict)>) {
     let schema = schema_for::<TriageAnswer>();
+    let (model, budget) = match snapshot {
+        Some((model, usd)) => (Some(model), usd.map(Budget::usd).transpose()),
+        None => (cfg.model.clone(), Ok(cfg.budget)),
+    };
     let mut rec = CallRecord {
         refs: part.refs.clone(),
-        model_asked: cfg.model.clone(),
+        model_asked: model.clone(),
         system_prompt: String::new(),
         prompt: String::new(),
         schema: schema.clone(),
@@ -554,10 +571,18 @@ async fn call(
     let req = InferenceRequest {
         role: Role::Triage,
         cwd: cfg.cwd.clone(),
-        model: cfg.model.clone(),
+        model,
         system_prompt: rec.system_prompt.clone(),
         prompt: rec.prompt.clone(),
-        budget: cfg.budget,
+        budget: match budget {
+            Ok(b) => b,
+            Err(e) => {
+                rec.error = Some(e.to_string());
+                rec.failure = Some(Failure::Request);
+                let (got, _) = settle(Err(Failure::Request), &part.refs, &part.floors);
+                return (rec, got);
+            }
+        },
         timeout: cfg.timeout,
     };
     let started = Instant::now();

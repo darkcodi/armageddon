@@ -1412,7 +1412,12 @@ async fn two_answers_on_exit(lost_input: bool) {
             1 => json!("b".repeat(4 * 1024 * 1024 - 2)),
             _ => big(64),
         };
+        let before = count(&x.store.calls(), "save");
         bridge_answered(&x, &id, k, answer).await.unwrap();
+        if !lost_input || i > 0 {
+            // Once known to be unsent, keep the answer and remove its wait together.
+            assert_eq!(count(&x.store.calls(), "save"), before + 1);
+        }
     }
     g.open();
     x.no_tasks().await;
@@ -1562,4 +1567,183 @@ async fn a_stale_resolution_cannot_take_a_new_wait_with_the_same_key() {
         .unwrap();
     g.open();
     assert_eq!(x.at_rest(&id).await.bridge_waits, [first]);
+}
+
+#[tokio::test]
+async fn settings_a_message_on_closed_input_is_saved_before_ack_and_survives_restart_once() {
+    let gate = Gate::new();
+    let x = world(vec![
+        turns(vec![vec![Step::HoldExit(gate.clone())]]),
+        replies(),
+    ])
+    .await;
+    let id = x.start().await;
+    x.waits_for("input closed", || {
+        x.actions().contains(&HostAction::ClosedInput)
+    })
+    .await;
+    let (reached, go) = x.store.hold_next("save");
+    let message = {
+        let host = x.host.clone();
+        let id = id.clone();
+        tokio::spawn(async move { host.message_entry(&id, "keep this").await })
+    };
+    w(reached.notified()).await;
+    assert!(!message.is_finished());
+    go.notify_one();
+    let entry = w(message).await.unwrap().unwrap();
+    assert!(x.store.entries(&id).contains(&entry));
+    let pending = x.store.record(&id).unwrap().queued_turn.unwrap();
+    assert_eq!(pending.text, "keep this");
+    assert_eq!(x.sent().len(), 1);
+    // The host goes away before Exited. Its interrupted run is resumed once.
+    let copy = x.store.copy();
+    x.store.refuse_next("save", 1);
+    assert!(matches!(
+        w(x.host.message_entry(&id, "not saved")).await,
+        Err(HostError::Store(_))
+    ));
+    assert_eq!(
+        x.store.record(&id).unwrap().queued_turn.unwrap().text,
+        "keep this"
+    );
+    gate.open();
+    x.at_rest(&id).await;
+    assert_eq!(x.sent(), ["FIRST", "keep this"]);
+    let y = world_in(vec![replies()], copy, HOUR, x.dir.clone()).await;
+    assert!(y.at_rest(&id).await.queued_turn.is_none());
+    assert_eq!(y.sent(), [format!("{RESTARTED}\n\nkeep this")]);
+    assert_eq!(
+        y.entries(&id)
+            .iter()
+            .filter(|e| matches!(e, EntryWhat::You { .. }))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn settings_lost_input_recovers_in_order_and_a_full_next_turn_refuses_before_append() {
+    let gate = Gate::new();
+    let x = world(vec![
+        turns(vec![vec![
+            Step::LoseInput,
+            Step::Emit(AgentEvent::Text {
+                text: "ready".into(),
+            }),
+            Step::Gate(gate.clone()),
+        ]]),
+        replies(),
+    ])
+    .await;
+    let id = x.start().await;
+    x.waits_for("input lost", || {
+        x.entries(&id)
+            .iter()
+            .any(|e| matches!(e, EntryWhat::Words { .. }))
+    })
+    .await;
+    let entry = w(x.host.message_entry(&id, "first")).await.unwrap();
+    assert!(x.store.entries(&id).contains(&entry));
+    let y = world_in(vec![replies()], x.store.copy(), HOUR, x.dir.clone()).await;
+    assert_eq!(y.at_rest(&id).await.state, SessionState::Idle);
+    assert_eq!(y.sent(), [format!("{RESTARTED}\n\nfirst")]);
+    let text = "🦀".repeat(20_000);
+    let n = MAX_QUEUED_TURN_BYTES / (text.len() + 2);
+    for _ in 0..n {
+        w(x.host.message(&id, &text)).await.unwrap();
+    }
+    assert_eq!(w(x.host.message(&id, &text)).await, Err(HostError::Full));
+    assert_eq!(
+        x.entries(&id)
+            .iter()
+            .filter(|e| matches!(e, EntryWhat::You { .. }))
+            .count(),
+        n + 1
+    );
+    gate.open();
+    let rec = x.at_rest(&id).await;
+    assert_eq!(rec.state, SessionState::Idle);
+    assert!(rec.queued_turn.is_none());
+    let sent = x.sent();
+    assert_eq!(sent.len(), 2);
+    let mut lines = sent[1].split("\n\n");
+    assert_eq!(lines.next(), Some("first"));
+    assert_eq!(lines.collect::<Vec<_>>(), vec![text.as_str(); n]);
+}
+
+#[tokio::test]
+async fn identical_live_messages_return_their_own_entries_and_do_not_replay() {
+    let x = world(vec![turns(vec![vec![Step::Hang]]), replies(), replies()]).await;
+    let id = x.start().await;
+    x.waits_for("first turn", || x.sent().len() == 1).await;
+    for invalid in ["   ".to_owned(), "x".repeat(20_001)] {
+        assert!(matches!(
+            w(x.host.message_entry(&id, &invalid)).await,
+            Err(HostError::Invalid(_))
+        ));
+    }
+    let (a, b) = w(async {
+        tokio::join!(biased; x.host.message_entry(&id,"same"),x.host.message_entry(&id,"same"))
+    })
+    .await;
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert!(a.n < b.n);
+    let rows = x
+        .store
+        .entries(&id)
+        .into_iter()
+        .filter(|e| matches!(e.what, EntryWhat::You { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(rows, [a, b]);
+    assert_eq!(x.sent(), ["FIRST", "same", "same"]);
+    let copy = x.store.copy();
+    w(x.host.stop(&id)).await.unwrap();
+    assert_eq!(x.at_rest(&id).await.state, SessionState::Stopped);
+    let y = world_in(vec![replies()], copy, HOUR, x.dir.clone()).await;
+    y.at_rest(&id).await;
+    assert_eq!(y.sent(), [RESTARTED]);
+
+    for text in ["after stop", "at rest"] {
+        let (reached, go) = x.store.hold_next("save");
+        let sent = {
+            let host = x.host.clone();
+            let id = id.clone();
+            tokio::spawn(async move { host.message_entry(&id, text).await })
+        };
+        w(reached.notified()).await;
+        assert!(!sent.is_finished());
+        go.notify_one();
+        let entry = w(sent).await.unwrap().unwrap();
+        assert_eq!(entry.what, EntryWhat::You { text: text.into() });
+        assert!(x.store.entries(&id).contains(&entry));
+        assert_eq!(x.at_rest(&id).await.state, SessionState::Idle);
+    }
+    assert_eq!(x.sent(), ["FIRST", "same", "same", "after stop", "at rest"]);
+}
+
+#[tokio::test]
+async fn retry_sends_the_acknowledged_message_if_the_new_run_never_took_it() {
+    let x = world(vec![
+        replies(),
+        Script {
+            on_start: vec![Step::LoseInput, Step::Exit(1)],
+            turns: vec![],
+        },
+        replies(),
+    ])
+    .await;
+    let id = x.start().await;
+    x.at_rest(&id).await;
+    let entry = w(x.host.message_entry(&id, "resume")).await.unwrap();
+    assert!(x.store.entries(&id).contains(&entry));
+    let failed = x.at_rest(&id).await;
+    assert!(matches!(
+        failed.state,
+        SessionState::Failed { retry: true, .. }
+    ));
+    assert_eq!(failed.queued_turn.unwrap().text, "resume");
+    w(x.host.retry(&id)).await.unwrap();
+    assert_eq!(x.at_rest(&id).await.state, SessionState::Idle);
+    assert_eq!(x.sent(), ["FIRST", "resume"]);
 }

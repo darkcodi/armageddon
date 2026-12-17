@@ -77,6 +77,16 @@ pub(super) fn drivers(program: PathBuf, socket: &Path, governor: Governor) -> Dr
     }
 }
 
+/// Exercise the real endpoint without program or environment discovery.
+#[cfg(feature = "pause-points")]
+pub fn test_launcher(dir: PathBuf, armctl: PathBuf, socket: PathBuf) -> Arc<dyn Launcher> {
+    Arc::new(Endpoints {
+        dir,
+        armctl: Some(armctl),
+        socket,
+    })
+}
+
 struct Endpoints {
     dir: PathBuf,
     armctl: Option<PathBuf>,

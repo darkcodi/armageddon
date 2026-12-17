@@ -48,6 +48,8 @@ struct Script {
 enum Step {
     /// A JSON line on stdout; `$SESSION` in any string becomes the session id.
     Emit(Value),
+    /// Exercise the actual armctl relay as a direct child (Dana e2e).
+    Propose(Value),
     /// A line on stdout as it is.
     Raw(String),
     /// A line on stderr.
@@ -133,6 +135,7 @@ struct Fake {
     stdin: mpsc::Receiver<Value>,
     backlog: VecDeque<Value>,
     stdin_open: bool,
+    relay: Option<Relay>,
 }
 
 fn run() -> Res<u8> {
@@ -225,6 +228,7 @@ fn run() -> Res<u8> {
             stdin: rx,
             backlog: VecDeque::new(),
             stdin_open: false,
+            relay: None,
         };
         return Ok(fake.steps(&script.inference)?.unwrap_or(0));
     }
@@ -263,6 +267,7 @@ fn run() -> Res<u8> {
         stdin: rx,
         backlog: VecDeque::new(),
         stdin_open: true,
+        relay: None,
     };
     if let Some(code) = fake.steps(&script.on_start)? {
         return Ok(code);
@@ -377,6 +382,7 @@ impl Fake {
         for step in steps {
             match step {
                 Step::Emit(v) => self.emit(v)?,
+                Step::Propose(v) => self.relay = Some(propose(&self.log, v)?),
                 Step::Raw(s) => self.raw(s)?,
                 Step::Stderr(s) => eprintln!("{s}"),
                 Step::StderrBytes(n) => {
@@ -419,4 +425,105 @@ impl Fake {
         }
         Ok(None)
     }
+}
+
+// Keep the MCP connection until Claude's own stdin closes. A relay exiting
+// while Claude is running is a tools-lost failure in the real host.
+struct Relay(std::process::Child);
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        let _ = self.0.wait();
+    }
+}
+
+fn propose(log: &Path, arguments: &Value) -> Res<Relay> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+    let args: Vec<_> = std::env::args().collect();
+    let flag = |name: &str| {
+        args.windows(2)
+            .find(|a| a[0] == name)
+            .map(|a| Path::new(&a[1]))
+    };
+    let mcp = flag("--mcp-config").ok_or("no mcp config")?;
+    let settings = flag("--settings").ok_or("no settings")?;
+    for file in [mcp, settings] {
+        let dir = file.parent().ok_or("missing parent")?;
+        if !file.is_absolute()
+            || dir.metadata()?.permissions().mode() & 0o777 != 0o700
+            || file.metadata()?.permissions().mode() & 0o777 != 0o600
+        {
+            return Err("launch file was not private".into());
+        }
+    }
+    let config: Value = serde_json::from_slice(&fs::read(mcp)?)?;
+    let server = &config["mcpServers"]["armageddon"];
+    let secret = server["env"]["ARMAGEDDON_MCP_SECRET"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("missing secret")?;
+    let command = Path::new(server["command"].as_str().ok_or("missing armctl")?);
+    let relay_args: Vec<String> = serde_json::from_value(server["args"].clone())?;
+    if !command.is_absolute()
+        || command.file_name() != Some("armctl".as_ref())
+        || relay_args.len() != 3
+        || relay_args[0] != "mcp"
+        || relay_args[1] != "--socket"
+        || args.iter().chain(&relay_args).any(|a| a.contains(secret))
+        || std::env::vars().any(|(_, v)| v.contains(secret))
+    {
+        return Err("unexpected launch".into());
+    }
+    let mut relay = Relay(
+        Command::new(command)
+            .args(relay_args)
+            .env_clear()
+            .env("ARMAGEDDON_MCP_SECRET", secret)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?,
+    );
+    #[cfg(target_os = "linux")]
+    let relay_pid = relay.0.id();
+    let mut out = BufReader::new(relay.0.stdout.take().ok_or("no relay output")?);
+    let input = relay.0.stdin.as_mut().ok_or("no relay input")?;
+    let mut exchange = |request: Value| -> Res<()> {
+        writeln!(input, "{request}")?;
+        if let Some(id) = request.get("id") {
+            let mut line = String::new();
+            out.read_line(&mut line)?;
+            let answer: Value = serde_json::from_str(&line)?;
+            if answer["id"] != *id
+                || answer["result"].is_null()
+                || answer["result"]["isError"] == true
+            {
+                return Err("relay refused request".into());
+            }
+        }
+        Ok(())
+    };
+    exchange(
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
+    )?;
+    #[cfg(target_os = "linux")]
+    for pid in [std::process::id(), relay_pid] {
+        let cmdline = fs::read(format!("/proc/{pid}/cmdline"))?;
+        if cmdline.is_empty()
+            || cmdline
+                .windows(secret.len())
+                .any(|s| s == secret.as_bytes())
+        {
+            return Err("unsafe process arguments".into());
+        }
+    }
+    if mcp.try_exists()? || !settings.is_file() || fs::read_to_string(settings)?.contains(secret) {
+        return Err("incorrect config lifetime".into());
+    }
+    exchange(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
+    exchange(json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+        "params":{"name":"propose_action","arguments":arguments}}))?;
+    fs::write(log.join("checked"), settings.as_os_str().as_encoded_bytes())?;
+    Ok(relay)
 }

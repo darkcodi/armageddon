@@ -19,6 +19,8 @@ mod answers;
 pub(crate) use answers::Pending;
 pub(crate) use tools::Submission;
 mod launch;
+#[cfg(feature = "pause-points")]
+pub use launch::test_launcher;
 pub(crate) mod settings;
 mod tools;
 

@@ -1101,6 +1101,8 @@ mod tests {
                 ProposalsSuggestionDeferral,
                 AgentsReviewProjects,
                 AgentsApplyReviewProject,
+                AgentsIncidentSettings,
+                AgentsApplyIncidentSettings,
                 Search,
                 AttentionGet,
                 BriefingsGet,

@@ -11,6 +11,7 @@ use super::agents::asks::{AnswerPermission, AnswerQuestion, AskRow, GetWaitingAs
 use super::agents::assistant::{
     Ask, AskDetails, AskReceipt, Assistant, GetAskDetails, GetAssistant,
 };
+use super::agents::incident::{ApplyIncidentSettings, GetIncidentSettings, IncidentSettings};
 use super::agents::live::{HandBack, LiveHandover, LiveStarted, OpenLive};
 use super::agents::review::{ApplyReviewProject, GetReviewProjects, ReviewProjects};
 use super::agents::settings::{AgentSettings, GetAgentSettings, PutAgentSettings};
@@ -165,6 +166,8 @@ macro_rules! methods {
                         error.message = "invalid assistant parameters".into();
                     } else if matches!(method, Method::AgentsApplyReviewProject | Method::AgentsReviewProjects) {
                         error = ApiError::new(ApiErrorCode::InvalidParams, "invalid review project parameters");
+                    } else if matches!(method, Method::AgentsIncidentSettings | Method::AgentsApplyIncidentSettings) {
+                        error = ApiError::new(ApiErrorCode::InvalidParams, "invalid incident settings parameters");
                     }
                     error
                 };
@@ -293,6 +296,10 @@ methods! {
     // M8a. The local directory is private to the app and daemon.
     AgentsReviewProjects = "agents.review_projects", Decide, GetReviewProjects => ReviewProjects;
     AgentsApplyReviewProject = "agents.apply_review_project", Decide, ApplyReviewProject => ReviewProjects;
+
+    // M8c. The saved query is private to the app and daemon.
+    AgentsIncidentSettings = "agents.incident_settings", Decide, GetIncidentSettings => IncidentSettings;
+    AgentsApplyIncidentSettings = "agents.apply_incident_settings", Decide, ApplyIncidentSettings => IncidentSettings;
 
     // M5: attention.
     /// The palette and its full results view; local, never asking a bridge.

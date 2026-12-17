@@ -106,3 +106,10 @@ checked_string! {
     check = |value| check_prefixed_ulid(value, "review mapping id", "repo_");
     schema = {"type": "string", "pattern": "^repo_[A-Za-z0-9]{26}$"};
 }
+
+checked_string! {
+    /// One version of a bridge's saved investigation.
+    pub struct IncidentMappingId;
+    check = |value| check_prefixed_ulid(value, "incident mapping id", "inc_");
+    schema = {"type": "string", "pattern": "^inc_[A-Za-z0-9]{26}$"};
+}

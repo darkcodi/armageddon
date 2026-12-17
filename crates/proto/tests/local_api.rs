@@ -84,6 +84,9 @@ fn result_again(method: Method, value: &Value) -> Value {
         AnswerPermission, AnswerQuestion, GetWaitingAsk,
     };
     use armageddon_proto::local_api::agents::assistant::{Ask, GetAskDetails, GetAssistant};
+    use armageddon_proto::local_api::agents::incident::{
+        ApplyIncidentSettings, GetIncidentSettings,
+    };
     use armageddon_proto::local_api::agents::live::{HandBack, LiveStarted, OpenLive};
     use armageddon_proto::local_api::agents::review::{ApplyReviewProject, GetReviewProjects};
     use armageddon_proto::local_api::agents::settings::{GetAgentSettings, PutAgentSettings};
@@ -193,6 +196,8 @@ fn result_again(method: Method, value: &Value) -> Value {
         Method::ProposalsSuggestionDeferral => of::<GetSuggestionDeferral>(value),
         Method::AgentsReviewProjects => of::<GetReviewProjects>(value),
         Method::AgentsApplyReviewProject => of::<ApplyReviewProject>(value),
+        Method::AgentsIncidentSettings => of::<GetIncidentSettings>(value),
+        Method::AgentsApplyIncidentSettings => of::<ApplyIncidentSettings>(value),
         Method::Search => of::<SearchQuery>(value),
         Method::AttentionGet => of::<GetAttention>(value),
         Method::BriefingsGet => of::<GetBriefing>(value),
@@ -1088,6 +1093,8 @@ fn every_method_needs_the_capability_of_plan_3_3() {
         ("proposals.suggestion_deferral", Read),
         ("agents.review_projects", Decide),
         ("agents.apply_review_project", Decide),
+        ("agents.incident_settings", Decide),
+        ("agents.apply_incident_settings", Decide),
         ("search.query", Read),
         ("attention.get", Read),
         ("briefings.get", Read),
@@ -3525,5 +3532,342 @@ fn a_review_directory_is_an_absolute_local_path_and_keeps_its_bytes() {
         "/A\u{202e}B",
     ] {
         assert!(serde_json::from_value::<ReviewDirectory>(json!(bad)).is_err());
+    }
+}
+
+#[test]
+fn incident_settings_are_decide_only_and_do_not_quote_private_parameters() {
+    for method in ["agents.incident_settings", "agents.apply_incident_settings"] {
+        let parse =
+            |params: Value| Params::parse(&of(json!({"id":1, "method":method, "params":params})));
+        let params = params_in(method);
+        let parsed = parse(params.clone()).unwrap();
+        assert_eq!(parsed.method().capability(), Capability::Decide);
+        assert_eq!(parsed.to_value().unwrap(), params);
+        assert!(!format!("{parsed:?}").contains("private checkout fixture"));
+        let mut bad = params;
+        bad["bridge"] = json!("private checkout fixture");
+        let error = parse(bad).unwrap_err();
+        assert_eq!(error.code, ApiErrorCode::InvalidParams);
+        assert!(
+            !json!(error)
+                .to_string()
+                .contains("private checkout fixture")
+        );
+    }
+}
+
+mod incident_settings {
+    use super::{of, params_in, result_of};
+    use armageddon_proto::local_api::agents::asks::{MAX_CALL_CHARS, MAX_WHY_CHARS};
+    use armageddon_proto::local_api::agents::incident::*;
+    use armageddon_proto::local_api::bounds::MAX_PAGE_BYTES;
+    use armageddon_proto::local_api::{ApiErrorCode, Params};
+    use armageddon_proto::{jcs, limits::MAX_SCOPES};
+    use serde_json::{Value, json};
+
+    const READ: &str = "agents.incident_settings";
+    const APPLY: &str = "agents.apply_incident_settings";
+
+    fn replace() -> Value {
+        let mut p = params_in(APPLY);
+        let row = result_of(APPLY);
+        p["revision"] = row["revision"].clone();
+        p["change"]["replace"] = row["saved"]["id"].clone();
+        p
+    }
+
+    #[test]
+    fn exact_bridge_revision_mapping_and_reply() {
+        let get: GetIncidentSettings = of(params_in(READ));
+        let before: IncidentSettings = of(result_of(READ));
+        let create: ApplyIncidentSettings = of(params_in(APPLY));
+        let saved: IncidentSettings = of(result_of(APPLY));
+        get.check_result(&before).unwrap();
+        before.check_change(&create).unwrap();
+        create.check_result(&saved).unwrap();
+        let edit: ApplyIncidentSettings = of(replace());
+        saved.check_change(&edit).unwrap();
+        assert!(before.check_change(&edit).is_err());
+        assert!(saved.check_change(&create).is_err());
+        let mut wrong = before.clone();
+        wrong.bridge = "another".parse().unwrap();
+        assert!(get.check_result(&wrong).is_err());
+        assert!(wrong.check_change(&create).is_err());
+
+        let mut p = replace();
+        p["change"].as_object_mut().unwrap().remove("replace");
+        assert!(saved.check_change(&of(p)).is_err());
+        let mut next = saved.clone();
+        assert!(edit.check_result(&next).is_err());
+        next.revision = "new".parse().unwrap();
+        assert!(edit.check_result(&next).is_err());
+        next.saved.as_mut().unwrap().id = "inc_01JFP000000000000000000002".parse().unwrap();
+        edit.check_result(&next).unwrap();
+        next.saved.as_mut().unwrap().config.query =
+            IncidentQuery::try_from("changed".to_owned()).unwrap();
+        assert!(edit.check_result(&next).is_err());
+        next.saved = None;
+        assert!(edit.check_result(&next).is_err());
+    }
+
+    #[test]
+    fn overflow_and_unavailable_allow_only_exact_removal() {
+        let mut p = replace();
+        p["change"] = json!({"op":"remove","id":p["change"]["replace"]});
+        let remove: ApplyIncidentSettings = of(p.clone());
+        p["change"]["id"] = json!("inc_01JFP000000000000000000002");
+        let wrong = of(p);
+        let mut after: IncidentSettings = of(result_of(READ));
+        after.revision = "new".parse().unwrap();
+        remove.check_result(&after).unwrap();
+        for state in [
+            "disabled",
+            "unavailable",
+            "unsupported",
+            "too_many_destinations",
+        ] {
+            let mut v = result_of(APPLY);
+            v["source"] = json!(state);
+            if state == "too_many_destinations" {
+                assert!(of::<IncidentSettings>(v.clone()).check().is_err());
+            }
+            v["channels"] = json!([]);
+            let settings: IncidentSettings = of(v);
+            settings.check_change(&remove).unwrap();
+            assert!(settings.check_change(&wrong).is_err());
+            assert!(remove.check_result(&settings).is_err());
+            // Even a search without a destination is blocked.
+            let mut p = replace();
+            p["change"]["config"]
+                .as_object_mut()
+                .unwrap()
+                .remove("channel");
+            let set = of(p);
+            assert!(settings.check_change(&set).is_err());
+            of::<IncidentSettings>(result_of(APPLY))
+                .check_change(&set)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn lost_scope_or_sender_keeps_the_original_mapping_but_needs_a_problem() {
+        for problem in [
+            "missing_scope",
+            "missing_channel",
+            "destination_unavailable",
+            "sender_changed",
+        ] {
+            let mut v = result_of(APPLY);
+            match problem {
+                "missing_scope" => v["scopes"] = json!([]),
+                "sender_changed" => {
+                    for c in v["channels"].as_array_mut().unwrap() {
+                        c["account"] = json!("other");
+                    }
+                }
+                _ => v["channels"] = json!([]),
+            }
+            assert!(of::<IncidentSettings>(v.clone()).check().is_err());
+            v["saved"]["problem"] = json!(problem);
+            let settings: IncidentSettings = of(v);
+            settings.check().unwrap();
+            assert!(settings.check_change(&of(replace())).is_err());
+        }
+        let mut row = result_of(APPLY);
+        row["saved"]["problem"] = json!("registration_changed");
+        let mut snapshot: IncidentSettings = of(row);
+        snapshot.check().unwrap();
+        snapshot.revision = "re_registered".parse().unwrap();
+        assert!(snapshot.check_change(&of(replace())).is_err());
+    }
+
+    #[test]
+    fn literal_subject_is_independent_of_the_watched_scope() {
+        let settings: IncidentSettings = of(result_of(READ));
+        let mut p = params_in(APPLY);
+        p["change"]["config"]["subject"] = json!("splunk:search:Payments/Duration:P95");
+        let edit: ApplyIncidentSettings = of(p.clone());
+        settings.check_change(&edit).unwrap();
+        assert_eq!(json!(edit), p);
+        p["change"]["config"]["scope"] = json!("saved:Duration:P95");
+        assert!(settings.check_change(&of(p)).is_err());
+    }
+
+    #[test]
+    fn caller_and_snapshot_reject_the_same_unsafe_values() {
+        for (path, bad) in [
+            ("/subject", json!("splunk:fired:search/a:sid")),
+            ("/subject", json!("other:search:search/a")),
+            ("/subject", json!("splunk:search:search/a\u{200b}b")),
+            ("/subject", json!("splunk:search:a")),
+            ("/subject", json!("splunk:search:/name")),
+            ("/subject", json!("splunk:search:app/")),
+            ("/subject", json!("splunk:search:app/name/extra")),
+            ("/scope", json!("armb_credential")),
+            ("/channel/bridge", json!("splunk")),
+            ("/channel/account", json!("  ")),
+            ("/channel/account", json!("a\u{202e}b")),
+            ("/channel/scope", json!("channel:C0457")),
+            ("/channel/to", json!("slack:user:C0456")),
+            ("/channel/to", json!("other:channel:C0456")),
+            ("/channel", Value::Null),
+            ("/metric", json!("é")),
+            ("/metric", json!("A".repeat(49))),
+            ("/metric", json!("9ms")),
+            ("/metric", json!("name ")),
+            ("/metric", json!("value|eval")),
+            ("/unit", json!("seconds")),
+            ("/query", json!("")),
+            ("/query", json!("  ")),
+            ("/query", json!("a\nb")),
+            ("/query", json!("a\u{202e}b")),
+            ("/query", json!("a\u{200b}b")),
+            ("/query", json!("armb_[redacted]")),
+            ("/query", json!("armb_demo")),
+            ("/query", json!("armb_armb_")),
+            ("/query", json!("é".repeat(2049))),
+        ] {
+            let mut p = params_in(APPLY);
+            let config = &mut p["change"]["config"];
+            *config.pointer_mut(path).unwrap() = bad;
+            let mut row = result_of(APPLY);
+            row["saved"]["config"] = config.clone();
+            // An explicit problem cannot launder unsafe fields.
+            row["saved"]["problem"] = json!("registration_changed");
+            assert!(
+                !serde_json::from_value::<ApplyIncidentSettings>(p)
+                    .is_ok_and(|v| v.check().is_ok()),
+                "{path}"
+            );
+            assert!(
+                !serde_json::from_value::<IncidentSettings>(row).is_ok_and(|v| v.check().is_ok()),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_requests_never_quote_values_or_change_the_operation() {
+        for (path, value) in [
+            ("/change/replace", Value::Null),
+            ("/change/replace", json!("repo_01JFP000000000000000000001")),
+            ("/change/op", json!("private-data")),
+            ("/change/config/query", json!({"private-data":true})),
+            ("/change/config/unit", json!("private-data")),
+            ("/change/config/subject", json!("private-data")),
+            ("/revision", json!("")),
+            ("/revision", json!("a".repeat(129))),
+        ] {
+            let mut p = replace();
+            *p.pointer_mut(path).unwrap() = value;
+            let error = Params::parse(&of(json!({"id":1,"method":APPLY,"params":p}))).unwrap_err();
+            assert_eq!(error.code, ApiErrorCode::InvalidParams);
+            assert!(!json!(error).to_string().contains("private-data"));
+        }
+    }
+
+    #[test]
+    fn whole_permission_and_explanation_fit_without_changing_one_byte() {
+        assert_eq!(
+            (MAX_WINDOW_SECONDS, SAMPLE_SECONDS, SEARCH_LIMIT),
+            (1800, 60, 50)
+        );
+        for query in [
+            "  index=\"café\" | stats count  ".to_owned(),
+            "é".repeat(2048),
+            "\\".repeat(4096),
+            "\"".repeat(4096),
+        ] {
+            let mut p = params_in(APPLY);
+            let config = &mut p["change"]["config"];
+            config["query"] = json!(query);
+            config["scope"] = json!("a".repeat(200));
+            config["subject"] = json!(format!("splunk:search:a/{}", "x".repeat(496)));
+            config["metric"] = json!("M".repeat(48));
+            config["unit"] = json!("%");
+            let before = p.clone();
+            let set: ApplyIncidentSettings = of(p);
+            set.check().unwrap();
+            assert_eq!(json!(set), before);
+            let IncidentChange::Set { config: c, .. } = set.change else {
+                panic!()
+            };
+            assert_eq!(c.query.as_str(), query);
+            assert_eq!(c.unit.as_str(), "%");
+            let call =
+                jcs::to_string(&json!({"query":c.query,"scope":c.scope,"limit":SEARCH_LIMIT}))
+                    .unwrap();
+            assert!(call.chars().count() <= MAX_CALL_CHARS);
+            assert_eq!(
+                serde_json::from_str::<Value>(&call).unwrap()["query"],
+                query
+            );
+            let at = "2026-12-17T13:15:59.999999999Z";
+            let why = format!(
+                "Check {} for {} (ms), every {SAMPLE_SECONDS} seconds from {at} up to but excluding {at}. Saved search revision {}.",
+                c.subject,
+                c.metric.as_str(),
+                u64::MAX
+            );
+            assert!(why.chars().count() <= MAX_WHY_CHARS);
+        }
+    }
+
+    #[test]
+    fn choices_are_ordered_unique_and_have_one_sender_per_bridge() {
+        for (path, value) in [
+            ("/scopes/1", json!("saved:checkout-p95")),
+            ("/scopes/1", json!("a")),
+            ("/channels/1/account", json!("another")),
+            ("/channels/1", result_of(READ)["channels"][0].clone()),
+            ("/channels/0", result_of(READ)["channels"][2].clone()),
+            ("/channels/1/to", json!("slack:channel:C9999")),
+        ] {
+            let mut row = result_of(READ);
+            *row.pointer_mut(path).unwrap() = value;
+            assert!(of::<IncidentSettings>(row).check().is_err(), "{path}");
+        }
+        for id in ["D01", "C", "G01x", "C0-1", "G_"] {
+            let mut row = result_of(READ);
+            row["channels"] = json!([{"bridge":"slack","account":"sender","scope":format!("channel:{id}"),"to":format!("slack:channel:{id}")}]);
+            assert!(of::<IncidentSettings>(row).check().is_err());
+        }
+    }
+
+    #[test]
+    fn maximum_snapshot_fits_and_neither_list_can_overflow() {
+        let mut row = result_of(APPLY);
+        let channels: Vec<_> = (0..MAX_CHANNELS)
+            .map(|i| {
+                let id = format!("G{i:0191}");
+                json!({"bridge":format!("s{:039}",i/MAX_SCOPES),"account":"\"".repeat(512),
+                "scope":format!("channel:{id}"),"to":format!("slack:channel:{id}")})
+            })
+            .collect();
+        row["channels"] = json!(channels);
+        row["scopes"] = json!(
+            (0..MAX_SCOPES)
+                .map(|i| format!("{i:0200}"))
+                .collect::<Vec<_>>()
+        );
+        let config = &mut row["saved"]["config"];
+        config["channel"] = channels[0].clone();
+        config["scope"] = json!("0".repeat(200));
+        config["query"] = json!("\\".repeat(4096));
+        of::<IncidentSettings>(row.clone()).check().unwrap();
+        let bytes = serde_json::to_vec(&row).unwrap().len();
+        assert!(bytes < MAX_PAGE_BYTES);
+        for list in ["scopes", "channels"] {
+            let mut over = row.clone();
+            over[list]
+                .as_array_mut()
+                .unwrap()
+                .push(row[list][0].clone());
+            assert!(serde_json::from_value::<IncidentSettings>(over).is_err());
+        }
+        row["channels"][MAX_SCOPES]["bridge"] = channels[0]["bridge"].clone();
+        assert!(of::<IncidentSettings>(row).check().is_err());
     }
 }

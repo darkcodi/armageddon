@@ -649,16 +649,15 @@ impl Rig {
     }
 }
 
-/// The daemon refuses: its words show on the card, from a capital, and the list stays as it
-/// was.
+/// A refusal uses the app's words and leaves the list alone.
 #[gpui::test]
-fn a_refusal_shows_the_daemons_words_and_changes_no_row(cx: &mut TestAppContext) {
+fn a_refusal_keeps_diagnostics_off_the_card_and_changes_no_row(cx: &mut TestAppContext) {
     let (rig, cx) = rig(
         id(3),
         |_| {},
         |fake| {
             fake.handle("proposals.reject", |request| {
-                let no = ApiError::new(ApiErrorCode::Conflict, "the proposal changed under you");
+                let no = ApiError::new(ApiErrorCode::Conflict, "diagnostic-canary");
                 Some((Response::error(request.id, no), Vec::new()))
             });
         },
@@ -670,7 +669,7 @@ fn a_refusal_shows_the_daemons_words_and_changes_no_row(cx: &mut TestAppContext)
     assert_eq!(
         rig.card(cx)
             .read_with(cx, |c, _| c.refusal().map(str::to_owned)),
-        Some("The proposal changed under you".to_owned())
+        Some("This decision changed. Review it again.".to_owned())
     );
     assert_eq!(rig.rows(cx), before);
 }
@@ -1670,7 +1669,7 @@ fn a_on_a_setup_suggestion_opens_its_bridge_even_refused(cx: &mut TestAppContext
     let refusal = rig
         .card(cx)
         .read_with(cx, |c, _| c.refusal().map(str::to_owned));
-    assert_eq!(refusal.as_deref(), Some("The bridge went away"));
+    assert_eq!(refusal.as_deref(), Some("This decision changed. Review it again."));
 }
 
 /// Neither A nor an Accept already emitted by the button can reopen Settings after setup ends.
@@ -1836,6 +1835,7 @@ fn an_unreadable_inbox_offline_reads_as_offline(cx: &mut TestAppContext) {
     until(cx, &[], |cx| {
         matches!(showing(&rig, cx), Shows::Unreadable(_))
     });
+    assert_eq!(showing(&rig, cx), Shows::Unreadable("You don’t have permission to read the Inbox".into()));
     rig.fake.hang_up();
     until(cx, &[], |cx| showing(&rig, cx) == Shows::Offline);
     refuse.store(false, Ordering::SeqCst);
@@ -2038,7 +2038,7 @@ fn a_card_withdrawn_while_open_says_so_and_offers_nothing(cx: &mut TestAppContex
     assert!(inbox.read_with(cx, |i, _| i.selected().is_some_and(|s| *s != id(3))));
 }
 
-/// A refusal goes once the state moves on: "Slack is being removed", then Slack's removal
+/// A refusal goes once the state moves on. Slack's removal
 /// withdraws the card, which says so instead.
 #[gpui::test]
 fn a_refusal_goes_once_the_card_is_withdrawn(cx: &mut TestAppContext) {
@@ -2047,7 +2047,9 @@ fn a_refusal_goes_once_the_card_is_withdrawn(cx: &mut TestAppContext) {
         |_| {},
         |fake| {
             fake.handle("proposals.approve", |request| {
-                let no = ApiError::new(ApiErrorCode::Conflict, "Slack is being removed");
+                let no = serde_json::from_value(json!({
+                    "code":"unavailable", "message":"diagnostic-canary", "bridge_change":"removing"
+                })).unwrap();
                 Some((Response::error(request.id, no), Vec::new()))
             });
         },
@@ -2058,7 +2060,7 @@ fn a_refusal_goes_once_the_card_is_withdrawn(cx: &mut TestAppContext) {
     assert_eq!(
         rig.card(cx)
             .read_with(cx, |c, _| c.refusal().map(str::to_owned)),
-        Some("Slack is being removed".to_owned())
+        Some("The bridge is being removed".to_owned())
     );
     withdraw(&rig, 1, cx);
     assert_eq!(

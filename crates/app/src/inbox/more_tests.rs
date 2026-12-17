@@ -325,7 +325,9 @@ fn hidden_restore_shows_a_conflict_and_a_retry_refreshes_the_list(cx: &mut TestA
         "proposals.restore",
         Response::error(
             0,
-            ApiError::new(ApiErrorCode::Conflict, "the bridge was removed"),
+            serde_json::from_value(json!({
+                "code":"conflict", "message":"diagnostic-canary", "bridge_change":"removed"
+            })).unwrap(),
         ),
     );
     card.update(cx, |_, cx| cx.emit(Act::Restore));

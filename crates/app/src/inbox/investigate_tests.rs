@@ -115,7 +115,7 @@ fn one_i_on_a_stale_action_uses_that_id_and_shows_the_refusal(cx: &mut TestAppCo
         rig.card(cx)
             .read_with(cx, |c, _| c.refusal().map(str::to_owned))
             .as_deref(),
-        Some("Proposal changed")
+        Some("This decision changed. Review it again.")
     );
     assert!(rig.sent("agents.get").is_empty());
 }

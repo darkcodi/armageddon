@@ -412,6 +412,7 @@ fn approving_on_a_bridge_being_removed_is_refused_and_writes_nothing() {
     for error in refusals {
         assert_eq!(error.code, ApiErrorCode::Unavailable, "{error:?}");
         assert_eq!(error.message, "slack is being removed");
+        assert_eq!(serde_json::to_value(error).unwrap()["bridge_change"], "removing");
     }
     assert_eq!(dump(&store), before);
     assert_eq!(state(&store, &one), ProposalState::Pending);
@@ -446,6 +447,7 @@ fn removed_conflict(store: &mut Store, id: &ProposalId, state: StateName) {
         error.message,
         "This proposal belonged to a removed bridge and can’t be restored."
     );
+    assert_eq!(serde_json::to_value(&error).unwrap()["bridge_change"], "removed");
     assert_eq!(
         error.details.conflicts,
         [ProposalConflict {

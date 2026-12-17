@@ -547,10 +547,12 @@ mod tests {
     #[test]
     fn a_withdrawn_card_says_why_and_offers_nothing() {
         let now: Timestamp = "2026-12-15T23:30:00Z".parse().unwrap();
-        let withdrawn = |mut p: Proposal| {
-            p.brief.state = ProposalState::Withdrawn {
-                at: "2026-12-15T23:28:00Z".parse().unwrap(),
-            };
+        let withdrawn = |mut p: Proposal, changed: bool| {
+            let mut state = serde_json::json!({"state":"withdrawn","at":"2026-12-15T23:28:00Z"});
+            if changed {
+                state["sender_changed"] = serde_json::json!(true);
+            }
+            p.brief.state = serde_json::from_value(state).unwrap();
             let f = Facts {
                 proposal: &p,
                 hello: None,
@@ -570,7 +572,8 @@ mod tests {
             panic!("an action first");
         };
         a.bridge = serde_json::from_value(serde_json::json!("gitlab")).unwrap();
-        assert_eq!(withdrawn(action), "Withdrawn at 23:28 · GitLab was removed");
+        assert_eq!(withdrawn(action.clone(), true), "Withdrawn at 23:28 · The sending account changed");
+        assert_eq!(withdrawn(action, false), "Withdrawn at 23:28 · GitLab was removed");
         let file: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -581,7 +584,7 @@ mod tests {
         .unwrap();
         let suggestion: Proposal = serde_json::from_value(file["proposals"][11].clone()).unwrap();
         assert!(matches!(suggestion.brief.what, What::Suggestion(_)));
-        assert_eq!(withdrawn(suggestion), "No longer needed at 23:28");
+        assert_eq!(withdrawn(suggestion, false), "No longer needed at 23:28");
     }
 
     /// Each line's buttons, all of them pressable: none waits for a method the local API

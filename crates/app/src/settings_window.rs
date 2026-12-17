@@ -1,9 +1,10 @@
 //! The Settings window (frames `bridges`, `bridges-empty`, `bridge-overview`, `bridge-coverage`,
 //! and the nav of `settings-*`): its own window, with the same sidebar as the main one carrying
 //! Settings' pages. Bridges lists the daemon's bridges, each with a page of its own
-//! ([`bridge_pages`]); the other pages are empty until their items.
+//! ([`bridge_pages`]). Agents keeps one settings form for the window.
 
 pub mod add_dialog;
+mod agents;
 mod bridge_pages;
 pub mod form_view;
 pub mod log_view;
@@ -109,6 +110,7 @@ pub const NOTE_SHOWN: Duration = Duration::from_secs(10);
 pub const TICK: Duration = Duration::from_secs(30);
 
 pub struct SettingsWindow {
+    agents: Option<Entity<agents::Agents>>,
     /// The daemon's bridges, as the store last had them.
     bridges: Vec<Bridge>,
     page: Page,
@@ -172,7 +174,7 @@ pub enum Confirming {
 /// How long Copy shows its check.
 pub const COPIED_SHOWN: Duration = Duration::from_secs(2);
 
-/// ⌘S and ⌘L act on the Settings window's bridge page wherever its focus is, as a menu's
+/// ⌘S and ⌘L act on the Settings window's current page wherever its focus is, as a menu's
 /// shortcut would: on the sidebar, on nothing, in a dialog's field (QA 86b5b95/02). They are
 /// the app's, so they reach here with nothing focused too.
 pub fn actions(cx: &mut App) {
@@ -201,8 +203,13 @@ fn on_page(cx: &mut App, what: fn(&mut SettingsWindow, &mut Window, &mut Context
 }
 
 impl SettingsWindow {
-    /// ⌘S: the bridge page's Save, if a bridge's page is shown.
+    /// ⌘S saves the current page's form.
     pub fn save_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page == Page::Agents
+            && let Some(form) = &self.agents
+        {
+            form.update(cx, |form, cx| form.save(window, cx));
+        }
         if let Page::Bridge(id) = &self.page
             && let Some(form) = self.forms.get(id).cloned()
         {
@@ -248,6 +255,7 @@ impl SettingsWindow {
             }
         });
         let mut this = Self {
+            agents: None,
             bridges,
             page,
             wanted: None,
@@ -461,6 +469,11 @@ impl SettingsWindow {
             self.row_focus[ix].focus(window, cx);
         }
         if page != self.page {
+            if page == Page::Agents
+                && let Some(form) = &self.agents
+            {
+                form.update(cx, |form, cx| form.open(window, cx));
+            }
             self.restart = None;
             self.page_scroll.set_offset(gpui::point(px(0.), px(0.)));
         }
@@ -663,6 +676,12 @@ impl SettingsWindow {
         });
         let title_max = (room - SIDEBAR_WIDTH - left).max(0.);
         let body = match self.page.clone() {
+            Page::Agents => {
+                let form = self
+                    .agents
+                    .get_or_insert_with(|| cx.new(|cx| agents::Agents::new(window, cx)));
+                Some(form.clone().into_any_element())
+            }
             // An empty list means none only once the bridges are known.
             Page::Bridges
                 if self.bridges.is_empty()
@@ -712,7 +731,15 @@ impl SettingsWindow {
                             .truncate(),
                     ),
             )
-            .child(if centred {
+            .child(if self.page == Page::Agents {
+                // This page keeps Save visible below its own scrolling rows.
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .children(body)
+                    .into_any_element()
+            } else if centred {
                 div()
                     .flex_1()
                     .flex()

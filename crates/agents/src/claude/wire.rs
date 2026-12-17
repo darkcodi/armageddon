@@ -96,6 +96,10 @@ pub(super) fn review_line(line: &[u8]) -> Option<Vec<Inbound>> {
         }
         "result" => {
             v["is_error"].as_bool()?;
+            // Check before the shared decoder discards non-string reasons.
+            if v["subtype"] == "success" && !v["startup_failure_reason"].is_null() {
+                return None;
+            }
             for name in ["errors", "permission_denials"] {
                 if v.get(name).is_some_and(|list| !list.is_array()) {
                     return None;

@@ -209,6 +209,7 @@ async fn exact_admission_and_evidence_are_required_even_for_an_empty_review() {
     let empty = json!({"review":p.prompt().nonce(),"items":[]});
     let mut result = answer(&p);
     result["result"] = json!(empty.to_string());
+    result["startup_failure_reason"] = Value::Null;
     x.script(init(), vec![json!({"emit":result})]);
     for mode in [
         "other role",
@@ -275,6 +276,8 @@ async fn missing_mismatched_or_duplicate_results_never_publish() {
         "non-string tool",
         "duplicate session",
         "missing status",
+        "startup failure",
+        "malformed startup failure",
     ] {
         let p = evidence(&x.repo);
         let mut start = init();
@@ -301,6 +304,8 @@ async fn missing_mismatched_or_duplicate_results_never_publish() {
             "late garbage" => after.push(json!({"raw":"partial"})),
             "duplicate session" => before.push(json!({"raw":r#"{"type":"other","session_id":"x","session_id":"y"}"#})),
             "missing status" => result["is_error"] = Value::Null,
+            "startup failure" => result["startup_failure_reason"] = json!("not started"),
+            "malformed startup failure" => result["startup_failure_reason"] = json!({"reason":"not started"}),
             "non-string tool" => start["tools"]=json!(["Read","Grep","Glob",null]),
             _ => panic!("unknown case")
         }

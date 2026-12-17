@@ -130,6 +130,8 @@ impl Store {
     /// first declared for as long as each hello declares it. The caller has checked the hello
     /// ([`Hello::check`]). Each scope's health is kept again (its interval may have changed),
     /// and a scope the hello no longer declares ends its lapse, unwatched.
+    /// A change of system or account ends the previous sender’s authority in
+    /// the same transaction. The first declaration establishes the baseline.
     pub fn set_hello(
         &mut self,
         bridge: &BridgeId,
@@ -142,12 +144,32 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut out = Executed::default();
+        // A missing row is the first declaration. A row with NULL account
+        // is an established sender whose account is unspecified.
+        // Labels, URLs and receipt times do not identify a sender.
+        let previous: Option<(String, Option<String>)> = tx
+            .prepare_cached(
+                "SELECT json_extract(hello, '$.system'), json_extract(hello, '$.account.id')
+                 FROM hellos WHERE bridge_id = ?1
+                 UNION ALL SELECT system, account FROM awaiting_hello WHERE bridge_id = ?1",
+            )?
+            .query_row([bridge.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        if let Some((system, account)) = previous
+            && (system != hello.system.as_str()
+                || account.as_deref() != hello.account.as_ref().map(|a| a.id.as_str()))
+        {
+            super::proposals::sender_changed(&tx, bridge, at, &mut out)?;
+        }
         tx.prepare_cached(
             "INSERT INTO hellos (bridge_id, hello, received_at) VALUES (?1, ?2, ?3)
              ON CONFLICT (bridge_id) DO UPDATE SET hello = excluded.hello,
                received_at = excluded.received_at",
         )?
         .execute(params![bridge.as_str(), json, now])?;
+        tx.prepare_cached("DELETE FROM awaiting_hello WHERE bridge_id = ?1")?
+            .execute([bridge.as_str()])?;
         let mut declared = BTreeSet::new();
         for scope in hello.scopes.iter() {
             declared.insert(scope.id.as_str());
@@ -173,7 +195,6 @@ impl Store {
             .into_iter()
             .filter(|scope| !declared.contains(scope.as_str()))
             .collect();
-        let mut out = Executed::default();
         for scope in gone {
             super::briefings::close_watches(&tx, bridge, Some(&scope), now)?;
             tx.prepare_cached("DELETE FROM scopes WHERE bridge_id = ?1 AND scope = ?2")?
@@ -436,7 +457,8 @@ impl Store {
     }
 
     /// Whether `bridge` has a hello on record: none means its pushes get `hello_required`
-    /// (SPEC §7.4). Kept across restarts; removing the bridge forgets it.
+    /// (SPEC §7.4). Kept across restarts. Removal or a change of endpoint,
+    /// command or credentials requires another hello.
     pub fn has_hello(&self, bridge: &BridgeId) -> Result<bool, StoreError> {
         Ok(self
             .conn

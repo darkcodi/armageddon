@@ -189,3 +189,124 @@ fn losing_an_answer_during_removal_never_starts_a_get() {
     assert!(!calls_out(&out));
     assert_eq!(calls(&store, &key).len(), 1);
 }
+
+fn change_sender(store: &mut Store) {
+    let mut h = store
+        .hellos()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.bridge == bridge("slack"))
+        .unwrap()
+        .hello;
+    h.account = Some(serde_json::from_str(r#"{"id":"replacement"}"#).unwrap());
+    let out = store.set_hello(&bridge("slack"), &h, t("11:24")).unwrap();
+    assert!(!calls_out(&out));
+}
+
+#[test]
+fn only_the_current_calls_exact_permit_can_dispatch() {
+    let (mut store, _, key, post) = one();
+    let id = bridge("slack");
+    let sql = format!("EXPLAIN QUERY PLAN {}", super::super::timers::CURRENT_CALL);
+    let plans = store
+        .connection()
+        .prepare(&sql)
+        .unwrap()
+        .query_map(
+            rusqlite::params![key.as_str(), id.as_str(), post, true],
+            |r| r.get::<_, String>(3),
+        )
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(plans.len(), 3);
+    assert!(
+        plans.iter().all(|plan| plan.starts_with("SEARCH ")),
+        "{plans:?}"
+    );
+    assert!(store.action_call_current(&id, &key, post, true).unwrap());
+    assert!(
+        !store
+            .action_call_current(&bridge("jira"), &key, post, true)
+            .unwrap()
+    );
+    assert!(
+        !store
+            .action_call_current(&id, &key, post + 1, true)
+            .unwrap()
+    );
+    assert!(!store.action_call_current(&id, &key, post, false).unwrap());
+    store.set_bridge_enabled(&id, false, t("11:24")).unwrap();
+    assert!(!store.action_call_current(&id, &key, post, true).unwrap());
+    store.set_bridge_enabled(&id, true, t("11:24")).unwrap();
+    let get = get_call(
+        &store
+            .post_answered(&key, post, PostAnswer::NoAnswer("lost".into()), t("11:24"))
+            .unwrap(),
+    );
+    assert!(!store.action_call_current(&id, &key, post, true).unwrap());
+    assert!(!store.action_call_current(&id, &key, get, true).unwrap());
+    assert!(store.action_call_current(&id, &key, get, false).unwrap());
+    change_sender(&mut store);
+    assert!(!store.action_call_current(&id, &key, get, false).unwrap());
+    assert!(!calls_out(
+        &store
+            .get_answered(&key, get, GetAnswer::NotFound, t("11:25"))
+            .unwrap()
+    ));
+    assert_eq!(calls(&store, &key).len(), 2);
+}
+
+#[test]
+fn a_sender_change_blocks_delayed_posts_and_gets_but_keeps_resolution() {
+    use armageddon_proto::local_api::proposals::AnswerUnknown;
+    for answer in [
+        PostAnswer::NotDelivered("offline".into()),
+        PostAnswer::NoAnswer("lost".into()),
+        PostAnswer::Reply(ActionReply::Accepted),
+    ] {
+        let (mut store, card_id, key, call) = one();
+        let id = bridge("slack");
+        let missed = matches!(answer, PostAnswer::NotDelivered(_));
+        change_sender(&mut store);
+        assert!(!store.action_call_current(&id, &key, call, true).unwrap());
+        assert!(!calls_out(
+            &store.post_answered(&key, call, answer, t("11:25")).unwrap()
+        ));
+        assert!(!calls_out(&store.resume(t("11:26")).unwrap()));
+        assert!(!calls_out(&store.wake(t("11:54")).unwrap()));
+        assert!(!calls_out(
+            &store
+                .check_action(
+                    &CheckAction {
+                        bridge: id.clone(),
+                        idempotency_key: key.clone(),
+                    },
+                    t("11:55")
+                )
+                .unwrap()
+        ));
+        assert!(!calls_out(&store.bridge_hello(&id, t("11:56")).unwrap()));
+        assert_eq!(calls(&store, &key).len(), 1);
+        if missed {
+            assert_eq!(state(&store, &key), ActionState::Expired);
+        } else {
+            assert_eq!(state(&store, &key), ActionState::Unknown);
+            let (brief, out) = store
+                .answer_unknown(
+                    &AnswerUnknown {
+                        id: card_id,
+                        posted: false,
+                    },
+                    t("11:57"),
+                )
+                .unwrap();
+            assert!(matches!(brief.state, ProposalState::Failed { .. }));
+            assert!(!calls_out(&out));
+            let late = outcome(&key, ActionStatus::Succeeded, t("11:25"));
+            let (_, out) = store.outcome_pushed(&id, late, t("11:58")).unwrap();
+            assert!(!calls_out(&out));
+            assert_eq!(state(&store, &key), ActionState::Succeeded);
+        }
+    }
+}

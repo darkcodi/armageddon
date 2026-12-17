@@ -2,8 +2,8 @@
 //! when a bridge comes back; and *Check*.
 
 use armageddon_proto::local_api::recent::CheckAction;
-use armageddon_proto::{BridgeId, Timestamp};
-use rusqlite::TransactionBehavior;
+use armageddon_proto::{BridgeId, IdempotencyKey, Timestamp};
+use rusqlite::{TransactionBehavior, params};
 
 use super::send::send;
 use super::{ActionState, Calling, WakeFor, Why, ask, finish, keys, load, posts};
@@ -11,7 +11,32 @@ use crate::effects::Executed;
 use crate::store::proposals::{CallError, countdown, not_found, workstreams};
 use crate::store::{Store, StoreError};
 
+pub(super) const CURRENT_CALL: &str = "SELECT 1 FROM actions a
+    JOIN bridges b USING (bridge_id) JOIN hellos h USING (bridge_id)
+    WHERE a.idempotency_key = ?1 AND a.bridge_id = ?2 AND a.call = ?3
+      AND a.orphaned_at IS NULL AND b.removing = 0 AND b.enabled = 1
+      AND ((?4 AND a.calling = 'post' AND a.state = 'sent' AND a.acked_at IS NULL)
+        OR (NOT ?4 AND (a.calling = 'check' OR
+            (a.calling IN ('get', 'deadline', 'resume') AND a.state IN ('sent', 'accepted')))))";
+
 impl Store {
+    /// Check a queued effect at dispatch, under the daemon’s registration
+    /// permit. Only the exact outstanding call for a current sender can run.
+    pub fn action_call_current(
+        &self,
+        bridge: &BridgeId,
+        key: &IdempotencyKey,
+        call: u32,
+        post: bool,
+    ) -> Result<bool, StoreError> {
+        Ok(self.conn.prepare_cached(CURRENT_CALL)?.exists(params![
+            key.as_str(),
+            bridge.as_str(),
+            call,
+            post
+        ])?)
+    }
+
     /// The earliest wake of any action with no call in flight, a live countdown's end, a
     /// deferral's time, a live watch's expiry, a watched scope's time to go stale or the oldest
     /// triage record's end: when to call [`Store::wake`].

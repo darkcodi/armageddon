@@ -56,7 +56,7 @@ pub(super) fn send(
         }
         return Ok(());
     }
-    if a.orphaned {
+    if !super::callable(conn, a)? {
         // The call in flight at removal may only now have reported it never connected.
         super::answers::not_delivered(a, now);
         return Ok(());

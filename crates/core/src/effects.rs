@@ -100,7 +100,7 @@ pub struct Executed {
     /// Suggestions made: new Inbox rows that need you.
     pub suggested: Vec<ProposalId>,
     /// Proposals withdrawn before you decided, gone from the Inbox or from *Deferred*: a
-    /// suggestion whose facts went away, or an action whose bridge was removed.
+    /// suggestion whose facts went away, or an action whose bridge was removed or changed senders.
     pub withdrawn: Vec<ProposalId>,
 }
 

@@ -247,19 +247,50 @@ fn watch_ended(store: &Store, id: &ProposalId) -> Option<String> {
 #[test]
 fn a_removed_bridges_waiting_proposals_are_withdrawn_and_what_may_have_gone_stays() {
     let mut store = world();
-    let zoo = zoo(&mut store);
-    let before: Vec<ProposalState> = zoo.kept.iter().map(|id| state(&store, id)).collect();
+    assert_retired(&mut store, |store, now| {
+        store.forget_bridge(&bridge("slack"), now).unwrap()
+    });
+}
+
+fn switch_sender(store: &mut Store, now: jiff::Timestamp) -> Executed {
+    let mut next = hello("slack", world_kinds("slack"));
+    next.account = Some(serde_json::from_value(json!({"id":"second"})).unwrap());
+    store.set_hello(&bridge("slack"), &next, now).unwrap()
+}
+
+#[test]
+fn a_sender_change_retires_only_its_own_proposals() {
+    let mut store = world();
+    let other = store
+        .propose(
+            &dev(&previews()[1], "other"),
+            &Author::Dev,
+            &Accept,
+            t("11:17"),
+        )
+        .unwrap()
+        .0
+        .proposal;
+    let before = get(&store, &other);
+    assert_retired(&mut store, switch_sender);
+    assert_eq!(get(&store, &other), before);
+}
+
+fn assert_retired(store: &mut Store, retire: impl Fn(&mut Store, jiff::Timestamp) -> Executed) {
+    let zoo = zoo(store);
+    let before: Vec<ProposalState> = zoo.kept.iter().map(|id| state(store, id)).collect();
     let now = t("11:40");
-    let out = store.forget_bridge(&bridge("slack"), now).unwrap();
+    let out = retire(store, now);
+    assert!(out.effects.is_empty());
 
     let gone = ProposalState::Withdrawn {
         bridge_change: None,
         at: now.into(),
     };
     for id in zoo.withdrawn.iter().chain(&zoo.countdowns) {
-        assert_eq!(state(&store, id), gone, "{id}");
+        assert_eq!(state(store, id), gone, "{id}");
     }
-    let after: Vec<ProposalState> = zoo.kept.iter().map(|id| state(&store, id)).collect();
+    let after: Vec<ProposalState> = zoo.kept.iter().map(|id| state(store, id)).collect();
     assert_eq!(after, before);
 
     // Named exactly: the countdowns in `changed`, the rest in `withdrawn`.
@@ -269,15 +300,15 @@ fn a_removed_bridges_waiting_proposals_are_withdrawn_and_what_may_have_gone_stay
     assert_eq!(changed, zoo.countdowns.iter().collect());
     assert!(out.changed.iter().all(|c| c.to == StateName::Withdrawn));
     assert_eq!(out.workstreams, std::slice::from_ref(&zoo.in_workstream.1));
-    assert_eq!(count(&store, "countdowns"), 0);
+    assert_eq!(count(store, "countdowns"), 0);
 
     // The send nothing reached stops; the deferral's watch has ended.
     assert_eq!(
-        action_row(&store, &zoo.undelivered),
+        action_row(store, &zoo.undelivered),
         ("not_sent".to_owned(), None, None)
     );
     assert_eq!(
-        watch_ended(&store, &zoo.watched).as_deref(),
+        watch_ended(store, &zoo.watched).as_deref(),
         Some("withdrawn")
     );
 
@@ -300,18 +331,15 @@ fn a_removed_bridges_waiting_proposals_are_withdrawn_and_what_may_have_gone_stay
     // The executor takes up what may have gone without calling the removed bridge.
     assert!(called(&store.resume(now).unwrap()).is_empty());
     for key in &zoo.may_have_gone {
-        assert_eq!(action_row(&store, key).2.as_deref(), Some("get"));
+        assert_eq!(action_row(store, key).2.as_deref(), Some("get"));
     }
     assert!(called(&store.wake(t("11:50")).unwrap()).is_empty());
     for key in &zoo.may_have_gone {
-        assert_eq!(action_row(&store, key).0, "unknown");
+        assert_eq!(action_row(store, key).0, "unknown");
     }
 
-    // A second forget finds nothing to do.
-    assert_eq!(
-        store.forget_bridge(&bridge("slack"), t("11:41")).unwrap(),
-        Executed::default()
-    );
+    // Repeating the transition finds nothing to do.
+    assert_eq!(retire(store, t("11:41")), Executed::default());
 }
 
 #[test]
@@ -517,20 +545,31 @@ fn a_dismissed_unattempted_card_stays_with_its_registration() {
 #[test]
 fn a_late_failure_cannot_be_retried_on_the_replacement() {
     let mut store = world();
-    let (id, key, _) = sending(&mut store, "sending", t("11:20"));
-    replace_slack(&mut store, "08:00");
+    late_failure(&mut store, |store| replace_slack(store, "08:00"));
+}
+
+#[test]
+fn a_late_failure_cannot_be_retried_after_a_sender_change() {
+    late_failure(&mut world(), |store| {
+        switch_sender(store, t("11:19"));
+    });
+}
+
+fn late_failure(store: &mut Store, change: impl FnOnce(&mut Store)) {
+    let (id, key, _) = sending(store, "sending", t("11:20"));
+    change(store);
     let outcome = super::results::outcome(&key, armageddon_proto::ActionStatus::Failed, t("11:21"));
     let (_, out) = store
         .outcome_pushed(&bridge("slack"), outcome, t("11:40"))
         .unwrap();
     assert!(called(&out).is_empty());
-    let failure = state(&store, &id);
+    let failure = state(store, &id);
     assert!(matches!(failure, ProposalState::Failed { .. }));
-    let new = reply(&mut store, "fresh");
-    let fresh = approve_params(&store, &new);
-    let old = approve_params(&store, &id);
-    let edit = edit_params(&store, &id, get(&store, &id).action.unwrap().payload);
-    let before = dump(&store);
+    let new = reply(store, "fresh");
+    let fresh = approve_params(store, &new);
+    let old = approve_params(store, &id);
+    let edit = edit_params(store, &id, get(store, &id).action.unwrap().payload);
+    let before = dump(store);
     assert_eq!(
         refused(store.approve(&old, t("11:42"))).code,
         ApiErrorCode::Conflict
@@ -549,8 +588,8 @@ fn a_late_failure_cannot_be_retried_on_the_replacement() {
         .code,
         ApiErrorCode::Conflict
     );
-    assert_eq!(dump(&store), before);
-    assert_eq!(count(&store, "actions"), 1);
+    assert_eq!(dump(store), before);
+    assert_eq!(count(store, "actions"), 1);
     assert_eq!(store.action_state(&key).unwrap(), Some(failure));
     let done = store.approve(&fresh, t("11:43")).unwrap();
     assert!(matches!(&done.effects[..], [Effect::Post { key: next, .. }] if *next != key));

@@ -303,6 +303,7 @@ impl Store {
                 return Ok(None);
             }
             if let Some(slot) = generation {
+                super::require_hello(&tx, &next.id)?;
                 let changed = tx.execute(
                     "UPDATE bridges SET keyring_generation = ?2 WHERE bridge_id = ?1",
                     params![basis.id.as_str(), slot],

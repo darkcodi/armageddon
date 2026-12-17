@@ -215,7 +215,15 @@ impl Store {
         // Removal can already have withdrawn the card. The original registration
         // is gone even if another bridge now has the same id.
         if row.orphaned {
-            return Err(bridge_conflict(&row, BridgeChange::Removed));
+            let why = if tx
+                .prepare_cached("SELECT sender_changed FROM proposals WHERE id = ?1")?
+                .query_row([params.id.as_str()], |r| r.get::<_, bool>(0))?
+            {
+                BridgeChange::SenderChanged
+            } else {
+                BridgeChange::Removed
+            };
+            return Err(bridge_conflict(&row, why));
         }
         if !RESTORABLE.contains(&row.state.name()) {
             return Err(conflict(vec![row.conflict()]));

@@ -64,23 +64,29 @@ fn approvable(
         .map_err(Refusal::Preview))
 }
 
-/// `Some` refusal when `row`'s bridge is being removed: nothing of it can be sent any more. The
-/// bridge's name stays in the diagnostic. The app reads the reason.
-fn removing(conn: &Connection, row: &Row) -> Result<Option<CallError>, StoreError> {
+/// Neither a removal nor a missing current declaration permits approval.
+fn unavailable(conn: &Connection, row: &Row) -> Result<Option<CallError>, StoreError> {
     let Kind::Action { bridge, .. } = &row.what else {
         return Ok(None);
     };
-    let name: Option<String> = conn
-        .prepare_cached("SELECT name FROM bridges WHERE bridge_id = ?1 AND removing = 1")?
-        .query_row([bridge.as_str()], |r| r.get(0))
+    let blocked: Option<(String, bool)> = conn
+        .prepare_cached(
+            "SELECT name, removing FROM bridges b WHERE bridge_id = ?1
+            AND (removing = 1 OR NOT EXISTS (SELECT 1 FROM hellos WHERE bridge_id = b.bridge_id))",
+        )?
+        .query_row([bridge.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
-    Ok(name.map(|name| {
-        let mut error = ApiError::new(
-            ApiErrorCode::Unavailable,
-            format!("{name} is being removed"),
-        );
-        error.details.bridge_change =
-            Some(armageddon_proto::local_api::wire::BridgeChange::Removing);
+    Ok(blocked.map(|(name, removing)| {
+        let message = if removing {
+            format!("{name} is being removed")
+        } else {
+            format!("Waiting for {name} to say hello again")
+        };
+        let mut error = ApiError::new(ApiErrorCode::Unavailable, message);
+        if removing {
+            error.details.bridge_change =
+                Some(armageddon_proto::local_api::wire::BridgeChange::Removing);
+        }
         CallError::Refused(error)
     }))
 }
@@ -241,7 +247,7 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let row = load_or_not_found(&tx, &params.id)?;
-        if let Some(refused) = removing(&tx, &row)? {
+        if let Some(refused) = unavailable(&tx, &row)? {
             return Err(refused);
         }
         match approvable(&tx, &row, params.revision, &params.payload_hash)? {
@@ -276,7 +282,7 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut row = load_or_not_found(&tx, &params.id)?;
-        if let Some(refused) = removing(&tx, &row)? {
+        if let Some(refused) = unavailable(&tx, &row)? {
             return Err(refused);
         }
         let Kind::Action {
@@ -372,7 +378,7 @@ impl Store {
             );
         }
         for row in &rows {
-            if let Some(refused) = removing(&tx, row)? {
+            if let Some(refused) = unavailable(&tx, row)? {
                 return Err(refused);
             }
         }

@@ -230,7 +230,10 @@ pub(super) fn due(
         let approved = revision(conn, &id, approval.revision)?;
         // A later report can reveal an additional restrictive scope
         // without changing the target revision or the rules themselves.
-        if check_preview_fields(kind, &approved.payload).is_err()
+        if !conn
+            .prepare_cached("SELECT 1 FROM hellos WHERE bridge_id = ?1")?
+            .exists([bridge.as_str()])?
+            || check_preview_fields(kind, &approved.payload).is_err()
             || (approval.by == Approver::Countdown
                 && !matches!(
                     level_of(conn, bridge, kind, &approved.payload)?.level,

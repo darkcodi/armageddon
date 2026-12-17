@@ -140,7 +140,35 @@ fn insert(
     insert_env(tx, &bridge.id, &bridge.mode)
 }
 
+/// Keep the sender for comparison only. All readers of hellos (including
+/// restart, proposals and autonomy) now see no current declaration.
+fn require_hello(tx: &Connection, id: &BridgeId) -> Result<(), StoreError> {
+    tx.prepare_cached(
+        "INSERT INTO awaiting_hello (bridge_id, system, account)
+         SELECT bridge_id, json_extract(hello, '$.system'), json_extract(hello, '$.account.id')
+         FROM hellos WHERE bridge_id = ?1",
+    )?
+    .execute([id.as_str()])?;
+    tx.prepare_cached("DELETE FROM hellos WHERE bridge_id = ?1")?
+        .execute([id.as_str()])?;
+    Ok(())
+}
+
 fn update(tx: &Connection, id: &BridgeId, name: &str, mode: &Mode) -> Result<bool, StoreError> {
+    // Compare the complete command, including its ordered environment.
+    // A label change alone leaves the current declaration valid.
+    {
+        let mut stmt = tx.prepare_cached(&format!(
+            "SELECT {COLUMNS} FROM bridges WHERE bridge_id = ?1"
+        ))?;
+        let mut rows = stmt.query([id.as_str()])?;
+        let Some(row) = rows.next()? else {
+            return Ok(false);
+        };
+        if registration(tx, row)?.mode != *mode {
+            require_hello(tx, id)?;
+        }
+    }
     let (kind, program, path, args, cwd, url) = mode_columns(mode);
     let changed = tx.execute(
         "UPDATE bridges

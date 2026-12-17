@@ -5,7 +5,7 @@
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
-    V22, V23,
+    V22, V23, V24,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -1517,4 +1517,25 @@ BEGIN
   UPDATE bridges SET keyring_epoch = randomblob(16) WHERE bridge_id = NEW.bridge_id;
   UPDATE autonomy_revision SET counter = counter + 1;
 END;
+"#;
+
+/// V24. V17 also fences off a previous sender on the same registration.
+/// Preserve the reason for Restore, without storing any account details.
+/// V23 has only the last hello. It is the baseline for future comparisons,
+/// not evidence of who approved earlier work. Leave that work intact.
+const V24: &str = r#"
+-- An edit can invalidate the declaration without changing registration.
+-- Keep just the previous identity until a fresh declaration, even across
+-- several edits. A bridge with no previous hello needs no baseline.
+CREATE TABLE awaiting_hello (
+  bridge_id TEXT PRIMARY KEY REFERENCES bridges (bridge_id) ON DELETE CASCADE,
+  system TEXT NOT NULL,
+  account TEXT
+) STRICT;
+
+ALTER TABLE proposals ADD COLUMN sender_changed INTEGER NOT NULL DEFAULT 0
+  CHECK (sender_changed = 0 OR (sender_changed = 1 AND orphaned = 1));
+CREATE TRIGGER proposals_sender_once BEFORE UPDATE OF sender_changed ON proposals
+WHEN OLD.sender_changed = 1 AND NEW.sender_changed IS NOT 1
+BEGIN SELECT RAISE(ABORT, 'a proposal cannot return to its old sender'); END;
 "#;

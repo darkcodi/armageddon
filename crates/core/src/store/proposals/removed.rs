@@ -1,4 +1,4 @@
-//! A removed bridge's proposals: they can never be sent, so each that waits for you or for a
+//! A removed bridge’s or superseded sender’s proposals: they can never be sent, so each that waits for you or for a
 //! time is withdrawn and leaves the Inbox. What may have reached the bridge keeps its state
 //! (I3): its answer, or yours, decides.
 //!
@@ -40,6 +40,60 @@ pub(in crate::store) fn forget(
     now: jiff::Timestamp,
     out: &mut Executed,
 ) -> Result<(), StoreError> {
+    retire(conn, bridge, now, out, MARK)?;
+    for table in ["autonomy_levels", "autonomy_overrides", "target_scopes"] {
+        conn.execute(
+            &format!("DELETE FROM {table} WHERE bridge_id = ?1"),
+            [bridge.as_str()],
+        )?;
+    }
+    Ok(())
+}
+
+/// The same registration now sends as somebody else. Keep negative evidence
+/// and restrictions. Auto and Countdown require a new decision, even if the
+/// account later switches back. A positive exception to Never falls back to Never.
+pub(in crate::store) fn sender_changed(
+    conn: &Connection,
+    bridge: &BridgeId,
+    now: jiff::Timestamp,
+    out: &mut Executed,
+) -> Result<(), StoreError> {
+    retire(
+        conn,
+        bridge,
+        now,
+        out,
+        "UPDATE proposals SET orphaned = 1, sender_changed = 1
+         WHERE bridge_id = ?1 AND orphaned = 0",
+    )?;
+    conn.prepare_cached(
+        "UPDATE autonomy_levels SET level = 'ask', seconds = NULL, confirmed = 0
+         WHERE bridge_id = ?1 AND level IN ('auto', 'countdown')",
+    )?
+    .execute([bridge.as_str()])?;
+    conn.prepare_cached(
+        "UPDATE autonomy_overrides AS o SET level = CASE WHEN EXISTS (
+             SELECT 1 FROM autonomy_levels l WHERE l.bridge_id = o.bridge_id
+               AND l.kind = o.kind AND l.level = 'never'
+         ) THEN 'never' ELSE 'ask' END, seconds = NULL, confirmed = 0
+         WHERE bridge_id = ?1 AND level IN ('auto', 'countdown')",
+    )?
+    .execute([bridge.as_str()])?;
+    // V21: these memberships can still restrict a decision. Only a fresh
+    // report (including a duplicate) can prove each one again.
+    conn.prepare_cached("UPDATE target_scopes SET proven = 0 WHERE bridge_id = ?1 AND proven = 1")?
+        .execute([bridge.as_str()])?;
+    Ok(())
+}
+
+fn retire(
+    conn: &Connection,
+    bridge: &BridgeId,
+    now: jiff::Timestamp,
+    out: &mut Executed,
+    mark: &str,
+) -> Result<(), StoreError> {
     conn.prepare_cached(
         "UPDATE actions SET orphaned_at = ?2 WHERE bridge_id = ?1 AND orphaned_at IS NULL",
     )?
@@ -50,16 +104,10 @@ pub(in crate::store) fn forget(
         .prepare_cached(CURRENT)?
         .query_map([bridge.as_str()], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
-    conn.prepare_cached(MARK)?.execute([bridge.as_str()])?;
+    conn.prepare_cached(mark)?.execute([bridge.as_str()])?;
     for id in ids {
         let id: ProposalId = checked("proposal id", id)?;
         withdraw(conn, &id, now, out)?;
-    }
-    for table in ["autonomy_levels", "autonomy_overrides", "target_scopes"] {
-        conn.execute(
-            &format!("DELETE FROM {table} WHERE bridge_id = ?1"),
-            [bridge.as_str()],
-        )?;
     }
     Ok(())
 }

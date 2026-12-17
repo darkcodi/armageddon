@@ -4,9 +4,21 @@ use crate::store::NewRequest;
 use crate::store::schema::MIGRATIONS;
 use rusqlite::Connection;
 
-macro_rules! undo_v23 {
+macro_rules! undo_v24 {
     () => {
         "
+    DROP TABLE awaiting_hello;
+    DROP TRIGGER proposals_sender_once;
+    ALTER TABLE proposals DROP COLUMN sender_changed;
+    PRAGMA user_version = 23;"
+    };
+}
+
+macro_rules! undo_v23 {
+    () => {
+        concat!(
+            undo_v24!(),
+            "
     DROP TRIGGER keyring_registered;
     DROP TRIGGER keyring_edited;
     DROP TRIGGER keyring_state;
@@ -17,6 +29,7 @@ macro_rules! undo_v23 {
     ALTER TABLE bridges DROP COLUMN keyring_epoch;
     ALTER TABLE bridges DROP COLUMN keyring_generation;
     PRAGMA user_version = 22;"
+        )
     };
 }
 
@@ -244,6 +257,71 @@ fn v22_keyring_upgrade_preserves_every_row_including_a_removal_in_progress() {
         assert_eq!(snapshot.revision(), &revision);
         if r.removing {
             assert!(store.stage_keyring(&snapshot).unwrap().is_none());
+        }
+    }
+}
+
+#[test]
+fn v23_last_sender_is_the_baseline_but_first_ever_hello_is_not_a_change() {
+    use super::autonomy::set;
+    use armageddon_proto::local_api::autonomy::Level;
+    for prior in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v23.db");
+        let mut store = Store::open(&path).unwrap();
+        populate(&mut store);
+        let id = bridge("slack");
+        let mut h = hello("slack", world_kinds("slack"));
+        h.account = Some(serde_json::from_value(json!({"id":"A"})).unwrap());
+        store.set_hello(&id, &h, t("11:00")).unwrap();
+        set(
+            &mut store,
+            "slack",
+            "message.reply",
+            None,
+            Level::Countdown { seconds: 60 },
+        )
+        .unwrap();
+        let card = reply(&mut store, "legacy");
+        let armed = get(&store, &card);
+        assert!(matches!(
+            armed.brief.state,
+            ProposalState::CountingDown { .. }
+        ));
+        if !prior {
+            store
+                .connection()
+                .execute("DELETE FROM hellos WHERE bridge_id='slack'", [])
+                .unwrap();
+        }
+        store.connection().execute_batch(undo_v24!()).unwrap();
+        let old = Connection::open_in_memory().unwrap();
+        for step in &MIGRATIONS[..23] {
+            old.execute_batch(step).unwrap();
+        }
+        assert_eq!(schema(store.connection()), schema(&old));
+        let history = |s: &Store| {
+            tables(&old)
+                .iter()
+                .map(|name| rows(s.connection(), name, &columns(&old, name, "main")))
+                .collect::<Vec<_>>()
+        };
+        let before = history(&store);
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(history(&store), before);
+        assert_eq!(get(&store, &card), armed);
+        h.account = Some(serde_json::from_value(json!({"id":"B"})).unwrap());
+        let out = store.set_hello(&id, &h, t("11:18")).unwrap();
+        assert!(out.effects.is_empty());
+        assert_eq!(out.changed.len(), usize::from(prior));
+        if prior {
+            assert!(matches!(
+                get(&store, &card).brief.state,
+                ProposalState::Withdrawn { .. }
+            ));
+        } else {
+            assert_eq!(get(&store, &card), armed);
         }
     }
 }

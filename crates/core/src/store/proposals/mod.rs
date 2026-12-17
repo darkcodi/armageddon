@@ -61,7 +61,9 @@ pub(super) use autonomy::revision as autonomy_revision;
 pub(super) use countdown::upgrade_countdowns;
 pub(super) use read::IN_INBOX;
 pub use recheck::{RecheckBasis, RecheckReply};
-pub(in crate::store) use removed::{forget as forget_actions, orphans, withdraw_marked};
+pub(in crate::store) use removed::{
+    forget as forget_actions, orphans, sender_changed, withdraw_marked,
+};
 pub(super) use stale::upgrade_targets;
 pub(in crate::store) use suggest::needs_settings;
 pub(in crate::store) use workstreams::Arrived;

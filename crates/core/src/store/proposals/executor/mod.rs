@@ -8,7 +8,7 @@
 //! - **One call in flight per key.** `call` numbers them; an answer quotes its number, and one
 //!   for any other call (it died in a crash, or the action moved on) changes nothing.
 //! - **The same bytes every time.** A Post carries the body stored at reservation, read back.
-//! - **The same registration every time.** After removal the executor starts no Post or Get
+//! - **The same sender every time.** After removal or sender change the executor starts no Post or Get
 //!   for the old key. A bridge added back under the same id with its outbox intact can still
 //!   push a queued outcome for that key ([`outcomes`]).
 //! - **Before every Post:** never at or after the deadline, and never when what the store
@@ -575,6 +575,16 @@ fn never_began(a: &mut Action, now: Timestamp) {
     settle(a, state, now);
 }
 
+/// A prior declaration held for comparison cannot authorize traffic.
+/// Keep temporary unavailability separate from permanent detachment so
+/// a fresh hello for the same sender can still take up an open key.
+fn callable(conn: &Connection, a: &Action) -> Result<bool, StoreError> {
+    Ok(!a.orphaned
+        && conn
+            .prepare_cached("SELECT 1 FROM hellos WHERE bridge_id = ?1")?
+            .exists([a.bridge.as_str()])?)
+}
+
 /// Starts a Get, logged when it is the executor's own.
 fn ask(
     conn: &Connection,
@@ -584,7 +594,7 @@ fn ask(
     now: Timestamp,
     out: &mut Executed,
 ) -> Result<(), StoreError> {
-    if a.orphaned {
+    if !callable(conn, a)? {
         return answers::missed(conn, a, kind, now);
     }
     if kind.logged() && logged_calls(conn, &a.key)? >= MAX_CALLS {

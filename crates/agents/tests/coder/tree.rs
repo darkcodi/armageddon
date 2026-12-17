@@ -515,3 +515,5 @@ async fn a_replaced_lock_or_tree_cannot_inherit_the_receipt() {
 
 #[path = "tree/changes.rs"]
 mod changes;
+#[path = "tree/result.rs"]
+mod result;

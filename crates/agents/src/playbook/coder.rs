@@ -4,6 +4,7 @@
 //! pipeline, authorize a run or establish authority over a repository.
 
 pub mod plan;
+pub mod result;
 
 use armageddon_proto::{
     BranchName, BridgeId, CommitSha, EventId, FieldString, FieldValue, Fields, OpaqueId, Ref,

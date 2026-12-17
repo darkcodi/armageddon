@@ -97,7 +97,7 @@ impl Source {
         Ok(())
     }
 
-    fn identity(&self, binding: &Binding) -> Result<Digest32> {
+    pub(crate) fn identity(&self, binding: &Binding) -> Result<Digest32> {
         let head = binding.candidate.head.as_str();
         if self.current != binding.setup
             || !matches!(head.len(), 40 | 64)
@@ -312,6 +312,11 @@ impl Lease {
     }
     pub fn run(&self) -> &RunRef {
         &self.run
+    }
+
+    /// Transfer the existing lock only after the driver has reaped every editor.
+    pub(crate) fn park(self) -> Parked {
+        self.parked
     }
 }
 

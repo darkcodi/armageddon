@@ -1,10 +1,11 @@
 //! The Settings window (frames `bridges`, `bridges-empty`, `bridge-overview`, `bridge-coverage`,
 //! and the nav of `settings-*`): its own window, with the same sidebar as the main one carrying
 //! Settings' pages. Bridges lists the daemon's bridges, each with a page of its own
-//! ([`bridge_pages`]). Agents keeps one settings form for the window.
+//! ([`bridge_pages`]). Agents and Attention each keep one form for the window.
 
 pub mod add_dialog;
 mod agents;
+mod attention;
 mod bridge_pages;
 pub mod form_view;
 pub mod log_view;
@@ -110,6 +111,7 @@ pub const NOTE_SHOWN: Duration = Duration::from_secs(10);
 pub const TICK: Duration = Duration::from_secs(30);
 
 pub struct SettingsWindow {
+    attention: Option<Entity<attention::Page>>,
     agents: Option<Entity<agents::Agents>>,
     /// The daemon's bridges, as the store last had them.
     bridges: Vec<Bridge>,
@@ -205,6 +207,11 @@ fn on_page(cx: &mut App, what: fn(&mut SettingsWindow, &mut Window, &mut Context
 impl SettingsWindow {
     /// ⌘S saves the current page's form.
     pub fn save_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page == Page::Attention
+            && let Some(form) = &self.attention
+        {
+            form.update(cx, |form, cx| form.save(window, cx));
+        }
         if self.page == Page::Agents
             && let Some(form) = &self.agents
         {
@@ -255,6 +262,7 @@ impl SettingsWindow {
             }
         });
         let mut this = Self {
+            attention: None,
             agents: None,
             bridges,
             page,
@@ -469,6 +477,13 @@ impl SettingsWindow {
             self.row_focus[ix].focus(window, cx);
         }
         if page != self.page {
+            if let Some(form) = &self.attention {
+                if self.page == Page::Attention {
+                    form.update(cx, |form, _| form.leave());
+                } else if page == Page::Attention {
+                    form.update(cx, |form, cx| form.open(window, cx));
+                }
+            }
             if page == Page::Agents
                 && let Some(form) = &self.agents
             {
@@ -676,6 +691,12 @@ impl SettingsWindow {
         });
         let title_max = (room - SIDEBAR_WIDTH - left).max(0.);
         let body = match self.page.clone() {
+            Page::Attention => {
+                let form = self
+                    .attention
+                    .get_or_insert_with(|| cx.new(|cx| attention::Page::new(window, cx)));
+                Some(form.clone().into_any_element())
+            }
             Page::Agents => {
                 let form = self
                     .agents
@@ -731,7 +752,7 @@ impl SettingsWindow {
                             .truncate(),
                     ),
             )
-            .child(if self.page == Page::Agents {
+            .child(if matches!(self.page, Page::Agents | Page::Attention) {
                 // This page keeps Save visible below its own scrolling rows.
                 div()
                     .flex()

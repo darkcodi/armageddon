@@ -25,6 +25,9 @@ fn submit(cx: &mut VisualTestContext, held: bool) {
     );
 }
 fn start(cx: &mut VisualTestContext) {
+    // Pointer tests need the link button at its resting position even when
+    // the search reply arrives during the entrance animation.
+    cx.update(|_, cx| cx.set_reduce_motion(true));
     cx.update(|w, _| w.activate_window());
     cx.run_until_parked();
     cx.simulate_keystrokes("g w");
@@ -169,6 +172,8 @@ fn a_changed_revision_during_review_blocks_dispatch(cx: &mut TestAppContext) {
     find(cx, "PAY-57");
     result(cx);
     click(cx, "new-hit-0");
+    assert!(cx.debug_bounds("new-remove-0").is_some());
+    assert!(cx.debug_bounds("new-error").is_none());
     r.fake
         .answer_with(SEARCH, Response::ok(0, &hits("new")).unwrap());
     click(cx, "new-submit");

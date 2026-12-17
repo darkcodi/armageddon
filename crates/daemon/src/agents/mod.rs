@@ -2,6 +2,8 @@
 //! bridges and the local API. One host per daemon, with a single intake cursor.
 
 mod assistant;
+#[cfg(test)]
+mod commitments;
 mod errors;
 pub(crate) mod handovers;
 pub(crate) mod investigate;

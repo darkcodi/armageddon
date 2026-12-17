@@ -60,6 +60,8 @@ impl Index {
             bytes = bytes.checked_sub(file.diff.len()).ok_or(Limit)?;
             for path in std::iter::once(&file.path).chain(&file.old_path) {
                 let path = path.as_str();
+                // Paths may be longer than the patch. Charge both names before indexing.
+                bytes = bytes.checked_sub(path.len()).ok_or(Limit)?;
                 if path.split('/').any(|part| matches!(part, "" | "." | ".."))
                     || path.chars().any(is_escaped)
                 {
@@ -276,6 +278,12 @@ mod tests {
 
     #[test]
     fn check_unselected_files_and_the_tail_before_showing_a_line() {
+        let mut within = file("@@ -1 +1 @@\n-a\n+b");
+        let left = MAX_BYTES - within.path.as_str().len() - within.diff.len();
+        within.old_path = Some("a".repeat(left).try_into().unwrap());
+        assert!(Index::new(std::slice::from_ref(&within)).is_ok());
+        within.old_path = Some("a".repeat(left + 1).try_into().unwrap());
+        assert_eq!(Index::new(&[within]).err(), Some(Limit));
         let first = file("@@ -1 +1 @@\n-a\n+b");
         let pos = at(Side::Old, 1);
         assert!(

@@ -1,7 +1,6 @@
 //! A line comment's supplied evidence. The packet can outlive a retarget.
 //! ContextDiff has no MR ref, so require a matching object as well as the
 //! checked head. Nothing here fetches newer code for an older comment.
-use std::{collections::HashSet, ops::Range};
 
 use super::look;
 use crate::theme::States;
@@ -11,17 +10,14 @@ use armageddon_proto::{
     local_api::bounds::gist,
     local_api::proposals::{Proposal, What, check_preview_fields},
     payloads::{Position, Side, StandardPayload},
-    requests::{DiffFile, FileStatus},
+    requests::DiffFile,
+    review_diff::{self, Selection},
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{App, ParentElement as _, Styled as _, div, px};
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use serde_json::Value;
 
-// Keep in step with agents/playbook/review.rs. Never allocate from a hunk count.
-const MAX_FILES: usize = 64;
-const MAX_ROWS: usize = 4096;
-const MAX_BYTES: usize = 96 * 1024;
 pub(super) const MAX_SHOWN: usize = 8192;
 
 pub(super) const TARGET: &str = "The comment’s destination doesn’t match the review.";
@@ -96,44 +92,14 @@ pub(super) fn check(p: &Proposal, original: Option<&Value>) -> Review {
         return Err(HEAD);
     }
     let files = &patch.diff.files;
-    if files.len() > MAX_FILES {
-        return Err(LIMIT);
-    }
-    let mut paths = HashSet::new();
-    let mut bytes = MAX_BYTES;
-    let mut remaining = MAX_ROWS;
-    let mut found = None;
-    for file in files {
-        // RepoPath has no wire length limit. Count both paths before hashing,
-        // splitting or retaining any part of a file.
-        for path in std::iter::once(&file.path).chain(&file.old_path) {
-            bytes = bytes.checked_sub(path.as_str().len()).ok_or(LIMIT)?;
-        }
-        bytes = bytes.checked_sub(file.diff.len()).ok_or(LIMIT)?;
-        if !paths.insert(&file.path)
-            || std::iter::once(&file.path)
-                .chain(&file.old_path)
-                .any(|path| {
-                    path.as_str()
-                        .split('/')
-                        .any(|s| matches!(s, "" | "." | ".."))
-                        || path
-                            .as_str()
-                            .chars()
-                            .any(armageddon_proto::text::is_escaped)
-                })
-        {
-            return Err(INVALID);
-        }
-        let rows = excerpt(file, at.line.get(), at.side, &mut remaining)?;
-        if file.path == at.path {
-            found = Some((file, rows));
-        }
-    }
-    let (file, rows) = found.ok_or(MISSING)?;
-    if rows.is_empty() {
-        return Err(INVALID);
-    }
+    let Some(selection) = review_diff::locate(files, &at).map_err(diff_error)? else {
+        return Err(if files.iter().any(|file| file.path == at.path) {
+            INVALID
+        } else {
+            MISSING
+        });
+    };
+    let file = selection.file;
     if gist(base) != (a.gist.clone(), a.gist_cut)
         || PayloadHash::of(a.kind.as_str(), base, d.preconditions.as_map()).ok()
             != Some(d.payload_hash)
@@ -146,7 +112,7 @@ pub(super) fn check(p: &Proposal, original: Option<&Value>) -> Review {
     }
     let mut space = MAX_SHOWN;
     let mut lines = Vec::new();
-    for (number, text) in rows {
+    for (number, text) in excerpt(&selection, at.line.get()) {
         space = space.checked_sub(text.len()).ok_or(LIMIT)?;
         lines.push((number, text.to_owned()));
     }
@@ -160,90 +126,25 @@ pub(super) fn check(p: &Proposal, original: Option<&Value>) -> Review {
     }))
 }
 
-// A zero-length side starts just beyond the named line. All ranges are exclusive at the end.
-fn span(s: &str, prefix: char) -> Option<Range<u32>> {
-    let s = s.strip_prefix(prefix)?;
-    let (start, count) = s.split_once(',').unwrap_or((s, "1"));
-    let number = |n: &str| {
-        n.bytes()
-            .all(|b| b.is_ascii_digit())
-            .then(|| n.parse::<u32>().ok())
-            .flatten()
-    };
-    let count = number(count)?;
-    let start = number(start)?.checked_add(u32::from(count == 0))?;
-    (start != 0).then_some(start..start.checked_add(count)?)
+fn diff_error(error: review_diff::Error) -> &'static str {
+    match error {
+        review_diff::Error::Invalid => INVALID,
+        review_diff::Error::Limit => LIMIT,
+    }
 }
 
-// Validate both sides to the end, keeping only the requested side of one hunk.
-// A rename still uses file.path on both sides. old_path is descriptive only.
-fn excerpt<'a>(
-    file: &'a DiffFile,
-    line: u32,
-    side: Side,
-    remaining: &mut usize,
-) -> Result<Vec<(u32, &'a str)>, &'static str> {
-    let mut input = file.diff.lines().peekable();
-    let mut shown = Vec::new();
-    let (mut left, mut right) = (1, 1);
-    while let Some(header) = input.next() {
-        let (ranges, title) = header
-            .strip_prefix("@@ ")
-            .and_then(|s| s.split_once(" @@"))
-            .ok_or(INVALID)?;
-        let (a, b) = ranges.split_once(' ').ok_or(INVALID)?;
-        let old = span(a, '-').ok_or(INVALID)?;
-        let new = span(b, '+').ok_or(INVALID)?;
-        if (!title.is_empty() && !title.starts_with(' '))
-            || old.start.checked_sub(left).ok_or(INVALID)?
-                != new.start.checked_sub(right).ok_or(INVALID)?
-            || (file.status == FileStatus::Added && old != (1..1))
-            || (file.status == FileStatus::Deleted && new != (1..1))
-        {
-            return Err(INVALID);
-        }
-        let range = if side == Side::Old { &old } else { &new };
-        let first = line
-            .saturating_sub(4)
-            .min(range.end.saturating_sub(9))
-            .max(range.start);
-        let mut changed = false;
-        let mut after_row = false;
-        left = old.start;
-        right = new.start;
-        while let Some(row) = input.next_if(|s| !s.starts_with("@@ ")) {
-            *remaining = remaining.checked_sub(1).ok_or(LIMIT)?;
-            if after_row && row == "\\ No newline at end of file" {
-                after_row = false;
-                continue;
-            }
-            let prefix = *row.as_bytes().first().ok_or(INVALID)?;
-            match prefix {
-                b' ' => {}
-                b'+' | b'-' => changed = true,
-                _ => return Err(INVALID),
-            }
-            after_row = true;
-            let (number, opposite) = match side {
-                Side::Old => (left, b'+'),
-                Side::New => (right, b'-'),
-            };
-            if prefix != opposite && range.contains(&line) && number >= first && number - first < 9
-            {
-                shown.push((number, row.get(1..).ok_or(INVALID)?));
-            }
-            if prefix != b'+' {
-                left = left.checked_add(1).ok_or(INVALID)?;
-            }
-            if prefix != b'-' {
-                right = right.checked_add(1).ok_or(INVALID)?;
-            }
-        }
-        if !changed || left != old.end || right != new.end {
-            return Err(INVALID);
-        }
-    }
-    Ok(shown)
+// Keep the line in view, with up to four earlier lines and nine lines in total.
+// Use any spare room at the end of the hunk to show more preceding context.
+fn excerpt<'a>(selection: &Selection<'a>, line: u32) -> impl Iterator<Item = (u32, &'a str)> {
+    let range = &selection.range;
+    let first = line
+        .saturating_sub(4)
+        .min(range.end.saturating_sub(9))
+        .max(range.start);
+    selection
+        .lines()
+        .skip_while(move |(n, _)| *n < first)
+        .take(9)
 }
 
 pub(super) fn positioned(p: &Proposal) -> bool {
@@ -395,11 +296,16 @@ mod tests {
     fn lines(diff: &str, n: u32, side: Side) -> Result<Vec<u32>, &'static str> {
         let f: DiffFile =
             serde_json::from_value(json!({"path":"x","status":"modified","diff":diff})).unwrap();
-        let mut remaining = MAX_ROWS;
-        Ok(excerpt(&f, n, side, &mut remaining)?
-            .iter()
-            .map(|r| r.0)
-            .collect())
+        let position = Position {
+            path: f.path.clone(),
+            line: n.try_into().unwrap(),
+            side,
+        };
+        let files = [f];
+        let Some(selection) = review_diff::locate(&files, &position).map_err(diff_error)? else {
+            return Ok(Vec::new());
+        };
+        Ok(excerpt(&selection, n).map(|r| r.0).collect())
     }
 
     #[test]
@@ -417,6 +323,11 @@ mod tests {
 
     #[test]
     fn bad_or_unbounded_hunks_never_supply_a_position() {
+        let after_eof = card(|p| {
+            p["action"]["context"]["diff"]["diff"]["files"][0]["diff"] =
+                json!("@@ -116,0 +117,2 @@\n+first\n\\ No newline at end of file\n+unreachable");
+        });
+        assert_eq!(check(&after_eof, None), Err(INVALID));
         for bad in [
             "@@ broken @@\n+foo",
             "@@ -1 +1 @@\n a",

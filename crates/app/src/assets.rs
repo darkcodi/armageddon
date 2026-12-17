@@ -35,6 +35,7 @@ icon_assets!(
         CircleAlert,
         CircleCheck,
         CircleDashed,
+        CircleMinus,
         CirclePause,
         CircleSlash,
         CircleX,
@@ -70,6 +71,7 @@ icon_assets!(
         SunMoon,
         Terminal,
         TimerOff,
+        TriangleAlert,
         User,
         X,
     ]

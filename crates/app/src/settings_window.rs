@@ -6,6 +6,7 @@
 pub mod add_dialog;
 mod agents;
 mod attention;
+mod autonomy;
 mod bridge_pages;
 pub mod form_view;
 pub mod log_view;
@@ -111,6 +112,7 @@ pub const NOTE_SHOWN: Duration = Duration::from_secs(10);
 pub const TICK: Duration = Duration::from_secs(30);
 
 pub struct SettingsWindow {
+    autonomy: Option<Entity<autonomy::Page>>,
     attention: Option<Entity<attention::Page>>,
     agents: Option<Entity<agents::Agents>>,
     /// The daemon's bridges, as the store last had them.
@@ -262,6 +264,7 @@ impl SettingsWindow {
             }
         });
         let mut this = Self {
+            autonomy: None,
             attention: None,
             agents: None,
             bridges,
@@ -477,6 +480,13 @@ impl SettingsWindow {
             self.row_focus[ix].focus(window, cx);
         }
         if page != self.page {
+            if let Some(form) = &self.autonomy {
+                if self.page == Page::Autonomy {
+                    form.update(cx, |p, cx| p.leave(window, cx));
+                } else if page == Page::Autonomy {
+                    form.update(cx, |p, cx| p.open(window, cx));
+                }
+            }
             if let Some(form) = &self.attention {
                 if self.page == Page::Attention {
                     form.update(cx, |form, _| form.leave());
@@ -691,6 +701,12 @@ impl SettingsWindow {
         });
         let title_max = (room - SIDEBAR_WIDTH - left).max(0.);
         let body = match self.page.clone() {
+            Page::Autonomy => {
+                let form = self
+                    .autonomy
+                    .get_or_insert_with(|| cx.new(|cx| autonomy::Page::new(window, cx)));
+                Some(form.clone().into_any_element())
+            }
             Page::Attention => {
                 let form = self
                     .attention
@@ -752,34 +768,36 @@ impl SettingsWindow {
                             .truncate(),
                     ),
             )
-            .child(if matches!(self.page, Page::Agents | Page::Attention) {
-                // This page keeps Save visible below its own scrolling rows.
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .children(body)
-                    .into_any_element()
-            } else if centred {
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    // The empty state sits a bar's height above the middle, as in the mock.
-                    .pb(px(BAR_HEIGHT))
-                    .children(body)
-                    .into_any_element()
-            } else {
-                div()
-                    .id("settings-page")
-                    .flex_1()
-                    .min_h_0()
-                    .track_scroll(&self.page_scroll)
-                    .overflow_y_scroll()
-                    .children(body)
-                    .into_any_element()
-            })
+            .child(
+                if matches!(self.page, Page::Agents | Page::Attention | Page::Autonomy) {
+                    // These pages manage their own scrolling rows.
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .children(body)
+                        .into_any_element()
+                } else if centred {
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        // The empty state sits a bar's height above the middle, as in the mock.
+                        .pb(px(BAR_HEIGHT))
+                        .children(body)
+                        .into_any_element()
+                } else {
+                    div()
+                        .id("settings-page")
+                        .flex_1()
+                        .min_h_0()
+                        .track_scroll(&self.page_scroll)
+                        .overflow_y_scroll()
+                        .children(body)
+                        .into_any_element()
+                },
+            )
             // The mock's `.bar.scrolled`: a line under the bar once the page is scrolled.
             .when(scrolled, |s| {
                 s.child(

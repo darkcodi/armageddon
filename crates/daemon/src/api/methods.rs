@@ -29,6 +29,7 @@
 //! | `mode.base_url` | `register`, `update`, `edit_connection` | not a loopback URL (the params' own check) |
 //! | `scopes[i]` | `bridges.scan_now` | not one of the bridge's scopes |
 //! | `from` | `coverage` | not before `to` |
+//! | `revision` | `events.get` | zero |
 //! | `text`, `to`, `before` | `search.query` | no words or overlong, invalid interval, or a cursor outside this section and query |
 //! | `attention.…` | `attention.set` | invalid settings, as checked by proto |
 //! | `minutes` | `focus.start` | outside 1 to 720 minutes |
@@ -71,7 +72,7 @@
 
 use std::time::Duration;
 
-use armageddon_core::store::{Mode as StoredMode, SearchQuery};
+use armageddon_core::store::{Mode as StoredMode, SearchQuery, StoredEvent};
 use armageddon_proto::local_api::bridges::{
     BridgeList, BridgeToken, LogPage, RegisterBridge, ScanStarted, TokenReveal, UpdateBridge,
 };
@@ -153,6 +154,7 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         | Method::BridgesSettingsPut
         | Method::Coverage
         | Method::EventsSearch
+        | Method::EventsGet
         | Method::Search
         | Method::Subscribe
         | Method::Unsubscribe
@@ -401,6 +403,33 @@ pub(super) async fn call(
                 .map_err(store_error)?;
             ok(&CoverageReport { from, to, scopes })
         }
+        Params::EventsGet(p) => {
+            p.check()
+                .map_err(|e| ApiError::invalid_params(Some(e.path), e.message))?;
+            let revision = p.revision;
+            let mut item = ctx
+                .store
+                .call(move |s| s.event(&p.bridge, &p.id))
+                .await
+                .map_err(store_error)?
+                .filter(|e| !e.event.deleted)
+                .ok_or_else(|| ApiError::new(ApiErrorCode::NotFound, "Event unavailable."))?;
+            if item.revision != revision {
+                return Err(ApiError::new(
+                    ApiErrorCode::Conflict,
+                    "The cited event changed.",
+                ));
+            }
+            item.event.raw = None;
+            let found = found_event(item);
+            if fitting(std::iter::once(&found)) == 0 {
+                return Err(ApiError::new(
+                    ApiErrorCode::Unavailable,
+                    "Event too large to display.",
+                ));
+            }
+            ok(&found)
+        }
         Params::EventsSearch(p) => {
             let limit = usize::try_from(p.limit()).unwrap_or(usize::MAX);
             let query = SearchQuery {
@@ -418,23 +447,24 @@ pub(super) async fn call(
                 .call(move |s| s.search_page(&query))
                 .await
                 .map_err(store_error)?;
-            let mut events: Vec<FoundEvent> = found
-                .into_iter()
-                .map(|e| FoundEvent {
-                    bridge: e.bridge,
-                    event: e.event,
-                    observed_at: e.observed_at,
-                    received_at: e.received_at,
-                    revised_at: e.revised_at,
-                    revision: e.revision,
-                    late: e.late,
-                })
-                .collect();
+            let mut events: Vec<_> = found.into_iter().map(found_event).collect();
             let fits = fitting(events.iter());
             let more = more || fits < events.len();
             events.truncate(fits);
             ok(&SearchResult { events, more })
         }
+    }
+}
+
+fn found_event(e: StoredEvent) -> FoundEvent {
+    FoundEvent {
+        bridge: e.bridge,
+        event: e.event,
+        observed_at: e.observed_at,
+        received_at: e.received_at,
+        revised_at: e.revised_at,
+        revision: e.revision,
+        late: e.late,
     }
 }
 

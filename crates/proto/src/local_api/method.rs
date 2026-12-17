@@ -32,7 +32,7 @@ use super::bridges::{
 use super::briefings::{Briefing, GetBriefing, SeenBriefing};
 use super::coverage::{CoverageReport, GetCoverage};
 use super::dev::{DevPropose, Proposed};
-use super::events::{SearchEvents, SearchResult};
+use super::events::{FoundEvent, GetEvent, SearchEvents, SearchResult};
 use super::hello::{ClientHello, HelloResult};
 use super::proposals::{
     AcceptSuggestion, AnswerUnknown, Approve, ApproveGroup, ApproveWorkstream, CancelCountdown,
@@ -213,6 +213,7 @@ methods! {
     BridgesSettingsPut = "bridges.settings_put", Decide, PutSettings => SettingsPutReply;
     Coverage = "coverage", Read, GetCoverage => CoverageReport;
     EventsSearch = "events.search", Read, SearchEvents => SearchResult;
+    EventsGet = "events.get", Read, GetEvent => FoundEvent;
     Subscribe = "subscribe", Read, Subscribe => Subscribed;
     Unsubscribe = "unsubscribe", Read, Unsubscribe => Empty;
 

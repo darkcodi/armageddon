@@ -1040,6 +1040,7 @@ mod tests {
                 BridgesSettingsPut,
                 Coverage,
                 EventsSearch,
+                EventsGet,
                 Subscribe,
                 Unsubscribe,
                 WorkstreamsList,

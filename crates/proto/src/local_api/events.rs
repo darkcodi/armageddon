@@ -1,12 +1,31 @@
-//! `events.search`: the stored events, by words and filters, newest first.
+//! Search stored events or open the exact revision named by a citation.
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::Problem;
 use crate::events::Event;
-use crate::ids::{BridgeId, ScopeId};
+use crate::ids::{BridgeId, EventId, ScopeId};
 use crate::serde_util::is_default;
 use crate::time::Timestamp;
 use crate::vocab::EventKind;
+
+/// `events.get` returns the current event without its raw payload. A different
+/// revision gives `conflict`. Deleted and absent events give `not_found`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetEvent {
+    pub bridge: BridgeId,
+    pub id: EventId,
+    pub revision: u32,
+}
+
+impl GetEvent {
+    pub fn check(&self) -> Result<(), Problem> {
+        if self.revision == 0 {
+            return Err(Problem::new("revision", "Event revisions start at 1."));
+        }
+        Ok(())
+    }
+}
 
 /// How many events a search gives unless asked for another number.
 pub const SEARCH_LIMIT: u32 = 50;

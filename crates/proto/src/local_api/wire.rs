@@ -526,12 +526,13 @@ impl From<ItemError> for ApiError {
 pub enum ApiErrorCode {
     /// The connection lacks the method's capability; `capability` names it.
     Forbidden,
-    /// No such bridge or scope.
+    /// No such bridge, scope or live event.
     NotFound,
     /// The params don't parse or break a rule; `path` says where.
     InvalidParams,
     /// A settings revision moved on (`revision` is the current one), a bridge id is taken, or a
-    /// proposal isn't at the revision or in a state the call needs (`conflicts`).
+    /// proposal isn't at the revision or in a state the call needs (`conflicts`),
+    /// or a cited event has changed.
     Conflict,
     /// The bridge can't be called now (no hello yet, stopped, blocked), a call to it failed
     /// (`failure` says how), the keyring couldn't be used (`keyring` says what it did),

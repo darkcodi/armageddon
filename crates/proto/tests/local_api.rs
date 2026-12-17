@@ -98,7 +98,7 @@ fn result_again(method: Method, value: &Value) -> Value {
     use armageddon_proto::local_api::briefings::{GetBriefing, SeenBriefing};
     use armageddon_proto::local_api::coverage::GetCoverage;
     use armageddon_proto::local_api::dev::DevPropose;
-    use armageddon_proto::local_api::events::SearchEvents;
+    use armageddon_proto::local_api::events::{GetEvent, SearchEvents};
     use armageddon_proto::local_api::proposals::*;
     use armageddon_proto::local_api::recent::{CheckAction, GetRecent};
     use armageddon_proto::local_api::search::SearchQuery;
@@ -125,6 +125,7 @@ fn result_again(method: Method, value: &Value) -> Value {
         Method::BridgesSettingsPut => of::<PutSettings>(value),
         Method::Coverage => of::<GetCoverage>(value),
         Method::EventsSearch => of::<SearchEvents>(value),
+        Method::EventsGet => of::<GetEvent>(value),
         // The snapshot is a `Value` until it is read as its topic's type.
         Method::Subscribe => {
             let _: fn(&Value) -> Value = of::<Subscribe>;
@@ -205,6 +206,29 @@ fn params_again(request: &Value) -> (Method, Value) {
 
 fn params_of(request: &Value) -> Value {
     request.get("params").cloned().unwrap_or_else(|| json!({}))
+}
+
+#[test]
+fn a_cited_event_needs_all_three_parts_of_the_reference() {
+    use armageddon_proto::local_api::events::{FoundEvent, GetEvent};
+
+    let fixture = read(&fixtures().join("methods/events.get.json"));
+    let params = &fixture["request"]["params"];
+    let mut get: GetEvent = serde_json::from_value(params.clone()).unwrap();
+    let event: FoundEvent = serde_json::from_value(fixture["response"]["result"].clone()).unwrap();
+    get.check().unwrap();
+    assert_eq!(get.bridge, event.bridge);
+    assert_eq!(get.id, event.event.id);
+    assert_eq!(get.revision, event.revision);
+    get.revision = 0;
+    assert_eq!(get.check().unwrap_err().path, "revision");
+    for field in ["bridge", "id", "revision"] {
+        let mut bad = params.clone();
+        bad.as_object_mut().unwrap().remove(field);
+        assert!(serde_json::from_value::<GetEvent>(bad.clone()).is_err());
+        bad[field] = json!("");
+        assert!(serde_json::from_value::<GetEvent>(bad).is_err());
+    }
 }
 
 #[test]

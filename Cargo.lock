@@ -470,10 +470,12 @@ name = "armageddon-term"
 version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
+ "armageddon-proto",
  "flume",
  "gpui",
  "gpui_platform",
  "libc",
+ "polling",
  "rustix-openpty",
  "serde_json",
  "tracing",

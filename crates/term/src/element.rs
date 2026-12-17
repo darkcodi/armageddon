@@ -174,15 +174,33 @@ impl Terminal {
         window: &mut Window,
         cx: &mut App,
     ) -> io::Result<Entity<Self>> {
-        let cell = cell_size(&style, window);
-        let size = Size {
+        let size = Self::initial_size(&style, window);
+        let session = pty::start(&spawn, std::env::vars_os(), size, style.palette)?;
+        Ok(cx.new(|cx| Self::new(session, style, window, cx)))
+    }
+
+    /// Start the daemon's exact handover. Report [`crate::LiveProcess::pid`]
+    /// immediately. On error hand back immediately, otherwise close the view
+    /// as needed and hand back after [`crate::LiveProcess::wait`] succeeds.
+    pub fn spawn_live(
+        handover: &armageddon_proto::local_api::agents::live::LiveHandover,
+        style: Style,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> io::Result<(Entity<Self>, crate::LiveProcess)> {
+        let size = Self::initial_size(&style, window);
+        let (session, process) = pty::live::start(handover, size, style.palette)?;
+        Ok((cx.new(|cx| Self::new(session, style, window, cx)), process))
+    }
+
+    fn initial_size(style: &Style, window: &Window) -> Size {
+        let cell = cell_size(style, window);
+        Size {
             cols: 80,
             rows: 24,
             cell_width: cells(f32::from(cell.width).round(), 1),
             cell_height: cells(f32::from(cell.height).round(), 1),
-        };
-        let session = pty::start(&spawn, std::env::vars_os(), size, style.palette)?;
-        Ok(cx.new(|cx| Self::new(session, style, window, cx)))
+        }
     }
 
     fn new(session: Session, style: Style, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -310,7 +328,7 @@ impl Terminal {
         self.clipboard = Box::new(clipboard);
     }
 
-    /// Ends the program's session: SIGHUP to each of its process groups, and SIGKILL after two
+    /// Ends the program's session: SIGHUP (live: SIGTERM) to each group, and SIGKILL after two
     /// seconds to each still there. A process that called `setsid` itself has left the session
     /// and is left alone. Returns at once; [`TerminalEvent::Exited`] follows. Dropping the
     /// terminal does the same. Once the program has exited it does nothing: the terminal has

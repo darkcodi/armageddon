@@ -74,6 +74,7 @@ objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "block2", "NSNotification", "NSOperation", "NSRunLoop", "NSString"] }
 # Dev-only: xtask reads back the Info.plist it writes, with a reader that isn't its own.
 plist = { version = "=1.10.3", default-features = false }
+polling = "=3.12.0"
 proptest = "=1.12.0"
 # alacritty_terminal's own openpty, at its version: the term opens its PTY itself, to keep a copy
 # of the slave (crates/term/src/pty.rs).

@@ -699,6 +699,22 @@ fn helper() {
         return;
     }
     let file = PathBuf::from(std::env::var_os(PID_FILE).unwrap());
+    if mode.starts_with("live") {
+        let mut h = offer(
+            "/bin/sh",
+            &["-c", r#"trap '' TERM; echo $$ > "$F"; exec /bin/sleep 60"#],
+        );
+        h.env.push(("F".into(), file.to_str().unwrap().into()));
+        let (mut s, p) = launch(&h).unwrap();
+        assert_eq!(pid_in(&file), Some(p.pid()));
+        if mode.contains("close") {
+            s.close();
+        }
+        end_all();
+        assert!(!alive(p.pid()));
+        assert_eq!(after_exit(p), None);
+        return;
+    }
     let trap = if mode.contains("hup-proof") {
         "trap '' HUP; "
     } else {
@@ -944,4 +960,208 @@ fn a_shells_last_words_at_exit_are_kept_while_the_view_holds_the_grid() {
     ) {
         assert_eq!(screen[..2], ["p$ exit", "exit"], "{screen:?}");
     }
+}
+
+use armageddon_proto::local_api::agents::live::LiveHandover;
+
+fn offer(program: &str, args: &[&str]) -> LiveHandover {
+    LiveHandover {
+        live: "live_00000000000000000000000001".try_into().unwrap(),
+        program: program.into(),
+        args: args.iter().map(|s| (*s).into()).collect(),
+        cwd: std::env::temp_dir().to_str().unwrap().into(),
+        env: vec![],
+    }
+}
+
+fn launch(h: &LiveHandover) -> io::Result<(Session, crate::LiveProcess)> {
+    live::start(h, size(96, 16), Palette::new(Appearance::Dark))
+}
+
+fn after_exit(p: crate::LiveProcess) -> Option<i32> {
+    use std::task::{Context, Poll, Waker};
+    let mut future = std::pin::pin!(p.wait());
+    let Poll::Ready(status) = future
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    else {
+        panic!("exit before the child was reaped")
+    };
+    status.unwrap()
+}
+
+#[test]
+fn live_has_exactly_the_handover_environment_with_terminal_colours() {
+    let mut h = offer("/usr/bin/env", &[]);
+    for (k, v) in [
+        ("TERM", "old"),
+        ("COLORTERM", "old"),
+        ("TERM", "also-old"),
+        ("COLORTERM", "other"),
+        ("CLAUDE_CONFIG_DIR", "/test profile"),
+        ("TEST", "x=y z"),
+    ] {
+        h.env.push((k.into(), v.into()));
+    }
+    let (s, p) = launch(&h).unwrap();
+    events_to_exit(&s);
+    assert_eq!(after_exit(p), Some(0));
+    let mut lines = text(&s.term.lock());
+    lines.retain(|s| !s.is_empty());
+    lines.sort();
+    // Don't print the actual environment if the test fails.
+    assert!(
+        lines
+            == [
+                "CLAUDE_CONFIG_DIR=/test profile",
+                "COLORTERM=truecolor",
+                "TERM=xterm-256color",
+                "TEST=x=y z"
+            ]
+    );
+}
+
+#[test]
+fn live_executes_directly_preserving_arguments_cwd_pty_and_exit() {
+    let dir = std::env::temp_dir().join(format!("term live {}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let program = dir.join("test program");
+    std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
+    let mut h = offer(
+        program.to_str().unwrap(),
+        &[
+            "-c",
+            r#"
+        test -t 0 && test -t 1 && test -t 2 || exit 33
+        test "$PWD" = "$1" && test "$2" = 'x = $HOME ; *' && test -z "$3" || exit 34
+        echo leader=$$
+        read -r line
+        stty size
+        printf 'received=%s\n' "$line"
+        exit 17
+    "#,
+            "child",
+            dir.canonicalize().unwrap().to_str().unwrap(),
+            "x = $HOME ; *",
+            "",
+        ],
+    );
+    h.cwd = dir.to_str().unwrap().into();
+    h.env.push(("PATH".into(), "/usr/bin:/bin".into()));
+    let (mut s, p) = launch(&h).unwrap();
+    let pid = p.pid();
+    assert_eq!(number(&s, "leader="), pid);
+    assert_eq!(s.pid(), Some(pid));
+    s.resize(size(32, 72));
+    wait_for(&s, "leader=");
+    s.write(b"input\n".to_vec());
+    let events = events_to_exit(&s);
+    assert_eq!(after_exit(p), Some(17));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::ChildExit(status) if status.code() == Some(17)))
+    );
+    assert!(!alive(pid));
+    assert!(text(&s.term.lock()).iter().any(|l| l == "received=input"));
+    assert!(text(&s.term.lock()).iter().any(|l| l == "72 32"));
+    s.close();
+    assert!(sent_to(pid).is_empty());
+    std::fs::remove_file(program).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn live_fails_before_returning_a_pid_on_invalid_handover_or_exec_error() {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut invalid = offer("relative", &[]);
+    assert_eq!(
+        launch(&invalid).err().unwrap().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    invalid.program = "/usr/bin/env".into();
+    invalid.env.push(("A=B".into(), "x".into()));
+    assert_eq!(
+        launch(&invalid).err().unwrap().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    let file = std::env::temp_dir().join(format!("term-bad-{}", std::process::id()));
+    let h = offer(file.to_str().unwrap(), &[]);
+    assert_eq!(launch(&h).err().unwrap().kind(), io::ErrorKind::NotFound);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(&file)
+        .unwrap();
+    writeln!(f, "exit 0").unwrap();
+    drop(f);
+    let err = launch(&h).err().expect("no shell fallback");
+    std::fs::remove_file(file).unwrap();
+    assert_eq!(err.raw_os_error(), Some(libc::ENOEXEC));
+}
+
+#[test]
+fn live_close_sends_term_once_and_waits_for_reap() {
+    let (mut s, p) = launch(&offer(
+        "/bin/sh",
+        &["-c", "trap 'exit 19' TERM; echo ready; read word"],
+    ))
+    .unwrap();
+    wait_for(&s, "ready");
+    let pid = p.pid();
+    s.close();
+    s.close();
+    events_to_exit(&s);
+    assert_eq!(after_exit(p), Some(19));
+    assert_eq!(sent_to(pid), [libc::SIGTERM]);
+    assert!(!alive(pid));
+}
+
+#[test]
+fn live_drop_waits_for_grace_and_reap_even_without_the_view() {
+    let (s, p) = launch(&offer(
+        "/bin/sh",
+        &["-c", "trap '' TERM HUP; echo ready; exec /bin/sleep 60"],
+    ))
+    .unwrap();
+    wait_for(&s, "ready");
+    let start = Instant::now();
+    drop(s);
+    assert_eq!(p.done.recv_timeout(DEADLINE).unwrap().unwrap(), None);
+    assert!(start.elapsed() >= GRACE);
+    assert!(!alive(p.pid()));
+    assert_eq!(sent_to(p.pid()), [libc::SIGTERM, libc::SIGKILL]);
+}
+
+#[test]
+fn live_end_all_waits_for_reap_including_after_close() {
+    for mode in ["live", "live-close"] {
+        assert!(!alive(in_a_process_of_its_own(mode)));
+    }
+}
+
+#[test]
+fn live_reaps_the_leader_and_ends_its_jobs_without_touching_another_terminal() {
+    let (other, outside) =
+        launch(&offer("/bin/sh", &["-c", "echo here; read line; exit 7"])).unwrap();
+    wait_for(&other, "here");
+    let script =
+        "set -m; (trap '' TERM HUP; echo armed; exec /bin/sleep 60) & echo job=$!; read x; exit 3";
+    let (s, p) = launch(&offer("/bin/bash", &["--norc", "-c", script])).unwrap();
+    let job = number(&s, "job=");
+    wait_for(&s, "armed");
+    let sid = p.pid();
+    assert_ne!(job, sid);
+    s.write(b"x\r".to_vec());
+    events_to_exit(&s);
+    assert_eq!(after_exit(p), Some(3));
+    assert!(gone_within(job, DEADLINE));
+    assert_eq!(sent_to(job), [libc::SIGTERM, libc::SIGKILL]);
+    sent_in(sid);
+    assert!(sent_to(outside.pid()).is_empty());
+    other.write(b"x\r".to_vec());
+    events_to_exit(&other);
+    assert_eq!(after_exit(outside), Some(7));
 }

@@ -5,8 +5,8 @@
 //! The caller (the app, in M6-live):
 //! - registers [`fonts`] beside its own JetBrains Mono Regular;
 //! - calls [`init`] once, after its own key bindings;
-//! - starts a program with [`Terminal::spawn`], in a panel of its own (padding, radius,
-//!   background: DESIGN, Agents);
+//! - starts a handover with [`Terminal::spawn_live`] or a program with [`Terminal::spawn`],
+//!   in a panel of its own (padding, radius, background: DESIGN, Agents);
 //! - follows the window's appearance with [`Terminal::set_style`];
 //! - ends it with [`Terminal::close`] or by dropping it, and hears [`TerminalEvent::Exited`];
 //! - calls [`end_all`] as it quits, inside its `on_app_quit` callback itself (GPUI waits on
@@ -14,8 +14,8 @@
 //!   `cx.on_app_quit(|_| { armageddon_term::end_all(); async {} })`.
 //!
 //! The program leads a session of its own, and the terminal ends the whole session: when the
-//! program exits, and on close, every process group in it gets SIGHUP, and what is left after
-//! two seconds gets SIGKILL. So a job a shell put in the background (`cargo watch &`) goes
+//! program exits, and on close, every process group in it gets SIGHUP (live sessions get SIGTERM).
+//! What is left after two seconds gets SIGKILL. So a job a shell put in the background (`cargo watch &`) goes
 //! with it, and `nohup` and `disown` don't keep a job past its terminal here, though they do in
 //! an ordinary terminal; `setsid` does. A process that called `setsid` itself has left the
 //! session, and is left alone, as every terminal leaves it; so is one the app may not signal (setuid). If the app itself is
@@ -41,6 +41,7 @@ pub use element::{Clipboard, Style, Terminal, TerminalEvent};
 pub use env::child_env;
 pub use keys::{Copy, KEY_CONTEXT, Paste, init, keeps_cmd};
 pub use palette::{Appearance, Palette};
+pub use pty::live::LiveProcess;
 
 /// What to run: the program, its arguments, its folder, and the variables the caller adds to
 /// the kept part of the app's environment ([`child_env`]).

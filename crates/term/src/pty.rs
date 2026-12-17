@@ -26,9 +26,10 @@ use crate::Spawn;
 use crate::env::child_env;
 use crate::palette::Palette;
 
+pub(crate) mod live;
 mod procs;
 
-/// How long a program's session has to end after SIGHUP before what is left gets SIGKILL.
+/// How long a program's session has to end after SIGHUP (live: SIGTERM) before what is left gets SIGKILL.
 pub(crate) const GRACE: Duration = Duration::from_secs(2);
 /// How often the groups known are looked at during the grace.
 const POLL: Duration = Duration::from_millis(20);
@@ -64,7 +65,21 @@ impl Drop for Pending {
 /// What ends a session: its id, and its place in [`PENDING`] until the end has finished.
 struct Ending {
     sid: u32,
-    _pending: Pending,
+    action: Action,
+}
+
+enum Action {
+    Hangup { _pending: Pending },
+    // The live waiter owns Pending until it has reaped its child.
+    Live(flume::Sender<()>),
+}
+
+fn register(sid: u32, action: Action) -> Arc<Mutex<Option<Ending>>> {
+    let session = Arc::new(Mutex::new(Some(Ending { sid, action })));
+    let mut live = lock(&LIVE);
+    live.retain(|s| s.strong_count() > 0);
+    live.push(Arc::downgrade(&session));
+    session
 }
 
 /// The terminal's size: its cells, and each cell's size in pixels (for the PTY's winsize).
@@ -282,15 +297,7 @@ impl Session {
         let writer = Writer::Pty(event_loop.channel());
         let _ = to_pty.set(writer.clone());
         let handle = event_loop.spawn();
-        let session = Arc::new(Mutex::new(Some(Ending {
-            sid: pid,
-            _pending: pending,
-        })));
-        {
-            let mut live = lock(&LIVE);
-            live.retain(|s| s.strong_count() > 0);
-            live.push(Arc::downgrade(&session));
-        }
+        let session = register(pid, Action::Hangup { _pending: pending });
         let ours = session.clone();
         // Waits for the reader off GPUI's threads: the reader ends when the program has exited
         // and been reaped. The session is taken first, so `pid` is `None` by the time `Exit`
@@ -394,7 +401,7 @@ impl Session {
         self.term.lock().scroll_display(Scroll::Delta(lines));
     }
 
-    /// Sends each process group of the program's session SIGHUP, and SIGKILL after [`GRACE`]
+    /// Sends SIGHUP (SIGTERM for live) to each session group, and SIGKILL after [`GRACE`]
     /// to each still there, found again then. Returns at once: the wait is a thread's. The
     /// reader then sees the program end, and `Event::Exit` follows. After the program has
     /// exited, or a first `close`, it does nothing.
@@ -409,6 +416,10 @@ fn close(slot: &Mutex<Option<Ending>>) {
     let Some(ending) = lock(slot).take() else {
         return;
     };
+    if let Action::Live(stop) = &ending.action {
+        let _ = stop.try_send(());
+        return;
+    }
     let sid = ending.sid;
     let spawned = std::thread::Builder::new()
         .name("term-close".into())

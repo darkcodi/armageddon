@@ -8,9 +8,9 @@ pub(super) const UNDO_V15: &str = "ALTER TABLE bridges DROP COLUMN watched_since
 use armageddon_proto::local_api::ScopeHealth;
 use armageddon_proto::local_api::activity::{Happened, Lag};
 use armageddon_proto::local_api::inbox::Behind;
-use armageddon_proto::{PerItem, ScanReport, ScopeId, Timestamp};
+use armageddon_proto::{PerItem, ScanReport, ScanStatus, ScopeId, Timestamp};
 
-use super::lapses::{ns, one, source, sources, wake_at};
+use super::lapses::{ns, one, report, source, sources, wake_at};
 use super::*;
 use crate::coverage::{Health, Span};
 use crate::store::BridgeLag;
@@ -171,6 +171,74 @@ fn history_in_batches_opens_no_lapse() {
     );
     assert_eq!(wake_at(&store), Some(after(at("15T23:05:00"), 1).into()));
     assert!(sources(&store).is_empty());
+}
+
+/// A dropped scope has no interval. It is archived, so both reads keep the trailing gap.
+#[test]
+fn archived_gaps_agree() {
+    let mut store = Store::open_in_memory().unwrap();
+    let start = at("15T08:00:00");
+    let end = at("15T09:00:00");
+    let until = at("15T08:05:00");
+    registered(&mut store, "gitlab", start);
+    complete(&mut store, "gitlab", "s1", start, until, until);
+    store
+        .set_hello(
+            &bridge("gitlab"),
+            &hello_with("gitlab", world_kinds("gitlab"), &[("d", "d")]),
+            end,
+        )
+        .unwrap();
+    assert_eq!(
+        gaps(&store, "gitlab", start, end, end),
+        [(until.into(), end.into())]
+    );
+}
+
+/// Three failures break a scope even within its grace. Only complete scans count as
+/// coverage, but the timeline shows partial and failed windows as segments, not gaps.
+#[test]
+fn broken_gaps_before_the_deadline_keep_only_blanks_on_the_timeline() {
+    let mut store = Store::open_in_memory().unwrap();
+    let gitlab = bridge("gitlab");
+    let start = t("08:00");
+    let until = t("08:05");
+    let end = t("08:12");
+    registered(&mut store, "gitlab", start);
+    complete(&mut store, "gitlab", "s1", start, until, until);
+    let reports = [
+        report("p1", "partial", "08:05", "08:06"),
+        report("f1", "failed", "08:06", "08:07"),
+        report("f2", "failed", "08:07", "08:08"),
+        report("f3", "failed", "08:08", "08:09"),
+    ];
+    let receipt = store.ingest_scans(&gitlab, &reports, end).unwrap();
+    assert!(receipt.response.rejected.is_empty(), "{receipt:?}");
+    let span = |from: jiff::Timestamp| Span {
+        from: from.into(),
+        to: end.into(),
+    };
+    let coverage = store
+        .coverage(&gitlab, &c(), Some(span(start)), end)
+        .unwrap();
+    assert_eq!(coverage.health, Health::Broken);
+    assert_eq!(coverage.gaps, [span(until)]);
+    let scope = store
+        .coverage_report(Some(&gitlab), Some(&c()), start.into(), end.into(), end)
+        .unwrap()
+        .remove(0);
+    assert_eq!(scope.health, ScopeHealth::Broken);
+    assert_eq!(
+        scope.timeline.iter().map(|s| s.status).collect::<Vec<_>>(),
+        [
+            ScanStatus::Complete,
+            ScanStatus::Partial,
+            ScanStatus::Failed
+        ]
+    );
+    assert_eq!(scope.gaps.len(), 1);
+    assert_eq!(scope.gaps[0].from(), t("08:09").into());
+    assert_eq!(scope.gaps[0].to(), end.into());
 }
 
 /// GitLab's pay/api: complete until 21:50:46, 46 minutes before it was added. Fresh until

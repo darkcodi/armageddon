@@ -36,7 +36,7 @@ fn slack_every_5_min() -> Store {
 }
 
 /// A report on scope `c` for the window `from`..`to` (times of 15 Dec).
-fn report(id: &str, status: &str, from: &str, to: &str) -> PerItem<ScanReport> {
+pub(super) fn report(id: &str, status: &str, from: &str, to: &str) -> PerItem<ScanReport> {
     let mut report = json!({
         "scan_id": id, "scope": "c",
         "window": {"from": format!("2026-12-15T{from}:00Z"), "to": format!("2026-12-15T{to}:00Z")},

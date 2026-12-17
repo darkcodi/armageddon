@@ -771,8 +771,11 @@ daemon's clock is clamped to the daemon's clock, with a warning.
 
 Per scope:
 
-- **coverage**: the union of `complete` windows. Gaps are shown in the app; the stretch since
-  the last `complete` report is a gap only once the scope is stale.
+- **coverage**: the union of `complete` windows. While a scope is fresh, the stretch after
+  its last `complete` report is not a gap. With no `complete` report yet, a fresh scope has
+  no gaps. For stale, broken and archived scopes the whole requested range counts.
+  The app's timeline shows `partial` and `failed` windows as segments. Only stretches
+  covered by no segment are gaps on that timeline.
 - **fresh / stale / broken**:
   - *stale*: 3 × `interval_seconds` have passed since the latest of: its last `complete`
     report's `to`, when its bridge first declared it, and when the person last turned its

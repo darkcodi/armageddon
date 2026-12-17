@@ -82,7 +82,9 @@ pub struct ScopeCoverage {
     /// Sorted, disjoint and never touching another of the same status: each status's windows
     /// merged, complete winning over partial and partial over failed.
     pub timeline: Vec<Segment>,
-    /// What no segment covers: no data.
+    /// Parts of the range with no segment of any status. Partial and failed scans have
+    /// their own segments. While fresh, gaps stop at `complete_until` and there are none
+    /// until the first complete report. Stale, broken and archived scopes use the whole range.
     pub gaps: Vec<Window>,
     /// Events that occurred within the range.
     pub events: u64,

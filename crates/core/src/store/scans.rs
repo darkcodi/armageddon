@@ -43,8 +43,10 @@ pub struct Coverage {
     pub last_report: Option<LastReport>,
     /// The union of its `complete` windows, sorted and disjoint, inside the range asked for.
     pub covered: Vec<Span>,
-    /// What the union misses inside the range asked for; with no range, between its first and
-    /// last covered moments.
+    /// What the union of complete windows misses in the requested range. For a declared,
+    /// fresh scope, gaps stop at `complete_until` and there are none before the first
+    /// complete report arrives. Stale, broken and archived scopes use the whole range.
+    /// Without a range, only gaps between complete windows are included.
     pub gaps: Vec<Span>,
     /// Events that arrived after a `complete` report covering them (SPEC §10.4).
     pub late: u64,
@@ -343,10 +345,13 @@ impl Store {
             watched_since,
             now,
         });
+        // Health alone cannot distinguish an archived scope from a fresh one with no
+        // interval. Only a scope in the current hello can still be fresh.
+        let fresh = declared.is_some() && health == Health::Fresh;
         let (covered, gaps) = match range {
             Some(range) => (
                 coverage::clip(&merged, range),
-                coverage::scope_gaps(&merged, range, health == Health::Fresh, complete_until),
+                coverage::scope_gaps(&merged, range, fresh, complete_until),
             ),
             None => (Vec::new(), Vec::new()),
         };

@@ -144,6 +144,30 @@ pub(in crate::store) fn ingested(
     if !event.kind.as_str().starts_with("change.") {
         return Ok(());
     }
+    // A close, even without a SHA, ends a pending review. A later
+    // reopen needs its own new request. Ignore historical backfill.
+    if matches!(event.kind.as_str(), "change.closed" | "change.merged")
+        || matches!(
+            event.fields.change().ok().and_then(|f| f.state),
+            Some(
+                armageddon_proto::events::ChangeState::Closed
+                    | armageddon_proto::events::ChangeState::Merged
+            )
+        )
+    {
+        conn.prepare_cached(
+            "UPDATE review_intake SET stage='stale',waiting=NULL
+           WHERE bridge_id=?1 AND subject=?2 AND occurred_at<=?3
+           AND link_source=(SELECT link_source FROM events WHERE bridge_id=?1 AND id=?4)",
+        )?
+        .execute(params![
+            bridge.as_str(),
+            subject.as_str(),
+            ns(event.occurred_at)?,
+            event.id.as_str()
+        ])?;
+        return Ok(());
+    }
     // V30 already ignored out-of-order reports. Latch a contrary head
     // even if it returns to the original SHA before the next store call.
     let seen = head(conn, bridge, subject)?;

@@ -51,6 +51,7 @@ mod recent;
 mod recheck;
 mod removed;
 mod results;
+pub(super) mod review;
 mod stale;
 mod suggest;
 #[cfg(test)]

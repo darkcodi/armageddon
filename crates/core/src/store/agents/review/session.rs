@@ -2,6 +2,8 @@
 //! Ownership bytes are checked by the daemon against the typed checkout
 //! binding. The store keeps them write-once and never interprets a path.
 
+pub mod finish;
+
 use super::{ReviewEvidence, ReviewId, acquire};
 use crate::effects::Executed;
 use crate::store::{
@@ -374,7 +376,14 @@ fn live(conn: &Connection, c: &ReviewClaim, phase: &str) -> Result<Option<Review
         return Ok(None);
     }
     let record = sessions::read(conn, &c.session)?.ok_or_else(corrupt)?;
-    if !valid_candidate(&record.record, &role, ws) {
+    if phase == "started" {
+        if record.record.model != role.model
+            || record.record.running_since.is_none()
+            || !matches!(record.record.state, SessionState::Working { doing: None })
+        {
+            return Ok(None);
+        }
+    } else if !valid_candidate(&record.record, &role, ws) {
         return Ok(None);
     }
     let job = job(conn, e, record)?;

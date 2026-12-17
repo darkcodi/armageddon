@@ -1,3 +1,4 @@
+mod finish;
 use super::*;
 use crate::store::{
     LedgerReservation, MayPropose, ReviewClaimed, ReviewEnd, ReviewJob, ReviewKey, ReviewPhase,

@@ -172,40 +172,16 @@ impl Store {
             .optional()?;
 
         let Some(id) = open else {
-            let id = crate::ids::proposal_id(now)?;
-            let pending = ProposalState::Pending;
-            tx.prepare_cached(
-                "INSERT INTO proposals
-                   (id, workstream_id, created_at, about, place, cause, why_now, bridge_id,
-                    kind, revision, state, state_name, state_at, needs_you, target,
-                    agent_session)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?3, ?12, ?13, ?14)",
-            )?
-            .execute(params![
-                id.as_str(),
-                workstream.as_ref().map(WorkstreamId::as_str),
-                at,
-                json(made.about.as_ref())?,
-                json(made.place.as_ref())?,
-                json(params.cause.as_deref())?,
-                packet.why_now,
-                params.bridge.as_str(),
-                params.kind.as_str(),
-                json(Some(&pending))?,
-                state_str(pending.name()),
-                pending.needs_you(),
-                made.target,
-                seq
-            ])?;
-            add_revision(
+            let id = insert_card(
                 &tx,
-                &id,
-                1,
-                &made,
+                seq,
+                workstream.as_ref(),
+                params,
                 &packet,
+                &made,
                 &author,
                 Some(params.key.as_str()),
-                at,
+                now,
             )?;
             go(&tx, &id, &made, now, &mut out)?;
             tx.commit()?;
@@ -286,4 +262,48 @@ fn revision_of(conn: &rusqlite::Connection, id: &ProposalId) -> Result<u32, Call
     Ok(conn
         .prepare_cached("SELECT revision FROM proposals WHERE id = ?1")?
         .query_row([id.as_str()], |row| row.get(0))?)
+}
+
+/// Ordinary proposals use an MCP key. Automatic review findings have a
+/// single batch receipt instead, and each position gets its own new card.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn insert_card(
+    tx: &rusqlite::Connection,
+    seq: i64,
+    workstream: Option<&WorkstreamId>,
+    params: &DevPropose,
+    packet: &armageddon_proto::local_api::proposals::Packet,
+    made: &super::propose::Made,
+    author: &Author,
+    agent_key: Option<&str>,
+    now: jiff::Timestamp,
+) -> Result<ProposalId, CallError> {
+    let at = ns(Timestamp::from(now))?;
+    let id = crate::ids::proposal_id(now)?;
+    let pending = ProposalState::Pending;
+    tx.prepare_cached(
+        "INSERT INTO proposals
+                   (id, workstream_id, created_at, about, place, cause, why_now, bridge_id,
+                    kind, revision, state, state_name, state_at, needs_you, target,
+                    agent_session)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?3, ?12, ?13, ?14)",
+    )?
+    .execute(params![
+        id.as_str(),
+        workstream.map(WorkstreamId::as_str),
+        at,
+        json(made.about.as_ref())?,
+        json(made.place.as_ref())?,
+        json(params.cause.as_deref())?,
+        packet.why_now,
+        params.bridge.as_str(),
+        params.kind.as_str(),
+        json(Some(&pending))?,
+        state_str(pending.name()),
+        pending.needs_you(),
+        made.target,
+        seq
+    ])?;
+    add_revision(tx, &id, 1, made, packet, author, agent_key, at)?;
+    Ok(id)
 }

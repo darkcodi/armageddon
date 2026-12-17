@@ -5,7 +5,7 @@
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
-    V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33,
+    V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -1839,4 +1839,18 @@ WHEN EXISTS(SELECT 1 FROM agent_sessions s JOIN review_sessions r ON s.id=r.sess
 BEGIN SELECT RAISE(ABORT,'reserved review identity'); END;
 CREATE TRIGGER review_binding_fixed BEFORE UPDATE OF generation,session_id,binding,settings ON review_sessions
 BEGIN SELECT RAISE(ABORT,'fixed review binding'); END;
+"#;
+
+/// V34. Completion identity must survive cleanup, transcript trimming
+/// and changes to individual cards. No review is completed by migration.
+const V34: &str = r#"
+CREATE TABLE review_completions (
+ generation INTEGER PRIMARY KEY REFERENCES review_sessions(generation),
+ digest BLOB NOT NULL CHECK(length(digest)=32),
+ proposals TEXT NOT NULL CHECK(json_valid(proposals) AND json_type(proposals)='array'
+     AND json_array_length(proposals)<=20)
+) STRICT;
+CREATE INDEX review_closed ON events(bridge_id, subject, link_source, occurred_at)
+ WHERE deleted=0 AND kind GLOB 'change.*' AND (kind IN ('change.closed','change.merged')
+ OR json_extract(event,'$.fields.state') IN ('closed','merged'));
 "#;

@@ -11,14 +11,26 @@ pub(super) fn through_v24(path: &std::path::Path) {
     crate::store::migrate(&mut conn, 24).unwrap();
 }
 
+macro_rules! undo_v34 {
+    () => {
+        "DROP TABLE review_completions;
+         DROP INDEX review_closed;
+         PRAGMA user_version = 33;"
+    };
+}
+pub(super) const UNDO_V34: &str = undo_v34!();
+
 macro_rules! undo_v33 {
     () => {
-        "DROP TRIGGER review_native_reserved;
+        concat!(
+            undo_v34!(),
+            "DROP TRIGGER review_native_reserved;
  DROP TABLE review_sessions;
  DROP INDEX agent_native;
  DROP INDEX reviews_unclaimed;
  ALTER TABLE review_intake DROP COLUMN claimed;
  PRAGMA user_version = 32;"
+        )
     };
 }
 pub(super) const UNDO_V33: &str = undo_v33!();

@@ -31,6 +31,7 @@ use std::time::Duration;
 use armageddon_proto::Timestamp;
 use rusqlite::{Connection, TransactionBehavior};
 
+pub use agents::review::session::finish::{ReviewBatch, ReviewCard, ReviewFinished, ReviewResult};
 pub use agents::review::session::{
     ReviewClaim, ReviewClaimed, ReviewClosed, ReviewEnd, ReviewJob, ReviewKey, ReviewPending,
     ReviewPhase, ReviewSnapshot,

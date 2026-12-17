@@ -172,89 +172,26 @@ fn valid_card(r: &IncidentReceipt, p: &IncidentReport, d: &IncidentCard) -> bool
     {
         return false;
     }
-    // Only Dispatch::settle renders these words. Check the closed, plain
-    // display surface and cross-check its qualifications with the packet.
-    let (Some(facts), Some(range), Some(risk)) = (&alert.note, &samples.note, &packet.risk) else {
+    // Never use another adapter field as the reference for displayed
+    // facts. Rebuild every word from the verified chart and live timeline.
+    let coverage = &r.grant.evidence.coverage;
+    let observation = armageddon_proto::incident_post::Observation {
+        at: b.occurred_at,
+        value: &b.value,
+        threshold: b.threshold.as_ref(),
+        chart,
+        health: coverage.health,
+        as_of: r.grant.now,
+        reached: p.at_limit.then_some(50),
+    };
+    let Some(words) = observation.render(coverage.timeline.iter().copied()) else {
         return false;
     };
-    let text = d.payload.text.as_str();
-    let unknown = "Current status is unknown.";
-    let Some(qualifications) = risk.strip_prefix(unknown) else {
-        return false;
-    };
-    let health = r.grant.evidence.coverage.health;
-    let prefix = format!(
-        "{} ({facts}). {unknown} Samples for {} measured ",
-        packet.why_now, p.metric
-    );
-    // Compare the posted measurements to the endpoints, independently of
-    // the chart. The renderer shortens UTC dates within a single day.
-    let day = |t: armageddon_proto::Timestamp| t.as_jiff().as_second().div_euclid(86_400);
-    let suffix = if day(p.window.from()) == day(r.grant.now) {
-        qualifications.replace(
-            &b.occurred_at.as_jiff().strftime("%Y-%m-%d ").to_string(),
-            "",
-        )
-    } else {
-        qualifications.to_owned()
-    };
-    let Some((left, right)) = text
-        .strip_prefix(&prefix)
-        .and_then(|body| body.strip_suffix(&suffix))
-        .and_then(|body| body.strip_suffix('.'))
-        .and_then(|body| body.split_once(" and "))
-    else {
-        return false;
-    };
-    let matches_number = |text: &str, n: &serde_json::Number| {
-        let decimal = n.to_string();
-        text == decimal.strip_suffix(".0").unwrap_or(&decimal)
-    };
-    let endpoint = |part: &str, s: &IncidentSample| {
-        let unit = if p.unit == "ms" { " ms at " } else { "% at " };
-        part.split_once(unit)
-            .is_some_and(|(v, t)| matches_number(v, &s.point.value) && stamp(t))
-    };
-    let Some(numbers) = facts.strip_prefix("value ") else {
-        return false;
-    };
-    let (value, threshold) = numbers
-        .split_once(", threshold ")
-        .map_or((numbers, None), |(v, t)| (v, Some(t)));
-    packet
-        .why_now
-        .strip_prefix("Splunk reported an alert at ")
-        .is_some_and(stamp)
-        && matches_number(value, &b.value)
-        && match (threshold, &b.threshold) {
-            (None, None) => true,
-            (Some(t), Some(n)) => matches_number(t, n),
-            _ => false,
-        }
-        && range
-            .strip_prefix(&format!("{} samples from ", p.samples.len()))
-            .and_then(|s| s.split_once(" to "))
-            .is_some_and(|(a, b)| stamp(a) && stamp(b))
-        && text.len() <= 800
-        && endpoint(left, first)
-        && endpoint(right, last)
-        && health != ScopeHealth::Broken
-        && (!matches!(health, ScopeHealth::Stale { .. })
-            || risk.contains("Scan coverage has been stale"))
-        && (!p.at_limit || risk.contains("Other results may be missing."))
-        && (!partial(r) || risk.contains("Partial scan coverage"))
-        && [text, range].iter().all(|v| {
-            v.bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b" .,:%()-_".contains(&c))
-        })
-}
-
-fn stamp(s: &str) -> bool {
-    s.strip_suffix(" UTC").is_some_and(|t| {
-        t.contains(':')
-            && t.bytes()
-                .all(|b| b.is_ascii_digit() || b"- :.".contains(&b))
-    })
+    packet.why_now == words.why_now
+        && alert.note.as_ref() == Some(&words.facts)
+        && samples.note.as_ref() == Some(&words.range)
+        && packet.risk.as_ref() == Some(&words.risk)
+        && d.payload.text.as_str() == words.text
 }
 
 fn partial(r: &IncidentReceipt) -> bool {

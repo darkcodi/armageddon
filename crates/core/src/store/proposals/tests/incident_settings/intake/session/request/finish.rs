@@ -534,3 +534,78 @@ fn no_callback_after_source_loss_resolution_or_a_bad_charge() {
     }
 }
 mod guards;
+
+#[test]
+fn only_the_original_utc_measurements_range_and_coverage_can_appear() {
+    let mut accepted = Vec::new();
+    for case in [
+        "control",
+        "measurement",
+        "range",
+        "coverage",
+        "recovery",
+        "reason",
+        "gap",
+        "partial",
+        "invented failure",
+    ] {
+        let mut s = ready();
+        let f = paid(&mut s);
+        policy(&mut s, None, Level::Auto);
+        let out = s
+            .finish_incident(&f, &Accept, at("11:31"), |receipt, dest| {
+                let mut p = projected(receipt, dest)?;
+                let d = p.draft.as_mut()?;
+                let mut text = d.payload.text.as_str().to_owned();
+                let risk = d.packet.risk.as_mut()?;
+                match case {
+                    "control" => {}
+                    "measurement" => text = text.replace("433 ms at 11:20", "433 ms at 09:59"),
+                    "range" => {
+                        d.packet.sources[1].note = Some(
+                            "2 samples from 2026-12-15 09:59 UTC to 2026-12-15 10:00 UTC".into(),
+                        )
+                    }
+                    "coverage" => {
+                        *risk = risk.replace("11:19 UTC", "10:05 UTC");
+                        text = text.replace("11:19 UTC", "10:05 UTC");
+                    }
+                    "recovery" => {
+                        risk.push_str(" Recovery confirmed.");
+                        text.push_str(" Recovery confirmed.");
+                    }
+                    "reason" => {
+                        d.packet.why_now = d.packet.why_now.replace("11:21", "11:20");
+                        text = text.replacen("11:21", "11:20", 1);
+                    }
+                    "gap" => {
+                        risk.truncate(risk.find(" No scan data")?);
+                        text.truncate(text.find(" No scan data")?);
+                    }
+                    "partial" => {
+                        *risk = risk.replace("Partial scan coverage", "Complete scan coverage");
+                        text = text.replace("Partial scan coverage", "Complete scan coverage");
+                    }
+                    "invented failure" => {
+                        *risk = risk.replace("No scan data", "Scans failed");
+                        text = text.replace("No scan data", "Scans failed");
+                    }
+                    _ => panic!(),
+                }
+                d.payload.text = text.try_into().unwrap();
+                Some(p)
+            })
+            .unwrap();
+        if out.result == IncidentResult::Published {
+            accepted.push(case);
+            assert_eq!(count(&s, "approvals"), 1);
+        } else {
+            assert_eq!(out.result, IncidentResult::Stale);
+            assert_eq!(out.saved.unwrap().brief.state, f.failed.state);
+            assert_eq!(out.entries.len(), 1);
+            assert_eq!(count(&s, "proposals"), 0);
+            assert_eq!(count(&s, "approvals"), 0);
+        }
+    }
+    assert_eq!(accepted, ["control"]);
+}

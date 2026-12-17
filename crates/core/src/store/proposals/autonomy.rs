@@ -33,6 +33,12 @@
 //! - **The limit of what the daemon knows.** A hello declares a scope's label, never the place
 //!   it covers, so a target's scopes are those it was found through so far. An override applies
 //!   to a target once an event of it is reported under the scope.
+//! - **An Investigator post** has one additional source of proof on a quiet Slack
+//!   channel. The saved route explicitly binds a channel ref to its declared
+//!   `channel:<id>` scope on the same registration and account. This exact
+//!   scope participates from publication through dispatch, alongside observed
+//!   matches. Losing the binding invalidates the post. Other proposals never
+//!   inherit the route as evidence.
 
 use armageddon_proto::error::Problem;
 use armageddon_proto::local_api::autonomy::{

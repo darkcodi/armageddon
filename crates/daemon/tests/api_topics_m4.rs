@@ -370,9 +370,33 @@ async fn each_workstream_change_is_pushed_and_one_done_leaves_the_list() {
     until_state(a, &p1, "sent").await;
     let pushes = sub.check(&h, "an approval").await;
     assert!(!pushes.is_empty(), "its needs_you went");
-    // The watched event comes: the watch ends.
-    let (status, body) = h.push("b1", "/v1/events", &common::events(1..2)).await;
+    let waiting = async |a: &mut Client| {
+        // Left out when empty.
+        a.ok("workstreams.get", json!({"id": ws})).await["waiting_on"]
+            .as_array()
+            .map_or(0, Vec::len)
+    };
+    assert_eq!(waiting(a).await, 1);
+    // The watched message comes, newer than the watch: the watch ends, and its workstream is
+    // pushed.
+    let mut message = common::event(1);
+    message["occurred_at"] = json!(jiff::Timestamp::now().to_string());
+    let (status, body) = h
+        .push("b1", "/v1/events", &json!({"events": [message]}))
+        .await;
     assert_eq!(status, 200, "{body}");
+    let push = tokio::time::timeout(Duration::from_secs(10), sub.next())
+        .await
+        .expect("the watch ending pushes its workstream");
+    assert_eq!(
+        (
+            push["data"]["change"].as_str(),
+            push["data"]["workstream"]["id"].as_str()
+        ),
+        (Some("changed"), Some(ws.as_str())),
+        "{push}"
+    );
+    assert_eq!(waiting(a).await, 0, "the watch ended");
     sub.check(&h, "a watch ending").await;
     a.ok("workstreams.set_state", json!({"id": ws, "state": "done"}))
         .await;

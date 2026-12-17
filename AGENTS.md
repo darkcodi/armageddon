@@ -41,7 +41,7 @@ oa agent add armageddon HANDLE --cli CLI --cwd "$(dirname "$PWD")/armageddon-HAN
   --parent lead --role builder --tag builders --start
 ```
 
-## One item at a time
+## Items and handoffs
 
 An item is a piece of a milestone, with a code such as `M1-schemas`.
 
@@ -52,21 +52,26 @@ An item is a piece of a milestone, with a code such as `M1-schemas`.
    They talk until they agree.
 3. **`GO CODE`**: the builder builds without asking. The lead looks in at least every ten
    minutes and steers as soon as the work drifts from the plan or a rule, never only at the end.
-4. **`READY CODE HASH`**: the checks below pass and the branch is rebased onto `main`. The report
-   says what changed, what the builder decided alone, where its pictures are, and what it keeps
-   on disk.
+4. **`READY CODE HASH`** follows the focused checks below. Keep the branch at that commit
+   for review. Report the changes, choices, test evidence, pictures and retained files.
+   Flag blockers when they arise and combine routine updates in this report.
 5. **`FIX CODE`**: what the review found. The builder fixes it and says `READY` again.
 6. **`LANDED CODE HASH`**: the lead puts exactly the reviewed commits on `main`, updates the
-   plan's status column and sends the next item.
+   plan’s status column and tells the builder and QA.
 
-Before `READY`, once for the whole item:
-- `cargo xtask ci`: fmt, schemas, clippy, tests and cargo deny, and on Linux clippy for macOS
-  (aarch64-apple-darwin, every crate but the app; needs zig and that target).
+Before `READY`, check the whole item together.
+- Group regression tests and Clippy for the affected code after a coherent feature or fix.
+- Check that filtered runs actually ran the intended tests.
 - For each change, a test that fails without it.
 - Every frame the item touches, rendered from fixtures in light and dark and compared with its
   PNG.
 - The docs still true. A change the item needs in `SPEC.md` or `DESIGN.md` is agreed with the
   lead first.
+
+The lead integrates up to three compatible, individually reviewed items at a time, without
+waiting to fill a group. The lead runs `cargo xtask ci` on the exact candidate before landing it. This
+covers formatting, schemas, icons, Clippy, workspace tests, cargo deny and, on Linux, the
+macOS Clippy check for every crate except the app. A changed candidate needs a fresh pass.
 
 ## Builders
 
@@ -86,8 +91,10 @@ Before `READY`, once for the whole item:
   different crates, so their items don't touch the same files. Core and daemon share
   `crates/core`'s store: only the core lane changes its schema and migrations
   (`store/schema.rs`), and the daemon lane asks the lead for a store change it needs.
-- A builder works in its own worktree, `../armageddon-HANDLE`, one item at a time, each item on a
-  branch `HANDLE/CODE` from the current `main`.
+- Each builder uses its own worktree, `../armageddon-HANDLE`, with each item on a branch
+  `HANDLE/CODE` from the current `main`. If an item depends on a pending change, the lead
+  names its base commit. After `READY`, the lead may give `GO` for one independent follow-up
+  during review and CI. Fixes to the first item take priority.
 - The lead writes the next item while builders build, and reads a `READY` before anything else.
 - A builder with nothing queued is stopped (`oa stop armageddon HANDLE`), never pruned without
   the person's word. Once its last branch has landed, the lead removes its worktree.
@@ -99,8 +106,8 @@ Before `READY`, once for the whole item:
   `oa slot exec build -- cargo …`. A run that should outlive your turn is a job:
   `oa job run armageddon NAME --slot build -- cargo …`.
 - One cargo command at a time in a folder.
-- The first command is the check you need next: no warm-up build. Between edits, the narrowest
-  check (`cargo check -p CRATE`). Clippy and the full tests run once, before `READY`.
+- Code in feature-sized stretches. Run a narrow check early when it answers a specific
+  question. Skip warm-up builds. Group checks before `READY` and leave workspace CI to the lead.
 - A test of a limit bounds its own input, so a limit that fails makes the test fail and can't
   grow until the host runs out of memory (one did: 55 GB in three minutes). Run tests that
   could run away with each test binary capped at 16 GiB:

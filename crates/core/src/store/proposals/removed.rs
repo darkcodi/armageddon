@@ -17,6 +17,19 @@ use super::{Kind, checked, countdown, load, ns, set_state};
 use crate::effects::Executed;
 use crate::store::StoreError;
 
+pub(super) const CURRENT: &str = "SELECT id FROM proposals
+    WHERE bridge_id = ?1 AND orphaned = 0 AND state_name IN
+      ('pending', 'stale', 'deferred', 'hidden', 'counting_down',
+       'failed', 'not_sent', 'expired', 'sending')
+    ORDER BY seq";
+
+pub(super) const MARK: &str = "UPDATE proposals SET orphaned = 1
+    WHERE bridge_id = ?1 AND orphaned = 0";
+
+pub(super) const WAITING: &str = "SELECT id FROM proposals WHERE orphaned = 1
+    AND state_name IN ('pending', 'stale', 'deferred', 'hidden', 'counting_down', 'sending')
+    ORDER BY seq";
+
 /// `bridge` is being forgotten: each of its proposals that can't be sent any more, withdrawn
 /// (named in `changed` for a countdown, in `withdrawn` otherwise); its levels and overrides
 /// go. Even a send kept because it may have gone belongs to this registration
@@ -34,16 +47,10 @@ pub(in crate::store) fn forget(
     // Only this registration's cards. A late answer on an older registration
     // stays as it is when its replacement is removed.
     let ids: Vec<String> = conn
-        .prepare_cached(
-            "SELECT id FROM proposals
-             WHERE bridge_id = ?1 AND orphaned = 0 AND state_name IN ('pending', 'stale', 'deferred', 'hidden',
-               'counting_down', 'failed', 'not_sent', 'expired', 'sending')
-             ORDER BY seq",
-        )?
+        .prepare_cached(CURRENT)?
         .query_map([bridge.as_str()], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
-    conn.prepare_cached("UPDATE proposals SET orphaned = 1 WHERE bridge_id = ?1 AND orphaned = 0")?
-        .execute([bridge.as_str()])?;
+    conn.prepare_cached(MARK)?.execute([bridge.as_str()])?;
     for id in ids {
         let id: ProposalId = checked("proposal id", id)?;
         withdraw(conn, &id, now, out)?;
@@ -66,10 +73,7 @@ pub(in crate::store) fn withdraw_marked(
     out: &mut Executed,
 ) -> Result<(), StoreError> {
     let ids = conn
-        .prepare_cached(
-            "SELECT id FROM proposals WHERE orphaned = 1 AND state_name IN
-        ('pending', 'stale', 'deferred', 'hidden', 'counting_down', 'sending') ORDER BY seq",
-        )?
+        .prepare_cached(WAITING)?
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     for id in ids {

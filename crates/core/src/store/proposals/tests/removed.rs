@@ -506,3 +506,95 @@ fn a_late_failure_cannot_be_retried_on_the_replacement() {
     let done = store.approve(&fresh, t("11:43")).unwrap();
     assert!(matches!(&done.effects[..], [Effect::Post { key: next, .. }] if *next != key));
 }
+
+#[test]
+fn a_removal_in_progress_stops_a_due_countdown_but_disabling_does_not_orphan() {
+    let mut store = world();
+    let slack = bridge("slack");
+    let pending = reply(&mut store, "pending");
+    store.set_bridge_enabled(&slack, false, t("11:19")).unwrap();
+    store.set_bridge_enabled(&slack, true, t("11:20")).unwrap();
+    let approved = store
+        .approve(&approve_params(&store, &pending), t("11:21"))
+        .unwrap();
+    assert!(matches!(approved.effects.as_slice(), [Effect::Post { .. }]));
+    set(
+        &mut store,
+        "slack",
+        "message.reply",
+        None,
+        Level::Countdown { seconds: 120 },
+    )
+    .unwrap();
+    let countdown = reply(&mut store, "countdown");
+    assert!(matches!(
+        state(&store, &countdown),
+        ProposalState::CountingDown { .. }
+    ));
+    store.mark_bridge_removing(&slack).unwrap();
+    assert!(called(&store.wake(t("11:22")).unwrap()).is_empty());
+    assert!(matches!(
+        state(&store, &countdown),
+        ProposalState::Withdrawn { .. }
+    ));
+    assert_eq!(count(&store, "actions"), 1);
+    assert_eq!(count(&store, "countdowns"), 0);
+}
+
+#[test]
+fn removal_and_startup_visit_only_their_index_ranges() {
+    use super::super::removed::{CURRENT, MARK, WAITING};
+    let store = world();
+    for (sql, index) in [
+        (CURRENT, "proposals_by_registration"),
+        (MARK, "proposals_by_registration"),
+        (WAITING, "proposals_orphaned_waiting"),
+    ] {
+        let mut stmt = store
+            .connection()
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        let params = vec!["slack"; stmt.parameter_count()];
+        let plan = stmt
+            .query_map(rusqlite::params_from_iter(params), |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join("\n");
+        assert!(
+            plan.contains("SEARCH proposals") && plan.contains(index),
+            "{plan}"
+        );
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+    }
+}
+
+#[test]
+fn a_marked_deferral_cannot_return_even_before_startup_withdrawal() {
+    let mut store = world();
+    let id = reply(&mut store, "defer");
+    store
+        .defer(
+            &DeferProposal {
+                id: id.clone(),
+                until: Defer::Time {
+                    at: t("11:55").into(),
+                },
+            },
+            t("11:25"),
+        )
+        .unwrap();
+    store
+        .connection()
+        .execute("UPDATE proposals SET orphaned=1 WHERE id=?1", [id.as_str()])
+        .unwrap();
+    let out = store.wake(t("11:55")).unwrap();
+    assert!(out.effects.is_empty());
+    assert!(matches!(
+        state(&store, &id),
+        ProposalState::Withdrawn { .. }
+    ));
+    assert_eq!(count(&store, "actions"), 0);
+}

@@ -1195,7 +1195,7 @@ UPDATE actions SET orphaned_at = CAST(unixepoch('now', 'subsec') * 1000000000 AS
  WHERE orphaned_at IS NULL AND proposal_id IN (SELECT id FROM proposals WHERE orphaned = 1);
 
 CREATE INDEX proposals_by_registration ON proposals (bridge_id, orphaned);
-CREATE INDEX proposals_orphaned_waiting ON proposals (seq)
+CREATE INDEX proposals_orphaned_waiting ON proposals (orphaned, seq)
   WHERE orphaned = 1 AND state_name IN
     ('pending', 'stale', 'deferred', 'hidden', 'counting_down', 'sending');
 CREATE TRIGGER proposals_orphaned_once BEFORE UPDATE OF orphaned ON proposals

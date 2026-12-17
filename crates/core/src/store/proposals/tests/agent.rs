@@ -884,3 +884,45 @@ fn a_revision_during_deferral_does_not_inherit_the_previous_attempt() {
         Some(ProposalState::Failed { .. })
     ));
 }
+
+#[test]
+fn an_orphaned_draft_neither_holds_the_thread_nor_accepts_a_revision() {
+    let mut store = world();
+    let a = drafter(&mut store, "11:10", None);
+    let (first, _) = propose(&mut store, &a.id, "k1", "On it.", "11:18");
+    let done = moved(&a, json!({"state":"done","summary":"drafted"}), "11:19");
+    store.save_session(&done, t("11:19").into()).unwrap();
+    // V17 upgrade, before startup has withdrawn the old card.
+    store
+        .connection()
+        .execute(
+            "UPDATE proposals SET orphaned=1 WHERE id=?1",
+            [first.proposal.as_str()],
+        )
+        .unwrap();
+    assert_eq!(store.drafter_of(DANA).unwrap(), None);
+    let resumed = moved(
+        &done,
+        json!({"state":"queued","why":"at_once","since":t("11:21")}),
+        "11:21",
+    );
+    store.save_session(&resumed, t("11:21").into()).unwrap();
+    let working = moved(&resumed, json!({"state":"working"}), "11:21");
+    store.save_session(&working, t("11:21").into()).unwrap();
+    set(&mut store, "slack", "message.reply", None, Level::Auto).unwrap();
+    let before = dump(&store);
+    let (replay, out) = propose(&mut store, &a.id, "k1", "On it.", "11:22");
+    assert_eq!(replay.proposal, first.proposal);
+    assert_eq!(out, Executed::default());
+    assert_eq!(dump(&store), before);
+    let (new, out) = propose(&mut store, &a.id, "k2", "A new reply.", "11:23");
+    assert!(new.created);
+    assert_ne!(new.proposal, first.proposal);
+    assert_eq!(new.revision, 1);
+    assert_eq!(text_of(&store, &first.proposal), "On it.");
+    assert!(matches!(
+        out.effects.as_slice(),
+        [crate::effects::Effect::Post { .. }]
+    ));
+    assert_eq!(count(&store, "actions"), 1);
+}

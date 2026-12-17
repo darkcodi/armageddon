@@ -178,3 +178,14 @@ fn a_queued_outcome_with_the_old_key_can_still_settle_the_question() {
     assert_eq!(state(&store, &key), ActionState::Succeeded);
     assert!(!calls_out(&out));
 }
+
+#[test]
+fn losing_an_answer_during_removal_never_starts_a_get() {
+    let (mut store, _, key, call) = one();
+    store.mark_bridge_removing(&bridge("slack")).unwrap();
+    let out = store
+        .post_answered(&key, call, PostAnswer::NoAnswer("lost".into()), t("11:26"))
+        .unwrap();
+    assert!(!calls_out(&out));
+    assert_eq!(calls(&store, &key).len(), 1);
+}

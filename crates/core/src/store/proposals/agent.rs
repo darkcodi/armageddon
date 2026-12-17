@@ -57,7 +57,7 @@ impl Store {
     /// - A key seen before, on any revision, answers that proposal as it is now, and nothing
     ///   else is read.
     /// - With the session's open card ([`OPEN`]) for the same kind and target on the same
-    ///   bridge, the payload is its revision n+1, fixed anew from its own context as a new
+    ///   bridge registration, the payload is its revision n+1, fixed anew from its own context as a new
     ///   proposal's is. A countdown on revision n is withdrawn (I1); a pending, stale or
     ///   counting-down one then goes at its level as a new proposal would. A deferred or hidden one
     ///   stays as you put it. Your draft keeps its base revision: its approval is `conflict`.

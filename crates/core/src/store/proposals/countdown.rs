@@ -173,7 +173,8 @@ pub(super) fn recheck(
     Ok(())
 }
 
-/// End each due countdown, earliest first. Withdraw an old approval that covered fields
+/// End each due countdown, earliest first. Withdraw an approval on a removed registration
+/// or one that covered fields
 /// outside the preview. Otherwise reserve its action and begin it.
 pub(super) fn due(
     conn: &Connection,

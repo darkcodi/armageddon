@@ -11,6 +11,10 @@
 //! - **Every state is written before it is shown** (I5): a reply comes after the write.
 
 mod asks;
+mod assistant;
+pub use assistant::{
+    AskAdapter, AssistantFinish, AssistantOutcome, AssistantPending, AssistantPreview, Submitted,
+};
 
 pub use asks::Backoff;
 pub mod intake;
@@ -143,6 +147,7 @@ pub type SettingsSource = Arc<dyn Fn(Role) -> Option<RoleSettings> + Send + Sync
 
 pub(crate) struct Shared {
     settings: SettingsSource,
+    panel: assistant::Panel,
     live_pids: Arc<Mutex<std::collections::HashSet<u32>>>,
     parts: Parts,
     tasks: Mutex<HashMap<HostSessionId, mpsc::Sender<Cmd>>>,
@@ -234,6 +239,7 @@ impl Host {
         let tools = Arc::new(HostTools::new(Arc::clone(&parts.tools)));
         let host = Host(Arc::new(Shared {
             settings,
+            panel: Default::default(),
             live_pids: Default::default(),
             parts,
             tasks: Mutex::default(),
@@ -266,6 +272,9 @@ impl Host {
     ) -> Result<HostSessionId, HostError> {
         if *self.0.closing.borrow() {
             return Err(HostError::Gone);
+        }
+        if setup.first.kind == TurnKind::Panel {
+            return Err(HostError::Conflict("use Ask for this session"));
         }
         let p = &self.0.parts;
         let at = p.wall.now();
@@ -407,6 +416,7 @@ impl Host {
     pub async fn close(&self) {
         self.0.closing.send_replace(true);
         self.0.tasks().clear();
+        self.0.panel.close();
         loop {
             let drained = self.0.drained.notified();
             if self.0.running.load(Ordering::SeqCst) == 0
@@ -434,6 +444,9 @@ impl Host {
     }
 
     fn dispatch(&self, id: &HostSessionId, mut cmd: Cmd) -> Result<(), HostError> {
+        if self.0.panel.owns(id) {
+            return assistant::command(&self.0, id, cmd);
+        }
         // A task that ended without taking its sender out (it panicked) is replaced once.
         for _ in 0..2 {
             let mut tasks = self.0.tasks();

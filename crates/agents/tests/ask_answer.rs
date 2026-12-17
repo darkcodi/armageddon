@@ -196,7 +196,8 @@ fn queue_preserves_handles_only_for_the_exact_submission() {
     assert_eq!(restored.system(), p.system());
     assert_eq!(restored.user(), p.user());
     assert_eq!(restored.queued().unwrap(), saved);
-    assert!(!String::from_utf8_lossy(&saved).contains("What happened"));
+    assert!(String::from_utf8_lossy(&saved).contains("What happened? ***"));
+    assert!(!String::from_utf8_lossy(&saved).contains("key-private"));
     for changed in [
         Ask {
             key: "other".try_into().unwrap(),

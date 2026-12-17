@@ -14,8 +14,39 @@ use crate::spec::{InferenceRequest, SessionSpec, SpecError};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Only the governor constructs this launch. There is no tool, hook,
+/// endpoint, or interactive variant.
+pub struct AdmittedAssistant {
+    pub(crate) ticket: crate::governor::Ticket,
+    pub(crate) cwd: std::path::PathBuf,
+    pub(crate) model: String,
+    pub(crate) system: String,
+}
+
+impl AdmittedAssistant {
+    pub fn session(&self) -> &crate::SessionId {
+        &self.ticket.session
+    }
+    pub fn resumed(&self) -> bool {
+        self.ticket.resumed
+    }
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+    pub fn budget(&self) -> Option<crate::Budget> {
+        self.ticket.budget
+    }
+}
+
 /// Sessions with tools: Claude Code now, others later. Object-safe, for `dyn`.
 pub trait AgentRuntime: Send + Sync {
+    fn admitted_assistant(
+        &self,
+        _spec: AdmittedAssistant,
+    ) -> BoxFuture<'_, Result<SessionHandle, RuntimeError>> {
+        Box::pin(async { Err(RuntimeError::Gone) })
+    }
+
     /// Build an interactive launch from this runtime's own program and
     /// environment. The app owns that process, outside headless admission.
     fn live_launch(&self, _spec: &SessionSpec) -> Result<crate::claude::LaunchSpec, RuntimeError> {

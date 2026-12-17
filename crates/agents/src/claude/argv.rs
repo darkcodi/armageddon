@@ -115,6 +115,50 @@ fn config_flags(spec: &SessionSpec) -> Result<Vec<String>, SpecError> {
     Ok(a)
 }
 
+/// The persistent panel is always tool-free, including on resume. No
+/// endpoint, config, pre-allowed rules or hooks are inherited from Assistant.
+pub(super) fn assistant_args(
+    spec: &crate::runtime::AdmittedAssistant,
+) -> Result<Vec<String>, SpecError> {
+    let mut args: Vec<_> = [
+        "-p",
+        "--verbose",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        if spec.resumed() {
+            "--resume"
+        } else {
+            "--session-id"
+        },
+        spec.session().as_str(),
+        "--restricted",
+        "--disable-slash-commands",
+        "--tools",
+        "",
+        "--strict-mcp-config",
+        "--permission-prompt-tool",
+        "stdio",
+        "--include-partial-messages",
+        "--settings",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    args.push(canonical(&json!({"autoMemoryEnabled":false,"includeGitInstructions":false,"permissions":{"allow":[]}}))?);
+    args.extend([
+        "--model".into(),
+        spec.model.clone(),
+        "--system-prompt".into(),
+        spec.system.clone(),
+    ]);
+    if let Some(b) = spec.budget() {
+        args.extend(["--max-budget-usd".into(), b.arg()]);
+    }
+    Ok(args)
+}
+
 /// A headless session's arguments, in plan §3.5's order.
 pub fn session_args(spec: &SessionSpec, start: Start) -> Result<Vec<String>, SpecError> {
     spec.check()?;

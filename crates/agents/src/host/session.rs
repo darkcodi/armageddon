@@ -87,7 +87,7 @@ pub(super) fn spawn(shared: Arc<Shared>, id: HostSessionId, rx: mpsc::Receiver<C
 }
 
 /// Counts the task as running until it ends, however it ends.
-struct Counted(Arc<Shared>);
+pub(super) struct Counted(pub(super) Arc<Shared>);
 
 impl Drop for Counted {
     fn drop(&mut self) {
@@ -336,7 +336,7 @@ fn answer_first(rec: &SessionRecord) -> &'static str {
     }
 }
 
-fn held(w: Option<Waiting>) -> Held {
+pub(super) fn held(w: Option<Waiting>) -> Held {
     match w {
         Some(Waiting::RoleDay { .. } | Waiting::TotalDay { .. }) => Held::DayBudget,
         _ => Held::AtOnce,
@@ -499,6 +499,17 @@ impl Task {
                     }
                 },
             };
+            // The first receipt may have committed before the actor
+            // got its id. Never let a generic command mutate that record.
+            if rec.is_panel() || self.shared.panel.owns(&rec.id) {
+                match cmd {
+                    Cmd::Stop(reply) => {
+                        let _ = super::assistant::command(&self.shared, &rec.id, Cmd::Stop(reply));
+                    }
+                    other => other.reply(Err(HostError::Conflict("use Ask for this session"))),
+                }
+                continue;
+            }
             kept = self.at_rest(rec, cmd).await;
         }
     }

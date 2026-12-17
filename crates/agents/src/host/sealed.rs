@@ -2,6 +2,8 @@
 //! ([`SessionRecord::sealed`]). A move off NeedsYou withdraws the session's question in the
 //! store, and the record's copy of it goes in the same write, whoever built the record.
 
+use super::{AskAdapter, AssistantFinish, AssistantPending, AssistantPreview, Submitted};
+use armageddon_proto::local_api::agents::assistant::Ask;
 use std::sync::Arc;
 
 use armageddon_proto::local_api::agents::asks::{Answer, AskRow};
@@ -25,6 +27,34 @@ fn sealed(r: Option<SessionRecord>) -> Option<SessionRecord> {
 }
 
 impl HostStore for Sealed {
+    fn submit_assistant(
+        &self,
+        request: Ask,
+        adapter: AskAdapter,
+        at: Timestamp,
+    ) -> BoxFuture<'_, Result<Submitted, StoreError>> {
+        self.0.submit_assistant(request, adapter, at)
+    }
+
+    fn finish_assistant(&self, finish: AssistantFinish) -> BoxFuture<'_, Result<(), StoreError>> {
+        self.0.finish_assistant(finish)
+    }
+
+    fn preview_assistant(
+        &self,
+        preview: AssistantPreview,
+    ) -> BoxFuture<'_, Result<u64, StoreError>> {
+        self.0.preview_assistant(preview)
+    }
+
+    fn assistant(&self) -> BoxFuture<'_, Result<Option<HostSessionId>, StoreError>> {
+        self.0.assistant()
+    }
+
+    fn pending_assistant(&self) -> BoxFuture<'_, Result<Option<AssistantPending>, StoreError>> {
+        self.0.pending_assistant()
+    }
+
     fn new_id(&self) -> Result<HostSessionId, StoreError> {
         self.0.new_id()
     }

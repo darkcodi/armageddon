@@ -197,6 +197,36 @@ impl Admitted {
         } else {
             self.inner.start(spec).await
         };
+        self.forward_started(started, permit, session).await
+    }
+
+    pub(crate) async fn start_assistant(
+        mut self,
+        cwd: std::path::PathBuf,
+        model: String,
+        system: String,
+    ) -> Result<SessionHandle, RuntimeError> {
+        if self.ticket.role != Role::Assistant || !cwd.is_absolute() {
+            return Err(RuntimeError::Gone);
+        }
+        let permit = self.permit.take().ok_or(RuntimeError::Gone)?;
+        let session = self.ticket.session.as_str().to_owned();
+        let spec = crate::runtime::AdmittedAssistant {
+            ticket: self.ticket.clone(),
+            cwd,
+            model,
+            system,
+        };
+        let started = self.inner.admitted_assistant(spec).await;
+        self.forward_started(started, permit, session).await
+    }
+
+    async fn forward_started(
+        &self,
+        started: Result<SessionHandle, RuntimeError>,
+        permit: Permit,
+        session: String,
+    ) -> Result<SessionHandle, RuntimeError> {
         match started {
             Ok(h) => Ok(forward(
                 h,

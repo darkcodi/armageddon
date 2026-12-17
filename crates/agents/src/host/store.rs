@@ -4,6 +4,8 @@
 //! is written here first, and a restart rebuilds the rest from it ([`super::restart`]). Each
 //! write is a change the daemon publishes (`agents`, `agent:<id>`).
 
+use super::{AskAdapter, AssistantFinish, AssistantPending, AssistantPreview, Submitted};
+use armageddon_proto::local_api::agents::assistant::Ask;
 use std::path::PathBuf;
 
 use armageddon_proto::Event;
@@ -74,7 +76,7 @@ pub struct ThreadKey {
 }
 
 /// A message to send as a run's turn.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Turn {
     #[serde(with = "stored_text")]
     pub text: String,
@@ -102,6 +104,8 @@ mod stored_text {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnKind {
+    /// Reserved for the panel marker and private queued packet. Never sent directly.
+    Panel,
     /// The first turn a playbook wrote.
     First,
     /// Your message.
@@ -195,6 +199,14 @@ pub const MAX_BRIDGE_TURN_BYTES: usize = MAX_BRIDGE_ANSWER_BYTES + 64 * 1024;
 /// The most a session's held turn ([`SessionRecord::queued_turn`]) grows to, in bytes: well
 /// under the store's bound on the host's record.
 pub const MAX_QUEUED_TURN_BYTES: usize = 2 * 1024 * 1024;
+
+impl std::fmt::Debug for Turn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Turn")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
 
 impl Turn {
     pub fn you(text: impl Into<String>) -> Self {
@@ -338,6 +350,10 @@ pub struct SessionRecord {
 }
 
 impl SessionRecord {
+    pub fn is_panel(&self) -> bool {
+        self.setup.first.kind == TurnKind::Panel
+    }
+
     /// The record as the store takes it: a record off NeedsYou names no question, since that
     /// move withdraws it.
     pub fn sealed(mut self) -> Self {
@@ -473,6 +489,35 @@ pub struct Interrupted {
 /// The daemon's store, for the host. Each call is one write or one read; none waits on
 /// anything but the store.
 pub trait HostStore: Send + Sync {
+    fn submit_assistant(
+        &self,
+        _request: Ask,
+        _adapter: AskAdapter,
+        _at: Timestamp,
+    ) -> BoxFuture<'_, Result<Submitted, StoreError>> {
+        Box::pin(async { Err(StoreError::Failed("Ask is unavailable".into())) })
+    }
+
+    fn finish_assistant(&self, _finish: AssistantFinish) -> BoxFuture<'_, Result<(), StoreError>> {
+        Box::pin(async { Err(StoreError::Failed("Ask is unavailable".into())) })
+    }
+
+    fn preview_assistant(
+        &self,
+        _preview: AssistantPreview,
+    ) -> BoxFuture<'_, Result<u64, StoreError>> {
+        Box::pin(async { Err(StoreError::Failed("Ask is unavailable".into())) })
+    }
+
+    /// The durable panel identity, including at rest.
+    fn assistant(&self) -> BoxFuture<'_, Result<Option<HostSessionId>, StoreError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn pending_assistant(&self) -> BoxFuture<'_, Result<Option<AssistantPending>, StoreError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// A new session's id (`ses_` and a ULID): the daemon makes its ids.
     fn new_id(&self) -> Result<HostSessionId, StoreError>;
     fn session(

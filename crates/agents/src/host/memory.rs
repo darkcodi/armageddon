@@ -4,6 +4,9 @@
 //! proposals make the store's cards.
 
 mod asks;
+mod assistant;
+use super::{AskAdapter, AssistantFinish, AssistantPending, AssistantPreview, Submitted};
+use armageddon_proto::local_api::agents::assistant::Ask;
 mod watched;
 
 pub use asks::{RuleRow, RunRow};
@@ -54,6 +57,7 @@ pub enum Write {
 
 #[derive(Clone, Default)]
 struct Inner {
+    panel: assistant::State,
     sessions: BTreeMap<HostSessionId, SessionRecord>,
     entries: BTreeMap<HostSessionId, Vec<Entry>>,
     next: u64,
@@ -356,6 +360,28 @@ impl Inner {
 }
 
 impl HostStore for MemoryStore {
+    fn submit_assistant(
+        &self,
+        request: Ask,
+        adapter: AskAdapter,
+        at: Timestamp,
+    ) -> BoxFuture<'_, Result<Submitted, StoreError>> {
+        self.held("submit_assistant", move |g| g.submit(request, adapter, at))
+    }
+    fn preview_assistant(&self, p: AssistantPreview) -> BoxFuture<'_, Result<u64, StoreError>> {
+        self.held("preview_assistant", move |g| g.preview(p))
+    }
+    fn finish_assistant(&self, f: AssistantFinish) -> BoxFuture<'_, Result<(), StoreError>> {
+        self.held("finish_assistant", move |g| g.finish(f))
+    }
+    fn pending_assistant(&self) -> BoxFuture<'_, Result<Option<AssistantPending>, StoreError>> {
+        self.held("pending_assistant", |g| g.pending())
+    }
+    fn assistant(&self) -> BoxFuture<'_, Result<Option<HostSessionId>, StoreError>> {
+        let id = self.lock().panel.id.clone();
+        Box::pin(async move { Ok(id) })
+    }
+
     fn new_id(&self) -> Result<HostSessionId, StoreError> {
         let mut g = self.lock();
         g.next += 1;

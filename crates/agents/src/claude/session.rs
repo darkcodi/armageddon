@@ -122,6 +122,21 @@ impl ClaudeRuntime {
 }
 
 impl AgentRuntime for ClaudeRuntime {
+    fn admitted_assistant(
+        &self,
+        spec: crate::runtime::AdmittedAssistant,
+    ) -> BoxFuture<'_, Result<SessionHandle, RuntimeError>> {
+        Box::pin(async move {
+            let launch = LaunchSpec {
+                program: self.program.clone(),
+                args: argv::assistant_args(&spec)?,
+                env: clean_env(self.parent_env.iter().cloned()),
+                cwd: spec.cwd,
+            };
+            spawn(&launch, self.grace, None, None)
+        })
+    }
+
     fn live_launch(&self, spec: &SessionSpec) -> Result<crate::claude::LaunchSpec, RuntimeError> {
         Ok(self.open_live(spec)?)
     }

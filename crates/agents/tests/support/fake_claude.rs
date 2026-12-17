@@ -39,6 +39,8 @@ struct Script {
     on_start: Vec<Step>,
     /// One list per user message.
     turns: Vec<Vec<Step>>,
+    /// Substitute the current Ask tag and first evidence handle in Emit strings.
+    panel: bool,
     /// What an inference call does (`--output-format json`).
     inference: Vec<Step>,
 }
@@ -291,6 +293,25 @@ fn run() -> Res<u8> {
             return Ok(0);
         };
         if msg.get("type").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        if script.panel {
+            let text = msg["message"]["content"].as_str().ok_or("missing prompt")?;
+            let data: Value = serde_json::from_str(text.lines().nth(2).ok_or("missing data")?)?;
+            let tag = data["turn"].as_str().ok_or("missing turn")?;
+            let source = data["evidence"]["source"].as_str().unwrap_or("");
+            for step in script.turns.first().ok_or("missing script")? {
+                if let Step::Emit(value) = step {
+                    fake.raw(
+                        &substitute(value, &fake.session)
+                            .to_string()
+                            .replace("$TURN", tag)
+                            .replace("$SOURCE", source),
+                    )?;
+                } else if let Some(code) = fake.steps(std::slice::from_ref(step))? {
+                    return Ok(code);
+                }
+            }
             continue;
         }
         let code = match turns.next() {

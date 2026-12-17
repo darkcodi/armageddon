@@ -33,7 +33,7 @@ pub(super) fn drafter(store: &mut Store, at: &str, workstream: Option<&str>) -> 
 }
 
 /// A session of `role`, working since `at`.
-fn session(
+pub(super) fn session(
     store: &mut Store,
     at: &str,
     role: AgentRole,
@@ -536,7 +536,7 @@ fn an_agents_card_is_its_sessions_and_only_where_it_may_propose() {
     assert_eq!(cards(&store), 1);
 }
 
-fn moved(r: &SessionRecord, state: serde_json::Value, at: &str) -> SessionRecord {
+pub(super) fn moved(r: &SessionRecord, state: serde_json::Value, at: &str) -> SessionRecord {
     let mut r = r.clone();
     r.state = serde_json::from_value(state).unwrap();
     let ended = matches!(r.state, SessionState::Done { .. });

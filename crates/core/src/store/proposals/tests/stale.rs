@@ -13,7 +13,7 @@ use crate::effects::Changed;
 use crate::store::WATCH_LIFE;
 
 /// Dana's mention as the world holds it, with `text`.
-fn dana(text: &str) -> Value {
+pub(super) fn dana(text: &str) -> Value {
     let card = &previews()[0];
     let found = card
         .action

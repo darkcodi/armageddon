@@ -25,6 +25,7 @@ mod preview;
 mod propose;
 mod propose_migration;
 mod recent_action;
+mod recheck;
 mod removal_migration;
 mod removed;
 mod results;

@@ -124,7 +124,7 @@ pub(in crate::store::agents) fn check(
     let mut stmt = conn.prepare_cached(PERMISSION)?;
     let mut rows = stmt.query(params![r.id.as_str(), answer.map(AskId::as_str)])?;
     let row = rows.next()?.ok_or_else(reject)?;
-    let c = decode(&row.get::<_, String>(0)?)?;
+    let c = decode(conn, &row.get::<_, String>(0)?)?;
     let at = from_ns(row.get(1)?);
     let deadline = from_ns(row.get(2)?);
     let saved = sessions::read(conn, &r.id)?.ok_or_else(reject)?.record;
@@ -202,7 +202,7 @@ pub(in crate::store::agents) fn answerable(
         [id.as_str()],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    if at >= from_ns(deadline) || current(conn, &decode(&raw)?, at)?.is_none() {
+    if at >= from_ns(deadline) || current(conn, &decode(conn, &raw)?, at)?.is_none() {
         return Err(conflict("incident permission expired"));
     }
     Ok(())

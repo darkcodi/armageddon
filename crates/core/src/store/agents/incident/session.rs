@@ -22,6 +22,7 @@ use armageddon_proto::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
+use sha2::{Digest, Sha256};
 use std::num::NonZeroU64;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,8 +94,46 @@ pub(in crate::store) fn ordinary(conn: &Connection, seq: i64) -> Result<(), Agen
 fn encode(c: &IncidentClaim) -> Result<String, StoreError> {
     serde_json::to_string(c).map_err(|_| corrupt())
 }
-fn decode(raw: &str) -> Result<IncidentClaim, StoreError> {
-    serde_json::from_str(raw).map_err(|_| corrupt())
+// The host record deliberately omits the key and observation. The original
+// intake stamp authenticates the entire claim independently of that record
+// and remains available after the alert or its registration disappears.
+const OWNER: &str = "SELECT 1 FROM incident_intake i JOIN incident_sessions s ON s.generation=i.seq
+ WHERE i.seq=?1 AND i.owner_digest=?2 AND s.session_id=?3 AND i.bridge_id=?4 AND i.subject=?5
+ AND i.registration=?6 AND i.scope=?7 AND i.event_id=?8 AND i.revision=?9
+ AND i.occurred_at=?10 AND i.settings_revision=?11 AND i.mapping IS ?12
+ AND i.generation IS ?13 AND i.workstream=?14";
+
+fn owner(conn: &Connection, c: &IncidentClaim) -> Result<bool, StoreError> {
+    let hash: [u8; 32] = Sha256::digest(encode(c)?).into();
+    let seq = i64::try_from(c.key.generation).map_err(|_| corrupt())?;
+    let generation = c
+        .mapping_revision
+        .map(|n| i64::try_from(n.get()))
+        .transpose()
+        .map_err(|_| corrupt())?;
+    Ok(conn.prepare_cached(OWNER)?.exists(params![
+        seq,
+        hash,
+        c.session.as_str(),
+        c.key.bridge.as_str(),
+        c.key.subject.as_str(),
+        c.registration,
+        c.scope.as_str(),
+        c.alert.event.as_str(),
+        c.alert.revision,
+        ns(c.alert.at)?,
+        c.settings_revision,
+        c.mapping_id.as_ref().map(IncidentMappingId::as_str),
+        generation,
+        c.workstream.as_str()
+    ])?)
+}
+fn decode(conn: &Connection, raw: &str) -> Result<IncidentClaim, StoreError> {
+    let c = serde_json::from_str(raw).map_err(|_| corrupt())?;
+    if !owner(conn, &c)? {
+        return Err(corrupt());
+    }
+    Ok(c)
 }
 
 fn uuid(s: &str, version: u8) -> bool {
@@ -187,7 +226,9 @@ impl Store {
             .prepare_cached("SELECT binding FROM incident_sessions WHERE session_id=?1")?
             .query_row([session.as_str()], |r| r.get(0))
             .optional()?;
-        raw.as_deref().map(decode).transpose()
+        raw.as_deref()
+            .map(|raw| decode(&self.conn, raw))
+            .transpose()
     }
 
     /// The pure factory checks the host's masked observation and returns the
@@ -209,13 +250,13 @@ impl Store {
             .query_row([seq], |r| r.get(0))
             .optional()?;
         if let Some(raw) = raw {
-            let old = decode(&raw)?;
+            let old = decode(&tx, &raw)?;
             if &old.key != key {
                 return Err(conflict("different incident target"));
             }
             return Ok(IncidentClaimed::Existing(old.session));
         }
-        if !self.incident_intake_enabled || !tx.prepare_cached("SELECT 1 FROM incident_intake WHERE seq=?1 AND bridge_id=?2 AND subject=?3 AND stage='ready' AND claimed=0")?.exists(params![seq,key.bridge.as_str(),key.subject.as_str()])?{
+        if !self.incident_intake_enabled || !tx.prepare_cached("SELECT 1 FROM incident_intake WHERE seq=?1 AND bridge_id=?2 AND subject=?3 AND stage='ready' AND owner_digest IS NULL")?.exists(params![seq,key.bridge.as_str(),key.subject.as_str()])?{
  return Err(conflict("incident is not ready"))
  }
         let Some(e) = evidence::read(&tx, key, now)? else {
@@ -272,7 +313,11 @@ impl Store {
             "INSERT INTO incident_sessions(generation,session_id,binding) VALUES(?1,?2,?3)",
             params![seq, c.session.as_str(), encode(&c)?],
         )?;
-        tx.execute("UPDATE incident_intake SET claimed=1 WHERE seq=?1", [seq])?;
+        let hash: [u8; 32] = Sha256::digest(encode(&c)?).into();
+        tx.execute(
+            "UPDATE incident_intake SET owner_digest=?2 WHERE seq=?1",
+            params![seq, hash],
+        )?;
         brief.automatic_incident = true;
         brief.fit();
         tx.commit()?;
@@ -316,6 +361,9 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if !tx.prepare_cached("SELECT 1 FROM incident_sessions WHERE session_id=?1 AND binding=?2 AND run IS NULL AND terminal IS NULL")?.exists(params![id,encode(c)?])?
  || !tx.prepare_cached(RESERVED)?.exists(params![ledger,c.claude,ns(c.at)?,ns(at)?])?{return Ok(None)}
+        if !owner(&tx, c)? {
+            return Err(corrupt().into());
+        }
         let Some(e) = current(&tx, c, now)? else {
             return Ok(None);
         };

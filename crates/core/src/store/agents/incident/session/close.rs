@@ -127,9 +127,9 @@ impl Store {
                 u32::try_from(limit).unwrap_or(u32::MAX).min(8)
             ])?;
             while let Some(row) = rows.next()? {
-                let claim = decode(&row.get::<_, String>(1)?)?;
+                let claim = decode(&tx, &row.get::<_, String>(1)?)?;
                 let run: Option<String> = row.get(2)?;
-                let record = sessions::read(&tx, &claim.session)?.ok_or_else(corrupt)?;
+                let mut record = sessions::read(&tx, &claim.session)?.ok_or_else(corrupt)?;
                 let waiting = ask(&tx, &claim)?.filter(|a| a.needs_you).map(Box::new);
                 let r = &record.record;
                 let consistent = match (&r.state, &waiting, &run) {
@@ -145,7 +145,8 @@ impl Store {
                         r.running_since.is_some()
                     }
                     (SessionState::NeedsYou { ask }, Some(w), Some(_)) => {
-                        r.running_since.is_some() && ask.id == w.id && ask.what == w.what
+                        r.running_since.is_some()
+                            && **ask == armageddon_proto::local_api::agents::asks::AskBrief::of(w)
                     }
                     _ => false,
                 };
@@ -155,6 +156,13 @@ impl Store {
                     || run.is_some() != tx.prepare_cached(LIVE)?.exists([claim.session.as_str()])?
                 {
                     return Err(corrupt().into());
+                }
+                // The stored brief may abbreviate a long query. Restore the full
+                // permission from the independently verified waiting row.
+                if let (SessionState::NeedsYou { ask }, Some(w)) =
+                    (&mut record.record.state, &waiting)
+                {
+                    ask.what.clone_from(&w.what);
                 }
                 out.push(IncidentPending {
                     claim,
@@ -187,6 +195,9 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !owner(&tx, c)? {
+            return Err(reject());
+        }
         let terminal:Option<[u8;32]>=tx.query_row("SELECT terminal FROM incident_sessions WHERE session_id=?1 AND binding=?2 AND run IS ?3",params![c.session.as_str(),encode(c)?,run],|r|r.get(0)).optional()?.ok_or_else(reject)?;
         let digest: [u8; 32] = Sha256::digest(
             serde_json::to_vec(&(end, at, r.ran_ms, &r.host)).map_err(|_| corrupt())?,

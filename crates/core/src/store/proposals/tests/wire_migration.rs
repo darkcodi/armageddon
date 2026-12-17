@@ -16,7 +16,7 @@ macro_rules! undo_v40 {
         "DROP TABLE incident_sessions;
 DROP INDEX incident_unclaimed;
 DROP INDEX incident_ledger;
-ALTER TABLE incident_intake DROP COLUMN claimed;
+ALTER TABLE incident_intake DROP COLUMN owner_digest;
 PRAGMA user_version = 39;"
     };
 }

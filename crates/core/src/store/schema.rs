@@ -2440,8 +2440,8 @@ END;
 /// V40. Ownership survives edits, expiry, terminal closure and removal.
 /// Keep V39 in charge of eligibility even while a session owns the row.
 const V40: &str = r#"
-ALTER TABLE incident_intake ADD COLUMN claimed INTEGER NOT NULL DEFAULT 0 CHECK(claimed IN (0,1));
-CREATE INDEX incident_unclaimed ON incident_intake(seq) WHERE stage='ready' AND claimed=0;
+ALTER TABLE incident_intake ADD COLUMN owner_digest BLOB CHECK(length(owner_digest)=32);
+CREATE INDEX incident_unclaimed ON incident_intake(seq) WHERE stage='ready' AND owner_digest IS NULL;
 CREATE INDEX incident_ledger ON agent_ledger(session) WHERE session IS NOT NULL;
 CREATE TABLE incident_sessions (
  generation INTEGER PRIMARY KEY REFERENCES incident_intake(seq),

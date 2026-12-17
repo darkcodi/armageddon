@@ -1,3 +1,4 @@
+mod session;
 use super::*;
 use crate::store::{TriageWrite, WorkQueued, events::last_change};
 

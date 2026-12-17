@@ -59,12 +59,19 @@ impl AgentRuntime for Script {
         let x = &self.writer;
         x.calls.fetch_add(1, SeqCst);
         let mode = x.mode();
+        let payload = &card()["payload"];
+        let item = |kind: &str, line: u32| {
+            let mut position = payload["position"].clone();
+            position["line"] = json!(line);
+            json!({"kind":kind,"position":position,"text":payload["text"],
+                "uncertainty":"Concurrent refill was not reproduced."})
+        };
         let items = match mode {
-            "empty" => json!([]),
-            _ => {
-                json!([{"kind":if mode=="nit" {"nit"}else{"issue"},"position":card()["payload"]["position"],
-                "text":card()["payload"]["text"],"uncertainty":"Concurrent refill was not reproduced."}])
-            }
+            "empty" => vec![],
+            "nit" => vec![item("nit", 114)],
+            "story" => vec![item("nit", 114), item("issue", 118), item("nit", 116)],
+            "many" => vec![item("issue", 118), item("issue", 116)],
+            _ => vec![item("issue", 118)],
         };
         let result = json!({"review":review_nonce(&spec).unwrap(),"items":items});
         let step = if mode == "hold" {
@@ -87,6 +94,7 @@ struct Rows {
     snapshot: Option<ReviewSnapshot>,
     finished: Vec<&'static str>,
     batches: Vec<(usize, usize)>,
+    packet_summaries: Vec<Option<String>>,
     pages: Vec<usize>,
     begins: usize,
 }
@@ -285,9 +293,14 @@ impl ReviewStore for Writer {
                         return Err(lost());
                     }
                     assert_eq!(cards.head, self.repo.binding.head);
-                    for item in &cards.findings {
+                    for (i, item) in cards.findings.iter().enumerate() {
                         assert_eq!(json!(item.packet.provenance)["session"], json!(id));
-                        assert_eq!(json!(item.comment), card()["payload"]);
+                        let mut expected = card()["payload"].clone();
+                        if self.mode() == "many" && i == 1 {
+                            expected["position"]["line"] = json!(116);
+                        }
+                        assert_eq!(json!(item.comment), expected);
+                        rows.packet_summaries.push(item.packet.summary.clone());
                     }
                     rows.batches.push((cards.findings.len(), cards.held));
                     "complete"
@@ -491,7 +504,16 @@ async fn exactly_one_governed_review_even_after_caller_loss_and_duplicate_ready(
     assert!(!x.path(&id).exists());
     let record = x.memory.record(&id).unwrap();
     assert_eq!(record.cost_micros, Some(20000));
-    assert!(matches!(record.state, SessionState::Done { .. }));
+    assert_eq!(
+        record.state,
+        SessionState::Done {
+            summary: Some("1 finding".into())
+        }
+    );
+    assert_eq!(
+        x.rows.lock().unwrap().packet_summaries,
+        [Some("1 finding".into())]
+    );
     assert_eq!(record.setup.cwd, PathBuf::from("review"));
     assert!(record.setup.prompt.is_none() && record.queued_turn.is_none());
     assert!(x.memory.entries(&id).is_empty() && x.memory.runs().is_empty());
@@ -505,13 +527,26 @@ async fn exactly_one_governed_review_even_after_caller_loss_and_duplicate_ready(
 }
 
 #[tokio::test]
-async fn empty_and_nit_only_batches_remain_successful_without_a_card() {
-    for (mode, held) in [("empty", 0), ("nit", 1)] {
+async fn done_and_every_packet_show_the_same_finding_and_nitpick_counts() {
+    for (mode, count, held, summary) in [
+        ("empty", 0, 0, "0 findings"),
+        ("nit", 0, 1, "0 findings, 1 nitpick held back"),
+        ("story", 1, 2, "1 finding, 2 nitpicks held back"),
+        ("many", 2, 0, "2 findings"),
+    ] {
         let x = Writer::new(mode);
         let (h, _) = x.open().await;
         let id = h.start_review(x.key()).await.unwrap();
         drain(&h).await;
-        assert_eq!(x.rows.lock().unwrap().batches, [(0, held)]);
+        let rows = x.rows.lock().unwrap();
+        assert_eq!(rows.batches, [(count, held)]);
+        assert_eq!(rows.packet_summaries, vec![Some(summary.to_owned()); count]);
+        assert_eq!(
+            x.memory.record(&id).unwrap().state,
+            SessionState::Done {
+                summary: Some(summary.into())
+            }
+        );
         assert!(!x.path(&id).exists());
     }
 }

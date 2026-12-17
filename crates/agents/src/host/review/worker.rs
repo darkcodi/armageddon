@@ -498,11 +498,7 @@ async fn commit(
     record.ended_at = Some(now.into());
     record.state = match &outcome {
         ReviewOutcome::Complete(cards) => SessionState::Done {
-            summary: Some(format!(
-                "Review complete · {} findings · {} held",
-                cards.findings.len(),
-                cards.held
-            )),
+            summary: Some(cards.summary()),
         },
         ReviewOutcome::Stopped => SessionState::Stopped,
         ReviewOutcome::Failed => SessionState::Failed {

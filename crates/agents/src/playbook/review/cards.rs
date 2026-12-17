@@ -109,6 +109,12 @@ fn source(
     }
 }
 
+impl Review<InlineCard> {
+    pub(crate) fn summary(&self) -> String {
+        summary(self.findings.len(), self.held)
+    }
+}
+
 fn summary(count: usize, held: usize) -> String {
     let findings = if count == 1 {
         "1 finding".into()

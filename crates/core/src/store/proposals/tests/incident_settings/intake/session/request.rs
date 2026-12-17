@@ -133,7 +133,7 @@ fn complete(s: &mut Store, id: &RequestId, events: u32) {
         .unwrap();
     assert_eq!(result, Recorded::Stored);
     assert!(changes.answers.is_empty());
-    assert_eq!(changes.ids, [id.clone()]);
+    assert_eq!(changes.ids, std::slice::from_ref(id));
 }
 fn hit(id: &RequestId, minute: &str) -> Value {
     json!({"id":format!("splunk:sample:{minute}"),"kind":"query.result","subject":SUBJECT,"scope":SCOPE,"request_id":id,"occurred_at":t(minute),
@@ -471,7 +471,10 @@ fn a_late_final_or_expiry_cannot_buy_more_time_even_after_restart() {
                 .unwrap()
         );
         if sweep {
-            assert_eq!(s.expire_requests(t("11:30")).unwrap(), [id.clone()]);
+            assert_eq!(
+                s.expire_requests(t("11:30")).unwrap(),
+                std::slice::from_ref(&id)
+            );
         }
         s.record_outcome(
             &bridge("splunk"),
@@ -676,5 +679,37 @@ fn a_pending_read_cannot_use_a_replaced_sample_or_a_retracted_observation() {
             ),
             "{kind}"
         );
+    }
+}
+
+#[test]
+fn repeated_transport_tags_keep_one_investigation_and_cannot_extend_the_receipt() {
+    for after in [true, false] {
+        let mut s = ready();
+        let (c, id) = sent(&mut s);
+        let n = count(&s, "workstreams");
+        let mut e = alert("a", "11:21");
+        e["request_id"] = json!(&id);
+        if after {
+            complete(&mut s, &id, 0);
+        }
+        deliver(&mut s, vec![e.clone(), e.clone()]);
+        e["raw"] = json!({"transport":"ignored"});
+        e["observed_at"] = json!(t("11:28"));
+        deliver(&mut s, vec![e]);
+        if !after {
+            complete(&mut s, &id, 1);
+        }
+        let IncidentResolution::Ready(receipt) =
+            s.incident_resolution(&c.session, &id, at("11:29")).unwrap()
+        else {
+            panic!("lost observation, after={after}")
+        };
+        assert_eq!(receipt.hits.len(), usize::from(!after));
+        assert_eq!(receipt.grant.claim.alert.event, c.alert.event);
+        assert!(receipt.grant.evidence.trigger.event.request_id.is_none());
+        assert_eq!(count(&s, "incident_intake"), 1);
+        assert_eq!(count(&s, "workstreams"), n);
+        assert!(s.incident_work(None, 25).unwrap().keys.is_empty());
     }
 }

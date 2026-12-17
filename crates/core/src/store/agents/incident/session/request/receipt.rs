@@ -5,9 +5,12 @@ use crate::store::{events::EVENT_COLUMNS, proposals};
 use armageddon_proto::{BridgeId, events::FieldValue, requests::RequestStatus};
 use std::collections::HashSet;
 
+// Transport redelivery can also follow the final outcome. It confirms
+// neither a new hit nor a new incident. A changed event was already
+// invalidated by incident_edited during refresh.
 const ECHO: &str =
     "SELECT 1 FROM incident_sessions i JOIN incident_reads d ON d.session_id=i.session_id
- JOIN incident_hits h ON h.request=d.request AND h.event_id=?3
+ JOIN incident_intake t ON t.seq=i.generation AND t.event_id=?3
  WHERE i.generation=?1 AND i.terminal IS NULL AND i.request=?2 AND d.request=?2
  AND d.state IN ('pending','ready') AND d.attempts>0";
 pub(in crate::store::agents::incident) fn echo(
@@ -198,7 +201,19 @@ pub(in crate::store) fn settle(conn: &Connection, id: &RequestId) -> Result<(), 
 #[test]
 fn incident_reservations_hits_and_settlements_use_bounded_indexes() {
     let s = Store::open_in_memory().unwrap();
-    for sql in [PLAN, READ, DELIVERY, FIRST, HITS, TOTAL, MEMBER, ECHO] {
+    for sql in [
+        PLAN,
+        READ,
+        DELIVERY,
+        FIRST,
+        HITS,
+        TOTAL,
+        MEMBER,
+        ECHO,
+        "SELECT request FROM incident_hits WHERE pending_row=?1",
+        "UPDATE incident_reads SET state='stale' WHERE request IN (SELECT request FROM incident_hits WHERE pending_row=?1) AND state='pending'",
+        "DELETE FROM incident_hits WHERE request=?1",
+    ] {
         let sql = sql.replace("{EVENT_COLUMNS}", EVENT_COLUMNS);
         let mut stmt = s
             .connection()

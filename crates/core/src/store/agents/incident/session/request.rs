@@ -46,7 +46,8 @@ pub struct IncidentReceipt {
     pub hits: Vec<FoundEvent>,
 }
 
-const PLAN:&str="SELECT i.binding,i.run,i.as_of,i.request,i.deadline,i.window_from,i.window_to,i.ask,i.search_key
+const PLAN: &str =
+    "SELECT i.binding,i.run,i.as_of,i.request,i.deadline,i.window_from,i.window_to,i.ask,i.search_key
  FROM incident_sessions i JOIN agent_ledger l ON l.run_id=i.ledger
  WHERE i.session_id=?1 AND i.request IS NOT NULL AND i.terminal IS NULL AND l.charged_at IS NULL";
 
@@ -158,9 +159,15 @@ const DELIVERY: &str =
 
 fn matches_queue(conn: &Connection, g: &IncidentGrant) -> Result<bool, StoreError> {
     let call = &g.call;
-    Ok(conn.prepare_cached("SELECT 1 FROM requests WHERE request_id=?1 AND bridge_id=?2 AND kind='search'
-      AND params=?3 AND deadline=?4 AND created_at=?5 AND agent_session IS NULL AND agent_key IS NULL")?
-     .exists(params![call.request_id.as_str(),g.claim.key.bridge.as_str(),serde_json::to_string(&call.params).map_err(|_|corrupt())?,ns(call.deadline)?,ns(g.started_at)?])?)
+    let sql = "SELECT 1 FROM requests WHERE request_id=?1 AND bridge_id=?2 AND kind='search'
+      AND params=?3 AND deadline=?4 AND created_at=?5 AND agent_session IS NULL AND agent_key IS NULL";
+    Ok(conn.prepare_cached(sql)?.exists(params![
+        call.request_id.as_str(),
+        g.claim.key.bridge.as_str(),
+        serde_json::to_string(&call.params).map_err(|_| corrupt())?,
+        ns(call.deadline)?,
+        ns(g.started_at)?
+    ])?)
 }
 
 fn deliver(
@@ -288,7 +295,8 @@ impl Store {
     }
 }
 
-const READ:&str="SELECT d.state,d.started,d.received,d.outcome,q.deadline
+const READ: &str =
+    "SELECT d.state,d.started,d.received,d.outcome,q.deadline
  FROM incident_reads d JOIN requests q ON q.request_id=d.request WHERE d.request=?1 AND d.session_id=?2";
 const HITS: &str = "SELECT body FROM incident_hits WHERE request=?1 ORDER BY event_id LIMIT 51";
 fn hits(conn: &Connection, request: &RequestId) -> Result<Vec<FoundEvent>, StoreError> {

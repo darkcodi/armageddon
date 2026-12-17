@@ -11,7 +11,7 @@
 //! the bridges' `ARMAGEDDON_URL`; the supervisor, the status board, Links and the registry,
 //! whose load starts the bridges; the proposals of previously removed bridges, withdrawn
 //! (`withdraw_orphans`); the executor, which takes up the actions the last run left open
-//! (`resume`); ingest, serving; the topics task; the API, serving. A failure stops what had started.
+//! (`resume`); the agent host and intake; ingest, serving; the topics task; the API, serving. A failure stops what had started.
 //!
 //! **Stop is the reverse:** the API stops accepting and reading, and its calls in flight get
 //! 5 s; ingest stops; the topics task ends; the executor cuts its calls and records their
@@ -81,6 +81,8 @@ pub struct Tuning {
     pub inherited_env: Vec<(String, String)>,
     /// `--dev`: `dev.propose` is served. Off, it is `unknown_method`.
     pub dev: bool,
+    /// The binary opts in explicitly. Library launches never discover Claude by default.
+    pub agents: Option<crate::agents::Config>,
     /// Tests only: holds the topics task.
     pub topics_hold: Option<api::topics::Hold>,
 }
@@ -99,6 +101,7 @@ impl Default for Tuning {
             lookup: Lookup::from_env(),
             inherited_env: inherited(std::env::vars()),
             dev: false,
+            agents: None,
             topics_hold: None,
         }
     }
@@ -348,6 +351,7 @@ async fn assemble(
         supervisor: None,
         links: None,
         executor: None,
+        agents: None,
     });
 
     let addr = listener.local_addr();
@@ -438,6 +442,22 @@ async fn assemble(
     carrier.set(&carry);
     if let Err(e) = executor.resume().await {
         return Err(StartError::Other(format!("the actions left open: {e}")));
+    }
+    if let Some(config) = tuning.agents {
+        let agents = crate::agents::Agents::start(
+            config,
+            &data_dir,
+            &socket,
+            store.clone(),
+            links.clone(),
+            executor.clone(),
+            clock.clone(),
+        )
+        .await
+        .map_err(StartError::Other)?;
+        if let Some(parts) = parts.as_mut() {
+            parts.agents = agents;
+        }
     }
     let ingest = listener.serve(
         registry.clone(),
@@ -559,10 +579,14 @@ struct Parts {
     supervisor: Option<Arc<Supervisor>>,
     links: Option<Arc<Links>>,
     executor: Option<Arc<Executor>>,
+    agents: Option<crate::agents::Agents>,
 }
 
 impl Parts {
     async fn close(self) {
+        if let Some(agents) = self.agents {
+            agents.close().await;
+        }
         if let Some(executor) = &self.executor {
             executor.shutdown().await;
         }

@@ -128,6 +128,7 @@ struct ActivityQueue {
 
 #[derive(Debug, Default)]
 pub struct Changes {
+    pub(crate) intake: std::sync::OnceLock<std::sync::Weak<armageddon_agents::host::Intake>>,
     dirty: Mutex<Dirty>,
     notices: Mutex<VecDeque<Queued>>,
     activity: Mutex<ActivityQueue>,

@@ -67,15 +67,40 @@ struct Flags {
     /// [default: 47821]
     #[arg(long)]
     port: Option<u16>,
-    /// The keyring service the bridges' tokens are kept under
+    /// The keyring service the bridges' tokens are kept under. A custom service disables agents.
     #[arg(long, default_value = DEFAULT_SERVICE, value_name = "NAME")]
     keyring_service: String,
     /// Serves `dev.propose`, the injector that stands in for an agent: for development only
     #[arg(long)]
     dev: bool,
+    /// Disable agent discovery, intake and runs (also disabled by --dev).
+    #[arg(long)]
+    no_agents: bool,
     /// error, warn, info, debug or trace
     #[arg(long, default_value = "info", value_name = "LEVEL")]
     log_level: tracing::Level,
+}
+
+impl Flags {
+    fn agents(&self, dev_socket: bool) -> bool {
+        !self.dev && !self.no_agents && !dev_socket && self.keyring_service == DEFAULT_SERVICE
+    }
+}
+
+#[test]
+fn only_normal_launches_enable_agents() {
+    let flags = |args: &[&str]| {
+        Flags::parse_from(std::iter::once("armageddond").chain(args.iter().copied()))
+    };
+    assert!(flags(&[]).agents(false));
+    assert!(!flags(&[]).agents(true));
+    for args in [
+        &["--no-agents"][..],
+        &["--dev"],
+        &["--keyring-service", "test"],
+    ] {
+        assert!(!flags(args).agents(false));
+    }
 }
 
 fn main() -> ExitCode {
@@ -91,6 +116,9 @@ fn main() -> ExitCode {
         }
     };
     let var = |name: &str| std::env::var_os(name);
+    let agents = flags
+        .agents(var("ARMAGEDDON_DEV_SOCKET").is_some())
+        .then_some(armageddond::agents::Config::Production);
     let agent_log: Vec<PathBuf> = default_data_dir(var)
         .map(|data| data.join(armageddond::log::AGENT_LOG))
         .into_iter()
@@ -159,6 +187,7 @@ fn main() -> ExitCode {
         app_path: None,
         tuning: Tuning {
             dev: flags.dev,
+            agents,
             ..Tuning::default()
         },
     };

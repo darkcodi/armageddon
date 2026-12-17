@@ -286,7 +286,7 @@ impl Endpoint {
     }
 
     /// Accepts, then serves `server` over the connection until it closes.
-    pub async fn serve<H: ToolHost + 'static>(self, server: Server<H>) -> End {
+    pub async fn serve<H: ToolHost + ?Sized + 'static>(self, server: Server<H>) -> End {
         let stream = match self.accept().await {
             Ok(s) => s,
             Err(end) => return end,

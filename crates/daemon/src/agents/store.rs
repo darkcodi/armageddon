@@ -469,17 +469,22 @@ impl IntakeStore for CoreStore {
         })
     }
 
-    /// Core has no reader of a thread by its subject yet (M6-core-wire's `thread_events`):
-    /// until it has, the drafter's run can't be made, and the intake tries again later.
     fn thread(
         &self,
-        _bridge: BridgeId,
-        _subject: Ref,
+        bridge: BridgeId,
+        subject: Ref,
     ) -> BoxFuture<'_, Result<Vec<Event>, StoreError>> {
-        Box::pin(async {
-            Err(StoreError::Failed(
-                "the store can't read a thread by its subject yet".into(),
-            ))
+        Box::pin(async move {
+            let events = self
+                .read(move |s| {
+                    s.thread_events(
+                        &bridge,
+                        &subject,
+                        armageddon_agents::playbook::reply::THREAD_KEPT,
+                    )
+                })
+                .await?;
+            Ok(events.into_iter().map(|e| e.event).collect())
         })
     }
 

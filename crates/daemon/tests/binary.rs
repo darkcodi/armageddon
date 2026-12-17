@@ -52,6 +52,7 @@ impl Place {
             .env_clear()
             .env("HOME", self.home())
             .envs(env.iter().map(|(k, v)| (k, v.as_os_str())))
+            .arg("--no-agents")
             .arg("--socket")
             .arg(self.socket())
             .args(["--keyring-service", "armageddond-test-binary"])

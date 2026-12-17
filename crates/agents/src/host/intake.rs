@@ -72,13 +72,14 @@ pub struct IntakeParts {
 /// The intake's task, which ends when this is dropped.
 pub struct Intake {
     newest: watch::Sender<i64>,
+    task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Intake {
     /// Starts the intake's task on `host`.
     pub fn start(host: Host, parts: IntakeParts) -> Self {
         let (newest, rx) = watch::channel(0);
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let mut task = Task {
                 host,
                 parts,
@@ -87,7 +88,19 @@ impl Intake {
             };
             task.main().await;
         });
-        Self { newest }
+        Self {
+            newest,
+            task: tokio::sync::Mutex::new(Some(task)),
+        }
+    }
+
+    /// End even a triage call or retry sleep already in progress.
+    pub async fn close(&self) {
+        let task = self.task.lock().await.take();
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
+        }
     }
 
     /// The store holds events up to `seq`: the intake reads on to there.
@@ -196,11 +209,17 @@ impl Task {
             ..Read::default()
         };
         let mut collector = Collector::default();
+        // A crash after the push committed can leave events past the cursor with
+        // no wakeup. Read through that backlog before relying on new notifications.
+        let mut catching_up = true;
         loop {
-            while *self.newest.borrow_and_update() > read.through && collector.len() < MAX_EVENTS {
+            while collector.len() < MAX_EVENTS
+                && (*self.newest.borrow_and_update() > read.through || catching_up)
+            {
                 let room = MAX_EVENTS - collector.len();
                 let batch = store.events_after(read.through, room).await?;
                 if batch.is_empty() {
+                    catching_up = false;
                     break;
                 }
                 for (seq, stored) in batch {

@@ -65,15 +65,40 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Aborting an endpoint (shutdown or process exit) drops the serve
+/// future before EOF. Its writer and any outstanding calls must end too.
+struct Connection<'a, H: ToolHost + ?Sized> {
+    server: &'a Server<H>,
+    calls: Calls,
+    writer: AbortHandle,
+}
+
+impl<H: ToolHost + ?Sized> Connection<'_, H> {
+    fn cancel(&self) {
+        let left: Vec<_> = lock(&self.calls).drain().map(|(_, c)| c).collect();
+        for c in left {
+            c.abort.abort();
+            self.server.host.dropped(&self.server.run, c.tool, c.key);
+        }
+    }
+}
+
+impl<H: ToolHost + ?Sized> Drop for Connection<'_, H> {
+    fn drop(&mut self) {
+        self.cancel();
+        self.writer.abort();
+    }
+}
+
 /// Serves one run's tools. The run's role and whether it is live are read from the host
 /// for every list and call.
-pub struct Server<H> {
+pub struct Server<H: ?Sized> {
     host: Arc<H>,
     run: RunRef,
     bounds: Bounds,
 }
 
-impl<H: ToolHost + 'static> Server<H> {
+impl<H: ToolHost + ?Sized + 'static> Server<H> {
     pub fn new(host: Arc<H>, run: RunRef, bounds: Bounds) -> Self {
         Self { host, run, bounds }
     }
@@ -95,7 +120,11 @@ impl<H: ToolHost + 'static> Server<H> {
             }
             Ok::<(), std::io::Error>(())
         });
-        let calls: Calls = Arc::default();
+        let connection = Connection {
+            server: &self,
+            calls: Arc::default(),
+            writer: writer.abort_handle(),
+        };
         let mut reader = BufReader::new(read);
         let mut initialized = false;
         let read = loop {
@@ -109,17 +138,16 @@ impl<H: ToolHost + 'static> Server<H> {
                         .await;
                 }
                 Ok(Line::Text(b)) => {
-                    if let Some(reply) = self.handle(&b, &mut initialized, &tx, &calls).await {
+                    if let Some(reply) = self
+                        .handle(&b, &mut initialized, &tx, &connection.calls)
+                        .await
+                    {
                         let _ = tx.send(reply).await;
                     }
                 }
             }
         };
-        let left: Vec<InFlight> = lock(&calls).drain().map(|(_, c)| c).collect();
-        for c in left {
-            c.abort.abort();
-            self.host.dropped(&self.run, c.tool, c.key);
-        }
+        connection.cancel();
         drop(tx);
         let written = writer.await.map_err(std::io::Error::other)?;
         read.and(written)
@@ -363,7 +391,7 @@ fn bad(problem: String, max: usize) -> Value {
 
 /// Reads the arguments as the tool's type, then calls the host. A proposal the run's record
 /// doesn't allow is refused here, and the host never hears of it.
-async fn dispatch<H: ToolHost>(
+async fn dispatch<H: ToolHost + ?Sized>(
     host: &H,
     run: &RunRef,
     record: &RunRecord,

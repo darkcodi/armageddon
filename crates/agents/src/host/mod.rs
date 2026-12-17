@@ -139,6 +139,8 @@ pub(crate) struct Shared {
     parts: Parts,
     tasks: Mutex<HashMap<HostSessionId, mpsc::Sender<Cmd>>>,
     running: AtomicUsize,
+    closing: tokio::sync::watch::Sender<bool>,
+    drained: tokio::sync::Notify,
     /// The ToolHost every run is served by.
     tools: Arc<HostTools>,
     /// Whether keeping a prompt fails: said once for every run.
@@ -196,10 +198,15 @@ impl Host {
             parts,
             tasks: Mutex::default(),
             running: AtomicUsize::new(0),
+            closing: tokio::sync::watch::channel(false).0,
+            drained: tokio::sync::Notify::new(),
             tools,
             show_failing: asks::SharedEpisode::new(),
         }));
-        restart::run(&host.0).await?;
+        if let Err(e) = restart::run(&host.0).await {
+            host.close().await;
+            return Err(e);
+        }
         Ok(host)
     }
 
@@ -215,6 +222,9 @@ impl Host {
         setup: SessionSetup,
         given_through: Option<i64>,
     ) -> Result<HostSessionId, HostError> {
+        if *self.0.closing.borrow() {
+            return Err(HostError::Gone);
+        }
         let p = &self.0.parts;
         let at = p.wall.now();
         // The role's model unless the setup names one: never empty, which the store refuses.
@@ -340,6 +350,20 @@ impl Host {
             .await
     }
 
+    /// Stop processes without marking the sessions Stopped. The next open
+    /// reconciles interrupted runs, their permissions and their ledger rows.
+    pub async fn close(&self) {
+        self.0.closing.send_replace(true);
+        self.0.tasks().clear();
+        loop {
+            let drained = self.0.drained.notified();
+            if self.0.running.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            drained.await;
+        }
+    }
+
     /// How many session tasks run, and how many senders the map holds.
     pub fn tasks(&self) -> (usize, usize) {
         (self.0.running.load(Ordering::SeqCst), self.0.tasks().len())
@@ -355,6 +379,9 @@ impl Host {
         // A task that ended without taking its sender out (it panicked) is replaced once.
         for _ in 0..2 {
             let mut tasks = self.0.tasks();
+            if *self.0.closing.borrow() {
+                return Err(HostError::Gone);
+            }
             let sender = match tasks.get(id) {
                 Some(s) => s.clone(),
                 None => {
@@ -381,7 +408,7 @@ impl Shared {
     /// Starts the task that runs `record`'s queued run.
     fn begin(self: &Arc<Self>, record: SessionRecord) {
         let mut tasks = self.tasks();
-        if tasks.contains_key(&record.id) {
+        if *self.closing.borrow() || tasks.contains_key(&record.id) {
             // Not reached: a session begins a run only from its own task, or before it has one.
             return;
         }

@@ -817,6 +817,7 @@ impl DaemonTools for FakeTools {
 /// A [`Launcher`] that writes each run's `--mcp-config` file, holding a secret of its own,
 /// as the daemon's does; the file goes when the run's launch is dropped.
 pub struct FakeLauncher {
+    end: Mutex<Option<crate::mcp::endpoint::End>>,
     dir: PathBuf,
     secret: String,
     launched: Mutex<Vec<(LaunchFor, PathBuf)>>,
@@ -830,6 +831,7 @@ impl FakeLauncher {
         let _ = getrandom::fill(&mut b);
         Self {
             dir: dir.to_owned(),
+            end: Mutex::default(),
             secret: b.iter().map(|x| format!("{x:02x}")).collect(),
             launched: Mutex::default(),
             fail: Mutex::default(),
@@ -846,6 +848,11 @@ impl FakeLauncher {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// The next endpoint ends while its process is working.
+    pub fn end_next(&self, end: crate::mcp::endpoint::End) {
+        *self.end.lock().unwrap_or_else(PoisonError::into_inner) = Some(end);
     }
 
     /// The next launch fails with these words.
@@ -899,6 +906,15 @@ impl Launcher for FakeLauncher {
                                 }),
                             api_socket: None,
                             parent: None,
+                            ended: match self
+                                .end
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .take()
+                            {
+                                Some(end) => Box::pin(std::future::ready(end)),
+                                None => Box::pin(std::future::pending()),
+                            },
                             keep: Box::new(file),
                         }
                     })

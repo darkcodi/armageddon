@@ -1,7 +1,5 @@
 //! The daemon's half of the agent host (M6-host-wire): the host's traits over core's store, the
-//! bridges and the local API. This first part holds the stores: [`CoreStore`] (the host's
-//! sessions, runs, transcript and asks, and the intake's cursor) and [`CoreLedger`] (the
-//! governor's).
+//! bridges and the local API. One host per daemon, with a single intake cursor.
 
 mod errors;
 mod ledger;
@@ -14,3 +12,125 @@ pub use store::CoreStore;
 
 #[cfg(test)]
 mod tests;
+
+mod launch;
+mod settings;
+mod tools;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::executor::Executor;
+use crate::links::Links;
+use crate::store::StoreHandle;
+use armageddon_agents::Inference;
+use armageddon_agents::governor::{Admit, Governor, SystemWall};
+use armageddon_agents::host::{
+    Host, Intake, IntakeParts, IntakeStore, Launcher, Parts, PermissionParts,
+};
+use armageddon_agents::permissions::{PermissionConfig, PreAllowed};
+use armageddon_core::clock::Clock;
+
+pub enum Config {
+    Production,
+    /// Tests supply all three pieces. No paths or credentials are discovered.
+    Injected(Box<dyn FnOnce(Governor) -> Drivers + Send>),
+}
+
+pub struct Drivers {
+    pub runtime: Arc<dyn Admit>,
+    pub inference: Arc<dyn Inference>,
+    pub launcher: Arc<dyn Launcher>,
+}
+
+pub(crate) struct Agents {
+    host: Host,
+    intake: Arc<Intake>,
+}
+
+impl Agents {
+    pub(crate) async fn start(
+        config: Config,
+        data: &Path,
+        socket: &Path,
+        store: StoreHandle,
+        links: Arc<Links>,
+        executor: Arc<Executor>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Option<Self>, String> {
+        let make: Box<dyn FnOnce(Governor) -> Drivers + Send> = match config {
+            Config::Production => {
+                let Some(program) = launch::discover() else {
+                    tracing::warn!(
+                        "Agents disabled: no executable Claude Code found. Install claude on PATH or in ~/.local/bin and restart armageddond."
+                    );
+                    return Ok(None);
+                };
+                let socket = socket.to_owned();
+                Box::new(move |g| launch::drivers(program, &socket, g))
+            }
+            Config::Injected(make) => make,
+        };
+        let cwd = data.join("agents");
+        std::fs::create_dir_all(&cwd).map_err(|e| format!("agents folder: {e}"))?;
+        let cwd = cwd.canonicalize().map_err(|e| e.to_string())?;
+        let settings = store
+            .call(|s| Ok(s.agent_settings()))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        let (limits, triage, drafter) = settings::load(&settings, cwd)?;
+        let wall = Arc::new(SystemWall::new(jiff::tz::TimeZone::system()));
+        let governor = Governor::open(
+            limits,
+            Arc::new(CoreLedger::new(store.clone())),
+            wall.clone(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let drivers = make(governor);
+        let core = Arc::new(CoreStore::new(store.clone()));
+        // The listener is bound but no bridge push can commit yet. The first
+        // start skips an existing archive. Every later start keeps its cursor.
+        core.begin_intake().await.map_err(|e| e.to_string())?;
+        let tools = Arc::new(tools::Tools {
+            store,
+            links: links.clone(),
+            executor,
+            clock,
+        });
+        let host = Host::open(Parts {
+            store: core.clone(),
+            runtime: drivers.runtime,
+            launcher: drivers.launcher,
+            requests: tools.clone(),
+            wall: wall.clone(),
+            tools,
+            permissions: PermissionParts {
+                config: PermissionConfig::new(Duration::from_secs(20 * 60)),
+                pre_allowed: Arc::new(PreAllowed::none),
+                backoff: Default::default(),
+            },
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        let intake = Arc::new(Intake::start(
+            host.clone(),
+            IntakeParts {
+                store: core,
+                inference: drivers.inference,
+                triage,
+                drafter,
+                wall,
+            },
+        ));
+        let _ = links.changes().intake.set(Arc::downgrade(&intake));
+        Ok(Some(Self { host, intake }))
+    }
+
+    pub(crate) async fn close(self) {
+        self.intake.close().await;
+        self.host.close().await;
+    }
+}

@@ -58,6 +58,8 @@ pub struct Launch {
     pub api_socket: Option<PathBuf>,
     /// Told the process's id once it runs: the endpoint accepts only its child.
     pub parent: Option<ParentPid>,
+    /// Resolves when the endpoint fails to connect or disconnects.
+    pub ended: BoxFuture<'static, crate::mcp::endpoint::End>,
     /// What serves the run's tools; dropping it ends them.
     pub keep: Box<dyn Any + Send>,
 }

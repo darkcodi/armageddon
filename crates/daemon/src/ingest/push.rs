@@ -295,6 +295,7 @@ pub async fn events(State(ingest): State<Ingest>, request: Request) -> Response 
                 from_slice(&push.bytes).map_err(|e| sized(ApiError::body(&e), size))?;
             let id = push.caller;
             let clock = ingest.clock.clone();
+            let changes = ingest.status.changes().clone();
             let executor = ingest.executor.clone();
             let result = ingest
                 .store(push.deadline, move |s| {
@@ -303,9 +304,15 @@ pub async fn events(State(ingest): State<Ingest>, request: Request) -> Response 
                     }
                     // What changed for workstreams and deferrals, carried in this job as the
                     // hello's and the outcomes' are: a watch that fires here returns a deferral.
-                    let (response, executed) = s.ingest_events(&id, &parsed.events, clock.now())?;
-                    executor.carry(executed);
-                    Ok(Ok(response))
+                    let receipt = s.ingest_events_with_changes(&id, &parsed.events, clock.now())?;
+                    executor.carry(receipt.executed);
+                    if let Some(seq) = receipt.through
+                        && let Some(intake) =
+                            changes.intake.get().and_then(std::sync::Weak::upgrade)
+                    {
+                        intake.stored(seq);
+                    }
+                    Ok(Ok(receipt.response))
                 })
                 .await;
             gate(result).map(|r| (r, size)).map_err(|e| sized(e, size))

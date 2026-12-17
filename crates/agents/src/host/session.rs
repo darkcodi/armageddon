@@ -68,7 +68,18 @@ pub(super) fn spawn(shared: Arc<Shared>, id: HostSessionId, rx: mpsc::Receiver<C
     let counted = Counted(Arc::clone(&shared));
     tokio::spawn(async move {
         let _counted = counted;
-        Task { shared, id, rx }.main(begin).await;
+        let mut closing = shared.closing.subscribe();
+        let task = Task { shared, id, rx }.main(begin);
+        tokio::pin!(task);
+        tokio::select! {
+            biased;
+            _ = async { let _ = closing.wait_for(|stop| *stop).await; } => {
+                // Let a process already running stop and reap. A stuck write,
+                // governor queue or backoff must not hold the host open.
+                let _ = tokio::time::timeout(Duration::from_secs(4), task).await;
+            }
+            _ = &mut task => {}
+        }
     });
 }
 
@@ -77,7 +88,9 @@ struct Counted(Arc<Shared>);
 
 impl Drop for Counted {
     fn drop(&mut self) {
-        self.0.running.fetch_sub(1, Ordering::SeqCst);
+        if self.0.running.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.drained.notify_waiters();
+        }
     }
 }
 
@@ -645,6 +658,9 @@ impl Task {
 
     /// One run: its admit, its launch, its process.
     async fn once(&mut self, mut rec: SessionRecord) -> After {
+        if *self.shared.closing.borrow() {
+            return After::Lost;
+        }
         // Claude Code runs a turn only for a message: a run with none would wait forever,
         // holding its slot. Not reached: every way into a run queues its turn.
         if rec.queued_turn.is_none() {
@@ -729,6 +745,9 @@ impl Task {
                 }
             }
         };
+        if *self.shared.closing.borrow() {
+            return After::Lost;
+        }
         let admitted = match admitted {
             Ok(a) => a,
             Err(e) => {
@@ -782,7 +801,7 @@ impl Task {
                 tools: Arc::clone(&self.shared.tools) as Arc<dyn crate::mcp::ToolHost>,
             })
             .await;
-        let launch = match launch {
+        let mut launch = match launch {
             Ok(l) => l,
             Err(e) => {
                 // Given back unused: charged nothing.
@@ -863,8 +882,18 @@ impl Task {
         // Every branch reads a channel, so a branch that loses the race loses nothing: each
         // is cancellation-safe. `asks` is read in every state, stopping included: the driver
         // waits on this task to show a prompt before it passes the next event on.
+        let mut closing = self.shared.closing.subscribe();
+        let mut tools_lost = None;
         let (code, signal) = loop {
             tokio::select! {
+                _ = async { let _ = closing.wait_for(|stop| *stop).await; } => {
+                    let _ = handle.stop().await;
+                    return After::Lost;
+                }
+                end = &mut launch.ended, if tools_lost.is_none() && !run.closing && run.stopping.is_empty() => {
+                    tools_lost = Some(end);
+                    let _ = handle.stop().await;
+                }
                 ev = handle.next_event() => match ev {
                     Some(AgentEvent::Exited { code, signal }) => break (code, signal),
                     None => break (None, None),
@@ -1018,6 +1047,15 @@ impl Task {
                 Ok(()) => After::Rest(rec),
                 Err(_) => After::Lost,
             };
+        }
+        if let Some(end) = tools_lost {
+            let failure = match end {
+                crate::mcp::endpoint::End::NeverConnected => {
+                    couldnt_start("armctl mcp did not connect in time")
+                }
+                crate::mcp::endpoint::End::Closed => Failure::ToolsLost,
+            };
+            return self.fail_run(rec, failure, true).await;
         }
         if let Some(e) = run.broken {
             return self

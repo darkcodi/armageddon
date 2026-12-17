@@ -1218,3 +1218,46 @@ async fn a_restart_cuts_only_the_calls_still_open_and_a_finished_one_keeps_its_o
         ]
     );
 }
+
+#[tokio::test]
+async fn closing_the_host_reaps_the_process_and_leaves_interrupted_work_for_restart() {
+    let x = world(
+        roomy().with(Role::Drafter, Limit::new(1)),
+        vec![turns(vec![vec![Step::Hang]])],
+    )
+    .await;
+    let working = x.host.start(setup(Ends::Idle)).await.unwrap();
+    x.until(&working, |s| matches!(s, SessionState::Working { .. }))
+        .await;
+    let queued = x.host.start(setup(Ends::Idle)).await.unwrap();
+    w(x.host.close()).await;
+    assert!(matches!(x.state(&working), SessionState::Working { .. }));
+    assert!(matches!(x.state(&queued), SessionState::Queued { .. }));
+    assert_eq!(x.starts().len(), 1);
+    assert!(x.actions().contains(&HostAction::Stopped));
+    assert_eq!(x.host.tasks(), (0, 0));
+    assert_eq!(x.host.start(setup(Ends::Idle)).await, Err(HostError::Gone));
+}
+
+#[tokio::test]
+async fn the_tools_must_connect_and_stay_until_the_turn_ends() {
+    use armageddon_agents::mcp::endpoint::End;
+    for (end, why) in [
+        (
+            End::NeverConnected,
+            Failure::Error {
+                text: "couldn't start the agent: armctl mcp did not connect in time".into(),
+            },
+        ),
+        (End::Closed, Failure::ToolsLost),
+    ] {
+        let x = world(roomy(), vec![turns(vec![vec![Step::Hang]])]).await;
+        x.launcher.end_next(end);
+        let id = x.host.start(setup(Ends::Idle)).await.unwrap();
+        assert_eq!(
+            x.at_rest(&id).await.state,
+            SessionState::Failed { why, retry: true }
+        );
+        assert!(x.actions().contains(&HostAction::Stopped));
+    }
+}

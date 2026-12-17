@@ -149,6 +149,8 @@ enum Mode {
 }
 
 pub struct Store {
+    /// A decision may be visible in both Inbox and Agents before its push.
+    pub(crate) answering: HashMap<armageddon_proto::local_api::AskId, gpui::EntityId>,
     client: Client,
     mode: Mode,
     starter: Option<Starter>,
@@ -212,6 +214,7 @@ impl Store {
             }
         };
         Self {
+            answering: HashMap::new(),
             seen: client.generation(),
             client,
             mode: Mode::Live,
@@ -269,6 +272,7 @@ impl Store {
             now,
         );
         Self {
+            answering: HashMap::new(),
             client,
             mode: Mode::Fixture,
             starter: None,
@@ -627,6 +631,19 @@ impl Store {
         }
         self.seen = generation;
         let live = self.client.live();
+        let client = &self.client;
+        self.answering.retain(|id, _| {
+            live && (client
+                .data()
+                .inbox
+                .as_ref()
+                .is_some_and(|i| i.asks.iter().any(|a| &a.id == id))
+                || client
+                    .sessions
+                    .open
+                    .as_ref()
+                    .is_some_and(|s| client.sessions.waiting(&s.head.id, id)))
+        });
         if live && self.start != Starting::Idle {
             self.start = Starting::Idle;
             self._starting = None;

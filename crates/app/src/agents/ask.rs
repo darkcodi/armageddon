@@ -1,7 +1,6 @@
 //! The full ask is the unit of display and decision. No conversion from AskBrief.
 use super::{
-    session::{self, Later},
-    state,
+    session, state,
     words::{self, visible},
 };
 use crate::{
@@ -20,9 +19,11 @@ use gpui::{
 };
 use gpui_component::{ActiveTheme as _, h_flex, input::InputState, v_flex};
 
+pub(crate) use super::session::Later;
 pub struct AskBar {
+    inbox: Option<(gpui::WeakEntity<crate::inbox::list::InboxView>, u64)>,
     row: AskRow,
-    busy: bool,
+
     menu: bool,
     field: Option<Entity<InputState>>,
     problem: Option<String>,
@@ -33,7 +34,7 @@ impl EventEmitter<Later> for AskBar {}
 /// when a bridge supplies JSON with spaces or a command spans many lines.
 pub(super) fn call_text(p: &Permission) -> String {
     match &p.call {
-        Call::Bash { command, .. } => visible(command),
+        Call::Bash { command, .. } => format!("{}\n{}", visible(&p.tool.text), visible(command)),
         Call::File {
             path,
             old_chars,
@@ -43,15 +44,45 @@ pub(super) fn call_text(p: &Permission) -> String {
                 || format!("{new_chars} characters"),
                 |n| format!("{n} → {new_chars} characters"),
             );
-            format!("{}\n{size}", visible(path))
+            format!("{}\n{}\n{size}", visible(&p.tool.text), visible(path))
         }
         Call::Bridge {
             bridge,
             kind,
             params,
             ..
-        } => format!("{} {}\n{}", bridge.as_str(), kind.as_str(), visible(params)),
+        } => format!(
+            "{}\n{} {}\n{}",
+            visible(&p.tool.text),
+            bridge.as_str(),
+            kind.as_str(),
+            visible(params)
+        ),
         Call::Other { input } => format!("{}\n{}", visible(&p.tool.text), visible(input)),
+    }
+}
+
+pub(super) fn explanation(call: &Call) -> Option<String> {
+    match call {
+        Call::Bash {
+            blocked_path,
+            reason,
+            ..
+        } => {
+            let mut lines = Vec::new();
+            if let Some(path) = blocked_path {
+                lines.push(format!(
+                    "Outside the working folders · {}",
+                    visible(&path.text)
+                ));
+            }
+            if let Some(why) = reason {
+                lines.push(visible(&why.text));
+            }
+            (!lines.is_empty()).then(|| lines.join("\n"))
+        }
+        Call::Bridge { why, .. } if !why.text.is_empty() => Some(visible(&why.text)),
+        _ => None,
     }
 }
 
@@ -73,11 +104,46 @@ impl AskBar {
     pub fn new(row: AskRow) -> Self {
         Self {
             row,
-            busy: false,
+            inbox: None,
             menu: false,
             field: None,
             problem: None,
         }
+    }
+
+    pub(crate) fn in_inbox(
+        row: AskRow,
+        owner: gpui::WeakEntity<crate::inbox::list::InboxView>,
+        epoch: u64,
+    ) -> Self {
+        Self {
+            inbox: Some((owner, epoch)),
+            ..Self::new(row)
+        }
+    }
+
+    pub(crate) fn writing(&self) -> bool {
+        self.field.is_some()
+    }
+    pub(crate) fn row(&self) -> &AskRow {
+        &self.row
+    }
+    pub(crate) fn epoch(&self) -> Option<u64> {
+        self.inbox.as_ref().map(|(_, epoch)| *epoch)
+    }
+
+    fn current(&self, cx: &Context<Self>) -> bool {
+        match &self.inbox {
+            None => session::current(&self.row, cx),
+            Some((owner, epoch)) => owner.upgrade().is_some_and(|view| {
+                view.read(cx)
+                    .can_answer(cx.entity_id(), *epoch, &self.row, cx)
+            }),
+        }
+    }
+
+    fn busy(&self, cx: &Context<Self>) -> bool {
+        Store::global(cx).is_some_and(|store| store.read(cx).answering.contains_key(&self.row.id))
     }
 
     pub fn dismiss(&mut self, cx: &mut Context<Self>) -> bool {
@@ -113,7 +179,7 @@ impl AskBar {
     }
 
     pub(super) fn answer(&mut self, answer: Answer, cx: &mut Context<Self>) {
-        if self.busy || !session::current(&self.row, cx) {
+        if self.busy(cx) || !self.current(cx) {
             return;
         }
         let Some(store) = Store::global(cx) else {
@@ -157,15 +223,30 @@ impl AskBar {
             _ => return,
         };
         self.problem = None;
-        self.busy = true;
+        let sender = cx.entity_id();
+        let id = self.row.id.clone();
+        store.update(cx, |s, cx| {
+            s.answering.insert(id.clone(), sender);
+            cx.notify();
+        });
         self.menu = false;
         cx.notify();
         cx.spawn(async move |this, cx| {
             // A successful answer leaves this bar busy until the push changes the
             // waiting id. A later ask owns a new entity, even within one session.
             if let Err(e) = result.await {
+                let ours = store.update(cx, |s, cx| {
+                    if s.answering.get(&id) != Some(&sender) {
+                        return false;
+                    }
+                    s.answering.remove(&id);
+                    cx.notify();
+                    true
+                });
+                if !ours {
+                    return;
+                }
                 let _ = this.update(cx, |bar, cx| {
-                    bar.busy = false;
                     bar.problem = Some(super::error(&e));
                     cx.notify();
                 });
@@ -200,6 +281,9 @@ impl AskBar {
                     .px(px(14.))
                     .debug_selector(|| "permission-call".into()),
             )
+            .when_some(explanation(&p.call), |v, reason| {
+                v.child(text(13., 400, theme.muted_foreground, reason))
+            })
             .when(cut, |v| {
                 v.child(text(
                     12.,
@@ -366,7 +450,7 @@ impl AskBar {
                                 "Later",
                                 ButtonKind::Plain,
                                 ButtonHeight::Main,
-                                state(false, !self.busy),
+                                state(false, !self.busy(cx)),
                                 cx,
                             )
                             .debug_selector(|| "later".into())
@@ -392,7 +476,7 @@ impl AskBar {
 
 impl Render for AskBar {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let enabled = !self.busy && session::current(&self.row, cx);
+        let enabled = !self.busy(cx) && self.current(cx);
         let theme = cx.theme();
         let tokens = States::current(cx);
         let role = words::role(self.row.role);
@@ -460,7 +544,7 @@ impl Render for AskBar {
                                 "Cancel",
                                 ButtonKind::Plain,
                                 ButtonHeight::Regular,
-                                state(false, !self.busy),
+                                state(false, !self.busy(cx)),
                                 cx,
                             )
                             .debug_selector(|| "ask-cancel".into())
@@ -482,7 +566,7 @@ impl Render for AskBar {
                         ),
                 )
             })
-            .when(self.busy, |v| {
+            .when(self.busy(cx), |v| {
                 v.child(
                     text(13., 400, theme.muted_foreground, "Sending…")
                         .debug_selector(|| "ask-busy".into()),

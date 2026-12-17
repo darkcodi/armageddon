@@ -1,5 +1,5 @@
 //! The Agents place. Its watches live only as long as their views.
-mod ask;
+pub(crate) mod ask;
 pub(crate) mod data;
 #[cfg(test)]
 mod fixtures;
@@ -8,7 +8,7 @@ mod session;
 #[cfg(test)]
 mod tests;
 mod transcript;
-mod words;
+pub(crate) mod words;
 
 use crate::api::{client::CallError, store::Store};
 use crate::ui::ButtonState;
@@ -118,7 +118,7 @@ impl Agents {
         self.session.as_ref()?.read(cx).workstream(cx)
     }
 
-    fn open(&mut self, id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open(&mut self, id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
         let session = cx.new(|cx| Session::new(id, window, cx));
         cx.subscribe(&session, |this, _, _: &session::Later, cx| {
             this.session = None;

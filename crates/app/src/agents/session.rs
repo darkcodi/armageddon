@@ -238,7 +238,11 @@ impl Session {
             .filter(|_| client.has_snapshot(&Topic::Inbox))
             .and_then(|i| i.asks.iter().find(|a| matches_wait(a, &self.id, &id)));
         if let Some(wait) = &self.waiting
-            && (wait.bar.is_some() || row.is_none())
+            && (row.is_none()
+                || wait
+                    .bar
+                    .as_ref()
+                    .is_some_and(|bar| Some(bar.read(cx).row()) == row))
         {
             return;
         }

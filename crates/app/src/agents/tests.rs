@@ -558,7 +558,7 @@ fn a_long_unbroken_call_wraps_and_only_offers_the_rule_it_has(cx: &mut TestAppCo
         blocked_path: None,
         reason: None,
     };
-    assert_eq!(ask::call_text(p), long);
+    assert_eq!(ask::call_text(p), format!("{}\n{long}", p.tool.text));
     page.head.state = SessionState::NeedsYou {
         ask: Box::new(AskBrief::of(&ask)),
     };
@@ -775,4 +775,24 @@ fn tab_skips_read_only_answers_and_reaches_later(cx: &mut TestAppContext) {
     activate(cx);
     assert!(cx.debug_bounds("later").is_none());
     assert!(rig.calls("agents.answer_question").is_empty());
+}
+
+#[test]
+fn tool_bridge_and_command_are_literal_and_include_the_reason() {
+    let AskWhat::Permission(mut p) = whole().what else {
+        panic!()
+    };
+    let text = ask::call_text(&p);
+    assert!(
+        text.starts_with("mcp__armageddon__bridge_request\nsplunk search\n{"),
+        "{text}"
+    );
+    assert!(ask::explanation(&p.call).unwrap().contains("p95"));
+    p.tool.text = "Bash".into();
+    p.call = serde_json::from_value(json!({"call":"bash","command":"echo \u{202e}abc\t\nnext","reason":{"text":"why","chars":3},"blocked_path":{"text":"a\u{202e}","chars":2}})).unwrap();
+    assert_eq!(ask::call_text(&p), "Bash\necho \\u{202e}abc\\u{9}\nnext");
+    assert_eq!(
+        ask::explanation(&p.call).unwrap(),
+        "Outside the working folders · a\\u{202e}\nwhy"
+    );
 }

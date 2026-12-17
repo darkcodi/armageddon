@@ -31,9 +31,9 @@ pub struct InboxState {
     /// The oldest rows the daemon left out.
     pub more: u32,
     pub summary: Summary,
-    /// The agents' asks, newest first: held for M6's Inbox, which draws them. Until then they
-    /// count only toward the needs-you count, as the daemon gives it.
+    /// Whole waiting asks, newest first.
     pub asks: Vec<AskRow>,
+    pub asks_more: u32,
     /// Rows that left in a final state, newest last.
     pub gone: VecDeque<ProposalBrief>,
     /// Each row's last word from the daemon: [`InboxState::changes`] then.
@@ -54,7 +54,15 @@ pub fn in_inbox(state: &ProposalState) -> bool {
         )
 }
 
+fn waiting(row: &AskRow) -> bool {
+    row.needs_you && row.state.needs_you()
+}
+
 impl InboxState {
+    pub(crate) fn epoch(&self) -> u64 {
+        self.snapshot_at
+    }
+
     /// A snapshot, keeping what `before` knew of rows that left.
     pub fn snapshot(inbox: Inbox, before: Option<&InboxState>) -> Self {
         let changes = before.map_or(0, |b| b.changes) + 1;
@@ -64,7 +72,8 @@ impl InboxState {
             rows,
             more: inbox.more,
             summary: inbox.summary,
-            asks: inbox.asks,
+            asks: inbox.asks.into_iter().filter(waiting).collect(),
+            asks_more: inbox.asks_more,
             gone: before.map(|b| b.gone.clone()).unwrap_or_default(),
             touched: HashMap::new(),
             changes,
@@ -93,6 +102,9 @@ impl InboxState {
             InboxChange::Summary { summary } => self.summary = summary,
             InboxChange::Ask { ask } => {
                 self.asks.retain(|a| a.id != ask.id);
+                if !waiting(&ask) {
+                    return;
+                }
                 let at = self
                     .asks
                     .iter()
@@ -100,7 +112,9 @@ impl InboxState {
                     .unwrap_or(self.asks.len());
                 self.asks.insert(at, *ask);
             }
-            InboxChange::AskRemoved { ask } => self.asks.retain(|a| a.id != ask.id),
+            InboxChange::AskRemoved { ask } => self
+                .asks
+                .retain(|a| a.id != ask.id || a.session != ask.session),
         }
     }
 
@@ -321,7 +335,7 @@ mod tests {
         assert_eq!(inbox.find(&rejected.id), Some(&rejected));
     }
 
-    /// The agents' asks are held, not drawn: the golden's Splunk ask leaves and comes back.
+    /// The golden's Splunk ask leaves and comes back.
     #[test]
     fn an_ask_is_held_until_it_leaves() {
         let mut inbox = inbox();

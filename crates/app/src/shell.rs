@@ -133,6 +133,19 @@ impl Shell {
     /// replaced): with the Inbox showing, the keys go to its list.
     pub fn watch_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self._focus_lost = Some(cx.on_focus_lost(window, Self::focus_lost));
+        cx.subscribe_in(
+            &self.inbox,
+            window,
+            |shell, inbox, request: &crate::inbox::list::OpenSession, window, cx| {
+                if shell.place == Place::Inbox && inbox.read(cx).showing_ask(request, cx) {
+                    shell.go(Place::Agents, window, cx);
+                    if let Some(agents) = &shell.agents {
+                        agents.update(cx, |a, cx| a.open(request.session.clone(), window, cx));
+                    }
+                }
+            },
+        )
+        .detach();
     }
 
     /// A dialog's own loss stays in the dialog (gpui-component's Root keeps it there): only a

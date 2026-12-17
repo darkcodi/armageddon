@@ -1,6 +1,7 @@
 //! Agents frame harness. Run on a private screen. G A shows the list, the
 //! investigator opens the permission and the coder opens the question.
-//! Use `--question` for the question frame's later clock.
+//! Use `--question` for the question frame's later clock. For the Inbox use
+//! `--inbox-question`, `--held` or `--offline` and J to open a waiting ask.
 #![allow(clippy::unwrap_used)]
 #[path = "../src/agents/fixtures.rs"]
 mod fixtures;
@@ -17,7 +18,7 @@ use armageddon::{
     theme,
 };
 use armageddon_proto::local_api::wire::Response;
-use gpui::{AppContext as _, Focusable as _};
+use gpui::AppContext as _;
 use gpui_component::Root;
 use serde_json::json;
 
@@ -50,8 +51,19 @@ fn main() {
             vec![],
         ))
     });
+    let mut inbox = fixtures::read("topics/inbox.json")["response"]["result"].take();
+    if std::env::args().any(|a| a == "--inbox-question") {
+        inbox["snapshot"]["asks"] = json!([ask]);
+    }
+    if std::env::args().any(|a| a == "--held") {
+        inbox["snapshot"]["focus"] =
+            json!({"started_at":"2026-12-15T11:23:00Z","until":"2026-12-15T12:24:00Z","held":7});
+    }
     fake.handle("subscribe", move |r| {
         let topic = r.params["topic"].as_str()?;
+        if topic == "inbox" {
+            return Some((Response::ok(r.id, &inbox).ok()?, vec![]));
+        }
         let id = topic.strip_prefix("agent:")?;
         Some((
             Response::ok(r.id, &json!({"topic":topic,"seq":1,"snapshot":session(id)})).ok()?,
@@ -67,6 +79,13 @@ fn main() {
         binary: None,
         starter: std::sync::Arc::new(|| Err(std::io::Error::other("fixture"))),
     };
+    if std::env::args().any(|a| a == "--offline") {
+        std::thread::spawn(move || {
+            if fake.wait_for("proposals.get", 1) {
+                fake.hang_up();
+            }
+        });
+    }
     gpui_platform::application()
         .with_assets(assets::Assets)
         .run(move |cx| {
@@ -75,7 +94,7 @@ fn main() {
             theme::init(cx).unwrap();
             keys::bind(cx);
             motion::follow(cx);
-            let at = if std::env::args().any(|a| a == "--question") {
+            let at = if std::env::args().any(|a| a == "--question" || a == "--inbox-question") {
                 "2026-12-15T11:26:30Z"
             } else {
                 "2026-12-15T11:24:00Z"
@@ -86,7 +105,7 @@ fn main() {
             let options = chrome::options("Armageddon", 1440., 900., (1024., 680.), cx);
             cx.open_window(options, |window, cx| {
                 let shell = cx.new(|cx| Shell::new(Default::default(), cx));
-                window.focus(&shell.focus_handle(cx), cx);
+                window.focus(&shell.read(cx).first_focus(cx), cx);
                 shell.update(cx, |s, cx| s.watch_focus(window, cx));
                 cx.new(|cx| Root::new(shell, window, cx))
             })

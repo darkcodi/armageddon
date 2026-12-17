@@ -39,6 +39,18 @@ pub fn model(s: &str) -> String {
     visible(s)
 }
 
+pub fn permission_title(call: &Call) -> String {
+    match call {
+        Call::Bash { .. } => "Allow a command".into(),
+        Call::File {
+            old_chars: Some(_), ..
+        } => "Allow a file edit".into(),
+        Call::File { .. } => "Allow a file write".into(),
+        Call::Other { .. } => "Allow a tool call".into(),
+        Call::Bridge { .. } => format!("Allow {}", permission(call).trim_start_matches("run ")),
+    }
+}
+
 pub fn permission(call: &Call) -> String {
     match call {
         Call::Bridge { bridge, kind, .. } => format!(

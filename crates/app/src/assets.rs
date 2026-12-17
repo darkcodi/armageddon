@@ -55,6 +55,7 @@ icon_assets!(
         Lock,
         LockOpen,
         Minus,
+        Moon,
         PanelLeft,
         Plus,
         Power,

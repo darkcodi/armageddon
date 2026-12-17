@@ -1021,7 +1021,7 @@ fn an_inbox_emptied_under_a_card_shows_its_empty_state(cx: &mut TestAppContext) 
         row.needs_you = false;
         rig.push(json!({"change": "removed", "row": row}), cx);
     }
-    // QA's Inbox held no agent's ask: an ask alone is still never quiet (M6 draws it).
+    // QA’s Inbox held no agent ask. An ask alone still keeps the Inbox open.
     let asks = cx.update(|_, cx| {
         Store::global(cx)
             .and_then(|s| s.read(cx).inbox().map(|i| i.asks.clone()))
@@ -1515,7 +1515,7 @@ fn a_click_on_a_row_keeps_the_keys_in_the_list(cx: &mut TestAppContext) {
     click_row(2, cx);
     shows(&rig, 2, cx);
     cx.simulate_keystrokes("j");
-    assert_eq!(selected(&rig, cx), Some(id(4)));
+    assert_eq!(selected(&rig, cx), Some(id(3)));
     click_row(1, cx);
     shows(&rig, 1, cx);
     cx.simulate_keystrokes("j");
@@ -2136,3 +2136,6 @@ fn a_withdrawn_suggestion_is_no_longer_needed(cx: &mut TestAppContext) {
             .is_none()
     );
 }
+
+#[path = "ask_tests.rs"]
+mod asks;

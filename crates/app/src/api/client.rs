@@ -571,6 +571,10 @@ impl Client {
     fn resubscribe(&mut self, topic: &Topic) {
         if self.watched.contains_key(topic) && self.live() {
             self.subscribe(topic.clone());
+            // Decision controls must go read-only during the gap itself.
+            if matches!(topic, Topic::Inbox | Topic::Agent(_)) {
+                self.generation += 1;
+            }
         }
     }
 

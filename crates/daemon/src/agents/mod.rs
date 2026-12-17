@@ -36,12 +36,38 @@ use crate::registry::Registry;
 use crate::store::StoreHandle;
 use crate::timer::Timer;
 use armageddon_agents::Inference;
-use armageddon_agents::governor::{Admit, Governor, SystemWall};
+use armageddon_agents::governor::{Admit, Governor, SystemWall, Wall};
 use armageddon_agents::host::{
     DrafterConfig, Host, Intake, IntakeParts, IntakeStore, Launcher, Parts, PermissionParts,
     agent_role,
 };
 use armageddon_agents::permissions::{PermissionConfig, PreAllowed};
+
+// A scan, the triage cursor and any permission deadline for the resulting
+// investigation must see the same instant, including in scripted runs.
+struct IncidentWall(Arc<dyn Timer>);
+
+impl Wall for IncidentWall {
+    fn now(&self) -> jiff::Timestamp {
+        self.0.now()
+    }
+
+    fn tz(&self) -> jiff::tz::TimeZone {
+        jiff::tz::TimeZone::system()
+    }
+
+    fn sleep_until(&self, at: jiff::Timestamp) -> crate::timer::Sleep {
+        self.0.sleep_until(at)
+    }
+}
+
+fn agent_wall(timer: Arc<dyn Timer>, incidents: bool) -> Arc<dyn Wall> {
+    if incidents {
+        Arc::new(IncidentWall(timer))
+    } else {
+        Arc::new(SystemWall::new(jiff::tz::TimeZone::system()))
+    }
+}
 
 pub enum Config {
     Production,
@@ -156,7 +182,7 @@ impl Agents {
             model: None,
             budget_usd: None,
         };
-        let wall = Arc::new(SystemWall::new(jiff::tz::TimeZone::system()));
+        let wall = agent_wall(timer.clone(), enable_incidents);
         let governor = Governor::open(
             limits,
             Arc::new(CoreLedger::new(store.clone())),

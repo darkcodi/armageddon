@@ -80,6 +80,20 @@ fn notified(changes: &Changes) -> bool {
         .is_ready()
 }
 
+#[test]
+fn triage_and_permission_deadlines_share_the_scan_clock() {
+    use std::task::{Context, Waker};
+    let mut cx = Context::from_waker(Waker::noop());
+    let timer = Arc::new(crate::timer::ManualTimer::new(time(6)));
+    let wall = super::super::agent_wall(timer.clone(), true);
+    assert_eq!(wall.now(), time(6));
+    let mut until = wall.sleep_until(time(7));
+    assert!(until.as_mut().poll(&mut cx).is_pending());
+    timer.advance(std::time::Duration::from_secs(60));
+    assert_eq!(wall.now(), time(7));
+    assert!(until.as_mut().poll(&mut cx).is_ready());
+}
+
 #[tokio::test]
 async fn only_the_second_commit_wakes_the_investigator() {
     for first in [true, false] {

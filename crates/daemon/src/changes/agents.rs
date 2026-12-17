@@ -128,3 +128,44 @@ impl Changes {
         self.wake.notify_one();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use armageddon_proto::local_api::agents::transcript::{EntryWhat, MAX_WORDS_CHARS};
+
+    #[test]
+    fn the_byte_bound_counts_only_latest_replacements_and_detach_discards_the_queue()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let changes = Changes::default();
+        let id = SessionId::try_from("ses_01JFN0000000000INVESTIGAT1")?;
+        let at = jiff::Timestamp::now().into();
+        let row = |n| Entry {
+            n,
+            at,
+            what: EntryWhat::Words {
+                text: "a".repeat(MAX_WORDS_CHARS),
+            },
+        };
+        changes.entry(&id, row(1));
+        assert!(!changes.entries_pending());
+        changes.watch_session(&id);
+        // One more than fits by bytes, but fewer than the count limit.
+        let count = u64::try_from(MAX_PAGE_BYTES / MAX_WORDS_CHARS + 1)?;
+        for _ in 0..count {
+            changes.entry(&id, row(1));
+        }
+        let q = changes.take_entries(&id).ok_or("no entries")?;
+        assert!(!q.lost);
+        assert_eq!(q.rows.len(), 1);
+        for n in 1..=count {
+            changes.entry(&id, row(n));
+        }
+        let q = changes.take_entries(&id).ok_or("missing overflow")?;
+        assert!(q.lost && q.rows.is_empty());
+        changes.entry(&id, row(1));
+        changes.forget_session(&id);
+        assert!(!changes.entries_pending());
+        Ok(())
+    }
+}

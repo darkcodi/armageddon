@@ -1,10 +1,11 @@
 //! Stored agent sessions are readable without a running model. Commands go only to
 //! the daemon's host, after the connection has checked the method's capability.
 
+use armageddon_agents::host::{Host, HostError, StoreError};
 use armageddon_core::store::{AgentsError, Store};
 use armageddon_proto::error::Problem;
-use armageddon_proto::local_api::agents::asks::AskState;
-use armageddon_proto::local_api::{ApiError, ApiErrorCode as Code, Params};
+use armageddon_proto::local_api::agents::asks::{AskState, QuestionAnswer};
+use armageddon_proto::local_api::{ApiError, ApiErrorCode as Code, AskId, Params, SessionId};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -32,7 +33,17 @@ pub(super) async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
         Params::AgentsSettingsGet(_) => stored(ctx, |s| s.agent_settings()).await,
         Params::AgentsSettingsPut(p) => {
             p.check().map_err(invalid)?;
-            stored(ctx, move |s| s.put_agent_settings(&p)).await
+            let limits = crate::agents::settings::limits(&p.settings)
+                .map_err(|why| ApiError::invalid_params(Some("settings".into()), why))?;
+            let running = ctx.agents.as_ref().map(|a| a.settings.clone());
+            stored(ctx, move |s| {
+                let saved = s.put_agent_settings(&p)?;
+                if let Some(running) = running {
+                    running.publish(&saved, limits);
+                }
+                Ok(saved)
+            })
+            .await
         }
         Params::AgentsOpenLive(_) | Params::AgentsLiveStarted(_) | Params::AgentsHandBack(_) => {
             Err(ApiError::new(
@@ -44,16 +55,96 @@ pub(super) async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
             Code::Unavailable,
             "the investigation playbook isn't available yet",
         )),
-        Params::AgentsStop(_)
-        | Params::AgentsRetry(_)
-        | Params::AgentsAnswerQuestion(_)
-        | Params::AgentsAnswerPermission(_)
-        | Params::AgentsMessage(_) => Err(ApiError::new(
-            Code::Unavailable,
-            "the agent host isn't running",
-        )),
+        Params::AgentsStop(p) => {
+            host(ctx)?.stop(&p.session).await.map_err(command_error)?;
+            head(ctx, p.session).await
+        }
+        Params::AgentsRetry(p) => {
+            host(ctx)?.retry(&p.session).await.map_err(command_error)?;
+            head(ctx, p.session).await
+        }
+        Params::AgentsMessage(p) => {
+            p.check().map_err(invalid)?;
+            // Another message may already have arrived before we answer. Only
+            // the host knows the number assigned to this particular command.
+            let entry = host(ctx)?
+                .message_entry(&p.session, &p.text)
+                .await
+                .map_err(command_error)?;
+            encode(entry)
+        }
+        Params::AgentsAnswerPermission(p) => {
+            p.check().map_err(invalid)?;
+            host(ctx)?
+                .answer_permission(&p.ask, p.choice, ctx.timer.now().into())
+                .await
+                .map_err(command_error)?;
+            answered(ctx, p.ask).await
+        }
+        Params::AgentsAnswerQuestion(p) => {
+            p.check().map_err(invalid)?;
+            let choice = matches!(p.answer, QuestionAnswer::Choice { .. });
+            host(ctx)?
+                .answer_question(&p.ask, p.answer, ctx.timer.now().into())
+                .await
+                .map_err(|e| {
+                    if choice && matches!(e, HostError::Invalid(_)) {
+                        ApiError::invalid_params(Some("answer.index".into()), e.to_string())
+                    } else {
+                        command_error(e)
+                    }
+                })?;
+            answered(ctx, p.ask).await
+        }
         other => Err(super::methods::not_served(other.method())),
     }
+}
+
+fn host(ctx: &Ctx) -> Result<&Host, ApiError> {
+    ctx.agents
+        .as_ref()
+        .map(|c| &c.host)
+        .ok_or_else(|| ApiError::new(Code::Unavailable, "the agent host isn't running"))
+}
+
+async fn head(ctx: &Ctx, id: SessionId) -> Result<Value, ApiError> {
+    stored(ctx, move |s| {
+        s.session_brief(&id)?
+            .ok_or(AgentsError::NotFound("session"))
+    })
+    .await
+}
+
+/// An answer is immutable. The waiting ask on the head may already be a new one.
+async fn answered(ctx: &Ctx, id: AskId) -> Result<Value, ApiError> {
+    stored(ctx, move |s| {
+        s.ask_row(&id)?.ok_or(AgentsError::NotFound("ask"))
+    })
+    .await
+}
+
+fn command_error(e: HostError) -> ApiError {
+    use HostError as H;
+    use StoreError as S;
+    let code = match e {
+        H::NotFound | H::Store(S::NotFound(_)) => {
+            return ApiError::new(Code::NotFound, "no such session or ask");
+        }
+        H::Conflict(_)
+        | H::DrafterBusy { .. }
+        | H::Ended
+        | H::Store(S::Conflict(_) | S::DrafterBusy { .. }) => Code::Conflict,
+        H::Invalid(_) | H::Store(S::Invalid(_)) => Code::InvalidParams,
+        H::AskEnded { state } | H::Store(S::AskEnded { state }) => return ended(state),
+        H::Busy | H::Gone | H::Full => Code::Unavailable,
+        H::Store(S::Failed(_)) => {
+            return ApiError::new(
+                Code::Internal,
+                "the agent store couldn't complete the command",
+            );
+        }
+    };
+    ApiError::new(code, e.to_string())
 }
 
 async fn stored<T, F>(ctx: &Ctx, job: F) -> Result<Value, ApiError>
@@ -67,6 +158,10 @@ where
         .await
         .map_err(|e| ApiError::new(Code::Internal, e.to_string()))?
         .map_err(refused)?;
+    encode(value)
+}
+
+fn encode(value: impl Serialize) -> Result<Value, ApiError> {
     serde_json::to_value(value).map_err(|e| ApiError::new(Code::Internal, e.to_string()))
 }
 
@@ -106,4 +201,21 @@ fn ended(state: AskState) -> ApiError {
         Code::Conflict,
         format!("the ask {what} at {}", when.strftime("%H:%M")),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_failures_keep_their_kind_and_internal_store_words_stay_private() {
+        for e in [HostError::Busy, HostError::Full, HostError::Gone] {
+            assert_eq!(command_error(e).code, Code::Unavailable);
+        }
+        assert_eq!(command_error(HostError::NotFound).code, Code::NotFound);
+        assert_eq!(command_error(HostError::Ended).code, Code::Conflict);
+        let failed = command_error(HostError::Store(StoreError::Failed("private".into())));
+        assert_eq!(failed.code, Code::Internal);
+        assert!(!failed.message.contains("private"));
+    }
 }

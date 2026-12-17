@@ -1,6 +1,6 @@
 //! The live topics, including the agents and watched sessions (plan §3.3): one
-//! task, their only publisher. What it holds of the last three, and how it reads them, is
-//! [`live`](super::live).
+//! task, their only publisher. [`live`](super::live) and [`agents`] read the marked
+//! topics in a single store job and keep their last published images.
 //!
 //! Every fact a bridge's status or coverage is made of marks it in [`Changes`]. The task takes
 //! the marks, recomputes what they touch, and pushes what changed. A status is recomputed on
@@ -618,9 +618,8 @@ impl Task {
 
     /// Reads the Inbox (when `inbox`) and the workstreams (when `workstreams`) in one store job,
     /// with the queued notices and Activity items, and Activity's newest page (when `page`, kept
-    /// in `self.page` for the subscribes answered next), and pushes what differs. A part that
-    /// fails is logged and keeps its last good state: the next mark, or a subscribe while none
-    /// is held, reads again.
+    /// in `self.page` for the subscribes answered next). Read the agents in the same
+    /// job. On failure, drop the affected images and reset their subscribers.
     async fn reread(&mut self, inbox: bool, workstreams: bool, page: bool, plan: agents::Plan) {
         let shown = self.live.shown();
         let changes = self.changes.clone();

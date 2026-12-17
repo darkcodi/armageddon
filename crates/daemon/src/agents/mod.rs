@@ -17,7 +17,7 @@ mod answers;
 pub(crate) use answers::Pending;
 pub(crate) use tools::Submission;
 mod launch;
-mod settings;
+pub(crate) mod settings;
 mod tools;
 
 use std::path::Path;
@@ -30,7 +30,8 @@ use crate::store::StoreHandle;
 use armageddon_agents::Inference;
 use armageddon_agents::governor::{Admit, Governor, SystemWall};
 use armageddon_agents::host::{
-    Host, Intake, IntakeParts, IntakeStore, Launcher, Parts, PermissionParts,
+    DrafterConfig, Host, Intake, IntakeParts, IntakeStore, Launcher, Parts, PermissionParts,
+    agent_role,
 };
 use armageddon_agents::permissions::{PermissionConfig, PreAllowed};
 use armageddon_core::clock::Clock;
@@ -47,8 +48,14 @@ pub struct Drivers {
     pub launcher: Arc<dyn Launcher>,
 }
 
+#[derive(Clone)]
+pub(crate) struct Commands {
+    pub host: Host,
+    pub settings: settings::Running,
+}
+
 pub(crate) struct Agents {
-    host: Host,
+    pub commands: Commands,
     answers: tokio::task::JoinHandle<()>,
     intake: Arc<Intake>,
 }
@@ -84,7 +91,21 @@ impl Agents {
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
-        let (limits, triage, drafter) = settings::load(&settings, cwd)?;
+        let limits = settings::limits(&settings)?;
+        let (roles, current) = tokio::sync::watch::channel(settings.roles);
+        let source = Arc::new(move |role| {
+            current
+                .borrow()
+                .iter()
+                .find(|r| r.role == agent_role(role))
+                .cloned()
+        });
+        let triage = armageddon_agents::triage::TriageConfig::new(cwd.clone());
+        let drafter = DrafterConfig {
+            cwd,
+            model: None,
+            budget_usd: None,
+        };
         let wall = Arc::new(SystemWall::new(jiff::tz::TimeZone::system()));
         let governor = Governor::open(
             limits,
@@ -93,7 +114,7 @@ impl Agents {
         )
         .await
         .map_err(|e| e.to_string())?;
-        let drivers = make(governor);
+        let drivers = make(governor.clone());
         let core = Arc::new(CoreStore::with_changes(
             store.clone(),
             links.changes().clone(),
@@ -117,7 +138,7 @@ impl Agents {
             executor,
             clock,
         });
-        let host = Host::open(Parts {
+        let parts = Parts {
             store: core.clone(),
             runtime: drivers.runtime,
             launcher: drivers.launcher,
@@ -132,7 +153,9 @@ impl Agents {
                         match store.call(|s| Ok(s.agent_settings())).await {
                             Ok(Ok(settings)) => PreAllowed::except(settings.investigator_ask),
                             _ => {
-                                tracing::error!("Cannot read agent settings. No investigator reads pre-approved.");
+                                tracing::error!(
+                                    "Cannot read agent settings. No investigator reads pre-approved."
+                                );
                                 PreAllowed::none()
                             }
                         }
@@ -140,9 +163,10 @@ impl Agents {
                 }),
                 backoff: Default::default(),
             },
-        })
-        .await
-        .map_err(|e| e.to_string())?;
+        };
+        let host = Host::open_with_settings(parts, source)
+            .await
+            .map_err(|e| e.to_string())?;
         let intake = Arc::new(Intake::start(
             host.clone(),
             IntakeParts {
@@ -156,7 +180,10 @@ impl Agents {
         let _ = links.changes().intake.set(Arc::downgrade(&intake));
         let answers = tokio::spawn(answers::deliver(host.clone(), delivery, rx));
         Ok(Some(Self {
-            host,
+            commands: Commands {
+                host,
+                settings: settings::Running { governor, roles },
+            },
             intake,
             answers,
         }))
@@ -166,6 +193,6 @@ impl Agents {
         self.answers.abort();
         let _ = self.answers.await;
         self.intake.close().await;
-        self.host.close().await;
+        self.commands.host.close().await;
     }
 }

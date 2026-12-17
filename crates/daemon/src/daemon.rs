@@ -486,6 +486,10 @@ async fn assemble(
         }),
     };
     let ctx = Arc::new(Ctx {
+        agents: parts
+            .as_ref()
+            .and_then(|p| p.agents.as_ref())
+            .map(|a| a.commands.clone()),
         registry: registry.clone(),
         supervisor: supervisor.clone(),
         store: store.clone(),

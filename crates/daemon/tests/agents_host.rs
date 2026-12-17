@@ -8,6 +8,8 @@
     clippy::indexing_slicing
 )]
 
+#[path = "agents_host/api.rs"]
+mod api;
 mod common;
 
 use armageddon_agents::McpTool;
@@ -251,6 +253,14 @@ use armageddond::agents::CoreStore;
 
 /// Queue a session as if the daemon exited before admission.
 async fn queue(h: &Harness, role: Role) {
+    queue_in(h, role, None).await;
+}
+
+async fn queue_in(
+    h: &Harness,
+    role: Role,
+    workstream: Option<armageddon_proto::local_api::WorkstreamId>,
+) {
     let store = CoreStore::new(h.daemon().store().clone());
     let at = jiff::Timestamp::now().into();
     let first = Turn::of("start", TurnKind::First);
@@ -265,7 +275,7 @@ async fn queue(h: &Harness, role: Role) {
                     model: None,
                     prompt: None,
                     budget_usd: None,
-                    workstream: None,
+                    workstream,
                     first: first.clone(),
                     ends: Ends::Idle,
                     proposes: Proposes::Any,

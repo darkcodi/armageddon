@@ -1,10 +1,24 @@
 //! One revision supplies both the governor's limits and the playbook's models.
-use armageddon_agents::governor::{Limit, Limits, day::usd};
-use armageddon_agents::host::{DrafterConfig, agent_role};
-use armageddon_agents::triage::TriageConfig;
+use armageddon_agents::governor::{Governor, Limit, Limits, day::usd};
+use armageddon_agents::host::agent_role;
 use armageddon_agents::{Budget, Role};
-use armageddon_proto::local_api::agents::settings::AgentSettings;
-use std::path::PathBuf;
+use armageddon_proto::local_api::agents::settings::{AgentSettings, RoleSettings};
+use tokio::sync::watch;
+
+/// Publish on the store thread, in revision order, before a newly admitted
+/// run can read its role. Running processes retain their original settings.
+#[derive(Clone)]
+pub(crate) struct Running {
+    pub(super) governor: Governor,
+    pub(super) roles: watch::Sender<Vec<RoleSettings>>,
+}
+
+impl Running {
+    pub(crate) fn publish(&self, settings: &AgentSettings, limits: Limits) {
+        self.roles.send_replace(settings.roles.clone());
+        self.governor.set_limits(limits);
+    }
+}
 
 fn budget(micros: Option<u64>) -> Result<Option<Budget>, String> {
     micros
@@ -12,20 +26,11 @@ fn budget(micros: Option<u64>) -> Result<Option<Budget>, String> {
         .transpose()
 }
 
-pub(super) fn load(
-    s: &AgentSettings,
-    cwd: PathBuf,
-) -> Result<(Limits, TriageConfig, DrafterConfig), String> {
+pub(crate) fn limits(s: &AgentSettings) -> Result<Limits, String> {
     let mut limits = Limits::new(Limit {
         at_once: s.total.at_once,
         per_day: budget(s.total.per_day_micros)?,
     });
-    let mut triage = TriageConfig::new(cwd.clone());
-    let mut drafter = DrafterConfig {
-        cwd,
-        model: None,
-        budget_usd: None,
-    };
     for role in Role::ALL {
         let r = s
             .roles
@@ -39,17 +44,7 @@ pub(super) fn load(
                 per_day: budget(r.per_day_micros)?,
             },
         );
-        match role {
-            Role::Triage => {
-                triage.model = Some(r.model.as_str().to_owned());
-                triage.budget = budget(r.per_run_micros)?;
-            }
-            Role::Drafter => {
-                drafter.model = Some(r.model.as_str().to_owned());
-                drafter.budget_usd = r.per_run_micros.map(usd);
-            }
-            _ => {}
-        }
+        budget(r.per_run_micros)?;
     }
-    Ok((limits, triage, drafter))
+    Ok(limits)
 }

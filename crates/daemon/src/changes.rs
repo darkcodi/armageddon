@@ -21,7 +21,13 @@
 //! items Activity lists at all: that is marked apart, `activity_reset`, and the task tells every
 //! `activity` subscriber to take a fresh snapshot.
 
+//!
+//! The host marks session changes in the committing job. [`agents`] also keeps the
+//! final rows of ended asks and the latest change to each watched transcript entry.
+//! The publisher drains those queues alongside the snapshots they belong to.
+
 pub(crate) mod agents;
+
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -32,6 +38,7 @@ use tokio::sync::Notify;
 /// What changed, by bridge.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Dirty {
+    /// A session changed. Refresh the list and watched heads.
     pub agents: bool,
     /// Its state, or a fact beside it (hello, enabled, errors, `restart_required`, last seen).
     pub bridges: BTreeSet<BridgeId>,

@@ -376,6 +376,77 @@ async fn freeze(h: &Harness, hold: &watch::Sender<bool>, waiting: &mut watch::Re
         .unwrap();
 }
 
+fn permission(store: &CoreStore, r: &SessionRecord, key: &str) -> (NewAsk, SessionRecord) {
+    let what = json!({
+        "ask":"permission",
+        "tool":{"text":"Bash","chars":4},
+        "call":{"call":"bash","command":"cargo test"}
+    });
+    let a = NewAsk {
+        id: store.new_ask_id().unwrap(),
+        session: r.id.clone(),
+        key: key.into(),
+        what: serde_json::from_value(what).unwrap(),
+        asked_at: r.started_at,
+        rule: None,
+        by_rule: false,
+    };
+    let mut next = r.clone();
+    next.state = SessionState::NeedsYou {
+        ask: Box::new(armageddon_proto::local_api::agents::asks::AskBrief {
+            id: a.id.clone(),
+            what: a.what.clone(),
+        }),
+    };
+    (a, next)
+}
+
+#[tokio::test]
+async fn armctl_can_read_the_ask_named_on_the_head_even_when_the_inbox_sheds_it() {
+    let (h, store) = seeded(
+        Options {
+            app: Some("/nowhere/armageddon".into()),
+            ..Options::default()
+        },
+        1,
+    )
+    .await;
+    let mut cli = h.client("armctl").await;
+    let mut r = store.session(session(1).id).await.unwrap().unwrap();
+    let at = r.started_at;
+    r.state = SessionState::Working { doing: None };
+    store.save(r.clone(), at).await.unwrap();
+    store
+        .start_run(r.id.clone(), RunRef("first".into()), at)
+        .await
+        .unwrap();
+    let (first, next) = permission(&store, &r, "first");
+    let row = store.ask(first, Some(next)).await.unwrap().ask;
+    for n in 0..100 {
+        let (a, _) = permission(&store, &r, &n.to_string());
+        store.ask(a, None).await.unwrap();
+    }
+    let inbox = cli.ok("subscribe", json!({"topic":"inbox"})).await;
+    assert_eq!(inbox["snapshot"]["asks_more"], 1);
+    assert!(
+        !inbox["snapshot"]["asks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["id"] == row.id.as_str())
+    );
+    let session = cli.ok("agents.get", json!({"session":r.id})).await;
+    let id = &session["head"]["state"]["ask"]["id"];
+    assert_eq!(*id, row.id.as_str());
+    assert_eq!(
+        cli.ok("agents.waiting", json!({"session":r.id,"ask":id}))
+            .await,
+        json!(row)
+    );
+    drop(store);
+    h.stop_now().await;
+}
+
 #[tokio::test]
 async fn a_short_permission_wait_only_pushes_its_final_row() {
     let (h, store, hold, mut waiting) = held().await;
@@ -388,20 +459,7 @@ async fn a_short_permission_wait_only_pushes_its_final_row() {
     store.save(r.clone(), r.started_at).await.unwrap();
     let at = r.started_at;
     let ask = |key: &str| {
-        let a = NewAsk {
-            id:store.new_ask_id().unwrap(),
-            session:r.id.clone(),
-            key:key.into(),
-            what:serde_json::from_value(json!({"ask":"permission","tool":{"text":"Bash","chars":4},"call":{"call":"bash","command":"cargo test"}})).unwrap(),
-            asked_at:at,rule:None,by_rule:false,
-        };
-        let mut next = r.clone();
-        next.state = SessionState::NeedsYou {
-            ask: Box::new(armageddon_proto::local_api::agents::asks::AskBrief {
-                id: a.id.clone(),
-                what: a.what.clone(),
-            }),
-        };
+        let (a, next) = permission(&store, &r, key);
         store.ask(a, Some(next))
     };
     store

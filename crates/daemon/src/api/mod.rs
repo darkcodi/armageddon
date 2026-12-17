@@ -41,6 +41,7 @@ pub use topics::Topics;
 
 /// What the methods answer from.
 pub struct Ctx {
+    pub(crate) agents: Option<crate::agents::Commands>,
     pub registry: Arc<Registry>,
     pub supervisor: Arc<Supervisor>,
     pub store: StoreHandle,

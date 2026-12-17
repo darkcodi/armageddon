@@ -4,7 +4,9 @@
 //! - **One read.** A mark of the proposals (the carry's, or a call's own job), a coverage
 //!   change and midnight lead to one store job. It reads the Inbox (core's, fitted), the
 //!   brief of each row that left it, and the notices the carry queued, together, so the queued
-//!   notices are exactly those of the state read. A mark of the workstreams reads their list.
+//!   notices are exactly those of the state read. The same job takes the final rows of asks
+//!   that ended, even during a short wait between reads. A new ask still waiting gets one
+//!   `asked` notice. A workstream mark refreshes its title on asks and in the list.
 //! - **The diff.** A row new or changed is pushed `row`; a row gone, `removed`, with its brief
 //!   as it is now; the summary only when it differs. A workstream new or changed is `changed`;
 //!   one gone from the list, `removed`. The task answers a subscribe from what it holds after

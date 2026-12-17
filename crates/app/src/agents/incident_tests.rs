@@ -299,6 +299,9 @@ fn no_replay_after_losing_the_answer_or_decide(cx: &mut TestAppContext) {
     wait(cx, |cx| {
         cx.update(|_, cx| ready(&p.head.id, Capability::Read, cx))
     });
+    // The inbox snapshot carrying the ask resubscribes on its own after the
+    // reconnect, so the controls can follow the session page.
+    wait(cx, |cx| cx.debug_bounds("deny").is_some());
     click(cx, "deny");
     click(cx, "allow-once");
     click(cx, "session-menu");

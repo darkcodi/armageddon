@@ -2,6 +2,8 @@
 //! The caller keeps the canonical pair it created, with the repository and its
 //! configuration outside the sandbox. Never discover either path from the coder.
 
+pub mod review;
+
 use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;

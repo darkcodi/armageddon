@@ -28,6 +28,10 @@ pub struct AssistantInput {
 }
 
 /// Only a fresh acceptance carries work for the host to launch.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "One result per submission, consumed immediately. Keep Saved by value for the host."
+)]
 pub enum AssistantSubmit<T> {
     Replay(AskReceipt),
     Accepted {

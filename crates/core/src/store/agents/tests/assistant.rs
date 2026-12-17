@@ -328,6 +328,11 @@ fn no_generic_write_or_agent_key_replay_can_bypass_the_panel() {
         store.new_agent_request(&request, &q.session, &"a".repeat(64), j("11:21")),
         Err(AgentsError::Conflict(_))
     ));
+    let fetched = crate::store::Fetched::Event(1);
+    assert!(matches!(
+        store.record_fetched("run", "jira:issue:PAY-42", &fetched, t("11:21")),
+        Err(AgentsError::Conflict(_))
+    ));
     let words = EntryWhat::Words {
         text: "private-packet".into(),
     };

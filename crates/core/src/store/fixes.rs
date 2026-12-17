@@ -3,6 +3,8 @@
 //! by the person identify the two registrations for this playbook.
 
 pub(super) mod intake;
+mod queue;
+pub use queue::{FixId, FixStep};
 
 use super::{Store, StoreError, events, proposals};
 use crate::move_on_fix::{Fix, destination};
@@ -89,7 +91,19 @@ fn opening(
     Ok(rows.next()?.is_none().then_some(event))
 }
 
+struct Observations {
+    link: FixLink,
+    start: FoundEvent,
+    pipeline: FoundEvent,
+    gitlab: Hello,
+    jira: Hello,
+}
+
 fn resolve(conn: &Connection, seq: i64) -> Result<Option<FixLink>, StoreError> {
+    Ok(observe(conn, seq)?.map(|o| o.link))
+}
+
+fn observe(conn: &Connection, seq: i64) -> Result<Option<Observations>, StoreError> {
     let mut stmt =
         conn.prepare_cached(&PIPELINE.replace("{EVENT_COLUMNS}", events::EVENT_COLUMNS))?;
     let mut rows = stmt.query([seq])?;
@@ -158,10 +172,11 @@ fn resolve(conn: &Connection, seq: i64) -> Result<Option<FixLink>, StoreError> {
     else {
         return Ok(None);
     };
-    if destination(&registered(hello)?).is_none() {
+    let jira_hello = registered(hello)?;
+    if destination(&jira_hello).is_none() {
         return Ok(None);
     }
-    Ok(Some(FixLink {
+    let link = FixLink {
         workstream: id
             .try_into()
             .map_err(|e| StoreError::decode("workstream", e))?,
@@ -172,7 +187,8 @@ fn resolve(conn: &Connection, seq: i64) -> Result<Option<FixLink>, StoreError> {
             .try_into()
             .map_err(|e| StoreError::decode("ticket bridge", e))?,
         ticket: fix.ticket().clone(),
-    }))
+    };
+    Ok(Some(Observations { link,start,pipeline,gitlab,jira:jira_hello }))
 }
 
 impl Store {

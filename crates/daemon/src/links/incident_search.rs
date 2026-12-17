@@ -52,9 +52,11 @@ impl<'a> Search<'a> {
 
     /// True only for acknowledged delivery awaiting a pushed settlement.
     /// Always consult the private receipt afterwards, including on refusal:
-    /// a push may already have won.
+    /// a push may already have won. `first` is the next attempt's ordinal: 1, or after a
+    /// restart the one after those already made, with their waits spent.
     pub(crate) async fn deliver<F: Future<Output = bool>>(
         &self,
+        first: u32,
         attempt: impl Fn(u32) -> F,
     ) -> bool {
         let auth = self.dispatch.authorized();
@@ -74,8 +76,10 @@ impl<'a> Search<'a> {
         let Ok(permit) = self.caller.permits.acquire().await else {
             return false;
         };
-        let mut waits = REQUEST_RETRY_WAITS.into_iter();
-        let mut ordinal = 1;
+        let mut waits = REQUEST_RETRY_WAITS
+            .into_iter()
+            .skip(first.saturating_sub(1) as usize);
+        let mut ordinal = first;
         let reply = loop {
             if !attempt(ordinal).await {
                 return false;

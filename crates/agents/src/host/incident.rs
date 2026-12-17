@@ -143,6 +143,32 @@ pub struct Pending {
 
 pub type Write<'a, T> = BoxFuture<'a, Result<T, StoreError>>;
 
+/// What a begun run can be after a restart, as the writer found it.
+pub enum Recovery {
+    /// Nothing can resume it: it ends interrupted.
+    Interrupted,
+    /// The person's settings, route or saved search, or the deadline, no longer allow it.
+    Failed,
+    /// Its permission is unanswered past the deadline, or already expired.
+    Expired(Box<AskRow>),
+    /// The person declined before the restart.
+    Denied,
+    Resume(Box<Resumed>),
+}
+
+/// A begun run's frozen plan, with a snapshot rebuilt from current rows.
+pub struct Resumed {
+    pub snapshot: Snapshot,
+    /// The run's original time, which its permission keeps as asked_at.
+    pub at: Timestamp,
+    /// The window and permission key frozen at begin, when it searches.
+    pub plan: Option<(Window, String)>,
+    /// Its permission, in the state the store holds.
+    pub ask: Option<Box<AskRow>>,
+    /// Its one read was reserved before the restart.
+    pub reserved: bool,
+}
+
 /// Transactions compare the whole binding and the exact phase. Errors may
 /// mean a reply was lost after commit. Never release a claim for retry.
 pub trait IncidentStore: Send + Sync {
@@ -167,6 +193,26 @@ pub trait IncidentStore: Send + Sync {
     fn finish(&self, finish: Finish) -> Write<'_, ()>;
     /// Outstanding only, ascending exclusive session key, before generic recovery.
     fn pending(&self, after: Option<HostSessionId>, limit: usize) -> Write<'_, Vec<Pending>>;
+    /// After a restart, for a begun run: take it over for this writer and rebuild its
+    /// snapshot from the frozen plan with the current settings, route and source. A store
+    /// that can't lets every run end interrupted.
+    fn recover(&self, claim: Claim, run: RunRef) -> Write<'_, Recovery> {
+        let _ = (claim, run);
+        Box::pin(async { Ok(Recovery::Interrupted) })
+    }
+    /// After a restart: the dispatch of the read reserved before it, rebuilt with
+    /// Reservation::recover from the persisted grant and compared with it whole. Never
+    /// reserve or send here.
+    fn redeliver(&self, reservation: Reservation) -> Write<'_, Option<Dispatch>> {
+        let _ = reservation;
+        Box::pin(async { Ok(None) })
+    }
+    /// After a restart: waits until the run's source is published again, which its
+    /// bridge's next hello does, or until `until`. True once it is.
+    fn published(&self, claim: Claim, until: Timestamp) -> Write<'_, bool> {
+        let _ = (claim, until);
+        Box::pin(async { Ok(true) })
+    }
 }
 
 fn setup(workstream: WorkstreamId) -> SessionSetup {
@@ -399,6 +445,34 @@ impl Reservation {
         };
         let key = self.key().to_owned();
         let authorized = self.prepared.authorize(plan, decision).ok()?;
+        Some(Dispatch {
+            run: self.run,
+            ask: self.ask,
+            window: self.window,
+            key,
+            authorized,
+        })
+    }
+}
+
+impl Reservation {
+    /// Consume once inside the writer, after a restart, with the persisted grant: the
+    /// authorization the reservation made at `started_at`, rebuilt. The writer must
+    /// compare the result with that grant before returning it.
+    pub fn recover(
+        self,
+        snapshot: &Snapshot,
+        consent: Consent<'_>,
+        started_at: Timestamp,
+    ) -> Option<Dispatch> {
+        let plan = snapshot.plan(&self.run, self.window)?;
+        let decision = match consent {
+            Consent::Preallowed => None,
+            Consent::You { key, row } => Some(Decision { key, row }),
+            Consent::Rule => return None,
+        };
+        let key = self.key().to_owned();
+        let authorized = self.prepared.reauthorize(plan, decision, started_at).ok()?;
         Some(Dispatch {
             run: self.run,
             ask: self.ask,

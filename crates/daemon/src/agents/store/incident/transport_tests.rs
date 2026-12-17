@@ -2,6 +2,7 @@
 //! Successful reads close after the frozen receipt and confirmed zero charge.
 #![allow(clippy::unwrap_used, clippy::panic)]
 mod completion;
+mod restart;
 use super::{
     job,
     tests::{QUERY, evidence, owner, seed, t},
@@ -48,11 +49,15 @@ impl Call {
         assert!(self.reply.send((status, body)).is_ok());
     }
     fn complete(self) {
+        self.complete_at(t(25));
+    }
+
+    fn complete_at(self, at: armageddon_proto::Timestamp) {
         let id = self.call().request_id;
         self.answer(
             StatusCode::OK,
             json!({"status":"final","outcome":{
-            "request_id":id,"status":"completed","events":0,"at":t(25)}}),
+            "request_id":id,"status":"completed","events":0,"at":at}}),
         );
     }
 }
@@ -68,8 +73,28 @@ struct Fixture {
     server: tokio::task::JoinHandle<()>,
     calls: mpsc::Receiver<Call>,
     carried: mpsc::Receiver<armageddon_core::effects::Executed>,
+    /// The source's hello, for one that comes after the host has started.
+    source: armageddon_proto::Hello,
 }
 const WAIT: Duration = Duration::from_secs(5);
+
+/// How a fixture's daemon starts: its clock, a grant to alter as a restart reads it back,
+/// and whether its source has yet to say hello.
+struct Restart {
+    at: armageddon_proto::Timestamp,
+    tamper: Option<super::writer::Tamper>,
+    quiet: bool,
+}
+
+impl Restart {
+    fn at(at: armageddon_proto::Timestamp) -> Self {
+        Self {
+            at,
+            tamper: None,
+            quiet: false,
+        }
+    }
+}
 impl Fixture {
     async fn new(ask: bool, max: u32) -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -89,6 +114,18 @@ impl Fixture {
         claim: job::Claim,
         max: u32,
         capture: Option<mpsc::Sender<job::Finish>>,
+    ) -> Self {
+        Self::attach_at(dir, s, claim, max, capture, Restart::at(t(25))).await
+    }
+
+    /// The daemon and its wall both starting at `at`.
+    async fn attach_at(
+        dir: tempfile::TempDir,
+        s: Store,
+        claim: job::Claim,
+        max: u32,
+        capture: Option<mpsc::Sender<job::Finish>>,
+        Restart { at, tamper, quiet }: Restart,
     ) -> Self {
         let k = &claim.key;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -126,7 +163,7 @@ impl Fixture {
             .find(|r| r.bridge.as_str() == "slack")
             .unwrap();
         let (thread, store) = StoreThread::spawn(s, 12).unwrap();
-        let clock = Arc::new(ManualTimer::new(t(25).as_jiff()));
+        let clock = Arc::new(ManualTimer::new(at.as_jiff()));
         let changes = Arc::new(Changes::new());
         let supervisor = Arc::new(Supervisor::new(SupervisorConfig {
             daemon_url: url,
@@ -150,7 +187,9 @@ impl Fixture {
         );
         links.add(&k.bridge, true, true, t(10).as_jiff());
         links.set_token(&k.bridge, Some(Token::generate().unwrap()));
-        links.hello_accepted(&k.bridge, &hello, Default::default(), t(10).as_jiff());
+        if !quiet {
+            links.hello_accepted(&k.bridge, &hello, Default::default(), t(10).as_jiff());
+        }
         if claim.mapping_revision.is_some() {
             let mut local = slack.hello;
             local.base_url = hello.base_url.clone();
@@ -167,9 +206,10 @@ impl Fixture {
             timer: clock.clone(),
             access: Access::Scripted(links.clone()),
             carry: api.incident_carry.clone(),
+            tamper,
         }));
         let api = Arc::new(api);
-        let wall = Arc::new(ManualWall::new(t(25).as_jiff(), jiff::tz::TimeZone::UTC));
+        let wall = Arc::new(ManualWall::new(at.as_jiff(), jiff::tz::TimeZone::UTC));
         let governor = Governor::open(
             Limits::proposed(),
             Arc::new(CoreLedger::new(store)),
@@ -219,7 +259,18 @@ impl Fixture {
             server,
             calls,
             carried,
+            source: hello,
         }
+    }
+
+    /// The source bridge says hello, as after a restart.
+    fn hello(&self) {
+        self.links.hello_accepted(
+            &self.key.bridge,
+            &self.source,
+            Default::default(),
+            armageddon_core::clock::Clock::now(&*self.clock),
+        );
     }
     async fn start(&self) -> HostSessionId {
         timeout(WAIT, self.host.start_incident(self.key.clone()))
@@ -585,70 +636,6 @@ async fn lost_attempt_acknowledgement_does_not_advance_the_local_ordinal() {
         1
     );
     f.close().await;
-}
-
-#[tokio::test]
-async fn restart_interrupts_the_original_owner_and_never_redelivers() {
-    for phase in ["created", "attempted", "sent"] {
-        let mut f = Fixture::new(false, 1).await;
-        let held = (phase == "created").then(|| f.held());
-        let id = f.start().await;
-        let mut pending = None;
-        if held.is_some() {
-            f.stage("SELECT count(*) FROM incident_reads WHERE attempts=0")
-                .await;
-        } else {
-            let post = f.next().await;
-            if phase == "sent" {
-                post.answer(StatusCode::ACCEPTED, json!({"status":"accepted"}));
-                f.stage("SELECT count(*) FROM requests WHERE state='sent'")
-                    .await;
-            } else {
-                pending = Some(post);
-            }
-        }
-        let claim = f
-            .api
-            .incidents()
-            .unwrap()
-            .pending(None, 1)
-            .await
-            .unwrap()
-            .pop()
-            .unwrap()
-            .claim;
-        let copy = tempfile::tempdir().unwrap();
-        let db = copy.path().join("private.db");
-        // Snapshot the private DB before orderly shutdown interrupts the run.
-        rusqlite::Connection::open(f.dir.path().join("private.db"))
-            .unwrap()
-            .execute("VACUUM INTO ?1", [db.to_str().unwrap()])
-            .unwrap();
-        f.close().await;
-        drop((held, pending));
-        let mut store = Store::open(&db).unwrap();
-        store.enable_incident_intake();
-        let reopened = Fixture::attach(copy, store, claim, 1, None).await;
-        assert_eq!(reopened.start().await, id);
-        reopened.ended().await;
-        assert_eq!(
-            reopened.count("SELECT count(*) FROM incident_reads WHERE state='stale'"),
-            1
-        );
-        assert_eq!(
-            reopened.count("SELECT attempts FROM incident_reads"),
-            i64::from(phase != "created")
-        );
-        assert_eq!(reopened.count("SELECT count(*) FROM requests"), 1);
-        assert!(matches!(
-            reopened.api.session(id).await.unwrap().unwrap().state,
-            SessionState::Failed {
-                why: armageddon_proto::local_api::agents::Failure::Interrupted,
-                retry: false
-            }
-        ));
-        reopened.close().await;
-    }
 }
 
 #[tokio::test]

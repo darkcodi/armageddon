@@ -39,6 +39,7 @@ pub use agents::commitments::{
     MAX_COMMITMENT_BATCH, WorkQueued,
 };
 pub use agents::incident::session::finish::*;
+pub use agents::incident::session::request::resume::{IncidentResume, IncidentResumePlan};
 pub use agents::incident::session::request::{
     IncidentConsent, IncidentGrant, IncidentReceipt, IncidentResolution,
 };

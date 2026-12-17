@@ -10,6 +10,7 @@ use crate::{
     store::StoreHandle, timer::Timer,
 };
 use armageddon_agents::host::{AskSaved, HostSessionId, NewAsk, SessionRecord, StoreError};
+use armageddon_agents::mcp::RunRef;
 use armageddon_core::{
     store::{self, AgentsError, IncidentClaim, IncidentEnd, IncidentEvidence, Store},
     token::mask_all,
@@ -19,7 +20,7 @@ use armageddon_proto::{
     local_api::{
         agents::{
             Failure, SessionState,
-            asks::{Answer, AskBrief, PermissionChoice},
+            asks::{Answer, AskBrief, AskState, PermissionChoice},
         },
         ids::AskId,
     },
@@ -39,7 +40,13 @@ pub(in crate::agents::store) struct Writer {
     pub(super) timer: Arc<dyn Timer>,
     pub(super) access: Access,
     pub(super) carry: Option<Arc<dyn crate::executor::Carry>>,
+    /// Alters the persisted grant a restart rebuilds a dispatch from.
+    #[cfg(test)]
+    pub(super) tamper: Option<Tamper>,
 }
+
+#[cfg(test)]
+pub(super) type Tamper = fn(&mut armageddon_core::store::IncidentGrant);
 #[derive(Clone)]
 pub(super) enum Access {
     Live(Arc<Registry>),
@@ -166,6 +173,8 @@ impl Writer {
             timer,
             access: Access::Live(registry),
             carry: api.incident_carry.clone(),
+            #[cfg(test)]
+            tamper: None,
         }
     }
     fn write<T: Send + 'static>(
@@ -331,6 +340,102 @@ impl job::IncidentStore for Writer {
 
     fn reserve(&self, reservation: job::Reservation) -> job::Write<'_, Option<job::Dispatch>> {
         self.reserve_search(reservation)
+    }
+    fn recover(&self, claim: job::Claim, run: RunRef) -> job::Write<'_, job::Recovery> {
+        self.write(move |s, _, _, now| {
+            let c = receipt(s, &claim)?;
+            if !s.adopt_incident_writer()? {
+                return Ok(job::Recovery::Interrupted);
+            }
+            let Some(r) = s.incident_resume(&c.session, now)? else {
+                return Ok(job::Recovery::Interrupted);
+            };
+            if r.claim != c || r.run != run.0 {
+                return Err(invalid());
+            }
+            let ask = r.plan.as_ref().and_then(|p| p.ask.as_ref());
+            // The person's answer stands, whatever else changed.
+            match ask.map(|a| &a.state) {
+                Some(AskState::Answered {
+                    answer:
+                        Answer::Permission(
+                            PermissionChoice::Deny | PermissionChoice::DenyAndExplain { .. },
+                        ),
+                    ..
+                }) => return Ok(job::Recovery::Denied),
+                Some(AskState::Expired { .. }) => {
+                    return Ok(job::Recovery::Expired(Box::new(
+                        ask.cloned().ok_or_else(invalid)?,
+                    )));
+                }
+                _ => {}
+            }
+            if r.plan.as_ref().is_some_and(|p| now >= p.deadline) {
+                return Ok(match ask {
+                    Some(a) if a.needs_you => job::Recovery::Expired(Box::new(a.clone())),
+                    _ => job::Recovery::Failed,
+                });
+            }
+            // The source is published again only by its next hello, which the run waits
+            // for; the settings and route are checked again as it carries on and before
+            // any POST.
+            let Some(e) = r.evidence else {
+                return Ok(job::Recovery::Failed);
+            };
+            let (request, until) = match &r.plan {
+                Some(p) => (p.request.clone(), p.deadline),
+                // No search was planned: the snapshot carries none.
+                None => (
+                    armageddon_core::ids::request_id(now.as_jiff()).map_err(|_| invalid())?,
+                    deadline(now, claim.alert.at)?,
+                ),
+            };
+            let Some(snapshot) =
+                super::snapshot(&claim, &e, now, c.session.clone(), request, until)
+            else {
+                return Ok(job::Recovery::Failed);
+            };
+            let plan = r.plan;
+            Ok(job::Recovery::Resume(Box::new(job::Resumed {
+                snapshot,
+                at: r.as_of,
+                reserved: plan.as_ref().is_some_and(|p| p.reserved),
+                ask: plan.as_ref().and_then(|p| p.ask.clone()).map(Box::new),
+                plan: plan.map(|p| (p.window, p.key)),
+            })))
+        })
+    }
+    fn redeliver(&self, reservation: job::Reservation) -> job::Write<'_, Option<job::Dispatch>> {
+        self.redeliver_search(reservation)
+    }
+    fn published(&self, claim: job::Claim, until: Timestamp) -> job::Write<'_, bool> {
+        Box::pin(async move {
+            let mut publication = self.access.links().map(|l| l.review_publication());
+            loop {
+                if let Some(p) = publication.as_mut() {
+                    p.borrow_and_update();
+                }
+                let bridge = claim.key.bridge.clone();
+                let live = self
+                    .write(move |s, _, access, _| Ok((access.guard(s)?.published)(&bridge)))
+                    .await?;
+                if live {
+                    return Ok(true);
+                }
+                let Some(p) = publication.as_mut() else {
+                    return Ok(false);
+                };
+                if Timestamp::from(self.timer.now()) >= until {
+                    return Ok(false);
+                }
+                tokio::select! {
+                    changed = p.changed() => if changed.is_err() {
+                        return Ok(false);
+                    },
+                    () = self.timer.sleep_until(until.as_jiff()) => return Ok(false),
+                }
+            }
+        })
     }
     fn resolve<'a>(&'a self, dispatch: &'a job::Dispatch) -> job::Write<'a, bool> {
         Box::pin(self.resolve_search(dispatch))

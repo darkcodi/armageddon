@@ -1,6 +1,7 @@
 //! Private one-shot Investigator grant. The only path to POST takes the
 //! original dispatch through a fresh check after obtaining capacity.
 pub(in crate::store) mod receipt;
+pub(in crate::store) mod resume;
 use super::*;
 use crate::store::{NewRequest, requests, time::from_ns};
 use armageddon_proto::{

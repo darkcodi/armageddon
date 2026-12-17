@@ -31,6 +31,9 @@ mod state;
 pub mod wall;
 pub mod wrap;
 
+#[cfg(test)]
+mod left_tests;
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -194,6 +197,9 @@ struct Shared {
     state: Mutex<State>,
     ledger: Arc<dyn Ledger>,
     wall: Arc<dyn Wall>,
+    /// Zero-cost investigator runs a stopped daemon left open, by run id: each is taken back
+    /// by its incident ([`Governor::reclaim`]) or charged by [`Governor::charge_left_open`].
+    left_open: Mutex<BTreeMap<RunId, Reservation>>,
 }
 
 impl Shared {
@@ -237,7 +243,9 @@ impl std::fmt::Debug for Governor {
 impl Governor {
     /// A governor over what `ledger` already holds for today. A run it holds open, left by a
     /// daemon that stopped, is charged its most at the time it was reserved (0 with no
-    /// budget), marked estimated.
+    /// budget), marked estimated. A zero-cost investigator run is kept open instead, for its
+    /// incident to take back ([`reclaim`](Self::reclaim)) or for
+    /// [`charge_left_open`](Self::charge_left_open) to charge the same way.
     pub async fn open(
         limits: Limits,
         ledger: Arc<dyn Ledger>,
@@ -247,10 +255,19 @@ impl Governor {
         let today = day_of(now, &tz);
         let start = start_of(today, &tz).unwrap_or(now);
         let mut state = State::new(limits, today);
+        let mut left_open = BTreeMap::new();
         for e in ledger.since(start).await? {
             let r = &e.reservation;
             let charge = match e.charge {
                 Some(c) => c,
+                // An incident may resume its run after the restart: it costs nothing.
+                None if r.role == Role::Investigator
+                    && r.most == Some(0)
+                    && r.session.is_some() =>
+                {
+                    left_open.insert(r.id.clone(), r.clone());
+                    continue;
+                }
                 None => {
                     let c = Charge {
                         usd: r.most.unwrap_or(0),
@@ -276,6 +293,7 @@ impl Governor {
                 state: Mutex::new(state),
                 ledger,
                 wall,
+                left_open: Mutex::new(left_open),
             }),
         })
     }
@@ -303,56 +321,11 @@ impl Governor {
         session: Option<String>,
     ) -> Result<Permit, Refused> {
         let sh = &self.shared;
-        let (key, mut rx) = {
-            let mut s = sh.today();
-            if let Some(r) = s.never(role, most) {
-                return Err(r);
-            }
-            let key = s.next_key;
-            s.next_key += 1;
-            let (tx, rx) = oneshot::channel();
-            s.queues.entry(role).or_default().push_back(Waiter {
-                key,
-                most,
-                since: sh.wall.now(),
-                session: session.clone(),
-                tx: Some(tx),
-            });
-            s.dispatch();
-            (key, rx)
-        };
-        let mut guard = Pending {
-            shared: Arc::clone(sh),
-            role,
-            key,
-            most,
-            stage: Stage::Queued,
-        };
-        let admission = loop {
-            // Recomputed on every wake: a person who moved zones gets their new midnight.
-            let midnight = next_day(sh.wall.now(), &sh.wall.tz());
-            let turn = sh.wall.sleep_until(midnight);
-            tokio::select! {
-                a = &mut rx => break a,
-                () = turn => sh.today().dispatch(),
-            }
-        };
-        match admission {
-            Ok(Ok(())) => {}
-            Ok(Err(refused)) => {
-                guard.stage = Stage::Done;
-                return Err(refused);
-            }
-            // The sender is only dropped after sending.
-            Err(_) => {
-                guard.stage = Stage::Done;
-                return Err(Refused::Off);
-            }
-        }
+        let mut guard = queue(sh, role, most, session.clone()).await?;
         let id = RunId::random();
         {
             let mut s = sh.lock();
-            s.admitted.remove(&key);
+            s.admitted.remove(&guard.key);
             guard.stage = Stage::Reserving(id.clone());
         }
         let reservation = Reservation {
@@ -380,6 +353,200 @@ impl Governor {
         })
     }
 
+    /// Takes back a run a stopped daemon left open for `session`: only a zero-cost
+    /// investigator's, and only once. Nothing is written until it is admitted or settled.
+    pub(crate) fn reclaim(&self, run: &RunId, session: &str) -> Option<LeftOpen> {
+        let mut left = lock_left(&self.shared);
+        if left.get(run)?.session.as_deref() != Some(session) {
+            return None;
+        }
+        let reservation = left.remove(run)?;
+        Some(LeftOpen {
+            shared: Arc::clone(&self.shared),
+            reservation: Some(reservation),
+        })
+    }
+
+    /// Charges every run still left open the way [`open`](Self::open) charges any other:
+    /// its most (0), failed, estimated. Called once the incidents have taken theirs back.
+    pub(crate) async fn charge_left_open(&self) -> Result<(), LedgerError> {
+        let rest = std::mem::take(&mut *lock_left(&self.shared));
+        for (_, r) in rest {
+            LeftOpen {
+                shared: Arc::clone(&self.shared),
+                reservation: Some(r),
+            }
+            .abandon()
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+fn lock_left(sh: &Shared) -> MutexGuard<'_, BTreeMap<RunId, Reservation>> {
+    sh.left_open.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Waits for a slot for `role` with at most `most`. The guard holds the admission: its
+/// drop gives it back.
+async fn queue(
+    sh: &Arc<Shared>,
+    role: Role,
+    most: Option<Micros>,
+    session: Option<String>,
+) -> Result<Pending, Refused> {
+    let (key, mut rx) = {
+        let mut s = sh.today();
+        if let Some(r) = s.never(role, most) {
+            return Err(r);
+        }
+        let key = s.next_key;
+        s.next_key += 1;
+        let (tx, rx) = oneshot::channel();
+        s.queues.entry(role).or_default().push_back(Waiter {
+            key,
+            most,
+            since: sh.wall.now(),
+            session: session.clone(),
+            tx: Some(tx),
+        });
+        s.dispatch();
+        (key, rx)
+    };
+    let mut guard = Pending {
+        shared: Arc::clone(sh),
+        role,
+        key,
+        most,
+        stage: Stage::Queued,
+    };
+    let admission = loop {
+        // Recomputed on every wake: a person who moved zones gets their new midnight.
+        let midnight = next_day(sh.wall.now(), &sh.wall.tz());
+        let turn = sh.wall.sleep_until(midnight);
+        tokio::select! {
+            a = &mut rx => break a,
+            () = turn => sh.today().dispatch(),
+        }
+    };
+    match admission {
+        Ok(Ok(())) => Ok(guard),
+        Ok(Err(refused)) => {
+            guard.stage = Stage::Done;
+            Err(refused)
+        }
+        // The sender is only dropped after sending.
+        Err(_) => {
+            guard.stage = Stage::Done;
+            Err(Refused::Off)
+        }
+    }
+}
+
+/// A run a stopped daemon left open, taken back by its own incident. Admitted, it runs on
+/// as the same run; settled, it is charged nothing. Dropped, it is charged as
+/// [`Governor::open`] charges a run left open.
+pub struct LeftOpen {
+    shared: Arc<Shared>,
+    reservation: Option<Reservation>,
+}
+
+impl LeftOpen {
+    /// Waits for a slot like any run, then runs on under the same id. Refused, the run is
+    /// charged nothing.
+    pub(crate) async fn admit(mut self) -> Result<Permit, Refused> {
+        let Some(r) = self.reservation.clone() else {
+            return Err(Refused::Off);
+        };
+        let sh = Arc::clone(&self.shared);
+        let mut guard = match queue(&sh, r.role, r.most, r.session.clone()).await {
+            Ok(guard) => guard,
+            Err(refused) => {
+                let _ = self.settle(true).await;
+                return Err(refused);
+            }
+        };
+        {
+            let mut s = sh.lock();
+            s.admitted.remove(&guard.key);
+            guard.stage = Stage::Done;
+        }
+        self.reservation = None;
+        Ok(Permit {
+            shared: sh,
+            id: r.id,
+            role: r.role,
+            most: r.most,
+            state: PermitState::Open,
+        })
+    }
+
+    /// Ends the run without running it: charged nothing, as a run that ended now.
+    pub(crate) async fn settle(mut self, failed: bool) -> Result<(), LedgerError> {
+        let Some(r) = self.reservation.take() else {
+            return Ok(());
+        };
+        let charge = Charge {
+            usd: 0,
+            at: self.shared.wall.now(),
+            failed,
+            session_total: Some(0),
+            estimated: false,
+        };
+        self.shared.charged(r, charge).await
+    }
+
+    async fn abandon(mut self) -> Result<(), LedgerError> {
+        let Some(r) = self.reservation.take() else {
+            return Ok(());
+        };
+        let charge = left_charge(&r);
+        self.shared.charged(r, charge).await
+    }
+}
+
+/// What [`Governor::open`] charges a run a stopped daemon left open.
+fn left_charge(r: &Reservation) -> Charge {
+    Charge {
+        usd: r.most.unwrap_or(0),
+        at: r.at,
+        failed: true,
+        session_total: None,
+        estimated: true,
+    }
+}
+
+impl Drop for LeftOpen {
+    fn drop(&mut self) {
+        let Some(r) = self.reservation.take() else {
+            return;
+        };
+        let charge = left_charge(&r);
+        let sh = Arc::clone(&self.shared);
+        // With no runtime it stays open in the ledger: the next `open()` charges it.
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            h.spawn(async move {
+                let _ = sh.charged(r, charge).await;
+            });
+        }
+    }
+}
+
+impl Shared {
+    /// Charges a run that never held a slot here, counting it for the day it is charged in.
+    async fn charged(&self, r: Reservation, charge: Charge) -> Result<(), LedgerError> {
+        let written = self.ledger.charge(r.id.clone(), charge).await;
+        let (now, tz) = (self.wall.now(), self.wall.tz());
+        let mut s = self.lock();
+        s.roll(now, &tz);
+        if day_of(charge.at, &tz) >= day_of(now, &tz) {
+            s.spend(r.role, charge.usd, charge.failed);
+        }
+        written
+    }
+}
+
+impl Governor {
     /// Why `session` waits for a permit, while it does.
     pub fn waiting(&self, session: &str) -> Option<Waiting> {
         self.status()

@@ -17,6 +17,23 @@ impl IncidentStore for Capture {
     fn begin(&self, b: job::Begin) -> job::Write<'_, Option<job::Snapshot>> {
         self.writer.begin(b)
     }
+    fn recover(
+        &self,
+        claim: job::Claim,
+        run: armageddon_agents::mcp::RunRef,
+    ) -> job::Write<'_, job::Recovery> {
+        self.writer.recover(claim, run)
+    }
+    fn redeliver(&self, r: job::Reservation) -> job::Write<'_, Option<job::Dispatch>> {
+        self.writer.redeliver(r)
+    }
+    fn published(
+        &self,
+        claim: job::Claim,
+        until: armageddon_proto::Timestamp,
+    ) -> job::Write<'_, bool> {
+        self.writer.published(claim, until)
+    }
     fn pending(
         &self,
         after: Option<HostSessionId>,
@@ -518,6 +535,7 @@ async fn publication_and_invalidation_rearm_the_executor_and_refresh_the_same_wo
             timer: f.clock.clone(),
             access: Access::Scripted(f.links.clone()),
             carry: Some(executor.clone()),
+            tamper: None,
         };
         changes.take();
         changes.take_touched();
@@ -620,6 +638,7 @@ async fn retire_by_settings(remove: bool) {
         timer: f.clock.clone(),
         access: Access::Scripted(f.links.clone()),
         carry: Some(executor.clone()),
+        tamper: None,
     };
     writer.finish(finish).await.unwrap();
     // The pending card's only wake is its incident's expiry.
@@ -667,6 +686,9 @@ async fn retire_by_settings(remove: bool) {
     timeout(WAIT, executor.armed_when(|at| at != Some(expiry)))
         .await
         .unwrap();
+    // The wake arms at once; the executor's pass then retires the card.
+    f.stage("SELECT count(*) FROM proposals WHERE state_name='stale'")
+        .await;
     assert_eq!(f.clock.now(), now);
     assert_eq!(
         f.count("SELECT count(*) FROM proposals WHERE state_name='stale'"),

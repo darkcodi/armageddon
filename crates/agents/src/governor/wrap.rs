@@ -156,6 +156,25 @@ pub struct IncidentTicket(pub(crate) SessionId);
 
 pub struct IncidentSlot(Permit);
 
+/// An incident's own run, left open by a daemon that stopped and taken back after the
+/// restart. Only the incident worker holds one: admitted it is the same run's slot, settled
+/// it is charged nothing, dropped it is charged as a run left open.
+pub struct IncidentReclaim(super::LeftOpen);
+
+impl IncidentReclaim {
+    pub(crate) async fn admit(self) -> Result<IncidentSlot, RuntimeError> {
+        self.0
+            .admit()
+            .await
+            .map(IncidentSlot)
+            .map_err(RuntimeError::Refused)
+    }
+
+    pub(crate) async fn settle(self, failed: bool) -> Result<(), super::LedgerError> {
+        self.0.settle(failed).await
+    }
+}
+
 impl IncidentSlot {
     pub(crate) fn run(&self) -> &RunId {
         self.0.id()
@@ -173,6 +192,16 @@ pub trait Admit: Send + Sync {
         _: IncidentTicket,
     ) -> BoxFuture<'_, Result<IncidentSlot, RuntimeError>> {
         Box::pin(async { Err(RuntimeError::Gone) })
+    }
+
+    /// The incident's run `run`, if the governor kept it open across the restart.
+    fn reclaim_incident(&self, _: &IncidentTicket, _run: &RunId) -> Option<IncidentReclaim> {
+        None
+    }
+
+    /// Charges every run kept open that no incident took back. Called once, after them.
+    fn charge_left_open(&self) -> BoxFuture<'_, Result<(), RuntimeError>> {
+        Box::pin(async { Ok(()) })
     }
 
     /// Build an interactive launch from this runtime's own program and
@@ -378,6 +407,21 @@ impl<R: AgentRuntime + 'static> Admit for GovernedRuntime<R> {
                 .await
                 .map(IncidentSlot)
                 .map_err(RuntimeError::Refused)
+        })
+    }
+
+    fn reclaim_incident(&self, ticket: &IncidentTicket, run: &RunId) -> Option<IncidentReclaim> {
+        self.governor
+            .reclaim(run, ticket.0.as_str())
+            .map(IncidentReclaim)
+    }
+
+    fn charge_left_open(&self) -> BoxFuture<'_, Result<(), RuntimeError>> {
+        Box::pin(async move {
+            self.governor
+                .charge_left_open()
+                .await
+                .map_err(|e| RuntimeError::Refused(super::Refused::Ledger(e.0)))
         })
     }
 

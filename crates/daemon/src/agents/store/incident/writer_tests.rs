@@ -53,6 +53,7 @@ impl Fixture {
             changes: api.changes.clone(),
             timer: clock.clone(),
             carry: None,
+            tamper: None,
             access: super::writer::Access::Fixture(
                 Arc::new(move |id| id.as_str() == "splunk" || live.load(Ordering::SeqCst)),
                 |text| text.contains("fixture-private"),

@@ -113,6 +113,42 @@ impl Writer {
         })
     }
 
+    /// After a restart: the dispatch of the read reserved before it, rebuilt from its
+    /// persisted grant at its original start and compared with that grant whole.
+    pub(super) fn redeliver_search(
+        &self,
+        r: job::Reservation,
+    ) -> job::Write<'_, Option<job::Dispatch>> {
+        #[cfg(test)]
+        let tamper = self.tamper;
+        self.write(move |s, _, access, now| {
+            let run = r.run().clone();
+            let c = receipt(s, &run.claim)?;
+            let guard = access.guard(s)?;
+            let key = r.key().to_owned();
+            let ask = r.ask().cloned();
+            s.incident_reserved(&c, &run.id.0, ask.as_ref(), &key, now, |g| {
+                #[cfg(test)]
+                let mut g = g;
+                #[cfg(test)]
+                if let Some(f) = tamper {
+                    f(&mut g);
+                }
+                let g = &g;
+                let snapshot = view(&guard, &run.claim, g)?;
+                let consent = match &g.consent {
+                    IncidentConsent::Preallowed => job::Consent::Preallowed,
+                    IncidentConsent::You(row) => job::Consent::You { key: &g.key, row },
+                };
+                let d = r.recover(&snapshot, consent, g.started_at)?;
+                (d.authorized().source() == &run.claim.source
+                    && Binding::of(&d).matches(g)
+                    && d.current(&snapshot))
+                .then_some(d)
+            })
+        })
+    }
+
     async fn attempt(&self, d: &job::Dispatch, b: Arc<Binding>, ordinal: u32) -> bool {
         let result = self
             .write(move |s, _, access, now| {
@@ -143,9 +179,20 @@ impl Writer {
         let mut guards = self.changes.read_guards();
         let mut publication = links.review_publication();
         let binding = Arc::new(Binding::of(d));
-        let delivery = search.deliver(|n| self.attempt(d, binding.clone(), n));
+        // A read reserved before a restart carries on after the attempts it made. One the
+        // bridge took, or with none left, is never posted again: only its push can settle it.
+        let b = binding.clone();
+        let made = self
+            .write(move |s, _, _, _| {
+                Ok(s.incident_delivery(&b.run.claim.candidate.session, &b.call.request_id)?)
+            })
+            .await?;
+        let (first, mut sent) = match made {
+            Some((n, false)) if n < 4 => (n + 1, None),
+            _ => (5, Some(true)),
+        };
+        let delivery = search.deliver(first, |n| self.attempt(d, binding.clone(), n));
         tokio::pin!(delivery);
-        let mut sent = None;
         loop {
             let b = binding.clone();
             let state = self

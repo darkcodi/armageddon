@@ -94,6 +94,15 @@ impl<'a> Plan<'a> {
     /// bridge. No broad rule or remembered choice can answer this prompt.
     pub fn prepare(self, ask: Option<AskId>) -> Result<Prepared, Error> {
         let at = self.series.spec.trigger.as_of();
+        self.prepare_at(ask, at)
+    }
+
+    /// After a restart: the same preparation as at `at`, the run's original time, which a
+    /// permission asked then keeps as its asked_at. Never later than this snapshot.
+    pub fn prepare_at(self, ask: Option<AskId>, at: Timestamp) -> Result<Prepared, Error> {
+        if at > self.series.spec.trigger.as_of() {
+            return Err(Error::Unavailable);
+        }
         if at >= self.deadline {
             return Err(Error::Expired);
         }
@@ -284,9 +293,33 @@ impl Prepared {
         current: Plan<'_>,
         decision: Option<Decision<'_>>,
     ) -> Result<Authorized, Error> {
+        let now = current.series.spec.trigger.as_of();
+        self.authorize_at(current, decision, now)
+    }
+
+    /// After a restart, inside the writer only: the authorization the persisted reservation
+    /// made at `started_at`, rebuilt against a fresh snapshot. The writer must compare the
+    /// result with that reservation before using it.
+    pub fn reauthorize(
+        self,
+        current: Plan<'_>,
+        decision: Option<Decision<'_>>,
+        started_at: Timestamp,
+    ) -> Result<Authorized, Error> {
+        if started_at > current.series.spec.trigger.as_of() {
+            return Err(Error::Unavailable);
+        }
+        self.authorize_at(current, decision, started_at)
+    }
+
+    fn authorize_at(
+        self,
+        current: Plan<'_>,
+        decision: Option<Decision<'_>>,
+        now: Timestamp,
+    ) -> Result<Authorized, Error> {
         let facts = current.facts()?;
         let spec = current.series.spec;
-        let now = spec.trigger.as_of();
         if facts.key != self.key || facts.what != self.what || now < self.at {
             return Err(Error::Unavailable);
         }

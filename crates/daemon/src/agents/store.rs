@@ -7,6 +7,7 @@
 //! while the session needs you. The store's thread runs one job at a time, so nothing comes
 //! between the check and the write.
 
+use armageddon_agents::host::store::Current;
 use armageddon_agents::host::{
     AskChanges, AskSaved, EventWorkstream, HostSessionId, HostStore, IntakeStore, Interrupted,
     NewAsk, RunOutcome, SessionRecord, StoreError, StoredEvent, ThreadKey, TriageWrite,
@@ -454,6 +455,27 @@ impl IntakeStore for CoreStore {
                     )
                 })
                 .collect())
+        })
+    }
+
+    fn current(&self, seqs: Vec<i64>) -> BoxFuture<'_, Result<Vec<Current>, StoreError>> {
+        Box::pin(async move {
+            self.read(move |s| {
+                let mut found = Vec::new();
+                for seq in seqs {
+                    if let Some(e) = s.events_after(seq.saturating_sub(1), 1)?.first()
+                        && e.seq == seq
+                    {
+                        found.push(Current {
+                            seq,
+                            answered: e.answered,
+                            history: e.history,
+                        });
+                    }
+                }
+                Ok(found)
+            })
+            .await
         })
     }
 

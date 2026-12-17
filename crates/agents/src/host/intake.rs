@@ -29,7 +29,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use armageddon_proto::ids::EventId;
+use crate::triage::{EventKey, Skip};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -155,10 +155,12 @@ fn fresh() -> Result<Nonce, Stop> {
 struct Read {
     /// The last seq read.
     through: i64,
+    /// All change marks, including skips and edits, bound the batch.
+    marks: usize,
     /// Every seq read into the collector, an event edited before its burst included.
     seqs: Vec<i64>,
     /// Each waiting event's latest seq and what the store said of it.
-    stored: HashMap<EventId, (i64, StoredEvent)>,
+    stored: HashMap<EventKey, (i64, StoredEvent)>,
     /// What the rules skipped, for the record.
     skipped: Vec<RecordEvent>,
 }
@@ -213,10 +215,10 @@ impl Task {
         // no wakeup. Read through that backlog before relying on new notifications.
         let mut catching_up = true;
         loop {
-            while collector.len() < MAX_EVENTS
+            while read.marks < MAX_EVENTS
                 && (*self.newest.borrow_and_update() > read.through || catching_up)
             {
-                let room = MAX_EVENTS - collector.len();
+                let room = MAX_EVENTS - read.marks;
                 let batch = store.events_after(read.through, room).await?;
                 if batch.is_empty() {
                     catching_up = false;
@@ -224,28 +226,39 @@ impl Task {
                 }
                 for (seq, stored) in batch {
                     read.through = seq;
+                    read.marks += 1;
                     let te = TriageEvent {
+                        bridge: Some(stored.bridge.clone()),
                         event: stored.event.clone(),
                         workstream: stored.workstream.as_ref().map(|w| w.title.clone()),
                         answered: stored.answered,
                         history: stored.history,
                     };
                     if let Ruled::Skip(s) = rule(&te) {
+                        collector.remove(&te);
+                        read.stored.remove(&te.key());
                         read.skipped.push(RecordEvent {
-                            id: te.event.id.clone(),
+                            id: te.key(),
                             ruled: Ruled::Skip(s),
                         });
                         continue;
                     }
                     read.seqs.push(seq);
-                    read.stored.insert(te.event.id.clone(), (seq, stored));
+                    read.stored.insert(te.key(), (seq, stored));
                     if let Some(burst) = collector.push(te, now()) {
                         cursor = self.burst(burst, &mut read, cursor).await?;
                     }
                 }
+                if !collector.is_empty()
+                    && (read.marks == MAX_EVENTS
+                        || collector.next_deadline().is_some_and(|d| d <= now()))
+                {
+                    cursor = self.burst(collector.take(), &mut read, cursor).await?;
+                }
                 if collector.is_empty() && read.through > cursor {
                     // The rules settled the whole batch: recorded now, never read again.
-                    cursor = self.record(Vec::new(), &mut read, cursor, None).await?;
+                    let marks = std::mem::take(&mut read.seqs);
+                    cursor = self.record(marks, &mut read, cursor, None).await?;
                 }
             }
             let due = collector.next_deadline().map(Instant::from_std);
@@ -268,11 +281,30 @@ impl Task {
     /// to the last seq read.
     async fn burst(
         &mut self,
-        burst: Vec<TriageEvent>,
+        mut burst: Vec<TriageEvent>,
         read: &mut Read,
         cursor: i64,
     ) -> Result<i64, Stop> {
         let at = self.parts.wall.now().into();
+        let revisions = read.stored.values().map(|(seq, _)| *seq).collect();
+        let current = self.parts.store.current(revisions).await?;
+        burst.retain_mut(|event| {
+            let key = event.key();
+            let Some((seq, _)) = read.stored.get(&key) else {
+                return false;
+            };
+            if let Some(facts) = current.iter().find(|f| f.seq == *seq) {
+                event.answered = facts.answered;
+                event.history = facts.history;
+                true
+            } else {
+                read.skipped.push(RecordEvent {
+                    id: key,
+                    ruled: Ruled::Skip(Skip::Superseded),
+                });
+                false
+            }
+        });
         let triaged = triage(self.parts.inference.as_ref(), &self.parts.triage, burst, at).await;
         let asking: Vec<Asking> = triaged
             .verdicts
@@ -286,7 +318,30 @@ impl Task {
                 })
             })
             .collect();
-        for group in reply::group(asking) {
+        for mut group in reply::group(asking) {
+            // A long model call may span another push. A later revision
+            // gets its own turn at its new seq, never the obsolete turn.
+            let seq_of = |e: &armageddon_proto::Event| {
+                read.stored
+                    .get(&EventKey::Stored {
+                        bridge: group.bridge.clone(),
+                        id: e.id.clone(),
+                    })
+                    .map(|(s, _)| *s)
+            };
+            let seqs = group.asking.iter().filter_map(seq_of).collect();
+            let current = self.parts.store.current(seqs).await?;
+            group.asking.retain(|e| {
+                seq_of(e).is_some_and(|n| {
+                    current
+                        .iter()
+                        .any(|f| f.seq == n && !f.answered && !f.history)
+                })
+            });
+            let Some(answer) = group.asking.last().cloned() else {
+                continue;
+            };
+            group.answer = answer;
             self.draft(group, read).await?;
         }
         let seqs = std::mem::take(&mut read.seqs);
@@ -325,13 +380,21 @@ impl Task {
         if self.failing.take().is_some() {
             tracing::info!("the intake records its triage again");
         }
+        read.marks = 0;
         read.stored.clear();
         Ok(read.through)
     }
 
     /// A thread's asks: to its drafter, or to a new one.
     async fn draft(&mut self, group: ReplyGroup, read: &Read) -> Result<(), Stop> {
-        let seq_of = |e: &armageddon_proto::Event| read.stored.get(&e.id).map(|(s, _)| *s);
+        let seq_of = |e: &armageddon_proto::Event| {
+            read.stored
+                .get(&EventKey::Stored {
+                    bridge: group.bridge.clone(),
+                    id: e.id.clone(),
+                })
+                .map(|(s, _)| *s)
+        };
         let Some(through) = group.asking.iter().filter_map(seq_of).max() else {
             return Ok(());
         };
@@ -365,7 +428,10 @@ impl Task {
     ) -> Result<(), Stop> {
         let workstream = read
             .stored
-            .get(&group.answer.id)
+            .get(&EventKey::Stored {
+                bridge: group.bridge.clone(),
+                id: group.answer.id.clone(),
+            })
             .and_then(|(_, s)| s.workstream.clone());
         let events = self
             .parts
@@ -416,9 +482,14 @@ impl Task {
             return Err(Stop::Failed(format!("its drafter {current} isn't stored")));
         };
         let given = rec.given_through.unwrap_or(i64::MIN);
-        group
-            .asking
-            .retain(|e| read.stored.get(&e.id).is_some_and(|(s, _)| *s > given));
+        group.asking.retain(|e| {
+            read.stored
+                .get(&EventKey::Stored {
+                    bridge: group.bridge.clone(),
+                    id: e.id.clone(),
+                })
+                .is_some_and(|(s, _)| *s > given)
+        });
         let Some(answer) = group.asking.last().cloned() else {
             // Given already: a re-triage after a restart gives nothing again.
             return Ok(Given::Given);
@@ -436,7 +507,10 @@ impl Task {
         };
         let title = read
             .stored
-            .get(&group.answer.id)
+            .get(&EventKey::Stored {
+                bridge: group.bridge.clone(),
+                id: group.answer.id.clone(),
+            })
             .and_then(|(_, s)| s.workstream.as_ref().map(|w| w.title.clone()));
         let now = self.parts.wall.now().into();
         let Ok(text) = ReplyRun::more(&group, &events, &me, title.as_deref(), now, nonce) else {

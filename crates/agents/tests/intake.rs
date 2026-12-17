@@ -684,3 +684,158 @@ async fn new_events_a_drafter_waiting_for_you_cant_hold_leave_the_intake_going()
     assert_eq!(after.queued_turn, before.queued_turn);
     gb.open();
 }
+
+#[tokio::test(start_paused = true)]
+async fn two_bridges_may_share_an_id_and_replay_keeps_both() {
+    let (ga, gb) = (Gate::new(), Gate::new());
+    let x = world(
+        MemoryStore::default(),
+        vec![drafter(&ga), drafter(&gb)],
+        vec![asks(2), asks(1)],
+    )
+    .await;
+    let mut b = ask(10, THREAD_A);
+    b.bridge = "second".try_into().unwrap();
+    b.event.text = Some("Another question?".try_into().unwrap());
+    x.add(ask(10, THREAD_A));
+    x.add(b);
+    x.until("both recorded", |x| x.store.cursor() == Some(2))
+        .await;
+    assert_eq!(
+        x.drafters().len(),
+        2,
+        "same id on two bridges lost a drafter"
+    );
+    assert_eq!(x.inference.requests().len(), 1);
+    let record: armageddon_agents::triage::TriageRecord =
+        serde_json::from_str(&x.store.triages()[0].record).unwrap();
+    let refs = &record.calls[0].refs;
+    assert_ne!(refs[0].event, refs[1].event);
+    assert_eq!(refs[0].event.id(), refs[1].event.id());
+    let fake = FakeInference::new([FakeInference::value(asks(1))]);
+    let replay =
+        armageddon_agents::triage::replay(&record, &fake, &TriageConfig::new("/unused".into()))
+            .await;
+    assert_eq!(replay.differences.len(), 1);
+    assert_eq!(replay.differences[0].event, refs[1].event);
+    for d in x.drafters() {
+        let second = d.setup.thread.unwrap().bridge.as_str() == "second";
+        assert_eq!(d.setup.first.text.contains("Another question?"), second);
+        assert_eq!(d.given_through, Some(if second { 2 } else { 1 }));
+    }
+    ga.open();
+    gb.open();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tombstone_replaces_the_question_before_flush() {
+    let g = Gate::new();
+    let x = world(MemoryStore::default(), vec![drafter(&g)], vec![asks(1)]).await;
+    x.add(ask(10, THREAD_A));
+    x.until("read but not yet triaged", |x| {
+        x.store.reads().iter().any(|(_, v)| v.contains(&1))
+    })
+    .await;
+    let mut gone = ask(10, THREAD_A);
+    gone.event.deleted = true;
+    gone.event.text = None;
+    x.add(gone);
+    x.until("deletion recorded", |x| x.store.cursor() == Some(2))
+        .await;
+    assert!(
+        x.inference.requests().is_empty(),
+        "sent a deleted question to triage"
+    );
+    assert_eq!(x.drafters().len(), 0);
+    g.open();
+}
+
+fn mine(n: u32) -> StoredEvent {
+    let mut e = ask(n, THREAD_A);
+    e.event.actor.as_mut().unwrap().is_me = true;
+    e
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_edit_to_mine_or_an_answer_on_its_bridge_prevents_drafting() {
+    for n in [10, 11] {
+        let x = world(MemoryStore::default(), vec![], vec![asks(1)]).await;
+        x.add(ask(10, THREAD_A));
+        x.until("pending", |x| {
+            x.store.reads().iter().any(|(_, s)| s.contains(&1))
+        })
+        .await;
+        x.add(mine(n));
+        x.until("settled", |x| x.store.cursor() == Some(2)).await;
+        assert!(x.inference.requests().is_empty());
+        assert!(x.drafters().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn skips_and_edits_bound_the_batch_and_a_reply_on_another_bridge_does_not_settle_it() {
+    let g = Gate::new();
+    let x = world(MemoryStore::default(), vec![drafter(&g)], vec![asks(1)]).await;
+    x.add(ask(10, THREAD_A));
+    for _ in 0..60 {
+        let mut own = mine(11);
+        own.bridge = "second".parse().unwrap();
+        x.add(own);
+    }
+    x.until("all marks recorded", |x| x.store.cursor() == Some(61))
+        .await;
+    let writes = x.store.triages();
+    assert_eq!(writes[0].through, 25);
+    assert_eq!(writes.len(), 3);
+    assert_eq!(x.drafters().len(), 1);
+    assert_eq!(x.inference.requests().len(), 1);
+    g.open();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_superseded_seq_past_the_batch_limit_is_only_triaged_at_its_new_seq() {
+    let g = Gate::new();
+    let x = world(MemoryStore::default(), vec![drafter(&g)], vec![asks(1)]).await;
+    x.add(ask(10, THREAD_A));
+    for _ in 0..24 {
+        let mut old = ask(11, THREAD_B);
+        old.history = true;
+        x.add(old);
+    }
+    let mut edited = ask(10, THREAD_A);
+    edited.event.text = Some("Newer words?".try_into().unwrap());
+    x.add(edited);
+    x.until("all recorded", |x| x.store.cursor() == Some(26))
+        .await;
+    let calls = x.inference.requests();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].0.prompt.contains("Newer words?"));
+    assert!(!calls[0].0.prompt.contains("question 10?"));
+    assert_eq!(x.drafters()[0].given_through, Some(26));
+    g.open();
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_after_a_refused_record_keeps_the_two_bridges_distinct() {
+    let store = MemoryStore::default();
+    store.refuse_records_times(1);
+    let (a, b) = (Gate::new(), Gate::new());
+    let x = world(
+        store,
+        vec![drafter(&a), drafter(&b)],
+        vec![asks(2), asks(2)],
+    )
+    .await;
+    let mut other = ask(10, THREAD_A);
+    other.bridge = "second".parse().unwrap();
+    x.add(ask(10, THREAD_A));
+    x.add(other);
+    x.until("one record after retry", |x| x.store.cursor() == Some(2))
+        .await;
+    assert_eq!(x.store.triages().len(), 1);
+    assert_eq!(x.inference.requests().len(), 2);
+    assert_eq!(x.drafters().len(), 2);
+    assert_eq!(x.sent().len(), 2);
+    a.open();
+    b.open();
+}

@@ -490,7 +490,7 @@ async fn sixty_events_go_in_three_calls_in_order() {
     let events: Vec<_> = (1..=60)
         .map(|i| te(i, "message.channel", json!({})))
         .collect();
-    let ids: Vec<_> = events.iter().map(|t| t.event.id.clone()).collect();
+    let ids: Vec<_> = events.iter().map(TriageEvent::key).collect();
     let t = run(&fake, events).await;
     let sent = fake.requests();
     let sizes: Vec<usize> = sent.iter().map(|(r, _)| data_of(r).events.len()).collect();

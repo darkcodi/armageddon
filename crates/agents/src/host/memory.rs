@@ -9,6 +9,7 @@ mod watched;
 pub use asks::{RuleRow, RunRow};
 pub use watched::{Base, Watched};
 
+use super::store::Current;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -570,6 +571,36 @@ impl IntakeStore for MemoryStore {
         g.reads
             .push((cursor, got.iter().map(|(s, _)| *s).collect()));
         Box::pin(async move { Ok(got) })
+    }
+
+    fn current(&self, seqs: Vec<i64>) -> BoxFuture<'_, Result<Vec<Current>, StoreError>> {
+        let g = self.lock();
+        let current = seqs
+            .into_iter()
+            .filter_map(|seq| {
+                let e = g.events.get(&seq)?;
+                if g.events
+                    .range(seq + 1..)
+                    .any(|(_, n)| n.bridge == e.bridge && n.event.id == e.event.id)
+                {
+                    return None;
+                }
+                let answered = e.answered
+                    || g.events.values().any(|n| {
+                        n.bridge == e.bridge
+                            && n.event.subject == e.event.subject
+                            && n.event.occurred_at > e.event.occurred_at
+                            && !n.event.deleted
+                            && n.event.actor.as_ref().is_some_and(|a| a.is_me)
+                    });
+                Some(Current {
+                    seq,
+                    answered,
+                    history: e.history,
+                })
+            })
+            .collect();
+        Box::pin(async move { Ok(current) })
     }
 
     fn record_triage(&self, write: TriageWrite) -> BoxFuture<'_, Result<(), StoreError>> {

@@ -49,7 +49,11 @@ impl Collector {
     /// Adds an event; the burst, if this one fills it. An event already waiting (an edit
     /// before triage) is replaced where it stands.
     pub fn push(&mut self, ev: TriageEvent, now: Instant) -> Option<Vec<TriageEvent>> {
-        match self.pending.iter_mut().find(|p| p.event.id == ev.event.id) {
+        match self
+            .pending
+            .iter_mut()
+            .find(|p| p.bridge == ev.bridge && p.event.id == ev.event.id)
+        {
             Some(p) => *p = ev,
             None => self.pending.push(ev),
         }
@@ -79,7 +83,17 @@ impl Collector {
         self.pending.is_empty()
     }
 
-    fn take(&mut self) -> Vec<TriageEvent> {
+    /// A skipped edit supersedes a pending revision of this event too.
+    pub(crate) fn remove(&mut self, ev: &TriageEvent) {
+        self.pending
+            .retain(|p| p.bridge != ev.bridge || p.event.id != ev.event.id);
+        if self.pending.is_empty() {
+            self.first = None;
+            self.last = None;
+        }
+    }
+
+    pub(crate) fn take(&mut self) -> Vec<TriageEvent> {
         self.first = None;
         self.last = None;
         std::mem::take(&mut self.pending)

@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use armageddon_proto::{Event, EventId, Timestamp};
+use armageddon_proto::{BridgeId, Event, EventId, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -36,9 +36,27 @@ pub use rules::{Ruled, rule};
 use schema::{ModelKind, TriageAnswer, WHY_NOW_MAX};
 use view::{TriageData, view};
 
+/// SPEC §6: an event id is unique within one bridge. Standalone
+/// triage fixtures and earlier replay records have no bridge.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum EventKey {
+    Stored { bridge: BridgeId, id: EventId },
+    Standalone(EventId),
+}
+
+impl EventKey {
+    pub fn id(&self) -> &EventId {
+        match self {
+            Self::Stored { id, .. } | Self::Standalone(id) => id,
+        }
+    }
+}
+
 /// An event to triage, with what the daemon knows of it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TriageEvent {
+    pub bridge: Option<BridgeId>,
     pub event: Event,
     /// The title of the workstream it was matched to.
     pub workstream: Option<String>,
@@ -50,9 +68,21 @@ pub struct TriageEvent {
 }
 
 impl TriageEvent {
+    pub fn key(&self) -> EventKey {
+        let id = self.event.id.clone();
+        match &self.bridge {
+            Some(bridge) => EventKey::Stored {
+                bridge: bridge.clone(),
+                id,
+            },
+            None => EventKey::Standalone(id),
+        }
+    }
+
     pub fn new(event: Event) -> Self {
         Self {
             event,
+            bridge: None,
             workstream: None,
             answered: false,
             history: false,
@@ -156,6 +186,8 @@ pub enum Floor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Skip {
+    /// A later revision will be read with its own sequence.
+    Superseded,
     /// Deleted at the source (SPEC §10.3).
     Tombstone,
     /// Your own (SPEC §10.1): it closes loops.
@@ -264,8 +296,8 @@ impl TriageConfig {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Triaged {
     /// In the burst's order.
-    pub verdicts: Vec<(EventId, Verdict)>,
-    pub skipped: Vec<(EventId, Skip)>,
+    pub verdicts: Vec<(EventKey, Verdict)>,
+    pub skipped: Vec<(EventKey, Skip)>,
     pub record: TriageRecord,
 }
 
@@ -279,14 +311,14 @@ pub struct TriageRecord {
     pub events: Vec<RecordEvent>,
     /// Events too large for a call.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub too_large: Vec<EventId>,
+    pub too_large: Vec<EventKey>,
     pub calls: Vec<CallRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecordEvent {
-    pub id: EventId,
+    pub id: EventKey,
     pub ruled: Ruled,
 }
 
@@ -324,7 +356,7 @@ pub struct CallRecord {
 pub struct CallRef {
     #[serde(rename = "ref")]
     pub r#ref: String,
-    pub event: EventId,
+    pub event: EventKey,
 }
 
 /// What was done to a model's answer.
@@ -347,7 +379,7 @@ pub async fn triage(
     at: Timestamp,
 ) -> Triaged {
     let events = dedup(events);
-    let mut verdicts: HashMap<EventId, Verdict> = HashMap::new();
+    let mut verdicts: HashMap<EventKey, Verdict> = HashMap::new();
     let mut skipped = Vec::new();
     let mut record = TriageRecord {
         at,
@@ -359,14 +391,14 @@ pub async fn triage(
     for te in &events {
         let ruled = rule(te);
         match &ruled {
-            Ruled::Skip(s) => skipped.push((te.event.id.clone(), *s)),
+            Ruled::Skip(s) => skipped.push((te.key(), *s)),
             Ruled::Decided(v) => {
-                verdicts.insert(te.event.id.clone(), v.clone());
+                verdicts.insert(te.key(), v.clone());
             }
             Ruled::Ask(floor) => asked.push((te, *floor)),
         }
         record.events.push(RecordEvent {
-            id: te.event.id.clone(),
+            id: te.key(),
             ruled,
         });
     }
@@ -383,8 +415,8 @@ pub async fn triage(
     let verdicts = events
         .iter()
         .filter_map(|te| {
-            let id = &te.event.id;
-            verdicts.remove(id).map(|v| (id.clone(), v))
+            let id = te.key();
+            verdicts.remove(&id).map(|v| (id, v))
         })
         .collect();
     Triaged {
@@ -398,7 +430,10 @@ pub async fn triage(
 fn dedup(events: Vec<TriageEvent>) -> Vec<TriageEvent> {
     let mut out: Vec<TriageEvent> = Vec::with_capacity(events.len());
     for te in events {
-        match out.iter_mut().find(|o| o.event.id == te.event.id) {
+        match out
+            .iter_mut()
+            .find(|o| o.bridge == te.bridge && o.event.id == te.event.id)
+        {
             Some(o) => *o = te,
             None => out.push(te),
         }
@@ -422,7 +457,10 @@ fn item_bytes(item: &view::TriageItem) -> usize {
 
 /// The asked events in calls of at most `max_events` and `max_bytes` of data, in the
 /// burst's order; and those too large for any call.
-fn split(asked: &[(&TriageEvent, Option<Floor>)], cfg: &TriageConfig) -> (Vec<Part>, Vec<EventId>) {
+fn split(
+    asked: &[(&TriageEvent, Option<Floor>)],
+    cfg: &TriageConfig,
+) -> (Vec<Part>, Vec<EventKey>) {
     let max_events = cfg.max_events.max(1);
     let mut parts: Vec<Part> = Vec::new();
     let mut too_large = Vec::new();
@@ -447,7 +485,7 @@ fn split(asked: &[(&TriageEvent, Option<Floor>)], cfg: &TriageConfig) -> (Vec<Pa
         let item = view(te, "e1");
         let n = item_bytes(&item);
         if WRAPPER_BYTES.saturating_add(n) > cfg.max_bytes {
-            too_large.push(te.event.id.clone());
+            too_large.push(te.key());
             continue;
         }
         if let Some((done, _)) = cur.take() {
@@ -473,7 +511,7 @@ fn push(part: &mut Part, item: view::TriageItem, te: &TriageEvent, floor: Option
     }
     part.refs.push(CallRef {
         r#ref: item.r#ref.clone(),
-        event: te.event.id.clone(),
+        event: te.key(),
     });
     part.items.push(item);
 }
@@ -482,7 +520,7 @@ async fn call(
     inference: &dyn Inference,
     cfg: &TriageConfig,
     part: &Part,
-) -> (CallRecord, Vec<(EventId, Verdict)>) {
+) -> (CallRecord, Vec<(EventKey, Verdict)>) {
     let schema = schema_for::<TriageAnswer>();
     let mut rec = CallRecord {
         refs: part.refs.clone(),
@@ -559,7 +597,7 @@ fn settle(
     answer: Result<TriageAnswer, Failure>,
     refs: &[CallRef],
     floors: &HashMap<String, Floor>,
-) -> (Vec<(EventId, Verdict)>, Vec<Note>) {
+) -> (Vec<(EventKey, Verdict)>, Vec<Note>) {
     let answer = match answer {
         Ok(a) => a,
         Err(failure) => {
@@ -650,7 +688,7 @@ pub struct ReplayReport {
 /// An event whose kind, needs_you or playbook came out otherwise.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Difference {
-    pub event: EventId,
+    pub event: EventKey,
     pub recorded: Settled,
     pub replayed: Settled,
 }
@@ -663,7 +701,7 @@ pub async fn replay(
     inference: &dyn Inference,
     cfg: &TriageConfig,
 ) -> ReplayReport {
-    let floors: HashMap<&EventId, Floor> = record
+    let floors: HashMap<&EventKey, Floor> = record
         .events
         .iter()
         .filter_map(|e| match e.ruled {

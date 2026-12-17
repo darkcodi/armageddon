@@ -135,7 +135,7 @@ async fn a_replay_keeps_the_floors() {
     let dana = c
         .refs
         .iter()
-        .position(|r| r.event.as_str() == "slack:msg:C0123:1734200001.000100")
+        .position(|r| r.event.id().as_str() == "slack:msg:C0123:1734200001.000100")
         .unwrap();
     assert_eq!(rec.events[1].ruled, Ruled::Ask(Some(Floor::Mention)));
     let fake = answering(&rec, |_, v| {
@@ -329,7 +329,7 @@ async fn live_triage_of_the_story() {
     )
     .unwrap();
     for (id, v) in &t.verdicts {
-        println!("{id}: {v:?}");
+        println!("{id:?}: {v:?}");
     }
     println!("record: {}", out.display());
     let call = &t.record.calls[0];

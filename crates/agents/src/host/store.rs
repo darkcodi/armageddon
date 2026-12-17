@@ -622,6 +622,13 @@ pub struct TriageWrite {
 /// The most events [`IntakeStore::events_after`] answers.
 pub const MAX_EVENTS_AFTER: usize = 500;
 
+/// Facts that can change between collection and triage.
+pub struct Current {
+    pub seq: i64,
+    pub answered: bool,
+    pub history: bool,
+}
+
 /// The daemon's stored events, for the intake. It mirrors core's store.
 pub trait IntakeStore: Send + Sync {
     /// The cursor. With none yet, it is set to the newest event's seq (0 with none), so the
@@ -636,6 +643,10 @@ pub trait IntakeStore: Send + Sync {
         cursor: i64,
         limit: usize,
     ) -> BoxFuture<'_, Result<Vec<(i64, StoredEvent)>, StoreError>>;
+    /// Recheck the pending revisions in one writer job just before
+    /// inference. A superseded revision is absent. A later reply can
+    /// change the answered flag even if the event itself did not change.
+    fn current(&self, seqs: Vec<i64>) -> BoxFuture<'_, Result<Vec<Current>, StoreError>>;
     /// Keeps the triage and moves the cursor to `through`, in one transaction. Refused:
     /// `through` at or below the cursor, an event above `through` or at or below the
     /// cursor, or no cursor.

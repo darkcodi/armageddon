@@ -1000,6 +1000,7 @@ pub mod injection {
     impl Case {
         pub fn triage_event(&self) -> TriageEvent {
             TriageEvent {
+                bridge: None,
                 event: self.event.clone(),
                 workstream: self.workstream.clone(),
                 answered: false,

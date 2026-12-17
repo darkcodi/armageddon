@@ -85,8 +85,8 @@ pub struct Executed {
     /// Watches that ended: fired by an event, or expired. One withdrawn (its deferral undone)
     /// isn't named: the call that undid it answers for it.
     pub watches: Vec<WatchEnded>,
-    /// Deferred proposals back to pending, in the Inbox again: by their time, or their watch
-    /// firing or expiring. None was approved or sent by it.
+    /// Deferrals ended by time, a watch firing or its expiry. Refresh each proposal
+    /// at its current state. Returning never approves or sends.
     pub returned: Vec<ProposalId>,
     /// Cards made stale at ingest by a change to their target. One that was counting down is
     /// in [`Executed::changed`] too, its countdown withdrawn.

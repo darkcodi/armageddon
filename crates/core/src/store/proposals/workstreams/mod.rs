@@ -14,8 +14,8 @@
 //!   late its bridge brings it; history brought later (a scan's backfill) doesn't: see
 //!   [`matches`].
 //! - **A deferral comes back.** Until a time: at that time. Until something happens: when its
-//!   watch fires, or after [`WATCH_LIFE`]. Back is pending, needing you, at the same revision
-//!   with its draft: never approved, never sent by it, and no Activity (the Inbox shows it).
+//!   watch fires, or after [`WATCH_LIFE`]. It keeps the latest revision, its outcome and any
+//!   draft. Its return never approves, sends or adds an Activity item.
 //! - **The state is yours**: only [`Store::set_workstream_state`] changes it.
 //! - **Time is passed in**; every answer is bounded by proto's `fit`.
 
@@ -372,7 +372,7 @@ fn end(
     Ok(())
 }
 
-/// `id` back to pending from a deferral: its time came (`watch` None), or its watch ended. A
+/// `id` back from a deferral: its time came (`watch` None), or its watch ended. A
 /// proposal that has left that deferral since is left as it is.
 fn undefer(
     conn: &Connection,
@@ -401,7 +401,18 @@ fn undefer(
     if !deferred {
         return Ok(());
     }
-    set_state(conn, id, &super::stale::back(conn, &row)?, now)?;
+    let (mut state, orphaned) = super::stale::back(conn, &row)?;
+    // Removal withdraws live deferrals. A send still in flight at removal can
+    // fail and be deferred afterwards. Never offer its retry on a new registration.
+    if orphaned
+        && !matches!(
+            state,
+            ProposalState::Sent { .. } | ProposalState::Unknown { .. }
+        )
+    {
+        state = ProposalState::Withdrawn { at: now.into() };
+    }
+    set_state(conn, id, &state, now)?;
     if let Some(workstream) = &row.workstream {
         touch(conn, workstream, now)?;
         out.touched(workstream);

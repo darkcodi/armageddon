@@ -13,29 +13,7 @@ use crate::store::proposals::tests::{Accept, dev, previews};
 /// `error`. The card's state after: its precondition, what was found, and when it changed.
 fn refused(n: usize, error: Value) -> (String, Option<String>, Option<jiff::Timestamp>) {
     let mut store = world();
-    let id = store
-        .propose(
-            &dev(&previews()[n], &format!("card{n}")),
-            &armageddon_proto::local_api::proposals::Author::Dev,
-            &Accept,
-            t("11:18"),
-        )
-        .unwrap()
-        .0
-        .proposal;
-    let done = store
-        .approve(&approve_params(&store, &id), t("11:24"))
-        .unwrap();
-    let Some(Effect::Post { bridge, key, .. }) = done.effects.first().cloned() else {
-        panic!("no Post: {:?}", done.effects)
-    };
-    let outcome: ActionOutcome = serde_json::from_value(json!({
-        "idempotency_key": key.as_str(), "status": "rejected",
-        "at": "2026-12-15T11:24:01Z", "error": error
-    }))
-    .unwrap();
-    assert_eq!(outcome.status, ActionStatus::Rejected);
-    store.outcome_pushed(&bridge, outcome, t("11:25")).unwrap();
+    let id = bridge_refusal(&mut store, n, error);
     let ProposalState::NotSent {
         precondition,
         found,
@@ -54,7 +32,34 @@ fn refused(n: usize, error: Value) -> (String, Option<String>, Option<jiff::Time
     )
 }
 
-fn ticket(found: Option<&str>) -> Value {
+pub(super) fn bridge_refusal(store: &mut Store, n: usize, error: Value) -> ProposalId {
+    let id = store
+        .propose(
+            &dev(&previews()[n], &format!("card{n}")),
+            &armageddon_proto::local_api::proposals::Author::Dev,
+            &Accept,
+            t("11:18"),
+        )
+        .unwrap()
+        .0
+        .proposal;
+    let done = store
+        .approve(&approve_params(store, &id), t("11:24"))
+        .unwrap();
+    let Some(Effect::Post { bridge, key, .. }) = done.effects.first().cloned() else {
+        panic!("no Post: {:?}", done.effects)
+    };
+    let outcome: ActionOutcome = serde_json::from_value(json!({
+        "idempotency_key": key.as_str(), "status": "rejected",
+        "at": "2026-12-15T11:24:01Z", "error": error
+    }))
+    .unwrap();
+    assert_eq!(outcome.status, ActionStatus::Rejected);
+    store.outcome_pushed(&bridge, outcome, t("11:25")).unwrap();
+    id
+}
+
+pub(super) fn ticket(found: Option<&str>) -> Value {
     let mut error = json!({
         "code": "precondition_failed", "message": "ticket_status: found In Progress",
         "field": "preconditions.ticket_status"

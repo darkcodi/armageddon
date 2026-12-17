@@ -1058,6 +1058,8 @@ pub struct AnswerUnknown {
 }
 
 /// `proposals.defer`: until a time the app computes in your time zone, or until a watch fires.
+/// When the time comes or the watch fires or expires, the current revision returns with
+/// its latest outcome as in [`RestoreProposal`]. Returning never approves or sends.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DeferProposal {
     pub id: ProposalId,
@@ -1098,8 +1100,12 @@ pub struct DismissProposal {
     pub id: ProposalId,
 }
 
-/// `proposals.restore`: deferred, hidden, dismissed or rejected back to pending (*Restore*,
-/// *Show anyway*).
+/// `proposals.restore` (*Restore*, *Show anyway*) brings back a deferred, hidden,
+/// dismissed or rejected proposal. An action keeps the latest attempt's outcome on
+/// the current revision, even if its target has since changed. With no attempt on
+/// that revision, a changed target means `stale`, otherwise `pending`. A suggestion
+/// returns to `pending`. Restore never approves or sends. An action on a missing or
+/// removing bridge, or an attempt tied to an old registration, gives `conflict`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestoreProposal {
     pub id: ProposalId,

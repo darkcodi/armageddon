@@ -898,6 +898,40 @@ pub(in crate::store::proposals) fn card_of(
     load(conn, key)?.map(|a| card(&a)).transpose()
 }
 
+/// Exactly one immutable Activity item per reservation. The sequence orders retries
+/// even when the clock repeats or goes backwards. A withdrawn countdown has no item.
+const LAST_ACTION: &str = "SELECT idempotency_key FROM activity
+    WHERE proposal_id = ?1 AND type = 'action' ORDER BY seq DESC LIMIT 1";
+
+/// The latest attempt's card and whether its bridge registration has ended. The
+/// executor may have learned more since the proposal was put away.
+pub(super) fn last_card(
+    conn: &Connection,
+    id: &ProposalId,
+    revision: u32,
+) -> Result<Option<(ProposalState, bool)>, StoreError> {
+    let key: Option<String> = conn
+        .prepare_cached(LAST_ACTION)?
+        .query_row([id.as_str()], |r| r.get(0))
+        .optional()?;
+    let Some(key) = key else { return Ok(None) };
+    let key = checked("idempotency key", &key)?;
+    let action =
+        load(conn, &key)?.ok_or_else(|| StoreError::decode("activity", "its action is gone"))?;
+    if action.proposal != *id || action.revision > revision || action.state.open() {
+        return Err(StoreError::decode(
+            "activity",
+            "unexpected action on a put-away proposal",
+        ));
+    }
+    // Only the current revision can be approved. If the latest reservation was for
+    // an older revision there have been no attempts on this one.
+    if action.revision != revision {
+        return Ok(None);
+    }
+    Ok(Some((card(&action)?, action.orphaned)))
+}
+
 impl crate::store::Store {
     /// The card state the action `key` gives, whether or not it is its proposal's current one:
     /// what its Activity item shows. `None` for a key no action has.

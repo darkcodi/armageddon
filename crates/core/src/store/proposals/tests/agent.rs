@@ -837,3 +837,50 @@ fn preview_fields_are_checked_on_both_agent_creation_and_revision() {
         assert_eq!(made.revised, key == "second");
     }
 }
+
+#[test]
+fn a_revision_during_deferral_does_not_inherit_the_previous_attempt() {
+    let mut store = world();
+    let s = drafter(&mut store, "11:10", None);
+    let (first, _) = propose(&mut store, &s.id, "k1", "On it.", "11:18");
+    let id = first.proposal;
+    let done = store
+        .approve(&approve_params(&store, &id), t("11:20"))
+        .unwrap();
+    let ProposalState::Sending { approval, .. } = done.answer.state else {
+        panic!()
+    };
+    let key = approval.idempotency_key;
+    let failure = super::results::outcome(&key, armageddon_proto::ActionStatus::Failed, t("11:21"));
+    store
+        .outcome_pushed(&bridge("slack"), failure, t("11:22"))
+        .unwrap();
+    assert!(matches!(
+        get(&store, &id).brief.state,
+        ProposalState::Failed { .. }
+    ));
+    let until = Defer::Time {
+        at: t("12:00").into(),
+    };
+    store
+        .defer(
+            &DeferProposal {
+                id: id.clone(),
+                until,
+            },
+            t("11:23"),
+        )
+        .unwrap();
+    let (second, _) = propose(&mut store, &s.id, "k2", "On it tomorrow.", "11:24");
+    assert_eq!(second.proposal, id);
+    assert_eq!(second.revision, 2);
+    let out = store.wake(t("12:00")).unwrap();
+    assert_eq!(out.returned, std::slice::from_ref(&id));
+    assert!(out.effects.is_empty());
+    assert_eq!(get(&store, &id).brief.state, ProposalState::Pending);
+    assert_eq!(text_of(&store, &id), "On it tomorrow.");
+    assert!(matches!(
+        store.action_state(&key).unwrap(),
+        Some(ProposalState::Failed { .. })
+    ));
+}

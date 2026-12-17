@@ -8,6 +8,7 @@ mod db;
 mod found;
 mod model;
 mod readd;
+mod restore;
 mod table;
 mod walkthroughs;
 

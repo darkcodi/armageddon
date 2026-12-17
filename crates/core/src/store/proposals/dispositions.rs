@@ -37,7 +37,7 @@ const DECLINABLE: [StateName; 7] = [
     StateName::Hidden,
 ];
 
-/// The states `restore` brings back to pending (*Restore*, *Show anyway*).
+/// The states `restore` brings back (*Restore*, *Show anyway*).
 const RESTORABLE: [StateName; 4] = [
     StateName::Deferred,
     StateName::Hidden,
@@ -114,7 +114,7 @@ impl Store {
     }
 
     /// `proposals.defer`: until a time, or until the next event a watch matches, of the
-    /// proposal's workstream if it has one. It comes back pending at that time, when the watch
+    /// proposal's workstream if it has one. It comes back at that time, when the watch
     /// fires, or [`WATCH_LIFE`](crate::store::WATCH_LIFE) after: the `WakeAt` of either comes
     /// with it. Deferring again replaces the deferral, and its watch.
     pub fn defer(
@@ -132,7 +132,6 @@ impl Store {
             &DEFERRABLE,
             ForSuggestion::Allowed,
             to,
-            true,
             now,
             |tx, row| {
                 match &params.until {
@@ -164,14 +163,7 @@ impl Store {
             at: Timestamp::from(now),
             reason: params.reason.clone(),
         };
-        self.dispose(
-            &params.id,
-            &DECLINABLE,
-            ForSuggestion::Refused,
-            to,
-            true,
-            now,
-        )
+        self.dispose(&params.id, &DECLINABLE, ForSuggestion::Refused, to, now)
     }
 
     /// `proposals.dismiss`: an action you won't act on, or a suggestion's *Not now*.
@@ -183,38 +175,38 @@ impl Store {
         let to = ProposalState::Dismissed {
             at: Timestamp::from(now),
         };
-        self.dispose(
-            &params.id,
-            &DECLINABLE,
-            ForSuggestion::Allowed,
-            to,
-            true,
-            now,
-        )
+        self.dispose(&params.id, &DECLINABLE, ForSuggestion::Allowed, to, now)
     }
 
-    /// `proposals.restore`: deferred, hidden, rejected or dismissed back to pending. It adds no
-    /// Activity row: the disposition's item shows the state as it now is.
+    /// Restore the current revision with its latest outcome, or check its target if
+    /// unattempted. The disposition's Activity item follows the card. No new item.
     pub fn restore(
         &mut self,
         params: &RestoreProposal,
         now: jiff::Timestamp,
     ) -> Result<ProposalBrief, CallError> {
-        // One whose target changed while it was away comes back stale (`stale`).
-        self.dispose_with(
-            &params.id,
-            &RESTORABLE,
-            ForSuggestion::Allowed,
-            ProposalState::Pending,
-            false,
-            now,
-            |tx, row| {
-                if let Some(stale) = super::stale::changed(tx, row)? {
-                    set_state(tx, &row.id, &stale, now)?;
-                }
-                Ok(())
-            },
-        )
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = load_or_not_found(&tx, &params.id)?;
+        if !RESTORABLE.contains(&row.state.name()) {
+            return Err(conflict(vec![row.conflict()]));
+        }
+        if let Kind::Action { bridge, .. } = &row.what
+            && !tx
+                .prepare_cached("SELECT 1 FROM bridges WHERE bridge_id = ?1 AND removing = 0")?
+                .exists([bridge.as_str()])?
+        {
+            return Err(conflict(vec![row.conflict()]));
+        }
+        let (state, orphaned) = super::stale::back(&tx, &row)?;
+        if orphaned {
+            return Err(conflict(vec![row.conflict()]));
+        }
+        set_state(&tx, &row.id, &state, now)?;
+        let brief = answer(&tx, &row.id)?;
+        tx.commit()?;
+        Ok(brief)
     }
 
     /// `proposals.feedback`: kept for M9, which turns it into rules.
@@ -241,7 +233,7 @@ impl Store {
         Ok(())
     }
 
-    /// Moves `id` from one of `from` to `to`, with a disposition's Activity row if `activity`.
+    /// Moves `id` from one of `from` to `to`, with a disposition's Activity row.
     /// A draft stays: restoring brings the card back with it.
     fn dispose(
         &mut self,
@@ -249,21 +241,18 @@ impl Store {
         from: &[StateName],
         suggestion: ForSuggestion,
         to: ProposalState,
-        activity: bool,
         now: jiff::Timestamp,
     ) -> Result<ProposalBrief, CallError> {
-        self.dispose_with(id, from, suggestion, to, activity, now, |_, _| Ok(()))
+        self.dispose_with(id, from, suggestion, to, now, |_, _| Ok(()))
     }
 
     /// [`Self::dispose`], then `then` in the same transaction, before the answer.
-    #[allow(clippy::too_many_arguments)]
     fn dispose_with(
         &mut self,
         id: &ProposalId,
         from: &[StateName],
         suggestion: ForSuggestion,
         to: ProposalState,
-        activity: bool,
         now: jiff::Timestamp,
         then: impl FnOnce(&rusqlite::Transaction<'_>, &Row) -> Result<(), CallError>,
     ) -> Result<ProposalBrief, CallError> {
@@ -278,9 +267,7 @@ impl Store {
             return Err(conflict(vec![row.conflict()]));
         }
         set_state(&tx, &row.id, &to, now)?;
-        if activity {
-            add_activity(&tx, &row, Happened::Disposition, now)?;
-        }
+        add_activity(&tx, &row, Happened::Disposition, now)?;
         then(&tx, &row)?;
         let brief = answer(&tx, &row.id)?;
         tx.commit()?;

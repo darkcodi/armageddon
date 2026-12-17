@@ -36,8 +36,8 @@ impl Store {
 
     /// Every wake due at `now`. First each countdown whose `sends_at` has passed, the earliest
     /// first: it is reserved under its approval and sent, or `expired` past its deadline. Then
-    /// each deferral whose time has come and each watch past its expiry: a deferral back to
-    /// pending, never sent by it. Then each scope whose time to go stale has come: its stale
+    /// each deferral whose time has come and each watch past its expiry. A deferral returns
+    /// without sending. Then each scope whose time to go stale has come: its stale
     /// lapse opens. Then triage's records past their 30 days go, a batch at a time. Then the
     /// actions with no call in flight: Post again after one that never
     /// connected, ask again after a Get with no answer, or ask 15 minutes after the deadline.

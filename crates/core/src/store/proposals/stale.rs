@@ -15,7 +15,8 @@
 //! - at ingest, as the change arrives: a `pending` card becomes stale; one `counting_down` has
 //!   its countdown withdrawn first ([`ingested`]);
 //! - when a card comes back, by its deferral's time or watch, or by *Restore* or *Show anyway*:
-//!   one whose target changed while it was away comes back stale, not pending ([`back`]).
+//!   an attempted revision keeps its outcome. Otherwise a changed target makes it stale
+//!   ([`back`]).
 //!
 //! Approving and `edit_and_approve` refuse a stale card (`APPROVABLE`); `proposals.recheck`
 //! redrafts it (M6). No Activity item: nothing was decided.
@@ -60,9 +61,15 @@ pub(super) fn changed(conn: &Connection, row: &Row) -> Result<Option<ProposalSta
     }))
 }
 
-/// The state `row` comes back to: stale if its target changed while it was away, else pending.
-pub(super) fn back(conn: &Connection, row: &Row) -> Result<ProposalState, StoreError> {
-    Ok(changed(conn, row)?.unwrap_or(ProposalState::Pending))
+/// The state a card comes back to and whether the action belongs to a removed bridge.
+/// A change to the target never erases evidence of what happened on this revision.
+pub(super) fn back(conn: &Connection, row: &Row) -> Result<(ProposalState, bool), StoreError> {
+    if let Kind::Action { revision, .. } = &row.what
+        && let Some(last) = super::executor::last_card(conn, &row.id, *revision)?
+    {
+        return Ok(last);
+    }
+    Ok((changed(conn, row)?.unwrap_or(ProposalState::Pending), false))
 }
 
 /// An event `bridge` brought, stored as `rowid`: a new revision of it, or its tombstone, stales

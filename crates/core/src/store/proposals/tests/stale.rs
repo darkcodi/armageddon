@@ -308,3 +308,83 @@ fn an_edit_moves_the_target() {
         .unwrap();
     assert_eq!(target, THREAD);
 }
+
+/// A visible failure keeps its evidence on an edit or deletion. Putting it away
+/// first must give the same result, including its unsent draft.
+#[test]
+fn a_changed_target_keeps_the_outcome_on_restore_watch_fire_and_expiry() {
+    use super::results::{approved, outcome};
+    use armageddon_proto::ActionStatus;
+    use armageddon_proto::local_api::proposals::SaveDraft;
+
+    for road in ["restore", "dismiss", "fire", "expire"] {
+        let mut store = world();
+        let (id, key, _) = approved(&mut store, "failure");
+        let failure = outcome(&key, ActionStatus::Failed, t("11:25"));
+        store
+            .outcome_pushed(&bridge("slack"), failure, t("11:26"))
+            .unwrap();
+        let draft = SaveDraft {
+            id: id.clone(),
+            base_revision: 1,
+            payload: Some(json!({"text":"later"})),
+        };
+        store.save_draft(&draft, t("11:27")).unwrap();
+        let before = get(&store, &id);
+        assert!(matches!(before.brief.state, ProposalState::Failed { .. }));
+        defer(
+            &mut store,
+            &id,
+            json!({"on":"time","at":"2026-12-15T12:00:00Z"}),
+            t("11:28"),
+        );
+        defer(&mut store, &id, until_dana_replies(), t("11:29"));
+        if road == "dismiss" {
+            store
+                .dismiss(&DismissProposal { id: id.clone() }, t("11:30"))
+                .unwrap();
+        }
+        let mut target = dana("edited");
+        if matches!(road, "dismiss" | "expire") {
+            target["deleted"] = json!(true);
+        }
+        let out = push(&mut store, "slack", vec![target], t("11:31"));
+        assert!(out.stale.is_empty() && out.returned.is_empty());
+        let items = count(&store, "activity");
+        let expiry = t("11:29").checked_add(WATCH_LIFE).unwrap();
+        let out = match road {
+            "fire" => {
+                let answer = message(
+                    "slack:msg:C0123:1765800000.000200",
+                    "12:05",
+                    &[],
+                    "U0DANA",
+                    "ok",
+                );
+                push(&mut store, "slack", vec![answer], t("12:06"))
+            }
+            "expire" => store.wake(expiry).unwrap(),
+            _ => {
+                let back = store
+                    .restore(&RestoreProposal { id: id.clone() }, t("11:33"))
+                    .unwrap();
+                assert_eq!(back, before.brief);
+                store.wake(expiry).unwrap()
+            }
+        };
+        if matches!(road, "fire" | "expire") {
+            assert_eq!(out.returned, std::slice::from_ref(&id));
+            assert_eq!(out.watches.len(), 1);
+        } else {
+            assert!(out.returned.is_empty() && out.watches.is_empty());
+        }
+        assert!(out.effects.is_empty() && out.changed.is_empty());
+        assert_eq!(get(&store, &id), before, "{road}");
+        assert_eq!(count(&store, "activity"), items);
+        assert_eq!(store.next_wake().unwrap(), None);
+        assert_eq!(
+            store.wake(expiry).unwrap(),
+            crate::effects::Executed::default()
+        );
+    }
+}

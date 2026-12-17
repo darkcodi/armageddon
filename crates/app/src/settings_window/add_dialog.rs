@@ -1,6 +1,7 @@
 //! Add bridge (frames `bridge-add-1`, `-2`, `-3`, `-3-waiting`, `-3-error`): a dialog over
 //! Settings › Bridges that draws [`Add`], the flow, and runs what it asks for through the store.
 
+use super::secret_input::SecretField;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -40,7 +41,7 @@ const LABELS: f32 = 104.;
 /// An environment row's fields and buttons.
 struct EnvInputs {
     name: Entity<InputState>,
-    value: Entity<InputState>,
+    value: SecretField,
     lock: FocusHandle,
     remove: FocusHandle,
 }
@@ -208,7 +209,7 @@ impl AddDialog {
             env: self
                 .env
                 .iter()
-                .map(|inputs| (value(&inputs.name), Zeroizing::new(value(&inputs.value))))
+                .map(|inputs| (value(&inputs.name), Zeroizing::new(inputs.value.exact(cx))))
                 .collect(),
         });
     }
@@ -217,13 +218,8 @@ impl AddDialog {
         let ix = self.env.len();
         let name = cx.new(|cx| InputState::new(window, cx).default_value(row.name.clone()));
         let kept = if row.kept { "Kept" } else { "" };
-        let value = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(kept)
-                .masked(row.secret)
-                .default_value(row.value.as_str().to_owned())
-        });
-        for (input, field) in [(&name, Field::EnvName(ix)), (&value, Field::EnvValue(ix))] {
+        let value = SecretField::new(&row.value, kept, row.secret, window, cx);
+        for (input, field) in [(&name, Field::EnvName(ix)), (&*value, Field::EnvValue(ix))] {
             self._subscriptions.push(cx.subscribe_in(
                 input,
                 window,
@@ -255,9 +251,9 @@ impl AddDialog {
         cx.notify();
     }
 
-    fn remove_variable(&mut self, ix: usize, cx: &mut Context<Self>) {
+    fn remove_variable(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix < self.env.len() {
-            self.env.remove(ix);
+            self.env.remove(ix).value.clear(window, cx);
             self.add.remove_env(ix);
             cx.notify();
         }
@@ -269,6 +265,11 @@ impl AddDialog {
         let Some(value) = self.env.get(ix).map(|inputs| inputs.value.clone()) else {
             return;
         };
+        // Never turn a secret into a visible, cacheable environment value.
+        if self.add.fields().env[ix].secret {
+            value.clear(window, cx);
+            self.read_fields(cx);
+        }
         let Some(secret) = self.add.toggle_secret(ix) else {
             return;
         };
@@ -446,7 +447,7 @@ impl AddDialog {
             Field::Program if command => Some(&self.program),
             Field::Folder if command => Some(&self.folder),
             Field::EnvName(ix) if command => self.env.get(ix).map(|e| &e.name),
-            Field::EnvValue(ix) if command => self.env.get(ix).map(|e| &e.value),
+            Field::EnvValue(ix) if command => self.env.get(ix).map(|e| &*e.value),
             Field::Address if !command => Some(&self.address),
             _ => None,
         }
@@ -590,6 +591,12 @@ impl AddDialog {
                     }
                 }
                 Effect::Close(page) => {
+                    for (row, inputs) in self.add.fields().env.iter().zip(&self.env) {
+                        if row.secret {
+                            inputs.value.clear(window, cx);
+                        }
+                    }
+                    self.read_fields(cx);
                     self.token = None;
                     window.close_dialog(cx);
                     if let Some(id) = page {
@@ -643,8 +650,8 @@ impl AddDialog {
     fn show_kept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for (row, inputs) in self.add.fields().env.iter().zip(&self.env) {
             if row.kept && row.value.is_empty() && !inputs.value.read(cx).value().is_empty() {
+                inputs.value.clear(window, cx);
                 inputs.value.update(cx, |input, cx| {
-                    input.set_value("", window, cx);
                     input.set_placeholder("Kept", window, cx);
                 });
             }
@@ -1094,20 +1101,16 @@ impl AddDialog {
                             .min_w_0()
                             .child(field(&inputs.name, true, wrong_name, None, window, cx)),
                     )
-                    .child(
-                        div()
-                            .flex_grow(1.2)
-                            .flex_basis(px(0.))
-                            .min_w_0()
-                            .child(field(
-                                &inputs.value,
-                                true,
-                                wrong_value,
-                                Some(lock),
-                                window,
-                                cx,
-                            )),
-                    )
+                    .child(div().flex_grow(1.2).flex_basis(px(0.)).min_w_0().child(
+                        inputs.value.field(field(
+                            &inputs.value,
+                            true,
+                            wrong_value,
+                            Some(lock),
+                            window,
+                            cx,
+                        )),
+                    ))
                     .child(
                         ui::icon_button_sized(
                             ("env-remove", ix),
@@ -1119,7 +1122,9 @@ impl AddDialog {
                             cx,
                         )
                         .debug_selector(move || format!("add-env-remove-{ix}"))
-                        .on_click(cx.listener(move |this, _, _, cx| this.remove_variable(ix, cx))),
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| this.remove_variable(ix, window, cx),
+                        )),
                     ),
             );
             for (wrong, f) in [
@@ -3083,7 +3088,7 @@ pub(crate) mod tests {
 
     #[gpui::test]
     async fn secret_paste_in_a_locked_variable_is_exact(cx: &mut TestAppContext) {
-        use crate::settings_window::paste_tests::*;
+        use crate::settings_window::secret_input::paste_tests::*;
         let (a, cx) = adding(Kind::Command, cx).await;
         fill(&a.dialog, cx, |f| {
             command(f);
@@ -3096,6 +3101,9 @@ pub(crate) mod tests {
         let value = flow(&a.dialog, cx, |d, _| d.env[0].value.clone());
         let expected = sample();
         paste(&value, &expected, cx);
+        let marker = format!("Δ{}", std::process::id());
+        assert!(!flow(&a.dialog, cx, |d, _| format!("{:?}", d.add)
+            .contains(&marker)));
         cannot_copy(cx);
         click(cx, "add-continue");
         until(&a.dialog, cx, |d| d.add.step == Step::Connect).await;
@@ -3110,7 +3118,7 @@ pub(crate) mod tests {
 
     #[gpui::test]
     async fn secret_paste_is_forgotten_at_unlock_and_cancel(cx: &mut TestAppContext) {
-        use crate::settings_window::paste_tests::*;
+        use crate::settings_window::secret_input::paste_tests::*;
         let (a, cx) = adding(Kind::Command, cx).await;
         fill(&a.dialog, cx, |f| {
             command(f);

@@ -5,6 +5,7 @@
 //! dropped with the window (I5: they are the window's alone until Save). What is typed into a
 //! secret is read once, at Save, into the call, and the field is emptied as the call goes.
 
+use super::secret_input::SecretField;
 use std::collections::HashMap;
 
 use armageddon_proto::ids::Revision;
@@ -142,7 +143,7 @@ pub struct FormView {
     /// A list's items.
     items: HashMap<usize, Vec<Entity<InputState>>>,
     /// A secret being replaced: what is typed.
-    secrets: HashMap<usize, Entity<InputState>>,
+    secrets: HashMap<usize, SecretField>,
     /// The other controls' focus, by name.
     focus: HashMap<String, FocusHandle>,
     /// The dropdown whose menu is open.
@@ -469,6 +470,7 @@ impl FormView {
         self.texts.clear();
         self.areas.clear();
         self.items.clear();
+        self.forget_secrets(window, cx);
         self.secrets.clear();
         self._inputs.clear();
         let Some(form) = &self.form else {
@@ -510,14 +512,8 @@ impl FormView {
                     self.areas.insert(ix, area);
                 }
                 (_, Draft::Text(value)) => {
-                    let input = self.text_input(
-                        &value,
-                        placeholder.as_deref(),
-                        false,
-                        read_only,
-                        window,
-                        cx,
-                    );
+                    let input =
+                        self.text_input(&value, placeholder.as_deref(), read_only, window, cx);
                     let sub = cx.subscribe_in(
                         &input,
                         window,
@@ -550,16 +546,13 @@ impl FormView {
         &mut self,
         value: &str,
         placeholder: Option<&str>,
-        masked: bool,
         disabled: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<InputState> {
         let (value, placeholder) = (value.to_owned(), placeholder.unwrap_or_default().to_owned());
         cx.new(|cx| {
-            let mut state = InputState::new(window, cx)
-                .placeholder(placeholder)
-                .masked(masked);
+            let mut state = InputState::new(window, cx).placeholder(placeholder);
             state.set_value(value, window, cx);
             state.set_disabled(disabled, cx);
             state
@@ -573,8 +566,8 @@ impl FormView {
         ix: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Entity<InputState> {
-        let input = self.text_input("", Some("New value"), true, false, window, cx);
+    ) -> SecretField {
+        let input = SecretField::new("", "New value", true, window, cx);
         let sub = cx.subscribe_in(&input, window, move |this, input, e: &InputEvent, _, cx| {
             if matches!(e, InputEvent::Change) {
                 let typed = !input.read(cx).value().is_empty();
@@ -595,7 +588,7 @@ impl FormView {
     /// Empties every secret's field: what was typed is gone, and the form knows.
     fn forget_secrets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for (ix, input) in &self.secrets {
-            input.update(cx, |input, cx| input.set_value("", window, cx));
+            input.clear(window, cx);
             if let Some(form) = &mut self.form {
                 form.secret_typed(*ix, false);
             }
@@ -612,7 +605,7 @@ impl FormView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<InputState> {
-        let input = self.text_input(value, None, false, disabled, window, cx);
+        let input = self.text_input(value, None, disabled, window, cx);
         let sub = cx.subscribe_in(&input, window, move |this, input, e: &InputEvent, _, cx| {
             if matches!(e, InputEvent::Change) {
                 let value = input.read(cx).value().to_string();
@@ -733,11 +726,7 @@ impl FormView {
             return;
         };
         let secrets = &self.secrets;
-        let put = form.put(|ix| {
-            secrets
-                .get(&ix)
-                .map(|input| Secret::new(input.read(cx).value().to_string()))
-        });
+        let put = form.put(|ix| secrets.get(&ix).map(|input| Secret::new(input.exact(cx))));
         // What the form keeps of the call: the values, and which secrets it named.
         let mut kept = put.clone();
         for secret in kept.secrets.values_mut() {
@@ -1579,8 +1568,10 @@ impl FormView {
                 gpui_component::tooltip::Tooltip::new("Keep the one set").build(window, cx)
             })
             .debug_selector(move || format!("settings-secret-cancel-{ix}"))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.secrets.remove(&ix);
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if let Some(input) = this.secrets.remove(&ix) {
+                    input.clear(window, cx);
+                }
                 if let Some(form) = &mut this.form {
                     form.secret(ix, SecretEdit::Keep);
                 }
@@ -1591,18 +1582,19 @@ impl FormView {
                 problem,
                 disabled: false,
             };
-            return ui::text_field(
-                &input,
-                true,
-                look,
-                None,
-                Some(cancel.into_any_element()),
-                window,
-                cx,
-            )
-            .pr(px(3.))
-            .debug_selector(move || format!("settings-secret-{ix}"))
-            .into_any_element();
+            return input
+                .field(ui::text_field(
+                    &input,
+                    true,
+                    look,
+                    None,
+                    Some(cancel.into_any_element()),
+                    window,
+                    cx,
+                ))
+                .pr(px(3.))
+                .debug_selector(move || format!("settings-secret-{ix}"))
+                .into_any_element();
         }
         let shown_set = set && edit == SecretEdit::Keep;
         let (glyph, words) = if shown_set {
@@ -1970,7 +1962,7 @@ mod tests {
 
     #[gpui::test]
     async fn secret_paste_replaces_with_the_exact_bytes_once(cx: &mut TestAppContext) {
-        use crate::settings_window::paste_tests::*;
+        use crate::settings_window::secret_input::paste_tests::*;
         let (o, cx) = slack(cx).await;
         let token = ix(&o.form, "api_token", cx);
         click(
@@ -1991,7 +1983,7 @@ mod tests {
 
     #[gpui::test]
     async fn secret_paste_cancel_discards_the_value_and_undo(cx: &mut TestAppContext) {
-        use crate::settings_window::paste_tests::*;
+        use crate::settings_window::secret_input::paste_tests::*;
         let (o, cx) = slack(cx).await;
         let token = ix(&o.form, "api_token", cx);
         let replace: &'static str = Box::leak(format!("settings-replace-{token}").into_boxed_str());
@@ -2007,6 +1999,80 @@ mod tests {
         let fresh = o.form.read_with(cx, |v, _| v.secrets[&token].clone());
         no_history(&fresh, cx);
         assert!(sent(&o.daemon, "bridges.settings_put").is_empty());
+    }
+
+    #[gpui::test]
+    async fn secret_paste_keyboard_selection_and_edits_preserve_line_endings(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::settings_window::secret_input::paste_tests::*;
+        let (o, cx) = slack(cx).await;
+        let token = ix(&o.form, "api_token", cx);
+        click(
+            cx,
+            Box::leak(format!("settings-replace-{token}").into_boxed_str()),
+        );
+        let input = o.form.read_with(cx, |v, _| v.secrets[&token].clone());
+        type_into(&input, "éab", cx);
+        let value = sample();
+        cx.update(|_, cx| {
+            input.update(cx, |i, cx| i.set_selected_range(2..3, cx));
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(value.clone()));
+        });
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-v"
+        });
+        cx.run_until_parked();
+        assert!(input.read_with(cx, |i, _| i.context_menu_capabilities().is_masked()));
+        assert!(cx.update(|_, cx| input.exact(cx)) == format!("é{value}b"));
+        // Insert Unicode before the breaks, then replace a selection including a CRLF.
+        cx.update(|_, cx| input.update(cx, |i, cx| i.set_selected_range(0..0, cx)));
+        cx.simulate_input("界");
+        cx.run_until_parked();
+        let start = "界é".len() + value.find('\r').unwrap();
+        cx.update(|_, cx| input.update(cx, |i, cx| i.set_selected_range(start..start + 2, cx)));
+        cx.simulate_input(" ");
+        cx.run_until_parked();
+        paste(&input, "\n\t", cx);
+        paste(&input, "  æ", cx);
+        let expected = format!("界é{}b", value.replacen("\r\n", " \n\t  æ", 1));
+        click(cx, "settings-save");
+        until(&o.form, cx, |f| !f.saving).await;
+        let calls = sent(&o.daemon, "bridges.settings_put");
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0]["put"]["secrets"]["api_token"].as_str() == Some(expected.as_str()));
+    }
+
+    #[gpui::test]
+    async fn secret_paste_refusal_cannot_restore_or_repeat_a_replacement(cx: &mut TestAppContext) {
+        use crate::settings_window::secret_input::paste_tests::*;
+        let (o, cx) = slack(cx).await;
+        let token = ix(&o.form, "api_token", cx);
+        click(
+            cx,
+            Box::leak(format!("settings-replace-{token}").into_boxed_str()),
+        );
+        let input = o.form.read_with(cx, |v, _| v.secrets[&token].clone());
+        let value = sample();
+        paste(&input, &value, cx);
+        let refused = error(json!({
+            "code": "invalid_settings", "message": "refused",
+            "problems": [{"path": "api_token", "message": "Not accepted"}]
+        }));
+        o.daemon.answer_with("bridges.settings_put", refused);
+        click(cx, "settings-save");
+        until(&o.form, cx, |f| !f.saving).await;
+        no_history(&input, cx);
+        click(cx, "settings-save");
+        cx.run_until_parked();
+        assert_eq!(sent(&o.daemon, "bridges.settings_put").len(), 1);
+        o.form.read_with(cx, |v, cx| {
+            assert!(input.exact(cx).is_empty());
+            let form = v.form.as_ref().unwrap();
+            assert!(!form.json_text().contains(&value));
+        });
     }
 
     /// Save sends every value, from the revision the form was built from, and the secret typed

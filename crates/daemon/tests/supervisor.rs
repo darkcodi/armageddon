@@ -676,7 +676,7 @@ async fn restarts_back_off_to_the_cap() {
     assert_eq!(f.sup.log_since(&id("slack"), 0, usize::MAX), log);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn a_long_run_resets_the_backoff() {
     // Make two separate reads of the wall clock observably different, as happens
     // under load. The actual delays still run on the monotonic clock.
@@ -693,7 +693,26 @@ async fn a_long_run_resets_the_backoff() {
     let script = r#"f="$ARMAGEDDON_STATE_DIR/runs"; n=$(( $(cat "$f" 2>/dev/null || echo 0) + 1 )); echo $n > "$f"
                     if [ $n -eq 4 ]; then sleep 0.6; fi; exit 1"#;
     f.sup.start(sh("slack", script)).unwrap();
-    let log = log_until(&f.sup, "slack", |l| delays(l).len() >= 5).await;
+    // Process launch and reaping can themselves take over 500 ms on a busy
+    // host. Run the supervisor clock in real time only for the long child.
+    // Keep the executor runnable during real I/O to prevent auto-advance.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for n in 1..=5 {
+        if n == 4 {
+            tokio::time::resume();
+            log_until(&f.sup, "slack", |l| delays(l).len() >= n).await;
+            tokio::time::pause();
+        } else {
+            if n > 1 {
+                tokio::time::advance(ms(161)).await;
+            }
+            while delays(&f.sup.log_since(&id("slack"), 0, 100)).len() < n {
+                assert!(Instant::now() < deadline, "waiting for exit {n}");
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+    let log = f.sup.log_since(&id("slack"), 0, 100);
     f.sup
         .stop(&id("slack"), StopReason::Disabled)
         .await

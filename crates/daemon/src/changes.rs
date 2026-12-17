@@ -148,6 +148,7 @@ struct ActivityQueue {
 #[derive(Debug, Default)]
 pub struct Changes {
     pub(crate) reviews: Notify,
+    pub(crate) ready_reviews: Notify,
     pub(crate) answers:
         std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<crate::agents::Pending>>,
     pub(crate) intake: std::sync::OnceLock<std::sync::Weak<armageddon_agents::host::Intake>>,

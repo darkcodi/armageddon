@@ -422,3 +422,195 @@ fn restore_explains_the_original_sender_even_after_reopen_and_switch_back() {
             .is_err()
     );
 }
+
+fn waiting_for_hello(store: &Store) {
+    let id = bridge("slack");
+    assert!(!store.has_hello(&id).unwrap());
+    assert!(store.hellos().unwrap().iter().all(|h| h.bridge != id));
+    let rules = store.autonomy().unwrap();
+    assert!(rules.kinds.iter().all(|k| k.bridge != id));
+    assert!(rules.overrides.iter().all(|k| k.bridge != id));
+    assert!(store.has_hello(&bridge("jira")).unwrap());
+}
+
+#[test]
+fn edits_and_rotation_hold_the_first_sender_across_restart() {
+    use crate::store::{KeyringChange, Mode};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("changed.db");
+    let mut store = Store::open(&db).unwrap();
+    populate(&mut store);
+    let id = bridge("slack");
+    announce(&mut store, A, t("11:10"));
+    let card = reply(&mut store, "reviewed");
+    let item = approve_params(&store, &card);
+    let other = reply(&mut store, "other");
+    let group = ApproveGroup {
+        items: vec![item.clone(), approve_params(&store, &other)],
+    };
+    let edit = edit_params(&store, &card, get(&store, &card).action.unwrap().payload);
+    policy(&mut store, Path::Countdown);
+    let timer = reply(&mut store, "timer");
+    let old = counting(&store, &timer).0;
+    let mode = store
+        .keyring_basis(&id)
+        .unwrap()
+        .registration()
+        .unwrap()
+        .mode
+        .clone();
+    store.update_bridge(&id, "renamed", &mode).unwrap();
+    drop(store);
+    let mut store = Store::open(&db).unwrap();
+    assert!(store.has_hello(&id).unwrap());
+    assert_eq!(counting(&store, &timer).0, old);
+    let new_url = Mode::Url("http://127.0.0.1:47901".try_into().unwrap());
+    store.update_bridge(&id, "renamed", &new_url).unwrap();
+    waiting_for_hello(&store);
+    // Edit back, then rotate. Neither can erase the first sender or
+    // restore its URL facts, even when the daemon dies before hello.
+    store.update_bridge(&id, "renamed", &mode).unwrap();
+    let basis = store.keyring_basis(&id).unwrap();
+    let stage = store.stage_keyring(&basis).unwrap().unwrap();
+    store
+        .activate_keyring(&basis, Some(&stage), KeyringChange::Rotate)
+        .unwrap()
+        .unwrap();
+    drop(store);
+    let mut store = Store::open(&db).unwrap();
+    waiting_for_hello(&store);
+    let before = dump(&store);
+    let now = t("11:19");
+    assert_eq!(
+        refused(store.approve(&item, now)).code,
+        ApiErrorCode::Unavailable
+    );
+    assert_eq!(
+        refused(store.approve_group(&group, now)).code,
+        ApiErrorCode::Unavailable
+    );
+    assert_eq!(
+        refused(store.edit_and_approve(&edit, &Accept, now)).code,
+        ApiErrorCode::Unavailable
+    );
+    assert!(
+        store
+            .propose(&dev(&previews()[0], "new"), &Author::Dev, &Accept, now)
+            .is_err()
+    );
+    assert_eq!(dump(&store), before);
+    let out = store.wake(t("11:20")).unwrap();
+    assert!(out.effects.is_empty());
+    assert_eq!(get(&store, &timer).brief.state, ProposalState::Pending);
+    assert!(withdrawn(&store, &old.idempotency_key).is_some());
+    assert_eq!(count(&store, "actions"), 0);
+
+    // Roll back the entire comparison, including the marker deletion.
+    store
+        .connection()
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_fresh AFTER UPDATE ON scopes
+        BEGIN SELECT RAISE(ABORT, 'reject'); END;",
+        )
+        .unwrap();
+    assert!(store.set_hello(&id, &declaration(B), now).is_err());
+    waiting_for_hello(&store);
+    assert_eq!(get(&store, &card).brief.state, ProposalState::Pending);
+    store
+        .connection()
+        .execute_batch("DROP TRIGGER fail_fresh")
+        .unwrap();
+    announce(&mut store, B, now);
+    assert!(store.has_hello(&id).unwrap());
+    assert!(matches!(
+        get(&store, &card).brief.state,
+        ProposalState::Withdrawn { .. }
+    ));
+    assert_eq!(
+        refused(store.approve(&item, now)).code,
+        ApiErrorCode::Conflict
+    );
+    let (fresh, out) = propose_reply(&mut store, "fresh");
+    assert!(out.effects.is_empty());
+    assert_eq!(get(&store, &fresh).brief.state, ProposalState::Pending);
+}
+
+#[test]
+fn credential_changes_and_command_environment_need_a_fresh_hello() {
+    use crate::store::{CommandSpec, EnvValue, EnvVar, KeyringChange, Mode};
+    let mut store = world();
+    let id = bridge("slack");
+    announce(&mut store, A, t("11:00"));
+    policy(&mut store, Path::Auto);
+    let (_, out) = propose_reply(&mut store, "held");
+    let [Effect::Post { key, call, .. }] = out.effects.as_slice() else {
+        panic!()
+    };
+    assert!(store.action_call_current(&id, key, *call, true).unwrap());
+    let basis = store.keyring_basis(&id).unwrap();
+    let stage = store.stage_keyring(&basis).unwrap().unwrap();
+    store
+        .activate_keyring(&basis, Some(&stage), KeyringChange::Rotate)
+        .unwrap()
+        .unwrap();
+    waiting_for_hello(&store);
+    assert!(!store.action_call_current(&id, key, *call, true).unwrap());
+    let no_call = |out: Executed| {
+        assert!(
+            out.effects
+                .iter()
+                .all(|e| matches!(e, Effect::WakeAt { .. }))
+        )
+    };
+    no_call(
+        store
+            .post_answered(
+                key,
+                *call,
+                PostAnswer::NotDelivered("held".into()),
+                t("11:18"),
+            )
+            .unwrap(),
+    );
+    no_call(store.resume(t("11:19")).unwrap());
+    no_call(store.bridge_hello(&id, t("11:19")).unwrap());
+    announce(&mut store, Renamed, t("11:19"));
+    let resumed = store.bridge_hello(&id, t("11:19")).unwrap();
+    assert!(matches!(&resumed.effects[..], [Effect::Post { key: same, .. }] if same == key));
+
+    let mut cmd = CommandSpec {
+        program: "fake".into(),
+        path: "/fake".into(),
+        args: vec![],
+        cwd: None,
+        env: vec![EnvVar {
+            name: "FIXTURE".into(),
+            value: EnvValue::Plain("one".into()),
+        }],
+    };
+    for value in ["one", "two"] {
+        cmd.env[0].value = EnvValue::Plain(value.into());
+        store
+            .update_bridge(&id, "slack", &Mode::Command(cmd.clone()))
+            .unwrap();
+        waiting_for_hello(&store);
+        announce(&mut store, A, t("11:20"));
+    }
+    let basis = store.keyring_basis(&id).unwrap();
+    let stage = store.stage_keyring(&basis).unwrap().unwrap();
+    let update = KeyringChange::Update {
+        name: "slack".into(),
+        mode: Mode::Command(cmd),
+    };
+    store
+        .activate_keyring(&basis, Some(&stage), update)
+        .unwrap()
+        .unwrap();
+    waiting_for_hello(&store);
+    no_call(store.resume(t("11:21")).unwrap());
+    announce(&mut store, B, t("11:22"));
+    no_call(store.resume(t("11:23")).unwrap());
+    let (new, out) = propose_reply(&mut store, "next");
+    assert!(out.effects.is_empty());
+    assert_eq!(get(&store, &new).brief.state, ProposalState::Pending);
+}

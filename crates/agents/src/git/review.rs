@@ -319,13 +319,14 @@ pub async fn create(
     current: Mapping,
     binding: Binding,
 ) -> Result<Receipt> {
-    create_tracked(data, git, current, binding, |_| async { true }).await
+    create_tracked(data, git, current, (), binding, |_| async { true }).await
 }
 
 pub(crate) async fn create_tracked<F, Fut>(
     data: &Path,
     git: &Path,
     current: Mapping,
+    guard: impl Send + 'static,
     binding: Binding,
     checkpoint: F,
 ) -> Result<Receipt>
@@ -338,6 +339,8 @@ where
     let deadline = Instant::now() + TIME;
     let (mut reply, receive) = oneshot::channel();
     tokio::task::spawn_blocking(move || {
+        // Cancelled callers cannot free another worker while this one drains.
+        let _guard = guard;
         let result: Result<(Staging, Receipt)> = (|| {
             time_left(deadline)?;
             if reply.is_closed() {
@@ -421,7 +424,7 @@ where
 /// Keep until this run's last reader has exited. Dropping releases only its
 /// lock. The next run must prove both identities and the contents again.
 pub struct Lease {
-    _lock: CheckoutLock,
+    lock: CheckoutLock,
     cwd: PathBuf,
     run: RunRef,
     binding: Binding,
@@ -477,13 +480,32 @@ impl Receipt {
         let lock = regular(&dir.join("lock"))?;
         lock.try_lock().map_err(|_| Error::Busy)?;
         let lock = CheckoutLock(lock);
-        if lock.0.metadata()?.ino() != dir.join("lock").symlink_metadata()?.ino()
-            || owner(&dir)? != self.owner
-            || Seal::of(&dir, &self.binding, Instant::now() + TIME)? != self.seal
+        self.verify_lock(&dir, &lock)?;
+        Ok((dir, lock))
+    }
+
+    fn verify_lock(&self, dir: &Path, lock: &CheckoutLock) -> Result<()> {
+        let held = lock.0.metadata()?;
+        let current = dir.join("lock").symlink_metadata()?;
+        if held.ino() != current.ino()
+            || held.dev() != current.dev()
+            || owner(dir)? != self.owner
+            || Seal::of(dir, &self.binding, Instant::now() + TIME)? != self.seal
         {
             return Err(Error::Directory);
         }
-        Ok((dir, lock))
+        Ok(())
+    }
+
+    /// A writer acknowledgement can be delayed. Keep the same lock across
+    /// the transaction and recheck both ends of the mapping before exec.
+    pub(crate) fn recheck(&self, data: &Path, current: &Mapping, lease: &Lease) -> Result<()> {
+        if lease.binding != self.binding {
+            return Err(Error::Mapping);
+        }
+        private(&data.join("worktrees"))?;
+        self.verify_lock(&path(data, &self.binding.session), &lease.lock)?;
+        self.binding.check(current)
     }
 
     /// On a blocking worker, just before launch. Supply the current session
@@ -508,7 +530,7 @@ impl Receipt {
         let (dir, lock) = self.lock(data)?;
         binding.check(current)?;
         Ok(Lease {
-            _lock: lock,
+            lock,
             cwd: dir.join("tree"),
             binding: binding.clone(),
             run,

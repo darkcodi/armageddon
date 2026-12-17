@@ -4,6 +4,8 @@
 mod common;
 #[path = "review_worktree/driver.rs"]
 mod driver;
+#[path = "review_worktree/host.rs"]
+mod host;
 
 use armageddon_agents::{
     git::review::{self, Binding, Error, Mapping, Receipt, repository},
@@ -166,7 +168,15 @@ fn card() -> Value {
     serde_json::from_str(include_str!("../../../fixtures/cards/comment-118.json")).unwrap()
 }
 
-fn evidence(repo: &Repo) -> armageddon_agents::playbook::review::Prepared {
+fn inputs(
+    repo: &Repo,
+) -> (
+    TriageEvent,
+    RequestCall,
+    RequestOutcome,
+    RequestCall,
+    RequestOutcome,
+) {
     let card = card();
     let mut mr = card["context"]["objects"][0]["object"].clone();
     let mut diff = card["context"]["diff"]["diff"].clone();
@@ -187,6 +197,12 @@ fn evidence(repo: &Repo) -> armageddon_agents::playbook::review::Prepared {
     };
     let (a, b) = pair("req_01JFAX7Z9Y8X7W6V5U4T3S2R1Q", "object", mr);
     let (c, d) = pair("req_01JFAX7Z9Y8X7W6V5U4T3S2R1R", "change.diff", diff);
+    (event, a, b, c, d)
+}
+
+fn evidence(repo: &Repo) -> armageddon_agents::playbook::review::Prepared {
+    let (event, a, b, c, d) = inputs(repo);
+    let bridge = &repo.binding.bridge;
     prepare(
         &event,
         &repo.binding.head,

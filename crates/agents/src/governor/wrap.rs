@@ -197,7 +197,7 @@ impl Admitted {
         } else {
             self.inner.start(spec).await
         };
-        self.forward_started(started, permit, session).await
+        self.forward_started(started, permit, session, false).await
     }
 
     pub(crate) async fn start_review(
@@ -226,7 +226,7 @@ impl Admitted {
             })
             .await;
         let handle = self
-            .forward_started(started, permit, session.as_str().into())
+            .forward_started(started, permit, session.as_str().into(), true)
             .await?;
         Ok((session, handle))
     }
@@ -249,7 +249,7 @@ impl Admitted {
             system,
         };
         let started = self.inner.admitted_assistant(spec).await;
-        self.forward_started(started, permit, session).await
+        self.forward_started(started, permit, session, false).await
     }
 
     async fn forward_started(
@@ -257,6 +257,7 @@ impl Admitted {
         started: Result<SessionHandle, RuntimeError>,
         permit: Permit,
         session: String,
+        require_charge: bool,
     ) -> Result<SessionHandle, RuntimeError> {
         match started {
             Ok(h) => Ok(forward(
@@ -265,6 +266,7 @@ impl Admitted {
                 self.base,
                 Arc::clone(&self.totals),
                 session,
+                require_charge,
             )),
             Err(e) => {
                 let outcome = match e {
@@ -418,6 +420,7 @@ fn forward(
     base: Micros,
     totals: Arc<Mutex<HashMap<String, Micros>>>,
     session: String,
+    require_charge: bool,
 ) -> SessionHandle {
     let (commands, mut inner, pid, on_drop) = handle.into_parts();
     let (tx, rx) = mpsc::channel(256);
@@ -432,7 +435,13 @@ fn forward(
                     let e = m.entry(session.clone()).or_default();
                     *e = (*e).max(t);
                 }
-                let _ = permit.settle(usd, failed, total, estimated).await;
+                let written = permit.settle(usd, failed, total, estimated).await;
+                // A restricted review requires a durable charge before
+                // its final batch may leave the driver. Ending the stream
+                // without Exited makes that outcome explicitly uncertain.
+                if require_charge && written.is_err() {
+                    return;
+                }
                 if let Some(tx) = &out {
                     let _ = tx.send(ev).await;
                 }

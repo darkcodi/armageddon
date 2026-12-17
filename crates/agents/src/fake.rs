@@ -1076,3 +1076,10 @@ pub mod injection {
         })
     }
 }
+
+/// Echo the generated tag in a scripted review without exposing the prompt.
+pub fn review_nonce(spec: &crate::runtime::AdmittedReviewer) -> Option<&str> {
+    spec.system
+        .split_ascii_whitespace()
+        .find(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}

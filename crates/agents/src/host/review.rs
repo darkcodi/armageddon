@@ -1,7 +1,11 @@
 //! Private writer boundary for automatic reviews. No type here is a wire
 //! request. Paths and full evidence only cross the in-process boundary.
+mod worker;
+
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+pub(super) use worker::{Workers, interrupt, resume};
 
 use armageddon_proto::{
     BridgeId, EventId, Ref, RequestCall, RequestId, RequestOutcome, Timestamp,
@@ -120,6 +124,7 @@ pub enum ReviewPhase {
     Cleanup(ReviewSnapshot),
 }
 
+#[derive(Clone)]
 pub struct ReviewPending {
     pub claim: ReviewClaim,
     pub record: SessionRecord,
@@ -133,8 +138,14 @@ pub type Write<'a, T> = BoxFuture<'a, Result<T, StoreError>>;
 /// a superseded claim. A successor's row must never be touched.
 pub trait ReviewStore: Send + Sync {
     fn config(&self) -> ReviewConfig;
+    /// In the same transaction as creating the session, check that the
+    /// requested generation is Ready and connected. A duplicate returns
+    /// the original session, even if that review has since finished.
     fn claim_review(&self, key: ReviewKey, candidate: ReviewCandidate) -> Write<'_, ReviewClaimed>;
+    /// Record Creating before any copying, then Prepared before admission.
+    /// Neither may replace another claim, a started run or a terminal row.
     fn prepare_review(&self, claim: ReviewClaim, snapshot: ReviewSnapshot) -> Write<'_, bool>;
+    /// Re-read the original receipts and current registration after capacity.
     fn fresh_review(&self, claim: ReviewClaim) -> Write<'_, Option<ReviewJob>>;
     /// Compare Ready, model/limits, and the exact open ledger reservation.
     fn begin_review(&self, begin: ReviewBegin) -> Write<'_, bool>;
@@ -142,11 +153,14 @@ pub trait ReviewStore: Send + Sync {
     /// whole group with the terminal record. For stale work close only the
     /// original job without cards. True certifies ownership for cleanup.
     fn finish_review(&self, finish: ReviewFinish) -> Write<'_, bool>;
+    /// Keyset pagination, exclusive of after. Include only unclaimed
+    /// cleanup and outstanding work, never retained uncertain receipts.
     fn pending_reviews(
         &self,
         after: Option<HostSessionId>,
         limit: usize,
     ) -> Write<'_, Vec<ReviewPending>>;
+    /// Idempotent for the same claim, including after a lost reply.
     fn review_cleaned(&self, claim: ReviewClaim) -> Write<'_, ()>;
 }
 

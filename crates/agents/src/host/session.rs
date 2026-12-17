@@ -501,6 +501,10 @@ impl Task {
             };
             // The first receipt may have committed before the actor
             // got its id. Never let a generic command mutate that record.
+            if rec.setup.first.kind == TurnKind::Review {
+                cmd.reply(Err(HostError::Conflict("this review cannot be resumed")));
+                continue;
+            }
             if rec.is_panel() || self.shared.panel.owns(&rec.id) {
                 match cmd {
                     Cmd::Stop(reply) => {

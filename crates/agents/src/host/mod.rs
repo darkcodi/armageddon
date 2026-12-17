@@ -149,6 +149,7 @@ pub type SettingsSource = Arc<dyn Fn(Role) -> Option<RoleSettings> + Send + Sync
 pub(crate) struct Shared {
     settings: SettingsSource,
     panel: assistant::Panel,
+    reviews: review::Workers,
     live_pids: Arc<Mutex<std::collections::HashSet<u32>>>,
     parts: Parts,
     tasks: Mutex<HashMap<HostSessionId, mpsc::Sender<Cmd>>>,
@@ -241,6 +242,7 @@ impl Host {
         let host = Host(Arc::new(Shared {
             settings,
             panel: Default::default(),
+            reviews: Default::default(),
             live_pids: Default::default(),
             parts,
             tasks: Mutex::default(),
@@ -273,6 +275,9 @@ impl Host {
     ) -> Result<HostSessionId, HostError> {
         if *self.0.closing.borrow() {
             return Err(HostError::Gone);
+        }
+        if setup.first.kind == TurnKind::Review {
+            return Err(HostError::Conflict("use the review playbook"));
         }
         if setup.first.kind == TurnKind::Panel {
             return Err(HostError::Conflict("use Ask for this session"));

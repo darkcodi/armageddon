@@ -107,6 +107,7 @@ impl Shell {
     fn interruptible(&self, w: &mut Window, cx: &mut App) -> bool {
         // The terminal and workstream forms have their own focus and edits.
         matches!(self.place, Place::Inbox | Place::Activity | Place::Pins)
+            && !crate::first_run::active(cx)
             && !self
                 .activity
                 .as_ref()

@@ -8,8 +8,12 @@ use gpui_component::WindowExt as _;
 
 impl Shell {
     fn can_create(&self, w: &Window, cx: &App) -> bool {
-        w.is_window_active()
-            && !self.triage
+        w.is_window_active() && !self.palette_open() && self.can_offer_workstream(cx)
+    }
+
+    pub(super) fn can_offer_workstream(&self, cx: &App) -> bool {
+        !self.triage
+            && !crate::first_run::active(cx)
             && !self.overlay_open
             && !self.focus_menu_open()
             && self.agents.is_none()

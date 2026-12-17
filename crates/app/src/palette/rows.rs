@@ -6,6 +6,7 @@ use armageddon_proto::local_api::{What, WorkstreamId};
 #[derive(Clone)]
 pub(super) enum Target {
     Go(Place),
+    NewWorkstream,
     Add,
     Focus(focus::State),
     More,
@@ -92,7 +93,6 @@ impl Palette {
         if self.filters.section.is_some() {
             return;
         }
-        // New workstream belongs here when its dialog and create call exist.
         let mut commands = vec![
             Item::new(Target::Go(Place::Inbox), "inbox", "Go to Inbox"),
             Item::new(Target::Go(Place::Agents), "terminal", "Go to Agents"),
@@ -107,6 +107,9 @@ impl Palette {
                 "Go to Workstreams",
             ),
         ];
+        if self.source.create {
+            commands.push(Item::new(Target::NewWorkstream, "plus", "New workstream"));
+        }
         if self.source.decide {
             commands.push(Item::new(Target::Add, "plus", "Add bridge"));
         }

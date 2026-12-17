@@ -22,6 +22,7 @@ pub(super) struct Source {
     pub focus: Option<(focus::State, &'static str)>,
     pub decide: bool,
     pub operate: bool,
+    pub create: bool,
 }
 
 impl Source {
@@ -57,6 +58,7 @@ impl Source {
             focus: s.two_hours(cx),
             decide: live.is_some_and(|s| s.can(Capability::Decide)),
             operate: live.is_some_and(|s| s.can(Capability::Operate)),
+            create: crate::workstreams::create::can_create(cx) && s.can_offer_workstream(cx),
         }
     }
     pub fn same_bridges(&self, s: &Shell, cx: &App) -> bool {

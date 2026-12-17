@@ -118,6 +118,7 @@ impl Palette {
             Target::Focus(_) => "palette-focus",
             Target::More => "palette-more",
             Target::Add => "palette-add",
+            Target::NewWorkstream => "palette-new",
             Target::Watch(_) => "palette-watch",
             Target::Web(_) => "palette-web",
             _ => "palette-hit",

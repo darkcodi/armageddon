@@ -24,7 +24,7 @@ fn connection(cx: &App) -> Option<u64> {
     version(cx).map(|v| v.connection)
 }
 
-pub(super) fn can_create(cx: &App) -> bool {
+pub(crate) fn can_create(cx: &App) -> bool {
     connection(cx).is_some()
 }
 

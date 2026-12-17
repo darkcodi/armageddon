@@ -128,6 +128,7 @@ impl Shell {
 
     pub(super) fn show_palette(&mut self, _: &ShowPalette, w: &mut Window, cx: &mut Context<Self>) {
         if self.palette_open()
+            || crate::first_run::active(cx)
             || self.overlay_open
             || self.focus_menu_open()
             || focus::modal(w, cx)

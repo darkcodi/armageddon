@@ -636,7 +636,7 @@ pub(crate) fn first_bridge(connection: u64, cx: &mut App) -> bool {
     let opened = notice_new_settings(
         Some(Page::Bridges),
         Some(Asking::FirstBridge(connection)),
-        move |cx| crate::first_run::can_add(connection, cx),
+        move |cx| open_now(cx).settings.is_none() && crate::first_run::can_add(connection, cx),
         cx,
     );
     report(opened, "Settings", false, cx);

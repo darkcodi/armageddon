@@ -12,6 +12,7 @@ impl Shell {
     pub(super) fn valid_press(&self, stamp: Stamp, w: &mut Window, cx: &mut App) -> bool {
         self.palette.as_ref().is_some_and(|p| {
             p.stamp() == stamp
+                && !crate::first_run::active(cx)
                 && p.current(cx)
                 && p.input.focus_handle(cx).is_focused(w)
                 && p.source == Source::current(self, cx)
@@ -70,6 +71,10 @@ impl Shell {
             return;
         }
         match target {
+            Target::NewWorkstream => {
+                self.close_palette(w, cx);
+                self.new_workstream(w, cx);
+            }
             Target::Go(place) => {
                 self.close_palette(w, cx);
                 self.go(place, w, cx);

@@ -3,14 +3,39 @@ use super::*;
 use crate::store::NewRequest;
 use crate::store::schema::MIGRATIONS;
 use rusqlite::Connection;
+macro_rules! undo_v22 {
+    () => {
+        "
+    DROP TRIGGER rotate_autonomy;
+    DROP TRIGGER autonomy_registration_added;
+    DROP TRIGGER autonomy_registration_removed;
+    DROP TRIGGER autonomy_registration_edited;
+    DROP TRIGGER autonomy_registration_state;
+    DROP TRIGGER autonomy_hello_added;
+    DROP TRIGGER autonomy_hello_removed;
+    DROP TRIGGER autonomy_hello_changed;
+    DROP TRIGGER autonomy_level_added;
+    DROP TRIGGER autonomy_level_changed;
+    DROP TRIGGER autonomy_level_removed;
+    DROP TRIGGER autonomy_override_added;
+    DROP TRIGGER autonomy_override_changed;
+    DROP TRIGGER autonomy_override_removed;
+    DROP TABLE autonomy_revision;
+    PRAGMA user_version = 21;"
+    };
+}
+pub(super) const UNDO_V22: &str = undo_v22!();
 
 macro_rules! undo_v21 {
     () => {
-        "
+        concat!(
+            undo_v22!(),
+            "
     DROP TRIGGER clear_scopes_on_registration;
     DROP INDEX proven_targets;
     ALTER TABLE target_scopes DROP COLUMN proven;
     PRAGMA user_version = 20;"
+        )
     };
 }
 pub(super) const UNDO_V21: &str = undo_v21!();

@@ -33,10 +33,11 @@
 //!   it covers, so a target's scopes are those it was found through so far. An override applies
 //!   to a target once an event of it is reported under the scope.
 
-use armageddon_proto::error::Problem;
 use armageddon_proto::local_api::autonomy::{
-    Autonomy, KindLevel, Level, Override, RemoveOverride, SetAutonomy,
+    AppliedAutonomy, ApplyAutonomy, ApplyError, Autonomy, AutonomyChange, KindLevel, Level,
+    Override, RemoveOverride, SetAutonomy,
 };
+use armageddon_proto::local_api::{ApiError, ApiErrorCode};
 use armageddon_proto::{ActionKind, BridgeId, Hello, ScopeId, StandardActionKind};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
@@ -319,7 +320,7 @@ fn listed(hello: &Hello) -> impl Iterator<Item = &ActionKind> {
 /// `autonomy.get`: each registered bridge not being removed, in the order they were added, each
 /// kind of its latest hello in the hello's order, `test.echo` left out; then the overrides of
 /// those kinds, in the same order, by scope.
-fn read(conn: &Connection) -> Result<Autonomy, StoreError> {
+fn read(conn: &Connection) -> Result<AppliedAutonomy, StoreError> {
     let mut stmt = conn.prepare_cached(
         "SELECT b.bridge_id, h.hello FROM bridges b JOIN hellos h USING (bridge_id)
          WHERE b.removing = 0 ORDER BY b.created_at, b.bridge_id",
@@ -329,7 +330,16 @@ fn read(conn: &Connection) -> Result<Autonomy, StoreError> {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    let mut autonomy = Autonomy::default();
+    let revision: String = conn
+        .prepare_cached(
+            "SELECT hex(prefix) || '-' || counter FROM autonomy_revision WHERE singleton=1",
+        )?
+        .query_row([], |row| row.get(0))?;
+    let mut autonomy = AppliedAutonomy {
+        revision: checked("autonomy revision", revision)?,
+        kinds: Vec::new(),
+        overrides: Vec::new(),
+    };
     for (bridge, hello) in bridges {
         let bridge: BridgeId = checked("bridge id", bridge)?;
         let hello: Hello =
@@ -361,70 +371,145 @@ fn read(conn: &Connection) -> Result<Autonomy, StoreError> {
 }
 
 impl Store {
-    /// `autonomy.get`.
+    /// `autonomy.get`. Pin the registration, rules and revision to one snapshot.
     pub fn autonomy(&self) -> Result<Autonomy, StoreError> {
-        read(&self.conn)
+        let tx = self.conn.unchecked_transaction()?;
+        let snapshot = read(&tx)?;
+        tx.commit()?;
+        Ok(snapshot.into())
     }
 
-    /// `autonomy.set`: a kind's level, or with `scope` an override's. Answers the whole
-    /// [`Autonomy`], and withdraws each countdown the levels started that its kind and scope no
-    /// longer allow ([`countdown::recheck`]): `changed` names them.
-    ///
-    /// - What [`SetAutonomy::check`] refuses is `invalid_params` at its path.
-    /// - A bridge not registered, or being removed, is `not_found`.
-    /// - A kind its latest hello doesn't declare, or `test.echo`, is `invalid_params` at `kind`;
-    ///   a scope it doesn't declare, at `scope`.
+    /// Apply exactly the choice confirmed against the current snapshot.
+    /// Acquire the writer before reading even the revision. The returned
+    /// revision, levels and countdown changes all belong to this commit.
+    pub fn apply_autonomy(
+        &mut self,
+        params: &ApplyAutonomy,
+        now: jiff::Timestamp,
+    ) -> Result<(AppliedAutonomy, Executed), CallError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = read(&tx)?.into();
+        params
+            .check_against(&current)
+            .map_err(|error| match error {
+                ApplyError::Conflict => CallError::Refused(ApiError::new(
+                    ApiErrorCode::Conflict,
+                    "Autonomy settings changed. Review them again.",
+                )),
+                ApplyError::Invalid(problem) => invalid_all(vec![problem]),
+            })?;
+        let result = write(&tx, &params.change, true, now)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    /// Legacy core writer. Validates the level and declaration but has no
+    /// caller revision. The write still invalidates every prior snapshot.
     pub fn set_autonomy(
         &mut self,
         params: &SetAutonomy,
         now: jiff::Timestamp,
     ) -> Result<(Autonomy, Executed), CallError> {
         params.check().map_err(|p| invalid_all(vec![p]))?;
+        self.legacy_change(
+            AutonomyChange::Set {
+                bridge: params.bridge.clone(),
+                kind: params.kind.clone(),
+                scope: params.scope.clone(),
+                level: params.level,
+                confirmed: params.confirmed,
+            },
+            now,
+        )
+    }
+
+    /// Legacy core removal. As before, a stored override can be removed
+    /// even if its kind has since disappeared.
+    pub fn remove_override(
+        &mut self,
+        params: &RemoveOverride,
+        now: jiff::Timestamp,
+    ) -> Result<(Autonomy, Executed), CallError> {
+        self.legacy_change(
+            AutonomyChange::Remove {
+                bridge: params.bridge.clone(),
+                kind: params.kind.clone(),
+                scope: params.scope.clone(),
+                confirmed: false,
+            },
+            now,
+        )
+    }
+
+    fn legacy_change(
+        &mut self,
+        change: AutonomyChange,
+        now: jiff::Timestamp,
+    ) -> Result<(Autonomy, Executed), CallError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let hello = hello(&tx, &params.bridge)?
-            .ok_or_else(|| not_found(format!("no bridge {}", params.bridge)))?;
-        if !listed(&hello).any(|k| *k == params.kind) {
-            return Err(invalid_all(vec![Problem::new(
-                "kind",
-                format!(
-                    "{} declares no {} with a level of its own",
-                    params.bridge, params.kind
-                ),
-            )]));
+        let (answer, out) = write(&tx, &change, false, now)?;
+        tx.commit()?;
+        Ok((answer.into(), out))
+    }
+}
+
+/// Both writers share the same mutation and countdown consequences.
+/// Guarded removals require a listed kind so the confirmation check
+/// could see all of its overrides. Only a set needs a declared scope.
+fn write(
+    conn: &Connection,
+    change: &AutonomyChange,
+    guarded: bool,
+    now: jiff::Timestamp,
+) -> Result<(AppliedAutonomy, Executed), CallError> {
+    let (bridge, kind) = match change {
+        AutonomyChange::Set { bridge, kind, .. } | AutonomyChange::Remove { bridge, kind, .. } => {
+            (bridge, kind)
         }
-        let at = ns(now.into())?;
-        let (level, seconds) = level_columns(params.level);
-        match &params.scope {
-            None => {
-                tx.prepare_cached(
-                    "INSERT INTO autonomy_levels (bridge_id, kind, level, seconds, confirmed, set_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                     ON CONFLICT (bridge_id, kind) DO UPDATE SET level = excluded.level,
-                       seconds = excluded.seconds, confirmed = excluded.confirmed,
-                       set_at = excluded.set_at",
-                )?
-                .execute(params![
-                    params.bridge.as_str(),
-                    params.kind.as_str(),
-                    level,
-                    seconds,
-                    params.confirmed,
-                    at
-                ])?;
+    };
+    let prefix = if guarded { "change." } else { "" };
+    if guarded || matches!(change, AutonomyChange::Set { .. }) {
+        let hello = hello(conn, bridge)?.ok_or_else(|| not_found(format!("no bridge {bridge}")))?;
+        if !listed(&hello).any(|k| k == kind) {
+            return Err(invalid(
+                &format!("{prefix}kind"),
+                format!("{bridge} declares no {kind} with a level of its own"),
+            ));
+        }
+        if let AutonomyChange::Set {
+            scope: Some(scope), ..
+        } = change
+        {
+            if roles(kind).is_empty() {
+                return Err(invalid(
+                    &format!("{prefix}scope"),
+                    format!("{kind} has no scoped target"),
+                ));
             }
-            Some(scope) => {
-                let declared = tx
-                    .prepare_cached("SELECT 1 FROM scopes WHERE bridge_id = ?1 AND scope = ?2")?
-                    .exists(params![params.bridge.as_str(), scope.as_str()])?;
-                if !declared {
-                    return Err(invalid(
-                        "scope",
-                        format!("{} declares no scope {scope}", params.bridge),
-                    ));
-                }
-                tx.prepare_cached(
+            if !hello.scopes.iter().any(|s| &s.id == scope) {
+                return Err(invalid(
+                    &format!("{prefix}scope"),
+                    format!("{bridge} declares no scope {scope}"),
+                ));
+            }
+        }
+    }
+
+    match change {
+        AutonomyChange::Set {
+            scope,
+            level,
+            confirmed,
+            ..
+        } => {
+            let at = ns(now.into())?;
+            let (level, seconds) = level_columns(*level);
+            if let Some(scope) = scope {
+                conn.prepare_cached(
                     "INSERT INTO autonomy_overrides
                        (bridge_id, kind, scope, level, seconds, confirmed, set_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -433,53 +518,36 @@ impl Store {
                        set_at = excluded.set_at",
                 )?
                 .execute(params![
-                    params.bridge.as_str(),
-                    params.kind.as_str(),
+                    bridge.as_str(),
+                    kind.as_str(),
                     scope.as_str(),
                     level,
                     seconds,
-                    params.confirmed,
+                    confirmed,
                     at
                 ])?;
+            } else {
+                conn.prepare_cached(
+                    "INSERT INTO autonomy_levels (bridge_id, kind, level, seconds, confirmed, set_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT (bridge_id, kind) DO UPDATE SET level = excluded.level,
+                       seconds = excluded.seconds, confirmed = excluded.confirmed,
+                       set_at = excluded.set_at",
+                )?.execute(params![bridge.as_str(),kind.as_str(),level,seconds,confirmed,at])?;
             }
         }
-        let mut out = Executed::default();
-        countdown::recheck(&tx, &params.bridge, &params.kind, now, &mut out)?;
-        let autonomy = read(&tx)?;
-        tx.commit()?;
-        Ok((autonomy, out))
-    }
-
-    /// `autonomy.remove_override`: the kind in that scope follows the kind's level again.
-    /// Answers the whole [`Autonomy`] and withdraws as [`Store::set_autonomy`] does; an override
-    /// that isn't there is `not_found`.
-    pub fn remove_override(
-        &mut self,
-        params: &RemoveOverride,
-        now: jiff::Timestamp,
-    ) -> Result<(Autonomy, Executed), CallError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let removed = tx
-            .prepare_cached(
+        AutonomyChange::Remove { scope, .. } => {
+            let removed = conn.prepare_cached(
                 "DELETE FROM autonomy_overrides WHERE bridge_id = ?1 AND kind = ?2 AND scope = ?3",
-            )?
-            .execute(params![
-                params.bridge.as_str(),
-                params.kind.as_str(),
-                params.scope.as_str()
-            ])?;
-        if removed == 0 {
-            return Err(not_found(format!(
-                "no override of {} in {} on {}",
-                params.kind, params.scope, params.bridge
-            )));
+            )?.execute(params![bridge.as_str(),kind.as_str(),scope.as_str()])?;
+            if removed == 0 {
+                return Err(not_found(format!(
+                    "no override of {kind} in {scope} on {bridge}"
+                )));
+            }
         }
-        let mut out = Executed::default();
-        countdown::recheck(&tx, &params.bridge, &params.kind, now, &mut out)?;
-        let autonomy = read(&tx)?;
-        tx.commit()?;
-        Ok((autonomy, out))
     }
+    let mut out = Executed::default();
+    countdown::recheck(conn, bridge, kind, now, &mut out)?;
+    Ok((read(conn)?, out))
 }

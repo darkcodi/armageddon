@@ -5,6 +5,7 @@
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
+    V22,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -1403,4 +1404,63 @@ CREATE TRIGGER clear_scopes_on_registration AFTER INSERT ON bridges
 BEGIN
   DELETE FROM target_scopes WHERE bridge_id=NEW.bridge_id;
 END;
+"#;
+
+/// V22. One opaque version for all of Settings → Autonomy. The prefix
+/// belongs to this database, independent of credentials and wall time.
+/// Rotate before the next increment could overflow. No registration or
+/// rule write (including a legacy one) can commit without invalidating
+/// the previous snapshot. Several increments in one transaction are fine.
+const V22: &str = r#"
+CREATE TABLE autonomy_revision (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  prefix BLOB NOT NULL CHECK (length(prefix) = 16),
+  counter INTEGER NOT NULL CHECK (counter >= 0)
+);
+INSERT INTO autonomy_revision VALUES (1, randomblob(16), 0);
+CREATE TRIGGER rotate_autonomy AFTER UPDATE OF counter ON autonomy_revision
+WHEN NEW.counter >= 9223372036854775807
+BEGIN
+  UPDATE autonomy_revision SET prefix = randomblob(16), counter = 0;
+END;
+
+CREATE TRIGGER autonomy_registration_added AFTER INSERT ON bridges
+BEGIN UPDATE autonomy_revision SET counter = counter + 1; END;
+CREATE TRIGGER autonomy_registration_removed AFTER DELETE ON bridges
+BEGIN UPDATE autonomy_revision SET counter = counter + 1; END;
+-- update_bridge replaces the environment together with the command,
+-- even if the command itself is identical. Heard times are unrelated.
+CREATE TRIGGER autonomy_registration_edited
+AFTER UPDATE OF name, mode, program, path, args, cwd, url ON bridges
+BEGIN UPDATE autonomy_revision SET counter = counter + 1; END;
+CREATE TRIGGER autonomy_registration_state AFTER UPDATE OF enabled, removing ON bridges
+WHEN OLD.enabled <> NEW.enabled OR OLD.removing <> NEW.removing
+BEGIN UPDATE autonomy_revision SET counter = counter + 1; END;
+
+CREATE TRIGGER autonomy_hello_added AFTER INSERT ON hellos
+BEGIN UPDATE autonomy_revision SET counter = counter + 1; END;
+CREATE TRIGGER autonomy_hello_removed AFTER DELETE ON hellos
+BEGIN UPDATE autonomy_revision SET counter = counter + 1; END;
+-- Compare the whole declarations, including labels, schemas and checks.
+-- Status messages, heartbeats and request limits do not change consent.
+CREATE TRIGGER autonomy_hello_changed AFTER UPDATE OF hello ON hellos
+WHEN OLD.hello <> NEW.hello AND
+  json_extract(OLD.hello, '$.protocol', '$.bridge', '$.base_url', '$.system',
+               '$.account', '$.action_kinds', '$.scopes') IS NOT
+  json_extract(NEW.hello, '$.protocol', '$.bridge', '$.base_url', '$.system',
+               '$.account', '$.action_kinds', '$.scopes')
+BEGIN UPDATE autonomy_revision SET counter = counter + 1; END;
+
+CREATE TRIGGER autonomy_level_added AFTER INSERT ON autonomy_levels
+BEGIN UPDATE autonomy_revision SET counter = counter + 1; END;
+CREATE TRIGGER autonomy_level_changed AFTER UPDATE ON autonomy_levels
+BEGIN UPDATE autonomy_revision SET counter = counter + 1; END;
+CREATE TRIGGER autonomy_level_removed AFTER DELETE ON autonomy_levels
+BEGIN UPDATE autonomy_revision SET counter = counter + 1; END;
+CREATE TRIGGER autonomy_override_added AFTER INSERT ON autonomy_overrides
+BEGIN UPDATE autonomy_revision SET counter = counter + 1; END;
+CREATE TRIGGER autonomy_override_changed AFTER UPDATE ON autonomy_overrides
+BEGIN UPDATE autonomy_revision SET counter = counter + 1; END;
+CREATE TRIGGER autonomy_override_removed AFTER DELETE ON autonomy_overrides
+BEGIN UPDATE autonomy_revision SET counter = counter + 1; END;
 "#;

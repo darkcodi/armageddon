@@ -28,6 +28,9 @@ pub(super) fn blank() -> Store {
     static EMPTY: LazyLock<Mutex<Store>> =
         LazyLock::new(|| Mutex::new(Store::open_in_memory().unwrap()));
     let conn = copy_database(&EMPTY.lock().unwrap());
+    // A new test store has its own revision namespace, just like an independent migration.
+    conn.execute("UPDATE autonomy_revision SET prefix=randomblob(16)", [])
+        .unwrap();
     Store::init(conn).unwrap()
 }
 

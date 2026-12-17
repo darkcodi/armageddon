@@ -9,6 +9,7 @@ mod attention;
 mod attention_migration;
 mod autonomy;
 mod autonomy_model;
+mod autonomy_store;
 mod briefings;
 mod briefings_migration;
 mod bytes;
@@ -176,7 +177,18 @@ fn blank_copies_match_a_new_store_and_own_their_writes() {
     let copy = a.connection();
     assert_eq!(schema(copy), schema(original));
     for table in tables(original) {
-        let cols = columns(original, &table, "main");
+        let mut cols = columns(original, &table, "main");
+        if table == "autonomy_revision" {
+            assert_ne!(
+                a.autonomy().unwrap().revision,
+                b.autonomy().unwrap().revision
+            );
+            assert_ne!(
+                a.autonomy().unwrap().revision,
+                fresh.autonomy().unwrap().revision
+            );
+            cols.retain(|name| name != "prefix");
+        }
         assert_eq!(
             rows(copy, &table, &cols),
             rows(original, &table, &cols),

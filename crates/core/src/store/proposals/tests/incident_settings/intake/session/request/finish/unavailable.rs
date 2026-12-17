@@ -200,7 +200,7 @@ fn v42_upgrades_and_downgrades_with_only_the_availability_trigger() {
     let previous = schema(s.connection());
     drop(s);
     let mut s = Store::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 43);
+    assert_eq!(s.schema_version().unwrap(), Store::known_version());
     assert_eq!(schema(s.connection()), schema(blank().connection()));
     slack_ok(&mut s, false);
     assert_eq!(stage(&s, "a"), "ready");

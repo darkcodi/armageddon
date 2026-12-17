@@ -91,12 +91,29 @@ pub(crate) fn after_mapping(at: Timestamp, id: &ReviewMappingId) -> bool {
     format!("repo_{}", ulid(at, [0; 10])).as_str() > id.as_str()
 }
 
-fn ulid(now: Timestamp, random: [u8; 10]) -> String {
+/// A fresh `fix_` selection id and the 16 bytes its ULID spells, which the
+/// Coder's private setup carries as the selection's identity.
+pub(crate) fn coder_mapping_id(
+    now: Timestamp,
+) -> Result<(armageddon_proto::local_api::CoderMappingId, [u8; 16]), RandomError> {
+    let mut random = [0u8; 10];
+    getrandom::fill(&mut random).map_err(|e| RandomError(e.to_string()))?;
+    let text = format!("fix_{}", ulid(now, random));
+    let id = armageddon_proto::local_api::CoderMappingId::try_from(text.as_str())
+        .map_err(|e| RandomError(e.to_string()))?;
+    Ok((id, bits(now, random).to_be_bytes()))
+}
+
+fn bits(now: Timestamp, random: [u8; 10]) -> u128 {
     let millis = u128::try_from(now.as_millisecond()).unwrap_or(0) & ((1 << 48) - 1);
-    let bits = (millis << 80)
+    (millis << 80)
         | random
             .iter()
-            .fold(0u128, |acc, b| (acc << 8) | u128::from(*b));
+            .fold(0u128, |acc, b| (acc << 8) | u128::from(*b))
+}
+
+fn ulid(now: Timestamp, random: [u8; 10]) -> String {
+    let bits = bits(now, random);
     (0..26)
         .rev()
         .map(|i| {
@@ -133,6 +150,19 @@ mod tests {
         assert!(session_id(now).unwrap().as_str().starts_with("ses_"));
         assert!(ask_id(now).unwrap().as_str().starts_with("ask_"));
         assert_ne!(idempotency_key(now).unwrap(), idempotency_key(now).unwrap());
+    }
+
+    #[test]
+    fn a_coder_selection_is_the_16_bytes_its_id_spells() {
+        let now: Timestamp = "2026-12-15T10:00:00Z".parse().unwrap();
+        let (id, bytes) = coder_mapping_id(now).unwrap();
+        let text = id.as_str().strip_prefix("fix_").unwrap();
+        let value = text.bytes().fold(0u128, |acc, b| {
+            let digit = ALPHABET.iter().position(|a| *a == b).unwrap();
+            (acc << 5) | u128::try_from(digit).unwrap()
+        });
+        assert_eq!(value.to_be_bytes(), bytes);
+        assert_ne!(coder_mapping_id(now).unwrap().1, bytes);
     }
 
     #[test]

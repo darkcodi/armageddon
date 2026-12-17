@@ -11,15 +11,37 @@ pub(super) fn through_v24(path: &std::path::Path) {
     crate::store::migrate(&mut conn, 24).unwrap();
 }
 
+macro_rules! undo_v44 {
+    () => {
+        "DROP TRIGGER coder_unwatched;
+DROP TRIGGER coder_redeclared;
+DROP TRIGGER coder_declared;
+DROP TRIGGER coder_events;
+DROP TRIGGER coder_latched;
+DROP TRIGGER coder_disabled;
+DROP TRIGGER coder_enabled;
+DROP TRIGGER coder_fixed;
+DROP INDEX coder_by_scope;
+DROP TABLE coder_projects;
+DROP TRIGGER rotate_coder;
+DROP TABLE coder_epoch;
+PRAGMA user_version = 43;"
+    };
+}
+pub(super) const UNDO_V44: &str = undo_v44!();
+
 macro_rules! undo_v43 {
     () => {
-        "CREATE TRIGGER incident_route AFTER UPDATE OF hello ON hellos
+        concat!(
+            undo_v44!(),
+            "CREATE TRIGGER incident_route AFTER UPDATE OF hello ON hellos
 WHEN json_extract(NEW.hello,'$.state') IS NOT 'ok'
 BEGIN
  UPDATE incident_intake SET stage='stale' WHERE stage IN ('intake','waiting','ready')
  AND mapping IN (SELECT id FROM incident_searches WHERE json_extract(config,'$.channel.bridge')=NEW.bridge_id);
 END;
 PRAGMA user_version = 42;"
+        )
     };
 }
 pub(super) const UNDO_V43: &str = undo_v43!();

@@ -14,6 +14,7 @@ mod autonomy_store;
 mod briefings;
 mod briefings_migration;
 mod bytes;
+mod coder_projects;
 mod commitments;
 mod countdowns;
 mod db;
@@ -195,6 +196,15 @@ fn blank_copies_match_a_new_store_and_own_their_writes() {
                 a.autonomy().unwrap().revision,
                 fresh.autonomy().unwrap().revision
             );
+            cols.retain(|name| name != "prefix");
+        }
+        if table == "coder_epoch" {
+            let prefix = |c: &rusqlite::Connection| -> Vec<u8> {
+                c.query_row("SELECT prefix FROM coder_epoch", [], |r| r.get(0))
+                    .unwrap()
+            };
+            assert_ne!(prefix(copy), prefix(b.connection()));
+            assert_ne!(prefix(copy), prefix(original));
             cols.retain(|name| name != "prefix");
         }
         assert_eq!(

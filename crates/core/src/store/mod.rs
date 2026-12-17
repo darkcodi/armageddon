@@ -14,6 +14,7 @@ mod agents;
 mod attention;
 mod bridges;
 mod briefings;
+mod coder_projects;
 mod events;
 mod fixes;
 mod incident_settings;

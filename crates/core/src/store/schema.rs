@@ -6,7 +6,7 @@
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
     V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V40,
-    V41, V42, V43,
+    V41, V42, V43, V44,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -2594,4 +2594,104 @@ END;
 /// invalidation, so only the availability trigger goes.
 const V43: &str = r#"
 DROP TRIGGER incident_route;
+"#;
+
+/// V44. Consent for local Coder fixes, independent of review projects. One
+/// selection binds the exact registration, confirmed account, watched
+/// project and checked bare repository. A latched problem keeps it visible
+/// until it is disabled by its id. Nothing here is inferred from events.
+const V44: &str = r#"
+CREATE TABLE coder_epoch (
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+ prefix BLOB NOT NULL CHECK(length(prefix)=16),
+ counter INTEGER NOT NULL CHECK(counter>=0)
+) STRICT;
+INSERT INTO coder_epoch VALUES(1,randomblob(16),0);
+CREATE TRIGGER rotate_coder AFTER UPDATE OF counter ON coder_epoch
+WHEN NEW.counter>=9223372036854775807
+BEGIN UPDATE coder_epoch SET prefix=randomblob(16),counter=0; END;
+
+CREATE TABLE coder_projects (
+ bridge_id TEXT NOT NULL REFERENCES bridges(bridge_id) ON DELETE CASCADE,
+ project TEXT NOT NULL,
+ scope TEXT NOT NULL,
+ id TEXT NOT NULL UNIQUE,
+ selection BLOB NOT NULL UNIQUE CHECK(length(selection)=16),
+ registration BLOB NOT NULL CHECK(length(registration)=16),
+ account TEXT NOT NULL,
+ directory TEXT NOT NULL,
+ repository BLOB NOT NULL CHECK(length(repository)=32),
+ enabled_at INTEGER NOT NULL,
+ problem TEXT CHECK(problem IN
+  ('registration_changed','account_changed','missing_scope','missing_declaration')),
+ PRIMARY KEY(bridge_id,project)
+) STRICT;
+CREATE INDEX coder_by_scope ON coder_projects(bridge_id,scope);
+
+-- Only a first problem can be written. Everything else needs Disable.
+CREATE TRIGGER coder_fixed BEFORE UPDATE ON coder_projects
+WHEN OLD.problem IS NOT NULL OR NEW.problem IS NULL
+ OR NEW.bridge_id IS NOT OLD.bridge_id OR NEW.project IS NOT OLD.project
+ OR NEW.scope IS NOT OLD.scope OR NEW.id IS NOT OLD.id OR NEW.selection IS NOT OLD.selection
+ OR NEW.registration IS NOT OLD.registration OR NEW.account IS NOT OLD.account
+ OR NEW.directory IS NOT OLD.directory OR NEW.repository IS NOT OLD.repository
+ OR NEW.enabled_at IS NOT OLD.enabled_at
+BEGIN SELECT RAISE(ABORT,'disable before enabling again'); END;
+
+-- V22 and V31 version registrations, senders (system and account), scopes,
+-- actions and requests. Also version selections and event declarations.
+CREATE TRIGGER coder_enabled AFTER INSERT ON coder_projects
+BEGIN UPDATE coder_epoch SET counter=counter+1; END;
+CREATE TRIGGER coder_disabled AFTER DELETE ON coder_projects
+BEGIN UPDATE coder_epoch SET counter=counter+1; END;
+CREATE TRIGGER coder_latched AFTER UPDATE OF problem ON coder_projects
+BEGIN UPDATE coder_epoch SET counter=counter+1; END;
+CREATE TRIGGER coder_events AFTER UPDATE OF hello ON hellos
+WHEN json_extract(OLD.hello,'$.event_kinds') IS NOT json_extract(NEW.hello,'$.event_kinds')
+BEGIN UPDATE coder_epoch SET counter=counter+1; END;
+
+-- set_hello rotates link_source on a new sender before it writes the
+-- declaration, so every sender change reaches these two triggers. Consent
+-- was for one account: a later return to it never clears the problem.
+CREATE TRIGGER coder_declared AFTER INSERT ON hellos
+BEGIN
+ UPDATE coder_projects SET problem=CASE
+   WHEN json_extract(NEW.hello,'$.account.id') IS NOT account THEN 'account_changed'
+   WHEN json_extract(NEW.hello,'$.system') IS NOT substr(project,1,instr(project,':')-1)
+    OR registration IS NOT (SELECT coalesce(nullif(b.link_source,x''),a.registration) FROM bridges b
+     LEFT JOIN commitment_alias a ON a.bridge_id=b.bridge_id WHERE b.bridge_id=NEW.bridge_id)
+    THEN 'registration_changed'
+   ELSE 'missing_declaration' END
+ WHERE bridge_id=NEW.bridge_id AND problem IS NULL AND (
+   json_extract(NEW.hello,'$.account.id') IS NOT account
+   OR json_extract(NEW.hello,'$.system') IS NOT substr(project,1,instr(project,':')-1)
+   OR registration IS NOT (SELECT coalesce(nullif(b.link_source,x''),a.registration) FROM bridges b
+     LEFT JOIN commitment_alias a ON a.bridge_id=b.bridge_id WHERE b.bridge_id=NEW.bridge_id)
+   OR NOT EXISTS(SELECT 1 FROM json_each(NEW.hello,'$.event_kinds') WHERE value='pipeline.failed')
+   OR NOT EXISTS(SELECT 1 FROM json_each(NEW.hello,'$.request_kinds')
+     WHERE json_extract(value,'$.kind')='object'));
+END;
+CREATE TRIGGER coder_redeclared AFTER UPDATE OF hello ON hellos
+BEGIN
+ UPDATE coder_projects SET problem=CASE
+   WHEN json_extract(NEW.hello,'$.account.id') IS NOT account THEN 'account_changed'
+   WHEN json_extract(NEW.hello,'$.system') IS NOT substr(project,1,instr(project,':')-1)
+    OR registration IS NOT (SELECT coalesce(nullif(b.link_source,x''),a.registration) FROM bridges b
+     LEFT JOIN commitment_alias a ON a.bridge_id=b.bridge_id WHERE b.bridge_id=NEW.bridge_id)
+    THEN 'registration_changed'
+   ELSE 'missing_declaration' END
+ WHERE bridge_id=NEW.bridge_id AND problem IS NULL AND (
+   json_extract(NEW.hello,'$.account.id') IS NOT account
+   OR json_extract(NEW.hello,'$.system') IS NOT substr(project,1,instr(project,':')-1)
+   OR registration IS NOT (SELECT coalesce(nullif(b.link_source,x''),a.registration) FROM bridges b
+     LEFT JOIN commitment_alias a ON a.bridge_id=b.bridge_id WHERE b.bridge_id=NEW.bridge_id)
+   OR NOT EXISTS(SELECT 1 FROM json_each(NEW.hello,'$.event_kinds') WHERE value='pipeline.failed')
+   OR NOT EXISTS(SELECT 1 FROM json_each(NEW.hello,'$.request_kinds')
+     WHERE json_extract(value,'$.kind')='object'));
+END;
+CREATE TRIGGER coder_unwatched AFTER DELETE ON scopes
+BEGIN
+ UPDATE coder_projects SET problem='missing_scope'
+ WHERE bridge_id=OLD.bridge_id AND scope=OLD.scope AND problem IS NULL;
+END;
 "#;

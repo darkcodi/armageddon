@@ -907,7 +907,7 @@ async fn bridge_answers_past_the_held_turns_bound_are_our_line() {
     let r = x.store.record(&id).unwrap();
     assert!(r.bridge_waits.is_empty());
     let held = r.queued_turn.unwrap().text;
-    assert!(held.len() <= MAX_QUEUED_TURN_BYTES + 4096);
+    assert!(held.len() <= MAX_QUEUED_TURN_BYTES);
     assert_eq!(held.matches(BRIDGE_ANSWERED).count(), 4);
     assert_eq!(held.matches(ANSWER_TOO_LARGE).count(), 1);
 }
@@ -1359,4 +1359,111 @@ async fn at_rest_the_answer_must_fit_beside_the_first_turn() {
         .unwrap();
     assert!(x.at_rest(&id).await.bridge_waits.is_empty());
     assert!(x.sent()[1].starts_with(ANSWER_TOO_LARGE));
+}
+
+async fn two_answers_on_exit(lost_input: bool) {
+    let g = Gate::new();
+    let steps = if lost_input {
+        vec![Step::LoseInput, Step::Gate(g.clone())]
+    } else {
+        vec![Step::HoldExit(g.clone())]
+    };
+    let x = world(vec![turns(vec![steps]), replies()]).await;
+    let id = x.start().await;
+    let mut keys = Vec::new();
+    for i in 0..MAX_BRIDGE_WAITS {
+        let (key, done) = x.bridge(0, &format!("PROJ-{i}")).await;
+        done.unwrap();
+        keys.push(key);
+    }
+    if !lost_input {
+        x.waits_for("input closed", || {
+            x.actions().contains(&HostAction::ClosedInput)
+        })
+        .await;
+    }
+    for (i, k) in keys.iter().enumerate() {
+        let answer = match i {
+            0 => json!("a".repeat(4 * 1024 * 1024 - 2)),
+            1 => json!("b".repeat(4 * 1024 * 1024 - 2)),
+            _ => big(64),
+        };
+        bridge_answered(&x, &id, k, answer).await.unwrap();
+    }
+    g.open();
+    x.no_tasks().await;
+    let r = x.store.session(id).await.unwrap().unwrap();
+    assert_eq!(r.state, SessionState::Idle);
+    assert!(r.bridge_waits.is_empty());
+    assert_eq!(x.launcher.launched().len(), 2);
+    let sent = x.sent();
+    assert_eq!(sent.len(), 2);
+    assert!(sent[1].contains(&"a".repeat(4 * 1024 * 1024 - 2)));
+    assert_eq!(
+        sent[1].matches(ANSWER_TOO_LARGE).count(),
+        MAX_BRIDGE_WAITS - 1
+    );
+    assert!(sent[1].len() <= armageddon_agents::host::MAX_BRIDGE_TURN_BYTES);
+}
+
+#[tokio::test]
+async fn wire_closing_answers_fit_in_the_next_run() {
+    two_answers_on_exit(false).await;
+}
+
+#[tokio::test]
+async fn wire_unsent_answers_fit_in_the_next_run() {
+    two_answers_on_exit(true).await;
+}
+
+#[tokio::test]
+async fn wire_held_turn_leaves_space_for_every_remaining_notice() {
+    let g = Gate::new();
+    let x = world(vec![asking(&g)]).await;
+    let (id, _, keys) = question_and_waits(&x, &g, MAX_BRIDGE_WAITS).await;
+    let full = Turn::more("x".repeat(MAX_QUEUED_TURN_BYTES));
+    assert_eq!(w(x.host.more(&id, full, 1)).await, Err(HostError::Full));
+    w(x.host.more(
+        &id,
+        Turn::more("x".repeat(MAX_QUEUED_TURN_BYTES - 32 * 1024)),
+        2,
+    ))
+    .await
+    .unwrap();
+    // The first would fit on its own but would leave no room for seven notices.
+    for k in keys {
+        bridge_answered(&x, &id, &k, big(31)).await.unwrap();
+    }
+    let r = x.store.session(id).await.unwrap().unwrap();
+    assert!(r.bridge_waits.is_empty());
+    let held = r.queued_turn.unwrap();
+    assert!(held.text.len() <= MAX_QUEUED_TURN_BYTES);
+    assert_eq!(
+        held.text.matches(ANSWER_TOO_LARGE).count(),
+        MAX_BRIDGE_WAITS
+    );
+}
+
+#[tokio::test]
+async fn wire_a_full_held_turn_refuses_a_new_wait_before_asking_the_bridge() {
+    let g = Gate::new();
+    let x = world(vec![asking(&g)]).await;
+    let id = x.start().await;
+    x.ask_user(0, "Which total?", &[]).await.unwrap();
+    let full = Turn::more("x".repeat(MAX_QUEUED_TURN_BYTES));
+    w(x.host.more(&id, full, 1)).await.unwrap();
+    let (_, reply) = x.bridge(0, "PROJ-1").await;
+    assert!(matches!(reply, Err(ToolError::Refused(d)) if d.value().to_string().contains("full")));
+    assert!(x.tools.bridge_keys().is_empty());
+    g.open();
+    x.no_tasks().await;
+    assert!(
+        x.store
+            .session(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .bridge_waits
+            .is_empty()
+    );
 }

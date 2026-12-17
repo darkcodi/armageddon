@@ -9,7 +9,8 @@
 
 use armageddon_agents::host::{
     AskChanges, AskSaved, EventWorkstream, HostSessionId, HostStore, IntakeStore, Interrupted,
-    NewAsk, RunOutcome, SessionRecord, StoreError, StoredEvent, ThreadKey, TriageWrite, agent_role,
+    NewAsk, RunOutcome, SessionRecord, StoreError, StoredEvent, ThreadKey, TriageWrite,
+    WaitingQuestion, agent_role,
 };
 use armageddon_agents::mcp::RunRef;
 use armageddon_agents::model::Role;
@@ -93,7 +94,7 @@ fn conflict(why: String) -> Refused {
 /// A record on its way to core, with what the host's rule reads of it.
 struct Next {
     core: CoreRecord,
-    question: Option<AskId>,
+    question: Option<WaitingQuestion>,
     needs_you: bool,
 }
 
@@ -101,7 +102,7 @@ impl Next {
     fn of(r: &SessionRecord) -> Result<Self, StoreError> {
         Ok(Self {
             core: to_core(r)?,
-            question: r.question.as_ref().map(|q| q.id.clone()),
+            question: r.question.clone(),
             needs_you: matches!(r.state, SessionState::NeedsYou { .. }),
         })
     }
@@ -110,31 +111,31 @@ impl Next {
         r.as_ref().map(Self::of).transpose()
     }
 
-    /// Before the write: the question it names waits, is its session's, and isn't the ask
-    /// the call ends. `asked` is the ask the call itself makes, which waits once it's made.
+    /// A question must match its whole ask, including the call key. A permission can be
+    /// first in the brief and will be withdrawn at run end, so never use the brief here.
     fn check(
         &self,
         s: &Store,
-        asked: Option<&AskId>,
+        asked: Option<&CoreAsk>,
         ending: Option<&AskId>,
     ) -> Result<(), Refused> {
         let Some(q) = &self.question else {
             return Ok(());
         };
-        let waits = || -> Result<bool, Refused> {
-            if Some(q) == asked {
-                return Ok(true);
-            }
-            if Some(q) == ending {
-                return Ok(false);
-            }
-            Ok(s.ask_row(q)?
-                .is_some_and(|row| row.session == self.core.id && row.state == AskState::Waiting))
+        let waits = if let Some(a) = asked.filter(|a| a.id == q.id) {
+            a.session == self.core.id && !a.by_rule && q.matches(&a.key, &a.what, a.asked_at)
+        } else {
+            s.ask_row_with_key(&q.id)?.is_some_and(|(row, key)| {
+                row.session == self.core.id
+                    && row.state == AskState::Waiting
+                    && q.matches(&key, &row.what, row.asked_at)
+            })
         };
-        if !self.needs_you || !waits()? {
-            return Err(conflict(format!(
-                "the record's question {q} isn't a waiting ask of a session that needs you"
-            )));
+        if !self.needs_you || ending == Some(&q.id) || !waits {
+            return Err(conflict(
+                "the record's question must match a waiting question of a session that needs you"
+                    .into(),
+            ));
         }
         Ok(())
     }
@@ -339,8 +340,7 @@ impl HostStore for CoreStore {
             let a = new_ask(a);
             self.write(move |s| {
                 if let Some(n) = &next {
-                    // A permission granted by rule never waits.
-                    n.check(s, (!a.by_rule).then_some(&a.id), None)?;
+                    n.check(s, Some(&a), None)?;
                 }
                 Ok(s.ask(&a, next.as_ref().map(|n| &n.core))?)
             })

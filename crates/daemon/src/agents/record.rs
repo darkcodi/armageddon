@@ -25,6 +25,16 @@ pub fn thread_key(t: &ThreadKey) -> String {
     format!("{}\n{}", t.bridge, t.subject)
 }
 
+fn proposes(value: &Proposes) -> MayPropose {
+    match value {
+        Proposes::Any => MayPropose::Any,
+        Proposes::Reply { bridge, r#in } => MayPropose::Reply {
+            bridge: bridge.clone(),
+            r#in: r#in.clone(),
+        },
+    }
+}
+
 /// The record as core keeps it. Refused before any write: a folder that isn't UTF-8, a model
 /// that isn't a model's name, a JSON past what core keeps (core checks the bound itself).
 pub fn to_core(r: &SessionRecord) -> Result<CoreRecord, StoreError> {
@@ -41,13 +51,7 @@ pub fn to_core(r: &SessionRecord) -> Result<CoreRecord, StoreError> {
         role: agent_role(r.setup.role),
         workstream: r.setup.workstream.clone(),
         thread: r.setup.thread.as_ref().map(thread_key),
-        proposes: match &r.setup.proposes {
-            Proposes::Any => MayPropose::Any,
-            Proposes::Reply { bridge, r#in } => MayPropose::Reply {
-                bridge: bridge.clone(),
-                r#in: r#in.clone(),
-            },
-        },
+        proposes: proposes(&r.setup.proposes),
         cwd,
         claude: r.claude.as_str().to_owned(),
         model,
@@ -83,12 +87,20 @@ fn fitted(c: &CoreRecord, state: &SessionState) -> SessionState {
 pub fn from_core(s: StoredSession) -> Result<SessionRecord, StoreError> {
     let c = s.record;
     let mut r: SessionRecord = serde_json::from_str(&c.host)
-        .map_err(|e| StoreError::Failed(format!("the session's host record: {e}")))?;
-    if r.id != c.id {
-        return Err(StoreError::Failed(format!(
-            "the session {} holds the host record of {}",
-            c.id, r.id
-        )));
+        .map_err(|_| StoreError::Failed("the session's host record could not be decoded".into()))?;
+    // A stale or inconsistent copy must never launch a different session or widen its
+    // authority. Keep both the JSON and the column values out of diagnostics.
+    if r.id != c.id
+        || agent_role(r.setup.role) != c.role
+        || r.setup.workstream != c.workstream
+        || r.setup.thread.as_ref().map(thread_key) != c.thread
+        || proposes(&r.setup.proposes) != c.proposes
+        || r.setup.cwd.to_str() != Some(c.cwd.as_str())
+        || r.claude.as_str() != c.claude
+    {
+        return Err(StoreError::Failed(
+            "the session's host record disagrees with its identity or permissions".into(),
+        ));
     }
     if fitted(&c, &r.state) != c.state {
         r.state = c.state.clone();

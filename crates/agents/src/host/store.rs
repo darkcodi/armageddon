@@ -175,6 +175,10 @@ pub const ANSWERS_WITHDRAWN: &str = "The answers to your bridge requests won't c
 /// The most `bridge_request`s a session waits on at once.
 pub const MAX_BRIDGE_WAITS: usize = 8;
 
+/// Space for a fallback line, its request block and the two newlines before it.
+/// A bridge id is at most 40 bytes and a request kind 128, both ASCII.
+pub(super) const NOTICE_BYTES: usize = 1024;
+
 /// The most of one `bridge_request` answer kept in a held turn, as JSON, in bytes.
 pub const MAX_HELD_ANSWER_BYTES: usize = 512 * 1024;
 
@@ -265,6 +269,14 @@ pub struct WaitingQuestion {
 }
 
 impl WaitingQuestion {
+    /// Check the whole question the ask kept, even if the session brief shows less or
+    /// currently names a permission. The caller checks the id, session and waiting state.
+    pub fn matches(&self, key: &str, what: &AskWhat, asked_at: Timestamp) -> bool {
+        self.key == key
+            && self.asked_at == asked_at
+            && matches!(what, AskWhat::Question(q) if q == &self.question)
+    }
+
     /// What a NeedsYou state names of it.
     pub fn brief(&self) -> AskBrief {
         AskBrief {
@@ -334,10 +346,15 @@ impl SessionRecord {
         self
     }
 
-    /// Whether `turn` may join the held turn: its bytes within [`MAX_QUEUED_TURN_BYTES`].
+    /// Keep a fallback line for every wait, even when the next events or answer would
+    /// otherwise fill the held turn exactly.
     pub fn holds(&self, turn: &Turn) -> bool {
+        self.room_to_hold(turn.text.len())
+    }
+
+    pub(super) fn room_to_hold(&self, bytes: usize) -> bool {
         let held = self.queued_turn.as_ref().map_or(0, |t| t.text.len() + 2);
-        held + turn.text.len() <= MAX_QUEUED_TURN_BYTES
+        held + bytes + self.bridge_waits.len() * NOTICE_BYTES <= MAX_QUEUED_TURN_BYTES
     }
 }
 

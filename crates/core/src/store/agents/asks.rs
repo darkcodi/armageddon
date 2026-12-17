@@ -733,6 +733,20 @@ impl Store {
             .transpose()
     }
 
+    /// The ask and its private call key, for checking a host record before writing it.
+    /// The key is never part of the row shown in the Inbox.
+    pub fn ask_row_with_key(&self, id: &AskId) -> Result<Option<(AskRow, String)>, StoreError> {
+        let query = format!("SELECT {COLUMNS}, a.ask_key FROM agent_asks a {JOINS} {BY_ID}");
+        self.conn
+            .prepare_cached(&query)?
+            .query_row([id.as_str()], |r| {
+                let key = r.get("ask_key")?;
+                Ok(row(r).map(|ask| (ask, key)))
+            })
+            .optional()?
+            .transpose()
+    }
+
     /// The rules you made for `role`'s sessions in `workstream`, oldest first, as the host's
     /// JSON. The host matches them; an ask one covers is asked [`NewAsk::by_rule`].
     pub fn agent_rules(

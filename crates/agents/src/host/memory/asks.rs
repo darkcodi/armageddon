@@ -206,7 +206,13 @@ impl Inner {
         // The host's own rule, beside core's: the record's question is a copy of a waiting
         // ask of its own, named only while it needs you.
         if let Some(q) = &r.question
-            && (!matches!(r.state, SessionState::NeedsYou { .. }) || !self.waits_on(&r.id, &q.id))
+            && (!matches!(r.state, SessionState::NeedsYou { .. })
+                || !self.asks.iter().any(|a| {
+                    a.session == r.id
+                        && a.id == q.id
+                        && a.waits()
+                        && q.matches(&a.key, &a.what, a.asked_at)
+                }))
         {
             return Err(conflict(format!(
                 "the record's question {} isn't a waiting ask of a session that needs you",

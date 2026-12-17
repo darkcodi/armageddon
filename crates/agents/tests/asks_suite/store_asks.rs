@@ -1050,3 +1050,103 @@ async fn a_record_cannot_name_a_permission_already_answered_by_rule_as_its_quest
     ));
     assert!(store.ask_row(p.id).await.unwrap().is_none());
 }
+
+fn copy_of(a: &NewAsk) -> armageddon_agents::host::WaitingQuestion {
+    let AskWhat::Question(question) = a.what.clone() else {
+        panic!("question")
+    };
+    armageddon_agents::host::WaitingQuestion {
+        id: a.id.clone(),
+        key: a.key.clone(),
+        question,
+        asked_at: a.asked_at,
+    }
+}
+
+#[tokio::test]
+async fn wire_a_waiting_permission_cannot_be_the_question() {
+    let store = TestStore::default();
+    let r = working(&store, 1, Role::Coder, Some(&ws(1))).await;
+    let q = new_ask(&r, 1, question(), "09:05");
+    let mut next = needing(&r, &q);
+    next.question = Some(copy_of(&q));
+    store.ask(q.clone(), Some(next.clone())).await.unwrap();
+    let p = new_ask(&r, 2, permission("cargo test", true), "09:06");
+    let mut wrong = copy_of(&q);
+    wrong.id = p.id.clone();
+    wrong.key = p.key.clone();
+    wrong.asked_at = p.asked_at;
+    next.question = Some(wrong);
+    assert!(matches!(
+        store.ask(p.clone(), Some(next.clone())).await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(store.ask_row(p.id.clone()).await.unwrap().is_none());
+    store.ask(p.clone(), None).await.unwrap();
+    assert!(matches!(
+        store.save(next.clone(), t("09:07")).await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        store
+            .end_run(r.id.clone(), RunOutcome::Rested, t("09:07"), Some(next))
+            .await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(row(&store, &p.id).await.state, AskState::Waiting);
+}
+
+#[tokio::test]
+async fn wire_question_matches_its_whole_ask_even_behind_a_permission() {
+    let store = TestStore::default();
+    let r = working(&store, 1, Role::Coder, None).await;
+    let p = new_ask(&r, 1, permission("ls", false), "09:04");
+    let mut next = needing(&r, &p);
+    store.ask(p.clone(), Some(next.clone())).await.unwrap();
+    let mut what = question();
+    let AskWhat::Question(text) = &mut what else {
+        panic!("question")
+    };
+    text.question = "界".repeat(1000);
+    let q = new_ask(&r, 2, what, "09:05");
+    let mut key = copy_of(&q);
+    key.key.push('x');
+    let mut words = copy_of(&q);
+    words.question.question.push('?');
+    let mut choice = copy_of(&q);
+    choice.question.choices.clear();
+    let mut time = copy_of(&q);
+    time.asked_at = t("09:06");
+    let changes = [key, words, choice, time];
+    for bad in &changes {
+        next.question = Some(bad.clone());
+        assert!(matches!(
+            store.ask(q.clone(), Some(next.clone())).await,
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(store.ask_row(q.id.clone()).await.unwrap().is_none());
+    }
+    next.question = Some(copy_of(&q));
+    store.ask(q.clone(), Some(next.clone())).await.unwrap();
+    store.save(next.clone(), t("09:06")).await.unwrap();
+    for bad in changes {
+        next.question = Some(bad);
+        assert!(matches!(
+            store.save(next.clone(), t("09:07")).await,
+            Err(StoreError::Conflict(_))
+        ));
+    }
+    let mut rest = needing(&r, &q);
+    rest.question = Some(copy_of(&q));
+    store
+        .end_run(
+            r.id.clone(),
+            RunOutcome::Rested,
+            t("09:08"),
+            Some(rest.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.session(r.id).await.unwrap(), Some(rest));
+    assert!(!row(&store, &p.id).await.needs_you);
+}

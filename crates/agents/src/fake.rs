@@ -39,6 +39,10 @@ pub enum Step {
     /// session's tools would (a proposal through the run's ToolHost). Opened first, it
     /// passes at once.
     Gate(Gate),
+    /// After the host closes input, wait here before reporting the process exit.
+    HoldExit(Gate),
+    /// The process lost its input before the host closed it. Further sends fail.
+    LoseInput,
     /// The process exits with this code, ending the session.
     Exit(i32),
 }
@@ -192,6 +196,7 @@ impl FakeRuntime {
             pending: BTreeSet::new(),
             next_request: 0,
             input_closed: false,
+            hold_exit: None,
         };
         tokio::spawn(player.run());
         Ok(SessionHandle::new(cmd_tx, ev_rx, None, None))
@@ -237,6 +242,7 @@ struct Player {
     pending: BTreeSet<RequestId>,
     next_request: u64,
     input_closed: bool,
+    hold_exit: Option<Gate>,
 }
 
 /// What waiting for the host gave.
@@ -348,6 +354,8 @@ impl Player {
                 },
                 Step::Exit(code) => return Some(End::Code(code)),
                 Step::Gate(g) => g.0.notified().await,
+                Step::HoldExit(g) => self.hold_exit = Some(g),
+                Step::LoseInput => self.commands.close(),
             }
         }
         if turn && !ended_turn {
@@ -462,6 +470,9 @@ impl Player {
                     self.input_closed = true;
                     let _ = tx.send(Ok(()));
                     if !asking {
+                        if let Some(g) = self.hold_exit.take() {
+                            g.0.notified().await;
+                        }
                         return Woke::Ended(End::Code(0));
                     }
                 }

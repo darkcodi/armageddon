@@ -140,6 +140,45 @@ async fn a_drafters_record_round_trips_and_core_owns_the_state_and_times() {
             r#in: event
         }
     );
+    // An inconsistent host JSON cannot broaden a drafter's authority on restart.
+    let reject = |bad: SessionRecord| {
+        let mut changed = saved.clone();
+        changed.record.host = serde_json::to_string(&bad).unwrap();
+        let err = from_core(changed).unwrap_err().to_string();
+        for secret in [
+            bad.id.as_str(),
+            bad.claude.as_str(),
+            "private",
+            "slack:msg:C1:1",
+        ] {
+            assert!(!err.contains(secret));
+        }
+    };
+    let mut bad = r.clone();
+    bad.setup.proposes = Proposes::Any;
+    reject(bad);
+    let mut bad = r.clone();
+    bad.setup.role = Role::Assistant;
+    reject(bad);
+    let mut bad = r.clone();
+    bad.setup.cwd = "/private".into();
+    reject(bad);
+    let mut bad = r.clone();
+    bad.setup.workstream = Some("ws_00000000000000000000000009".try_into().unwrap());
+    reject(bad);
+    let mut bad = r.clone();
+    bad.setup.thread = None;
+    reject(bad);
+    let mut bad = r.clone();
+    bad.claude = SessionId::random();
+    reject(bad);
+    let mut bad = r.clone();
+    bad.id = store.new_id().unwrap();
+    reject(bad);
+    let mut malformed = saved.clone();
+    malformed.record.host = malformed.record.host.replace("\"drafter\"", "\"private\"");
+    let error = from_core(malformed).unwrap_err().to_string();
+    assert!(!error.contains("private"));
     saved.record.state = SessionState::Stopped;
     saved.record.ended_at = Some(at());
     saved.record.ran_ms = 123;

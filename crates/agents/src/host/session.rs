@@ -33,8 +33,9 @@ use super::launch::LaunchFor;
 use super::store::{
     ANSWER_TOO_LARGE, ANSWERS_WITHDRAWN, AskChanges, BRIDGE_ANSWERED, BridgeWait, Ends,
     HostSessionId, MAX_BRIDGE_ANSWER_BYTES, MAX_BRIDGE_TURN_BYTES, MAX_BRIDGE_WAITS,
-    MAX_HELD_ANSWER_BYTES, NewAsk, ONE_QUESTION, OpenTool, QUESTION_ANSWERED, QUESTION_WITHDRAWN,
-    RunOutcome, SessionRecord, StoreError, TOO_MANY_REQUESTS, Turn, TurnKind, WaitingQuestion,
+    MAX_HELD_ANSWER_BYTES, NOTICE_BYTES, NewAsk, ONE_QUESTION, OpenTool, QUESTION_ANSWERED,
+    QUESTION_WITHDRAWN, RunOutcome, SessionRecord, StoreError, TOO_MANY_REQUESTS, Turn, TurnKind,
+    WaitingQuestion,
 };
 use super::tools::HostRun;
 use super::transcript::{cut, cut_short, outcome, tool_call, words};
@@ -217,21 +218,54 @@ fn answer_turn(rec: &SessionRecord, q: &Question, a: &QuestionAnswer) -> Result<
     Ok(Turn::of(text, TurnKind::Answer))
 }
 
-/// The answer and the first turn must fit together. Count the record as stored, including
-/// any turn already held, then the most the new text and its separator add in base64.
-/// Leave room for the turn's fields and the change from Idle or Done to Queued.
-fn room_for_answer(rec: &SessionRecord, turn: &Turn) -> bool {
-    let Some(extra) = base64::encoded_len(turn.text.len() + 2, true) else {
-        return false;
-    };
-    serde_json::to_vec(rec).is_ok_and(|r| r.len() + extra + 1024 <= super::store::MAX_HOST_BYTES)
+enum Destination<'a> {
+    /// The session is waiting for the person or admission.
+    Held,
+    /// The answer starts a new run.
+    AtRest,
+    /// A closed or failed input leaves this answer after the run's unsent turns.
+    Running(Option<&'a Turn>),
+}
+
+impl Destination<'_> {
+    fn fits(&self, rec: &SessionRecord, turn: &Turn) -> bool {
+        // The answered wait is gone. Leave room for every remaining fallback, even if
+        // several more answers arrive while the same process is exiting.
+        let notices = rec.bridge_waits.len() * NOTICE_BYTES;
+        let before = |t: &Turn| t.text.len() + 2;
+        let pending = match self {
+            Self::Held => return rec.holds(turn),
+            Self::AtRest => rec.queued_turn.as_ref().map_or(0, before),
+            Self::Running(next) => next.map_or(0, before),
+        };
+        let added = turn.text.len() + notices;
+        if pending + added > MAX_BRIDGE_TURN_BYTES {
+            return false;
+        }
+        // The record already counts the first turn and queued_turn, but not run.next.
+        // Allow for the separator, the turn fields and the change to Queued.
+        let unsaved = if matches!(self, Self::Running(_)) {
+            pending
+        } else {
+            0
+        };
+        let Some(extra) = base64::encoded_len(unsaved + added + 2, true) else {
+            return false;
+        };
+        serde_json::to_vec(rec)
+            .is_ok_and(|r| r.len() + extra + 1024 <= super::store::MAX_HOST_BYTES)
+    }
 }
 
 /// A bridge's answer, as the session's turn: our line, then the request and its answer in
-/// a data block (I4). Our line alone, and the wait still ends, for an answer past its bound:
-/// held for a later turn, over [`MAX_HELD_ANSWER_BYTES`] or with no room in the held turn; at
-/// rest, over [`MAX_BRIDGE_ANSWER_BYTES`], or its turn over [`MAX_BRIDGE_TURN_BYTES`].
-fn bridge_turn(rec: &SessionRecord, wait: &BridgeWait, answer: &Data, held: bool) -> Turn {
+/// a data block (I4). If the answer or the joined turn is too large, send our notice and
+/// end the wait.
+fn bridge_turn(
+    rec: &SessionRecord,
+    wait: &BridgeWait,
+    answer: &Data,
+    destination: Destination<'_>,
+) -> Turn {
     let request = serde_json::json!({"bridge": wait.bridge, "kind": wait.kind});
     let small = || {
         let text = with_data(
@@ -240,12 +274,14 @@ fn bridge_turn(rec: &SessionRecord, wait: &BridgeWait, answer: &Data, held: bool
             DATA_NOTE,
             &Data::from(serde_json::json!({"request": request})),
         )
-        .unwrap_or_else(|_| ANSWER_TOO_LARGE.to_owned());
+        .ok()
+        .filter(|text| text.len() + 2 <= NOTICE_BYTES)
+        .unwrap_or_else(|| ANSWER_TOO_LARGE.to_owned());
         Turn::of(text, TurnKind::Bridge)
     };
     let size = data_json(answer.value()).map_or(usize::MAX, |j| j.len());
     // Held for your answer, it shares the held turn's bound; at rest, it is the run's turn.
-    let most = if held {
+    let most = if matches!(destination, Destination::Held) {
         MAX_HELD_ANSWER_BYTES
     } else {
         MAX_BRIDGE_ANSWER_BYTES
@@ -257,13 +293,10 @@ fn bridge_turn(rec: &SessionRecord, wait: &BridgeWait, answer: &Data, held: bool
     match with_data(rec, BRIDGE_ANSWERED, DATA_NOTE, &data) {
         Ok(text) => {
             let turn = Turn::of(text, TurnKind::Bridge);
-            if (held && !rec.holds(&turn))
-                || turn.text.len() > MAX_BRIDGE_TURN_BYTES
-                || (!held && !room_for_answer(rec, &turn))
-            {
-                small()
-            } else {
+            if destination.fits(rec, &turn) {
                 turn
+            } else {
+                small()
             }
         }
         Err(_) => small(),
@@ -648,6 +681,10 @@ impl Task {
                     }
                     Some(Cmd::More(turn, through, r)) => {
                         // Joined to the turn its run will send.
+                        if !rec.holds(&turn) {
+                            let _ = r.send(Err(HostError::Full));
+                            continue;
+                        }
                         give(&mut rec, turn, through);
                         let saved = self.save(&rec).await;
                         let ok = saved.is_ok();
@@ -663,7 +700,7 @@ impl Task {
                         // Joined to the turn its run will send.
                         if let Some(i) = rec.bridge_waits.iter().position(|w| w.key == key) {
                             let wait = rec.bridge_waits.remove(i);
-                            let turn = bridge_turn(&rec, &wait, &data, true);
+                            let turn = bridge_turn(&rec, &wait, &data, Destination::Held);
                             hold(&mut rec, turn);
                             let saved = self.save(&rec).await;
                             let ok = saved.is_ok();
@@ -1370,8 +1407,15 @@ impl Task {
         let k = key.as_str().to_owned();
         let made = !rec.bridge_waits.iter().any(|w| w.key == k);
         if made {
-            if rec.bridge_waits.len() >= MAX_BRIDGE_WAITS {
-                let words = Data::from(serde_json::json!([TOO_MANY_REQUESTS]));
+            let refusal = if rec.bridge_waits.len() >= MAX_BRIDGE_WAITS {
+                Some(TOO_MANY_REQUESTS)
+            } else if !rec.room_to_hold(NOTICE_BYTES) {
+                Some("The next turn is full. Wait for it before asking for more.")
+            } else {
+                None
+            };
+            if let Some(reason) = refusal {
+                let words = Data::from(serde_json::json!([reason]));
                 let _ = reply.send(Err(ToolError::Refused(words)));
                 return;
             }
@@ -1767,13 +1811,13 @@ impl Task {
         let mut next = rec.clone();
         let wait = next.bridge_waits.remove(i);
         if next.question.is_some() {
-            let turn = bridge_turn(&next, &wait, data, true);
+            let turn = bridge_turn(&next, &wait, data, Destination::Held);
             hold(&mut next, turn);
             self.save(&next).await?;
             *rec = next;
             return Ok(());
         }
-        let turn = bridge_turn(&next, &wait, data, false);
+        let turn = bridge_turn(&next, &wait, data, Destination::Running(run.next.as_ref()));
         self.save(&next).await?;
         *rec = next;
         if !run.closing && handle.send(turn.text.clone()).await.is_ok() {
@@ -1804,12 +1848,12 @@ impl Task {
         let wait = rec.bridge_waits.remove(i);
         match rec.state {
             SessionState::Idle | SessionState::Done { .. } => {
-                let turn = bridge_turn(&rec, &wait, data, false);
+                let turn = bridge_turn(&rec, &wait, data, Destination::AtRest);
                 hold(&mut rec, turn);
                 self.run(rec, Some(reply)).await
             }
             _ => {
-                let turn = bridge_turn(&rec, &wait, data, true);
+                let turn = bridge_turn(&rec, &wait, data, Destination::Held);
                 hold(&mut rec, turn);
                 let saved = self.save(&rec).await;
                 let ok = saved.is_ok();

@@ -510,3 +510,25 @@ fn losing_active_window_while_reading_requires_a_new_read(cx: &mut TestAppContex
     assert_eq!(r.requests(GET).len(), 2);
     assert!(r.requests(SEEN).is_empty());
 }
+
+#[gpui::test]
+fn a_gap_does_not_take_settings_out_of_an_autonomy_review(cx: &mut TestAppContext) {
+    use crate::settings_window::Page;
+    let (r, cx) = rig(cx, |_| {});
+    cx.update(|_, cx| {
+        crate::app::windows_for_tests(cx);
+        crate::app::open_settings(Some(Page::Autonomy), cx);
+    });
+    wait(cx, |cx| {
+        cx.update(|_, cx| crate::app::settings_page(cx) == Some(Page::Autonomy))
+    });
+    cx.update(|w, _| w.activate_window());
+    r.open(cx);
+    click(cx, "briefing-row-4-0");
+    assert_eq!(
+        cx.update(|_, cx| crate::app::settings_page(cx)),
+        Some(Page::Autonomy)
+    );
+    assert!(r.opened(cx));
+    assert!(r.requests(SEEN).is_empty());
+}

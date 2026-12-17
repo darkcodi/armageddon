@@ -53,11 +53,17 @@ pub enum Config {
     InjectedCommitments(Box<dyn FnOnce(Governor) -> Drivers + Send>),
     /// Private combined intake with the two linked fix reads. No proposal.
     InjectedFixes(Box<dyn FnOnce(Governor) -> Drivers + Send>),
+    /// Private combined intake including guarded ticket proposals.
+    InjectedMoves(Box<dyn FnOnce(Governor) -> Drivers + Send>),
 }
 
 impl Config {
     fn fix_reads(&self) -> bool {
-        matches!(self, Self::InjectedFixes(_))
+        self.publish_moves() || matches!(self, Self::InjectedFixes(_))
+    }
+
+    fn publish_moves(&self) -> bool {
+        matches!(self, Self::InjectedMoves(_))
     }
 
     fn review_sessions(&self) -> bool {
@@ -102,6 +108,7 @@ impl Agents {
         let links = registry.links().clone();
         let enable_review = config.review_sessions();
         let enable_fixes = config.fix_reads();
+        let publish_moves = config.publish_moves();
         let enable_commitments =
             enable_fixes || matches!(config, Config::Production | Config::InjectedCommitments(_));
         let make: Box<dyn FnOnce(Governor) -> Drivers + Send> = match config {
@@ -118,7 +125,8 @@ impl Agents {
             Config::Injected(make)
             | Config::InjectedReview(make)
             | Config::InjectedCommitments(make)
-            | Config::InjectedFixes(make) => make,
+            | Config::InjectedFixes(make)
+            | Config::InjectedMoves(make) => make,
         };
         let cwd = data.join("agents");
         std::fs::create_dir_all(&cwd).map_err(|e| format!("agents folder: {e}"))?;
@@ -161,7 +169,7 @@ impl Agents {
             core.enable_review(
                 data.canonicalize()
                     .map_err(|_| "Review folder unavailable.")?,
-                registry,
+                registry.clone(),
                 executor.clone(),
             );
         }
@@ -238,6 +246,11 @@ impl Agents {
         ));
         let _ = links.changes().intake.set(Arc::downgrade(&intake));
         let answers = tokio::spawn(answers::deliver(host.clone(), delivery, rx));
+        let fixes = enable_fixes.then(|| {
+            let publisher = publish_moves
+                .then(|| crate::links::fixes::Publisher::new(registry, executor.clone()));
+            crate::links::fixes::Worker::start(links.clone(), publisher)
+        });
         let commitments = enable_commitments.then(|| {
             commitments::Worker::start(
                 store,
@@ -248,7 +261,6 @@ impl Agents {
                 cwd.clone(),
             )
         });
-        let fixes = enable_fixes.then(|| crate::links::fixes::Worker::start(links.clone()));
         let reviews = if enable_review {
             crate::links::reviews::Worker::start_with_host(links, Some(host.clone()))
         } else {

@@ -602,4 +602,8 @@ fn only_the_private_combined_fixture_starts_linked_fix_reads() {
     let injected = Config::InjectedFixes(Box::new(make));
     assert!(injected.fix_reads());
     assert!(!injected.review_sessions());
+    assert!(!injected.publish_moves());
+    let moves = Config::InjectedMoves(Box::new(make));
+    assert!(moves.fix_reads() && moves.publish_moves());
+    assert!(!moves.review_sessions());
 }

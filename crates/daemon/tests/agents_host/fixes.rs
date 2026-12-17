@@ -1,5 +1,8 @@
 //! Two local loopback bridges. Only a committed, linked pipeline can reserve
-//! the two reads. There is no publication adapter in this fixture.
+//! the two reads. Only InjectedMoves also proposes the move.
+
+#[path = "fixes/publish.rs"]
+mod publish;
 use super::*;
 use armageddon_core::clock::Clock;
 use armageddond::links::LinksConfig;
@@ -234,13 +237,17 @@ impl Case {
     }
 
     async fn finish(self, git: usize, jira: usize) {
+        self.finish_with(git, jira, 0, 0).await;
+    }
+
+    async fn finish_with(self, git: usize, jira: usize, cards: i64, posts: usize) {
         assert_eq!(self.git.requests().len(), git);
         assert_eq!(self.jira.requests().len(), jira);
-        for fake in [&self.git, &self.jira] {
-            assert!(fake.action_calls().is_empty() && fake.puts().is_empty());
-        }
+        assert!(self.git.action_calls().is_empty());
+        assert_eq!(self.jira.action_calls().len(), posts);
+        assert!(self.git.puts().is_empty() && self.jira.puts().is_empty());
         assert!(self.record.actions().is_empty() && self.model.requests().is_empty());
-        assert_eq!(proposals(&self.h), self.before);
+        assert_eq!(proposals(&self.h), self.before + cards);
         assert_eq!(
             self.h.app().await.ok("agents.list", json!({})).await,
             json!({"sessions":[]})

@@ -217,7 +217,7 @@ fn require_publication<'a>(
 /// Only the bridges behind the reviewed actions matter. Each must have a
 /// registration and a hello on both sides of publication. HelloFacts omits
 /// the endpoint. Check the registered URL against the live client too.
-fn participants_published(
+pub(crate) fn participants_published(
     s: &Store,
     registry: &Registry,
     participants: &[BridgeId],

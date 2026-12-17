@@ -1,6 +1,9 @@
 //! Only the committing writer can issue a fix read. A waiting row
 //! belongs to the ordinary request sweeper, including across restart.
 
+mod publish;
+pub(crate) use publish::Publisher;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,14 +24,20 @@ pub(crate) struct Worker {
 }
 
 impl Worker {
-    pub(crate) fn start(links: Arc<Links>) -> Self {
+    pub(crate) fn start(links: Arc<Links>, publisher: Option<Publisher>) -> Self {
         let (stop, mut stopping) = watch::channel(());
         let task = tokio::spawn(async move {
             let mut sends = JoinSet::new();
             tokio::select! {
                 biased;
                 _ = stopping.changed() => {}
-                () = run(&links, &mut sends) => {}
+                () = async {
+                    if let Some(publisher) = publisher {
+                        tokio::join!(run(&links, &mut sends), publisher.run(&links));
+                    } else {
+                        run(&links, &mut sends).await;
+                    }
+                } => {}
             }
             sends.shutdown().await;
         });

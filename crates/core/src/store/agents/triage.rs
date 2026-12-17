@@ -11,7 +11,8 @@
 use armageddon_proto::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
-use super::{AgentsError, conflict, invalid, ns};
+use super::review::ReviewId;
+use super::{AgentsError, conflict, invalid, ns, review};
 use armageddon_proto::local_api::workstreams::WorkstreamTitle;
 
 use crate::store::events::{EVENT_COLUMNS, last_change, read_event};
@@ -147,47 +148,82 @@ pub(super) fn after(
             break;
         }
         bytes = bytes.saturating_add(size);
-        let event = read_event(row)?;
-        let rowid: i64 = row.get(10)?;
-        let occurred_at: i64 = row.get(11)?;
-        let scope: Option<String> = row.get(12)?;
-        let subject: String = row.get(13)?;
-        let bridge = event.bridge.as_str();
-        let answered =
-            conn.prepare_cached(ANSWERED)?
-                .exists(params![subject, bridge, occurred_at])?;
-        let since: Option<i64> = conn
-            .prepare_cached(WATCHED_FROM)?
-            .query_row(params![bridge, scope], |r| {
-                let turned_on: i64 = r.get(0)?;
-                let declared: Option<i64> = r.get(1)?;
-                Ok(declared.map_or(turned_on, |at| at.max(turned_on)))
-            })
-            .optional()?;
-        let workstream = conn
-            .prepare_cached(LINKED)?
-            .query_row([rowid], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-            .optional()?
-            .map(|(id, title)| {
-                Ok::<_, StoreError>(WorkstreamTitle {
-                    id: id
-                        .parse()
-                        .map_err(|e| StoreError::decode("a workstream's id", e))?,
-                    title,
-                })
-            })
-            .transpose()?;
-        out.push(IntakeEvent {
-            seq: row.get(8)?,
-            event,
-            workstream,
-            answered,
-            history: since.is_some_and(|since| occurred_at < since),
-        });
+        out.push(intake(conn, row)?);
     }
     Ok(out)
+}
+
+fn intake(conn: &Connection, row: &rusqlite::Row<'_>) -> Result<IntakeEvent, StoreError> {
+    let event = read_event(row)?;
+    let rowid: i64 = row.get(10)?;
+    let occurred_at: i64 = row.get(11)?;
+    let scope: Option<String> = row.get(12)?;
+    let subject: String = row.get(13)?;
+    let bridge = event.bridge.as_str();
+    let answered = conn
+        .prepare_cached(ANSWERED)?
+        .exists(params![subject, bridge, occurred_at])?;
+    let since: Option<i64> = conn
+        .prepare_cached(WATCHED_FROM)?
+        .query_row(params![bridge, scope], |r| {
+            let turned_on: i64 = r.get(0)?;
+            let declared: Option<i64> = r.get(1)?;
+            Ok(declared.map_or(turned_on, |at| at.max(turned_on)))
+        })
+        .optional()?;
+    let workstream = conn
+        .prepare_cached(LINKED)?
+        .query_row([rowid], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .optional()?
+        .map(|(id, title)| {
+            Ok::<_, StoreError>(WorkstreamTitle {
+                id: id
+                    .parse()
+                    .map_err(|e| StoreError::decode("a workstream's id", e))?,
+                title,
+            })
+        })
+        .transpose()?;
+    Ok(IntakeEvent {
+        seq: row.get(8)?,
+        event,
+        workstream,
+        answered,
+        history: since.is_some_and(|since| occurred_at < since),
+    })
+}
+
+// Stream the committed range one row at a time. The host can combine
+// several byte-limited pages. A gap in change_seq may just be an edit.
+pub(super) const RANGE: &str =
+    "SELECT {EVENT_COLUMNS},e.change_seq, NULL,e.rowid,e.occurred_at,e.scope,e.subject
+ FROM events e WHERE e.change_seq>?1 AND e.change_seq<=?2 ORDER BY e.change_seq LIMIT ?3";
+
+fn select_reviews(
+    tx: &Transaction<'_>,
+    after: i64,
+    through: i64,
+    select: &dyn Fn(&IntakeEvent) -> bool,
+) -> Result<Vec<ReviewId>, AgentsError> {
+    let mut stmt = tx.prepare_cached(&RANGE.replace("{EVENT_COLUMNS}", EVENT_COLUMNS))?;
+    let mut rows = stmt.query(params![after, through, MAX_INTAKE_BATCH + 1])?;
+    let mut picks = Vec::new();
+    let mut n = 0;
+    while let Some(row) = rows.next()? {
+        n += 1;
+        if n > MAX_INTAKE_BATCH {
+            return Err(invalid("through", "too many events in the triage range"));
+        }
+        let e = intake(tx, row)?;
+        if select(&e)
+            && let Some(id) = review::select(tx, &e)?
+        {
+            picks.push(id);
+        }
+    }
+    Ok(picks)
 }
 
 impl Store {
@@ -217,6 +253,24 @@ impl Store {
     /// events yet to come), or with an event outside what the batch read (at or below the
     /// cursor, or above `through`).
     pub fn record_triage(&mut self, w: &TriageWrite) -> Result<(), AgentsError> {
+        self.commit_triage(w, None).map(|_| ())
+    }
+
+    /// Select only by the deterministic triage rule. The callback receives
+    /// the store's current events in this commit, never a model verdict.
+    pub fn record_triage_with_reviews(
+        &mut self,
+        w: &TriageWrite,
+        select: impl Fn(&IntakeEvent) -> bool,
+    ) -> Result<Vec<ReviewId>, AgentsError> {
+        self.commit_triage(w, Some(&select))
+    }
+
+    fn commit_triage(
+        &mut self,
+        w: &TriageWrite,
+        select: Option<&dyn Fn(&IntakeEvent) -> bool>,
+    ) -> Result<Vec<ReviewId>, AgentsError> {
         if w.record.len() > MAX_RECORD_BYTES {
             return Err(invalid(
                 "record",
@@ -248,6 +302,14 @@ impl Store {
                 format!("{e} is not after {after} and up to {}", w.through),
             ));
         }
+        let picks = if let Some(select) = select {
+            if w.events.len() > MAX_INTAKE_BATCH as usize {
+                return Err(invalid("events", "too many model events"));
+            }
+            select_reviews(&tx, after, w.through, select)?
+        } else {
+            Vec::new()
+        };
         let events = serde_json::to_string(&w.events)
             .map_err(|e| StoreError::decode("a record's events", e))?;
         tx.prepare_cached(
@@ -258,7 +320,7 @@ impl Store {
         tx.prepare_cached("UPDATE agent_intake SET cursor = ?1 WHERE only = 1")?
             .execute([w.through])?;
         tx.commit()?;
-        Ok(())
+        Ok(picks)
     }
 
     /// The stored events after `cursor`, by change seq: at most `limit` (within

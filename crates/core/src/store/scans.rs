@@ -201,6 +201,12 @@ impl Store {
                 .execute(params![bridge.as_str(), scope])?;
             lapses::dropped(&tx, bridge, &scope, at, &mut out)?;
         }
+        if !super::agents::review::declared(hello) {
+            tx.execute(
+                "DELETE FROM review_intake WHERE bridge_id=?1",
+                [bridge.as_str()],
+            )?;
+        }
         super::briefings::open_watches(&tx, bridge)?;
         lapses::sync_bridge(&tx, bridge, at, &mut out)?;
         tx.commit()?;

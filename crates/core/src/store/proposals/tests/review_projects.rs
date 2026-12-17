@@ -1,4 +1,5 @@
 //! Review project connections use only synthetic paths and identities.
+mod acquisition;
 use super::*;
 use crate::store::NewRequest;
 use armageddon_proto::local_api::ApiErrorCode::{Conflict, InvalidParams, NotFound, Unavailable};
@@ -315,7 +316,7 @@ fn review_projects_are_sorted_complete_and_fit_at_the_per_bridge_limit() {
     // Exercise the public Connect on the last free slot and on overflow.
     for i in (1..MAX_REVIEW_PROJECTS).rev() {
         s.connection().execute("INSERT INTO review_projects
-            SELECT bridge_id,?1,link_source,?2,?3,zeroblob(32) FROM bridges WHERE bridge_id='gitlab'",
+            SELECT bridge_id,?1,link_source,?2,?3,zeroblob(32),NULL FROM bridges WHERE bridge_id='gitlab'",
             rusqlite::params![project(i),format!("repo_{i:026}"),directory]).unwrap();
     }
     let mut op = connect(&s, &project(0));
@@ -354,7 +355,7 @@ fn failed_result_read_rolls_back_the_connection_and_token_even_at_rollover() {
          WHEN NEW.project='gitlab:project:pay/api'
          BEGIN
            INSERT INTO review_projects VALUES(NEW.bridge_id,'gitlab:project:other',NEW.link_source,
-             'repo_00000000000000000000000000','relative/private/local/review',zeroblob(32));
+             'repo_00000000000000000000000000','relative/private/local/review',zeroblob(32),NULL);
          END;",
         )
         .unwrap();

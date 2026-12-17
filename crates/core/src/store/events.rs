@@ -131,7 +131,16 @@ impl Store {
                     continue;
                 }
             };
-            match ingest_one(&tx, bridge, event, (now, clock), &mut covered, &mut out)? {
+            let result = ingest_one(&tx, bridge, event, (now, clock), &mut covered, &mut out)?;
+            if let Ok(outcome) = &result {
+                super::agents::review::ingested(
+                    &tx,
+                    bridge,
+                    event,
+                    matches!(outcome, Outcome::Accepted),
+                )?;
+            }
+            match result {
                 Ok(Outcome::Accepted) => response.accepted = response.accepted.saturating_add(1),
                 Ok(Outcome::Duplicate) => {
                     response.duplicates = response.duplicates.saturating_add(1);

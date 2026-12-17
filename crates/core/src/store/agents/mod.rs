@@ -18,6 +18,7 @@ mod entries;
 pub(super) mod fetched;
 mod investigate;
 mod ledger;
+pub(super) mod review;
 mod runs;
 mod sessions;
 mod settings;

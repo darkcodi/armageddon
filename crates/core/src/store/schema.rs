@@ -5,7 +5,7 @@
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
-    V22, V23, V24, V25, V26, V27, V28, V29, V30, V31,
+    V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -1738,4 +1738,72 @@ CREATE TRIGGER autonomy_requests_changed AFTER UPDATE OF hello ON hellos
 WHEN OLD.hello <> NEW.hello AND
   json_extract(OLD.hello, '$.request_kinds') IS NOT json_extract(NEW.hello, '$.request_kinds')
 BEGIN UPDATE autonomy_revision SET counter=counter+1; END;
+"#;
+
+/// V32. No inferred grants from old events. Only a newly inserted review
+/// request can be stamped for triage. Its change sequence names that
+/// generation even if a subsequent edit gets a different sequence.
+const V32: &str = r#"
+ALTER TABLE review_projects ADD COLUMN connected_at INTEGER;
+
+CREATE TABLE review_intake (
+  seq INTEGER PRIMARY KEY,
+  bridge_id TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  link_source BLOB NOT NULL,
+  mapping TEXT NOT NULL,
+  event_id TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  scope TEXT NOT NULL,
+  occurred_at INTEGER NOT NULL,
+  sha TEXT,
+  workstream TEXT,
+  stage TEXT NOT NULL CHECK(stage IN
+    ('intake','work','waiting','ready','stale','failed','expired')),
+  object_id TEXT REFERENCES requests(request_id),
+  diff_id TEXT REFERENCES requests(request_id),
+  waiting TEXT UNIQUE REFERENCES requests(request_id),
+  UNIQUE(bridge_id,subject),
+  CHECK((stage='waiting')=(waiting IS NOT NULL))
+) STRICT;
+CREATE INDEX reviews_by_stage ON review_intake(stage,seq);
+CREATE INDEX reviews_by_scope ON review_intake(bridge_id,scope);
+CREATE INDEX reviews_by_mapping ON review_intake(mapping);
+CREATE INDEX reviews_by_event ON review_intake(bridge_id,event_id);
+CREATE INDEX review_answers ON events(bridge_id,subject,occurred_at)
+  WHERE deleted=0 AND json_extract(event,'$.actor.is_me')=1;
+CREATE INDEX review_capacity ON requests(bridge_id) WHERE state IN ('created','sent');
+
+-- On any first settlement the sweeper / outcome writer makes work
+-- discoverable. A later public correction never reopens that wait.
+CREATE TRIGGER review_settlement AFTER UPDATE OF state ON requests
+WHEN OLD.state IN ('created','sent') AND NEW.state NOT IN ('created','sent')
+BEGIN
+  UPDATE review_intake SET waiting=NULL,stage=CASE
+    WHEN NEW.state='expired' OR NEW.finished_at>=NEW.deadline THEN 'expired'
+    WHEN NEW.state='completed' AND NEW.result_valid=1 THEN 'work'
+    ELSE 'failed' END WHERE waiting=NEW.request_id;
+END;
+
+-- Dropping a grant, even briefly, is final for this generation.
+CREATE TRIGGER review_off AFTER UPDATE OF enabled,removing ON bridges
+WHEN NEW.enabled=0 OR NEW.removing=1
+BEGIN DELETE FROM review_intake WHERE bridge_id=OLD.bridge_id; END;
+CREATE TRIGGER review_unmapped AFTER DELETE ON review_projects
+BEGIN DELETE FROM review_intake WHERE mapping=OLD.id; END;
+CREATE TRIGGER review_no_hello AFTER DELETE ON hellos
+BEGIN DELETE FROM review_intake WHERE bridge_id=OLD.bridge_id; END;
+CREATE TRIGGER review_no_scope AFTER DELETE ON scopes
+BEGIN DELETE FROM review_intake WHERE bridge_id=OLD.bridge_id AND scope=OLD.scope; END;
+-- A metadata refresh can move an event without changing its revision.
+CREATE TRIGGER review_edited AFTER UPDATE OF event ON events
+WHEN OLD.kind='change.review_requested' AND
+ (NEW.change_seq<>OLD.change_seq OR NEW.subject<>OLD.subject
+  OR NEW.scope IS NOT OLD.scope OR NEW.occurred_at<>OLD.occurred_at
+  OR NEW.link_source IS NOT OLD.link_source
+  OR json_extract(NEW.event,'$.actor.is_me')=1
+  OR json_extract(NEW.event,'$.actor.id') IS NOT json_extract(OLD.event,'$.actor.id')
+  OR json_extract(NEW.event,'$.fields.head_sha') IS NOT json_extract(OLD.event,'$.fields.head_sha'))
+BEGIN UPDATE review_intake SET stage='stale',waiting=NULL
+  WHERE bridge_id=OLD.bridge_id AND event_id=OLD.id; END;
 "#;

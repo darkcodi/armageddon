@@ -79,6 +79,12 @@ where
     T::try_from(text.as_str()).map_err(|e| RandomError(e.to_string()))
 }
 
+/// V31 kept only the millisecond in the locally generated mapping id.
+/// Reject the ambiguous millisecond itself for these legacy grants.
+pub(crate) fn after_mapping(at: Timestamp, id: &ReviewMappingId) -> bool {
+    format!("repo_{}", ulid(at, [0; 10])).as_str() > id.as_str()
+}
+
 fn ulid(now: Timestamp, random: [u8; 10]) -> String {
     let millis = u128::try_from(now.as_millisecond()).unwrap_or(0) & ((1 << 48) - 1);
     let bits = (millis << 80)

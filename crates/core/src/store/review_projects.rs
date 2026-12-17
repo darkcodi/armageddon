@@ -18,8 +18,8 @@ const LIST: &str = "SELECT id,project,directory FROM review_projects
     WHERE bridge_id=?1 AND link_source=?2 ORDER BY project LIMIT ?3";
 const HELLO: &str = "SELECT hello FROM hellos WHERE bridge_id=?1";
 const CONNECT: &str = "INSERT INTO review_projects
-    (bridge_id, project, link_source, id, directory, repository)
-    VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(bridge_id,project) DO NOTHING";
+    (bridge_id, project, link_source, id, directory, repository, connected_at)
+    VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(bridge_id,project) DO NOTHING";
 const COUNT: &str = "SELECT count(*) FROM review_projects WHERE bridge_id=?1";
 const DISCONNECT: &str = "DELETE FROM review_projects
     WHERE bridge_id=?1 AND project=?2 AND link_source=?3 AND id=?4";
@@ -72,6 +72,13 @@ fn require_support(conn: &Connection, bridge: &BridgeId, project: &Ref) -> Resul
             "Expected a project in the bridge's system.",
         ));
     }
+    if !supports_reads(&hello) {
+        return Err(unavailable());
+    }
+    Ok(())
+}
+
+pub(super) fn supports_reads(hello: &Hello) -> bool {
     let request = |kind: &str| hello.request_kinds.iter().any(|d| d.kind.as_str() == kind);
     let comment = hello.action_kinds.iter().any(|d| {
         d.kind.as_str() == "change.comment"
@@ -79,10 +86,7 @@ fn require_support(conn: &Connection, bridge: &BridgeId, project: &Ref) -> Resul
                 .iter()
                 .any(|p| p.as_str() == "change_head_sha")
     });
-    if !request("object") || !request("change.diff") || !comment {
-        return Err(unavailable());
-    }
-    Ok(())
+    request("object") && request("change.diff") && comment
 }
 
 fn corrupt() -> StoreError {
@@ -169,7 +173,8 @@ impl Store {
                     identity,
                     id.as_str(),
                     directory.as_str(),
-                    repository
+                    repository,
+                    super::now_ns(now)?
                 ])?;
                 if added != 1 {
                     return Err(conflict());

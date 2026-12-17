@@ -51,7 +51,7 @@ pub(super) const REGISTERED: &str = "SELECT 1 FROM bridges WHERE bridge_id = ?1 
 pub(super) const PUT: &str = "UPDATE agent_settings SET revision = revision + 1, limits = ?2
     WHERE singleton = 1 AND revision = ?1 AND revision < 4294967295";
 
-fn read(conn: &Connection) -> Result<AgentSettings, StoreError> {
+fn limits(conn: &Connection) -> Result<(u32, Limits), StoreError> {
     let (revision, json): (u32, Option<String>) = conn
         .prepare_cached(GET)?
         .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -61,6 +61,19 @@ fn read(conn: &Connection) -> Result<AgentSettings, StoreError> {
             serde_json::from_str(&json).map_err(|e| StoreError::decode("agent settings", e))?
         }
     };
+    Ok((revision, limits))
+}
+
+pub(super) fn reviewing(conn: &Connection) -> Result<bool, StoreError> {
+    Ok(limits(conn)?
+        .1
+        .roles
+        .iter()
+        .any(|r| r.role == AgentRole::Reviewer && r.at_once > 0))
+}
+
+fn read(conn: &Connection) -> Result<AgentSettings, StoreError> {
+    let (revision, limits) = limits(conn)?;
     let investigator_ask = conn
         .prepare_cached(ASK)?
         .query_map([], |r| r.get::<_, String>(0))?
@@ -122,6 +135,9 @@ impl Store {
             return Err(conflict(
                 "agent settings changed or their revision is exhausted",
             ));
+        }
+        if !reviewing(&tx)? {
+            tx.execute("UPDATE review_intake SET stage='stale',waiting=NULL WHERE stage IN ('intake','work','waiting','ready')",[])?;
         }
         tx.execute("DELETE FROM agent_investigator_ask", [])?;
         for bridge in &s.investigator_ask {

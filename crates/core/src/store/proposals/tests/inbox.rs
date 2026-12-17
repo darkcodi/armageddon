@@ -248,3 +248,54 @@ fn a_page_is_newest_first_filtered_and_continues_from_its_cursor() {
     assert_eq!(error.code, ApiErrorCode::InvalidParams);
     assert_eq!(error.details.path.as_deref(), Some("before"));
 }
+
+#[test]
+fn proposal_reads_validate_before_attention_and_leave_the_store_alone() {
+    let mut store = world();
+    let now = t("11:25");
+    let zone = jiff::tz::TimeZone::UTC;
+    let p = dev(&previews()[3], "alert");
+    let id = store
+        .propose(&p, &Author::Dev, &Accept, t("11:15"))
+        .unwrap()
+        .0
+        .proposal;
+    let request = GetProposal { id: id.clone() };
+    let mut list = ListProposals {
+        filter: ProposalFilter::NeedsYou,
+        workstream: None,
+        before: None,
+        limit: Some(1),
+    };
+    let original = store.proposal(&request).unwrap();
+    assert_eq!(original.brief.breaks_through, None);
+    assert_eq!(store.proposal_page(&list).unwrap().rows[0], original.brief);
+    let before = store.connection().total_changes();
+    let mut decorated = store.proposal_in(&request, now, &zone).unwrap();
+    assert!(decorated.brief.breaks_through.is_some());
+    let page = store.proposal_page_in(&list, now, &zone).unwrap();
+    assert_eq!(page.rows[0], decorated.brief);
+    assert!(page.next.is_none());
+    decorated.brief.breaks_through = None;
+    assert_eq!(decorated, original);
+    assert_eq!(store.connection().total_changes(), before);
+
+    // Even an unreadable policy cannot turn a missing id or a bad cursor
+    // into an internal error.
+    store
+        .connection()
+        .execute("UPDATE attention SET settings='invalid'", [])
+        .unwrap();
+    let absent = GetProposal {
+        id: "prop_01JFP000000000000000000099".parse().unwrap(),
+    };
+    assert_eq!(
+        refused(store.proposal_in(&absent, now, &zone)).code,
+        ApiErrorCode::NotFound
+    );
+    for bad in ["nonsense", "999"] {
+        list.before = Some(bad.parse().unwrap());
+        assert_invalid_at(store.proposal_page_in(&list, now, &zone), "before");
+    }
+    assert_eq!(store.proposal(&request).unwrap(), original);
+}

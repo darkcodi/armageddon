@@ -211,9 +211,31 @@ async fn replacement_expiry_and_clock_rollback_change_only_the_summary() {
     h.stop_now().await;
 }
 
+/// Read the same pending cards through both methods, one per page. A repeated
+/// cursor cannot make this run past the number of rows in the fixture.
+async fn check_proposal_reads(app: &mut Client, sub: &Sub) {
+    let mut seen = std::collections::HashSet::new();
+    let mut params = json!({"filter":"needs_you","limit":1});
+    for _ in 0..sub.model.items.len() {
+        let page = app.ok("proposals.list", params.clone()).await;
+        assert_eq!(page["rows"].as_array().unwrap().len(), 1);
+        let row = &page["rows"][0];
+        let id = row["id"].as_str().unwrap();
+        assert!(seen.insert(id.to_owned()));
+        assert_eq!(row, &sub.model.items[id]);
+        let get = app.ok("proposals.get", json!({"id":id})).await;
+        assert_eq!(&get["brief"], row);
+        if seen.len() == sub.model.items.len() {
+            assert!(page.get("next").is_none());
+        } else {
+            params["before"] = json!(page["next"].as_str().unwrap());
+        }
+    }
+}
+
 #[tokio::test]
 async fn edited_and_deleted_events_change_reasons_and_held_without_a_new_decision() {
-    let (h, mut app, clock, _fake) = setup(local(12, 0)).await;
+    let (h, mut app, clock, fake) = setup(local(12, 0)).await;
     let mut dm = common::event(1);
     dm["actor"] = json!({"id":"U","name":"Dana"});
     push(&h, &dm).await;
@@ -224,11 +246,13 @@ async fn edited_and_deleted_events_change_reasons_and_held_without_a_new_decisio
     let d = propose(&mut app, "dm", clock.now(), Some(&dm), false).await;
     let a = propose(&mut app, "alert", clock.now(), Some(&alert), false).await;
     let mut sub = Sub::new(&h, "inbox").await;
+    check_proposal_reads(&mut app, &sub).await;
     assert_eq!(sub.model.items[&a]["breaks_through"]["severity"], "high");
     let mut form = settings(&mut app).await;
     form["focus"]["people"]["people"] = json!([{"bridge":"b1","actor":dm["actor"]}]);
     let saved = set(&mut app, &form).await;
     sub.check(&h, "enable Dana").await;
+    check_proposal_reads(&mut app, &sub).await;
     assert_eq!(
         sub.model.items[&d]["breaks_through"]["rule"],
         "direct_message"
@@ -240,11 +264,13 @@ async fn edited_and_deleted_events_change_reasons_and_held_without_a_new_decisio
     alert["fields"]["severity"] = json!("low");
     push(&h, &alert).await;
     sub.check(&h, "severity refreshed").await;
+    check_proposal_reads(&mut app, &sub).await;
     assert!(sub.model.items[&a].get("breaks_through").is_none());
     assert_eq!(sub.model.rest["focus"]["held"], 1);
     dm["deleted"] = json!(true);
     push(&h, &dm).await;
     sub.check(&h, "DM deleted").await;
+    check_proposal_reads(&mut app, &sub).await;
     assert_eq!(sub.model.rest["focus"]["held"], 2);
     assert_eq!(sub.model.rest["needs_you"], 2);
     assert_eq!(sub.model.items.len(), 2);
@@ -252,6 +278,7 @@ async fn edited_and_deleted_events_change_reasons_and_held_without_a_new_decisio
     alert["fields"]["severity"] = json!("critical");
     push(&h, &alert).await;
     sub.check(&h, "alert revised").await;
+    check_proposal_reads(&mut app, &sub).await;
     assert_eq!(sub.model.rest["focus"]["held"], 1);
     assert_eq!(
         sub.model.items[&a]["breaks_through"]["severity"],
@@ -271,18 +298,20 @@ async fn edited_and_deleted_events_change_reasons_and_held_without_a_new_decisio
         current["focus"]["people"]["people"],
         saved["focus"]["people"]["people"]
     );
+    assert!(fake.action_calls().is_empty());
     h.stop_now().await;
 }
 
 #[tokio::test]
 async fn an_overnight_focus_rechecks_the_due_date_before_expiring() {
-    let (h, mut app, clock, _fake) = setup(local(23, 59)).await;
+    let (h, mut app, clock, fake) = setup(local(23, 59)).await;
     let mut form = settings(&mut app).await;
     form["focus"]["promises_due"] = json!(true);
     set(&mut app, &form).await;
     let id = propose(&mut app, "promise", clock.now(), None, true).await;
     app.ok("focus.start", json!({"minutes":4})).await;
     let mut sub = Sub::new(&h, "inbox").await;
+    check_proposal_reads(&mut app, &sub).await;
     let ws = &sub.model.items[&id]["workstream"]["id"];
     app.ok(
         "commitments.add",
@@ -290,10 +319,12 @@ async fn an_overnight_focus_rechecks_the_due_date_before_expiring() {
     )
     .await;
     sub.check(&h, "tomorrow").await;
+    check_proposal_reads(&mut app, &sub).await;
     assert_eq!(sub.model.rest["focus"]["held"], 1);
     clock.advance(Duration::from_secs(60));
     sub.next().await;
     sub.check(&h, "midnight").await;
+    check_proposal_reads(&mut app, &sub).await;
     assert_eq!(
         sub.model.items[&id]["breaks_through"]["rule"],
         "promise_due"
@@ -303,7 +334,9 @@ async fn an_overnight_focus_rechecks_the_due_date_before_expiring() {
     clock.advance(Duration::from_secs(180));
     sub.next().await;
     sub.check(&h, "expired").await;
+    check_proposal_reads(&mut app, &sub).await;
     assert!(sub.model.rest.get("focus").is_none());
+    assert!(fake.action_calls().is_empty());
     h.stop_now().await;
 }
 

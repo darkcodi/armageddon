@@ -8,7 +8,9 @@ use armageddon_proto::local_api::proposals::{
     ActionDetail, Draft, GetProposal, ListProposals, MAX_REVISIONS_SHOWN, Packet, ProposalFilter,
     ProposalPage, RevisionEntry, page_limit,
 };
-use armageddon_proto::local_api::{Behind, Context, Cursor, Inbox, Proposal, ProposalId, Summary};
+use armageddon_proto::local_api::{
+    Behind, Context, Cursor, Inbox, Proposal, ProposalBrief, ProposalId, Summary,
+};
 use armageddon_proto::{BridgeId, Timestamp};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -42,12 +44,56 @@ pub(super) fn inbox_rows() -> String {
 pub(super) const NAMED: &str =
     "SELECT 1 FROM proposals WHERE seq = ?1 AND (?2 IS NULL OR workstream_id IS ?2)";
 
+fn rules_at(
+    conn: &Connection,
+    now: jiff::Timestamp,
+    zone: &TimeZone,
+) -> Result<attention::Rules, StoreError> {
+    let settings = attention::read(conn)?;
+    attention::Rules::new(&settings, Calendar::new(&settings, zone).date(now))
+}
+
+fn card(
+    conn: &Connection,
+    row: &super::Row,
+    rules: Option<&attention::Rules>,
+) -> Result<ProposalBrief, StoreError> {
+    let mut item = brief(conn, row)?;
+    if let Some(rules) = rules {
+        item.breaks_through = rules.reason(conn, &item.id)?;
+    }
+    Ok(item)
+}
+
 impl Store {
     /// `proposals.get`: the whole proposal, its current revision as it would be sent, then
     /// [`Proposal::fit`].
     pub fn proposal(&self, params: &GetProposal) -> Result<Proposal, CallError> {
         let row = load_or_not_found(&self.conn, &params.id)?;
-        let brief = brief(&self.conn, &row)?;
+        self.proposal_detail(&row, None)
+    }
+
+    /// The socket's proposal, with the Inbox's live evidence even outside Focus.
+    pub fn proposal_in(
+        &self,
+        params: &GetProposal,
+        now: jiff::Timestamp,
+        zone: &TimeZone,
+    ) -> Result<Proposal, CallError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let row = load_or_not_found(&tx, &params.id)?;
+        let rules = rules_at(&tx, now, zone)?;
+        let result = self.proposal_detail(&row, Some(&rules))?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn proposal_detail(
+        &self,
+        row: &super::Row,
+        rules: Option<&attention::Rules>,
+    ) -> Result<Proposal, CallError> {
+        let brief = card(&self.conn, row, rules)?;
         let action = match &row.what {
             Kind::Action { revision, .. } => Some(detail(&self.conn, &row.id, *revision)?),
             Kind::Suggestion(_) => None,
@@ -61,6 +107,27 @@ impl Store {
     /// `next` of the page before; one this store didn't make, or that names no proposal of the
     /// workstream asked for, is `invalid_params` at `before`.
     pub fn proposal_page(&self, params: &ListProposals) -> Result<ProposalPage, CallError> {
+        self.proposal_rows(params, None)
+    }
+
+    /// One local date and one snapshot of settings and evidence for the whole page.
+    pub fn proposal_page_in(
+        &self,
+        params: &ListProposals,
+        now: jiff::Timestamp,
+        zone: &TimeZone,
+    ) -> Result<ProposalPage, CallError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let result = self.proposal_rows(params, Some((now, zone)))?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn proposal_rows(
+        &self,
+        params: &ListProposals,
+        at: Option<(jiff::Timestamp, &TimeZone)>,
+    ) -> Result<ProposalPage, CallError> {
         let before = match &params.before {
             Some(cursor) => cursor
                 .as_str()
@@ -75,6 +142,9 @@ impl Store {
                 params![before, params.workstream.as_ref().map(|w| w.as_str())],
             )?;
         }
+        let rules = at
+            .map(|(now, zone)| rules_at(&self.conn, now, zone))
+            .transpose()?;
         let filter = match params.filter {
             ProposalFilter::NeedsYou => "needs_you = 1".to_owned(),
             ProposalFilter::Deferred => "state_name = 'deferred'".to_owned(),
@@ -94,30 +164,17 @@ impl Store {
         ])?;
         let mut seqs = Vec::new();
         let mut briefs = Vec::new();
+        let mut more = false;
         while let Some(row) = rows.next()? {
+            if briefs.len() == limit as usize {
+                more = true;
+                break;
+            }
             let row = read_row(row)?;
             seqs.push(row.seq);
-            briefs.push(brief(&self.conn, &row)?);
+            briefs.push(card(&self.conn, &row, rules.as_ref())?);
         }
-        let more = briefs.len() > usize::try_from(limit).unwrap_or(usize::MAX);
-        if more {
-            briefs.pop();
-        }
-        let mut page = ProposalPage {
-            rows: briefs,
-            next: None,
-        };
-        let dropped = page.fit();
-        if more || dropped > 0 {
-            page.next = page
-                .rows
-                .len()
-                .checked_sub(1)
-                .and_then(|last| seqs.get(last))
-                .map(|seq| cursor(*seq))
-                .transpose()?;
-        }
-        Ok(page)
+        Ok(finish_page(briefs, &seqs, more)?)
     }
 
     /// Compatibility for callers supplying the machine's midnight for decided_today.
@@ -157,9 +214,7 @@ impl Store {
         let mut rows = stmt.query([i64::try_from(MAX_INBOX_ROWS).unwrap_or(i64::MAX)])?;
         let mut briefs = Vec::new();
         while let Some(row) = rows.next()? {
-            let mut item = brief(&tx, &read_row(row)?)?;
-            item.breaks_through = rules.reason(&tx, &item.id)?;
-            briefs.push(item);
+            briefs.push(card(&tx, &read_row(row)?, Some(&rules))?);
         }
         let total = self.count(&format!("state_name IN {IN_INBOX}"), [])?;
         let shown = u32::try_from(briefs.len()).unwrap_or(u32::MAX);
@@ -257,7 +312,31 @@ impl Store {
     }
 }
 
-/// A page's cursor: the last row's place in the newest-first order.
+/// Reserve space for the widest sequence before fitting a continued page.
+/// A final page can use its whole budget unless fitting itself drops rows.
+fn finish_page(
+    rows: Vec<ProposalBrief>,
+    seqs: &[i64],
+    more: bool,
+) -> Result<ProposalPage, StoreError> {
+    let mut page = ProposalPage { rows, next: None };
+    if !more && page.fit() == 0 {
+        return Ok(page);
+    }
+    page.next = Some(cursor(i64::MAX)?);
+    page.fit();
+    page.next = page
+        .rows
+        .len()
+        .checked_sub(1)
+        .and_then(|last| seqs.get(last))
+        .copied()
+        .map(cursor)
+        .transpose()?;
+    Ok(page)
+}
+
+/// A page's cursor is the last retained row's sequence.
 fn cursor(seq: i64) -> Result<Cursor, StoreError> {
     Cursor::try_from(seq.to_string().as_str()).map_err(|e| StoreError::decode("cursor", e))
 }
@@ -331,4 +410,51 @@ fn detail(conn: &Connection, id: &ProposalId, n: u32) -> Result<ActionDetail, St
         revisions,
         revisions_more: n.saturating_sub(shown),
     })
+}
+
+#[test]
+fn proposal_page_reserves_the_cursor_at_the_exact_byte_boundary() {
+    use armageddon_proto::local_api::BreakThrough;
+    use armageddon_proto::local_api::bounds::{MAX_PAGE_BYTES, json_len};
+    use serde_json::json;
+
+    // Two hundred real briefs always fit. Feed the finisher a bounded larger
+    // set of already decorated rows to exercise byte shedding independently.
+    let mut row = super::tests::fixture_states().remove(0);
+    row.why_now = Some(String::new());
+    row.breaks_through = Some(BreakThrough::DirectMessage {
+        from: serde_json::from_value(
+            json!({"id":"U","name":"\u{1}".repeat(200),"display_name":"\u{1}".repeat(200)}),
+        )
+        .unwrap(),
+    });
+    row.fit();
+    let mut page = ProposalPage {
+        rows: vec![],
+        next: Some(cursor(i64::MAX).unwrap()),
+    };
+    let count = (MAX_PAGE_BYTES - json_len(&page) + 1) / (json_len(&row) + 1);
+    assert!((200..5000).contains(&count));
+    page.rows = vec![row; count];
+    let seqs: Vec<_> = (0..count).map(|n| i64::MAX - 1 - n as i64).collect();
+    let mut pad = MAX_PAGE_BYTES - json_len(&page);
+    for (n, row) in page.rows.iter_mut().enumerate() {
+        row.id = format!("prop_01JFP0000000000000000{n:05}").parse().unwrap();
+        row.why_now = Some("x".repeat(pad.min(199)));
+        pad = pad.saturating_sub(199);
+    }
+    assert_eq!(json_len(&page), MAX_PAGE_BYTES);
+    let full = finish_page(page.rows, &seqs, true).unwrap();
+    assert_eq!(json_len(&full), MAX_PAGE_BYTES);
+    assert_eq!(full.next, Some(cursor(seqs[count - 1]).unwrap()));
+    let mut rows = full.rows;
+    rows[0].why_now.as_mut().unwrap().push('x');
+    let last = rows.last().unwrap().clone();
+    let first = finish_page(rows, &seqs, true).unwrap();
+    assert_eq!(first.rows.len(), count - 1);
+    assert_eq!(first.next, Some(cursor(seqs[count - 2]).unwrap()));
+    assert!(json_len(&first) <= MAX_PAGE_BYTES);
+    let end = finish_page(vec![last.clone()], &seqs[count - 1..], false).unwrap();
+    assert_eq!(end.rows, [last]);
+    assert_eq!(end.next, None);
 }

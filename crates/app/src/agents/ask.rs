@@ -337,7 +337,10 @@ impl AskBar {
                         v.child(text(12., 400, theme.muted_foreground, visible(d)))
                     })
                     .when(enabled, |v| {
-                        v.cursor_pointer()
+                        v.focusable()
+                            .tab_stop(true)
+                            .focus_ring(cx)
+                            .cursor_pointer()
                             .hover(move |v| v.bg(hover))
                             .on_click(cx.listener(move |b, _, _, cx| {
                                 b.answer(
@@ -408,7 +411,9 @@ impl Render for AskBar {
         let age = crate::inbox::words::span(
             Clock::current(cx).as_second() - self.row.asked_at.as_jiff().as_second(),
         );
+        // Keep focus and pending keyboard presses scoped to this one ask.
         v_flex()
+            .id(("ask", cx.entity_id()))
             .w_full()
             .rounded(px(12.))
             .bg(tokens.surface.0)

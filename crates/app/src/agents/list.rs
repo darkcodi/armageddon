@@ -208,28 +208,39 @@ impl Agents {
                 matches!(s.state, SessionState::Failed { retry: true, .. }),
                 |l| {
                     l.child(text(12., 400, muted, "·")).child(
-                        ui::button(
-                            SharedString::from(format!("retry-{}", id.as_str())),
-                            "Retry",
-                            ButtonKind::Link,
-                            ButtonHeight::Small,
-                            state(
-                                self.retrying.as_ref() == Some(&id),
-                                can && self.retrying.is_none(),
+                        div()
+                            .id("retry-hit")
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(
+                                ui::button(
+                                    SharedString::from(format!("retry-{}", id.as_str())),
+                                    "Retry",
+                                    ButtonKind::Link,
+                                    ButtonHeight::Small,
+                                    state(
+                                        self.retrying.as_ref() == Some(&id),
+                                        can && self.retrying.is_none(),
+                                    ),
+                                    cx,
+                                )
+                                .debug_selector(|| "retry-session".into())
+                                .on_click(cx.listener(
+                                    move |a, _, _, cx| {
+                                        cx.stop_propagation();
+                                        a.retry(id.clone(), cx)
+                                    },
+                                )),
                             ),
-                            cx,
-                        )
-                        .debug_selector(|| "retry-session".into())
-                        .on_click(cx.listener(move |a, _, _, cx| {
-                            cx.stop_propagation();
-                            a.retry(id.clone(), cx)
-                        })),
                     )
                 },
             );
         h_flex()
             .id(SharedString::from(label.clone()))
             .debug_selector(move || label)
+            .focusable()
+            .tab_stop(true)
+            // An opaque next row would paint over the bottom of the focus ring.
+            .focus_ring(cx)
             .w_full()
             .py(px(9.))
             .px(px(12.))
@@ -340,6 +351,8 @@ impl Agents {
             weak.update(cx, |a, cx| a.item(i, cx))
                 .unwrap_or_else(|_| div().into_any_element())
         })
+        // The list clips outside its bounds. Leave room for the 4 px ring.
+        .px(px(4.))
         .size_full();
         v_flex()
             .size_full()
@@ -351,7 +364,7 @@ impl Agents {
             .child(
                 div()
                     .w_full()
-                    .max_w(px(984.))
+                    .max_w(px(992.))
                     .flex_1()
                     .min_h_0()
                     .child(list),

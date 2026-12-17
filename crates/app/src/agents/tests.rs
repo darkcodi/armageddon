@@ -169,7 +169,15 @@ fn click(cx: &mut VisualTestContext, id: &'static str) {
     cx.run_until_parked();
 }
 
-fn open(
+fn selector(page: &AgentSession) -> &'static str {
+    match page.head.id.as_str() {
+        "ses_01JFN0000000000INVESTIGAT1" => "session-ses_01JFN0000000000INVESTIGAT1",
+        "ses_01JFN000000000000000CODER2" => "session-ses_01JFN000000000000000CODER2",
+        _ => panic!("no fixture for this session"),
+    }
+}
+
+fn list_for(
     cx: &mut TestAppContext,
     page: AgentSession,
     ask: Option<AskRow>,
@@ -178,11 +186,7 @@ fn open(
     let dir = tempfile::tempdir().unwrap();
     let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
     let topic = format!("agent:{}", page.head.id.as_str());
-    let selector = match page.head.id.as_str() {
-        "ses_01JFN0000000000INVESTIGAT1" => "session-ses_01JFN0000000000INVESTIGAT1",
-        "ses_01JFN000000000000000CODER2" => "session-ses_01JFN000000000000000CODER2",
-        _ => panic!("no fixture for this session"),
-    };
+    let selector = selector(&page);
     fake.answer_with("agents.get", Response::ok(0, &page).unwrap());
     if let Some(ask) = ask {
         fake.answer_with("agents.waiting", Response::ok(0, &ask).unwrap());
@@ -224,6 +228,17 @@ fn open(
     });
     cx.simulate_keystrokes("g a");
     wait(cx, |cx| cx.debug_bounds(selector).is_some());
+    (Rig { fake, _dir: dir }, cx)
+}
+
+fn open(
+    cx: &mut TestAppContext,
+    page: AgentSession,
+    ask: Option<AskRow>,
+    setup: impl FnOnce(&FakeDaemon),
+) -> (Rig, &mut VisualTestContext) {
+    let selector = selector(&page);
+    let (rig, cx) = list_for(cx, page, ask, setup);
     click(cx, selector);
     wait(cx, |cx| {
         cx.update(|_, cx| {
@@ -236,7 +251,7 @@ fn open(
                 >= 2
         })
     });
-    (Rig { fake, _dir: dir }, cx)
+    (rig, cx)
 }
 
 impl Rig {
@@ -647,4 +662,117 @@ fn list_updates_keep_the_daemons_order_and_ask_again_on_a_tie() {
         [snapshot.current[0].clone(), snapshot.current[2].clone()]
     );
     assert_eq!(list.earlier, snapshot.earlier);
+}
+
+// GPUI activates a focused button on release, provided focus hasn't moved.
+fn enter(cx: &mut VisualTestContext, down: bool) {
+    let keystroke = gpui::Keystroke::parse("enter").unwrap();
+    if down {
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke,
+            is_held: false,
+            prefer_character_input: false,
+        });
+    } else {
+        cx.simulate_event(gpui::KeyUpEvent { keystroke });
+    }
+    cx.run_until_parked();
+}
+
+fn tabs(cx: &mut VisualTestContext, n: usize) {
+    for _ in 0..n {
+        cx.simulate_keystrokes("tab");
+    }
+}
+
+fn activate(cx: &mut VisualTestContext) {
+    enter(cx, true);
+    enter(cx, false);
+}
+
+fn keyboard_choice(cx: &mut TestAppContext, index: usize) {
+    let (s, a) = fixtures::coder();
+    let (rig, cx) = list_for(cx, s.clone(), Some(a.clone()), |f| {
+        f.silence("agents.answer_question")
+    });
+    // After G A, three places, five workstreams, health, Settings, Investigator, Coder.
+    tabs(cx, 12);
+    activate(cx);
+    assert!(
+        cx.debug_bounds("session-ses_01JFN000000000000000CODER2")
+            .is_none(),
+        "Coder opened"
+    );
+    wait(cx, |cx| cx.debug_bounds("choice-1").is_some());
+    rig.expect("agents.get", json!({"session":s.head.id}));
+    tabs(cx, 2 + index);
+    activate(cx);
+    assert!(cx.debug_bounds("ask-busy").is_some());
+    rig.expect(
+        "agents.answer_question",
+        json!({"ask":a.id,"answer":{"answer":"choice","index":index}}),
+    );
+}
+
+#[gpui::test]
+fn tab_opens_coder_and_chooses_first_answer(cx: &mut TestAppContext) {
+    keyboard_choice(cx, 0);
+}
+#[gpui::test]
+fn tab_opens_coder_and_chooses_second_answer(cx: &mut TestAppContext) {
+    keyboard_choice(cx, 1);
+}
+
+#[gpui::test]
+fn tab_to_retry_never_opens_the_row(cx: &mut TestAppContext) {
+    let (rig, cx) = list_for(cx, fixtures::investigator(), None, |f| {
+        f.silence("agents.retry")
+    });
+    tabs(cx, 17);
+    activate(cx);
+    assert!(cx.debug_bounds("retry-session").is_some());
+    rig.expect(
+        "agents.retry",
+        json!({"session":"ses_01JFN000000000000000CODER1"}),
+    );
+    assert!(rig.calls("agents.get").is_empty());
+}
+
+#[gpui::test]
+fn a_key_held_across_replacement_does_not_answer_the_next_question(cx: &mut TestAppContext) {
+    let (mut page, mut row) = fixtures::coder();
+    let (rig, cx) = question(cx);
+    tabs(cx, 2);
+    enter(cx, true);
+    row.id = whole().id;
+    page.head.state = SessionState::NeedsYou {
+        ask: Box::new(AskBrief::of(&row)),
+    };
+    rig.fake
+        .answer_with("agents.waiting", Response::ok(0, &row).unwrap());
+    rig.deliver(json!({"topic":format!("agent:{}",page.head.id.as_str()),"seq":10,"data":{"change":"head","session":page.head}}));
+    wait(cx, |cx| {
+        rig.calls("agents.waiting").len() == 2 && cx.debug_bounds("choice-1").is_some()
+    });
+    enter(cx, false);
+    activate(cx);
+    assert!(cx.debug_bounds("ask-busy").is_none());
+    click(cx, "later");
+    assert!(rig.fake.wait_for("unsubscribe", 1));
+    assert!(rig.calls("agents.answer_question").is_empty());
+}
+
+#[gpui::test]
+fn tab_skips_read_only_answers_and_reaches_later(cx: &mut TestAppContext) {
+    let (s, a) = fixtures::coder();
+    let (rig, cx) = open(cx, s, Some(a), |f| {
+        let mut hello = fixtures::read("methods/hello.json")["response"].take();
+        hello["result"]["capabilities"] = json!(["read"]);
+        f.set_hello(serde_json::from_value(hello).unwrap());
+    });
+    wait(cx, |cx| cx.debug_bounds("choice-1").is_some());
+    tabs(cx, 2);
+    activate(cx);
+    assert!(cx.debug_bounds("later").is_none());
+    assert!(rig.calls("agents.answer_question").is_empty());
 }

@@ -37,6 +37,7 @@ struct Waiting {
 }
 
 pub struct Session {
+    focus: gpui::FocusHandle,
     id: SessionId,
     list: ListState,
     numbers: Vec<u64>,
@@ -131,7 +132,10 @@ impl Session {
             })
             .detach();
         }
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
         Self {
+            focus,
             id,
             list,
             numbers: vec![],
@@ -675,6 +679,7 @@ impl Render for Session {
             ));
         }
         h_flex()
+            .track_focus(&self.focus)
             .size_full()
             .justify_center()
             .px(px(32.))

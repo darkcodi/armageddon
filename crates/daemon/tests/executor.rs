@@ -1198,3 +1198,66 @@ async fn readd_at_the_same_url_cannot_take_a_post_waiting_for_a_permit() {
     );
     s.d.close().await;
 }
+
+#[tokio::test]
+async fn create_carries_the_withdrawal_in_the_writer_even_if_its_waiter_is_dropped() {
+    use armageddon_proto::local_api::search::{SearchQuery, Section};
+    use armageddon_proto::local_api::workstreams::CreateWorkstream;
+
+    let Setup { d, clock, .. } = setup().await;
+    let now = clock.now();
+    let (suggestion, link) = d
+        .store
+        .call(move |s| {
+            let mut assigned = common::event(1);
+            assigned["kind"] = json!("ticket.assigned");
+            assigned["subject"] = json!("slack:ticket:PAY-57");
+            assigned["subject_title"] = json!("PAY-57 refunds");
+            let event = armageddon_proto::PerItem::Valid(serde_json::from_value(assigned).unwrap());
+            let (_, out) = s.ingest_events(&id("b1"), &[event], now)?;
+            let hits = s
+                .search_query(&SearchQuery {
+                    text: "PAY-57".into(),
+                    section: Some(Section::Refs),
+                    ..SearchQuery::default()
+                })
+                .unwrap();
+            Ok((
+                out.suggested.into_iter().next().unwrap(),
+                hits.refs.first().unwrap().workstream_link().unwrap(),
+            ))
+        })
+        .await
+        .unwrap();
+    let params: CreateWorkstream = serde_json::from_value(json!({
+        "key":"lost-waiter","title":"Refunds","links":[link]
+    }))
+    .unwrap();
+
+    // The writer has room to queue the call but cannot commit until released.
+    let (release, gate) = common::hold_writer(d.store.clone()).await;
+    let changes = &d.executor_changes;
+    changes.take();
+    changes.take_activity();
+    tokio::select! {
+        biased;
+        result = d.executor.create_workstream(params.clone()) => panic!("writer held: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    release.send(()).unwrap();
+    gate.await.unwrap();
+    d.store.call(|_| Ok(())).await.unwrap();
+    let dirty = changes.take();
+    assert!(
+        dirty.proposals && dirty.workstreams && dirty.activity,
+        "{dirty:?}"
+    );
+    assert_eq!(changes.take_activity().of, [suggestion]);
+    assert!(changes.take_notices().is_empty());
+    d.executor.create_workstream(params).await.unwrap();
+    let replay = changes.take();
+    assert!(replay.is_empty(), "replay marked {replay:?}");
+    assert!(changes.take_activity().of.is_empty());
+    assert!(changes.take_notices().is_empty());
+    d.close().await;
+}

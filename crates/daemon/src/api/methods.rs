@@ -52,6 +52,7 @@
 //! | `before` | `proposals.list`, `workstreams.timeline`, `activity.list`, `bridges.recent` | not a cursor this daemon gave |
 //! | `context`, `context.events[i]` | `dev.propose` | over its bounds, or an event the store hasn't |
 //! | `text` | `workstreams.note`, `commitments.add` | empty |
+//! | `key`, `title`, `goal`, `links`, `links[i].ref` | `workstreams.create` | invalid input or duplicate ref |
 //! | `watch.…`, `until.…` | `workstreams.watch`, `proposals.defer` | a watch's subject, kinds or `by` refused |
 //!
 //! Besides, `not_found` for an id the store hasn't (for `bridges.recent` and
@@ -61,6 +62,8 @@
 //! a bridge that can't be called now (nothing asked, nothing recorded). For
 //! `proposals.approve_workstream` a stale review is `conflict`. A participating bridge whose
 //! current account or endpoint isn't published is `unavailable`. Neither approves any card.
+//! For `workstreams.create`, reusing a key for different input or choosing a stale link
+//! returns `conflict`. An identical retry returns the current head.
 //!
 //! A refusal's `message` never holds a value: a secret's least of all. One exception: a
 //! payload's problem (`payload.…`) may quote a part of the payload its caller sent, cut as the
@@ -167,6 +170,7 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         | Method::ProposalsCancelCountdown
         | Method::ProposalsSaveDraft
         | Method::ProposalsRecheck
+        | Method::WorkstreamsCreate
         | Method::WorkstreamsNote
         | Method::WorkstreamsWatch
         | Method::WorkstreamsMarkShown
@@ -229,6 +233,7 @@ pub(super) async fn call(
         | Params::ProposalsCancelCountdown(_)
         | Params::ProposalsSaveDraft(_)
         | Params::ProposalsRecheck(_)
+        | Params::WorkstreamsCreate(_)
         | Params::WorkstreamsNote(_)
         | Params::WorkstreamsWatch(_)
         | Params::WorkstreamsMarkShown(_)

@@ -48,6 +48,7 @@ pub struct Daemon {
     pub registry: Arc<Registry>,
     pub links: Arc<Links>,
     pub executor: Arc<Executor>,
+    pub executor_changes: Arc<armageddond::changes::Changes>,
     pub sup: Arc<Supervisor>,
     pub store: StoreHandle,
     thread: StoreThread,
@@ -179,12 +180,13 @@ pub async fn start_executing(
     )
     .await
     .unwrap();
+    let executor_changes = Arc::new(armageddond::changes::Changes::new());
     let executor = Executor::start(
         handle.clone(),
         links.clone(),
         sup.clone(),
         executor_timer,
-        Arc::new(armageddond::changes::Changes::new()),
+        executor_changes.clone(),
         executing,
     );
     let carry: Arc<dyn armageddond::executor::Carry> = executor.clone();
@@ -206,6 +208,7 @@ pub async fn start_executing(
         registry,
         links,
         executor,
+        executor_changes,
         sup,
         store: handle,
         thread,
@@ -335,6 +338,29 @@ impl Daemon {
             .await
             .unwrap();
     }
+}
+
+/// Block one writer job while a later operation loses its caller.
+pub async fn hold_writer(
+    store: StoreHandle,
+) -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
+    let (entered, held) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let gate = tokio::spawn(async move {
+        store
+            .call(move |_| {
+                entered.send(()).unwrap();
+                assert_ne!(
+                    wait.recv_timeout(Duration::from_secs(10)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    });
+    held.await.unwrap();
+    (release, gate)
 }
 
 /// A valid hello with two scopes.

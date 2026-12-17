@@ -3,8 +3,8 @@
 //!
 //! - **Read** answers what the store holds now.
 //! - **Operate and Decide** change it in one store job each. A call core gives an `Executed`
-//!   for (an approval, `answer_unknown`, `defer`, `workstreams.watch`, `autonomy.apply`,
-//!   `suggestions.accept`, `bridges.check_action`, `dev.propose`) runs
+//!   for (an approval, `answer_unknown`, `defer`, `workstreams.create`, `workstreams.watch`,
+//!   `autonomy.apply`, `suggestions.accept`, `bridges.check_action`, `dev.propose`) runs
 //!   through the [`Executor`](crate::executor), which carries it inside that same job (I2); the
 //!   rest mark the topics inside theirs. Either way a caller that goes away leaves nothing core
 //!   recorded undone, and the `inbox` and `workstreams` topics see the change.
@@ -117,6 +117,11 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
             let of = Some(p.id.clone());
             ok(&change(ctx, of, move |s, now| s.save_draft(&p, now)).await?)
         }
+        Params::WorkstreamsCreate(p) => ok(&ctx
+            .executor
+            .create_workstream(p)
+            .await
+            .map_err(executor_error)?),
         Params::WorkstreamsNote(p) => {
             ok(&change(ctx, None, move |s, now| s.add_note(&p, now)).await?)
         }

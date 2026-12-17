@@ -1723,3 +1723,71 @@ async fn a_bridge_read_observes_stale_scopes_even_before_the_timer_branch_runs()
     );
     h.stop_now().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn create_after_disconnect_publishes_the_head_and_only_the_matching_withdrawal_once() {
+    let (h, mut app, fake) = setup(Options::default()).await;
+    let assigned = |n| {
+        let mut event = common::event(n);
+        event["kind"] = json!("ticket.assigned");
+        event["subject"] = json!(format!("slack:ticket:PAY-{n}"));
+        event["subject_title"] = json!(format!("PAY-{n} work"));
+        event
+    };
+    let batch = json!({"events":[assigned(57),assigned(58)]});
+    assert_eq!(h.push("b1", "/v1/events", &batch).await.0, 200);
+    let link = app.select_link("PAY-57").await;
+    let params = json!({"key":"lost-answer","title":"My ticket","links":[link]});
+    let mut inbox = Sub::new(&h, "inbox").await;
+    let mut board = Sub::new(&h, "workstreams").await;
+    let mut activity = Sub::new(&h, "activity").await;
+    assert!(board.model.items.is_empty());
+    let mut expected = inbox.model.items.clone();
+    assert_eq!(expected.len(), 2);
+    let id = expected
+        .iter()
+        .find(|(_, r)| r["what"]["title"] == "PAY-57 work")
+        .unwrap()
+        .0
+        .clone();
+    expected.remove(&id);
+
+    // Keep the writer occupied through disconnect. A second hello is answered
+    // inline, proving the connection dispatched the preceding call.
+    let mut gone = h.app().await;
+    let (release, gate) = common::hold_writer(h.daemon().store().clone()).await;
+    gone.send("workstreams.create", params.clone()).await;
+    assert!(gone.hello("app").await.get("result").is_some());
+    drop(gone);
+    release.send(()).unwrap();
+    gate.await.unwrap();
+
+    let pushed = board.next().await;
+    let head = &pushed["data"]["workstream"];
+    assert_eq!(head["title"], "My ticket");
+    assert_eq!(inbox.next().await["data"]["row"]["id"], id);
+    inbox.check(&h, "withdrawal").await;
+    assert_eq!(inbox.model.items, expected);
+    let withdrawn = app.ok("proposals.get", json!({"id":id})).await;
+    assert_eq!(withdrawn["brief"]["state"]["state"], "withdrawn");
+    assert_eq!(
+        app.ok("workstreams.get", json!({"id":head["id"]})).await["head"],
+        *head
+    );
+    assert!(board.check(&h, "created once").await.is_empty());
+    assert!(activity.check(&h, "local create").await.is_empty());
+
+    let mut cli = h.client("armctl").await;
+    assert_eq!(cli.ok("workstreams.create", params.clone()).await, *head);
+    let mut different = params;
+    different["title"] = json!("Different");
+    assert_eq!(
+        cli.err("workstreams.create", different).await["code"],
+        "conflict"
+    );
+    for sub in [&mut inbox, &mut board, &mut activity] {
+        assert!(sub.check(&h, "replay and conflict").await.is_empty());
+    }
+    assert!(fake.action_calls().is_empty() && fake.requests().is_empty());
+    h.stop_now().await;
+}

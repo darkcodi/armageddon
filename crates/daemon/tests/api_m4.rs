@@ -10,6 +10,8 @@
 #[path = "api_m4/autonomy.rs"]
 mod autonomy;
 mod common;
+#[path = "api_m4/create.rs"]
+mod create;
 #[path = "api_m4/looked.rs"]
 mod looked;
 #[path = "api_m4/workstream.rs"]

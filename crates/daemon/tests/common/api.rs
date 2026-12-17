@@ -293,6 +293,22 @@ impl Client {
         .await
     }
 
+    /// Select one live subject exactly as a client of the local Refs picker does.
+    pub async fn select_link(
+        &mut self,
+        text: &str,
+    ) -> armageddon_proto::local_api::workstreams::WorkstreamLink {
+        let hits: armageddon_proto::local_api::search::SearchHits = serde_json::from_value(
+            self.ok("search.query", json!({"text":text,"section":"refs"}))
+                .await,
+        )
+        .unwrap();
+        let [hit] = hits.refs.as_slice() else {
+            panic!("expected one local subject: {hits:?}")
+        };
+        hit.workstream_link().expect("selectable live subject")
+    }
+
     /// Review the current revision and make one change. Tests of stale or
     /// refused choices supply their own snapshot and call the method directly.
     pub async fn apply_autonomy(&mut self, change: Value) -> Value {

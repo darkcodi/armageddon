@@ -360,3 +360,64 @@ async fn a_restarted_host_recovers_the_question_before_accepting_an_answer() {
     drop(launcher);
     h.stop().await;
 }
+
+#[tokio::test]
+async fn create_and_replay_with_a_local_selection_launch_nothing_and_send_nothing() {
+    let mut h = Harness::start(Options::default()).await;
+    let fake = Fake::start().await;
+    let mut app = h.app().await;
+    app.ok("bridges.register", url("b1", "B1", &fake.url)).await;
+    let mut hello = common::hello(&fake.url);
+    hello["request_kinds"] = json!([{"kind":"test.ping"},{"kind":"object"},{"kind":"search"}]);
+    assert_eq!(h.push("b1", "/v1/hello", &hello).await.0, 200);
+    let mut event = super::question(1);
+    event["subject_title"] = json!("Shipment");
+    push(&h, &[event]).await;
+    drop(app);
+    h.stop().await;
+
+    // Start with the event already archived, so normal triage doesn't call the model.
+    let model = FakeInference::default();
+    let launcher = Arc::new(FakeLauncher::new(h.root.path()));
+    let runtime = FakeRuntime::new([]);
+    let record = runtime.record();
+    let (infer, launch) = (model.clone(), launcher.clone());
+    let mut config = h.config();
+    config.tuning.agents = Some(Config::Injected(Box::new(move |gov| Drivers {
+        runtime: Arc::new(GovernedRuntime::new(runtime, gov)),
+        inference: Arc::new(infer),
+        launcher: launch,
+    })));
+    h.running = Some(Daemon::start(config).await.unwrap());
+    assert_eq!(cursor(&h).await, Some(1));
+    let mut app = h.app().await;
+    let link = app.select_link("slack:msg:D1:1.0").await;
+    let params = json!({"key":"shipping","title":"Schedule shipment","links":[link]});
+    let head = app.ok("workstreams.create", params.clone()).await;
+    assert_eq!(app.ok("workstreams.create", params).await, head);
+    assert_eq!(
+        app.ok("agents.list", json!({})).await,
+        json!({"sessions":[]})
+    );
+    assert_eq!(cursor(&h).await, Some(1));
+    drop(app);
+    h.stop().await;
+
+    assert!(launcher.launched().is_empty());
+    assert!(record.actions().is_empty());
+    assert!(model.requests().is_empty());
+    assert!(fake.requests().is_empty() && fake.action_calls().is_empty());
+    let db = rusqlite::Connection::open(h.data.join("armageddon.db")).unwrap();
+    for table in [
+        "agent_sessions",
+        "requests",
+        "actions",
+        "action_calls",
+        "proposals",
+    ] {
+        let n: i64 = db
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "{table}");
+    }
+}

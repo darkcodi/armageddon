@@ -177,6 +177,15 @@ struct IdOnly {
     id: u64,
 }
 
+fn authorize(method: Method, granted: &[Capability]) -> Result<(), ApiError> {
+    let needed = method.capability();
+    if granted.contains(&needed) {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(method, needed))
+    }
+}
+
 impl Conn {
     fn capabilities(&self) -> Vec<Capability> {
         let mut caps = vec![Capability::Read, Capability::Operate];
@@ -221,11 +230,9 @@ impl Conn {
             self.answer(Response::error(id, error)).await;
             return;
         };
-        let needed = method.capability();
-        if !self.capabilities().contains(&needed) {
+        if let Err(error) = authorize(method, &self.capabilities()) {
             tracing::info!(method = method.as_str(), "refused: forbidden");
-            self.answer(Response::error(id, ApiError::forbidden(method, needed)))
-                .await;
+            self.answer(Response::error(id, error)).await;
             return;
         }
         let params = match Params::parse(&request) {
@@ -718,6 +725,16 @@ impl<R> LineReader<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_read_grant_can_search_and_inspect_but_cannot_create_a_workstream() {
+        let read = &[Capability::Read];
+        assert!(authorize(Method::Search, read).is_ok());
+        assert!(authorize(Method::WorkstreamsGet, read).is_ok());
+        let denied = authorize(Method::WorkstreamsCreate, read).unwrap_err();
+        assert_eq!(denied.code, ApiErrorCode::Forbidden);
+        assert_eq!(denied.details.capability, Some(Capability::Operate));
+    }
 
     fn holds(bytes: &[u8], what: &[u8]) -> bool {
         bytes.windows(what.len()).any(|w| w == what)

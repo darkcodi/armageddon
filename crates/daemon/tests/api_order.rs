@@ -61,6 +61,8 @@ async fn a_method_not_served_is_unknown_whatever_its_params_and_whoever_asks() {
         .collect();
     assert_eq!(not_served, ["workstreams.mark_looked", "dev.propose"]);
     assert!(!serves(Method::WorkstreamsMarkLooked, true));
+    assert!(serves(Method::WorkstreamsCreate, false));
+    assert_eq!(Method::WorkstreamsCreate.capability(), Capability::Operate);
     assert!(serves(Method::WorkstreamsMarkShown, false));
     assert_eq!(
         Method::WorkstreamsMarkShown.capability(),

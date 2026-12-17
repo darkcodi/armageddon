@@ -62,7 +62,7 @@ use armageddon_proto::local_api::proposals::{
     AnswerUnknown, Approve, ApproveGroup, ApproveWorkstream, EditAndApprove, GroupApproved,
 };
 use armageddon_proto::local_api::recent::{CheckAction, RecentItem};
-use armageddon_proto::local_api::workstreams::AddWatch;
+use armageddon_proto::local_api::workstreams::{AddWatch, CreateWorkstream, WorkstreamHead};
 use armageddon_proto::local_api::{
     ApiError, ApiErrorCode, HelloFacts, NoticeKind, ProposalBrief, ProposalId, StateName, What,
 };
@@ -399,6 +399,33 @@ impl Executor {
     /// `proposals.defer`.
     pub async fn defer(&self, params: DeferProposal) -> Result<ProposalBrief, ExecutorError> {
         self.on_proposal(move |s, now| s.defer(&params, now)).await
+    }
+
+    /// `workstreams.create`. Linking local subjects can withdraw suggestions.
+    /// Publish those withdrawals and the new head together in the writer job.
+    pub async fn create_workstream(
+        &self,
+        params: CreateWorkstream,
+    ) -> Result<WorkstreamHead, ExecutorError> {
+        // Creation names every change. Skip the unconditional refresh in
+        // refusable so a replay leaves even the topic marks alone.
+        let me = self.me.clone();
+        let timer = self.timer.clone();
+        let result = self
+            .store
+            .call(move |s| {
+                Ok(s.create_workstream(&params, timer.now())
+                    .map(|(head, out)| {
+                        if out != Executed::default()
+                            && let Some(me) = me.upgrade()
+                        {
+                            me.carry(out);
+                        }
+                        head
+                    }))
+            })
+            .await?;
+        Ok(result?)
     }
 
     /// `workstreams.watch`.

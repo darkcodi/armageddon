@@ -36,8 +36,8 @@
 
 use armageddon_proto::error::Problem;
 use armageddon_proto::local_api::autonomy::{
-    AppliedAutonomy, ApplyAutonomy, ApplyError, Autonomy, AutonomyChange, KindLevel, Level,
-    Override, RemoveOverride, SetAutonomy,
+    AppliedAutonomy, ApplyAutonomy, ApplyError, Autonomy, AutonomyChange, AutonomyRevision,
+    KindLevel, Level, Override, RemoveOverride, SetAutonomy,
 };
 use armageddon_proto::local_api::{ApiError, ApiErrorCode};
 use armageddon_proto::{ActionKind, BridgeId, Hello, ScopeId, StandardActionKind};
@@ -319,6 +319,17 @@ fn listed(hello: &Hello) -> impl Iterator<Item = &ActionKind> {
         .filter(|k| k.standard() != Some(StandardActionKind::TestEcho))
 }
 
+pub(super) const REVISION: &str =
+    "SELECT hex(prefix) || '-' || counter FROM autonomy_revision WHERE singleton=1";
+
+pub(super) fn revision(conn: &Connection) -> Result<AutonomyRevision, StoreError> {
+    checked(
+        "autonomy revision",
+        conn.prepare_cached(REVISION)?
+            .query_row([], |row| row.get(0))?,
+    )
+}
+
 /// `autonomy.get`: each registered bridge not being removed, in the order they were added, each
 /// kind of its latest hello in the hello's order, `test.echo` left out; then the overrides of
 /// those kinds, in the same order, by scope.
@@ -332,13 +343,8 @@ fn read(conn: &Connection) -> Result<AppliedAutonomy, StoreError> {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    let revision: String = conn
-        .prepare_cached(
-            "SELECT hex(prefix) || '-' || counter FROM autonomy_revision WHERE singleton=1",
-        )?
-        .query_row([], |row| row.get(0))?;
     let mut autonomy = AppliedAutonomy {
-        revision: checked("autonomy revision", revision)?,
+        revision: revision(conn)?,
         kinds: Vec::new(),
         overrides: Vec::new(),
     };

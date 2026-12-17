@@ -305,7 +305,7 @@ pub(super) fn json<T: serde::Serialize + ?Sized>(
 
 /// The preconditions `bridge`'s stored hello declares for `kind`; `None` when it doesn't
 /// declare the kind, or has no hello.
-fn declared(
+pub(super) fn declared(
     conn: &Connection,
     bridge: &BridgeId,
     kind: &ActionKind,

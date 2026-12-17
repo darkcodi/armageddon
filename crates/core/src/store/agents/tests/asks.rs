@@ -1098,3 +1098,41 @@ fn the_table_keeps_an_ask_whole() {
             .is_err()
     );
 }
+
+#[test]
+fn workstream_group_checks_waiting_asks_even_beyond_the_inbox_limit() {
+    use crate::store::proposals::tests::workstream_group::{blocked, reviewed};
+    use armageddon_proto::local_api::inbox::MAX_INBOX_ASKS;
+
+    let (mut store, group) = reviewed();
+    store.approval_bridges(&group).unwrap();
+    let here = working(&mut store, 1, AgentRole::Coder, Some(&group.workstream));
+    let waiting = new_ask(&here, 1, question(), "11:20");
+    store
+        .ask(&waiting, Some(&needing(&here, &waiting)))
+        .unwrap();
+    let other = working(&mut store, 2, AgentRole::Assistant, None);
+    let mut first = None;
+    for i in 0..MAX_INBOX_ASKS {
+        let mut ask = new_ask(&other, 1, question(), "11:21");
+        ask.id = crate::ids::ask_id(j("11:21")).unwrap();
+        ask.key = format!("other-{i}");
+        let named = first.get_or_insert_with(|| ask.clone());
+        store.ask(&ask, Some(&needing(&other, named))).unwrap();
+    }
+    let (shown, more, _) = inbox(&store);
+    assert_eq!(more, 1);
+    assert!(!shown.contains(&waiting.id.to_string()));
+    blocked(&mut store, &group);
+    store
+        .answer_ask(&waiting.id, &choice(0), t("11:22"), &back(&here, "11:22"))
+        .unwrap();
+    assert_eq!(
+        store
+            .approve_workstream(&group, j("11:24"))
+            .unwrap()
+            .effects
+            .len(),
+        3
+    );
+}

@@ -1,6 +1,8 @@
-//! Approving: `proposals.approve`, `proposals.edit_and_approve` and `proposals.approve_group`.
+//! Approving individual actions, explicit lists and reviewed Inbox workstreams.
 //! Each approval is a new key. One that sends is reserved with the exact bytes the executor
 //! will send; one for a kind at *Countdown* in its scope starts a countdown ([`countdown`]).
+
+mod workstream;
 
 use armageddon_proto::error::Problem;
 use armageddon_proto::local_api::autonomy::Level;
@@ -9,7 +11,9 @@ use armageddon_proto::local_api::proposals::{
 };
 use armageddon_proto::local_api::{ApiError, ApiErrorCode};
 use armageddon_proto::local_api::{Approval, Approver, ProposalBrief, ProposalState};
-use armageddon_proto::{ActionContext, ActionRequest, OpaqueId, PayloadHash, Timestamp, jcs};
+use armageddon_proto::{
+    ActionContext, ActionRequest, OpaqueId, PayloadHash, Preconditions, Timestamp, jcs,
+};
 use jiff::SignedDuration;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -40,7 +44,7 @@ fn approvable(
     row: &Row,
     revision: u32,
     hash: &PayloadHash,
-) -> Result<Result<(), Refusal>, StoreError> {
+) -> Result<Result<Preconditions, Refusal>, StoreError> {
     let Kind::Action {
         kind, revision: n, ..
     } = &row.what
@@ -55,7 +59,9 @@ fn approvable(
         return Ok(Err(Refusal::Conflict));
     }
     // An older daemon may have accepted fields the card doesn't show.
-    Ok(check_preview_fields(kind, &stored.payload).map_err(Refusal::Preview))
+    Ok(check_preview_fields(kind, &stored.payload)
+        .map(|()| stored.preconditions)
+        .map_err(Refusal::Preview))
 }
 
 /// `Some` refusal when `row`'s bridge is being removed: nothing of it can be sent any more. The
@@ -236,7 +242,7 @@ impl Store {
             return Err(refused);
         }
         match approvable(&tx, &row, params.revision, &params.payload_hash)? {
-            Ok(()) => {}
+            Ok(_) => {}
             Err(Refusal::Suggestion) => return Err(suggestion_refused("id")),
             Err(Refusal::Conflict) => return Err(conflict(vec![row.conflict()])),
             Err(Refusal::Preview(p)) => return Err(invalid_all(vec![p])),
@@ -372,7 +378,7 @@ impl Store {
         let mut fields = Vec::new();
         for (i, (item, row)) in params.items.iter().zip(&rows).enumerate() {
             match approvable(&tx, row, item.revision, &item.payload_hash)? {
-                Ok(()) => {}
+                Ok(_) => {}
                 Err(Refusal::Suggestion) => suggestions.push(Problem::new(
                     format!("items[{i}].id"),
                     "a suggestion sends nothing: it is accepted or dismissed",
@@ -393,16 +399,25 @@ impl Store {
         if !fields.is_empty() {
             return Err(invalid_all(fields));
         }
-        let mut out = Executed::default();
-        let mut answers = Vec::with_capacity(rows.len());
-        for row in &rows {
-            approve_row(&tx, row, now, &mut out)?;
-            answers.push(answer(&tx, &row.id)?);
-        }
-        tx.commit()?;
-        Ok(Approved {
-            answer: GroupApproved { rows: answers },
-            effects: out.effects,
-        })
+        approve_rows(tx, &rows, now)
     }
+}
+
+/// Both group calls finish here, only after validating the entire list.
+fn approve_rows(
+    tx: rusqlite::Transaction<'_>,
+    rows: &[Row],
+    now: jiff::Timestamp,
+) -> Result<Approved<GroupApproved>, CallError> {
+    let mut out = Executed::default();
+    let mut answers = Vec::with_capacity(rows.len());
+    for row in rows {
+        approve_row(&tx, row, now, &mut out)?;
+        answers.push(answer(&tx, &row.id)?);
+    }
+    tx.commit()?;
+    Ok(Approved {
+        answer: GroupApproved { rows: answers },
+        effects: out.effects,
+    })
 }

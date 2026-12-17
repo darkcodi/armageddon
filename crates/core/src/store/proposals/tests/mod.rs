@@ -39,6 +39,7 @@ mod suggest;
 mod suggest_migration;
 mod table;
 pub(in crate::store) mod wire_migration;
+pub(in crate::store) mod workstream_group;
 mod workstreams;
 mod workstreams_migration;
 

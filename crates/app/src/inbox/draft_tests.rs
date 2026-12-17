@@ -360,3 +360,185 @@ fn a_revised_ticket_does_not_inherit_an_unsaved_comment(cx: &mut TestAppContext)
     }));
     assert_eq!(r.sent(SAVE).len(), 1);
 }
+
+#[gpui::test]
+fn a_superseded_ticket_cannot_exhaust_all_window_edits(cx: &mut TestAppContext) {
+    let revision = Arc::new(std::sync::atomic::AtomicU32::new(1));
+    let change = revision.clone();
+    let (r, cx) = rig(
+        id(2),
+        move |p| {
+            if p.brief.id == id(2)
+                && let What::Action(a) = &mut p.brief.what
+            {
+                a.revision = change.load(Ordering::SeqCst);
+            }
+        },
+        |f| {
+            f.answer_with(
+                SAVE,
+                Response::error(0, ApiError::new(ApiErrorCode::Conflict, "fixture")),
+            )
+        },
+        cx,
+    );
+    for n in 1..=8 {
+        click(cx, EDIT);
+        assert!(r.card(cx).read_with(cx, |c, _| c.editing()));
+        cx.simulate_keystrokes("end");
+        cx.simulate_input(KEPT);
+        cx.simulate_keystrokes("escape");
+        r.after(SAVE, n, cx);
+        until(cx, &[], |cx| cx.debug_bounds("unsaved-edit").is_some());
+        let next = n as u32 + 1;
+        revision.store(next, Ordering::SeqCst);
+        let mut row = r.row(2, cx).unwrap();
+        if let What::Action(a) = &mut row.what {
+            a.revision = next;
+        }
+        r.push_row(row, cx);
+        until(cx, &[], |cx| {
+            r.card(cx).read_with(cx, |c, _| c.revision() == next)
+        });
+        assert!(cx.debug_bounds("unsaved-edit").is_none());
+    }
+    assert_eq!(r.sent(SAVE).len(), 8);
+    click_row(1, cx);
+    shows(&r, 1, cx);
+    let blocked = cx.debug_bounds("recovery-full").is_some();
+    cx.simulate_keystrokes("e");
+    assert!(
+        r.card(cx).read_with(cx, |c, _| c.editing()),
+        "new row blocked with 8 unreachable revisions, full banner = {blocked}"
+    );
+}
+
+fn failed_reply(cx: &mut TestAppContext) -> (Rig, &mut VisualTestContext) {
+    let drafts = Drafts::default();
+    drafts.refuse.store(true, Ordering::SeqCst);
+    let (r, cx) = rig(id(1), |_| {}, |f| drafts.serve(f), cx);
+    r.card(cx).read_with(cx, |c, _| c.fill_seven_other_slots());
+    edit_and_leave(&r, cx);
+    shows(&r, 2, cx);
+    until(cx, &[], |cx| saved(&r, cx));
+    assert!(cx.debug_bounds("recovery-full").is_some());
+    (r, cx)
+}
+
+#[gpui::test]
+fn a_withdrawal_frees_a_slot_even_off_the_selected_card(cx: &mut TestAppContext) {
+    let (r, cx) = failed_reply(cx);
+    let mut row = r.row(1, cx).unwrap();
+    row.state = ProposalState::Withdrawn {
+        bridge_change: None,
+        at: "2026-12-15T23:28:00Z".parse().unwrap(),
+    };
+    row.needs_you = false;
+    r.push(json!({"change":"removed","row":row}), cx);
+    click(cx, EDIT);
+    assert!(r.card(cx).read_with(cx, |c, _| c.editing()));
+    assert_eq!(r.sent(SAVE).len(), 1);
+}
+
+#[gpui::test]
+fn an_omission_then_a_gap_does_not_free_or_lose_a_recoverable_edit(cx: &mut TestAppContext) {
+    let (r, cx) = failed_reply(cx);
+    let row = r.row(1, cx).unwrap();
+    r.push(json!({"change":"removed","row":row}), cx);
+    assert!(r.row(1, cx).is_none());
+    assert!(cx.debug_bounds("recovery-full").is_some());
+    r.fake.silence("subscribe");
+    r.fake
+        .send(
+            &encode_line(&json!({"topic":"inbox","seq":5140,"data":{"change":"row","row":row}}))
+                .unwrap(),
+        )
+        .unwrap();
+    until(cx, &[], |cx| {
+        cx.update(|_, cx| !Store::global(cx).unwrap().read(cx).has_inbox_snapshot())
+    });
+    r.fake.speak("subscribe");
+    reconnect(&r, json!(["read", "operate"]), cx);
+    click_row(1, cx);
+    shows(&r, 1, cx);
+    cx.simulate_keystrokes("e");
+    assert!(words(&r, cx).ends_with(KEPT));
+    assert_eq!(r.sent(SAVE).len(), 1);
+}
+
+#[gpui::test]
+fn superseding_a_save_keeps_its_slot_until_the_late_result(cx: &mut TestAppContext) {
+    let (r, cx) = rig(id(1), |_| {}, |f| f.silence(SAVE), cx);
+    r.card(cx).read_with(cx, |c, _| c.fill_seven_other_slots());
+    edit_and_leave(&r, cx);
+    shows(&r, 2, cx);
+    let mut row = r.row(1, cx).unwrap();
+    if let What::Action(a) = &mut row.what {
+        a.revision = 2;
+    }
+    r.push_row(row, cx);
+    assert!(cx.debug_bounds("recovery-full").is_some());
+    let no = Response::error(
+        r.sent(SAVE)[0].id,
+        ApiError::new(ApiErrorCode::Conflict, "fixture"),
+    );
+    r.fake.send(&encode_line(&no).unwrap()).unwrap();
+    until(cx, &[], |cx| saved(&r, cx));
+    assert!(cx.debug_bounds("recovery-full").is_none());
+    cx.simulate_keystrokes("e");
+    assert!(r.card(cx).read_with(cx, |c, _| c.editing()));
+    assert_eq!(r.sent(SAVE).len(), 1);
+}
+
+#[gpui::test]
+fn a_restorable_disposition_keeps_the_edit_through_a_late_refusal(cx: &mut TestAppContext) {
+    let (r, cx) = rig(id(1), |_| {}, |f| f.silence(SAVE), cx);
+    type_reply(&r, cx);
+    cx.simulate_keystrokes("escape");
+    assert!(r.fake.wait_for(SAVE, 1));
+    let pending = r.row(1, cx).unwrap();
+    let mut row = pending.clone();
+    row.state = ProposalState::Dismissed {
+        at: "2026-12-15T23:28:00Z".parse().unwrap(),
+    };
+    row.needs_you = false;
+    r.push(json!({"change":"removed","row":row}), cx);
+    let no = Response::error(
+        r.sent(SAVE)[0].id,
+        ApiError::new(ApiErrorCode::Conflict, "fixture"),
+    );
+    r.fake.send(&encode_line(&no).unwrap()).unwrap();
+    until(cx, &[], |cx| saved(&r, cx));
+    r.push_row(pending, cx);
+    cx.simulate_keystrokes("e");
+    assert!(words(&r, cx).ends_with(KEPT));
+    assert_eq!(r.sent(SAVE).len(), 1);
+}
+
+#[gpui::test]
+fn a_countdown_replacing_the_payload_cannot_strand_an_inflight_slot(cx: &mut TestAppContext) {
+    let (r, cx) = rig(id(1), |_| {}, |f| f.silence(SAVE), cx);
+    r.card(cx).read_with(cx, |c, _| c.fill_seven_other_slots());
+    type_reply(&r, cx);
+    cx.simulate_keystrokes("escape");
+    assert!(r.fake.wait_for(SAVE, 1));
+    let mut row = r.row(1, cx).unwrap();
+    row.state = r.row(5, cx).unwrap().state;
+    if let ProposalState::CountingDown { approval, .. } = &mut row.state {
+        approval.revision = 2;
+    }
+    if let What::Action(a) = &mut row.what {
+        a.revision = 2;
+    }
+    r.push_row(row, cx);
+    click_row(2, cx);
+    shows(&r, 2, cx);
+    assert!(cx.debug_bounds("recovery-full").is_some());
+    let no = Response::error(
+        r.sent(SAVE)[0].id,
+        ApiError::new(ApiErrorCode::Conflict, "fixture"),
+    );
+    r.fake.send(&encode_line(&no).unwrap()).unwrap();
+    until(cx, &[], |cx| saved(&r, cx));
+    assert!(cx.debug_bounds("recovery-full").is_none());
+}

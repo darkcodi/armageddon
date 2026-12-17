@@ -135,6 +135,7 @@ pub(super) use draft::Recovery;
 pub struct Card {
     sender: Option<draft::Sender>,
     edit_connection: Option<u64>,
+    reservation: Option<draft::Base>,
     saving_words: Option<SharedString>,
     pub(super) recovery: Recovery,
     proposal: Proposal,
@@ -236,6 +237,7 @@ impl Card {
         Self {
             sender: bridge.map(draft::Sender::from),
             edit_connection: None,
+            reservation: None,
             saving_words: None,
             recovery: Recovery::default(),
             hello: bridge.and_then(|b| b.hello.clone()),

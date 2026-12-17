@@ -31,7 +31,7 @@ impl From<&Bridge> for Sender {
 }
 
 #[derive(Clone, PartialEq)]
-struct Base {
+pub(super) struct Base {
     id: ProposalId,
     revision: u32,
     sender: Sender,
@@ -46,12 +46,33 @@ const LIMIT: usize = 8;
 struct Slot {
     base: Base,
     words: Option<SharedString>,
+    // If this edit or save is still in progress, release its reservation
+    // only when it finishes. A late refusal cannot revive an old base.
+    obsolete: bool,
 }
 
 #[derive(Clone, Default)]
 pub(in crate::inbox) struct Recovery(Rc<RefCell<Vec<Slot>>>);
 
 impl Recovery {
+    /// Only positive evidence from the live Inbox can retire a base.
+    /// Missing rows can be outside the snapshot. Even a rejected or
+    /// dismissed action can come back on the same revision via Restore.
+    pub(in crate::inbox) fn reconcile(&self, inbox: &crate::api::inbox::InboxState) {
+        self.0.borrow_mut().retain_mut(|slot| {
+            if let Some(row) = inbox.find(&slot.base.id) {
+                let revision = revision_of(row);
+                slot.obsolete |= revision > slot.base.revision
+                    || revision == slot.base.revision
+                        && matches!(
+                            row.state,
+                            ProposalState::Sent { .. } | ProposalState::Withdrawn { .. }
+                        );
+            }
+            !slot.obsolete || slot.words.is_none()
+        });
+    }
+
     fn reserve(&self, base: Base) -> bool {
         let mut held = self.0.borrow_mut();
         if let Some(slot) = held.iter_mut().find(|s| s.base == base) {
@@ -60,7 +81,11 @@ impl Recovery {
         if held.len() >= LIMIT {
             return false;
         }
-        held.push(Slot { base, words: None });
+        held.push(Slot {
+            base,
+            words: None,
+            obsolete: false,
+        });
         true
     }
 }
@@ -114,25 +139,25 @@ impl Card {
                 .is_some_and(|base| !slots.iter().any(|s| s.base == base))
     }
 
-    fn remember(&self, words: SharedString) {
-        if let Some(base) = self.base()
-            && let Some(slot) = self
-                .recovery
-                .0
-                .borrow_mut()
-                .iter_mut()
-                .find(|s| s.base == base)
-        {
-            slot.words = Some(words);
+    /// A countdown can replace the displayed payload before a save
+    /// returns. Always finish the reservation made at editor entry.
+    fn finish_edit(&mut self, words: Option<SharedString>) {
+        let Some(base) = self.reservation.take() else {
+            return;
+        };
+        let mut slots = self.recovery.0.borrow_mut();
+        if let Some(i) = slots.iter().position(|s| s.base == base) {
+            if slots[i].obsolete || words.is_none() {
+                slots.remove(i);
+            } else {
+                slots[i].words = words;
+            }
         }
     }
 
     pub(super) fn discard(&mut self) {
-        self.edit = None;
-        if !self.recovery.0.borrow().is_empty()
-            && let Some(base) = self.base()
-        {
-            self.recovery.0.borrow_mut().retain(|s| s.base != base);
+        if self.edit.take().is_some() {
+            self.finish_edit(None);
         }
     }
 
@@ -227,10 +252,12 @@ impl Card {
             let text = self.recovered().map(|s| s.to_string()).unwrap_or_else(|| {
                 preview::raw_text(&self.facts(&TimeZone::UTC, cx)).unwrap_or_default()
             });
-            if target.connection.is_some()
-                && !self.base().is_some_and(|base| self.recovery.reserve(base))
-            {
-                return;
+            if target.connection.is_some() {
+                let Some(base) = self.base() else { return };
+                if !self.recovery.reserve(base.clone()) {
+                    return;
+                }
+                self.reservation = Some(base);
             }
             let state = cx.new(|cx| {
                 TextareaState::new(window, cx)
@@ -285,7 +312,7 @@ impl Card {
         }
         self.edit = None;
         if paused {
-            self.remember(words);
+            self.finish_edit(Some(words));
             return None;
         }
         self.saving_words = Some(words);
@@ -306,21 +333,18 @@ impl Card {
         let words = self.saving_words.take();
         self.busy = false;
         cx.notify();
+        if !confirmed || self.sender_changed(cx) {
+            self.finish_edit(words);
+            return;
+        }
+        self.finish_edit(None);
         if self.detached()
             || self.outdated
             || !matches!(self.proposal.brief.state, ProposalState::Pending)
         {
-            self.discard();
             return;
         }
         let Some(payload) = save.payload else { return };
-        if !confirmed || self.sender_changed(cx) {
-            if let Some(words) = words {
-                self.remember(words);
-            }
-            return;
-        }
-        self.discard();
         let keep_base = self.reply_base.is_none() && reply(&self.proposal).is_some();
         if let Some(detail) = self.proposal.action.as_mut() {
             let base = std::mem::replace(&mut detail.payload, payload.clone());

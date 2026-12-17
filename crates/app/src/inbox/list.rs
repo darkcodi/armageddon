@@ -669,6 +669,9 @@ impl InboxView {
         let Some(inbox) = store.read(cx).inbox() else {
             return;
         };
+        if store.read(cx).has_inbox_snapshot() {
+            self.recovery.reconcile(inbox);
+        }
         let focus = inbox.period();
         if self.revealed != focus {
             self.revealed = None;

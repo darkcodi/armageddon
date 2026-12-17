@@ -227,6 +227,11 @@ event ─▶ ingest: validate, dedupe, revisions, late ─▶ correlate: subject
   removed.
 - **Inference** goes through Claude Code too, with the flags below. That means one sign-in and
   no API key. Another implementation (the API, Ollama) can replace it behind the trait.
+- **Automatic GitLab review** has its own one-turn launch. The daemon supplies the checked
+  object and diff. The reviewer can use only `Read`, `Grep` and `Glob` in a private snapshot.
+  It has no MCP connection, no permission grants and no live handover. The driver uses
+  `--system-prompt` and the configured model and budget. It accepts one checked response
+  after a clean exit. The general Reviewer role and its original probe are separate.
 - **Drafter reply recheck** is a named playbook. It makes one structured call with the
   drafter's model and limits. It uses current thread evidence and has no tools, MCP,
   session or user-supplied prompt. It can decline or return text and a reason. The

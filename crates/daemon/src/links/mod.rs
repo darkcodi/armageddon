@@ -38,7 +38,7 @@ use std::time::Duration;
 
 use armageddon_bridge::{BridgeClient, Timeouts};
 use armageddon_core::bridge_state::{self, Facts, Health, Process, Reported};
-use armageddon_core::store::StoredHello;
+use armageddon_core::store::{Mode, Registration, StoredHello};
 use armageddon_core::token::Token;
 use armageddon_proto::local_api::bridges::{BlockedReason, HelloFacts, HelloRefused};
 use armageddon_proto::local_api::{ApiError, ApiErrorCode, BridgeStatus, KeyringFailure};
@@ -781,13 +781,17 @@ impl Links {
         lock(&self.bridges).get(id).and_then(|l| l.known.clone())
     }
 
-    /// Registry publishes a change of mode before it resets the old link.
-    /// Read the mode and declaration together. A regenerated URL still shows
-    /// the previous account until its first hello with the new token.
-    pub(crate) fn approval_hello(&self, id: &BridgeId, url_mode: bool) -> Option<Arc<Known>> {
+    /// Registry publishes a change of mode or enablement before Links.
+    /// Check agreement here. Core rejects a disabled member as a conflict.
+    /// A regenerated URL still shows the previous account until its first
+    /// hello with the new token.
+    pub(crate) fn approval_hello(&self, registration: &Registration) -> Option<Arc<Known>> {
         let bridges = lock(&self.bridges);
-        let link = bridges.get(id)?;
-        if link.url_mode != url_mode || !link.enabled || link.regenerated_at.is_some() {
+        let link = bridges.get(&registration.id)?;
+        if link.url_mode != matches!(registration.mode, Mode::Url(_))
+            || link.enabled != registration.enabled
+            || link.regenerated_at.is_some()
+        {
             return None;
         }
         link.known.clone()

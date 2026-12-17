@@ -199,8 +199,7 @@ fn participants_published(
         let Some(row) = hellos.iter().find(|h| &h.bridge == id) else {
             return Ok(false);
         };
-        let url_mode = matches!(registration.mode, Mode::Url(_));
-        let Some(known) = registry.links().approval_hello(id, url_mode) else {
+        let Some(known) = registry.links().approval_hello(registration) else {
             return Ok(false);
         };
         if !facts_match(&known, row) || known.base_url != row.hello.base_url {

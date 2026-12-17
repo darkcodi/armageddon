@@ -297,6 +297,26 @@ async fn a_broken_declaration_refuses_both_actions_without_quoting_stored_values
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_disabled_member_conflicts_even_after_refreshing_the_review() {
+    let mut g = group().await;
+    // An enable can be visible in Registry before Links. This is a
+    // publication gap, so we must not authorize the newly enabled group.
+    g.h.daemon()
+        .registry()
+        .links()
+        .disable(&common::id("b2"))
+        .await;
+    g.refused(g.reviewed.clone(), "unavailable").await;
+    // Once both sides agree it is disabled, preserve core's conflict.
+    g.app
+        .ok("bridges.set_enabled", json!({"id":"b2","enabled":false}))
+        .await;
+    g.refused(g.reviewed.clone(), "conflict").await;
+    g.reviewed["revision"] = g.app.ok("autonomy.get", json!({})).await["revision"].clone();
+    g.refused(g.reviewed.clone(), "conflict").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_reset_second_link_cannot_approve_from_the_stored_hello_alone() {
     let mut g = group().await;
     g.h.daemon()

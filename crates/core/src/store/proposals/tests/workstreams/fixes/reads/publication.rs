@@ -59,3 +59,136 @@ fn only_the_reviewed_ticket_can_move_once_from_its_two_checked_sources() {
     assert!(s.approve(&a, t("09:03")).is_err());
     assert_eq!(count(&s, "actions"), 1);
 }
+fn new_pipeline(s: &mut Store) -> Executed {
+    let mut failed = pipeline();
+    failed["kind"] = json!("pipeline.failed");
+    failed["id"] = json!("gitlab:pipeline:pay/api#5532");
+    failed["subject"] = failed["id"].clone();
+    failed["occurred_at"] = json!(ts("09:02"));
+    failed["fields"]["status"] = json!("failed");
+    push(s, "gitlab", vec![failed], t("09:02"))
+}
+fn policy(s: &mut Store, level: Level) {
+    set(s, "jira", "ticket.transition", None, level).unwrap();
+}
+
+#[test]
+fn stale_after_publication_blocks_both_approval_paths_before_and_after_a_wake() {
+    for pipeline in [true, false] {
+        let (mut s, id) = ready();
+        let (card, _) = publish(&mut s, id);
+        let p = approve_params(&s, &card);
+        let mut edit = get(&s, &card).action.unwrap().payload;
+        edit["comment"] = json!("See pay/api!123.");
+        let edit = edit_params(&s, &card, edit);
+        let mut out = if pipeline {
+            new_pipeline(&mut s)
+        } else {
+            s.set_bridge_enabled(&bridge("gitlab"), false, t("09:02"))
+                .unwrap()
+                .unwrap();
+            Executed::default()
+        };
+        assert!(s.approve(&p, t("09:02")).is_err());
+        assert!(s.edit_and_approve(&edit, &Accept, t("09:02")).is_err());
+        if !pipeline {
+            assert!(s.next_wake().unwrap().is_some_and(|at| at <= ts("09:02")));
+            out = s.wake(t("09:02")).unwrap();
+        }
+        assert_eq!(out.stale, [card.clone()]);
+        assert!(matches!(
+            get(&s, &card).brief.state,
+            ProposalState::Stale { .. }
+        ));
+        assert!(s.wake(t("09:05")).unwrap().stale.is_empty());
+        assert_eq!(count(&s, "approvals"), 0);
+        assert_eq!(count(&s, "actions"), 0);
+    }
+}
+
+#[test]
+fn an_edit_cannot_redirect_the_move_or_select_another_transition() {
+    for (name, value) in [("ticket", "jira:issue:PAY-43"), ("to_status", "Done")] {
+        let (mut s, id) = ready();
+        let (card, _) = publish(&mut s, id);
+        let mut payload = get(&s, &card).action.unwrap().payload;
+        payload[name] = json!(value);
+        assert!(
+            s.edit_and_approve(&edit_params(&s, &card, payload), &Accept, t("09:02"))
+                .is_err(),
+            "{name}"
+        );
+        assert_eq!(count(&s, "approvals"), 0);
+        let mut original = get(&s, &card).action.unwrap().payload;
+        original["comment"] = json!("See pay/api!123.");
+        let approved = s
+            .edit_and_approve(
+                &edit_params(&s, &card, original.clone()),
+                &Accept,
+                t("09:03"),
+            )
+            .unwrap();
+        let [Effect::Post { body, .. }] = approved.effects.as_slice() else {
+            panic!("missing edited action")
+        };
+        assert_eq!(
+            serde_json::from_slice::<Value>(body).unwrap()["payload"],
+            original
+        );
+    }
+}
+
+#[test]
+fn superseding_the_pipeline_cancels_the_running_policy_timer() {
+    let (mut s, id) = ready();
+    policy(&mut s, Level::Countdown { seconds: 30 });
+    let (card, _) = publish(&mut s, id);
+    assert!(matches!(
+        get(&s, &card).brief.state,
+        ProposalState::CountingDown { .. }
+    ));
+    let out = new_pipeline(&mut s);
+    assert_eq!(out.stale, [card.clone()]);
+    assert_eq!(out.changed.len(), 1);
+    assert_eq!(count(&s, "countdowns"), 0);
+    s.wake(t("09:03")).unwrap();
+    assert_eq!(count(&s, "actions"), 0);
+}
+
+#[test]
+fn superseded_while_queued_cannot_post_or_retry_the_old_approval() {
+    let (mut s, id) = ready();
+    policy(&mut s, Level::Auto);
+    let (_, out) = publish(&mut s, id);
+    let [
+        Effect::Post {
+            bridge, key, call, ..
+        },
+    ] = out.effects.as_slice()
+    else {
+        panic!("one auto move")
+    };
+    assert!(s.action_call_current(bridge, key, *call, true).unwrap());
+    assert!(new_pipeline(&mut s).stale.is_empty());
+    assert!(!s.action_call_current(bridge, key, *call, true).unwrap());
+    let refused = s
+        .post_answered(
+            key,
+            *call,
+            crate::effects::PostAnswer::NotDelivered("absent".into()),
+            t("09:02"),
+        )
+        .unwrap();
+    for out in [
+        refused,
+        s.wake(t("09:05")).unwrap(),
+        s.resume(t("09:06")).unwrap(),
+    ] {
+        assert!(
+            out.effects
+                .iter()
+                .all(|e| !matches!(e, Effect::Post { .. }))
+        );
+    }
+    assert_eq!(count(&s, "actions"), 1);
+}

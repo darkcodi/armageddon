@@ -383,3 +383,58 @@ fn failed_result_read_rolls_back_the_connection_and_token_even_at_rollover() {
     assert!(s.apply_review_project(&remove, None, t("11:19")).is_err());
     assert_eq!(read(&s), after);
 }
+
+#[test]
+fn v26_empty_source_is_exact_even_for_two_bridges_of_the_same_system() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v26.db");
+    let mut s = Store::open(&path).unwrap();
+    populate(&mut s);
+    declare(&mut s, declaration());
+    let other = bridge("jira");
+    let h = serde_json::from_value(declaration()).unwrap();
+    s.set_hello(&other, &h, t("11:19")).unwrap();
+    s.connection()
+        .execute_batch(wire_migration::UNDO_V27)
+        .unwrap();
+    drop(s);
+    let mut s = Store::open(&path).unwrap();
+    let first = add(&mut s);
+    let mut second = connect(&s, PROJECT);
+    second.bridge = other.clone();
+    let other_view = s
+        .apply_review_project(&second, Some([44; 32]), t("11:18"))
+        .unwrap();
+    assert_eq!(other_view.projects.len(), 1);
+    assert_ne!(first.projects[0].id, other_view.projects[0].id);
+    assert_eq!(read(&s).projects, first.projects);
+    let mut change = declaration();
+    change["system"] = json!("new-gitlab");
+    declare(&mut s, change);
+    declare(&mut s, declaration());
+    assert!(read(&s).projects.is_empty());
+    let view = s
+        .review_projects(&GetReviewProjects { bridge: other })
+        .unwrap();
+    assert_eq!(view.projects, other_view.projects);
+    assert_eq!(count(&s, "review_projects"), 1);
+}
+
+#[test]
+fn a_foreign_source_cannot_be_read_or_disconnected_even_with_its_exact_id() {
+    let mut s = ready();
+    let view = add(&mut s);
+    let mut remove = disconnect(&view);
+    // Simulate a missed retirement. The reads and writer each check
+    // source independently of the trigger.
+    s.connection()
+        .execute_batch(
+            "DROP TRIGGER review_sender_changed;
+         UPDATE bridges SET link_source=X'1234' WHERE bridge_id='gitlab';",
+        )
+        .unwrap();
+    remove.revision = current(&s);
+    assert!(read(&s).projects.is_empty());
+    denied(&mut s, &remove, None, Conflict);
+    assert_eq!(count(&s, "review_projects"), 1);
+}

@@ -122,8 +122,10 @@ async fn a_subscriber_s_snapshot_and_pushes_have_no_gap_while_changes_race_it() 
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     changes.await.unwrap();
-    // A last change each subscriber reads up to.
+    // A last change each subscriber reads up to. Its health agrees, so the change stays: a
+    // health round answering otherwise would be the bridge's latest word.
     let last = json!({"state": "degraded", "message": "last"});
+    fake.set_health(last.clone());
     assert_eq!(h.push("splunk", "/v1/status", &last).await.0, 204);
 
     let list = app.ok("bridges.list", json!({})).await;

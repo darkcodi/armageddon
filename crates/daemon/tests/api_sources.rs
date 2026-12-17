@@ -35,15 +35,13 @@ async fn hello(h: &Harness, hello: &Value) {
     assert_eq!(status, 200, "{body}");
 }
 
-/// b1 says its state is `state`.
-async fn says(h: &Harness, state: &str) {
-    let (status, body) = h
-        .push(
-            "b1",
-            "/v1/status",
-            &json!({"state": state, "message": format!("b1 is {state}")}),
-        )
-        .await;
+/// b1 says its state is `state`, on both roads: its health answers say it too, before it is
+/// pushed. A health answer that said otherwise after the push would be the bridge's latest
+/// word, and a health round lands every 200 ms.
+async fn says(h: &Harness, fake: &Fake, state: &str) {
+    let said = json!({"state": state, "message": format!("b1 is {state}")});
+    fake.set_health(said.clone());
+    let (status, body) = h.push("b1", "/v1/status", &said).await;
     assert_eq!(status, 204, "{body}");
 }
 
@@ -80,9 +78,9 @@ fn closed(i: &Value) -> bool {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bridge_degraded_then_ok_is_one_item_opened_then_closed() {
-    let (h, _app, _fake) = setup(Options::default()).await;
+    let (h, _app, fake) = setup(Options::default()).await;
     let mut sub = Sub::new(&h, "activity").await;
-    says(&h, "degraded").await;
+    says(&h, &fake, "degraded").await;
     let item = until_source(&mut sub, open_as("degraded")).await;
     assert_eq!(
         (
@@ -102,7 +100,7 @@ async fn a_bridge_degraded_then_ok_is_one_item_opened_then_closed() {
         "{item} {status}"
     );
     sub.check(&h, "degraded").await;
-    says(&h, "ok").await;
+    says(&h, &fake, "ok").await;
     let ended = until_source(&mut sub, closed).await;
     assert_eq!(ended["id"], item["id"]);
     sub.check(&h, "ok").await;
@@ -112,11 +110,11 @@ async fn a_bridge_degraded_then_ok_is_one_item_opened_then_closed() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bridge_degraded_then_failing_is_the_same_item_failed() {
-    let (h, _app, _fake) = setup(Options::default()).await;
+    let (h, _app, fake) = setup(Options::default()).await;
     let mut sub = Sub::new(&h, "activity").await;
-    says(&h, "degraded").await;
+    says(&h, &fake, "degraded").await;
     let item = until_source(&mut sub, open_as("degraded")).await;
-    says(&h, "error").await;
+    says(&h, &fake, "error").await;
     let worse = until_source(&mut sub, open_as("failed")).await;
     assert_eq!(worse["id"], item["id"]);
     sub.check(&h, "error").await;
@@ -126,11 +124,11 @@ async fn a_bridge_degraded_then_failing_is_the_same_item_failed() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn needing_its_settings_makes_no_item() {
-    let (h, _app, _fake) = setup(Options::default()).await;
+    let (h, _app, fake) = setup(Options::default()).await;
     let mut sub = Sub::new(&h, "activity").await;
-    says(&h, "needs_settings").await;
+    says(&h, &fake, "needs_settings").await;
     // A change after it, so the settle that would have told it has run: then nothing.
-    says(&h, "degraded").await;
+    says(&h, &fake, "degraded").await;
     let item = until_source(&mut sub, open_as("degraded")).await;
     sub.check(&h, "degraded").await;
     assert_eq!(sources(&sub), [item]);
@@ -156,8 +154,7 @@ async fn sources_once(h: &Harness, what: &str, done: impl Fn(&[Value]) -> bool) 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bridge_failing_across_a_restart_is_one_item_closed_or_still_open_after_it() {
     let (mut h, _app, fake) = setup(Options::default()).await;
-    fake.set_health(json!({"state": "error", "message": "down"}));
-    says(&h, "error").await;
+    says(&h, &fake, "error").await;
     let open = sources_once(&h, "the item open", |s| s.len() == 1).await;
 
     // Still failing after a restart: the same item, open. Its restored hello's "ok" comes
@@ -252,9 +249,9 @@ async fn a_scope_stale_by_time_alone_opens_then_a_scan_and_a_hello_close() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bridge_turned_off_ends_its_item_unwatched() {
-    let (h, mut app, _fake) = setup(Options::default()).await;
+    let (h, mut app, fake) = setup(Options::default()).await;
     let mut sub = Sub::new(&h, "activity").await;
-    says(&h, "degraded").await;
+    says(&h, &fake, "degraded").await;
     let item = until_source(&mut sub, open_as("degraded")).await;
     app.ok("bridges.set_enabled", json!({"id": "b1", "enabled": false}))
         .await;
@@ -271,7 +268,7 @@ async fn a_bridge_turned_off_ends_its_item_unwatched() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bridge_removed_ends_its_items_and_withdraws_its_card() {
     let clock = Arc::new(ManualTimer::new(jiff::Timestamp::now()));
-    let (h, mut app, _fake) = setup(Options {
+    let (h, mut app, fake) = setup(Options {
         timer: clock.clone(),
         ..Options::default()
     })
@@ -279,7 +276,7 @@ async fn a_bridge_removed_ends_its_items_and_withdraws_its_card() {
     let mut activity = Sub::new(&h, "activity").await;
     let mut inbox = Sub::new(&h, "inbox").await;
     // Needing its settings: a card, which stays while it does.
-    says(&h, "needs_settings").await;
+    says(&h, &fake, "needs_settings").await;
     until("b1's card", async || {
         let (_, model) = fresh(&h, "inbox").await;
         model
@@ -322,6 +319,15 @@ async fn a_bridge_removed_ends_its_items_and_withdraws_its_card() {
 /// failure while it counts.
 static BREAKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// b1's state, as `bridges.get` answers it.
+async fn state(h: &Harness) -> String {
+    let mut c = h.client("armctl").await;
+    c.ok("bridges.get", json!({"id": "b1"})).await["status"]["state"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
 /// A subscribe to `bridges`: answered after the topics task has taken what came before it,
 /// and settled.
 async fn nudge(h: &Harness) {
@@ -340,18 +346,28 @@ async fn a_tell_that_fails_is_logged_once_and_told_at_a_later_change() {
     common::api::log();
     let failed = "couldn't tell core the bridge's status";
     let count = || common::api::log().matches(failed).count();
-    let (h, _app, _fake) = setup(Options::default()).await;
+    let (h, _app, fake) = setup(Options::default()).await;
     let mut sub = Sub::new(&h, "activity").await;
     let before = count();
 
     // Core's lapses can't be written: two changes, two tells that fail, one line.
     store_sql(&h, "ALTER TABLE lapses RENAME TO lapses_gone");
-    says(&h, "degraded").await;
+    says(&h, &fake, "degraded").await;
     until("the first failure logged", async || count() == before + 1).await;
-    says(&h, "error").await;
+    says(&h, &fake, "error").await;
     // The topics task has read the change once a subscribe made after it is answered.
     nudge(&h).await;
     assert_eq!(count(), before + 1, "one line per failure");
+
+    // A health answer newer than the push changes nothing: the bridge says the same on both
+    // roads. The loop records each answer before its next round, so once call n + 2 has come,
+    // the first answer after the push is recorded.
+    let n = fake.health_calls();
+    until("a health answer after the push", async || {
+        fake.health_calls() >= n + 2
+    })
+    .await;
+    assert_eq!(state(&h).await, "error");
 
     // Put right: the next settle (after any ask) tells it, and it lands, once.
     store_sql(&h, "ALTER TABLE lapses_gone RENAME TO lapses");

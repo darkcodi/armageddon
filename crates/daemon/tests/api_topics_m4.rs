@@ -1086,15 +1086,13 @@ async fn fresh_page(h: &Harness) -> (u64, Vec<Value>) {
 
 // A bridge's settings ----------------------------------------------------------------------------
 
-/// b1 says its state is `state`.
-async fn says(h: &Harness, state: &str) {
-    let (status, body) = h
-        .push(
-            "b1",
-            "/v1/status",
-            &json!({"state": state, "message": format!("b1 is {state}")}),
-        )
-        .await;
+/// b1 says its state is `state`, on both roads: its health answers say it too, before it is
+/// pushed. A health answer that said otherwise after the push would be the bridge's latest
+/// word, and a health round lands every 200 ms.
+async fn says(h: &Harness, fake: &Fake, state: &str) {
+    let said = json!({"state": state, "message": format!("b1 is {state}")});
+    fake.set_health(said.clone());
+    let (status, body) = h.push("b1", "/v1/status", &said).await;
     assert_eq!(status, 204, "{body}");
 }
 
@@ -1120,12 +1118,12 @@ async fn setup_cards(h: &Harness) -> Vec<Value> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bridge_needing_its_settings_has_its_card_until_it_doesnt() {
-    let (h, mut app, _fake) = setup(Options::default()).await;
+    let (h, mut app, fake) = setup(Options::default()).await;
     let mut sub = Sub::new(&h, "inbox").await;
     let mut activity = Sub::new(&h, "activity").await;
 
     // Entering needs_settings: its card.
-    says(&h, "needs_settings").await;
+    says(&h, &fake, "needs_settings").await;
     let push = next_row(&mut sub).await;
     let row = &push["data"]["row"];
     assert_eq!(
@@ -1147,7 +1145,7 @@ async fn a_bridge_needing_its_settings_has_its_card_until_it_doesnt() {
     sub.check(&h, "needs_settings").await;
 
     // Leaving it: withdrawn, gone from the Inbox.
-    says(&h, "ok").await;
+    says(&h, &fake, "ok").await;
     let push = next_row(&mut sub).await;
     assert_eq!(
         (
@@ -1161,7 +1159,7 @@ async fn a_bridge_needing_its_settings_has_its_card_until_it_doesnt() {
     sub.check(&h, "ok again").await;
 
     // Needing them again: a card again, accepted.
-    says(&h, "needs_settings").await;
+    says(&h, &fake, "needs_settings").await;
     let push = next_row(&mut sub).await;
     let second = push["data"]["row"]["id"].as_str().unwrap().to_owned();
     assert_ne!(second, first);
@@ -1193,8 +1191,7 @@ async fn a_bridge_needing_its_settings_has_its_card_until_it_doesnt() {
 #[tokio::test(flavor = "multi_thread")]
 async fn at_start_each_bridge_s_settled_status_is_told_again() {
     let (mut h, _app, fake) = setup(Options::default()).await;
-    fake.set_health(json!({"state": "needs_settings", "message": "Needs a token"}));
-    says(&h, "needs_settings").await;
+    says(&h, &fake, "needs_settings").await;
     until("b1's card", async || setup_cards(&h).await.len() == 1).await;
     let card = setup_cards(&h).await[0]["id"].clone();
 

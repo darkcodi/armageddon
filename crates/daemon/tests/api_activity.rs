@@ -331,14 +331,12 @@ async fn a_check_asks_the_bridge_once_and_answers_the_action_as_it_now_stands() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn only_the_app_accepts_a_suggestion() {
-    let (mut h, mut app, _fake) = setup().await;
-    let (status, body) = h
-        .push(
-            "b1",
-            "/v1/status",
-            &json!({"state": "needs_settings", "message": "Needs a token"}),
-        )
-        .await;
+    let (mut h, mut app, fake) = setup().await;
+    // Its health says so too: a health round answering otherwise, after the push or after the
+    // restart, would withdraw the card.
+    let said = json!({"state": "needs_settings", "message": "Needs a token"});
+    fake.set_health(said.clone());
+    let (status, body) = h.push("b1", "/v1/status", &said).await;
     assert_eq!(status, 204, "{body}");
     let mut card = String::new();
     until("b1's card", async || {

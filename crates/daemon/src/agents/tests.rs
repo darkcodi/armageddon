@@ -613,3 +613,23 @@ fn linked_moves_share_production_and_scripted_publication_only() {
         assert!(config.publish_moves());
     }
 }
+
+#[tokio::test]
+async fn ordinary_writes_cannot_reserve_an_incident_or_queue_an_incident_turn() {
+    let (thread, handle) = StoreThread::spawn(Store::open_in_memory().unwrap(), 8).unwrap();
+    let store = CoreStore::new(handle);
+    for queued in [false, true] {
+        let mut record = review_candidate(&store);
+        record.setup.role = Role::Investigator;
+        record.setup.first = Turn::of("", TurnKind::Incident);
+        if queued {
+            record.queued_turn = Some(record.setup.first.clone());
+            record.setup.first = Turn::of("Inspect", TurnKind::First);
+        }
+        let result = store.save(record.clone(), at()).await;
+        assert!(matches!(result, Err(StoreError::Conflict(_))));
+        assert!(store.session(record.id).await.unwrap().is_none());
+    }
+    drop(store);
+    thread.join();
+}

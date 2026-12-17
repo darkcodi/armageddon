@@ -130,6 +130,7 @@ impl CoreStore {
 /// Automatic review records are created by claim_review only. A marker in
 /// host JSON alone cannot turn an ordinary session into a private job.
 fn ordinary(record: &SessionRecord) -> Result<(), StoreError> {
+    record.check_incident_marker(false)?;
     if record.setup.first.kind == armageddon_agents::host::TurnKind::Review {
         return Err(StoreError::Conflict("Reserved review session.".into()));
     }

@@ -326,7 +326,11 @@ fn workstream(
         let text: String = r.get(1)?;
         let due: Option<String> = r.get(2)?;
         let at = from_ns(r.get(3)?);
-        out.add("promises",|c|json!({"source":c.stream(id),"to":to.as_ref().map(actor),"text":text,"due":due,"at":at}));
+        out.add("promises", |c| {
+            json!({
+                "source":c.stream(id),"to":to.as_ref().map(actor),"text":text,"due":due,"at":at
+            })
+        });
     }
     let mut stmt = conn.prepare_cached(
         "SELECT watch,expires_at FROM watches

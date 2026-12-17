@@ -429,3 +429,89 @@ fn the_reader_uses_the_callers_snapshot_even_in_a_writer() {
     tx.rollback().unwrap();
     assert_eq!(ctx.facts(), view(&store, &AskSelection::None).facts());
 }
+
+#[test]
+fn private_turn_keeps_one_snapshot_across_another_writers_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ask.db");
+    let mut writer = Store::open(&path).unwrap();
+    populate(&mut writer);
+    let id = writer
+        .propose(
+            &dev(&previews()[1], "ticket"),
+            &Author::Dev,
+            &Accept,
+            t("11:20"),
+        )
+        .unwrap()
+        .0
+        .proposal;
+    let reader = Store::open(&path).unwrap();
+    let tx = reader.connection().unchecked_transaction().unwrap();
+    let read = || super::super::ask::ask_context_in(&tx, &selection(&id), t("11:24")).unwrap();
+    let first = read();
+    let action = &first.facts()["selection"][0];
+    assert_eq!(action["transition"]["from"], "In Progress");
+    assert_eq!(action["transition"]["to"], "In Review");
+    assert_eq!(action["state"], "pending");
+    writer
+        .dismiss(&DismissProposal { id: id.clone() }, t("11:23"))
+        .unwrap();
+    assert_eq!(first.facts(), read().facts());
+    tx.commit().unwrap();
+    let next = view(&reader, &selection(&id));
+    assert_eq!(next.facts()["selection"][0]["state"], "dismissed");
+}
+
+#[test]
+fn a_different_diff_head_cannot_supply_the_before_and_after() {
+    let mut store = world();
+    let mut p = dev(&previews()[2], "other-head");
+    p.context.diff.as_mut().unwrap().diff.head_sha = "deadbeef".try_into().unwrap();
+    let id = store
+        .propose(&p, &Author::Dev, &Accept, t("11:20"))
+        .unwrap()
+        .0
+        .proposal;
+    let ctx = view(&store, &selection(&id));
+    assert_eq!(ctx.facts()["omitted"]["review"], true);
+    assert!(ctx.facts()["selection"][0]["packet"]["review"].is_null());
+    assert!(!ctx.facts().to_string().contains("self.budget.take()"));
+}
+
+#[test]
+fn multibyte_links_cannot_overflow_the_byte_budget_or_publish_unused_identities() {
+    let mut store = world();
+    let (_, id) = card(&mut store, 0);
+    let events = (0..10)
+        .map(|i| {
+            json!({"id":format!("slack:msg:{i}{}","🍊".repeat(125)),
+        "kind":"message.channel","subject":THREAD,"scope":"mentions",
+        "title":"🍏".repeat(80),"actor":{"id":"🍊".repeat(80),"name":"🍊".repeat(80)},"text":"🍏".repeat(850),"occurred_at":"2026-12-15T11:00:00Z"})
+        })
+        .collect();
+    push(&mut store, "slack", events, t("11:21"));
+    for _ in 0..10 {
+        store
+            .add_commitment(
+                &AddCommitment {
+                    workstream: id.clone(),
+                    to: Some(
+                        serde_json::from_value(
+                            json!({"id":"🍊".repeat(80),"name":"🍊".repeat(80)}),
+                        )
+                        .unwrap(),
+                    ),
+                    text: "🍏".repeat(500),
+                    due: None,
+                },
+                t("11:22"),
+            )
+            .unwrap();
+    }
+    let ctx = view(&store, &AskSelection::Workstream { id });
+    let n = ctx.facts()["promises"].as_array().unwrap().len();
+    assert!((1..10).contains(&n));
+    assert_eq!(ctx.facts()["omitted"]["promises"], true);
+    assert!(ctx.citations().len() < MAX_CITATIONS);
+}

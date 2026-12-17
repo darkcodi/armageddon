@@ -55,7 +55,7 @@ pub(super) fn collect(conn: &Connection, out: &mut AskContext, now: i64) -> Resu
             continue;
         };
         let stream = workstream_title(conn, w.row.workstream.as_ref())?;
-        out.add("waits",|c|json!({
+        out.add("waits", |c| json!({
             "source":c.source(AskCitation::Proposal{id:w.row.id,revision}),
             "bridge":bridge,"kind":kind,"target":w.target,"by":actor(&w.by),"since":w.since,
             "place":w.row.place.map(|p|p.label),
@@ -83,6 +83,10 @@ fn corroborate(
         (None, _) => None,
         _ => return Ok(None),
     };
+    // A packet can carry source dates outside SQLite's nanosecond range.
+    if cause.is_some_and(|(_, at)| super::super::to_ns(at).is_none()) {
+        return Ok(None);
+    }
     let mut account = conn.prepare_cached(ACCOUNT)?;
     let mut rows = account.query([bridge.as_str()])?;
     let Some(r) = rows.next()? else {
@@ -139,24 +143,7 @@ fn request(
     reply: bool,
     cause: Option<(&Actor, Timestamp)>,
 ) -> Result<Option<FoundEvent>, StoreError> {
-    // Without an explicit cause, require the original revision to cite the event itself.
-    let filter = if reply {
-        "e.id=?2 AND EXISTS(SELECT 1 FROM attention_sources s
-            WHERE s.proposal_id=?3 AND s.bridge_id=e.bridge_id AND s.event_id=e.id)
-        AND (e.kind IN ('message.mention','message.dm') OR
-             (e.kind LIKE 'message.%' AND json_extract(e.event,'$.mentions_me')=1))"
-    } else {
-        "e.subject=?2 AND e.kind='change.review_requested' AND
-           (e.occurred_at=?4 OR (?4 IS NULL AND EXISTS(SELECT 1 FROM attention_sources s
-            WHERE s.proposal_id=?3 AND s.bridge_id=e.bridge_id AND s.event_id=e.id)))"
-    };
-    let mut stmt = conn.prepare_cached(&format!(
-        "SELECT {EVENT_COLUMNS} FROM events e
-        JOIN bridges b ON b.bridge_id=e.bridge_id WHERE e.bridge_id=?1 AND {filter} AND {}
-          AND (?4 IS NULL OR (e.occurred_at=?4 AND json_extract(e.event,'$.actor.id')=?5))
-        ORDER BY e.occurred_at DESC,e.id DESC LIMIT 2",
-        evidence::LIVE
-    ))?;
+    let mut stmt = conn.prepare_cached(&request_sql(reply, cause.is_some()))?;
     let mut rows = stmt.query(params![
         bridge.as_str(),
         target,
@@ -169,4 +156,63 @@ fn request(
     };
     let event = super::super::found(r)?;
     Ok((rows.next()?.is_none() && evidence::safe_id(&event)).then_some(event))
+}
+
+// An explicitly dated review is a point in the thread index. Without a date, start
+// with the bounded packet links instead of going through a long thread.
+fn request_sql(reply: bool, dated: bool) -> String {
+    let (from, filter, order) = if !reply && dated {
+        (
+            "events e",
+            "e.subject=?2 AND e.kind='change.review_requested' AND e.occurred_at=?4",
+            "",
+        )
+    } else {
+        (
+            "attention_sources s CROSS JOIN events e ON e.bridge_id=s.bridge_id AND e.id=s.event_id",
+            if reply {
+                "s.proposal_id=?3 AND e.id=?2 AND (e.kind IN ('message.mention','message.dm') OR
+              (e.kind LIKE 'message.%' AND json_extract(e.event,'$.mentions_me')=1))"
+            } else {
+                "s.proposal_id=?3 AND e.subject=?2 AND e.kind='change.review_requested'"
+            },
+            "ORDER BY s.position",
+        )
+    };
+    format!(
+        "SELECT {EVENT_COLUMNS} FROM {from} JOIN bridges b ON b.bridge_id=e.bridge_id
+        WHERE e.bridge_id=?1 AND {filter} AND {}
+        AND (?4 IS NULL OR (e.occurred_at=?4 AND json_extract(e.event,'$.actor.id')=?5)) {order} LIMIT 2",
+        evidence::LIVE
+    )
+}
+
+#[test]
+fn ask_wait_plans_use_the_state_packet_and_thread_indexes() {
+    let store = super::super::tests::world();
+    for (sql, index) in [
+        (
+            format!("SELECT {ROW_COLUMNS},target {CANDIDATES}"),
+            "proposals_by_state",
+        ),
+        (request_sql(true, true), "attention_sources"),
+        (request_sql(false, false), "attention_sources"),
+        (request_sql(false, true), "events_by_thread"),
+    ] {
+        let mut stmt = store
+            .connection()
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        let params = rusqlite::params_from_iter(vec![0; stmt.parameter_count()]);
+        let plan = stmt
+            .query_map(params, |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join("\n");
+        assert!(
+            plan.contains(index) && !plan.contains("SCAN ") && !plan.contains("TEMP B-TREE"),
+            "{plan}"
+        );
+    }
 }

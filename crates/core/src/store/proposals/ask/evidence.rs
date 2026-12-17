@@ -111,9 +111,11 @@ pub(super) fn proposal(
     }
     let rev = proposals::revision(conn, id, n)?;
     let stream = proposals::workstream_title(conn, row.workstream.as_ref())?;
-    let (prepared,packet,context):(u32,String,String)=conn.query_row(
+    let (prepared, packet, context): (u32, String, String) = conn.query_row(
         "SELECT n,packet,context FROM revisions WHERE proposal_id=?1 AND n<=?2 AND packet IS NOT NULL ORDER BY n DESC LIMIT 1",
-        (id.as_str(),n),|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        (id.as_str(), n),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
     let packet: Packet = serde_json::from_str(&packet)
         .map_err(|_| StoreError::decode("packet", "invalid packet"))?;
     let context: Context = serde_json::from_str(&context)
@@ -123,6 +125,13 @@ pub(super) fn proposal(
         out.omit("review");
     }
     let text = crate::basis::target_field(kind).and_then(|_| rev.payload["text"].as_str());
+    let transition = (kind.as_str() == "ticket.transition").then(|| {
+        json!({
+            "from":rev.preconditions.ticket_status().and_then(Result::ok),
+            "to":rev.payload["to_status"].as_str(),
+            "comment":rev.payload["comment"].as_str()
+        })
+    });
     let claims: Vec<_> = packet
         .checked
         .iter()
@@ -139,11 +148,11 @@ pub(super) fn proposal(
         out.omit("packet");
     }
     out.kind = Some(kind.clone());
-    out.add("selection",|c|json!({
+    out.add("selection", |c| json!({
         "source":c.source(AskCitation::Proposal{id:id.clone(),revision:n}),
         "workstream":stream.map(|w|json!({"source":c.stream(&w.id),"title":w.title})),
         "bridge":bridge,"kind":kind,"state":row.state.name(),"revision":n,"at":rev.at,
-        "target":crate::basis::target(kind,&rev.payload),"text":text,
+        "target":crate::basis::target(kind,&rev.payload),"text":text,"transition":transition,
         "packet":{"revision":prepared,"at":packet.prepared_at,"why_now":packet.why_now,"summary":packet.summary,
           "claims":claims,"risk":packet.risk,"references":refs,"review":review}
     }));

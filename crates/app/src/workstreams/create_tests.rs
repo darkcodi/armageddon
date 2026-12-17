@@ -38,6 +38,7 @@ fn hits(revision: &str) -> Value {
 #[gpui::test]
 fn keyboard_creates_exactly_once_and_opens_the_returned_id(cx: &mut TestAppContext) {
     let (r, cx) = rig(cx, |f| {
+        f.silence(GET);
         f.answer_with(SEARCH, Response::ok(0, &hits("rev-57")).unwrap())
     });
     cx.simulate_resize(size(px(1024.), px(680.)));
@@ -68,6 +69,19 @@ fn keyboard_creates_exactly_once_and_opens_the_returned_id(cx: &mut TestAppConte
         r.requests(GET)[0].params["id"],
         "ws_01JFW0000000000000000PAY57"
     );
+    assert!(cx.debug_bounds("ws-goal").is_none());
+    let created: Value = serde_json::from_str(include_str!(
+        "../../../../fixtures/local_api/methods/workstreams.create.json"
+    ))
+    .unwrap();
+    r.answer(
+        GET,
+        0,
+        json!({"head":created["response"]["result"], "goal":p["goal"]}),
+    );
+    r.ready(cx);
+    assert!(cx.debug_bounds("ws-goal").unwrap().size.height >= px(32.));
+    assert_eq!(r.requests(CREATE).len(), 1);
 }
 #[gpui::test]
 fn a_plus_opens_an_empty_form_without_applying(cx: &mut TestAppContext) {

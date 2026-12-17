@@ -173,6 +173,22 @@ impl Workstreams {
         if self.menu {
             head = head.child(self.actions(p, cx));
         }
+        if let Some(goal) = p.goal.as_deref().filter(|g| !g.trim().is_empty()) {
+            head = head.child(
+                h_flex()
+                    .w_full()
+                    .items_start()
+                    .gap(px(8.))
+                    .child(text(13., 500, t.muted_foreground, "Goal").flex_none())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .debug_selector(|| "ws-goal".into())
+                            .child(words::plain(goal, cx)),
+                    ),
+            );
+        }
         let mut links = h_flex().w_full().flex_wrap().gap(px(8.)).mt(px(10.));
         for (i, l) in p.links.iter().enumerate() {
             let url = l.url.as_ref().and_then(|u| u.web()).map(str::to_owned);

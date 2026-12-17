@@ -189,15 +189,73 @@ fn page(cx: &mut TestAppContext) -> (Rig, &mut VisualTestContext) {
     r.ready(cx);
     (r, cx)
 }
+
+#[gpui::test]
+fn a_goal_belongs_only_to_its_workstream_and_wraps_at_minimum_width(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |f| f.silence(GET));
+    let mut with_goal = golden();
+    with_goal["goal"] = json!("W".repeat(500));
+    click(cx, "sidebar-row-6");
+    wait(cx, |_| r.requests(GET).len() == 1);
+    r.answer(GET, 0, with_goal.clone());
+    r.ready(cx);
+    cx.simulate_resize(size(px(1024.), px(680.)));
+    let goal = cx.debug_bounds("ws-goal").unwrap();
+    assert!(goal.right() <= px(1024.) && goal.size.height > px(40.));
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    click(cx, "sidebar-row-5");
+    wait(cx, |_| r.requests(GET).len() == 2);
+    assert!(cx.debug_bounds("ws-goal").is_none());
+    let other = r.requests(GET)[1].params["id"].clone();
+    assert_ne!(other, PAY);
+    r.answer(
+        GET,
+        1,
+        json!({"head":{"id":other,"title":"Other","state":"next",
+        "updated_at":"2026-12-15T11:24:00Z"}}),
+    );
+    r.ready(cx);
+    assert!(cx.debug_bounds("ws-goal").is_none());
+    click(cx, "sidebar-row-6");
+    wait(cx, |_| r.requests(GET).len() == 3);
+    r.answer(GET, 2, with_goal);
+    r.ready(cx);
+    assert!(cx.debug_bounds("ws-goal").is_some());
+    assert!(r.writes().is_empty());
+}
+
+#[gpui::test]
+fn missing_and_blank_goals_leave_the_same_header(cx: &mut TestAppContext) {
+    let (r, cx) = page(cx);
+    let height = cx.debug_bounds("ws-head").unwrap().size.height;
+    assert!(cx.debug_bounds("ws-goal").is_none());
+    let mut blank = golden();
+    blank["goal"] = json!("  \n  ");
+    r.fake.answer_with(GET, Response::ok(0, &blank).unwrap());
+    r.changed(881);
+    wait(cx, |_| r.requests(GET).len() == 2);
+    r.ready(cx);
+    assert!(cx.debug_bounds("ws-goal").is_none());
+    assert_eq!(cx.debug_bounds("ws-head").unwrap().size.height, height);
+    assert!(r.writes().is_empty());
+}
+
 #[gpui::test]
 fn keyboard_opens_the_exact_decision_and_its_menu_leads_back(cx: &mut TestAppContext) {
-    let (r, cx) = page(cx);
+    let (r, cx) = rig(cx, |f| {
+        let mut p = golden();
+        p["goal"] = json!("**[refund](https://example.org)** <b>\u{202e}");
+        f.answer_with(GET, Response::ok(0, &p).unwrap());
+    });
+    r.open(cx);
+    r.ready(cx);
+    assert!(cx.debug_bounds("ws-goal").is_some());
     cx.simulate_resize(size(px(1024.), px(680.)));
     let b = cx
         .debug_bounds("ws-decision-prop_01JFP000000000000000000002")
         .unwrap();
     assert!(b.right() <= px(1024.) && b.bottom() <= px(680.));
-    // Menu, three links, then the two decisions.
+    // The goal adds no tab stops. Menu, three links, then the two decisions.
     cx.simulate_keystrokes("tab tab tab tab tab tab");
     enter(cx);
     wait(cx, |cx| {

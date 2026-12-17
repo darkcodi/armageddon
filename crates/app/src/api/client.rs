@@ -103,6 +103,7 @@ pub fn deadline(method: Method) -> Duration {
     match method {
         Method::BridgesRegister
         | Method::BridgesUpdate
+        | Method::BridgesEditConnection
         | Method::BridgesRegenerateToken
         | Method::BridgesRemove
         | Method::BridgesToken
@@ -906,6 +907,11 @@ mod tests {
     }
 
     #[test]
+    fn editing_a_connection_allows_time_for_a_keyring_prompt() {
+        assert_eq!(deadline(Method::BridgesEditConnection), KEYRING_PATIENCE);
+    }
+
+    #[test]
     fn hello_then_every_method_round_trips_as_its_types() {
         let mut rig = Rig::new();
         assert!(rig.client.live());
@@ -940,6 +946,7 @@ mod tests {
                 BridgesGet,
                 BridgesRegister,
                 BridgesUpdate,
+                BridgesEditConnection,
                 BridgesSetEnabled,
                 BridgesRegenerateToken,
                 BridgesRemove,

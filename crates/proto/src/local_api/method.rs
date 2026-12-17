@@ -21,9 +21,10 @@ use super::autonomy::{
     AppliedAutonomy, ApplyAutonomy, Autonomy, GetAutonomy, RemoveOverride, SetAutonomy,
 };
 use super::bridges::{
-    Bridge, BridgeList, GetBridge, GetBridgeLog, GetSettings, ListBridges, LogPage, PutSettings,
-    RegenerateToken, RegisterBridge, RemoveBridge, RestartBridge, RevealToken, ScanNow,
-    ScanStarted, SetBridgeEnabled, Settings, TestBridge, TestResult, TokenReveal, UpdateBridge,
+    Bridge, BridgeList, EditConnection, GetBridge, GetBridgeLog, GetSettings, ListBridges, LogPage,
+    PutSettings, RegenerateToken, RegisterBridge, RemoveBridge, RestartBridge, RevealToken,
+    ScanNow, ScanStarted, SetBridgeEnabled, Settings, TestBridge, TestResult, TokenReveal,
+    UpdateBridge,
 };
 use super::briefings::{Briefing, GetBriefing, SeenBriefing};
 use super::coverage::{CoverageReport, GetCoverage};
@@ -182,6 +183,8 @@ methods! {
     BridgesRegister = "bridges.register", Decide, RegisterBridge => Bridge;
     /// Changes a bridge's name or how it runs, keeping its id and token.
     BridgesUpdate = "bridges.update", Decide, UpdateBridge => Bridge;
+    /// Edits only the reviewed registration, with a required comparison token.
+    BridgesEditConnection = "bridges.edit_connection", Decide, EditConnection => Empty;
     BridgesSetEnabled = "bridges.set_enabled", Operate, SetBridgeEnabled => Bridge;
     BridgesRegenerateToken = "bridges.regenerate_token", Decide, RegenerateToken => Empty;
     BridgesRemove = "bridges.remove", Decide, RemoveBridge => Empty;

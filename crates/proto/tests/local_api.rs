@@ -111,6 +111,7 @@ fn result_again(method: Method, value: &Value) -> Value {
         Method::BridgesGet => of::<GetBridge>(value),
         Method::BridgesRegister => of::<RegisterBridge>(value),
         Method::BridgesUpdate => of::<UpdateBridge>(value),
+        Method::BridgesEditConnection => of::<EditConnection>(value),
         Method::BridgesSetEnabled => of::<SetBridgeEnabled>(value),
         Method::BridgesRegenerateToken => of::<RegenerateToken>(value),
         Method::BridgesRemove => of::<RemoveBridge>(value),
@@ -813,6 +814,7 @@ fn every_method_needs_the_capability_of_plan_3_3() {
         ("bridges.get", Read),
         ("bridges.register", Decide),
         ("bridges.update", Decide),
+        ("bridges.edit_connection", Decide),
         ("bridges.set_enabled", Operate),
         ("bridges.regenerate_token", Decide),
         ("bridges.remove", Decide),
@@ -1240,6 +1242,39 @@ fn result_of(method: &str) -> Value {
 
 fn params_in(method: &str) -> Value {
     read(&fixtures().join(format!("methods/{method}.json")))["request"]["params"].clone()
+}
+
+#[test]
+fn editing_a_connection_requires_the_reviewed_revision_and_keeps_secret_values_opaque() {
+    let object = read(&fixtures().join("methods/bridges.edit_connection.json"));
+    let mut request: Request = of(object["request"].clone());
+    let mut params = params_in("bridges.edit_connection");
+    let revision = params.as_object_mut().unwrap().remove("revision").unwrap();
+    for invalid in [
+        None,
+        Some(Value::Null),
+        Some(json!("")),
+        Some(json!("wrong token")),
+    ] {
+        let mut bad = params.clone();
+        if let Some(value) = invalid {
+            bad["revision"] = value;
+        }
+        request.params = bad;
+        let error = Params::parse(&request).unwrap_err();
+        assert_eq!(error.code, ApiErrorCode::InvalidParams);
+    }
+
+    params["revision"] = revision;
+    let keep = &params["mode"]["env"][1];
+    assert_eq!(keep["secret"], true);
+    assert!(keep.get("value").is_none());
+    params["mode"]["env"][1]["value"] = json!("fictional-secret\r\nnext line  ");
+    request.params = params;
+    let parsed = Params::parse(&request).unwrap();
+    assert_eq!(parsed.method().capability(), Capability::Decide);
+    assert!(!format!("{parsed:?}").contains("fictional-secret"));
+    assert!(parsed.to_value().unwrap() == request.params);
 }
 
 fn of<T: DeserializeOwned>(value: Value) -> T {

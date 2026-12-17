@@ -283,9 +283,9 @@ pub struct ErrorDetails {
     pub failure: Option<CallFailure>,
     /// `unavailable` because of the keyring: what it did. The methods that read, write or
     /// delete a bridge's keyring item may answer it: `bridges.register`, `bridges.update`,
-    /// `bridges.regenerate_token`, `bridges.token`, `bridges.remove`, `bridges.set_enabled` and
-    /// `bridges.restart`. Read it with [`ApiError::keyring_failure`], which ignores it under
-    /// any other code.
+    /// `bridges.edit_connection`, `bridges.regenerate_token`, `bridges.token`, `bridges.remove`,
+    /// `bridges.set_enabled` and `bridges.restart`. Read it with [`ApiError::keyring_failure`],
+    /// which ignores it under any other code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keyring: Option<KeyringFailure>,
     /// Only on `unavailable` from `bridges.regenerate_token` when a command's secret

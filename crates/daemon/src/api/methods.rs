@@ -104,6 +104,8 @@ pub const fn serves(method: Method, dev: bool) -> bool {
     match method {
         // Only with `--dev`.
         Method::DevPropose => dev,
+        // Keep Edit closed until the registry can switch credentials atomically.
+        Method::BridgesEditConnection => false,
         Method::Hello
         | Method::BriefingsGet
         | Method::BriefingsSeen
@@ -267,6 +269,9 @@ pub(super) async fn call(
             bridges: ctx.topics.bridges().await.map_err(stopping)?,
         }),
         Params::BridgesGet(p) => ok(&bridge(ctx, &p.id).await?),
+        Params::BridgesEditConnection(_) => Err(ApiError::unknown_method(
+            Method::BridgesEditConnection.as_str(),
+        )),
         Params::BridgesRegister(p) => {
             let id = register(ctx, p).await?;
             ok(&bridge(ctx, &id).await?)

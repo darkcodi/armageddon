@@ -14,6 +14,7 @@ use crate::settings::{Secret, SettingsGet, SettingsPut};
 use crate::time::Timestamp;
 use crate::vocab::{ActionKind, EventKind, PreconditionName, RequestKind};
 
+use super::autonomy::AutonomyRevision;
 use super::wire::{CallFailure, KeyringFailure};
 use crate::error::Problem;
 use crate::limits::MAX_MESSAGE_CHARS;
@@ -90,7 +91,7 @@ pub struct EnvVar {
     pub secret: bool,
 }
 
-/// How a bridge is to run, as `bridges.register` and `bridges.update` take it. It is read
+/// How a bridge is to run, supplied when registering or editing it. It is read
 /// through a plain struct, so that a bad field is reported at its own path (`mode.args[1]`)
 /// rather than at `mode`, as serde's tagged enums would.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,7 +160,7 @@ pub struct NewCommand {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewEnvVar {
     pub name: String,
-    /// `None` only in `bridges.update`, for a secret variable that keeps its current value.
+    /// Omit the value only when an edit keeps a secret under the same name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<Secret>,
     /// Kept in the keyring, never shown again (frame bridge-add-1's lock).
@@ -749,6 +750,24 @@ fn is_true(value: &bool) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateBridge {
     pub id: BridgeId,
+    pub name: String,
+    pub mode: NewMode,
+}
+
+/// `bridges.edit_connection` changes the connection the person reviewed in Settings.
+/// Read `bridges.get` between two `autonomy.get` results with the same revision.
+/// An absent revision or `unknown_method` leaves the connection read-only.
+/// Never fall back to `bridges.update` or replay after a lost reply.
+///
+/// The daemon checks the revision before accessing credentials and again when
+/// committing the edit. A mismatch is a conflict. The id, command or URL mode,
+/// enabled state and bridge token stay fixed. A running command restarts.
+/// An omitted secret value retains the existing secret under the same name.
+/// On success the caller reloads the registration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditConnection {
+    pub id: BridgeId,
+    pub revision: AutonomyRevision,
     pub name: String,
     pub mode: NewMode,
 }

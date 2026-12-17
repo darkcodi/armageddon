@@ -5,7 +5,7 @@
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
-    V22, V23, V24, V25, V26, V27, V28, V29, V30,
+    V22, V23, V24, V25, V26, V27, V28, V29, V30, V31,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -1707,4 +1707,35 @@ CREATE TABLE proposal_heads (
 ) STRICT;
 CREATE INDEX proposals_on_change ON proposals(bridge_id,target)
   WHERE kind IN ('change.comment','change.approve') AND orphaned=0;
+"#;
+
+/// V31. Only explicitly connected projects. The directory is visible
+/// with Decide. The daemon's opaque local repository identity never is.
+const V31: &str = r#"
+CREATE TABLE review_projects (
+  bridge_id   TEXT NOT NULL REFERENCES bridges(bridge_id) ON DELETE CASCADE,
+  project     TEXT NOT NULL,
+  link_source BLOB NOT NULL,
+  id          TEXT NOT NULL UNIQUE,
+  directory   TEXT NOT NULL,
+  repository  BLOB NOT NULL CHECK(length(repository)=32),
+  PRIMARY KEY (bridge_id, project)
+) STRICT;
+
+CREATE TRIGGER review_mapping_fixed BEFORE UPDATE ON review_projects
+BEGIN SELECT RAISE(ABORT, 'disconnect before connecting again'); END;
+CREATE TRIGGER review_sender_changed AFTER UPDATE OF link_source ON bridges
+WHEN NEW.link_source IS NOT OLD.link_source
+BEGIN DELETE FROM review_projects WHERE bridge_id=OLD.bridge_id; END;
+
+CREATE TRIGGER review_connected AFTER INSERT ON review_projects
+BEGIN UPDATE autonomy_revision SET counter=counter+1; END;
+CREATE TRIGGER review_disconnected AFTER DELETE ON review_projects
+BEGIN UPDATE autonomy_revision SET counter=counter+1; END;
+
+-- Complements V22's action, scope and account declaration check.
+CREATE TRIGGER autonomy_requests_changed AFTER UPDATE OF hello ON hellos
+WHEN OLD.hello <> NEW.hello AND
+  json_extract(OLD.hello, '$.request_kinds') IS NOT json_extract(NEW.hello, '$.request_kinds')
+BEGIN UPDATE autonomy_revision SET counter=counter+1; END;
 "#;

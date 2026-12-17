@@ -33,6 +33,7 @@ mod recheck;
 mod removal_migration;
 mod removed;
 mod results;
+mod review_projects;
 mod runs_migration;
 mod scope_migration;
 mod sources_migration;

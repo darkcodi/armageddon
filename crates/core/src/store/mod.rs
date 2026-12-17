@@ -19,6 +19,7 @@ mod lapses;
 mod proposals;
 mod report;
 mod requests;
+mod review_projects;
 mod scans;
 mod schema;
 mod search;

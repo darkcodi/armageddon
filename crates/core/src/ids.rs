@@ -7,7 +7,7 @@ use std::fmt::Display;
 
 use armageddon_proto::local_api::ids::{AskId, DeferralId, SessionId};
 use armageddon_proto::local_api::{
-    ActivityId, CommitmentId, NoteId, ProposalId, WatchId, WorkstreamId,
+    ActivityId, CommitmentId, NoteId, ProposalId, ReviewMappingId, WatchId, WorkstreamId,
 };
 use armageddon_proto::{IdempotencyKey, RequestId};
 use jiff::Timestamp;
@@ -54,6 +54,10 @@ pub fn commitment_id(now: Timestamp) -> Result<CommitmentId, RandomError> {
 
 pub fn session_id(now: Timestamp) -> Result<SessionId, RandomError> {
     prefixed("ses_", now)
+}
+
+pub(crate) fn review_mapping_id(now: Timestamp) -> Result<ReviewMappingId, RandomError> {
+    prefixed("repo_", now)
 }
 
 pub fn deferral_id(now: Timestamp) -> Result<DeferralId, RandomError> {

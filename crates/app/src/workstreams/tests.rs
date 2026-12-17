@@ -550,6 +550,109 @@ fn commitment_preserves_words_and_civil_due_date(cx: &mut TestAppContext) {
     assert_eq!(r.writes().len(), 1);
 }
 
+// The manual commitment and Sam's watch are already on PAY-42. As in
+// the agent's reply evidence, only the confirmed reply identifies Dana.
+fn with_reply_promise(confirmed: bool) -> Value {
+    let reply: Value =
+        serde_json::from_str(include_str!("../../../../fixtures/cards/reply-dana.json")).unwrap();
+    let mut page = golden();
+    let mut promise = json!({
+        "id": "cmt_01JFC000000000000000000002",
+        "text": reply["payload"]["text"],
+        "due": "2026-12-16",
+        "created_at": "2026-12-15T11:24:00Z"
+    });
+    if confirmed {
+        promise["to"] = reply["cause"]["by"].clone();
+    }
+    page["commitments"].as_array_mut().unwrap().push(promise);
+    page
+}
+
+#[gpui::test]
+fn a_late_recipient_and_removal_refresh_promised_without_losing_a_note(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |f| f.silence(GET));
+    r.open(cx);
+    let view = r.view(cx);
+    let shown = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |v, _| {
+            let p = v.page.as_ref().unwrap();
+            assert_eq!(p.head.id.as_str(), PAY);
+            json!(p.commitments)
+        })
+    };
+    let unconfirmed = with_reply_promise(false);
+    let confirmed = with_reply_promise(true);
+    r.answer(GET, 0, unconfirmed.clone());
+    r.ready(cx);
+    assert_eq!(shown(cx), unconfirmed["commitments"]);
+    click(cx, "ws-menu");
+    click(cx, "ws-note");
+    cx.simulate_input("Keep");
+    // These pushes all carry exactly the already displayed head.
+    r.changed(881);
+    wait(cx, |_| r.requests(GET).len() == 2);
+    r.changed(882);
+    r.changed(883);
+    wait(cx, |cx| {
+        cx.update(|_, cx| version(cx).unwrap().sequence == 883)
+    });
+    assert_eq!(r.requests(GET).len(), 2);
+    r.answer(GET, 1, golden());
+    wait(cx, |_| r.requests(GET).len() == 3);
+    assert_eq!(shown(cx), unconfirmed["commitments"]);
+    r.answer(GET, 2, confirmed.clone());
+    r.ready(cx);
+    assert_eq!(shown(cx), confirmed["commitments"]);
+    cx.simulate_input(" this");
+    r.changed(884);
+    wait(cx, |_| r.requests(GET).len() == 4);
+    r.answer(GET, 3, golden());
+    r.ready(cx);
+    assert_eq!(shown(cx), golden()["commitments"]);
+    cx.simulate_input(" note");
+    assert!(view.read_with(cx, |v, cx| {
+        v.form.as_ref().unwrap().input.read(cx).value() == "Keep this note"
+    }));
+    assert_eq!(r.requests(GET).len(), 4);
+    assert!(
+        r.requests(GET)
+            .iter()
+            .all(|q| q.params == json!({"id":PAY}))
+    );
+    assert!(r.writes().is_empty());
+}
+
+#[gpui::test]
+fn reconnect_replaces_promises_even_at_the_same_workstream_sequence(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |f| f.silence(GET));
+    r.open(cx);
+    r.answer(GET, 0, with_reply_promise(true));
+    r.ready(cx);
+    let view = r.view(cx);
+    let before = cx.update(|_, cx| version(cx).unwrap());
+    r.fake.hang_up();
+    wait(cx, |cx| cx.update(|_, cx| version(cx).is_none()));
+    assert!(view.read_with(cx, |v, cx| {
+        !v.fresh(cx) && v.page.as_ref().unwrap().commitments.len() == 2
+    }));
+    // Let the new socket serve the manual-only fixture, including if a
+    // bridge snapshot arriving during the read invalidates its account stamp.
+    r.fake.speak(GET);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    wait(cx, |_| r.requests(GET).len() >= 2);
+    r.ready(cx);
+    let after = cx.update(|_, cx| version(cx).unwrap());
+    assert_eq!(after.sequence, before.sequence);
+    assert_ne!(after.connection, before.connection);
+    assert_eq!(r.requests(GET)[1].params, json!({"id":PAY}));
+    assert_eq!(
+        view.read_with(cx, |v, _| json!(v.page.as_ref().unwrap().commitments)),
+        golden()["commitments"]
+    );
+    assert!(r.writes().is_empty());
+}
+
 fn pay_ask(fake: &FakeDaemon, held: bool) {
     let mut payload: Value = serde_json::from_str(include_str!(
         "../../../../fixtures/local_api/topics/inbox.json"

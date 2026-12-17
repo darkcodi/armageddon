@@ -20,6 +20,21 @@ fn notified(changes: &Changes) -> bool {
 }
 
 #[test]
+fn scripted_intake_cannot_grant_an_investigation_session() {
+    use crate::agents::Config;
+    let unused = |_| panic!("the configuration check must not start drivers");
+    for (config, observe, investigate) in [
+        (Config::Production, false, false),
+        (Config::Injected(Box::new(unused)), false, false),
+        (Config::InjectedIncidents(Box::new(unused)), true, false),
+        (Config::InjectedInvestigators(Box::new(unused)), true, true),
+    ] {
+        assert_eq!(config.incident_intake(), observe);
+        assert_eq!(config.incident_sessions(), investigate);
+    }
+}
+
+#[test]
 fn triage_and_permission_deadlines_share_the_scan_clock() {
     use std::task::{Context, Waker};
     let mut cx = Context::from_waker(Waker::noop());

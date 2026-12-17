@@ -83,9 +83,19 @@ pub enum Config {
     InjectedMoves(Box<dyn FnOnce(Governor) -> Drivers + Send>),
     /// Only private tests opt into creating incident workstreams at triage.
     InjectedIncidents(Box<dyn FnOnce(Governor) -> Drivers + Send>),
+    /// Private investigations with a scripted host and the daemon clock.
+    InjectedInvestigators(Box<dyn FnOnce(Governor) -> Drivers + Send>),
 }
 
 impl Config {
+    fn incident_intake(&self) -> bool {
+        self.incident_sessions() || matches!(self, Self::InjectedIncidents(_))
+    }
+
+    fn incident_sessions(&self) -> bool {
+        matches!(self, Self::InjectedInvestigators(_))
+    }
+
     fn fix_reads(&self) -> bool {
         self.publish_moves() || matches!(self, Self::InjectedFixes(_))
     }
@@ -138,7 +148,8 @@ impl Agents {
         let enable_review = config.review_sessions();
         let enable_fixes = config.fix_reads();
         let publish_moves = config.publish_moves();
-        let enable_incidents = matches!(config, Config::InjectedIncidents(_));
+        let enable_incidents = config.incident_intake();
+        let investigate = config.incident_sessions();
         let enable_commitments = enable_incidents
             || enable_fixes
             || matches!(config, Config::Production | Config::InjectedCommitments(_));
@@ -158,7 +169,8 @@ impl Agents {
             | Config::InjectedCommitments(make)
             | Config::InjectedFixes(make)
             | Config::InjectedMoves(make)
-            | Config::InjectedIncidents(make) => make,
+            | Config::InjectedIncidents(make)
+            | Config::InjectedInvestigators(make) => make,
         };
         let cwd = data.join("agents");
         std::fs::create_dir_all(&cwd).map_err(|e| format!("agents folder: {e}"))?;
@@ -276,7 +288,7 @@ impl Agents {
         let host = Host::open_with_settings(parts, source)
             .await
             .map_err(|e| e.to_string())?;
-        let incidents = (enable_incidents && core.incidents().is_some())
+        let incidents = (investigate && core.incidents().is_some())
             .then(|| crate::links::incidents::Worker::start(links.clone(), host.clone()));
         let intake = Arc::new(Intake::start(
             host.clone(),

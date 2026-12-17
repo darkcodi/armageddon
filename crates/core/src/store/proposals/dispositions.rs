@@ -212,17 +212,10 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let row = load_or_not_found(&tx, &params.id)?;
-        // Removal can already have withdrawn the card. The original registration
-        // is gone even if another bridge now has the same id.
+        // A card can already have left the Inbox. Read its own reason even
+        // if the current account or registration now looks identical.
         if row.orphaned {
-            let why = if tx
-                .prepare_cached("SELECT sender_changed FROM proposals WHERE id = ?1")?
-                .query_row([params.id.as_str()], |r| r.get::<_, bool>(0))?
-            {
-                BridgeChange::SenderChanged
-            } else {
-                BridgeChange::Removed
-            };
+            let why = super::removed::bridge_change(&tx, &row.id)?.unwrap_or(BridgeChange::Removed);
             return Err(bridge_conflict(&row, why));
         }
         if !RESTORABLE.contains(&row.state.name()) {

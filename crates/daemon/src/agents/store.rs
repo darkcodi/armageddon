@@ -393,7 +393,10 @@ impl HostStore for CoreStore {
                     }
                     next.check(s, None, None)?;
                     Ok(s.save_session_with_guides(&next.core, &guides, at)
-                        .inspect(|r| c.session(&r.asks))?)
+                        .inspect(|r| {
+                            c.session(&r.asks);
+                            c.pins(r.pins.iter().cloned());
+                        })?)
                 })
                 .await?;
             Ok(changes(saved.asks))
@@ -488,6 +491,7 @@ impl HostStore for CoreStore {
                         s.end_run(&session, outcome(o), at, next.as_ref().map(|n| &n.core))
                             .inspect(|r| {
                                 c.session(&r.asks);
+                                c.pins(r.pins.iter().cloned());
                                 for id in &r.activity {
                                     c.activity(id.clone());
                                 }
@@ -541,8 +545,10 @@ impl HostStore for CoreStore {
                 if let Some(n) = &next {
                     n.check(s, Some(&a), None)?;
                 }
-                Ok(s.ask(&a, next.as_ref().map(|n| &n.core))
-                    .inspect(|r| c.session(&r.changes))?)
+                Ok(s.ask(&a, next.as_ref().map(|n| &n.core)).inspect(|r| {
+                    c.session(&r.changes);
+                    c.pins(r.pins.iter().cloned());
+                })?)
             })
             .await
             .map(saved)
@@ -567,8 +573,10 @@ impl HostStore for CoreStore {
             let next = Next::of(&next)?;
             self.write(move |s, c| {
                 next.check(s, None, Some(&id))?;
-                Ok(s.answer_ask(&id, &answer, at, &next.core)
-                    .inspect(|r| c.session(&r.changes))?)
+                Ok(s.answer_ask(&id, &answer, at, &next.core).inspect(|r| {
+                    c.session(&r.changes);
+                    c.pins(r.pins.iter().cloned());
+                })?)
             })
             .await
             .map(saved)
@@ -589,7 +597,10 @@ impl HostStore for CoreStore {
                     None => not_its_question(s, &id)?,
                 }
                 Ok(s.withdraw_ask(&id, at, next.as_ref().map(|n| &n.core))
-                    .inspect(|r| c.session(&r.changes))?)
+                    .inspect(|r| {
+                        c.session(&r.changes);
+                        c.pins(r.pins.iter().cloned());
+                    })?)
             })
             .await
             .map(saved)
@@ -617,7 +628,10 @@ impl HostStore for CoreStore {
                     None => not_its_question(s, &id)?,
                 }
                 Ok(s.expire_ask(&id, at, next.as_ref().map(|n| &n.core))
-                    .inspect(|r| c.session(&r.changes))?)
+                    .inspect(|r| {
+                        c.session(&r.changes);
+                        c.pins(r.pins.iter().cloned());
+                    })?)
             })
             .await
             .map(saved)

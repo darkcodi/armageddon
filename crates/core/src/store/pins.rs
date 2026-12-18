@@ -264,6 +264,7 @@ impl Row {
             updated_at: from_ns(self.updated_at),
             until: self.until.map(from_ns),
             waits_on_you: false,
+            resting: self.session.is_some() && self.ended,
             blocks: self.blocks()?,
         };
         pin.waits_on_you = pin.waiting();
@@ -508,10 +509,15 @@ impl Store {
             updated_at: Timestamp::from(now),
             until: set.until,
             waits_on_you: false,
+            resting: false,
             blocks,
         };
         pin.waits_on_you = pin.waiting();
-        answered(&pin).check().map_err(invalid_all)?;
+        let mut most = answered(&pin);
+        most.check().map_err(invalid_all)?;
+        most.resting = true;
+        most.waits_on_you = most.waiting();
+        most.check().map_err(invalid_all)?;
         let blocks = json(&pin.blocks)?;
         let until = set
             .until
@@ -666,6 +672,7 @@ impl Store {
             updated_at: Timestamp::from(now),
             until: None,
             waits_on_you: false,
+            resting: false,
             blocks,
         };
         pin.waits_on_you = pin.waiting();
@@ -753,20 +760,7 @@ impl Store {
     /// The pins `session` shows, each as a change: what its end or its start again changes
     /// once a pin shows that its owner rests.
     pub fn pins_of_session(&self, session: &SessionId) -> Result<Vec<PinsChange>, StoreError> {
-        let rows = self
-            .conn
-            .prepare_cached(&format!(
-                "{ROW} WHERE p.session = ?1 AND p.gone IS NULL ORDER BY p.seq"
-            ))?
-            .query_map([session.as_str()], Row::read)?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows.iter()
-            .map(|r| {
-                Ok(PinsChange::Changed {
-                    pin: Box::new(r.pin()?),
-                })
-            })
-            .collect()
+        of_session(&self.conn, session)
     }
 
     /// What Today shows ([`TodaysPromise`]): each promise still owed on or before `day`, and
@@ -938,6 +932,10 @@ impl Store {
         }
         let mut pin = row.pin()?;
         pin.press(press).map_err(|e| match e {
+            PressError::Resting => refused(
+                ApiErrorCode::Unavailable,
+                "Its agent has finished: nobody would read the answer.",
+            ),
             PressError::Conflict => {
                 refused(ApiErrorCode::Conflict, "The pin changed since you saw it.")
             }
@@ -1053,6 +1051,46 @@ impl Store {
             .execute([seq])?
             != 0)
     }
+
+    /// Whether press `seq` is still kept in `pin_presses` (not yet delivered and not cleared
+    /// by its owning session ending).
+    pub fn press_still_owed(&self, seq: i64) -> Result<bool, StoreError> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM pin_presses WHERE seq = ?1")?
+            .exists([seq])?)
+    }
+}
+
+/// The pins `session` shows, each as a `Changed` push: called inside the transaction that
+/// ends or resumes a session.
+pub(in crate::store) fn of_session(
+    conn: &Connection,
+    session: &SessionId,
+) -> Result<Vec<PinsChange>, StoreError> {
+    let rows = conn
+        .prepare_cached(&format!(
+            "{ROW} WHERE p.session = ?1 AND p.gone IS NULL ORDER BY p.seq"
+        ))?
+        .query_map([session.as_str()], Row::read)?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.iter()
+        .map(|r| {
+            Ok(PinsChange::Changed {
+                pin: Box::new(r.pin()?),
+            })
+        })
+        .collect()
+}
+
+/// Deletes any untold `pin_presses` rows for an ended session: nobody will ever read them.
+pub(in crate::store) fn clear_presses(
+    conn: &Connection,
+    session: &SessionId,
+) -> Result<(), StoreError> {
+    conn.prepare_cached("DELETE FROM pin_presses WHERE session = ?1")?
+        .execute([session.as_str()])?;
+    Ok(())
 }
 
 /// A `pin_presses` row's seq, pin and press, read.
@@ -1186,11 +1224,16 @@ pub(in crate::store) fn set_oncall_in(
         updated_at: Timestamp::from(now),
         until: None,
         waits_on_you: false,
+        resting: false,
         blocks: set.blocks.clone(),
     };
     pin.waits_on_you = pin.waiting();
-    answered(&pin)
-        .check()
+    let mut most = answered(&pin);
+    most.check()
+        .map_err(|_| StoreError::decode("oncall pin", "invalid pin bounds"))?;
+    most.resting = true;
+    most.waits_on_you = most.waiting();
+    most.check()
         .map_err(|_| StoreError::decode("oncall pin", "invalid pin bounds"))?;
     let blocks = json(&pin.blocks)?;
     let (ws_id, ws_title) = workstream

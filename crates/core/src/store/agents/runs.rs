@@ -5,6 +5,7 @@ use armageddon_proto::Timestamp;
 use armageddon_proto::local_api::ActivityId;
 use armageddon_proto::local_api::agents::SessionBrief;
 use armageddon_proto::local_api::ids::SessionId;
+use armageddon_proto::local_api::pins::PinsChange;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use super::asks::{AskChanges, names_a_waiting_ask, withdraw_run};
@@ -61,6 +62,8 @@ pub struct RunEnded {
     pub asks: AskChanges,
     /// `Happened::Rule` items written for the proposals this run hid on arrival.
     pub activity: Vec<ActivityId>,
+    /// Shown pins of this session whose `resting` state changed (session ended or resumed).
+    pub pins: Vec<PinsChange>,
 }
 
 /// A run, by its id.
@@ -243,12 +246,14 @@ pub(super) fn end_in(
         asked: Vec::new(),
         removed: withdraw_run(tx, run, from_ns(ended))?,
     };
+    let mut pins = Vec::new();
     let brief = match next {
         Some(record) => {
-            let (mut brief, withdrawn) = save_in(tx, record, from_ns(ended))?;
-            asks.removed.extend(withdrawn);
-            brief.fit();
-            Some(brief)
+            let mut saved = save_in(tx, record, from_ns(ended))?;
+            asks.removed.extend(saved.withdrawn);
+            pins = saved.pins;
+            saved.brief.fit();
+            Some(saved.brief)
         }
         None => None,
     };
@@ -258,5 +263,6 @@ pub(super) fn end_in(
         session: brief,
         asks,
         activity,
+        pins,
     })
 }

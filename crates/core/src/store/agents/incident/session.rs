@@ -329,7 +329,7 @@ impl Store {
         {
             return Err(conflict("a fresh queued investigation is required"));
         }
-        let (mut brief, _) = sessions::save_in(&tx, &r, now)?;
+        let mut saved = sessions::save_in(&tx, &r, now)?;
         tx.execute(
             "INSERT INTO incident_sessions(generation,session_id,binding) VALUES(?1,?2,?3)",
             params![seq, c.session.as_str(), encode(&c)?],
@@ -339,14 +339,15 @@ impl Store {
             "UPDATE incident_intake SET owner_digest=?2 WHERE seq=?1",
             params![seq, hash],
         )?;
-        brief.automatic_incident = true;
-        brief.fit();
+        saved.brief.automatic_incident = true;
+        saved.brief.fit();
         tx.commit()?;
         Ok(IncidentClaimed::New(
             Box::new(c),
             Box::new(Saved {
-                brief,
+                brief: saved.brief,
                 asks: Default::default(),
+                pins: saved.pins,
             }),
         ))
     }
@@ -434,15 +435,16 @@ impl Store {
                 writer
             ],
         )?;
-        let (mut brief, _) = sessions::save_in(&tx, r, at)?;
-        brief.fit();
+        let mut saved = sessions::save_in(&tx, r, at)?;
+        saved.brief.fit();
         tx.commit()?;
         self.incident_writer = Some(writer);
         Ok(Some(IncidentStarted {
             evidence: e,
             saved: Saved {
-                brief,
+                brief: saved.brief,
                 asks: Default::default(),
+                pins: saved.pins,
             },
         }))
     }

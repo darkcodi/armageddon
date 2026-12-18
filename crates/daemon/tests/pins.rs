@@ -156,11 +156,14 @@ async fn a_press_is_answered_pushed_once_and_kept_for_its_owner() {
         .err("pins.press", choose("pin_01JFP0000000000000000000ZZ", 1))
         .await;
     assert_eq!(gone["code"], "not_found", "{gone}");
+    assert!(sub.check(&h, "refusals").await.is_empty());
     end(&h, 1);
     let ended = app.err("pins.press", choose(&id, 2)).await;
     assert_eq!(ended["code"], "unavailable", "{ended}");
-    // Refused, nothing changed: no push.
-    assert!(sub.check(&h, "refusals").await.is_empty());
+    // Refused, nothing pushed; fresh snapshot shows the pin resting.
+    let (seq, fresh) = common::topics::fresh(&h, "pins").await;
+    assert_eq!(seq, sub.seq, "refused press pushed nothing");
+    assert_eq!(fresh.items[&id]["resting"], true);
     h.stop_now().await;
 }
 

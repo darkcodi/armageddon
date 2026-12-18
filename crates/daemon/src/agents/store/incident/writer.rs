@@ -291,6 +291,7 @@ impl job::IncidentStore for Writer {
                 }
                 store::IncidentClaimed::New(c, saved) => {
                     changes.session(&saved.asks);
+                    changes.pins(saved.pins);
                     let actual = record::expand(*c)?;
                     if Some(&actual) != expected.as_ref() {
                         return Err(invalid());
@@ -330,6 +331,7 @@ impl job::IncidentStore for Writer {
                 return Ok(None);
             };
             changes.session(&started.saved.asks);
+            changes.pins(started.saved.pins);
             // A lost or inconsistent reply after commit must be recovered as
             // an open run, never reported to the host as an unstarted claim.
             let view = super::snapshot(c, &started.evidence, now, r.id, request, deadline)
@@ -529,6 +531,7 @@ impl job::IncidentStore for Writer {
             )?;
             if let Some(saved) = closed.saved {
                 changes.session(&saved.asks);
+                changes.pins(saved.pins);
                 for entry in closed.entries {
                     changes.entry(&c.session, entry)
                 }
@@ -591,6 +594,7 @@ pub(in crate::agents::store) fn permission(
             _ => return Err(invalid()),
         };
         changes.session(&result.changes);
+        changes.pins(result.pins.iter().cloned());
         Ok(saved(result))
     })
 }

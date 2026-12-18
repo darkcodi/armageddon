@@ -695,15 +695,21 @@ fn a_pin_whose_owner_ended_takes_no_press_until_it_is_queued_again() {
         &pin_set("p", vec![choice("q", "Which?", &["A", "B"])]),
         "10:00",
     );
+    assert!(!pin.resting);
+    assert!(pin.waits_on_you);
     end(&s, 1);
     refused(
         press(&mut s, &pin, "q", Press::Choose { index: 0 }),
         ApiErrorCode::Unavailable,
         None,
     );
-    assert_eq!(listed(&s), std::slice::from_ref(&pin), "it stays");
+    let mut expected_resting = pin.clone();
+    expected_resting.resting = true;
+    expected_resting.waits_on_you = false;
+    assert_eq!(listed(&s), [expected_resting], "it stays, resting");
     assert!(s.presses_for(&ses(1)).unwrap().is_empty());
     again(&s, 1);
+    assert_eq!(listed(&s), std::slice::from_ref(&pin), "back to waiting");
     press(&mut s, &pin, "q", Press::Choose { index: 0 }).unwrap();
 }
 
@@ -1868,4 +1874,241 @@ fn my_mrs_source_scopes_to_change_bridges_and_current_registration() {
     let after = s.my_mrs_source(&gl).unwrap().unwrap();
     assert!(after.changes.is_empty());
     assert!(after.pipelines.is_empty());
+}
+
+/// Ending a session through `save_session` / `end_run` emits `PinsChange::Changed` with
+/// `resting: true, waits_on_you: false` at the same version, clears its untold `pin_presses`
+/// without touching other sessions, and resuming wakes the pin back up live.
+#[test]
+fn ending_and_resuming_a_session_rests_its_pins_and_clears_untold_presses() {
+    use crate::store::agents::{MayPropose, RunOutcome, SessionRecord};
+    use armageddon_proto::local_api::ModelName;
+    use armageddon_proto::local_api::agents::{Held, SessionState};
+
+    let mut s = store();
+    let rec = |n: u32, state: SessionState, ended_at: Option<Timestamp>| SessionRecord {
+        id: ses(n),
+        role: AgentRole::Investigator,
+        workstream: None,
+        thread: None,
+        proposes: MayPropose::Any,
+        cwd: format!("/runs/{n}"),
+        claude: format!("0193f000-0000-7000-8000-{n:012}"),
+        model: ModelName::try_from("sonnet").unwrap(),
+        state,
+        started_at: Timestamp::from(t("09:00")),
+        ended_at,
+        ran_ms: 0,
+        running_since: None,
+        cost_micros: None,
+        host: "{}".into(),
+    };
+
+    let s1_queued = s
+        .save_session(
+            &rec(
+                1,
+                SessionState::Queued {
+                    why: Held::AtOnce,
+                    since: Timestamp::from(t("09:00")),
+                },
+                None,
+            ),
+            Timestamp::from(t("09:00")),
+        )
+        .unwrap();
+    assert!(s1_queued.pins.is_empty());
+    s.save_session(
+        &rec(
+            2,
+            SessionState::Queued {
+                why: Held::AtOnce,
+                since: Timestamp::from(t("09:00")),
+            },
+            None,
+        ),
+        Timestamp::from(t("09:00")),
+    )
+    .unwrap();
+
+    // Set an awaiting pin on session 1 and another on session 2, plus a built-in pin.
+    let p1 = set(
+        &mut s,
+        1,
+        &pin_set(
+            "p1",
+            vec![choice("q", "Which?", &["A", "B"]), input("note")],
+        ),
+        "09:05",
+    );
+    let p2 = set(&mut s, 2, &pin_set("p2", vec![input("note")]), "09:05");
+    let _built = builtin(&s, &[checklist("today", &[("a", false)])]);
+
+    // Press the input block on both so `p1` still waits on its choice and both sessions owe a press.
+    let p1 = pressed(
+        &mut s,
+        &p1,
+        "note",
+        Press::Input {
+            text: "one".to_owned(),
+        },
+    );
+    assert!(p1.waits_on_you);
+    pressed(
+        &mut s,
+        &p2,
+        "note",
+        Press::Input {
+            text: "two".to_owned(),
+        },
+    );
+    let seq1 = s.presses_for(&ses(1)).unwrap()[0].seq;
+    let seq2 = s.presses_for(&ses(2)).unwrap()[0].seq;
+    assert!(s.press_still_owed(seq1).unwrap());
+    assert!(s.press_still_owed(seq2).unwrap());
+
+    // Moving between active states emits no pin changes and keeps untold presses.
+    let s1_working = s
+        .save_session(
+            &rec(1, SessionState::Working { doing: None }, None),
+            Timestamp::from(t("09:06")),
+        )
+        .unwrap();
+    assert!(s1_working.pins.is_empty());
+    assert!(s.press_still_owed(seq1).unwrap());
+
+    // Start and end a run on session 1, ending the session in the same transaction.
+    s.start_run(&ses(1), "run-1", Timestamp::from(t("09:06")))
+        .unwrap();
+    let done = rec(
+        1,
+        SessionState::Done {
+            summary: Some("Finished.".into()),
+        },
+        Some(Timestamp::from(t("09:10"))),
+    );
+    let ended = s
+        .end_run(
+            &ses(1),
+            RunOutcome::Rested,
+            Timestamp::from(t("09:10")),
+            Some(&done),
+        )
+        .unwrap();
+
+    let mut want_resting = p1.clone();
+    want_resting.resting = true;
+    want_resting.waits_on_you = false;
+    assert_eq!(
+        ended.pins,
+        [PinsChange::Changed {
+            pin: Box::new(want_resting.clone()),
+        }]
+    );
+    assert_eq!(want_resting.version, p1.version, "version stays unchanged");
+
+    // Session 1's untold press was deleted; session 2's is untouched.
+    assert!(s.presses_for(&ses(1)).unwrap().is_empty());
+    assert!(!s.press_still_owed(seq1).unwrap());
+    assert!(s.press_still_owed(seq2).unwrap());
+    assert_eq!(s.presses_for(&ses(2)).unwrap().len(), 1);
+
+    // Pressing the resting pin returns `unavailable` with the expected message.
+    let err = press(&mut s, &want_resting, "q", Press::Choose { index: 0 }).unwrap_err();
+    let CallError::Refused(refused_err) = err else {
+        panic!("{err:?}");
+    };
+    assert_eq!(refused_err.code, ApiErrorCode::Unavailable);
+    assert_eq!(
+        refused_err.message,
+        "Its agent has finished: nobody would read the answer."
+    );
+
+    // Resuming session 1 (`Done -> Queued`) wakes its pin back up live at the same version.
+    let resumed = s
+        .save_session(
+            &rec(
+                1,
+                SessionState::Queued {
+                    why: Held::AtOnce,
+                    since: Timestamp::from(t("09:12")),
+                },
+                None,
+            ),
+            Timestamp::from(t("09:12")),
+        )
+        .unwrap();
+    assert_eq!(
+        resumed.pins,
+        [PinsChange::Changed {
+            pin: Box::new(p1.clone()),
+        }]
+    );
+    let all = listed(&s);
+    assert_eq!(
+        all.iter().find(|p| p.id == p1.id).unwrap(),
+        &p1,
+        "session 1 pin woke back up"
+    );
+    assert!(!all.iter().find(|p| p.id == p2.id).unwrap().resting);
+    assert!(
+        !all.iter()
+            .find(|p| p.kind == PinKind::Today)
+            .unwrap()
+            .resting,
+        "built-in pin never rests"
+    );
+    press(&mut s, &p1, "q", Press::Choose { index: 0 }).unwrap();
+}
+
+/// A non-waiting pin that fits active (`waits_on_you: false`) but would exceed `MAX_PIN_BYTES`
+/// once `"resting":true` (+15 bytes) is serialized is refused by `set_pin`.
+#[test]
+fn a_pin_that_fits_only_active_and_not_resting_is_refused() {
+    let mut s = store();
+    session(&s, 1, "assistant");
+    let make = |pad: usize| {
+        // Five 12 KiB blocks plus a 3 KiB block and a pad within MAX_MARKDOWN_CHARS (4000)
+        // to find the exact MAX_PIN_BYTES boundary with no waiting blocks.
+        let mut blocks: Vec<Block> = (0..5).map(|_| text(&"€".repeat(4000))).collect();
+        blocks.push(text(&"€".repeat(1000)));
+        blocks.push(text(&"y".repeat(pad.max(1))));
+        pin_set("big-nonwaiting", blocks)
+    };
+    let fits = |s: &mut Store, pad| s.set_pin(&ses(1), &make(pad), t("10:00")).is_ok();
+    let (mut lo, mut hi) = (1usize, 4000usize);
+    assert!(fits(&mut s, lo) && !fits(&mut s, hi));
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if fits(&mut s, mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let pin = set(&mut s, 1, &make(lo), "10:00");
+    assert!(!pin.waits_on_you);
+    // One byte more fits when active (even at max version), yet exceeds MAX_PIN_BYTES once
+    // `resting: true` is added.
+    let mut over = pin.clone();
+    over.blocks = make(hi).blocks;
+    over.version = u32::MAX;
+    assert!(
+        over.check().is_ok(),
+        "active form fits at pad={hi}: {} bytes",
+        serde_json::to_vec(&over).unwrap().len()
+    );
+    over.resting = true;
+    assert!(
+        serde_json::to_vec(&over).unwrap().len() > MAX_PIN_BYTES,
+        "resting form exceeds MAX_PIN_BYTES"
+    );
+    assert!(over.check().is_err());
+
+    // The accepted pin still validates and lists cleanly once its session ends.
+    end(&s, 1);
+    let shown = listed(&s);
+    assert_eq!(shown.len(), 1);
+    assert!(shown[0].resting);
+    assert!(serde_json::to_vec(&shown[0]).unwrap().len() <= MAX_PIN_BYTES);
 }

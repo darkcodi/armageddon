@@ -124,22 +124,36 @@ pub struct Pin {
     pub until: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub waits_on_you: bool,
+    /// Its owning agent session has ended: its controls rest and it takes no presses.
+    /// Always `false` on built-in pins (Today, My MRs).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resting: bool,
     pub blocks: Vec<Block>,
 }
 
 impl Pin {
-    /// Whether it waits on you, from its blocks: what `waits_on_you` must say.
+    /// Whether it waits on you, from its blocks: what `waits_on_you` must say. A resting pin
+    /// never waits on you (nobody would read the answer).
     pub fn waiting(&self) -> bool {
-        self.blocks.iter().any(Block::waits)
+        !self.resting && self.blocks.iter().any(Block::waits)
     }
 
-    /// Its bounds, at their paths; `waits_on_you` as its blocks say.
+    /// Its bounds, at their paths; `waits_on_you` as its blocks say; `resting` only on an
+    /// agent's pin.
     pub fn check(&self) -> Result<(), Vec<Problem>> {
         let mut problems = Vec::new();
         title(&mut problems, &self.title);
         blocks::check_blocks(&mut problems, &self.blocks, false);
+        if self.resting && !matches!(self.by, PinBy::Agent { .. }) {
+            problems.push(Problem::new("resting", "only an agent's pin can rest"));
+        }
         if self.waits_on_you != self.waiting() {
-            problems.push(Problem::new("waits_on_you", "as its blocks say"));
+            let msg = if self.resting {
+                "a resting pin never waits on you"
+            } else {
+                "as its blocks say"
+            };
+            problems.push(Problem::new("waits_on_you", msg));
         }
         size(&mut problems, json_len(self));
         done(problems)
@@ -147,9 +161,12 @@ impl Pin {
 
     /// Records `press` on it, as `pins.press` does: a choice made, a button pressed or an item
     /// ticked, `version` raised and `waits_on_you` set again. Words from a field change
-    /// nothing shown, but raise the version too. `conflict` when it changed since the version
-    /// pressed.
+    /// nothing shown, but raise the version too. `resting` when its owner session has ended;
+    /// `conflict` when it changed since the version pressed.
     pub fn press(&mut self, press: &PressPin) -> Result<(), PressError> {
+        if self.resting {
+            return Err(PressError::Resting);
+        }
         if press.version != self.version {
             return Err(PressError::Conflict);
         }
@@ -192,6 +209,8 @@ impl Pin {
 /// Why a press wasn't recorded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PressError {
+    /// Its owning agent session has ended: nobody would read the answer.
+    Resting,
     /// The pin changed since the version pressed.
     Conflict,
     Invalid(Problem),

@@ -755,6 +755,7 @@ async fn settled_search_sets_oncall_pin_refuses_press_and_removal_pushes_removed
     assert!(pin.wide);
     assert_eq!(pin.until, None);
     assert!(!pin.waits_on_you);
+    assert!(pin.resting);
     assert_eq!(pin.blocks.len(), 3);
     assert!(matches!(
         &pin.blocks[0],

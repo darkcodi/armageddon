@@ -25,6 +25,7 @@ fn pin() -> Pin {
         updated_at: "2026-12-17T10:00:00Z".parse().unwrap(),
         until: None,
         waits_on_you: true,
+        resting: false,
         blocks: vec![
             Block::Choice(Choice {
                 id: bid("round"),

@@ -170,14 +170,15 @@ pub(super) fn check_save(tx: &Transaction, r: &SessionRecord) -> Result<(), Agen
 }
 
 fn save(tx: &Transaction, r: &SessionRecord, at: Timestamp) -> Result<Saved, AgentsError> {
-    let (mut brief, removed) = sessions::save_in(tx, r, at)?;
-    brief.fit();
+    let mut saved = sessions::save_in(tx, r, at)?;
+    saved.brief.fit();
     Ok(Saved {
-        brief,
+        brief: saved.brief,
         asks: AskChanges {
             asked: Vec::new(),
-            removed,
+            removed: saved.withdrawn,
         },
+        pins: saved.pins,
     })
 }
 

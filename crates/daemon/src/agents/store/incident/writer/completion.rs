@@ -175,6 +175,7 @@ pub(super) fn finish(
         if done.executed != Default::default() {
             carry.carry(done.executed);
         }
+        changes.pins(saved.pins);
     }
     Ok(())
 }

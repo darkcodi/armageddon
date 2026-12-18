@@ -247,15 +247,16 @@ fn save(tx: &Transaction, r: &SessionRecord, at: Timestamp) -> Result<Saved, Age
     if r.host.len() > MAX_RECORD_BYTES {
         return Err(invalid("host", "review record too large"));
     }
-    let (mut brief, removed) = sessions::save_in(tx, r, at)?;
-    if !removed.is_empty() {
+    let mut saved = sessions::save_in(tx, r, at)?;
+    if !saved.withdrawn.is_empty() {
         return Err(corrupt().into());
     }
-    brief.automatic_review = true;
-    brief.fit();
+    saved.brief.automatic_review = true;
+    saved.brief.fit();
     Ok(Saved {
-        brief,
+        brief: saved.brief,
         asks: Default::default(),
+        pins: saved.pins,
     })
 }
 

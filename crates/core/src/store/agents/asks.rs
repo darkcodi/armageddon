@@ -28,6 +28,7 @@ use armageddon_proto::local_api::agents::asks::{
 };
 use armageddon_proto::local_api::ids::{AskId, SessionId, WorkstreamId};
 use armageddon_proto::local_api::inbox::MAX_INBOX_ASKS;
+use armageddon_proto::local_api::pins::PinsChange;
 use armageddon_proto::local_api::proposals::AgentRole;
 use armageddon_proto::local_api::workstreams::WorkstreamTitle;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
@@ -87,6 +88,8 @@ pub struct AskSaved {
     pub session: Option<SessionBrief>,
     /// Every ask that came or left: this one, and those withdrawn as its session moved.
     pub changes: AskChanges,
+    /// Shown pins of this session whose `resting` state changed (session ended or resumed).
+    pub pins: Vec<PinsChange>,
 }
 
 /// How an ask ends.
@@ -558,6 +561,7 @@ impl Store {
                 ask: by_seq(&tx, seq)?,
                 session: None,
                 changes: AskChanges::default(),
+                pins: Vec::new(),
             });
         }
         if a.rule.is_some() && stored.record.workstream.is_none() {
@@ -611,11 +615,13 @@ impl Store {
             )?;
         }
         let mut changes = AskChanges::default();
+        let mut pins = Vec::new();
         let brief = match session {
             Some(record) => {
-                let (brief, withdrawn) = save_in(&tx, record, a.asked_at)?;
-                changes.removed = withdrawn;
-                Some(brief)
+                let saved = save_in(&tx, record, a.asked_at)?;
+                changes.removed = saved.withdrawn;
+                pins = saved.pins;
+                Some(saved.brief)
             }
             None => None,
         };
@@ -629,6 +635,7 @@ impl Store {
             ask,
             session: brief.map(fit),
             changes,
+            pins,
         })
     }
 
@@ -730,15 +737,16 @@ impl Store {
         }
         // The session's next record is always written: `save_in` refuses one still naming
         // this ask, as `names_a_waiting_ask` would.
-        let (brief, withdrawn) = save_in(&tx, session, at)?;
+        let saved = save_in(&tx, session, at)?;
         tx.commit()?;
         let mut changes = AskChanges::default();
         changes.removed.push(answered.clone());
-        changes.removed.extend(withdrawn);
+        changes.removed.extend(saved.withdrawn);
         Ok(AskSaved {
             ask: answered,
-            session: Some(fit(brief)),
+            session: Some(fit(saved.brief)),
             changes,
+            pins: saved.pins,
         })
     }
 
@@ -811,16 +819,19 @@ impl Store {
                 ask: ask.row,
                 session: None,
                 changes: AskChanges::default(),
+                pins: Vec::new(),
             });
         }
         let ended = end(&tx, ask.seq, how, at)?;
         let mut changes = AskChanges::default();
         changes.removed.push(ended.clone());
+        let mut pins = Vec::new();
         let brief = match session {
             Some(record) => {
-                let (brief, withdrawn) = save_in(&tx, record, at)?;
-                changes.removed.extend(withdrawn);
-                Some(brief)
+                let saved = save_in(&tx, record, at)?;
+                changes.removed.extend(saved.withdrawn);
+                pins = saved.pins;
+                Some(saved.brief)
             }
             None => None,
         };
@@ -830,6 +841,7 @@ impl Store {
             ask: ended,
             session: brief.map(fit),
             changes,
+            pins,
         })
     }
 

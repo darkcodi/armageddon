@@ -294,6 +294,8 @@ fn finish_incident_sets_oncall_pin_atomically_and_rejects_tampered_pin_and_press
     assert!(pin.wide);
     assert_eq!(pin.until, None);
     assert!(!pin.waits_on_you);
+    assert!(pin.resting);
+    assert!(out.saved.as_ref().unwrap().pins.is_empty());
     assert_eq!(
         pin.workstream.as_ref().map(|w| &w.id),
         Some(&f.claim.workstream)
@@ -395,6 +397,8 @@ fn a_second_generation_replaces_the_first_and_unpin_only_clears_that_alert() {
     let PinsChange::Changed { pin: pin2 } = &second.executed.pins[1] else {
         panic!();
     };
+    assert!(pin2.resting);
+    assert!(second.saved.as_ref().unwrap().pins.is_empty());
     assert_ne!(pin2.id, pin1.id);
     assert_eq!(s.pins().unwrap().pins.len(), 1);
     assert_eq!(s.pins().unwrap().pins[0].id, pin2.id);

@@ -186,6 +186,7 @@ impl Store {
             Saved {
                 brief: ended.session.ok_or_else(corrupt)?,
                 asks: ended.asks,
+                pins: ended.pins,
             }
         } else {
             save(&tx, &finish.record, finish.at)?

@@ -275,6 +275,49 @@ fn a_pin_waits_while_a_choice_or_an_awaited_press_is_open() {
     assert_eq!(problems(not_awaited), ["waits_on_you"]);
 }
 
+/// A resting pin omits `resting` when false, never waits on you, belongs only to an agent, and
+/// refuses presses in memory without changing itself.
+#[test]
+fn a_resting_pin_never_waits_is_agent_only_and_refuses_presses() {
+    let active = answered_kinds();
+    assert!(active.get("resting").is_none());
+    let mut resting = active.clone();
+    resting["resting"] = json!(true);
+    resting.as_object_mut().unwrap().remove("waits_on_you");
+    let read: Pin = serde_json::from_value(resting.clone()).unwrap();
+    assert!(read.resting);
+    assert!(!read.waiting(), "a resting pin never waits on you");
+    assert_eq!(read.check(), Ok(()));
+    assert_eq!(serde_json::to_value(&read).unwrap(), resting);
+
+    // Waiting while resting is refused at `waits_on_you`.
+    let bad_wait = set(resting.clone(), "/waits_on_you", json!(true));
+    assert_eq!(problems(bad_wait), ["waits_on_you"]);
+
+    // Non-agent pins cannot rest.
+    for (kind, by) in [
+        ("today", json!({"by": "you"})),
+        ("my_mrs", json!({"by": "bridge", "bridge": "gitlab"})),
+    ] {
+        let mut non_agent = resting.clone();
+        non_agent["kind"] = json!(kind);
+        non_agent["by"] = by;
+        assert_eq!(problems(non_agent), ["resting"], "{kind}");
+    }
+
+    // Pressing a resting pin fails with `PressError::Resting` and leaves it untouched.
+    let mut copy = read.clone();
+    assert_eq!(
+        copy.press(&press(
+            3,
+            "rounding",
+            json!({"press": "choose", "index": 0}),
+        )),
+        Err(PressError::Resting)
+    );
+    assert_eq!(copy, read);
+}
+
 fn press(version: u32, block: &str, press: Value) -> PressPin {
     serde_json::from_value(
         json!({"pin": "pin_01JFQ0000000000000000BILLQ", "version": version,

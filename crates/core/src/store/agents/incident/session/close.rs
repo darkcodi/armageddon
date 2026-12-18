@@ -301,19 +301,21 @@ pub(super) fn complete(
             Saved {
                 brief: done.session.ok_or_else(corrupt)?,
                 asks: done.asks,
+                pins: done.pins,
             },
             done.activity,
         )
     } else {
-        let (mut brief, removed) = sessions::save_in(tx, r, at)?;
-        if !removed.is_empty() {
+        let mut saved = sessions::save_in(tx, r, at)?;
+        if !saved.withdrawn.is_empty() {
             return Err(corrupt().into());
         }
-        brief.fit();
+        saved.brief.fit();
         (
             Saved {
-                brief,
+                brief: saved.brief,
                 asks: Default::default(),
+                pins: saved.pins,
             },
             Vec::new(),
         )

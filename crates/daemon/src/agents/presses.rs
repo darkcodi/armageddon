@@ -6,8 +6,9 @@
 //! ([`PinTold`]), so a press told again after a restart changes nothing but its deletion.
 //!
 //! A busy session, a full turn or a store error is tried again with back-off, and holds up
-//! only that session's later presses. A session that has ended takes none: its presses stay
-//! kept and untold until the next start (M9-pins-rest decides what becomes of them).
+//! only that session's later presses. A session that has ended takes none: its untold presses are
+//! deleted when the session ends (M9-pins-rest), and any press still in memory is dropped on the
+//! next delivery attempt.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -29,9 +30,12 @@ const FIRST_DELAY: Duration = Duration::from_millis(50);
 const MOST_DELAY: Duration = Duration::from_secs(30);
 
 /// What became of one press.
+#[derive(Debug, PartialEq, Eq)]
 enum Told {
     /// The session took it, and it is deleted.
     Taken,
+    /// The press is no longer owed (for example, cleared when its session ended).
+    Dropped,
     /// Not now: the session's later presses wait too.
     Again,
     /// Not until the next start: it stays kept.
@@ -86,7 +90,7 @@ pub(super) async fn deliver(host: Host, store: StoreHandle, changes: Arc<Changes
                 continue;
             }
             match tell(&host, &store, o).await {
-                Told::Taken => {
+                Told::Taken | Told::Dropped => {
                     later.remove(&o.session);
                     owed.remove(&seq);
                 }
@@ -124,14 +128,40 @@ pub(super) async fn deliver(host: Host, store: StoreHandle, changes: Arc<Changes
     }
 }
 
+/// Target that takes a pin press for a session (implemented by [`Host`]).
+trait PinTarget {
+    fn deliver_press(
+        &self,
+        session: &SessionId,
+        told: PinTold,
+    ) -> impl std::future::Future<Output = Result<(), HostError>> + Send;
+}
+
+impl PinTarget for Host {
+    fn deliver_press(
+        &self,
+        session: &SessionId,
+        told: PinTold,
+    ) -> impl std::future::Future<Output = Result<(), HostError>> + Send {
+        self.pin_pressed(session, told)
+    }
+}
+
 /// Tells `o` to its session, naming the pin as the page shows it now.
-async fn tell(host: &Host, store: &StoreHandle, o: &OwedPress) -> Told {
+async fn tell(host: &impl PinTarget, store: &StoreHandle, o: &OwedPress) -> Told {
+    let seq = o.press.seq;
     let id = o.press.pin.clone();
     let pin = match store
-        .call(move |s| Ok(s.pins()?.pins.into_iter().find(|p| p.id == id)))
+        .call(move |s| {
+            if !s.press_still_owed(seq)? {
+                return Ok(None);
+            }
+            Ok(Some(s.pins()?.pins.into_iter().find(|p| p.id == id)))
+        })
         .await
     {
-        Ok(pin) => pin,
+        Ok(Some(pin)) => pin,
+        Ok(None) => return Told::Dropped,
         Err(StoreCallError::Closed) => return Told::Closed,
         Err(e) => {
             tracing::error!(error = %e, "Could not read a pressed pin. Retrying.");
@@ -143,11 +173,12 @@ async fn tell(host: &Host, store: &StoreHandle, o: &OwedPress) -> Told {
         pin,
         pressed: o.press.pressed.clone(),
     };
-    match host.pin_pressed(&o.session, told).await {
+    match host.deliver_press(&o.session, told).await {
         Ok(()) => {}
         Err(HostError::Busy | HostError::Full | HostError::Store(_) | HostError::Gone) => {
             return Told::Again;
         }
+        Err(HostError::Ended) => return Told::Dropped,
         Err(e) => {
             tracing::info!(error = %e, seq = o.press.seq, "A press is kept untold.");
             return Told::Kept;
@@ -159,5 +190,215 @@ async fn tell(host: &Host, store: &StoreHandle, o: &OwedPress) -> Told {
         Err(StoreCallError::Closed) => Told::Closed,
         // Told again later, the session takes nothing twice and it is deleted then.
         Err(_) => Told::Again,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use armageddon_core::store::{MayPropose, SessionRecord, Store};
+    use armageddon_proto::Timestamp;
+    use armageddon_proto::local_api::agents::{Held, SessionState};
+    use armageddon_proto::local_api::pins::{Block, BlockId, Press, PressPin, SetPin};
+    use armageddon_proto::local_api::{AgentRole, ModelName};
+
+    use super::*;
+    use crate::store::StoreThread;
+
+    struct Stub {
+        calls: AtomicUsize,
+        result: fn() -> Result<(), HostError>,
+    }
+
+    impl PinTarget for Stub {
+        async fn deliver_press(&self, _: &SessionId, _: PinTold) -> Result<(), HostError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            (self.result)()
+        }
+    }
+
+    fn t(hm: &str) -> jiff::Timestamp {
+        format!("2026-12-18T{hm}:00Z").parse().unwrap()
+    }
+
+    fn rec(id: &SessionId, state: SessionState, ended_at: Option<Timestamp>) -> SessionRecord {
+        SessionRecord {
+            id: id.clone(),
+            role: AgentRole::Investigator,
+            workstream: None,
+            thread: None,
+            proposes: MayPropose::Any,
+            cwd: "/runs/1".into(),
+            claude: "0193f000-0000-7000-8000-000000000001".into(),
+            model: ModelName::try_from("sonnet").unwrap(),
+            state,
+            started_at: Timestamp::from(t("09:00")),
+            ended_at,
+            ran_ms: 0,
+            running_since: None,
+            cost_micros: None,
+            host: "{}".into(),
+        }
+    }
+
+    /// A press already cleared when its session ended is dropped cleanly before calling the host,
+    /// even if the session has since resumed.
+    #[tokio::test]
+    async fn tell_drops_a_press_cleared_on_session_end_even_after_resume() {
+        let (store_thread, store) =
+            StoreThread::spawn(Store::open_in_memory().unwrap(), 16).unwrap();
+        let sid: SessionId = "ses_00000000000000000000000001".parse().unwrap();
+
+        let owed = {
+            let sid = sid.clone();
+            store
+                .call(move |s| {
+                    s.save_session(
+                        &rec(
+                            &sid,
+                            SessionState::Queued {
+                                why: Held::AtOnce,
+                                since: Timestamp::from(t("09:00")),
+                            },
+                            None,
+                        ),
+                        Timestamp::from(t("09:00")),
+                    )
+                    .unwrap();
+                    let set = SetPin {
+                        key: BlockId::try_from("p").unwrap(),
+                        title: "Check".into(),
+                        workstream: None,
+                        wide: false,
+                        until: None,
+                        blocks: vec![Block::Input {
+                            id: BlockId::try_from("note").unwrap(),
+                            placeholder: "Note".into(),
+                            button: "Send".into(),
+                        }],
+                    };
+                    let out = s.set_pin(&sid, &set, t("09:01")).unwrap();
+                    s.press_pin(
+                        &PressPin {
+                            pin: out.pin,
+                            version: 1,
+                            block: BlockId::try_from("note").unwrap(),
+                            press: Press::Input {
+                                text: "check pool".into(),
+                            },
+                        },
+                        t("09:02"),
+                    )
+                    .unwrap();
+                    let mut list = s.pending_presses(0, 10).unwrap();
+                    assert_eq!(list.len(), 1);
+                    let owed = list.remove(0);
+
+                    // End the session (deletes `pin_presses`), then resume it before `tell` runs.
+                    s.save_session(
+                        &rec(
+                            &sid,
+                            SessionState::Stopped,
+                            Some(Timestamp::from(t("09:03"))),
+                        ),
+                        Timestamp::from(t("09:03")),
+                    )
+                    .unwrap();
+                    s.save_session(
+                        &rec(
+                            &sid,
+                            SessionState::Queued {
+                                why: Held::AtOnce,
+                                since: Timestamp::from(t("09:04")),
+                            },
+                            None,
+                        ),
+                        Timestamp::from(t("09:04")),
+                    )
+                    .unwrap();
+                    Ok(owed)
+                })
+                .await
+                .unwrap()
+        };
+
+        let target = Stub {
+            calls: AtomicUsize::new(0),
+            result: || Ok(()),
+        };
+        assert_eq!(tell(&target, &store, &owed).await, Told::Dropped);
+        assert_eq!(
+            target.calls.load(Ordering::SeqCst),
+            0,
+            "cleared press must not reach the host"
+        );
+        drop(store);
+        store_thread.join();
+    }
+
+    /// If the session ends in the narrow race after the store read, `HostError::Ended` also
+    /// drops the press cleanly.
+    #[tokio::test]
+    async fn tell_drops_on_host_ended_race() {
+        let (store_thread, store) =
+            StoreThread::spawn(Store::open_in_memory().unwrap(), 16).unwrap();
+        let sid: SessionId = "ses_00000000000000000000000002".parse().unwrap();
+
+        let owed = {
+            let sid = sid.clone();
+            store
+                .call(move |s| {
+                    s.save_session(
+                        &rec(
+                            &sid,
+                            SessionState::Queued {
+                                why: Held::AtOnce,
+                                since: Timestamp::from(t("09:00")),
+                            },
+                            None,
+                        ),
+                        Timestamp::from(t("09:00")),
+                    )
+                    .unwrap();
+                    let set = SetPin {
+                        key: BlockId::try_from("p").unwrap(),
+                        title: "Check".into(),
+                        workstream: None,
+                        wide: false,
+                        until: None,
+                        blocks: vec![Block::Input {
+                            id: BlockId::try_from("note").unwrap(),
+                            placeholder: "Note".into(),
+                            button: "Send".into(),
+                        }],
+                    };
+                    let out = s.set_pin(&sid, &set, t("09:01")).unwrap();
+                    s.press_pin(
+                        &PressPin {
+                            pin: out.pin,
+                            version: 1,
+                            block: BlockId::try_from("note").unwrap(),
+                            press: Press::Input {
+                                text: "check pool".into(),
+                            },
+                        },
+                        t("09:02"),
+                    )
+                    .unwrap();
+                    Ok(s.pending_presses(0, 10).unwrap().remove(0))
+                })
+                .await
+                .unwrap()
+        };
+
+        let target = Stub {
+            calls: AtomicUsize::new(0),
+            result: || Err(HostError::Ended),
+        };
+        assert_eq!(tell(&target, &store, &owed).await, Told::Dropped);
+        assert_eq!(target.calls.load(Ordering::SeqCst), 1);
+        drop(store);
+        store_thread.join();
     }
 }

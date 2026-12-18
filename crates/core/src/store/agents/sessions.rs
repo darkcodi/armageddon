@@ -9,6 +9,7 @@ use armageddon_proto::local_api::agents::{
 use armageddon_proto::local_api::ids::{
     Cursor, LiveId, ModelName, RuleId, SessionId, WorkstreamId,
 };
+use armageddon_proto::local_api::pins::PinsChange;
 use armageddon_proto::local_api::proposals::{AgentRole, page_limit};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
@@ -81,6 +82,15 @@ pub struct Saved {
     pub brief: SessionBrief,
     /// The asks it withdrew, moving off `needs_you`.
     pub asks: AskChanges,
+    /// Shown pins of this session whose `resting` state changed (session ended or resumed).
+    pub pins: Vec<PinsChange>,
+}
+
+/// What [`save_in`] produced within its caller's transaction.
+pub(super) struct SavedIn {
+    pub(super) brief: SessionBrief,
+    pub(super) withdrawn: Vec<AskRow>,
+    pub(super) pins: Vec<PinsChange>,
 }
 
 /// A session as the store holds it.
@@ -504,16 +514,17 @@ impl Store {
             return Err(conflict("reserved review session"));
         }
         super::assistant::check_save(&tx, r)?;
-        let (mut brief, removed) = save_in(&tx, r, at)?;
+        let mut saved = save_in(&tx, r, at)?;
         crate::store::rules::applied_by_ids(&tx, guides)?;
         tx.commit()?;
-        brief.fit();
+        saved.brief.fit();
         Ok(Saved {
-            brief,
+            brief: saved.brief,
             asks: AskChanges {
                 asked: Vec::new(),
-                removed,
+                removed: saved.withdrawn,
             },
+            pins: saved.pins,
         })
     }
 
@@ -640,12 +651,13 @@ impl Store {
 }
 
 /// Writes `r` within `tx`, checked against where the session was (see
-/// [`Store::save_session`]): its brief, before it is fit, and the asks it withdrew.
+/// [`Store::save_session`]): its brief, before it is fit, the asks it withdrew, and its shown
+/// pins if its ended state changed (clearing untold `pin_presses` on end).
 pub(super) fn save_in(
     tx: &Transaction,
     r: &SessionRecord,
     at: Timestamp,
-) -> Result<(SessionBrief, Vec<AskRow>), AgentsError> {
+) -> Result<SavedIn, AgentsError> {
     check(r)?;
     let was = read(tx, &r.id)?;
     let from = was.as_ref().map(|w| Name::of(&w.record.state));
@@ -758,8 +770,22 @@ pub(super) fn save_in(
     } else {
         Vec::new()
     };
+    let was_ended = from.is_some_and(Name::ended);
+    let now_ended = to.ended();
+    let pins = if was_ended != now_ended {
+        if now_ended {
+            crate::store::pins::clear_presses(tx, &r.id)?;
+        }
+        crate::store::pins::of_session(tx, &r.id)?
+    } else {
+        Vec::new()
+    };
     let saved = read(tx, &r.id)?.ok_or(AgentsError::NotFound("session"))?;
-    Ok((brief(tx, &saved.record)?, withdrawn))
+    Ok(SavedIn {
+        brief: brief(tx, &saved.record)?,
+        withdrawn,
+        pins,
+    })
 }
 
 /// The cursor after the `kept`th of `ends`, when more come after it.

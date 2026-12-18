@@ -95,6 +95,7 @@ pub(super) fn submit(
         } => {
             changes.entry(&receipt.session, receipt.entry.clone());
             changes.session(&saved.asks);
+            changes.pins(saved.pins);
             Ok(Submitted::Accepted {
                 receipt,
                 record: launch,
@@ -156,5 +157,6 @@ pub(super) fn finish(
         changes.entry(&finish.session, entry);
     }
     changes.session(&done.saved.asks);
+    changes.pins(done.saved.pins);
     Ok(())
 }

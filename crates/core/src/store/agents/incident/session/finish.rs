@@ -8,7 +8,7 @@ use armageddon_proto::{
     local_api::{
         ProposalId,
         agents::{incident::IncidentChannel, transcript::Entry},
-        pins::SetPin,
+        pins::{PinsChange, SetPin},
         proposals::{Chart, Context, Packet, Point},
     },
     payloads::MessageSend,
@@ -360,6 +360,24 @@ impl Store {
                 result.result = IncidentResult::Published;
             }
             result.executed = p.executed;
+            // `publish` inserted the On-call pin while the session was still active, and
+            // `close::complete` closed the session in this same transaction. Fold its final
+            // resting state into `result.executed.pins` so subscribers see one `Changed` push
+            // (born resting, after any `Removed`) instead of a phantom active flash.
+            if let Some(saved) = result.saved.as_mut() {
+                saved.pins.retain(|change| {
+                    if let PinsChange::Changed { pin } = change
+                        && let Some(slot) = result.executed.pins.iter_mut().find(|existing| {
+                            matches!(existing, PinsChange::Changed { pin: old } if old.id == pin.id)
+                        })
+                    {
+                        *slot = change.clone();
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
         }
         result.executed.activity.extend(run_activity);
         tx.commit()?;

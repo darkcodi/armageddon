@@ -307,6 +307,7 @@ impl ReviewStore for Writer {
                 store::ReviewClaimed::Existing(id) => ReviewClaimed::Existing(id),
                 store::ReviewClaimed::New(j, saved, effects) => {
                     changes.session(&saved.asks);
+                    changes.pins(saved.pins);
                     executor.carry(effects);
                     ReviewClaimed::New(Box::new(job(*j)?))
                 }
@@ -358,6 +359,7 @@ impl ReviewStore for Writer {
             let saved = s.begin_review(&flatten(&b.claim)?, &b.run.0, &record, &b.settings)?;
             if let Some(saved) = saved {
                 changes.session(&saved.asks);
+                changes.pins(saved.pins);
                 return Ok(true);
             }
             Ok(false)
@@ -388,6 +390,7 @@ impl ReviewStore for Writer {
                     // job even if the host stopped waiting for the receipt.
                     if let Some(saved) = result.saved {
                         changes.session(&saved.asks);
+                        changes.pins(saved.pins);
                     }
                     if result.result == store::ReviewResult::Published {
                         for entry in result.entries {
@@ -427,6 +430,7 @@ impl ReviewStore for Writer {
             let result = s.close_review(&claim, run, &record, end)?;
             if let Some(saved) = result.saved {
                 changes.session(&saved.asks);
+                changes.pins(saved.pins);
             }
             Ok(result.cleanup)
         })

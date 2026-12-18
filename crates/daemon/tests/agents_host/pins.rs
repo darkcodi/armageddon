@@ -1,5 +1,7 @@
 //! An Investigator's pins (M9-pins-tool): `pin_set` through the daemon's tools on the real
 //! store, and the person's presses told to the pin's own session once, across a restart.
+use std::time::Duration;
+
 use super::*;
 use armageddon_agents::AgentEvent;
 use armageddon_agents::mcp::catalogue::PinSet;
@@ -419,8 +421,8 @@ async fn a_press_is_told_once_to_the_pins_own_session_and_deleted_after() {
 }
 
 /// Kept and untold when the daemon stops, a press is told once after the restart; one the
-/// session took before the restart is only deleted; and one for a session that has ended stays
-/// kept, untold.
+/// session took before the restart is only deleted; and untold presses for a session that ends
+/// on restart are deleted at once (never told) while another session's press is still told.
 #[tokio::test]
 async fn a_restart_tells_what_wasnt_told_once_and_nothing_twice() {
     let (mut h, launcher, record) = fixture(vec![Script {
@@ -436,8 +438,11 @@ async fn a_restart_tells_what_wasnt_told_once_and_nothing_twice() {
     let done = pin_set(&run, &deploy("Deploy pay/api?")).await.unwrap();
     let pin: armageddon_proto::local_api::PinId =
         serde_json::from_value(done["pin"].clone()).unwrap();
+    // Two presses kept before restart: the first already taken (`pressed_through`) and only
+    // deleted; the second untold and told once after the restart.
     tick(&h, &pin, 1).await;
-    let kept_one = h
+    tick(&h, &pin, 2).await;
+    let kept_two = h
         .daemon()
         .store()
         .call({
@@ -446,12 +451,21 @@ async fn a_restart_tells_what_wasnt_told_once_and_nothing_twice() {
         })
         .await
         .unwrap();
-    assert_eq!(kept_one.len(), 1);
+    assert_eq!(kept_two.len(), 2);
     let ticked = "The person ticked \"Release notes\" on your pin \"Deploy pay/api?\".";
     assert_eq!(told(&record, ticked), 0);
     drop((app, launcher));
+    h.stop().await;
+    rusqlite::Connection::open(h.data.join("armageddon.db"))
+        .unwrap()
+        .execute(
+            "UPDATE agent_sessions SET host = json_set(host, '$.pressed_through', ?2)
+             WHERE id = ?1",
+            rusqlite::params![run.session.as_str(), kept_two[0].seq],
+        )
+        .unwrap();
 
-    // After the restart, told once and deleted.
+    // After the restart, the already-taken press is only deleted and the second is told once.
     let (launcher, record) = start_injected(
         &mut h,
         vec![Script {
@@ -460,36 +474,19 @@ async fn a_restart_tells_what_wasnt_told_once_and_nothing_twice() {
         }],
     )
     .await;
-    until("told after the restart", async || {
+    until("told once after the restart", async || {
         told(&record, ticked) == 1
     })
     .await;
     until("deleted", async || kept(&h, &run.session).await == 0).await;
     let given = stored(&h, &run.session).await.pressed_through.unwrap();
-    assert_eq!(given, kept_one[0].seq);
+    assert_eq!(given, kept_two[1].seq);
 
-    // Taken, but the daemon stopped before it was deleted: after the restart, only deleted.
-    // And one untold as the restart ends the session (a second restart inside its resumed
-    // run fails it): it stays kept, untold, while another session's press is told.
-    tick(&h, &pin, 2).await;
+    // One untold as the second restart ends the session (failed as interrupted): its untold
+    // press is deleted on session end (never kept, never told) and its pin rests, while another
+    // session's press is still told.
     tick(&h, &pin, 3).await;
-    let id = run.session.clone();
-    let both = h
-        .daemon()
-        .store()
-        .call(move |s| s.presses_for(&id))
-        .await
-        .unwrap();
-    assert_eq!(both.len(), 2);
-    h.stop().await;
-    rusqlite::Connection::open(h.data.join("armageddon.db"))
-        .unwrap()
-        .execute(
-            "UPDATE agent_sessions SET host = json_set(host, '$.pressed_through', ?2)
-             WHERE id = ?1",
-            rusqlite::params![run.session.as_str(), both[0].seq],
-        )
-        .unwrap();
+    assert_eq!(kept(&h, &run.session).await, 1);
     drop(launcher);
     let (launcher, record) = start_injected(
         &mut h,
@@ -505,19 +502,15 @@ async fn a_restart_tells_what_wasnt_told_once_and_nothing_twice() {
         "{:?}",
         ended.state
     );
-    until("the taken one deleted", async || {
-        kept(&h, &run.session).await == 1
-    })
-    .await;
-    let id = run.session.clone();
-    let left = h
-        .daemon()
-        .store()
-        .call(move |s| s.presses_for(&id))
-        .await
-        .unwrap();
-    assert_eq!(left, both[1..]);
+    assert_eq!(
+        kept(&h, &run.session).await,
+        0,
+        "untold presses deleted when restart ended the session"
+    );
     let mut app = h.app().await;
+    let shown = pins(&mut app).await;
+    assert_eq!(shown[0]["resting"], true);
+    assert!(shown[0].get("waits_on_you").is_none());
     let b = investigate(&mut app, 2).await;
     until("b's run", async || launcher.launched().len() == 1).await;
     let other = launcher.launched().remove(0).0;
@@ -537,17 +530,135 @@ async fn a_restart_tells_what_wasnt_told_once_and_nothing_twice() {
     .await;
     until("b's deleted", async || kept(&h, &other.session).await == 0).await;
     assert_eq!(
-        kept(&h, &run.session).await,
-        1,
-        "the ended session's stays kept"
-    );
-    assert_eq!(
         told(&record, "on your pin \"Deploy pay/api?\""),
         0,
         "{:?}",
         turns(&record)
     );
     assert_eq!(json!(other.session), b["id"]);
+    drop((app, launcher));
+    h.stop().await;
+}
+
+/// Failing a run pushes `resting: true, waits_on_you: false` live on the `pins` topic at the
+/// same version and clears any untold presses; `agents.retry` pushes `resting: false,
+/// waits_on_you: true` live and lets presses through again; `agents.stop` rests the pin live
+/// again.
+#[tokio::test]
+async fn ending_and_retrying_a_session_pushes_resting_live_on_pins_topic() {
+    use common::topics::Sub;
+
+    let gate = Gate::default();
+    let fail = Script {
+        on_start: vec![],
+        turns: vec![vec![Step::Gate(gate.clone()), Step::Exit(1)]],
+    };
+    let hang = Script {
+        on_start: vec![],
+        turns: vec![vec![Step::Hang]],
+    };
+    let (mut h, launcher, record) = fixture(vec![fail, hang]).await;
+    let mut app = h.app().await;
+    let mut sub = Sub::new(&h, "pins").await;
+
+    let head = investigate(&mut app, 1).await;
+    until("first turn", async || !turns(&record).is_empty()).await;
+    let run = launcher.launched().remove(0).0;
+    assert_eq!(json!(run.session), head["id"]);
+
+    let done = pin_set(&run, &deploy("Deploy pay/api?")).await.unwrap();
+    let pin_id: armageddon_proto::local_api::PinId =
+        serde_json::from_value(done["pin"].clone()).unwrap();
+    let set_push = tokio::time::timeout(Duration::from_secs(10), sub.next())
+        .await
+        .expect("pin set push");
+    assert_eq!(set_push["data"]["change"], "changed");
+    assert_eq!(set_push["data"]["pin"]["id"], done["pin"]);
+    assert_eq!(set_push["data"]["pin"]["version"], 1);
+    assert_eq!(set_push["data"]["pin"]["waits_on_you"], true);
+    assert!(set_push["data"]["pin"].get("resting").is_none());
+
+    // Queue an untold press directly in the store (simulating an in-flight untold press).
+    tick(&h, &pin_id, 1).await;
+    assert_eq!(kept(&h, &run.session).await, 1);
+
+    // Let the first run fail: `end_run` rests the pin live on `pins` at the same version (2)
+    // and deletes the untold press in the same transaction.
+    gate.open();
+    let rest_push = tokio::time::timeout(Duration::from_secs(10), sub.next())
+        .await
+        .expect("resting push on fail");
+    assert_eq!(rest_push["data"]["change"], "changed", "{rest_push}");
+    assert_eq!(rest_push["data"]["pin"]["id"], done["pin"]);
+    assert_eq!(rest_push["data"]["pin"]["version"], 2);
+    assert_eq!(rest_push["data"]["pin"]["resting"], true);
+    assert!(rest_push["data"]["pin"].get("waits_on_you").is_none());
+    assert!(sub.check(&h, "after fail").await.is_empty());
+    assert_eq!(
+        kept(&h, &run.session).await,
+        0,
+        "untold press cleared on fail"
+    );
+
+    // Pressing the resting pin is refused with `unavailable`.
+    let refused_press = app
+        .err(
+            "pins.press",
+            json!({"pin": done["pin"], "version": 2, "block": "go",
+                "press": {"press": "choose", "index": 0}}),
+        )
+        .await;
+    assert_eq!(refused_press["code"], "unavailable", "{refused_press}");
+    assert!(
+        sub.check(&h, "refused press while resting")
+            .await
+            .is_empty()
+    );
+
+    // Resume the failed session via Retry: the pin wakes back up live on `pins`.
+    app.ok("agents.retry", json!({"session": head["id"]})).await;
+    let wake_push = tokio::time::timeout(Duration::from_secs(10), sub.next())
+        .await
+        .expect("wake push");
+    assert_eq!(wake_push["data"]["change"], "changed", "{wake_push}");
+    assert_eq!(wake_push["data"]["pin"]["id"], done["pin"]);
+    assert_eq!(wake_push["data"]["pin"]["version"], 2);
+    assert!(wake_push["data"]["pin"].get("resting").is_none());
+    assert_eq!(wake_push["data"]["pin"]["waits_on_you"], true);
+    assert!(sub.check(&h, "after retry").await.is_empty());
+
+    // Now pressing works again and is delivered to the retried session.
+    app.ok(
+        "pins.press",
+        json!({"pin": done["pin"], "version": 2, "block": "go",
+            "press": {"press": "choose", "index": 0}}),
+    )
+    .await;
+    let press_push = tokio::time::timeout(Duration::from_secs(10), sub.next())
+        .await
+        .expect("press push");
+    assert_eq!(press_push["data"]["pin"]["version"], 3);
+    until("choice told after retry", async || {
+        told(
+            &record,
+            "The person chose \"Yes\" for \"Deploy now?\" on your pin \"Deploy pay/api?\".",
+        ) == 1
+    })
+    .await;
+    until("delivered", async || kept(&h, &run.session).await == 0).await;
+
+    // Stopping the running session rests the pin live on `pins` again at version 3.
+    app.ok("agents.stop", json!({"session": head["id"]})).await;
+    let stop_push = tokio::time::timeout(Duration::from_secs(10), sub.next())
+        .await
+        .expect("resting push on stop");
+    assert_eq!(stop_push["data"]["change"], "changed", "{stop_push}");
+    assert_eq!(stop_push["data"]["pin"]["id"], done["pin"]);
+    assert_eq!(stop_push["data"]["pin"]["version"], 3);
+    assert_eq!(stop_push["data"]["pin"]["resting"], true);
+    assert!(stop_push["data"]["pin"].get("waits_on_you").is_none());
+    assert!(sub.check(&h, "after stop").await.is_empty());
+
     drop((app, launcher));
     h.stop().await;
 }

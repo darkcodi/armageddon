@@ -449,6 +449,7 @@ impl CoderStore for Writer {
                     saved,
                 } => {
                     changes.session(&saved.asks);
+                    changes.pins(saved.pins);
                     Claimed::New(Box::new(job(expand_one(claim)?, &facts)?))
                 }
             })
@@ -479,6 +480,7 @@ impl CoderStore for Writer {
                 return Ok(None);
             };
             changes.session(&saved.asks);
+            changes.pins(saved.pins);
             Ok(Some(Reservation {
                 id: RunId::kept(r.run),
                 role: Role::Coder,
@@ -519,6 +521,7 @@ impl CoderStore for Writer {
             if let Some((_, saved)) = ended {
                 // A session write marks the workstreams too, the Coder's note on them included.
                 changes.session(&saved.asks);
+                changes.pins(saved.pins);
             }
             Ok(())
         })
@@ -554,6 +557,7 @@ impl CoderStore for Writer {
             let saved = s.interrupt_coder(&flatten(&c)?, now().into())?;
             if let Some(saved) = &saved {
                 changes.session(&saved.asks);
+                changes.pins(saved.pins.iter().cloned());
             }
             Ok(saved.is_some())
         })
@@ -591,6 +595,7 @@ impl CoderStore for Writer {
                 s.settle_coder(&flatten(&c)?, run.as_ref().map(RunId::as_str), now().into())?;
             if let Some(Some(saved)) = &settled {
                 changes.session(&saved.asks);
+                changes.pins(saved.pins.iter().cloned());
             }
             Ok(settled.is_some())
         })

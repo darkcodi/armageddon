@@ -724,19 +724,8 @@ fn table(
                         s.child(ui::focus_ring_over(4., surface, cx))
                     })
                     .cursor_pointer()
-                    .on_key_down(cx.listener({
-                        let pin_id = pin_id.clone();
-                        move |this, e: &gpui::KeyDownEvent, _, cx| {
-                            if e.keystroke.modifiers.modified() || e.is_held {
-                                return;
-                            }
-                            if matches!(e.keystroke.key.as_str(), "enter" | "space") {
-                                sort_by(this, &pin_id, i, c);
-                                cx.stop_propagation();
-                                cx.notify();
-                            }
-                        }
-                    }))
+                    // A click, or Enter or Space with the focus: GPUI clicks a focused element on
+                    // the key's release, so this is the one path for all three.
                     .on_click(cx.listener(move |this, _, _, cx| {
                         sort_by(this, &pin_id, i, c);
                         cx.notify();
@@ -1286,19 +1275,7 @@ fn section(
         .when(ui::ring_shown(&focus, window), |s| {
             s.child(ui::focus_ring_over(4., surface, cx))
         })
-        .on_key_down(cx.listener({
-            let toggle = toggle.clone();
-            move |this, e: &gpui::KeyDownEvent, _, cx| {
-                if e.keystroke.modifiers.modified() || e.is_held {
-                    return;
-                }
-                if matches!(e.keystroke.key.as_str(), "enter" | "space") {
-                    toggle(this);
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-            }
-        }))
+        // A click, or Enter or Space on the release with the focus: one path.
         .on_click(cx.listener(move |this, _, _, cx| {
             toggle(this);
             cx.notify();

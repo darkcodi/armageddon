@@ -780,12 +780,39 @@ fn a_sortable_column_sorts_by_keys(cx: &mut TestAppContext) {
         cx.update(|w, _| crate::ui::ring_shown(&waiting, w)),
         "its ring"
     );
+    // Unsorted, as the pin came: no arrow.
+    let arrow = |cx: &mut VisualTestContext| {
+        let col = format!("pin-{MRS}-0-col-3");
+        ["up", "down"].into_iter().find(|way| {
+            cx.debug_bounds(Box::leak(format!("{col}-{way}").into_boxed_str()))
+                .is_some()
+        })
+    };
     assert_eq!(order(cx), ["Sam", "Pipeline", "Coder"]);
-    cx.simulate_keystrokes("enter");
+    assert_eq!(arrow(cx), None);
+    // Each key does what one click does: A→Z, ↑, then Z→A, ↓.
+    press(cx, "enter");
     assert_eq!(order(cx), ["Coder", "Pipeline", "Sam"]);
-    cx.simulate_keystrokes("space");
+    assert_eq!(arrow(cx), Some("up"));
+    press(cx, "space");
     assert_eq!(order(cx), ["Sam", "Pipeline", "Coder"]);
+    assert_eq!(arrow(cx), Some("down"));
+    press(cx, "enter");
+    assert_eq!(order(cx), ["Coder", "Pipeline", "Sam"]);
     assert!(fake.received().iter().all(|r| r.method != "pins.press"));
+}
+
+/// A key pressed and released with the window's focus where it is, as a person presses it: GPUI
+/// clicks a focused element on the release.
+fn press(cx: &mut VisualTestContext, key: &'static str) {
+    let keystroke = gpui::Keystroke::parse(key).unwrap();
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(gpui::KeyUpEvent { keystroke });
+    cx.run_until_parked();
 }
 
 /// Frame pins-blocks' blocks, each group on a pin of its own: (pin id, its blocks' indices).
@@ -957,12 +984,12 @@ fn a_section_folds_and_opens_by_click_and_by_keys(cx: &mut TestAppContext) {
         .read_with(cx, |v, _| v.handles.get(&ruled).cloned())
         .unwrap();
     cx.update(|w, cx| focus.focus(w, cx));
-    cx.simulate_keystrokes("enter");
+    press(cx, "enter");
     assert!(
         !drawn(cx).iter().any(|w| w == "A Splunk ingest delay"),
         "folded"
     );
-    cx.simulate_keystrokes("space");
+    press(cx, "space");
     assert!(
         drawn(cx).iter().any(|w| w == "A Splunk ingest delay"),
         "open again"

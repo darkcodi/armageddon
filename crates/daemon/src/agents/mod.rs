@@ -171,7 +171,17 @@ impl Agents {
     ) -> Result<Option<Self>, String> {
         let links = registry.links().clone();
         let enable_review = config.review_sessions();
-        let enable_coder = config.coder_sessions();
+        let enable_coder = if config.coder_sessions() {
+            match armageddon_agents::git::version::check(git.git()).await {
+                Ok(_) => true,
+                Err(why) => {
+                    tracing::error!(error = %why, "Local Coder disabled: {why}");
+                    false
+                }
+            }
+        } else {
+            false
+        };
         let enable_fixes = config.fix_reads();
         let publish_moves = config.publish_moves();
         let enable_incidents = config.incident_intake();

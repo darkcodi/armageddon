@@ -44,6 +44,8 @@ use expect::{Answer, Expected};
 pub struct ProbeConfig {
     /// The `claude` to test.
     pub claude: PathBuf,
+    /// The `git` to test against Armageddon's minimum version floor.
+    pub git: PathBuf,
     /// The environment `claude` is cleaned from, as the daemon's runtime gets it. Its
     /// `CLAUDE_CONFIG_DIR` (else `HOME/.claude`) is where transcripts are cleaned from: the
     /// probe never runs with a config folder of its own.
@@ -75,6 +77,7 @@ impl ProbeConfig {
     ) -> Self {
         Self {
             claude,
+            git: PathBuf::from("/usr/bin/git"),
             parent_env,
             run_root,
             run_name: None,
@@ -180,9 +183,21 @@ impl CheckReport {
     }
 }
 
+/// Result of checking the local Git binary against Armageddon's minimum version floor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitReport {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Report {
     pub claude_version: Option<String>,
+    /// Local Git version check; `None` only in older recordings or if stopped before it ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<GitReport>,
     pub model: String,
     pub checks: Vec<CheckReport>,
     pub cleanup: CleanupReport,
@@ -198,6 +213,7 @@ impl Report {
     pub fn passed(&self) -> bool {
         self.stopped.is_none()
             && self.claude_version.is_some()
+            && self.git.as_ref().is_none_or(|g| g.ok)
             && !self.checks.is_empty()
             && self.checks.iter().all(|c| c.verdict.status == Status::Pass)
             && self.cleanup.ok()
@@ -271,8 +287,17 @@ pub async fn run_until(
         v = claude_version(&cfg) => (v, None),
         why = &mut stop => (Err(format!("stopped by {why}")), Some(why)),
     };
+    let (git, stopped) = if stopped.is_some() {
+        (None, stopped)
+    } else {
+        tokio::select! {
+            g = git_check(&cfg.git) => (Some(g), None),
+            why = &mut stop => (None, Some(why)),
+        }
+    };
     let mut report = Report {
         claude_version: version.as_ref().ok().cloned(),
+        git,
         model: cfg.model.clone(),
         checks: Vec::new(),
         cleanup: CleanupReport::default(),
@@ -280,6 +305,15 @@ pub async fn run_until(
         seconds: 0.0,
         stopped,
     };
+    if let Some(why) = &report.stopped {
+        for c in selected {
+            report
+                .checks
+                .push(skipped(c, Verdict::untested(format!("stopped by {why}"))));
+        }
+        report.seconds = started.elapsed().as_secs_f64();
+        return Ok(report);
+    }
     if let Err(e) = version {
         for c in selected {
             report.checks.push(skipped(
@@ -443,6 +477,25 @@ fn scrub_report(c: &CheckReport, paths: &[(String, &str)]) -> CheckReport {
         }
     }
     out
+}
+
+/// Local Git version check, against Armageddon's minimum floor.
+async fn git_check(git: &Path) -> GitReport {
+    match crate::git::version::check(git).await {
+        Ok(v) => GitReport {
+            ok: true,
+            version: Some(v.raw.clone()),
+            message: format!("{v} (needs {}+)", crate::git::version::MIN_VERSION_STR),
+        },
+        Err(err) => GitReport {
+            ok: false,
+            version: match &err {
+                crate::git::version::VersionError::TooOld(v) => Some(v.raw.clone()),
+                _ => None,
+            },
+            message: err.to_string(),
+        },
+    }
 }
 
 /// `claude --version`, in the product's environment.
@@ -1023,6 +1076,7 @@ mod tests {
     fn a_stopped_probe_never_passes() {
         let mut r = Report {
             claude_version: Some("x".into()),
+            git: None,
             model: "haiku".into(),
             checks: vec![CheckReport {
                 name: "tools".into(),

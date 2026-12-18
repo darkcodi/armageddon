@@ -1121,3 +1121,88 @@ async fn a_config_read_that_never_ends_is_cut_at_its_own_bound() {
     );
     assert!(!lab.ran());
 }
+
+#[tokio::test]
+async fn an_old_or_unparseable_git_is_refused_before_checkout_push_or_remote_ref() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let lab = Lab::new().await;
+    let invoked = lab.dir.join("invoked");
+    let wrapper = |name: &str, version_line: &str| {
+        let path = lab.dir.join(name);
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '{version_line}'; exit 0; fi\n\
+             echo called >> {}\nexit 99\n",
+            invoked.display()
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+
+    // 1. Checkout creation refuses an old git before running the checkpoint or making dirs.
+    let old = wrapper("git-old", "git version 2.30.2");
+    let checkpoint_ran = std::sync::Arc::new(AtomicBool::new(false));
+    let seen = checkpoint_ran.clone();
+    let fresh_root = lab.dir.join("fresh-coder");
+    std::fs::create_dir(&fresh_root).unwrap();
+    std::fs::set_permissions(&fresh_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let created = armageddon_agents::git::coder::create(
+        &fresh_root,
+        &old,
+        lab.c.f.source.clone(),
+        lab.c.f.binding(),
+        move |_| {
+            let seen = seen.clone();
+            async move {
+                seen.store(true, Ordering::SeqCst);
+                true
+            }
+        },
+    )
+    .await;
+    assert!(
+        matches!(
+            created,
+            Err(armageddon_agents::git::coder::Error::GitVersion)
+        ),
+        "expected GitVersion"
+    );
+    assert!(!checkpoint_ran.load(Ordering::SeqCst));
+
+    // 2. Push and remote_ref refuse an old git and an unparseable git without invoking them.
+    let bad = wrapper("git-unparseable", "strange-vcs 9.9");
+    for (git_bin, want) in [
+        (
+            old,
+            "Git 2.30.2 is too old for Armageddon's Coder (needs 2.32.0 or newer).",
+        ),
+        (
+            bad,
+            "Couldn't read git's version (strange-vcs 9.9). Armageddon's Coder needs git 2.32.0 or newer.",
+        ),
+    ] {
+        let t = Transport::new(git_bin, lab.env.clone(), Duration::from_secs(10));
+        let pushed = lab
+            .c
+            .receipt
+            .push(&lab.c.f.root, &lab.c.f.source, &lab.payload, &t)
+            .await;
+        assert_eq!(pushed, PushOutcome::NotStarted(want.into()));
+        let read = armageddon_agents::git::coder::push::remote_ref(
+            &lab.c.f.root,
+            &lab.c.f.source,
+            &lab.payload.remote,
+            &lab.payload.branch,
+            &t,
+        )
+        .await;
+        assert_eq!(read, RefOutcome::NoAnswer(want.into()));
+    }
+    assert!(
+        !invoked.exists(),
+        "git subcommands must never run below floor"
+    );
+    assert!(!lab.ran());
+}

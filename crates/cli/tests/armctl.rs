@@ -464,3 +464,71 @@ fn the_socket_and_json_may_come_before_the_command() {
     );
     assert_eq!(String::from_utf8(out.stdout).unwrap().lines().count(), 1);
 }
+
+#[test]
+fn doctor_probe_checks_git_floor_with_wrapper_script() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = |name: &str, body: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let fake_claude = script("claude-none", "exit 1");
+    let old_git = script("git-old", "echo 'git version 2.30.2'");
+    let ok_git = script("git-ok", "echo 'git version 2.39.5 (Apple Git-154)'");
+
+    // Human output with an old git: FAIL git with exact version-floor words.
+    let out = Command::new(env!("CARGO_BIN_EXE_armctl"))
+        .args([
+            "doctor",
+            "--probe",
+            "--only",
+            "tools",
+            "--data-dir",
+            dir.path().to_str().unwrap(),
+            "--claude",
+            fake_claude.to_str().unwrap(),
+            "--git",
+            old_git.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains(
+            "FAIL     git               Git 2.30.2 is too old for Armageddon's Coder (needs 2.32.0 or newer).\n"
+        ),
+        "{text}"
+    );
+
+    // JSON output with an old git and with an Apple Git that meets the floor.
+    for (bin, ok, version) in [
+        (&old_git, false, "2.30.2"),
+        (&ok_git, true, "2.39.5 (Apple Git-154)"),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_armctl"))
+            .args([
+                "doctor",
+                "--probe",
+                "--json",
+                "--only",
+                "tools",
+                "--data-dir",
+                dir.path().to_str().unwrap(),
+                "--claude",
+                fake_claude.to_str().unwrap(),
+                "--git",
+                bin.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "claude failed so overall exits 1");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["git"]["ok"], ok, "{report}");
+        assert_eq!(report["git"]["version"], version, "{report}");
+    }
+}

@@ -62,7 +62,7 @@ pub(super) async fn start(
     let config = Config {
         root: private_root(&data)?,
         claude_tmp: data.join("claude-tmp"),
-        git: GIT.into(),
+        git: transport.git().to_path_buf(),
         mask: armageddon_core::token::mask_all,
         transport,
     };

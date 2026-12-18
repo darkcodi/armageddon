@@ -492,3 +492,44 @@ async fn a_push_whose_checkout_is_gone_is_not_sent_and_runs_nothing() {
     assert_eq!(lab.pushes(), 0);
     h.stop_now().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_git_disables_the_coder_and_refuses_an_approved_push_in_words() {
+    let mut h = Harness::prepare(Options::default());
+    let git = transport(&h, "/usr/bin/git", Duration::from_secs(120));
+    let (id, lab, _new, _fake) = card(&mut h, git).await;
+
+    // Restart with a fake git reporting 2.30.2: the daemon still boots cleanly, the Coder
+    // lane stays disabled, and approving the pending push card refuses with clear words
+    // without running `git push`.
+    let invoked = h.root.path().join("old-git-invoked");
+    let old_git = h.root.path().join("old-git");
+    hook(
+        &old_git,
+        &format!(
+            "if [ \"$1\" = \"--version\" ]; then echo 'git version 2.30.2'; exit 0; fi\n\
+             echo called >> {}\nexit 99",
+            invoked.display()
+        ),
+    );
+    let old = transport(&h, old_git.to_str().unwrap(), WAIT);
+    let _peers = boot(&mut h, old).await;
+    assert!(
+        h.daemon().coder().is_none(),
+        "local Coder lane stays disabled when git is below floor"
+    );
+    approve(&mut h.app().await, &id).await;
+    let state = settled(&h, &id).await;
+    assert_eq!(state["state"], "failed", "{state}");
+    assert!(
+        state
+            .to_string()
+            .contains("Git 2.30.2 is too old for Armageddon's Coder (needs 2.32.0 or newer)."),
+        "{state}"
+    );
+    assert_eq!(local(&h).0.as_deref(), Some("refused"));
+    assert!(!invoked.exists(), "git push never ran");
+    assert_eq!(lab.at(), lab.head);
+    assert_eq!(lab.pushes(), 0);
+    h.stop_now().await;
+}

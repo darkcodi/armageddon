@@ -5,6 +5,7 @@
 pub mod coder;
 pub mod mirror;
 pub mod review;
+pub mod version;
 
 use std::fs::OpenOptions;
 use std::io::{self, Read};

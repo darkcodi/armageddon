@@ -31,6 +31,9 @@ pub struct Args {
     /// The `claude` to test; by default the one on the PATH.
     #[arg(long, value_name = "PATH")]
     claude: Option<PathBuf>,
+    /// The `git` to test against Armageddon's minimum version; by default `/usr/bin/git`.
+    #[arg(long, value_name = "PATH")]
+    git: Option<PathBuf>,
     /// The model the checks use.
     #[arg(long, default_value = "haiku")]
     model: String,
@@ -109,6 +112,9 @@ pub fn run(args: Args) -> ExitCode {
             "probe-stub".into(),
         ],
     );
+    if let Some(git) = &args.git {
+        cfg.git = git.clone();
+    }
     cfg.model = args.model.clone();
     cfg.only = only(&args.only);
     cfg.budget_usd = args.budget;
@@ -344,6 +350,17 @@ fn plan(width: Option<usize>) -> String {
         }
         Some(_) => column(&mut out, "", 0, &INTRO.replace('\n', " "), "", width),
     }
+    column(
+        &mut out,
+        "  git",
+        PLAN_AT,
+        &format!(
+            "/usr/bin/git is {} or newer (for the Coder and push)",
+            armageddon_agents::git::version::MIN_VERSION_STR
+        ),
+        "",
+        width,
+    );
     for (name, proves) in probe::check_names().iter().zip(probe::check_proves()) {
         column(&mut out, &format!("  {name}"), PLAN_AT, proves, "", width);
     }
@@ -362,6 +379,11 @@ pub fn lines(r: &Report, width: Option<usize>) -> String {
         r.claude_version.as_deref().unwrap_or("claude didn't run"),
         r.model
     );
+    if let Some(git) = &r.git {
+        let status = if git.ok { "pass" } else { "FAIL" };
+        let lead = format!("{status:<9}git");
+        column(&mut out, &lead, TEXT_AT, &git.message, "", width);
+    }
     for c in &r.checks {
         let status = match c.verdict.status {
             Status::Pass => "pass",
@@ -457,6 +479,7 @@ mod tests {
     fn report(statuses: &[Status], cleanup_ok: bool) -> Report {
         Report {
             claude_version: Some("2.1.348 (Claude Code)".into()),
+            git: None,
             model: "haiku".into(),
             checks: statuses
                 .iter()
@@ -605,6 +628,7 @@ mod tests {
             .collect();
         Report {
             claude_version: Some("2.1.348 (Claude Code)".into()),
+            git: None,
             model: "haiku".into(),
             cost_usd: checks.iter().map(|c| c.cost_usd).fold(0.0, |a, c| a + c),
             checks,
@@ -809,6 +833,12 @@ mod tests {
     #[test]
     fn the_plan_wraps_in_a_terminal_and_is_one_line_a_check_in_a_pipe() {
         let piped = plan(None);
+        assert!(
+            piped.contains(
+                "  git               /usr/bin/git is 2.32.0 or newer (for the Coder and push)\n"
+            ),
+            "{piped}"
+        );
         for (name, proves) in probe::check_names().iter().zip(probe::check_proves()) {
             assert!(piped.contains(&format!("  {name:<18}{proves}\n")), "{name}");
         }
@@ -817,5 +847,42 @@ mod tests {
             assert!(l.chars().count() <= 80, "{l:?}");
         }
         assert!(at_80.lines().count() > piped.lines().count());
+    }
+
+    #[test]
+    fn git_floor_report_formats_and_gates_exit_code() {
+        let a = parse(&["--probe", "--git", "/opt/bin/git"]).unwrap();
+        assert_eq!(a.git, Some(PathBuf::from("/opt/bin/git")));
+
+        let mut r = report(&[Status::Pass], true);
+        r.git = Some(probe::GitReport {
+            ok: true,
+            version: Some("2.39.5 (Apple Git-154)".into()),
+            message: "2.39.5 (Apple Git-154) (needs 2.32.0+)".into(),
+        });
+        assert_eq!(exit_code(&r), ExitCode::SUCCESS);
+        let piped = lines(&r, None);
+        assert!(
+            piped.contains("pass     git               2.39.5 (Apple Git-154) (needs 2.32.0+)\n"),
+            "{piped}"
+        );
+
+        r.git = Some(probe::GitReport {
+            ok: false,
+            version: Some("2.30.2".into()),
+            message: "Git 2.30.2 is too old for Armageddon's Coder (needs 2.32.0 or newer).".into(),
+        });
+        assert_eq!(exit_code(&r), ExitCode::FAILURE);
+        let piped = lines(&r, None);
+        assert!(
+            piped.contains(
+                "FAIL     git               Git 2.30.2 is too old for Armageddon's Coder (needs 2.32.0 or newer).\n"
+            ),
+            "{piped}"
+        );
+        let wrapped = lines(&r, Some(80));
+        for l in wrapped.lines() {
+            assert!(l.chars().count() <= 80, "{l:?}");
+        }
     }
 }

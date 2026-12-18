@@ -68,6 +68,10 @@ pub enum Error {
     Signature,
     #[error("This fix changes a file Git LFS keeps, which can't be pushed from here.")]
     Lfs,
+    #[error(
+        "Git is too old or couldn't report its version (Armageddon's Coder needs git 2.32.0 or newer)."
+    )]
+    GitVersion,
 }
 
 impl From<review::Error> for Error {
@@ -214,6 +218,12 @@ where
     Fut: Future<Output = bool> + Send,
 {
     let binding_id = source.identity(binding)?;
+    if !git.is_absolute() {
+        return Err(Error::Directory);
+    }
+    super::version::check(git)
+        .await
+        .map_err(|_| Error::GitVersion)?;
     let branch = binding.branch.clone();
     let root = root.to_owned();
     let git = git.to_owned();

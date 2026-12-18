@@ -99,6 +99,11 @@ impl Transport {
         Self { git, env, deadline }
     }
 
+    /// The Git executable this transport runs.
+    pub fn git(&self) -> &Path {
+        &self.git
+    }
+
     /// The same, for a git that only reads config: it may take `deadline` at most.
     pub(in crate::git) fn within(&self, deadline: Duration) -> Self {
         Self {
@@ -175,6 +180,9 @@ impl Receipt {
     ) -> PushOutcome {
         if !transport.git.is_absolute() {
             return PushOutcome::NotStarted(words("git isn't named by its full path"));
+        }
+        if let Err(err) = crate::git::version::check(&transport.git).await {
+            return PushOutcome::NotStarted(words(&err.to_string()));
         }
         let (receipt, at, base) = (self.clone(), root.to_owned(), payload.base.clone());
         let (parked, dir) =
@@ -538,6 +546,9 @@ pub async fn remote_ref(
 ) -> RefOutcome {
     if !transport.git.is_absolute() {
         return RefOutcome::NoAnswer(words("git isn't named by its full path"));
+    }
+    if let Err(err) = crate::git::version::check(&transport.git).await {
+        return RefOutcome::NoAnswer(words(&err.to_string()));
     }
     let at = root.to_owned();
     let dir = match tokio::task::spawn_blocking(move || reader(&at)).await {

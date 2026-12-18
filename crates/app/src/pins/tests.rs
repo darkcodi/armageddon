@@ -1301,3 +1301,76 @@ fn the_pins_menu_works_by_keys(cx: &mut TestAppContext) {
         fake.received().iter().any(|r| r.method == "pins.unpin")
     });
 }
+
+/// QA d40e5041/01: a pin by You has no agent to finish. A daemon that refuses its tick as
+/// unavailable is quoted, never "Its agent has finished", and the pin keeps taking presses.
+#[gpui::test]
+fn your_own_pin_never_reads_as_its_agent_gone(cx: &mut TestAppContext) {
+    let (rig, cx) = live(cx);
+    rig.fake.answer_with(
+        "pins.press",
+        Response::error(
+            0,
+            ApiError::new(
+                ApiErrorCode::Unavailable,
+                "This pin has no agent to answer.",
+            ),
+        ),
+    );
+    let tick = |cx: &mut VisualTestContext| {
+        let b = cx
+            .debug_bounds("pin-pin_01JFQ000000000000000TODAY1-0-tick-dana")
+            .unwrap();
+        cx.simulate_click(
+            gpui::point(b.left() + px(8.), b.center().y),
+            Default::default(),
+        );
+    };
+    tick(cx);
+    wait(cx, "the words", |cx| {
+        drawn(cx)
+            .iter()
+            .any(|w| w == "This pin has no agent to answer.")
+    });
+    assert!(!drawn(cx).iter().any(|w| w == AGENT_GONE));
+    tick(cx);
+    wait(cx, "a second press", |_| presses(&rig).len() == 2);
+    assert_eq!(presses(&rig)[1]["pin"], TODAY);
+}
+
+/// A press the daemon finds invalid says the daemon's words, and the pin stays pressable.
+#[gpui::test]
+fn a_refused_choice_says_why_and_stays_pressable(cx: &mut TestAppContext) {
+    let (rig, cx) = live(cx);
+    rig.fake.answer_with(
+        "pins.press",
+        Response::error(
+            0,
+            ApiError::new(ApiErrorCode::InvalidParams, "This pin takes no answers."),
+        ),
+    );
+    click(cx, &format!("pin-{BILLING}-0-choice-0"));
+    wait(cx, "the words", |cx| {
+        drawn(cx).iter().any(|w| w == "This pin takes no answers.")
+    });
+    assert!(!drawn(cx).iter().any(|w| w == AGENT_GONE));
+    click(cx, &format!("pin-{BILLING}-1-choice-0"));
+    wait(cx, "a second press", |_| presses(&rig).len() == 2);
+}
+
+/// An unpin refused on a pin no agent owns says the daemon's words, never that its agent ended.
+#[gpui::test]
+fn an_unpin_refused_on_your_pin_says_why(cx: &mut TestAppContext) {
+    let (rig, cx) = live(cx);
+    rig.fake.answer_with(
+        "pins.unpin",
+        Response::error(0, ApiError::new(ApiErrorCode::Unavailable, "Not now.")),
+    );
+    click(cx, &format!("pin-{TODAY}-more"));
+    click(cx, &format!("pin-{TODAY}-unpin"));
+    wait(cx, "the words", |cx| {
+        drawn(cx).iter().any(|w| w == "Not now.")
+    });
+    assert!(!drawn(cx).iter().any(|w| w == AGENT_GONE));
+    assert_eq!(rig.requests("pins.unpin").len(), 1);
+}

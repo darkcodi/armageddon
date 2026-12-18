@@ -1,6 +1,7 @@
 //! The Pins page (G P) against the fake daemon: its `pins` snapshot, the frame's six pins.
 //! `--blocks` pins each block of `objects/pin-blocks.json` on its own; `--empty` has no pins;
-//! `--unserved` refuses the topic as today's daemon does.
+//! `--unserved` refuses the topic as today's daemon does; `--refuse` refuses every press as
+//! invalid, in the daemon's words for a pin that takes none.
 #![allow(clippy::unwrap_used)]
 use armageddon::{
     api::{
@@ -95,6 +96,15 @@ fn main() {
             Some(golden)
         }
     };
+    if arg.as_deref() == Some("--refuse") {
+        fake.answer_with(
+            "pins.press",
+            Response::error(
+                0,
+                ApiError::new(ApiErrorCode::InvalidParams, "This pin takes no answers."),
+            ),
+        );
+    }
     fake.handle("subscribe", move |r| {
         if r.params["topic"] != "pins" {
             return None;

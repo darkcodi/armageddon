@@ -139,6 +139,7 @@ impl Pins {
         };
         let answer = store.update(cx, |s, _| s.call(&params));
         let (pin_id, version) = (pin.id.clone(), pin.version);
+        let by_agent = matches!(pin.by, PinBy::Agent { .. });
         let input = matches!(params.press, Press::Input { .. });
         cx.spawn(async move |this, cx| {
             let result = answer.await;
@@ -157,13 +158,13 @@ impl Pins {
                         }
                     }
                     Err(e) => {
-                        let (words, gone) = refused(&e);
+                        let (words, gone) = refused(&e, by_agent);
                         if gone {
                             local.stopped = Some(version);
                         }
                         local.said = Some(data::Said {
                             block: Some(block),
-                            words: words.to_owned(),
+                            words,
                             at: gone.then_some(version),
                         });
                     }
@@ -186,12 +187,13 @@ impl Pins {
         };
         let answer = store.update(cx, |s, _| s.call(&params));
         let id = pin.id.clone();
+        let by_agent = matches!(pin.by, PinBy::Agent { .. });
         cx.spawn(async move |this, cx| {
             if let Err(e) = answer.await {
                 let _ = this.update(cx, |this, cx| {
                     this.local.entry(id).or_default().said = Some(data::Said {
                         block: None,
-                        words: refused(&e).0.to_owned(),
+                        words: refused(&e, by_agent).0,
                         at: None,
                     });
                     cx.notify();
@@ -463,11 +465,24 @@ pub(crate) fn showable(pin: &Pin) -> bool {
     known.check().is_ok()
 }
 
-/// What a refused press or unpin says, and whether it found the pin's agent finished.
-fn refused(e: &CallError) -> (&'static str, bool) {
+/// What a refused press or unpin says, and whether it found the pin's agent finished: only an
+/// agent's pin has one to finish. What the daemon refuses as invalid, or as unavailable on a pin
+/// no agent owns ("This pin takes no answers."), it says in its own words, and the pin stays
+/// pressable.
+fn refused(e: &CallError, by_agent: bool) -> (String, bool) {
     match e {
-        CallError::Api(e) if e.code == ApiErrorCode::Unavailable => (AGENT_GONE, true),
-        e => (crate::api::words::call_error(e), false),
+        CallError::Api(e) if e.code == ApiErrorCode::Unavailable && by_agent => {
+            (AGENT_GONE.to_owned(), true)
+        }
+        CallError::Api(e)
+            if matches!(
+                e.code,
+                ApiErrorCode::InvalidParams | ApiErrorCode::Unavailable
+            ) && !e.message.trim().is_empty() =>
+        {
+            (visible(&e.message), false)
+        }
+        e => (crate::api::words::call_error(e).to_owned(), false),
     }
 }
 

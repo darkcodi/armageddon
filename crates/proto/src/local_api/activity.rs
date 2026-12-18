@@ -61,9 +61,9 @@ pub enum Happened {
         #[serde(default, skip_serializing_if = "is_default")]
         unwatched: bool,
     },
-    /// A rule hid proposals, or brought back those it hid: "Rule applied: 2 findings hidden".
-    /// One per re-evaluation, and one per agent run for what it hid as it arrived
-    /// ([`rules`](super::rules)). Under the Rules filter.
+    /// A rule hid proposals, held sends for you, or brought back those it hid: "Rule applied:
+    /// 2 findings hidden". One per re-evaluation, and one per agent run for what it hid as it
+    /// arrived ([`rules`](super::rules)). Under the Rules filter.
     Rule {
         rule: RuleTitle,
         #[serde(default, skip_serializing_if = "is_default")]
@@ -71,6 +71,9 @@ pub enum Happened {
         /// Brought back when the rule was turned off, removed or undone.
         #[serde(default, skip_serializing_if = "is_default")]
         shown: u32,
+        /// Countdowns an `ask` rule sent back to wait for you.
+        #[serde(default, skip_serializing_if = "is_default")]
+        held: u32,
     },
 }
 

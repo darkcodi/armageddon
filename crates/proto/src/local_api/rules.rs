@@ -28,12 +28,15 @@
 //!    (`proposals.restore`) brings it back, as restore says. An enabled `never` rule, and an
 //!    `ask` rule's cap, are checked again at dispatch: a matching send ends `not_sent`, or, under
 //!    `ask`, goes back to waiting for you. A countdown already running for something a new
-//!    `never` or `ask` rule covers is cancelled with that rule as its reason, never sent.
+//!    `never` or `ask` rule covers is cancelled, never sent: under `ask` it goes back to waiting
+//!    for you, counted in its item's `held`; under `never` it ends `hidden` by that rule, so its
+//!    state carries the reason, counted in `hidden`.
 //! 2. **Re-evaluation runs both ways.** Turning a `hide` or `never` rule on hides the still-current
 //!    pending proposals it matches, as `hidden` by that rule. Turning it off, removing it or
 //!    undoing it brings back those it hid that are still current, as restore would. Each is one
-//!    version, and one [`Happened::Rule`](super::activity::Happened::Rule) with its count. The
-//!    proposals one agent run hides as they arrive make one item with their count too.
+//!    version, and one [`Happened::Rule`](super::activity::Happened::Rule) with its counts:
+//!    `hidden`, `held` and `shown`. The proposals one agent run hides as they arrive make one
+//!    item with their count too.
 //! 3. **A suggested rule adds exactly itself.** Accepting a `rule.add` card records exactly its
 //!    [`NewRule`], enabled, with origin [`RuleOrigin::Learned`], and nothing else. A card whose
 //!    rule no longer checks (a category that can't be hidden, a rule list already full) can't

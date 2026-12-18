@@ -243,15 +243,21 @@ pub(super) fn line(row: &ActivityItem, now: jiff::Timestamp) -> Line {
             rule,
             hidden,
             shown,
+            held,
         } => Line {
             icon: "eye-off",
             title: "Rule applied".into(),
             meta: visible(&rule.name),
-            state: match (hidden, shown) {
-                (0, n) => format!("{n} shown again"),
-                (n, 0) => format!("{n} hidden"),
-                (n, m) => format!("{n} hidden · {m} shown again"),
-            },
+            state: [
+                (hidden, "hidden"),
+                (held, "held for you"),
+                (shown, "shown again"),
+            ]
+            .into_iter()
+            .filter(|(n, _)| **n > 0)
+            .map(|(n, what)| format!("{n} {what}"))
+            .collect::<Vec<_>>()
+            .join(" · "),
         },
     }
 }

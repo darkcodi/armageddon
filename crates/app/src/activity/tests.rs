@@ -1016,3 +1016,32 @@ fn the_filter_menu_takes_arrows_and_escape_returns_to_its_button(cx: &mut TestAp
     cx.simulate_keystrokes("escape");
     assert!(cx.update(|w, cx| r.view.read(cx).focus.is_focused(w)));
 }
+
+/// A rule's item says each count it has, in order: hidden, held for you, shown again.
+#[test]
+fn a_rules_item_says_what_it_held_for_you() {
+    let words = |counts: serde_json::Value| {
+        let mut item = json!(page().items[3]);
+        let mut rule = json!({"type": "rule",
+            "rule": {"id": "rule_01JFR000000000000000OPSASK", "name": "Ask before moving OPS tickets"}});
+        rule.as_object_mut()
+            .unwrap()
+            .extend(counts.as_object().unwrap().clone());
+        item["item"] = rule;
+        let line = words::line(
+            &serde_json::from_value(item).unwrap(),
+            "2026-12-15T11:40:00Z".parse().unwrap(),
+        );
+        (line.title, line.state)
+    };
+    assert_eq!(
+        words(json!({"held": 1})),
+        ("Rule applied".to_owned(), "1 held for you".to_owned())
+    );
+    assert_eq!(
+        words(json!({"hidden": 2, "held": 1, "shown": 3})).1,
+        "2 hidden · 1 held for you · 3 shown again"
+    );
+    assert_eq!(words(json!({"hidden": 2})).1, "2 hidden");
+    assert_eq!(words(json!({"shown": 3})).1, "3 shown again");
+}

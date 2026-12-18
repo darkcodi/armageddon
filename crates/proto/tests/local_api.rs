@@ -4367,6 +4367,8 @@ fn the_rules_frame_is_one_story_across_its_fixtures() {
     );
     let mut want = next(was, &on);
     want.enabled = true;
+    // Turned on, it held the countdown already running (activity's item with `held`: 1).
+    want.applied = 1;
     assert_eq!(on, want);
 
     // Removed, and its undo restores the version before.
@@ -4458,7 +4460,7 @@ fn the_rules_frame_is_one_story_across_its_fixtures() {
 fn a_suggested_rule_is_one_a_person_could_add() {
     use armageddon_proto::local_api::activity::{ActivityItem, Happened};
     use armageddon_proto::local_api::proposals::{Proposal, Suggestion, What};
-    use armageddon_proto::local_api::rules::{AddRule, FindingCategory, RuleBook, RulePart};
+    use armageddon_proto::local_api::rules::{AddRule, FindingCategory, Rule, RuleBook, RulePart};
 
     let previews: Vec<Proposal> = of(read(&fixtures().join("objects/previews.json")));
     let cards: Vec<_> = previews
@@ -4497,18 +4499,36 @@ fn a_suggested_rule_is_one_a_person_could_add() {
         .map(|p| of(p["data"].clone()))
         .filter(|i: &ActivityItem| matches!(i.item, Happened::Rule { .. }))
         .collect();
-    assert_eq!(applied.len(), 1);
-    let Happened::Rule {
-        rule,
-        hidden,
-        shown,
-    } = &applied[0].item
-    else {
-        panic!("{:?}", applied[0])
+    // A hide rule's re-evaluation, then the ask rule's when rules.set_enabled turned it on:
+    // the countdown it covered went back to waiting for you.
+    let counts: Vec<(&str, u32, u32, u32)> = applied
+        .iter()
+        .map(|i| {
+            let Happened::Rule {
+                rule,
+                hidden,
+                shown,
+                held,
+            } = &i.item
+            else {
+                panic!("{i:?}")
+            };
+            let listed = book.rules.iter().find(|r| r.id == rule.id).unwrap();
+            assert_eq!(rule.name, listed.name);
+            let part = match listed.does {
+                RulePart::Hide { .. } => "hide",
+                RulePart::Ask { .. } => "ask",
+                _ => "other",
+            };
+            (part, *hidden, *held, *shown)
+        })
+        .collect();
+    assert_eq!(counts, [("hide", 2, 0, 0), ("ask", 0, 1, 0)]);
+    let Happened::Rule { rule, .. } = &applied[1].item else {
+        panic!("{:?}", applied[1])
     };
-    let listed = book.rules.iter().find(|r| r.id == rule.id).unwrap();
-    assert_eq!((&rule.name, *hidden, *shown), (&listed.name, 2, 0));
-    assert!(listed.does.hides());
+    let on: Rule = of(result_of("rules.set_enabled"));
+    assert_eq!((&on.id, on.updated_at), (&rule.id, applied[1].at));
 }
 
 // M9: the board's lines.

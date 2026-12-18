@@ -59,7 +59,7 @@ pub use agents::review::{ReviewEvidence, ReviewId, ReviewRead, ReviewStep};
 pub use agents::{
     AgentsError, AskChanges, AskSaved, AssistantFinish, AssistantFinished, AssistantInput,
     AssistantOutcome, AssistantPending, AssistantPreview, AssistantSubmit, CoderClaim,
-    CoderClaimed, CoderConsent, CoderDraft, CoderEditor, CoderFacts, CoderKept, CoderKey,
+    CoderClaimed, CoderConsent, CoderDraft, CoderEditor, CoderFacts, CoderFix, CoderKept, CoderKey,
     CoderMade, CoderObserved, CoderOutcome, CoderPhase, CoderProposed, CoderRead, CoderSnapshot,
     FETCH_AGAIN, Fetched, IntakeEvent, Interrupted, LedgerCharge, LedgerEntry, LedgerReservation,
     MAX_ASK_KEY_BYTES, MAX_ENTRIES, MAX_FETCHED, MAX_FETCHED_BYTES, MAX_HOST_BYTES,

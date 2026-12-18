@@ -107,12 +107,7 @@ fn observed(db: &std::path::Path) -> (Store, Key) {
             directory: "/private/local/api.git".to_owned().try_into().unwrap(),
         },
     };
-    let coder = s
-        .apply_coder_project(&op, Some([7; 32]), ago(40))
-        .unwrap()
-        .projects[0]
-        .id
-        .clone();
+    s.apply_coder_project(&op, Some([7; 32]), ago(40)).unwrap();
     let mut settings = s.agent_settings().unwrap();
     for r in &mut settings.roles {
         if r.role == AgentRole::Coder {
@@ -123,10 +118,22 @@ fn observed(db: &std::path::Path) -> (Store, Key) {
         .unwrap();
     let create: CreateWorkstream =
         serde_json::from_value(json!({"key": "ws-key", "title": "Fix !120"})).unwrap();
-    let workstream = s.create_workstream(&create, ago(30)).unwrap().0.id;
-    let event: Event = serde_json::from_value(json!({"id":PIPELINE,"subject":PIPELINE,
+    s.create_workstream(&create, ago(30)).unwrap();
+    let key = failure(&mut s, db, 0);
+    (s, key)
+}
+
+/// Failure `n` observed: MR !12n's pipeline #552n failed, read and recorded as M8d will.
+fn failure(s: &mut Store, db: &std::path::Path, n: u32) -> Key {
+    let (pipeline, mr) = (
+        format!("gitlab:pipeline:pay/api#552{n}"),
+        format!("gitlab:mr:pay/api!12{n}"),
+    );
+    let coder: String = one(db, "SELECT id FROM coder_projects");
+    let workstream: String = one(db, "SELECT id FROM workstreams");
+    let event: Event = serde_json::from_value(json!({"id":pipeline,"subject":pipeline,
         "kind":"pipeline.failed","scope":"project:pay/api",
-        "occurred_at":armageddon_proto::Timestamp::from(ago(5)),"refs":[MR],
+        "occurred_at":armageddon_proto::Timestamp::from(ago(5)),"refs":[mr],
         "location":{"ref":PROJECT,"label":"pay/api"},
         "fields":{"status":"failed","failed_jobs":["test_proration"]}}))
     .unwrap();
@@ -136,17 +143,17 @@ fn observed(db: &std::path::Path) -> (Store, Key) {
     assert!(r.rejected.is_empty());
     let generation: i64 = one(db, "SELECT max(change_seq) FROM events");
     let change_read = read(
-        &mut s,
+        s,
         ago(3),
-        MR,
+        &mr,
         json!({"state":"opened","author":"zzz","source_branch":SOURCE,"target_branch":"main",
             "head_sha":HEAD,"pipeline_status":"failed","failed_jobs":["test_proration"],
             "approvals":0,"approvals_required":2}),
     );
     let pipeline_read = read(
-        &mut s,
+        s,
         ago(2),
-        PIPELINE,
+        &pipeline,
         json!({"status":"failed","ref":SOURCE,"sha":HEAD,"failed_jobs":["test_proration"],
             "duration_seconds":412}),
     );
@@ -156,10 +163,10 @@ fn observed(db: &std::path::Path) -> (Store, Key) {
         generation,
         bridge: gitlab(),
         registration,
-        coder,
-        workstream,
-        change: MR.parse().unwrap(),
-        pipeline: PIPELINE.parse().unwrap(),
+        coder: coder.try_into().unwrap(),
+        workstream: workstream.parse().unwrap(),
+        change: mr.parse().unwrap(),
+        pipeline: pipeline.parse().unwrap(),
         head: HEAD.parse().unwrap(),
         failed: "test_proration".into(),
         observed_at: ago(1).into(),
@@ -167,14 +174,13 @@ fn observed(db: &std::path::Path) -> (Store, Key) {
         pipeline_read: pipeline_read.parse().unwrap(),
     })
     .unwrap();
-    let key = Key {
+    Key {
         bridge: gitlab(),
         registration,
-        pipeline: PIPELINE.parse().unwrap(),
-        change: MR.parse().unwrap(),
+        pipeline: pipeline.parse().unwrap(),
+        change: mr.parse().unwrap(),
         generation,
-    };
-    (s, key)
+    }
 }
 
 struct World {
@@ -285,12 +291,11 @@ impl Admit for Closed {
 }
 
 async fn claim(w: &World) -> armageddon_agents::host::coder::Job {
-    match w
-        .writer
-        .claim(w.key.clone(), Native::random())
-        .await
-        .unwrap()
-    {
+    claim_of(w, w.key.clone()).await
+}
+
+async fn claim_of(w: &World, key: Key) -> armageddon_agents::host::coder::Job {
+    match w.writer.claim(key, Native::random()).await.unwrap() {
         Claimed::New(job) => *job,
         _ => panic!("a new claim"),
     }
@@ -373,6 +378,11 @@ fn owner(session: &str) -> Value {
         "generation":generation})
 }
 
+/// The run a job's editor is charged on: one per job.
+fn run_of(c: &armageddon_agents::host::coder::Claim) -> String {
+    format!("run-{}", c.native.as_str())
+}
+
 /// Through the writer, the phases up to `step`: 1 Creating, 2 Prepared, 3 Started on run-1.
 async fn advance(w: &World, c: &armageddon_agents::host::coder::Claim, step: usize) {
     let session = c.session().as_str().to_owned();
@@ -398,11 +408,11 @@ async fn advance(w: &World, c: &armageddon_agents::host::coder::Claim, step: usi
         );
     }
     if step >= 3 {
-        let native = c.native.as_str().to_owned();
+        let (native, run) = (c.native.as_str().to_owned(), run_of(c));
         w.store
             .call(move |s| {
                 Ok(s.ledger_reserve(&LedgerReservation {
-                    run: "run-1".into(),
+                    run,
                     role: AgentRole::Coder,
                     most: None,
                     at: jiff::Timestamp::now().into(),
@@ -412,7 +422,7 @@ async fn advance(w: &World, c: &armageddon_agents::host::coder::Claim, step: usi
             .await
             .unwrap()
             .unwrap();
-        let run = RunId::kept("run-1".to_owned());
+        let run = RunId::kept(run_of(c));
         assert!(w.writer.begin(c.clone(), run).await.unwrap().is_some());
     }
 }
@@ -428,14 +438,14 @@ async fn a_restart_recovers_each_phase_a_crash_left_from_the_rows() {
         let session = c.session().as_str().to_owned();
         advance(&w, &c, step.min(3)).await;
         if step == 4 {
-            let (k, sid) = (super::key(&c.key), session.clone());
+            let (k, sid, run) = (super::key(&c.key), session.clone(), run_of(&c));
             w.store
                 .call(move |s| {
                     let claim = s.coder_existing(&k).unwrap().unwrap();
                     assert_eq!(claim.session.as_str(), sid);
                     Ok(s.finish_coder(
                         &claim,
-                        Some("run-1"),
+                        Some(run.as_str()),
                         jiff::Timestamp::now().into(),
                         |_, _| (CoderOutcome::UncertainExit, None),
                     ))
@@ -499,13 +509,13 @@ async fn a_snapshot_of_another_session_fails_recovery_closed() {
     w.executor.shutdown().await;
 }
 
-/// Charge run-1 and finish the job Unverified with `result`, as the writer's finish would.
+/// Charge the job's run and finish it Unverified with `result`, as the writer's finish would.
 async fn unverified(w: &World, c: &armageddon_agents::host::coder::Claim, result: String) {
-    let k = super::key(&c.key);
+    let (k, run) = (super::key(&c.key), run_of(c));
     w.store
         .call(move |s| {
             s.ledger_charge(
-                "run-1",
+                &run,
                 &LedgerCharge {
                     usd: 10_000,
                     at: jiff::Timestamp::now().into(),
@@ -518,7 +528,7 @@ async fn unverified(w: &World, c: &armageddon_agents::host::coder::Claim, result
             let claim = s.coder_existing(&k).unwrap().unwrap();
             Ok(s.finish_coder(
                 &claim,
-                Some("run-1"),
+                Some(run.as_str()),
                 jiff::Timestamp::now().into(),
                 |_, _| (CoderOutcome::Unverified, Some(result)),
             ))
@@ -644,5 +654,136 @@ async fn a_withheld_fix_is_never_proposed() {
     assert_eq!(gone, Proposed::Gone);
     assert_eq!(w.sql::<i64>("SELECT count(*) FROM pushes"), 0);
     assert!(!w.writer.kept(None, 8).await.unwrap()[0].drafted);
+    w.executor.shutdown().await;
+}
+
+/// A draft must be exactly the recorded fix's push. One that differs in any field is refused
+/// for good, in words, and leaves no card.
+#[tokio::test]
+async fn a_draft_that_differs_from_its_fix_in_any_field_is_refused_for_good() {
+    use armageddon_proto::local_action::GitPush;
+    type Case = (&'static str, fn(&mut GitPush));
+    let cases: [Case; 7] = [
+        ("new", |p| p.new = "d".repeat(40).parse().unwrap()),
+        ("base", |p| p.base = "d".repeat(40).parse().unwrap()),
+        ("remote", |p| {
+            p.remote = "ssh://git@gitlab.example/pay/web.git".parse().unwrap();
+        }),
+        ("branch", |p| p.branch = "fix/other".parse().unwrap()),
+        ("author", |p| p.author.name = "Bo".into()),
+        ("committer", |p| p.committer.email = "bo@example.dev".into()),
+        ("message", |p| p.message = "Another fix\n".into()),
+    ];
+    for (name, change) in cases {
+        let w = world();
+        let c = claim(&w).await.claim;
+        advance(&w, &c, 3).await;
+        unverified(
+            &w,
+            &c,
+            json!({"assessment": "edits", "fix": ready()}).to_string(),
+        )
+        .await;
+        let session = c.session().as_str().to_owned();
+        let mut d = draft(&session);
+        change(&mut d.payload);
+        let words = "The push isn't the fix this job made.".to_owned();
+        let refused = w.writer.propose_push(c.clone(), d).await.unwrap();
+        assert_eq!(refused, Proposed::Refused(words.clone()), "{name}");
+        // Final: the fix's own push later gets the same answer.
+        let again = w.writer.propose_push(c, draft(&session)).await.unwrap();
+        assert_eq!(again, Proposed::Refused(words.clone()), "{name}");
+        assert_eq!(
+            w.sql::<String>("SELECT draft_refused FROM coder_jobs"),
+            words,
+            "{name}"
+        );
+        assert_eq!(w.sql::<i64>("SELECT count(*) FROM pushes"), 0, "{name}");
+        w.executor.shutdown().await;
+    }
+}
+
+/// A record that no longer reads back holds up only its own job. A snapshot that doesn't
+/// read back leaves that job out of every page; a fix that doesn't reads as none. The good
+/// job beside them is kept, drafted and retired, and recovery passes.
+#[tokio::test]
+async fn an_unreadable_record_holds_up_only_its_own_job() {
+    let w = world();
+    let db = w.dir.path().join("private.db");
+    let mut keys = Vec::new();
+    for n in [1, 2] {
+        let db = db.clone();
+        keys.push(w.store.call(move |s| Ok(failure(s, &db, n))).await.unwrap());
+    }
+    // Claimed in this order, a millisecond apart, so their sessions page in this order.
+    let mut jobs = Vec::new();
+    for key in [keys[0].clone(), w.key.clone(), keys[1].clone()] {
+        jobs.push(claim_of(&w, key).await.claim);
+        tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+    }
+    let [unread, good, fixless] = &jobs[..] else {
+        panic!("three jobs")
+    };
+    let k = super::key(&unread.key);
+    w.store
+        .call(move |s| {
+            let claim = s.coder_existing(&k).unwrap().unwrap();
+            Ok(s.coder_checkpoint(
+                &claim,
+                armageddon_core::store::CoderSnapshot::Creating(br#"{"shape":2}"#.to_vec()),
+                jiff::Timestamp::now().into(),
+            ))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    for c in [good, fixless] {
+        advance(&w, c, 3).await;
+    }
+    unverified(
+        &w,
+        good,
+        json!({"assessment": "edits", "fix": ready()}).to_string(),
+    )
+    .await;
+    let later = json!({"assessment": "edits", "fix": {"ready": {"commit": {"identity": 2}}}});
+    unverified(&w, fixless, later.to_string()).await;
+
+    // One job a page: a page whose only row is left out never ends the sweep early.
+    let (mut seen, mut after) = (Vec::new(), None);
+    loop {
+        let page = w.writer.kept(after.clone(), 1).await.unwrap();
+        let Some(k) = page.last() else { break };
+        after = Some(k.claim.session().clone());
+        seen.push(k.claim.session().clone());
+    }
+    assert_eq!(seen, [good.session().clone(), fixless.session().clone()]);
+    let kept = w.writer.kept(None, 8).await.unwrap();
+    assert!(matches!(kept[0].fix.as_deref(), Some(Fix::Ready(_))));
+    assert!(kept[1].fix.is_none());
+
+    let session = good.session().as_str().to_owned();
+    let card = w.writer.propose_push(good.clone(), draft(&session)).await;
+    assert!(matches!(card, Ok(Proposed::Card(_))), "{card:?}");
+    let host = w.host();
+    host.recover().await.unwrap();
+    let phase = |c: &armageddon_agents::host::coder::Claim| {
+        w.sql::<String>(&format!(
+            "SELECT phase FROM coder_jobs WHERE session_id='{}'",
+            c.session().as_str()
+        ))
+    };
+    // The fixless job had nothing to wait for: retired. The good one waits on its card.
+    assert!(matches!(phase(fixless).as_str(), "cleanup" | "closed"));
+    assert_eq!(phase(good), "finished");
+    assert_eq!(phase(unread), "creating");
+    let later = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(60);
+    assert!(
+        w.writer
+            .retire(good.clone(), later, Duration::ZERO)
+            .await
+            .unwrap()
+    );
+    host.shutdown().await.unwrap();
     w.executor.shutdown().await;
 }

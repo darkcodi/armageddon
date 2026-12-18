@@ -214,24 +214,41 @@ fn fix_of(result: &str) -> Result<Option<Fix>, AgentsError> {
         .transpose()
 }
 
-fn snapshot(s: store::CoderSnapshot, c: &Claim) -> Result<Snapshot, AgentsError> {
+/// The snapshot as stored. Ok(None) when its bytes no longer read back, as after an upgrade
+/// that changed its shape. One that reads back for another session is inconsistent.
+fn snapshot(s: store::CoderSnapshot, c: &Claim) -> Result<Option<Snapshot>, AgentsError> {
     let snapshot = match s {
         store::CoderSnapshot::Creating(b) => {
-            let o: Owner = serde_json::from_slice(&b).map_err(|_| inconsistent())?;
+            let Ok(o) = serde_json::from_slice::<Owner>(&b) else {
+                return Ok(None);
+            };
             if o.session() != c.session() {
                 return Err(inconsistent());
             }
             Snapshot::Creating(o)
         }
         store::CoderSnapshot::Prepared(b) => {
-            let r: Receipt = serde_json::from_slice(&b).map_err(|_| inconsistent())?;
+            let Ok(r) = serde_json::from_slice::<Receipt>(&b) else {
+                return Ok(None);
+            };
             if r.session() != c.session() {
                 return Err(inconsistent());
             }
             Snapshot::Prepared(r)
         }
     };
-    Ok(snapshot)
+    Ok(Some(snapshot))
+}
+
+/// Whether `p` is exactly the push of the recorded fix `r`.
+fn is_push_of(r: &Ready, p: &armageddon_proto::local_action::GitPush) -> bool {
+    r.commit.sha == p.new
+        && r.commit.base == p.base
+        && r.remote == p.remote
+        && r.branch == p.branch
+        && r.author == p.author
+        && r.committer == p.committer
+        && r.commit.message() == p.message
 }
 
 fn encode(s: &Snapshot, c: &Claim) -> Result<store::CoderSnapshot, AgentsError> {
@@ -246,23 +263,42 @@ fn encode(s: &Snapshot, c: &Claim) -> Result<store::CoderSnapshot, AgentsError> 
     })
 }
 
-fn kept(k: store::CoderKept) -> Result<Kept, AgentsError> {
+/// One job's record. A snapshot that no longer reads back leaves the job out (its checkout
+/// can't be found), and a fix that no longer reads back reads as none, each with a warning,
+/// so one record never stalls every other job.
+fn kept(k: store::CoderKept) -> Result<Option<Kept>, AgentsError> {
     let claim = expand(k.claim)?;
-    Ok(Kept {
-        snapshot: k.snapshot.map(|s| snapshot(s, &claim)).transpose()?,
+    let snapshot = match k.snapshot.map(|s| snapshot(s, &claim)).transpose()? {
+        Some(None) => {
+            tracing::warn!(
+                session = %claim.session(),
+                "a Coder job's snapshot doesn't read back: left out"
+            );
+            return Ok(None);
+        }
+        s => s.flatten(),
+    };
+    let fix = k
+        .result
+        .as_deref()
+        .map(fix_of)
+        .transpose()
+        .unwrap_or_else(|_| {
+            tracing::warn!(
+                session = %claim.session(),
+                "a Coder job's fix doesn't read back: read as none"
+            );
+            None
+        });
+    Ok(Some(Kept {
+        snapshot,
         phase: match k.phase {
             store::CoderPhase::Open { started } => Phase::Open { started },
             store::CoderPhase::Finished { uncertain } => Phase::Finished { uncertain },
             store::CoderPhase::Cleanup => Phase::Cleanup,
         },
         commit: k.commit,
-        fix: k
-            .result
-            .as_deref()
-            .map(fix_of)
-            .transpose()?
-            .flatten()
-            .map(Box::new),
+        fix: fix.flatten().map(Box::new),
         drafted: k.drafted,
         source: k
             .directory
@@ -280,7 +316,7 @@ fn kept(k: store::CoderKept) -> Result<Kept, AgentsError> {
             started: e.started,
         }),
         claim,
-    })
+    }))
 }
 
 impl Writer {
@@ -409,10 +445,26 @@ impl CoderStore for Writer {
 
     fn kept(&self, after: Option<HostSessionId>, limit: usize) -> Write<'_, Vec<Kept>> {
         self.write(move |s, _, _| {
-            s.coder_kept(after.as_ref(), limit)?
-                .into_iter()
-                .map(kept)
-                .collect()
+            // Rows left out don't count: read on until the page is full or core runs out, so
+            // a page of unreadable rows never ends the sweep early.
+            let (mut page, mut after) = (Vec::new(), after);
+            if limit == 0 {
+                return Ok(page);
+            }
+            loop {
+                let rows = s.coder_kept(after.as_ref(), limit)?;
+                let more = rows.len() == limit;
+                for k in rows {
+                    after = Some(k.claim.session.clone());
+                    page.extend(kept(k)?);
+                    if page.len() == limit {
+                        return Ok(page);
+                    }
+                }
+                if !more {
+                    return Ok(page);
+                }
+            }
         })
     }
 
@@ -472,8 +524,12 @@ impl CoderStore for Writer {
                 pipeline: d.pipeline,
                 evidence_at: d.evidence_at,
             };
-            let ready = |result: &str| matches!(fix_of(result), Ok(Some(Fix::Ready(_))));
-            let (proposed, executed) = s.propose_coder_push(&flatten(&c)?, &draft, ready, now())?;
+            let check = |result: &str| match fix_of(result) {
+                Ok(Some(Fix::Ready(r))) if is_push_of(&r, &draft.payload) => store::CoderFix::Ready,
+                Ok(Some(Fix::Ready(_))) => store::CoderFix::Differs,
+                _ => store::CoderFix::Unready,
+            };
+            let (proposed, executed) = s.propose_coder_push(&flatten(&c)?, &draft, check, now())?;
             if matches!(proposed, store::CoderProposed::Card(_)) {
                 changes.proposals();
                 changes.workstreams();

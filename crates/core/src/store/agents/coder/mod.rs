@@ -175,6 +175,18 @@ pub enum CoderProposed {
     Gone,
 }
 
+/// What the caller makes of a finished job's recorded fix (its `result`), against the
+/// draft it hands [`propose_coder_push`](crate::store::Store::propose_coder_push).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoderFix {
+    /// A ready fix, and the draft is exactly its push.
+    Ready,
+    /// No fix ready to push: nothing is written.
+    Unready,
+    /// A ready fix, but the draft is another push: refused for good.
+    Differs,
+}
+
 /// How a job ended, as `coder_jobs.outcome` names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoderOutcome {

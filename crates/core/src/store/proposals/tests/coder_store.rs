@@ -5,8 +5,9 @@ use super::*;
 use crate::store::agents::{LedgerCharge, LedgerReservation, MayPropose, SessionRecord};
 use crate::store::events::last_change;
 use crate::store::{
-    CoderClaim, CoderClaimed, CoderDraft, CoderEditor, CoderKey, CoderMade, CoderObserved,
-    CoderOutcome, CoderPhase, CoderProposed, CoderSnapshot, NewRequest, PushDraft, ResultCheck,
+    CoderClaim, CoderClaimed, CoderDraft, CoderEditor, CoderFix, CoderKey, CoderMade,
+    CoderObserved, CoderOutcome, CoderPhase, CoderProposed, CoderSnapshot, NewRequest, PushDraft,
+    ResultCheck,
 };
 use armageddon_proto::local_api::agents::coder::{
     ApplyCoderProject, CoderProjectChange, GetCoderProjects,
@@ -720,12 +721,12 @@ fn kept_pages_by_session_and_drops_what_was_cleaned() {
     assert!(w.s.retire_coder(&c, t("11:12"), Duration::ZERO).unwrap().0);
 }
 
-/// The push of the job's fix, for `project`: the coder project's own, or another.
-fn parts(project: &str) -> CoderDraft {
+/// The push of the job's own fix.
+fn parts() -> CoderDraft {
     CoderDraft {
         payload: serde_json::from_value(json!({
             "remote": "ssh://git@gitlab.example/pay/api.git", "branch": "fix/rounding",
-            "new": "b".repeat(40), "project": project, "change": CHANGE, "base": HEAD,
+            "new": "b".repeat(40), "project": PROJECT, "change": CHANGE, "base": HEAD,
             "author": {"name": "Ana", "email": "ana@example.dev"},
             "committer": {"name": "Ana", "email": "ana@example.dev"},
             "message": "Fix test_proration for !120\n"}))
@@ -744,7 +745,7 @@ fn parts(project: &str) -> CoderDraft {
 }
 
 fn try_propose(w: &mut World) -> Result<ProposalId, CallError> {
-    let d = parts(PROJECT);
+    let d = parts();
     let draft = PushDraft {
         bridge: bridge("gitlab"),
         coder: w.coder.clone(),
@@ -828,14 +829,21 @@ fn unverified(w: &mut World) -> CoderClaim {
     c
 }
 
-fn draft_of(w: &mut World, c: &CoderClaim, project: &str, ready: bool) -> CoderProposed {
+/// [`parts`], changed by `change`.
+fn with(change: impl FnOnce(&mut CoderDraft)) -> CoderDraft {
+    let mut d = parts();
+    change(&mut d);
+    d
+}
+
+fn draft_of(w: &mut World, c: &CoderClaim, d: &CoderDraft, fix: CoderFix) -> CoderProposed {
     let (proposed, _) =
         w.s.propose_coder_push(
             c,
-            &parts(project),
+            d,
             |result| {
                 assert_eq!(result, r#"{"assessment":"edits"}"#);
-                ready
+                fix
             },
             t("11:11"),
         )
@@ -848,7 +856,7 @@ fn a_ready_fix_is_proposed_once_and_the_same_card_answers_again() {
     let mut w = world();
     let c = unverified(&mut w);
     assert!(!w.s.coder_kept(None, 1).unwrap()[0].drafted);
-    let CoderProposed::Card(card) = draft_of(&mut w, &c, PROJECT, true) else {
+    let CoderProposed::Card(card) = draft_of(&mut w, &c, &parts(), CoderFix::Ready) else {
         panic!("a card")
     };
     assert_eq!(
@@ -857,7 +865,12 @@ fn a_ready_fix_is_proposed_once_and_the_same_card_answers_again() {
     );
     // Again, even with another draft and the fix no longer ready: the same card, nothing new.
     assert_eq!(
-        draft_of(&mut w, &c, "gitlab:project:other", false),
+        draft_of(
+            &mut w,
+            &c,
+            &with(|d| d.payload.message = "Other\n".into()),
+            CoderFix::Unready
+        ),
         CoderProposed::Card(card)
     );
     assert_eq!(count(&w.s, "pushes"), 1);
@@ -870,10 +883,12 @@ fn a_ready_fix_is_proposed_once_and_the_same_card_answers_again() {
 fn a_refused_push_is_kept_with_its_words_and_is_final() {
     let mut w = world();
     let c = unverified(&mut w);
-    let CoderProposed::Refused(words) = draft_of(&mut w, &c, "gitlab:project:other", true) else {
+    // propose_push itself refuses it.
+    let empty = with(|d| d.payload.message = String::new());
+    let CoderProposed::Refused(words) = draft_of(&mut w, &c, &empty, CoderFix::Ready) else {
         panic!("a refusal")
     };
-    assert!(!words.is_empty());
+    assert!(words.contains("message"), "{words}");
     assert_eq!(
         column(&w.s, "SELECT draft_refused FROM coder_jobs"),
         Some(words.clone())
@@ -881,7 +896,7 @@ fn a_refused_push_is_kept_with_its_words_and_is_final() {
     assert_eq!(count(&w.s, "proposals WHERE kind='git.push'"), 0);
     // A good draft later gets the same refusal: nothing is proposed.
     assert_eq!(
-        draft_of(&mut w, &c, PROJECT, true),
+        draft_of(&mut w, &c, &parts(), CoderFix::Ready),
         CoderProposed::Refused(words)
     );
     assert_eq!(count(&w.s, "pushes"), 0);
@@ -893,22 +908,95 @@ fn only_a_finished_current_unverified_job_with_a_ready_fix_is_drafted() {
     // Started, not finished.
     let mut w = world();
     let c = started(&mut w);
-    assert_eq!(draft_of(&mut w, &c, PROJECT, true), CoderProposed::Gone);
+    assert_eq!(
+        draft_of(&mut w, &c, &parts(), CoderFix::Ready),
+        CoderProposed::Gone
+    );
     // Finished otherwise.
     finish(&mut w, &c, CoderOutcome::Failed);
-    assert_eq!(draft_of(&mut w, &c, PROJECT, true), CoderProposed::Gone);
+    assert_eq!(
+        draft_of(&mut w, &c, &parts(), CoderFix::Ready),
+        CoderProposed::Gone
+    );
     // Unverified, but its fix isn't ready.
     let mut w = world();
     let c = unverified(&mut w);
-    assert_eq!(draft_of(&mut w, &c, PROJECT, false), CoderProposed::Gone);
+    assert_eq!(
+        draft_of(&mut w, &c, &parts(), CoderFix::Unready),
+        CoderProposed::Gone
+    );
     // Unverified, ready, but its failure went stale.
     disable(&mut w.s, "11:10");
-    assert_eq!(draft_of(&mut w, &c, PROJECT, true), CoderProposed::Gone);
+    assert_eq!(
+        draft_of(&mut w, &c, &parts(), CoderFix::Ready),
+        CoderProposed::Gone
+    );
     // Retired: the checkout is going.
     let mut w = world();
     let c = unverified(&mut w);
     assert!(w.s.retire_coder(&c, t("11:11"), Duration::ZERO).unwrap().0);
-    assert_eq!(draft_of(&mut w, &c, PROJECT, true), CoderProposed::Gone);
+    assert_eq!(
+        draft_of(&mut w, &c, &parts(), CoderFix::Ready),
+        CoderProposed::Gone
+    );
     assert_eq!(count(&w.s, "pushes"), 0);
     assert_eq!(column(&w.s, "SELECT draft_refused FROM coder_jobs"), None);
+}
+
+/// A draft for another failure than the job's, or not the fix it recorded, is refused for
+/// good, in words, and no card is made.
+#[test]
+fn a_draft_that_isnt_the_jobs_own_fix_is_refused_for_good() {
+    let mismatch = "The fix's push doesn't match its merge request.";
+    let differs = "The push isn't the fix this job made.";
+    type Case = (&'static str, fn(&mut CoderDraft), CoderFix, &'static str);
+    let cases: [Case; 5] = [
+        (
+            "project",
+            |d| d.payload.project = "gitlab:project:pay/web".parse().unwrap(),
+            CoderFix::Ready,
+            mismatch,
+        ),
+        (
+            "change",
+            |d| d.payload.change = "gitlab:mr:pay/api!121".parse().unwrap(),
+            CoderFix::Ready,
+            mismatch,
+        ),
+        (
+            "pipeline",
+            |d| d.pipeline = "gitlab:pipeline:pay/api#5532".parse().unwrap(),
+            CoderFix::Ready,
+            mismatch,
+        ),
+        (
+            "base",
+            |d| d.payload.base = "c".repeat(40).parse().unwrap(),
+            CoderFix::Ready,
+            mismatch,
+        ),
+        ("fix", |_| {}, CoderFix::Differs, differs),
+    ];
+    for (name, change, fix, words) in cases {
+        let mut w = world();
+        let c = unverified(&mut w);
+        let d = with(change);
+        assert_eq!(
+            draft_of(&mut w, &c, &d, fix),
+            CoderProposed::Refused(words.into()),
+            "{name}"
+        );
+        assert_eq!(
+            column(&w.s, "SELECT draft_refused FROM coder_jobs").as_deref(),
+            Some(words),
+            "{name}"
+        );
+        // Final: the job's own fix later gets the same answer.
+        assert_eq!(
+            draft_of(&mut w, &c, &parts(), CoderFix::Ready),
+            CoderProposed::Refused(words.into()),
+            "{name}"
+        );
+        assert_eq!(count(&w.s, "pushes"), 0, "{name}");
+    }
 }

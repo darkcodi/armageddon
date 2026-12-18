@@ -11,9 +11,9 @@ use armageddon_proto::local_api::proposals::AgentRole;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::{
-    CoderClaim, CoderClaimed, CoderDraft, CoderEditor, CoderFacts, CoderKept, CoderKey, CoderMade,
-    CoderObserved, CoderOutcome, CoderPhase, CoderProposed, CoderSnapshot, corrupt, facts,
-    generation,
+    CoderClaim, CoderClaimed, CoderDraft, CoderEditor, CoderFacts, CoderFix, CoderKept, CoderKey,
+    CoderMade, CoderObserved, CoderOutcome, CoderPhase, CoderProposed, CoderSnapshot, corrupt,
+    facts, generation,
 };
 use crate::effects::Executed;
 use crate::store::agents::{
@@ -40,8 +40,30 @@ const JOB: &str = "SELECT j.phase,j.run,j.cancelled,j.outcome,j.settled,
  AND i.bridge_id=?5 AND i.registration=?6 AND i.pipeline=?7 AND i.change=?8";
 
 const DRAFT: &str = "SELECT j.draft,j.draft_refused,j.phase,j.outcome,j.result,
- i.stale_at IS NOT NULL,i.bridge_id,i.coder_id,i.workstream
+ i.stale_at IS NOT NULL,i.bridge_id,i.coder_id,i.workstream,i.project,i.change,i.pipeline,i.head
  FROM coder_jobs j JOIN coder_intake i ON i.generation=j.generation WHERE j.session_id=?1";
+
+/// A job's draft as stored, and the failure its intake observed.
+struct DraftRow {
+    card: Option<String>,
+    refused: Option<String>,
+    phase: String,
+    outcome: Option<String>,
+    result: Option<String>,
+    stale: bool,
+    bridge: String,
+    coder: String,
+    workstream: String,
+    project: String,
+    change: String,
+    pipeline: String,
+    head: String,
+}
+
+/// The words a job keeps when its draft is not its own fix's push.
+const DIFFERS: &str = "The push isn't the fix this job made.";
+/// The words a job keeps when its draft is for another merge request than its failure's.
+const MISMATCH: &str = "The fix's push doesn't match its merge request.";
 
 /// The most of a refusal's words a job keeps (V47's `draft_refused`), cut on a character.
 const REFUSAL_BYTES: usize = 300;
@@ -541,15 +563,18 @@ impl Store {
 
     /// Proposes the push of a finished, current, Unverified job's fix, once. In one
     /// transaction core's `propose_push` makes the card, or refuses it, and the job keeps that
-    /// answer; every later call for the same claim returns it and writes nothing. `ready` reads
-    /// the job's result as the daemon wrote it: true when it holds a fix to push. Gone, with
-    /// nothing written, for any other job. The bridge, coder project, session and workstream
-    /// are the job's, never the caller's.
+    /// answer; every later call for the same claim returns it and writes nothing.
+    ///
+    /// `check` reads the job's result as the daemon wrote it, against `draft`. Unready, or any
+    /// job but a finished, current, Unverified one: Gone, with nothing written. A draft that
+    /// isn't the recorded fix, or isn't for the job's own project, merge request, pipeline and
+    /// head, is refused for good. The bridge, coder project, session and workstream are the
+    /// job's, never the caller's.
     pub fn propose_coder_push(
         &mut self,
         c: &CoderClaim,
         draft: &CoderDraft,
-        ready: impl FnOnce(&str) -> bool,
+        check: impl FnOnce(&str) -> CoderFix,
         now: jiff::Timestamp,
     ) -> Result<(CoderProposed, Executed), AgentsError> {
         let mut tx = self
@@ -557,77 +582,85 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         invalidations(&tx, now.into())?;
         known(&tx, c)?;
-        type Row = (
-            Option<String>,
-            Option<String>,
-            String,
-            Option<String>,
-            Option<String>,
-            bool,
-            String,
-            String,
-            String,
-        );
-        let (card, refused, phase, outcome, result, stale, bridge, coder, workstream): Row = tx
+        let row = tx
             .prepare_cached(DRAFT)?
             .query_row([c.session.as_str()], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                    r.get(8)?,
-                ))
+                Ok(DraftRow {
+                    card: r.get(0)?,
+                    refused: r.get(1)?,
+                    phase: r.get(2)?,
+                    outcome: r.get(3)?,
+                    result: r.get(4)?,
+                    stale: r.get(5)?,
+                    bridge: r.get(6)?,
+                    coder: r.get(7)?,
+                    workstream: r.get(8)?,
+                    project: r.get(9)?,
+                    change: r.get(10)?,
+                    pipeline: r.get(11)?,
+                    head: r.get(12)?,
+                })
             })?;
         let mut out = Executed::default();
-        let answer = if let Some(card) = card {
+        let answer = if let Some(card) = row.card {
             CoderProposed::Card(card.parse().map_err(|_| corrupt())?)
-        } else if let Some(words) = refused {
+        } else if let Some(words) = row.refused {
             CoderProposed::Refused(words)
-        } else if phase != "finished"
-            || outcome.as_deref() != Some("unverified")
-            || stale
-            || !result.as_deref().is_some_and(ready)
+        } else if row.phase != "finished"
+            || row.outcome.as_deref() != Some("unverified")
+            || row.stale
         {
             CoderProposed::Gone
         } else {
-            let push = crate::store::PushDraft {
-                bridge: bridge.try_into().map_err(|_| corrupt())?,
-                coder: coder.try_into().map_err(|_| corrupt())?,
-                session: c.session.clone(),
-                workstream: workstream.parse().map_err(|_| corrupt())?,
-                payload: draft.payload.clone(),
-                push: draft.push.clone(),
-                packet: draft.packet.clone(),
-                pipeline: draft.pipeline.clone(),
-                evidence_at: draft.evidence_at,
-            };
-            let proposed = {
-                let sp = tx.savepoint()?;
-                match proposals::propose_push_in(&sp, &push, now, &mut out) {
-                    Ok(id) => {
-                        sp.commit()?;
-                        Ok(id)
-                    }
-                    // Dropping the savepoint undoes anything it wrote.
-                    Err(proposals::CallError::Refused(e)) => Err(e.message),
-                    Err(proposals::CallError::Store(e)) => return Err(e.into()),
-                    Err(proposals::CallError::Random(e)) => return Err(StoreError::from(e).into()),
+            let p = &draft.payload;
+            // Core is the authority on what may be proposed: the job's own failure, only.
+            let theirs = p.project.as_str() == row.project
+                && p.change.as_str() == row.change
+                && draft.pipeline.as_str() == row.pipeline
+                && p.base.as_str() == row.head;
+            let proposed = match row.result.as_deref().map_or(CoderFix::Unready, check) {
+                CoderFix::Unready => None,
+                CoderFix::Differs => Some(Err(DIFFERS.to_owned())),
+                CoderFix::Ready if !theirs => Some(Err(MISMATCH.to_owned())),
+                CoderFix::Ready => {
+                    let push = crate::store::PushDraft {
+                        bridge: row.bridge.try_into().map_err(|_| corrupt())?,
+                        coder: row.coder.try_into().map_err(|_| corrupt())?,
+                        session: c.session.clone(),
+                        workstream: row.workstream.parse().map_err(|_| corrupt())?,
+                        payload: draft.payload.clone(),
+                        push: draft.push.clone(),
+                        packet: draft.packet.clone(),
+                        pipeline: draft.pipeline.clone(),
+                        evidence_at: draft.evidence_at,
+                    };
+                    let sp = tx.savepoint()?;
+                    Some(
+                        match proposals::propose_push_in(&sp, &push, now, &mut out) {
+                            Ok(id) => {
+                                sp.commit()?;
+                                Ok(id)
+                            }
+                            // Dropping the savepoint undoes anything it wrote.
+                            Err(proposals::CallError::Refused(e)) => Err(e.message),
+                            Err(proposals::CallError::Store(e)) => return Err(e.into()),
+                            Err(proposals::CallError::Random(e)) => {
+                                return Err(StoreError::from(e).into());
+                            }
+                        },
+                    )
                 }
             };
             match proposed {
-                Ok(id) => {
+                None => CoderProposed::Gone,
+                Some(Ok(id)) => {
                     tx.execute(
                         "UPDATE coder_jobs SET draft=?2 WHERE session_id=?1",
                         params![c.session.as_str(), id.as_str()],
                     )?;
                     CoderProposed::Card(id)
                 }
-                Err(words) => {
+                Some(Err(words)) => {
                     out = Executed::default();
                     let words = cut(&words, REFUSAL_BYTES);
                     tx.execute(

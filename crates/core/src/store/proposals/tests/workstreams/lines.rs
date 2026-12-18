@@ -437,7 +437,6 @@ fn a_thousand_cards_read_their_lines_on_indexes() {
 /// How the started line's read runs: on core's `proposals_started`, not over every accepted
 /// proposal.
 #[test]
-#[ignore = "needs proposals_started (V46)"]
 fn the_started_line_reads_on_its_index() {
     let store = world();
     let plan = plan(store.connection(), STARTED, "ws_01JFW000000000000000000001");

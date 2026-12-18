@@ -1,7 +1,7 @@
 //! Real V39 intake and scan rows in memory. No host, calls or ledger.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use super::{claim, job, snapshot};
+use super::{claim, current, job, snapshot};
 use armageddon_agents::playbook::incident::{
     ConfiguredRoute, SavedSeries, SeriesSpec, State, Unit, search::Plan,
 };
@@ -169,8 +169,9 @@ fn view(c: &job::Claim, e: IncidentEvidence) -> Option<job::Snapshot> {
     )
 }
 
+/// The minute since the last scan is no gap: the next scan, every 5 minutes, isn't due.
 #[test]
-fn partial_scan_preserves_both_gaps_and_no_mapping_is_observation_only() {
+fn partial_scan_preserves_its_gap_and_no_mapping_is_observation_only() {
     let (s, k) = fixture(false, false, true);
     let e = evidence(&s, &k);
     assert_eq!(e.changes.len(), 1);
@@ -193,7 +194,6 @@ fn partial_scan_preserves_both_gaps_and_no_mapping_is_observation_only() {
         [
             (t(10), t(19), None),
             (t(19), t(24), Some(ScanStatus::Partial)),
-            (t(24), t(25), None)
         ]
     );
     assert_eq!(s.open_requests(&k.bridge).unwrap(), 0);
@@ -231,6 +231,35 @@ pub(super) fn plan(v: &job::Snapshot) -> Plan<'_> {
             revision: p.revision,
             channel,
         }),
+    }
+}
+
+/// The evidence lists the time since the last scan, at 11:24, as a gap. The scope is scanned
+/// every 5 minutes, so that time is unscanned only from 11:29.
+#[test]
+fn the_time_since_the_last_scan_is_unscanned_only_once_the_next_scan_is_due() {
+    let (s, k) = fixture(false, false, true);
+    for (at, due) in [(t(28), false), (t(29), true)] {
+        let e = s.incident_evidence(&k, at.as_jiff()).unwrap().unwrap();
+        assert_eq!(
+            e.coverage.gaps.last().map(|g| (g.from(), g.to())),
+            Some((t(24), at))
+        );
+        let (key, _) = identity(&e);
+        let i = current(&key, &e, at).unwrap();
+        let spans: Vec<_> = i
+            .scans()
+            .iter()
+            .map(|s| (s.window.from(), s.window.to(), s.status))
+            .collect();
+        let mut expected = vec![
+            (t(10), t(19), None),
+            (t(19), t(24), Some(ScanStatus::Partial)),
+        ];
+        if due {
+            expected.push((t(24), at, None));
+        }
+        assert_eq!(spans, expected, "{at}");
     }
 }
 

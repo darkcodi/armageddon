@@ -8,7 +8,7 @@ use armageddon_agents::{
 };
 use armageddon_core::{store::IncidentEvidence, token::mask_all};
 use armageddon_proto::{
-    RequestId, ScanStatus, Timestamp,
+    RequestId, ScanStatus, Timestamp, Window,
     local_api::{
         AgentRole,
         agents::{
@@ -113,15 +113,31 @@ fn current(key: &job::IncidentKey, e: &IncidentEvidence, at: Timestamp) -> Optio
     };
     let changes: Vec<_> = e.changes.iter().map(change).collect();
     let incident = observe(trigger, &changes, &e.coverage, at, mask_all).ok()?;
-    // V39 includes even the uncovered tail. Compare it with the spans
-    // reconstructed at the caller's time so an older page cannot pass.
+    // V39 includes even the uncovered tail, so the evidence must end at the
+    // caller's time: an older page cannot pass. The tail is shown as unscanned
+    // only once the next scan is due; every other gap always is.
     let scans = incident.scans();
+    let scanned_until = scans
+        .iter()
+        .rev()
+        .find(|s| s.status.is_some())
+        .map_or(e.coverage_from, |s| s.window.to());
+    let tail = (scanned_until < at)
+        .then(|| Window::new(scanned_until, at).ok())
+        .flatten();
+    let shown = e
+        .coverage
+        .gaps
+        .iter()
+        .copied()
+        .filter(|g| Some(*g) != tail || e.coverage.unscanned_tail(scanned_until, at));
     (incident.state() == &State::Observed
+        && tail.is_none_or(|t| e.coverage.gaps.last() == Some(&t))
         && scans
             .iter()
             .filter(|s| s.status.is_none())
             .map(|s| s.window)
-            .eq(e.coverage.gaps.iter().copied())
+            .eq(shown)
         && scans.iter().any(|s| {
             matches!(s.status, Some(ScanStatus::Complete | ScanStatus::Partial))
                 && s.window.contains(alert.occurred_at)

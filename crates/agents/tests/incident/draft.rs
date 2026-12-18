@@ -491,3 +491,29 @@ fn a_tail_shorter_than_the_scan_interval_is_never_worded_as_missing() {
         }
     }
 }
+
+#[test]
+fn the_tail_in_gaps_as_the_evidence_lists_it_is_missing_only_once_due() {
+    let c = Case::new();
+    let scanned = |interval: u32| -> ScopeCoverage {
+        let mut c = serde_json::to_value(coverage()).unwrap();
+        c["interval_seconds"] = json!(interval);
+        assert_eq!(c["gaps"], json!([{"from": END, "to": NOW}]));
+        serde_json::from_value(c).unwrap()
+    };
+    // Scans end at 11:15 and the evidence lists 11:15 to 11:24 as a gap: missing only
+    // once the next scan is due, as with no gap listed.
+    let now = time(NOW);
+    for (interval, missing) in [(600, false), (540, true)] {
+        let i = observe(trigger(&checkout()), &[], &scanned(interval), now, mask).unwrap();
+        let d = c.make(&i, c.series(), c.route(), c.destination()).unwrap();
+        let text = d.payload.text.as_str();
+        assert_eq!(text.contains("No scan data"), missing, "{interval}: {text}");
+        if missing {
+            assert!(
+                text.contains("No scan data from 11:15 UTC to 11:24 UTC."),
+                "{text}"
+            );
+        }
+    }
+}

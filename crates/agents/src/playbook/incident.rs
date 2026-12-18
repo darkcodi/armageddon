@@ -309,13 +309,15 @@ fn timeline(coverage: &ScopeCoverage, from: Timestamp, now: Timestamp) -> Result
         push(s.from, s.to, Some(s.status))?;
         cursor = s.to;
     }
-    if coverage.unscanned_tail(cursor, now) {
+    let scanned_until = cursor;
+    if coverage.unscanned_tail(scanned_until, now) {
         push(cursor, now, None)?;
     }
-    // A reported gap must never be displayed as scanned.
+    // A reported gap must never be displayed as scanned. The tail under its interval is
+    // not reported: the next scan simply isn't due.
     let mut spans = out.iter().filter(|s| s.status.is_none()).peekable();
     let mut previous = from;
-    for gap in &coverage.gaps {
+    for gap in coverage.reported_gaps(scanned_until, now) {
         while spans.peek().is_some_and(|s| s.window.to() <= gap.from()) {
             spans.next();
         }

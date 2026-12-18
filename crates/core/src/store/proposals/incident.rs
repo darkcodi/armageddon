@@ -181,6 +181,7 @@ fn valid_card(r: &IncidentReceipt, p: &IncidentReport, d: &IncidentCard) -> bool
         threshold: b.threshold.as_ref(),
         chart,
         health: coverage.health,
+        interval_seconds: coverage.interval_seconds,
         as_of: r.grant.now,
         reached: p.at_limit.then_some(50),
     };
@@ -206,7 +207,7 @@ fn partial(r: &IncidentReceipt) -> bool {
 /// A reported gap, or no scan since the last one ended although the next was due.
 fn scan_gaps(coverage: &ScopeCoverage, from: Timestamp, now: Timestamp) -> bool {
     let scanned_until = coverage.timeline.last().map_or(from, |s| s.to);
-    !coverage.gaps.is_empty() || coverage.unscanned_tail(scanned_until, now)
+    coverage.missing(scanned_until, now)
 }
 
 fn words(r: &IncidentReceipt, p: &IncidentReport, unavailable: bool) -> String {

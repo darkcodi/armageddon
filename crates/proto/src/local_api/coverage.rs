@@ -94,18 +94,49 @@ pub struct ScopeCoverage {
     pub failed_scans: u64,
 }
 
+/// Whether the next scan is due by `now`, the scans having ended at `scanned_until`: a whole
+/// interval has passed, or the interval isn't known.
+pub fn scan_due(interval_seconds: Option<u32>, scanned_until: Timestamp, now: Timestamp) -> bool {
+    interval_seconds.is_none_or(|interval| {
+        now.as_jiff().duration_since(scanned_until.as_jiff())
+            >= jiff::SignedDuration::from_secs(interval.into())
+    })
+}
+
 impl ScopeCoverage {
+    /// Every gap but the tail: the one that starts exactly at `scanned_until`, where the
+    /// scans end, and runs to `now`, as an incident's evidence always lists it. Only the
+    /// interval rule ([`unscanned_tail`](Self::unscanned_tail)) says what the tail means.
+    ///
+    /// A gap that runs to `now` from before `scanned_until` is not the tail: a part of it
+    /// lies before the scans end, so no scan covers it however recent the last one is. It
+    /// counts as reported, as any other gap does.
+    pub fn reported_gaps(
+        &self,
+        scanned_until: Timestamp,
+        now: Timestamp,
+    ) -> impl Iterator<Item = &Window> {
+        self.gaps
+            .iter()
+            .filter(move |g| g.from() != scanned_until || g.to() != now)
+    }
+
     /// Whether the time from `scanned_until`, where the scans end, to `now` is a gap: once the
     /// next scan is due (a whole interval has passed, or the interval isn't known), or where a
     /// reported gap reaches into it. Shorter, the next scan simply isn't due yet.
     pub fn unscanned_tail(&self, scanned_until: Timestamp, now: Timestamp) -> bool {
-        let due = |interval: u32| {
-            now.as_jiff().duration_since(scanned_until.as_jiff())
-                >= jiff::SignedDuration::from_secs(interval.into())
-        };
         scanned_until < now
-            && (self.interval_seconds.is_none_or(due)
-                || self.gaps.iter().any(|g| g.to() > scanned_until))
+            && (scan_due(self.interval_seconds, scanned_until, now)
+                || self
+                    .reported_gaps(scanned_until, now)
+                    .any(|g| g.to() > scanned_until))
+    }
+
+    /// Whether the coverage to `now` has a gap anyone should be told of: a reported gap, or
+    /// a tail past its interval.
+    pub fn missing(&self, scanned_until: Timestamp, now: Timestamp) -> bool {
+        self.reported_gaps(scanned_until, now).next().is_some()
+            || self.unscanned_tail(scanned_until, now)
     }
 
     pub fn summary(&self) -> ScopeSummary {
@@ -189,6 +220,76 @@ mod tests {
                 unscanned,
                 "{:?} {until}",
                 coverage.interval_seconds
+            );
+        }
+    }
+
+    /// The tail in `gaps`, as an incident's evidence lists it: under the interval it is
+    /// neither reported nor unscanned; past it, it is unscanned. Any other gap counts.
+    #[test]
+    fn the_tail_in_gaps_is_judged_by_the_interval_alone() {
+        let until = "2026-12-18T00:04:24.188765414Z";
+        let c = |gaps: serde_json::Value| -> ScopeCoverage {
+            serde_json::from_value(serde_json::json!({
+                "bridge": "splunk", "scope": "saved:checkout-p95", "interval_seconds": 15,
+                "health": {"state": "fresh"}, "timeline": [], "gaps": gaps,
+                "events": 0, "late": 0, "failed_scans": 0
+            }))
+            .unwrap()
+        };
+        let tail = |now: &str| c(serde_json::json!([{"from": until, "to": now}]));
+        // (coverage, now, reported gaps, unscanned tail)
+        for (coverage, now, reported, unscanned) in [
+            (
+                tail("2026-12-18T00:04:24.325139648Z"),
+                "2026-12-18T00:04:24.325139648Z",
+                0,
+                false,
+            ),
+            (
+                tail("2026-12-18T00:04:39.188765414Z"),
+                "2026-12-18T00:04:39.188765414Z",
+                0,
+                true,
+            ),
+            // From before the scans end to now: reported, however recent the last scan.
+            (
+                c(
+                    serde_json::json!([{"from": "2026-12-18T00:04:20Z", "to": "2026-12-18T00:04:24.325139648Z"}]),
+                ),
+                "2026-12-18T00:04:24.325139648Z",
+                1,
+                true,
+            ),
+            // Starting at the scans' end but ending before now: reported.
+            (
+                c(serde_json::json!([{"from": until, "to": "2026-12-18T00:04:24.2Z"}])),
+                "2026-12-18T00:04:24.325139648Z",
+                1,
+                true,
+            ),
+            // An earlier reported gap, and the tail under the interval.
+            (
+                c(serde_json::json!([
+                    {"from": "2026-12-18T00:00:00Z", "to": "2026-12-18T00:01:00Z"},
+                    {"from": until, "to": "2026-12-18T00:04:24.325139648Z"}
+                ])),
+                "2026-12-18T00:04:24.325139648Z",
+                1,
+                false,
+            ),
+        ] {
+            let (until, now) = (t(until), t(now));
+            assert_eq!(
+                coverage.reported_gaps(until, now).count(),
+                reported,
+                "{now}"
+            );
+            assert_eq!(coverage.unscanned_tail(until, now), unscanned, "{now}");
+            assert_eq!(
+                coverage.missing(until, now),
+                reported > 0 || unscanned,
+                "{now}"
             );
         }
     }

@@ -5,7 +5,7 @@
 use crate::{
     ScanStatus, Timestamp,
     local_api::{
-        coverage::{ScopeHealth, Segment},
+        coverage::{ScopeHealth, Segment, scan_due},
         proposals::Chart,
     },
 };
@@ -17,6 +17,9 @@ pub struct Observation<'a> {
     pub threshold: Option<&'a Number>,
     pub chart: &'a Chart,
     pub health: ScopeHealth,
+    /// The scope's scan interval. The time since the last scan is unscanned only once the
+    /// next scan is due.
+    pub interval_seconds: Option<u32>,
     pub as_of: Timestamp,
     /// The result limit, only when reached.
     pub reached: Option<u32>,
@@ -37,8 +40,9 @@ fn decimal(n: &Number) -> String {
 
 impl Observation<'_> {
     /// Use the complete ordered timeline through the writer's snapshot,
-    /// including unreported time after the search window. A fresh scope
-    /// can have an empty gaps list even where nothing has been reported.
+    /// including unreported time after the search window once the next scan
+    /// is due. A fresh scope can have an empty gaps list even where nothing
+    /// has been reported.
     fn qualifications(&self, scans: impl IntoIterator<Item = Segment>) -> Option<String> {
         let mut next = self.chart.from;
         let mut observed = false;
@@ -81,7 +85,7 @@ impl Observation<'_> {
         if !observed {
             return None;
         }
-        if next < self.as_of {
+        if next < self.as_of && scan_due(self.interval_seconds, next, self.as_of) {
             add("No scan data", next, self.as_of)?;
         }
         match self.health {
@@ -191,6 +195,7 @@ mod tests {
             chart: &chart,
             as_of: now,
             health: ScopeHealth::Stale { since: lost },
+            interval_seconds: None,
             reached: Some(50),
         };
         let partial = Segment {
@@ -242,5 +247,61 @@ mod tests {
             .render([partial])
             .is_none()
         );
+    }
+    /// The time since the last scan, 59 seconds of it, is unscanned only once the next scan
+    /// is due: not at a 60-second interval, and at a 59-second one.
+    #[test]
+    fn the_time_since_the_last_scan_is_unscanned_only_once_the_next_is_due() {
+        let at = |s| Timestamp::parse(s).unwrap();
+        let start = at("2026-12-17T11:20:00Z");
+        let alert = at("2026-12-17T11:21:00Z");
+        let scanned = at("2026-12-17T11:22:00Z");
+        let chart = Chart {
+            bridge: "splunk".try_into().unwrap(),
+            title: "Checkout p95".into(),
+            unit: Some("ms".into()),
+            from: start,
+            to: scanned,
+            points: vec![
+                Point {
+                    at: start,
+                    value: 420.into(),
+                },
+                Point {
+                    at: alert,
+                    value: 910.into(),
+                },
+            ],
+            threshold: None,
+            marks: vec![],
+        };
+        let scan = Segment {
+            from: start,
+            to: scanned,
+            status: ScanStatus::Complete,
+        };
+        for (interval, risk) in [
+            (Some(60), "Current status is unknown."),
+            (
+                Some(59),
+                "Current status is unknown. No scan data from 2026-12-17 11:22 UTC to 2026-12-17 11:22:59 UTC.",
+            ),
+            (
+                None,
+                "Current status is unknown. No scan data from 2026-12-17 11:22 UTC to 2026-12-17 11:22:59 UTC.",
+            ),
+        ] {
+            let post = Observation {
+                at: alert,
+                value: &910.into(),
+                threshold: None,
+                chart: &chart,
+                health: ScopeHealth::Fresh,
+                interval_seconds: interval,
+                as_of: at("2026-12-17T11:22:59Z"),
+                reached: None,
+            };
+            assert_eq!(post.render([scan]).unwrap().risk, risk, "{interval:?}");
+        }
     }
 }

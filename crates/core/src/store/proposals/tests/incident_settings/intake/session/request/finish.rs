@@ -268,6 +268,43 @@ fn the_report_writes_its_times_as_people_read_them() {
     assert!(!text.contains(":00Z"), "{text}");
 }
 
+/// Through the evidence the grant really holds, which lists the tail since the last scan
+/// in its gaps: the scans cover the watch from 11:19 to 11:24 and the search settles at 11:31.
+/// Those 7 minutes are no gap while the scope is scanned every 10 minutes, and a gap once it
+/// is scanned every 5.
+#[test]
+fn the_report_words_the_scan_tail_as_a_gap_only_once_the_next_scan_is_due() {
+    for (interval, gaps) in [(600, false), (300, true)] {
+        let mut s = blank();
+        populate(&mut s);
+        declare(&mut s, "slack", slack());
+        let mut hello = source();
+        for scope in hello["scopes"].as_array_mut().unwrap() {
+            scope["interval_seconds"] = json!(interval);
+        }
+        // The watch begins at 11:19, where the fixture's scan does.
+        s.set_hello(
+            &bridge("splunk"),
+            &serde_json::from_value(hello).unwrap(),
+            t("11:19"),
+        )
+        .unwrap();
+        let f = searched(&mut s, &["11:20", "11:22"]);
+        charge(&mut s, false);
+        let r = s
+            .finish_incident(&f, &Accept, at("11:31"), projected)
+            .unwrap();
+        let EntryWhat::Words { text } = &r.entries[1].what else {
+            panic!("{:?}", r.entries)
+        };
+        assert_eq!(
+            text.contains("Scan data has gaps."),
+            gaps,
+            "{interval}: {text}"
+        );
+    }
+}
+
 #[test]
 fn sparse_results_are_honest_local_observations() {
     for rows in [&[][..], &["11:21"], &["11:20", "11:22"]] {

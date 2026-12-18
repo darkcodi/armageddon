@@ -6,7 +6,7 @@
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
     V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V40,
-    V41, V42, V43, V44, V45, V46, V47, V48, V49, V50,
+    V41, V42, V43, V44, V45, V46, V47, V48, V49, V50, V51,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -3290,4 +3290,28 @@ CREATE TRIGGER coder_acquire_problem AFTER UPDATE OF problem ON coder_projects
 WHEN NEW.problem IS NOT NULL
 BEGIN UPDATE coder_acquire SET stage='stale',why='problem',waiting=NULL
  WHERE coder_id=NEW.id AND stage IN ('intake','work','waiting','ready'); END;
+"#;
+
+/// V51. The built-in pins, Today and My MRs, and a promise kept. A built-in is one row, kept
+/// across its rests, so one that comes back is its next version: Today by you, and My MRs by its
+/// bridge, one each. `done_at` is when you ticked a promise kept; the briefing's promises leave
+/// those out.
+const V51: &str = r#"
+CREATE UNIQUE INDEX pins_builtin ON pins(kind, coalesce(bridge_id,'')) WHERE session IS NULL;
+-- A byline that isn't JSON is the CHECK's to refuse.
+CREATE TRIGGER pins_builtin_kind BEFORE INSERT ON pins
+WHEN NEW.session IS NULL AND json_valid(NEW.by) AND NOT (
+ (NEW.kind IS 'today' AND NEW.bridge_id IS NULL AND json_extract(NEW.by,'$.by') IS 'you')
+ OR (NEW.kind IS 'my_mrs' AND NEW.bridge_id IS NOT NULL
+  AND json_extract(NEW.by,'$.by') IS 'bridge'
+  AND json_extract(NEW.by,'$.bridge') IS NEW.bridge_id))
+BEGIN SELECT RAISE(ABORT,'a built-in pin is Today by you or My MRs by its bridge'); END;
+CREATE TRIGGER pins_builtin_bridge BEFORE UPDATE OF bridge_id ON pins
+WHEN OLD.session IS NULL AND NEW.bridge_id IS NOT OLD.bridge_id
+BEGIN SELECT RAISE(ABORT,'a pin is what it was made as'); END;
+
+ALTER TABLE commitments ADD COLUMN done_at INTEGER;
+DROP INDEX briefing_promises;
+CREATE INDEX briefing_promises ON commitments (due, created_at, id)
+ WHERE due IS NOT NULL AND done_at IS NULL;
 "#;

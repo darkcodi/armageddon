@@ -450,6 +450,50 @@ fn promises_are_bounded_and_counted_in_due_order() {
     assert_eq!(page.rows[99].commitment.text, "item 98");
 }
 
+/// A promise you ticked kept (V51's `done_at`) is no longer one the morning lists.
+#[test]
+fn a_promise_kept_is_not_listed() {
+    let mut store = world();
+    store.finish_first_run(t("07:00")).unwrap();
+    let mut p = dev(&previews()[3], "post");
+    p.workstream = Target::New {
+        title: "Checkout".into(),
+        links: vec![],
+    };
+    let card = store
+        .propose(&p, &Author::Dev, &Accept, t("11:15"))
+        .unwrap()
+        .0
+        .proposal;
+    let ws = get(&store, &card).brief.workstream.unwrap().id;
+    for (i, text) in ["kept", "open"].into_iter().enumerate() {
+        store
+            .add_commitment(
+                &AddCommitment {
+                    workstream: ws.clone(),
+                    to: None,
+                    text: text.to_owned(),
+                    due: Some(jiff::civil::date(2026, 12, 15)),
+                },
+                t("11:16")
+                    .checked_add(jiff::SignedDuration::from_secs(i as i64))
+                    .unwrap(),
+            )
+            .unwrap();
+    }
+    store
+        .connection()
+        .execute("UPDATE commitments SET done_at=1 WHERE text='kept'", [])
+        .unwrap();
+    let page = morning(&mut store, t("12:00")).promises;
+    let texts: Vec<_> = page
+        .rows
+        .iter()
+        .map(|r| r.commitment.text.as_str())
+        .collect();
+    assert_eq!((texts, page.total()), (vec!["open"], 1));
+}
+
 #[test]
 fn an_active_unseen_morning_can_precede_the_seen_one_across_the_date_line() {
     let mut store = Store::open_in_memory().unwrap();

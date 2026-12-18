@@ -129,7 +129,7 @@ fn promises(conn: &Connection, today: Date, morning: bool) -> Result<Listed<Prom
         .to_string();
     let cmp = if morning { "<=" } else { "=" };
     let from = format!(
-        "FROM commitments c JOIN workstreams w ON w.id=c.workstream_id WHERE c.due {cmp} ?1"
+        "FROM commitments c JOIN workstreams w ON w.id=c.workstream_id WHERE c.due {cmp} ?1 AND c.done_at IS NULL"
     );
     list(
         conn,
@@ -227,21 +227,23 @@ pub(super) fn fill(
 #[test]
 fn the_calendar_and_bounded_lists_use_their_indexes_in_display_order() {
     let store = crate::store::Store::open_in_memory().unwrap();
-    let check = |sql: &str, index: &str| {
+    let plan = |sql: &str| -> String {
         let mut stmt = store
             .connection()
             .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
             .unwrap();
         let args = rusqlite::params_from_iter(vec![""; stmt.parameter_count()]);
-        let plan = stmt
-            .query_map(args, |r| r.get::<_, String>(3))
+        stmt.query_map(args, |r| r.get::<_, String>(3))
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap()
-            .join("\n");
+            .join("\n")
+    };
+    let check = |sql: &str, index: &str| {
+        let found = plan(sql);
         assert!(
-            plan.contains(index) && !plan.contains("TEMP B-TREE"),
-            "{sql}\n{plan}"
+            found.contains(index) && !found.contains("TEMP B-TREE"),
+            "{sql}\n{found}"
         );
     };
     check(super::PREVIOUS, "INTEGER PRIMARY KEY");
@@ -266,9 +268,14 @@ fn the_calendar_and_bounded_lists_use_their_indexes_in_display_order() {
         "briefing_needs",
     );
     check(
-        "SELECT c.id FROM commitments c JOIN workstreams w ON w.id=c.workstream_id WHERE c.due<=?1 ORDER BY c.due,c.created_at,c.id LIMIT 100",
+        "SELECT c.id FROM commitments c JOIN workstreams w ON w.id=c.workstream_id WHERE c.due<=?1 AND c.done_at IS NULL ORDER BY c.due,c.created_at,c.id LIMIT 100",
         "briefing_promises",
     );
+    // The kept promises are outside the index: a query that doesn't say so can't use it.
+    let kept = plan(
+        "SELECT c.id FROM commitments c JOIN workstreams w ON w.id=c.workstream_id WHERE c.due<=?1 ORDER BY c.due,c.created_at,c.id LIMIT 100",
+    );
+    assert!(!kept.contains("briefing_promises"), "{kept}");
     check(
         "SELECT count(*) FROM events WHERE received_at>?1 AND received_at<=?2 AND deleted=0",
         "briefing_arrivals",

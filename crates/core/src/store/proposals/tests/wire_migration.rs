@@ -11,9 +11,24 @@ pub(super) fn through_v24(path: &std::path::Path) {
     crate::store::migrate(&mut conn, 24).unwrap();
 }
 
+macro_rules! undo_v51 {
+    () => {
+        "DROP INDEX briefing_promises;
+CREATE INDEX briefing_promises ON commitments (due, created_at, id) WHERE due IS NOT NULL;
+ALTER TABLE commitments DROP COLUMN done_at;
+DROP TRIGGER pins_builtin_bridge;
+DROP TRIGGER pins_builtin_kind;
+DROP INDEX pins_builtin;
+PRAGMA user_version = 50;"
+    };
+}
+pub(super) const UNDO_V51: &str = undo_v51!();
+
 macro_rules! undo_v50 {
     () => {
-        "DROP TRIGGER coder_acquire_problem;
+        concat!(
+            undo_v51!(),
+            "DROP TRIGGER coder_acquire_problem;
 DROP TRIGGER coder_acquire_disabled;
 DROP TRIGGER coder_acquire_settlement;
 DROP TRIGGER coder_acquire_final;
@@ -22,6 +37,7 @@ DROP INDEX coder_acquire_by_change;
 DROP INDEX coder_acquire_by_stage;
 DROP TABLE coder_acquire;
 PRAGMA user_version = 49;"
+        )
     };
 }
 pub(super) const UNDO_V50: &str = undo_v50!();

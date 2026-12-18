@@ -818,17 +818,20 @@ fn a_pin_that_fits_only_unanswered_is_refused() {
 
 const PIN: &str = "pin_00000000000000000000000001";
 
-/// Pin `n` of session `session` (none: a built-in, by you).
+/// Pin `n` of session `session` (none: a built-in, My MRs of bridge `b{n}`, by it).
 fn raw(c: &Connection, n: u32, session: Option<u32>) -> rusqlite::Result<usize> {
+    let bridge = session.is_none().then(|| format!("b{n}"));
     c.execute(
-        "INSERT INTO pins (id, kind, session, key, by, title, wide, version, updated_at, blocks)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'Pin', 0, 1, 0, '[]')",
+        "INSERT INTO pins (id, kind, session, key, by, bridge_id, title, wide, version,
+          updated_at, blocks)
+         VALUES (?1, ?2, ?3, ?4, iif(?5 IS NULL, NULL, json_object('by','bridge','bridge',?5)),
+          ?5, 'Pin', 0, 1, 0, '[]')",
         params![
             format!("pin_{n:026}"),
-            if session.is_some() { "agent" } else { "today" },
+            if session.is_some() { "agent" } else { "my_mrs" },
             session.map(|s| ses(s).as_str().to_owned()),
             session.map(|_| format!("k{n}")),
-            session.is_none().then_some("{\"by\":\"you\"}"),
+            bridge,
         ],
     )
 }
@@ -975,6 +978,27 @@ fn an_owner_that_ended_neither_sets_nor_takes_a_press() {
     takes(raw(c, 2, Some(1)));
 }
 
+/// An agent's pin may name another bridge with its next version; a built-in keeps its own (V51).
+#[test]
+fn only_a_built_in_keeps_its_bridge() {
+    let s = store();
+    let c = s.connection();
+    session(&s, 1, "coder");
+    takes(raw(c, 1, Some(1)));
+    takes(raw(c, 2, None));
+    takes(sql(
+        c,
+        "UPDATE pins SET bridge_id='gitlab', version=2 WHERE seq=1",
+    ));
+    aborts(
+        sql(
+            c,
+            "UPDATE pins SET bridge_id='gitlab', version=2 WHERE seq=2",
+        ),
+        "a pin is what it was made as",
+    );
+}
+
 #[test]
 fn room_is_four_a_session_twenty_eight_for_agents_and_thirty_two_in_all() {
     let s = store();
@@ -1068,7 +1092,7 @@ fn a_pin_row_holds_together() {
             ("kind", "'today'".to_owned()),
             ("session", "NULL".to_owned()),
             ("key", "NULL".to_owned()),
-            ("by", "'{}'".to_owned()),
+            ("by", "'{\"by\":\"you\"}'".to_owned()),
             ("title", "'Pin'".to_owned()),
             ("workstream_id", "NULL".to_owned()),
             ("workstream", "NULL".to_owned()),
@@ -1106,7 +1130,7 @@ fn a_pin_row_holds_together() {
             ("key", "'k'"),
         ],
         vec![("key", "'k'")],
-        vec![("kind", "'agent'")],
+        vec![("session", me.as_str()), ("key", "'k'"), ("by", "NULL")],
         vec![("by", "NULL")],
         vec![("by", "'not json'")],
         // A workstream by id and title together.
@@ -1125,6 +1149,11 @@ fn a_pin_row_holds_together() {
     ] {
         aborts(insert(&changes), CHECK);
     }
+    // An agent's kind with no session is no built-in (V51).
+    aborts(
+        insert(&[("kind", "'agent'")]),
+        "a built-in pin is Today by you or My MRs by its bridge",
+    );
     takes(insert(&[
         ("kind", "'agent'"),
         ("session", me.as_str()),

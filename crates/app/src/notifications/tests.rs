@@ -913,3 +913,35 @@ fn a_push_is_pushed_or_asks_did_it_push() {
         assert!(!words.body.contains("armageddon/"));
     }
 }
+
+/// Enter or Space on View views once: its key, not also GPUI's click on the release. A decided
+/// notice keeps View drawn while its page loads, so it shows the count.
+#[gpui::test]
+async fn view_views_once_per_press(cx: &mut TestAppContext) {
+    let rig = Rig::new(cx).await;
+    rig.fake.silence("proposals.list");
+    let views = |cx: &mut TestAppContext| rig.center.read_with(cx, |c, _| c.views);
+    for (n, k) in [(1, "enter"), (2, "space")] {
+        rig.emit(notice(2), cx);
+        rig.focus_view(rig.main, cx);
+        let mut v = gpui::VisualTestContext::from_window(rig.main, cx);
+        let keystroke = gpui::Keystroke::parse(k).unwrap();
+        v.simulate_event(gpui::KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        v.simulate_event(gpui::KeyUpEvent { keystroke });
+        v.run_until_parked();
+        assert_eq!(views(cx), n, "{k}");
+        rig.center.update(cx, |c, cx| c.clear(cx));
+    }
+    let lists = rig.fake.received();
+    assert_eq!(
+        lists
+            .iter()
+            .filter(|r| r.method == "proposals.list")
+            .count(),
+        2
+    );
+}

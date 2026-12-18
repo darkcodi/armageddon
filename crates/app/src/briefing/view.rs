@@ -62,7 +62,7 @@ pub(super) struct Page {
     figures: [u64; 3],
     sections: Vec<Section>,
     scroll: ScrollHandle,
-    focus: RefCell<HashMap<String, FocusHandle>>,
+    pub(super) focus: RefCell<HashMap<String, FocusHandle>>,
     revealed: Rc<RefCell<Option<FocusHandle>>>,
 }
 
@@ -436,7 +436,8 @@ impl Controls {
                         click.fire(action.clone(), w, cx)
                     }
                 })
-                .on_key_down(move |e, w, cx| {
+                // In capture, so GPUI never also clicks the row on the key's release.
+                .capture_key_down(move |e, w, cx| {
                     if matches!(e.keystroke.key.as_str(), "space" | "enter") {
                         w.prevent_default();
                         cx.stop_propagation();

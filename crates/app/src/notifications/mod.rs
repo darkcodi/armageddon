@@ -94,6 +94,8 @@ fn attach(output: Box<dyn Output>, cx: &mut App) {
         Center {
             output,
             current: None,
+            #[cfg(test)]
+            views: 0,
         }
     });
     let weak = center.downgrade();
@@ -130,6 +132,9 @@ struct Toast {
 struct Center {
     output: Box<dyn Output>,
     current: Option<Toast>,
+    /// Each time View asked to view, so a test can see one press view once.
+    #[cfg(test)]
+    views: usize,
 }
 
 impl Center {
@@ -224,6 +229,10 @@ impl Center {
     }
 
     fn view(&mut self, key: Key, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            self.views += 1;
+        }
         if !self.can_view(key, cx) {
             return;
         }

@@ -674,3 +674,36 @@ fn a_dismissed_sheet_cannot_finish_opening_a_bridge(cx: &mut TestAppContext) {
     assert!(cx.update(|_, cx| crate::app::settings_page(cx).is_none()));
     assert!(r.requests(SEEN).is_empty());
 }
+
+/// Enter or Space on a row acts once: its key, not also GPUI's click on the release. A row
+/// that stays (its decision is gone) shows the act count.
+#[gpui::test]
+fn a_row_acts_once_per_press(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |f| {
+        let mut p = golden();
+        p["needs_you"]["rows"][0]["proposal"]["id"] = json!("prop_01JFP000000000000000000099");
+        f.answer_with(GET, Response::ok(0, &p).unwrap());
+    });
+    r.open(cx);
+    let row = r
+        .shell
+        .read_with(cx, |s, _| {
+            let sheet = s.briefing.sheet.as_ref().unwrap();
+            sheet.page.focus.borrow().get("briefing-row-0-0").cloned()
+        })
+        .unwrap();
+    cx.update(|w, cx| row.focus(w, cx));
+    cx.run_until_parked();
+    let acts = |cx: &mut VisualTestContext| r.shell.read_with(cx, |s, _| s.briefing.acts);
+    for (n, k) in [(1, "enter"), (2, "space")] {
+        key(cx, k, false);
+        assert_eq!(acts(cx), n, "{k}");
+        assert!(r.shell.read_with(cx, |s, _| {
+            s.briefing.sheet.as_ref().unwrap().error.is_some()
+        }));
+    }
+    // A held key still acts on nothing.
+    key(cx, "enter", true);
+    assert_eq!(acts(cx), 2);
+    assert!(r.requests(SEEN).is_empty());
+}

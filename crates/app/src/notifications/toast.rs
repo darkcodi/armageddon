@@ -67,10 +67,12 @@ pub(crate) fn overlay(window: &mut Window, cx: &mut App, left: f32) -> Option<An
             cx.stop_propagation();
             dismiss(key, cx)
         })
-        .on_key_down(move |e, _, cx| {
+        // In capture, with prevent_default, so GPUI never also clicks View on the key's release.
+        .capture_key_down(move |e, w, cx| {
             if !e.keystroke.modifiers.modified() {
                 match e.keystroke.key.as_str() {
                     "enter" | "space" => {
+                        w.prevent_default();
                         cx.stop_propagation();
                         if !e.is_held {
                             view(key, cx)

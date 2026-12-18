@@ -48,6 +48,9 @@ pub(super) struct State {
     sheet: Option<Sheet>,
     serial: u64,
     postponed: bool,
+    /// Each time a control asked to act, so a test can see one press act once.
+    #[cfg(test)]
+    acts: usize,
 }
 
 struct Sheet {
@@ -241,6 +244,10 @@ impl Shell {
     }
 
     fn act(&mut self, serial: u64, action: Action, w: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            self.briefing.acts += 1;
+        }
         if self.briefing.serial != serial || !w.is_window_active() {
             return;
         }

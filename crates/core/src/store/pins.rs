@@ -21,6 +21,9 @@
 //! - Each pin is checked as it would be with every answer given, so no press can take it past
 //!   `MAX_PIN_BYTES` and a [`PinList`] is never cut.
 
+use std::collections::{BTreeMap, BTreeSet};
+
+use armageddon_proto::hello::Account;
 use armageddon_proto::local_api::pins::{
     Block, BlockId, MAX_AGENT_PINS, MAX_PINS, Pin, PinBy, PinKind, PinList, PinPressed, PinsChange,
     Press, PressError, PressPin, SetPin, UnpinPin,
@@ -30,7 +33,7 @@ use armageddon_proto::local_api::workstreams::{Commitment, WorkstreamTitle};
 use armageddon_proto::local_api::{
     ApiError, ApiErrorCode, CommitmentId, PinId, SessionId, WorkstreamId,
 };
-use armageddon_proto::{BridgeId, Timestamp};
+use armageddon_proto::{BridgeId, Event, Hello, Ref, Timestamp};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -111,6 +114,47 @@ pub struct TodaysPromise {
     pub commitment: Commitment,
     pub kept: bool,
 }
+
+/// What a bridge holds for its built-in My MRs pin ([`Store::my_mrs_source`]): its account
+/// from hello, its live `change.*` events for the current registration, the latest live
+/// `pipeline.*` event referencing each subject, and which subjects have a live Coder job.
+#[derive(Clone, Debug)]
+pub struct MyMrsSource {
+    pub account: Option<Account>,
+    /// Live `change.*` events for the bridge's current `link_source`, ordered by
+    /// `(subject, occurred_at, id)`.
+    pub changes: Vec<Event>,
+    /// Latest live `pipeline.*` event referencing each `subject`.
+    pub pipelines: BTreeMap<Ref, Event>,
+    /// Subjects with a live, non-stale Coder job (`coder_intake.stale_at IS NULL` and
+    /// `coder_jobs.outcome IS NULL`).
+    pub coder_active: BTreeSet<Ref>,
+}
+
+const MY_MRS_HELLO: &str = "SELECT h.hello
+ FROM bridges b JOIN hellos h ON h.bridge_id = b.bridge_id
+ WHERE b.bridge_id = ?1";
+
+const MY_MRS_CHANGES: &str = "SELECT e.event
+ FROM bridges b
+ JOIN events e INDEXED BY events_by_thread
+   ON e.bridge_id = b.bridge_id AND e.link_source = b.link_source
+ WHERE b.bridge_id = ?1 AND e.bridge_id = ?1 AND e.deleted = 0 AND e.kind GLOB 'change.*'
+ ORDER BY e.subject, e.occurred_at, e.id";
+
+const MY_MRS_PIPELINE: &str = "SELECT e.event
+ FROM event_refs r
+ CROSS JOIN events e ON e.rowid = r.event
+ CROSS JOIN bridges b ON b.bridge_id = e.bridge_id AND e.link_source = b.link_source
+ WHERE r.ref = ?1 AND e.bridge_id = ?2 AND e.deleted = 0 AND e.kind GLOB 'pipeline.*'
+ ORDER BY e.occurred_at DESC, e.rowid DESC
+ LIMIT 1";
+
+const MY_MRS_CODER: &str = "SELECT 1
+ FROM coder_intake i
+ JOIN coder_jobs j ON j.generation = i.generation
+ WHERE i.bridge_id = ?1 AND i.change = ?2 AND i.stale_at IS NULL AND j.outcome IS NULL
+ LIMIT 1";
 
 const ROW: &str = "SELECT p.seq, p.id, p.kind, p.session, p.key, p.by, p.title,
   p.workstream_id, p.workstream, p.bridge_id, p.wide, p.version, p.updated_at, p.until,
@@ -774,6 +818,70 @@ impl Store {
                 })
             })
             .collect()
+    }
+
+    /// What a bridge holds for its built-in My MRs pin ([`MyMrsSource`]): `None` when the
+    /// bridge isn't registered, has no hello, or its hello declares no `change.*` event kind.
+    /// Scoped to the bridge's current `link_source` in one snapshot; no object reads.
+    pub fn my_mrs_source(&self, bridge: &BridgeId) -> Result<Option<MyMrsSource>, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let Some(hello_json): Option<String> = tx
+            .prepare_cached(MY_MRS_HELLO)?
+            .query_row([bridge.as_str()], |r| r.get(0))
+            .optional()?
+        else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let hello: Hello =
+            serde_json::from_str(&hello_json).map_err(|e| StoreError::decode("hello", e))?;
+        if !hello
+            .event_kinds
+            .iter()
+            .any(|k| k.as_str().starts_with("change."))
+        {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let raw_changes: Vec<String> = tx
+            .prepare_cached(MY_MRS_CHANGES)?
+            .query_map([bridge.as_str()], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        let mut changes = Vec::with_capacity(raw_changes.len());
+        let mut subjects = BTreeSet::new();
+        for raw in raw_changes {
+            let event: Event =
+                serde_json::from_str(&raw).map_err(|e| StoreError::decode("change event", e))?;
+            subjects.insert(event.subject.clone());
+            changes.push(event);
+        }
+        let mut pipelines = BTreeMap::new();
+        let mut coder_active = BTreeSet::new();
+        let mut pipe_stmt = tx.prepare_cached(MY_MRS_PIPELINE)?;
+        let mut coder_stmt = tx.prepare_cached(MY_MRS_CODER)?;
+        for subject in subjects {
+            if let Some(raw) = pipe_stmt
+                .query_row(params![subject.as_str(), bridge.as_str()], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?
+            {
+                let event: Event = serde_json::from_str(&raw)
+                    .map_err(|e| StoreError::decode("pipeline event", e))?;
+                pipelines.insert(subject.clone(), event);
+            }
+            if coder_stmt.exists(params![bridge.as_str(), subject.as_str()])? {
+                coder_active.insert(subject);
+            }
+        }
+        drop((pipe_stmt, coder_stmt));
+        tx.commit()?;
+        Ok(Some(MyMrsSource {
+            account: hello.account,
+            changes,
+            pipelines,
+            coder_active,
+        }))
     }
 
     /// `pins.unpin`: the pin leaves the page, and its agent never sets it again. `not_found`

@@ -1715,3 +1715,157 @@ fn todays_promises_are_owed_today_and_kept_today_only() {
     );
     assert_eq!(out[0].commitment.text, "Chase Priya on OPS-7");
 }
+
+/// Every My MRs query uses its index with no full-table SCAN: `events_by_thread` for the
+/// bridge's `change.*` events (with no temp B-tree sort), `event_refs` for its latest
+/// `pipeline.*` event, and `coder_intake_by_change` for a live Coder job.
+#[test]
+fn my_mrs_queries_never_scan_and_use_the_bridge_indexes() {
+    let s = store();
+    let explain = |sql: &str, params: &[&str]| -> Vec<String> {
+        let mut stmt = s
+            .connection()
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        stmt.query_map(rusqlite::params_from_iter(params), |r| r.get(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let hello = explain(MY_MRS_HELLO, &["gitlab"]);
+    let changes = explain(MY_MRS_CHANGES, &["gitlab"]);
+    let pipeline = explain(MY_MRS_PIPELINE, &["gitlab:mr:pay/api!123", "gitlab"]);
+    let coder = explain(MY_MRS_CODER, &["gitlab", "gitlab:mr:pay/api!123"]);
+    for (name, plan) in [
+        ("hello", &hello),
+        ("changes", &changes),
+        ("pipeline", &pipeline),
+        ("coder", &coder),
+    ] {
+        assert!(!plan.is_empty(), "{name}");
+        for step in plan {
+            assert!(!step.contains("SCAN"), "{name}: {plan:?}");
+        }
+    }
+    assert!(
+        changes.iter().any(|s| s.contains("events_by_thread")),
+        "{changes:?}"
+    );
+    assert!(
+        !changes.iter().any(|s| s.contains("USE TEMP B-TREE")),
+        "{changes:?}"
+    );
+    assert!(
+        pipeline
+            .first()
+            .is_some_and(|s| s.contains("SEARCH r USING PRIMARY KEY (ref=?)")),
+        "{pipeline:?}"
+    );
+    assert!(
+        coder.iter().any(|s| s.contains("coder_intake_by_change")),
+        "{coder:?}"
+    );
+}
+
+#[test]
+fn my_mrs_source_scopes_to_change_bridges_and_current_registration() {
+    use armageddon_proto::{Event, Hello, PerItem};
+    use serde_json::json;
+
+    let mut s = store();
+    let gl = BridgeId::try_from("gitlab").unwrap();
+    let slack = BridgeId::try_from("slack").unwrap();
+    bridge(&mut s, "gitlab");
+    bridge(&mut s, "slack");
+
+    // No hello yet.
+    assert!(s.my_mrs_source(&gl).unwrap().is_none());
+
+    // A bridge without `change.*` in `event_kinds` returns None.
+    let slack_hello: Hello = serde_json::from_value(json!({
+        "protocol": "1.0",
+        "bridge": {"name": "Slack", "version": "1.0.0"},
+        "system": "slack",
+        "base_url": "http://127.0.0.1:1",
+        "state": "ok",
+        "account": {"id": "U0ZZZ", "name": "zzz"},
+        "scopes": [{"id": "channel:C1", "label": "#pay", "kind": "channel"}],
+        "event_kinds": ["message.channel"],
+        "action_kinds": [],
+        "request_kinds": [],
+    }))
+    .unwrap();
+    s.set_hello(&slack, &slack_hello, t("08:00")).unwrap();
+    assert!(s.my_mrs_source(&slack).unwrap().is_none());
+
+    // GitLab hello with `change.*`.
+    let gl_hello = |account_id: &str| -> Hello {
+        serde_json::from_value(json!({
+            "protocol": "1.0",
+            "bridge": {"name": "GitLab", "version": "1.0.0"},
+            "system": "gitlab",
+            "base_url": "http://127.0.0.1:2",
+            "state": "ok",
+            "account": {"id": account_id, "name": "zzz"},
+            "scopes": [{"id": "project:pay/api", "label": "pay/api", "kind": "project"}],
+            "event_kinds": ["change.opened", "change.updated", "pipeline.succeeded", "pipeline.failed"],
+            "action_kinds": [],
+            "request_kinds": [],
+        }))
+        .unwrap()
+    };
+    s.set_hello(&gl, &gl_hello("U0ZZZ"), t("08:00")).unwrap();
+
+    let ev = |v: serde_json::Value| PerItem::Valid(serde_json::from_value::<Event>(v).unwrap());
+    s.ingest_events(
+        &gl,
+        &[
+            ev(json!({
+                "id": "gitlab:mr:pay/api!123",
+                "kind": "change.opened",
+                "occurred_at": "2026-12-17T08:10:00Z",
+                "scope": "project:pay/api",
+                "subject": "gitlab:mr:pay/api!123",
+                "title": "!123 Fix refund rounding",
+                "actor": {"id": "U0ZZZ", "name": "zzz", "is_me": true},
+            })),
+            ev(json!({
+                "id": "gitlab:pipeline:pay/api#1",
+                "kind": "pipeline.failed",
+                "occurred_at": "2026-12-17T08:12:00Z",
+                "scope": "project:pay/api",
+                "subject": "gitlab:pipeline:pay/api#1",
+                "refs": ["gitlab:mr:pay/api!123"],
+                "fields": {"status": "failed"},
+            })),
+            ev(json!({
+                "id": "gitlab:pipeline:pay/api#2",
+                "kind": "pipeline.succeeded",
+                "occurred_at": "2026-12-17T08:15:00Z",
+                "scope": "project:pay/api",
+                "subject": "gitlab:pipeline:pay/api#2",
+                "refs": ["gitlab:mr:pay/api!123"],
+                "fields": {"status": "success"},
+            })),
+        ],
+        t("08:16"),
+    )
+    .unwrap();
+
+    let src = s.my_mrs_source(&gl).unwrap().unwrap();
+    assert_eq!(src.account.as_ref().unwrap().id.as_str(), "U0ZZZ");
+    assert_eq!(src.changes.len(), 1);
+    let mr: Ref = "gitlab:mr:pay/api!123".try_into().unwrap();
+    assert_eq!(
+        src.pipelines.get(&mr).unwrap().id.as_str(),
+        "gitlab:pipeline:pay/api#2",
+        "latest pipeline wins"
+    );
+    assert!(src.coder_active.is_empty());
+
+    // Changing the bridge's account rotates `link_source`, hiding the previous account's events.
+    s.set_hello(&gl, &gl_hello("U0OTHER"), t("08:20")).unwrap();
+    let after = s.my_mrs_source(&gl).unwrap().unwrap();
+    assert!(after.changes.is_empty());
+    assert!(after.pipelines.is_empty());
+}

@@ -73,6 +73,9 @@ pub struct Dirty {
     pub activity_reset: bool,
     /// Pin changes were queued: the task drains them.
     pub pins: bool,
+    /// Bridges whose built-in My MRs pin may have changed (a `change.*` or `pipeline.*`
+    /// event, or a new hello).
+    pub my_mrs: BTreeSet<BridgeId>,
 }
 
 impl Dirty {
@@ -87,6 +90,7 @@ impl Dirty {
             && !self.activity
             && !self.activity_reset
             && !self.pins
+            && self.my_mrs.is_empty()
     }
 }
 
@@ -237,6 +241,18 @@ impl Changes {
     /// The bridge's state or facts changed.
     pub fn bridge(&self, id: &BridgeId) {
         self.dirty().bridges.insert(id.clone());
+        self.wake.notify_one();
+    }
+
+    /// A `change.*` or `pipeline.*` event, or a new hello, arrived for `id`: rebuild its My MRs pin.
+    pub fn my_mrs(&self, id: &BridgeId) {
+        self.dirty().my_mrs.insert(id.clone());
+        self.wake.notify_one();
+    }
+
+    /// An agent session or job changed.
+    pub fn agents(&self) {
+        self.dirty().agents = true;
         self.wake.notify_one();
     }
 

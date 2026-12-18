@@ -28,6 +28,7 @@
 mod agents;
 mod briefings;
 mod health;
+mod my_mrs;
 mod today;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -274,6 +275,7 @@ impl Topics {
             stale_at: BTreeMap::new(),
             live: Live::default(),
             briefings: briefings::Briefings::new(capacity),
+            my_mrs: my_mrs::MyMrs::default(),
             agents: agents::Agents::new(capacity),
             hold,
         };
@@ -335,6 +337,7 @@ struct Task {
     /// The Inbox and the workstreams as last pushed.
     live: Live,
     briefings: briefings::Briefings,
+    my_mrs: my_mrs::MyMrs,
     agents: agents::Agents,
     /// Tells core each bridge's settled status, through the executor.
     executor: Arc<Executor>,
@@ -351,6 +354,7 @@ impl Task {
         for bridge in self.registry.list() {
             self.changes.bridge(&bridge.registration.id);
             self.changes.coverage(&bridge.registration.id);
+            self.changes.my_mrs(&bridge.registration.id);
         }
         self.changes.proposals();
         self.changes.workstreams();
@@ -664,7 +668,19 @@ impl Task {
                 dirty.briefings || dirty.workstreams || retry,
             )
             .await;
-        if std::mem::take(&mut dirty.pins) || today || pins_asked {
+        let mut my_mrs_bridges = std::mem::take(&mut dirty.my_mrs);
+        if dirty.agents {
+            my_mrs_bridges.extend(self.my_mrs.shown().cloned());
+        }
+        for removed in &dirty.removed {
+            self.my_mrs.forget(removed);
+            my_mrs_bridges.remove(removed);
+        }
+        let my_mrs = self
+            .my_mrs
+            .refresh(&self.store, &self.timer, &self.changes, my_mrs_bridges)
+            .await;
+        if std::mem::take(&mut dirty.pins) || today || my_mrs || pins_asked {
             self.pins(pins_asked).await;
         }
         // After a sleep, a bridge read or subscription may run before the

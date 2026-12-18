@@ -6,7 +6,7 @@
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
     V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V40,
-    V41, V42, V43, V44, V45, V46, V47, V48,
+    V41, V42, V43, V44, V45, V46, V47, V48, V49,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -3082,4 +3082,150 @@ WHEN NOT EXISTS(SELECT 1 FROM pins WHERE id=NEW.pin_id AND session=NEW.session)
 BEGIN SELECT RAISE(ABORT,'a press is told to its pin''s owner'); END;
 CREATE TRIGGER pin_presses_fixed BEFORE UPDATE ON pin_presses
 BEGIN SELECT RAISE(ABORT,'a press is what it was'); END;
+"#;
+
+/// V49. The person's rules and memories, each with its versions. The row is the current
+/// version; `rule_versions` and `memory_versions` are written by trigger from it, at its first
+/// version and at each next one, so history can never disagree with what is shown. A version
+/// moves only by one, and only `applied` changes without one, never down. Nothing is deleted:
+/// a removed rule or memory stays, `removed`, for its undo. At most 100 of each aren't removed.
+const V49: &str = r#"
+CREATE TABLE rules (
+ seq INTEGER PRIMARY KEY,
+ id TEXT NOT NULL UNIQUE,
+ version INTEGER NOT NULL,
+ name TEXT NOT NULL,
+ does TEXT NOT NULL CHECK(json_valid(does) AND json_type(does,'$.does') IS 'text'),
+ origin TEXT NOT NULL CHECK(json_valid(origin) AND json_type(origin,'$.origin') IS 'text'),
+ enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+ removed INTEGER NOT NULL CHECK(removed IN (0,1)),
+ applied INTEGER NOT NULL DEFAULT 0 CHECK(applied BETWEEN 0 AND 4294967295),
+ change TEXT NOT NULL CHECK(json_valid(change)
+  AND json_extract(change,'$.change') IN
+   ('added','edited','enabled','disabled','removed','undone','accepted')
+  AND (json_extract(change,'$.change') IS 'undone') IS (json_type(change,'$.to') IS NOT NULL)
+  AND (json_type(change,'$.to') IS NULL OR (json_type(change,'$.to') IS 'integer'
+   AND json_extract(change,'$.to') BETWEEN 1 AND version - 1))
+  AND (json_extract(change,'$.change') IS 'accepted')
+   IS (json_type(change,'$.proposal') IS NOT NULL)
+  AND (json_type(change,'$.proposal') IS NULL OR json_type(change,'$.proposal') IS 'text')),
+ updated_at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE rule_versions (
+ rule INTEGER NOT NULL REFERENCES rules(seq),
+ version INTEGER NOT NULL,
+ name TEXT NOT NULL,
+ does TEXT NOT NULL,
+ enabled INTEGER NOT NULL,
+ removed INTEGER NOT NULL,
+ change TEXT NOT NULL,
+ at INTEGER NOT NULL,
+ PRIMARY KEY(rule, version)
+) STRICT, WITHOUT ROWID;
+
+-- A rule starts at version 1, not removed, added by you or accepted from its card.
+CREATE TRIGGER rules_first BEFORE INSERT ON rules
+WHEN NEW.version IS NOT 1 OR NEW.removed IS NOT 0
+ OR json_extract(NEW.change,'$.change') NOT IN ('added','accepted')
+BEGIN SELECT RAISE(ABORT,'a rule starts at its first version'); END;
+CREATE TRIGGER rules_fixed BEFORE UPDATE OF seq, id, origin ON rules
+WHEN NEW.seq IS NOT OLD.seq OR NEW.id IS NOT OLD.id OR NEW.origin IS NOT OLD.origin
+BEGIN SELECT RAISE(ABORT,'a rule is the one it was'); END;
+-- The next version, or none: then only `applied` changes. Added and accepted are first only.
+CREATE TRIGGER rules_version BEFORE UPDATE ON rules
+WHEN (NEW.version IS NOT OLD.version AND NEW.version IS NOT OLD.version + 1)
+ OR (NEW.version IS OLD.version AND (NEW.name IS NOT OLD.name OR NEW.does IS NOT OLD.does
+  OR NEW.enabled IS NOT OLD.enabled OR NEW.removed IS NOT OLD.removed
+  OR NEW.change IS NOT OLD.change OR NEW.updated_at IS NOT OLD.updated_at))
+ OR (NEW.version IS NOT OLD.version
+  AND json_extract(NEW.change,'$.change') IN ('added','accepted'))
+BEGIN SELECT RAISE(ABORT,'a rule changes by its next version'); END;
+CREATE TRIGGER rules_applied BEFORE UPDATE OF applied ON rules
+WHEN NEW.applied < OLD.applied
+BEGIN SELECT RAISE(ABORT,'applied never goes down'); END;
+CREATE TRIGGER rules_stay BEFORE DELETE ON rules
+BEGIN SELECT RAISE(ABORT,'a rule is removed, never deleted'); END;
+CREATE TRIGGER rules_room BEFORE INSERT ON rules
+WHEN (SELECT count(*) FROM rules WHERE removed IS 0) >= 100
+BEGIN SELECT RAISE(ABORT,'no room for this rule'); END;
+CREATE TRIGGER rules_room_back BEFORE UPDATE OF removed ON rules
+WHEN OLD.removed IS 1 AND NEW.removed IS 0
+ AND (SELECT count(*) FROM rules WHERE removed IS 0) >= 100
+BEGIN SELECT RAISE(ABORT,'no room for this rule'); END;
+CREATE TRIGGER rules_versioned_first AFTER INSERT ON rules
+BEGIN
+ INSERT INTO rule_versions (rule, version, name, does, enabled, removed, change, at)
+ VALUES (NEW.seq, NEW.version, NEW.name, NEW.does, NEW.enabled, NEW.removed, NEW.change,
+  NEW.updated_at);
+END;
+CREATE TRIGGER rules_versioned AFTER UPDATE OF version ON rules
+WHEN NEW.version IS NOT OLD.version
+BEGIN
+ INSERT INTO rule_versions (rule, version, name, does, enabled, removed, change, at)
+ VALUES (NEW.seq, NEW.version, NEW.name, NEW.does, NEW.enabled, NEW.removed, NEW.change,
+  NEW.updated_at);
+END;
+CREATE TRIGGER rule_versions_fixed BEFORE UPDATE ON rule_versions
+BEGIN SELECT RAISE(ABORT,'a version is what it was'); END;
+CREATE TRIGGER rule_versions_stay BEFORE DELETE ON rule_versions
+BEGIN SELECT RAISE(ABORT,'a version is what it was'); END;
+
+CREATE TABLE memories (
+ seq INTEGER PRIMARY KEY,
+ id TEXT NOT NULL UNIQUE,
+ version INTEGER NOT NULL,
+ text TEXT NOT NULL,
+ origin TEXT NOT NULL CHECK(json_valid(origin) AND json_type(origin,'$.origin') IS 'text'),
+ removed INTEGER NOT NULL CHECK(removed IN (0,1)),
+ change TEXT NOT NULL CHECK(json_valid(change)
+  AND json_extract(change,'$.change') IN ('added','edited','removed','undone')
+  AND (json_extract(change,'$.change') IS 'undone') IS (json_type(change,'$.to') IS NOT NULL)
+  AND (json_type(change,'$.to') IS NULL OR (json_type(change,'$.to') IS 'integer'
+   AND json_extract(change,'$.to') BETWEEN 1 AND version - 1))
+  AND json_type(change,'$.proposal') IS NULL),
+ updated_at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE memory_versions (
+ memory INTEGER NOT NULL REFERENCES memories(seq),
+ version INTEGER NOT NULL,
+ text TEXT NOT NULL,
+ removed INTEGER NOT NULL,
+ change TEXT NOT NULL,
+ at INTEGER NOT NULL,
+ PRIMARY KEY(memory, version)
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER memories_first BEFORE INSERT ON memories
+WHEN NEW.version IS NOT 1 OR NEW.removed IS NOT 0
+ OR json_extract(NEW.change,'$.change') IS NOT 'added'
+BEGIN SELECT RAISE(ABORT,'a memory starts at its first version'); END;
+CREATE TRIGGER memories_fixed BEFORE UPDATE OF seq, id, origin ON memories
+WHEN NEW.seq IS NOT OLD.seq OR NEW.id IS NOT OLD.id OR NEW.origin IS NOT OLD.origin
+BEGIN SELECT RAISE(ABORT,'a memory is the one it was'); END;
+CREATE TRIGGER memories_version BEFORE UPDATE ON memories
+WHEN NEW.version IS NOT OLD.version + 1
+ OR json_extract(NEW.change,'$.change') IS 'added'
+BEGIN SELECT RAISE(ABORT,'a memory changes by its next version'); END;
+CREATE TRIGGER memories_stay BEFORE DELETE ON memories
+BEGIN SELECT RAISE(ABORT,'a memory is removed, never deleted'); END;
+CREATE TRIGGER memories_room BEFORE INSERT ON memories
+WHEN (SELECT count(*) FROM memories WHERE removed IS 0) >= 100
+BEGIN SELECT RAISE(ABORT,'no room for this memory'); END;
+CREATE TRIGGER memories_room_back BEFORE UPDATE OF removed ON memories
+WHEN OLD.removed IS 1 AND NEW.removed IS 0
+ AND (SELECT count(*) FROM memories WHERE removed IS 0) >= 100
+BEGIN SELECT RAISE(ABORT,'no room for this memory'); END;
+CREATE TRIGGER memories_versioned_first AFTER INSERT ON memories
+BEGIN
+ INSERT INTO memory_versions (memory, version, text, removed, change, at)
+ VALUES (NEW.seq, NEW.version, NEW.text, NEW.removed, NEW.change, NEW.updated_at);
+END;
+CREATE TRIGGER memories_versioned AFTER UPDATE ON memories
+BEGIN
+ INSERT INTO memory_versions (memory, version, text, removed, change, at)
+ VALUES (NEW.seq, NEW.version, NEW.text, NEW.removed, NEW.change, NEW.updated_at);
+END;
+CREATE TRIGGER memory_versions_fixed BEFORE UPDATE ON memory_versions
+BEGIN SELECT RAISE(ABORT,'a version is what it was'); END;
+CREATE TRIGGER memory_versions_stay BEFORE DELETE ON memory_versions
+BEGIN SELECT RAISE(ABORT,'a version is what it was'); END;
 "#;

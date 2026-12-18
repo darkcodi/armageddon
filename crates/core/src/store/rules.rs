@@ -1,0 +1,643 @@
+//! The person's rules and memories (V49), as proto's `local_api::rules` says the store keeps
+//! them: the book alone. Applying the rules, and learning them, come with M9's next items.
+//!
+//! - A row is the current version. Its versions are written from it by trigger, so history is
+//!   always what was shown. Each write makes the next version, or none when it would change
+//!   nothing: turning on a rule that is on, or an edit to what it already says.
+//! - A write names the version it was made on: any other is `conflict`. An unknown id is
+//!   `not_found`, and so is a removed one, except to its undo and its history.
+//! - Undo restores the version before the current one, as the next version (`undone`).
+//!   Undoing a removal brings the rule or memory back, when there is room for it.
+//! - At most [`MAX_RULES`] rules and [`MAX_MEMORIES`] memories aren't removed.
+
+use armageddon_proto::Timestamp;
+use armageddon_proto::local_api::rules::{
+    AddMemory, AddRule, Change, EditMemory, EditRule, GetMemoryHistory, GetRuleHistory,
+    MAX_HISTORY, MAX_MEMORIES, MAX_RULES, Memory, MemoryHistory, MemoryOrigin, MemoryVersion,
+    RemoveMemory, RemoveRule, Rule, RuleBook, RuleHistory, RuleOrigin, RulePart, RuleVersion,
+    SetRuleEnabled, UndoMemory, UndoRule,
+};
+use armageddon_proto::local_api::{ApiError, ApiErrorCode};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use super::proposals::invalid_all;
+use super::time::from_ns;
+use super::{CallError, Store, StoreError, now_ns};
+
+const RULE: &str = "SELECT seq, id, version, name, does, origin, enabled, removed, applied,
+ updated_at FROM rules";
+const MEMORY: &str = "SELECT seq, id, version, text, origin, removed, updated_at FROM memories";
+
+/// What a rule says, the part each version holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RuleSays {
+    name: String,
+    does: RulePart,
+    enabled: bool,
+    removed: bool,
+}
+
+/// What a memory says, the part each version holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MemorySays {
+    text: String,
+    removed: bool,
+}
+
+struct RuleRow {
+    seq: i64,
+    id: String,
+    version: u32,
+    says: RuleSays,
+    origin: RuleOrigin,
+    applied: u32,
+    updated_at: i64,
+}
+
+impl RuleRow {
+    fn read(r: &Row<'_>) -> rusqlite::Result<Result<Self, StoreError>> {
+        let (seq, id, version, name): (i64, String, i64, String) =
+            (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+        let (does, origin): (String, String) = (r.get(4)?, r.get(5)?);
+        let (enabled, removed, applied, updated_at): (bool, bool, i64, i64) =
+            (r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?);
+        Ok((|| {
+            Ok(Self {
+                seq,
+                id,
+                version: number("rule version", version)?,
+                says: RuleSays {
+                    name,
+                    does: parse("rule part", &does)?,
+                    enabled,
+                    removed,
+                },
+                origin: parse("rule origin", &origin)?,
+                applied: number("rule applied", applied)?,
+                updated_at,
+            })
+        })())
+    }
+
+    fn rule(self) -> Result<Rule, StoreError> {
+        Ok(Rule {
+            id: self
+                .id
+                .as_str()
+                .try_into()
+                .map_err(|e| StoreError::decode("rule id", e))?,
+            name: self.says.name,
+            does: self.says.does,
+            origin: self.origin,
+            enabled: self.says.enabled,
+            applied: self.applied,
+            version: self.version,
+            updated_at: from_ns(self.updated_at),
+            removed: self.says.removed,
+        })
+    }
+}
+
+struct MemoryRow {
+    seq: i64,
+    id: String,
+    version: u32,
+    says: MemorySays,
+    origin: MemoryOrigin,
+    updated_at: i64,
+}
+
+impl MemoryRow {
+    fn read(r: &Row<'_>) -> rusqlite::Result<Result<Self, StoreError>> {
+        let (seq, id, version, text, origin): (i64, String, i64, String, String) =
+            (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+        let (removed, updated_at): (bool, i64) = (r.get(5)?, r.get(6)?);
+        Ok((|| {
+            Ok(Self {
+                seq,
+                id,
+                version: number("memory version", version)?,
+                says: MemorySays { text, removed },
+                origin: parse("memory origin", &origin)?,
+                updated_at,
+            })
+        })())
+    }
+
+    fn memory(self) -> Result<Memory, StoreError> {
+        Ok(Memory {
+            id: self
+                .id
+                .as_str()
+                .try_into()
+                .map_err(|e| StoreError::decode("memory id", e))?,
+            text: self.says.text,
+            origin: self.origin,
+            version: self.version,
+            updated_at: from_ns(self.updated_at),
+            removed: self.says.removed,
+        })
+    }
+}
+
+impl Store {
+    /// `rules.list`: every rule and memory that isn't removed, each in the order it was added.
+    pub fn rules_book(&self) -> Result<RuleBook, StoreError> {
+        let mut rules = Vec::new();
+        let mut stmt = self
+            .conn
+            .prepare_cached(&format!("{RULE} WHERE removed = 0 ORDER BY seq"))?;
+        for row in stmt.query_map([], RuleRow::read)? {
+            rules.push(row??.rule()?);
+        }
+        let mut memories = Vec::new();
+        let mut stmt = self
+            .conn
+            .prepare_cached(&format!("{MEMORY} WHERE removed = 0 ORDER BY seq"))?;
+        for row in stmt.query_map([], MemoryRow::read)? {
+            memories.push(row??.memory()?);
+        }
+        Ok(RuleBook { rules, memories })
+    }
+
+    /// `rules.add`: a rule in your words, at version 1. `invalid_params` at `name` when
+    /// [`MAX_RULES`] aren't removed.
+    pub fn add_rule(&mut self, add: &AddRule, now: jiff::Timestamp) -> Result<Rule, CallError> {
+        add.check().map_err(invalid_all)?;
+        let at = now_ns(now)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if shown_rules(&tx)? >= MAX_RULES {
+            return Err(invalid(
+                "name",
+                format!("There's room for {MAX_RULES} rules. Remove one to add another."),
+            ));
+        }
+        let id = crate::ids::rule_id(now)?;
+        tx.prepare_cached(
+            "INSERT INTO rules (id, version, name, does, origin, enabled, removed, change,
+              updated_at)
+             VALUES (?1, 1, ?2, ?3, ?4, ?5, 0, ?6, ?7)",
+        )?
+        .execute(params![
+            id.as_str(),
+            add.name,
+            json(&add.does)?,
+            json(&RuleOrigin::YouSaid {
+                at: Timestamp::from(now)
+            })?,
+            add.enabled,
+            json(&Change::Added)?,
+            at,
+        ])?;
+        let rule = rule_now(&tx, id.as_str())?;
+        tx.commit()?;
+        Ok(rule.rule()?)
+    }
+
+    /// `rules.edit`: new words, a new part, or both, as the next version.
+    pub fn edit_rule(&mut self, edit: &EditRule, now: jiff::Timestamp) -> Result<Rule, CallError> {
+        edit.check().map_err(invalid_all)?;
+        self.next_rule(edit.id.as_str(), edit.version, now, |says| {
+            let mut next = says.clone();
+            if let Some(name) = &edit.name {
+                next.name.clone_from(name);
+            }
+            if let Some(does) = &edit.does {
+                next.does = does.clone();
+            }
+            Ok((next, Change::Edited))
+        })
+    }
+
+    /// `rules.set_enabled`: the toggle, as the next version. To what it already is, it answers
+    /// the rule as it is.
+    pub fn set_rule_enabled(
+        &mut self,
+        set: &SetRuleEnabled,
+        now: jiff::Timestamp,
+    ) -> Result<Rule, CallError> {
+        self.next_rule(set.id.as_str(), set.version, now, |says| {
+            let next = RuleSays {
+                enabled: set.enabled,
+                ..says.clone()
+            };
+            let change = if set.enabled {
+                Change::Enabled
+            } else {
+                Change::Disabled
+            };
+            Ok((next, change))
+        })
+    }
+
+    /// `rules.remove`: the rule is listed nowhere, and answered with `removed` for its undo.
+    pub fn remove_rule(
+        &mut self,
+        remove: &RemoveRule,
+        now: jiff::Timestamp,
+    ) -> Result<Rule, CallError> {
+        self.next_rule(remove.id.as_str(), remove.version, now, |says| {
+            let next = RuleSays {
+                removed: true,
+                ..says.clone()
+            };
+            Ok((next, Change::Removed))
+        })
+    }
+
+    /// `rules.undo`: what the version before `version` said, as the next version. A removed
+    /// rule's undo brings it back, when there's room. `invalid_params` at `version` at the
+    /// first version, and at `id` with no room.
+    pub fn undo_rule(&mut self, undo: &UndoRule, now: jiff::Timestamp) -> Result<Rule, CallError> {
+        let at = now_ns(now)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = rule_row(&tx, undo.id.as_str())?.ok_or_else(|| not_found("rule"))?;
+        on_version(row.version, undo.version, "rule")?;
+        let to = earlier(row.version)?;
+        let before = tx
+            .prepare_cached(
+                "SELECT name, does, enabled, removed FROM rule_versions
+                 WHERE rule = ?1 AND version = ?2",
+            )?
+            .query_row(params![row.seq, to], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                ))
+            })?;
+        let says = RuleSays {
+            name: before.0,
+            does: parse("rule part", &before.1)?,
+            enabled: before.2,
+            removed: before.3,
+        };
+        if row.says.removed && !says.removed && shown_rules(&tx)? >= MAX_RULES {
+            return Err(invalid(
+                "id",
+                format!("There's room for {MAX_RULES} rules. Remove one to bring this back."),
+            ));
+        }
+        write_rule(&tx, &row, &says, &Change::Undone { to }, at)?;
+        let rule = rule_now(&tx, undo.id.as_str())?;
+        tx.commit()?;
+        Ok(rule.rule()?)
+    }
+
+    /// `rules.history`: its versions newest first, at most [`MAX_HISTORY`], and how many more.
+    /// A removed rule's too, for its undo.
+    pub fn rule_history(&self, get: &GetRuleHistory) -> Result<RuleHistory, CallError> {
+        let row = rule_row(&self.conn, get.id.as_str())?.ok_or_else(|| not_found("rule"))?;
+        let mut versions = Vec::new();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT version, name, does, enabled, removed, change, at FROM rule_versions
+             WHERE rule = ?1 ORDER BY version DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![row.seq, MAX_HISTORY as i64], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, bool>(3)?,
+                r.get::<_, bool>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)?,
+            ))
+        })?;
+        for r in rows {
+            let (version, name, does, enabled, removed, change, at) = r?;
+            versions.push(RuleVersion {
+                version: number("rule version", version)?,
+                name,
+                does: parse("rule part", &does)?,
+                enabled,
+                removed,
+                change: parse("rule change", &change)?,
+                at: from_ns(at),
+            });
+        }
+        let more = row.version.saturating_sub(MAX_HISTORY as u32);
+        Ok(RuleHistory { versions, more })
+    }
+
+    /// `memories.add`: a fact in your words, at version 1. `invalid_params` at `text` when
+    /// [`MAX_MEMORIES`] aren't removed.
+    pub fn add_memory(
+        &mut self,
+        add: &AddMemory,
+        now: jiff::Timestamp,
+    ) -> Result<Memory, CallError> {
+        add.check().map_err(invalid_all)?;
+        let at = now_ns(now)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if shown_memories(&tx)? >= MAX_MEMORIES {
+            return Err(invalid(
+                "text",
+                format!("There's room for {MAX_MEMORIES} memories. Remove one to add another."),
+            ));
+        }
+        let id = crate::ids::memory_id(now)?;
+        tx.prepare_cached(
+            "INSERT INTO memories (id, version, text, origin, removed, change, updated_at)
+             VALUES (?1, 1, ?2, ?3, 0, ?4, ?5)",
+        )?
+        .execute(params![
+            id.as_str(),
+            add.text,
+            json(&MemoryOrigin::YouSaid {
+                at: Timestamp::from(now)
+            })?,
+            json(&Change::Added)?,
+            at,
+        ])?;
+        let memory = memory_now(&tx, id.as_str())?;
+        tx.commit()?;
+        Ok(memory.memory()?)
+    }
+
+    /// `memories.edit`: new words, as the next version. The words it already has answer the
+    /// memory as it is.
+    pub fn edit_memory(
+        &mut self,
+        edit: &EditMemory,
+        now: jiff::Timestamp,
+    ) -> Result<Memory, CallError> {
+        edit.check().map_err(invalid_all)?;
+        self.next_memory(edit.id.as_str(), edit.version, now, |says| {
+            let next = MemorySays {
+                text: edit.text.clone(),
+                ..says.clone()
+            };
+            (next, Change::Edited)
+        })
+    }
+
+    /// `memories.remove`: the memory is listed nowhere, and answered with `removed` for its
+    /// undo.
+    pub fn remove_memory(
+        &mut self,
+        remove: &RemoveMemory,
+        now: jiff::Timestamp,
+    ) -> Result<Memory, CallError> {
+        self.next_memory(remove.id.as_str(), remove.version, now, |says| {
+            let next = MemorySays {
+                removed: true,
+                ..says.clone()
+            };
+            (next, Change::Removed)
+        })
+    }
+
+    /// `memories.undo`, as [`Store::undo_rule`].
+    pub fn undo_memory(
+        &mut self,
+        undo: &UndoMemory,
+        now: jiff::Timestamp,
+    ) -> Result<Memory, CallError> {
+        let at = now_ns(now)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = memory_row(&tx, undo.id.as_str())?.ok_or_else(|| not_found("memory"))?;
+        on_version(row.version, undo.version, "memory")?;
+        let to = earlier(row.version)?;
+        let (text, removed) = tx
+            .prepare_cached(
+                "SELECT text, removed FROM memory_versions WHERE memory = ?1 AND version = ?2",
+            )?
+            .query_row(params![row.seq, to], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let says = MemorySays { text, removed };
+        if row.says.removed && !says.removed && shown_memories(&tx)? >= MAX_MEMORIES {
+            return Err(invalid(
+                "id",
+                format!("There's room for {MAX_MEMORIES} memories. Remove one to bring this back."),
+            ));
+        }
+        write_memory(&tx, &row, &says, &Change::Undone { to }, at)?;
+        let memory = memory_now(&tx, undo.id.as_str())?;
+        tx.commit()?;
+        Ok(memory.memory()?)
+    }
+
+    /// `memories.history`, as [`Store::rule_history`].
+    pub fn memory_history(&self, get: &GetMemoryHistory) -> Result<MemoryHistory, CallError> {
+        let row = memory_row(&self.conn, get.id.as_str())?.ok_or_else(|| not_found("memory"))?;
+        let mut versions = Vec::new();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT version, text, removed, change, at FROM memory_versions
+             WHERE memory = ?1 ORDER BY version DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![row.seq, MAX_HISTORY as i64], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, bool>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?;
+        for r in rows {
+            let (version, text, removed, change, at) = r?;
+            versions.push(MemoryVersion {
+                version: number("memory version", version)?,
+                text,
+                removed,
+                change: parse("memory change", &change)?,
+                at: from_ns(at),
+            });
+        }
+        let more = row.version.saturating_sub(MAX_HISTORY as u32);
+        Ok(MemoryHistory { versions, more })
+    }
+
+    /// The next version of a rule that isn't removed, as `next` says, on `version`. What
+    /// changes nothing answers the rule as it is.
+    fn next_rule(
+        &mut self,
+        id: &str,
+        version: u32,
+        now: jiff::Timestamp,
+        next: impl FnOnce(&RuleSays) -> Result<(RuleSays, Change), CallError>,
+    ) -> Result<Rule, CallError> {
+        let at = now_ns(now)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = rule_row(&tx, id)?
+            .filter(|row| !row.says.removed)
+            .ok_or_else(|| not_found("rule"))?;
+        on_version(row.version, version, "rule")?;
+        let (says, change) = next(&row.says)?;
+        if says == row.says {
+            return Ok(row.rule()?);
+        }
+        write_rule(&tx, &row, &says, &change, at)?;
+        let rule = rule_now(&tx, id)?;
+        tx.commit()?;
+        Ok(rule.rule()?)
+    }
+
+    /// The next version of a memory that isn't removed, as [`Store::next_rule`].
+    fn next_memory(
+        &mut self,
+        id: &str,
+        version: u32,
+        now: jiff::Timestamp,
+        next: impl FnOnce(&MemorySays) -> (MemorySays, Change),
+    ) -> Result<Memory, CallError> {
+        let at = now_ns(now)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = memory_row(&tx, id)?
+            .filter(|row| !row.says.removed)
+            .ok_or_else(|| not_found("memory"))?;
+        on_version(row.version, version, "memory")?;
+        let (says, change) = next(&row.says);
+        if says == row.says {
+            return Ok(row.memory()?);
+        }
+        write_memory(&tx, &row, &says, &change, at)?;
+        let memory = memory_now(&tx, id)?;
+        tx.commit()?;
+        Ok(memory.memory()?)
+    }
+}
+
+fn write_rule(
+    conn: &Connection,
+    row: &RuleRow,
+    says: &RuleSays,
+    change: &Change,
+    at: i64,
+) -> Result<(), StoreError> {
+    conn.prepare_cached(
+        "UPDATE rules SET version = version + 1, name = ?2, does = ?3, enabled = ?4,
+          removed = ?5, change = ?6, updated_at = ?7
+         WHERE seq = ?1",
+    )?
+    .execute(params![
+        row.seq,
+        says.name,
+        json(&says.does)?,
+        says.enabled,
+        says.removed,
+        json(change)?,
+        at,
+    ])?;
+    Ok(())
+}
+
+fn write_memory(
+    conn: &Connection,
+    row: &MemoryRow,
+    says: &MemorySays,
+    change: &Change,
+    at: i64,
+) -> Result<(), StoreError> {
+    conn.prepare_cached(
+        "UPDATE memories SET version = version + 1, text = ?2, removed = ?3, change = ?4,
+          updated_at = ?5
+         WHERE seq = ?1",
+    )?
+    .execute(params![row.seq, says.text, says.removed, json(change)?, at])?;
+    Ok(())
+}
+
+fn rule_row(conn: &Connection, id: &str) -> Result<Option<RuleRow>, StoreError> {
+    conn.prepare_cached(&format!("{RULE} WHERE id = ?1"))?
+        .query_row([id], RuleRow::read)
+        .optional()?
+        .transpose()
+}
+
+/// A row this transaction just wrote.
+fn rule_now(conn: &Connection, id: &str) -> Result<RuleRow, StoreError> {
+    conn.prepare_cached(&format!("{RULE} WHERE id = ?1"))?
+        .query_row([id], RuleRow::read)?
+}
+
+/// A row this transaction just wrote.
+fn memory_now(conn: &Connection, id: &str) -> Result<MemoryRow, StoreError> {
+    conn.prepare_cached(&format!("{MEMORY} WHERE id = ?1"))?
+        .query_row([id], MemoryRow::read)?
+}
+
+fn memory_row(conn: &Connection, id: &str) -> Result<Option<MemoryRow>, StoreError> {
+    conn.prepare_cached(&format!("{MEMORY} WHERE id = ?1"))?
+        .query_row([id], MemoryRow::read)
+        .optional()?
+        .transpose()
+}
+
+fn shown_rules(conn: &Connection) -> Result<usize, StoreError> {
+    let n: i64 = conn
+        .prepare_cached("SELECT count(*) FROM rules WHERE removed = 0")?
+        .query_row([], |r| r.get(0))?;
+    Ok(usize::try_from(n).unwrap_or(usize::MAX))
+}
+
+fn shown_memories(conn: &Connection) -> Result<usize, StoreError> {
+    let n: i64 = conn
+        .prepare_cached("SELECT count(*) FROM memories WHERE removed = 0")?
+        .query_row([], |r| r.get(0))?;
+    Ok(usize::try_from(n).unwrap_or(usize::MAX))
+}
+
+/// `conflict` unless the write was made on the current version.
+fn on_version(current: u32, named: u32, what: &str) -> Result<(), CallError> {
+    if current == named {
+        Ok(())
+    } else {
+        Err(CallError::Refused(ApiError::new(
+            ApiErrorCode::Conflict,
+            format!("The {what} changed since you saw it."),
+        )))
+    }
+}
+
+/// The version an undo of `current` restores.
+fn earlier(current: u32) -> Result<u32, CallError> {
+    match current.checked_sub(1) {
+        Some(to) if to >= 1 => Ok(to),
+        _ => Err(invalid(
+            "version",
+            "There's no earlier version to go back to.",
+        )),
+    }
+}
+
+fn invalid(path: &str, message: impl Into<String>) -> CallError {
+    CallError::Refused(ApiError::invalid_params(Some(path.to_owned()), message))
+}
+
+fn not_found(what: &str) -> CallError {
+    CallError::Refused(ApiError::new(
+        ApiErrorCode::NotFound,
+        format!("No such {what}."),
+    ))
+}
+
+fn json(value: &impl Serialize) -> Result<String, StoreError> {
+    serde_json::to_string(value).map_err(|e| StoreError::decode("rule book", e))
+}
+
+fn parse<T: DeserializeOwned>(what: &'static str, text: &str) -> Result<T, StoreError> {
+    serde_json::from_str(text).map_err(|e| StoreError::decode(what, e))
+}
+
+fn number(what: &'static str, n: i64) -> Result<u32, StoreError> {
+    u32::try_from(n).map_err(|e| StoreError::decode(what, e))
+}
+
+#[cfg(test)]
+mod tests;

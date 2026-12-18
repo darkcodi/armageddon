@@ -78,6 +78,16 @@ pub(crate) fn pin_id(now: Timestamp) -> Result<armageddon_proto::local_api::PinI
     prefixed("pin_", now)
 }
 
+pub(crate) fn rule_id(now: Timestamp) -> Result<armageddon_proto::local_api::RuleId, RandomError> {
+    prefixed("rule_", now)
+}
+
+pub(crate) fn memory_id(
+    now: Timestamp,
+) -> Result<armageddon_proto::local_api::MemoryId, RandomError> {
+    prefixed("mem_", now)
+}
+
 fn prefixed<T>(prefix: &str, now: Timestamp) -> Result<T, RandomError>
 where
     T: for<'a> TryFrom<&'a str>,

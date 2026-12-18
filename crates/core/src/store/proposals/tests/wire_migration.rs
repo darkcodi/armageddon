@@ -11,9 +11,43 @@ pub(super) fn through_v24(path: &std::path::Path) {
     crate::store::migrate(&mut conn, 24).unwrap();
 }
 
+macro_rules! undo_v49 {
+    () => {
+        "DROP TRIGGER memory_versions_stay;
+DROP TRIGGER memory_versions_fixed;
+DROP TRIGGER memories_versioned;
+DROP TRIGGER memories_versioned_first;
+DROP TRIGGER memories_room_back;
+DROP TRIGGER memories_room;
+DROP TRIGGER memories_stay;
+DROP TRIGGER memories_version;
+DROP TRIGGER memories_fixed;
+DROP TRIGGER memories_first;
+DROP TABLE memory_versions;
+DROP TABLE memories;
+DROP TRIGGER rule_versions_stay;
+DROP TRIGGER rule_versions_fixed;
+DROP TRIGGER rules_versioned;
+DROP TRIGGER rules_versioned_first;
+DROP TRIGGER rules_room_back;
+DROP TRIGGER rules_room;
+DROP TRIGGER rules_stay;
+DROP TRIGGER rules_applied;
+DROP TRIGGER rules_version;
+DROP TRIGGER rules_fixed;
+DROP TRIGGER rules_first;
+DROP TABLE rule_versions;
+DROP TABLE rules;
+PRAGMA user_version = 48;"
+    };
+}
+pub(super) const UNDO_V49: &str = undo_v49!();
+
 macro_rules! undo_v48 {
     () => {
-        "DROP TRIGGER pin_presses_fixed;
+        concat!(
+            undo_v49!(),
+            "DROP TRIGGER pin_presses_fixed;
 DROP TRIGGER pin_presses_owner;
 DROP INDEX pin_presses_of;
 DROP TABLE pin_presses;
@@ -30,6 +64,7 @@ DROP INDEX pins_until;
 DROP INDEX pins_shown;
 DROP TABLE pins;
 PRAGMA user_version = 47;"
+        )
     };
 }
 pub(super) const UNDO_V48: &str = undo_v48!();

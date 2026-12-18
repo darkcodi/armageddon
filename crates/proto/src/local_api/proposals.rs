@@ -731,6 +731,10 @@ pub enum ProposalState {
     Unknown {
         approval: Approval,
         since: Timestamp,
+        /// What git said when a local `git.push` lost its answer, cleaned and cut to
+        /// [`MAX_LABEL_CHARS`]; `None` for bridge actions or a push lost without words.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// The deadline passed before it began.
     Expired {
@@ -1595,5 +1599,15 @@ mod tests {
             assert_eq!(json!(state.name()), value["state"], "{value}");
             assert_eq!(serde_json::to_value(&state).unwrap(), value);
         }
+        // Unknown with a reason round-trips it and keeps needs_you true.
+        let with_reason = json!({
+            "state": "unknown",
+            "approval": approval,
+            "since": at,
+            "reason": "Permission denied (publickey)"
+        });
+        let state: ProposalState = serde_json::from_value(with_reason.clone()).unwrap();
+        assert!(state.needs_you());
+        assert_eq!(serde_json::to_value(&state).unwrap(), with_reason);
     }
 }

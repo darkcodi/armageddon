@@ -258,6 +258,7 @@ fn state(name: StateName, approval: Option<&Approval>) -> ProposalState {
         StateName::Unknown => ProposalState::Unknown {
             approval: approval(),
             since: at("11:21"),
+            reason: None,
         },
         StateName::Expired => ProposalState::Expired {
             approval: approval(),

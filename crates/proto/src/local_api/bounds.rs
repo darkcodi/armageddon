@@ -421,6 +421,14 @@ impl ProposalBrief {
                 error: Some(error), ..
             } => cut_error(error),
             ProposalState::NotSent { found, .. } => cut_opt(found, MAX_LABEL_CHARS),
+            ProposalState::Unknown { reason, .. } => {
+                if let Some(text) = reason {
+                    *text = crate::text::cleaned(text, MAX_LABEL_CHARS);
+                    if text.is_empty() {
+                        *reason = None;
+                    }
+                }
+            }
             ProposalState::Deferred {
                 until: Defer::Event(watch),
             } => cut_watch(watch),
@@ -1124,7 +1132,8 @@ mod tests {
             json!({"state": "not_sent", "approval": approval(), "at": T,
                 "precondition": "not_replied_since", "found": worst(50_000), "by": "bridge",
                 "changed_at": T}),
-            json!({"state": "unknown", "approval": approval(), "since": T}),
+            json!({"state": "unknown", "approval": approval(), "since": T,
+                "reason": worst(50_000)}),
             json!({"state": "expired", "approval": approval(), "at": T}),
             json!({"state": "stale", "since": T, "changed": long_ref(1)}),
             json!({"state": "deferred", "until": {"on": "event", "subject": long_ref(2),
@@ -2382,5 +2391,42 @@ mod tests {
         };
         assert_eq!(from.name.chars().count(), MAX_LABEL_CHARS);
         assert!(json_len(&brief) <= MAX_BRIEF_BYTES);
+    }
+
+    #[test]
+    fn an_unknown_states_reason_is_cleaned_and_cut_with_its_row() {
+        let mut brief = largest_brief();
+        brief.state = of(json!({
+            "state": "unknown",
+            "approval": approval(),
+            "since": T,
+            "reason": format!("Permission denied\r\n\u{202E}{}", "x".repeat(MAX_LABEL_CHARS + 50))
+        }));
+        brief.fit();
+        let ProposalState::Unknown {
+            reason: Some(reason),
+            ..
+        } = &brief.state
+        else {
+            panic!("{:?}", brief.state);
+        };
+        assert_eq!(reason.chars().count(), MAX_LABEL_CHARS);
+        assert!(reason.ends_with('…'));
+        assert!(!reason.contains('\u{202E}'));
+        assert!(!reason.contains('\n'));
+        assert!(json_len(&brief) <= MAX_BRIEF_BYTES);
+
+        // Control/whitespace-only reason becomes None and is omitted on the wire.
+        brief.state = of(json!({
+            "state": "unknown",
+            "approval": approval(),
+            "since": T,
+            "reason": " \u{202E}\r\n\t "
+        }));
+        brief.fit();
+        assert!(matches!(
+            brief.state,
+            ProposalState::Unknown { reason: None, .. }
+        ));
     }
 }

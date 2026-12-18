@@ -17,6 +17,8 @@
 //! never again (V45). A restart with a Push unanswered makes it `unknown` and reads the remote,
 //! never pushes again. *Check* reads the remote too.
 
+use armageddon_proto::local_api::bounds::MAX_LABEL_CHARS;
+use armageddon_proto::text::cleaned;
 use armageddon_proto::vocab::REMOTE_REF_AT;
 use armageddon_proto::{IdempotencyKey, PreconditionName, Timestamp};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -228,13 +230,21 @@ fn not_current(conn: &Connection, a: &mut Action, now: Timestamp) -> Result<(), 
     Ok(())
 }
 
-/// The card of a settled local action that a bridge's outcome would give otherwise.
-pub(super) fn failed_text(conn: &Connection, a: &Action) -> Result<String, StoreError> {
+/// Cleaned non-empty text recorded on `local_calls` for `a`, if any.
+pub(super) fn text(conn: &Connection, a: &Action) -> Result<Option<String>, StoreError> {
     let text: Option<Option<String>> = conn
         .prepare_cached("SELECT text FROM local_calls WHERE idempotency_key=?1")?
         .query_row([a.key.as_str()], |r| r.get(0))
         .optional()?;
-    Ok(text.flatten().unwrap_or_default())
+    Ok(text
+        .flatten()
+        .map(|t| cleaned(&t, MAX_LABEL_CHARS))
+        .filter(|t| !t.is_empty()))
+}
+
+/// The card of a settled local action that a bridge's outcome would give otherwise.
+pub(super) fn failed_text(conn: &Connection, a: &Action) -> Result<String, StoreError> {
+    Ok(text(conn, a)?.unwrap_or_default())
 }
 
 /// At the daemon's start: a Push unanswered may have landed, so it is `unknown` and the
@@ -411,8 +421,10 @@ impl Store {
                 self::answer(&tx, key, "refused", None, Some(&cut(&text)))?;
                 settle(&mut a, ActionState::Failed, now);
             }
-            PushAnswer::Lost(_) => {
-                self::answer(&tx, key, "lost", None, None)?;
+            PushAnswer::Lost(text) => {
+                let text = cleaned(&text, MAX_LABEL_CHARS);
+                let text = (!text.is_empty()).then_some(text);
+                self::answer(&tx, key, "lost", None, text.as_deref())?;
                 unknown_daemon(&mut a, now);
                 read(&tx, &a, &mut l, &mut out)?;
             }

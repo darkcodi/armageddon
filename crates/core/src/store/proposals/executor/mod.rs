@@ -814,6 +814,7 @@ fn card(conn: &Connection, a: &Action) -> Result<ProposalState, StoreError> {
                     _ => settled()?,
                 },
                 approval,
+                reason: if a.local { local::text(conn, a)? } else { None },
             },
         },
         ActionState::Expired => ProposalState::Expired {

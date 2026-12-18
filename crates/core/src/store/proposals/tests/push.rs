@@ -476,6 +476,7 @@ fn one_push_waits_per_checkout_until_it_settles_or_goes_stale() {
         ProposalState::Unknown {
             approval: approval(),
             since: t("11:13").into(),
+            reason: None,
         },
         ProposalState::Failed {
             approval: approval(),
@@ -1625,4 +1626,192 @@ fn a_deferred_push_returns_stale_since_its_first_cause_even_after_its_head() {
         panic!("{:?}", state(&s, &id))
     };
     assert_eq!(since, t("11:20").into());
+}
+
+#[test]
+fn a_lost_push_keeps_gits_words_cleaned_on_the_unknown_card_and_activity() {
+    use armageddon_proto::local_api::activity::{ActivityFilter, Happened, ListActivity};
+    use armageddon_proto::local_api::bounds::MAX_LABEL_CHARS;
+    use armageddon_proto::local_api::proposals::AnswerUnknown;
+
+    // 1) Lost with git stderr + BiDi/control chars -> cleaned on card, Activity, and local_calls.
+    let (mut s, coder) = ready();
+    let id = propose(&mut s, &coder);
+    let (key, call) = approve(&mut s, &id);
+    let _ = answered(
+        &mut s,
+        &key,
+        call,
+        PushAnswer::Lost("Permission denied (publickey)\r\n\u{202E}fatal: could not read".into()),
+    );
+    let want = "Permission denied (publickey) fatal: could not read";
+    let stored: Option<String> = s
+        .connection()
+        .query_row(
+            "SELECT text FROM local_calls WHERE idempotency_key = ?1",
+            [key.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored.as_deref(), Some(want));
+    assert!(matches!(
+        state(&s, &id),
+        ProposalState::Unknown {
+            reason: Some(ref r),
+            ..
+        } if r == want
+    ));
+    let acts = s
+        .activity(&ListActivity {
+            filter: ActivityFilter::AsYou,
+            ..Default::default()
+        })
+        .unwrap()
+        .items;
+    assert_eq!(acts.len(), 1);
+    let Happened::Action { proposal, .. } = &acts[0].item else {
+        panic!("{:?}", acts[0]);
+    };
+    assert!(matches!(
+        &proposal.state,
+        ProposalState::Unknown {
+            reason: Some(r),
+            ..
+        } if r == want
+    ));
+    // Answering No still moves to Failed { error: None, confirmed: You }.
+    s.answer_unknown(
+        &AnswerUnknown {
+            id: id.clone(),
+            posted: false,
+        },
+        t("11:16"),
+    )
+    .unwrap();
+    assert!(matches!(
+        state(&s, &id),
+        ProposalState::Failed {
+            error: None,
+            confirmed: ConfirmedBy::You,
+            ..
+        }
+    ));
+
+    // 2) Overlong lost words are cut to MAX_LABEL_CHARS with ellipsis.
+    let (mut s, coder) = ready();
+    let id = propose(&mut s, &coder);
+    let (key, call) = approve(&mut s, &id);
+    let long = "x".repeat(MAX_LABEL_CHARS + 50);
+    let _ = answered(&mut s, &key, call, PushAnswer::Lost(long));
+    let ProposalState::Unknown {
+        reason: Some(reason),
+        ..
+    } = state(&s, &id)
+    else {
+        panic!("{:?}", state(&s, &id));
+    };
+    assert_eq!(reason.chars().count(), MAX_LABEL_CHARS);
+    assert!(reason.ends_with('…'));
+
+    // Later RemoteRef confirming `new` settles to Sent (dropping Unknown).
+    let read_call: u32 = s
+        .connection()
+        .query_row(
+            "SELECT n FROM local_calls WHERE idempotency_key = ?1",
+            [key.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    s.remote_ref_answered(&key, read_call, RefAnswer::At(commit('b')), t("11:17"))
+        .unwrap();
+    assert!(matches!(
+        state(&s, &id),
+        ProposalState::Sent {
+            confirmed: ConfirmedBy::Remote,
+            ..
+        }
+    ));
+
+    // 3) Blank / control-only Lost stores NULL and omits `reason` on the wire.
+    let (mut s, coder) = ready();
+    let id = propose(&mut s, &coder);
+    let (key, call) = approve(&mut s, &id);
+    let _ = answered(
+        &mut s,
+        &key,
+        call,
+        PushAnswer::Lost("  \u{202E}\r\n\t ".into()),
+    );
+    let stored: Option<String> = s
+        .connection()
+        .query_row(
+            "SELECT text FROM local_calls WHERE idempotency_key = ?1",
+            [key.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, None);
+    let st = state(&s, &id);
+    assert!(matches!(st, ProposalState::Unknown { reason: None, .. }));
+    assert!(serde_json::to_value(&st).unwrap().get("reason").is_none());
+
+    // 4) Daemon restart mid-push (`resume`) and Pushed at wrong sha keep `reason: None`.
+    let (mut s, coder) = ready();
+    let id = propose(&mut s, &coder);
+    let _ = approve(&mut s, &id);
+    s.resume(t("11:16")).unwrap();
+    assert!(matches!(
+        state(&s, &id),
+        ProposalState::Unknown { reason: None, .. }
+    ));
+
+    let (mut s, coder) = ready();
+    let id = propose(&mut s, &coder);
+    let (key, call) = approve(&mut s, &id);
+    let _ = answered(
+        &mut s,
+        &key,
+        call,
+        PushAnswer::Pushed {
+            at: "d".repeat(40).parse().unwrap(),
+        },
+    );
+    assert!(matches!(
+        state(&s, &id),
+        ProposalState::Unknown { reason: None, .. }
+    ));
+
+    // 5) Even an uncleaned or control-only `local_calls.text` row on disk is cleaned on read.
+    let (mut s, coder) = ready();
+    let id = propose(&mut s, &coder);
+    let (key, call) = approve(&mut s, &id);
+    let _ = answered(&mut s, &key, call, PushAnswer::Lost("ok".into()));
+    let dirty = format!("raw\r\n\u{202E}{}", "z".repeat(MAX_LABEL_CHARS + 20));
+    s.connection()
+        .execute(
+            "UPDATE local_calls SET text = ?1 WHERE idempotency_key = ?2",
+            rusqlite::params![dirty, key.as_str()],
+        )
+        .unwrap();
+    let ProposalState::Unknown {
+        reason: Some(reason),
+        ..
+    } = s.action_state(&key).unwrap().unwrap()
+    else {
+        panic!("{:?}", s.action_state(&key));
+    };
+    assert_eq!(reason.chars().count(), MAX_LABEL_CHARS);
+    assert!(reason.ends_with('…'));
+    assert!(!reason.contains('\u{202E}'));
+    assert!(!reason.contains('\n'));
+    s.connection()
+        .execute(
+            "UPDATE local_calls SET text = ' \u{202E}\n\t ' WHERE idempotency_key = ?1",
+            [key.as_str()],
+        )
+        .unwrap();
+    assert!(matches!(
+        s.action_state(&key).unwrap().unwrap(),
+        ProposalState::Unknown { reason: None, .. }
+    ));
 }

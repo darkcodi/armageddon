@@ -73,7 +73,7 @@
 
 use std::time::Duration;
 
-use armageddon_core::store::{Mode as StoredMode, SearchQuery, StoredEvent};
+use armageddon_core::store::{CallError, Mode as StoredMode, SearchQuery, Store, StoredEvent};
 use armageddon_proto::local_api::bridges::{
     BridgeList, BridgeToken, LogPage, RegisterBridge, ScanStarted, TokenReveal, UpdateBridge,
 };
@@ -114,19 +114,6 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         Method::WorkstreamsMarkLooked => false,
         // The local fix settings contract precedes its durable writer.
         Method::AgentsCoderProjects | Method::AgentsApplyCoderProject => false,
-        // Rules' wire precedes their store.
-        Method::RulesList
-        | Method::RulesHistory
-        | Method::RulesAdd
-        | Method::RulesEdit
-        | Method::RulesSetEnabled
-        | Method::RulesRemove
-        | Method::RulesUndo
-        | Method::MemoriesHistory
-        | Method::MemoriesAdd
-        | Method::MemoriesEdit
-        | Method::MemoriesRemove
-        | Method::MemoriesUndo => false,
         Method::Hello
         | Method::BriefingsGet
         | Method::BriefingsSeen
@@ -218,7 +205,19 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         | Method::AutonomyRemoveOverride
         | Method::PinsList
         | Method::PinsUnpin
-        | Method::PinsPress => true,
+        | Method::PinsPress
+        | Method::RulesList
+        | Method::RulesHistory
+        | Method::RulesAdd
+        | Method::RulesEdit
+        | Method::RulesSetEnabled
+        | Method::RulesRemove
+        | Method::RulesUndo
+        | Method::MemoriesHistory
+        | Method::MemoriesAdd
+        | Method::MemoriesEdit
+        | Method::MemoriesRemove
+        | Method::MemoriesUndo => true,
     }
 }
 
@@ -262,22 +261,24 @@ pub(super) async fn call(
             ok(&list)
         }
         Params::PinsUnpin(p) => {
-            ctx.executor.unpin_pin(p).await.map_err(pins_error)?;
+            ctx.executor.unpin_pin(p).await.map_err(executor_refusal)?;
             ok(&Empty {})
         }
-        Params::PinsPress(p) => ok(&ctx.executor.press_pin(p).await.map_err(pins_error)?),
-        Params::RulesList(_) => Err(not_served(Method::RulesList)),
-        Params::RulesHistory(_) => Err(not_served(Method::RulesHistory)),
-        Params::RulesAdd(_) => Err(not_served(Method::RulesAdd)),
-        Params::RulesEdit(_) => Err(not_served(Method::RulesEdit)),
-        Params::RulesSetEnabled(_) => Err(not_served(Method::RulesSetEnabled)),
-        Params::RulesRemove(_) => Err(not_served(Method::RulesRemove)),
-        Params::RulesUndo(_) => Err(not_served(Method::RulesUndo)),
-        Params::MemoriesHistory(_) => Err(not_served(Method::MemoriesHistory)),
-        Params::MemoriesAdd(_) => Err(not_served(Method::MemoriesAdd)),
-        Params::MemoriesEdit(_) => Err(not_served(Method::MemoriesEdit)),
-        Params::MemoriesRemove(_) => Err(not_served(Method::MemoriesRemove)),
-        Params::MemoriesUndo(_) => Err(not_served(Method::MemoriesUndo)),
+        Params::PinsPress(p) => wrote(ctx.executor.press_pin(p).await),
+        // Rules and memory: reads from the store, writes through the executor, which carries
+        // what each changes in its job.
+        Params::RulesList(_) => ok(&read(ctx, |s| Ok(s.rules_book()?)).await?),
+        Params::RulesHistory(p) => ok(&read(ctx, move |s| s.rule_history(&p)).await?),
+        Params::MemoriesHistory(p) => ok(&read(ctx, move |s| s.memory_history(&p)).await?),
+        Params::RulesAdd(p) => wrote(ctx.executor.add_rule(p).await),
+        Params::RulesEdit(p) => wrote(ctx.executor.edit_rule(p).await),
+        Params::RulesSetEnabled(p) => wrote(ctx.executor.set_rule_enabled(p).await),
+        Params::RulesRemove(p) => wrote(ctx.executor.remove_rule(p).await),
+        Params::RulesUndo(p) => wrote(ctx.executor.undo_rule(p).await),
+        Params::MemoriesAdd(p) => wrote(ctx.executor.add_memory(p).await),
+        Params::MemoriesEdit(p) => wrote(ctx.executor.edit_memory(p).await),
+        Params::MemoriesRemove(p) => wrote(ctx.executor.remove_memory(p).await),
+        Params::MemoriesUndo(p) => wrote(ctx.executor.undo_memory(p).await),
         // Proposal and workstream methods (`super::proposals`). Each is named, so
         // a method added to proto stops the build here.
         params @ (Params::WorkstreamsList(_)
@@ -536,14 +537,34 @@ fn found_event(e: StoredEvent) -> FoundEvent {
     }
 }
 
-/// Core's refusal of a pin's write as it is; its database failing is `internal`.
-fn pins_error(e: crate::executor::ExecutorError) -> ApiError {
+/// Core's refusal of an executor write as it is; its database failing is `internal`.
+fn executor_refusal(e: crate::executor::ExecutorError) -> ApiError {
     use crate::executor::ExecutorError as E;
     match e {
         E::Call(e) => super::proposals::call_error(e),
         E::Store(e) => ApiError::new(ApiErrorCode::Internal, e.to_string()),
         E::Uncallable(refused) => refused,
     }
+}
+
+/// An executor write's answer, or core's refusal of it as it is.
+fn wrote<T: Serialize>(
+    answer: Result<T, crate::executor::ExecutorError>,
+) -> Result<Value, ApiError> {
+    ok(&answer.map_err(executor_refusal)?)
+}
+
+/// A read of the store core may refuse: its refusal as it is, its database failing `internal`.
+async fn read<T, F>(ctx: &Ctx, job: F) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Store) -> Result<T, CallError> + Send + 'static,
+{
+    ctx.store
+        .call(move |s| Ok(job(s)))
+        .await
+        .map_err(|e| ApiError::new(ApiErrorCode::Internal, e.to_string()))?
+        .map_err(super::proposals::call_error)
 }
 
 fn ok<T: Serialize>(value: &T) -> Result<Value, ApiError> {

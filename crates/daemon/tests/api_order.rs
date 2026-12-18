@@ -75,6 +75,18 @@ async fn a_method_not_served_is_unknown_whatever_its_params_and_whoever_asks() {
         (Method::PinsList, Capability::Read),
         (Method::PinsUnpin, Capability::Operate),
         (Method::PinsPress, Capability::Decide),
+        (Method::RulesList, Capability::Read),
+        (Method::RulesHistory, Capability::Read),
+        (Method::RulesAdd, Capability::Decide),
+        (Method::RulesEdit, Capability::Decide),
+        (Method::RulesSetEnabled, Capability::Decide),
+        (Method::RulesRemove, Capability::Decide),
+        (Method::RulesUndo, Capability::Decide),
+        (Method::MemoriesHistory, Capability::Read),
+        (Method::MemoriesAdd, Capability::Decide),
+        (Method::MemoriesEdit, Capability::Decide),
+        (Method::MemoriesRemove, Capability::Decide),
+        (Method::MemoriesUndo, Capability::Decide),
     ] {
         assert_eq!(method.capability(), capability);
         assert!(serves(method, true) && serves(method, false));
@@ -85,19 +97,7 @@ async fn a_method_not_served_is_unknown_whatever_its_params_and_whoever_asks() {
             "workstreams.mark_looked",
             "dev.propose",
             "agents.coder_projects",
-            "agents.apply_coder_project",
-            "rules.list",
-            "rules.history",
-            "rules.add",
-            "rules.edit",
-            "rules.set_enabled",
-            "rules.remove",
-            "rules.undo",
-            "memories.history",
-            "memories.add",
-            "memories.edit",
-            "memories.remove",
-            "memories.undo"
+            "agents.apply_coder_project"
         ]
     );
     for method in [Method::AgentsCoderProjects, Method::AgentsApplyCoderProject] {

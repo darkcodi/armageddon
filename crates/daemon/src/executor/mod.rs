@@ -46,6 +46,7 @@
 
 mod local;
 mod pins;
+mod rules;
 mod wire;
 
 use std::collections::{BTreeSet, HashMap};

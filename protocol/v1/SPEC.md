@@ -1136,9 +1136,10 @@ variable but the transport ones (`GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_SSH_VARIANT`
 `GIT_ASKPASS`, `GIT_PROXY_COMMAND`, `GIT_SSL_CAINFO`, `GIT_SSL_CAPATH`), plus
 `GIT_TERMINAL_PROMPT=0`, with stdin null and no tty. The daemon runs as a user service, so that
 environment is the session's (the systemd user manager's or launchd's), not a terminal's: with no
-ssh agent reachable there, the push fails with git's own words. A hook's refusal, or the
-executor's deadline, fails it too, and it is never retried. This applies to `git.push` alone:
-every other `git` the daemon or its agents run has a cleared environment with `PATH` only.
+ssh agent reachable there, the push fails with git's own words. That environment is
+`git.push`'s alone: every other `git` the daemon or its agents run has a cleared environment
+with `PATH` only. A hook's refusal fails it too. At the executor's deadline (120 s) git's group
+is killed and the push is lost: reading the remote's ref settles it. A push is never retried.
 
 ### 15.3 Request kinds
 

@@ -527,10 +527,11 @@ async fn preview_fields_are_checked_by_the_daemon_independently_of_the_store() {
     assert_eq!(problems[0].path, "payload.position.hidden");
 }
 
-/// The daemon's own `git.push` is no bridge's: refused whatever its payload, by the daemon's
-/// check and, before it, by the store, since no hello can declare it.
+/// The daemon's own `git.push` is no bridge's, and comes only from a Coder's fix: refused
+/// whatever its payload, by the daemon's check and, before it, by the store, since no hello
+/// can declare it.
 #[tokio::test(flavor = "multi_thread")]
-async fn git_push_isnt_served_by_any_proposer() {
+async fn git_push_comes_from_no_proposer_but_a_coders_fix() {
     use armageddon_core::store::PayloadCheck;
     use armageddond::payload::Payloads;
 
@@ -550,7 +551,7 @@ async fn git_push_isnt_served_by_any_proposer() {
         .unwrap_err();
     assert_eq!(
         (problems[0].path.as_str(), problems[0].message.as_str()),
-        ("kind", "git.push isn't served yet")
+        ("kind", "git.push comes only from a Coder's fix")
     );
     let before = everything(&mut app, &fake).await;
     let e = app

@@ -93,6 +93,9 @@ pub struct Terminal {
 /// would change what the person pastes next.
 pub(crate) const COPY_AFTER_INPUT: Duration = Duration::from_secs(1);
 
+/// Maximum UTF-8 byte size a program may write to the clipboard via OSC 52.
+pub(crate) const MAX_OSC52_BYTES: usize = 1024 * 1024;
+
 impl EventEmitter<TerminalEvent> for Terminal {}
 
 impl Focusable for Terminal {
@@ -341,9 +344,15 @@ impl Terminal {
         match e {
             Event::Wakeup | Event::MouseCursorDirty => cx.notify(),
             // OSC 52 store: the program copies (Claude Code's /copy does), honoured only just
-            // after the person's own input. Only its size is logged.
+            // after the person's own input and within `MAX_OSC52_BYTES`. Only its size is logged.
             Event::ClipboardStore(_, text) => {
-                if self
+                if text.len() > MAX_OSC52_BYTES {
+                    tracing::debug!(
+                        bytes = text.len(),
+                        limit = MAX_OSC52_BYTES,
+                        "refused a clipboard write (OSC 52): exceeds maximum byte limit"
+                    );
+                } else if self
                     .last_input
                     .is_some_and(|at| at.elapsed() <= COPY_AFTER_INPUT)
                 {

@@ -82,6 +82,12 @@ fn correctness_and_security_can_never_be_hidden() {
         assert!(found.hideable() && found.problem().is_none(), "{category}");
         assert_eq!(serde_json::to_value(&found).unwrap(), json!(category));
     }
+    let unknown: FindingCategory = serde_json::from_value(json!("future_sensitive")).unwrap();
+    assert!(matches!(unknown, FindingCategory::Other(_)));
+    assert!(
+        !unknown.hideable(),
+        "unknown finding categories default to not hideable"
+    );
 }
 
 #[test]

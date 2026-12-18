@@ -228,26 +228,36 @@ fn two_phases(phase_one: Reply) -> (Arc<AtomicBool>, impl FnMut(&Seen, usize) ->
 /// event arrives, once each, in order.
 #[tokio::test]
 async fn a_kill_after_the_pushes_returned_loses_nothing() {
-    let (second, script) = two_phases(Reply::Error(503, "unavailable", None));
-    let daemon = FakeDaemon::start(script).await;
     let dir = tempfile::tempdir().unwrap();
 
-    let mut first = Bridged::bridge(&daemon, dir.path(), 20);
-    first.wait_line("@@pushed all@@").await;
-    first.kill();
+    // Phase 1 runs against its own daemon that refuses every `/v1/events` batch with 503.
+    // Dropping that daemon after `first.kill()` ensures no buffered pre-kill TCP request from
+    // `first` can arrive in phase 2.
+    {
+        let daemon = FakeDaemon::start(|seen, _| {
+            if seen.path == "/v1/events" {
+                Reply::Error(503, "unavailable", None)
+            } else {
+                Reply::Default
+            }
+        })
+        .await;
+        let mut first = Bridged::bridge(&daemon, dir.path(), 20);
+        first.wait_line("@@pushed all@@").await;
+        first.kill();
+    }
 
-    second.store(true, Ordering::SeqCst);
-    let from = daemon.seen().len();
+    let daemon = FakeDaemon::start(|_, _| Reply::Default).await;
     let _again = Bridged::bridge(&daemon, dir.path(), 0);
     daemon
         .wait_for(WITHIN, |s| {
-            s[from..]
-                .iter()
+            s.iter()
                 .flat_map(Seen::event_ids)
                 .any(|id| id == "echo:msg:ops:20")
         })
         .await;
-    let delivered: Vec<String> = daemon.seen()[from..]
+    let delivered: Vec<String> = daemon
+        .seen()
         .iter()
         .filter(|s| s.path == "/v1/events")
         .flat_map(Seen::event_ids)

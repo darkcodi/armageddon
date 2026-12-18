@@ -224,6 +224,30 @@ fn a_programs_copy_long_after_the_last_key_is_refused(cx: &mut TestAppContext) {
     assert_eq!(*s.copied.0.borrow(), ["canary"]);
 }
 
+#[gpui::test]
+fn an_osc52_copy_past_the_byte_cap_is_refused(cx: &mut TestAppContext) {
+    use alacritty_terminal::term::ClipboardType;
+
+    let s = setup(cx);
+    s.terminal
+        .update(s.cx, |t, _| t.set_last_input(Some(Instant::now())));
+    let too_big = "x".repeat(MAX_OSC52_BYTES + 1);
+    s.terminal.update(s.cx, |t, cx| {
+        t.on_event(Event::ClipboardStore(ClipboardType::Clipboard, too_big), cx);
+    });
+    assert!(s.copied.0.borrow().is_empty());
+
+    let at_limit = "y".repeat(MAX_OSC52_BYTES);
+    s.terminal.update(s.cx, |t, cx| {
+        t.on_event(
+            Event::ClipboardStore(ClipboardType::Clipboard, at_limit.clone()),
+            cx,
+        );
+    });
+    assert_eq!(s.copied.0.borrow().len(), 1);
+    assert_eq!(s.copied.0.borrow()[0].len(), MAX_OSC52_BYTES);
+}
+
 #[test]
 fn a_read_is_refused_even_where_the_parser_would_pass_it_on() {
     // The listener's own refusal, with alacritty's (OSC 52 for copying only) taken away.

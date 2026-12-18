@@ -156,7 +156,7 @@ proptest! {
     fn loopback_urls_with_real_ports_are_accepted(
         host in prop_oneof!["127\\.0\\.0\\.1", "\\[::1\\]", "localhost"],
         port in 1u16..,
-        path in r"(/[a-z0-9/_.-]{0,20})?",
+        path in r"(/[a-z0-9/_.\-?#\\%]{0,20})?",
     ) {
         agrees::<LoopbackUrl>(&format!("http://{host}:{port}{path}"))?;
         agrees::<LoopbackUrl>(&format!("http://{host}{path}"))?;

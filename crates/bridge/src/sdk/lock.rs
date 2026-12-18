@@ -39,6 +39,7 @@ impl StateLock {
             .create(true)
             .truncate(false)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(dir.join(LOCK_FILE))
             .map_err(LockError::Io)?;
         match file.try_lock() {
@@ -105,5 +106,17 @@ mod tests {
             }
             drop(held);
         }
+    }
+
+    #[test]
+    fn a_symlink_lock_file_is_refused_without_touching_its_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("outside");
+        std::fs::write(&target, b"untouched").unwrap();
+        symlink(&target, dir.path().join(LOCK_FILE)).unwrap();
+        assert!(matches!(StateLock::take(dir.path()), Err(LockError::Io(_))));
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
     }
 }

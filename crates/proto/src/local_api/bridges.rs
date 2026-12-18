@@ -2,8 +2,9 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::hello::{Account, Health, Hello, Scope};
 use crate::ids::{
@@ -456,20 +457,39 @@ pub struct BridgeCoverage {
     pub behind_since: Option<Timestamp>,
 }
 
-/// A bridge's secret, as `bridges.token` reveals it. It never prints: `Debug` and `Display`
-/// show `armb_[redacted]`.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct BridgeToken(String);
+/// A bridge's secret, as `bridges.token` reveals it. It never prints (`Debug` and `Display`
+/// show `armb_[redacted]`), and its buffer is wiped on drop.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BridgeToken(Zeroizing<String>);
 
 impl BridgeToken {
     pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
+        Self(Zeroizing::new(value.into()))
     }
 
     /// The token itself, for the clipboard and the reveal.
     pub fn expose(&self) -> &str {
         &self.0
+    }
+}
+
+impl Zeroize for BridgeToken {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for BridgeToken {}
+
+impl Serialize for BridgeToken {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for BridgeToken {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self::new)
     }
 }
 
@@ -989,5 +1009,20 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(older, BridgeStatus::Blocked { keyring: None, .. }));
+    }
+
+    #[test]
+    fn bridge_token_zeroizes_and_implements_zeroize_on_drop() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<BridgeToken>();
+        let mut token = BridgeToken::new("armb_test_secret_token");
+        assert_eq!(token.expose(), "armb_test_secret_token");
+        assert_eq!(format!("{token:?}"), "armb_[redacted]");
+        assert_eq!(format!("{token}"), "armb_[redacted]");
+        let json = serde_json::to_value(&token).unwrap();
+        assert_eq!(json, json!("armb_test_secret_token"));
+        assert_eq!(serde_json::from_value::<BridgeToken>(json).unwrap(), token);
+        token.zeroize();
+        assert!(token.expose().is_empty());
     }
 }

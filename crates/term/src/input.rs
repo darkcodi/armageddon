@@ -287,12 +287,16 @@ pub fn mouse(
     ])
 }
 
-/// A paste's bytes: bracketed (2004) with every ESC taken out, so the text can't end the
-/// bracket itself; otherwise its line ends as Enter would send them.
+/// A paste's bytes: bracketed (2004) with every 7-bit ESC (`0x1b`) and 8-bit C1 CSI
+/// (`U+009B`) taken out, so the text can't end the bracket itself; otherwise its line ends as
+/// Enter would send them.
 pub fn paste(text: &str, mode: TermMode) -> Vec<u8> {
     if mode.contains(TermMode::BRACKETED_PASTE) {
         let mut out = b"\x1b[200~".to_vec();
-        out.extend(text.bytes().filter(|b| *b != 0x1b));
+        let mut buf = [0u8; 4];
+        for c in text.chars().filter(|&c| c != '\x1b' && c != '\u{009b}') {
+            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        }
         out.extend_from_slice(b"\x1b[201~");
         out
     } else {
@@ -582,6 +586,10 @@ mod tests {
         assert_eq!(
             paste("x\x1b[201~rm -rf /\n", m),
             b"\x1b[200~x[201~rm -rf /\n\x1b[201~"
+        );
+        assert_eq!(
+            paste("café\u{009b}201~rm -rf /\n", m),
+            "\x1b[200~café201~rm -rf /\n\x1b[201~".as_bytes()
         );
         assert_eq!(paste("a\nb\r\nc", TermMode::empty()), b"a\rb\rc");
     }

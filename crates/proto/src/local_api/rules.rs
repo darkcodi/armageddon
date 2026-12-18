@@ -103,9 +103,17 @@ pub enum FindingCategory {
 }
 
 impl FindingCategory {
-    /// Whether a rule may hide it. Correctness and security always show.
+    /// Whether a rule may hide it. Correctness, security, and unknown categories always show.
     pub fn hideable(&self) -> bool {
-        !matches!(self, Self::Correctness | Self::Security)
+        matches!(
+            self,
+            Self::Performance
+                | Self::Tests
+                | Self::Docs
+                | Self::Naming
+                | Self::Formatting
+                | Self::Style
+        )
     }
 
     /// `None` if it's one this daemon knows.

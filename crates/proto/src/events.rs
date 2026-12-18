@@ -256,16 +256,39 @@ impl Serialize for Fields {
 
 impl<'de> Deserialize<'de> for Fields {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let map = BTreeMap::<Name, FieldValue>::deserialize(deserializer)?;
-        if map.len() > MAX_FIELDS {
-            return Err(serde::de::Error::custom(InvalidValue::too_large(
-                "fields",
-                map.len(),
-                MAX_FIELDS,
-                "keys",
-            )));
+        struct FieldsVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for FieldsVisitor {
+            type Value = Fields;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map of event fields")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut access: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut map = BTreeMap::new();
+                let mut seen = 0usize;
+                while let Some(key) = access.next_key::<Name>()? {
+                    seen += 1;
+                    if seen > MAX_FIELDS {
+                        return Err(serde::de::Error::custom(InvalidValue::too_large(
+                            "fields",
+                            MAX_FIELDS + 1,
+                            MAX_FIELDS,
+                            "keys",
+                        )));
+                    }
+                    let value = access.next_value::<FieldValue>()?;
+                    map.insert(key, value);
+                }
+                Ok(Fields(map))
+            }
         }
-        Ok(Self(map))
+
+        deserializer.deserialize_map(FieldsVisitor)
     }
 }
 
@@ -866,5 +889,79 @@ mod tests {
                 .unwrap_err()
                 .is_too_large()
         );
+    }
+
+    #[test]
+    fn fields_deserialize_stops_streaming_at_max_fields_plus_one() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use serde::de::{self, IntoDeserializer, MapAccess};
+
+        struct CountingMap {
+            total: usize,
+            keys_pulled: Rc<Cell<usize>>,
+            values_pulled: Rc<Cell<usize>>,
+        }
+
+        impl<'de> MapAccess<'de> for CountingMap {
+            type Error = de::value::Error;
+
+            fn next_key_seed<K: de::DeserializeSeed<'de>>(
+                &mut self,
+                seed: K,
+            ) -> Result<Option<K::Value>, Self::Error> {
+                let i = self.keys_pulled.get();
+                if i >= self.total {
+                    return Ok(None);
+                }
+                self.keys_pulled.set(i + 1);
+                seed.deserialize(format!("k{i}").into_deserializer())
+                    .map(Some)
+            }
+
+            fn next_value_seed<V: de::DeserializeSeed<'de>>(
+                &mut self,
+                seed: V,
+            ) -> Result<V::Value, Self::Error> {
+                let i = self.values_pulled.get();
+                self.values_pulled.set(i + 1);
+                seed.deserialize(true.into_deserializer())
+            }
+        }
+
+        struct CountingDe(CountingMap);
+
+        impl<'de> Deserializer<'de> for CountingDe {
+            type Error = de::value::Error;
+
+            fn deserialize_any<V: de::Visitor<'de>>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                visitor.visit_map(self.0)
+            }
+
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
+
+        let keys_pulled = Rc::new(Cell::new(0));
+        let values_pulled = Rc::new(Cell::new(0));
+        let err = Fields::deserialize(CountingDe(CountingMap {
+            total: 10_000,
+            keys_pulled: keys_pulled.clone(),
+            values_pulled: values_pulled.clone(),
+        }))
+        .unwrap_err();
+        assert!(
+            crate::limits::is_too_large_message(&err.to_string()),
+            "{err}"
+        );
+        assert_eq!(keys_pulled.get(), MAX_FIELDS + 1);
+        assert_eq!(values_pulled.get(), MAX_FIELDS);
     }
 }

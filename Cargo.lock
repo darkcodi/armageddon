@@ -379,6 +379,7 @@ dependencies = [
  "axum",
  "futures-core",
  "jiff 1.1.1",
+ "libc",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
@@ -470,6 +471,7 @@ dependencies = [
  "serde_path_to_error",
  "sha2",
  "thiserror 2.0.21",
+ "zeroize",
 ]
 
 [[package]]

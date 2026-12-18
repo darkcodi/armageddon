@@ -380,6 +380,19 @@ fn strip_prefix_ignoring_case<'a>(value: &'a str, prefix: &str) -> Option<&'a st
 
 const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "[::1]", "localhost"];
 
+/// Allowed characters in a `LoopbackUrl` path segment: `KEY_CHAR_CLASS` without path/query/
+/// fragment/escape delimiters (`/`, `?`, `#`, `\`, `%`).
+const LOOPBACK_SEG_CHAR: &str =
+    r"[^/?#\\%\x00-\x20\x7f-\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]";
+/// Same as [`LOOPBACK_SEG_CHAR`] without `.`, so `.` and `..` segments are rejected without
+/// regex lookahead.
+const LOOPBACK_NON_DOT: &str =
+    r"[^./?#\\%\x00-\x20\x7f-\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]";
+
+fn is_loopback_path_char(c: char) -> bool {
+    is_key_char(c) && !matches!(c, '?' | '#' | '\\' | '%')
+}
+
 fn check_loopback(value: &str) -> Result<(), InvalidValue> {
     let what = "loopback URL";
     let Some(rest) = value.strip_prefix("http://") else {
@@ -418,23 +431,45 @@ fn check_loopback(value: &str) -> Result<(), InvalidValue> {
             "its host must be 127.0.0.1, [::1] or localhost (SPEC §3)",
         ));
     }
-    if let Some(c) = path.chars().find(|c| !is_key_char(*c)) {
+    if let Some(c) = path.chars().find(|c| !is_loopback_path_char(*c)) {
         return Err(InvalidValue::invalid(
             what,
             format_args!("its path contains {c:?}"),
         ));
     }
+    if let Some(rest) = path.strip_prefix('/')
+        && !rest.is_empty()
+    {
+        let trimmed = rest.strip_suffix('/').unwrap_or(rest);
+        if trimmed.is_empty()
+            || trimmed
+                .split('/')
+                .any(|s| s.is_empty() || s == "." || s == "..")
+        {
+            return Err(InvalidValue::invalid(
+                what,
+                "its path must not contain empty, '.' or '..' segments",
+            ));
+        }
+    }
     Ok(())
+}
+
+fn loopback_pattern() -> String {
+    let seg = format!(
+        "({LOOPBACK_NON_DOT}{LOOPBACK_SEG_CHAR}*|\\.{LOOPBACK_NON_DOT}{LOOPBACK_SEG_CHAR}*|\\.\\.{LOOPBACK_SEG_CHAR}+)"
+    );
+    format!(r"^http://(127\.0\.0\.1|\[::1\]|localhost)(:[0-9]{{1,5}})?((/{seg})*/?)?$")
 }
 
 checked_string! {
     /// A bridge's `base_url`: plain `http` to `127.0.0.1`, `[::1]` or `localhost`, with an optional
-    /// port and path (SPEC §3).
+    /// port and clean path prefix (SPEC §3).
     pub struct LoopbackUrl;
     check = check_loopback;
     schema = {
         "type": "string",
-        "pattern": format!(r"^http://(127\.0\.0\.1|\[::1\]|localhost)(:[0-9]{{1,5}})?(/{KEY_CHAR_CLASS}*)?$")
+        "pattern": loopback_pattern()
     };
 }
 
@@ -657,6 +692,8 @@ mod tests {
             "http://localhost",
             "http://localhost:65535/bridge/",
             "http://127.0.0.1",
+            "http://127.0.0.1:47900/",
+            "http://127.0.0.1:47900/v1.0/a_b-c",
         ] {
             assert!(LoopbackUrl::try_from(good).is_ok(), "{good}");
         }
@@ -669,6 +706,19 @@ mod tests {
             "http://localhost:80x",
             "http://127.0.0.1:47900/a b",
             "http://127.0.0.10",
+            "http://127.0.0.1:47900/foo?x=1",
+            "http://127.0.0.1:47900/foo#",
+            "http://127.0.0.1:47900/foo\\bar",
+            "http://127.0.0.1:47900/foo%2e%2e/bar",
+            "http://127.0.0.1:47900/foo%2fbar",
+            "http://127.0.0.1:47900/.",
+            "http://127.0.0.1:47900/..",
+            "http://127.0.0.1:47900/a/../b",
+            "http://127.0.0.1:47900/a/./b",
+            "http://127.0.0.1:47900//",
+            "http://127.0.0.1:47900/a//b",
+            "http://127.0.0.1?x=1",
+            "http://127.0.0.1#frag",
         ] {
             assert!(LoopbackUrl::try_from(bad).is_err(), "{bad}");
         }

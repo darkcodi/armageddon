@@ -671,8 +671,8 @@ fn a_group_we_may_not_signal_is_passed_over_without_a_wait() {
     lock(&BARRED).insert(sid);
     let ending = lock(&s.session).take().unwrap();
     let started = Instant::now();
-    let known = hang_up(sid);
-    kill_after_grace(sid, known.clone(), started);
+    let known = hang_up(sid, true);
+    kill_after_grace(sid, known.clone(), started, true);
     let took = started.elapsed();
     lock(&BARRED).remove(&sid);
     let _ = signal(sid, libc::SIGKILL);
@@ -1170,4 +1170,39 @@ fn live_reaps_the_leader_and_ends_its_jobs_without_touching_another_terminal() {
     other.write(b"x\r".to_vec());
     events_to_exit(&other);
     assert_eq!(after_exit(outside), Some(7));
+}
+
+#[test]
+fn post_reap_hangup_does_not_signal_reused_pid_outside_session() {
+    use std::os::unix::process::CommandExt as _;
+    use std::process::Command;
+
+    // A live child in its own process group (`pgid == pid`) inside our session (NOT session
+    // `pid`), simulating an unrelated process group that reused a reaped terminal leader's PID.
+    let mut unrelated = Command::new("/bin/sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let reused_sid = unrelated.id();
+    assert!(
+        procs::groups(reused_sid).is_empty(),
+        "unrelated process must not belong to session {reused_sid}"
+    );
+    assert!(alive(reused_sid));
+
+    let started = Instant::now();
+    let known = hang_up(reused_sid, false);
+    kill_after_grace(reused_sid, known, started, false);
+
+    assert!(
+        sent_to(reused_sid).is_empty(),
+        "post-reap cleanup must never signal a reused PID outside the session"
+    );
+    assert!(
+        unrelated.try_wait().unwrap().is_none(),
+        "unrelated process group must stay alive"
+    );
+    let _ = unrelated.kill();
+    let _ = unrelated.wait();
 }

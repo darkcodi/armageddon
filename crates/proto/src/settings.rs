@@ -8,6 +8,7 @@ use std::fmt;
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Number, Value, json};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::ids::{Name, Revision};
 use crate::serde_util::{allow_null, is_default, or_default};
@@ -55,14 +56,14 @@ pub struct SettingsPutReply {
     pub restart_required: bool,
 }
 
-/// A secret setting's value. It travels once, in `PUT /v1/settings`, and is never written to a
-/// log: its `Debug` shows `Secret(***)`, and it has no `Display` (SPEC §4, §19).
+/// A secret setting's value. It travels once, in `PUT /v1/settings`, is never written to a
+/// log (`Debug` shows `Secret(***)`, no `Display`, SPEC §4, §19), and is wiped on drop.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Secret(String);
+pub struct Secret(Zeroizing<String>);
 
 impl Secret {
     pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
+        Self(Zeroizing::new(value.into()))
     }
 
     /// The value, for the one place that stores or uses it.
@@ -70,6 +71,14 @@ impl Secret {
         &self.0
     }
 }
+
+impl Zeroize for Secret {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for Secret {}
 
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -85,7 +94,7 @@ impl Serialize for Secret {
 
 impl<'de> Deserialize<'de> for Secret {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        String::deserialize(deserializer).map(Self)
+        String::deserialize(deserializer).map(Self::new)
     }
 }
 
@@ -727,5 +736,15 @@ mod tests {
             serde_json::to_value(&put).unwrap()["secrets"]["api_token"],
             "xoxp-123"
         );
+    }
+
+    #[test]
+    fn secret_zeroizes_and_implements_zeroize_on_drop() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<Secret>();
+        let mut s = Secret::new("xoxp-top-secret");
+        assert_eq!(s.expose(), "xoxp-top-secret");
+        s.zeroize();
+        assert!(s.expose().is_empty());
     }
 }

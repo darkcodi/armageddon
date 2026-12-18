@@ -312,8 +312,10 @@ impl Session {
                 let _ = to_view.send(Event::Exit);
                 if let Some(ending) = ending {
                     let started = Instant::now();
-                    let known = hang_up(ending.sid);
-                    kill_after_grace(ending.sid, known, started);
+                    // `handle.join()` already reaped `ending.sid`, so its PID may be reused:
+                    // signal only surviving groups that `procs::groups(sid)` actually finds.
+                    let known = hang_up(ending.sid, false);
+                    kill_after_grace(ending.sid, known, started, false);
                 }
             })?;
         let name = Path::new(program).file_name().unwrap_or(program);
@@ -425,14 +427,14 @@ fn close(slot: &Mutex<Option<Ending>>) {
         .name("term-close".into())
         .spawn(move || {
             let started = Instant::now();
-            let known = hang_up(ending.sid);
-            kill_after_grace(ending.sid, known, started);
+            let known = hang_up(ending.sid, true);
+            kill_after_grace(ending.sid, known, started, true);
             drop(ending);
         });
     if let Err(e) = spawned {
         // No thread to wait: what is there gets SIGKILL now.
         tracing::warn!(error = %e, "no thread to wait for the terminal's program");
-        let mut left = groups(sid);
+        let mut left = groups(sid, true);
         still_alive(&mut left, &mut BTreeSet::new());
         for pgid in left {
             let _ = send(sid, pgid, libc::SIGKILL);
@@ -485,17 +487,21 @@ fn still_alive(groups: &mut BTreeSet<u32>, barred: &mut BTreeSet<u32>) {
     });
 }
 
-/// The session's groups as a scan finds them, and the program's own group, which is the
-/// session's id: a scan that reads nothing still never does less than signal it.
-fn groups(sid: u32) -> BTreeSet<u32> {
+/// The session's groups as a scan finds them. When `include_leader` is true (an explicit
+/// close while the leader has not yet been reaped), also includes `sid` itself so a scan that
+/// reads nothing still signals the program's own group. After `handle.join()` has already
+/// reaped `sid`, `include_leader` is false so a reused PID is never signalled.
+fn groups(sid: u32, include_leader: bool) -> BTreeSet<u32> {
     let mut found = procs::groups(sid);
-    found.insert(sid);
+    if include_leader {
+        found.insert(sid);
+    }
     found
 }
 
 /// Sends SIGHUP to each group of the session still alive; the groups it reached.
-fn hang_up(sid: u32) -> BTreeSet<u32> {
-    let mut known = groups(sid);
+fn hang_up(sid: u32, include_leader: bool) -> BTreeSet<u32> {
+    let mut known = groups(sid, include_leader);
     let mut barred = BTreeSet::new();
     still_alive(&mut known, &mut barred);
     known.retain(|&pgid| send(sid, pgid, libc::SIGHUP).is_ok());
@@ -505,7 +511,7 @@ fn hang_up(sid: u32) -> BTreeSet<u32> {
 /// Waits until [`GRACE`] after `started` for the session to empty, then sends SIGKILL to each
 /// of its groups still alive, found again then: a group can start during the grace. Once a
 /// scan finds the session empty, nothing is signalled again.
-fn kill_after_grace(sid: u32, mut known: BTreeSet<u32>, started: Instant) {
+fn kill_after_grace(sid: u32, mut known: BTreeSet<u32>, started: Instant, include_leader: bool) {
     let end = started + GRACE;
     let mut barred = BTreeSet::new();
     while Instant::now() < end {
@@ -520,8 +526,8 @@ fn kill_after_grace(sid: u32, mut known: BTreeSet<u32>, started: Instant) {
         std::thread::sleep(POLL);
     }
     let mut left = procs::groups(sid);
-    // The program's own group, a fact whatever the scan reads.
-    if known.contains(&sid) {
+    // The program's own group, when still live (not post-reap), whatever the scan reads.
+    if include_leader && known.contains(&sid) {
         left.insert(sid);
     }
     still_alive(&mut left, &mut barred);

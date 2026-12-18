@@ -11,9 +11,26 @@ pub(super) fn through_v24(path: &std::path::Path) {
     crate::store::migrate(&mut conn, 24).unwrap();
 }
 
+macro_rules! undo_v50 {
+    () => {
+        "DROP TRIGGER coder_acquire_problem;
+DROP TRIGGER coder_acquire_disabled;
+DROP TRIGGER coder_acquire_settlement;
+DROP TRIGGER coder_acquire_final;
+DROP TRIGGER coder_acquire_fixed;
+DROP INDEX coder_acquire_by_change;
+DROP INDEX coder_acquire_by_stage;
+DROP TABLE coder_acquire;
+PRAGMA user_version = 49;"
+    };
+}
+pub(super) const UNDO_V50: &str = undo_v50!();
+
 macro_rules! undo_v49 {
     () => {
-        "DROP TRIGGER memory_versions_stay;
+        concat!(
+            undo_v50!(),
+            "DROP TRIGGER memory_versions_stay;
 DROP TRIGGER memory_versions_fixed;
 DROP TRIGGER memories_versioned;
 DROP TRIGGER memories_versioned_first;
@@ -39,6 +56,7 @@ DROP TRIGGER rules_first;
 DROP TABLE rule_versions;
 DROP TABLE rules;
 PRAGMA user_version = 48;"
+        )
     };
 }
 pub(super) const UNDO_V49: &str = undo_v49!();

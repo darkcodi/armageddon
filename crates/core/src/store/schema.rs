@@ -6,7 +6,7 @@
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
     V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V40,
-    V41, V42, V43, V44, V45, V46, V47, V48, V49,
+    V41, V42, V43, V44, V45, V46, V47, V48, V49, V50,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -3228,4 +3228,66 @@ CREATE TRIGGER memory_versions_fixed BEFORE UPDATE ON memory_versions
 BEGIN SELECT RAISE(ABORT,'a version is what it was'); END;
 CREATE TRIGGER memory_versions_stay BEFORE DELETE ON memory_versions
 BEGIN SELECT RAISE(ABORT,'a version is what it was'); END;
+"#;
+
+/// V50. The Coder's acquisition of a failed pipeline's two reads, the change and the pipeline:
+/// one row per `pipeline.failed` event, its `change_seq` the row's `seq`. It is open while in
+/// intake, work, waiting or ready. A read once made, and what the row began with, never change;
+/// observed, refused, stale, failed and expired are final. Consent going, as the coder project
+/// disabled or its problem latched, stales its open rows in the same transaction.
+const V50: &str = r#"
+CREATE TABLE coder_acquire (
+ seq INTEGER PRIMARY KEY CHECK(seq>0),
+ bridge_id TEXT NOT NULL,
+ link_source BLOB NOT NULL,
+ scope TEXT NOT NULL,
+ coder_id TEXT NOT NULL,
+ registration BLOB NOT NULL CHECK(length(registration)=16),
+ change TEXT NOT NULL,
+ pipeline TEXT NOT NULL,
+ stage TEXT NOT NULL CHECK(stage IN
+  ('intake','work','waiting','ready','observed','refused','stale','failed','expired')),
+ change_read TEXT UNIQUE REFERENCES requests(request_id),
+ pipeline_read TEXT UNIQUE REFERENCES requests(request_id),
+ waiting TEXT UNIQUE REFERENCES requests(request_id),
+ why TEXT CHECK(length(why) BETWEEN 1 AND 32),
+ CHECK((stage='waiting')=(waiting IS NOT NULL)),
+ CHECK(waiting IS NULL OR waiting IS change_read OR waiting IS pipeline_read),
+ CHECK((why IS NOT NULL)=(stage IN ('refused','stale')))
+) STRICT;
+-- Reads name the open stages exactly as written here, so the planner can use these.
+CREATE INDEX coder_acquire_by_stage ON coder_acquire(stage,seq)
+ WHERE stage IN ('intake','work','waiting','ready');
+CREATE INDEX coder_acquire_by_change ON coder_acquire(bridge_id,change)
+ WHERE stage IN ('intake','work','waiting','ready');
+CREATE TRIGGER coder_acquire_fixed BEFORE UPDATE ON coder_acquire
+WHEN NEW.seq IS NOT OLD.seq OR NEW.bridge_id IS NOT OLD.bridge_id
+ OR NEW.link_source IS NOT OLD.link_source OR NEW.scope IS NOT OLD.scope
+ OR NEW.coder_id IS NOT OLD.coder_id OR NEW.registration IS NOT OLD.registration
+ OR NEW.change IS NOT OLD.change OR NEW.pipeline IS NOT OLD.pipeline
+ OR (OLD.change_read IS NOT NULL AND NEW.change_read IS NOT OLD.change_read)
+ OR (OLD.pipeline_read IS NOT NULL AND NEW.pipeline_read IS NOT OLD.pipeline_read)
+BEGIN SELECT RAISE(ABORT,'an acquisition reads what it began with'); END;
+CREATE TRIGGER coder_acquire_final BEFORE UPDATE ON coder_acquire
+WHEN OLD.stage IN ('observed','refused','stale','failed','expired')
+BEGIN SELECT RAISE(ABORT,'a finished acquisition stays as it ended'); END;
+
+-- As review_settlement: the first settlement only, never a later correction.
+CREATE TRIGGER coder_acquire_settlement AFTER UPDATE OF state ON requests
+WHEN OLD.state IN ('created','sent') AND NEW.state NOT IN ('created','sent')
+BEGIN
+ UPDATE coder_acquire SET waiting=NULL,stage=CASE
+   WHEN NEW.state='expired' OR NEW.finished_at>=NEW.deadline THEN 'expired'
+   WHEN NEW.state='completed' AND NEW.result_valid=1 THEN 'work'
+   ELSE 'failed' END WHERE waiting=NEW.request_id;
+END;
+
+-- Consent went. A bridge's removal deletes its coder projects, and so reaches here too.
+CREATE TRIGGER coder_acquire_disabled AFTER DELETE ON coder_projects
+BEGIN UPDATE coder_acquire SET stage='stale',why='disabled',waiting=NULL
+ WHERE coder_id=OLD.id AND stage IN ('intake','work','waiting','ready'); END;
+CREATE TRIGGER coder_acquire_problem AFTER UPDATE OF problem ON coder_projects
+WHEN NEW.problem IS NOT NULL
+BEGIN UPDATE coder_acquire SET stage='stale',why='problem',waiting=NULL
+ WHERE coder_id=NEW.id AND stage IN ('intake','work','waiting','ready'); END;
 "#;

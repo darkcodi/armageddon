@@ -19,6 +19,7 @@ use armageddon_proto::local_api::{
             IncidentSettings, IncidentSourceState, IncidentUnit,
         },
         settings::{AgentSettings, PutAgentSettings},
+        transcript::EntryWhat,
     },
 };
 use serde_json::Value;
@@ -28,8 +29,10 @@ use crate::harness::{DEADLINE, armctl, signal};
 use crate::killed::Process;
 use crate::m4;
 
-/// The scan interval the mock declares: its shortest, so the real clock moves the story on.
-const EVERY: &str = "5s";
+/// The scan interval the mock declares: short, so the real clock moves the story on, and
+/// long enough that a busy host answers and searches before the next scan is due, so the
+/// report counts no unscanned tail.
+const EVERY: &str = "15s";
 /// The latest second of a minute Splunk is registered at, so its hello and the watch it
 /// starts come before the next whole minute.
 const LATEST: i64 = 50;
@@ -349,6 +352,11 @@ async fn configure(api: &mut Api) {
     assert!(after.saved.is_some());
 }
 
+/// A whole minute as the report and the post write it.
+fn utc(at: jiff::Timestamp) -> String {
+    at.strftime("%Y-%m-%d %H:%M UTC").to_string()
+}
+
 fn next_minute(at: jiff::Timestamp) -> jiff::Timestamp {
     let second = at.as_second() + i64::from(at.subsec_nanosecond() > 0);
     jiff::Timestamp::from_second((second.div_euclid(60) + 1) * 60).unwrap()
@@ -405,8 +413,8 @@ fn watched(c: &Child) -> jiff::Timestamp {
 }
 
 /// Both mocks registered, their hellos in, and the search saved with Ask on and the on-call
-/// channel, all before the alert.
-async fn ready(c: &Child, api: &mut Api) {
+/// channel, all before the alert. Returns `first`, the first sample's whole minute.
+async fn ready(c: &Child, api: &mut Api) -> jiff::Timestamp {
     api.ok("first_run.done", json!({})).await;
     let slack = include_str!("../../../../../fixtures/scenarios/slack.toml");
     c.mock(api, "slack", slack, None).await;
@@ -457,6 +465,7 @@ async fn ready(c: &Child, api: &mut Api) {
         jiff::Timestamp::now() < alert,
         "the search saved before the alert at {alert}, so it is a fresh observation"
     );
+    first
 }
 
 /// The one investigation's session, once intake has started it.
@@ -551,7 +560,7 @@ fn searched(c: &Child) {
 async fn production_investigates_across_a_kill_and_posts_only_once_approved() {
     let mut c = Child::new();
     let mut api = c.start().await;
-    ready(&c, &mut api).await;
+    let first = ready(&c, &mut api).await;
     let id = session(&c).await;
     let row = permission(&c).await;
     assert_eq!(row.session.as_str(), id);
@@ -562,6 +571,7 @@ async fn production_investigates_across_a_kill_and_posts_only_once_approved() {
     let before = holders(&c);
     c.kill();
     let mut api = c.start().await;
+    let restarted = jiff::Timestamp::now();
     hellos(&c, before).await;
     let again = permission(&c).await;
     assert_eq!(
@@ -570,9 +580,40 @@ async fn production_investigates_across_a_kill_and_posts_only_once_approved() {
     );
     quiet(&c, 0);
 
+    // As a person answering a moment later: Splunk scanned again since the restart.
+    until(
+        &c.path("run/api.sock"),
+        DEADLINE,
+        "a Splunk scan after the restart",
+        async |api| {
+            let report = api
+                .ok("coverage", json!({"bridge":"splunk","scope":SCOPE}))
+                .await;
+            let to = report["scopes"][0]["timeline"].as_array()?.last()?["to"].clone();
+            (crate::harness::time(&to)? >= restarted).then_some(())
+        },
+    )
+    .await;
     allow(&mut api, &again).await;
     let view = done(&c, &id).await;
     assert!(view.head.automatic_incident);
+    // Every scan came in, so neither the report nor the post claims a gap.
+    let (sample, alert) = (utc(first), utc(first + jiff::SignedDuration::from_mins(1)));
+    let words: Vec<_> = view
+        .entries
+        .iter()
+        .filter_map(|e| match &e.what {
+            EntryWhat::Words { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        words,
+        [format!(
+            "Splunk reported an alert at {alert}. Current status is unknown. Observed 2 samples \
+             for Checkout p95 (ms). Latest sample was 910 at {alert}."
+        )]
+    );
     searched(&c);
     let post = until(
         &c.path("run/api.sock"),
@@ -593,6 +634,30 @@ async fn production_investigates_across_a_kill_and_posts_only_once_approved() {
     let card = m4::get(&mut api, post.id.as_str()).await;
     assert_eq!(
         card["action"]["payload"]["to"], "slack:channel:C0456",
+        "{card}"
+    );
+    // The samples' times drop the date the alert's gives, unless the window crossed midnight.
+    let prepared: jiff::Timestamp = card["action"]["packet"]["prepared_at"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let day = |at: jiff::Timestamp| at.as_second().div_euclid(86_400);
+    let local = |at: &str| {
+        if day(first) == day(prepared) {
+            at.split_once(' ').unwrap().1.to_owned()
+        } else {
+            at.to_owned()
+        }
+    };
+    assert_eq!(
+        card["action"]["payload"]["text"],
+        format!(
+            "Splunk reported an alert at {alert} (value 910, threshold 800). Current status is \
+             unknown. Samples for Checkout p95 measured 420 ms at {} and 910 ms at {}.",
+            local(&sample),
+            local(&alert)
+        ),
         "{card}"
     );
     quiet(&c, 1);

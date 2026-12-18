@@ -82,7 +82,7 @@ use crate::api::fake::FakeDaemon;
 use crate::api::store::{Config, StoreHandle};
 
 const ONCALL: &str = "pin_01JFQ00000000000000ONCALL1";
-const SPRINT: &str = "pin_01JFQ000000000000000SPRINT";
+const TESTS: &str = "pin_01JFQ000000000000000TESTS1";
 const BILLING: &str = "pin_01JFQ0000000000000BILLINGQ";
 const MRS: &str = "pin_01JFQ000000000000000MYMRS1";
 const TODAY: &str = "pin_01JFQ000000000000000TODAY1";
@@ -239,7 +239,7 @@ fn the_snapshot_draws_the_frames_pins_in_order(cx: &mut TestAppContext) {
     let words = drawn(cx);
     let titles: Vec<&str> = [
         "On-call: checkout p95",
-        "Sprint 48",
+        "Minor units: tests",
         "Billing: two questions",
         "My MRs",
         "Today",
@@ -262,13 +262,13 @@ fn the_snapshot_draws_the_frames_pins_in_order(cx: &mut TestAppContext) {
         "up from 420 ms before v2.31.0",
         "14",
         " of 22",
-        "Done",
-        "Ends Fri 18 Dec",
+        "Fixed",
+        "8 left",
         "7 Dec",
         "18 Dec",
         "Investigator",
         "· 1 min ago",
-        "Jira",
+        "Coder",
         "· 20 min ago",
         "You",
         "Alert firing since 11:02",
@@ -295,7 +295,7 @@ fn the_snapshot_draws_the_frames_pins_in_order(cx: &mut TestAppContext) {
     // The amber dot only where a pin waits on you.
     for (id, waits) in [
         (ONCALL, false),
-        (SPRINT, false),
+        (TESTS, false),
         (BILLING, true),
         (MRS, false),
         (TODAY, false),
@@ -327,9 +327,8 @@ fn pushes_change_add_and_remove_pins_and_a_gap_resyncs(cx: &mut TestAppContext) 
     for push in topic["pushes"].as_array().unwrap() {
         rig.push(push.clone());
     }
-    wait(cx, "Sprint goes", |cx| {
-        rig.pins(cx)
-            .is_some_and(|p| !p.contains(&SPRINT.to_owned()))
+    wait(cx, "the tests pin goes", |cx| {
+        rig.pins(cx).is_some_and(|p| !p.contains(&TESTS.to_owned()))
     });
     let mut changed = golden()[2].clone();
     changed["id"] = json!("pin_01JFQ00000000000000000NEW1");
@@ -487,16 +486,16 @@ fn unavailable_rests_the_pin_until_it_changes(cx: &mut TestAppContext) {
 #[gpui::test]
 fn unpin_sends_the_golden_and_the_pin_goes_on_its_push(cx: &mut TestAppContext) {
     let (rig, cx) = live(cx);
-    click(cx, &format!("pin-{SPRINT}-more"));
-    click(cx, &format!("pin-{SPRINT}-unpin"));
+    click(cx, &format!("pin-{TESTS}-more"));
+    click(cx, &format!("pin-{TESTS}-unpin"));
     wait(cx, "the unpin", |_| !rig.requests("pins.unpin").is_empty());
     let golden = fixture("methods/pins.unpin.json");
     assert_eq!(
         rig.requests("pins.unpin")[0].params,
         golden["request"]["params"]
     );
-    rig.push(json!({"topic":"pins","seq":13,"data":{"change":"removed","id":SPRINT}}));
-    wait(cx, "it goes", |cx| !drawn_at(cx, &format!("pin-{SPRINT}")));
+    rig.push(json!({"topic":"pins","seq":13,"data":{"change":"removed","id":TESTS}}));
+    wait(cx, "it goes", |cx| !drawn_at(cx, &format!("pin-{TESTS}")));
 }
 
 #[gpui::test]
@@ -527,11 +526,11 @@ fn unserved_says_so_and_a_later_snapshot_fills_the_page(cx: &mut TestAppContext)
     });
     let words = drawn(cx);
     assert!(words.iter().any(|w| w == UNSERVED), "{words:?}");
-    assert!(!words.iter().any(|w| w == "Sprint 48"));
+    assert!(!words.iter().any(|w| w == "Minor units: tests"));
     served.store(true, AtomicOrdering::SeqCst);
     wait(cx, "the pins, on the retry", |cx| {
         cx.executor().advance_clock(Duration::from_millis(250));
-        drawn(cx).iter().any(|w| w == "Sprint 48")
+        drawn(cx).iter().any(|w| w == "Minor units: tests")
     });
     assert!(!drawn(cx).iter().any(|w| w == UNSERVED));
 }
@@ -630,7 +629,10 @@ fn a_pin_past_its_until_is_gone_and_one_past_its_bounds_says_so(cx: &mut TestApp
     let (_rig, cx) = rig(cx, Some(pins), |_| {});
     wait(cx, "the pins", |cx| drawn(cx).iter().any(|w| w == "My MRs"));
     let words = drawn(cx);
-    assert!(!words.iter().any(|w| w == "Sprint 48"), "past its until");
+    assert!(
+        !words.iter().any(|w| w == "Minor units: tests"),
+        "past its until"
+    );
     // Today says it waits while nothing in it does: its head, and no blocks.
     assert!(words.iter().any(|w| w == "Today") && words.iter().any(|w| w == UNSHOWN));
     assert!(!words.iter().any(|w| w == "Standup notes"));
@@ -653,11 +655,11 @@ fn a_wide_pin_takes_two_columns_of_four_or_both_of_two(cx: &mut TestAppContext) 
                 .width,
         )
     };
-    let (wide, narrow) = (width(cx, ONCALL), width(cx, SPRINT));
+    let (wide, narrow) = (width(cx, ONCALL), width(cx, TESTS));
     assert!((wide - (2. * narrow + GAP)).abs() < 1., "{wide} {narrow}");
     cx.simulate_resize(size(px(1024.), px(680.)));
     cx.run_until_parked();
-    let (wide, narrow) = (width(cx, ONCALL), width(cx, SPRINT));
+    let (wide, narrow) = (width(cx, ONCALL), width(cx, TESTS));
     assert!((wide - (2. * narrow + GAP)).abs() < 1., "{wide} {narrow}");
     assert!(narrow > 400., "two columns: {narrow}");
 }
@@ -1269,13 +1271,13 @@ fn enter(cx: &mut VisualTestContext) {
 #[gpui::test]
 fn the_pins_menu_works_by_keys(cx: &mut TestAppContext) {
     let (_dir, fake, view, cx) = shell_rig(cx);
-    let more_key = format!("pin-{SPRINT}-more");
+    let more_key = format!("pin-{TESTS}-more");
     let more = view
         .read_with(cx, |v, _| v.handles.get(&more_key).cloned())
         .unwrap();
     cx.update(|w, cx| more.focus(w, cx));
     enter(cx);
-    let unpin_key = format!("pin-{SPRINT}-unpin");
+    let unpin_key = format!("pin-{TESTS}-unpin");
     assert!(
         cx.debug_bounds(Box::leak(unpin_key.clone().into_boxed_str()))
             .is_some()

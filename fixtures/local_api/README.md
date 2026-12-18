@@ -38,7 +38,7 @@ briefings of Tuesday 15 December, and first run done.
 | `objects/transcript.json` | Every transcript entry and every tool call, each with the glyph its row draws (`null` for an entry that isn't a call) |
 | `objects/asks.json` | Every permission request's call and rule, every question, every ask state and every answer; `agent-question`'s question |
 | `objects/briefings.json` | The morning's briefing and the end of day's |
-| `objects/pins.json` | `pins`' six pins at 11:24, in its order: On-call by the Investigator, Sprint 48 by Jira, the Coder's two questions, My MRs by GitLab, Today by you and the Coder's plan; the same in `pins.list` and the `pins` topic |
+| `objects/pins.json` | `pins`' six pins at 11:24, in its order: On-call by the Investigator, Minor units: tests by the Coder, the Coder's two questions, My MRs by GitLab, Today by you and the Coder's plan; the same in `pins.list` and the `pins` topic |
 | `objects/pin-blocks.json` | `pins-blocks`' library, one block of each kind in its order (two sections, and the choice before and after) |
 | `objects/pin-set.json` | The Coder's `pin_set` for its plan: the plan pin's own blocks |
 | `objects/rules.json` | `settings-rules`' four rules and four memories, in its order; the same in `rules.list`. Each write's fixture starts from them: the three-sentences rule edited, OPS turned on, #random removed and undone, the Dana memory edited, British spelling removed and undone |

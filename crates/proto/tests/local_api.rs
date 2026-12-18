@@ -4172,20 +4172,7 @@ fn the_pins_frame_is_one_story_across_its_fixtures() {
     let list = PinList { pins: pins.clone() };
     assert_eq!(list.check(), Ok(()));
     let kinds: Vec<&PinKind> = pins.iter().map(|p| &p.kind).collect();
-    // The fixture's second pin is still the frame's Sprint pin, which no kind names now: it
-    // reads as one this build doesn't know, until the app's frames tidy turns it into a
-    // Coder's pin of kind `agent`.
-    assert_eq!(
-        kinds,
-        [
-            &OnCall,
-            &PinKind::Other("sprint".into()),
-            &Agent,
-            &MyMrs,
-            &Today,
-            &Agent,
-        ]
-    );
+    assert_eq!(kinds, [&OnCall, &Agent, &Agent, &MyMrs, &Today, &Agent]);
     let waits: Vec<bool> = pins.iter().map(|p| p.waits_on_you).collect();
     assert_eq!(waits, [false, false, true, false, false, true]);
     let wide: Vec<bool> = pins.iter().map(|p| p.wide).collect();

@@ -154,14 +154,18 @@
     ]
   },
   {
-    "id": "pin_01JFQ000000000000000SPRINT",
-    "kind": "sprint",
-    "title": "Sprint 48",
+    "id": "pin_01JFQ000000000000000TESTS1",
+    "kind": "agent",
+    "title": "Minor units: tests",
     "by": {
-      "by": "bridge",
-      "bridge": "jira"
+      "by": "agent",
+      "role": "coder",
+      "session": "ses_01JFN000000000000000CODER1"
     },
-    "bridge": "jira",
+    "workstream": {
+      "id": "ws_01JFW000000000000000000BMN",
+      "title": "Billing: move to minor units"
+    },
     "version": 9,
     "updated_at": "2026-12-15T11:04:00Z",
     "blocks": [
@@ -181,8 +185,8 @@
             "done": 14,
             "total": 22,
             "state": "done",
-            "start": "Done",
-            "end": "Ends Fri 18 Dec"
+            "start": "Fixed",
+            "end": "8 left"
           }
         ]
       },

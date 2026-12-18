@@ -3,7 +3,7 @@
     "id": 252,
     "method": "pins.unpin",
     "params": {
-      "pin": "pin_01JFQ000000000000000SPRINT"
+      "pin": "pin_01JFQ000000000000000TESTS1"
     }
   },
   "response": {

@@ -91,12 +91,58 @@ fn main() {
     }
 }
 
-/// Rewrites everything after `<!-- frames -->` in ../DESIGN.md with a table of the frames.
+/// Rewrites the frame tables after `<!-- frames -->` in ../DESIGN.md: every line that isn't a
+/// table row or the totals line — the intro, and the prose between the tables — is kept where it
+/// stood, so a run takes nothing the tables don't say.
 fn write_frames(dir: &Path, pages: &[Page]) {
     let doc = dir.join("../DESIGN.md");
     let text = fs::read_to_string(&doc).expect("DESIGN.md");
     let marker = "<!-- frames -->";
     let head = &text[..text.find(marker).expect("frames marker") + marker.len()];
+    let out = format!("{head}{}", frame_index(pages, &text[head.len()..]));
+    fs::write(&doc, out).unwrap();
+    eprintln!("wrote the frame index ({} frames)", pages.len());
+}
+
+/// The index to write after the marker, over the old index's `tail`: the groups' tables and
+/// the totals line are regenerated, and each group keeps whatever followed its table.
+fn frame_index(pages: &[Page], tail: &str) -> String {
+    // The totals line is regenerated, never kept.
+    let totals = |line: &str| {
+        line.starts_with(|c: char| c.is_ascii_digit()) && line.contains(" frames, ") && line.ends_with(" PNGs.")
+    };
+    // The old index, tables and totals dropped: the intro before the first group, then each
+    // group's prose (whatever follows its last row, blanks and all).
+    let mut intro: Vec<&str> = Vec::new();
+    let mut kept: Vec<(&str, Vec<&str>)> = Vec::new();
+    for line in tail.lines() {
+        if let Some(name) = line.strip_prefix("### ") {
+            kept.push((name, Vec::new()));
+        } else if line.starts_with('|') || totals(line) {
+            // A row (or the totals): regenerated. Prose follows the last row of a table, so a
+            // row clears what a stray blank or line before the table may have gathered.
+            if let Some((_, after)) = kept.last_mut() {
+                after.clear();
+            }
+        } else if let Some((_, after)) = kept.last_mut() {
+            after.push(line);
+        } else {
+            intro.push(line);
+        }
+    }
+    let intro = if intro.iter().any(|l| !l.trim().is_empty()) {
+        intro
+    } else {
+        // A first run, with nothing to keep: the standard intro. Two empty lines lead it, as
+        // one kept from a file: the marker's own line ending, then the blank under it.
+        vec![
+            "",
+            "",
+            "Each frame is `mock/png/<frame>.dark.png` and `mock/png/<frame>.light.png`, at 2×.",
+            "",
+        ]
+    };
+
     let mut groups: BTreeMap<String, Vec<&Page>> = BTreeMap::new();
     for p in pages {
         groups.entry(meta(p, "group", "Other").to_string()).or_default().push(p);
@@ -104,26 +150,37 @@ fn write_frames(dir: &Path, pages: &[Page]) {
     for ps in groups.values_mut() {
         ps.sort_by(|a, b| a.id.cmp(&b.id));
     }
-    let mut out = String::from(head);
-    out.push_str("\n\nEach frame is `mock/png/<frame>.dark.png` and `mock/png/<frame>.light.png`, at 2×.\n");
+    let mut lines: Vec<String> = Vec::new();
+    lines.extend(intro.iter().map(|l| l.to_string()));
     let mut total = 0;
     for (g, ps) in &groups {
         let name = g.trim_start_matches(|c: char| c.is_ascii_digit()).trim();
-        out.push_str(&format!("\n### {name}\n\n| Frame | Size | What it shows |\n| --- | --- | --- |\n"));
+        lines.push(format!("### {name}"));
+        lines.push(String::new());
+        lines.push("| Frame | Size | What it shows |".into());
+        lines.push("| --- | --- | --- |".into());
         for p in ps {
             let themes = meta(p, "themes", "dark light").split_whitespace().count();
             total += themes;
             let size = meta(p, "size", "1440x900").replace('x', "×");
             let png = meta(p, "themes", "dark light").split_whitespace().next().unwrap_or("dark").to_string();
-            out.push_str(&format!(
-                "| [`{}`](mock/png/{}.{}.png) | {} | {} |\n",
+            lines.push(format!(
+                "| [`{}`](mock/png/{}.{}.png) | {} | {} |",
                 p.id, p.id, png, size, meta(p, "title", "").replace('|', "\\|")
             ));
         }
+        if let Some((_, after)) = kept.iter().find(|(old, _)| *old == name) {
+            lines.extend(after.iter().map(|l| l.to_string()));
+        }
     }
-    out.push_str(&format!("\n{} frames, {} PNGs.\n", pages.len(), total));
-    fs::write(&doc, out).unwrap();
-    eprintln!("wrote the frame index ({} frames)", pages.len());
+    lines.push(String::new());
+    lines.push(format!("{} frames, {} PNGs.", pages.len(), total));
+    let mut out = String::new();
+    for line in lines {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
 }
 
 fn meta<'a>(p: &'a Page, k: &str, d: &'a str) -> &'a str {
@@ -880,4 +937,72 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod frames_tests {
+    use super::*;
+
+    fn page(id: &str, group: &str, title: &str) -> Page {
+        Page {
+            id: id.into(),
+            meta: [
+                ("group".to_string(), group.to_string()),
+                ("title".to_string(), title.to_string()),
+            ]
+            .into(),
+            sections: BTreeMap::new(),
+        }
+    }
+
+    /// A line between two tables survives a rewrite, and a new frame lands in its group's table.
+    #[test]
+    fn prose_survives_and_a_new_frame_lands_in_its_group() {
+        let tail = "\n\nEach frame is `mock/png/<frame>.dark.png` and `mock/png/<frame>.light.png`, at 2×.\n\n### P0 · Inbox\n\n| Frame | Size | What it shows |\n| --- | --- | --- |\n| [`inbox`](mock/png/inbox.dark.png) | 1440×900 | Inbox |\n\nA card is one decision.\n\n### P1 · Pins\n\n| Frame | Size | What it shows |\n| --- | --- | --- |\n| [`pins`](mock/png/pins.dark.png) | 1440×900 | Pins |\n\n2 frames, 4 PNGs.\n";
+        let pages = vec![
+            page("inbox", "01 P0 · Inbox", "Inbox"),
+            page("ask", "01 P0 · Inbox", "Ask"),
+            page("pins", "07 P1 · Pins", "Pins"),
+        ];
+        let out = frame_index(&pages, tail);
+        // The prose between the two tables stood after Inbox's rows: it stays there.
+        assert!(
+            out.contains(
+                "| [`inbox`](mock/png/inbox.dark.png) | 1440×900 | Inbox |\n\nA card is one decision.\n\n### P1 · Pins\n"
+            ),
+            "{out}"
+        );
+        // The new frame lands in its group's table, in the group's own order, and the group
+        // nobody pages any more would be gone.
+        assert!(
+            out.contains(
+                "| [`ask`](mock/png/ask.dark.png) | 1440×900 | Ask |\n| [`inbox`](mock/png/inbox.dark.png) | 1440×900 | Inbox |"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("| [`pins`](mock/png/pins.dark.png) | 1440×900 | Pins |"), "{out}");
+        assert!(out.ends_with("\n3 frames, 6 PNGs.\n"), "{out}");
+        // The intro is kept, not rewritten.
+        assert!(out.starts_with("\n\nEach frame is `mock/png/<frame>.dark.png`"), "{out}");
+    }
+
+    /// What a rewrite writes, a rewrite of it keeps: the index is stable under itself.
+    #[test]
+    fn the_index_is_stable_under_a_second_run() {
+        let tail = "\n\nEach frame is `mock/png/<frame>.dark.png` and `mock/png/<frame>.light.png`, at 2×.\n\n### P0 · Inbox\n\n| Frame | Size | What it shows |\n| --- | --- | --- |\n| [`inbox`](mock/png/inbox.dark.png) | 1440×900 | Inbox |\n\nA card is one decision.\n\n2 frames, 4 PNGs.\n";
+        let pages = vec![page("inbox", "01 P0 · Inbox", "Inbox")];
+        let once = frame_index(&pages, tail);
+        assert_eq!(frame_index(&pages, &once), once);
+    }
+
+    /// A tail with nothing to keep (a first run) still gets the standard intro and one table.
+    #[test]
+    fn a_first_run_writes_the_intro() {
+        let pages = vec![page("inbox", "01 P0 · Inbox", "Inbox")];
+        let out = frame_index(&pages, "\n");
+        assert!(
+            out.contains("\n\nEach frame is `mock/png/<frame>.dark.png` and `mock/png/<frame>.light.png`, at 2×.\n\n### P0 · Inbox\n"),
+            "{out}"
+        );
+    }
 }

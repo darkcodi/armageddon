@@ -224,7 +224,7 @@ fn progress(bars: &[Bar], cx: &App) -> AnyElement {
 
 /// A series over time. Without a caption, its axes' words, a filled line and a 156 px plot
 /// (On-call); with one, a baseline, the bare line and its guide, the caption under it
-/// (Sprint).
+/// (Minor units: tests).
 fn chart(c: &Chart, cx: &App) -> AnyElement {
     let points: Vec<(jiff::Timestamp, f64)> = c
         .points

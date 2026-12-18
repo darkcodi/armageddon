@@ -19,7 +19,7 @@
     "block": "progress",
     "bars": [
       {
-        "label": "Sprint 48",
+        "label": "Minor units: tests",
         "done": 14,
         "total": 22,
         "state": "done"

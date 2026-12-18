@@ -155,6 +155,7 @@ armctl coverage
 
 ## Documentation
 
+- [`SECURITY.md`](SECURITY.md) — security invariants, trust boundaries, hardening controls, and vulnerability reporting
 - [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md) — architecture, invariants, milestones, and landing log
 - [`protocol/v1/SPEC.md`](protocol/v1/SPEC.md) — normative Bridge Protocol v1 specification and JSON Schemas ([`protocol/v1/schemas/`](protocol/v1/schemas/))
 - [`docs/design/DESIGN.md`](docs/design/DESIGN.md) — UI design system, frames, and theme tokens

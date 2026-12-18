@@ -529,6 +529,8 @@ mod cleanup;
 mod commit;
 #[path = "tree/launcher.rs"]
 mod launcher;
+#[path = "tree/push.rs"]
+mod push;
 #[path = "tree/reconcile.rs"]
 mod reconcile;
 #[path = "tree/sweep.rs"]

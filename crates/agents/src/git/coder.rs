@@ -7,6 +7,7 @@
 pub mod changes;
 pub mod commit;
 mod pack;
+pub mod push;
 mod remove;
 
 pub use remove::{Progress, Step, listed, remove_unowned};
@@ -345,7 +346,7 @@ impl Receipt {
         for entry in fs::read_dir(dir)? {
             if !matches!(
                 entry?.file_name().to_str(),
-                Some("lock" | "meta" | "tree" | "commit")
+                Some("lock" | "meta" | "tree" | "commit" | "push")
             ) {
                 return Err(Error::Directory);
             }

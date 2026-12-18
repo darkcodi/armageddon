@@ -12,9 +12,9 @@ use armageddon_agents::{
 use armageddon_proto::requests::FileStatus;
 use std::borrow::Cow;
 
-const AT: i64 = 1_765_800_000;
+pub(super) const AT: i64 = 1_765_800_000;
 
-fn me() -> Signature {
+pub(super) fn me() -> Signature {
     Signature::new("Dana Ward", "dana@example.com").unwrap()
 }
 
@@ -23,7 +23,7 @@ fn mask(s: &str) -> Cow<'_, str> {
 }
 
 /// Run the editor with `edit`, then return its review and the parked lease.
-async fn review(c: &Case, claim: &str, edit: impl FnOnce(&Path)) -> (Review, Parked) {
+pub(super) async fn review(c: &Case, claim: &str, edit: impl FnOnce(&Path)) -> (Review, Parked) {
     let (run, editor) = c.start();
     edit(editor.cwd());
     let output = answer(&editor, claim);
@@ -32,7 +32,11 @@ async fn review(c: &Case, claim: &str, edit: impl FnOnce(&Path)) -> (Review, Par
     (review, c.parked().unwrap())
 }
 
-async fn make(c: &Case, r: &Review, p: &Parked) -> Result<Option<(Commit, Preview)>, Refusal> {
+pub(super) async fn make(
+    c: &Case,
+    r: &Review,
+    p: &Parked,
+) -> Result<Option<(Commit, Preview)>, Refusal> {
     r.commit(c.current(), p, &me(), AT, mask).await
 }
 

@@ -129,13 +129,19 @@ impl Receipt {
     /// that no record names, so it can't refuse every later attempt.
     /// Under the checkout's own lock. False when there is none.
     pub fn discard_store(&self, root: &Path) -> Result<bool> {
-        let deadline = Instant::now() + TIME;
         let parked = self.take(root)?;
         self.check_dirs(&path(root, &self.owner.session), &parked.lock)?;
+        self.discard(root, "commit")
+    }
+
+    /// Removes the checkout's own private folder `name`, if it is there.
+    /// The caller holds the lock and has checked the folders.
+    pub(super) fn discard(&self, root: &Path, name: &str) -> Result<bool> {
+        let deadline = Instant::now() + TIME;
         let top = Top::open(root, &self.owner.session, Some(self.owner.directory))?
             .ok_or(Error::Directory)?;
         let rs = at::fstat(&top.dir).map_err(gone)?;
-        let store = match open_dir(&top.dir, b"commit") {
+        let store = match open_dir(&top.dir, name.as_bytes()) {
             Ok(fd) => fd,
             Err(Errno::NOENT) => return Ok(false),
             Err(_) => return Err(Error::Directory),
@@ -148,11 +154,11 @@ impl Receipt {
             time_left(deadline)?;
         }
         drop(store);
-        let now = at::statat(&top.dir, "commit", AtFlags::SYMLINK_NOFOLLOW).map_err(gone)?;
+        let now = at::statat(&top.dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(gone)?;
         if id(&now) != id(&st) {
             return Err(Error::Directory);
         }
-        at::unlinkat(&top.dir, "commit", AtFlags::REMOVEDIR).map_err(gone)?;
+        at::unlinkat(&top.dir, name, AtFlags::REMOVEDIR).map_err(gone)?;
         Ok(true)
     }
 }

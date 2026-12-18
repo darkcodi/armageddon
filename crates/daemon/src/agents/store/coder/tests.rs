@@ -539,17 +539,26 @@ async fn unverified(w: &World, c: &armageddon_agents::host::coder::Claim, result
         .unwrap();
 }
 
-/// A fix as the worker hands it to finish: committed, for the MR's own branch.
+/// A fix as the worker hands it to finish: committed, for the MR's own branch. Only git makes
+/// agents' `Commit`, so this is its JSON, read back through agents' own `Fix` here: a shape that
+/// drifts from theirs fails at this line, never later as a job with no fix.
 fn ready() -> Value {
     let signature = json!({"name": "Ana", "email": "ana@example.dev"});
     let seal = [9u8; 32];
-    json!({"ready": {
+    let ready = json!({"ready": {
         "commit": {"sha": "b".repeat(40), "base": HEAD, "tree": "e".repeat(40),
-            "left_out": [], "signature": signature, "at": 1_765_796_400,
-            "message": "Fix test_proration for !120\n", "store": [1, 2], "seal": seal},
+            "left_out": [], "identity": {"author": signature, "committer": signature},
+            "at": 1_765_796_400, "message": "Fix test_proration for !120\n",
+            "store": [1, 2], "seal": seal},
         "remote": "ssh://git@gitlab.example/pay/api.git", "branch": SOURCE,
         "author": signature, "committer": signature,
-        "evidence_at": armageddon_proto::Timestamp::from(ago(3))}})
+        "evidence_at": armageddon_proto::Timestamp::from(ago(3))}});
+    let fix: Fix = serde_json::from_value(ready.clone()).expect("agents' Fix reads the fixture");
+    let Fix::Ready(r) = &fix else {
+        panic!("not a ready fix: {fix:?}")
+    };
+    assert_eq!(r.commit.identity().author.email(), "ana@example.dev");
+    serde_json::to_value(&fix).unwrap()
 }
 
 fn draft(session: &str) -> Draft {

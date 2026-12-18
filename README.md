@@ -160,3 +160,7 @@ armctl coverage
 - [`protocol/v1/SPEC.md`](protocol/v1/SPEC.md) — normative Bridge Protocol v1 specification and JSON Schemas ([`protocol/v1/schemas/`](protocol/v1/schemas/))
 - [`docs/design/DESIGN.md`](docs/design/DESIGN.md) — UI design system, frames, and theme tokens
 - [`docs/vision.md`](docs/vision.md) — product vision and core principles
+
+## License
+
+Armageddon is licensed under the [MIT License](LICENSE). The vendored `third_party/gpui_platform_linux` crate retains its upstream [Apache-2.0 license](third_party/gpui_platform_linux/LICENSE-APACHE).

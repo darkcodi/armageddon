@@ -519,6 +519,7 @@ impl Store {
              WHERE s.ended_at IS NULL AND s.seq NOT IN (SELECT session_seq FROM assistant_panel)
              AND NOT EXISTS(SELECT 1 FROM review_sessions j WHERE j.session_id=s.id)
              AND NOT EXISTS(SELECT 1 FROM incident_sessions i WHERE i.session_id=s.id)
+             AND NOT EXISTS(SELECT 1 FROM coder_jobs c WHERE c.session_id=s.id)
              ORDER BY s.rank, s.started_at DESC, s.seq DESC",
         );
         let mut stmt = self.conn.prepare_cached(&restart)?;

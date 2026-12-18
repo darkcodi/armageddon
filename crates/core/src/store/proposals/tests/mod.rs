@@ -16,6 +16,7 @@ mod briefings_migration;
 mod bytes;
 mod coder_jobs;
 mod coder_projects;
+mod coder_store;
 mod commitments;
 mod countdowns;
 mod db;

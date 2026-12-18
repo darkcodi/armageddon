@@ -2,7 +2,7 @@
 use std::borrow::Cow;
 
 use armageddon_agents::playbook::coder::plan::{
-    Approved, Change, Coverage, Error, Kind, Outcome, Prepared, Setup, prepare,
+    Approved, Binding, Change, Coverage, Error, Kind, Outcome, Prepared, Setup, prepare,
 };
 use armageddon_proto::local_api::proposals::AgentRole;
 use serde_json::{Value, json};
@@ -380,4 +380,16 @@ fn the_summary_is_bounded_plain_untrusted_text() {
         Some(Error::Report)
     );
     assert_eq!(prepared().finish(&[b' '; 8193]).err(), Some(Error::Limit));
+}
+
+/// A claim keeps its binding as JSON and reads it back after a restart: the same binding, in
+/// the same bytes, which the writer compares whole.
+#[test]
+fn a_binding_reads_back_as_the_same_binding_and_bytes() {
+    let binding = prepared().binding().clone();
+    let bytes = serde_json::to_string(&binding).unwrap();
+    let back: Binding = serde_json::from_str(&bytes).unwrap();
+    assert!(back == binding);
+    assert_eq!(serde_json::to_string(&back).unwrap(), bytes);
+    assert!(back.candidate == story().select().unwrap() && back.setup == setup());
 }

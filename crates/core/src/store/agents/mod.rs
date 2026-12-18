@@ -14,6 +14,7 @@
 
 pub(super) mod asks;
 pub(super) mod assistant;
+pub(super) mod coder;
 pub(super) mod commitments;
 mod entries;
 pub(super) mod fetched;
@@ -41,6 +42,11 @@ pub use asks::{AskChanges, AskSaved, MAX_ASK_KEY_BYTES, MAX_RULE_BYTES, NewAsk};
 pub use assistant::{
     AssistantFinish, AssistantFinished, AssistantInput, AssistantOutcome, AssistantPending,
     AssistantPreview, AssistantSubmit,
+};
+pub use coder::{
+    CoderClaim, CoderClaimed, CoderConsent, CoderDraft, CoderEditor, CoderFacts, CoderKept,
+    CoderKey, CoderMade, CoderObserved, CoderOutcome, CoderPhase, CoderProposed, CoderRead,
+    CoderSnapshot,
 };
 pub use entries::MAX_ENTRIES;
 pub use fetched::{FETCH_AGAIN, Fetched, MAX_FETCHED, MAX_FETCHED_BYTES, MAX_REF_BYTES, Missing};

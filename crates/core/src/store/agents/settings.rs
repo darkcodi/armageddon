@@ -76,6 +76,16 @@ pub(super) fn reviewer(conn: &Connection) -> Result<Option<RoleSettings>, StoreE
         .find(|r| r.role == AgentRole::Reviewer && r.at_once > 0))
 }
 
+/// The Coder's settings and the revision they are at, while it may run (at once > 0).
+pub(super) fn coder(conn: &Connection) -> Result<Option<(u32, RoleSettings)>, StoreError> {
+    let (revision, limits) = limits(conn)?;
+    Ok(limits
+        .roles
+        .into_iter()
+        .find(|r| r.role == AgentRole::Coder && r.at_once > 0)
+        .map(|r| (revision, r)))
+}
+
 pub(super) fn summarizer(conn: &Connection) -> Result<Option<RoleSettings>, StoreError> {
     let (_, limits) = limits(conn)?;
     Ok(limits

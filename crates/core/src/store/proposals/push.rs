@@ -375,140 +375,159 @@ impl Store {
 
     /// Proposes publishing a reviewed Coder commit (`git.push`), at *Ask*. Refused unless the
     /// payload and its whole-commit context are valid (`invalid_params`), the coder project is
-    /// the one named, for the payload's project, with no problem, and the session has no other
-    /// push pending (`conflict`). *Never* refuses it, as for any kind.
+    /// the one named, for the payload's project, with no problem, the session is a Coder's
+    /// whose fix finished unverified, and it has no other push pending (`conflict`). *Never* refuses it, as for any kind.
     pub fn propose_push(
         &mut self,
         draft: &PushDraft,
         now: jiff::Timestamp,
     ) -> Result<(ProposalId, Executed), CallError> {
-        draft.payload.check().map_err(|p| refused(p, "payload"))?;
-        draft.push.check().map_err(|p| refused(p, "push"))?;
-        draft.packet.check().map_err(invalid_all)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut out = Executed::default();
-        let bridge = &draft.bridge;
-        if !tx
-            .prepare_cached("SELECT 1 FROM bridges WHERE bridge_id=?1 AND removing=0")?
-            .exists([bridge.as_str()])?
-        {
-            return Err(not_found(format!("no bridge {bridge}")));
-        }
-        let coder: Option<(String, Option<String>)> = tx
-            .prepare_cached(CODER)?
-            .query_row(params![bridge.as_str(), draft.coder.as_str()], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .optional()?;
-        let Some((project, problem)) = coder else {
-            return Err(conflict_message("Local fixes are no longer enabled here."));
-        };
-        if problem.is_some() {
-            return Err(conflict_message("Local fixes here need attention first."));
-        }
-        if draft.payload.project.as_str() != project {
-            return Err(invalid(
-                "payload.project",
-                "Expected the coder project's own project.",
-            ));
-        }
-        if tx
-            .prepare_cached(PENDING)?
-            .exists([draft.session.as_str()])?
-        {
-            return Err(conflict_message("This fix already has a push waiting."));
-        }
-        if !tx
-            .prepare_cached("SELECT 1 FROM workstreams WHERE id=?1")?
-            .exists([draft.workstream.as_str()])?
-        {
-            return Err(not_found(format!("no workstream {}", draft.workstream)));
-        }
-        let kind = ActionKind::from(LocalActionKind::GitPush);
-        let payload =
-            serde_json::to_value(&draft.payload).map_err(|e| StoreError::decode("git.push", e))?;
-        let decided = level_of(&tx, bridge, &kind, &payload)?;
-        if decided.level == Level::Never {
-            return Err(never(&tx, bridge, &decided));
-        }
-        let mut pre = Map::new();
-        pre.insert(
-            REMOTE_REF_AT.to_owned(),
-            Value::String(draft.payload.base.as_str().to_owned()),
-        );
-        let hash = PayloadHash::of(kind.as_str(), &payload, &pre)
-            .map_err(|e| invalid("payload", e.to_string()))?;
-        let context = Context {
-            events: Vec::new(),
-            objects: Vec::new(),
-            diff: None,
-            charts: Vec::new(),
-            push: Some(draft.push.clone()),
-            cut: false,
-        };
-        context.check().map_err(invalid_all)?;
-        let made = super::propose::Made::local(
-            jcs::to_string(&payload).map_err(|e| invalid("payload", e.to_string()))?,
-            jcs::to_string(&Value::Object(pre)).map_err(|e| invalid("payload", e.to_string()))?,
-            hash,
-            context,
-            draft.payload.change.as_str().to_owned(),
-        );
-        let params = armageddon_proto::local_api::dev::DevPropose {
-            key: "git.push"
-                .try_into()
-                .map_err(|_| StoreError::decode("git.push", "key"))?,
-            workstream: armageddon_proto::local_api::dev::Target::None,
-            bridge: bridge.clone(),
-            kind,
-            payload,
-            packet: Box::new(draft.packet.clone()),
-            context: Default::default(),
-            cause: None,
-        };
-        let author = Author::Agent {
-            role: AgentRole::Coder,
-        };
-        let id = super::agent::insert_card(
-            &tx,
-            None,
-            Some(&draft.workstream),
-            &params,
-            &draft.packet,
-            &made,
-            &author,
-            None,
-            now,
-        )?;
-        let p = &draft.payload;
-        tx.prepare_cached(
-            "INSERT INTO pushes(proposal_id,bridge_id,coder_id,session,project,change,
-               pipeline,base,new,branch,remote,evidence_at,created_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-        )?
-        .execute(params![
-            id.as_str(),
-            bridge.as_str(),
-            draft.coder.as_str(),
-            draft.session.as_str(),
-            p.project.as_str(),
-            p.change.as_str(),
-            draft.pipeline.as_str(),
-            p.base.as_str(),
-            p.new.as_str(),
-            p.branch.as_str(),
-            p.remote.as_str(),
-            ns(draft.evidence_at)?,
-            ns(now.into())?
-        ])?;
-        // A head reported after its evidence was read, before it was drafted, stales it now.
-        super::stale::head::bind_at(&tx, &id, 1, p.base.as_str(), draft.evidence_at)?;
-        mark_card(&tx, &id, now, &mut out)?;
-        workstreams::touch(&tx, &draft.workstream, now)?;
-        out.touched(&draft.workstream);
+        let id = propose_push_in(&tx, draft, now, &mut out)?;
         tx.commit()?;
         Ok((id, out))
     }
+}
+
+/// [`Store::propose_push`] inside the caller's transaction. A refusal comes before any write.
+pub(in crate::store) fn propose_push_in(
+    tx: &Connection,
+    draft: &PushDraft,
+    now: jiff::Timestamp,
+    out: &mut Executed,
+) -> Result<ProposalId, CallError> {
+    draft.payload.check().map_err(|p| refused(p, "payload"))?;
+    draft.push.check().map_err(|p| refused(p, "push"))?;
+    draft.packet.check().map_err(invalid_all)?;
+    let bridge = &draft.bridge;
+    if !tx
+        .prepare_cached("SELECT 1 FROM bridges WHERE bridge_id=?1 AND removing=0")?
+        .exists([bridge.as_str()])?
+    {
+        return Err(not_found(format!("no bridge {bridge}")));
+    }
+    let coder: Option<(String, Option<String>)> = tx
+        .prepare_cached(CODER)?
+        .query_row(params![bridge.as_str(), draft.coder.as_str()], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    let Some((project, problem)) = coder else {
+        return Err(conflict_message("Local fixes are no longer enabled here."));
+    };
+    if problem.is_some() {
+        return Err(conflict_message("Local fixes here need attention first."));
+    }
+    if draft.payload.project.as_str() != project {
+        return Err(invalid(
+            "payload.project",
+            "Expected the coder project's own project.",
+        ));
+    }
+    if tx
+        .prepare_cached(PENDING)?
+        .exists([draft.session.as_str()])?
+    {
+        return Err(conflict_message("This fix already has a push waiting."));
+    }
+    if !tx
+        .prepare_cached("SELECT 1 FROM workstreams WHERE id=?1")?
+        .exists([draft.workstream.as_str()])?
+    {
+        return Err(not_found(format!("no workstream {}", draft.workstream)));
+    }
+    let kind = ActionKind::from(LocalActionKind::GitPush);
+    let payload =
+        serde_json::to_value(&draft.payload).map_err(|e| StoreError::decode("git.push", e))?;
+    let decided = level_of(tx, bridge, &kind, &payload)?;
+    if decided.level == Level::Never {
+        return Err(never(tx, bridge, &decided));
+    }
+    let mut pre = Map::new();
+    pre.insert(
+        REMOTE_REF_AT.to_owned(),
+        Value::String(draft.payload.base.as_str().to_owned()),
+    );
+    let hash = PayloadHash::of(kind.as_str(), &payload, &pre)
+        .map_err(|e| invalid("payload", e.to_string()))?;
+    let context = Context {
+        events: Vec::new(),
+        objects: Vec::new(),
+        diff: None,
+        charts: Vec::new(),
+        push: Some(draft.push.clone()),
+        cut: false,
+    };
+    context.check().map_err(invalid_all)?;
+    // Last before any write: V47's pushes_of_coder would abort the insert, and this gives
+    // the person words first. Every other refusal keeps its precedence.
+    if !tx
+        .prepare_cached("SELECT 1 FROM coder_jobs WHERE session_id=?1 AND outcome='unverified'")?
+        .exists([draft.session.as_str()])?
+    {
+        return Err(conflict_message("Only a finished local fix can be pushed."));
+    }
+    let made = super::propose::Made::local(
+        jcs::to_string(&payload).map_err(|e| invalid("payload", e.to_string()))?,
+        jcs::to_string(&Value::Object(pre)).map_err(|e| invalid("payload", e.to_string()))?,
+        hash,
+        context,
+        draft.payload.change.as_str().to_owned(),
+    );
+    let params = armageddon_proto::local_api::dev::DevPropose {
+        key: "git.push"
+            .try_into()
+            .map_err(|_| StoreError::decode("git.push", "key"))?,
+        workstream: armageddon_proto::local_api::dev::Target::None,
+        bridge: bridge.clone(),
+        kind,
+        payload,
+        packet: Box::new(draft.packet.clone()),
+        context: Default::default(),
+        cause: None,
+    };
+    let author = Author::Agent {
+        role: AgentRole::Coder,
+    };
+    let id = super::agent::insert_card(
+        tx,
+        None,
+        Some(&draft.workstream),
+        &params,
+        &draft.packet,
+        &made,
+        &author,
+        None,
+        now,
+    )?;
+    let p = &draft.payload;
+    tx.prepare_cached(
+        "INSERT INTO pushes(proposal_id,bridge_id,coder_id,session,project,change,
+           pipeline,base,new,branch,remote,evidence_at,created_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+    )?
+    .execute(params![
+        id.as_str(),
+        bridge.as_str(),
+        draft.coder.as_str(),
+        draft.session.as_str(),
+        p.project.as_str(),
+        p.change.as_str(),
+        draft.pipeline.as_str(),
+        p.base.as_str(),
+        p.new.as_str(),
+        p.branch.as_str(),
+        p.remote.as_str(),
+        ns(draft.evidence_at)?,
+        ns(now.into())?
+    ])?;
+    // A head reported after its evidence was read, before it was drafted, stales it now.
+    super::stale::head::bind_at(tx, &id, 1, p.base.as_str(), draft.evidence_at)?;
+    mark_card(tx, &id, now, out)?;
+    workstreams::touch(tx, &draft.workstream, now)?;
+    out.touched(&draft.workstream);
+    Ok(id)
 }

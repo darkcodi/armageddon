@@ -1,0 +1,492 @@
+//! The Coder host's writer over core's store: each [`CoderStore`] method is one core
+//! transaction. The claim's binding is kept as the JSON written here and compared whole,
+//! and every record read back is checked against the claim it names. No path, model output
+//! or storage diagnostic crosses this API.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use armageddon_agents::{
+    Role, SessionId as Native,
+    git::coder::{Owner, Receipt, Source},
+    governor::{Reservation, RunId},
+    host::{HostSessionId, StoreError, coder::*},
+    playbook::coder::{
+        plan::{Binding, Setup},
+        result::{Assessment, Review},
+    },
+};
+use armageddon_core::store::{self, AgentsError, Store};
+use armageddon_proto::local_api::agents::review::ReviewDirectory;
+use serde_json::json;
+
+use crate::{agents::record::to_core, changes::Changes, executor::Executor, store::StoreHandle};
+
+pub(in crate::agents) struct Writer {
+    pub store: StoreHandle,
+    pub changes: Arc<Changes>,
+    pub executor: Arc<Executor>,
+}
+
+fn inconsistent() -> AgentsError {
+    AgentsError::Conflict("Inconsistent coder record.".into())
+}
+
+fn now() -> jiff::Timestamp {
+    jiff::Timestamp::now()
+}
+
+fn key(k: &Key) -> store::CoderKey {
+    store::CoderKey {
+        bridge: k.bridge.clone(),
+        registration: k.registration,
+        pipeline: k.pipeline.clone(),
+        change: k.change.clone(),
+        generation: k.generation,
+    }
+}
+
+fn unkey(k: store::CoderKey) -> Key {
+    Key {
+        bridge: k.bridge,
+        registration: k.registration,
+        pipeline: k.pipeline,
+        change: k.change,
+        generation: k.generation,
+    }
+}
+
+/// The binding names this key's failure. Never repair a mismatched claim.
+fn names(key: &Key, b: &Binding) -> bool {
+    let c = &b.candidate;
+    c.bridge == key.bridge
+        && c.registration == key.registration
+        && c.pipeline == key.pipeline
+        && c.change == key.change
+        && b.setup.bridge == key.bridge
+}
+
+fn flatten(c: &Claim) -> Result<store::CoderClaim, AgentsError> {
+    if !names(&c.key, &c.binding) {
+        return Err(inconsistent());
+    }
+    Ok(store::CoderClaim {
+        key: key(&c.key),
+        session: c.session().clone(),
+        claude: c.native.as_str().to_owned(),
+        binding: serde_json::to_string(&c.binding).map_err(|_| inconsistent())?,
+    })
+}
+
+/// A stored claim, checked: its binding reads back to the same bytes and names its key and
+/// its session.
+fn expand(c: store::CoderClaim) -> Result<Claim, AgentsError> {
+    let binding: Binding = serde_json::from_str(&c.binding).map_err(|_| inconsistent())?;
+    let claim = Claim {
+        key: unkey(c.key),
+        native: Native::parse(&c.claude).map_err(|_| inconsistent())?,
+        binding,
+    };
+    if claim.native.as_str() != c.claude
+        || claim.session() != &c.session
+        || !names(&claim.key, &claim.binding)
+        || serde_json::to_string(&claim.binding).ok().as_deref() != Some(c.binding.as_str())
+    {
+        return Err(inconsistent());
+    }
+    Ok(claim)
+}
+
+fn read(r: store::CoderRead, registration: [u8; 16]) -> Read {
+    Read {
+        bridge: r.bridge,
+        registration,
+        submitted_at: r.submitted_at,
+        received_at: r.received_at,
+        call: r.call,
+        outcome: r.outcome,
+    }
+}
+
+fn evidence(f: &store::CoderFacts, key: &Key) -> Result<Evidence, AgentsError> {
+    let c = &f.consent;
+    Ok(Evidence {
+        enabled: c.enabled,
+        system: c.system.clone(),
+        project: c.project.clone(),
+        scope: c.scope.clone(),
+        account: c.hello_account.clone(),
+        watched_since: c.watched_since,
+        registration: c.registration,
+        trigger_registration: f
+            .trigger_registration
+            .as_slice()
+            .try_into()
+            .map_err(|_| inconsistent())?,
+        trigger: f.trigger.clone(),
+        change: read(f.change.clone(), key.registration),
+        pipeline: read(f.pipeline.clone(), key.registration),
+    })
+}
+
+/// Today's approved setup for this failure's session.
+fn setup(f: &store::CoderFacts, key: &Key, session: &HostSessionId) -> Setup {
+    let c = &f.consent;
+    Setup {
+        opted_in: c.enabled,
+        bridge: key.bridge.clone(),
+        registration: c.registration,
+        account: c.account.clone(),
+        project: c.project.clone(),
+        selection: c.selection,
+        repository: c.repository,
+        verified_head: f.head.clone(),
+        workstream: f.workstream.clone(),
+        session: session.clone(),
+        settings_revision: f.settings.0,
+        role: f.settings.1.clone(),
+    }
+}
+
+fn job(claim: Claim, f: &store::CoderFacts) -> Result<Job, AgentsError> {
+    let current = setup(f, &claim.key, claim.session());
+    Ok(Job {
+        source: Source {
+            directory: ReviewDirectory::try_from(f.consent.directory.clone())
+                .map_err(|_| inconsistent())?,
+            current,
+        },
+        evidence: evidence(f, &claim.key)?,
+        claim,
+    })
+}
+
+fn outcome(o: &Outcome) -> store::CoderOutcome {
+    match o {
+        Outcome::Unverified(_) => store::CoderOutcome::Unverified,
+        Outcome::Failed => store::CoderOutcome::Failed,
+        Outcome::Unavailable => store::CoderOutcome::SandboxUnavailable,
+        Outcome::Stale => store::CoderOutcome::Stale,
+        Outcome::Stopped => store::CoderOutcome::Stopped,
+        Outcome::Unsettled => store::CoderOutcome::Unsettled,
+        Outcome::UncertainExit => store::CoderOutcome::UncertainExit,
+    }
+}
+
+fn assessment(a: Assessment) -> serde_json::Value {
+    match a {
+        Assessment::Edits => json!({"assessment": "edits"}),
+        Assessment::NoEdits => json!({"assessment": "no_edits"}),
+        Assessment::ClaimedEditsOnly => json!({"assessment": "claimed_edits_only"}),
+        Assessment::EditsDespiteUnchanged => json!({"assessment": "edits_despite_unchanged"}),
+        Assessment::Blocked { edits } => json!({"assessment": "blocked", "edits": edits}),
+        Assessment::NoReport { edits } => json!({"assessment": "no_report", "edits": edits}),
+        Assessment::Unavailable => json!({"assessment": "unavailable"}),
+    }
+}
+
+/// What a fix's unverified review is kept as: the assessment, the editor's report as its
+/// own claims, the files as observed, never as the editor described them, and the fix the
+/// worker made of them, as agents shaped it (opaque here: its shape is agents').
+fn result(r: &Review, fix: Option<&Fix>) -> Result<String, AgentsError> {
+    let mut v = assessment(r.assessment());
+    if let Ok(report) = r.claim() {
+        v["report"] = json!({
+            "change": report.reported_change,
+            "summary": report.summary,
+            "checks": report.reported_checks,
+        });
+    }
+    if let Ok(changes) = r.observed() {
+        v["files"] = json!(changes.files());
+    }
+    if let Some(fix) = fix {
+        v["fix"] = serde_json::to_value(fix).map_err(|_| inconsistent())?;
+    }
+    Ok(v.to_string())
+}
+
+/// The fix a result keeps, if any. One that doesn't read back is an inconsistent record.
+fn fix_of(result: &str) -> Result<Option<Fix>, AgentsError> {
+    let v: serde_json::Value = serde_json::from_str(result).map_err(|_| inconsistent())?;
+    v.get("fix")
+        .map(|f| serde_json::from_value(f.clone()).map_err(|_| inconsistent()))
+        .transpose()
+}
+
+fn snapshot(s: store::CoderSnapshot, c: &Claim) -> Result<Snapshot, AgentsError> {
+    let snapshot = match s {
+        store::CoderSnapshot::Creating(b) => {
+            let o: Owner = serde_json::from_slice(&b).map_err(|_| inconsistent())?;
+            if o.session() != c.session() {
+                return Err(inconsistent());
+            }
+            Snapshot::Creating(o)
+        }
+        store::CoderSnapshot::Prepared(b) => {
+            let r: Receipt = serde_json::from_slice(&b).map_err(|_| inconsistent())?;
+            if r.session() != c.session() {
+                return Err(inconsistent());
+            }
+            Snapshot::Prepared(r)
+        }
+    };
+    Ok(snapshot)
+}
+
+fn encode(s: &Snapshot, c: &Claim) -> Result<store::CoderSnapshot, AgentsError> {
+    Ok(match s {
+        Snapshot::Creating(o) if o.session() == c.session() => {
+            store::CoderSnapshot::Creating(serde_json::to_vec(o).map_err(|_| inconsistent())?)
+        }
+        Snapshot::Prepared(r) if r.session() == c.session() => {
+            store::CoderSnapshot::Prepared(serde_json::to_vec(r).map_err(|_| inconsistent())?)
+        }
+        _ => return Err(inconsistent()),
+    })
+}
+
+fn kept(k: store::CoderKept) -> Result<Kept, AgentsError> {
+    let claim = expand(k.claim)?;
+    Ok(Kept {
+        snapshot: k.snapshot.map(|s| snapshot(s, &claim)).transpose()?,
+        phase: match k.phase {
+            store::CoderPhase::Open { started } => Phase::Open { started },
+            store::CoderPhase::Finished { uncertain } => Phase::Finished { uncertain },
+            store::CoderPhase::Cleanup => Phase::Cleanup,
+        },
+        commit: k.commit,
+        fix: k
+            .result
+            .as_deref()
+            .map(fix_of)
+            .transpose()?
+            .flatten()
+            .map(Box::new),
+        drafted: k.drafted,
+        source: k
+            .directory
+            .map(|d| {
+                Ok::<_, AgentsError>(Source {
+                    directory: ReviewDirectory::try_from(d).map_err(|_| inconsistent())?,
+                    current: claim.binding.setup.clone(),
+                })
+            })
+            .transpose()?,
+        run: k.run.map(RunId::kept),
+        editor: k.editor.map(|e| Editor {
+            boot: e.boot,
+            pid: e.pid,
+            started: e.started,
+        }),
+        claim,
+    })
+}
+
+impl Writer {
+    fn write<T, F>(&self, job: F) -> Write<'_, T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Store, &Executor, &Changes) -> Result<T, AgentsError> + Send + 'static,
+    {
+        let changes = self.changes.clone();
+        let executor = self.executor.clone();
+        Box::pin(async move {
+            self.store
+                .call(move |s| Ok(job(s, &executor, &changes)))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .ok_or_else(|| StoreError::Failed("Coder unavailable.".into()))
+        })
+    }
+}
+
+impl CoderStore for Writer {
+    fn existing(&self, k: Key) -> Write<'_, Option<Claim>> {
+        self.write(move |s, _, _| s.coder_existing(&key(&k))?.map(expand).transpose())
+    }
+
+    fn claim(&self, k: Key, native: Native) -> Write<'_, Claimed> {
+        self.write(move |s, _, changes| {
+            let at = now();
+            let session = armageddon_core::ids::session_id(at).map_err(store::StoreError::from)?;
+            let claimed = s.claim_coder(&key(&k), &session, native.as_str(), at.into(), |f| {
+                let current = setup(f, &k, &session);
+                let Some(binding) = evidence(f, &k)?.bind(&k, current, at.into()) else {
+                    return Ok(None);
+                };
+                let claim = Claim {
+                    key: k.clone(),
+                    native: native.clone(),
+                    binding,
+                };
+                Ok(Some(store::CoderMade {
+                    binding: serde_json::to_string(&claim.binding).map_err(|_| inconsistent())?,
+                    record: to_core(&claim.record(at.into())).map_err(|_| inconsistent())?,
+                }))
+            })?;
+            Ok(match claimed {
+                store::CoderClaimed::Refused => Claimed::Refused,
+                store::CoderClaimed::Existing(c) => Claimed::Existing(Box::new(expand(c)?)),
+                store::CoderClaimed::New {
+                    claim,
+                    facts,
+                    saved,
+                } => {
+                    changes.session(&saved.asks);
+                    Claimed::New(Box::new(job(expand(claim)?, &facts)?))
+                }
+            })
+        })
+    }
+
+    fn checkpoint(&self, c: Claim, s: Snapshot) -> Write<'_, bool> {
+        self.write(move |st, _, _| {
+            st.coder_checkpoint(&flatten(&c)?, encode(&s, &c)?, now().into())
+        })
+    }
+
+    fn fresh(&self, c: Claim) -> Write<'_, Option<Job>> {
+        self.write(move |s, _, _| {
+            let Some(f) = s.coder_fresh(&flatten(&c)?, now().into())? else {
+                return Ok(None);
+            };
+            job(c, &f).map(Some)
+        })
+    }
+
+    fn begin(&self, c: Claim, run: RunId) -> Write<'_, Option<Reservation>> {
+        self.write(move |s, _, changes| {
+            let most = c.binding.setup.role.per_run_micros;
+            let Some((r, saved)) =
+                s.begin_coder(&flatten(&c)?, run.as_str(), most, now().into())?
+            else {
+                return Ok(None);
+            };
+            changes.session(&saved.asks);
+            Ok(Some(Reservation {
+                id: RunId::kept(r.run),
+                role: Role::Coder,
+                most: r.most,
+                at: r.at.into(),
+                session: r.session,
+            }))
+        })
+    }
+
+    fn cancel(&self, c: Claim) -> Write<'_, ()> {
+        self.write(move |s, _, _| s.cancel_coder(&flatten(&c)?))
+    }
+
+    fn finish(&self, f: Finish) -> Write<'_, ()> {
+        self.write(move |s, _, changes| {
+            let claim = flatten(&f.claim)?;
+            let run = f.run.as_ref().map(|r| r.as_str().to_owned());
+            let ended = s.finish_coder(
+                &claim,
+                run.as_deref(),
+                now().into(),
+                |current, cancelled| {
+                    let (o, fix) = f.decided(current, cancelled);
+                    let kept = match &o {
+                        Outcome::Unverified(review) => Some(result(review, fix.as_ref())),
+                        _ => None,
+                    };
+                    match kept.transpose() {
+                        Ok(kept) => (outcome(&o), kept),
+                        // A result that can't be written is no proof: the fix ends failed.
+                        Err(_) => (store::CoderOutcome::Failed, None),
+                    }
+                },
+            )?;
+            if let Some((_, saved)) = ended {
+                changes.session(&saved.asks);
+            }
+            Ok(())
+        })
+    }
+
+    fn kept(&self, after: Option<HostSessionId>, limit: usize) -> Write<'_, Vec<Kept>> {
+        self.write(move |s, _, _| {
+            s.coder_kept(after.as_ref(), limit)?
+                .into_iter()
+                .map(kept)
+                .collect()
+        })
+    }
+
+    fn interrupt(&self, c: Claim) -> Write<'_, bool> {
+        self.write(move |s, _, changes| {
+            let saved = s.interrupt_coder(&flatten(&c)?, now().into())?;
+            if let Some(saved) = &saved {
+                changes.session(&saved.asks);
+            }
+            Ok(saved.is_some())
+        })
+    }
+
+    fn retire(&self, c: Claim, at: jiff::Timestamp, retain: Duration) -> Write<'_, bool> {
+        self.write(move |s, executor, _| {
+            let (retired, executed) = s.retire_coder(&flatten(&c)?, at, retain)?;
+            executor.carry(executed);
+            Ok(retired)
+        })
+    }
+
+    fn cleaned(&self, c: Claim) -> Write<'_, ()> {
+        self.write(move |s, _, _| s.coder_cleaned(&flatten(&c)?))
+    }
+
+    fn spawned(&self, c: Claim, run: RunId, e: Editor) -> Write<'_, bool> {
+        self.write(move |s, _, _| {
+            s.coder_spawned(
+                &flatten(&c)?,
+                run.as_str(),
+                store::CoderEditor {
+                    boot: e.boot,
+                    pid: e.pid,
+                    started: e.started,
+                },
+            )
+        })
+    }
+
+    fn settle(&self, c: Claim, run: Option<RunId>) -> Write<'_, bool> {
+        self.write(move |s, _, changes| {
+            let settled =
+                s.settle_coder(&flatten(&c)?, run.as_ref().map(RunId::as_str), now().into())?;
+            if let Some(Some(saved)) = &settled {
+                changes.session(&saved.asks);
+            }
+            Ok(settled.is_some())
+        })
+    }
+
+    fn propose_push(&self, c: Claim, d: Draft) -> Write<'_, Proposed> {
+        self.write(move |s, executor, changes| {
+            let draft = store::CoderDraft {
+                payload: d.payload,
+                push: d.push,
+                packet: d.packet,
+                pipeline: d.pipeline,
+                evidence_at: d.evidence_at,
+            };
+            let ready = |result: &str| matches!(fix_of(result), Ok(Some(Fix::Ready(_))));
+            let (proposed, executed) = s.propose_coder_push(&flatten(&c)?, &draft, ready, now())?;
+            if matches!(proposed, store::CoderProposed::Card(_)) {
+                changes.proposals();
+                changes.workstreams();
+            }
+            executor.carry(executed);
+            Ok(match proposed {
+                store::CoderProposed::Card(id) => Proposed::Card(id),
+                store::CoderProposed::Refused(words) => Proposed::Refused(words),
+                store::CoderProposed::Gone => Proposed::Gone,
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

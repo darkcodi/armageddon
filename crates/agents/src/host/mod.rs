@@ -286,6 +286,9 @@ impl Host {
         if setup.first.kind == TurnKind::Review {
             return Err(HostError::Conflict("use the review playbook"));
         }
+        if setup.first.kind == TurnKind::Coder {
+            return Err(HostError::Conflict("use the coder playbook"));
+        }
         if setup.first.kind == TurnKind::Panel {
             return Err(HostError::Conflict("use Ask for this session"));
         }

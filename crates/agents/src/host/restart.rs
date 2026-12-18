@@ -75,7 +75,8 @@ pub(super) async fn run(shared: &Arc<Shared>) -> Result<(), HostError> {
         if shared.panel.owns(&rec.id) != rec.is_panel() {
             return Err(super::StoreError::Failed("Inconsistent Ask session".into()).into());
         }
-        if rec.is_panel() || rec.setup.first.kind == super::TurnKind::Review {
+        // The Coder host's own recover() closes a fix a restart cut.
+        if rec.is_panel() || rec.setup.first.kind == super::TurnKind::Review || rec.is_coder() {
             continue;
         }
 

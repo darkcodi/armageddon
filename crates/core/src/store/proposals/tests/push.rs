@@ -361,11 +361,10 @@ fn a_push_needs_a_valid_commit_and_the_clean_coder_project_it_was_made_under() {
 fn a_push_is_a_finished_unverified_coder_jobs() {
     let (mut s, coder) = ready();
     let why = "a push is a finished coder job's";
+    let words = "Only a finished local fix can be pushed.";
     let stranger = "ses_01JFN00000000000000000000C";
-    let e = s
-        .propose_push(&draft_with(&coder, stranger, payload()), t("11:10"))
-        .unwrap_err();
-    assert!(e.to_string().contains(why), "{e}");
+    let e = s.propose_push(&draft_with(&coder, stranger, payload()), t("11:10"));
+    assert_eq!(refused(e).message, words);
     // A job that ended otherwise has nothing to push.
     let c = s.connection();
     super::coder_jobs::intake(c, 3, coder.as_str(), WS);
@@ -379,13 +378,21 @@ fn a_push_is_a_finished_unverified_coder_jobs() {
          VALUES (3, '{stranger}', 'native-c', '{{}}', 0, 'finished', 'failed', 1);"
     ))
     .unwrap();
-    let e = s
-        .propose_push(&draft_with(&coder, stranger, payload()), t("11:10"))
-        .unwrap_err();
-    assert!(e.to_string().contains(why), "{e}");
+    let e = s.propose_push(&draft_with(&coder, stranger, payload()), t("11:10"));
+    assert_eq!(refused(e).message, words);
     assert_eq!(count(&s, "pushes"), 0);
     propose(&mut s, &coder);
     assert_eq!(count(&s, "pushes"), 1);
+    // The trigger holds for a writer that skips propose_push's words.
+    let e = s
+        .connection()
+        .execute_batch(&format!(
+            "INSERT INTO pushes SELECT proposal_id,bridge_id,coder_id,'{stranger}',project,
+               change,pipeline,base,new,branch,remote,evidence_at,created_at,stale_at,stale_why
+             FROM pushes"
+        ))
+        .unwrap_err();
+    assert!(e.to_string().contains(why), "{e}");
 }
 
 #[test]

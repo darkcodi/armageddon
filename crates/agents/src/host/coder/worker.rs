@@ -6,7 +6,7 @@ use crate::{
     git::coder as git,
     governor::{Ticket, day},
     mcp::RunRef,
-    playbook::coder::{self, driver, plan, result},
+    playbook::coder::{driver, plan, result},
 };
 use tokio::{sync::oneshot, time::timeout};
 
@@ -38,43 +38,13 @@ impl Claim {
     }
 }
 
-impl Read {
-    fn read(&self) -> coder::Read<'_> {
-        coder::Read {
-            bridge: &self.bridge,
-            registration: &self.registration,
-            submitted_at: self.submitted_at,
-            received_at: self.received_at,
-            call: &self.call,
-            outcome: &self.outcome,
-        }
-    }
-}
-
 impl Job {
     fn selected(&self, shared: &Shared) -> Option<plan::Prepared> {
-        let e = &self.evidence;
         let b = &self.claim.binding;
-        let candidate = coder::select(
-            coder::Watch {
-                bridge: &self.claim.key.bridge,
-                registration: &e.registration,
-                enabled: e.enabled,
-                system: &e.system,
-                account: Some(&e.account),
-                project: &e.project,
-                scope: &e.scope,
-                watched_since: e.watched_since,
-            },
-            coder::Trigger {
-                registration: &e.trigger_registration,
-                row: &e.trigger,
-            },
-            e.change.read(),
-            e.pipeline.read(),
-            shared.wall.now().into(),
-        )
-        .ok()?;
+        let candidate = self
+            .evidence
+            .candidate(&self.claim.key.bridge, shared.wall.now().into())
+            .ok()?;
         let prepared = plan::prepare(
             candidate,
             plan::Approved {

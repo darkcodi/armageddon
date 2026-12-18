@@ -511,6 +511,10 @@ impl Task {
                 cmd.reply(Err(HostError::Conflict("this review cannot be resumed")));
                 continue;
             }
+            if rec.is_coder() {
+                cmd.reply(Err(HostError::Conflict("this fix cannot be resumed")));
+                continue;
+            }
             if rec.is_panel() || self.shared.panel.owns(&rec.id) {
                 match cmd {
                     Cmd::Stop(reply) => {

@@ -651,6 +651,12 @@ impl Running {
         &self.executor
     }
 
+    /// The local Coder's host while it runs. Its intake (M8d) offers it a recorded failure;
+    /// private tests offer one directly.
+    pub fn coder(&self) -> Option<&armageddon_agents::host::coder::CoderHost> {
+        self.parts.agents.as_ref()?.commands.coder.as_ref()
+    }
+
     /// A command bridge's process id while it runs: a diagnostic, off the wire.
     pub fn bridge_pid(&self, id: &armageddon_proto::BridgeId) -> Option<u32> {
         self.registry.bridge_pid(id)

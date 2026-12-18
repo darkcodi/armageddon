@@ -7,6 +7,7 @@
 //! while the session needs you. The store's thread runs one job at a time, so nothing comes
 //! between the check and the write.
 
+mod coder;
 mod incident;
 mod review;
 
@@ -69,6 +70,19 @@ impl From<CoreError> for Refused {
     fn from(e: CoreError) -> Self {
         Self::Core(AgentsError::Store(e))
     }
+}
+
+/// The Coder host's writer over this store.
+pub(super) fn coder_writer(
+    store: StoreHandle,
+    changes: Arc<crate::changes::Changes>,
+    executor: Arc<crate::executor::Executor>,
+) -> Arc<dyn armageddon_agents::host::coder::CoderStore> {
+    Arc::new(coder::Writer {
+        store,
+        changes,
+        executor,
+    })
 }
 
 impl CoreStore {
@@ -140,12 +154,15 @@ impl CoreStore {
     }
 }
 
-/// Automatic review records are created by claim_review only. A marker in
-/// host JSON alone cannot turn an ordinary session into a private job.
+/// Automatic review and Coder records are created by claim_review and claim_coder only. A
+/// marker in host JSON alone cannot turn an ordinary session into a private job.
 fn ordinary(record: &SessionRecord) -> Result<(), StoreError> {
     record.check_incident_marker(false)?;
     if record.setup.first.kind == armageddon_agents::host::TurnKind::Review {
         return Err(StoreError::Conflict("Reserved review session.".into()));
+    }
+    if record.is_coder() {
+        return Err(StoreError::Conflict("Reserved coder session.".into()));
     }
     Ok(())
 }
@@ -324,7 +341,11 @@ impl HostStore for CoreStore {
             }
             let record = from_core(stored).map_err(Refused::Host)?;
             assistant::check_marker(&record, s.assistant()?.session.as_ref() == Some(&id))?;
-            if record.setup.role == Role::Reviewer
+            if s.coder_session(&id)? {
+                if !record.is_coder() || record.setup.role != Role::Coder {
+                    return Err(conflict("Missing coder marker.".into()));
+                }
+            } else if record.setup.role == Role::Reviewer
                 && s.session_brief(&id)?
                     .is_some_and(|brief| brief.automatic_review)
             {

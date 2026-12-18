@@ -110,6 +110,8 @@ pub enum TurnKind {
     Review,
     /// A deterministic incident check, never an ordinary session turn.
     Incident,
+    /// A dedicated local fix of a failed pipeline, never an ordinary session turn.
+    Coder,
     /// The first turn a playbook wrote.
     First,
     /// Your message.
@@ -356,6 +358,11 @@ pub struct SessionRecord {
 impl SessionRecord {
     pub fn is_panel(&self) -> bool {
         self.setup.first.kind == TurnKind::Panel
+    }
+
+    /// The private marker only: the Coder store alone writes it, with its job.
+    pub fn is_coder(&self) -> bool {
+        self.setup.first.kind == TurnKind::Coder
     }
 
     /// The private marker only. The writer determines ownership separately.

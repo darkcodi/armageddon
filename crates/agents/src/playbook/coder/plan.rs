@@ -44,7 +44,7 @@ pub enum Error {
 
 /// Path-free facts supplied by the writer. The selection changes on reconnect,
 /// even when the same repository is selected again. No directory or remote.
-#[derive(Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Setup {
     pub opted_in: bool,
     pub bridge: BridgeId,
@@ -68,7 +68,7 @@ pub struct Approved<'a> {
 
 /// Private host facts. A future explicit Ask origin needs its own verification
 /// before sharing the branch derivation and report parser.
-#[derive(Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Binding {
     pub candidate: Candidate,
     pub setup: Setup,

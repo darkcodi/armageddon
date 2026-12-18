@@ -1,0 +1,914 @@
+//! The Coder's jobs (V47): one observed failure, its claim, each phase a crash can leave, and
+//! the checkout's retirement. The binding is opaque JSON here: the daemon's tests check the
+//! agents' own.
+use super::*;
+use crate::store::agents::{LedgerCharge, LedgerReservation, MayPropose, SessionRecord};
+use crate::store::events::last_change;
+use crate::store::{
+    CoderClaim, CoderClaimed, CoderDraft, CoderEditor, CoderKey, CoderMade, CoderObserved,
+    CoderOutcome, CoderPhase, CoderProposed, CoderSnapshot, NewRequest, PushDraft, ResultCheck,
+};
+use armageddon_proto::local_api::agents::coder::{
+    ApplyCoderProject, CoderProjectChange, GetCoderProjects,
+};
+use armageddon_proto::local_api::agents::settings::PutAgentSettings;
+use armageddon_proto::local_api::agents::{Failure, Held, SessionState};
+use armageddon_proto::local_api::proposals::AgentRole;
+use armageddon_proto::local_api::proposals::StateName;
+use armageddon_proto::local_api::workstreams::Line;
+use armageddon_proto::local_api::{CoderMappingId, SessionId, WorkstreamId};
+use armageddon_proto::{RequestOutcome, Timestamp};
+use std::time::Duration;
+
+const PROJECT: &str = "gitlab:project:pay/api";
+const CHANGE: &str = "gitlab:mr:pay/api!120";
+const PIPELINE: &str = "gitlab:pipeline:pay/api#5531";
+const ACCOUNT: &str = "user-42";
+const WS: &str = "ws_01JFN00000000000000000000A";
+const SESSION: &str = "ses_01JFN00000000000000000000A";
+const CLAUDE: &str = "0b9c1c66-8f3a-4a52-9d1e-2b7f0f6d1a01";
+const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+fn declaration() -> Value {
+    let mut h = json!(hello_with(
+        "gitlab",
+        world_kinds("gitlab"),
+        &[("project:pay/api", "pay/api")]
+    ));
+    h["scopes"][0]["kind"] = json!("project");
+    h["account"] = json!({"id":ACCOUNT,"name":"Me"});
+    h["event_kinds"] = json!(["pipeline.failed", "change.updated"]);
+    h["request_kinds"] = json!([{"kind":"object"},{"kind":"change.diff"}]);
+    h
+}
+
+fn enable(s: &mut Store) -> CoderMappingId {
+    let h: Hello = serde_json::from_value(declaration()).unwrap();
+    s.set_hello(&bridge("gitlab"), &h, t("11:00")).unwrap();
+    let view = s
+        .coder_projects(&GetCoderProjects {
+            bridge: bridge("gitlab"),
+        })
+        .unwrap();
+    let op = ApplyCoderProject {
+        bridge: bridge("gitlab"),
+        revision: view.revision,
+        change: CoderProjectChange::EnableLocalFixes {
+            project: PROJECT.parse().unwrap(),
+            account: ACCOUNT.parse().unwrap(),
+            directory: "/private/local/api.git".to_owned().try_into().unwrap(),
+        },
+    };
+    s.apply_coder_project(&op, Some([7; 32]), t("11:00"))
+        .unwrap()
+        .projects[0]
+        .id
+        .clone()
+}
+
+fn disable(s: &mut Store, at: &str) {
+    let view = s
+        .coder_projects(&GetCoderProjects {
+            bridge: bridge("gitlab"),
+        })
+        .unwrap();
+    let p = &view.projects[0];
+    let op = ApplyCoderProject {
+        bridge: bridge("gitlab"),
+        revision: view.revision.clone(),
+        change: CoderProjectChange::DisableLocalFixes {
+            project: p.project.clone(),
+            id: p.id.clone(),
+        },
+    };
+    s.apply_coder_project(&op, None, t(at)).unwrap();
+}
+
+fn coder_on(s: &mut Store) {
+    let mut settings = s.agent_settings().unwrap();
+    for r in &mut settings.roles {
+        if r.role == AgentRole::Coder {
+            r.at_once = 1;
+        }
+    }
+    s.put_agent_settings(&PutAgentSettings { settings })
+        .unwrap();
+}
+
+fn model(s: &Store) -> armageddon_proto::local_api::ids::ModelName {
+    s.agent_settings()
+        .unwrap()
+        .roles
+        .into_iter()
+        .find(|r| r.role == AgentRole::Coder)
+        .unwrap()
+        .model
+}
+
+fn read(s: &mut Store, at: &str, subject: &str) -> armageddon_proto::RequestId {
+    let q = NewRequest {
+        id: crate::ids::request_id(t(at)).unwrap(),
+        bridge: bridge("gitlab"),
+        kind: "object".parse().unwrap(),
+        params: serde_json::from_value(json!({"ref":subject})).unwrap(),
+        deadline: t("11:30").into(),
+    };
+    s.new_request(&q, t(at)).unwrap();
+    s.request_sent(&q.id, t(at)).unwrap();
+    let outcome: RequestOutcome = serde_json::from_value(json!({"request_id":q.id,
+        "status":"completed","at":Timestamp::from(t(at)),
+        "result":{"ref":subject,"fields":{"head_sha":HEAD}}}))
+    .unwrap();
+    s.record_outcome(&q.bridge, &outcome, &ResultCheck::Valid, t(at))
+        .unwrap();
+    q.id
+}
+
+struct World {
+    s: Store,
+    coder: CoderMappingId,
+    key: CoderKey,
+}
+
+/// A failed pipeline on a coder project, its two reads made, the Coder on.
+fn world() -> World {
+    let mut s = super::world();
+    let coder = enable(&mut s);
+    coder_on(&mut s);
+    s.connection()
+        .execute(
+            "INSERT INTO workstreams (id, title, state, created_at, updated_at)
+             VALUES (?1, 'Fix !120', 'doing', 0, 0)",
+            [WS],
+        )
+        .unwrap();
+    let event = json!({"kind":"pipeline.failed","id":PIPELINE,"subject":PIPELINE,
+        "scope":"project:pay/api","occurred_at":Timestamp::from(t("11:01")),"refs":[CHANGE],
+        "fields":{"status":"failed","ref":"fix/rounding","sha":HEAD,
+            "failed_jobs":["test_proration"]}});
+    super::results::push(&mut s, "gitlab", vec![event], t("11:01"));
+    let generation = u64::try_from(last_change(s.connection()).unwrap()).unwrap();
+    let change_read = read(&mut s, "11:02", CHANGE);
+    let pipeline_read = read(&mut s, "11:03", PIPELINE);
+    let registration: [u8; 16] = s
+        .connection()
+        .query_row("SELECT registration FROM coder_projects", [], |r| r.get(0))
+        .unwrap();
+    s.coder_observed(&CoderObserved {
+        generation,
+        bridge: bridge("gitlab"),
+        registration,
+        coder: coder.clone(),
+        workstream: WS.parse().unwrap(),
+        change: CHANGE.parse().unwrap(),
+        pipeline: PIPELINE.parse().unwrap(),
+        head: HEAD.parse().unwrap(),
+        failed: "test_proration".into(),
+        observed_at: t("11:04").into(),
+        change_read,
+        pipeline_read,
+    })
+    .unwrap();
+    World {
+        s,
+        coder,
+        key: CoderKey {
+            bridge: bridge("gitlab"),
+            registration,
+            pipeline: PIPELINE.parse().unwrap(),
+            change: CHANGE.parse().unwrap(),
+            generation,
+        },
+    }
+}
+
+fn binding(session: &str) -> String {
+    json!({"candidate":{"bridge":"gitlab","pipeline":PIPELINE,"change":CHANGE},
+        "setup":{"session":session,"workstream":WS}})
+    .to_string()
+}
+
+fn record(s: &Store, at: jiff::Timestamp) -> SessionRecord {
+    SessionRecord {
+        id: SESSION.parse().unwrap(),
+        role: AgentRole::Coder,
+        workstream: Some(WS.parse().unwrap()),
+        thread: None,
+        proposes: MayPropose::Any,
+        cwd: "coder".into(),
+        claude: CLAUDE.into(),
+        model: model(s),
+        state: SessionState::Queued {
+            why: Held::AtOnce,
+            since: at.into(),
+        },
+        started_at: at.into(),
+        ended_at: None,
+        ran_ms: 0,
+        running_since: None,
+        cost_micros: None,
+        host: "{}".into(),
+    }
+}
+
+fn claim_at(w: &mut World, key: &CoderKey, at: &str) -> CoderClaimed {
+    let r = record(&w.s, t(at));
+    w.s.claim_coder(key, &SESSION.parse().unwrap(), CLAUDE, t(at).into(), |f| {
+        assert_eq!(f.workstream.as_str(), WS);
+        assert_eq!(f.consent.id, w.coder);
+        assert_eq!(f.trigger.event.subject.as_str(), PIPELINE);
+        assert_eq!(f.change.call.params["ref"], CHANGE);
+        assert_eq!(f.pipeline.call.params["ref"], PIPELINE);
+        Ok(Some(CoderMade {
+            binding: binding(SESSION),
+            record: r,
+        }))
+    })
+    .unwrap()
+}
+
+fn claimed(w: &mut World) -> CoderClaim {
+    let key = w.key.clone();
+    let CoderClaimed::New { claim, .. } = claim_at(w, &key, "11:05") else {
+        panic!("a new claim")
+    };
+    claim
+}
+
+fn state(s: &Store) -> SessionState {
+    s.session_brief(&SESSION.parse().unwrap())
+        .unwrap()
+        .unwrap()
+        .state
+}
+
+fn column(s: &Store, sql: &str) -> Option<String> {
+    s.connection().query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+/// Claimed, creating and prepared, as the worker leaves them.
+fn prepared(w: &mut World) -> CoderClaim {
+    let c = claimed(w);
+    let at = t("11:06").into();
+    assert!(
+        w.s.coder_checkpoint(&c, CoderSnapshot::Creating(b"owner".to_vec()), at)
+            .unwrap()
+    );
+    assert!(
+        w.s.coder_checkpoint(&c, CoderSnapshot::Prepared(b"receipt".to_vec()), at)
+            .unwrap()
+    );
+    c
+}
+
+fn reserve(s: &mut Store, run: &str, most: Option<u64>) {
+    s.ledger_reserve(&LedgerReservation {
+        run: run.into(),
+        role: AgentRole::Coder,
+        most,
+        at: t("11:07").into(),
+        session: Some(CLAUDE.into()),
+    })
+    .unwrap();
+}
+
+fn started(w: &mut World) -> CoderClaim {
+    let c = prepared(w);
+    reserve(&mut w.s, "run-1", None);
+    let (r, _) =
+        w.s.begin_coder(&c, "run-1", None, t("11:07").into())
+            .unwrap()
+            .unwrap();
+    assert_eq!((r.run.as_str(), r.role), ("run-1", AgentRole::Coder));
+    c
+}
+
+fn charge(s: &mut Store) {
+    s.ledger_charge(
+        "run-1",
+        &LedgerCharge {
+            usd: 10_000,
+            at: t("11:09").into(),
+            failed: false,
+            session_total: None,
+            estimated: false,
+        },
+    )
+    .unwrap();
+}
+
+fn finish(w: &mut World, c: &CoderClaim, outcome: CoderOutcome) {
+    let result = (outcome == CoderOutcome::Unverified).then(|| r#"{"assessment":"edits"}"#.into());
+    let run = (column(&w.s, "SELECT run FROM coder_jobs")).clone();
+    w.s.finish_coder(c, run.as_deref(), t("11:10").into(), |_, _| {
+        (outcome, result)
+    })
+    .unwrap()
+    .unwrap();
+}
+
+fn phase(w: &World) -> CoderPhase {
+    let kept = w.s.coder_kept(None, 8).unwrap();
+    assert_eq!(kept.len(), 1);
+    kept[0].phase
+}
+
+#[test]
+fn a_failure_is_claimed_once_and_its_first_owner_answers_every_later_claim() {
+    let mut w = world();
+    assert!(w.s.coder_existing(&w.key).unwrap().is_none());
+    let c = claimed(&mut w);
+    assert_eq!(c.binding, binding(SESSION));
+    assert!(w.s.coder_session(&SESSION.parse().unwrap()).unwrap());
+    let key = w.key.clone();
+    let again = claim_at(&mut w, &key, "11:06");
+    assert!(matches!(again, CoderClaimed::Existing(ref o) if *o == c));
+    assert_eq!(w.s.coder_existing(&w.key).unwrap(), Some(c.clone()));
+    // Another key of the same failure is refused, never its owner.
+    let mut other = w.key.clone();
+    other.change = "gitlab:mr:pay/api!121".parse().unwrap();
+    assert!(matches!(
+        claim_at(&mut w, &other, "11:06"),
+        CoderClaimed::Refused
+    ));
+    assert!(w.s.coder_existing(&other).unwrap().is_none());
+    assert_eq!(
+        state(&w.s),
+        SessionState::Queued {
+            why: Held::AtOnce,
+            since: t("11:05").into()
+        }
+    );
+    assert_eq!(count(&w.s, "coder_jobs"), 1);
+}
+
+#[test]
+fn a_claim_is_refused_once_the_failure_may_no_longer_be_fixed() {
+    type Case = (&'static str, fn(&mut Store));
+    let cases: &[Case] = &[
+        ("disabled", |s| disable(s, "11:04")),
+        ("coder off", |s| {
+            let mut settings = s.agent_settings().unwrap();
+            for r in &mut settings.roles {
+                r.at_once = 0;
+            }
+            s.put_agent_settings(&PutAgentSettings { settings })
+                .unwrap();
+        }),
+        ("workstream done", |s| {
+            s.connection()
+                .execute("UPDATE workstreams SET state='done'", [])
+                .unwrap();
+        }),
+        ("selects nothing", |_| {}),
+    ];
+    for (name, case) in cases {
+        let mut w = world();
+        case(&mut w.s);
+        let r = record(&w.s, t("11:05"));
+        let key = w.key.clone();
+        let made =
+            w.s.claim_coder(
+                &key,
+                &SESSION.parse().unwrap(),
+                CLAUDE,
+                t("11:05").into(),
+                |_| {
+                    Ok((*name != "selects nothing").then(|| CoderMade {
+                        binding: binding(SESSION),
+                        record: r,
+                    }))
+                },
+            )
+            .unwrap();
+        assert!(matches!(made, CoderClaimed::Refused), "{name}");
+        assert_eq!(count(&w.s, "coder_jobs"), 0, "{name}");
+        assert_eq!(count(&w.s, "agent_sessions"), 0, "{name}");
+    }
+    // The disabled consent became the failure's stale cause.
+    let mut w = world();
+    disable(&mut w.s, "11:04");
+    let key = w.key.clone();
+    assert!(matches!(
+        claim_at(&mut w, &key, "11:05"),
+        CoderClaimed::Refused
+    ));
+    assert_eq!(
+        column(&w.s, "SELECT stale_why FROM coder_intake").as_deref(),
+        Some("disabled")
+    );
+    assert_eq!(count(&w.s, "coder_invalidations"), 0);
+}
+
+#[test]
+fn a_claim_keeps_only_a_record_and_binding_of_this_session_and_failure() {
+    type Change = (&'static str, fn(&mut SessionRecord, &mut String));
+    let changes: &[Change] = &[
+        ("role", |r, _| r.role = AgentRole::Reviewer),
+        ("cwd", |r, _| r.cwd = "/data/checkout".into()),
+        ("thread", |r, _| r.thread = Some("t".into())),
+        ("workstream", |r, _| r.workstream = None),
+        ("claude", |r, _| r.claude = "another".into()),
+        ("running", |r, _| r.running_since = Some(r.started_at)),
+        ("binding session", |_, b| {
+            *b = binding("ses_01JFN00000000000000000000B")
+        }),
+        ("binding change", |_, b| {
+            *b = b.replace(CHANGE, "gitlab:mr:pay/api!121")
+        }),
+    ];
+    for (name, change) in changes {
+        let mut w = world();
+        let mut r = record(&w.s, t("11:05"));
+        let mut b = binding(SESSION);
+        change(&mut r, &mut b);
+        let key = w.key.clone();
+        let made = w.s.claim_coder(
+            &key,
+            &SESSION.parse().unwrap(),
+            CLAUDE,
+            t("11:05").into(),
+            |_| {
+                Ok(Some(CoderMade {
+                    binding: b,
+                    record: r,
+                }))
+            },
+        );
+        assert!(made.is_err(), "{name}");
+        assert_eq!(count(&w.s, "coder_jobs"), 0, "{name}");
+    }
+}
+
+#[test]
+fn each_phase_moves_forward_only_for_the_whole_claim() {
+    let mut w = world();
+    let c = claimed(&mut w);
+    let at: Timestamp = t("11:06").into();
+    // Prepared before creating, or a different claim, writes nothing.
+    assert!(
+        !w.s.coder_checkpoint(&c, CoderSnapshot::Prepared(b"r".to_vec()), at)
+            .unwrap()
+    );
+    let mut other = c.clone();
+    other.binding = binding(SESSION).replace("ws_", "ws_x");
+    assert!(
+        w.s.coder_checkpoint(&other, CoderSnapshot::Creating(b"o".to_vec()), at)
+            .is_err()
+    );
+    assert!(w.s.coder_fresh(&c, at).unwrap().is_none());
+    assert!(
+        w.s.coder_checkpoint(&c, CoderSnapshot::Creating(b"owner".to_vec()), at)
+            .unwrap()
+    );
+    assert!(
+        !w.s.coder_checkpoint(&c, CoderSnapshot::Creating(b"o2".to_vec()), at)
+            .unwrap()
+    );
+    assert!(
+        w.s.coder_checkpoint(&c, CoderSnapshot::Prepared(b"receipt".to_vec()), at)
+            .unwrap()
+    );
+    let f = w.s.coder_fresh(&c, at).unwrap().unwrap();
+    assert_eq!(f.consent.id, w.coder);
+    // Begin needs the session's own open Coder reservation at its budget.
+    for (run, most, session) in [
+        ("other", None, CLAUDE),
+        ("run-2", Some(5), CLAUDE),
+        ("run-3", None, "someone-else"),
+    ] {
+        w.s.ledger_reserve(&LedgerReservation {
+            run: run.into(),
+            role: AgentRole::Coder,
+            most,
+            at: t("11:07").into(),
+            session: Some(session.into()),
+        })
+        .unwrap();
+        let tried = if run == "other" { "missing" } else { run };
+        assert!(
+            w.s.begin_coder(&c, tried, None, at).unwrap().is_none(),
+            "{run}"
+        );
+    }
+    reserve(&mut w.s, "run-1", None);
+    assert!(w.s.begin_coder(&c, "run-1", None, at).unwrap().is_some());
+    assert!(w.s.begin_coder(&c, "run-1", None, at).unwrap().is_none());
+    assert_eq!(state(&w.s), SessionState::Working { doing: None });
+    assert_eq!(phase(&w), CoderPhase::Open { started: true });
+    // The editor is written once, and only for this run.
+    let e = CoderEditor {
+        boot: [3; 16],
+        pid: 4242,
+        started: 99,
+    };
+    assert!(!w.s.coder_spawned(&c, "run-2", e).unwrap());
+    assert!(w.s.coder_spawned(&c, "run-1", e).unwrap());
+    assert!(!w.s.coder_spawned(&c, "run-1", e).unwrap());
+    assert_eq!(w.s.coder_kept(None, 1).unwrap()[0].editor, Some(e));
+}
+
+#[test]
+fn an_unverified_fix_needs_its_run_charged_and_keeps_its_result() {
+    let mut w = world();
+    let c = started(&mut w);
+    let r = Some(r#"{"assessment":"edits"}"#.to_owned());
+    let early = w.s.finish_coder(
+        &c,
+        Some("run-1"),
+        t("11:10").into(),
+        |current, cancelled| {
+            assert!(current && !cancelled);
+            (CoderOutcome::Unverified, r.clone())
+        },
+    );
+    assert!(early.is_err());
+    assert!(
+        w.s.finish_coder(&c, None, t("11:10").into(), |_, _| panic!(
+            "decided without its run"
+        ))
+        .is_err()
+    );
+    charge(&mut w.s);
+    finish(&mut w, &c, CoderOutcome::Unverified);
+    assert_eq!(
+        column(&w.s, "SELECT result FROM coder_jobs").as_deref(),
+        Some(r#"{"assessment":"edits"}"#)
+    );
+    assert_eq!(state(&w.s), SessionState::Done { summary: None });
+    assert_eq!(phase(&w), CoderPhase::Finished { uncertain: false });
+    // A second finish finds it ended.
+    let again =
+        w.s.finish_coder(&c, Some("run-1"), t("11:11").into(), |_, _| {
+            (CoderOutcome::Failed, None)
+        });
+    assert!(again.unwrap().is_none());
+}
+
+#[test]
+fn each_end_is_the_sessions_end_in_words_the_person_reads() {
+    for (outcome, end) in [
+        (
+            CoderOutcome::SandboxUnavailable,
+            SessionState::Failed {
+                why: Failure::Error {
+                    text: "The Coder needs Claude Code's sandbox: bubblewrap and socat on Linux."
+                        .into(),
+                },
+                retry: false,
+            },
+        ),
+        (CoderOutcome::Stopped, SessionState::Stopped),
+        (
+            CoderOutcome::UncertainExit,
+            SessionState::Failed {
+                why: Failure::Interrupted,
+                retry: false,
+            },
+        ),
+    ] {
+        let mut w = world();
+        let c = started(&mut w);
+        finish(&mut w, &c, outcome);
+        assert_eq!(state(&w.s), end, "{outcome:?}");
+        assert_eq!(
+            phase(&w),
+            CoderPhase::Finished {
+                uncertain: outcome.uncertain()
+            }
+        );
+    }
+}
+
+#[test]
+fn a_cancel_or_a_stale_failure_is_what_finish_decides_from() {
+    let mut w = world();
+    let c = prepared(&mut w);
+    w.s.cancel_coder(&c).unwrap();
+    w.s.cancel_coder(&c).unwrap();
+    assert!(w.s.coder_fresh(&c, t("11:07").into()).unwrap().is_none());
+    reserve(&mut w.s, "run-1", None);
+    assert!(
+        w.s.begin_coder(&c, "run-1", None, t("11:07").into())
+            .unwrap()
+            .is_none()
+    );
+    w.s.finish_coder(&c, None, t("11:08").into(), |current, cancelled| {
+        assert!(current && cancelled);
+        (CoderOutcome::Stopped, None)
+    })
+    .unwrap()
+    .unwrap();
+
+    let mut w = world();
+    let c = started(&mut w);
+    disable(&mut w.s, "11:08");
+    assert!(w.s.coder_fresh(&c, t("11:09").into()).unwrap().is_none());
+    w.s.finish_coder(
+        &c,
+        Some("run-1"),
+        t("11:10").into(),
+        |current, cancelled| {
+            assert!(!current && !cancelled);
+            (CoderOutcome::Stale, None)
+        },
+    )
+    .unwrap()
+    .unwrap();
+    // A cancel after the end changes nothing.
+    w.s.cancel_coder(&c).unwrap();
+    assert_eq!(
+        column(&w.s, "SELECT cast(cancelled AS TEXT) FROM coder_jobs").as_deref(),
+        Some("0")
+    );
+}
+
+#[test]
+fn a_restart_finds_each_phase_a_crash_can_leave() {
+    // Claimed, creating and prepared never began: interrupted.
+    for step in 0..3 {
+        let mut w = world();
+        let c = claimed(&mut w);
+        let at: Timestamp = t("11:06").into();
+        if step > 0 {
+            w.s.coder_checkpoint(&c, CoderSnapshot::Creating(b"owner".to_vec()), at)
+                .unwrap();
+        }
+        if step > 1 {
+            w.s.coder_checkpoint(&c, CoderSnapshot::Prepared(b"receipt".to_vec()), at)
+                .unwrap();
+        }
+        let kept = w.s.coder_kept(None, 8).unwrap();
+        assert_eq!(kept[0].phase, CoderPhase::Open { started: false }, "{step}");
+        assert_eq!(
+            kept[0].snapshot,
+            match step {
+                0 => None,
+                1 => Some(CoderSnapshot::Creating(b"owner".to_vec())),
+                _ => Some(CoderSnapshot::Prepared(b"receipt".to_vec())),
+            }
+        );
+        assert!(w.s.settle_coder(&c, None, at).unwrap().is_none(), "{step}");
+        assert!(w.s.interrupt_coder(&c, at).unwrap().is_some(), "{step}");
+        assert!(w.s.interrupt_coder(&c, at).unwrap().is_none(), "{step}");
+        assert_eq!(
+            column(&w.s, "SELECT outcome FROM coder_jobs").as_deref(),
+            Some("interrupted")
+        );
+        assert_eq!(phase(&w), CoderPhase::Finished { uncertain: false });
+    }
+    // Started: never interrupted, settled once its editor is proven gone.
+    let mut w = world();
+    let c = started(&mut w);
+    let at: Timestamp = t("11:08").into();
+    assert!(w.s.interrupt_coder(&c, at).unwrap().is_none());
+    assert!(w.s.settle_coder(&c, Some("run-2"), at).unwrap().is_none());
+    assert!(matches!(
+        w.s.settle_coder(&c, Some("run-1"), at).unwrap(),
+        Some(Some(_))
+    ));
+    assert_eq!(
+        column(&w.s, "SELECT outcome FROM coder_jobs").as_deref(),
+        Some("interrupted")
+    );
+    assert!(w.s.settle_coder(&c, Some("run-1"), at).unwrap().is_none());
+    // Finished uncertain: settled, its outcome kept, then certain.
+    let mut w = world();
+    let c = started(&mut w);
+    finish(&mut w, &c, CoderOutcome::UncertainExit);
+    assert_eq!(phase(&w), CoderPhase::Finished { uncertain: true });
+    assert!(!w.s.retire_coder(&c, t("23:59"), Duration::ZERO).unwrap().0);
+    assert!(matches!(
+        w.s.settle_coder(&c, Some("run-1"), at).unwrap(),
+        Some(None)
+    ));
+    assert_eq!(phase(&w), CoderPhase::Finished { uncertain: false });
+    assert_eq!(
+        column(&w.s, "SELECT outcome FROM coder_jobs").as_deref(),
+        Some("uncertain_exit")
+    );
+    assert!(w.s.settle_coder(&c, Some("run-1"), at).unwrap().is_none());
+}
+
+#[test]
+fn a_restart_leaves_a_coders_run_and_session_to_the_coder() {
+    let mut w = world();
+    started(&mut w);
+    assert_eq!(w.s.interrupt_runs().unwrap().runs, 0);
+    assert!(w.s.open_agent_sessions().unwrap().is_empty());
+    assert!(w.s.run_of(&format!("{SESSION}/run-1")).unwrap().is_none());
+}
+
+#[test]
+fn kept_pages_by_session_and_drops_what_was_cleaned() {
+    let mut w = world();
+    let c = started(&mut w);
+    assert_eq!(w.s.coder_kept(Some(&c.session), 8).unwrap(), vec![]);
+    assert_eq!(w.s.coder_kept(None, 0).unwrap(), vec![]);
+    let kept = &w.s.coder_kept(None, 8).unwrap()[0];
+    assert_eq!(
+        (&kept.claim, kept.run.as_deref(), kept.commit),
+        (&c, Some("run-1"), false)
+    );
+    finish(&mut w, &c, CoderOutcome::Failed);
+    assert!(w.s.coder_cleaned(&c).is_err());
+    assert!(w.s.retire_coder(&c, t("11:11"), Duration::ZERO).unwrap().0);
+    assert_eq!(phase(&w), CoderPhase::Cleanup);
+    w.s.coder_cleaned(&c).unwrap();
+    w.s.coder_cleaned(&c).unwrap();
+    assert!(w.s.coder_kept(None, 8).unwrap().is_empty());
+    assert!(w.s.retire_coder(&c, t("11:12"), Duration::ZERO).unwrap().0);
+}
+
+/// The push of the job's fix, for `project`: the coder project's own, or another.
+fn parts(project: &str) -> CoderDraft {
+    CoderDraft {
+        payload: serde_json::from_value(json!({
+            "remote": "ssh://git@gitlab.example/pay/api.git", "branch": "fix/rounding",
+            "new": "b".repeat(40), "project": project, "change": CHANGE, "base": HEAD,
+            "author": {"name": "Ana", "email": "ana@example.dev"},
+            "committer": {"name": "Ana", "email": "ana@example.dev"},
+            "message": "Fix test_proration for !120\n"}))
+        .unwrap(),
+        push: serde_json::from_value(json!({"files": [{"path": "src/proration.rs",
+            "status": "modified", "old_mode": "regular", "new_mode": "regular",
+            "hunks": [{"lines": [{"old": 42, "text": "a"}, {"new": 42, "text": "b"}]}]}]}))
+        .unwrap(),
+        packet: serde_json::from_value(json!({"why_now": "The fix for !120's failed pipeline.",
+            "provenance": {"by": "agent", "role": "coder", "session": SESSION},
+            "prepared_at": "2026-12-15T11:10:00Z"}))
+        .unwrap(),
+        pipeline: PIPELINE.parse().unwrap(),
+        evidence_at: t("11:03").into(),
+    }
+}
+
+fn try_propose(w: &mut World) -> Result<ProposalId, CallError> {
+    let d = parts(PROJECT);
+    let draft = PushDraft {
+        bridge: bridge("gitlab"),
+        coder: w.coder.clone(),
+        session: SessionId::try_from(SESSION).unwrap(),
+        workstream: WorkstreamId::try_from(WS).unwrap(),
+        payload: d.payload,
+        push: d.push,
+        packet: d.packet,
+        pipeline: d.pipeline,
+        evidence_at: d.evidence_at,
+    };
+    w.s.propose_push(&draft, t("11:10")).map(|(id, _)| id)
+}
+
+fn propose(w: &mut World) -> ProposalId {
+    try_propose(w).unwrap()
+}
+
+#[test]
+fn a_pending_push_keeps_its_checkout_until_retain_and_then_goes_stale_with_it() {
+    let mut w = world();
+    let c = started(&mut w);
+    charge(&mut w.s);
+    finish(&mut w, &c, CoderOutcome::Unverified);
+    let push = propose(&mut w);
+    assert!(w.s.coder_kept(None, 1).unwrap()[0].commit);
+    let day = Duration::from_secs(86_400);
+    let (retired, out) = w.s.retire_coder(&c, t("11:12"), day).unwrap();
+    assert!(!retired && out.stale.is_empty());
+    assert_eq!(get(&w.s, &push).brief.state.name(), StateName::Pending);
+    let (retired, out) =
+        w.s.retire_coder(&c, t("11:12"), Duration::from_secs(60))
+            .unwrap();
+    assert!(retired);
+    assert_eq!(out.stale, std::slice::from_ref(&push));
+    assert_eq!(get(&w.s, &push).brief.state.name(), StateName::Stale);
+    assert_eq!(phase(&w), CoderPhase::Cleanup);
+}
+
+#[test]
+fn only_a_finished_unverified_fix_can_be_pushed() {
+    let mut w = world();
+    let c = started(&mut w);
+    let words = "Only a finished local fix can be pushed.";
+    assert_eq!(refused(try_propose(&mut w)).message, words);
+    finish(&mut w, &c, CoderOutcome::Failed);
+    assert_eq!(refused(try_propose(&mut w)).message, words);
+    assert_eq!(count(&w.s, "pushes"), 0);
+}
+
+#[test]
+fn a_queued_or_working_coder_is_its_workstreams_line_until_it_ends() {
+    let mut w = world();
+    let ws: WorkstreamId = WS.parse().unwrap();
+    let line =
+        |s: &Store| crate::store::proposals::workstreams::line::line(s.connection(), &ws).unwrap();
+    assert_eq!(line(&w.s), None);
+    let fixing = Some(Line::Fixing {
+        role: AgentRole::Coder,
+        failed: "test_proration".into(),
+    });
+    let c = claimed(&mut w);
+    assert_eq!(line(&w.s), fixing);
+    reserve(&mut w.s, "run-1", None);
+    let at: Timestamp = t("11:06").into();
+    w.s.coder_checkpoint(&c, CoderSnapshot::Creating(b"o".to_vec()), at)
+        .unwrap();
+    w.s.coder_checkpoint(&c, CoderSnapshot::Prepared(b"r".to_vec()), at)
+        .unwrap();
+    w.s.begin_coder(&c, "run-1", None, at).unwrap().unwrap();
+    assert_eq!(line(&w.s), fixing);
+    finish(&mut w, &c, CoderOutcome::Failed);
+    assert_eq!(line(&w.s), None);
+}
+
+/// A finished Unverified job, its result naming its fix as the daemon would.
+fn unverified(w: &mut World) -> CoderClaim {
+    let c = started(w);
+    charge(&mut w.s);
+    finish(w, &c, CoderOutcome::Unverified);
+    c
+}
+
+fn draft_of(w: &mut World, c: &CoderClaim, project: &str, ready: bool) -> CoderProposed {
+    let (proposed, _) =
+        w.s.propose_coder_push(
+            c,
+            &parts(project),
+            |result| {
+                assert_eq!(result, r#"{"assessment":"edits"}"#);
+                ready
+            },
+            t("11:11"),
+        )
+        .unwrap();
+    proposed
+}
+
+#[test]
+fn a_ready_fix_is_proposed_once_and_the_same_card_answers_again() {
+    let mut w = world();
+    let c = unverified(&mut w);
+    assert!(!w.s.coder_kept(None, 1).unwrap()[0].drafted);
+    let CoderProposed::Card(card) = draft_of(&mut w, &c, PROJECT, true) else {
+        panic!("a card")
+    };
+    assert_eq!(
+        column(&w.s, "SELECT draft FROM coder_jobs").as_deref(),
+        Some(card.as_str())
+    );
+    // Again, even with another draft and the fix no longer ready: the same card, nothing new.
+    assert_eq!(
+        draft_of(&mut w, &c, "gitlab:project:other", false),
+        CoderProposed::Card(card)
+    );
+    assert_eq!(count(&w.s, "pushes"), 1);
+    let kept = &w.s.coder_kept(None, 1).unwrap()[0];
+    assert!(kept.drafted && kept.commit);
+    assert_eq!(kept.directory.as_deref(), Some("/private/local/api.git"));
+}
+
+#[test]
+fn a_refused_push_is_kept_with_its_words_and_is_final() {
+    let mut w = world();
+    let c = unverified(&mut w);
+    let CoderProposed::Refused(words) = draft_of(&mut w, &c, "gitlab:project:other", true) else {
+        panic!("a refusal")
+    };
+    assert!(!words.is_empty());
+    assert_eq!(
+        column(&w.s, "SELECT draft_refused FROM coder_jobs"),
+        Some(words.clone())
+    );
+    assert_eq!(count(&w.s, "proposals WHERE kind='git.push'"), 0);
+    // A good draft later gets the same refusal: nothing is proposed.
+    assert_eq!(
+        draft_of(&mut w, &c, PROJECT, true),
+        CoderProposed::Refused(words)
+    );
+    assert_eq!(count(&w.s, "pushes"), 0);
+    assert!(w.s.coder_kept(None, 1).unwrap()[0].drafted);
+}
+
+#[test]
+fn only_a_finished_current_unverified_job_with_a_ready_fix_is_drafted() {
+    // Started, not finished.
+    let mut w = world();
+    let c = started(&mut w);
+    assert_eq!(draft_of(&mut w, &c, PROJECT, true), CoderProposed::Gone);
+    // Finished otherwise.
+    finish(&mut w, &c, CoderOutcome::Failed);
+    assert_eq!(draft_of(&mut w, &c, PROJECT, true), CoderProposed::Gone);
+    // Unverified, but its fix isn't ready.
+    let mut w = world();
+    let c = unverified(&mut w);
+    assert_eq!(draft_of(&mut w, &c, PROJECT, false), CoderProposed::Gone);
+    // Unverified, ready, but its failure went stale.
+    disable(&mut w.s, "11:10");
+    assert_eq!(draft_of(&mut w, &c, PROJECT, true), CoderProposed::Gone);
+    // Retired: the checkout is going.
+    let mut w = world();
+    let c = unverified(&mut w);
+    assert!(w.s.retire_coder(&c, t("11:11"), Duration::ZERO).unwrap().0);
+    assert_eq!(draft_of(&mut w, &c, PROJECT, true), CoderProposed::Gone);
+    assert_eq!(count(&w.s, "pushes"), 0);
+    assert_eq!(column(&w.s, "SELECT draft_refused FROM coder_jobs"), None);
+}

@@ -561,6 +561,54 @@ async fn an_ordinary_save_cannot_invent_an_automatic_review() {
     thread.join();
 }
 
+fn coder_marked(store: &CoreStore) -> SessionRecord {
+    let mut record = review_candidate(store);
+    record.setup.role = Role::Coder;
+    record.setup.cwd = "coder".into();
+    record.setup.first = Turn::of("", TurnKind::Coder);
+    record
+}
+
+#[tokio::test]
+async fn an_ordinary_save_cannot_reserve_a_coder() {
+    let (thread, handle) = StoreThread::spawn(Store::open_in_memory().unwrap(), 8).unwrap();
+    let store = CoreStore::new(handle);
+    let record = coder_marked(&store);
+    let result = store.save(record.clone(), at()).await;
+    assert_eq!(
+        result.err(),
+        Some(StoreError::Conflict("Reserved coder session.".into()))
+    );
+    assert!(store.session(record.id).await.unwrap().is_none());
+    drop(store);
+    thread.join();
+}
+
+/// Only claim_coder writes a Coder's record, with its job: a marked record without one is
+/// neither loaded nor recovered.
+#[tokio::test]
+async fn a_marker_without_a_coder_job_cannot_be_loaded_or_recovered() {
+    let (thread, handle) = StoreThread::spawn(Store::open_in_memory().unwrap(), 8).unwrap();
+    let store = CoreStore::new(handle.clone());
+    let record = coder_marked(&store);
+    let row = to_core(&record).unwrap();
+    handle
+        .call(move |s| Ok(s.save_session(&row, at())))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store.session(record.id.clone()).await.err(),
+        Some(StoreError::Conflict("Reserved coder session.".into()))
+    );
+    assert_eq!(
+        store.open_sessions().await.err(),
+        Some(StoreError::Conflict("Reserved coder session.".into()))
+    );
+    drop((store, handle));
+    thread.join();
+}
+
 #[tokio::test]
 async fn a_marker_without_a_review_binding_cannot_be_recovered() {
     let (thread, handle) = StoreThread::spawn(Store::open_in_memory().unwrap(), 8).unwrap();

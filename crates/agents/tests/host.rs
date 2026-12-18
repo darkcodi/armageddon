@@ -374,6 +374,39 @@ async fn a_conversation_rests_idle_and_your_message_resumes_it_with_the_same_id(
 }
 
 #[tokio::test]
+async fn a_coders_session_is_never_started_resumed_opened_live_or_restarted_here() {
+    let x = world(roomy(), vec![]).await;
+    let mut coder = setup(Ends::Done);
+    coder.role = Role::Coder;
+    coder.first = Turn::of("", TurnKind::Coder);
+    assert_eq!(
+        w(x.host.start(coder)).await,
+        Err(HostError::Conflict("use the coder playbook"))
+    );
+    // A Coder a crash left working is the Coder host's to recover, never the restart rule's.
+    let mark = |r: &mut SessionRecord| {
+        r.setup.role = Role::Coder;
+        r.setup.first = Turn::of("", TurnKind::Coder);
+    };
+    let (x, id) = restarted(
+        SessionState::Working { doing: None },
+        mark,
+        Reasked::Lost,
+        vec![],
+    )
+    .await;
+    let left = x.store.record(&id).unwrap();
+    assert_eq!(left.state, SessionState::Working { doing: None });
+    let refused = Err(HostError::Conflict("this fix cannot be resumed"));
+    assert_eq!(w(x.host.message(&id, "go on")).await, refused);
+    assert_eq!(w(x.host.retry(&id)).await, refused);
+    assert_eq!(w(x.host.open_live(&id)).await.err(), refused.err());
+    assert!(x.store.record(&id).unwrap() == left);
+    assert!(x.store.entries(&id).is_empty());
+    assert!(x.record.actions().is_empty());
+}
+
+#[tokio::test]
 async fn a_message_is_refused_while_queued_and_when_it_has_no_words() {
     let x = world(
         roomy().with(Role::Drafter, Limit::new(1)),

@@ -12,6 +12,8 @@
 mod api;
 #[path = "agents_host/assistant.rs"]
 mod assistant;
+#[path = "agents_host/coder.rs"]
+mod coder;
 #[path = "agents_host/commitments.rs"]
 mod commitments;
 mod common;

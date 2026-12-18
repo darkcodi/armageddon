@@ -2,8 +2,6 @@
 //! name, never an agent's text (I4). Each read is one indexed query of the workstream's own
 //! rows, and the line stops at the first that holds, in [`Line`]'s order.
 //!
-//! [`Line::Fixing`] waits for the Coder's job store, whose row holds the failed pipeline: until
-//! then no line says a Coder is fixing anything.
 
 use armageddon_proto::local_api::WorkstreamId;
 use armageddon_proto::local_api::agents::asks::{AskWhat, Call};
@@ -26,6 +24,14 @@ pub(in crate::store) const FIRST_DECISION: &str = "SELECT cause FROM proposals
      WHERE workstream_id = ?1 AND needs_you = 1 AND state_name IN ('pending', 'stale')
        AND cause IS NOT NULL
      ORDER BY seq LIMIT 1";
+
+/// The newest Coder of the workstream still queued or working, and the first failed job of
+/// the pipeline it fixes: [`Line::Fixing`]. Through the failures' own workstream index.
+pub(in crate::store) const FIXING: &str = "SELECT s.role, i.failed FROM coder_intake i
+     JOIN coder_jobs j ON j.generation = i.generation
+     JOIN agent_sessions s ON s.id = j.session_id
+     WHERE i.workstream = ?1 AND j.phase IN ('claimed', 'creating', 'prepared', 'started')
+     ORDER BY j.claimed_at DESC, j.generation DESC LIMIT 1";
 
 /// The oldest live watch: [`Line::WaitingOn`].
 pub(in crate::store) const OLDEST_WATCH: &str = "SELECT watch, created_at FROM watches
@@ -61,6 +67,14 @@ pub(in crate::store) fn line(
     if let Some(cause) = one(conn, FIRST_DECISION, id, |r| r.get::<_, String>(0))? {
         return Ok(Some(Line::Decision {
             cause: json::<Cause>("cause", &cause)?,
+        }));
+    }
+    if let Some((role, failed)) = one(conn, FIXING, id, |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })? {
+        return Ok(Some(Line::Fixing {
+            role: named("role", &role)?,
+            failed,
         }));
     }
     if let Some((watch, since)) = one(conn, OLDEST_WATCH, id, |r| {

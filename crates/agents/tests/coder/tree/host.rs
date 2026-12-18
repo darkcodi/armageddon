@@ -72,6 +72,30 @@ fn job(repo: &Repo) -> Job {
     }
 }
 
+/// A claim's key and the reads its evidence was selected from read back whole.
+#[test]
+fn a_key_and_its_reads_read_back_whole() {
+    let s = story();
+    let selected = s.select().unwrap();
+    let key = Key {
+        bridge: s.bridge.clone(),
+        registration: s.registration,
+        pipeline: selected.pipeline,
+        change: selected.change,
+        generation: u64::MAX,
+    };
+    let bytes = serde_json::to_string(&key).unwrap();
+    let back: Key = serde_json::from_str(&bytes).unwrap();
+    assert!(back == key);
+    assert_eq!(serde_json::to_string(&back).unwrap(), bytes);
+    for r in [object(s.change), object(s.pipeline)] {
+        let bytes = serde_json::to_string(&r).unwrap();
+        let back: Read = serde_json::from_str(&bytes).unwrap();
+        assert!(back == r);
+        assert_eq!(serde_json::to_string(&back).unwrap(), bytes);
+    }
+}
+
 #[derive(Default)]
 struct Gate {
     entered: Notify,

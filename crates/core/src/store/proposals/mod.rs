@@ -51,6 +51,7 @@ mod propose;
 mod push;
 pub use push::PushDraft;
 pub(in crate::store) use push::invalidations as push_invalidations;
+pub(in crate::store) use push::{checkout_gone, propose_push_in};
 mod read;
 mod recent;
 mod recheck;

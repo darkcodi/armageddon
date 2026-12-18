@@ -2,6 +2,7 @@
 //! bridges and the local API. One host per daemon, with a single intake cursor.
 
 mod assistant;
+mod coder;
 mod commitments;
 mod errors;
 pub(crate) mod handovers;
@@ -39,7 +40,7 @@ use armageddon_agents::Inference;
 use armageddon_agents::governor::{Admit, Governor, SystemWall, Wall};
 use armageddon_agents::host::{
     DrafterConfig, Host, HostStore, Intake, IntakeParts, IntakeStore, Launcher, Parts,
-    PermissionParts, agent_role,
+    PermissionParts, agent_role, coder::CoderHost,
 };
 use armageddon_agents::permissions::{PermissionConfig, PreAllowed};
 
@@ -85,6 +86,8 @@ pub enum Config {
     InjectedIncidents(Box<dyn FnOnce(Governor) -> Drivers + Send>),
     /// Private investigations with a scripted host and the daemon clock.
     InjectedInvestigators(Box<dyn FnOnce(Governor) -> Drivers + Send>),
+    /// Private local fixes with a scripted Coder runtime.
+    InjectedCoder(Box<dyn FnOnce(Governor) -> Drivers + Send>),
 }
 
 impl Config {
@@ -115,6 +118,10 @@ impl Config {
     fn review_sessions(&self) -> bool {
         matches!(self, Self::Production | Self::InjectedReview(_))
     }
+
+    fn coder_sessions(&self) -> bool {
+        matches!(self, Self::Production | Self::InjectedCoder(_))
+    }
 }
 
 pub struct Drivers {
@@ -130,6 +137,8 @@ pub(crate) struct Commands {
     pub rechecks: Arc<recheck::Rechecks>,
     pub cwd: PathBuf,
     pub settings: settings::Running,
+    /// The local Coder, recovered before it takes a job. Nothing offers it one yet.
+    pub coder: Option<CoderHost>,
 }
 
 pub(crate) struct Agents {
@@ -154,6 +163,7 @@ impl Agents {
     ) -> Result<Option<Self>, String> {
         let links = registry.links().clone();
         let enable_review = config.review_sessions();
+        let enable_coder = config.coder_sessions();
         let enable_fixes = config.fix_reads();
         let publish_moves = config.publish_moves();
         let enable_incidents = config.incident_intake();
@@ -176,7 +186,8 @@ impl Agents {
             | Config::InjectedFixes(make)
             | Config::InjectedMoves(make)
             | Config::InjectedIncidents(make)
-            | Config::InjectedInvestigators(make) => make,
+            | Config::InjectedInvestigators(make)
+            | Config::InjectedCoder(make) => make,
         };
         let cwd = data.join("agents");
         std::fs::create_dir_all(&cwd).map_err(|e| format!("agents folder: {e}"))?;
@@ -210,6 +221,10 @@ impl Agents {
         .await
         .map_err(|e| e.to_string())?;
         let drivers = make(governor.clone());
+        let coder_runtime = drivers.runtime.clone();
+        let coder_wall = wall.clone();
+        let coder_writer = enable_coder
+            .then(|| store::coder_writer(store.clone(), links.changes().clone(), executor.clone()));
         let mut core = CoreStore::with_changes(store.clone(), links.changes().clone());
         if enable_commitments {
             commitments::recover(&store).await?;
@@ -326,6 +341,11 @@ impl Agents {
                 cwd.clone(),
             )
         });
+        // Last: nothing after it can fail, so the host is shut down on every way out.
+        let coder = match coder_writer {
+            Some(writer) => Some(coder::start(data, writer, coder_runtime, coder_wall).await?),
+            None => None,
+        };
         let reviews = if enable_review {
             crate::links::reviews::Worker::start_with_host(links, Some(host.clone()))
         } else {
@@ -338,6 +358,7 @@ impl Agents {
                 rechecks: Arc::new(recheck::Rechecks::new(drivers.inference)),
                 cwd,
                 settings: settings::Running { governor, roles },
+                coder,
             },
             intake,
             answers,
@@ -362,6 +383,9 @@ impl Agents {
     }
 
     pub(crate) async fn close(self) {
+        if let Some(coder) = &self.commands.coder {
+            coder::shutdown(coder).await;
+        }
         if let Some(worker) = self.incidents {
             worker.close().await;
         }

@@ -35,12 +35,17 @@ use crate::{
     SessionId,
     git::coder::{Owner, Receipt, Source, commit::Commit, push::Transport},
     governor::{Admit, Reservation, RunId, Wall},
-    playbook::coder::{driver::Driver, plan::Binding, result::Review},
+    playbook::coder::{
+        self as coder,
+        driver::Driver,
+        plan::{self, Binding, Setup},
+        result::Review,
+    },
     runtime::BoxFuture,
 };
 
 /// Opaque generation of the exact observed failure, never inferred from text.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Key {
     pub bridge: BridgeId,
     pub registration: [u8; 16],
@@ -62,9 +67,54 @@ impl Claim {
     pub fn session(&self) -> &HostSessionId {
         &self.binding.setup.session
     }
+
+    /// The reserved session's record, built inside claim_coder: queued, on the binding's
+    /// workstream, marked [`TurnKind::Coder`](super::TurnKind::Coder) so nothing resumes it,
+    /// opens it live or reruns it. The private checkout never becomes its folder.
+    pub fn record(&self, at: Timestamp) -> super::SessionRecord {
+        use super::{Ends, SessionRecord, SessionSetup, Turn, TurnKind};
+        use armageddon_proto::local_api::agents::{Held, SessionState};
+        let setup = &self.binding.setup;
+        SessionRecord {
+            id: setup.session.clone(),
+            claude: self.native.clone(),
+            setup: SessionSetup {
+                role: crate::Role::Coder,
+                cwd: "coder".into(),
+                model: None,
+                prompt: None,
+                budget_usd: None,
+                workstream: Some(setup.workstream.clone()),
+                first: Turn::of("", TurnKind::Coder),
+                ends: Ends::Done,
+                // Existing column encoding only. No MCP run is registered.
+                proposes: crate::mcp::Proposes::Any,
+                thread: None,
+                nonce: None,
+            },
+            model: setup.role.model.as_str().to_owned(),
+            state: SessionState::Queued {
+                why: Held::AtOnce,
+                since: at,
+            },
+            started_at: at,
+            ended_at: None,
+            ran_ms: 0,
+            running_since: None,
+            cost_micros: None,
+            claude_started: false,
+            cut_mid_turn: false,
+            resumed_after_restart: false,
+            queued_turn: None,
+            bridge_waits: Vec::new(),
+            question: None,
+            open_tools: Vec::new(),
+            given_through: None,
+        }
+    }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Read {
     pub bridge: BridgeId,
     pub registration: [u8; 16],
@@ -72,6 +122,19 @@ pub struct Read {
     pub received_at: Timestamp,
     pub call: RequestCall,
     pub outcome: RequestOutcome,
+}
+
+impl Read {
+    fn read(&self) -> coder::Read<'_> {
+        coder::Read {
+            bridge: &self.bridge,
+            registration: &self.registration,
+            submitted_at: self.submitted_at,
+            received_at: self.received_at,
+            call: &self.call,
+            outcome: &self.outcome,
+        }
+    }
 }
 
 /// The original committed reads and trigger, together with today's watch.
@@ -89,6 +152,54 @@ pub struct Evidence {
     pub trigger: FoundEvent,
     pub change: Read,
     pub pipeline: Read,
+}
+
+impl Evidence {
+    /// The failure this evidence selects as of `as_of`, checked as the worker checks it.
+    fn candidate(
+        &self,
+        bridge: &BridgeId,
+        as_of: Timestamp,
+    ) -> std::result::Result<coder::Candidate, coder::Error> {
+        coder::select(
+            coder::Watch {
+                bridge,
+                registration: &self.registration,
+                enabled: self.enabled,
+                system: &self.system,
+                account: Some(&self.account),
+                project: &self.project,
+                scope: &self.scope,
+                watched_since: self.watched_since,
+            },
+            coder::Trigger {
+                registration: &self.trigger_registration,
+                row: &self.trigger,
+            },
+            self.change.read(),
+            self.pipeline.read(),
+            as_of,
+        )
+    }
+
+    /// The binding a claim keeps: the failure this evidence selects as of `as_of`, under
+    /// today's `current` setup, on its checked local branch. None when it selects none.
+    pub fn bind(&self, key: &Key, current: Setup, as_of: Timestamp) -> Option<Binding> {
+        let candidate = self.candidate(&key.bridge, as_of).ok()?;
+        if candidate.bridge != key.bridge
+            || candidate.registration != key.registration
+            || candidate.pipeline != key.pipeline
+            || candidate.change != key.change
+        {
+            return None;
+        }
+        let branch = plan::checked_branch(&candidate, &current).ok()?;
+        Some(Binding {
+            candidate,
+            setup: current,
+            branch,
+        })
+    }
 }
 
 #[derive(Clone)]

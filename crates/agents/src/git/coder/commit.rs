@@ -388,10 +388,14 @@ async fn lfs(git: &Plumbing<'_>, base: &str, files: &[Change]) -> Result<bool> {
     if filtered(git, &entering, true).await? {
         return Ok(true);
     }
-    let rules = files
-        .iter()
-        .any(|f| f.path == ".gitattributes" || f.path.ends_with("/.gitattributes"));
+    let rules = files.iter().any(|f| is_gitattributes(&f.path));
     Ok(rules && filtered(git, &entering, false).await?)
+}
+
+fn is_gitattributes(path: &str) -> bool {
+    path.rsplit('/')
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case(".gitattributes"))
 }
 
 /// Whether any of `paths` has `filter=lfs`: by the base's index alone when `cached`, else by
@@ -803,5 +807,25 @@ mod tests {
             assert_eq!(answer(broken), None, "{broken:?}");
         }
         assert_eq!(lfs_listed(b"a.bin\0filter\0\xff\0", &["a.bin"]), None);
+    }
+
+    #[test]
+    fn gitattributes_matching_is_case_insensitive_for_apfs() {
+        for matched in [
+            ".gitattributes",
+            ".GITATTRIBUTES",
+            "sub/.GitAttributes",
+            "a/b/.gitAttributes",
+        ] {
+            assert!(is_gitattributes(matched), "{matched}");
+        }
+        for other in [
+            ".gitattributes.bak",
+            "x.gitattributes",
+            ".gitattributes/file",
+            "README.md",
+        ] {
+            assert!(!is_gitattributes(other), "{other}");
+        }
     }
 }

@@ -594,3 +594,83 @@ fn reply_run_with_guidance_separates_guidance_from_data_and_handles_full_book() 
     assert_eq!(parsed["rules"], json!(full.rules));
     assert_eq!(parsed["memories"], json!(full.memories));
 }
+
+#[test]
+fn drafter_masks_bridge_tokens_in_events_guidance_and_more() {
+    use armageddon_agents::prompt::Guidance;
+
+    let raw_a = "armb_draft_secret_1";
+    let split_b = "a\u{200b}rmb_draft_secret_2";
+    // Place a token straddling the TEXT_KEPT boundary so truncation cannot expose a prefix.
+    let mut padded_text = "x".repeat(TEXT_KEPT - 8);
+    padded_text.push_str(raw_a);
+    padded_text.push_str(" tail");
+
+    let mut root = sam();
+    root.subject_title = Some(format!("Release {raw_a}"));
+    root.text = Some(padded_text.try_into().unwrap());
+
+    let mut mention = dana();
+    mention.text = Some(
+        format!("@zzz check {raw_a} and {split_b}")
+            .try_into()
+            .unwrap(),
+    );
+    let actor = mention.actor.as_mut().unwrap();
+    actor.name = format!("dana_{raw_a}");
+    actor.display_name = Some(format!("Dana {split_b}"));
+    mention.location =
+        Some(serde_json::from_value(json!({"label": format!("ch-{raw_a}")})).unwrap());
+    mention.refs =
+        serde_json::from_value(json!(["jira:issue:PAY-42", format!("slack:msg:{raw_a}")])).unwrap();
+    mention.fields = serde_json::from_value(json!({
+        "note": format!("f {raw_a}"),
+        "list": ["ok", format!("v {split_b}")],
+        "armb_fieldkey": "dropped"
+    }))
+    .unwrap();
+
+    let groups = group(vec![ask(mention.clone())]);
+    let g = &groups[0];
+    let guidance = Guidance {
+        rules: vec![format!("Never leak {raw_a}")],
+        memories: vec![format!("Old note {split_b}")],
+    };
+    let run = ReplyRun::new_with_guidance(
+        g,
+        &[root, mention],
+        &me(),
+        Some(&format!("WS {raw_a}")),
+        &guidance,
+        now(),
+        Nonce::fixed(FIXED),
+    )
+    .unwrap();
+
+    for leaked in ["draft_secret_1", "draft_secret_2", "fieldkey", "dropped"] {
+        assert!(
+            !run.message.contains(leaked),
+            "{leaked} leaked in {}",
+            run.message
+        );
+    }
+    assert!(run.built().guidance().unwrap().contains("armb_[redacted]"));
+    assert!(run.built().data().unwrap().contains("armb_[redacted]"));
+    assert!(run.built().data().unwrap().contains("jira:issue:PAY-42"));
+
+    // Follow-up `more()` masks tokens too.
+    let follow = in_thread(25, &format!("Follow-up {raw_a} and {split_b}"), true);
+    let more = ReplyRun::more(
+        g,
+        &[follow],
+        &me(),
+        Some(&format!("WS {raw_a}")),
+        now(),
+        Nonce::fixed(FIXED),
+    )
+    .unwrap();
+    for leaked in ["draft_secret_1", "draft_secret_2"] {
+        assert!(!more.contains(leaked), "{leaked} leaked in {more}");
+    }
+    assert!(more.contains("armb_[redacted]"), "{more}");
+}

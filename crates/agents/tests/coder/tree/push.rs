@@ -24,6 +24,7 @@ struct Lab {
     commit: Commit,
     dir: PathBuf,
     remote: PathBuf,
+    ssh: PathBuf,
     payload: GitPush,
     env: Vec<(OsString, OsString)>,
 }
@@ -114,12 +115,19 @@ impl Lab {
             .status()
             .unwrap();
         assert!(seeded.success());
+        let ssh = dir.join("local-ssh");
+        script(
+            &ssh,
+            "while [ \"$#\" -gt 1 ]; do shift; done\nexec /bin/sh -c \"$1\"\n",
+        );
         fs::write(
             home.join(".gitconfig"),
             format!(
-                "[url \"{}\"]\n\tinsteadOf = {URL}\n[core]\n\thooksPath = {}\n",
+                "[url \"ssh://local.invalid{}\"]\n\tinsteadOf = {URL}\n\
+                 [core]\n\thooksPath = {}\n\tsshCommand = {}\n",
                 remote.display(),
-                hooks.display()
+                hooks.display(),
+                ssh.display()
             ),
         )
         .unwrap();
@@ -157,6 +165,7 @@ impl Lab {
             commit,
             dir,
             remote,
+            ssh,
             payload,
             env,
         }
@@ -248,7 +257,8 @@ impl Lab {
         );
         if rewrite {
             text.push_str(&format!(
-                "[url \"{}\"]\n\tinsteadOf = {URL}\n",
+                "\tsshCommand = {}\n[url \"ssh://local.invalid{}\"]\n\tinsteadOf = {URL}\n",
+                self.ssh.display(),
                 self.remote.display()
             ));
         }
@@ -635,7 +645,8 @@ async fn nothing_the_coder_or_the_parent_env_names_is_read_and_the_persons_setup
     lab.set("GIT_CONFIG_PARAMETERS", "'core.hookspath'='/nonexistent'");
     lab.set("GIT_INDEX_FILE", lab.dir.join("index"));
     lab.set("GIT_TERMINAL_PROMPT", "1");
-    lab.set("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    let ssh_cmd = format!("{} -o BatchMode=yes", lab.ssh.display());
+    lab.set("GIT_SSH_COMMAND", &ssh_cmd);
     assert_eq!(
         lab.push().await,
         PushOutcome::Pushed {
@@ -646,7 +657,8 @@ async fn nothing_the_coder_or_the_parent_env_names_is_read_and_the_persons_setup
     let env = lab.hook_env();
     let has = |line: &str| env.lines().any(|l| l == line);
     let named = |name: &str| env.lines().any(|l| l.starts_with(&format!("{name}=")));
-    assert!(has("GIT_SSH_COMMAND=ssh -o BatchMode=yes"), "{env}");
+    assert!(has(&format!("GIT_SSH_COMMAND={ssh_cmd}")), "{env}");
+    assert!(has("GIT_ALLOW_PROTOCOL=ssh:https"), "{env}");
     assert!(has("GIT_TERMINAL_PROMPT=0"), "{env}");
     for gone in ["GIT_WORK_TREE", "GIT_CONFIG_PARAMETERS", "GIT_INDEX_FILE"] {
         assert!(!named(gone), "{gone}: {env}");
@@ -877,7 +889,8 @@ async fn the_mirrors_own_rewriting_sends_the_push_where_it_says() {
     let other = lab.bare("own.git");
     lab.global("", false);
     lab.mirror_config(&format!(
-        "[url \"{}\"]\n\tinsteadOf = {URL}\n",
+        "[core]\n\tsshCommand = {}\n[url \"ssh://local.invalid{}\"]\n\tinsteadOf = {URL}\n",
+        lab.ssh.display(),
         other.display()
     ));
     assert_eq!(
@@ -1021,37 +1034,65 @@ async fn the_mirrors_values_never_reach_words_or_debug() {
 
 #[tokio::test]
 async fn generic_and_url_scoped_headers_are_each_sent_once_in_gits_order() {
-    use std::io::{BufRead, BufReader, Write};
     let lab = Lab::new().await;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut seen = Vec::new();
-        for line in BufReader::new(stream.try_clone().unwrap()).lines() {
-            let line = line.unwrap();
-            if line.is_empty() {
-                break;
-            }
-            if let Some(v) = line.strip_prefix("X-A: ") {
-                seen.push(v.to_owned());
-            }
+    lab.global("[http]\n\textraHeader = X-A: g1\n", true);
+    lab.mirror_config("[http \"https://example.invalid/\"]\n\textraHeader = X-A: u1\n");
+    assert_eq!(
+        lab.push().await,
+        PushOutcome::Pushed {
+            at: lab.commit.sha.clone()
         }
-        let _ = stream
-            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-        tx.send(seen).unwrap();
-    });
-    let http = format!("http://127.0.0.1:{port}/pay/api.git");
-    lab.global("[http]\n\textraHeader = X-A: g1\n", false);
-    lab.mirror_config(&format!(
-        "[url \"{http}\"]\n\tinsteadOf = {URL}\n\
-         [http \"http://127.0.0.1:{port}/\"]\n\textraHeader = X-A: u1\n"
-    ));
-    let outcome = lab.push().await;
-    assert!(matches!(outcome, PushOutcome::Lost(_)), "{outcome:?}");
-    let seen = rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    assert_eq!(seen, ["g1", "u1"]);
+    );
+    // Extract the exact GIT_CONFIG_* environment passed to git push.
+    let hook_env = lab.hook_env();
+    let cfg_env: Vec<(&str, &str)> = hook_env
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(k, _)| k.starts_with("GIT_CONFIG_"))
+        .collect();
+    // Verify git sees both headers once each in scope order (generic then URL-scoped)
+    // under the exact GIT_CONFIG_* environment passed to git push, without cleartext http.
+    let out = Command::new(GIT)
+        .env_clear()
+        .envs(cfg_env.iter().copied())
+        .args(["config", "--get-regexp", r"^http(\..+)?\.extraheader$"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", out);
+    let lines: Vec<String> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "http.extraheader X-A: g1",
+            "http.https://example.invalid/.extraheader X-A: u1",
+        ]
+    );
+    // And git's urlmatch resolves the URL-scoped header for example.invalid and generic elsewhere.
+    let matched = Command::new(GIT)
+        .env_clear()
+        .envs(cfg_env.iter().copied())
+        .args(["config", "--get-urlmatch", "http.extraheader", URL])
+        .output()
+        .unwrap();
+    assert!(matched.status.success());
+    assert_eq!(String::from_utf8(matched.stdout).unwrap().trim(), "X-A: u1");
+    let other = Command::new(GIT)
+        .env_clear()
+        .envs(cfg_env.iter().copied())
+        .args([
+            "config",
+            "--get-urlmatch",
+            "http.extraheader",
+            "https://other.invalid/pay/api.git",
+        ])
+        .output()
+        .unwrap();
+    assert!(other.status.success());
+    assert_eq!(String::from_utf8(other.stdout).unwrap().trim(), "X-A: g1");
 }
 
 #[tokio::test]
@@ -1204,5 +1245,77 @@ async fn an_old_or_unparseable_git_is_refused_before_checkout_push_or_remote_ref
         !invoked.exists(),
         "git subcommands must never run below floor"
     );
+    assert!(!lab.ran());
+}
+
+#[tokio::test]
+async fn push_and_read_pin_ssh_https_protocol_and_block_ext_file_and_http() {
+    let lab = Lab::new().await;
+    let ext_mark = lab.dir.join("marks/ext-ran");
+
+    // 1. ext:: rewrite + protocol.ext.allow = always in mirror config is blocked by both
+    // mirror::family and GIT_ALLOW_PROTOCOL=ssh:https.
+    lab.global("", false);
+    lab.mirror_config(&format!(
+        "[protocol \"ext\"]\n\tallow = always\n\
+         [url \"ext::sh -c 'touch {}'\"]\n\tinsteadOf = {URL}\n",
+        ext_mark.display()
+    ));
+    let _ = lab.push().await;
+    assert!(!ext_mark.exists(), "ext:: protocol must never execute");
+
+    // 2. Local file path rewrite (no ssh://) is rejected by GIT_ALLOW_PROTOCOL=ssh:https.
+    let lab2 = Lab::new().await;
+    lab2.global("", false);
+    lab2.mirror_config(&format!(
+        "[url \"{}\"]\n\tinsteadOf = {URL}\n",
+        lab2.remote.display()
+    ));
+    let out = lab2.push().await;
+    assert!(
+        matches!(out, PushOutcome::Lost(_) | PushOutcome::Refused(_)),
+        "file transport must be refused, got {out:?}"
+    );
+    assert_eq!(lab2.at(), Some(lab2.base()));
+
+    // 3. Cleartext http:// is blocked before connecting to any TCP listener.
+    let lab3 = Lab::new().await;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    lab3.global("", false);
+    lab3.mirror_config(&format!(
+        "[url \"http://127.0.0.1:{port}/pay/api.git\"]\n\tinsteadOf = {URL}\n"
+    ));
+    let out3 = lab3.push().await;
+    assert!(
+        matches!(out3, PushOutcome::Lost(_) | PushOutcome::Refused(_)),
+        "cleartext http transport must be refused, got {out3:?}"
+    );
+    assert!(
+        listener.accept().is_err(),
+        "git must never connect over cleartext http://"
+    );
+}
+
+#[tokio::test]
+async fn remote_ref_refuses_invalid_branch_format() {
+    let lab = Lab::new().await;
+    for bad in ["bad..name", ".hidden", "fix.lock", "a//b", "a@{b"] {
+        let branch = bad.parse().unwrap();
+        let t = lab.transport(Duration::from_secs(10));
+        let res = remote_ref(
+            &lab.c.f.root,
+            &lab.c.f.source,
+            &lab.payload.remote,
+            &branch,
+            &t,
+        )
+        .await;
+        assert!(
+            matches!(res, RefOutcome::NoAnswer(_)),
+            "{bad} must be refused, got {res:?}"
+        );
+    }
     assert!(!lab.ran());
 }

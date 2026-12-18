@@ -155,8 +155,9 @@ pub(crate) async fn run_launch(
         .spawn()
         .map_err(|e| InferenceError::Spawn(e.to_string()))?;
     let pgid = child.id();
-    // Ends the group however this returns, a dropped call included.
-    let _end = group::KillOnDrop(pgid);
+    // Ends the group if this future is dropped mid-call; disarmed once `child.wait()` reaps the
+    // leader so a reused PID is never signalled.
+    let mut end = group::KillOnDrop(pgid);
     let (Some(mut stdin), Some(mut stdout), Some(mut stderr)) =
         (child.stdin.take(), child.stdout.take(), child.stderr.take())
     else {
@@ -177,9 +178,14 @@ pub(crate) async fn run_launch(
         (out, err, status)
     };
     let (out, err, status) = match tokio::time::timeout(timeout, work).await {
-        Ok(r) => r,
+        Ok(r) => {
+            if r.2.is_ok() {
+                end.0 = None;
+            }
+            r
+        }
         Err(_) => {
-            if let Some(p) = pgid {
+            if let Some(p) = end.0.take() {
                 group::kill(p);
             }
             let _ = child.wait().await;
@@ -401,5 +407,61 @@ mod tests {
         assert_eq!(ok(b"\xff\xfe"), None);
         assert_eq!(ok(b""), None);
         assert_eq!(ok(b"\n9.9.9"), None);
+    }
+
+    #[tokio::test]
+    async fn normal_exit_disarms_kill_on_drop_without_signalling_process_group() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct PidGuard(u32);
+        impl Drop for PidGuard {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", &self.0.to_string()])
+                    .status();
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let script = dir.path().join("spawn-and-exit.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nsleep 30 </dev/null >/dev/null 2>&1 &\necho $! > '{}'\nexit 0\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let launch = LaunchSpec {
+            program: script,
+            args: Vec::new(),
+            env: vec![(
+                std::ffi::OsString::from("PATH"),
+                std::ffi::OsString::from("/usr/bin:/bin"),
+            )],
+            cwd: dir.path().to_path_buf(),
+        };
+        let raw = run_launch(&launch, Vec::new(), std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(raw.code, Some(0));
+
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _guard = PidGuard(pid);
+        // Without disarming KillOnDrop after child.wait(), group::kill(pgid) would have killed
+        // this same-process-group sleep process on drop.
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .unwrap()
+            .success();
+        assert!(alive, "KillOnDrop must not signal -pgid after normal wait");
     }
 }

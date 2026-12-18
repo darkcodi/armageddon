@@ -540,23 +540,15 @@ pub(crate) struct Piece {
 impl Piece {
     /// Whether the general check may let this piece go unjudged: split off at something
     /// other than `=` (text inside a sed script or an interpreter's code, more than an
-    /// argument), and either only `/`, `.` and `..` (`(..)`, `///`, but not a name `...`), or
-    /// absolute with no `..` under a top folder that doesn't exist (`s/a(/b(/` gives `/b`).
-    /// Nothing can be read there, and only root makes a folder at `/`.
+    /// argument), and absolute with no `..` under a top folder that doesn't exist (`s/a(/b(/`
+    /// gives `/b`). Nothing can be read there, and only root makes a folder at `/`.
+    /// Bare `/` and `..` are never skipped: `python3 -c "os.chdir('../..')"` must be denied.
     fn loose(&self) -> bool {
         if matches!(self.after, None | Some('=')) {
             return false;
         }
         let t = self.text.as_str();
         let path = Path::new(t);
-        if path.components().all(|c| {
-            matches!(
-                c,
-                Component::RootDir | Component::CurDir | Component::ParentDir
-            )
-        }) {
-            return true;
-        }
         match path.components().nth(1) {
             // With no `..`: a program that normalizes by the letters (`os.path.normpath`,
             // `realpath -m`) would take `/nope/../x` to `/x`.
@@ -711,13 +703,67 @@ fn from_worktree(piece: &str, worktree: &Path) -> PathBuf {
     worktree.join(piece)
 }
 
-/// A read-only system path, by its letters alone (no `..`).
+/// A read-only system path: [`DEV_FILES`], or an absolute path with no `..` whose
+/// symlink-resolved target stays within [`SYSTEM_TREES`].
 fn system(s: &str) -> bool {
+    if DEV_FILES.contains(&s) {
+        return true;
+    }
+    let trees = SYSTEM_TREES.map(Path::new);
+    system_in(s, &trees)
+}
+
+fn system_in(s: &str, trees: &[&Path]) -> bool {
     let p = Path::new(s);
-    if p.components().any(|c| c == Component::ParentDir) {
+    if !p.is_absolute() || p.components().any(|c| c == Component::ParentDir) {
         return false;
     }
-    DEV_FILES.contains(&s) || SYSTEM_TREES.iter().any(|t| p.starts_with(t))
+    let Some(resolved) = resolve(p) else {
+        return false;
+    };
+    trees
+        .iter()
+        .any(|&t| resolved.starts_with(t) || resolve(t).is_some_and(|rt| resolved.starts_with(&rt)))
+}
+
+/// Whether `cmd` contains ANSI-C quoting (`$'...'`) outside a literal single-quoted string.
+/// Also catches `\$'` inside double quotes (e.g. `sh -c "cat \$'\x2fetc\x2fpasswd'"`), while
+/// allowing a literal `$` at the end of a single-quoted word (`cd 'a$'`).
+fn has_ansi_c_quote(cmd: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match c {
+            '\\' => {
+                if in_double && chars.peek() == Some(&'$') {
+                    chars.next();
+                    if chars.peek() == Some(&'\'') {
+                        return true;
+                    }
+                } else {
+                    let _ = chars.next();
+                }
+            }
+            '"' => in_double = !in_double,
+            '\'' if !in_double => in_single = true,
+            '$' if chars.peek() == Some(&'\'') => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether `w` is a `pushd` directory-stack rotation argument (`+0`, `+1`, `-1`, …).
+fn is_pushd_stack_arg(w: &str) -> bool {
+    w.strip_prefix(['+', '-'])
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The deny for a `cd` with no folder.
@@ -744,6 +790,9 @@ pub const PATH_SPLIT: &str = "Bash may touch only the worktree: its path has a s
      this line splits it there. Quote the path.";
 /// The deny for a Bash line that names the daemon's API socket or its folder.
 pub const API_SOCKET: &str = "Bash may not reach Armageddon's API socket.";
+/// The deny for ANSI-C quoting (`$'...'`), whose hex/octal escapes can hide arbitrary paths.
+pub const ANSI_C_QUOTE: &str =
+    "Bash may touch only the worktree: ANSI-C quoting ($'...') can't be checked.";
 
 /// Whether a word holds a shell parameter: `$NAME`, `${…}`, or a positional or special one
 /// (`$1`, `$@`, `$?`). A `$` written in single quotes reads the same: the tokenizer has
@@ -780,7 +829,10 @@ pub fn socket_resolved(socket: &Path) -> PathBuf {
 /// daemon keeps it. When the worktree is inside the socket's folder, only the socket itself
 /// counts. A URL's authority counts too: `//run/x` is `/run/x` to the kernel.
 fn names_socket(cmd: &str, socket: &Path, worktree: &Path) -> bool {
-    if cmd.contains("$XDG_RUNTIME_DIR") || cmd.contains("${XDG_RUNTIME_DIR") {
+    if has_ansi_c_quote(cmd)
+        || cmd.contains("$XDG_RUNTIME_DIR")
+        || cmd.contains("${XDG_RUNTIME_DIR")
+    {
         return true;
     }
     let resolved = socket_resolved(socket);
@@ -808,18 +860,22 @@ fn bash(cmd: &str, worktree: &Path) -> Verdict {
             shown(w)
         ))
     };
+    if has_ansi_c_quote(cmd) {
+        return Verdict::Deny(ANSI_C_QUOTE.to_owned());
+    }
     let all = toks(cmd);
     let word = |j: usize| match all.get(j) {
         Some(Tok::Word(w)) => Some(w.as_str()),
         _ => None,
     };
     for i in 0..all.len() {
-        if word(i) != Some("cd") {
+        let Some(cmd_word @ ("cd" | "pushd")) = word(i) else {
             continue;
-        }
-        // `cd` reads its options and `--` first. Then nothing goes home, and `-` goes back
-        // where the shell was. A folder a command gives (`cd "$(…)"`) is a folder: the
-        // command's own words are judged below.
+        };
+        // `cd`/`pushd` read their options and `--` first. Then nothing goes home / swaps
+        // stack, `-` goes back where the shell was, and any explicit folder must resolve
+        // inside the worktree (never into SYSTEM_TREES). A folder a command gives
+        // (`cd "$(…)"`) is a folder: the command's own words are judged below.
         let mut j = i + 1;
         loop {
             match word(j) {
@@ -827,7 +883,8 @@ fn bash(cmd: &str, worktree: &Path) -> Verdict {
                     j += 1;
                     break;
                 }
-                Some(w) if is_cd_option(w) => j += 1,
+                Some(w) if cmd_word == "cd" && is_cd_option(w) => j += 1,
+                Some("-n") if cmd_word == "pushd" => j += 1,
                 _ => break,
             }
         }
@@ -855,7 +912,24 @@ fn bash(cmd: &str, worktree: &Path) -> Verdict {
             (Some(Tok::Open), _) => {}
             (_, None | Some("~" | "~/")) => return Verdict::Deny(CD_HOME.to_owned()),
             (_, Some("-")) => return Verdict::Deny(CD_BACK.to_owned()),
-            (_, Some(_)) => {}
+            (_, Some(dir)) if cmd_word == "pushd" && is_pushd_stack_arg(dir) => {
+                return Verdict::Deny(CD_BACK.to_owned());
+            }
+            (_, Some(dir)) => {
+                if dir.starts_with('~') {
+                    return deny(dir);
+                }
+                match resolve(&from_worktree(&with_pwd(dir, worktree), worktree)) {
+                    Some(r) if in_git_dir(&r, worktree) => {
+                        return Verdict::Deny(format!(
+                            "Bash may not touch the worktree's .git: {} is there.",
+                            shown(dir)
+                        ));
+                    }
+                    Some(r) if r.starts_with(worktree) => {}
+                    _ => return deny(dir),
+                }
+            }
         }
     }
     // After the cd checks: `cd "$(pwd)"` is a folder a command gives, as before.
@@ -947,6 +1021,28 @@ mod tests {
         assert_eq!(
             texts,
             [word.clone(), w.display().to_string(), "x".to_owned()]
+        );
+    }
+
+    #[test]
+    fn system_in_rejects_symlink_escaping_a_system_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let sys = root.join("sys");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&sys).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let real = sys.join("real");
+        let secret = outside.join("secret");
+        std::fs::write(&real, "ok").unwrap();
+        std::fs::write(&secret, "secret").unwrap();
+        let escape = sys.join("escape");
+        std::os::unix::fs::symlink(&secret, &escape).unwrap();
+        let trees = [sys.as_path()];
+        assert!(system_in(real.to_str().unwrap(), &trees));
+        assert!(
+            !system_in(escape.to_str().unwrap(), &trees),
+            "symlink escaping system tree must be rejected"
         );
     }
 }

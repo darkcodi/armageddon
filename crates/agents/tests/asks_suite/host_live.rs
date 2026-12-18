@@ -77,13 +77,36 @@ async fn park_resume_and_hand_back_keep_the_conversation_and_only_one_driver() {
     assert!(!wire.contains("--permission-prompt-tool"));
     let config = Path::new(arg(&hand, "--mcp-config"));
     let settings = Path::new(arg(&hand, "--settings"));
-    for p in [config, settings] {
-        assert_eq!(p.metadata().unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(
-            p.parent().unwrap().metadata().unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-    }
+    assert_eq!(
+        config.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        config
+            .parent()
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        settings.metadata().unwrap().permissions().mode() & 0o777,
+        0o400
+    );
+    assert_eq!(
+        settings
+            .parent()
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o500
+    );
     assert!(
         std::fs::read_to_string(config)
             .unwrap()

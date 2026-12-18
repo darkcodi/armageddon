@@ -10,6 +10,7 @@ use armageddon_proto::{Fields, TextFormat, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use super::TriageEvent;
+use crate::prompt::{mask_fields, mask_tokens};
 
 /// How many context items, the latest, the model sees.
 pub const CONTEXT_KEPT: usize = 5;
@@ -90,24 +91,25 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
-/// `te` as the model sees it, under `r#ref`.
+/// `te` as the model sees it, under `r#ref`, with every `armb_*` bridge token masked.
 pub fn view(te: &TriageEvent, r#ref: &str) -> TriageItem {
     let e = &te.event;
     let skip = e.context.len().saturating_sub(CONTEXT_KEPT);
+    let mask = |s: &str| mask_tokens(s).into_owned();
     TriageItem {
         r#ref: r#ref.to_owned(),
-        kind: e.kind.as_str().to_owned(),
+        kind: mask(e.kind.as_str()),
         occurred_at: e.occurred_at,
         actor: e.actor.as_ref().map(|a| ItemActor {
-            name: a.name.clone(),
-            display_name: a.display_name.clone(),
+            name: mask(&a.name),
+            display_name: a.display_name.as_deref().map(mask),
             is_bot: a.is_bot,
         }),
         mentions_me: e.mentions_me,
-        location: e.location.as_ref().map(|l| l.label.clone()),
-        subject_title: e.subject_title.clone(),
-        title: e.title.clone(),
-        text: e.text.as_ref().map(|t| t.as_str().to_owned()),
+        location: e.location.as_ref().map(|l| mask(&l.label)),
+        subject_title: e.subject_title.as_deref().map(mask),
+        title: e.title.as_deref().map(mask),
+        text: e.text.as_ref().map(|t| mask(t.as_str())),
         text_format: e.text_format,
         truncated: e.truncated,
         context: e
@@ -115,13 +117,13 @@ pub fn view(te: &TriageEvent, r#ref: &str) -> TriageItem {
             .iter()
             .skip(skip)
             .map(|c| ItemContext {
-                actor: c.actor.as_ref().map(|a| a.name.clone()),
-                text: c.text.as_str().to_owned(),
+                actor: c.actor.as_ref().map(|a| mask(&a.name)),
+                text: mask(c.text.as_str()),
             })
             .collect(),
         context_omitted: skip,
-        fields: e.fields.clone(),
-        attachments: e.attachments.iter().map(|a| a.name.clone()).collect(),
-        workstream: te.workstream.clone(),
+        fields: mask_fields(&e.fields),
+        attachments: e.attachments.iter().map(|a| mask(&a.name)).collect(),
+        workstream: te.workstream.as_deref().map(mask),
     }
 }

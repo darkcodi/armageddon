@@ -560,11 +560,11 @@ fn connect(log: &Path) -> Res<Relay> {
     };
     let mcp = flag("--mcp-config").ok_or("no mcp config")?;
     let settings = flag("--settings").ok_or("no settings")?;
-    for file in [mcp, settings] {
+    for (file, dir_mode, file_mode) in [(mcp, 0o700, 0o600), (settings, 0o500, 0o400)] {
         let dir = file.parent().ok_or("missing parent")?;
         if !file.is_absolute()
-            || dir.metadata()?.permissions().mode() & 0o777 != 0o700
-            || file.metadata()?.permissions().mode() & 0o777 != 0o600
+            || dir.metadata()?.permissions().mode() & 0o777 != dir_mode
+            || file.metadata()?.permissions().mode() & 0o777 != file_mode
         {
             return Err("launch file was not private".into());
         }

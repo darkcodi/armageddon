@@ -52,6 +52,13 @@ fn command(worktree: &Path, git_dir: &Path) -> io::Result<Command> {
     let mut git = Command::new("git");
     git.env_clear()
         .env("PATH", path)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
         .current_dir(git_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -104,4 +111,42 @@ fn check_link(worktree: &Path, git_dir: &Path) -> io::Result<()> {
         return Err(changed());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn command_sets_full_git_isolation_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let git_dir = root.join("meta");
+        let worktree = root.join("tree");
+        std::fs::create_dir(&git_dir).unwrap();
+        std::fs::create_dir(&worktree).unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", git_dir.display()),
+        )
+        .unwrap();
+        let cmd = command(&worktree, &git_dir).unwrap();
+        let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
+        for (k, v) in [
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_ATTR_NOSYSTEM", "1"),
+            ("GIT_ALLOW_PROTOCOL", ""),
+            ("GIT_NO_LAZY_FETCH", "1"),
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("LC_ALL", "C"),
+        ] {
+            assert!(
+                envs.contains(&(OsStr::new(k), Some(OsStr::new(v)))),
+                "missing {k}={v} in {envs:?}"
+            );
+        }
+    }
 }

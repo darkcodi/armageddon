@@ -67,6 +67,8 @@ pub const DEADLINE: Duration = Duration::from_secs(10);
 pub const ATTEMPT_TIME: Duration = Duration::from_secs(5);
 /// The longest secret line read.
 pub const SECRET_LINE_MAX: usize = 128;
+/// Maximum concurrent authentication attempts accepted at once.
+pub const MAX_ATTEMPTS: usize = 16;
 /// The longest path a Unix socket can bind here, in bytes: `sun_path` less its NUL.
 #[cfg(target_os = "macos")]
 pub const MAX_SOCKET_PATH: usize = 103;
@@ -146,7 +148,6 @@ impl ParentPid {
 }
 
 /// One claude process's endpoint.
-#[derive(Debug)]
 pub struct Endpoint {
     path: PathBuf,
     secret: String,
@@ -161,6 +162,25 @@ pub struct Endpoint {
     bound_at: Instant,
     deadline: Duration,
     attempt_time: Duration,
+}
+
+impl std::fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Endpoint")
+            .field("path", &self.path)
+            .field("secret", &"[redacted]")
+            .field("unlinked", &self.unlinked)
+            .field("uid", &self.uid)
+            .field("deadline", &self.deadline)
+            .field("attempt_time", &self.attempt_time)
+            .finish_non_exhaustive()
+    }
+}
+
+#[allow(unsafe_code)]
+fn euid() -> u32 {
+    // SAFETY: geteuid takes no arguments and has no preconditions.
+    unsafe { libc::geteuid() }
 }
 
 fn random_hex(bytes: usize) -> io::Result<String> {
@@ -184,6 +204,11 @@ fn private_dir(dir: &Path) -> io::Result<()> {
         Ok(m) if !m.is_dir() => Err(io::Error::other(format!(
             "{} is not a folder",
             dir.display()
+        ))),
+        Ok(m) if m.uid() != euid() => Err(io::Error::other(format!(
+            "{} is owned by uid {}, not ours",
+            dir.display(),
+            m.uid()
         ))),
         Ok(m) if m.mode() & 0o077 != 0 => Err(io::Error::other(format!(
             "{} can be entered by others (mode {:o})",
@@ -303,7 +328,7 @@ impl Endpoint {
                         break None;
                     }
                 }
-                conn = listener.accept() => {
+                conn = listener.accept(), if attempts.len() < MAX_ATTEMPTS => {
                     if let Ok((stream, _)) = conn {
                         let (secret, parent, time) =
                             (self.secret.clone(), self.parent.subscribe(), self.attempt_time);
@@ -347,7 +372,52 @@ impl Drop for Endpoint {
 
 /// Equal, in time that doesn't depend on where they differ.
 fn same(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b) {
+        diff |= std::hint::black_box(x ^ y);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// The connecting peer's `(uid, pid)` at connect time.
+/// On macOS, uses `getpeereid` + `LOCAL_PEERPID` (not tokio's `peer_cred`, which reads
+/// `LOCAL_PEEREPID`, the effective pid a process can spoof).
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn peer_uid_pid(stream: &UnixStream) -> Option<(u32, u32)> {
+    use std::os::fd::AsRawFd as _;
+    let fd = stream.as_raw_fd();
+    let mut uid: libc::uid_t = 0;
+    let mut gid: libc::gid_t = 0;
+    // SAFETY: `fd` is a valid open socket descriptor; `uid` and `gid` are writable.
+    if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } != 0 {
+        return None;
+    }
+    let mut pid: libc::pid_t = 0;
+    let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::pid_t>()).ok()?;
+    // SAFETY: `fd` is a valid open socket descriptor; `pid` is writable for `len` bytes.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&raw mut pid).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    Some((uid, u32::try_from(pid).ok()?))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn peer_uid_pid(stream: &UnixStream) -> Option<(u32, u32)> {
+    let cred = stream.peer_cred().ok()?;
+    Some((cred.uid(), u32::try_from(cred.pid()?).ok()?))
 }
 
 /// One connection's checks, in the fences' order: uid, secret, parent. `None` closes it.
@@ -359,8 +429,8 @@ async fn attempt(
     time: Duration,
 ) -> Option<UnixStream> {
     tokio::time::timeout(time, async move {
-        let cred = stream.peer_cred().ok()?;
-        if cred.uid() != uid {
+        let (peer_uid, peer) = peer_uid_pid(&stream)?;
+        if peer_uid != uid {
             return None;
         }
         let mut stream = stream;
@@ -382,7 +452,6 @@ async fn attempt(
         }
         // The pid may come just after claude has started its server.
         let (expected, _) = (*parent.wait_for(Option::is_some).await.ok()?)?;
-        let peer = u32::try_from(cred.pid()?).ok()?;
         if parent_of(peer)? != expected {
             return None;
         }

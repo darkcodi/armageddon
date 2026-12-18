@@ -3,7 +3,9 @@
 
 use std::fs;
 use std::io::{self, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -95,13 +97,41 @@ impl McpConfigFile {
         Ok(made)
     }
 
-    /// A separate file for the driver to keep after the endpoint accepts MCP.
-    pub(crate) fn settings(json: &str) -> io::Result<Self> {
-        let dir = std::env::temp_dir().join(format!("arm-{}", uuid::Uuid::now_v7()));
+    fn private_readonly(dir: PathBuf, filename: &str, json: &str) -> io::Result<Self> {
+        let made = Self::private(dir, filename, json)?;
+        fs::set_permissions(&made.path, fs::Permissions::from_mode(0o400))?;
+        fs::set_permissions(&made.dir, fs::Permissions::from_mode(0o500))?;
+        Ok(made)
+    }
+
+    /// A separate read-only settings file (`0400` in a `0500` folder) for the driver to keep
+    /// after the endpoint accepts MCP. When `parent` is `Some`, it is created under that private
+    /// directory (owned by us, `0700`, outside `claude-tmp` and worktree); otherwise under
+    /// `std::env::temp_dir()`.
+    pub(crate) fn settings_in(parent: Option<&Path>, json: &str) -> io::Result<Self> {
+        let base = match parent {
+            Some(base) => {
+                if !base.is_absolute() {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                match fs::DirBuilder::new().mode(0o700).create(base) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e),
+                }
+                let m = fs::symlink_metadata(base)?;
+                if !m.is_dir() || m.uid() != euid() || m.mode() & 0o077 != 0 {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                base.to_path_buf()
+            }
+            None => std::env::temp_dir(),
+        };
+        let dir = base.join(format!("arm-{}", uuid::Uuid::now_v7()));
         if !dir.is_absolute() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        Self::private(dir, "settings.json", json)
+        Self::private_readonly(dir, "settings.json", json)
     }
 
     pub fn path(&self) -> &Path {
@@ -111,11 +141,18 @@ impl McpConfigFile {
     /// Removes the file and its folder now.
     pub fn remove(&mut self) {
         if self.cleanup {
+            let _ = fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700));
             let _ = fs::remove_file(&self.path);
             let _ = fs::remove_dir(&self.dir);
             self.cleanup = false;
         }
     }
+}
+
+#[allow(unsafe_code)]
+fn euid() -> u32 {
+    // SAFETY: geteuid takes no arguments and has no preconditions.
+    unsafe { libc::geteuid() }
 }
 
 /// Claude can reread the hooks after connecting. Put them in a separate
@@ -135,7 +172,7 @@ impl LiveSettings {
         if !dir.is_absolute() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        McpConfigFile::private(dir, "settings.json", json).map(Self)
+        McpConfigFile::private_readonly(dir, "settings.json", json).map(Self)
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -150,6 +187,7 @@ impl LiveSettings {
     pub(crate) fn finish(claude: &SessionId, live: &LiveId) {
         let dir = Self::dir(claude, live);
         if dir.is_absolute() && dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
             let _ = fs::remove_file(dir.join("settings.json"));
             let _ = fs::remove_dir(dir);
         }
@@ -280,5 +318,45 @@ mod tests {
         for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             assert!(Budget::usd(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn settings_in_and_live_settings_write_0400_in_0500_and_clean_up() {
+        use std::os::unix::fs::MetadataExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("claude-settings");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let f = McpConfigFile::settings_in(Some(&parent), r#"{"ok":true}"#).unwrap();
+        let p = f.path().to_path_buf();
+        let dir = p.parent().unwrap().to_path_buf();
+        assert_eq!(dir.parent().unwrap(), parent.as_path());
+        assert_eq!(fs::symlink_metadata(&p).unwrap().mode() & 0o777, 0o400);
+        assert_eq!(fs::symlink_metadata(&dir).unwrap().mode() & 0o777, 0o500);
+        drop(f);
+        assert!(!p.exists());
+        assert!(!dir.exists());
+
+        // A parent writable/readable by group/other is refused.
+        let open = tmp.path().join("open");
+        fs::create_dir(&open).unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(McpConfigFile::settings_in(Some(&open), "{}").is_err());
+
+        // LiveSettings also writes 0400 in 0500 and finish() removes it after accepted().
+        let claude = SessionId::parse("11111111-1111-4111-8111-111111111111").unwrap();
+        let live = LiveId::try_from("live_01JFQ0000000000000000LIVE1").unwrap();
+        let mut ls = LiveSettings::write(&claude, &live, r#"{"live":true}"#).unwrap();
+        let lp = ls.path().to_path_buf();
+        let ldir = lp.parent().unwrap().to_path_buf();
+        assert_eq!(fs::symlink_metadata(&lp).unwrap().mode() & 0o777, 0o400);
+        assert_eq!(fs::symlink_metadata(&ldir).unwrap().mode() & 0o777, 0o500);
+        ls.accepted();
+        drop(ls);
+        assert!(lp.exists(), "accepted settings outlive drop");
+        LiveSettings::finish(&claude, &live);
+        assert!(!lp.exists());
+        assert!(!ldir.exists());
     }
 }

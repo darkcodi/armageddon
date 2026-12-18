@@ -1131,17 +1131,24 @@ fn pwd_is_the_worktree() {
 fn text_inside_a_script_names_no_path_unless_it_could_be_one() {
     let t = tree();
     let o = t.outside.display();
-    // Split off inside a sed script or code: only dots and slashes, or under a top folder
-    // that doesn't exist, which nothing can read and only root can make.
+    // Split off inside a sed script or code: under a top folder that doesn't exist (no `..`),
+    // which nothing can read and only root can make. Bare `/` and `..` are never skipped.
     for cmd in [
-        "sed -i 's/foo(/bar(/' src/x",
-        "sed -i 's/a\\[0\\]/b[1]/' src/x",
-        "sed -i 's/f(x)/{zzz-no-such-top}/' src/x",
+        "sed -i 's/a\\[0\\]/b[1]/g' src/x",
+        "sed -i 's/f(x)/zzz-no-such-top/g' src/x",
+    ] {
+        assert_eq!(bash(&t, cmd), Verdict::Pass, "{cmd}");
+    }
+    // Bare `/` and `..` after delimiters are denied (closes `python3 -c "os.chdir('../..')"` etc.).
+    for cmd in [
+        "python3 -c \"import os; os.chdir('../..')\"",
+        "python3 -c \"import os; os.chdir('/')\"",
         "python3 -c \"print('(..)')\"",
         "grep -n '\"///' src",
         "echo 'x:/'",
+        "sed -i 's/a\\[0\\]/b[1]/' src/x",
     ] {
-        assert_eq!(bash(&t, cmd), Verdict::Pass, "{cmd}");
+        assert!(outside(&bash(&t, cmd)), "{cmd}: {:?}", bash(&t, cmd));
     }
     // Under a top folder that exists, it is judged.
     for cmd in [
@@ -1739,5 +1746,70 @@ fn double_dash_p_clusters_and_function_names_keep_a_commands_start() {
             let bad = wrong(&t, list, &Verdict::Pass);
             assert!(bad.is_empty(), "{}: {bad:#?}", t.w.display());
         }
+    }
+}
+
+#[test]
+fn ansi_c_quoting_is_denied_in_bash_and_socket_checks_while_trailing_dollar_passes() {
+    let t = tree();
+    let want = Verdict::Deny(hook::ANSI_C_QUOTE.to_owned());
+    for cmd in [
+        r"cat $'\x2fetc\x2fpasswd'",
+        r"ls $'\x2e\x2e'",
+        r#"sh -c "cat \$'\x2fetc\x2fpasswd'""#,
+        r"echo $'hello'",
+    ] {
+        assert_eq!(bash(&t, cmd), want, "{cmd}");
+    }
+    // Single-quoted literal ending in `$` is not ANSI-C quoting.
+    assert_eq!(bash(&t, "cd 'a$'"), Verdict::Pass);
+
+    // Socket check also denies ANSI-C quoting on its own (even with no worktree).
+    let sock = t.outside.join("api.sock");
+    let fence = Fence {
+        role: Role::Coder,
+        worktree: Some(t.w.clone()),
+        api_socket: Some(sock),
+    };
+    let req = json!({"tool_name": "Bash", "tool_input": {"command": r"curl $'\x2fapi.sock'"}});
+    assert_eq!(
+        judge(&fence, req.to_string().as_bytes()),
+        Verdict::Deny("Bash may not reach Armageddon's API socket.".to_owned())
+    );
+}
+
+#[test]
+fn cd_and_pushd_are_fenced_to_the_worktree_not_system_trees() {
+    let t = tree();
+    std::fs::create_dir_all(t.w.join("src")).unwrap();
+    for ok in [
+        "cd src",
+        "cd ./src",
+        "pushd src",
+        "pushd -n src",
+        "pushd -- src",
+    ] {
+        assert_eq!(bash(&t, ok), Verdict::Pass, "{ok}");
+    }
+    for bad in [
+        "cd /etc",
+        "cd /usr/bin",
+        "pushd /etc",
+        "pushd /usr/bin",
+        "pushd",
+        "pushd -",
+        "pushd +1",
+        "pushd -0",
+        "pushd ~",
+        "pushd $HOME",
+        "pushd ../outside",
+        "pushd .git",
+        "pushd -n /etc",
+    ] {
+        assert!(
+            matches!(bash(&t, bad), Verdict::Deny(_)),
+            "{bad} must be denied, got {:?}",
+            bash(&t, bad)
+        );
     }
 }

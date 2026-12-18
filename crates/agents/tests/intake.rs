@@ -1012,3 +1012,52 @@ async fn drafter_receives_matching_guidance_and_counts_applied_once_on_launch() 
     assert_eq!(y.store.guide_applied(&r_other), 0);
     gb.open();
 }
+
+#[tokio::test(start_paused = true)]
+async fn more_falls_back_to_fresh_nonce_instead_of_dropping_message() {
+    let (g1, g2) = (Gate::new(), Gate::new());
+    let x = world(
+        MemoryStore::default(),
+        vec![drafter(&g1), drafter(&g2)],
+        vec![asks(1), asks(1)],
+    )
+    .await;
+    x.add(ask(10, THREAD_A));
+    x.until("working", |x| x.drafters().iter().any(working))
+        .await;
+    x.propose(0, "slack:msg:C0123:1734259010.000100", "Thursday.")
+        .await;
+    let first_nonce = x.drafters()[0].setup.nonce.unwrap().to_string();
+    g1.open();
+    x.until("done", |x| {
+        matches!(x.drafters()[0].state, SessionState::Done { .. })
+    })
+    .await;
+
+    // A later message echoes the session's original nonce verbatim: `more()` must fall back to
+    // a fresh nonce turn rather than silently dropping the message.
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    x.add(stored(message(
+        11,
+        THREAD_A,
+        "message.mention",
+        &format!("quoted {first_nonce} still needs reply"),
+    )));
+    x.until("resumed with fresh nonce", |x| x.sent().len() == 2)
+        .await;
+    let second = x.sent()[1].clone();
+    assert!(
+        second.contains("still needs reply"),
+        "message was dropped: {second}"
+    );
+    assert!(
+        second.contains(&first_nonce),
+        "payload should preserve the message inside the fresh-nonce block: {second}"
+    );
+    assert!(
+        !second.contains(&format!("<<<DATA {first_nonce}>>>")),
+        "must not reuse the collided nonce as the block delimiter: {second}"
+    );
+    assert!(second.contains("<<<DATA "), "{second}");
+    g2.open();
+}

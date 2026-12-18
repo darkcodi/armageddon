@@ -127,8 +127,16 @@ impl std::fmt::Debug for Transport {
 }
 
 fn kept(name: &OsStr) -> bool {
-    let name = name.as_bytes();
-    !name.starts_with(b"GIT_") || TRANSPORT.iter().any(|t| t.as_bytes() == name)
+    let bytes = name.as_bytes();
+    let starts_ci = |p: &[u8]| {
+        bytes
+            .get(..p.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(p))
+    };
+    if starts_ci(b"ARMAGEDDON_") || starts_ci(b"OLO_ARMADA_") {
+        return false;
+    }
+    !bytes.starts_with(b"GIT_") || TRANSPORT.iter().any(|t| t.as_bytes() == bytes)
 }
 
 /// What became of an approved push: core's `PushAnswer` case for case, and `NotStarted`.
@@ -322,6 +330,7 @@ async fn publish(dir: &Path, p: &GitPush, t: &Transport, setup: &Setup) -> PushO
         "--porcelain",
         "--atomic",
         &lease,
+        "--",
         p.remote.as_str(),
         &refspec,
     ];
@@ -410,8 +419,17 @@ fn words(text: &str) -> String {
     cleaned(&redacted(&cleaned(text, usize::MAX)), MAX_LABEL_CHARS)
 }
 
-/// `scheme://user:secret@host/…` as `scheme://host/…`.
+/// Redacts URL userinfo (`scheme://user:secret@host/…` -> `scheme://host/…`), secret
+/// query-string parameters (`access_token=`, `private_token=`, `token=`, `auth=`),
+/// `Authorization:` headers, and `armb_*` bridge tokens.
 fn redacted(text: &str) -> String {
+    let no_userinfo = strip_url_userinfo(text);
+    let no_query = strip_query_secrets(&no_userinfo);
+    let no_auth = strip_auth_headers(&no_query);
+    crate::prompt::mask_tokens(&no_auth).into_owned()
+}
+
+fn strip_url_userinfo(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some((before, after)) = rest.split_once("://") {
@@ -427,6 +445,68 @@ fn redacted(text: &str) -> String {
         };
     }
     out.push_str(rest);
+    out
+}
+
+fn strip_query_secrets(text: &str) -> String {
+    const PARAMS: [&str; 4] = ["access_token=", "private_token=", "token=", "auth="];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find(['?', '&']) {
+        out.push_str(rest.get(..=pos).unwrap_or_default());
+        rest = rest.get(pos + 1..).unwrap_or_default();
+        let matched = PARAMS.iter().find(|&&p| {
+            rest.get(..p.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(p))
+        });
+        if let Some(&param) = matched {
+            out.push_str(rest.get(..param.len()).unwrap_or_default());
+            rest = rest.get(param.len()..).unwrap_or_default();
+            let end = rest
+                .find(|c: char| {
+                    c == '&' || c == '#' || c.is_whitespace() || "'\"<>`)]},;".contains(c)
+                })
+                .unwrap_or(rest.len());
+            out.push_str("[redacted]");
+            rest = rest.get(end..).unwrap_or_default();
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn strip_auth_headers(text: &str) -> String {
+    const HEADER: &str = "authorization:";
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut copied = 0;
+    while i + HEADER.len() <= bytes.len() {
+        let boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'-';
+        if boundary
+            && bytes
+                .get(i..i + HEADER.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(HEADER.as_bytes()))
+        {
+            let after_colon = i + HEADER.len();
+            let mut val_start = after_colon;
+            while bytes
+                .get(val_start)
+                .is_some_and(|b| matches!(b, b' ' | b'\t'))
+            {
+                val_start += 1;
+            }
+            let rest = text.get(val_start..).unwrap_or_default();
+            let val_len = rest.find(['\n', '\r', '\'', '"']).unwrap_or(rest.len());
+            out.push_str(text.get(copied..val_start).unwrap_or_default());
+            out.push_str("[redacted]");
+            i = val_start + val_len;
+            copied = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(text.get(copied..).unwrap_or_default());
     out
 }
 
@@ -555,9 +635,47 @@ pub async fn remote_ref(
         Ok(Ok(dir)) => dir,
         _ => return RefOutcome::NoAnswer(words("the folder to read from is unavailable")),
     };
+    let ref_name = format!("refs/heads/{}", branch.as_str());
+    match check_ref_format(&transport.git, &dir, &ref_name).await {
+        Ok(()) => {}
+        Err(Check::NotStarted(w)) => return RefOutcome::NoAnswer(w),
+        Err(Check::Commit) => {
+            return RefOutcome::NoAnswer(words("the branch name isn't valid for git"));
+        }
+    }
     match setup(root, source, transport).await {
         Ok(setup) => read(transport, &dir, remote, branch, &setup).await,
         Err(w) => RefOutcome::NoAnswer(words(&w)),
+    }
+}
+
+async fn check_ref_format(
+    program: &Path,
+    dir: &Path,
+    ref_name: &str,
+) -> std::result::Result<(), Check> {
+    let mut command = Command::new(program);
+    command
+        .current_dir(dir)
+        .env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("LC_ALL", "C")
+        .args(["--no-pager", "check-ref-format", ref_name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = command
+        .spawn()
+        .map_err(|e| Check::NotStarted(words(&format!("git could not start: {e}"))))?;
+    match tokio::time::timeout(TIME, child.wait()).await {
+        Ok(Ok(status)) if status.code() == Some(0) => Ok(()),
+        _ => Err(Check::Commit),
     }
 }
 
@@ -588,7 +706,7 @@ async fn read(
     setup: &Setup,
 ) -> RefOutcome {
     let name = format!("refs/heads/{}", branch.as_str());
-    let args = ["ls-remote", "--exit-code", remote.as_str(), &name];
+    let args = ["ls-remote", "--exit-code", "--", remote.as_str(), &name];
     match run(t, git_dir, &args, Some(setup)).await {
         // Part of the list is no answer: the branch's line may be in the part dropped.
         Ran::Exited {
@@ -657,6 +775,7 @@ pub(in crate::git) async fn run(
         .env_clear()
         .envs(t.env.iter().map(|(k, v)| (k, v)))
         .envs(setup.map(Setup::env).unwrap_or_default())
+        .env("GIT_ALLOW_PROTOCOL", "ssh:https")
         .env("GIT_TERMINAL_PROMPT", "0")
         .arg(named)
         .args(args)
@@ -792,6 +911,11 @@ mod tests {
             "GIT_CONFIG_PARAMETERS",
             "GIT_SSH_X",
             "GIT_",
+            "ARMAGEDDON_TOKEN",
+            "ARMAGEDDON_SOCKET",
+            "armageddon_secret",
+            "OLO_ARMADA_TREE",
+            "olo_armada_agent",
         ] {
             assert!(!kept(OsStr::new(name)), "{name}");
         }
@@ -866,6 +990,38 @@ mod tests {
             "{hidden}"
         );
         assert_eq!(words(&"x".repeat(1000)).chars().count(), MAX_LABEL_CHARS);
+    }
+
+    #[test]
+    fn redacted_strips_tokens_query_secrets_and_auth_headers() {
+        let raw = "fatal: https://host/repo?access_token=s1&private_token=s2&TOKEN=s3&auth=s4&ok=1 \
+                   with armb_bridge99 and a\u{200b}rmb_split77.\n\
+                   Authorization: Bearer topsecret123\n\
+                   authorization: Basic dXNlcjpwYXNz\n\
+                   armb_adjacent\nAuthorization: Bearer adjacentsecret";
+        let clean = redacted(raw);
+        for leaked in [
+            "s1",
+            "s2",
+            "s3",
+            "s4",
+            "bridge99",
+            "split77",
+            "topsecret123",
+            "dXNlcjpwYXNz",
+            "adjacent",
+            "adjacentsecret",
+        ] {
+            assert!(!clean.contains(leaked), "{leaked} leaked in {clean}");
+        }
+        assert!(clean.contains("access_token=[redacted]"), "{clean}");
+        assert!(clean.contains("private_token=[redacted]"), "{clean}");
+        assert!(clean.contains("TOKEN=[redacted]"), "{clean}");
+        assert!(clean.contains("auth=[redacted]"), "{clean}");
+        assert!(clean.contains("&ok=1"), "{clean}");
+        assert!(clean.contains("armb_[redacted]"), "{clean}");
+        assert!(clean.contains("Authorization: [redacted]"), "{clean}");
+        assert!(clean.contains("authorization: [redacted]"), "{clean}");
     }
 
     #[test]

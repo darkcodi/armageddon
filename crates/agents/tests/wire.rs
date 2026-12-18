@@ -465,7 +465,7 @@ fn settings(d: &Dirs) -> (Vec<String>, std::path::PathBuf) {
     let path = std::path::PathBuf::from(&argv[i]);
     assert!(path.is_absolute() && path.ends_with("settings.json"));
     assert!(!path.starts_with(&d.work));
-    for (p, mode) in [(path.as_path(), 0o600), (path.parent().unwrap(), 0o700)] {
+    for (p, mode) in [(path.as_path(), 0o400), (path.parent().unwrap(), 0o500)] {
         assert_eq!(p.metadata().unwrap().permissions().mode() & 0o777, mode);
     }
     argv[i] = std::fs::read_to_string(&path).unwrap();

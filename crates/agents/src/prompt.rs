@@ -19,14 +19,130 @@
 //!   U+FFFF): invisible and direction-changing characters stay in the data, visible and
 //!   inert, and the JSON still reads back to exactly what was given.
 
+use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 use std::io;
 
+use armageddon_proto::limits::MAX_FIELD_STRING_BYTES;
+use armageddon_proto::text::{Bounded, FieldString};
+use armageddon_proto::{FieldValue, Fields};
 use serde::Serialize;
 
 /// The characters escaped in a data block, and checked for in a bridge's short texts:
 /// proto's table.
 pub use armageddon_proto::text::{ESCAPED, is_escaped, without_escaped};
+
+/// What a bridge token (`armb_*`) is replaced with wherever untrusted text reaches a model
+/// or a log. Matches `armageddon_core::token::REDACTED`.
+pub const REDACTED_TOKEN: &str = "armb_[redacted]";
+const TOKEN_PREFIX: &str = "armb_";
+
+/// `text` with every `armb_*` bridge token replaced by [`REDACTED_TOKEN`], matching
+/// `armageddon_core::token::mask_all` (including tokens split by any [`ESCAPED`] character
+/// inside the prefix, between prefix and body, or inside the body). A bare `armb_` and
+/// [`REDACTED_TOKEN`] itself stay as they are.
+pub fn mask_tokens(text: &str) -> Cow<'_, str> {
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut from = 0;
+    while let Some(at) = text.get(from..).and_then(|rest| rest.find('a')) {
+        let at = from + at;
+        match token_at(text, at) {
+            Ok(end) => {
+                out.push_str(text.get(copied..at).unwrap_or(""));
+                out.push_str(REDACTED_TOKEN);
+                copied = end;
+                from = end;
+            }
+            Err(resume) => from = resume,
+        }
+    }
+    if copied == 0 {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(text.get(copied..).unwrap_or(""));
+    Cow::Owned(out)
+}
+
+fn is_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '-' || c == '_'
+}
+
+fn skip_escaped(text: &str, i: usize) -> usize {
+    let rest = text.get(i..).unwrap_or("");
+    i + rest.find(|c: char| !is_escaped(c)).unwrap_or(rest.len())
+}
+
+fn char_at(text: &str, i: usize) -> Option<char> {
+    text.get(i..).and_then(|rest| rest.chars().next())
+}
+
+fn token_at(text: &str, at: usize) -> Result<usize, usize> {
+    let mut i = at + 'a'.len_utf8();
+    for want in TOKEN_PREFIX.chars().skip(1) {
+        i = skip_escaped(text, i);
+        match char_at(text, i) {
+            Some(c) if c == want => i += c.len_utf8(),
+            _ => return Err(i),
+        }
+    }
+    let mut end = None;
+    loop {
+        let next = skip_escaped(text, i);
+        match char_at(text, next) {
+            Some(c) if is_token_char(c) => {
+                i = next + c.len_utf8();
+                end = Some(i);
+            }
+            _ => break,
+        }
+    }
+    end.ok_or(i)
+}
+
+fn mask_field_string(s: &FieldString) -> FieldString {
+    let masked = mask_tokens(s.as_str());
+    match masked {
+        Cow::Borrowed(_) => s.clone(),
+        Cow::Owned(mut text) => {
+            if text.len() > MAX_FIELD_STRING_BYTES {
+                let mut end = MAX_FIELD_STRING_BYTES;
+                while end > 0 && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text.truncate(end);
+            }
+            FieldString::try_from(text).unwrap_or_else(|_| {
+                FieldString::try_from(REDACTED_TOKEN).unwrap_or_else(|_| s.clone())
+            })
+        }
+    }
+}
+
+/// Masks every `armb_*` token in an event's [`Fields`]; any key whose name itself carries an
+/// `armb_*` token is omitted rather than leaked.
+pub fn mask_fields(fields: &Fields) -> Fields {
+    let mut out = Fields::new();
+    for (k, v) in fields.iter() {
+        if matches!(mask_tokens(k.as_str()), Cow::Owned(_)) {
+            continue;
+        }
+        let mv = match v {
+            FieldValue::String(s) => FieldValue::String(mask_field_string(s)),
+            FieldValue::List(items) => {
+                let masked: Vec<FieldString> = items.iter().map(mask_field_string).collect();
+                match Bounded::try_from(masked) {
+                    Ok(b) => FieldValue::List(b),
+                    Err(_) => continue,
+                }
+            }
+            FieldValue::Number(n) => FieldValue::Number(n.clone()),
+            FieldValue::Bool(b) => FieldValue::Bool(*b),
+        };
+        let _ = out.insert(k.clone(), mv);
+    }
+    out
+}
 
 /// A prompt's nonce: 128 random bits, written as 32 lowercase hex digits.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -558,5 +674,56 @@ mod tests {
         let parsed: Value = serde_json::from_str(b.guidance().unwrap()).unwrap();
         assert_eq!(parsed["rules"], json!(rules));
         assert_eq!(parsed["memories"], json!(memories));
+    }
+
+    #[test]
+    fn mask_tokens_masks_plain_and_invisible_char_split_tokens() {
+        assert_eq!(mask_tokens("no token here"), "no token here");
+        assert_eq!(mask_tokens("bare armb_ stays"), "bare armb_ stays");
+        assert_eq!(
+            mask_tokens("already armb_[redacted] ok"),
+            "already armb_[redacted] ok"
+        );
+        assert_eq!(
+            mask_tokens("bearer armb_secret_12345."),
+            "bearer armb_[redacted]."
+        );
+        // Invisible chars splitting the prefix or body are still caught.
+        let split = "leak a\u{200b}rmb_\u{202e}top\u{e0041}secret! and armb_second-99";
+        let masked = mask_tokens(split);
+        assert!(!masked.contains("top"), "{masked}");
+        assert!(!masked.contains("secret"), "{masked}");
+        assert!(!masked.contains("second-99"), "{masked}");
+        assert_eq!(masked, "leak armb_[redacted]! and armb_[redacted]");
+    }
+
+    #[test]
+    fn mask_fields_masks_values_and_omits_token_keys() {
+        let fields: Fields = serde_json::from_value(json!({
+            "note": "use armb_abc123 now",
+            "tags": ["ok", "x arm\u{200b}b_split99 y"],
+            "armb_keysecret": "dropped"
+        }))
+        .unwrap();
+        let masked = mask_fields(&fields);
+        assert_eq!(masked.len(), 2);
+        assert!(!masked.iter().any(|(k, _)| k.as_str().contains("keysecret")));
+        assert_eq!(
+            masked.get("note"),
+            Some(&FieldValue::String(
+                "use armb_[redacted] now".parse().unwrap()
+            ))
+        );
+        assert_eq!(
+            masked.get("tags"),
+            Some(&FieldValue::List(
+                vec![
+                    "ok".parse().unwrap(),
+                    "x armb_[redacted] y".parse().unwrap(),
+                ]
+                .try_into()
+                .unwrap()
+            ))
+        );
     }
 }

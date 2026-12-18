@@ -123,6 +123,11 @@ async fn your_answer_after_the_run_queues_a_run_whose_turn_quotes_the_question()
     assert_eq!(sent.len(), 2, "{sent:?}");
     assert!(sent[1].starts_with(QUESTION_ANSWERED), "{}", sent[1]);
     assert!(sent[1].contains(PERSON_NOTE));
+    assert!(
+        sent[1].contains("Only the `answer` field is from the person"),
+        "{}",
+        sent[1]
+    );
     assert!(sent[1].contains("Which total?"));
     assert!(sent[1].contains(r#""choice":"Exact""#), "{}", sent[1]);
     assert!(matches!(x.row(&ask).await.state, AskState::Answered { .. }));

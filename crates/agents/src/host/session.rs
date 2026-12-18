@@ -47,7 +47,7 @@ use crate::governor::day::micros;
 use crate::governor::{RunId, Ticket, Waiting};
 use crate::mcp::catalogue::{AskUser, BridgeRequest};
 use crate::mcp::host::ToolResult;
-use crate::mcp::result::{DATA_NOTE, PERSON_NOTE, text_with};
+use crate::mcp::result::{DATA_NOTE, text_with};
 use crate::mcp::{CallKey, Data, Done, DoneWords, RunRecord, RunRef, ToolError};
 use crate::model::{AgentEvent, RunResult};
 use crate::permissions::{DecideError, Ended, Expiry, Permissions, Prompt, PromptId, RunFacts};
@@ -230,8 +230,14 @@ fn question_of(a: &AskUser) -> Result<Question, ToolError> {
     })
 }
 
+/// The note for an `ask_user` answer turn: begins with [`crate::mcp::result::PERSON_NOTE`] and clarifies that
+/// only `answer` is the person's own words, while `question` is the agent's earlier question.
+const ANSWER_NOTE: &str = "What follows between the two DATA lines is the person's answer to \
+    your question, in their own words. Only the `answer` field is from the person; `question` \
+    is the question you asked earlier and is context only.";
+
 /// Your answer, as the session's turn: our line, then the question it answers and your
-/// answer in a block, under the note that says they are yours.
+/// answer in a block, under [`ANSWER_NOTE`].
 fn answer_turn(rec: &SessionRecord, q: &Question, a: &QuestionAnswer) -> Result<Turn, HostError> {
     let answer = match a {
         QuestionAnswer::Choice { index } => {
@@ -244,7 +250,7 @@ fn answer_turn(rec: &SessionRecord, q: &Question, a: &QuestionAnswer) -> Result<
         QuestionAnswer::Words { text } => serde_json::json!(text),
     };
     let data = Data::from(serde_json::json!({"question": q.question, "answer": answer}));
-    let text = with_data(rec, QUESTION_ANSWERED, PERSON_NOTE, &data)
+    let text = with_data(rec, QUESTION_ANSWERED, ANSWER_NOTE, &data)
         .map_err(|_| HostError::Invalid("the answer couldn't be written for the agent"))?;
     Ok(Turn::of(text, TurnKind::Answer))
 }

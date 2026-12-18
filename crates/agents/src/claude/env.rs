@@ -13,7 +13,7 @@ pub const ADDED: [(&str, &str); 3] = [
 pub const KEPT: &str = "CLAUDE_CONFIG_DIR";
 
 /// Prefixes of the variables removed.
-const STRIPPED_PREFIXES: [&str; 7] = [
+const STRIPPED_PREFIXES: [&str; 8] = [
     "CLAUDE",
     "ANTHROPIC_",
     "OLO_ARMADA_",
@@ -22,10 +22,12 @@ const STRIPPED_PREFIXES: [&str; 7] = [
     "AWS_",
     "AZURE_",
     "GOOGLE_APPLICATION_CREDENTIALS",
+    // Never resolve a git helper or config relative to untrusted checkout contents.
+    "GIT_",
 ];
 
 /// Suffixes of credential-like names, removed whatever comes before them.
-const STRIPPED_SUFFIXES: [&str; 7] = [
+const STRIPPED_SUFFIXES: [&str; 12] = [
     "_TOKEN",
     "_SECRET",
     "_SECRET_KEY",
@@ -33,10 +35,38 @@ const STRIPPED_SUFFIXES: [&str; 7] = [
     "_API_KEY",
     "_ACCESS_KEY",
     "_CREDENTIALS",
+    "_KEY",
+    "_PASS",
+    "_PWD",
+    "_AUTH",
+    "_DSN",
 ];
 
-/// Names removed whole.
-const STRIPPED_NAMES: [&str; 2] = ["SSH_AUTH_SOCK", "GPG_AGENT_INFO"];
+/// Names removed whole (session buses, loader/interpreter hooks, credentials, exact secret names).
+const STRIPPED_NAMES: [&str; 22] = [
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "GPG_AGENT_INFO",
+    "GNUPGHOME",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "LD_PRELOAD",
+    "DYLD_INSERT_LIBRARIES",
+    "BASH_ENV",
+    "ENV",
+    "NODE_OPTIONS",
+    "PYTHONPATH",
+    "PGPASSWORD",
+    "MYSQL_PWD",
+    "DATABASE_URL",
+    "REDIS_URL",
+    "KUBECONFIG",
+    "DOCKER_CONFIG",
+    "NETRC",
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+];
 
 /// Whether a variable of the parent's is removed before `claude` starts.
 pub fn is_stripped(name: &OsStr) -> bool {
@@ -53,8 +83,8 @@ pub fn is_stripped(name: &OsStr) -> bool {
         || STRIPPED_NAMES.contains(&upper.as_str())
 }
 
-/// The child's whole environment: the parent's, less what is stripped, plus [`ADDED`].
-/// The child gets exactly this (`env_clear` first).
+/// The child's whole environment: the parent's, less what is stripped, with relative `PATH`
+/// entries removed, plus [`ADDED`]. The child gets exactly this (`env_clear` first).
 pub fn clean_env<I>(parent: I) -> Vec<(OsString, OsString)>
 where
     I: IntoIterator<Item = (OsString, OsString)>,
@@ -62,6 +92,18 @@ where
     let mut env: Vec<(OsString, OsString)> = parent
         .into_iter()
         .filter(|(k, _)| !is_stripped(k))
+        .map(|(k, v)| {
+            if k == "PATH" {
+                let cleaned =
+                    std::env::join_paths(std::env::split_paths(&v).filter(|p| p.is_absolute()))
+                        .ok()
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
+                (k, cleaned)
+            } else {
+                (k, v)
+            }
+        })
         .collect();
     for (k, v) in ADDED {
         env.push((k.into(), v.into()));
@@ -126,5 +168,67 @@ mod tests {
                 assert_eq!(v, "1");
             }
         }
+    }
+
+    #[test]
+    fn strips_session_buses_loader_hooks_credentials_git_and_relative_path() {
+        let stripped = [
+            "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "BASH_ENV",
+            "ENV",
+            "NODE_OPTIONS",
+            "PYTHONPATH",
+            "PGPASSWORD",
+            "MYSQL_PWD",
+            "DATABASE_URL",
+            "REDIS_URL",
+            "SSH_AGENT_PID",
+            "GNUPGHOME",
+            "KUBECONFIG",
+            "DOCKER_CONFIG",
+            "NETRC",
+            "TOKEN",
+            "SECRET",
+            "PASSWORD",
+            "GIT_DIR",
+            "GIT_SSH_COMMAND",
+            "MY_KEY",
+            "SMTP_PASS",
+            "ADMIN_PWD",
+            "PROXY_AUTH",
+            "SENTRY_DSN",
+        ];
+        let mut parent: Vec<(OsString, OsString)> = stripped
+            .iter()
+            .map(|k| (OsString::from(k), OsString::from("v")))
+            .collect();
+        parent.push((
+            OsString::from("PATH"),
+            OsString::from(".:/usr/bin:rel:/bin"),
+        ));
+        parent.push((OsString::from("HOME"), OsString::from("/home/dana")));
+        let env = clean_env(parent);
+        for k in stripped {
+            assert!(
+                !env.iter().any(|(ek, _)| ek == k),
+                "{k} should have been stripped"
+            );
+        }
+        let path = env
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.to_str().unwrap());
+        assert_eq!(path, Some("/usr/bin:/bin"));
+
+        // PATH with only relative entries falls back to /usr/bin:/bin.
+        let fallback = clean_env([(OsString::from("PATH"), OsString::from(".:./bin"))]);
+        let fpath = fallback
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.to_str().unwrap());
+        assert_eq!(fpath, Some("/usr/bin:/bin"));
     }
 }

@@ -217,11 +217,21 @@ impl Remote {
         );
         let home = root.join("githome");
         fs::create_dir(&home).unwrap();
+        let ssh = home.join("local-ssh");
+        fs::write(
+            &ssh,
+            "#!/bin/sh\nwhile [ \"$#\" -gt 1 ]; do shift; done\nexec /bin/sh -c \"$1\"\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(
             home.join(".gitconfig"),
             format!(
                 "[user]\n\tname = Zed Ward\n\temail = zed@example.dev\n\
-                 [url \"{}\"]\n\tinsteadOf = {URL}\n",
+                 [core]\n\tsshCommand = {}\n\
+                 [url \"ssh://local.invalid{}\"]\n\tinsteadOf = {URL}\n",
+                ssh.display(),
                 root.join("remote.git").display()
             ),
         )

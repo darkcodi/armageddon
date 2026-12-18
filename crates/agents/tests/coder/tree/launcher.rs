@@ -172,6 +172,22 @@ async fn edits_and_reports_to_a_settled_job_with_the_coders_launch() {
     );
     let m = fs::symlink_metadata(&tmp).unwrap();
     assert!(m.is_dir() && m.permissions().mode() & 0o777 == 0o700);
+    // `--settings` lives in a dedicated private sibling directory outside claude-tmp and worktree,
+    // and is removed once the run finishes.
+    let settings_path = PathBuf::from(at("--settings"));
+    let settings_parent = w.repo.root.with_file_name("claude-settings");
+    assert!(
+        settings_path.starts_with(&settings_parent),
+        "settings {} not under {}",
+        settings_path.display(),
+        settings_parent.display()
+    );
+    assert!(!settings_path.starts_with(&tmp));
+    assert!(!settings_path.starts_with(&worktree));
+    assert!(
+        !settings_path.exists(),
+        "settings file cleaned up after run"
+    );
 }
 
 #[tokio::test]

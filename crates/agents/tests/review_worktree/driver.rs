@@ -377,9 +377,22 @@ async fn stop_waits_for_the_stubborn_reader_and_its_private_settings() {
         () = x.input() => {}
     }
     let path = x.settings();
+    assert!(
+        path.starts_with(x.repo.data.join("claude-settings")),
+        "settings {} not under claude-settings",
+        path.display()
+    );
     assert_eq!(
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o600
+        0o400
+    );
+    assert_eq!(
+        fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o500
     );
     let settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(

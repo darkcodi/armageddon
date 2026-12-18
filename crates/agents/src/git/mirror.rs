@@ -129,10 +129,15 @@ impl Setup {
 
 /// The family of a key a push may use, as git spells keys (section and name lower case).
 /// Hooks only from the person's system or global config, never the mirror's own.
+/// Dangerous transport protocols (`ext`, `fd`, `file`) and `url.*` rewrites targeting them
+/// are always rejected.
 fn family(scope: &[u8], key: &[u8]) -> Option<&'static str> {
     let within = |prefix: &[u8], suffix: &[u8]| {
         key.len() > prefix.len() + suffix.len() && key.starts_with(prefix) && key.ends_with(suffix)
     };
+    if forbidden_protocol_key(key) || forbidden_url_key(key) {
+        return None;
+    }
     match key {
         b"core.sshcommand" | b"core.askpass" | b"core.gitproxy" => Some("core"),
         b"core.hookspath" => matches!(scope, b"system" | b"global").then_some("hooks"),
@@ -143,6 +148,30 @@ fn family(scope: &[u8], key: &[u8]) -> Option<&'static str> {
         _ if within(b"protocol.", b"") => Some("protocol"),
         _ => None,
     }
+}
+
+fn forbidden_protocol_key(key: &[u8]) -> bool {
+    let Some(rest) = key.strip_prefix(b"protocol.") else {
+        return false;
+    };
+    let proto = rest.split(|&b| b == b'.').next().unwrap_or(rest);
+    proto.eq_ignore_ascii_case(b"ext")
+        || proto.eq_ignore_ascii_case(b"fd")
+        || proto.eq_ignore_ascii_case(b"file")
+}
+
+fn forbidden_url_key(key: &[u8]) -> bool {
+    let Some(base) = key.strip_prefix(b"url.").and_then(|r| {
+        r.strip_suffix(b".insteadof")
+            .or_else(|| r.strip_suffix(b".pushinsteadof"))
+    }) else {
+        return false;
+    };
+    let starts = |p: &[u8]| {
+        base.get(..p.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(p))
+    };
+    starts(b"ext::") || starts(b"fd::") || starts(b"file:")
 }
 
 /// The mirror's transport config, read whole or not at all.
@@ -387,5 +416,55 @@ mod tests {
         for value in ["gitlab.work", "X-A", "/etc", "store", "~/.ssh"] {
             assert!(!printed.contains(value), "{printed}");
         }
+    }
+
+    #[test]
+    fn dangerous_protocol_and_url_rewrites_are_rejected() {
+        let setup = Setup::of(vec![
+            entry("local", "protocol.ext.allow", Some("always")),
+            entry("global", "protocol.EXT.allow", Some("always")),
+            entry("local", "protocol.fd.allow", Some("always")),
+            entry("local", "protocol.file.allow", Some("always")),
+            entry("local", "url.ext::sh -c id.insteadof", Some("https://a/")),
+            entry("global", "url.EXT::sh.pushinsteadof", Some("https://b/")),
+            entry("local", "url.fd::3.insteadof", Some("https://c/")),
+            entry("local", "url.file:///tmp/x.insteadof", Some("https://d/")),
+            entry(
+                "local",
+                "url.FILE:///tmp/y.pushinsteadof",
+                Some("https://e/"),
+            ),
+            // Safe protocol / URL config stays accepted.
+            entry("local", "protocol.version", Some("2")),
+            entry("local", "protocol.https.allow", Some("always")),
+            entry(
+                "local",
+                "url.https://h.example/.insteadof",
+                Some("https://g/"),
+            ),
+            entry(
+                "local",
+                "url.ssh://git@h.example/.pushinsteadof",
+                Some("https://g/"),
+            ),
+        ]);
+        let keys: Vec<String> = setup
+            .env()
+            .into_iter()
+            .filter_map(|(k, v)| {
+                k.to_str()?
+                    .starts_with("GIT_CONFIG_KEY_")
+                    .then(|| v.into_string().unwrap())
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "protocol.version",
+                "protocol.https.allow",
+                "url.https://h.example/.insteadof",
+                "url.ssh://git@h.example/.pushinsteadof",
+            ]
+        );
     }
 }

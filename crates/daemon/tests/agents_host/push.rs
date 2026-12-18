@@ -73,11 +73,18 @@ impl Lab {
             &server.join("post-receive"),
             &format!("cat >/dev/null\nif [ -f {m}/slow-after ]; then sleep 30; fi\nexit 0"),
         );
+        let ssh = dir.join("local-ssh");
+        hook(
+            &ssh,
+            "while [ \"$#\" -gt 1 ]; do shift; done\nexec /bin/sh -c \"$1\"\n",
+        );
         std::fs::write(
             h.home.join(".gitconfig"),
             format!(
                 "[user]\n\tname = Zed Ward\n\temail = zed@example.dev\n\
-                 [url \"{}\"]\n\tinsteadOf = {URL}\n",
+                 [core]\n\tsshCommand = {}\n\
+                 [url \"ssh://local.invalid{}\"]\n\tinsteadOf = {URL}\n",
+                ssh.display(),
                 remote.display()
             ),
         )

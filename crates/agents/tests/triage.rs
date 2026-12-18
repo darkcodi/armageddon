@@ -801,3 +801,71 @@ fn the_model_sees_the_last_five_context_items_and_none_of_the_ids() {
         assert!(!json.contains(absent), "{absent} in {json}");
     }
 }
+
+#[tokio::test]
+async fn bridge_tokens_are_masked_across_triage_view_prompt_and_outputs() {
+    let raw_a = "armb_secret_alpha_1";
+    let split_b = "a\u{200b}rmb_secret_beta_2";
+    let mut t = te(
+        1,
+        "message.channel",
+        json!({
+            "subject_title": format!("Title {raw_a}"),
+            "text": format!("Body {raw_a} and {split_b}"),
+            "actor": {"id": "U0SAM", "name": format!("sam_{raw_a}"), "display_name": format!("Sam {split_b}")},
+            "location": {"label": format!("#ops-{raw_a}")},
+            "context": [{"text": format!("ctx {split_b}"), "actor": {"id": "U1", "name": format!("bob_{raw_a}")}}],
+            "attachments": [{"name": format!("log-{raw_a}.txt"), "url": "https://files.example.com/1"}],
+            "fields": {
+                "note": format!("field {raw_a}"),
+                "tags": ["ok", format!("tag {split_b}")],
+                "armb_keyleak": "must-be-omitted"
+            }
+        }),
+    );
+    t.workstream = Some(format!("WS {raw_a}"));
+    let item = armageddon_agents::triage::view::view(&t, "e1");
+    let view_json = serde_json::to_string(&item).unwrap();
+    for leaked in [
+        "secret_alpha_1",
+        "secret_beta_2",
+        "keyleak",
+        "must-be-omitted",
+    ] {
+        assert!(
+            !view_json.contains(leaked),
+            "{leaked} leaked in {view_json}"
+        );
+    }
+    assert!(view_json.contains("armb_[redacted]"), "{view_json}");
+
+    // End-to-end triage prompt and model output cleaning mask tokens too.
+    let fake = answer(vec![json!({
+        "event": "e1",
+        "kind": "ask",
+        "needs_you": true,
+        "playbook": "reply",
+        "why_now": format!("Needs answer on {raw_a} and {split_b}")
+    })]);
+    let res = run(&fake, vec![t]).await;
+    let (req, _) = &fake.requests()[0];
+    for leaked in ["secret_alpha_1", "secret_beta_2", "keyleak"] {
+        assert!(!req.prompt.contains(leaked), "{leaked} in prompt");
+    }
+    let Why::Model { why_now, .. } = &only(&res).why else {
+        panic!("expected model verdict");
+    };
+    assert!(!why_now.contains("secret_alpha_1"), "{why_now}");
+    assert!(!why_now.contains("secret_beta_2"), "{why_now}");
+    assert!(why_now.contains("armb_[redacted]"), "{why_now}");
+
+    // Inference failure error recorded on triage is masked as well.
+    let failing = FakeInference::new([Err(InferenceError::Exit {
+        code: Some(1),
+        stderr: format!("bad token {raw_a} here"),
+    })]);
+    let failed = run(&failing, vec![te(2, "message.channel", json!({}))]).await;
+    let err = failed.record.calls[0].error.as_deref().unwrap();
+    assert!(!err.contains("secret_alpha_1"), "{err}");
+    assert!(err.contains("armb_[redacted]"), "{err}");
+}

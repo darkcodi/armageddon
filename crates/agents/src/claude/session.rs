@@ -118,19 +118,6 @@ impl ClaudeRuntime {
     fn admitted_env(&self, tmp: &Path) -> Result<Vec<(OsString, OsString)>, RuntimeError> {
         leftovers::make_tmp(tmp).map_err(RuntimeError::Spawn)?;
         let mut env = clean_env(self.parent_env.iter().cloned());
-        env.retain(|(k, _)| !k.as_encoded_bytes().starts_with(b"GIT_"));
-        for (key, value) in &mut env {
-            if key == "PATH" {
-                *value =
-                    std::env::join_paths(std::env::split_paths(value).filter(|p| p.is_absolute()))
-                        .map_err(|_| {
-                            RuntimeError::Spawn(std::io::ErrorKind::InvalidInput.into())
-                        })?;
-                if value.is_empty() {
-                    *value = "/usr/bin:/bin".into();
-                }
-            }
-        }
         env.push(("CLAUDE_CODE_TMPDIR".into(), tmp.into()));
         Ok(env)
     }
@@ -160,6 +147,7 @@ impl ClaudeRuntime {
             env,
             cwd: worktree.clone(),
         };
+        let settings_dir = admitted_settings_dir(&spec.tmp, &worktree)?;
         let facts = RunFacts {
             session: spec.ticket.session.clone(),
             role: Role::Coder,
@@ -173,7 +161,16 @@ impl ClaudeRuntime {
             nonce,
             mark: None,
         };
-        spawn_guarded(&launch, self.grace, None, None, Some(guard), Some(gate)).ok()
+        spawn_guarded(
+            &launch,
+            self.grace,
+            None,
+            None,
+            Some(guard),
+            Some(gate),
+            Some(&settings_dir),
+        )
+        .ok()
     }
 
     pub fn with_grace(mut self, grace: Duration) -> Self {
@@ -266,11 +263,14 @@ impl AgentRuntime for ClaudeRuntime {
             if !self.program.is_absolute() {
                 return Err(RuntimeError::Spawn(std::io::ErrorKind::InvalidInput.into()));
             }
+            let cwd: PathBuf = spec.guard.lease.cwd().into();
+            let settings_dir = admitted_settings_dir(&spec.tmp, &cwd)
+                .ok_or_else(|| RuntimeError::Spawn(std::io::ErrorKind::InvalidInput.into()))?;
             let launch = LaunchSpec {
                 program: self.program.clone(),
                 args: argv::reviewer_args(&spec)?,
                 env: self.admitted_env(&spec.tmp)?,
-                cwd: spec.guard.lease.cwd().into(),
+                cwd,
             };
             spawn_guarded(
                 &launch,
@@ -279,6 +279,7 @@ impl AgentRuntime for ClaudeRuntime {
                 None,
                 Some(Guard::Review(spec.guard)),
                 None,
+                Some(&settings_dir),
             )
         })
     }
@@ -323,6 +324,21 @@ impl AgentRuntime for ClaudeRuntime {
     }
 }
 
+/// Private sibling folder `<data>/claude-settings` for an admitted run's read-only
+/// `--settings` file: outside both `CLAUDE_CODE_TMPDIR` (`<data>/claude-tmp/<run>`) and `cwd`.
+fn admitted_settings_dir(tmp: &Path, cwd: &Path) -> Option<PathBuf> {
+    let tmp_parent = tmp.parent().filter(|p| p.is_absolute())?;
+    let dir = tmp_parent.with_file_name("claude-settings");
+    if !dir.is_absolute()
+        || dir == tmp_parent
+        || dir.starts_with(cwd)
+        || dir.starts_with(tmp_parent)
+    {
+        return None;
+    }
+    Some(dir)
+}
+
 /// Starts `launch` and the task that drives it. The process leads a group of its own,
 /// listed in `started`, when given, until the task has seen it end.
 pub(crate) fn spawn(
@@ -331,7 +347,7 @@ pub(crate) fn spawn(
     tap: Option<WireTap>,
     started: Option<&group::Started>,
 ) -> Result<SessionHandle, RuntimeError> {
-    spawn_guarded(launch, grace, tap, started, None, None)
+    spawn_guarded(launch, grace, tap, started, None, None, None)
 }
 
 /// What an admitted session keeps until its group has ended.
@@ -354,6 +370,7 @@ fn spawn_guarded(
     started: Option<&group::Started>,
     guard: Option<Guard>,
     gate: Option<Gate>,
+    settings_base: Option<&Path>,
 ) -> Result<SessionHandle, RuntimeError> {
     // Keep the file until the group exits, independent of the MCP handshake.
     let mut args = launch.args.clone();
@@ -362,7 +379,8 @@ fn spawn_guarded(
         .position(|pair| pair[0] == "--settings")
         .map(|i| i + 1)
         .ok_or_else(|| RuntimeError::Other("session settings missing".into()))?;
-    let settings = McpConfigFile::settings(&args[json]).map_err(RuntimeError::Spawn)?;
+    let settings =
+        McpConfigFile::settings_in(settings_base, &args[json]).map_err(RuntimeError::Spawn)?;
     args[json] = settings
         .path()
         .to_str()

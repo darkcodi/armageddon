@@ -40,7 +40,7 @@ use super::store::{
 use super::{Host, HostError};
 use crate::governor::Wall;
 use crate::playbook::reply::{self, Asking, ReplyGroup, ReplyRun};
-use crate::prompt::Nonce;
+use crate::prompt::{Nonce, PromptError};
 use crate::runtime::Inference;
 use crate::triage::collector::MAX_EVENTS;
 use crate::triage::{
@@ -539,8 +539,22 @@ impl Task {
             })
             .and_then(|(_, s)| s.workstream.as_ref().map(|w| w.title.clone()));
         let now = self.parts.wall.now().into();
-        let Ok(text) = ReplyRun::more(&group, &events, &me, title.as_deref(), now, nonce) else {
-            return Ok(Given::Given);
+        let text = match ReplyRun::more(&group, &events, &me, title.as_deref(), now, nonce) {
+            Ok(text) => text,
+            Err(PromptError::NonceInData) => {
+                let Ok(text) = ReplyRun::more_with_fresh_nonce(
+                    &group,
+                    &events,
+                    &me,
+                    title.as_deref(),
+                    now,
+                    fresh()?,
+                ) else {
+                    return Ok(Given::Given);
+                };
+                text
+            }
+            Err(_) => return Ok(Given::Given),
         };
         match self.host.more(&current, Turn::more(text), through).await {
             Ok(()) => Ok(Given::Given),

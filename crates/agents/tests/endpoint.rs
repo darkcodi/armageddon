@@ -519,3 +519,45 @@ async fn a_pid_at_the_bind_deadline_before_the_first_poll_is_also_late() {
     assert_eq!(now.elapsed(), Duration::ZERO);
     assert!(!path.exists());
 }
+
+#[tokio::test]
+async fn debug_format_never_reveals_endpoint_secret() {
+    let d = dir();
+    let e = Endpoint::bind(d.path()).unwrap();
+    let secret = e.secret().to_owned();
+    let dbg = format!("{e:?} {e:#?}");
+    assert!(!dbg.contains(&secret), "secret leaked in Debug: {dbg}");
+    assert!(dbg.contains("[redacted]"), "{dbg}");
+}
+
+#[tokio::test]
+async fn concurrent_auth_attempts_are_capped_at_sixteen() {
+    let d = dir();
+    let e = Endpoint::bind(d.path())
+        .unwrap()
+        .with_bounds(Duration::from_secs(5), Duration::from_secs(5));
+    e.parent().set(our_parent());
+    let (path, secret) = (e.path().to_owned(), e.secret().to_owned());
+    let mut accepted = tokio::spawn(e.accept());
+
+    // Hold 16 silent connections open at the cap.
+    let mut held = Vec::new();
+    for _ in 0..16 {
+        held.push(UnixStream::connect(&path).await.unwrap());
+    }
+    // Give the accept loop a moment to register all 16.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // A 17th connection carrying the valid secret must wait while all 16 slots are full.
+    let _good = connect_with(&path, format!("{secret}\n").as_bytes()).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), &mut accepted)
+            .await
+            .is_err(),
+        "17th concurrent auth attempt must not be accepted while 16 slots are full"
+    );
+
+    // Releasing one slot admits the queued valid connection promptly.
+    drop(held.pop());
+    let stream = tokio::time::timeout(WAIT, accepted).await.unwrap().unwrap();
+    assert!(stream.is_ok(), "{stream:?}");
+}

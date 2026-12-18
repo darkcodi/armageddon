@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::model::Role;
-use crate::prompt::{Nonce, data_json, without_escaped};
+use crate::prompt::{Nonce, data_json, mask_tokens, without_escaped};
 use crate::runtime::{Inference, InferenceError, schema_for};
 use crate::spec::{Budget, InferenceRequest};
 
@@ -601,7 +601,7 @@ async fn call(
             })
         }
         Err(e) => {
-            rec.error = Some(e.to_string());
+            rec.error = Some(mask_tokens(&e.to_string()).into_owned());
             Err(Failure::of(&e))
         }
     };
@@ -695,10 +695,11 @@ fn from_model(v: &schema::ModelVerdict, floor: Option<Floor>, notes: &mut Vec<No
     }
 }
 
-/// Model text for showing: nothing invisible or reordering, trimmed, at most `max`
-/// characters.
+/// Model text for showing: bridge tokens masked, nothing invisible or reordering, trimmed,
+/// at most `max` characters.
 pub fn clean(text: &str, max: usize) -> String {
-    without_escaped(text).trim().chars().take(max).collect()
+    let masked = mask_tokens(text);
+    without_escaped(&masked).trim().chars().take(max).collect()
 }
 
 /// A replay's findings.

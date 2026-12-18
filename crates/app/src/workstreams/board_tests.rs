@@ -368,3 +368,92 @@ fn a_head_needing_you_beats_even_done_and_a_fold_retires_the_click(cx: &mut Test
     assert!(r.view(cx).read_with(cx, |v, _| v.id.is_none()));
     assert!(r.requests(GET).is_empty());
 }
+
+/// Frame board: each card's one line and its agent's chip, from the topic's heads; no "Updated".
+#[gpui::test]
+fn cards_draw_their_line_and_agent_as_the_frame(cx: &mut TestAppContext) {
+    let (_r, cx) = rig(cx, |_| {});
+    cx.simulate_keystrokes("g w");
+    for words in [
+        "Investigator asks to run a search",
+        "Coder is fixing test_proration",
+        "Dana is waiting on your reply",
+        "Sam asked 26 h ago",
+        "Coder working",
+        "Paused",
+    ] {
+        assert!(cx.debug_bounds(words).is_some(), "{words}");
+    }
+    for gone in ["Investigator paused", "Updated 11:15", "Updated 11:18"] {
+        assert!(cx.debug_bounds(gone).is_none(), "{gone}");
+    }
+    // The Waiting card's line is under its title, in its card.
+    let ops = cx.debug_bounds("ws-ws_01JFW000000000000000000PS7").unwrap();
+    let wait_line = cx
+        .debug_bounds("On Priya's reply since yesterday")
+        .or_else(|| cx.debug_bounds("On Priya's reply since 14 Dec"))
+        .unwrap();
+    assert!(ops.contains(&wait_line.center()));
+    // The foot's parts sit 12 apart: the chip's icon and its 6 follow.
+    let checkout = "ws-ws_01JFW000000000000000CHK231-decisions";
+    let decisions = cx.debug_bounds(checkout).unwrap();
+    let paused = cx.debug_bounds("Paused").unwrap();
+    assert_eq!(paused.left() - decisions.right(), px(12. + 14. + 6.));
+}
+
+/// A head with no line and no agent (an older daemon, or none holds) is its title alone.
+#[gpui::test]
+fn a_card_without_a_line_or_agent_is_its_title(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |_| {});
+    cx.simulate_keystrokes("g w");
+    assert!(cx.debug_bounds("Coder working").is_some());
+    r.send(
+        json!({"topic": "workstreams", "seq": 881, "data": {"change": "changed",
+        "workstream": {"id": "ws_01JFW000000000000000000BMN",
+            "title": "Billing: move to minor units", "state": "doing",
+            "updated_at": "2026-12-15T11:20:00Z",
+            "agent": {"role": "coder", "state": "idle"}}}}),
+    );
+    wait(cx, |cx| {
+        cx.debug_bounds("Coder is fixing test_proration").is_none()
+    });
+    assert!(cx.debug_bounds("Coder working").is_none());
+    assert!(cx.debug_bounds("Updated 11:20").is_none());
+    let card = cx.debug_bounds("ws-ws_01JFW000000000000000000BMN").unwrap();
+    // 12 + its one title line of 20 + 12.
+    assert_eq!(card.size.height, px(44.));
+}
+
+/// The Done fold counts this week's, as pushed; a count from an ended week reads "Done".
+#[gpui::test]
+fn the_done_fold_says_this_weeks_count(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |_| {});
+    cx.simulate_keystrokes("g w");
+    // This week's Monday 00:00 in the machine's zone, as the daemon gives it.
+    use jiff::ToSpan as _;
+    let tz = jiff::tz::TimeZone::system();
+    let now: jiff::Timestamp = "2026-12-15T11:24:00Z".parse().unwrap();
+    let today = now.to_zoned_datetime(tz.clone()).date();
+    let monday = tz
+        .to_timestamp(
+            today
+                .checked_sub((today.weekday().to_monday_zero_offset() as i64).days())
+                .unwrap()
+                .at(0, 0, 0, 0),
+        )
+        .unwrap();
+    let last = monday
+        .checked_sub(jiff::SignedDuration::from_hours(7 * 24))
+        .unwrap();
+    r.send(
+        json!({"topic": "workstreams", "seq": 881, "data": {"change": "done",
+        "done": {"count": 3, "since": monday.to_string()}}}),
+    );
+    wait(cx, |cx| cx.debug_bounds("3 done this week").is_some());
+    r.send(
+        json!({"topic": "workstreams", "seq": 882, "data": {"change": "done",
+        "done": {"count": 3, "since": last.to_string()}}}),
+    );
+    wait(cx, |cx| cx.debug_bounds("Done").is_some());
+    assert!(cx.debug_bounds("3 done this week").is_none());
+}

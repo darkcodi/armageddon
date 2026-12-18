@@ -57,8 +57,13 @@ pub fn cause(
     now: Timestamp,
     tz: &TimeZone,
 ) -> Option<String> {
+    Some(cause_words(brief.cause.as_ref()?, bridges, now, tz))
+}
+
+/// What a cause says: "Dana waiting 2 h", "Alert firing for 22 min".
+pub fn cause_words(cause: &Cause, bridges: &[Bridge], now: Timestamp, tz: &TimeZone) -> String {
     let ago = |at: &armageddon_proto::Timestamp| span(now.as_second() - at.as_jiff().as_second());
-    Some(match brief.cause.as_ref()? {
+    match cause {
         Cause::Asked { by, at } | Cause::ReviewRequested { by, at } => {
             format!("{} waiting {}", first_name(by), ago(at))
         }
@@ -78,7 +83,7 @@ pub fn cause(
                 _ => None,
             })
             .unwrap_or_else(|| "Needs settings".to_owned()),
-    })
+    }
 }
 
 /// The quiet line under a row's title: where it lands (unless the title says it) and why it is

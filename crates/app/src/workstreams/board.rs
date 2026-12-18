@@ -2,8 +2,7 @@
 //! heads from the separately bounded list, never replacing a current card.
 use super::*;
 use crate::model::WorkstreamState as Glyph;
-use armageddon_proto::local_api::agents::SessionState;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 #[path = "board_moves.rs"]
 mod moves;
@@ -39,6 +38,8 @@ pub(crate) struct Board {
     pub(super) expanded: bool,
     known: bool,
     more: u32,
+    /// The Done fold's count, as the topic last gave it.
+    done: Option<DoneCount>,
     history: Option<(Version, WorkstreamList)>,
     reveal: bool,
     last_focus: Option<FocusHandle>,
@@ -81,6 +82,7 @@ impl Board {
         }
         let before = self.position();
         self.more = active.more;
+        self.done = active.done;
         // A move shows in its new column until the topic confirms it, and
         // stops showing the moment the card is seen changed in any other way.
         if let Some(p) = &self.pending
@@ -244,53 +246,8 @@ impl Workstreams {
     }
 }
 
-// Only an unambiguous current session can supply a caption. No subscription,
-// transcript lookup or inference from a title, estimated time or role.
-enum Activity {
-    Working(String),
-    Paused(String),
-}
-
-fn activity(cx: &App) -> HashMap<WorkstreamId, Option<Activity>> {
-    let mut hints = HashMap::new();
-    let Some(store) = Store::global(cx) else {
-        return hints;
-    };
-    let client = store.read(cx).client();
-    if !client.has_snapshot(&Topic::Agents) {
-        return hints;
-    }
-    if let Some(list) = &client.sessions.list {
-        for s in &list.current {
-            let Some(ws) = &s.workstream else { continue };
-            hints
-                .entry(ws.id.clone())
-                .and_modify(|v| *v = None)
-                .or_insert_with(|| {
-                    let role = agent::role(s.role);
-                    match s.state {
-                        SessionState::Working { .. } => {
-                            Some(Activity::Working(format!("{role} working")))
-                        }
-                        SessionState::NeedsYou { .. } => {
-                            Some(Activity::Paused(format!("{role} paused")))
-                        }
-                        _ => None,
-                    }
-                });
-        }
-    }
-    hints
-}
-
 impl Workstreams {
-    fn card(
-        &self,
-        h: &WorkstreamHead,
-        hint: Option<&Activity>,
-        w: &Window,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
+    fn card(&self, h: &WorkstreamHead, w: &Window, cx: &Context<Self>) -> impl IntoElement {
         let t = cx.theme();
         let state = States::current(cx);
         let id = h.id.clone();
@@ -317,15 +274,13 @@ impl Workstreams {
                     .w_full()
                     .whitespace_normal(),
             )
-            .child(
-                text(
-                    12.,
-                    400,
-                    t.muted_foreground,
-                    format!("Updated {}", words::when(h.updated_at, cx)),
-                )
-                .mt(px(2.)),
-            )
+            .children(card_line(h, cx).map(|words| {
+                text(12., 400, t.muted_foreground, words.clone())
+                    .debug_selector(move || words)
+                    .mt(px(2.))
+                    .w_full()
+                    .whitespace_normal()
+            }))
             .on_click(cx.listener(move |v, e: &gpui::ClickEvent, _, cx| {
                 if e.click_count() <= 1 {
                     v.open_card(&id, generation, cx);
@@ -349,8 +304,10 @@ impl Workstreams {
                 self.board.menu.as_ref().is_some_and(|(id, ..)| id == &h.id),
                 |d| d.relative().child(self.move_menu(h.state, cx)),
             );
-        if h.needs_you > 0 || hint.is_some() {
-            let mut line = h_flex().flex_wrap().gap(px(8.)).mt(px(12.));
+        let chip = lines::chip(h.agent.as_ref());
+        if h.needs_you > 0 || chip.is_some() {
+            // The frame's foot: 12 between its parts.
+            let mut line = h_flex().flex_wrap().gap(px(12.)).mt(px(12.));
             if h.needs_you > 0 {
                 let n = h.needs_you;
                 let word = if n == 1 { "decision" } else { "decisions" };
@@ -358,31 +315,46 @@ impl Workstreams {
                     h_flex()
                         .gap(px(6.))
                         .child(ui::dot(state.needs_you.solid.0))
-                        .child(text(
-                            12.,
-                            400,
-                            state.needs_you.foreground.0,
-                            format!("{n} {word}"),
-                        )),
+                        .child(
+                            text(
+                                12.,
+                                400,
+                                state.needs_you.foreground.0,
+                                format!("{n} {word}"),
+                            )
+                            .debug_selector({
+                                let s = format!("ws-{}-decisions", h.id);
+                                move || s
+                            }),
+                        ),
                 );
             }
-            match hint {
-                Some(Activity::Working(label)) => {
+            match chip {
+                Some(lines::Chip::Working(label)) => {
                     let blue = state.working.foreground.0;
                     line = line.child(
                         h_flex()
                             .gap(px(6.))
                             .child(ui::spinner("board-working", blue))
-                            .child(text(12., 400, blue, label.clone())),
+                            .child(
+                                text(12., 400, blue, label.clone()).debug_selector(move || label),
+                            ),
                     );
                 }
-                Some(Activity::Paused(label)) => {
+                Some(paused @ (lines::Chip::Paused | lines::Chip::Queued)) => {
                     let muted = t.muted_foreground;
+                    let words = if paused == lines::Chip::Paused {
+                        "Paused"
+                    } else {
+                        "Queued"
+                    };
                     line = line.child(
                         h_flex()
                             .gap(px(6.))
                             .child(icon("square-terminal", 14, muted))
-                            .child(text(12., 400, muted, label.clone())),
+                            .child(
+                                text(12., 400, muted, words).debug_selector(move || words.into()),
+                            ),
                     );
                 }
                 None => {}
@@ -420,7 +392,6 @@ impl Workstreams {
     pub(super) fn board_view(&mut self, w: &Window, cx: &Context<Self>) -> gpui::Div {
         let t = cx.theme();
         let muted = t.muted_foreground;
-        let hint = activity(cx);
         // A drag that ended anywhere but a column leaves nothing behind.
         if self.board.dragging.is_some() && !cx.has_active_drag() {
             self.board.dragging = None;
@@ -532,9 +503,7 @@ impl Workstreams {
                 .min_w_0()
                 .gap(px(8.))
                 .child(header)
-                .children(
-                    cards.map(|h| self.card(h, hint.get(&h.id).and_then(Option::as_ref), w, cx)),
-                );
+                .children(cards.map(|h| self.card(h, w, cx)));
             if let Some(to) = target {
                 if lifted.is_some() && self.board.over == Some(to) && from != Some(to) {
                     col = col.child(self.slot(cx));
@@ -581,7 +550,14 @@ impl Workstreams {
                     .rounded(px(6.))
                     .bg(t.background)
                     .child(ui::state_glyph(Glyph::Done, cx))
-                    .child(text(13., 400, muted, "Done"))
+                    .child({
+                        let words = lines::done(
+                            self.board.done.as_ref(),
+                            Clock::current(cx),
+                            &jiff::tz::TimeZone::system(),
+                        );
+                        text(13., 400, muted, words.clone()).debug_selector(move || words)
+                    })
                     .child(icon(
                         if expanded {
                             "chevron-down"
@@ -630,7 +606,7 @@ impl Workstreams {
                         v_flex()
                             .mt(px(8.))
                             .gap(px(8.))
-                            .children(cards.map(|h| self.card(h, None, w, cx))),
+                            .children(cards.map(|h| self.card(h, w, cx))),
                     );
                 }
             }
@@ -649,4 +625,17 @@ impl Workstreams {
         self.board.reveal = false;
         board
     }
+}
+
+/// A card's line, in the app's words: none when the daemon gives none.
+fn card_line(h: &WorkstreamHead, cx: &App) -> Option<String> {
+    let store = Store::global(cx)?;
+    let client = store.read(cx).client();
+    let bridges = &client.data().bridges;
+    lines::line(
+        h.line.as_ref()?,
+        bridges,
+        Clock::current(cx),
+        &jiff::tz::TimeZone::system(),
+    )
 }

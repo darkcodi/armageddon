@@ -3,6 +3,7 @@
 mod board;
 pub(crate) mod create;
 mod forms;
+mod lines;
 mod page;
 #[cfg(test)]
 mod tests;

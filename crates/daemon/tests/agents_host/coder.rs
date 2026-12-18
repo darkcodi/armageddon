@@ -222,6 +222,12 @@ pub(super) fn sql<T: rusqlite::types::FromSql>(h: &Harness, q: &str) -> T {
 
 /// What the Coder's intake (M8d) will record: the event and its two reads, then the failure.
 pub(super) async fn observe(h: &Harness, directory: String, head: &str) -> Key {
+    enable(h, directory).await;
+    fail(h, PIPELINE, MR, head).await
+}
+
+/// The coder project on `directory`, its workstream and the Coder on.
+pub(super) async fn enable(h: &Harness, directory: String) {
     h.app()
         .await
         .ok(
@@ -263,15 +269,20 @@ pub(super) async fn observe(h: &Harness, directory: String, head: &str) -> Key {
         })
         .await
         .unwrap();
-    let event = json!({"id":PIPELINE,"subject":PIPELINE,"kind":"pipeline.failed",
-        "scope":"project:pay/api","occurred_at":jiff::Timestamp::now().to_string(),"refs":[MR],
+}
+
+/// `pipeline` failed on `mr` at `head`: the event, its two reads and the observed failure.
+pub(super) async fn fail(h: &Harness, pipeline: &str, mr: &str, head: &str) -> Key {
+    let store = h.daemon().store().clone();
+    let event = json!({"id":pipeline,"subject":pipeline,"kind":"pipeline.failed",
+        "scope":"project:pay/api","occurred_at":jiff::Timestamp::now().to_string(),"refs":[mr],
         "location":{"ref":PROJECT,"label":"pay/api"},
         "fields":{"status":"failed","failed_jobs":["test_proration"]}});
     let (status, reply) = h.push("b1", "/v1/events", &json!({"events":[event]})).await;
     assert_eq!(status, 200, "{reply}");
     let generation: i64 = sql(
         h,
-        &format!("SELECT change_seq FROM events WHERE id='{PIPELINE}'"),
+        &format!("SELECT change_seq FROM events WHERE id='{pipeline}'"),
     );
     let registration: [u8; 16] = sql(h, "SELECT registration FROM coder_projects");
     let coder: String = sql(h, "SELECT id FROM coder_projects");
@@ -280,11 +291,12 @@ pub(super) async fn observe(h: &Harness, directory: String, head: &str) -> Key {
     let key = Key {
         bridge: "b1".parse().unwrap(),
         registration,
-        pipeline: PIPELINE.parse().unwrap(),
-        change: MR.parse().unwrap(),
+        pipeline: pipeline.parse().unwrap(),
+        change: mr.parse().unwrap(),
         generation: u64::try_from(generation).unwrap(),
     };
     let generation = key.generation;
+    let (pipeline, mr) = (pipeline.to_owned(), mr.to_owned());
     store
         .call(move |s| {
             let mut read = |subject: &str, fields: Value| {
@@ -307,13 +319,13 @@ pub(super) async fn observe(h: &Harness, directory: String, head: &str) -> Key {
                 q.id
             };
             let change_read = read(
-                MR,
+                &mr,
                 json!({"state":"opened","author":"zzz","source_branch":SOURCE,
                     "target_branch":"main","head_sha":head,"pipeline_status":"failed",
                     "failed_jobs":["test_proration"],"approvals":0,"approvals_required":2}),
             );
             let pipeline_read = read(
-                PIPELINE,
+                &pipeline,
                 json!({"status":"failed","ref":SOURCE,"sha":head,
                     "failed_jobs":["test_proration"],"duration_seconds":412}),
             );
@@ -323,8 +335,8 @@ pub(super) async fn observe(h: &Harness, directory: String, head: &str) -> Key {
                 registration,
                 coder: coder.parse().unwrap(),
                 workstream: workstream.parse().unwrap(),
-                change: MR.parse().unwrap(),
-                pipeline: PIPELINE.parse().unwrap(),
+                change: mr.parse().unwrap(),
+                pipeline: pipeline.parse().unwrap(),
                 head: head.parse().unwrap(),
                 failed: "test_proration".into(),
                 observed_at: jiff::Timestamp::now().into(),

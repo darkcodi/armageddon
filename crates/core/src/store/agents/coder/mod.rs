@@ -12,6 +12,7 @@
 //! cleanup, closed; or to finished from any open phase. Its owner, receipt, run, editor,
 //! cancel bit, outcome and result are each written once (V47's triggers).
 
+pub(in crate::store) mod intake;
 mod write;
 
 use armageddon_proto::local_api::agents::settings::RoleSettings;

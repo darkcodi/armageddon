@@ -319,6 +319,15 @@ fn kept(k: store::CoderKept) -> Result<Option<Kept>, AgentsError> {
     }))
 }
 
+/// The open failures after generation `after` with no Coder job yet, oldest first, as the
+/// host's keys: what the offer loop offers. None while the Coder may not run.
+pub(crate) fn unoffered(s: &Store, after: u64, n: usize) -> Result<Vec<Key>, AgentsError> {
+    Ok(s.coder_unoffered(after, n)?
+        .into_iter()
+        .map(unkey)
+        .collect())
+}
+
 /// What an approved push of a Coder job's fix, or a read of its branch, runs with.
 pub(crate) struct PushJob {
     /// The checkout's receipt. None when the job never prepared one, its checkout was cleaned,

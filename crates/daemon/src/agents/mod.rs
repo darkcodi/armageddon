@@ -16,7 +16,7 @@ pub(crate) use coder::{root as coder_root, transport as git_transport};
 pub use ledger::CoreLedger;
 pub use record::{from_core, thread_key, to_core};
 pub use store::CoreStore;
-pub(crate) use store::{PushJob, push_job};
+pub(crate) use store::{PushJob, push_job, unoffered};
 
 #[cfg(test)]
 mod tests;
@@ -139,7 +139,7 @@ pub(crate) struct Commands {
     pub rechecks: Arc<recheck::Rechecks>,
     pub cwd: PathBuf,
     pub settings: settings::Running,
-    /// The local Coder, recovered before it takes a job. Nothing offers it one yet.
+    /// The local Coder, recovered before it takes a job.
     pub coder: Option<CoderHost>,
 }
 
@@ -150,6 +150,8 @@ pub(crate) struct Agents {
     incidents: Option<crate::links::incidents::Worker>,
     fixes: Option<crate::links::fixes::Worker>,
     commitments: Option<commitments::Worker>,
+    /// Offers the Coder its failures: closed before the Coder.
+    coders: Option<crate::links::coders::Worker>,
     intake: Arc<Intake>,
 }
 
@@ -229,6 +231,7 @@ impl Agents {
         let coder_wall = wall.clone();
         let coder_writer = enable_coder
             .then(|| store::coder_writer(store.clone(), links.changes().clone(), executor.clone()));
+        let offers = (store.clone(), links.changes().clone(), timer.clone());
         let mut core = CoreStore::with_changes(store.clone(), links.changes().clone());
         if enable_commitments {
             commitments::recover(&store).await?;
@@ -350,6 +353,16 @@ impl Agents {
             Some(writer) => Some(coder::start(data, writer, coder_runtime, coder_wall, git).await?),
             None => None,
         };
+        let coders = coder.as_ref().map(|host| {
+            let (store, changes, timer) = offers;
+            crate::links::coders::Worker::start(
+                store,
+                host.clone(),
+                changes,
+                roles.subscribe(),
+                timer,
+            )
+        });
         let reviews = if enable_review {
             crate::links::reviews::Worker::start_with_host(links, Some(host.clone()))
         } else {
@@ -370,11 +383,15 @@ impl Agents {
             incidents,
             fixes,
             commitments,
+            coders,
         }))
     }
 
     pub(crate) fn stop(&self) {
         self.commands.rechecks.stop();
+        if let Some(worker) = &self.coders {
+            worker.stop();
+        }
         if let Some(worker) = &self.incidents {
             worker.stop();
         }
@@ -387,6 +404,9 @@ impl Agents {
     }
 
     pub(crate) async fn close(self) {
+        if let Some(worker) = self.coders {
+            worker.close().await;
+        }
         if let Some(coder) = &self.commands.coder {
             coder::shutdown(coder).await;
         }

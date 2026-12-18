@@ -10,7 +10,7 @@
 mod coder;
 mod incident;
 
-pub(crate) use coder::{PushJob, push_job};
+pub(crate) use coder::{PushJob, push_job, unoffered};
 mod review;
 
 use armageddon_agents::host::store::Current;

@@ -1207,3 +1207,172 @@ fn a_draft_agents_cant_make_is_refused_for_good_with_the_coders_note() {
     assert!(w.s.refuse_coder_draft(&c, "  ", t("11:11")).is_err());
     assert_eq!(column(&w.s, "SELECT draft_refused FROM coder_jobs"), None);
 }
+
+/// `w`'s failure's stale cause after `events` arrive at 11:10.
+fn after(events: Vec<Value>) -> Option<String> {
+    let mut w = world();
+    super::results::push(&mut w.s, "gitlab", events, t("11:10"));
+    column(&w.s, "SELECT stale_why FROM coder_intake")
+}
+
+fn pipeline(id: &str, kind: &str, at: &str, mr: &str) -> Value {
+    json!({"kind":kind,"id":id,"subject":id,"scope":"project:pay/api",
+        "occurred_at":Timestamp::from(t(at)),"refs":[mr],
+        "fields":{"status":"failed","ref":"fix/rounding","sha":HEAD,
+            "failed_jobs":["test_proration"]}})
+}
+
+fn change(kind: &str, at: &str, mr: &str, state: &str) -> Value {
+    json!({"kind":kind,"id":format!("{mr}:{kind}:{at}"),"subject":mr,"scope":"project:pay/api",
+        "occurred_at":Timestamp::from(t(at)),"fields":{"state":state}})
+}
+
+#[test]
+fn a_later_pipeline_of_its_mr_stales_a_failure_with_no_job() {
+    const NEXT: &str = "gitlab:pipeline:pay/api#5532";
+    const OTHER: &str = "gitlab:mr:pay/api!121";
+    let mut revised = pipeline(PIPELINE, "pipeline.failed", "11:01", CHANGE);
+    revised["title"] = json!("Pipeline #5531 failed again");
+    for (name, event, why) in [
+        (
+            "a later run",
+            pipeline(NEXT, "pipeline.succeeded", "11:09", CHANGE),
+            Some("pipeline"),
+        ),
+        (
+            "a later failure",
+            pipeline(NEXT, "pipeline.failed", "11:09", CHANGE),
+            Some("pipeline"),
+        ),
+        (
+            "another at the same instant",
+            pipeline(NEXT, "pipeline.succeeded", "11:01", CHANGE),
+            Some("pipeline"),
+        ),
+        ("its trigger revised", revised, Some("pipeline")),
+        (
+            "its trigger again",
+            pipeline(PIPELINE, "pipeline.failed", "11:01", CHANGE),
+            None,
+        ),
+        (
+            "an older run arriving late",
+            pipeline(NEXT, "pipeline.succeeded", "11:00", CHANGE),
+            None,
+        ),
+        (
+            "another MR's",
+            pipeline(NEXT, "pipeline.succeeded", "11:09", OTHER),
+            None,
+        ),
+    ] {
+        assert_eq!(after(vec![event]).as_deref(), why, "{name}");
+    }
+}
+
+#[test]
+fn its_mr_closed_or_merged_stales_a_failure_with_no_job() {
+    const OTHER: &str = "gitlab:mr:pay/api!121";
+    for (name, event, why) in [
+        (
+            "merged",
+            change("change.merged", "11:09", CHANGE, "merged"),
+            Some("merged"),
+        ),
+        (
+            "closed",
+            change("change.closed", "11:09", CHANGE, "closed"),
+            Some("closed"),
+        ),
+        (
+            "updated to merged",
+            change("change.updated", "11:09", CHANGE, "merged"),
+            Some("merged"),
+        ),
+        (
+            "at the trigger's instant",
+            change("change.closed", "11:01", CHANGE, "closed"),
+            Some("closed"),
+        ),
+        (
+            "still open",
+            change("change.updated", "11:09", CHANGE, "opened"),
+            None,
+        ),
+        (
+            "closed before the failure",
+            change("change.closed", "11:00", CHANGE, "closed"),
+            None,
+        ),
+        (
+            "another MR",
+            change("change.merged", "11:09", OTHER, "merged"),
+            None,
+        ),
+    ] {
+        assert_eq!(after(vec![event]).as_deref(), why, "{name}");
+    }
+}
+
+#[test]
+fn only_a_job_not_yet_started_lets_its_failure_go_stale() {
+    let merged = || change("change.merged", "11:09", CHANGE, "merged");
+    type Phase = fn(&mut World) -> CoderClaim;
+    for (name, phase, why) in [
+        ("claimed", claimed as Phase, Some("merged")),
+        ("prepared", prepared, Some("merged")),
+        ("started", started, None),
+        ("unverified", unverified, None),
+    ] {
+        let mut w = world();
+        phase(&mut w);
+        super::results::push(&mut w.s, "gitlab", vec![merged()], t("11:10"));
+        assert_eq!(
+            column(&w.s, "SELECT stale_why FROM coder_intake").as_deref(),
+            why,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn the_coder_is_offered_each_open_failure_with_no_job_oldest_first() {
+    let mut w = world();
+    let key = w.key.clone();
+    assert_eq!(w.s.coder_unoffered(0, 10).unwrap(), vec![key.clone()]);
+    assert_eq!(
+        w.s.coder_unoffered(key.generation - 1, 1).unwrap(),
+        vec![key.clone()]
+    );
+    assert!(w.s.coder_unoffered(key.generation, 10).unwrap().is_empty());
+    assert!(w.s.coder_unoffered(0, 0).unwrap().is_empty());
+    claimed(&mut w);
+    assert!(w.s.coder_unoffered(0, 10).unwrap().is_empty());
+
+    type Case = (&'static str, fn(&mut Store));
+    let cases: &[Case] = &[
+        ("coder off", |s| {
+            let mut settings = s.agent_settings().unwrap();
+            for r in &mut settings.roles {
+                r.at_once = 0;
+            }
+            s.put_agent_settings(&PutAgentSettings { settings })
+                .unwrap();
+        }),
+        // Its consent went: the writer that stales it is the next claim's.
+        ("disabled", |s| disable(s, "11:04")),
+        ("merged", |s| {
+            super::results::push(
+                s,
+                "gitlab",
+                vec![change("change.merged", "11:09", CHANGE, "merged")],
+                t("11:10"),
+            );
+        }),
+    ];
+    for (name, case) in cases {
+        let mut w = world();
+        case(&mut w.s);
+        assert!(w.s.coder_unoffered(0, 10).unwrap().is_empty(), "{name}");
+    }
+}

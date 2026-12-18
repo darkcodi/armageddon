@@ -29,6 +29,7 @@
 //!   under the guard, the guard is dropped, and only then are the tasks aborted and awaited.
 
 mod calls;
+pub(crate) mod coders;
 mod fixed;
 pub(crate) mod fixes;
 mod health;

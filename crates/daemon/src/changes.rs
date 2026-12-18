@@ -178,6 +178,8 @@ pub struct Changes {
     pub(crate) commitments: Notify,
     pub(crate) ready_reviews: Notify,
     pub(crate) incidents: Notify,
+    /// An observed failure may have no Coder job yet: the offer loop looks again.
+    pub(crate) coders: Notify,
     pub(crate) answers:
         std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<crate::agents::Pending>>,
     pub(crate) intake: std::sync::OnceLock<std::sync::Weak<armageddon_agents::host::Intake>>,

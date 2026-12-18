@@ -23,6 +23,8 @@ mod fixes;
 mod investigate;
 #[path = "agents_host/live.rs"]
 mod live;
+#[path = "agents_host/offer.rs"]
+mod offer;
 #[path = "agents_host/push.rs"]
 mod push;
 #[path = "agents_host/recheck.rs"]

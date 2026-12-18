@@ -16,22 +16,29 @@ use crate::links::Links;
 const PAGE: usize = 50;
 const UNREADABLE: Duration = Duration::from_secs(5);
 
-pub(super) async fn run(links: &Arc<Links>, executor: &Arc<Executor>, ready: &Arc<Notify>) {
+pub(super) async fn run(
+    links: &Arc<Links>,
+    executor: &Arc<Executor>,
+    ready: &Arc<Notify>,
+    offered: &Arc<Notify>,
+) {
     loop {
-        if scan(links, executor).await.is_err() {
+        if scan(links, executor, offered).await.is_err() {
             // A lost reply can follow a commit. Only retry by reading the durable rows.
             tracing::error!("Could not settle the Coder's acquisitions.");
             links.timer.sleep(UNREADABLE).await;
             continue;
         }
-        tokio::select! {
-            () = ready.notified() => {}
-            () = links.changes().coders.notified() => {}
-        }
+        // Only the reads make a row ready; nothing else can.
+        ready.notified().await;
     }
 }
 
-async fn scan(links: &Arc<Links>, executor: &Arc<Executor>) -> Result<(), ()> {
+async fn scan(
+    links: &Arc<Links>,
+    executor: &Arc<Executor>,
+    offered: &Arc<Notify>,
+) -> Result<(), ()> {
     let mut after = None;
     loop {
         let page = links
@@ -64,7 +71,7 @@ async fn scan(links: &Arc<Links>, executor: &Arc<Executor>) -> Result<(), ()> {
                         executor.carry(executed);
                     }
                     // A failure was recorded: offer it.
-                    links.changes().coders.notify_one();
+                    offered.notify_one();
                 }
                 Ok(Some(SettleDone::Word(why))) => {
                     tracing::info!(

@@ -351,7 +351,8 @@ const TRIGGER: &str = "SELECT {EVENT_COLUMNS},
   WHERE a.bridge_id=e.bridge_id))
  FROM events e WHERE e.change_seq=?1 AND e.bridge_id=?2";
 
-const READ: &str = "SELECT kind,params,deadline,outcome,outcome_at,sent_at,finished_at
+const READ: &str =
+    "SELECT kind,params,deadline,outcome,outcome_at,coalesce(sent_at,created_at),finished_at
  FROM requests WHERE request_id=?1 AND bridge_id=?2 AND state='completed'
  AND result_valid=1 AND error IS NULL AND agent_session IS NULL
  AND length(CAST(result AS BLOB))<=65536";
@@ -377,7 +378,7 @@ fn read(conn: &Connection, bridge: &BridgeId, id: &str) -> Result<Option<CoderRe
         i64,
         String,
         Option<i64>,
-        Option<i64>,
+        i64,
         Option<i64>,
     );
     let row: Option<Row> = conn
@@ -394,8 +395,9 @@ fn read(conn: &Connection, bridge: &BridgeId, id: &str) -> Result<Option<CoderRe
             ))
         })
         .optional()?;
-    let Some((kind, params, deadline, outcome, outcome_at, Some(sent), Some(finished))) = row
-    else {
+    // A read the bridge answers inline never passes `sent`: it was submitted when it was
+    // made, which is the time its reservation took.
+    let Some((kind, params, deadline, outcome, outcome_at, submitted, Some(finished))) = row else {
         return Ok(None);
     };
     let outcome: RequestOutcome = serde_json::from_str(&outcome).map_err(|_| corrupt())?;
@@ -408,7 +410,7 @@ fn read(conn: &Connection, bridge: &BridgeId, id: &str) -> Result<Option<CoderRe
     }
     Ok(Some(CoderRead {
         bridge: bridge.clone(),
-        submitted_at: from_ns(sent),
+        submitted_at: from_ns(submitted),
         received_at: from_ns(finished),
         call: RequestCall {
             request_id: outcome.request_id.clone(),

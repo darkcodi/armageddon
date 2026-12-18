@@ -236,6 +236,10 @@ impl Agents {
         let mut core = CoreStore::with_changes(store.clone(), links.changes().clone());
         if enable_commitments {
             commitments::recover(&store).await?;
+        }
+        // The triage commit's work path: any intake that selects at the cursor. The
+        // commitments' own recovery runs only for them.
+        if enable_commitments || enable_coder {
             core.commitments = true;
         }
         if enable_incidents {

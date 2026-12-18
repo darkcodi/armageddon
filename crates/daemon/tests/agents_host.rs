@@ -8,6 +8,8 @@
     clippy::indexing_slicing
 )]
 
+#[path = "agents_host/acquire.rs"]
+mod acquire;
 #[path = "agents_host/api.rs"]
 mod api;
 #[path = "agents_host/assistant.rs"]

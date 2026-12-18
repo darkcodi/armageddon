@@ -63,6 +63,9 @@ pub struct Inner {
     pub request_failures: AtomicUsize,
     /// `POST /v1/requests` answers with this outcome as final, its `request_id` the call's.
     pub final_outcome: Mutex<Option<Value>>,
+    /// Answers per read, by the `ref` its params name: each outcome's `request_id` is the
+    /// call's. Absent refs fall back to `final_outcome`.
+    pub outcomes: Mutex<std::collections::BTreeMap<String, Value>>,
     /// `POST /v1/requests` answers `422 unknown_kind`.
     pub refuse_requests: AtomicBool,
     /// The `Authorization` headers it was sent.
@@ -111,6 +114,7 @@ impl Fake {
                 restart_required: false,
             }),
             requests: Mutex::new(Vec::new()),
+            outcomes: Mutex::new(std::collections::BTreeMap::new()),
             request_failures: AtomicUsize::new(0),
             final_outcome: Mutex::new(None),
             refuse_requests: AtomicBool::new(false),
@@ -335,9 +339,20 @@ async fn requests(State(s): State<Arc<Inner>>, headers: HeaderMap, body: Bytes) 
         );
     }
     let outcome = s.final_outcome.lock().unwrap().clone();
-    if let Some(mut outcome) = outcome {
-        let call: Value = serde_json::from_slice(&body).unwrap();
+    let call: Value = serde_json::from_slice(&body).unwrap();
+    if let Some(mut outcome) = s
+        .outcomes
+        .lock()
+        .unwrap()
+        .get(call["params"]["ref"].as_str().unwrap_or_default())
+        .cloned()
+        .or(outcome)
+    {
         outcome["request_id"] = call["request_id"].clone();
+        // A read's answer stamped when it is served, for tests on the real clock.
+        if outcome["at"].is_null() {
+            outcome["at"] = json!(jiff::Timestamp::now().to_string());
+        }
         return reply(
             StatusCode::OK,
             &json!({"status": "final", "outcome": outcome}),

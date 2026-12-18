@@ -32,7 +32,10 @@ impl Worker {
         roles: watch::Receiver<Vec<RoleSettings>>,
     ) -> Self {
         let (stop, mut stopping) = watch::channel(());
+        // One permit wakes one loop: the reads wake on the store's own notifications, the
+        // settle on the reads, the offers on the settle.
         let ready = Arc::new(Notify::new());
+        let offered = Arc::new(Notify::new());
         let task = tokio::spawn(async move {
             let live = offer::Live {
                 store: links.store.clone(),
@@ -45,8 +48,8 @@ impl Worker {
                 () = async {
                     tokio::join!(
                         reads::run(&links, &mut sends, &ready),
-                        settle::run(&links, &executor, &ready),
-                        offer::run(&live, &links.changes().coders, roles, &*links.timer),
+                        settle::run(&links, &executor, &ready, &offered),
+                        offer::run(&live, &offered, roles, &*links.timer),
                     );
                 } => {}
             }

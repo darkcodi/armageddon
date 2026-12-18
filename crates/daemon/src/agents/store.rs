@@ -48,6 +48,8 @@ use crate::store::StoreHandle;
 /// Core's store, for the host and its intake.
 #[derive(Clone)]
 pub struct CoreStore {
+    /// The triage commit selects work at its cursor: the commitments', the fixes', the
+    /// incidents' or the Coder's intake is on.
     pub(super) commitments: bool,
     pub(super) incident_carry: Option<Arc<dyn crate::executor::Carry>>,
     reviews: Option<Arc<review::Writer>>,

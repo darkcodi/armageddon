@@ -288,7 +288,7 @@ badges) and **tabs**:
 - **Board**: workstreams as columns (drag to move), Armada's Status Board for your own work.
 - **Workstream view**: briefing, timeline, linked subjects, commitments, agents, pins.
 - **Agents**: live sessions with inline permission and question bars, a message bar, Open live.
-- **Pins**: My MRs, Sprint, On-call (Splunk), Today. Built-in kinds plus agent-made ones.
+- **Pins**: My MRs, On-call, Today. Built-in kinds plus agent-made ones. No Sprint pin (the person chose none).
 - **Activity**: one feed with new, seen and archived marks.
 - **Bridges**: the MCP-settings equivalent.
   - The list shows each bridge with status (running, stopped, error), version, last hello and

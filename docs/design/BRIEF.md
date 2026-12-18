@@ -430,7 +430,6 @@ Title, goal, links (paste a URL or "PAY-42"), priority.
 - **My MRs**: a table of MR, pipeline, approvals, waiting on
 - **On-call: checkout p95**: a line chart with its threshold, the current value as a stat, and
   the last alert
-- **Sprint 48**: progress and a burndown line
 - **Today**: a checklist
 - a **decision pin**: two questions with choice buttons
 - a **plan pin**: steps, with *Approve* or *Ask for changes*

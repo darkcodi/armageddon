@@ -127,6 +127,8 @@ pub struct Executed {
     /// A new week began for the board's done count: the workstreams list reads again, though
     /// no workstream changed.
     pub board: bool,
+    /// Pins that left the page at their `until`, as the `pins` topic pushes them.
+    pub pins: Vec<armageddon_proto::local_api::pins::PinsChange>,
 }
 
 impl Executed {

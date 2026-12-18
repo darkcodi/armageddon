@@ -639,6 +639,8 @@ impl Executor {
             withdrawn,
             unread,
             board,
+            // The pins topic pushes these (M9-pins-serve).
+            pins: _,
         } = executed;
         for line in unread {
             tracing::warn!("{}", crate::log::masked_line(&line));
@@ -907,6 +909,7 @@ impl Executor {
                     withdrawn: Vec::new(),
                     unread: Vec::new(),
                     board: false,
+                    pins: Vec::new(),
                 },
             ))
         })

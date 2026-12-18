@@ -11,9 +11,34 @@ pub(super) fn through_v24(path: &std::path::Path) {
     crate::store::migrate(&mut conn, 24).unwrap();
 }
 
+macro_rules! undo_v48 {
+    () => {
+        "DROP TRIGGER pin_presses_fixed;
+DROP TRIGGER pin_presses_owner;
+DROP INDEX pin_presses_of;
+DROP TABLE pin_presses;
+DROP TRIGGER pins_room_back;
+DROP TRIGGER pins_room;
+DROP TRIGGER pins_owner_ended_new;
+DROP TRIGGER pins_owner_ended;
+DROP TRIGGER pins_gone;
+DROP TRIGGER pins_version;
+DROP TRIGGER pins_stay;
+DROP TRIGGER pins_fixed;
+DROP INDEX pins_of_session;
+DROP INDEX pins_until;
+DROP INDEX pins_shown;
+DROP TABLE pins;
+PRAGMA user_version = 47;"
+    };
+}
+pub(super) const UNDO_V48: &str = undo_v48!();
+
 macro_rules! undo_v47 {
     () => {
-        "DROP TRIGGER pushes_of_coder;
+        concat!(
+            undo_v48!(),
+            "DROP TRIGGER pushes_of_coder;
 DROP TRIGGER coder_jobs_stay;
 DROP TRIGGER coder_phase;
 DROP TRIGGER coder_draft;
@@ -33,6 +58,7 @@ DROP INDEX coder_intake_by_coder;
 DROP INDEX coder_intake_by_change;
 DROP TABLE coder_intake;
 PRAGMA user_version = 46;"
+        )
     };
 }
 pub(super) const UNDO_V47: &str = undo_v47!();

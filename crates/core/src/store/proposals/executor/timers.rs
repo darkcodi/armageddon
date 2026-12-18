@@ -115,6 +115,7 @@ impl Store {
             countdown::next(&self.conn)?,
             workstreams::next(&self.conn)?,
             workstreams::done::next(&self.conn, &self.zone())?,
+            crate::store::pins::next(&self.conn)?,
             crate::store::lapses::next(&self.conn)?,
             crate::store::agents::triage::next(&self.conn)?,
             if self.incident_intake_enabled
@@ -159,6 +160,7 @@ impl Store {
         countdown::due(&tx, now, &mut out)?;
         workstreams::due(&tx, now, &mut out)?;
         workstreams::done::roll(&tx, now, &zone, &mut out)?;
+        crate::store::pins::expire(&tx, now, &mut out)?;
         crate::store::lapses::due(&tx, now, &mut out)?;
         crate::store::agents::triage::due(&tx, now)?;
 
@@ -203,6 +205,7 @@ impl Store {
         let mut out = Executed::default();
         // The board counts from this week's Monday from the start.
         workstreams::done::roll(&tx, now, &zone, &mut out)?;
+        crate::store::pins::expire(&tx, now, &mut out)?;
         let now = Timestamp::from(now);
         tx.execute(
             "UPDATE actions SET calling = NULL

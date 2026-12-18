@@ -74,6 +74,10 @@ pub fn ask_id(now: Timestamp) -> Result<AskId, RandomError> {
     prefixed("ask_", now)
 }
 
+pub(crate) fn pin_id(now: Timestamp) -> Result<armageddon_proto::local_api::PinId, RandomError> {
+    prefixed("pin_", now)
+}
+
 fn prefixed<T>(prefix: &str, now: Timestamp) -> Result<T, RandomError>
 where
     T: for<'a> TryFrom<&'a str>,

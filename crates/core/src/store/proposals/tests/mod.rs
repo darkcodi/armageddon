@@ -29,6 +29,7 @@ mod invariants;
 mod lapse_watch;
 mod lapses;
 mod migration;
+mod pins_migration;
 mod preview;
 mod propose;
 mod propose_migration;

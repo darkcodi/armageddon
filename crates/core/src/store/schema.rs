@@ -6,7 +6,7 @@
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
     V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V40,
-    V41, V42, V43, V44, V45, V46, V47,
+    V41, V42, V43, V44, V45, V46, V47, V48,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -2981,4 +2981,105 @@ BEGIN SELECT RAISE(ABORT,'a coder job is kept'); END;
 CREATE TRIGGER pushes_of_coder BEFORE INSERT ON pushes
 WHEN NOT EXISTS(SELECT 1 FROM coder_jobs WHERE session_id=NEW.session AND outcome='unverified')
 BEGIN SELECT RAISE(ABORT,'a push is a finished coder job''s'); END;
+"#;
+
+/// V48. The Pins page's pins. An agent's pin is its session's, by the agent's own key, and a
+/// new version each time it is set or pressed. The person's answers live in its blocks;
+/// `ticked` holds the ticks pressed since its agent last set it, which the next set keeps. Its
+/// owner having ended is read from `agent_sessions` each time, never written on the pin. A pin
+/// that leaves the page stays as a marker: unpinned by the person (never set again), expired at
+/// its `until`, or evicted to make room while its owner had ended (both may be set again). An
+/// agent session shows at most 4 pins, agents 28 in all, and the page 32, leaving the
+/// built-in pins their room. `pin_presses` keeps each press for its owner until it is told.
+const V48: &str = r#"
+CREATE TABLE pins (
+ seq INTEGER PRIMARY KEY,
+ id TEXT NOT NULL UNIQUE,
+ kind TEXT NOT NULL,
+ session TEXT REFERENCES agent_sessions(id),
+ key TEXT,
+ by TEXT CHECK(by IS NULL OR json_valid(by)),
+ title TEXT NOT NULL,
+ workstream_id TEXT REFERENCES workstreams(id),
+ workstream TEXT,
+ bridge_id TEXT,
+ wide INTEGER NOT NULL CHECK(wide IN (0,1)),
+ version INTEGER NOT NULL CHECK(version BETWEEN 1 AND 4294967295),
+ updated_at INTEGER NOT NULL,
+ until INTEGER,
+ blocks TEXT NOT NULL CHECK(json_valid(blocks) AND length(CAST(blocks AS BLOB)) <= 65536),
+ ticked TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(ticked)),
+ gone TEXT CHECK(gone IN ('unpinned','expired','evicted')),
+ gone_at INTEGER,
+ CHECK((gone IS NULL)=(gone_at IS NULL)),
+ CHECK((kind IS 'agent')=(session IS NOT NULL)),
+ CHECK((session IS NULL)=(key IS NULL)),
+ CHECK((session IS NULL)=(by IS NOT NULL)),
+ CHECK((workstream_id IS NULL)=(workstream IS NULL)),
+ UNIQUE(session,key)
+) STRICT;
+CREATE INDEX pins_shown ON pins(seq) WHERE gone IS NULL;
+CREATE INDEX pins_until ON pins(until) WHERE gone IS NULL AND until IS NOT NULL;
+CREATE INDEX pins_of_session ON pins(session) WHERE gone IS NULL;
+-- What a pin is never changes.
+CREATE TRIGGER pins_fixed BEFORE UPDATE OF seq,id,kind,session,key,by ON pins
+BEGIN SELECT RAISE(ABORT,'a pin is what it was made as'); END;
+CREATE TRIGGER pins_stay BEFORE DELETE ON pins
+BEGIN SELECT RAISE(ABORT,'a pin is kept'); END;
+-- Every set and press is the next version, and nothing shown changes without one. Leaving the
+-- page empties it with no new version.
+CREATE TRIGGER pins_version BEFORE UPDATE ON pins
+WHEN NEW.version < OLD.version OR NEW.version > OLD.version + 1
+ OR (NEW.version IS OLD.version AND NEW.gone IS NULL AND (NEW.title IS NOT OLD.title
+  OR NEW.workstream_id IS NOT OLD.workstream_id OR NEW.workstream IS NOT OLD.workstream
+  OR NEW.bridge_id IS NOT OLD.bridge_id OR NEW.wide IS NOT OLD.wide
+  OR NEW.until IS NOT OLD.until OR NEW.blocks IS NOT OLD.blocks
+  OR NEW.ticked IS NOT OLD.ticked OR NEW.updated_at IS NOT OLD.updated_at))
+BEGIN SELECT RAISE(ABORT,'a pin changes only by its next version'); END;
+-- Gone: unpinned is final; expired or evicted comes back only by a set, the next version.
+CREATE TRIGGER pins_gone BEFORE UPDATE ON pins
+WHEN OLD.gone IS NOT NULL AND (OLD.gone IS 'unpinned' OR NEW.gone IS NOT NULL
+ OR NEW.version IS NOT OLD.version + 1)
+BEGIN SELECT RAISE(ABORT,'a pin that left comes back only by a set, unless you unpinned it'); END;
+-- An owner that has ended neither sets nor takes a press.
+CREATE TRIGGER pins_owner_ended BEFORE UPDATE OF version ON pins
+WHEN NEW.version IS NOT OLD.version
+ AND EXISTS(SELECT 1 FROM agent_sessions WHERE id=OLD.session AND ended_at IS NOT NULL)
+BEGIN SELECT RAISE(ABORT,'its owner has ended'); END;
+CREATE TRIGGER pins_owner_ended_new BEFORE INSERT ON pins
+WHEN EXISTS(SELECT 1 FROM agent_sessions WHERE id=NEW.session AND ended_at IS NOT NULL)
+BEGIN SELECT RAISE(ABORT,'its owner has ended'); END;
+-- Room: 4 a session, 28 for agents, 32 on the page.
+CREATE TRIGGER pins_room BEFORE INSERT ON pins
+WHEN NEW.gone IS NULL AND (
+ (NEW.session IS NOT NULL
+  AND (SELECT count(*) FROM pins WHERE session=NEW.session AND gone IS NULL) >= 4)
+ OR (NEW.session IS NOT NULL
+  AND (SELECT count(*) FROM pins WHERE session IS NOT NULL AND gone IS NULL) >= 28)
+ OR (SELECT count(*) FROM pins WHERE gone IS NULL) >= 32)
+BEGIN SELECT RAISE(ABORT,'no room for this pin'); END;
+CREATE TRIGGER pins_room_back BEFORE UPDATE OF gone ON pins
+WHEN OLD.gone IS NOT NULL AND NEW.gone IS NULL AND (
+ (NEW.session IS NOT NULL
+  AND (SELECT count(*) FROM pins WHERE session=NEW.session AND gone IS NULL) >= 4)
+ OR (NEW.session IS NOT NULL
+  AND (SELECT count(*) FROM pins WHERE session IS NOT NULL AND gone IS NULL) >= 28)
+ OR (SELECT count(*) FROM pins WHERE gone IS NULL) >= 32)
+BEGIN SELECT RAISE(ABORT,'no room for this pin'); END;
+
+-- Each press, kept for its owner until it is told: the PinPressed as it is delivered.
+CREATE TABLE pin_presses (
+ seq INTEGER PRIMARY KEY,
+ pin_id TEXT NOT NULL REFERENCES pins(id),
+ session TEXT NOT NULL REFERENCES agent_sessions(id),
+ version INTEGER NOT NULL,
+ pressed TEXT NOT NULL CHECK(json_valid(pressed)),
+ UNIQUE(pin_id, version)
+) STRICT;
+CREATE INDEX pin_presses_of ON pin_presses(session, seq);
+CREATE TRIGGER pin_presses_owner BEFORE INSERT ON pin_presses
+WHEN NOT EXISTS(SELECT 1 FROM pins WHERE id=NEW.pin_id AND session=NEW.session)
+BEGIN SELECT RAISE(ABORT,'a press is told to its pin''s owner'); END;
+CREATE TRIGGER pin_presses_fixed BEFORE UPDATE ON pin_presses
+BEGIN SELECT RAISE(ABORT,'a press is what it was'); END;
 "#;

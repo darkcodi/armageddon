@@ -28,6 +28,7 @@
 mod agents;
 mod briefings;
 mod health;
+mod today;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::pending;
@@ -642,9 +643,6 @@ impl Task {
                 }
             )
         });
-        if std::mem::take(&mut dirty.pins) || pins_asked {
-            self.pins(pins_asked).await;
-        }
         // Check before answering a subscribe even when the request wins
         // the race with a calendar wake. Retry a lost snapshot on demand.
         let retry = self.briefings.missing()
@@ -657,9 +655,18 @@ impl Task {
                     }
                 )
             });
-        self.briefings
-            .refresh(&self.store, &self.timer, dirty.briefings || retry)
+        let today = self
+            .briefings
+            .refresh(
+                &self.store,
+                &self.timer,
+                &self.changes,
+                dirty.briefings || dirty.workstreams || retry,
+            )
             .await;
+        if std::mem::take(&mut dirty.pins) || today || pins_asked {
+            self.pins(pins_asked).await;
+        }
         // After a sleep, a bridge read or subscription may run before the
         // timer branch. Refresh expired scopes before answering that read.
         let now = self.timer.now();

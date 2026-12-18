@@ -8,7 +8,8 @@ use armageddon_proto::Timestamp;
 use armageddon_proto::local_api::{ApiError, BriefingsDue, PushData, Snapshot};
 use jiff::tz::TimeZone;
 
-use super::{Hub, Subscription, internal};
+use super::{Hub, Subscription, internal, today};
+use crate::changes::Changes;
 use crate::store::StoreHandle;
 use crate::timer::Timer;
 
@@ -37,6 +38,7 @@ impl Observation {
 pub(super) struct Briefings {
     hub: Arc<Hub>,
     last: Option<Observation>,
+    today: today::State,
 }
 
 impl Briefings {
@@ -44,6 +46,7 @@ impl Briefings {
         Self {
             hub: Arc::new(Hub::new(capacity)),
             last: None,
+            today: today::State::default(),
         }
     }
 
@@ -68,22 +71,31 @@ impl Briefings {
         &mut self,
         store: &StoreHandle,
         timer: &Arc<dyn Timer>,
+        changes: &Arc<Changes>,
         marked: bool,
-    ) {
+    ) -> bool {
         if !marked
             && !self
                 .last
                 .as_ref()
                 .is_some_and(|prev| prev.elapsed(timer.now(), &TimeZone::system()))
         {
-            return;
+            return false;
         }
         let timer = timer.clone();
+        let changes = changes.clone();
+        let state = self.today;
         match store
-            .call(move |s| Observation::read(s, timer.now(), TimeZone::system()))
+            .call(move |s| {
+                let at = timer.now();
+                let zone = TimeZone::system();
+                let current = Observation::read(s, at, zone)?;
+                let today = today::refresh(s, &changes, at, &current.zone, state);
+                Ok((current, today))
+            })
             .await
         {
-            Ok(current) => {
+            Ok((current, today)) => {
                 if self
                     .last
                     .as_ref()
@@ -92,12 +104,15 @@ impl Briefings {
                     self.hub.publish(PushData::Briefings(current.due.clone()));
                 }
                 self.last = Some(current);
+                self.today = today.state;
+                today.changed
             }
             Err(e) => {
                 tracing::error!(error=%e, "couldn't refresh briefings");
                 if self.last.take().is_some() {
                     self.hub.reset();
                 }
+                false
             }
         }
     }

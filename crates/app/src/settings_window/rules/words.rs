@@ -1,12 +1,13 @@
 //! Settings → Rules and memory, in the app's words: each row's meta line, the history's lines
 //! and the page's notes.
 
-use armageddon_proto::BridgeId;
 use armageddon_proto::local_api::Bridge;
+use armageddon_proto::local_api::bridges::HelloFacts;
 use armageddon_proto::local_api::rules::{
     Change, MAX_MEMORY_CHARS, MAX_RULE_NAME_CHARS, Memory, MemoryOrigin, Rule, RuleOrigin,
     RulePart, RuleVersion,
 };
+use armageddon_proto::{ActionKind, BridgeId, Ref, ScopeId, StandardActionKind};
 use jiff::{Timestamp, tz::TimeZone};
 
 use crate::agents::words::visible;
@@ -79,6 +80,131 @@ pub(super) fn bridge_name(id: &BridgeId, bridges: &[Bridge]) -> String {
 /// What a guide's drafts are, in its menu and its meta line.
 pub(super) fn drafts(bridge: Option<&BridgeId>, bridges: &[Bridge]) -> String {
     bridge.map_or_else(|| "All drafts".to_owned(), |b| bridge_name(b, bridges))
+}
+
+/// The daemon refused what the rule does: an old daemon, from before never and ask rules.
+pub(super) const OLD_DAEMON: &str = "This daemon doesn't know that kind of rule yet.";
+/// The add menu's first page: what the rule does.
+pub(super) const DOINGS: [&str; 3] = ["for drafts", "never send", "always ask"];
+/// The places page's title.
+pub(super) const CHOOSE_WHERE: &str = "Choose where";
+/// The kinds page's title.
+pub(super) const CHOOSE_ACTION: &str = "Choose an action";
+/// The scopes page's title.
+pub(super) const CHOOSE_SCOPE: &str = "Choose the scope";
+
+/// One place a never rule can act at: a bridge's declared scope whose system and scope
+/// compose the ref a proposal's place carries.
+pub(super) struct Place {
+    pub bridge: BridgeId,
+    pub target: Ref,
+    /// The row: "Slack · #team-payments".
+    pub words: String,
+}
+
+/// Never's places: every connected bridge's declared scopes that compose a place ref, in the
+/// bridges' order. A scope with no `type:key` of its own ("Direct messages") has no ref, so
+/// nothing a rule could stop happens at it: it is left out rather than promised.
+pub(super) fn place_choices(bridges: &[Bridge]) -> Vec<Place> {
+    let mut places = Vec::new();
+    for b in bridges.iter().filter(|b| b.enabled) {
+        let Some(h) = &b.hello else { continue };
+        for scope in &h.scopes {
+            let composed = format!("{}:{}", h.system.as_str(), scope.id.as_str());
+            if let Ok(target) = Ref::try_from(composed.as_str()) {
+                places.push(Place {
+                    bridge: b.id.clone(),
+                    target,
+                    words: format!(
+                        "{} · {}",
+                        bridge_name(&b.id, bridges),
+                        visible(&scope.label)
+                    ),
+                });
+            }
+        }
+    }
+    places
+}
+
+/// One kind an ask rule can hold: a bridge's declared kind, besides test.echo.
+pub(super) struct KindChoice {
+    pub bridge: BridgeId,
+    pub kind: ActionKind,
+    /// The row: "Jira · Move an issue".
+    pub words: String,
+}
+
+/// Ask's kinds: every connected bridge's declared kinds besides test.echo, by their labels.
+pub(super) fn kind_choices(bridges: &[Bridge]) -> Vec<KindChoice> {
+    let mut kinds = Vec::new();
+    for b in bridges.iter().filter(|b| b.enabled) {
+        let Some(h) = &b.hello else { continue };
+        for a in &h.action_kinds {
+            if a.kind.standard() == Some(StandardActionKind::TestEcho) {
+                continue;
+            }
+            kinds.push(KindChoice {
+                bridge: b.id.clone(),
+                kind: a.kind.clone(),
+                words: format!("{} · {}", bridge_name(&b.id, bridges), visible(&a.label)),
+            });
+        }
+    }
+    kinds
+}
+
+/// Ask's scopes: one bridge's declared scopes, by their labels.
+pub(super) fn ask_scopes(bridge: &BridgeId, bridges: &[Bridge]) -> Vec<(ScopeId, String)> {
+    facts(bridge, bridges)
+        .map(|h| {
+            h.scopes
+                .iter()
+                .map(|s| (s.id.clone(), visible(&s.label)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A never doing's face: the place's label ("#team-payments"), or its ref when the hello that
+/// named it is gone.
+pub(super) fn place_face(bridge: &BridgeId, target: &Ref, bridges: &[Bridge]) -> String {
+    facts(bridge, bridges)
+        .and_then(|h| {
+            h.scopes.iter().find(|s| {
+                Ref::try_from(format!("{}:{}", h.system.as_str(), s.id.as_str()).as_str())
+                    .is_ok_and(|r| r == *target)
+            })
+        })
+        .map(|s| visible(&s.label))
+        .unwrap_or_else(|| visible(target.as_str()))
+}
+
+/// An ask doing's face: "Move an issue · PAY", the kind's label and the scope's.
+pub(super) fn ask_face(
+    bridge: &BridgeId,
+    kind: &ActionKind,
+    scope: &ScopeId,
+    bridges: &[Bridge],
+) -> String {
+    let h = facts(bridge, bridges);
+    let kind_label = h
+        .and_then(|h| h.action_kinds.iter().find(|a| &a.kind == kind))
+        .map(|a| visible(&a.label))
+        .unwrap_or_else(|| visible(kind.as_str()));
+    let scope_label = h
+        .and_then(|h| h.scopes.iter().find(|s| &s.id == scope))
+        .map(|s| visible(&s.label))
+        .unwrap_or_else(|| visible(scope.as_str()));
+    format!("{kind_label} · {scope_label}")
+}
+
+/// What the bridge's latest hello said, when it is connected.
+fn facts<'a>(bridge: &BridgeId, bridges: &'a [Bridge]) -> Option<&'a HelloFacts> {
+    bridges
+        .iter()
+        .find(|b| b.id == *bridge && b.enabled)
+        .and_then(|b| b.hello.as_ref())
 }
 
 /// "Slack · you said · applied 31 times": where it acts, how it came, how often it acted. What

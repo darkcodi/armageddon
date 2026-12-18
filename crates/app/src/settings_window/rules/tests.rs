@@ -331,10 +331,11 @@ async fn add_rule_adds_a_guide_for_the_chosen_drafts(cx: &mut TestAppContext) {
     assert!(open.field_value(cx).is_none());
     tap(cx, "rules-add-link");
     open.type_in("Keep Jira comments to one paragraph", cx);
-    tap(cx, "rules-drafts");
-    assert!(drawn(cx, "rules-drafts-menu"));
+    tap(cx, "rules-doing");
+    assert!(drawn(cx, "rules-doing-menu"));
+    tap(cx, "rules-what-0");
     tap(cx, "rules-drafts-2");
-    assert!(!drawn(cx, "rules-drafts-menu"));
+    assert!(!drawn(cx, "rules-doing-menu"));
     let input = open
         .rules
         .read_with(cx, |r, _| r.field.as_ref().unwrap().input.clone());
@@ -352,26 +353,137 @@ async fn add_rule_adds_a_guide_for_the_chosen_drafts(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn the_drafts_menu_works_by_keys(cx: &mut TestAppContext) {
+async fn the_doing_menu_works_by_keys(cx: &mut TestAppContext) {
     let (open, cx) = open(cx, |_| {}).await;
     tap(cx, "rules-add-link");
     let button = open
         .rules
-        .read_with(cx, |r, _| r.focus["rules-drafts"].clone());
+        .read_with(cx, |r, _| r.focus["rules-doing"].clone());
     cx.update(|w, cx| button.focus(w, cx));
+    // Open at what the rule does; a choice opens its page, and Escape closes back to the
+    // button with the field kept.
     press(cx, "enter");
-    assert!(drawn(cx, "rules-drafts-menu"));
+    assert!(drawn(cx, "rules-doing-menu"));
     cx.simulate_keystrokes("down");
     press(cx, "enter");
-    assert!(!drawn(cx, "rules-drafts-menu"));
-    let slack = open.rules.read_with(cx, |r, _| r.drafts.clone());
-    assert_eq!(slack.as_ref().map(|b| b.as_str()), Some("slack"));
+    assert!(drawn(cx, "rules-doing-menu") && drawn(cx, "rules-places-0"));
+    cx.simulate_keystrokes("escape");
+    assert!(!drawn(cx, "rules-doing-menu"));
+    assert!(cx.update(|w, _| button.is_focused(w)));
+    // Again, into the drafts: for drafts, then one bridge.
+    press(cx, "enter");
+    press(cx, "enter");
+    cx.simulate_keystrokes("down");
+    press(cx, "enter");
+    assert!(!drawn(cx, "rules-doing-menu"));
+    let doing = open.rules.read_with(cx, |r, _| r.doing.clone());
+    assert_eq!(doing, Doing::Drafts(Some("slack".parse().unwrap())));
     assert!(cx.update(|w, _| button.is_focused(w)));
     press(cx, "enter");
     cx.simulate_keystrokes("escape");
-    assert!(!drawn(cx, "rules-drafts-menu"));
-    assert!(cx.update(|w, _| button.is_focused(w)));
+    assert!(!drawn(cx, "rules-doing-menu"));
     assert_eq!(open.writes(), 0);
+}
+
+/// A never rule, chosen from the places a bridge declared: the words and the part go together.
+#[gpui::test]
+async fn never_sends_to_a_declared_place(cx: &mut TestAppContext) {
+    let mut back = golden("rules.add")["response"]["result"].clone();
+    back["id"] = json!("rule_01JFR000000000000000NEWNV1");
+    back["name"] = json!("Never post in #team-payments");
+    back["does"] = json!({"does": "never", "bridge": "slack", "target": "slack:channel:C0123"});
+    let (open, cx) = open(cx, |f| {
+        f.answer_with("rules.add", Response::ok(0, &back).unwrap());
+    })
+    .await;
+    tap(cx, "rules-add-link");
+    open.type_in("Never post in #team-payments", cx);
+    tap(cx, "rules-doing");
+    tap(cx, "rules-what-1");
+    // The places: every connected bridge's declared scopes that compose a ref, and no other
+    // scope ("Direct messages" has none, so nothing could ever match a rule at it).
+    let places = open
+        .rules
+        .read_with(cx, |_, cx| place_choices(&bridges(cx)));
+    let at = places
+        .iter()
+        .position(|p| p.words == "Slack · #team-payments")
+        .unwrap();
+    assert!(places.iter().all(|p| p.words != "Slack · Direct messages"));
+    tap(cx, &format!("rules-places-{at}"));
+    assert!(!drawn(cx, "rules-doing-menu"));
+    let input = open
+        .rules
+        .read_with(cx, |r, _| r.field.as_ref().unwrap().input.clone());
+    cx.update(|w, cx| gpui::Focusable::focus_handle(input.read(cx), cx).focus(w, cx));
+    cx.simulate_keystrokes("enter");
+    open.settle(cx).await;
+    assert_eq!(
+        open.sent("rules.add"),
+        [json!({
+            "name": "Never post in #team-payments",
+            "does": {"does": "never", "bridge": "slack", "target": "slack:channel:C0123"},
+        })]
+    );
+    // The rule the daemon answered takes its place at the end of Rules.
+    let shown = open.rules.read_with(cx, |r, _| r.book.clone().unwrap());
+    assert_eq!(
+        shown.rules.last().unwrap().id.as_str(),
+        "rule_01JFR000000000000000NEWNV1"
+    );
+    assert!(open.field_value(cx).is_none());
+}
+
+/// An ask rule: one declared kind at one of its bridge's declared scopes.
+#[gpui::test]
+async fn always_asks_for_one_kind_at_one_scope(cx: &mut TestAppContext) {
+    let mut back = golden("rules.add")["response"]["result"].clone();
+    back["id"] = json!("rule_01JFR000000000000000NEWAS1");
+    back["name"] = json!("Ask before moving PAY tickets");
+    back["does"] = json!({
+        "does": "ask", "bridge": "jira", "kind": "ticket.transition", "scope": "project:PAY"
+    });
+    let (open, cx) = open(cx, |f| {
+        f.answer_with("rules.add", Response::ok(0, &back).unwrap());
+    })
+    .await;
+    tap(cx, "rules-add-link");
+    open.type_in("Ask before moving PAY tickets", cx);
+    tap(cx, "rules-doing");
+    tap(cx, "rules-what-2");
+    // The kinds: every connected bridge's declared kinds but test.echo, each with its bridge.
+    let kinds = open.rules.read_with(cx, |_, cx| kind_choices(&bridges(cx)));
+    let at = kinds
+        .iter()
+        .position(|k| k.words == "Jira · Move an issue")
+        .unwrap();
+    assert!(kinds.iter().all(|k| !k.words.contains("Echo")));
+    tap(cx, &format!("rules-kinds-{at}"));
+    assert!(drawn(cx, "rules-doing-menu") && drawn(cx, "rules-scopes-0"));
+    // Then the kind's bridge's scopes.
+    tap(cx, "rules-scopes-0");
+    assert!(!drawn(cx, "rules-doing-menu"));
+    let input = open
+        .rules
+        .read_with(cx, |r, _| r.field.as_ref().unwrap().input.clone());
+    cx.update(|w, cx| gpui::Focusable::focus_handle(input.read(cx), cx).focus(w, cx));
+    cx.simulate_keystrokes("enter");
+    open.settle(cx).await;
+    assert_eq!(
+        open.sent("rules.add"),
+        [json!({
+            "name": "Ask before moving PAY tickets",
+            "does": {
+                "does": "ask", "bridge": "jira", "kind": "ticket.transition",
+                "scope": "project:PAY"
+            },
+        })]
+    );
+    let shown = open.rules.read_with(cx, |r, _| r.book.clone().unwrap());
+    assert_eq!(
+        shown.rules.last().unwrap().id.as_str(),
+        "rule_01JFR000000000000000NEWAS1"
+    );
 }
 
 #[gpui::test]
@@ -790,7 +902,8 @@ async fn a_history_that_cant_be_read_says_so_in_place(cx: &mut TestAppContext) {
 async fn the_drafts_menu_lies_over_the_rows_below(cx: &mut TestAppContext) {
     let (open, cx) = open(cx, |_| {}).await;
     tap(cx, "rules-add-link");
-    tap(cx, "rules-drafts");
+    tap(cx, "rules-doing");
+    tap(cx, "rules-what-0");
     let last = open
         .rules
         .read_with(cx, |_, cx| draft_choices(&bridges(cx)).len() - 1);
@@ -805,8 +918,11 @@ async fn the_drafts_menu_lies_over_the_rows_below(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(open.rules.read_with(cx, |r, _| r.hovered.clone()), None);
     tap(cx, &format!("rules-drafts-{last}"));
-    assert!(!drawn(cx, "rules-drafts-menu"));
-    assert!(open.rules.read_with(cx, |r, _| r.drafts.is_some()));
+    assert!(!drawn(cx, "rules-doing-menu"));
+    assert!(matches!(
+        open.rules.read_with(cx, |r, _| r.doing.clone()),
+        Doing::Drafts(Some(_))
+    ));
 }
 
 /// Splunk's hello declares only `test.echo`: nothing is drafted there.
@@ -842,5 +958,68 @@ fn the_drafts_menu_offers_connected_bridges_that_draft() {
     assert_eq!(
         ids(&bridges),
         [None, Some("slack"), Some("confluence")].map(|c| c.map(str::to_owned))
+    );
+}
+
+/// An old daemon, from before never and ask rules, refuses the part: the words and the choice
+/// stay, the line says why, and nothing reloads.
+#[gpui::test]
+async fn an_old_daemon_refuses_the_part_and_keeps_the_words(cx: &mut TestAppContext) {
+    let (open, cx) = open(cx, |f| {
+        f.answer_with(
+            "rules.add",
+            error(ApiErrorCode::InvalidParams, Some("does")),
+        );
+    })
+    .await;
+    tap(cx, "rules-add-link");
+    open.type_in("Never post in #team-payments", cx);
+    tap(cx, "rules-doing");
+    tap(cx, "rules-what-1");
+    tap(cx, "rules-places-0");
+    let input = open
+        .rules
+        .read_with(cx, |r, _| r.field.as_ref().unwrap().input.clone());
+    cx.update(|w, cx| gpui::Focusable::focus_handle(input.read(cx), cx).focus(w, cx));
+    cx.simulate_keystrokes("enter");
+    open.settle(cx).await;
+    assert_eq!(
+        open.field_value(cx).as_deref(),
+        Some("Never post in #team-payments")
+    );
+    assert_eq!(open.problem(cx).as_deref(), Some(OLD_DAEMON));
+    assert_eq!(open.lists(), 1);
+    // The choice is kept too, so a change of mind is one press away.
+    assert!(matches!(
+        open.rules.read_with(cx, |r, _| r.doing.clone()),
+        Doing::Never { .. }
+    ));
+    // Typing clears the line, as any field problem does.
+    cx.simulate_input("r");
+    assert_eq!(open.problem(cx), None);
+}
+
+/// A fresh add starts from what a rule does: guiding all drafts, whatever the last one chose.
+#[gpui::test]
+async fn the_doing_resets_when_the_add_row_reopens(cx: &mut TestAppContext) {
+    let (open, cx) = open(cx, |_| {}).await;
+    tap(cx, "rules-add-link");
+    tap(cx, "rules-doing");
+    tap(cx, "rules-what-1");
+    tap(cx, "rules-places-0");
+    assert!(matches!(
+        open.rules.read_with(cx, |r, _| r.doing.clone()),
+        Doing::Never { .. }
+    ));
+    let input = open
+        .rules
+        .read_with(cx, |r, _| r.field.as_ref().unwrap().input.clone());
+    cx.update(|w, cx| gpui::Focusable::focus_handle(input.read(cx), cx).focus(w, cx));
+    press(cx, "escape");
+    assert!(open.field_value(cx).is_none());
+    tap(cx, "rules-add-link");
+    assert_eq!(
+        open.rules.read_with(cx, |r, _| r.doing.clone()),
+        Doing::Drafts(None)
     );
 }

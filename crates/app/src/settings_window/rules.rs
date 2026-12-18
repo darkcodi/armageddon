@@ -3,8 +3,10 @@
 //! another version, finds its item gone or loses its answer reads the page again, and nothing
 //! stale stays.
 //!
-//! The page adds and edits only guide rules, whose words are the rule. A hide, never or ask
-//! rule's words don't drive what it does, so they aren't offered for edit.
+//! The page adds a rule in the person's words saying what it does: guide drafts, never send
+//! to a place a bridge declared, or always ask for one kind at one scope. Only guide rules are
+//! offered for edit, as theirs are the only words that are the rule; a hide, never or ask
+//! rule's words don't drive what it does.
 
 #[cfg(test)]
 mod tests;
@@ -16,7 +18,7 @@ use armageddon_proto::local_api::rules::{
     RulePart, SetRuleEnabled, UndoMemory, UndoRule,
 };
 use armageddon_proto::local_api::{ApiErrorCode, Bridge, Capability, MemoryId, RuleId};
-use armageddon_proto::{BridgeId, vocab::StandardActionKind};
+use armageddon_proto::{ActionKind, BridgeId, Ref, ScopeId, StandardActionKind};
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
@@ -54,6 +56,49 @@ impl Item {
     }
 }
 
+/// Add rule's doing: what the rule does, and where.
+#[derive(Clone, Debug, PartialEq)]
+enum Doing {
+    /// Guides drafts: all, or one bridge's.
+    Drafts(Option<BridgeId>),
+    /// Never sends to a place a bridge declared.
+    Never { bridge: BridgeId, target: Ref },
+    /// Asks first for one declared kind at one declared scope.
+    Ask {
+        bridge: BridgeId,
+        kind: ActionKind,
+        scope: ScopeId,
+    },
+}
+
+impl Default for Doing {
+    fn default() -> Self {
+        Self::Drafts(None)
+    }
+}
+
+/// The add menu's open page.
+#[derive(Clone, Debug)]
+enum Menu {
+    /// What the rule does.
+    What,
+    /// Drafts: all, or one bridge.
+    Drafts,
+    /// Never's places.
+    Places,
+    /// Ask's kinds.
+    Kinds,
+    /// Ask's scopes, for the kind's bridge.
+    Scopes(BridgeId, ActionKind),
+}
+
+/// What picking an add-menu row does: open another page, or choose the doing and close.
+#[derive(Clone, Debug)]
+enum Pick {
+    Page(Menu),
+    Doing(Doing),
+}
+
 /// A field in place: a guide rule's new words, an item's new words.
 struct Field {
     /// `None`: Add rule.
@@ -89,10 +134,10 @@ pub(super) struct Rules {
     writing: bool,
     online: bool,
     field: Option<Field>,
-    /// Add rule's drafts: all, or one bridge's.
-    drafts: Option<BridgeId>,
-    /// Add rule's drafts menu is open.
-    menu: bool,
+    /// Add rule's doing: what the rule does, and where.
+    doing: Doing,
+    /// The add menu's open page.
+    menu: Option<Menu>,
     history: Option<(RuleId, History)>,
     /// The row under the pointer, whose tools show.
     hovered: Option<String>,
@@ -129,6 +174,9 @@ enum Outcome {
     Reload(&'static str),
     /// Read again and say this, keeping the field's words unless the list shows them.
     Lost,
+    /// The daemon refused what the rule does (an old daemon, before never and ask): the field
+    /// and its words stay, with the old-daemon line.
+    RefusedPart,
     /// The field's words were refused: say why under it.
     Refused,
     /// Say this, and change nothing.
@@ -166,7 +214,7 @@ impl Rules {
     /// Drop every field, history, menu and removed row, and say `note`.
     fn settle(&mut self, note: Option<(Under, &'static str)>) {
         self.field = None;
-        self.menu = false;
+        self.menu = None;
         self.history = None;
         self.note = note;
         if let Some(book) = &mut self.book {
@@ -212,7 +260,7 @@ impl Rules {
     fn install(&mut self, book: RuleBook) {
         self.unread = None;
         self.history = None;
-        self.menu = false;
+        self.menu = None;
         // A field whose words the list now shows went through.
         if let Some(f) = &self.field {
             let words = f.input_value.clone();
@@ -266,6 +314,16 @@ impl Rules {
                         {
                             Outcome::Refused
                         }
+                        // Only an add sends what the rule does, so a part's refusal is one.
+                        ApiErrorCode::InvalidParams
+                            if this.field.as_ref().is_some_and(|f| f.item.is_none())
+                                && e.details
+                                    .path
+                                    .as_deref()
+                                    .is_some_and(|p| p == "does" || p.starts_with("does.")) =>
+                        {
+                            Outcome::RefusedPart
+                        }
                         ApiErrorCode::InvalidParams if memory => Outcome::Reload(MEMORY_REFUSED),
                         ApiErrorCode::InvalidParams => Outcome::Reload(RULE_REFUSED),
                         ApiErrorCode::Forbidden => Outcome::Note(NO_DECIDE),
@@ -293,6 +351,11 @@ impl Rules {
                             f.problem = Some(field_problem(&f.input_value, memory, full));
                         }
                     }
+                    Outcome::RefusedPart => {
+                        if let Some(f) = &mut this.field {
+                            f.problem = Some(OLD_DAEMON.to_owned());
+                        }
+                    }
                     Outcome::Note(note) => this.note = Some((under, note)),
                 }
                 cx.notify();
@@ -318,7 +381,7 @@ impl Rules {
                     .is_none_or(|f| f.item.is_none() || f.item == Some(Item::Rule(rule.id.clone())))
                 {
                     self.field = None;
-                    self.menu = false;
+                    self.menu = None;
                 }
                 match book.rules.iter_mut().find(|r| r.id == rule.id) {
                     Some(r) => *r = rule,
@@ -461,11 +524,7 @@ impl Rules {
                 _ => return,
             },
         };
-        let placeholder = if item.is_none() {
-            "Rule for drafts"
-        } else {
-            ""
-        };
+        let placeholder = if item.is_none() { "Your rule" } else { "" };
         let input = cx.new(|cx| {
             // At most what the wire takes, one line: an edit past it is refused whole.
             let mut s = InputState::new(window, cx)
@@ -491,7 +550,11 @@ impl Rules {
         let focus = gpui::Focusable::focus_handle(input.read(cx), cx);
         focus.focus(window, cx);
         self.history = None;
-        self.menu = false;
+        self.menu = None;
+        // A fresh add says what it does from the start: guiding all drafts.
+        if item.is_none() {
+            self.doing = Doing::Drafts(None);
+        }
         self.field = Some(Field {
             item,
             input_value: input.read(cx).value().to_string(),
@@ -513,12 +576,23 @@ impl Rules {
         match f.item.clone() {
             None if words.trim().is_empty() => self.cancel(cx),
             None => {
+                // What the rule does, as the menu chose it.
+                let does = match self.doing.clone() {
+                    Doing::Drafts(bridge) => RulePart::Guide { bridge, kind: None },
+                    Doing::Never { bridge, target } => RulePart::Never { bridge, target },
+                    Doing::Ask {
+                        bridge,
+                        kind,
+                        scope,
+                    } => RulePart::Ask {
+                        bridge,
+                        kind,
+                        scope,
+                    },
+                };
                 let call = AddRule {
                     name: words,
-                    does: RulePart::Guide {
-                        bridge: self.drafts.clone(),
-                        kind: None,
-                    },
+                    does,
                     enabled: true,
                 };
                 if call.check().is_ok() {
@@ -566,7 +640,7 @@ impl Rules {
             return;
         }
         self.field = None;
-        self.menu = false;
+        self.menu = None;
         cx.notify();
     }
 
@@ -583,7 +657,7 @@ impl Rules {
             return;
         }
         self.field = None;
-        self.menu = false;
+        self.menu = None;
         self.history = Some((id.clone(), History::Loading));
         let call = GetRuleHistory { id: id.clone() };
         let answer = store.update(cx, |s, _| s.call(&call));
@@ -643,6 +717,18 @@ fn hovering(
         }
         cx.notify();
     })
+}
+
+/// A menu page's first row, focused when the page opens.
+fn first_of(page: &Menu, this: &mut Rules, window: &mut Window, cx: &mut Context<Rules>) {
+    let word = match page {
+        Menu::What => "what",
+        Menu::Drafts => "drafts",
+        Menu::Places => "places",
+        Menu::Kinds => "kinds",
+        Menu::Scopes(..) => "scopes",
+    };
+    this.handle(format!("rules-{word}-0"), cx).focus(window, cx);
 }
 
 /// Escape alone.
@@ -1078,7 +1164,7 @@ impl Rules {
             .debug_selector(selector("rules-add".into()));
         if let Some(f) = adding {
             let field = self.field_view(f, window, cx);
-            let menu = self.drafts_menu(window, cx);
+            let menu = self.doing_menu(window, cx);
             return row
                 .items_start()
                 .child(field)
@@ -1112,19 +1198,26 @@ impl Rules {
 
     /// Add rule's drafts: "All drafts", or one connected bridge's. A menu's keys, and Escape
     /// closes it back to its button.
-    fn drafts_menu(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    /// The add menu: what the rule does, then that doing's choices. The button's face is the
+    /// chosen machine part as the person reads it; a page's last pick closes the menu back to
+    /// its button, and a page that leads to another focuses its first row.
+    fn doing_menu(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let bridges = bridges(cx);
-        let shown = drafts(self.drafts.as_ref(), &bridges);
-        let button_focus = self.handle("rules-drafts".into(), cx);
-        let choices = draft_choices(&bridges);
-        let items: Vec<FocusHandle> = (0..choices.len())
-            .map(|i| self.handle(format!("rules-drafts-{i}"), cx))
-            .collect();
+        let face = match &self.doing {
+            Doing::Drafts(bridge) => drafts(bridge.as_ref(), &bridges),
+            Doing::Never { bridge, target } => place_face(bridge, target, &bridges),
+            Doing::Ask {
+                bridge,
+                kind,
+                scope,
+            } => ask_face(bridge, kind, scope, &bridges),
+        };
+        let button_focus = self.handle("rules-doing".into(), cx);
+        let page = self.menu.clone();
         let theme = cx.theme();
-        let open = self.menu;
         let ring = ui::ring_shown(&button_focus, window);
         let button = ui::select_box(
-            Some(shown.into()),
+            Some(face.into()),
             "",
             ui::FieldLook {
                 focused: false,
@@ -1133,9 +1226,9 @@ impl Rules {
             },
             cx,
         )
-        .w(px(140.))
-        .id("rules-drafts")
-        .debug_selector(selector("rules-drafts".into()))
+        .min_w(px(140.))
+        .id("rules-doing")
+        .debug_selector(selector("rules-doing".into()))
         .relative()
         .track_focus(&button_focus)
         .cursor_pointer()
@@ -1143,19 +1236,104 @@ impl Rules {
             s.child(ui::focus_ring_over(8., States::current(cx).surface.0, cx))
         })
         .on_click({
-            let first = items[0].clone();
+            // Opening starts at what the rule does.
+            let first = self.handle("rules-what-0".into(), cx);
             cx.listener(move |this, _, window, cx| {
-                this.menu = !this.menu;
-                if this.menu {
+                this.menu = this.menu.is_none().then_some(Menu::What);
+                if this.menu.is_some() {
                     first.focus(window, cx);
                 }
                 cx.notify();
             })
         });
         let mut holder = div().relative().flex_none().child(button);
-        if open {
+        if let Some(page) = page.clone() {
+            // The page's rows: a title when it helps, then each choice and what picking it does.
+            let (title, rows): (Option<&'static str>, Vec<(String, String, Pick)>) = match &page {
+                Menu::What => (
+                    None,
+                    DOINGS
+                        .into_iter()
+                        .zip([Menu::Drafts, Menu::Places, Menu::Kinds])
+                        .enumerate()
+                        .map(|(i, (words, page))| {
+                            (
+                                format!("rules-what-{i}"),
+                                words.to_owned(),
+                                Pick::Page(page),
+                            )
+                        })
+                        .collect(),
+                ),
+                Menu::Drafts => (
+                    None,
+                    draft_choices(&bridges)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, bridge)| {
+                            (
+                                format!("rules-drafts-{i}"),
+                                drafts(bridge.as_ref(), &bridges),
+                                Pick::Doing(Doing::Drafts(bridge)),
+                            )
+                        })
+                        .collect(),
+                ),
+                Menu::Places => (
+                    Some(CHOOSE_WHERE),
+                    place_choices(&bridges)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, place)| {
+                            (
+                                format!("rules-places-{i}"),
+                                place.words,
+                                Pick::Doing(Doing::Never {
+                                    bridge: place.bridge,
+                                    target: place.target,
+                                }),
+                            )
+                        })
+                        .collect(),
+                ),
+                Menu::Kinds => (
+                    Some(CHOOSE_ACTION),
+                    kind_choices(&bridges)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, choice)| {
+                            (
+                                format!("rules-kinds-{i}"),
+                                choice.words,
+                                Pick::Page(Menu::Scopes(choice.bridge, choice.kind)),
+                            )
+                        })
+                        .collect(),
+                ),
+                Menu::Scopes(bridge, kind) => (
+                    Some(CHOOSE_SCOPE),
+                    ask_scopes(bridge, &bridges)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (scope, label))| {
+                            (
+                                format!("rules-scopes-{i}"),
+                                label,
+                                Pick::Doing(Doing::Ask {
+                                    bridge: bridge.clone(),
+                                    kind: kind.clone(),
+                                    scope,
+                                }),
+                            )
+                        })
+                        .collect(),
+                ),
+            };
+            let keys: Vec<FocusHandle> = rows
+                .iter()
+                .map(|(key, _, _)| self.handle(key.clone(), cx))
+                .collect();
             let back = button_focus.clone();
-            let keys = items.clone();
             let mut panel = v_flex()
                 .absolute()
                 .top(px(32.))
@@ -1168,9 +1346,9 @@ impl Rules {
                 .border_1()
                 .border_color(theme.border)
                 .occlude()
-                .debug_selector(selector("rules-drafts-menu".into()))
+                .debug_selector(selector("rules-doing-menu".into()))
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    this.menu = false;
+                    this.menu = None;
                     cx.notify();
                 }))
                 .on_key_down(cx.listener(move |this, e: &gpui::KeyDownEvent, w, cx| {
@@ -1179,19 +1357,27 @@ impl Rules {
                     } else if is_escape(e) {
                         // Closes the menu back to its button; the field stays.
                         cx.stop_propagation();
-                        this.menu = false;
+                        this.menu = None;
                         back.focus(w, cx);
                         cx.notify();
                     }
                 }));
-            for (i, (choice, focus)) in choices.into_iter().zip(&items).enumerate() {
-                let words = drafts(choice.as_ref(), &bridges);
+            if let Some(title) = title {
+                panel = panel.child(
+                    text(13., 600, theme.foreground, title)
+                        .px(px(6.))
+                        .pb(px(2.))
+                        .pt(px(4.)),
+                );
+            }
+            for (key, words, pick) in rows {
+                let focus = self.handle(key.clone(), cx);
                 let back = button_focus.clone();
                 panel = panel.child(
                     h_flex()
-                        .id(SharedString::from(format!("rules-drafts-{i}")))
-                        .debug_selector(selector(format!("rules-drafts-{i}")))
-                        .track_focus(focus)
+                        .id(SharedString::from(key.clone()))
+                        .debug_selector(selector(key))
+                        .track_focus(&focus)
                         .h(px(28.))
                         .px(px(6.))
                         .rounded(px(6.))
@@ -1202,9 +1388,17 @@ impl Rules {
                         .hover(|s| s.bg(theme.accent))
                         .child(text(13., 400, theme.popover_foreground, words).truncate())
                         .on_click(cx.listener(move |this, _, w, cx| {
-                            this.drafts = choice.clone();
-                            this.menu = false;
-                            back.focus(w, cx);
+                            match pick.clone() {
+                                Pick::Page(page) => {
+                                    this.menu = Some(page.clone());
+                                    first_of(&page, this, w, cx);
+                                }
+                                Pick::Doing(doing) => {
+                                    this.doing = doing;
+                                    this.menu = None;
+                                    back.focus(w, cx);
+                                }
+                            }
                             cx.notify();
                         })),
                 );

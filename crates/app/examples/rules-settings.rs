@@ -3,7 +3,8 @@
 //! version is `conflict`, remove answers the item removed, and undo restores the version before.
 //!
 //! `--unserved` answers `rules.list` with `unknown_method`, as a daemon that doesn't serve the
-//! page yet.
+//! page yet. `--older` answers a never or ask add as a daemon from before those parts, so the
+//! refusal can be seen.
 #![allow(clippy::unwrap_used)]
 
 use armageddon::{
@@ -185,8 +186,14 @@ fn main() {
             json!({"change":"edited"})
         })
     });
+    let older = std::env::args().any(|a| a == "--older");
     let b = book.clone();
     fake.handle("rules.add", move |r| {
+        if older && r.params["does"]["does"] != "guide" {
+            let mut e = ApiError::new(ApiErrorCode::InvalidParams, "an old daemon");
+            e.details.path = Some("does".into());
+            return Some((Response::error(r.id, e), vec![]));
+        }
         let mut book = b.lock().unwrap();
         let n = book.rules.len();
         let rule = json!({

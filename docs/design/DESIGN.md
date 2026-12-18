@@ -639,6 +639,8 @@ A press on a pin only answers its agent. Anything it leads to comes as its own c
 | [`settings-general`](mock/png/settings-general.dark.png) | 1440×900 | Settings · General |
 | [`settings-rules`](mock/png/settings-rules.dark.png) | 1440×900 | Settings · Rules and memory |
 
+Add rule also says what it does: guide drafts, never send to a place a bridge declared, or
+always ask for one kind at one scope.
 A rule's history opens in place under its row, newest change first, with Undo on the newest.
 A removed rule or memory stays in its place as "Removed", with Undo, until the page is left or
 read again.

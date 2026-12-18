@@ -18,15 +18,22 @@ use std::{
 };
 
 use armageddon_proto::{
-    BridgeId, Ref, RequestCall, RequestOutcome, ScopeId, System, Timestamp, hello::Account,
-    local_api::events::FoundEvent,
+    BranchName, BridgeId, Ref, RequestCall, RequestOutcome, ScopeId, System, Timestamp,
+    hello::Account,
+    local_action::{GitPush, RemoteUrl, Signature},
+    local_api::{
+        ProposalId,
+        events::FoundEvent,
+        proposals::{Packet, PushDiff},
+    },
 };
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use super::{HostSessionId, StoreError};
 use crate::{
     SessionId,
-    git::coder::{Owner, Receipt, Source},
+    git::coder::{Owner, Receipt, Source, commit::Commit, push::Transport},
     governor::{Admit, Reservation, RunId, Wall},
     playbook::coder::{driver::Driver, plan::Binding, result::Review},
     runtime::BoxFuture,
@@ -123,6 +130,8 @@ pub struct Finish {
     pub claim: Claim,
     pub run: Option<RunId>,
     outcome: Outcome,
+    /// What became of an Unverified job's edits. Only [`Finish::decided`] hands it out.
+    fix: Option<Fix>,
     stop: watch::Receiver<bool>,
 }
 
@@ -131,13 +140,80 @@ impl Finish {
     /// owner and phase. A stale or cancelled owner may only close its own
     /// record. Preserve uncertainty even when a cancellation also arrived.
     pub fn decide(self, current: bool, cancelled: bool) -> Outcome {
-        match self.outcome {
-            Outcome::Unsettled | Outcome::UncertainExit => self.outcome,
-            _ if cancelled || *self.stop.borrow() => Outcome::Stopped,
-            _ if !current => Outcome::Stale,
-            outcome => outcome,
-        }
+        self.decided(current, cancelled).0
     }
+
+    /// [`Finish::decide`], and the fix to record with it in the same
+    /// transaction: present only when the outcome is Unverified.
+    pub fn decided(self, current: bool, cancelled: bool) -> (Outcome, Option<Fix>) {
+        let stopped = cancelled || *self.stop.borrow();
+        decided(self.outcome, self.fix, current, stopped)
+    }
+}
+
+fn decided(
+    outcome: Outcome,
+    fix: Option<Fix>,
+    current: bool,
+    stopped: bool,
+) -> (Outcome, Option<Fix>) {
+    let outcome = match outcome {
+        Outcome::Unsettled | Outcome::UncertainExit => outcome,
+        _ if stopped => Outcome::Stopped,
+        _ if !current => Outcome::Stale,
+        outcome => outcome,
+    };
+    let fix = fix.filter(|_| matches!(outcome, Outcome::Unverified(_)));
+    (outcome, fix)
+}
+
+/// What the worker made of an Unverified job's edits, before its finish.
+/// The writer keeps it with the job as it is, and hands it back in [`Kept`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum Fix {
+    /// Committed in the checkout's private store: a push can be drafted.
+    Ready(Box<Ready>),
+    /// No push, and why, in words the person reads.
+    Withheld(String),
+}
+
+/// A committed fix and where it would go. The commit's own record names its
+/// base, its author, committer, time and message, and its sealed store.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ready {
+    pub commit: Commit,
+    pub remote: RemoteUrl,
+    /// The MR's own source branch, at the commit's base when it was made.
+    pub branch: BranchName,
+    pub author: Signature,
+    pub committer: Signature,
+    /// The earlier of the MR's and the pipeline's reads: older evidence never stales it.
+    pub evidence_at: Timestamp,
+}
+
+/// A push for the person to approve, as agents build it. The writer adds the
+/// bridge, coder project, session and workstream from the job itself.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Draft {
+    pub payload: GitPush,
+    pub push: PushDiff,
+    pub packet: Packet,
+    /// The failed pipeline the fix answers.
+    pub pipeline: Ref,
+    pub evidence_at: Timestamp,
+}
+
+/// What became of a job's draft. Final: the same claim always gets this answer again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Proposed {
+    /// The card, made now or before.
+    Card(ProposalId),
+    /// No card, now or ever, and why in words: the push was refused when proposed.
+    Refused(String),
+    /// The job isn't a finished, certain job with a ready fix: nothing was done.
+    Gone,
 }
 
 /// Where a job's private checkout stands, as the writer last committed it.
@@ -159,6 +235,12 @@ pub struct Kept {
     pub phase: Phase,
     /// A commit of this checkout is recorded for a push.
     pub commit: bool,
+    /// What its finish recorded of its edits, if anything.
+    pub fix: Option<Box<Fix>>,
+    /// Its fix was drafted: a card was made or finally refused.
+    pub drafted: bool,
+    /// Its source as approved, for checking the checkout and the commit's store again.
+    pub source: Option<Source>,
     /// The run begin committed, if it did.
     pub run: Option<RunId>,
     /// Who its editor was, recorded before it could exec.
@@ -208,6 +290,13 @@ pub trait CoderStore: Send + Sync {
     /// Interrupted: certain, no review, no commit, no push. False when it
     /// moved meanwhile.
     fn settle(&self, claim: Claim, run: Option<RunId>) -> Write<'_, bool>;
+    /// Propose the push of a finished, certain job's ready fix, once. In one
+    /// transaction the card is made, or the push refused, and the job marked
+    /// drafted with that answer. Every later call for the same claim, a
+    /// redo after a lost reply or a crash included, returns that same answer
+    /// and proposes nothing. Gone when the job isn't such a job: nothing changes.
+    /// The bridge, coder project, session and workstream come from the job.
+    fn propose_push(&self, claim: Claim, draft: Draft) -> Write<'_, Proposed>;
 }
 
 pub struct Config {
@@ -217,6 +306,9 @@ pub struct Config {
     pub claude_tmp: PathBuf,
     pub git: PathBuf,
     pub mask: fn(&str) -> Cow<'_, str>,
+    /// The person's own environment for git, as a push gets it: their
+    /// identity and remote are read with it.
+    pub transport: Transport,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -372,5 +464,27 @@ impl CoderHost {
         }
         // A sweep ends within its current step.
         self.0.sweep.idle(worker::DRAIN).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_unverified_finish_hands_out_its_fix() {
+        let fix = || Some(Fix::Withheld("Your git config has no user.name.".into()));
+        for (outcome, current, stopped) in [
+            (Outcome::Failed, true, false),
+            (Outcome::Unavailable, true, false),
+            (Outcome::UncertainExit, true, false),
+            (Outcome::Unsettled, true, true),
+            (Outcome::Failed, false, false),
+            (Outcome::Failed, true, true),
+        ] {
+            let (decided, kept) = decided(outcome, fix(), current, stopped);
+            assert!(!matches!(decided, Outcome::Unverified(_)));
+            assert_eq!(kept, None);
+        }
     }
 }

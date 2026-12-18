@@ -10,7 +10,7 @@ use armageddon_agents::{
     SessionId, SessionSpec,
     claude::leftovers::{self, Run},
     fake::ManualWall,
-    git::coder::{Progress, Receipt, Step},
+    git::coder::{Progress, Receipt, Step, push::Transport},
     governor::{Admit, GovernedRuntime, Governor, Limits, MemoryLedger, RunId},
     host::{
         HostSessionId, StoreError,
@@ -78,6 +78,9 @@ fn unused<T>() -> Write<'static, T> {
 }
 
 impl CoderStore for Rows {
+    fn propose_push(&self, _: Claim, _: Draft) -> Write<'_, Proposed> {
+        unused()
+    }
     fn existing(&self, _: Key) -> Write<'_, Option<Claim>> {
         Box::pin(async { Ok(None) })
     }
@@ -285,6 +288,7 @@ impl World {
                 claude_tmp: f.root.with_file_name("claude-tmp"),
                 git: GIT.into(),
                 mask: |s| Cow::Borrowed(s),
+                transport: Transport::new(GIT.into(), [], std::time::Duration::from_secs(10)),
             },
         )
     }
@@ -316,6 +320,9 @@ impl World {
                     snapshot,
                     phase,
                     commit: false,
+                    fix: None,
+                    drafted: false,
+                    source: Some(source.clone()),
                     run: None,
                     editor: None,
                 },

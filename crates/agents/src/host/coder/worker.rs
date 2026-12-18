@@ -172,6 +172,7 @@ async fn close(
         claim,
         run,
         outcome,
+        fix: None,
         stop,
     }))
     .await?;

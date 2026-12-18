@@ -8,7 +8,7 @@ use super::{
 use armageddon_agents::{
     Role, SessionId,
     fake::ManualWall,
-    git::coder::{Error as TreeError, Receipt},
+    git::coder::{Error as TreeError, Receipt, push::Transport},
     governor::{
         Admit, Charge, Entry, GovernedRuntime, Governor, Ledger, LedgerError, Limits, MemoryLedger,
         Micros, Reservation, RunId,
@@ -127,6 +127,11 @@ pub(super) struct Record {
     stale: bool,
     pub(super) terminal: Option<Outcome>,
     pub(super) editor: Option<Editor>,
+    /// What finish recorded with an Unverified outcome.
+    pub(super) fix: Option<Fix>,
+    /// Every draft that reached the writer, and the one answer it gave.
+    pub(super) drafts: Vec<Draft>,
+    pub(super) proposed: Option<Proposed>,
 }
 pub(super) struct Store {
     current: Mutex<Job>,
@@ -269,7 +274,8 @@ impl CoderStore for Store {
             let mut r = self.row();
             assert!(r.owner.as_ref() == Some(&f.claim));
             assert_eq!(f.run, r.run);
-            let outcome = f.decide(!r.stale, r.cancelled);
+            let (outcome, fix) = f.decided(!r.stale, r.cancelled);
+            r.fix = fix;
             if matches!(outcome, Outcome::Unverified(_)) {
                 let id = r.run.as_ref().unwrap();
                 assert!(
@@ -314,6 +320,32 @@ impl CoderStore for Store {
     fn settle(&self, _: Claim, _: Option<RunId>) -> Write<'_, bool> {
         panic!("no restart here")
     }
+    /// Once per job: the first answer is kept and given again. A lost reply
+    /// ("lost draft") has committed all the same.
+    fn propose_push(&self, c: Claim, draft: Draft) -> Write<'_, Proposed> {
+        Box::pin(async move {
+            let mut r = self.row();
+            if r.owner.as_ref() != Some(&c)
+                || !matches!(r.terminal, Some(Outcome::Unverified(_)))
+                || !matches!(r.fix, Some(Fix::Ready(_)))
+            {
+                return Ok(Proposed::Gone);
+            }
+            if let Some(answer) = r.proposed.clone() {
+                return Ok(answer);
+            }
+            let answer = match self.fault {
+                "refuse draft" => {
+                    Proposed::Refused("Local fixes are no longer enabled here.".into())
+                }
+                _ => Proposed::Card(format!("prop_{:026}", r.drafts.len() + 1).parse().unwrap()),
+            };
+            r.drafts.push(draft);
+            r.proposed = Some(answer.clone());
+            drop(r);
+            self.reply("lost draft", answer)
+        })
+    }
 }
 
 pub(super) struct World {
@@ -347,6 +379,7 @@ fn config(repo: &Repo) -> Config {
         claude_tmp: repo.root.with_file_name("claude-tmp"),
         git: GIT.into(),
         mask: |s| Cow::Borrowed(s),
+        transport: Transport::new(GIT.into(), [], std::time::Duration::from_secs(10)),
     }
 }
 impl World {

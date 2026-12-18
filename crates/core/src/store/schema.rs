@@ -6,7 +6,7 @@
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
     V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V40,
-    V41, V42, V43, V44, V45, V46, V47, V48, V49, V50, V51, V52, V53,
+    V41, V42, V43, V44, V45, V46, V47, V48, V49, V50, V51, V52, V53, V54,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -3384,4 +3384,19 @@ CREATE TABLE agent_rule_hides (
   hidden  INTEGER NOT NULL CHECK (hidden BETWEEN 1 AND 4294967295),
   PRIMARY KEY (run_seq, rule)
 ) STRICT, WITHOUT ROWID;
+"#;
+
+/// V54 (M9-rules-learn): rolling seven-day count of dismissed findings (from `proposals.dismiss`
+/// and `proposals.feedback` with `not_like_this`), one row per proposal. Rows older than seven
+/// days are pruned on each write; accepting or dismissing a `rule.add` card clears its key.
+const V54: &str = r#"
+CREATE TABLE finding_dismissals (
+  proposal_id TEXT PRIMARY KEY REFERENCES proposals (id),
+  bridge_id   TEXT NOT NULL,
+  kind        TEXT NOT NULL,
+  finding     TEXT NOT NULL CHECK (finding IN ('performance', 'tests', 'docs', 'naming', 'formatting', 'style')),
+  at          INTEGER NOT NULL
+) STRICT;
+CREATE INDEX finding_dismissals_by_key ON finding_dismissals (bridge_id, kind, finding, at);
+CREATE INDEX finding_dismissals_by_at ON finding_dismissals (at);
 "#;

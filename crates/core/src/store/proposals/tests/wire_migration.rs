@@ -11,9 +11,21 @@ pub(super) fn through_v24(path: &std::path::Path) {
     crate::store::migrate(&mut conn, 24).unwrap();
 }
 
+macro_rules! undo_v54 {
+    () => {
+        "DROP INDEX finding_dismissals_by_at;
+DROP INDEX finding_dismissals_by_key;
+DROP TABLE finding_dismissals;
+PRAGMA user_version = 53;"
+    };
+}
+pub(super) const UNDO_V54: &str = undo_v54!();
+
 macro_rules! undo_v53 {
     () => {
-        "DROP TABLE agent_rule_hides;
+        concat!(
+            undo_v54!(),
+            "DROP TABLE agent_rule_hides;
 PRAGMA foreign_keys = OFF;
 CREATE TEMP TABLE activity_v4_tmp AS
   SELECT seq, id, at, type, proposal_id, workstream_id, idempotency_key FROM activity
@@ -41,6 +53,7 @@ CREATE TRIGGER activity_stays BEFORE DELETE ON activity
 BEGIN SELECT RAISE(ABORT, 'Activity is appended to, never changed'); END;
 PRAGMA foreign_keys = ON;
 PRAGMA user_version = 52;"
+        )
     };
 }
 pub(super) const UNDO_V53: &str = undo_v53!();

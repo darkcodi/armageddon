@@ -23,15 +23,23 @@
 //! is removed, a `workstream.start` once its ticket is linked another way ([`linked`]). Only one
 //! still undecided (pending, deferred or hidden) is withdrawn.
 //!
-//! The rule a frame suggests after five dismissals of one kind of finding waits for M9, keyed on
-//! the categories M8a's reviewer brings: nothing in M4 names it honestly.
+//! - **`rule.add`** ("Hide findings like these?"), after five dismissals or *Don't bring me this*
+//!   feedback within seven days on one kind, bridge and hideable finding category (rule 4). One
+//!   card per key at once; none while an enabled rule already hides it; none again within seven
+//!   days of dismissing one. Accepting records its exact [`NewRule`], enabled, with
+//!   `RuleOrigin::Learned`, and runs re-evaluation in the same transaction (rule 3).
 
 use armageddon_proto::local_api::bounds::MAX_LABEL_CHARS;
 use armageddon_proto::local_api::bounds::cut_text;
-use armageddon_proto::local_api::proposals::{AcceptSuggestion, Cause, ProposalState, Suggestion};
+use armageddon_proto::local_api::proposals::{
+    AcceptSuggestion, Cause, Packet, ProposalState, Suggestion,
+};
+use armageddon_proto::local_api::rules::{
+    FindingCategory, NewRule, RulePart, SUGGEST_AFTER, SUGGEST_WITHIN_DAYS,
+};
 use armageddon_proto::local_api::workstreams::WorkstreamState;
 use armageddon_proto::local_api::{ProposalBrief, StateName};
-use armageddon_proto::{Actor, BridgeId, Event, FieldValue, Ref, Timestamp};
+use armageddon_proto::{ActionKind, Actor, BridgeId, Event, FieldValue, Ref, Timestamp};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::propose::json;
@@ -41,6 +49,8 @@ use super::{
     load_or_not_found, ns, set_state,
 };
 use crate::effects::Executed;
+use crate::store::rules;
+use crate::store::time::from_ns;
 use crate::store::{Store, now_ns};
 
 /// The proposal holding a suggestion's key: one step of `proposals_by_suggestion_key`.
@@ -260,6 +270,263 @@ pub(in crate::store) fn needs_settings(
     Ok(())
 }
 
+/// Seven-day rolling window (and dismiss cooldown) for `rule.add` suggestions, in nanoseconds.
+const RULE_WINDOW_NS: i64 = SUGGEST_WITHIN_DAYS as i64 * 86_400 * 1_000_000_000;
+
+/// Rolling count and earliest dismissal time for one `(bridge_id, kind, finding)` key within the
+/// window, via `finding_dismissals_by_key`.
+pub(super) const FINDING_DISMISSALS_COUNT: &str = "SELECT count(*), min(at) FROM finding_dismissals
+     WHERE bridge_id = ?1 AND kind = ?2 AND finding = ?3 AND at >= ?4";
+
+fn finding_str(finding: &FindingCategory) -> Option<&'static str> {
+    match finding {
+        FindingCategory::Performance => Some("performance"),
+        FindingCategory::Tests => Some("tests"),
+        FindingCategory::Docs => Some("docs"),
+        FindingCategory::Naming => Some("naming"),
+        FindingCategory::Formatting => Some("formatting"),
+        FindingCategory::Style => Some("style"),
+        FindingCategory::Correctness | FindingCategory::Security | FindingCategory::Other(_) => {
+            None
+        }
+    }
+}
+
+fn rule_key(bridge: &BridgeId, kind: &ActionKind, finding: &str) -> String {
+    format!("rule.add:{}:{}:{finding}", bridge.as_str(), kind.as_str())
+}
+
+fn rule_suggestion_words(kind: &ActionKind, finding: &FindingCategory) -> (String, String) {
+    let cat = finding_str(finding).unwrap_or("these");
+    let cap = match finding {
+        FindingCategory::Performance => "Performance",
+        FindingCategory::Tests => "Tests",
+        FindingCategory::Docs => "Docs",
+        FindingCategory::Naming => "Naming",
+        FindingCategory::Formatting => "Formatting",
+        FindingCategory::Style => "Style",
+        _ => "These",
+    };
+    if kind.as_str() == "change.comment" {
+        (
+            format!("{cap} review findings"),
+            format!("Hide review findings about {cat}"),
+        )
+    } else {
+        (format!("{cap} findings"), format!("Hide {cat} findings"))
+    }
+}
+
+/// Clears stored dismissals for `(bridge, kind, findings)` once answered by accepting or
+/// dismissing a `rule.add` card.
+pub(super) fn clear_finding_dismissals(
+    conn: &Connection,
+    bridge: &BridgeId,
+    kind: &ActionKind,
+    findings: &[FindingCategory],
+) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "DELETE FROM finding_dismissals WHERE bridge_id = ?1 AND kind = ?2 AND finding = ?3",
+    )?;
+    for finding in findings {
+        if let Some(cat) = finding_str(finding) {
+            stmt.execute(params![bridge.as_str(), kind.as_str(), cat])?;
+        }
+    }
+    Ok(())
+}
+
+/// Called inside `proposals.dismiss`'s transaction after moving `row` to `Dismissed`.
+/// For an action with a hideable finding, records the dismissal and suggests a `rule.add` card
+/// on the fifth within seven days; for a `rule.add` suggestion, clears its key's dismissals
+/// while keeping `suggestion_key` on the dismissed card for the seven-day cooldown.
+pub(super) fn on_dismiss(
+    conn: &Connection,
+    row: &Row,
+    now: jiff::Timestamp,
+    out: &mut Executed,
+) -> Result<(), StoreError> {
+    match &row.what {
+        Kind::Action { .. } => record_finding_dismissal(conn, row, now, out),
+        Kind::Suggestion(suggestion) => {
+            if let Suggestion::RuleAdd {
+                rule:
+                    Some(NewRule {
+                        does:
+                            RulePart::Hide {
+                                kind,
+                                bridge: Some(bridge),
+                                findings,
+                            },
+                        ..
+                    }),
+                ..
+            } = suggestion.as_ref()
+            {
+                clear_finding_dismissals(conn, bridge, kind, findings)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Counts one dismissed or *Don't bring me this* proposal against its `(bridge, kind, finding)`
+/// key (once per proposal), prunes rows older than seven days, and suggests a `rule.add` card
+/// at [`SUGGEST_AFTER`] within [`SUGGEST_WITHIN_DAYS`].
+pub(super) fn record_finding_dismissal(
+    conn: &Connection,
+    row: &Row,
+    now: jiff::Timestamp,
+    out: &mut Executed,
+) -> Result<(), StoreError> {
+    let Kind::Action {
+        bridge,
+        kind,
+        revision,
+    } = &row.what
+    else {
+        return Ok(());
+    };
+    let packet_json: Option<String> = conn
+        .prepare_cached(
+            "SELECT packet FROM revisions
+             WHERE proposal_id = ?1 AND n <= ?2 AND packet IS NOT NULL
+             ORDER BY n DESC LIMIT 1",
+        )?
+        .query_row(params![row.id.as_str(), revision], |r| r.get(0))
+        .optional()?;
+    let Some(packet_json) = packet_json else {
+        return Ok(());
+    };
+    let packet: Packet =
+        serde_json::from_str(&packet_json).map_err(|e| StoreError::decode("packet", e))?;
+    let Some(finding) = &packet.finding else {
+        return Ok(());
+    };
+    let Some(cat) = finding_str(finding) else {
+        return Ok(());
+    };
+
+    let at = now_ns(now)?;
+    let cutoff = at.saturating_sub(RULE_WINDOW_NS);
+    conn.prepare_cached(
+        "INSERT INTO finding_dismissals (proposal_id, bridge_id, kind, finding, at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(proposal_id) DO NOTHING",
+    )?
+    .execute(params![
+        row.id.as_str(),
+        bridge.as_str(),
+        kind.as_str(),
+        cat,
+        at
+    ])?;
+    conn.prepare_cached("DELETE FROM finding_dismissals WHERE at < ?1")?
+        .execute([cutoff])?;
+
+    // None while an enabled rule already hides it.
+    if rules::hiding(conn, bridge, kind, finding)?.is_some() {
+        return Ok(());
+    }
+
+    let key = rule_key(bridge, kind, cat);
+    let held = holding(conn, &key)?;
+    if let Some(held) = &held {
+        if UNDECIDED.contains(&held.state.name()) {
+            return Ok(());
+        }
+        if let ProposalState::Dismissed { at: dismissed_at } = held.state
+            && at.saturating_sub(ns(dismissed_at)?) < RULE_WINDOW_NS
+        {
+            return Ok(());
+        }
+    }
+
+    let (count, earliest): (i64, Option<i64>) = conn
+        .prepare_cached(FINDING_DISMISSALS_COUNT)?
+        .query_row(params![bridge.as_str(), kind.as_str(), cat, cutoff], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+    if count < i64::from(SUGGEST_AFTER) {
+        return Ok(());
+    }
+    let Some(earliest) = earliest else {
+        return Ok(());
+    };
+    if let Some(held) = &held {
+        conn.prepare_cached("UPDATE proposals SET suggestion_key = NULL WHERE id = ?1")?
+            .execute([held.id.as_str()])?;
+    }
+
+    let dismissed = u32::try_from(count).unwrap_or(u32::MAX);
+    let since = from_ns(earliest);
+    let (name, rule_name) = rule_suggestion_words(kind, finding);
+    let suggestion = Suggestion::RuleAdd {
+        name,
+        dismissed,
+        since,
+        rule: Some(NewRule {
+            name: rule_name,
+            does: RulePart::Hide {
+                kind: kind.clone(),
+                bridge: Some(bridge.clone()),
+                findings: vec![finding.clone()],
+            },
+        }),
+    };
+    let cause = Cause::DismissedOften {
+        count: dismissed,
+        since,
+    };
+    suggest(conn, &key, &suggestion, None, Some(&cause), now, out)
+}
+
+/// Withdraws any undecided `rule.add` suggestion covered by a `hide` rule that just turned on,
+/// releasing its `suggestion_key`.
+pub(super) fn withdraw_covered_rule_suggestions(
+    conn: &Connection,
+    kind: &ActionKind,
+    bridge: Option<&BridgeId>,
+    findings: &[FindingCategory],
+    now: jiff::Timestamp,
+    out: &mut Executed,
+) -> Result<(), StoreError> {
+    let rows: Vec<(String, String)> = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, suggestion_key FROM proposals
+             WHERE suggestion_key LIKE 'rule.add:%'
+               AND state_name IN ('pending', 'deferred', 'hidden')
+             ORDER BY seq",
+        )?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?
+    };
+    for (id, key) in rows {
+        let Some(rest) = key.strip_prefix("rule.add:") else {
+            continue;
+        };
+        let mut parts = rest.split(':');
+        let (Some(br), Some(k), Some(f), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if k != kind.as_str()
+            || bridge.is_some_and(|b| b.as_str() != br)
+            || !findings.iter().any(|x| finding_str(x) == Some(f))
+        {
+            continue;
+        }
+        let id = super::checked("proposal id", id)?;
+        if let Some(row) = load(conn, &id)? {
+            withdraw(conn, &row, now, out)?;
+            conn.prepare_cached("UPDATE proposals SET suggestion_key = NULL WHERE id = ?1")?
+                .execute([row.id.as_str()])?;
+        }
+    }
+    Ok(())
+}
+
 impl Store {
     /// The daemon saw `bridge`'s status enter `needs_settings` (`needs`), or leave it: a
     /// suggestion to finish setting it up is made, unless one is held, or withdrawn if
@@ -335,8 +602,7 @@ impl Store {
                 workstreams::link(&tx, &id, links, now, &mut out)?;
                 out.touched(&id);
             }
-            // No playbook makes a rule before M9; one accepted is taken as seen.
-            Suggestion::BridgeSetup { .. } | Suggestion::RuleAdd { .. } => {
+            Suggestion::BridgeSetup { .. } => {
                 set_state(
                     &tx,
                     &row.id,
@@ -346,6 +612,35 @@ impl Store {
                     },
                     now,
                 )?;
+            }
+            Suggestion::RuleAdd {
+                dismissed, rule, ..
+            } => {
+                let Some(new_rule) = rule else {
+                    return Err(invalid("id", "this suggestion has no rule to add"));
+                };
+                let hit = rules::insert_accepted_rule(&tx, &row.id, *dismissed, new_rule, now)?;
+                // Mark accepted before re-evaluation so this card isn't seen as undecided.
+                set_state(
+                    &tx,
+                    &row.id,
+                    &ProposalState::Accepted {
+                        at,
+                        workstream: None,
+                    },
+                    now,
+                )?;
+                tx.prepare_cached("UPDATE proposals SET suggestion_key = NULL WHERE id = ?1")?
+                    .execute([row.id.as_str()])?;
+                if let RulePart::Hide {
+                    kind,
+                    bridge: Some(bridge),
+                    findings,
+                } = &new_rule.does
+                {
+                    clear_finding_dismissals(&tx, bridge, kind, findings)?;
+                }
+                super::reeval::on(&tx, &hit, &new_rule.does, now, &mut out)?;
             }
         }
         add_activity(&tx, &row, Happened::Disposition, now)?;

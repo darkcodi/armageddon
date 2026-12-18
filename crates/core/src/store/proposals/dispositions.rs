@@ -198,7 +198,17 @@ impl Store {
         let to = ProposalState::Dismissed {
             at: Timestamp::from(now),
         };
-        self.dispose(&params.id, &DECLINABLE, ForSuggestion::Allowed, to, now)
+        self.dispose_with(
+            &params.id,
+            &DECLINABLE,
+            ForSuggestion::Allowed,
+            to,
+            now,
+            |tx, row| {
+                super::suggest::on_dismiss(tx, row, now, &mut Executed::default())?;
+                Ok(())
+            },
+        )
     }
 
     /// Restore the current revision with its latest outcome, or check its target if
@@ -222,7 +232,8 @@ impl Store {
         Ok(brief)
     }
 
-    /// `proposals.feedback`: kept for M9, which turns it into rules.
+    /// `proposals.feedback`: records feedback; `not_like_this` counts toward a suggested
+    /// `rule.add` card (rule 4).
     pub fn feedback(
         &mut self,
         params: &SendFeedback,
@@ -242,6 +253,9 @@ impl Store {
             params.not_like_this,
             params.text
         ])?;
+        if params.not_like_this {
+            super::suggest::record_finding_dismissal(&tx, &row, now, &mut Executed::default())?;
+        }
         tx.commit()?;
         Ok(())
     }

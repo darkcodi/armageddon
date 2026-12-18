@@ -120,6 +120,14 @@ pub(in crate::store) fn on(
                 }
                 hidden = hidden.saturating_add(1);
             }
+            super::suggest::withdraw_covered_rule_suggestions(
+                tx,
+                kind,
+                bridge.as_ref(),
+                findings,
+                now,
+                out,
+            )?;
         }
         RulePart::Never { bridge, target } => {
             let ids: Vec<String> = {

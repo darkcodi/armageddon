@@ -16,10 +16,10 @@ use armageddon_proto::local_api::rules::FindingCategory;
 use armageddon_proto::local_api::rules::{
     AddMemory, AddRule, Change, EditMemory, EditRule, GetMemoryHistory, GetRuleHistory,
     MAX_HISTORY, MAX_MEMORIES, MAX_RULES, Memory, MemoryHistory, MemoryOrigin, MemoryVersion,
-    RemoveMemory, RemoveRule, Rule, RuleBook, RuleHistory, RuleOrigin, RulePart, RuleVersion,
-    SetRuleEnabled, UndoMemory, UndoRule,
+    NewRule, RemoveMemory, RemoveRule, Rule, RuleBook, RuleHistory, RuleOrigin, RulePart,
+    RuleVersion, SetRuleEnabled, UndoMemory, UndoRule,
 };
-use armageddon_proto::local_api::{ApiError, ApiErrorCode, RuleId};
+use armageddon_proto::local_api::{ApiError, ApiErrorCode, ProposalId, RuleId};
 use armageddon_proto::{ActionKind, BridgeId};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::Serialize;
@@ -680,6 +680,51 @@ pub(crate) fn title_by_seq(conn: &Connection, seq: i64) -> Result<RuleTitle, Sto
         .query_row([seq], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let id = RuleId::try_from(id.as_str()).map_err(|e| StoreError::decode("rule id", e))?;
     Ok(RuleTitle { id, name })
+}
+
+/// Inserts a `rule.add` card's [`NewRule`] enabled at version 1 with [`RuleOrigin::Learned`] and
+/// [`Change::Accepted`], returning its [`RuleHit`] for immediate re-evaluation. Refuses with
+/// `invalid_params` at `id` when the rule no longer checks or [`MAX_RULES`] are already listed.
+pub(crate) fn insert_accepted_rule(
+    tx: &Connection,
+    proposal: &ProposalId,
+    dismissed: u32,
+    rule: &NewRule,
+    now: jiff::Timestamp,
+) -> Result<RuleHit, CallError> {
+    let mut problems = Vec::new();
+    rule.check_at(&mut problems, "");
+    if let Some(first) = problems.first() {
+        return Err(invalid("id", first.message.clone()));
+    }
+    if shown_rules(tx)? >= MAX_RULES {
+        return Err(invalid(
+            "id",
+            format!("There's room for {MAX_RULES} rules. Remove one to add another."),
+        ));
+    }
+    let at = now_ns(now)?;
+    let id = crate::ids::rule_id(now)?;
+    tx.prepare_cached(
+        "INSERT INTO rules (id, version, name, does, origin, enabled, removed, change,
+          updated_at)
+         VALUES (?1, 1, ?2, ?3, ?4, 1, 0, ?5, ?6)",
+    )?
+    .execute(params![
+        id.as_str(),
+        rule.name,
+        json(&rule.does)?,
+        json(&RuleOrigin::Learned {
+            proposal: proposal.clone(),
+            dismissed,
+        })?,
+        json(&Change::Accepted {
+            proposal: proposal.clone(),
+        })?,
+        at,
+    ])?;
+    let row = rule_now(tx, id.as_str())?;
+    Ok(row.hit()?)
 }
 
 fn write_rule(

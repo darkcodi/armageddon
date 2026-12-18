@@ -22,7 +22,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use armageddon_proto::local_api::bridges::{LOG_PAGE, LogPage};
 use armageddon_proto::local_api::wire::{LineError, encode_line};
@@ -37,6 +37,7 @@ use tokio::net::UnixStream;
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
+use zeroize::Zeroize as _;
 
 use super::peer::{Peer, Verdict};
 use super::permissions::PermissionView;
@@ -59,6 +60,11 @@ impl Drop for Owned {
     }
 }
 
+/// Concurrent local API connections allowed at once.
+pub const DEFAULT_MAX_CONNECTIONS: usize = 128;
+/// How long a half-closed connection gets to drain pending replies before closing.
+pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// What a connection may do and hold.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -68,6 +74,10 @@ pub struct Limits {
     pub calls: usize,
     /// Pushes a subscriber may be behind.
     pub topic_capacity: usize,
+    /// Concurrent connections the local API server accepts at once.
+    pub max_connections: usize,
+    /// How long a half-closed connection gets to flush its remaining replies.
+    pub drain_timeout: Duration,
 }
 
 impl Default for Limits {
@@ -76,6 +86,8 @@ impl Default for Limits {
             max_line: armageddon_proto::local_api::MAX_LINE,
             calls: 16,
             topic_capacity: TOPIC_CAPACITY,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            drain_timeout: DEFAULT_DRAIN_TIMEOUT,
         }
     }
 }
@@ -146,12 +158,8 @@ pub async fn serve(
     let app = conn.app.take();
     drop(conn);
     // A half-close still receives its answers. A peer that stops reading
-    // altogether must not hold the terminal indefinitely.
-    if app.is_some() {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(15), &mut writer.0).await;
-    } else {
-        let _ = (&mut writer.0).await;
-    }
+    // altogether must not hold the connection or writer task indefinitely.
+    let _ = tokio::time::timeout(limits.drain_timeout, &mut writer.0).await;
     drop(app);
 }
 
@@ -215,6 +223,13 @@ impl Conn {
                     Some(Method::AgentsIncidentSettings | Method::AgentsApplyIncidentSettings) => {
                         "Check the investigation request.".into()
                     }
+                    Some(
+                        Method::BridgesRegister
+                        | Method::BridgesUpdate
+                        | Method::BridgesEditConnection
+                        | Method::BridgesSettingsPut
+                        | Method::AgentsSettingsPut,
+                    ) => "Check the request parameters.".into(),
                     _ => format!("not a request: {e}"),
                 };
                 let error = ApiError::invalid_params(None, message);
@@ -255,16 +270,23 @@ impl Conn {
             Ok(params) => params,
             Err(mut error) => {
                 // A serde diagnostic can quote rejected credential input.
-                if method == Method::BridgesEditConnection {
-                    error.message = "Check the connection details.".into();
-                } else if matches!(
-                    method,
+                match method {
+                    Method::BridgesEditConnection => {
+                        error.message = "Check the connection details.".into();
+                    }
+                    Method::BridgesRegister
+                    | Method::BridgesUpdate
+                    | Method::BridgesSettingsPut
+                    | Method::AgentsSettingsPut => {
+                        error.message = "Check the request parameters.".into();
+                    }
                     Method::ProposalsPreviewDeferSuggestions
-                        | Method::ProposalsDeferSuggestions
-                        | Method::ProposalsSuggestionDeferral
-                        | Method::ProposalsUndoDefer
-                ) {
-                    error.message = "Check the suggestion deferral parameters.".into();
+                    | Method::ProposalsDeferSuggestions
+                    | Method::ProposalsSuggestionDeferral
+                    | Method::ProposalsUndoDefer => {
+                        error.message = "Check the suggestion deferral parameters.".into();
+                    }
+                    _ => {}
                 }
                 self.answer(Response::error(id, error)).await;
                 return;
@@ -728,7 +750,7 @@ fn grow_wiped(line: &mut Vec<u8>, more: usize) -> Vec<u8> {
     }
     let mut bigger = Vec::with_capacity(needed.max(line.capacity().saturating_mul(2)));
     bigger.extend_from_slice(line);
-    line.fill(0);
+    line.as_mut_slice().zeroize();
     std::mem::replace(line, bigger)
 }
 
@@ -741,21 +763,21 @@ impl<R> LineReader<R> {
     /// Zeroes the last line and every byte of the read buffer but those not read yet: what
     /// came before them, and what older reads left past them.
     fn wipe(&mut self) {
-        self.line.fill(0);
+        self.line.as_mut_slice().zeroize();
         let (start, end, high) = (self.start, self.end, self.high);
         if let Some(read) = self.chunk.get_mut(..start) {
-            read.fill(0);
+            read.zeroize();
         }
         if let Some(stale) = self.chunk.get_mut(end..high) {
-            stale.fill(0);
+            stale.zeroize();
         }
         self.high = end;
     }
 
     /// Zeroes everything it holds.
     fn wipe_all(&mut self) {
-        self.line.fill(0);
-        self.chunk.fill(0);
+        self.line.as_mut_slice().zeroize();
+        self.chunk.zeroize();
     }
 
     /// Gives back what a long line took.

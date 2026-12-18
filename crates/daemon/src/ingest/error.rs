@@ -126,6 +126,7 @@ impl IntoResponse for ApiError {
         }
         if self.status == StatusCode::UNAUTHORIZED {
             headers.insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+            headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
         }
         response
     }

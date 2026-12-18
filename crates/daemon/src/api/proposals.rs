@@ -342,7 +342,7 @@ where
 pub fn call_error(e: CallError) -> ApiError {
     match e {
         CallError::Refused(error) => error,
-        e => ApiError::new(ApiErrorCode::Internal, e.to_string()),
+        e => super::methods::store_detail_error(e),
     }
 }
 
@@ -355,7 +355,7 @@ fn executor_error(e: ExecutorError) -> ApiError {
 }
 
 fn store_error(e: StoreCallError) -> ApiError {
-    ApiError::new(ApiErrorCode::Internal, e.to_string())
+    super::methods::store_error(e)
 }
 
 #[cfg(test)]

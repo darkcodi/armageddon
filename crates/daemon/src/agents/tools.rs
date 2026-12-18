@@ -18,6 +18,7 @@ use armageddon_core::clock::Clock;
 use armageddon_core::store::{
     AgentsError, CallError, FETCH_AGAIN, Fetched, Missing, SearchQuery, Store, StoredEvent,
 };
+use armageddon_core::token::mask_all;
 use armageddon_proto::ids::OpaqueId;
 use armageddon_proto::local_api::dev::{DevContext, DevPropose, Target};
 use armageddon_proto::local_api::proposals::Author;
@@ -250,6 +251,39 @@ impl Tools {
     }
 }
 
+/// Recursively masks any `armb_*` bridge tokens in untrusted JSON tool output strings and keys.
+fn mask_value(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            if let std::borrow::Cow::Owned(masked) = mask_all(text) {
+                *text = masked;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                mask_value(item);
+            }
+        }
+        Value::Object(map) => {
+            let needs_key_mask = map
+                .keys()
+                .any(|k| matches!(mask_all(k), std::borrow::Cow::Owned(_)));
+            if needs_key_mask {
+                let old = std::mem::take(map);
+                for (key, mut val) in old {
+                    mask_value(&mut val);
+                    map.insert(mask_all(&key).into_owned(), val);
+                }
+            } else {
+                for val in map.values_mut() {
+                    mask_value(val);
+                }
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
 impl DaemonTools for Tools {
     fn propose_action(
         &self,
@@ -265,23 +299,40 @@ impl DaemonTools for Tools {
 
     fn events_search(&self, run: &HostRun, a: EventsSearch) -> BoxFuture<'_, ToolResult<Data>> {
         let id = run.run.0.clone();
-        self.job(run,McpTool::EventsSearch,move |this,s,_| {
+        self.job(run, McpTool::EventsSearch, move |this, s, _| {
             a.check().map_err(invalid)?;
             let query = SearchQuery {
-                bridge:a.bridge,kind:a.kind,from:a.from,to:a.to,
-                limit:usize::try_from(a.limit.unwrap_or(20)).map_err(unavailable)?,
+                bridge: a.bridge,
+                kind: a.kind,
+                from: a.from,
+                to: a.to,
+                limit: usize::try_from(a.limit.unwrap_or(20)).map_err(unavailable)?,
                 ..SearchQuery::new(a.query)
             };
-            let (found,more) = s.search_page(&query).map_err(unavailable)?;
+            let (found, more) = s.search_page(&query).map_err(unavailable)?;
             let mut events = Vec::new();
             for row in found {
-                this.fetched(s,&id,&row)?;
+                this.fetched(s, &id, &row)?;
                 let e = row.event;
-                let excerpt = e.text.as_ref().map(|t| t.as_str().chars().take(300).collect::<String>());
-                events.push(json!({"ref":{"bridge":row.bridge,"id":e.id},"kind":e.kind,
-                    "occurred_at":e.occurred_at,"subject":e.subject,"title":e.title,"author":e.actor,"url":e.url,"excerpt":excerpt}));
+                // Mask before cutting to 300 chars so a token straddling the cut is redacted whole.
+                let excerpt = e
+                    .text
+                    .as_ref()
+                    .map(|t| mask_all(t.as_str()).chars().take(300).collect::<String>());
+                events.push(json!({
+                    "ref": {"bridge": row.bridge, "id": e.id},
+                    "kind": e.kind,
+                    "occurred_at": e.occurred_at,
+                    "subject": e.subject,
+                    "title": e.title,
+                    "author": e.actor,
+                    "url": e.url,
+                    "excerpt": excerpt
+                }));
             }
-            data(&json!({"events":events,"more":more}))
+            let mut payload = json!({"events": events, "more": more});
+            mask_value(&mut payload);
+            data(&payload)
         })
     }
 
@@ -303,17 +354,34 @@ impl DaemonTools for Tools {
                     _ => missing.push(name),
                 }
             }
-            data(&json!({"events":events,"missing":missing}))
+            let mut payload = json!({"events": events, "missing": missing});
+            mask_value(&mut payload);
+            data(&payload)
         })
     }
 
     fn workstream_get(&self, run: &HostRun, a: WorkstreamGet) -> BoxFuture<'_, ToolResult<Data>> {
-        self.job(run,McpTool::WorkstreamGet,move |_,s,_| {
+        self.job(run, McpTool::WorkstreamGet, move |_, s, _| {
             a.check().map_err(invalid)?;
-            let id = a.workstream.parse().map_err(|_|invalid("Invalid workstream id."))?;
-            let w=s.workstream(&GetWorkstream{id}).map_err(call_error)?;
-            data(&json!({"workstream":{"id":w.head.id,"title":w.head.title,"status":w.head.state,
-                "subjects":w.links,"events":w.since_looked,"notes":w.notes,"pins":[],"proposals":w.decisions}}))
+            let id = a
+                .workstream
+                .parse()
+                .map_err(|_| invalid("Invalid workstream id."))?;
+            let w = s.workstream(&GetWorkstream { id }).map_err(call_error)?;
+            let mut payload = json!({
+                "workstream": {
+                    "id": w.head.id,
+                    "title": w.head.title,
+                    "status": w.head.state,
+                    "subjects": w.links,
+                    "events": w.since_looked,
+                    "notes": w.notes,
+                    "pins": [],
+                    "proposals": w.decisions
+                }
+            });
+            mask_value(&mut payload);
+            data(&payload)
         })
     }
 

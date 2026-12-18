@@ -330,7 +330,7 @@ where
     ctx.store
         .call(move |s| Ok(job(s)))
         .await
-        .map_err(|e| ApiError::new(Code::Internal, e.to_string()))?
+        .map_err(super::methods::store_error)?
         .map_err(refused)
 }
 
@@ -357,7 +357,7 @@ fn refused(error: AgentsError) -> ApiError {
             ApiError::new(Code::Conflict, error.to_string())
         }
         AgentsError::AskEnded { state } => ended(state),
-        AgentsError::Store(e) => ApiError::new(Code::Internal, e.to_string()),
+        AgentsError::Store(e) => super::methods::store_detail_error(e),
     }
 }
 

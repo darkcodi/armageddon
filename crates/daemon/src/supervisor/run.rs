@@ -197,15 +197,22 @@ fn spawn_failure(error: &std::io::Error) -> SpawnFailure {
 }
 
 /// The pid the bridge's lock on its state folder names (SPEC §7.2): its first bytes, trimmed.
-/// The file is the bridge's, so it is read as anything else it writes: bounded.
+/// The file is the bridge's, so it is read as anything else it writes: bounded, never following
+/// symlinks and never blocking on a bridge-planted FIFO.
 fn holder(state_dir: &std::path::Path) -> Option<u32> {
     use std::io::Read;
-    let mut text = String::new();
-    std::fs::File::open(state_dir.join("lock"))
-        .ok()?
-        .take(32)
-        .read_to_string(&mut text)
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(state_dir.join("lock"))
         .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(32).read_to_string(&mut text).ok()?;
     text.trim().parse().ok()
 }
 
@@ -296,9 +303,13 @@ pub async fn bridge(mut run: Run) {
                             Ok(status) => {
                                 let exit = exit_of(&status);
                                 if exit == (Exit::Code { code: EX_TEMPFAIL }) {
-                                    run.event(DaemonEvent::StateDirHeld {
-                                        holder: holder(&run.state_dir),
-                                    });
+                                    let state_dir = run.state_dir.clone();
+                                    let held_by =
+                                        tokio::task::spawn_blocking(move || holder(&state_dir))
+                                            .await
+                                            .ok()
+                                            .flatten();
+                                    run.event(DaemonEvent::StateDirHeld { holder: held_by });
                                 }
                                 run.event(DaemonEvent::Exited {
                                     exit,

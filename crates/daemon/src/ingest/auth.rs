@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use tokio::time::Instant;
@@ -68,17 +68,20 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .filter(|t| !t.is_empty())
 }
 
+/// The longest request path kept in a log line, in characters.
+const MAX_LOG_PATH_CHARS: usize = 128;
+
 /// One line per request: method, path, status, bridge and duration, and the body's size after
 /// decompression. Never a header, a query or a body.
 ///
-/// The path is logged percent-decoded and without control characters ([`shown_path`]), so
-/// the log's writer sees a token in it whole and masks it (`crate::log`): as it came, a `%2D`
-/// or a `%E2%80%8B` inside the token would end the mask there, and so would the `\0` or `\n`
-/// a decoded `%00` or `%0A` becomes in a field, and let the rest through.
+/// The path is logged percent-decoded and without control characters ([`shown_path`]), with
+/// tokens masked before truncating to [`MAX_LOG_PATH_CHARS`] so a token straddling the cut is
+/// redacted whole and an attacker cannot flood the log with oversized paths. Unauthenticated
+/// 401s log at `DEBUG` to avoid flooding `INFO` logs.
 pub async fn log_request(request: Request, next: Next) -> Response {
     let arrived = Instant::now();
     let method = request.method().clone();
-    let path = shown_path(request.uri().path());
+    let path = logged_path(request.uri().path());
     let response = next.run(request).await;
     let bridge = response
         .extensions()
@@ -87,16 +90,49 @@ pub async fn log_request(request: Request, next: Next) -> Response {
     let body = response.extensions().get::<BodySize>().map(|b| b.0);
     let ms = duration_ms(arrived.elapsed());
     let status = response.status().as_u16();
-    tracing::info!(
-        %method,
-        path,
-        status,
-        bridge = bridge.as_deref().unwrap_or("-"),
-        ms,
-        body_bytes = body.unwrap_or(0),
-        "request"
-    );
+    if status == StatusCode::UNAUTHORIZED.as_u16() && bridge.is_none() {
+        tracing::debug!(
+            %method,
+            path,
+            status,
+            bridge = "-",
+            ms,
+            body_bytes = body.unwrap_or(0),
+            "request"
+        );
+    } else {
+        tracing::info!(
+            %method,
+            path,
+            status,
+            bridge = bridge.as_deref().unwrap_or("-"),
+            ms,
+            body_bytes = body.unwrap_or(0),
+            "request"
+        );
+    }
     response
+}
+
+/// A path ready for the log: decoded and cleaned ([`shown_path`]), tokens masked before
+/// bounding to [`MAX_LOG_PATH_CHARS`] characters so a token straddling the cut never leaks a
+/// partial prefix.
+pub(crate) fn logged_path(path: &str) -> String {
+    let shown = shown_path(path);
+    let masked = armageddon_core::token::mask_all(&shown);
+    truncate_chars(&masked, MAX_LOG_PATH_CHARS)
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max).collect();
+    if chars.next().is_none() {
+        return head;
+    }
+    let keep = max.saturating_sub(3);
+    let mut out: String = head.chars().take(keep).collect();
+    out.push_str("...");
+    out
 }
 
 /// A request's path percent-decoded, invalid UTF-8 as U+FFFD. A `%` not followed by two hex
@@ -138,4 +174,96 @@ pub fn echoed_path(path: &str) -> String {
 
 fn duration_ms(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+
+    use armageddon_core::token::Token;
+    use axum::Router;
+    use axum::body::Body;
+    use axum::middleware::from_fn;
+    use axum::routing::get;
+    use tower::ServiceExt as _;
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn logged_path_masks_before_truncating_to_128_chars() {
+        let token = Token::generate().unwrap();
+        let secret = token.expose();
+        let body = secret.strip_prefix("armb_").unwrap();
+        // Raw token starts at char 110 and straddles char 128 (ends at 158); after masking
+        // (`armb_[redacted]`, 15 chars) the whole marker fits before char 125 while `/tail`
+        // pushes the masked path past 128 chars so truncation still engages.
+        let path = format!("/v1/{}/{}/tail_padding", "a".repeat(105), secret);
+        let logged = logged_path(&path);
+        assert!(logged.chars().count() <= MAX_LOG_PATH_CHARS, "{logged}");
+        assert!(logged.ends_with("..."), "{logged}");
+        assert!(logged.contains("armb_[redacted]"), "{logged}");
+        assert!(!logged.contains(body.get(..8).unwrap()), "{logged}");
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_401_logs_at_debug_not_info_and_truncates_path() {
+        let app = || {
+            Router::new()
+                .route("/{*rest}", get(|| async { ApiError::unauthorized() }))
+                .layer(from_fn(log_request))
+        };
+        let long_path = format!("/v1/{}", "x".repeat(300));
+        let run = |level: tracing::Level| {
+            let app = app();
+            let path = long_path.clone();
+            async move {
+                let capture = Capture::default();
+                let subscriber = tracing_subscriber::fmt()
+                    .with_max_level(level)
+                    .with_writer({
+                        let capture = capture.clone();
+                        move || capture.clone()
+                    })
+                    .with_ansi(false)
+                    .finish();
+                let guard = tracing::subscriber::set_default(subscriber);
+                let resp = app
+                    .oneshot(Request::get(&path).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                drop(guard);
+                assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+                assert_eq!(resp.headers().get(header::CONNECTION).unwrap(), "close");
+                String::from_utf8(capture.0.lock().unwrap().clone()).unwrap()
+            }
+        };
+
+        let at_info = run(tracing::Level::INFO).await;
+        assert!(
+            !at_info.contains("request"),
+            "401 should not log at INFO: {at_info}"
+        );
+
+        let at_debug = run(tracing::Level::DEBUG).await;
+        assert!(at_debug.contains("DEBUG"), "{at_debug}");
+        assert!(at_debug.contains("status=401"), "{at_debug}");
+        assert!(at_debug.contains("...\""), "{at_debug}");
+        assert!(!at_debug.contains(&"x".repeat(150)), "{at_debug}");
+    }
 }

@@ -21,7 +21,7 @@
 use std::fs::{File, TryLockError};
 use std::io;
 use std::net::SocketAddr;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -175,15 +175,59 @@ impl Drop for Lock {
     }
 }
 
-/// Makes the data folder, mode 0700.
+/// Refuses paths owned by a different effective UID.
+pub(crate) fn check_owned_uid(uid: u32, me: u32, path: &Path) -> io::Result<()> {
+    if uid != me {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} belongs to another account", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+/// Ensures `dir` exists as a real directory (not a symlink) owned by the current effective UID,
+/// and enforces mode 0700.
+pub(crate) fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    let me = api::peer::my_uid();
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} is a symlink", dir.display()),
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} is not a folder", dir.display()),
+                ));
+            }
+            check_owned_uid(meta.uid(), me, dir)?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+            let meta = std::fs::symlink_metadata(dir)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} is not a folder", dir.display()),
+                ));
+            }
+            check_owned_uid(meta.uid(), me, dir)?;
+        }
+        Err(e) => return Err(e),
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+}
+
+/// Makes the data folder, mode 0700, refusing symlinks and foreign ownership.
 fn data_folder(dir: &Path) -> Result<(), StartError> {
-    let config = |e: io::Error| StartError::Config(format!("{}: {e}", dir.display()));
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .map_err(config)?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(config)
+    ensure_private_dir(dir).map_err(|e| StartError::Config(format!("{}: {e}", dir.display())))
 }
 
 /// The data folder when no flag names one, on this host: see [`default_data_dir_on`].
@@ -378,6 +422,7 @@ async fn assemble(
     let board = Arc::new(StatusBoard::with_changes(changes.clone()));
     let links = Links::new(
         LinksConfig {
+            daemon_port: Some(addr.port()),
             changes: changes.clone(),
             ..tuning.links
         },
@@ -542,23 +587,49 @@ async fn assemble(
     })
 }
 
+fn check_private_file(path: &Path, me: u32) -> io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} is a symlink", path.display()),
+                ));
+            }
+            if !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} is not a file", path.display()),
+                ));
+            }
+            check_owned_uid(meta.uid(), me, path)?;
+            Ok(true)
+        }
+    }
+}
+
 /// The database and its -wal and -shm are the person's alone (0600), whatever the folder's
 /// mode: made so before SQLite opens it, which gives the -wal and -shm the database's mode.
-/// Those of an earlier build are narrowed.
+/// Symlinks and foreign-owned files are refused; those of an earlier build are narrowed.
 fn private_database(database: &Path) -> io::Result<()> {
+    let me = api::peer::my_uid();
+    check_private_file(database, me)?;
     drop(
         std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(database)?,
     );
     for suffix in ["", "-wal", "-shm"] {
         let mut name = database.as_os_str().to_owned();
         name.push(suffix);
-        match std::fs::set_permissions(&name, std::fs::Permissions::from_mode(0o600)) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            other => other?,
+        let path = Path::new(&name);
+        if check_private_file(path, me)? {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         }
     }
     Ok(())
@@ -738,4 +809,12 @@ async fn daemon_locks_exclude_peers_until_stop_even_with_duplicate_descriptors()
     drop(inherited);
     next.stop().await;
     Ok(())
+}
+
+#[test]
+fn check_owned_uid_refuses_foreign_account() {
+    let me = api::peer::my_uid();
+    assert!(check_owned_uid(me, me, Path::new("/tmp/x")).is_ok());
+    let err = check_owned_uid(me.wrapping_add(1), me, Path::new("/tmp/x")).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 }

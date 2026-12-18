@@ -84,6 +84,7 @@ struct Ingest {
     store: StoreHandle,
     status: Arc<StatusBoard>,
     clock: Arc<dyn Clock>,
+    port: u16,
     push_timeout: Duration,
     body_timeout: Duration,
 }
@@ -149,6 +150,7 @@ impl IngestListener {
             store,
             status,
             clock,
+            port: addr.port(),
             push_timeout: config.push_timeout,
             body_timeout: config.body_timeout,
         };
@@ -339,6 +341,7 @@ mod tests {
             executor: d.executor().clone(),
             status: Arc::new(StatusBoard::new()),
             clock: Arc::new(SystemClock),
+            port: d.local_addr().port(),
             body_timeout: Duration::from_secs(10),
             push_timeout: Duration::from_secs(10),
         });

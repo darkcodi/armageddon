@@ -961,3 +961,93 @@ async fn search_returns_only_the_matching_event_refs() {
     drop(launcher);
     h.stop().await;
 }
+
+#[tokio::test]
+async fn mcp_tools_mask_bridge_tokens_in_events_and_workstreams() {
+    let token = armageddon_core::token::Token::generate().unwrap();
+    let secret = token.expose().to_owned();
+    let body_slice = secret
+        .strip_prefix("armb_")
+        .unwrap()
+        .get(..12)
+        .unwrap()
+        .to_owned();
+
+    let (mut h, _fake, _) = bridge_fixture().await;
+    let mut app = h.app().await;
+    let ws = app
+        .ok(
+            "workstreams.create",
+            json!({"key": "ws-mask-1", "title": format!("Secret ws {secret}")}),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    app.ok(
+        "workstreams.note",
+        json!({"id": ws, "text": format!("Note carrying {secret} here")}),
+    )
+    .await;
+    drop(app);
+
+    let mut ev = common::event(7);
+    ev["title"] = json!(format!("Title {secret}"));
+    // Put one token early and another straddling the 300-char excerpt boundary.
+    let padded = format!("alpha {secret} {} {secret} omega", "z".repeat(240));
+    ev["text"] = json!(padded);
+    ev["actor"] = json!({
+        "id": "u1",
+        "name": format!("actor_{secret}"),
+        "display_name": format!("Display {secret}")
+    });
+    ev["fields"] = json!({"note": format!("field {secret}")});
+    push(&h, &[ev.clone()]).await;
+
+    let (launcher, _record) = resume(&mut h, vec![working()]).await;
+    let runs = launcher.launched();
+    let run = &runs[0].0;
+
+    let search = run
+        .tools
+        .events_search(
+            &run.run,
+            serde_json::from_value(json!({"query": "alpha"})).unwrap(),
+        )
+        .await
+        .unwrap();
+    let search_json = search.value().to_string();
+    assert!(search_json.contains("armb_[redacted]"), "{search_json}");
+    assert!(!search_json.contains(&secret), "{search_json}");
+    assert!(!search_json.contains(&body_slice), "{search_json}");
+
+    let get = run
+        .tools
+        .events_get(
+            &run.run,
+            serde_json::from_value(json!({"events": [{"bridge": "b1", "id": ev["id"]}]})).unwrap(),
+        )
+        .await
+        .unwrap();
+    let get_json = get.value().to_string();
+    assert!(get_json.contains("armb_[redacted]"), "{get_json}");
+    assert!(!get_json.contains(&secret), "{get_json}");
+    assert!(!get_json.contains(&body_slice), "{get_json}");
+
+    let ws_page = run
+        .tools
+        .workstream_get(
+            &run.run,
+            armageddon_agents::mcp::catalogue::WorkstreamGet { workstream: ws },
+        )
+        .await
+        .unwrap();
+    let ws_json = ws_page.value().to_string();
+    assert!(ws_json.contains("armb_[redacted]"), "{ws_json}");
+    assert!(!ws_json.contains(&secret), "{ws_json}");
+    assert!(!ws_json.contains(&body_slice), "{ws_json}");
+
+    drop(runs);
+    drop(launcher);
+    h.stop().await;
+}

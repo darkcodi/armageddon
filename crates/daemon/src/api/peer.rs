@@ -71,13 +71,15 @@ fn verdict(exe: Option<&str>, app: &Path) -> Verdict {
 }
 
 #[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+// SO_PEERPIDFD (Linux 6.5): not in libc yet; 77 on every architecture we build for.
+#[cfg(target_os = "linux")]
+const SO_PEERPIDFD: libc::c_int = 77;
+
+#[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 pub fn check(fd: RawFd, app: &Path) -> io::Result<Peer> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-
-    // SO_PEERPIDFD (Linux 6.5): not in libc yet; 77 on every architecture we build for.
-    const SO_PEERPIDFD: libc::c_int = 77;
-
     let mut cred = libc::ucred {
         pid: 0,
         uid: 0,
@@ -99,22 +101,21 @@ pub fn check(fd: RawFd, app: &Path) -> io::Result<Peer> {
         return Err(io::Error::last_os_error());
     }
 
-    let mut pidfd: libc::c_int = -1;
-    let mut len = libc::socklen_t::try_from(size_of::<libc::c_int>()).unwrap_or(0);
-    // SAFETY: as above; `pidfd` is valid for a c_int write.
-    let rc = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            SO_PEERPIDFD,
-            (&raw mut pidfd).cast(),
-            &mut len,
-        )
+    let pidfd = match pidfd_from_socket(fd) {
+        Ok(pidfd) => pidfd,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                pid = cred.pid,
+                "SO_PEERPIDFD failed; refusing decide"
+            );
+            return Ok(Peer {
+                uid: cred.uid,
+                pid: cred.pid,
+                verdict: Verdict::NotTheApp,
+            });
+        }
     };
-    let pidfd = (rc == 0 && pidfd >= 0).then(|| {
-        // SAFETY: the kernel just gave us this descriptor, and nothing else owns it.
-        unsafe { OwnedFd::from_raw_fd(pidfd) }
-    });
 
     let exe = std::fs::read_link(format!("/proc/{}/exe", cred.pid))
         .ok()
@@ -122,16 +123,9 @@ pub fn check(fd: RawFd, app: &Path) -> io::Result<Peer> {
 
     // A pidfd polls readable once its process has exited; the pid read above may then be
     // someone else's.
-    let gone = pidfd.as_ref().is_some_and(|pidfd| {
-        let mut p = libc::pollfd {
-            fd: pidfd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one valid pollfd, and a zero timeout.
-        let rc = unsafe { libc::poll(&mut p, 1, 0) };
-        rc > 0 && (p.revents & libc::POLLIN) != 0
-    });
+    let gone = pidfd
+        .as_ref()
+        .is_some_and(|pidfd| pidfd_gone(pidfd.as_raw_fd()));
 
     Ok(Peer {
         uid: cred.uid,
@@ -142,6 +136,65 @@ pub fn check(fd: RawFd, app: &Path) -> io::Result<Peer> {
             verdict(exe.as_deref(), app)
         },
     })
+}
+
+/// Fetches the peer's pidfd via `SO_PEERPIDFD`. Returns `Ok(None)` ONLY when the kernel does
+/// not support `SO_PEERPIDFD` (`ENOPROTOOPT`, kernels < 6.5). Any other failure (e.g. `EMFILE`,
+/// `ESRCH`) returns `Err` so the caller fails closed.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn pidfd_from_socket(fd: RawFd) -> io::Result<Option<OwnedFd>> {
+    let mut pidfd: libc::c_int = -1;
+    let mut len = libc::socklen_t::try_from(size_of::<libc::c_int>()).unwrap_or(0);
+    // SAFETY: `fd` is held open by the caller; `pidfd` and `len` are valid for writes.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            SO_PEERPIDFD,
+            (&raw mut pidfd).cast(),
+            &mut len,
+        )
+    };
+    if rc == 0 {
+        if pidfd >= 0 {
+            // SAFETY: the kernel just gave us this descriptor, and nothing else owns it.
+            return Ok(Some(unsafe { OwnedFd::from_raw_fd(pidfd) }));
+        }
+        return Err(io::Error::other("SO_PEERPIDFD returned a negative fd"));
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ENOPROTOOPT) {
+        Ok(None)
+    } else {
+        Err(err)
+    }
+}
+
+/// Polls a pidfd non-blockingly, retrying on `EINTR` and failing closed (`true`) on any error
+/// (`rc < 0`) or `POLLIN | POLLERR | POLLNVAL | POLLHUP`.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn pidfd_gone(pidfd: RawFd) -> bool {
+    if pidfd < 0 {
+        return true;
+    }
+    let mut p = libc::pollfd {
+        fd: pidfd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let rc = loop {
+        // SAFETY: one valid pollfd, and a zero timeout.
+        let rc = unsafe { libc::poll(&mut p, 1, 0) };
+        if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break rc;
+    };
+    rc < 0
+        || (rc > 0
+            && (p.revents & (libc::POLLIN | libc::POLLERR | libc::POLLNVAL | libc::POLLHUP)) != 0)
 }
 
 #[cfg(target_os = "macos")]
@@ -218,5 +271,37 @@ mod tests {
         ] {
             assert_eq!(verdict(other, app), Verdict::NotTheApp, "{other:?}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(clippy::unwrap_used, unsafe_code)]
+    fn pidfd_gone_and_pidfd_from_socket_fail_closed() {
+        // Negative fd fails closed immediately.
+        assert!(pidfd_gone(-1));
+
+        let mut fds = [-1 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe(2)` to populate.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: `pipe(2)` succeeded and returned two newly opened owned file descriptors.
+        let read_end = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        // SAFETY: as above; `fds[1]` is the write end of the newly created pipe.
+        let write_end = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        // A pipe is not a socket: SO_PEERPIDFD fails with ENOTSOCK (!= ENOPROTOOPT) -> Err.
+        let err = pidfd_from_socket(read_end.as_raw_fd()).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOTSOCK));
+
+        // Open pipe with live writer -> not readable/error -> not gone.
+        assert!(!pidfd_gone(read_end.as_raw_fd()));
+
+        // Closing write end produces POLLHUP -> treated as gone (fail closed).
+        drop(write_end);
+        assert!(pidfd_gone(read_end.as_raw_fd()));
+
+        // Closed non-negative fd produces POLLNVAL -> treated as gone (fail closed).
+        let closed_fd = read_end.as_raw_fd();
+        drop(read_end);
+        assert!(pidfd_gone(closed_fd));
     }
 }

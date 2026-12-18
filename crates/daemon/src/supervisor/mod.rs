@@ -22,7 +22,6 @@ mod started;
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
@@ -262,7 +261,7 @@ impl Supervisor {
             return Err(SupervisorError::ReservedVariable(name.clone()));
         }
         let state_dir = self.cfg.state_root.join(launch.id.as_str());
-        make_state_dir(&state_dir).map_err(SupervisorError::StateDir)?;
+        make_state_dir(&self.cfg.state_root, &state_dir).map_err(SupervisorError::StateDir)?;
 
         let mut bridges = lock(&self.bridges);
         let log = match bridges.get(&launch.id) {
@@ -491,21 +490,10 @@ impl Supervisor {
     }
 }
 
-/// Creates the bridge's state folder with mode 0700, and puts an existing one back
-/// to 0700. A symlink in its place is refused: the bridge would write wherever it
-/// points, and the chmod would land on its target.
-fn make_state_dir(dir: &Path) -> io::Result<()> {
-    if let Ok(meta) = std::fs::symlink_metadata(dir)
-        && !meta.is_dir()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("{} is not a folder", dir.display()),
-        ));
-    }
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+/// Creates the bridges' state root and the bridge's state folder with mode 0700, and puts
+/// existing ones back to 0700. A symlink or another account's folder in either place is refused:
+/// the bridge would write wherever it points, and the chmod would land on its target.
+fn make_state_dir(state_root: &Path, dir: &Path) -> io::Result<()> {
+    crate::daemon::ensure_private_dir(state_root)?;
+    crate::daemon::ensure_private_dir(dir)
 }

@@ -82,6 +82,8 @@ pub struct LinksConfig {
     pub health_every: Duration,
     pub max_open_requests: u32,
     pub timeouts: Timeouts,
+    /// The daemon's own ingest port, if known: refused as a command bridge's `base_url`.
+    pub daemon_port: Option<u16>,
     /// Told of every fact of a bridge's state Links keeps: hello, health, enabled, settings.
     pub changes: Arc<Changes>,
 }
@@ -92,6 +94,7 @@ impl Default for LinksConfig {
             health_every: HEALTH_EVERY,
             max_open_requests: MAX_OPEN_REQUESTS,
             timeouts: Timeouts::default(),
+            daemon_port: None,
             changes: Arc::new(Changes::new()),
         }
     }
@@ -470,8 +473,10 @@ impl Links {
             let Some(mode) = modes.get(&bridge).cloned() else {
                 continue;
             };
+            let daemon_port = self.config.daemon_port;
             let checked = tokio::task::spawn_blocking(move || {
-                crate::ingest::hello::check(&hello, &mode).map(|schemas| (hello, schemas))
+                crate::ingest::hello::check_for_port(&hello, &mode, daemon_port)
+                    .map(|schemas| (hello, schemas))
             })
             .await;
             match checked {

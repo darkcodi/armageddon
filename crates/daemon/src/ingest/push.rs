@@ -242,10 +242,11 @@ async fn hello_inner(ingest: &Ingest, request: Request) -> Result<(HelloResponse
     let checking = checked.clone();
     let links = ingest.links.clone();
     let caller = push.caller.id.clone();
+    let daemon_port = Some(ingest.port);
     let checks = async move {
         let turn = links.check_turn(&caller).await;
         tokio::task::spawn_blocking(move || {
-            let checked = hello::check(&checking, &mode);
+            let checked = hello::check_for_port(&checking, &mode, daemon_port);
             drop(turn);
             checked
         })

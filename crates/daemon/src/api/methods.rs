@@ -256,8 +256,8 @@ pub(super) async fn call(
                 .store
                 .call(|s| Ok(s.pins()))
                 .await
-                .map_err(|e| ApiError::new(ApiErrorCode::Internal, e.to_string()))?
-                .map_err(|e| ApiError::new(ApiErrorCode::Internal, e.to_string()))?;
+                .map_err(store_error)?
+                .map_err(store_detail_error)?;
             ok(&list)
         }
         Params::PinsUnpin(p) => {
@@ -542,7 +542,7 @@ fn executor_refusal(e: crate::executor::ExecutorError) -> ApiError {
     use crate::executor::ExecutorError as E;
     match e {
         E::Call(e) => super::proposals::call_error(e),
-        E::Store(e) => ApiError::new(ApiErrorCode::Internal, e.to_string()),
+        E::Store(e) => store_error(e),
         E::Uncallable(refused) => refused,
     }
 }
@@ -563,7 +563,7 @@ where
     ctx.store
         .call(move |s| Ok(job(s)))
         .await
-        .map_err(|e| ApiError::new(ApiErrorCode::Internal, e.to_string()))?
+        .map_err(store_error)?
         .map_err(super::proposals::call_error)
 }
 
@@ -794,8 +794,16 @@ pub fn registry_error(method: &'static str) -> impl Fn(RegistryError) -> ApiErro
     }
 }
 
-fn store_error(e: StoreCallError) -> ApiError {
-    ApiError::new(ApiErrorCode::Internal, e.to_string())
+pub(super) fn store_error(e: StoreCallError) -> ApiError {
+    store_detail_error(e)
+}
+
+pub(super) fn store_detail_error(e: impl std::fmt::Display) -> ApiError {
+    tracing::warn!(error = %e, "local API store call failed");
+    ApiError::new(
+        ApiErrorCode::Internal,
+        "The store could not complete the request.",
+    )
 }
 
 fn stopping(e: super::topics::Stopping) -> ApiError {
@@ -901,5 +909,34 @@ mod tests {
             assert_eq!(error.keyring_failure(), None);
             assert!(!logged.contains("keyring="), "{logged}");
         }
+    }
+
+    #[test]
+    fn store_error_logs_detail_at_warn_and_hides_sqlite_internals() {
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer({
+                let capture = capture.clone();
+                move || capture.clone()
+            })
+            .with_ansi(false)
+            .finish();
+        let raw = armageddon_core::store::StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+            Some("database disk image is malformed: secret_table_xyz".into()),
+        ));
+        let error = tracing::subscriber::with_default(subscriber, || {
+            store_error(StoreCallError::Store(raw))
+        });
+        let logged = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(error.code, ApiErrorCode::Internal);
+        assert!(
+            !error.message.contains("secret_table_xyz"),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains("malformed"), "{}", error.message);
+        assert!(logged.contains("WARN"), "{logged}");
+        assert!(logged.contains("secret_table_xyz"), "{logged}");
     }
 }

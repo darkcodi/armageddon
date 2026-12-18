@@ -31,7 +31,7 @@ use std::time::Duration;
 
 use armageddon_proto::Timestamp;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::ingest::StatusBoard;
@@ -310,9 +310,18 @@ async fn accept(
     mut stop: watch::Receiver<bool>,
 ) -> JoinSet<()> {
     let me = peer::my_uid();
+    let permits = Arc::new(Semaphore::new(config.limits.max_connections.max(1)));
     let mut connections = JoinSet::new();
     loop {
         while connections.try_join_next().is_some() {}
+        let permit = tokio::select! {
+            biased;
+            _ = stop.changed() => break,
+            permit = permits.clone().acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => break,
+            },
+        };
         let stream = tokio::select! {
             biased;
             _ = stop.changed() => break,
@@ -341,14 +350,14 @@ async fn accept(
             );
             continue;
         }
-        connections.spawn(conn::serve(
-            stream,
-            peer,
-            ctx.clone(),
-            calls.clone(),
-            config.limits,
-            stop.clone(),
-        ));
+        let ctx = ctx.clone();
+        let calls = calls.clone();
+        let limits = config.limits;
+        let stop = stop.clone();
+        connections.spawn(async move {
+            let _permit = permit;
+            conn::serve(stream, peer, ctx, calls, limits, stop).await;
+        });
     }
     drop(listener);
     // The server ends them, after the calls' grace.

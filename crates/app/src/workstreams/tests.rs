@@ -853,6 +853,34 @@ fn a_toast_leaves_an_open_note_and_the_inbox_selection_alone(cx: &mut TestAppCon
     assert!(r.writes().is_empty());
 }
 
+/// Settings → Rules' Inbox link leaves an open note alone too; with none, it opens the Inbox.
+#[gpui::test]
+fn the_rules_inbox_link_leaves_an_open_note_alone(cx: &mut TestAppContext) {
+    let (r, cx) = page(cx);
+    click(cx, "ws-menu");
+    click(cx, "ws-note");
+    cx.simulate_keystrokes("n o t e");
+    let place = r.shell.read_with(cx, |s, _| s.place());
+    assert_ne!(place, crate::shell::Place::Inbox);
+    let opened = cx.update(|w, cx| r.shell.update(cx, |s, cx| s.open_inbox(w, cx)));
+    cx.run_until_parked();
+    assert!(!opened);
+    assert_eq!(r.shell.read_with(cx, |s, _| s.place()), place);
+    let view = r.view(cx);
+    view.update(cx, |v, cx| {
+        v.form = None;
+        cx.notify();
+    });
+    let opened = cx.update(|w, cx| r.shell.update(cx, |s, cx| s.open_inbox(w, cx)));
+    cx.run_until_parked();
+    assert!(opened);
+    assert_eq!(
+        r.shell.read_with(cx, |s, _| s.place()),
+        crate::shell::Place::Inbox
+    );
+    assert!(r.writes().is_empty());
+}
+
 #[gpui::test]
 fn palette_navigation_leaves_a_workstream_note_in_its_field(cx: &mut TestAppContext) {
     let (r, cx) = page(cx);

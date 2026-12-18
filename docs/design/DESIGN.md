@@ -637,6 +637,10 @@ A press on a pin only answers its agent. Anything it leads to comes as its own c
 | [`settings-autonomy`](mock/png/settings-autonomy.dark.png) | 1440×900 | Settings · Autonomy |
 | [`settings-rules`](mock/png/settings-rules.dark.png) | 1440×900 | Settings · Rules and memory |
 
+A rule's history opens in place under its row, newest change first, with Undo on the newest.
+A removed rule or memory stays in its place as "Removed", with Undo, until the page is left or
+read again.
+
 ### P1 · First run
 
 | Frame | Size | What it shows |

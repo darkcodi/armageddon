@@ -13,6 +13,7 @@ mod incident;
 pub mod log_view;
 mod recent;
 mod review_projects;
+mod rules;
 mod secret_input;
 
 use std::collections::{HashMap, HashSet};
@@ -124,6 +125,7 @@ pub struct SettingsWindow {
     autonomy: Option<Entity<autonomy::Page>>,
     attention: Option<Entity<attention::Page>>,
     agents: Option<Entity<agents::Agents>>,
+    rules: Option<Entity<rules::Rules>>,
     /// The daemon's bridges, as the store last had them.
     bridges: Vec<Bridge>,
     page: Page,
@@ -305,6 +307,7 @@ impl SettingsWindow {
             autonomy: None,
             attention: None,
             agents: None,
+            rules: None,
             bridges,
             page,
             wanted: None,
@@ -549,6 +552,11 @@ impl SettingsWindow {
             {
                 form.update(cx, |form, cx| form.open(window, cx));
             }
+            if page == Page::Rules
+                && let Some(rules) = &self.rules
+            {
+                rules.update(cx, |rules, cx| rules.open(cx));
+            }
             self.restart = None;
             self.page_scroll.set_offset(gpui::point(px(0.), px(0.)));
         }
@@ -771,6 +779,12 @@ impl SettingsWindow {
                     .agents
                     .get_or_insert_with(|| cx.new(|cx| agents::Agents::new(window, cx)));
                 Some(form.clone().into_any_element())
+            }
+            Page::Rules => {
+                let rules = self
+                    .rules
+                    .get_or_insert_with(|| cx.new(|cx| rules::Rules::new(window, cx)));
+                Some(rules.clone().into_any_element())
             }
             // An empty list means none only once the bridges are known.
             Page::Bridges

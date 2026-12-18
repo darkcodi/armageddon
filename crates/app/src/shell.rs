@@ -343,6 +343,25 @@ impl Shell {
         true
     }
 
+    /// Settings' "Suggested rules arrive in your Inbox": the Inbox, unless leaving would drop
+    /// what is open.
+    pub(crate) fn open_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self
+            .agents
+            .as_ref()
+            .is_some_and(|a| a.read(cx).notice_has_session())
+            || self.overlay_open
+            || self.ask_open()
+            || self.palette_open()
+            || self.focus_menu_open()
+            || !self.may_leave_stream(cx)
+        {
+            return false;
+        }
+        self.go(Place::Inbox, window, cx);
+        true
+    }
+
     fn go(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
         let stream = match place {
             Place::Workstream(i) => self

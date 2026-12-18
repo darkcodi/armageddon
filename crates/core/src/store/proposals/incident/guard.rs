@@ -1,6 +1,7 @@
 //! An incident post keeps its destination and generation through every
 //! revision. A later grant cannot revive an old observation.
-use super::super::{autonomy::scoped_level, checked, ns};
+use super::super::autonomy::{Decided, scoped_level};
+use super::super::{checked, ns};
 use crate::store::StoreError;
 use armageddon_proto::{
     ActionKind, BridgeId, Ref, ScopeId,
@@ -69,12 +70,24 @@ pub(in crate::store::proposals) fn level(
     kind: &ActionKind,
     payload: &Value,
 ) -> Result<Level, StoreError> {
+    Ok(decided(conn, id, bridge, kind, payload)?.level)
+}
+
+/// The level `id` gets now, in its incident route's scope when it has one, and the `ask` rule
+/// that holds it.
+pub(in crate::store::proposals) fn decided(
+    conn: &Connection,
+    id: &ProposalId,
+    bridge: &BridgeId,
+    kind: &ActionKind,
+    payload: &Value,
+) -> Result<Decided, StoreError> {
     let exact = if kind.as_str() == "message.send" {
         binding(conn, id)?.map(|b| b.scope)
     } else {
         None
     };
-    Ok(scoped_level(conn, bridge, kind, payload, exact.as_ref())?.level)
+    scoped_level(conn, bridge, kind, payload, exact.as_ref())
 }
 
 // Already attempted work can always be checked. Every new POST, including

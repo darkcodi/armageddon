@@ -41,6 +41,7 @@ mod removal_migration;
 mod removed;
 mod results;
 mod review_projects;
+mod rules_apply;
 mod rules_migration;
 mod runs_migration;
 mod scope_migration;

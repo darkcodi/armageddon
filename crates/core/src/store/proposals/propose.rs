@@ -16,11 +16,12 @@ use super::approve::reserve;
 use super::autonomy::{never, readable_target, scoped_level};
 use super::{
     CallError, PayloadCheck, checked, countdown, invalid, invalid_all, load_or_not_found,
-    not_found, ns, state_str, workstreams,
+    not_found, ns, set_state, state_str, workstreams,
 };
 use crate::basis;
 use crate::effects::Executed;
 use crate::store::events::{EVENT_COLUMNS, read_event};
+use crate::store::rules::{self, RuleHit};
 use crate::store::{Store, StoreError, StoredEvent};
 
 impl Store {
@@ -80,7 +81,14 @@ impl Store {
             Target::None => None,
         };
 
-        let made = make(&tx, params, check)?;
+        let made = match make(&tx, params, check) {
+            Ok(made) => made,
+            Err(e) => {
+                // Nothing is written before it but a rule's count of what it stopped.
+                tx.commit()?;
+                return Err(e);
+            }
+        };
 
         let at = ns(Timestamp::from(now))?;
         let mut out = Executed::default();
@@ -150,6 +158,10 @@ pub(super) struct Made {
     pub level: Level,
     tracks_head: bool,
     pub target: Option<String>,
+    /// Your `hide` rule that hides it as it arrives.
+    pub hide: Option<RuleHit>,
+    /// Your `ask` rule that holds it at *Ask*.
+    pub held: Option<RuleHit>,
 }
 
 impl Made {
@@ -171,6 +183,8 @@ impl Made {
             level: Level::Ask,
             tracks_head: false,
             target: Some(target),
+            hide: None,
+            held: None,
         }
     }
 }
@@ -182,7 +196,10 @@ impl Made {
 /// - the payload through `check`, then the packet and the context through theirs;
 /// - the preconditions from what the proposal's own bridge holds in the context, and "about
 ///   whom" and "where" from what the store holds of that bridge;
-/// - the level its kind and scope have, *Never* refused.
+/// - the level its kind and scope have, *Never* refused;
+/// - your rules: a `never` rule on its target refuses it as *Never* does, naming the rule, and
+///   counts it applied (the one write here: a caller that refuses commits it); a `hide` rule on
+///   its finding, and an `ask` rule that holds it, are for [`go`] to apply.
 pub(super) fn make(
     tx: &Connection,
     params: &DevPropose,
@@ -254,6 +271,21 @@ pub(super) fn make_in_scope(
     if decided.level == Level::Never {
         return Err(never(tx, &params.bridge, &decided));
     }
+    let target = basis::target(&params.kind, &params.payload);
+    if let Some(target) = &target
+        && let Some(rule) = rules::never_to(tx, &params.bridge, target.as_str())?
+    {
+        rules::applied(tx, &rule)?;
+        let field = basis::target_field(&params.kind).unwrap_or("target");
+        return Err(invalid(
+            &format!("payload.{field}"),
+            format!("The person's rule \"{}\" stops this", rule.title.name),
+        ));
+    }
+    let hide = match &params.packet.finding {
+        Some(finding) => rules::hiding(tx, &params.bridge, &params.kind, finding)?,
+        None => None,
+    };
 
     Ok(Made {
         payload,
@@ -264,7 +296,9 @@ pub(super) fn make_in_scope(
         place,
         level: decided.level,
         tracks_head,
-        target: basis::target(&params.kind, &params.payload).map(|r| r.as_str().to_owned()),
+        target: target.map(|r| r.as_str().to_owned()),
+        hide,
+        held: decided.held,
     })
 }
 
@@ -307,6 +341,8 @@ pub(super) fn add_revision(
 
 /// Does what `level` says with the pending proposal `id`: at *Ask* nothing; at *Countdown* it
 /// is approved `by: countdown` and counts down; at *Auto* it is approved `by: auto` and sent.
+/// First your rules: one that hides it makes it `hidden` by that rule, and nothing else; one
+/// that holds it at *Ask* counts as applied.
 pub(super) fn go(
     tx: &Connection,
     id: &ProposalId,
@@ -314,6 +350,17 @@ pub(super) fn go(
     now: jiff::Timestamp,
     out: &mut Executed,
 ) -> Result<(), CallError> {
+    if let Some(rule) = &made.hide {
+        rules::applied(tx, rule)?;
+        let hidden = ProposalState::Hidden {
+            rule: rule.title.clone(),
+        };
+        set_state(tx, id, &hidden, now)?;
+        return Ok(());
+    }
+    if let Some(rule) = &made.held {
+        rules::applied(tx, rule)?;
+    }
     if made.tracks_head && super::stale::head::mark_if_needed(tx, id, now, out)? {
         return Ok(());
     }

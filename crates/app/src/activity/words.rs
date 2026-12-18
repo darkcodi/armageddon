@@ -57,6 +57,7 @@ pub(super) fn settled(
         },
         State::NotSent { precondition, .. } => match precondition.as_str() {
             armageddon_proto::vocab::REMOTE_REF_AT => "Not sent · the branch moved".into(),
+            armageddon_proto::vocab::RULE => "Not sent · your rule".into(),
             "ticket_status" => "Not sent · ticket status changed".into(),
             other => format!("Not sent · {} changed", visible(other)),
         },

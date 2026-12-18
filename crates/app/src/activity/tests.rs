@@ -1045,3 +1045,24 @@ fn a_rules_item_says_what_it_held_for_you() {
     assert_eq!(words(json!({"hidden": 2})).1, "2 hidden");
     assert_eq!(words(json!({"shown": 3})).1, "3 shown again");
 }
+
+#[test]
+fn a_send_your_rule_stopped_says_so() {
+    let item = attempt();
+    let armageddon_proto::local_api::activity::Happened::Action { proposal, .. } = &item.item
+    else {
+        panic!("an action")
+    };
+    let state = ProposalState::NotSent {
+        approval: words::approval(&proposal.state).unwrap().clone(),
+        at: "2026-12-15T11:24:00Z".parse().unwrap(),
+        precondition: armageddon_proto::vocab::RULE.try_into().unwrap(),
+        found: Some("Never post in #random".to_owned()),
+        by: armageddon_proto::local_api::proposals::CheckedBy::Daemon,
+        changed_at: None,
+    };
+    assert_eq!(
+        words::settled(&proposal.what, &state, |_| String::new()).as_deref(),
+        Some("Not sent · your rule")
+    );
+}

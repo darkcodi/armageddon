@@ -74,13 +74,14 @@ fn v28_migration_and_first_command_keep_the_original_group_and_undo_after_restar
     let path = dir.path().join("suggestions.db");
     let mut store = Store::open(&path).unwrap();
     populate(&mut store);
+    // Proposed before the schema goes back: today's propose reads V49's rules.
+    let action = reply(&mut store, "leave-this");
     store
         .connection()
         .execute_batch(super::wire_migration::UNDO_V29)
         .unwrap();
     let a = suggestion(&mut store, 1);
     let b = suggestion(&mut store, 2);
-    let action = reply(&mut store, "leave-this");
     let untouched = get(&store, &action);
     let old = suggestion(&mut store, 3);
     store

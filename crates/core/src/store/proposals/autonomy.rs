@@ -53,6 +53,7 @@ use serde_json::Value;
 use super::{CallError, checked, countdown, invalid, invalid_all, not_found, ns};
 use crate::basis;
 use crate::effects::Executed;
+use crate::store::rules::RuleHit;
 use crate::store::{Store, StoreError};
 
 /// Where a target's events carry its ref: as their own id, their subject, or their place.
@@ -91,11 +92,13 @@ pub(super) fn roles(kind: &ActionKind) -> &'static [Role] {
     }
 }
 
-/// The level a proposal gets, and the override's scope when one decided it.
+/// The level a proposal gets, the override's scope when one decided it, and the `ask` rule
+/// that held it at *Ask* when it would otherwise have counted down or gone on its own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Decided {
     pub level: Level,
     pub scope: Option<ScopeId>,
+    pub held: Option<RuleHit>,
 }
 
 /// How cautious a level is: *Never* > *Ask* > the longest countdown > *Auto*.
@@ -158,6 +161,17 @@ pub(super) fn level_of(
     scoped_level(conn, bridge, kind, payload, None)
 }
 
+/// The level from autonomy alone, without your rules: what V21's repair of V20's countdowns
+/// decides by, before rules existed.
+pub(super) fn policy_level(
+    conn: &Connection,
+    bridge: &BridgeId,
+    kind: &ActionKind,
+    payload: &Value,
+) -> Result<Decided, StoreError> {
+    decide(conn, bridge, kind, payload, None, false)
+}
+
 /// A saved incident route explicitly binds its Slack channel to a declared
 /// scope even before the first message. Preserve stricter observed matches.
 pub(super) fn scoped_level(
@@ -167,10 +181,23 @@ pub(super) fn scoped_level(
     payload: &Value,
     exact: Option<&ScopeId>,
 ) -> Result<Decided, StoreError> {
+    decide(conn, bridge, kind, payload, exact, true)
+}
+
+/// The level, and with `rules` your `ask` rules' cap.
+fn decide(
+    conn: &Connection,
+    bridge: &BridgeId,
+    kind: &ActionKind,
+    payload: &Value,
+    exact: Option<&ScopeId>,
+    rules: bool,
+) -> Result<Decided, StoreError> {
     let roles = roles(kind);
     let mut decision = Decided {
         level: kind_level(conn, bridge, kind)?,
         scope: None,
+        held: None,
     };
     let (Some(first), Some(last)) = (roles.first(), roles.last()) else {
         return Ok(decision);
@@ -208,7 +235,60 @@ pub(super) fn scoped_level(
     {
         decision = limit;
     }
+    // Your `ask` rule holds what would otherwise count down or go on its own.
+    if rules
+        && caution(decision.level) < caution(Level::Ask)
+        && let Some(target) = &target
+        && let Some(rule) = asked(conn, bridge, kind, target, *first, *last, exact)?
+    {
+        decision.level = Level::Ask;
+        decision.held = Some(rule);
+    }
     Ok(decision)
+}
+
+/// Whether the target `?2` of bridge `?1` was reported in one of two roles (`?3`, `?4`) under
+/// scope `?5`, proven or not.
+const IN_SCOPE: &str = "SELECT 1 FROM target_scopes
+     WHERE bridge_id = ?1 AND ref = ?2 AND role IN (?3, ?4) AND scope = ?5 LIMIT 1";
+
+/// The first `ask` rule on `kind` of `bridge` whose scope `target` is in: the exact scope given,
+/// one it was reported under, or any while no scope has reported it, as an override would be.
+fn asked(
+    conn: &Connection,
+    bridge: &BridgeId,
+    kind: &ActionKind,
+    target: &armageddon_proto::Ref,
+    first: Role,
+    last: Role,
+    exact: Option<&ScopeId>,
+) -> Result<Option<RuleHit>, StoreError> {
+    let rules = crate::store::rules::asking(conn, bridge, kind)?;
+    if rules.is_empty() {
+        return Ok(None);
+    }
+    let unknown = exact.is_none()
+        && !conn.prepare_cached(KNOWN)?.exists(params![
+            bridge.as_str(),
+            target.as_str(),
+            first.as_str(),
+            last.as_str()
+        ])?;
+    for (rule, scope) in rules {
+        if unknown
+            || exact.is_some_and(|e| e.as_str() == scope)
+            || conn.prepare_cached(IN_SCOPE)?.exists(params![
+                bridge.as_str(),
+                target.as_str(),
+                first.as_str(),
+                last.as_str(),
+                scope
+            ])?
+        {
+            return Ok(Some(rule));
+        }
+    }
+    Ok(None)
 }
 
 /// Return the most cautious confirmed override and the strongest restriction
@@ -253,6 +333,7 @@ fn matching_overrides(
             *best = Some(Decided {
                 level,
                 scope: Some(checked("scope", row.get(0)?)?),
+                held: None,
             });
         }
     }

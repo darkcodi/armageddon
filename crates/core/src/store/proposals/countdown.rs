@@ -183,8 +183,8 @@ fn recheck_policy(
         };
         let payload = revision(conn, &id, approval.revision)?.payload;
         let level = if now.is_none() {
-            // V20 repairs historical policy approvals before incidents exist.
-            super::autonomy::level_of(conn, bridge, kind, &payload)?.level
+            // V20 repairs historical policy approvals before incidents and rules exist.
+            super::autonomy::policy_level(conn, bridge, kind, &payload)?.level
         } else {
             guard::level(conn, &id, bridge, kind, &payload)?
         };
@@ -242,14 +242,20 @@ pub(super) fn due(
             .prepare_cached("SELECT 1 FROM hellos WHERE bridge_id = ?1")?
             .exists([bridge.as_str()])?
             || check_preview_fields(kind, &approved.payload).is_err()
-            || (approval.by == Approver::Countdown
-                && !matches!(
-                    guard::level(conn, &id, bridge, kind, &approved.payload)?,
-                    Level::Countdown { .. }
-                ))
         {
             withdraw(conn, &id, &key, &ProposalState::Pending, now, out)?;
             continue;
+        }
+        if approval.by == Approver::Countdown {
+            // Your `ask` rule holds it for you: it counts as applied.
+            let decided = guard::decided(conn, &id, bridge, kind, &approved.payload)?;
+            if !matches!(decided.level, Level::Countdown { .. }) {
+                if let Some(rule) = &decided.held {
+                    crate::store::rules::applied(conn, rule)?;
+                }
+                withdraw(conn, &id, &key, &ProposalState::Pending, now, out)?;
+                continue;
+            }
         }
         let approval = approval.clone();
         conn.prepare_cached("DELETE FROM countdowns WHERE idempotency_key = ?1")?

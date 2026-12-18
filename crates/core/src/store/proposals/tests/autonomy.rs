@@ -658,7 +658,8 @@ fn the_most_cautious_override_wins() {
         decide(&store),
         Decided {
             level: Level::Never,
-            scope: None
+            scope: None,
+            held: None,
         },
         "none applies: the kind's"
     );
@@ -1073,7 +1074,8 @@ fn a_stored_target_that_isnt_a_ref_is_decided_as_unknown() {
         decided,
         Decided {
             level: Level::Ask,
-            scope: None
+            scope: None,
+            held: None,
         }
     );
     let approved = store

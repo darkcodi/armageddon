@@ -11,13 +11,16 @@
 //! - At most [`MAX_RULES`] rules and [`MAX_MEMORIES`] memories aren't removed.
 
 use armageddon_proto::Timestamp;
+use armageddon_proto::local_api::proposals::RuleTitle;
+use armageddon_proto::local_api::rules::FindingCategory;
 use armageddon_proto::local_api::rules::{
     AddMemory, AddRule, Change, EditMemory, EditRule, GetMemoryHistory, GetRuleHistory,
     MAX_HISTORY, MAX_MEMORIES, MAX_RULES, Memory, MemoryHistory, MemoryOrigin, MemoryVersion,
     RemoveMemory, RemoveRule, Rule, RuleBook, RuleHistory, RuleOrigin, RulePart, RuleVersion,
     SetRuleEnabled, UndoMemory, UndoRule,
 };
-use armageddon_proto::local_api::{ApiError, ApiErrorCode};
+use armageddon_proto::local_api::{ApiError, ApiErrorCode, RuleId};
+use armageddon_proto::{ActionKind, BridgeId};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -511,6 +514,103 @@ impl Store {
         tx.commit()?;
         Ok(memory.memory()?)
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Applying (rule 1): which enabled rule covers a proposal, and its count.
+
+/// A rule that covers a proposal: its row, and its title for the card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RuleHit {
+    pub seq: i64,
+    pub title: RuleTitle,
+}
+
+impl RuleHit {
+    fn read(r: &Row<'_>) -> rusqlite::Result<Result<Self, StoreError>> {
+        let (seq, id, name): (i64, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+        Ok(RuleId::try_from(id.as_str())
+            .map_err(|e| StoreError::decode("rule id", e))
+            .map(|id| Self {
+                seq,
+                title: RuleTitle { id, name },
+            }))
+    }
+}
+
+/// Enabled rules that aren't removed, of one part.
+const LIVE: &str = "SELECT seq, id, name FROM rules
+ WHERE removed = 0 AND enabled = 1 AND json_extract(does, '$.does') = ?1";
+
+/// The enabled `hide` rule, first added, that hides `finding` in proposals of `kind` from
+/// `bridge`. Correctness and security are never hidden, whatever a rule says.
+pub(crate) fn hiding(
+    conn: &Connection,
+    bridge: &BridgeId,
+    kind: &ActionKind,
+    finding: &FindingCategory,
+) -> Result<Option<RuleHit>, StoreError> {
+    if !finding.hideable() {
+        return Ok(None);
+    }
+    let finding = json(finding)?;
+    conn.prepare_cached(&format!(
+        "{LIVE} AND json_extract(does, '$.kind') = ?2
+          AND (json_type(does, '$.bridge') IS NULL OR json_extract(does, '$.bridge') = ?3)
+          AND EXISTS (SELECT 1 FROM json_each(does, '$.findings') WHERE json_quote(value) = ?4)
+         ORDER BY seq LIMIT 1"
+    ))?
+    .query_row(
+        params!["hide", kind.as_str(), bridge.as_str(), finding],
+        RuleHit::read,
+    )
+    .optional()?
+    .transpose()
+}
+
+/// The enabled `never` rule, first added, on `target` of `bridge`.
+pub(crate) fn never_to(
+    conn: &Connection,
+    bridge: &BridgeId,
+    target: &str,
+) -> Result<Option<RuleHit>, StoreError> {
+    conn.prepare_cached(&format!(
+        "{LIVE} AND json_extract(does, '$.bridge') = ?2 AND json_extract(does, '$.target') = ?3
+         ORDER BY seq LIMIT 1"
+    ))?
+    .query_row(params!["never", bridge.as_str(), target], RuleHit::read)
+    .optional()?
+    .transpose()
+}
+
+/// The enabled `ask` rules on `kind` of `bridge`, each with its scope, first added first.
+pub(crate) fn asking(
+    conn: &Connection,
+    bridge: &BridgeId,
+    kind: &ActionKind,
+) -> Result<Vec<(RuleHit, String)>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT seq, id, name, json_extract(does, '$.scope') FROM rules
+         WHERE removed = 0 AND enabled = 1 AND json_extract(does, '$.does') = 'ask'
+           AND json_extract(does, '$.bridge') = ?1 AND json_extract(does, '$.kind') = ?2
+         ORDER BY seq",
+    )?;
+    let rows = stmt.query_map(params![bridge.as_str(), kind.as_str()], |r| {
+        Ok((RuleHit::read(r)?, r.get::<_, String>(3)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (hit, scope) = row?;
+        out.push((hit?, scope));
+    }
+    Ok(out)
+}
+
+/// One more time `rule` applied ("applied 9 times"), never past what the wire holds.
+pub(crate) fn applied(conn: &Connection, rule: &RuleHit) -> Result<(), StoreError> {
+    conn.prepare_cached("UPDATE rules SET applied = min(applied + 1, 4294967295) WHERE seq = ?1")?
+        .execute([rule.seq])?;
+    Ok(())
 }
 
 fn write_rule(

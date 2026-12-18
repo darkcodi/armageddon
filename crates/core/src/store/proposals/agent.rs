@@ -158,7 +158,14 @@ impl Store {
             session: session.clone(),
         };
 
-        let made = make(&tx, params, check)?;
+        let made = match make(&tx, params, check) {
+            Ok(made) => made,
+            Err(e) => {
+                // Nothing is written before it but a rule's count of what it stopped.
+                tx.commit()?;
+                return Err(e);
+            }
+        };
         let at = ns(Timestamp::from(now))?;
         let mut out = Executed::default();
         if let Some(id) = &workstream {

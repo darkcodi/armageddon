@@ -164,6 +164,10 @@ pub fn line(f: &Facts) -> Option<Line> {
                 },
                 "change_head_sha" => " the MR has new commits".to_owned(),
                 "exists" => " it isn't there any more".to_owned(),
+                armageddon_proto::vocab::RULE => match found {
+                    Some(name) => format!(" your rule “{name}”"),
+                    None => " one of your rules".to_owned(),
+                },
                 armageddon_proto::vocab::REMOTE_REF_AT => match found {
                     Some(sha) => format!(
                         " the branch moved to {}",
@@ -588,6 +592,43 @@ mod tests {
                 amber,
                 state == "unknown",
                 "amber exactly on the Unknown dot: {state}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_send_your_rule_stopped_names_the_rule() {
+        let mut card = states()
+            .into_iter()
+            .find(|p| matches!(p.brief.state, ProposalState::NotSent { .. }))
+            .unwrap();
+        let now: Timestamp = "2026-12-15T11:24:00Z".parse().unwrap();
+        for (found, want) in [
+            (
+                Some("Never post in #random".to_owned()),
+                " your rule “Never post in #random”",
+            ),
+            (None, " one of your rules"),
+        ] {
+            if let ProposalState::NotSent {
+                precondition,
+                found: f,
+                ..
+            } = &mut card.brief.state
+            {
+                *precondition = armageddon_proto::vocab::RULE.try_into().unwrap();
+                *f = found;
+            }
+            let f = Facts {
+                proposal: &card,
+                hello: None,
+                now,
+                tz: &TimeZone::UTC,
+            };
+            let line = line(&f).unwrap();
+            assert_eq!(
+                (line.bold.as_str(), line.rest.as_str()),
+                ("Not sent:", want)
             );
         }
     }

@@ -646,3 +646,88 @@ fn a_chart_stays_inside_its_canvas(cx: &mut TestAppContext) {
         );
     }
 }
+
+/// A sortable column's head is a tab stop in the window's order, and sorts on Enter and Space;
+/// an unsortable one isn't.
+#[gpui::test]
+fn a_sortable_column_sorts_by_keys(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+    let pins = golden();
+    fake.handle("subscribe", move |r| {
+        (r.params["topic"] == "pins").then(|| {
+            let snapshot = json!({"topic": "pins", "seq": 12, "snapshot": {"pins": pins}});
+            (Response::ok(r.id, &snapshot).unwrap(), vec![])
+        })
+    });
+    let config = Config {
+        socket: Ok(fake.path().to_owned()),
+        cache: None,
+        backoff: vec![Duration::from_millis(200)],
+        start_patience: Duration::from_secs(10),
+        starter: Arc::new(|| Err(std::io::Error::other("fixture"))),
+        binary: None,
+    };
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::theme::init(cx).unwrap();
+        crate::keys::bind(cx);
+        cx.set_global(Clock::Fixed("2026-12-15T11:24:00Z".parse().unwrap()));
+        let store = cx.new(|cx| Store::live(config, cx));
+        cx.set_global(StoreHandle(store));
+    });
+    let mut root = None;
+    let (_, cx) = cx.add_window_view(|w, cx| {
+        let shell = crate::app::main_shell(Default::default(), w, cx);
+        root = Some(shell.clone());
+        gpui_component::Root::new(shell, w, cx)
+    });
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    let shell = root.unwrap();
+    wait(cx, "the shell's inbox", |cx| {
+        cx.update(|_, cx| Store::global(cx).unwrap().read(cx).inbox().is_some())
+    });
+    cx.simulate_keystrokes("g p");
+    let view = shell.read_with(cx, |s, _| s.pins().unwrap());
+    wait(cx, "the pins", |cx| {
+        drawn(cx).iter().any(|w| w == "Waiting on")
+    });
+    let order = |cx: &mut VisualTestContext| {
+        let words = drawn(cx);
+        let from = words.iter().position(|w| w == "Waiting on").unwrap();
+        let rows = &words[from..];
+        let mut at: Vec<(usize, &str)> = ["Sam", "Pipeline", "Coder"]
+            .into_iter()
+            .map(|w| (rows.iter().position(|x| x == w).unwrap(), w))
+            .collect();
+        at.sort();
+        at.into_iter()
+            .map(|(_, w)| w.to_owned())
+            .collect::<Vec<_>>()
+    };
+    let handle = |key: &str, cx: &mut VisualTestContext| {
+        view.read_with(cx, |v, _| v.handles.get(key).cloned())
+    };
+    assert!(
+        handle(&format!("pin-{MRS}-0-col-0"), cx).is_none(),
+        "MR isn't a stop"
+    );
+    let waiting = handle(&format!("pin-{MRS}-0-col-3"), cx).unwrap();
+    let mut tabs = 0;
+    while !cx.update(|w, _| waiting.is_focused(w)) {
+        assert!(tabs < 80, "Tab never reached Waiting on");
+        cx.simulate_keystrokes("tab");
+        tabs += 1;
+    }
+    assert!(
+        cx.update(|w, _| crate::ui::ring_shown(&waiting, w)),
+        "its ring"
+    );
+    assert_eq!(order(cx), ["Sam", "Pipeline", "Coder"]);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(order(cx), ["Coder", "Pipeline", "Sam"]);
+    cx.simulate_keystrokes("space");
+    assert_eq!(order(cx), ["Sam", "Pipeline", "Coder"]);
+    assert!(fake.received().iter().all(|r| r.method != "pins.press"));
+}

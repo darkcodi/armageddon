@@ -63,7 +63,7 @@ pub(super) fn draw(
         Block::Chart(c) => chart(c, cx),
         Block::List(l) => list(l, &at, cx),
         Block::Choice(c) => choice(view, pin, i, c, ready, &at, cx),
-        Block::Table(table) => self::table(view, pin, i, table, &at, cx),
+        Block::Table(table) => self::table(view, pin, i, table, &at, window, cx),
         Block::Checklist(c) => checklist(view, pin, i, c, ready, &at, window, cx),
         Block::Buttons(b) => buttons(view, pin, i, b, ready, &at, cx),
         _ => div().into_any_element(),
@@ -570,13 +570,24 @@ fn natural(a: &str, b: &str) -> Ordering {
     a.len().cmp(&b.len())
 }
 
-/// A compact table: a sortable column sorts on a click, here only.
+/// Table `i` of the pin sorted by column `c`: ascending, then the other way.
+fn sort_by(view: &mut Pins, pin: &armageddon_proto::local_api::PinId, i: usize, c: usize) {
+    let sorts = &mut view.local.entry(pin.clone()).or_default().sorts;
+    let next = match sorts.get(&i) {
+        Some((s, d)) if *s == c => (c, !d),
+        _ => (c, false),
+    };
+    sorts.insert(i, next);
+}
+
+/// A compact table: a sortable column sorts on a click, Enter or Space, here only.
 fn table(
     view: &mut Pins,
     pin: &Pin,
     i: usize,
     table: &Table,
     at: &str,
+    window: &mut Window,
     cx: &mut Context<Pins>,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -620,6 +631,17 @@ fn table(
         b
     };
     let pin_id = pin.id.clone();
+    // A sortable column's head is a tab stop: a click, Enter or Space sorts by it.
+    let focus: Vec<Option<gpui::FocusHandle>> = table
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(c, col)| {
+            col.sortable
+                .then(|| view.handle(format!("{at}-col-{c}"), cx))
+        })
+        .collect();
+    let surface = States::current(cx).surface.0;
     let header = h_flex()
         .pb(px(8.))
         .children(table.columns.iter().enumerate().map(|(c, col)| {
@@ -627,28 +649,45 @@ fn table(
             let arrow = sort
                 .filter(|(s, _)| *s == c)
                 .map(|(_, d)| ui::icon(if d { "arrow-up" } else { "arrow-down" }, 12, head));
-            let label = cell_box(c, col.align)
+            let label = h_flex()
+                .relative()
+                .min_w_0()
+                .gap(px(4.))
+                .rounded(px(4.))
                 .id(SharedString::from(id.clone()))
                 .debug_selector(selector(id))
                 .child(t(12., 500, head, visible(&col.label)).whitespace_nowrap())
                 .children(arrow);
-            if col.sortable {
+            let label = if let Some(focus) = &focus[c] {
                 let pin_id = pin_id.clone();
                 label
+                    .track_focus(focus)
+                    .when(ui::ring_shown(focus, window), |s| {
+                        s.child(ui::focus_ring_over(4., surface, cx))
+                    })
                     .cursor_pointer()
+                    .on_key_down(cx.listener({
+                        let pin_id = pin_id.clone();
+                        move |this, e: &gpui::KeyDownEvent, _, cx| {
+                            if e.keystroke.modifiers.modified() || e.is_held {
+                                return;
+                            }
+                            if matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                                sort_by(this, &pin_id, i, c);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }
+                    }))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let sorts = &mut this.local.entry(pin_id.clone()).or_default().sorts;
-                        let next = match sorts.get(&i) {
-                            Some((s, d)) if *s == c => (c, !d),
-                            _ => (c, false),
-                        };
-                        sorts.insert(i, next);
+                        sort_by(this, &pin_id, i, c);
                         cx.notify();
                     }))
                     .into_any_element()
             } else {
                 label.into_any_element()
-            }
+            };
+            cell_box(c, col.align).child(label)
         }));
     let body = rows(table, sort).into_iter().enumerate().map(|(r, row)| {
         h_flex()

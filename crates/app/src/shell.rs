@@ -254,6 +254,11 @@ impl Shell {
     }
 
     #[cfg(test)]
+    pub(crate) fn pins(&self) -> Option<Entity<crate::pins::Pins>> {
+        self.pins.clone()
+    }
+
+    #[cfg(test)]
     pub(crate) fn streams(&self) -> Option<Entity<Workstreams>> {
         self.streams.clone()
     }

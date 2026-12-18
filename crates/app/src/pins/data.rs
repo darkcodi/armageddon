@@ -5,10 +5,12 @@ use std::collections::{HashMap, HashSet};
 
 use armageddon_proto::local_api::pins::{Pin, PinList, PinsChange};
 
-/// One push, applied: a pin came or changed (whole), or was removed.
+/// One push, applied: a pin came or changed (whole), or was removed. A change older than the
+/// pin known (a press's answer that crossed it) is left out; a snapshot replaces everything.
 pub(crate) fn apply(list: &mut PinList, change: PinsChange) {
     match change {
         PinsChange::Changed { pin } => match list.pins.iter_mut().find(|p| p.id == pin.id) {
+            Some(known) if pin.version < known.version => {}
             Some(known) => *known = *pin,
             None => list.pins.push(*pin),
         },
@@ -105,6 +107,36 @@ mod tests {
         apply(&mut l, PinsChange::Removed { id: sprint.clone() });
         assert!(l.pins.iter().all(|p| p.id != sprint));
         assert_eq!(l.pins.len(), 6);
+    }
+
+    #[test]
+    fn a_change_older_than_the_pin_known_is_left_out() {
+        let mut l = list();
+        let mut answer = l.pins[2].clone();
+        answer.version += 2;
+        answer.title = "Answered".into();
+        assert!(newer(&mut l, answer.clone()));
+        // A push sent just before the answer, crossing it.
+        let mut push = answer.clone();
+        push.version -= 1;
+        push.title = "Crossed".into();
+        apply(
+            &mut l,
+            PinsChange::Changed {
+                pin: Box::new(push),
+            },
+        );
+        assert_eq!(l.pins[2].title, "Answered");
+        // At the same version or later, it applies.
+        let mut later = answer.clone();
+        later.title = "Later".into();
+        apply(
+            &mut l,
+            PinsChange::Changed {
+                pin: Box::new(later),
+            },
+        );
+        assert_eq!(l.pins[2].title, "Later");
     }
 
     #[test]

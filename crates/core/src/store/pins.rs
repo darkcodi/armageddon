@@ -3,6 +3,10 @@
 //! - An agent's pin is its session's, named by the agent's own key. Each set and each press is
 //!   its next version. A press is recorded at once ([`Pin::press`]) and kept in `pin_presses`
 //!   for the owner until it is told ([`Store::presses_for`], [`Store::press_delivered`]).
+//! - A built-in pin (V51) is no agent's: Today by you, or a bridge's My MRs, one row each kept
+//!   across its rests. The daemon sets it ([`Store::set_builtin_pin`]) and rests it
+//!   ([`Store::rest_builtin_pin`]); a bridge's leaves with the bridge. Your tick on Today
+//!   keeps the promise it names (`commitments.done_at`), and an untick owes it again.
 //! - A pin no agent owns (a built-in) takes only your ticks: each is its next version, yours
 //!   alone, kept on the pin and told to no one. Any other press on it is refused at `press`.
 //! - Its owner having ended is read from `agent_sessions` at each read and each press, never
@@ -16,14 +20,16 @@
 //! - Each pin is checked as it would be with every answer given, so no press can take it past
 //!   `MAX_PIN_BYTES` and a [`PinList`] is never cut.
 
-use armageddon_proto::Timestamp;
 use armageddon_proto::local_api::pins::{
     Block, BlockId, MAX_AGENT_PINS, MAX_PINS, Pin, PinBy, PinKind, PinList, PinPressed, PinsChange,
     Press, PressError, PressPin, SetPin, UnpinPin,
 };
 use armageddon_proto::local_api::proposals::AgentRole;
-use armageddon_proto::local_api::workstreams::WorkstreamTitle;
-use armageddon_proto::local_api::{ApiError, ApiErrorCode, PinId, SessionId, WorkstreamId};
+use armageddon_proto::local_api::workstreams::{Commitment, WorkstreamTitle};
+use armageddon_proto::local_api::{
+    ApiError, ApiErrorCode, CommitmentId, PinId, SessionId, WorkstreamId,
+};
+use armageddon_proto::{BridgeId, Timestamp};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -72,6 +78,30 @@ pub struct PendingPress {
     pub seq: i64,
     pub pin: PinId,
     pub pressed: PinPressed,
+}
+
+/// Which built-in pin a set or a rest names: Today, yours alone, or a bridge's My MRs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BuiltinKind {
+    Today,
+    MyMrs(BridgeId),
+}
+
+/// What the daemon sets a built-in pin from ([`Store::set_builtin_pin`]).
+#[derive(Clone, Debug)]
+pub struct BuiltinPin {
+    pub kind: BuiltinKind,
+    pub title: String,
+    pub wide: bool,
+    pub blocks: Vec<Block>,
+}
+
+/// What Today shows of a promise ([`Store::todays_promises`]): the commitment, and whether
+/// you kept it today.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TodaysPromise {
+    pub commitment: Commitment,
+    pub kept: bool,
 }
 
 const ROW: &str = "SELECT p.seq, p.id, p.kind, p.session, p.key, p.by, p.title,
@@ -482,6 +512,180 @@ impl Store {
         Ok(PinSet { pin: id, changes })
     }
 
+    /// Sets a built-in pin ([`BuiltinPin`]): Today, yours alone, or a bridge's My MRs. New, or
+    /// the next version of one shown or rested (a rested one comes back as its own next
+    /// version), and your ticks are kept as a set keeps them. A set that needs room on the
+    /// page evicts the resting agent pin set longest ago, its `Removed` first.
+    ///
+    /// Ok(None), nothing written, when you unpinned it (never set again) or the page is full
+    /// with nothing resting to evict: the builder logs each once. `not_found` for a My MRs
+    /// bridge that isn't registered, `invalid_params` for a pin that, with every answer
+    /// given, would be past its bounds.
+    pub fn set_builtin_pin(
+        &mut self,
+        built: &BuiltinPin,
+        now: jiff::Timestamp,
+    ) -> Result<Option<Vec<PinsChange>>, CallError> {
+        let at = now_ns(now)?;
+        let (kind, pin_kind, pin_by, bridge) = match &built.kind {
+            BuiltinKind::Today => ("today", PinKind::Today, PinBy::You, None),
+            BuiltinKind::MyMrs(id) => (
+                "my_mrs",
+                PinKind::MyMrs,
+                PinBy::Bridge { bridge: id.clone() },
+                Some(id.clone()),
+            ),
+        };
+        let by = json(&pin_by)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let BuiltinKind::MyMrs(id) = &built.kind
+            && tx
+                .prepare_cached("SELECT 1 FROM bridges WHERE bridge_id = ?1")?
+                .query_row([id.as_str()], |_| Ok(()))
+                .optional()?
+                .is_none()
+        {
+            return Err(refused(ApiErrorCode::NotFound, "No such bridge."));
+        }
+        let old = tx
+            .prepare_cached(&format!(
+                "{ROW} WHERE p.session IS NULL AND p.kind = ?1 AND p.bridge_id IS ?2"
+            ))?
+            .query_row(
+                params![kind, bridge.as_ref().map(|b| b.as_str())],
+                Row::read,
+            )
+            .optional()?;
+        if old.as_ref().map(|o| o.gone.as_deref()) == Some(Some("unpinned")) {
+            return Ok(None);
+        }
+        let mut changes = Vec::new();
+        if old.as_ref().is_none_or(|o| o.gone.is_some()) {
+            // New, or back after it expired or was evicted: it needs room.
+            let all: i64 =
+                tx.query_row("SELECT count(*) FROM pins WHERE gone IS NULL", [], |r| {
+                    r.get(0)
+                })?;
+            if usize::try_from(all).unwrap_or(usize::MAX) >= MAX_PINS {
+                let resting: Option<String> = tx
+                    .prepare_cached(
+                        "SELECT p.id FROM pins p JOIN agent_sessions s ON s.id = p.session
+                         WHERE p.gone IS NULL AND s.ended_at IS NOT NULL
+                         ORDER BY p.updated_at, p.seq LIMIT 1",
+                    )?
+                    .query_row([], |r| r.get(0))
+                    .optional()?;
+                let Some(resting) = resting else {
+                    return Ok(None);
+                };
+                tx.prepare_cached(
+                    "UPDATE pins SET gone = 'evicted', gone_at = ?2, blocks = '[]',
+                     ticked = '[]' WHERE id = ?1",
+                )?
+                .execute(params![resting, at])?;
+                changes.push(PinsChange::Removed {
+                    id: PinId::try_from(resting.as_str())
+                        .map_err(|e| StoreError::decode("pin id", e))?,
+                });
+            }
+        }
+        let mut blocks = built.blocks.clone();
+        if let Some(old) = &old {
+            keep_answers(&mut blocks, &old.blocks()?, &old.ticked()?);
+        }
+        let version = old.as_ref().map_or(1, |o| o.version + 1);
+        let id = match &old {
+            Some(o) => {
+                PinId::try_from(o.id.as_str()).map_err(|e| StoreError::decode("pin id", e))?
+            }
+            None => crate::ids::pin_id(now)?,
+        };
+        let mut pin = Pin {
+            id: id.clone(),
+            kind: pin_kind,
+            title: built.title.clone(),
+            by: pin_by,
+            bridge: bridge.clone(),
+            workstream: None,
+            wide: built.wide,
+            version: u32::try_from(version).map_err(|e| StoreError::decode("pin version", e))?,
+            updated_at: Timestamp::from(now),
+            until: None,
+            waits_on_you: false,
+            blocks,
+        };
+        pin.waits_on_you = pin.waiting();
+        answered(&pin).check().map_err(invalid_all)?;
+        let blocks = json(&pin.blocks)?;
+        if old.is_some() {
+            tx.prepare_cached(
+                "UPDATE pins SET title = ?2, wide = ?3, version = ?4, updated_at = ?5,
+                 blocks = ?6, ticked = '[]', gone = NULL, gone_at = NULL WHERE id = ?1",
+            )?
+            .execute(params![
+                id.as_str(),
+                built.title,
+                built.wide,
+                version,
+                at,
+                blocks
+            ])?;
+        } else {
+            tx.prepare_cached(
+                "INSERT INTO pins (id, kind, by, bridge_id, title, wide, version, updated_at,
+                 blocks) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8)",
+            )?
+            .execute(params![
+                id.as_str(),
+                kind,
+                by,
+                bridge.as_ref().map(|b| b.as_str()),
+                built.title,
+                built.wide,
+                at,
+                blocks
+            ])?;
+        }
+        let row = shown(&tx, id.as_str())?.ok_or_else(not_found)?;
+        changes.push(PinsChange::Changed {
+            pin: Box::new(row.pin()?),
+        });
+        tx.commit()?;
+        Ok(Some(changes))
+    }
+
+    /// Puts a built-in pin to rest: it leaves the page, its blocks emptied, and comes back by
+    /// a set as its own next version. Ok(None) when it isn't shown.
+    pub fn rest_builtin_pin(
+        &mut self,
+        kind: &BuiltinKind,
+        now: jiff::Timestamp,
+    ) -> Result<Option<PinsChange>, StoreError> {
+        let (kind, bridge) = match kind {
+            BuiltinKind::Today => ("today", None),
+            BuiltinKind::MyMrs(id) => ("my_mrs", Some(id.as_str())),
+        };
+        let id = self
+            .conn
+            .prepare_cached(
+                "UPDATE pins SET gone = 'expired', gone_at = ?3, blocks = '[]', ticked = '[]'
+                 WHERE session IS NULL AND kind = ?1 AND bridge_id IS ?2 AND gone IS NULL
+                 RETURNING id",
+            )?
+            .query_row(params![kind, bridge, now_ns(now)?], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?;
+        Ok(match id {
+            Some(id) => Some(PinsChange::Removed {
+                id: PinId::try_from(id.as_str()).map_err(|e| StoreError::decode("pin id", e))?,
+            }),
+            None => None,
+        })
+    }
+
     /// `pins.list`: every pin on the page, in the order each was first set.
     pub fn pins(&self) -> Result<PinList, StoreError> {
         let rows = self
@@ -508,6 +712,57 @@ impl Store {
             .map(|r| {
                 Ok(PinsChange::Changed {
                     pin: Box::new(r.pin()?),
+                })
+            })
+            .collect()
+    }
+
+    /// What Today shows ([`TodaysPromise`]): each promise still owed on or before `day`, and
+    /// those kept since `since`, the day's start (kept, until the day ends, so an untick can
+    /// owe one again). In the briefing's order, at most a hundred: the builder caps to its
+    /// checklist's own bound.
+    pub fn todays_promises(
+        &self,
+        day: jiff::civil::Date,
+        since: jiff::Timestamp,
+    ) -> Result<Vec<TodaysPromise>, StoreError> {
+        let rows = self
+            .conn
+            .prepare_cached(
+                "SELECT id, to_actor, text, due, created_at, done_at IS NOT NULL
+                 FROM commitments
+                 WHERE (due <= ?1 AND done_at IS NULL) OR done_at >= ?2
+                 ORDER BY due IS NULL, due, created_at, id LIMIT 100",
+            )?
+            .query_map(params![day.to_string(), now_ns(since)?], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, bool>(5)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(|(id, to, text, due, created, kept)| {
+                Ok(TodaysPromise {
+                    commitment: Commitment {
+                        id: CommitmentId::try_from(id.as_str())
+                            .map_err(|e| StoreError::decode("commitment id", e))?,
+                        to: to
+                            .map(|a| serde_json::from_str(&a))
+                            .transpose()
+                            .map_err(|e| StoreError::decode("commitment actor", e))?,
+                        text,
+                        due: due
+                            .map(|d| d.parse())
+                            .transpose()
+                            .map_err(|e| StoreError::decode("commitment due", e))?,
+                        created_at: from_ns(created),
+                    },
+                    kept,
                 })
             })
             .collect()
@@ -546,7 +801,7 @@ impl Store {
         now: jiff::Timestamp,
     ) -> Result<PinPress, CallError> {
         press.check().map_err(invalid_all)?;
-        now_ns(now)?;
+        let at = now_ns(now)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -572,6 +827,26 @@ impl Store {
             }
             PressError::Invalid(problem) => invalid_all(vec![problem]),
         })?;
+        // A tick on Today keeps the promise it names, and an untick owes it again: the item's
+        // id is the commitment's. Its workstream is marked, so the view and the briefing read
+        // again; an item that is no commitment ticks the pin alone.
+        if row.kind == "today"
+            && let Press::Tick { item, done } = &press.press
+            && let Some(workstream) = tx
+                .prepare_cached("SELECT workstream_id FROM commitments WHERE id = ?1")?
+                .query_row([item.as_str()], |r| r.get::<_, String>(0))
+                .optional()?
+        {
+            if *done {
+                tx.prepare_cached("UPDATE commitments SET done_at = ?2 WHERE id = ?1")?
+                    .execute(params![item.as_str(), at])?;
+            } else {
+                tx.prepare_cached("UPDATE commitments SET done_at = NULL WHERE id = ?1")?
+                    .execute(params![item.as_str()])?;
+            }
+            tx.prepare_cached("INSERT INTO commitment_marks VALUES (?1) ON CONFLICT DO NOTHING")?
+                .execute(params![workstream])?;
+        }
         let mut ticked = row.ticked()?;
         if let Press::Tick { item, done } = &press.press {
             ticked.retain(|t| !(t.block == press.block && t.item == *item));
@@ -652,6 +927,30 @@ impl Store {
             .execute([seq])?
             != 0)
     }
+}
+
+/// The bridge's built-in pins leave with it ([`Store::forget_bridge`]): each `Removed`, kept
+/// as a rested marker, so its My MRs comes back by a set if the bridge registers again.
+pub(in crate::store) fn rest_bridge(
+    conn: &Connection,
+    bridge: &BridgeId,
+    now: jiff::Timestamp,
+    out: &mut Executed,
+) -> Result<(), StoreError> {
+    let at = now_ns(now)?;
+    let ids = conn
+        .prepare_cached(
+            "UPDATE pins SET gone = 'expired', gone_at = ?2, blocks = '[]', ticked = '[]'
+             WHERE session IS NULL AND bridge_id = ?1 AND gone IS NULL RETURNING id",
+        )?
+        .query_map(params![bridge.as_str(), at], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for id in ids {
+        out.pins.push(PinsChange::Removed {
+            id: PinId::try_from(id.as_str()).map_err(|e| StoreError::decode("pin id", e))?,
+        });
+    }
+    Ok(())
 }
 
 /// When the next pin's `until` comes.

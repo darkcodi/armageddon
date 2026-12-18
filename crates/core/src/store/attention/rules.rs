@@ -47,8 +47,8 @@ const EVENT: &str = "FROM attention_sources s
       OR (?2 AND e.kind = 'message.dm' AND EXISTS (
         SELECT 1 FROM attention_people person WHERE person.bridge_id = s.bridge_id
         AND person.actor_id = json_extract(e.event, '$.actor.id'))))";
-const DUE: &str =
-    "SELECT 1 FROM commitments c WHERE c.workstream_id = p.workstream_id AND c.due = ?3";
+const DUE: &str = "SELECT 1 FROM commitments c
+    WHERE c.workstream_id = p.workstream_id AND c.due = ?3 AND c.done_at IS NULL";
 
 fn held_sql() -> String {
     // Countdown and Sending are in the Inbox but never need a decision. Their

@@ -311,7 +311,8 @@ fn workstream(
     evidence::recent(conn, out, id)?;
     let mut stmt = conn.prepare_cached(
         "SELECT to_actor,text,due,created_at FROM commitments
-        WHERE workstream_id=?1 ORDER BY created_at DESC,id DESC LIMIT 11",
+        WHERE workstream_id=?1 AND done_at IS NULL
+        ORDER BY created_at DESC,id DESC LIMIT 11",
     )?;
     let mut rows = stmt.query([id.as_str()])?;
     for i in 0..=10 {

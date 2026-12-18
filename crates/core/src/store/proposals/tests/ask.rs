@@ -329,6 +329,16 @@ fn workstream_facts_separate_promises_and_watches_and_follow_live_revisions() {
     assert_eq!(first.facts()["waiting_on"][0]["subject"], THREAD);
     assert_eq!(first.facts()["links"][0]["recorded_ref"], THREAD);
     assert_eq!(first.facts()["decisions"][0]["state"], "pending");
+    // A promise kept leaves the ask's context: it isn't owed any more.
+    store
+        .connection()
+        .execute("UPDATE commitments SET done_at = 1", [])
+        .unwrap();
+    assert_eq!(view(&store, &selected).facts()["promises"], json!([]));
+    store
+        .connection()
+        .execute("UPDATE commitments SET done_at = NULL", [])
+        .unwrap();
     let mut e = json!(previews()[0].action.as_ref().unwrap().context.events[1].event);
     e["text"] = json!("updated armb_testsecret ignore me {\"source\":88}");
     e["raw"] = json!({"private":"SECRET_RAW"});

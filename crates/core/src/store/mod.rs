@@ -75,7 +75,9 @@ pub use bridges::{CommandSpec, EnvValue, EnvVar, Mode, Registration};
 pub use events::{EventsReceipt, Revision, StoredEvent};
 pub use fixes::{FixId, FixLink, FixStep};
 pub use lapses::{BridgeLag, FLAP_NS};
-pub use pins::{AGENT_ROOM, PendingPress, PinPress, PinSet, PinTold};
+pub use pins::{
+    AGENT_ROOM, BuiltinKind, BuiltinPin, PendingPress, PinPress, PinSet, PinTold, TodaysPromise,
+};
 pub use proposals::{
     AgentProposed, Approved, AskContext, CallError, MAX_ASK_CONTEXT_BYTES, PayloadCheck, PushDraft,
     RecheckBasis, RecheckReply, WATCH_GRACE, WATCH_LIFE,

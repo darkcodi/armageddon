@@ -1165,3 +1165,514 @@ fn a_pin_row_holds_together() {
         ("blocks", "json_array(printf('%.65530c', 'x'))"),
     ]));
 }
+
+// ---------------------------------------------------------------------------------------------
+// The built-in pins (V51), and a promise kept.
+
+use crate::store::{Mode, Registration, time::to_ns};
+use armageddon_proto::LoopbackUrl;
+use armageddon_proto::local_api::workstreams::{AddCommitment, GetWorkstream};
+
+fn bridge(s: &mut Store, id: &str) {
+    s.insert_bridge(&Registration {
+        id: BridgeId::try_from(id).unwrap(),
+        name: id.to_owned(),
+        created_at: Timestamp::from(t("09:00")),
+        enabled: true,
+        removing: false,
+        mode: Mode::Url(LoopbackUrl::try_from("http://127.0.0.1:47900").unwrap()),
+    })
+    .unwrap();
+}
+
+fn built_of(kind: BuiltinKind, blocks: Vec<Block>) -> BuiltinPin {
+    BuiltinPin {
+        kind,
+        title: "Today".to_owned(),
+        wide: false,
+        blocks,
+    }
+}
+
+fn set_builtin(s: &mut Store, kind: BuiltinKind, blocks: Vec<Block>, at: &str) -> Vec<PinsChange> {
+    s.set_builtin_pin(&built_of(kind, blocks), t(at))
+        .unwrap()
+        .unwrap()
+}
+
+fn one<T: Debug>(changes: Vec<T>) -> T {
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    changes.into_iter().next().unwrap()
+}
+
+#[test]
+fn today_is_set_keeps_your_tick_and_comes_back_after_its_rest() {
+    let mut s = store();
+    let first = one(set_builtin(
+        &mut s,
+        BuiltinKind::Today,
+        vec![checklist("today", &[("a", false), ("b", false)])],
+        "09:00",
+    ));
+    let PinsChange::Changed { pin } = first else {
+        panic!()
+    };
+    assert_eq!(
+        (pin.kind.clone(), pin.by.clone()),
+        (PinKind::Today, PinBy::You)
+    );
+    assert_eq!(pin.version, 1);
+    // Your tick is kept across the set, as an agent's pin keeps it.
+    let ticked = pressed(
+        &mut s,
+        &pin,
+        "today",
+        Press::Tick {
+            item: bid("a"),
+            done: true,
+        },
+    );
+    assert_eq!(ticked.version, 2);
+    let second = one(set_builtin(
+        &mut s,
+        BuiltinKind::Today,
+        vec![checklist("today", &[("a", false), ("b", false)])],
+        "09:30",
+    ));
+    let PinsChange::Changed { pin } = second else {
+        panic!()
+    };
+    assert_eq!(pin.version, 3);
+    assert_eq!(
+        pin.blocks[0],
+        Block::Checklist(Checklist {
+            id: bid("today"),
+            items: vec![
+                CheckItem {
+                    id: bid("a"),
+                    text: "a".into(),
+                    done: true,
+                    note: None
+                },
+                CheckItem {
+                    id: bid("b"),
+                    text: "b".into(),
+                    done: false,
+                    note: None
+                },
+            ],
+        })
+    );
+    // Its rest leaves, and it comes back as its own next version.
+    let removed = s.rest_builtin_pin(&BuiltinKind::Today, t("10:00")).unwrap();
+    assert_eq!(removed, Some(PinsChange::Removed { id: pin.id.clone() }));
+    assert_eq!(
+        s.rest_builtin_pin(&BuiltinKind::Today, t("10:01")).unwrap(),
+        None
+    );
+    let third = one(set_builtin(
+        &mut s,
+        BuiltinKind::Today,
+        vec![text("later")],
+        "10:02",
+    ));
+    let PinsChange::Changed { pin } = third else {
+        panic!()
+    };
+    assert_eq!(pin.version, 4, "its own next version, not a new pin");
+}
+
+#[test]
+fn my_mrs_is_one_row_each_and_only_a_registered_bridge_s() {
+    let mut s = store();
+    bridge(&mut s, "gitlab");
+    bridge(&mut s, "jira");
+    let gitlab = set_builtin(
+        &mut s,
+        BuiltinKind::MyMrs(BridgeId::try_from("gitlab").unwrap()),
+        vec![text("gitlab")],
+        "09:00",
+    );
+    let PinsChange::Changed { pin } = one(gitlab) else {
+        panic!()
+    };
+    assert_eq!(
+        (pin.kind, &pin.by, &pin.bridge),
+        (
+            PinKind::MyMrs,
+            &PinBy::Bridge {
+                bridge: BridgeId::try_from("gitlab").unwrap()
+            },
+            &Some(BridgeId::try_from("gitlab").unwrap())
+        )
+    );
+    // A second bridge's is its own pin; the same bridge's is its next version.
+    set_builtin(
+        &mut s,
+        BuiltinKind::MyMrs(BridgeId::try_from("jira").unwrap()),
+        vec![text("jira")],
+        "09:01",
+    );
+    let again = one(set_builtin(
+        &mut s,
+        BuiltinKind::MyMrs(BridgeId::try_from("gitlab").unwrap()),
+        vec![text("gitlab 2")],
+        "09:02",
+    ));
+    let PinsChange::Changed { pin } = again else {
+        panic!()
+    };
+    assert_eq!(pin.version, 2);
+    assert_eq!(s.pins().unwrap().pins.len(), 2);
+    // A My MRs for a bridge that isn't registered is refused, nothing written.
+    let gone = s
+        .set_builtin_pin(
+            &built_of(
+                BuiltinKind::MyMrs(BridgeId::try_from("slack").unwrap()),
+                vec![text("slack")],
+            ),
+            t("09:03"),
+        )
+        .unwrap_err();
+    assert!(gone.to_string().contains("No such bridge"), "{gone}");
+    assert_eq!(s.pins().unwrap().pins.len(), 2);
+}
+
+#[test]
+fn an_unpinned_built_in_is_never_set_again_and_a_full_page_evicts_what_rests() {
+    let mut s = store();
+    let today = set_builtin_ret(&mut s, "09:00");
+    s.unpin_pin(
+        &UnpinPin {
+            pin: today.id.clone(),
+        },
+        t("09:01"),
+    )
+    .unwrap();
+    let none = s
+        .set_builtin_pin(
+            &built_of(BuiltinKind::Today, vec![text("again")]),
+            t("09:02"),
+        )
+        .unwrap();
+    assert_eq!(none, None, "never set again");
+    // Room: 28 agent pins, seven sessions of four, fill the page to its 32 with built-ins.
+    for n in 0..7 {
+        session(&s, n, "coder");
+    }
+    for n in 0..7 {
+        for k in 0..4 {
+            set(
+                &mut s,
+                n,
+                &pin_set(&format!("k{n}-{k}"), vec![text("t")]),
+                "09:10",
+            );
+        }
+    }
+    let resting = s.pins().unwrap().pins[0].id.clone();
+    for k in 0..3 {
+        bridge(&mut s, &format!("b{k}"));
+        set_builtin(
+            &mut s,
+            BuiltinKind::MyMrs(BridgeId::try_from(format!("b{k}").as_str()).unwrap()),
+            vec![text("m")],
+            "09:20",
+        );
+    }
+    // 31 shown, one place left: the last built-in takes it, and the page is full.
+    bridge(&mut s, "b3");
+    set_builtin(
+        &mut s,
+        BuiltinKind::MyMrs(BridgeId::try_from("b3").unwrap()),
+        vec![text("m")],
+        "09:21",
+    );
+    assert_eq!(s.pins().unwrap().pins.len(), 32);
+    // A page full with nothing resting: nothing written, the builder logs it once.
+    bridge(&mut s, "last");
+    let none = s
+        .set_builtin_pin(
+            &built_of(
+                BuiltinKind::MyMrs(BridgeId::try_from("last").unwrap()),
+                vec![text("m")],
+            ),
+            t("09:22"),
+        )
+        .unwrap();
+    assert_eq!(none, None);
+    assert_eq!(s.pins().unwrap().pins.len(), 32);
+    // End a session, so its pins rest: the set evicts the resting pin set longest ago.
+    end(&s, 0);
+    bridge(&mut s, "late");
+    let my = set_builtin(
+        &mut s,
+        BuiltinKind::MyMrs(BridgeId::try_from("late").unwrap()),
+        vec![text("m")],
+        "09:23",
+    );
+    assert_eq!(my.len(), 2, "{my:?}");
+    let PinsChange::Removed { id: evicted } = my[0].clone() else {
+        panic!()
+    };
+    let PinsChange::Changed { pin: _ } = my[1].clone() else {
+        panic!()
+    };
+    assert_eq!(evicted, resting, "the resting pin set longest ago");
+    assert_eq!(s.pins().unwrap().pins.len(), 32);
+}
+
+/// Today, set and returned as the pin it made.
+fn set_builtin_ret(s: &mut Store, at: &str) -> Pin {
+    let first = one(set_builtin(
+        &mut *s,
+        BuiltinKind::Today,
+        vec![text("t")],
+        at,
+    ));
+    let PinsChange::Changed { pin } = first else {
+        panic!()
+    };
+    *pin
+}
+
+#[test]
+fn a_built_in_past_its_bounds_is_refused_and_nothing_is_written() {
+    let mut s = store();
+    let gone = s
+        .set_builtin_pin(
+            &built_of(BuiltinKind::Today, vec![text(&"x".repeat(4_001))]),
+            t("09:00"),
+        )
+        .unwrap_err();
+    assert!(gone.to_string().contains("blocks"), "{gone}");
+    assert_eq!(s.pins().unwrap().pins.len(), 0);
+}
+
+#[test]
+fn a_bridge_s_built_ins_leave_with_it_and_only_its() {
+    let mut s = store();
+    bridge(&mut s, "gitlab");
+    bridge(&mut s, "jira");
+    set_builtin(&mut s, BuiltinKind::Today, vec![text("today")], "09:00");
+    set_builtin(
+        &mut s,
+        BuiltinKind::MyMrs(BridgeId::try_from("gitlab").unwrap()),
+        vec![text("gitlab")],
+        "09:01",
+    );
+    set_builtin(
+        &mut s,
+        BuiltinKind::MyMrs(BridgeId::try_from("jira").unwrap()),
+        vec![text("jira")],
+        "09:02",
+    );
+    let jira = shown_pin_of(&s, "jira");
+    let gitlab = shown_pin_of(&s, "gitlab");
+    let out = s
+        .forget_bridge(&BridgeId::try_from("gitlab").unwrap(), t("09:03"))
+        .unwrap();
+    assert_eq!(
+        out.pins,
+        [PinsChange::Removed {
+            id: gitlab.id.clone()
+        }]
+    );
+    // Only its own: Today and the other bridge's stay, and its row rests, so a re-registered
+    // bridge's set comes back as its own next version.
+    let pins = s.pins().unwrap();
+    assert_eq!(pins.pins.len(), 2);
+    assert!(pins.pins.iter().any(|p| p.id == jira.id));
+    let count = |sql: &str| {
+        s.connection()
+            .query_row(sql, [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(
+        count("SELECT count(*) FROM pins WHERE bridge_id = 'gitlab'"),
+        1
+    );
+    bridge(&mut s, "gitlab");
+    let back = one(set_builtin(
+        &mut s,
+        BuiltinKind::MyMrs(BridgeId::try_from("gitlab").unwrap()),
+        vec![text("gitlab 2")],
+        "09:04",
+    ));
+    let PinsChange::Changed { pin } = back else {
+        panic!()
+    };
+    assert_eq!(pin.version, 2);
+}
+
+fn shown_pin_of(s: &Store, bridge: &str) -> Pin {
+    s.pins()
+        .unwrap()
+        .pins
+        .iter()
+        .find(|p| p.bridge.as_ref().is_some_and(|b| b.as_str() == bridge))
+        .cloned()
+        .unwrap()
+}
+
+#[test]
+fn a_tick_on_today_keeps_the_promise_it_names_and_an_untick_owes_it_again() {
+    let mut s = store();
+    let ws: WorkstreamId = WS.parse().unwrap();
+    let owed = promise(&mut s, "Chase Priya on OPS-7", "2026-12-16");
+    let other = promise(&mut s, "Reply to Dana about PAY-42", "2026-12-17");
+    let not_a_promise = bid("standup");
+    let item = |id: &BlockId, text: &str| CheckItem {
+        id: id.clone(),
+        text: text.to_owned(),
+        done: false,
+        note: None,
+    };
+    let list = || {
+        Block::Checklist(Checklist {
+            id: bid("today"),
+            items: vec![
+                item(&BlockId::try_from(owed.id.as_str()).unwrap(), &owed.text),
+                item(&BlockId::try_from(other.id.as_str()).unwrap(), &other.text),
+                item(&not_a_promise, "Standup notes"),
+            ],
+        })
+    };
+    let first = one(set_builtin(
+        &mut s,
+        BuiltinKind::Today,
+        vec![list()],
+        "09:02",
+    ));
+    let PinsChange::Changed { pin } = first else {
+        panic!()
+    };
+    // The tick keeps the promise it names.
+    let next = pressed(
+        &mut s,
+        &pin,
+        "today",
+        Press::Tick {
+            item: BlockId::try_from(owed.id.as_str()).unwrap(),
+            done: true,
+        },
+    );
+    assert_eq!(done(&s, &owed), Some(Timestamp::from(t("12:00"))));
+    assert_eq!(done(&s, &other), None);
+    // The workstream is marked, so its view and the briefing read again.
+    assert_eq!(one_row(&s, "SELECT count(*) FROM commitment_marks"), 1);
+    // The view leaves the kept promise out, and the still-owed one in.
+    let view = s.workstream(&GetWorkstream { id: ws.clone() }).unwrap();
+    assert!(view.commitments.iter().all(|c| c.id != owed.id));
+    assert!(view.commitments.iter().any(|c| c.id == other.id));
+    // A tick on an item that is no commitment ticks the pin alone.
+    let again = pressed(
+        &mut s,
+        &next,
+        "today",
+        Press::Tick {
+            item: not_a_promise,
+            done: true,
+        },
+    );
+    assert_eq!(again.version, next.version + 1);
+    assert_eq!(one_row(&s, "SELECT count(*) FROM commitment_marks"), 1);
+    // The untick owes it again.
+    pressed(
+        &mut s,
+        &again,
+        "today",
+        Press::Tick {
+            item: BlockId::try_from(owed.id.as_str()).unwrap(),
+            done: false,
+        },
+    );
+    assert_eq!(done(&s, &owed), None);
+    let view = s.workstream(&GetWorkstream { id: ws }).unwrap();
+    assert!(view.commitments.iter().any(|c| c.id == owed.id));
+}
+
+fn promise(s: &mut Store, text: &str, due: &str) -> Commitment {
+    s.add_commitment(
+        &AddCommitment {
+            workstream: WS.parse().unwrap(),
+            to: None,
+            text: text.to_owned(),
+            due: if due.is_empty() {
+                None
+            } else {
+                Some(due.parse().unwrap())
+            },
+        },
+        t("09:00"),
+    )
+    .unwrap()
+}
+
+fn done(s: &Store, c: &Commitment) -> Option<Timestamp> {
+    let ns: Option<i64> = s
+        .connection()
+        .query_row(
+            "SELECT done_at FROM commitments WHERE id = ?1",
+            [c.id.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    ns.map(from_ns)
+}
+
+/// 2026-12-16T10:00:00Z, a tick the day before.
+fn kept_yesterday_at() -> jiff::Timestamp {
+    "2026-12-16T10:00:00Z".parse().unwrap()
+}
+
+fn one_row(s: &Store, sql: &str) -> i64 {
+    s.connection().query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn todays_promises_are_owed_today_and_kept_today_only() {
+    let mut s = store();
+    let overdue = promise(&mut s, "Chase Priya on OPS-7", "2026-12-15");
+    let due = promise(&mut s, "Reply to Dana about PAY-42", "2026-12-17");
+    promise(&mut s, "Book the review", "2026-12-18");
+    promise(&mut s, "Something undated", "");
+    let kept_today = promise(&mut s, "Merge !123", "2026-12-16");
+    let kept_yesterday = promise(&mut s, "Old tick", "2026-12-16");
+    s.connection()
+        .execute(
+            "UPDATE commitments SET done_at = ?1 WHERE id = ?2",
+            params![
+                to_ns(Timestamp::from(t("12:00"))).unwrap(),
+                kept_today.id.as_str()
+            ],
+        )
+        .unwrap();
+    s.connection()
+        .execute(
+            "UPDATE commitments SET done_at = ?1 WHERE id = ?2",
+            params![
+                to_ns(Timestamp::from(kept_yesterday_at())).unwrap(),
+                kept_yesterday.id.as_str()
+            ],
+        )
+        .unwrap();
+    let out = s
+        .todays_promises(
+            "2026-12-17".parse().unwrap(),
+            "2026-12-17T00:00:00Z".parse().unwrap(),
+        )
+        .unwrap();
+    let ids: Vec<&CommitmentId> = out.iter().map(|p| &p.commitment.id).collect();
+    assert_eq!(
+        ids,
+        [&overdue.id, &kept_today.id, &due.id],
+        "in the briefing's order"
+    );
+    assert!(out[1].kept);
+    assert_eq!(
+        out.iter().map(|p| p.kept).collect::<Vec<_>>(),
+        [false, true, false]
+    );
+    assert_eq!(out[0].commitment.text, "Chase Priya on OPS-7");
+}

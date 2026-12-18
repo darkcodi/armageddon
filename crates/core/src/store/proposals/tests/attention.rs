@@ -310,6 +310,17 @@ fn live_context_by_bridge_and_id_then_todays_promise() {
     dm["deleted"] = json!(true);
     super::results::push(&mut store, "slack", vec![dm], t("11:26"));
     assert_eq!(reason(&store, &id), Some(BreakThrough::PromiseDue { due }));
+    // The promise kept is no longer due: it breaks through no more, and nothing else does.
+    store
+        .connection()
+        .execute("UPDATE commitments SET done_at = 1", [])
+        .unwrap();
+    assert_eq!(reason(&store, &id), None);
+    store
+        .connection()
+        .execute("UPDATE commitments SET done_at = NULL", [])
+        .unwrap();
+    assert_eq!(reason(&store, &id), Some(BreakThrough::PromiseDue { due }));
     let tomorrow = TimeZone::fixed(jiff::tz::offset(14));
     let remote = store.inbox_in(t("11:35"), &tomorrow).unwrap();
     assert!(remote.rows.iter().all(|r| r.breaks_through.is_none()));

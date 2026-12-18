@@ -310,7 +310,7 @@ impl Store {
         {
             let mut stmt = conn.prepare_cached(
                 "SELECT id, to_actor, text, due, created_at FROM commitments
-                 WHERE workstream_id = ?1
+                 WHERE workstream_id = ?1 AND done_at IS NULL
                  ORDER BY due IS NULL, due, created_at, id LIMIT ?2",
             )?;
             let mut rows = stmt.query(params![id.as_str(), limit(MAX_COMMITMENTS)])?;
@@ -330,7 +330,8 @@ impl Store {
         let commitments_more = more(
             count(
                 conn,
-                "SELECT count(*) FROM commitments WHERE workstream_id = ?1",
+                "SELECT count(*) FROM commitments
+                 WHERE workstream_id = ?1 AND done_at IS NULL",
                 id,
             )?,
             commitments.len(),

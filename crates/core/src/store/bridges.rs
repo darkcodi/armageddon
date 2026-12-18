@@ -340,6 +340,7 @@ impl Store {
         let mut out = Executed::default();
         super::briefings::close_watches(&tx, id, None, super::now_ns(now)?)?;
         forget_what_waits(&tx, id, now, &mut out)?;
+        super::pins::rest_bridge(&tx, id, now, &mut out)?;
         for table in ["bridges", "hellos", "scopes"] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE bridge_id = ?1"),

@@ -1033,10 +1033,19 @@ async fn a_claim_that_no_longer_reads_back_holds_up_only_its_own_job() {
         serde_json::to_string(&v).unwrap()
     }
     fn its_fields_in_another_order(b: &str) -> String {
+        // The daemon's build may keep a Value's key order (agents enables serde_json's
+        // preserve_order, and any run with agents in the graph unifies it in) or sort it.
+        // A fresh Map filled in reverse differs from the stored bytes either way: with the
+        // order kept it is the reversed order, without it the Map sorts, itself another
+        // order than the struct wrote. The guard proves the drift was built.
         let v: Value = serde_json::from_str(b).unwrap();
-        let sorted = serde_json::to_string(&v).unwrap();
-        assert_ne!(sorted, b, "sorting moves its fields");
-        sorted
+        let mut map = serde_json::Map::new();
+        for (k, value) in v.as_object().unwrap().iter().rev() {
+            map.insert(k.clone(), value.clone());
+        }
+        let reordered = serde_json::to_string(&Value::Object(map)).unwrap();
+        assert_ne!(reordered, b, "another order moves its fields");
+        reordered
     }
     type Drift = fn(&str) -> String;
     let drifts: [(&str, Drift); 3] = [

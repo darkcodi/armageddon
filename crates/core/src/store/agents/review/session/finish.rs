@@ -187,7 +187,7 @@ impl Store {
             Some(job) => proposals::review::publish(&tx, &job, batch, &summary(batch), at, check)?,
             None => None,
         };
-        let (result, ids, executed, terminal, outcome) = match published {
+        let (result, ids, mut executed, terminal, outcome) = match published {
             Some((ids, out)) => (
                 ReviewResult::Published,
                 ids,
@@ -232,7 +232,8 @@ impl Store {
             let n = entries::append_in(&tx, seq, at, &what)?;
             entries.push(Entry { n, at, what });
         }
-        runs::end_in(&tx, seq, outcome, at, None)?;
+        let ended = runs::end_in(&tx, seq, outcome, at, None)?;
+        executed.activity.extend(ended.activity);
         let saved = save(&tx, &terminal, at)?;
         tx.execute(
             "INSERT INTO review_completions(generation,digest,proposals) VALUES(?1,?2,?3)",

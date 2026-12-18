@@ -35,6 +35,7 @@ fn add(s: &mut Store, name: &str, at: &str) -> Rule {
         t(at),
     )
     .unwrap()
+    .0
 }
 
 fn remember(s: &mut Store, text: &str, at: &str) -> Memory {
@@ -158,7 +159,7 @@ fn a_rule_or_memory_is_added_at_its_first_version_and_listed_in_the_order_added(
             removed: false,
         }
     );
-    let off = s
+    let (off, _) = s
         .add_rule(
             &AddRule {
                 name: "Never post in #random".to_owned(),
@@ -221,38 +222,38 @@ fn each_change_is_the_next_version_and_history_lists_them_newest_first() {
     let mut s = store();
     let rule = add(&mut s, "Hide formatting findings", "10:00");
     let id = rule.id.clone();
-    let v2 = s
+    let (v2, _) = s
         .edit_rule(&edit(&id, 1, Some("Hide nits"), None), t("10:01"))
         .unwrap();
     assert_eq!((v2.version, v2.name.as_str()), (2, "Hide nits"));
     assert_eq!(v2.updated_at, Timestamp::from(t("10:01")));
     assert_eq!(v2.origin, rule.origin, "the origin is the first version's");
-    let v3 = s
+    let (v3, _) = s
         .edit_rule(&edit(&id, 2, None, Some(never())), t("10:02"))
         .unwrap();
     assert_eq!(
         (v3.version, &v3.does, v3.name.as_str()),
         (3, &never(), "Hide nits")
     );
-    let v4 = s
+    let (v4, _) = s
         .edit_rule(&edit(&id, 3, Some("Both"), Some(hide())), t("10:03"))
         .unwrap();
     assert_eq!(
         (v4.version, &v4.does, v4.name.as_str()),
         (4, &hide(), "Both")
     );
-    let v5 = s
+    let (v5, _) = s
         .set_rule_enabled(&enable(&id, 4, false), t("10:04"))
         .unwrap();
     assert_eq!((v5.version, v5.enabled), (5, false));
-    let v6 = s
+    let (v6, _) = s
         .set_rule_enabled(&enable(&id, 5, true), t("10:05"))
         .unwrap();
     assert_eq!((v6.version, v6.enabled), (6, true));
-    let v7 = s.remove_rule(&remove(&id, 6), t("10:06")).unwrap();
+    let (v7, _) = s.remove_rule(&remove(&id, 6), t("10:06")).unwrap();
     assert_eq!((v7.version, v7.removed), (7, true));
     assert!(s.rules_book().unwrap().rules.is_empty(), "listed nowhere");
-    let v8 = s.undo_rule(&undo(&id, 7), t("10:07")).unwrap();
+    let (v8, _) = s.undo_rule(&undo(&id, 7), t("10:07")).unwrap();
     assert_eq!((v8.version, v8.removed), (8, false));
     assert_eq!(s.rules_book().unwrap().rules, std::slice::from_ref(&v8));
 
@@ -359,9 +360,9 @@ fn undo_restores_the_version_before_and_undoing_an_undo_restores_what_was_undone
     assert_eq!(message, "There's no earlier version to go back to.");
     s.edit_rule(&edit(&id, 1, Some("Two"), None), t("10:01"))
         .unwrap();
-    let back = s.undo_rule(&undo(&id, 2), t("10:02")).unwrap();
+    let (back, _) = s.undo_rule(&undo(&id, 2), t("10:02")).unwrap();
     assert_eq!((back.version, back.name.as_str()), (3, "One"));
-    let again = s.undo_rule(&undo(&id, 3), t("10:03")).unwrap();
+    let (again, _) = s.undo_rule(&undo(&id, 3), t("10:03")).unwrap();
     assert_eq!((again.version, again.name.as_str()), (4, "Two"));
     assert_eq!(
         history(&s, &id).versions[0].change,
@@ -371,10 +372,10 @@ fn undo_restores_the_version_before_and_undoing_an_undo_restores_what_was_undone
     s.set_rule_enabled(&enable(&id, 4, false), t("10:04"))
         .unwrap();
     s.remove_rule(&remove(&id, 5), t("10:05")).unwrap();
-    let back = s.undo_rule(&undo(&id, 6), t("10:06")).unwrap();
+    let (back, _) = s.undo_rule(&undo(&id, 6), t("10:06")).unwrap();
     assert_eq!((back.removed, back.enabled), (false, false));
     // Undoing that undo removes it again.
-    let gone = s.undo_rule(&undo(&id, 7), t("10:07")).unwrap();
+    let (gone, _) = s.undo_rule(&undo(&id, 7), t("10:07")).unwrap();
     assert!(gone.removed);
     assert!(s.rules_book().unwrap().rules.is_empty());
 
@@ -423,7 +424,8 @@ fn a_write_that_changes_nothing_makes_no_version() {
     let id = rule.id.clone();
     assert_eq!(
         s.set_rule_enabled(&enable(&id, 1, true), t("10:01"))
-            .unwrap(),
+            .unwrap()
+            .0,
         rule
     );
     assert_eq!(
@@ -431,12 +433,14 @@ fn a_write_that_changes_nothing_makes_no_version() {
             &edit(&id, 1, Some("Hide formatting findings"), Some(hide())),
             t("10:01")
         )
-        .unwrap(),
+        .unwrap()
+        .0,
         rule
     );
     assert_eq!(
         s.edit_rule(&edit(&id, 1, None, Some(hide())), t("10:01"))
-            .unwrap(),
+            .unwrap()
+            .0,
         rule
     );
     // The version is checked first.
@@ -674,7 +678,7 @@ fn an_unknown_or_removed_id_is_not_found_save_to_its_undo_and_history() {
     assert_eq!(dump(&s), before);
     assert_eq!(history(&s, &id).versions.len(), 2);
     assert_eq!(memory_history(&s, &m).versions.len(), 2);
-    assert!(!s.undo_rule(&undo(&id, 2), at).unwrap().removed);
+    assert!(!s.undo_rule(&undo(&id, 2), at).unwrap().0.removed);
     assert!(
         !s.undo_memory(&UndoMemory { id: m, version: 2 }, at)
             .unwrap()
@@ -798,7 +802,7 @@ fn room_is_a_hundred_rules_and_a_hundred_memories_not_removed() {
         at,
     )
     .unwrap();
-    let taken = s.add_rule(&one_more, at).unwrap();
+    let (taken, _) = s.add_rule(&one_more, at).unwrap();
     s.add_memory(
         &AddMemory {
             text: "One more".to_owned(),
@@ -855,7 +859,7 @@ fn room_is_a_hundred_rules_and_a_hundred_memories_not_removed() {
     .unwrap();
     // With room again, the undo brings it back.
     s.remove_rule(&remove(&taken.id, 1), at).unwrap();
-    assert!(!s.undo_rule(&undo(&rules[0], 2), at).unwrap().removed);
+    assert!(!s.undo_rule(&undo(&rules[0], 2), at).unwrap().0.removed);
     assert_eq!(s.rules_book().unwrap().rules.len(), MAX_RULES);
 }
 

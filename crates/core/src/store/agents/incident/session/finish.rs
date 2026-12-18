@@ -336,6 +336,7 @@ impl Store {
         let closed = close::complete(&tx, c, true, record, outcome, digest)?;
         result.saved = closed.saved;
         result.entries = closed.entries;
+        let run_activity = closed.activity;
         if let Some(p) = published {
             let seq = known_session(&tx, &c.session)?;
             let mut append = |what| -> Result<(), AgentsError> {
@@ -358,6 +359,7 @@ impl Store {
             }
             result.executed = p.executed;
         }
+        result.executed.activity.extend(run_activity);
         tx.commit()?;
         Ok(result)
     }

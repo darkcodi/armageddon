@@ -6,14 +6,14 @@
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
     V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V40,
-    V41, V42, V43, V44, V45, V46, V47, V48, V49, V50, V51, V52,
+    V41, V42, V43, V44, V45, V46, V47, V48, V49, V50, V51, V52, V53,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
 /// (<https://sqlite.org/lang_altertable.html#otheralter>): `migrate` runs them with
 /// `foreign_keys` off around their transaction, which the pragma can't change inside one, and
 /// commits only once `foreign_key_check` finds nothing.
-pub const REBUILDS: &[i64] = &[10];
+pub const REBUILDS: &[i64] = &[10, 53];
 
 /// Times are integer nanoseconds since 1970, UTC ([`super::time`]).
 const V1: &str = r#"
@@ -3339,4 +3339,49 @@ WHEN NOT EXISTS(SELECT 1 FROM pins WHERE id=NEW.pin_id AND session=NEW.session)
 BEGIN SELECT RAISE(ABORT,'a press is told to its pin''s owner'); END;
 CREATE TRIGGER pin_presses_fixed BEFORE UPDATE ON pin_presses
 BEGIN SELECT RAISE(ABORT,'a press is what it was'); END;
+"#;
+
+/// V53 (M9-rules-reeval): `activity` gains `'rule'` items with their rule and counts (`hidden`,
+/// `held`, `shown`), rebuilt in place with rows and seqs kept (`lapses` references `activity(id)`,
+/// so 53 is in [`REBUILDS`]). `agent_rule_hides` tallies the proposals an open agent run hid as
+/// they arrived, flushed into one `'rule'` item per rule when the run ends.
+const V53: &str = r#"
+CREATE TABLE activity_v53 (
+  seq             INTEGER PRIMARY KEY,
+  id              TEXT NOT NULL UNIQUE,
+  at              INTEGER NOT NULL,
+  type            TEXT NOT NULL CHECK (type IN ('action', 'disposition', 'event', 'source', 'rule')),
+  proposal_id     TEXT REFERENCES proposals (id),
+  workstream_id   TEXT REFERENCES workstreams (id),
+  idempotency_key TEXT REFERENCES approvals (idempotency_key),
+  rule            INTEGER REFERENCES rules (seq),
+  hidden          INTEGER CHECK (hidden IS NULL OR hidden BETWEEN 0 AND 4294967295),
+  held            INTEGER CHECK (held IS NULL OR held BETWEEN 0 AND 4294967295),
+  shown           INTEGER CHECK (shown IS NULL OR shown BETWEEN 0 AND 4294967295),
+  CHECK (type NOT IN ('action', 'disposition') OR proposal_id IS NOT NULL),
+  CHECK ((type = 'action') = (idempotency_key IS NOT NULL)),
+  CHECK ((type = 'rule') = (rule IS NOT NULL)),
+  CHECK ((type = 'rule') = (hidden IS NOT NULL)),
+  CHECK ((type = 'rule') = (held IS NOT NULL)),
+  CHECK ((type = 'rule') = (shown IS NOT NULL)),
+  CHECK (type <> 'rule' OR (proposal_id IS NULL AND workstream_id IS NULL AND hidden + held + shown > 0))
+) STRICT;
+INSERT INTO activity_v53 (seq, id, at, type, proposal_id, workstream_id, idempotency_key)
+  SELECT seq, id, at, type, proposal_id, workstream_id, idempotency_key FROM activity;
+DROP TABLE activity;
+ALTER TABLE activity_v53 RENAME TO activity;
+CREATE INDEX activity_by_proposal ON activity (proposal_id) WHERE proposal_id IS NOT NULL;
+CREATE TRIGGER activity_never_changes
+BEFORE UPDATE OF seq, id, at, type, proposal_id, workstream_id, idempotency_key,
+  rule, hidden, held, shown ON activity
+BEGIN SELECT RAISE(ABORT, 'Activity is appended to, never changed'); END;
+CREATE TRIGGER activity_stays BEFORE DELETE ON activity
+BEGIN SELECT RAISE(ABORT, 'Activity is appended to, never changed'); END;
+
+CREATE TABLE agent_rule_hides (
+  run_seq INTEGER NOT NULL REFERENCES agent_runs (seq),
+  rule    INTEGER NOT NULL REFERENCES rules (seq),
+  hidden  INTEGER NOT NULL CHECK (hidden BETWEEN 1 AND 4294967295),
+  PRIMARY KEY (run_seq, rule)
+) STRICT, WITHOUT ROWID;
 "#;

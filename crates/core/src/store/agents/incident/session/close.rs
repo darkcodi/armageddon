@@ -31,6 +31,7 @@ pub enum IncidentEnd {
 pub struct IncidentClosed {
     pub saved: Option<Saved>,
     pub entries: Vec<Entry>,
+    pub(super) activity: Vec<armageddon_proto::local_api::ActivityId>,
 }
 
 const PENDING: &str = "SELECT session_id,binding,run FROM incident_sessions
@@ -219,6 +220,7 @@ impl Store {
             return Ok(IncidentClosed {
                 saved: None,
                 entries: Vec::new(),
+                activity: Vec::new(),
             });
         }
         let old = sessions::read(&tx, &c.session)?.ok_or_else(corrupt)?.record;
@@ -279,22 +281,28 @@ pub(super) fn complete(
 ) -> Result<IncidentClosed, AgentsError> {
     let at = r.ended_at.ok_or_else(corrupt)?;
     let seq = known_session(tx, &c.session)?;
-    let saved = if started {
+    let (saved, activity) = if started {
         let done = runs::end_in(tx, seq, outcome, at, Some(r))?;
-        Saved {
-            brief: done.session.ok_or_else(corrupt)?,
-            asks: done.asks,
-        }
+        (
+            Saved {
+                brief: done.session.ok_or_else(corrupt)?,
+                asks: done.asks,
+            },
+            done.activity,
+        )
     } else {
         let (mut brief, removed) = sessions::save_in(tx, r, at)?;
         if !removed.is_empty() {
             return Err(corrupt().into());
         }
         brief.fit();
-        Saved {
-            brief,
-            asks: Default::default(),
-        }
+        (
+            Saved {
+                brief,
+                asks: Default::default(),
+            },
+            Vec::new(),
+        )
     };
     let mut entries = Vec::new();
     if let Some(mut row) = ask(tx, c)? {
@@ -323,6 +331,7 @@ pub(super) fn complete(
     Ok(IncidentClosed {
         saved: Some(saved),
         entries,
+        activity,
     })
 }
 

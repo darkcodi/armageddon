@@ -356,6 +356,7 @@ pub(super) fn go(
             rule: rule.title.clone(),
         };
         set_state(tx, id, &hidden, now)?;
+        super::reeval::record_agent_hide(tx, id, rule.seq)?;
         return Ok(());
     }
     if let Some(rule) = &made.held {

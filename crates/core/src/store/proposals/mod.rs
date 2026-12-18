@@ -55,6 +55,7 @@ pub(in crate::store) use push::{checkout_gone, propose_push_in};
 mod read;
 mod recent;
 mod recheck;
+pub(in crate::store) mod reeval;
 mod removed;
 mod results;
 pub(super) mod review;
@@ -65,6 +66,7 @@ pub(super) mod tests;
 mod upgrade;
 mod workstreams;
 
+pub(in crate::store) use activity::flush_run_hides;
 pub use agent::AgentProposed;
 pub(crate) use agent::OPEN;
 pub use ask::{AskContext, MAX_ASK_CONTEXT_BYTES};

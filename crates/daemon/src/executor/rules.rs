@@ -1,7 +1,7 @@
 //! Settings → Rules and memory's writes. Each is one store job through
-//! [`refusable`](Executor::refusable), so what it changes is carried and the cards are read
-//! again in that job: the seam for a rule's change to hide or bring back cards, which core's
-//! M9 items give an [`Executed`] to. Until then each carries an empty one.
+//! [`refusable`](Executor::refusable), so what a rule change hides, holds or restores is carried
+//! and the cards and Activity items are read again in that job. Memories change no cards and
+//! carry an empty [`Executed`].
 
 use armageddon_core::effects::Executed;
 use armageddon_proto::local_api::rules::{
@@ -11,7 +11,7 @@ use armageddon_proto::local_api::rules::{
 
 use super::{Executor, ExecutorError};
 
-/// Core's answer, with nothing yet to carry.
+/// Core's answer, with nothing to carry (memories).
 fn alone<T>(answer: T) -> (T, Executed) {
     (answer, Executed::default())
 }
@@ -19,32 +19,28 @@ fn alone<T>(answer: T) -> (T, Executed) {
 impl Executor {
     /// `rules.add`.
     pub async fn add_rule(&self, p: AddRule) -> Result<Rule, ExecutorError> {
-        self.refusable(move |s, now| s.add_rule(&p, now).map(alone))
-            .await
+        self.refusable(move |s, now| s.add_rule(&p, now)).await
     }
 
     /// `rules.edit`.
     pub async fn edit_rule(&self, p: EditRule) -> Result<Rule, ExecutorError> {
-        self.refusable(move |s, now| s.edit_rule(&p, now).map(alone))
-            .await
+        self.refusable(move |s, now| s.edit_rule(&p, now)).await
     }
 
     /// `rules.set_enabled`.
     pub async fn set_rule_enabled(&self, p: SetRuleEnabled) -> Result<Rule, ExecutorError> {
-        self.refusable(move |s, now| s.set_rule_enabled(&p, now).map(alone))
+        self.refusable(move |s, now| s.set_rule_enabled(&p, now))
             .await
     }
 
     /// `rules.remove`.
     pub async fn remove_rule(&self, p: RemoveRule) -> Result<Rule, ExecutorError> {
-        self.refusable(move |s, now| s.remove_rule(&p, now).map(alone))
-            .await
+        self.refusable(move |s, now| s.remove_rule(&p, now)).await
     }
 
     /// `rules.undo`.
     pub async fn undo_rule(&self, p: UndoRule) -> Result<Rule, ExecutorError> {
-        self.refusable(move |s, now| s.undo_rule(&p, now).map(alone))
-            .await
+        self.refusable(move |s, now| s.undo_rule(&p, now)).await
     }
 
     /// `memories.add`.

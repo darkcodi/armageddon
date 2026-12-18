@@ -212,30 +212,10 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let row = load_or_not_found(&tx, &params.id)?;
-        // A card can already have left the Inbox. Read its own reason even
-        // if the current account or registration now looks identical.
-        if row.orphaned {
-            let why = super::removed::bridge_change(&tx, &row.id)?.unwrap_or(BridgeChange::Removed);
-            return Err(bridge_conflict(&row, why));
-        }
-        if !RESTORABLE.contains(&row.state.name()) {
+        if !row.orphaned && !RESTORABLE.contains(&row.state.name()) {
             return Err(conflict(vec![row.conflict()]));
         }
-        if let Kind::Action { bridge, .. } = &row.what {
-            match tx
-                .prepare_cached("SELECT removing FROM bridges WHERE bridge_id = ?1")?
-                .query_row([bridge.as_str()], |r| r.get(0))
-                .optional()?
-            {
-                None => return Err(bridge_conflict(&row, BridgeChange::Removed)),
-                Some(true) => return Err(bridge_conflict(&row, BridgeChange::Removing)),
-                Some(false) => {}
-            }
-        }
-        let (state, orphaned) = super::stale::back(&tx, &row, now)?;
-        if orphaned {
-            return Err(bridge_conflict(&row, BridgeChange::Removed));
-        }
+        let state = restore_target(&tx, &row, now)?.map_err(|why| bridge_conflict(&row, why))?;
         set_state(&tx, &row.id, &state, now)?;
         let brief = answer(&tx, &row.id)?;
         tx.commit()?;
@@ -306,4 +286,36 @@ impl Store {
         tx.commit()?;
         Ok(brief)
     }
+}
+
+/// What state a restorable card comes back to, shared by `proposals.restore` and rule
+/// re-evaluation when a rule turns off: checks that the card isn't orphaned, its bridge is still
+/// registered and not being removed, and reads `stale::back`.
+pub(super) fn restore_target(
+    conn: &rusqlite::Connection,
+    row: &Row,
+    now: jiff::Timestamp,
+) -> Result<Result<ProposalState, BridgeChange>, super::StoreError> {
+    // A card can already have left the Inbox. Read its own reason even
+    // if the current account or registration now looks identical.
+    if row.orphaned {
+        let why = super::removed::bridge_change(conn, &row.id)?.unwrap_or(BridgeChange::Removed);
+        return Ok(Err(why));
+    }
+    if let Kind::Action { bridge, .. } = &row.what {
+        match conn
+            .prepare_cached("SELECT removing FROM bridges WHERE bridge_id = ?1")?
+            .query_row([bridge.as_str()], |r| r.get(0))
+            .optional()?
+        {
+            None => return Ok(Err(BridgeChange::Removed)),
+            Some(true) => return Ok(Err(BridgeChange::Removing)),
+            Some(false) => {}
+        }
+    }
+    let (state, orphaned) = super::stale::back(conn, row, now)?;
+    if orphaned {
+        return Ok(Err(BridgeChange::Removed));
+    }
+    Ok(Ok(state))
 }

@@ -9,9 +9,12 @@
 //! - **`disposition`**: a reject or a dismissal. Its proposal's brief as it now stands.
 //! - **`source`**: a source fallen behind, its lapse as it now stands: still behind, or ended,
 //!   recovered or unwatched (`store::lapses`). It belongs to no workstream.
+//! - **`rule`**: a rule change's re-evaluation, or one agent run's arrival-hides for a rule,
+//!   carrying its `hidden`, `held` and `shown` counts; its title is read from `rules` as it now
+//!   stands. It belongs to no workstream.
 //!
 //! Nothing writes `event` items yet: an event worth a line comes with triage (M6). `Bridges`
-//! lists `source` items, and `Rules` the rules applied (M9), empty for now.
+//! lists `source` items, and `Rules` lists `rule` items.
 //!
 //! An item of an archived workstream is listed only with `archived`.
 
@@ -27,8 +30,8 @@ use rusqlite::{Connection, params};
 use super::executor::card_of;
 use super::results::answered;
 use super::{CallError, StoreError, brief, checked, invalid, load, workstream_title};
-use crate::store::Store;
 use crate::store::time::from_ns;
+use crate::store::{Store, now_ns};
 
 /// One page of Activity before seq `?1`, newest first: one range of the primary key.
 /// Whether a cursor names an item: any, archived or not, in the filter or not, since an item
@@ -36,7 +39,8 @@ use crate::store::time::from_ns;
 pub(super) const NAMED: &str = "SELECT 1 FROM activity WHERE seq = ?1";
 
 pub(super) const ITEMS: &str =
-    "SELECT v.seq, v.id, v.at, v.type, v.proposal_id, v.workstream_id, v.idempotency_key
+    "SELECT v.seq, v.id, v.at, v.type, v.proposal_id, v.workstream_id, v.idempotency_key,
+            v.rule, v.hidden, v.held, v.shown
      FROM activity v LEFT JOIN workstreams w ON w.id = v.workstream_id
      WHERE v.seq < ?1 AND (?2 OR w.state IS NOT 'archived') AND {filter}
      ORDER BY v.seq DESC LIMIT ?3";
@@ -53,25 +57,84 @@ pub(super) fn filter(filter: ActivityFilter) -> &'static str {
                        AND json_extract(r.author, '$.by') = 'agent')"
         }
         ActivityFilter::Bridges => "v.type = 'source'",
-        // Rules applied arrive with M9, as items of their own type.
         ActivityFilter::Rules => "v.type = 'rule'",
     }
 }
 
 /// One item by its id, as [`ITEMS`] reads it, unless its workstream is archived.
 pub(super) const ITEM: &str =
-    "SELECT v.seq, v.id, v.at, v.type, v.proposal_id, v.workstream_id, v.idempotency_key
+    "SELECT v.seq, v.id, v.at, v.type, v.proposal_id, v.workstream_id, v.idempotency_key,
+            v.rule, v.hidden, v.held, v.shown
      FROM activity v LEFT JOIN workstreams w ON w.id = v.workstream_id
      WHERE v.id = ?1 AND w.state IS NOT 'archived'";
 
 /// Every item of one proposal, by `activity_by_proposal`, unless its workstream is archived.
 pub(super) const OF_PROPOSAL: &str =
-    "SELECT v.seq, v.id, v.at, v.type, v.proposal_id, v.workstream_id, v.idempotency_key
+    "SELECT v.seq, v.id, v.at, v.type, v.proposal_id, v.workstream_id, v.idempotency_key,
+            v.rule, v.hidden, v.held, v.shown
      FROM activity v LEFT JOIN workstreams w ON w.id = v.workstream_id
      WHERE v.proposal_id = ?1 AND w.state IS NOT 'archived'";
 
-/// One row of [`ITEMS`], [`ITEM`] or [`OF_PROPOSAL`] as its item now stands, with its seq: an action's or a
-/// disposition's proposal as it is now, a source's lapse as it is now.
+/// Appends one `Happened::Rule` row for `rule_seq` with its counts (`hidden + held + shown > 0`).
+pub(super) fn add_rule_activity(
+    conn: &Connection,
+    rule_seq: i64,
+    hidden: u32,
+    held: u32,
+    shown: u32,
+    now: jiff::Timestamp,
+) -> Result<ActivityId, StoreError> {
+    let id = crate::ids::activity_id(now)?;
+    conn.prepare_cached(
+        "INSERT INTO activity (id, at, type, rule, hidden, held, shown)
+         VALUES (?1, ?2, 'rule', ?3, ?4, ?5, ?6)",
+    )?
+    .execute(params![
+        id.as_str(),
+        now_ns(now)?,
+        rule_seq,
+        hidden,
+        held,
+        shown
+    ])?;
+    Ok(id)
+}
+
+/// Writes one `Happened::Rule` item per rule for the proposals `run_seq` hid on arrival, and
+/// clears its tallies.
+pub(in crate::store) fn flush_run_hides(
+    conn: &Connection,
+    run_seq: i64,
+    at: jiff::Timestamp,
+) -> Result<Vec<ActivityId>, StoreError> {
+    let rows: Vec<(i64, i64)> = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT rule, hidden FROM agent_rule_hides WHERE run_seq = ?1 ORDER BY rule",
+        )?;
+        stmt.query_map([run_seq], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?
+    };
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    conn.prepare_cached("DELETE FROM agent_rule_hides WHERE run_seq = ?1")?
+        .execute([run_seq])?;
+    let mut ids = Vec::with_capacity(rows.len());
+    for (rule_seq, hidden) in rows {
+        let hidden = u32::try_from(hidden).map_err(|e| StoreError::decode("rule hidden", e))?;
+        ids.push(add_rule_activity(conn, rule_seq, hidden, 0, 0, at)?);
+    }
+    Ok(ids)
+}
+
+fn rule_count(what: &'static str, value: Option<i64>) -> Result<u32, StoreError> {
+    let value = value.ok_or_else(|| StoreError::decode(what, "missing count"))?;
+    u32::try_from(value).map_err(|e| StoreError::decode(what, e))
+}
+
+/// One row of [`ITEMS`], [`ITEM`] or [`OF_PROPOSAL`] as its item now stands, with its seq: an
+/// action's or a disposition's proposal as it is now, a source's lapse as it is now, or a rule's
+/// counts with its title as it now stands.
 fn read_item(
     conn: &Connection,
     row: &rusqlite::Row<'_>,
@@ -88,6 +151,20 @@ fn read_item(
         .transpose()?;
     let item = if kind == "source" {
         crate::store::lapses::item(conn, &id)?
+    } else if kind == "rule" {
+        let rule_seq: i64 = row
+            .get::<_, Option<i64>>(7)?
+            .ok_or_else(|| StoreError::decode("activity", "a rule item with no rule"))?;
+        let hidden = rule_count("rule hidden", row.get(8)?)?;
+        let held = rule_count("rule held", row.get(9)?)?;
+        let shown = rule_count("rule shown", row.get(10)?)?;
+        let rule = crate::store::rules::title_by_seq(conn, rule_seq)?;
+        Happened::Rule {
+            rule,
+            hidden,
+            shown,
+            held,
+        }
     } else {
         let Some(proposal) = proposal else {
             return Err(StoreError::decode("activity", "an item with no proposal"));

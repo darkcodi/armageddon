@@ -473,7 +473,12 @@ impl HostStore for CoreStore {
                     }
                     Ok(
                         s.end_run(&session, outcome(o), at, next.as_ref().map(|n| &n.core))
-                            .inspect(|r| c.session(&r.asks))?,
+                            .inspect(|r| {
+                                c.session(&r.asks);
+                                for id in &r.activity {
+                                    c.activity(id.clone());
+                                }
+                            })?,
                     )
                 })
                 .await?;
@@ -484,7 +489,14 @@ impl HostStore for CoreStore {
     fn interrupt_runs(&self) -> BoxFuture<'_, Result<Interrupted, StoreError>> {
         Box::pin(async move {
             let i = self
-                .write(|s, c| Ok(s.interrupt_runs().inspect(|r| c.session(&r.asks))?))
+                .write(|s, c| {
+                    Ok(s.interrupt_runs().inspect(|r| {
+                        c.session(&r.asks);
+                        for id in &r.activity {
+                            c.activity(id.clone());
+                        }
+                    })?)
+                })
                 .await?;
             Ok(Interrupted {
                 runs: i.runs,

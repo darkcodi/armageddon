@@ -11,9 +11,45 @@ pub(super) fn through_v24(path: &std::path::Path) {
     crate::store::migrate(&mut conn, 24).unwrap();
 }
 
+macro_rules! undo_v53 {
+    () => {
+        "DROP TABLE agent_rule_hides;
+PRAGMA foreign_keys = OFF;
+CREATE TEMP TABLE activity_v4_tmp AS
+  SELECT seq, id, at, type, proposal_id, workstream_id, idempotency_key FROM activity
+  WHERE type <> 'rule';
+DROP TABLE activity;
+CREATE TABLE activity (
+  seq             INTEGER PRIMARY KEY,
+  id              TEXT NOT NULL UNIQUE,
+  at              INTEGER NOT NULL,
+  type            TEXT NOT NULL CHECK (type IN ('action', 'disposition', 'event', 'source')),
+  proposal_id     TEXT REFERENCES proposals (id),
+  workstream_id   TEXT REFERENCES workstreams (id),
+  idempotency_key TEXT REFERENCES approvals (idempotency_key),
+  CHECK (type NOT IN ('action', 'disposition') OR proposal_id IS NOT NULL),
+  CHECK ((type = 'action') = (idempotency_key IS NOT NULL))
+) STRICT;
+INSERT INTO activity (seq, id, at, type, proposal_id, workstream_id, idempotency_key)
+  SELECT seq, id, at, type, proposal_id, workstream_id, idempotency_key FROM activity_v4_tmp;
+DROP TABLE activity_v4_tmp;
+CREATE INDEX activity_by_proposal ON activity (proposal_id) WHERE proposal_id IS NOT NULL;
+CREATE TRIGGER activity_never_changes
+BEFORE UPDATE OF seq, id, at, type, proposal_id, workstream_id, idempotency_key ON activity
+BEGIN SELECT RAISE(ABORT, 'Activity is appended to, never changed'); END;
+CREATE TRIGGER activity_stays BEFORE DELETE ON activity
+BEGIN SELECT RAISE(ABORT, 'Activity is appended to, never changed'); END;
+PRAGMA foreign_keys = ON;
+PRAGMA user_version = 52;"
+    };
+}
+pub(super) const UNDO_V53: &str = undo_v53!();
+
 macro_rules! undo_v52 {
     () => {
-        "CREATE TABLE pin_presses_v48 (
+        concat!(
+            undo_v53!(),
+            "CREATE TABLE pin_presses_v48 (
  seq INTEGER PRIMARY KEY,
  pin_id TEXT NOT NULL REFERENCES pins(id),
  session TEXT NOT NULL REFERENCES agent_sessions(id),
@@ -32,6 +68,7 @@ BEGIN SELECT RAISE(ABORT,'a press is told to its pin''s owner'); END;
 CREATE TRIGGER pin_presses_fixed BEFORE UPDATE ON pin_presses
 BEGIN SELECT RAISE(ABORT,'a press is what it was'); END;
 PRAGMA user_version = 51;"
+        )
     };
 }
 pub(super) const UNDO_V52: &str = undo_v52!();

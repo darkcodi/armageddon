@@ -25,9 +25,10 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::proposals::invalid_all;
+use super::proposals::{invalid_all, reeval};
 use super::time::from_ns;
 use super::{CallError, Store, StoreError, now_ns};
+use crate::effects::Executed;
 
 const RULE: &str = "SELECT seq, id, version, name, does, origin, enabled, removed, applied,
  updated_at FROM rules";
@@ -82,6 +83,20 @@ impl RuleRow {
                 updated_at,
             })
         })())
+    }
+
+    fn hit(&self) -> Result<RuleHit, StoreError> {
+        Ok(RuleHit {
+            seq: self.seq,
+            title: RuleTitle {
+                id: self
+                    .id
+                    .as_str()
+                    .try_into()
+                    .map_err(|e| StoreError::decode("rule id", e))?,
+                name: self.says.name.clone(),
+            },
+        })
     }
 
     fn rule(self) -> Result<Rule, StoreError> {
@@ -166,8 +181,12 @@ impl Store {
     }
 
     /// `rules.add`: a rule in your words, at version 1. `invalid_params` at `name` when
-    /// [`MAX_RULES`] aren't removed.
-    pub fn add_rule(&mut self, add: &AddRule, now: jiff::Timestamp) -> Result<Rule, CallError> {
+    /// [`MAX_RULES`] aren't removed. When added enabled, re-evaluates what's already stored.
+    pub fn add_rule(
+        &mut self,
+        add: &AddRule,
+        now: jiff::Timestamp,
+    ) -> Result<(Rule, Executed), CallError> {
         add.check().map_err(invalid_all)?;
         let at = now_ns(now)?;
         let tx = self
@@ -196,13 +215,23 @@ impl Store {
             json(&Change::Added)?,
             at,
         ])?;
+        let mut out = Executed::default();
+        if add.enabled {
+            let row = rule_now(&tx, id.as_str())?;
+            let hit = row.hit()?;
+            reeval::on(&tx, &hit, &row.says.does, now, &mut out)?;
+        }
         let rule = rule_now(&tx, id.as_str())?;
         tx.commit()?;
-        Ok(rule.rule()?)
+        Ok((rule.rule()?, out))
     }
 
     /// `rules.edit`: new words, a new part, or both, as the next version.
-    pub fn edit_rule(&mut self, edit: &EditRule, now: jiff::Timestamp) -> Result<Rule, CallError> {
+    pub fn edit_rule(
+        &mut self,
+        edit: &EditRule,
+        now: jiff::Timestamp,
+    ) -> Result<(Rule, Executed), CallError> {
         edit.check().map_err(invalid_all)?;
         self.next_rule(edit.id.as_str(), edit.version, now, |says| {
             let mut next = says.clone();
@@ -217,12 +246,12 @@ impl Store {
     }
 
     /// `rules.set_enabled`: the toggle, as the next version. To what it already is, it answers
-    /// the rule as it is.
+    /// the rule as it is. Crossing enabled-ness re-evaluates what's already stored.
     pub fn set_rule_enabled(
         &mut self,
         set: &SetRuleEnabled,
         now: jiff::Timestamp,
-    ) -> Result<Rule, CallError> {
+    ) -> Result<(Rule, Executed), CallError> {
         self.next_rule(set.id.as_str(), set.version, now, |says| {
             let next = RuleSays {
                 enabled: set.enabled,
@@ -238,11 +267,12 @@ impl Store {
     }
 
     /// `rules.remove`: the rule is listed nowhere, and answered with `removed` for its undo.
+    /// Removing an enabled rule brings back what it hid.
     pub fn remove_rule(
         &mut self,
         remove: &RemoveRule,
         now: jiff::Timestamp,
-    ) -> Result<Rule, CallError> {
+    ) -> Result<(Rule, Executed), CallError> {
         self.next_rule(remove.id.as_str(), remove.version, now, |says| {
             let next = RuleSays {
                 removed: true,
@@ -254,8 +284,13 @@ impl Store {
 
     /// `rules.undo`: what the version before `version` said, as the next version. A removed
     /// rule's undo brings it back, when there's room. `invalid_params` at `version` at the
-    /// first version, and at `id` with no room.
-    pub fn undo_rule(&mut self, undo: &UndoRule, now: jiff::Timestamp) -> Result<Rule, CallError> {
+    /// first version, and at `id` with no room. Crossing enabled-ness re-evaluates what's
+    /// already stored.
+    pub fn undo_rule(
+        &mut self,
+        undo: &UndoRule,
+        now: jiff::Timestamp,
+    ) -> Result<(Rule, Executed), CallError> {
         let at = now_ns(now)?;
         let tx = self
             .conn
@@ -288,10 +323,22 @@ impl Store {
                 format!("There's room for {MAX_RULES} rules. Remove one to bring this back."),
             ));
         }
+        let was_live = row.says.enabled && !row.says.removed;
+        let is_live = says.enabled && !says.removed;
         write_rule(&tx, &row, &says, &Change::Undone { to }, at)?;
+        let mut out = Executed::default();
+        if was_live != is_live {
+            let written = rule_now(&tx, undo.id.as_str())?;
+            let hit = written.hit()?;
+            if is_live {
+                reeval::on(&tx, &hit, &written.says.does, now, &mut out)?;
+            } else {
+                reeval::off(&tx, &hit, now, &mut out)?;
+            }
+        }
         let rule = rule_now(&tx, undo.id.as_str())?;
         tx.commit()?;
-        Ok(rule.rule()?)
+        Ok((rule.rule()?, out))
     }
 
     /// `rules.history`: its versions newest first, at most [`MAX_HISTORY`], and how many more.
@@ -463,14 +510,15 @@ impl Store {
     }
 
     /// The next version of a rule that isn't removed, as `next` says, on `version`. What
-    /// changes nothing answers the rule as it is.
+    /// changes nothing answers the rule as it is. Crossing enabled-ness re-evaluates what's
+    /// already stored.
     fn next_rule(
         &mut self,
         id: &str,
         version: u32,
         now: jiff::Timestamp,
         next: impl FnOnce(&RuleSays) -> Result<(RuleSays, Change), CallError>,
-    ) -> Result<Rule, CallError> {
+    ) -> Result<(Rule, Executed), CallError> {
         let at = now_ns(now)?;
         let tx = self
             .conn
@@ -481,12 +529,24 @@ impl Store {
         on_version(row.version, version, "rule")?;
         let (says, change) = next(&row.says)?;
         if says == row.says {
-            return Ok(row.rule()?);
+            return Ok((row.rule()?, Executed::default()));
         }
+        let was_live = row.says.enabled && !row.says.removed;
+        let is_live = says.enabled && !says.removed;
         write_rule(&tx, &row, &says, &change, at)?;
+        let mut out = Executed::default();
+        if was_live != is_live {
+            let written = rule_now(&tx, id)?;
+            let hit = written.hit()?;
+            if is_live {
+                reeval::on(&tx, &hit, &written.says.does, now, &mut out)?;
+            } else {
+                reeval::off(&tx, &hit, now, &mut out)?;
+            }
+        }
         let rule = rule_now(&tx, id)?;
         tx.commit()?;
-        Ok(rule.rule()?)
+        Ok((rule.rule()?, out))
     }
 
     /// The next version of a memory that isn't removed, as [`Store::next_rule`].
@@ -611,6 +671,15 @@ pub(crate) fn applied(conn: &Connection, rule: &RuleHit) -> Result<(), StoreErro
     conn.prepare_cached("UPDATE rules SET applied = min(applied + 1, 4294967295) WHERE seq = ?1")?
         .execute([rule.seq])?;
     Ok(())
+}
+
+/// The rule's id and current title for an Activity item, by its row's `seq`.
+pub(crate) fn title_by_seq(conn: &Connection, seq: i64) -> Result<RuleTitle, StoreError> {
+    let (id, name): (String, String) = conn
+        .prepare_cached("SELECT id, name FROM rules WHERE seq = ?1")?
+        .query_row([seq], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let id = RuleId::try_from(id.as_str()).map_err(|e| StoreError::decode("rule id", e))?;
+    Ok(RuleTitle { id, name })
 }
 
 fn write_rule(

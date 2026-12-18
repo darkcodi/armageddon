@@ -3,7 +3,7 @@
 
 use armageddon_proto::IdempotencyKey;
 use armageddon_proto::local_api::autonomy::Level;
-use armageddon_proto::local_api::proposals::{CheckedBy, RuleTitle};
+use armageddon_proto::local_api::proposals::{CheckedBy, RestoreProposal, RuleTitle};
 use armageddon_proto::local_api::rules::{
     AddRule, FindingCategory, RemoveRule, RuleBook, RulePart, SetRuleEnabled,
 };
@@ -16,7 +16,7 @@ use super::*;
 use crate::effects::{Effect, Executed, PostAnswer};
 
 fn add(store: &mut Store, name: &str, does: Value) -> RuleTitle {
-    let rule = store
+    let (rule, _) = store
         .add_rule(
             &AddRule {
                 name: name.to_owned(),
@@ -185,7 +185,8 @@ fn a_hide_rule_hides_only_its_kind_and_bridge_while_on() {
         [
             ("On Slack".to_owned(), 0),
             ("Approvals".to_owned(), 0),
-            ("On GitLab".to_owned(), 1),
+            // f1 was hidden when the rule turned on, f2 when it arrived.
+            ("On GitLab".to_owned(), 2),
         ]
     );
 }
@@ -456,6 +457,11 @@ fn a_never_rule_stops_even_a_send_you_approved_before_its_first_post() {
         NEVER,
         json!({"does": "never", "bridge": "slack", "target": "slack:channel:C0456"}),
     );
+    // Turning the rule on hid the pending card; Show anyway brings it back, and the rule still
+    // stops the send at dispatch.
+    store
+        .restore(&RestoreProposal { id: id.clone() }, t("11:19"))
+        .unwrap();
     let approved = store
         .approve(&approve_params(&store, &id), t("11:20"))
         .unwrap();
@@ -465,7 +471,7 @@ fn a_never_rule_stops_even_a_send_you_approved_before_its_first_post() {
         approved.effects
     );
     stopped_by(&store, &id, NEVER);
-    assert_eq!(applied(&store), [(NEVER.to_owned(), 1)]);
+    assert_eq!(applied(&store), [(NEVER.to_owned(), 2)]);
 }
 
 #[test]

@@ -10,6 +10,7 @@ use armageddon_agents::git::coder::{
     commit::Commit,
     push::{NotRun, PushOutcome, RefOutcome, Transport, remote_ref},
 };
+use armageddon_agents::git::mirror;
 use armageddon_proto::local_action::{GitPush, Signature as Who};
 use std::{
     ffi::OsString,
@@ -175,13 +176,17 @@ impl Lab {
 
     async fn push_with(&self, payload: &GitPush) -> PushOutcome {
         let t = self.transport(Duration::from_secs(30));
-        self.c.receipt.push(&self.c.f.root, payload, &t).await
+        self.c
+            .receipt
+            .push(&self.c.f.root, &self.c.f.source, payload, &t)
+            .await
     }
 
     async fn read(&self, branch: &str) -> RefOutcome {
         let t = self.transport(Duration::from_secs(30));
         remote_ref(
             &self.c.f.root,
+            &self.c.f.source,
             &self.payload.remote,
             &branch.parse().unwrap(),
             &t,
@@ -232,6 +237,61 @@ impl Lab {
 
     fn checkout(&self) -> PathBuf {
         self.c.f.dir()
+    }
+
+    /// The person's global config: their hooks, `extra`, and the rewriting of the payload's
+    /// URL to the local remote unless `rewrite` is false.
+    fn global(&self, extra: &str, rewrite: bool) {
+        let mut text = format!(
+            "[core]\n\thooksPath = {}\n",
+            self.dir.join("hooks").display()
+        );
+        if rewrite {
+            text.push_str(&format!(
+                "[url \"{}\"]\n\tinsteadOf = {URL}\n",
+                self.remote.display()
+            ));
+        }
+        text.push_str(extra);
+        fs::write(self.dir.join("home/.gitconfig"), text).unwrap();
+    }
+
+    /// The person's connected mirror, whose config the push follows.
+    fn mirror(&self) -> &Path {
+        &self.c.f.src
+    }
+
+    fn mirror_config(&self, text: &str) {
+        let config = self.mirror().join("config");
+        let mut all = fs::read_to_string(&config).unwrap();
+        all.push_str(text);
+        fs::write(config, all).unwrap();
+    }
+
+    /// Another bare remote, its branch at the fix's base.
+    fn bare(&self, name: &str) -> PathBuf {
+        git(&self.dir, &["init", "--bare", "--template=", name], "");
+        let at = self.dir.join(name);
+        let seeded = Command::new(GIT)
+            .current_dir(&self.c.f.src)
+            .env_clear()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["-c", "core.hooksPath=/dev/null", "push", "-q"])
+            .arg(&at)
+            .arg(format!("{}:refs/heads/fix", self.base()))
+            .status()
+            .unwrap();
+        assert!(seeded.success());
+        at
+    }
+
+    fn branch_of(&self, remote: &Path) -> String {
+        git(
+            remote,
+            &["for-each-ref", "--format=%(objectname)", "refs/heads/fix"],
+            "",
+        )
     }
 }
 
@@ -347,13 +407,17 @@ async fn a_hook_past_the_deadline_is_lost_and_its_group_killed_while_the_lock_ho
     lab.pre_receive(&format!("echo $$ > '{}'\nexec sleep 60\n", pid.display()));
     let t = lab.transport(Duration::from_secs(3));
     let started = Instant::now();
-    let (outcome, hung) =
-        tokio::join!(lab.c.receipt.push(&lab.c.f.root, &lab.payload, &t), async {
+    let (outcome, hung) = tokio::join!(
+        lab.c
+            .receipt
+            .push(&lab.c.f.root, &lab.c.f.source, &lab.payload, &t),
+        async {
             let hung = line_of(&pid).await;
             // In flight: the checkout is the push's alone.
             assert!(matches!(lab.c.parked(), Err(Error::Busy)));
             hung
-        });
+        }
+    );
     let PushOutcome::Lost(words) = outcome else {
         panic!("{outcome:?}");
     };
@@ -584,14 +648,12 @@ async fn nothing_the_coder_or_the_parent_env_names_is_read_and_the_persons_setup
     let named = |name: &str| env.lines().any(|l| l.starts_with(&format!("{name}=")));
     assert!(has("GIT_SSH_COMMAND=ssh -o BatchMode=yes"), "{env}");
     assert!(has("GIT_TERMINAL_PROMPT=0"), "{env}");
-    for gone in [
-        "GIT_WORK_TREE",
-        "GIT_CONFIG_GLOBAL",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_INDEX_FILE",
-    ] {
+    for gone in ["GIT_WORK_TREE", "GIT_CONFIG_PARAMETERS", "GIT_INDEX_FILE"] {
         assert!(!named(gone), "{gone}: {env}");
     }
+    // No config file of the parent's or the person's: theirs comes as command scope.
+    assert!(has("GIT_CONFIG_GLOBAL=/dev/null"), "{env}");
+    assert!(has("GIT_CONFIG_NOSYSTEM=1"), "{env}");
     assert!(!has(&format!("GIT_DIR={}", parent.display())), "{env}");
     let decoy = git(&lab.dir.join("decoy.git"), &["for-each-ref"], "");
     assert_eq!(decoy, "");
@@ -622,12 +684,23 @@ async fn git_that_cannot_start_sends_nothing() {
         lab.env.clone(),
         Duration::from_secs(5),
     );
-    let outcome = lab.c.receipt.push(&lab.c.f.root, &lab.payload, &t).await;
+    let outcome = lab
+        .c
+        .receipt
+        .push(&lab.c.f.root, &lab.c.f.source, &lab.payload, &t)
+        .await;
     assert!(
         matches!(&outcome, PushOutcome::NotStarted(w) if w.starts_with("git could not start")),
         "{outcome:?}"
     );
-    let read = remote_ref(&lab.c.f.root, &lab.payload.remote, &lab.payload.branch, &t).await;
+    let read = remote_ref(
+        &lab.c.f.root,
+        &lab.c.f.source,
+        &lab.payload.remote,
+        &lab.payload.branch,
+        &t,
+    )
+    .await;
     assert!(matches!(read, RefOutcome::NoAnswer(_)), "{read:?}");
     assert_eq!(lab.at(), Some(lab.base()));
 }
@@ -658,7 +731,14 @@ async fn the_read_says_where_the_branch_is_or_that_there_is_none() {
         "echo 'ssh: no route to host' >&2; exit 255;:",
     );
     let t = lab.transport(Duration::from_secs(20));
-    let read = remote_ref(&lab.c.f.root, &ssh, &lab.payload.branch, &t).await;
+    let read = remote_ref(
+        &lab.c.f.root,
+        &lab.c.f.source,
+        &ssh,
+        &lab.payload.branch,
+        &t,
+    )
+    .await;
     assert!(
         matches!(&read, RefOutcome::NoAnswer(w)
             if w.starts_with("the remote's branch couldn't be read") && w.contains("no route to host")),
@@ -671,7 +751,14 @@ async fn the_read_says_where_the_branch_is_or_that_there_is_none() {
         format!("echo $$ > '{}'; exec sleep 60;:", pid.display()),
     );
     let t = lab.transport(Duration::from_secs(2));
-    let read = remote_ref(&lab.c.f.root, &ssh, &lab.payload.branch, &t).await;
+    let read = remote_ref(
+        &lab.c.f.root,
+        &lab.c.f.source,
+        &ssh,
+        &lab.payload.branch,
+        &t,
+    )
+    .await;
     assert!(
         matches!(&read, RefOutcome::NoAnswer(w) if w.starts_with("git didn't finish in time")),
         "{read:?}"
@@ -731,4 +818,306 @@ async fn a_push_dropped_before_git_exits_takes_its_group_with_it() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(lab.at(), Some(lab.base()));
+}
+
+#[tokio::test]
+async fn a_work_include_that_matches_the_mirror_carries_the_push_over_its_ssh_command() {
+    let mut lab = Lab::new().await;
+    let other = lab.bare("work.git");
+    let ran = lab.dir.join("marks/ssh");
+    let ssh = lab.dir.join("work-ssh");
+    script(
+        &ssh,
+        &format!(
+            "echo \"$@\" >> '{}'\nexec git receive-pack '{}'\n",
+            ran.display(),
+            other.display()
+        ),
+    );
+    let include = lab.dir.join("home/work.inc");
+    fs::write(
+        &include,
+        format!("[core]\n\tsshCommand = {}\n", ssh.display()),
+    )
+    .unwrap();
+    // As people write it: the folder their work repositories are in.
+    let folder = lab.mirror().parent().unwrap().display();
+    lab.global(
+        &format!(
+            "[includeIf \"gitdir:{folder}/\"]\n\tpath = {}\n",
+            include.display()
+        ),
+        true,
+    );
+    lab.payload.remote = "ssh://git@example.invalid/pay/api.git".parse().unwrap();
+    assert_eq!(
+        lab.push().await,
+        PushOutcome::Pushed {
+            at: lab.commit.sha.clone()
+        }
+    );
+    assert_eq!(lab.branch_of(&other), lab.commit.sha.as_str());
+    assert!(
+        fs::read_to_string(&ran)
+            .unwrap()
+            .contains("git@example.invalid"),
+        "the work command carried it"
+    );
+    // The read after a lease goes the same way.
+    assert_eq!(
+        lab.read("fix").await,
+        RefOutcome::At(lab.commit.sha.clone())
+    );
+    assert_eq!(lab.at(), Some(lab.base()));
+}
+
+#[tokio::test]
+async fn the_mirrors_own_rewriting_sends_the_push_where_it_says() {
+    let lab = Lab::new().await;
+    let other = lab.bare("own.git");
+    lab.global("", false);
+    lab.mirror_config(&format!(
+        "[url \"{}\"]\n\tinsteadOf = {URL}\n",
+        other.display()
+    ));
+    assert_eq!(
+        lab.push().await,
+        PushOutcome::Pushed {
+            at: lab.commit.sha.clone()
+        }
+    );
+    assert_eq!(lab.branch_of(&other), lab.commit.sha.as_str());
+    assert_eq!(lab.at(), Some(lab.base()));
+}
+
+/// What the push and the draft read of the mirror's config.
+const SETUP: &str = r"^(core\.(sshcommand|askpass|gitproxy|hookspath)|ssh\.variant|url\..+\.(insteadof|pushinsteadof)|(http|credential|protocol)\..+)$";
+const IDENTITY: &str = r"^(user|author|committer)\.(name|email)$|^remote\..+\.(url|pushurl)$";
+/// What git's output is cut to.
+const KEPT: usize = 64 << 10;
+
+impl Lab {
+    /// git's list of the mirror's config for `keys`, as the push reads it.
+    fn listed(&self, keys: &str) -> Vec<u8> {
+        let mut named = OsString::from("--git-dir=");
+        named.push(self.mirror());
+        let out = Command::new(GIT)
+            .env_clear()
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
+            .arg(named)
+            .args(["config", "-z", "--show-scope", "--get-regexp", keys])
+            .output()
+            .unwrap();
+        out.stdout
+    }
+
+    /// Global entries for `keys` after what git lists before them, so that the list's first
+    /// [`KEPT`] bytes end exactly where an entry does, and more follow: a cut list that reads
+    /// as whole. `entry(n, pad)` is an entry's config text and the bytes git lists for it.
+    fn aligned(&self, keys: &str, entry: impl Fn(usize, usize) -> (String, String)) -> String {
+        let listed = self.listed(keys);
+        // The system and global entries git lists before ours; the mirror's own come after.
+        let mut before = 0;
+        for part in listed
+            .split_inclusive(|b| *b == 0)
+            .collect::<Vec<_>>()
+            .chunks(2)
+        {
+            if part[0] != b"local\0" {
+                before += part.iter().map(|p| p.len()).sum::<usize>();
+            }
+        }
+        let (unit, mut n) = (entry(0, 63).1.len(), 0);
+        let mut left = KEPT - before;
+        let mut text = String::new();
+        let least = entry(0, 0).1.len();
+        while left >= unit + least {
+            text.push_str(&entry(n, 63).0);
+            (left, n) = (left - unit, n + 1);
+        }
+        let (last, bytes) = entry(n, left - least);
+        assert_eq!(bytes.len(), left);
+        text.push_str(&last);
+        for m in 1..=50 {
+            text.push_str(&entry(n + m, 0).0);
+        }
+        text
+    }
+}
+
+#[tokio::test]
+async fn a_mirror_config_cut_where_an_entry_ends_is_refused_whole() {
+    let lab = Lab::new().await;
+    lab.global("", true);
+    let url = lab.aligned(SETUP, |n, pad| {
+        let base = format!("https://a.example/{n:05}/{}", "x".repeat(pad));
+        (
+            format!("[url \"{base}\"]\n\tinsteadOf = https://b.example/\n"),
+            format!("global\0url.{base}.insteadof\nhttps://b.example/\0"),
+        )
+    });
+    let remotes = lab.aligned(IDENTITY, |n, pad| {
+        let name = format!("r{n:05}{}", "x".repeat(pad));
+        (
+            format!("[remote \"{name}\"]\n\turl = https://h.example/x.git\n"),
+            format!("global\0remote.{name}.url\nhttps://h.example/x.git\0"),
+        )
+    });
+    lab.global(&format!("{url}{remotes}"), true);
+    // Both lists go past what is kept, which ends where an entry does.
+    for keys in [SETUP, IDENTITY] {
+        let listed = lab.listed(keys);
+        assert!(
+            listed.len() > KEPT && listed[KEPT - 1] == 0,
+            "{}",
+            listed.len()
+        );
+    }
+    let words = "Your connected repository's git config couldn't be read.";
+    assert_eq!(lab.push().await, PushOutcome::NotStarted(words.into()));
+    assert!(!lab.ran());
+    assert_eq!(lab.at(), Some(lab.base()));
+    assert_eq!(lab.read("fix").await, RefOutcome::NoAnswer(words.into()));
+    // The draft's read of the mirror is refused the same way.
+    let t = lab.transport(Duration::from_secs(30));
+    let source = "fix".parse().unwrap();
+    assert_eq!(
+        mirror::read(&t, Path::new(GIT), lab.mirror(), &source).await,
+        Err("Your connected repository couldn't be read.".into())
+    );
+}
+
+#[tokio::test]
+async fn the_mirrors_values_never_reach_words_or_debug() {
+    let lab = Lab::new().await;
+    lab.global("[http]\n\textraHeader = X-C: canary-header\n", false);
+    // A rewriting with a password, to a port nothing answers.
+    lab.mirror_config(&format!(
+        "[url \"https://dana:canary-pw@127.0.0.1:9/pay/api.git\"]\n\tinsteadOf = {URL}\n\
+         [credential \"https://canary-user@127.0.0.1\"]\n\thelper = canary-helper\n\
+         [core]\n\tsshCommand = canary-ssh\n"
+    ));
+    let t = lab.transport(Duration::from_secs(30));
+    let setup = mirror::setup(&t, lab.mirror()).await.unwrap();
+    let printed = format!("{setup:?} {setup:#?}");
+    assert!(
+        printed.contains("credential") && printed.contains("url"),
+        "{printed}"
+    );
+    let lost = lab.push().await;
+    let PushOutcome::Lost(words) = &lost else {
+        panic!("{lost:?}");
+    };
+    assert!(words.contains("127.0.0.1"), "{words}");
+    let read = lab.read("fix").await;
+    let RefOutcome::NoAnswer(said) = &read else {
+        panic!("{read:?}");
+    };
+    for text in [&printed, words, said] {
+        assert!(!text.contains("canary"), "{text}");
+    }
+    assert_eq!(lab.at(), Some(lab.base()));
+}
+
+#[tokio::test]
+async fn generic_and_url_scoped_headers_are_each_sent_once_in_gits_order() {
+    use std::io::{BufRead, BufReader, Write};
+    let lab = Lab::new().await;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut seen = Vec::new();
+        for line in BufReader::new(stream.try_clone().unwrap()).lines() {
+            let line = line.unwrap();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(v) = line.strip_prefix("X-A: ") {
+                seen.push(v.to_owned());
+            }
+        }
+        let _ = stream
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        tx.send(seen).unwrap();
+    });
+    let http = format!("http://127.0.0.1:{port}/pay/api.git");
+    lab.global("[http]\n\textraHeader = X-A: g1\n", false);
+    lab.mirror_config(&format!(
+        "[url \"{http}\"]\n\tinsteadOf = {URL}\n\
+         [http \"http://127.0.0.1:{port}/\"]\n\textraHeader = X-A: u1\n"
+    ));
+    let outcome = lab.push().await;
+    assert!(matches!(outcome, PushOutcome::Lost(_)), "{outcome:?}");
+    let seen = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(seen, ["g1", "u1"]);
+}
+
+#[tokio::test]
+async fn another_repository_in_the_mirrors_place_sends_nothing() {
+    let lab = Lab::new().await;
+    let aside = lab.dir.join("mirror-aside");
+    fs::rename(lab.mirror(), &aside).unwrap();
+    let mirror = lab.mirror().to_str().unwrap();
+    git(
+        lab.mirror().parent().unwrap(),
+        &["init", "--bare", "--template=", "-q", mirror],
+        "",
+    );
+    let words = "Your connected repository isn't the one this fix was made from.";
+    assert_eq!(lab.push().await, PushOutcome::NotStarted(words.into()));
+    assert!(!lab.ran());
+    assert_eq!(lab.at(), Some(lab.base()));
+    assert_eq!(lab.read("fix").await, RefOutcome::NoAnswer(words.into()));
+}
+
+#[tokio::test]
+async fn a_cut_list_of_the_remotes_refs_is_no_answer() {
+    let lab = Lab::new().await;
+    // Branches whose names end like the fix's, all listed before it, past what is kept.
+    let mut refs = String::new();
+    for n in 0..1100 {
+        refs.push_str(&format!(
+            "create refs/heads/a{n:05}/refs/heads/fix {}\n",
+            lab.base()
+        ));
+    }
+    git(&lab.remote, &["update-ref", "--stdin"], &refs);
+    let read = lab.read("fix").await;
+    assert!(
+        matches!(&read, RefOutcome::NoAnswer(w) if w.starts_with("the remote's branch couldn't be read")),
+        "{read:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_config_read_that_never_ends_is_cut_at_its_own_bound() {
+    let lab = Lab::new().await;
+    // Reading an include that is a pipe waits for a writer that never comes.
+    let pipe = lab.dir.join("home/pipe.inc");
+    let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
+    assert!(made.success());
+    lab.global(&format!("[include]\n\tpath = {}\n", pipe.display()), true);
+    // However long the person may take over a push, a config read takes ten seconds at most.
+    let t = lab.transport(Duration::from_secs(600));
+    let started = Instant::now();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(60),
+        lab.c
+            .receipt
+            .push(&lab.c.f.root, &lab.c.f.source, &lab.payload, &t),
+    )
+    .await
+    .expect("the read is bounded");
+    assert_eq!(
+        outcome,
+        PushOutcome::NotStarted("Your connected repository's git config couldn't be read.".into())
+    );
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_secs(10) && took < Duration::from_secs(25),
+        "{took:?}"
+    );
+    assert!(!lab.ran());
 }

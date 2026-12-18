@@ -42,12 +42,15 @@ use tokio::{
 };
 
 use super::{
-    ADMIN, Error, Parked, Receipt, Result, path,
+    ADMIN, Error, Parked, Receipt, Result, Source, path,
     review::{Seal, TIME, mkdir, private},
 };
 use crate::{
     claude::group::{self, KillOnDrop},
-    git::review::checkout::Git,
+    git::{
+        mirror::{self, Setup},
+        review::checkout::Git,
+    },
 };
 
 /// The `GIT_*` variables of the daemon's environment that git keeps (SPEC §15.2).
@@ -73,6 +76,7 @@ const BUSY: (usize, Duration) = (20, Duration::from_millis(10));
 const BODY: u64 = 32 << 10;
 const UNSAID: &str = "git's answer didn't say whether the branch moved";
 const UNREAD: &str = "the remote's branch couldn't be read";
+const MOVED: &str = "Your connected repository isn't the one this fix was made from.";
 
 /// How git reaches a remote: the program, the daemon's own environment and how long one git
 /// may run, long enough for the person to answer an askpass dialog.
@@ -93,6 +97,14 @@ impl Transport {
     ) -> Self {
         let env = env.into_iter().filter(|(name, _)| kept(name)).collect();
         Self { git, env, deadline }
+    }
+
+    /// The same, for a git that only reads config: it may take `deadline` at most.
+    pub(in crate::git) fn within(&self, deadline: Duration) -> Self {
+        Self {
+            deadline: self.deadline.min(deadline),
+            ..self.clone()
+        }
     }
 }
 
@@ -152,8 +164,15 @@ pub enum RefOutcome {
 
 impl Receipt {
     /// Runs an approved `git.push` from this checkout. The checkout's lock is taken before the
-    /// commit store is read and held until git has exited.
-    pub async fn push(&self, root: &Path, payload: &GitPush, transport: &Transport) -> PushOutcome {
+    /// commit store is read and held until git has exited. `source` is the person's connected
+    /// mirror: its transport config is the push's (see [`mirror::setup`]).
+    pub async fn push(
+        &self,
+        root: &Path,
+        source: &Source,
+        payload: &GitPush,
+        transport: &Transport,
+    ) -> PushOutcome {
         if !transport.git.is_absolute() {
             return PushOutcome::NotStarted(words("git isn't named by its full path"));
         }
@@ -164,7 +183,10 @@ impl Receipt {
                 Ok(Err(not)) => return PushOutcome::NotRun(not),
                 Err(_) => return PushOutcome::NotRun(NotRun::Checkout),
             };
-        let outcome = publish(&dir, payload, transport).await;
+        let outcome = match setup(root, source, transport).await {
+            Ok(setup) => publish(&dir, payload, transport, &setup).await,
+            Err(words) => PushOutcome::NotStarted(words),
+        };
         // Ours alone, under the same lock. A leftover is removed by the next push.
         let (receipt, root) = (self.clone(), root.to_owned());
         let _ = tokio::task::spawn_blocking(move || {
@@ -264,7 +286,20 @@ fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .write_all(bytes)
 }
 
-async fn publish(dir: &Path, p: &GitPush, t: &Transport) -> PushOutcome {
+/// The mirror's transport config, once the mirror is still the repository the fix's job was
+/// connected to (`source`, as its record keeps it).
+async fn setup(root: &Path, source: &Source, t: &Transport) -> std::result::Result<Setup, String> {
+    let (s, at) = (source.clone(), root.to_owned());
+    let same = tokio::task::spawn_blocking(move || s.check(&at).is_ok())
+        .await
+        .unwrap_or(false);
+    if !same {
+        return Err(MOVED.into());
+    }
+    mirror::setup(t, Path::new(source.directory.as_str())).await
+}
+
+async fn publish(dir: &Path, p: &GitPush, t: &Transport, setup: &Setup) -> PushOutcome {
     match is_payloads(&t.git, dir, p).await {
         Ok(()) => {}
         Err(Check::Commit) => return PushOutcome::NotRun(NotRun::Commit),
@@ -282,11 +317,12 @@ async fn publish(dir: &Path, p: &GitPush, t: &Transport) -> PushOutcome {
         p.remote.as_str(),
         &refspec,
     ];
-    let (code, stdout, stderr) = match run(t, &push, &args).await {
+    let (code, stdout, stderr) = match run(t, &push, &args, Some(setup)).await {
         Ran::Exited {
             code,
             stdout,
             stderr,
+            ..
         } => (code, stdout, stderr),
         Ran::Cut(why, stderr) => return PushOutcome::Lost(lost(why, &stderr)),
         Ran::NotStarted(w) => return PushOutcome::NotStarted(w),
@@ -294,7 +330,7 @@ async fn publish(dir: &Path, p: &GitPush, t: &Transport) -> PushOutcome {
     match answer(code == Some(0), &stdout, &branch, &p.new) {
         Answer::Pushed => PushOutcome::Pushed { at: p.new.clone() },
         // The lease failed: where the branch is says which.
-        Answer::Stale => match read(t, &push, &p.remote, &p.branch).await {
+        Answer::Stale => match read(t, &push, &p.remote, &p.branch, setup).await {
             RefOutcome::At(found) if found == p.new => PushOutcome::Pushed { at: found },
             RefOutcome::At(found) => PushOutcome::StaleLease { found: Some(found) },
             RefOutcome::Absent => PushOutcome::StaleLease { found: None },
@@ -492,8 +528,10 @@ fn signed(line: &str, key: &str, who: &Signature) -> bool {
 
 /// Reads where `branch` is on `remote` (SPEC §15.2), with the environment of a push, from a
 /// git dir of ours beside the checkouts, never from a tree.
+/// `source` is the connected mirror whose transport config the push had.
 pub async fn remote_ref(
     root: &Path,
+    source: &Source,
     remote: &RemoteUrl,
     branch: &BranchName,
     transport: &Transport,
@@ -502,9 +540,13 @@ pub async fn remote_ref(
         return RefOutcome::NoAnswer(words("git isn't named by its full path"));
     }
     let at = root.to_owned();
-    match tokio::task::spawn_blocking(move || reader(&at)).await {
-        Ok(Ok(dir)) => read(transport, &dir, remote, branch).await,
-        _ => RefOutcome::NoAnswer(words("the folder to read from is unavailable")),
+    let dir = match tokio::task::spawn_blocking(move || reader(&at)).await {
+        Ok(Ok(dir)) => dir,
+        _ => return RefOutcome::NoAnswer(words("the folder to read from is unavailable")),
+    };
+    match setup(root, source, transport).await {
+        Ok(setup) => read(transport, &dir, remote, branch, &setup).await,
+        Err(w) => RefOutcome::NoAnswer(words(&w)),
     }
 }
 
@@ -532,10 +574,18 @@ async fn read(
     git_dir: &Path,
     remote: &RemoteUrl,
     branch: &BranchName,
+    setup: &Setup,
 ) -> RefOutcome {
     let name = format!("refs/heads/{}", branch.as_str());
     let args = ["ls-remote", "--exit-code", remote.as_str(), &name];
-    match run(t, git_dir, &args).await {
+    match run(t, git_dir, &args, Some(setup)).await {
+        // Part of the list is no answer: the branch's line may be in the part dropped.
+        Ran::Exited {
+            code: Some(0),
+            cut: true,
+            stderr,
+            ..
+        } => RefOutcome::NoAnswer(lost(UNREAD, &stderr)),
         Ran::Exited {
             code: Some(0),
             stdout,
@@ -571,14 +621,23 @@ pub(in crate::git) enum Ran {
         code: Option<i32>,
         stdout: Vec<u8>,
         stderr: Vec<u8>,
+        /// stdout went past [`KEEP`]: what is kept isn't all of it.
+        cut: bool,
     },
     /// Killed at the deadline, or its exit unreadable.
     Cut(&'static str, Vec<u8>),
     NotStarted(String),
 }
 
-/// One git that reaches a remote, against `git_dir` alone, in a group of its own.
-pub(in crate::git) async fn run(t: &Transport, git_dir: &Path, args: &[&str]) -> Ran {
+/// One git that reaches a remote, against `git_dir` alone, in a group of its own. With a
+/// `setup`, git reads no config file but `git_dir`'s own: the mirror's config is its command
+/// scope.
+pub(in crate::git) async fn run(
+    t: &Transport,
+    git_dir: &Path,
+    args: &[&str],
+    setup: Option<&Setup>,
+) -> Ran {
     let mut named = OsString::from("--git-dir=");
     named.push(git_dir);
     let mut command = Command::new(&t.git);
@@ -586,6 +645,7 @@ pub(in crate::git) async fn run(t: &Transport, git_dir: &Path, args: &[&str]) ->
         .current_dir(git_dir)
         .env_clear()
         .envs(t.env.iter().map(|(k, v)| (k, v)))
+        .envs(setup.map(Setup::env).unwrap_or_default())
         .env("GIT_TERMINAL_PROMPT", "0")
         .arg(named)
         .args(args)
@@ -612,10 +672,12 @@ pub(in crate::git) async fn run(t: &Transport, git_dir: &Path, args: &[&str]) ->
             stdout.settle(until).await;
             stderr.settle(until).await;
             gone(pgid, until).await;
+            let (stdout, cut) = stdout.take_all();
             Ran::Exited {
                 code: status.code(),
-                stdout: stdout.take(),
+                stdout,
                 stderr: stderr.take(),
+                cut,
             }
         }
         cut => {
@@ -644,21 +706,22 @@ async fn gone(pgid: Option<u32>, until: Instant) {
 /// One of git's outputs, read to its end by a task of its own, which outlives the run when a
 /// process left behind holds the pipe.
 struct Output {
-    kept: Arc<Mutex<Vec<u8>>>,
+    kept: Arc<Mutex<(Vec<u8>, bool)>>,
     task: Option<JoinHandle<()>>,
 }
 
 impl Output {
     fn read(pipe: Option<impl AsyncRead + Unpin + Send + 'static>) -> Self {
-        let kept = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::new(Mutex::new((Vec::new(), false)));
         let task = pipe.map(|mut pipe| {
             let kept = kept.clone();
             tokio::spawn(async move {
                 let mut buf = [0; 8192];
                 while let Ok(n @ 1..) = pipe.read(&mut buf).await {
                     let mut k = kept.lock().unwrap_or_else(PoisonError::into_inner);
-                    let room = KEEP.saturating_sub(k.len());
-                    k.extend_from_slice(buf.get(..n.min(room)).unwrap_or_default());
+                    let room = KEEP.saturating_sub(k.0.len());
+                    k.0.extend_from_slice(buf.get(..n.min(room)).unwrap_or_default());
+                    k.1 |= n > room;
                 }
             })
         });
@@ -672,6 +735,11 @@ impl Output {
     }
 
     fn take(&self) -> Vec<u8> {
+        self.take_all().0
+    }
+
+    /// What was kept, and whether any was dropped.
+    fn take_all(&self) -> (Vec<u8>, bool) {
         std::mem::take(&mut *self.kept.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }

@@ -1,8 +1,12 @@
-//! What a push draft reads from the person's connected bare mirror (SPEC §15.1): their git
-//! identity and the mirror's remotes as their own config gives them, includes and
-//! conditional includes applied, and where the project's default branch and the MR's
-//! branch are. Nothing is written, and the Coder never sees the mirror.
-use std::{path::Path, process::Stdio};
+//! What a push reads from the person's connected bare mirror (SPEC §15.1), as their own
+//! config gives it, includes and conditional includes applied: for its draft, their git
+//! identity, the mirror's remotes, and where the project's default branch and the MR's branch
+//! are; for the push itself, the transport config a push from the mirror would have. Nothing
+//! is written, and the Coder never sees the mirror.
+use std::{
+    collections::BTreeSet, ffi::OsString, os::unix::ffi::OsStringExt, path::Path, process::Stdio,
+    time::Duration,
+};
 
 use armageddon_proto::BranchName;
 use tokio::process::Command;
@@ -12,7 +16,13 @@ use super::review::TIME;
 
 /// The identity, for each role, and every remote's URLs.
 const KEYS: &str = r"^(user|author|committer)\.(name|email)$|^remote\..+\.(url|pushurl)$";
+/// How a push reaches the remote and signs in: the families of [`family`], and the hooks.
+const SETUP: &str = r"^(core\.(sshcommand|askpass|gitproxy|hookspath)|ssh\.variant|url\..+\.(insteadof|pushinsteadof)|(http|credential|protocol)\..+)$";
 const UNREAD: &str = "Your connected repository couldn't be read.";
+/// The longest a config read may take, whatever the push's own deadline: it holds the
+/// checkout's lock, and reading config waits for no one.
+const READ: Duration = Duration::from_secs(10);
+const UNSET: &str = "Your connected repository's git config couldn't be read.";
 
 /// The mirror as a push draft sees it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -37,16 +47,19 @@ pub async fn read(
     if !mirror.is_absolute() {
         return Err(UNREAD.into());
     }
-    let config = match run(transport, mirror, &["config", "-z", "--get-regexp", KEYS]).await {
-        Ran::Exited {
-            code: Some(0),
-            stdout,
-            ..
-        } => entries(&stdout).ok_or_else(|| UNREAD.to_owned())?,
-        // No key matches.
-        Ran::Exited { code: Some(1), .. } => Vec::new(),
-        _ => return Err(UNREAD.into()),
-    };
+    let config = config(transport, mirror, KEYS)
+        .await
+        .ok()
+        .and_then(|all| {
+            all.into_iter()
+                .map(|e| {
+                    let key = String::from_utf8(e.key).ok()?;
+                    let value = e.value.map(String::from_utf8).transpose().ok()?;
+                    Some((key, value))
+                })
+                .collect::<Option<Vec<_>>>()
+        })
+        .ok_or(UNREAD)?;
     let head = plain(git, mirror, &["symbolic-ref", "-q", "HEAD"])
         .await?
         .filter(|h| h.starts_with("refs/heads/"));
@@ -59,18 +72,144 @@ pub async fn read(
     })
 }
 
-/// `git config -z` entries: `key\nvalue\0`, or `key\0` for a key with no value.
-fn entries(out: &[u8]) -> Option<Vec<(String, Option<String>)>> {
-    let text = std::str::from_utf8(out).ok()?;
-    let body = text.strip_suffix('\0')?;
-    Some(
-        body.split('\0')
-            .map(|entry| match entry.split_once('\n') {
-                Some((key, value)) => (key.to_owned(), Some(value.to_owned())),
-                None => (entry.to_owned(), None),
-            })
-            .collect(),
-    )
+/// How a push from the mirror would reach its remote, for a push from a git dir of ours that
+/// reads no config file of the person's: their system, global and mirror config of the
+/// transport families, in git's order, as its command scope. Values live here alone, for one
+/// push: they are the person's keys and tokens.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Setup {
+    entries: Vec<(OsString, OsString)>,
+    families: BTreeSet<&'static str>,
+}
+
+/// The count and the families only. A key alone may hold a secret, such as a URL's password.
+impl std::fmt::Debug for Setup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Setup")
+            .field("entries", &self.entries.len())
+            .field("families", &self.families)
+            .finish()
+    }
+}
+
+impl Setup {
+    fn of(all: Vec<Entry>) -> Self {
+        let mut setup = Self::default();
+        for e in all {
+            let Some(name) = family(&e.scope, &e.key) else {
+                continue;
+            };
+            setup.families.insert(name);
+            // `-c key` alone means true; the environment has no such form.
+            let value = e.value.unwrap_or_else(|| b"true".to_vec());
+            setup
+                .entries
+                .push((OsString::from_vec(e.key), OsString::from_vec(value)));
+        }
+        setup
+    }
+
+    /// git's environment for it: no config file but the git dir's own, then the entries.
+    pub(in crate::git) fn env(&self) -> Vec<(OsString, OsString)> {
+        let mut env: Vec<(OsString, OsString)> = vec![
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+            ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+            (
+                "GIT_CONFIG_COUNT".into(),
+                self.entries.len().to_string().into(),
+            ),
+        ];
+        for (n, (key, value)) in self.entries.iter().enumerate() {
+            env.push((format!("GIT_CONFIG_KEY_{n}").into(), key.clone()));
+            env.push((format!("GIT_CONFIG_VALUE_{n}").into(), value.clone()));
+        }
+        env
+    }
+}
+
+/// The family of a key a push may use, as git spells keys (section and name lower case).
+/// Hooks only from the person's system or global config, never the mirror's own.
+fn family(scope: &[u8], key: &[u8]) -> Option<&'static str> {
+    let within = |prefix: &[u8], suffix: &[u8]| {
+        key.len() > prefix.len() + suffix.len() && key.starts_with(prefix) && key.ends_with(suffix)
+    };
+    match key {
+        b"core.sshcommand" | b"core.askpass" | b"core.gitproxy" => Some("core"),
+        b"core.hookspath" => matches!(scope, b"system" | b"global").then_some("hooks"),
+        b"ssh.variant" => Some("ssh"),
+        _ if within(b"url.", b".insteadof") || within(b"url.", b".pushinsteadof") => Some("url"),
+        _ if within(b"http.", b"") => Some("http"),
+        _ if within(b"credential.", b"") => Some("credential"),
+        _ if within(b"protocol.", b"") => Some("protocol"),
+        _ => None,
+    }
+}
+
+/// The mirror's transport config, read whole or not at all.
+pub async fn setup(transport: &Transport, mirror: &Path) -> Result<Setup, String> {
+    if !mirror.is_absolute() {
+        return Err(UNSET.into());
+    }
+    config(transport, mirror, SETUP)
+        .await
+        .map(Setup::of)
+        .map_err(|why| why.unwrap_or_else(|| UNSET.to_owned()))
+}
+
+/// One config entry as git lists it.
+struct Entry {
+    scope: Vec<u8>,
+    key: Vec<u8>,
+    value: Option<Vec<u8>>,
+}
+
+/// The mirror's matching config with the person's own environment, bounded by [`READ`] and by
+/// what [`run`] keeps. An error when git fails, or its list was cut: the last entries are the
+/// mirror's own, the ones that win. With words when git couldn't start.
+async fn config(
+    transport: &Transport,
+    mirror: &Path,
+    keys: &str,
+) -> Result<Vec<Entry>, Option<String>> {
+    let args = ["config", "-z", "--show-scope", "--get-regexp", keys];
+    match run(&transport.within(READ), mirror, &args, None).await {
+        Ran::Exited {
+            code: Some(0),
+            stdout,
+            cut: false,
+            ..
+        } => entries(&stdout).ok_or(None),
+        // No key matches.
+        Ran::Exited {
+            code: Some(1),
+            stdout,
+            ..
+        } if stdout.is_empty() => Ok(Vec::new()),
+        Ran::NotStarted(words) => Err(Some(words)),
+        _ => Err(None),
+    }
+}
+
+/// `git config -z --show-scope` entries: `scope\0key\nvalue\0`, or `scope\0key\0` for a key
+/// with no value.
+fn entries(out: &[u8]) -> Option<Vec<Entry>> {
+    let body = out.strip_suffix(b"\0")?;
+    let mut parts = body.split(|b| *b == 0);
+    let mut all = Vec::new();
+    while let Some(scope) = parts.next() {
+        let mut entry = parts.next()?.splitn(2, |b| *b == b'\n');
+        let key = entry.next()?.to_vec();
+        let value = entry.next().map(<[u8]>::to_vec);
+        if scope.is_empty() || key.is_empty() {
+            return None;
+        }
+        all.push(Entry {
+            scope: scope.to_vec(),
+            key,
+            value,
+        });
+    }
+    Some(all)
 }
 
 /// One ref read with the cleared environment every other git of ours gets. Some(line) on
@@ -125,21 +264,128 @@ async fn plain(git: &Path, mirror: &Path, args: &[&str]) -> Result<Option<String
 mod tests {
     use super::*;
 
+    fn entry(scope: &str, key: &str, value: Option<&str>) -> Entry {
+        Entry {
+            scope: scope.into(),
+            key: key.into(),
+            value: value.map(Into::into),
+        }
+    }
+
     #[test]
-    fn config_entries_keep_their_order_and_bare_keys() {
-        let out = b"user.name\nDana Ward\0user.email\ndana@example.com\0user.name\0remote.origin.url\ngit@host:pay/api.git\0";
+    fn config_entries_keep_their_order_scope_and_bare_keys() {
+        let out = b"global\0user.name\nDana Ward\0local\0http.sslverify\0local\0remote.origin.url\ngit@host:pay/api.git\0";
+        let all = entries(out).unwrap();
+        let listed = all
+            .iter()
+            .map(|e| (e.scope.as_slice(), e.key.as_slice(), e.value.as_deref()))
+            .collect::<Vec<_>>();
         assert_eq!(
-            entries(out).unwrap(),
+            listed,
             [
-                ("user.name".into(), Some("Dana Ward".into())),
-                ("user.email".into(), Some("dana@example.com".into())),
-                ("user.name".into(), None),
+                (&b"global"[..], &b"user.name"[..], Some(&b"Dana Ward"[..])),
+                (b"local", b"http.sslverify", None),
                 (
-                    "remote.origin.url".into(),
-                    Some("git@host:pay/api.git".into())
+                    b"local",
+                    b"remote.origin.url",
+                    Some(b"git@host:pay/api.git")
                 ),
             ]
         );
-        assert_eq!(entries(b"user.name\nx"), None);
+        assert!(entries(b"global\0user.name\nx").is_none());
+        assert!(entries(b"global\0").is_none());
+        assert!(entries(b"\0user.name\0").is_none());
+        assert_eq!(entries(b"").map(|e| e.len()), None);
+    }
+
+    #[test]
+    fn a_setup_keeps_the_transport_families_in_order_and_reads_no_file() {
+        let url = "http.https://gitlab.work/.extraheader";
+        let setup = Setup::of(vec![
+            entry("system", "http.sslcainfo", Some("/etc/ca.pem")),
+            entry("global", "http.extraheader", Some("X-A: g1")),
+            entry("global", "core.hookspath", Some("/home/dana/hooks")),
+            entry(
+                "global",
+                "url.git@gitlab.work:.insteadof",
+                Some("https://gitlab.work/"),
+            ),
+            entry("global", url, Some("X-A: u1")),
+            entry("global", "credential.helper", Some("store")),
+            entry(
+                "global",
+                "credential.https://gitlab.work.helper",
+                Some("cache"),
+            ),
+            entry("local", "core.sshcommand", Some("ssh -i ~/.ssh/work")),
+            entry("local", "core.hookspath", Some("/srv/mirror-hooks")),
+            entry("local", "http.sslverify", None),
+            entry("local", "url.x.pushinsteadof", Some("y")),
+            entry("local", "ssh.variant", Some("ssh")),
+            entry("local", "protocol.version", Some("2")),
+            entry("local", "core.askpass", Some("/bin/ask")),
+            entry("local", "core.gitproxy", Some("/bin/proxy")),
+            // Never the push's: a remote's config, push options, includes, other core keys.
+            entry(
+                "local",
+                "remote.origin.url",
+                Some("https://elsewhere/x.git"),
+            ),
+            entry("local", "push.pushoption", Some("ci.skip")),
+            entry("local", "include.path", Some("/x")),
+            entry("local", "core.fsmonitor", Some("/bin/fs")),
+            entry("local", "url..insteadof", Some("z")),
+            entry("local", "http.", Some("z")),
+            entry("local", "urlx.insteadof", Some("z")),
+            entry("local", "core.sshcommandx", Some("z")),
+        ]);
+        let env = setup
+            .env()
+            .into_iter()
+            .map(|(k, v)| (k.into_string().unwrap(), v.into_string().unwrap()))
+            .collect::<Vec<_>>();
+        let pairs = [
+            ("http.sslcainfo", "/etc/ca.pem"),
+            ("http.extraheader", "X-A: g1"),
+            ("core.hookspath", "/home/dana/hooks"),
+            ("url.git@gitlab.work:.insteadof", "https://gitlab.work/"),
+            (url, "X-A: u1"),
+            ("credential.helper", "store"),
+            ("credential.https://gitlab.work.helper", "cache"),
+            ("core.sshcommand", "ssh -i ~/.ssh/work"),
+            ("http.sslverify", "true"),
+            ("url.x.pushinsteadof", "y"),
+            ("ssh.variant", "ssh"),
+            ("protocol.version", "2"),
+            ("core.askpass", "/bin/ask"),
+            ("core.gitproxy", "/bin/proxy"),
+        ];
+        let mut expected = vec![
+            ("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()),
+            ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+            ("GIT_CONFIG_COUNT".into(), pairs.len().to_string()),
+        ];
+        for (n, (k, v)) in pairs.iter().enumerate() {
+            expected.push((format!("GIT_CONFIG_KEY_{n}"), (*k).into()));
+            expected.push((format!("GIT_CONFIG_VALUE_{n}"), (*v).into()));
+        }
+        assert_eq!(env, expected);
+        // Each value once: the push reads them from nowhere else.
+        let printed = format!("{setup:?} {setup:#?}");
+        assert!(printed.contains("14"), "{printed}");
+        for family in [
+            "core",
+            "credential",
+            "hooks",
+            "http",
+            "protocol",
+            "ssh",
+            "url",
+        ] {
+            assert!(printed.contains(family), "{printed}");
+        }
+        for value in ["gitlab.work", "X-A", "/etc", "store", "~/.ssh"] {
+            assert!(!printed.contains(value), "{printed}");
+        }
     }
 }

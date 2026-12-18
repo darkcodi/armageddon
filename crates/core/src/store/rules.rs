@@ -853,5 +853,65 @@ fn number(what: &'static str, n: i64) -> Result<u32, StoreError> {
     u32::try_from(n).map_err(|e| StoreError::decode(what, e))
 }
 
+/// Enabled `guide` rules and non-removed memories for a drafter run, each in the order added.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DrafterGuidance {
+    /// Matching enabled `guide` rules, each as `(id, text)`.
+    pub rules: Vec<(RuleId, String)>,
+    /// Non-removed memories.
+    pub memories: Vec<String>,
+}
+
+impl Store {
+    /// Enabled `guide` rules whose bridge/kind cover `(bridge, kind)` (all-drafts, bridge-scoped,
+    /// kind-scoped, or both) and every non-removed memory, each in the order added.
+    pub fn drafter_guidance(
+        &self,
+        bridge: &BridgeId,
+        kind: &ActionKind,
+    ) -> Result<DrafterGuidance, StoreError> {
+        let mut rules = Vec::new();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, name FROM rules
+             WHERE removed = 0 AND enabled = 1 AND json_extract(does, '$.does') = 'guide'
+               AND (json_extract(does, '$.bridge') IS NULL OR json_extract(does, '$.bridge') = ?1)
+               AND (json_extract(does, '$.kind') IS NULL OR json_extract(does, '$.kind') = ?2)
+             ORDER BY seq",
+        )?;
+        for row in stmt.query_map(params![bridge.as_str(), kind.as_str()], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (id, name) = row?;
+            let id = RuleId::try_from(id.as_str()).map_err(|e| StoreError::decode("rule id", e))?;
+            rules.push((id, name));
+        }
+        let mut memories = Vec::new();
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT text FROM memories WHERE removed = 0 ORDER BY seq")?;
+        for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            memories.push(row?);
+        }
+        Ok(DrafterGuidance { rules, memories })
+    }
+}
+
+/// One more time each named rule applied (e.g. a `guide` rule given to a started draft),
+/// deduplicated, never lowering `applied` and never past `u32::MAX`.
+pub(crate) fn applied_by_ids(conn: &Connection, ids: &[RuleId]) -> Result<(), StoreError> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut stmt = conn
+        .prepare_cached("UPDATE rules SET applied = min(applied + 1, 4294967295) WHERE id = ?1")?;
+    for id in ids {
+        if seen.insert(id.as_str()) {
+            stmt.execute([id.as_str()])?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests;

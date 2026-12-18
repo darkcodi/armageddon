@@ -992,7 +992,25 @@ impl Task {
             served,
         };
         let mut first_failed = false;
-        if let Err(e) = self.write(&rec).await {
+        let guides = std::mem::take(&mut rec.pending_guides);
+        let written = if guides.is_empty() {
+            self.write(&rec).await
+        } else {
+            match self
+                .shared
+                .parts
+                .store
+                .save_with_guides(rec.clone(), guides.clone(), self.now())
+                .await
+            {
+                Ok(changes) => self.ended_asks(&changes.removed).await,
+                Err(e) => {
+                    rec.pending_guides = guides;
+                    Err(e)
+                }
+            }
+        };
+        if let Err(e) = written {
             rec.queued_turn = Some(turn);
             self.broke(&mut run, &handle, e).await;
         } else if handle.send(turn.text.clone()).await.is_err() {

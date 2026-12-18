@@ -248,10 +248,19 @@ impl<S: Base> HostStore for Watched<S> {
         record: SessionRecord,
         at: Timestamp,
     ) -> BoxFuture<'_, Result<AskChanges, StoreError>> {
+        self.save_with_guides(record, Vec::new(), at)
+    }
+
+    fn save_with_guides(
+        &self,
+        record: SessionRecord,
+        guides: Vec<armageddon_proto::local_api::RuleId>,
+        at: Timestamp,
+    ) -> BoxFuture<'_, Result<AskChanges, StoreError>> {
         Box::pin(async move {
             self.enter("save").await?;
             let id = record.id.clone();
-            let r = self.inner.save(record, at).await;
+            let r = self.inner.save_with_guides(record, guides, at).await;
             if let Ok(c) = &r {
                 self.reread_session(&id).await;
                 self.changes(c);

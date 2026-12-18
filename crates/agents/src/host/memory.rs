@@ -26,9 +26,9 @@ use serde_json::{Map, Value, json};
 use super::launch::{Launch, LaunchFor, Launcher};
 use super::restart::{Reasked, Requests};
 use super::store::{
-    AskChanges, AskSaved, BridgeWait, HostSessionId, HostStore, IntakeStore, Interrupted,
-    MAX_EVENTS_AFTER, NewAsk, RunOutcome, SessionRecord, StoreError, StoredEvent, ThreadKey,
-    TriageWrite,
+    AskChanges, AskSaved, BridgeWait, DrafterGuidance, HostSessionId, HostStore, IntakeStore,
+    Interrupted, MAX_EVENTS_AFTER, NewAsk, RunOutcome, SessionRecord, StoreError, StoredEvent,
+    ThreadKey, TriageWrite,
 };
 use super::tools::{DaemonTools, HostRun};
 use crate::mcp::RunRef;
@@ -40,12 +40,13 @@ use crate::mcp::host::ToolResult;
 use crate::mcp::{CallKey, Data, Done, DoneWords, ToolError};
 use crate::model::McpTool;
 use crate::model::Role;
+use crate::prompt::Guidance;
 use crate::runtime::BoxFuture;
 use crate::spec::{HookCommand, McpConfigFile, McpServer};
 use armageddon_proto::local_api::agents::SessionState;
 use armageddon_proto::local_api::agents::asks::{Answer, AskRow};
 use armageddon_proto::local_api::agents::transcript::{Entry, EntryWhat};
-use armageddon_proto::local_api::ids::{AskId, WorkstreamId};
+use armageddon_proto::local_api::ids::{AskId, RuleId, WorkstreamId};
 
 /// A write the store took, in order.
 #[derive(Debug, Clone, PartialEq)]
@@ -94,6 +95,12 @@ struct Inner {
     holds: BTreeMap<&'static str, Hold>,
     /// Every call of the asks and runs, refused or not, in order.
     calls: Vec<(&'static str, tokio::time::Instant)>,
+    /// Enabled `guide` rules for drafter tests: `(id, bridge, name)`.
+    guide_rules: Vec<(RuleId, Option<BridgeId>, String)>,
+    /// Non-removed memories for drafter tests.
+    memories: Vec<String>,
+    /// How many times each `guide` rule was counted as applied.
+    guide_applied: BTreeMap<RuleId, u32>,
 }
 
 /// A call held for a test: (`reached`, `go`).
@@ -365,6 +372,21 @@ impl MemoryStore {
     pub fn busy_once(&self, current: HostSessionId) {
         self.lock().busy_once = Some(current);
     }
+
+    /// Adds an enabled `guide` rule for drafter intake tests.
+    pub fn add_guide_rule(&self, id: RuleId, bridge: Option<BridgeId>, name: impl Into<String>) {
+        self.lock().guide_rules.push((id, bridge, name.into()));
+    }
+
+    /// Adds a non-removed memory for drafter intake tests.
+    pub fn add_memory(&self, text: impl Into<String>) {
+        self.lock().memories.push(text.into());
+    }
+
+    /// How many times `guide` rule `id` was counted as applied.
+    pub fn guide_applied(&self, id: &RuleId) -> u32 {
+        self.lock().guide_applied.get(id).copied().unwrap_or(0)
+    }
 }
 
 impl Inner {
@@ -442,6 +464,15 @@ impl HostStore for MemoryStore {
         record: SessionRecord,
         at: Timestamp,
     ) -> BoxFuture<'_, Result<AskChanges, StoreError>> {
+        self.save_with_guides(record, Vec::new(), at)
+    }
+
+    fn save_with_guides(
+        &self,
+        record: SessionRecord,
+        guides: Vec<RuleId>,
+        at: Timestamp,
+    ) -> BoxFuture<'_, Result<AskChanges, StoreError>> {
         // A refused save still uses the busy answer up, as a person's Retry would have won.
         let busy = {
             let mut g = self.lock();
@@ -454,9 +485,17 @@ impl HostStore for MemoryStore {
             return Box::pin(async move { Err(StoreError::DrafterBusy { current }) });
         }
         self.held("save", move |g| {
+            let removed = g.save_in(&record, at)?;
+            let mut seen = BTreeSet::new();
+            for id in guides {
+                if seen.insert(id.clone()) {
+                    let count = g.guide_applied.entry(id).or_insert(0);
+                    *count = count.saturating_add(1);
+                }
+            }
             Ok(AskChanges {
                 asked: Vec::new(),
-                removed: g.save_in(&record, at)?,
+                removed,
             })
         })
     }
@@ -722,6 +761,27 @@ impl IntakeStore for MemoryStore {
     fn me(&self) -> BoxFuture<'_, Result<Vec<(BridgeId, Account)>, StoreError>> {
         let r = self.lock().me.clone();
         Box::pin(async move { Ok(r) })
+    }
+
+    fn drafter_guidance(
+        &self,
+        bridge: BridgeId,
+    ) -> BoxFuture<'_, Result<DrafterGuidance, StoreError>> {
+        let g = self.lock();
+        let (guide_ids, rules) = g
+            .guide_rules
+            .iter()
+            .filter(|(_, b, _)| b.is_none() || b.as_ref() == Some(&bridge))
+            .map(|(id, _, name)| (id.clone(), name.clone()))
+            .unzip();
+        let out = DrafterGuidance {
+            guide_ids,
+            guidance: Guidance {
+                rules,
+                memories: g.memories.clone(),
+            },
+        };
+        Box::pin(async move { Ok(out) })
     }
 }
 

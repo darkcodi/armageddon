@@ -482,3 +482,107 @@ async fn recheck_shutdown_cancels_a_queued_request_before_it_can_spend() {
     .unwrap();
     assert!(c.model.replies.requests().is_empty());
 }
+
+#[tokio::test]
+async fn recheck_sends_matching_guidance_checks_rule_changes_at_preflight_and_counts_applied_on_commit()
+ {
+    let c = stale([FakeInference::value(json!({"decline": true})), answer()]).await;
+    let mut app = c.h.app().await;
+
+    let r_match = app
+        .ok(
+            "rules.add",
+            json!({"name":"Keep replies short.","does":{"does":"guide","bridge":"b1"},"enabled":true}),
+        )
+        .await;
+    let r_other = app
+        .ok(
+            "rules.add",
+            json!({"name":"Other bridge rule.","does":{"does":"guide","bridge":"b2"},"enabled":true}),
+        )
+        .await;
+    app.ok("memories.add", json!({"text":"I lead payments."}))
+        .await;
+
+    let applied_of = async |app: &mut common::api::Client, id: &str| -> u64 {
+        let book = app.ok("rules.list", json!({})).await;
+        book["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap()["applied"]
+            .as_u64()
+            .unwrap()
+    };
+
+    // 1) A declined redraft never commits and never increments applied.
+    c.release();
+    assert_eq!(
+        app.err(METHOD, c.params.clone()).await["code"],
+        "unavailable"
+    );
+    assert_eq!(
+        applied_of(&mut app, r_match["id"].as_str().unwrap()).await,
+        0
+    );
+    assert_eq!(
+        applied_of(&mut app, r_other["id"].as_str().unwrap()).await,
+        0
+    );
+
+    // 2) Changing a guide rule while queued for admission triggers preflight conflict before spend.
+    let permit = c.gov.permit(Role::Drafter, None).await.unwrap();
+    let req_id = app.send(METHOD, c.params.clone()).await;
+    until("waiting for admission", async || {
+        c.gov.status().roles[&Role::Drafter].queued == 1
+    })
+    .await;
+    let mut other = c.h.app().await;
+    let r_all = other
+        .ok(
+            "rules.add",
+            json!({"name":"No emoji in replies.","does":{"does":"guide"},"enabled":true}),
+        )
+        .await;
+    drop(other);
+    permit.finish(Outcome::NothingRan).await.unwrap();
+    let res = app.reply(req_id).await;
+    assert_eq!(res["error"]["code"], "conflict", "{res}");
+    assert_eq!(c.model.replies.requests().len(), 1);
+    assert_eq!(
+        applied_of(&mut app, r_match["id"].as_str().unwrap()).await,
+        0
+    );
+    assert_eq!(applied_of(&mut app, r_all["id"].as_str().unwrap()).await, 0);
+
+    // 3) Succeeding redraft delivers GUIDANCE before DATA and increments applied once atomically.
+    c.release();
+    let brief = app.ok(METHOD, c.params.clone()).await;
+    assert_eq!(brief["what"]["revision"], 2);
+    let (req, _) = &c.model.replies.requests()[1];
+    assert!(req.system_prompt.contains("GUIDANCE"));
+    let lines: Vec<&str> = req.prompt.lines().collect();
+    assert_eq!(lines.len(), 7, "{}", req.prompt);
+    assert!(lines[1].starts_with("<<<GUIDANCE "));
+    assert!(lines[4].starts_with("<<<DATA "));
+    let g_json: Value = serde_json::from_str(lines[2]).unwrap();
+    assert_eq!(
+        g_json["rules"],
+        json!(["Keep replies short.", "No emoji in replies."])
+    );
+    assert_eq!(g_json["memories"], json!(["I lead payments."]));
+    assert!(!lines[5].contains("Keep replies short."));
+    assert!(!lines[5].contains("I lead payments."));
+
+    assert_eq!(
+        applied_of(&mut app, r_match["id"].as_str().unwrap()).await,
+        1
+    );
+    assert_eq!(applied_of(&mut app, r_all["id"].as_str().unwrap()).await, 1);
+    assert_eq!(
+        applied_of(&mut app, r_other["id"].as_str().unwrap()).await,
+        0
+    );
+    c.stop().await;
+}

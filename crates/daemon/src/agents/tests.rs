@@ -117,6 +117,7 @@ async fn a_drafters_record_round_trips_and_core_owns_the_state_and_times() {
         open_tools: vec![],
         given_through: Some(37),
         pressed_through: None,
+        pending_guides: Vec::new(),
     };
     store.save(r.clone(), at()).await.unwrap();
     assert_eq!(

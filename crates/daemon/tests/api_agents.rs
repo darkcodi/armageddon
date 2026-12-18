@@ -41,6 +41,7 @@ fn session(n: u32) -> SessionRecord {
         open_tools: vec![],
         given_through: None,
         pressed_through: None,
+        pending_guides: Vec::new(),
         state: SessionState::Queued {
             why: Held::AtOnce,
             since: at,

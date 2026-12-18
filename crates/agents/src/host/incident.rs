@@ -298,6 +298,7 @@ impl Claim {
             open_tools: vec![],
             given_through: None,
             pressed_through: None,
+            pending_guides: Vec::new(),
         }
     }
 

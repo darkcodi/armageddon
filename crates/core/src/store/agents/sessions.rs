@@ -6,7 +6,9 @@ use armageddon_proto::local_api::agents::asks::AskRow;
 use armageddon_proto::local_api::agents::{
     AgentList, AgentPage, ListAgents, MAX_CURRENT, SessionBrief, SessionState,
 };
-use armageddon_proto::local_api::ids::{Cursor, LiveId, ModelName, SessionId, WorkstreamId};
+use armageddon_proto::local_api::ids::{
+    Cursor, LiveId, ModelName, RuleId, SessionId, WorkstreamId,
+};
 use armageddon_proto::local_api::proposals::{AgentRole, page_limit};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
@@ -481,6 +483,17 @@ impl Store {
     /// `needs_you` withdraws every ask of it still waiting, at `at`. Answers the session's
     /// brief, fit, and the asks withdrawn.
     pub fn save_session(&mut self, r: &SessionRecord, at: Timestamp) -> Result<Saved, AgentsError> {
+        self.save_session_with_guides(r, &[], at)
+    }
+
+    /// As [`Store::save_session`], and in the same transaction increments `applied` once for each
+    /// distinct `guide` rule in `guides` given to this newly launched draft run.
+    pub fn save_session_with_guides(
+        &mut self,
+        r: &SessionRecord,
+        guides: &[RuleId],
+        at: Timestamp,
+    ) -> Result<Saved, AgentsError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -492,6 +505,7 @@ impl Store {
         }
         super::assistant::check_save(&tx, r)?;
         let (mut brief, removed) = save_in(&tx, r, at)?;
+        crate::store::rules::applied_by_ids(&tx, guides)?;
         tx.commit()?;
         brief.fit();
         Ok(Saved {

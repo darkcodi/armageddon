@@ -45,9 +45,9 @@ pub use launch::{Launch, LaunchFor, Launcher};
 pub use pins::{PinTold, words as press_words};
 pub use restart::{Reasked, Requests};
 pub use store::{
-    ANSWER_LOST, BridgeWait, Ends, EventWorkstream, GO_ON, HostSessionId, HostStore, IntakeStore,
-    MAX_EVENTS_AFTER, OpenTool, RESTARTED, SessionRecord, SessionSetup, StoreError, StoredEvent,
-    TRY_AGAIN, ThreadKey, TriageWrite, Turn, TurnKind,
+    ANSWER_LOST, BridgeWait, DrafterGuidance, Ends, EventWorkstream, GO_ON, HostSessionId,
+    HostStore, IntakeStore, MAX_EVENTS_AFTER, OpenTool, RESTARTED, SessionRecord, SessionSetup,
+    StoreError, StoredEvent, TRY_AGAIN, ThreadKey, TriageWrite, Turn, TurnKind,
 };
 pub use store::{
     ANSWER_TOO_LARGE, ANSWERS_WITHDRAWN, AskChanges, AskSaved, BRIDGE_ANSWERED, Interrupted,
@@ -65,7 +65,7 @@ use armageddon_proto::local_api::agents::asks::{
 use armageddon_proto::local_api::agents::settings::RoleSettings;
 use armageddon_proto::local_api::agents::transcript::{Entry, MAX_MESSAGE_CHARS};
 use armageddon_proto::local_api::agents::{Held, SessionState};
-use armageddon_proto::local_api::ids::AskId;
+use armageddon_proto::local_api::ids::{AskId, RuleId};
 use armageddon_proto::time::Timestamp;
 
 use crate::governor::{Admit, Wall};
@@ -282,6 +282,18 @@ impl Host {
         setup: SessionSetup,
         given_through: Option<i64>,
     ) -> Result<HostSessionId, HostError> {
+        self.start_given_with_guides(setup, given_through, Vec::new())
+            .await
+    }
+
+    /// As [`Self::start_given`], carrying `pending_guides` on the queued record so each guide
+    /// rule's `applied` count increments atomically once when the draft run actually launches.
+    pub async fn start_given_with_guides(
+        &self,
+        setup: SessionSetup,
+        given_through: Option<i64>,
+        pending_guides: Vec<RuleId>,
+    ) -> Result<HostSessionId, HostError> {
         if *self.0.closing.borrow() {
             return Err(HostError::Gone);
         }
@@ -328,6 +340,7 @@ impl Host {
             open_tools: Vec::new(),
             given_through,
             pressed_through: None,
+            pending_guides,
         };
         p.store.save(record.clone(), at.into()).await?;
         let id = record.id.clone();

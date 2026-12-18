@@ -448,10 +448,23 @@ impl Task {
             .thread(group.bridge.clone(), group.subject.clone())
             .await?;
         let me = self.parts.store.me().await?;
+        let drafter_guidance = self
+            .parts
+            .store
+            .drafter_guidance(group.bridge.clone())
+            .await?;
         let nonce = fresh()?;
         let now = self.parts.wall.now().into();
         let title = workstream.as_ref().map(|w| w.title.as_str());
-        let Ok(run) = ReplyRun::new(&group, &events, &me, title, now, nonce) else {
+        let Ok(run) = ReplyRun::new_with_guidance(
+            &group,
+            &events,
+            &me,
+            title,
+            &drafter_guidance.guidance,
+            now,
+            nonce,
+        ) else {
             // No prompt could be made of it: the ask stays in the Inbox, triaged.
             return Ok(());
         };
@@ -472,7 +485,11 @@ impl Task {
             thread: Some(thread),
             nonce: Some(nonce),
         };
-        match self.host.start_given(setup, Some(through)).await {
+        match self
+            .host
+            .start_given_with_guides(setup, Some(through), drafter_guidance.guide_ids)
+            .await
+        {
             Ok(_) => Ok(()),
             Err(HostError::DrafterBusy { current }) => Err(Stop::Busy(current)),
             Err(e) => Err(e.into()),

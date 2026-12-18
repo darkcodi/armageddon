@@ -9,14 +9,20 @@ use std::time::Duration;
 
 use armageddon_agents::Inference;
 use armageddon_agents::mcp::Proposes;
-use armageddon_agents::playbook::reply::{Basis, Config, PreflightError, RedraftError, redraft};
+use armageddon_agents::playbook::reply::{
+    Basis, Config, PreflightError, RedraftError, redraft_with_guidance,
+};
+use armageddon_agents::prompt::Guidance;
 use armageddon_core::store::{
-    CallError, MayPropose, PayloadCheck, RecheckBasis, RecheckReply, Store,
+    CallError, DrafterGuidance, MayPropose, PayloadCheck, RecheckBasis, RecheckReply, Store,
 };
 use armageddon_core::token::mask_all;
 use armageddon_proto::local_api::agents::settings::{MAX_ROLE_AT_ONCE, RoleSettings};
 use armageddon_proto::local_api::proposals::AgentRole;
-use armageddon_proto::local_api::{ApiError, ApiErrorCode as Code, ProposalBrief, ProposalId};
+use armageddon_proto::local_api::{
+    ApiError, ApiErrorCode as Code, ProposalBrief, ProposalId, RuleId,
+};
+use armageddon_proto::{ActionKind, StandardActionKind};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -53,6 +59,7 @@ pub(crate) struct Prepared {
     ticket: Arc<Ticket>,
     basis: Arc<RecheckBasis>,
     reply: RecheckReply,
+    guides: Vec<RuleId>,
 }
 
 fn unavailable(message: &'static str) -> ApiError {
@@ -124,6 +131,7 @@ struct Source {
     basis: Arc<RecheckBasis>,
     revision: u32,
     settings: RoleSettings,
+    guidance: DrafterGuidance,
 }
 
 impl Source {
@@ -145,10 +153,15 @@ impl Source {
             .into_iter()
             .find(|r| r.role == AgentRole::Drafter)
             .ok_or_else(|| unavailable("drafter settings are missing"))?;
+        let kind = ActionKind::from(StandardActionKind::MessageReply);
+        let guidance = s
+            .drafter_guidance(basis.bridge(), &kind)
+            .map_err(|_| unavailable("cannot read drafter rules"))?;
         Ok(Self {
             basis,
             revision,
             settings,
+            guidance,
         })
     }
 }
@@ -206,6 +219,12 @@ impl Ticket {
             now: ctx.timer.now().into(),
         };
         self.current()?;
+        let (guides, rules): (Vec<RuleId>, Vec<String>) =
+            source.guidance.rules.iter().cloned().unzip();
+        let guidance = Guidance {
+            rules,
+            memories: source.guidance.memories.clone(),
+        };
         let config = Config {
             cwd: cwd.to_owned(),
             settings: source.settings.clone(),
@@ -213,10 +232,11 @@ impl Ticket {
         };
         let store = ctx.store.clone();
         let ticket = self.clone();
-        let draft = redraft(
+        let draft = redraft_with_guidance(
             self.owner.inference.as_ref(),
             input,
             config,
+            &guidance,
             mask_all,
             move || preflight(store, source, ticket),
         )
@@ -231,6 +251,7 @@ impl Ticket {
                 text: draft.text,
                 why_now: draft.why_now,
             },
+            guides,
         })
     }
 }
@@ -244,7 +265,7 @@ impl Prepared {
     ) -> Result<ProposalBrief, CallError> {
         // The writer drains even after the calls are aborted at shutdown.
         self.ticket.current().map_err(CallError::Refused)?;
-        store.finish_recheck(&self.basis, &self.reply, check, now)
+        store.finish_recheck_with_guides(&self.basis, &self.reply, &self.guides, check, now)
     }
 }
 

@@ -448,6 +448,7 @@ async fn seeded(
         open_tools: Vec::new(),
         given_through: None,
         pressed_through: None,
+        pending_guides: Vec::new(),
     };
     s.save(rec.clone(), at).await.unwrap();
     s.start_run(id.clone(), RunRef(format!("{id}/run1")), at)
@@ -852,6 +853,7 @@ async fn a_restart_asks_each_wait_again_and_tells_of_one_lost() {
         open_tools: Vec::new(),
         given_through: None,
         pressed_through: None,
+        pending_guides: Vec::new(),
     };
     s.save(rec.clone(), at).await.unwrap();
     let mut idle = rec;

@@ -546,3 +546,59 @@ fn order_a_recheck_covers_exactly_the_event_revision_it_read() {
         }
     );
 }
+
+#[test]
+fn finish_recheck_with_guides_counts_applied_atomically_and_rolls_back_on_refusal() {
+    use armageddon_proto::local_api::rules::{AddRule, RulePart};
+
+    let (mut store, id) = stale_card();
+    let (rule, _) = store
+        .add_rule(
+            &AddRule {
+                name: "Be brief on Slack".into(),
+                does: RulePart::Guide {
+                    bridge: Some("slack".try_into().unwrap()),
+                    kind: None,
+                },
+                enabled: true,
+            },
+            t("10:00"),
+        )
+        .unwrap();
+    let applied = |s: &Store| {
+        s.rules_book()
+            .unwrap()
+            .rules
+            .into_iter()
+            .find(|r| r.id == rule.id)
+            .unwrap()
+            .applied
+    };
+    let basis = store.prepare_recheck(&id).unwrap();
+    // Refused commit leaves applied untouched.
+    assert!(
+        store
+            .finish_recheck_with_guides(
+                &basis,
+                &words(),
+                std::slice::from_ref(&rule.id),
+                &Refuse,
+                t("11:30"),
+            )
+            .is_err()
+    );
+    assert_eq!(applied(&store), 0);
+
+    // Successful commit increments applied once (deduplicated) in the same transaction.
+    let brief = store
+        .finish_recheck_with_guides(
+            &basis,
+            &words(),
+            &[rule.id.clone(), rule.id.clone()],
+            &Accept,
+            t("11:30"),
+        )
+        .unwrap();
+    assert_eq!(brief.state, ProposalState::Pending);
+    assert_eq!(applied(&store), 1);
+}

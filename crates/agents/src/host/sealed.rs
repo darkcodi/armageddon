@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use armageddon_proto::local_api::agents::asks::{Answer, AskRow};
 use armageddon_proto::local_api::agents::transcript::EntryWhat;
-use armageddon_proto::local_api::ids::{AskId, WorkstreamId};
+use armageddon_proto::local_api::ids::{AskId, RuleId, WorkstreamId};
 use armageddon_proto::time::Timestamp;
 
 use super::store::{
@@ -80,6 +80,15 @@ impl HostStore for Sealed {
         at: Timestamp,
     ) -> BoxFuture<'_, Result<AskChanges, StoreError>> {
         self.0.save(record.sealed(), at)
+    }
+
+    fn save_with_guides(
+        &self,
+        record: SessionRecord,
+        guides: Vec<RuleId>,
+        at: Timestamp,
+    ) -> BoxFuture<'_, Result<AskChanges, StoreError>> {
+        self.0.save_with_guides(record.sealed(), guides, at)
     }
 
     fn append(

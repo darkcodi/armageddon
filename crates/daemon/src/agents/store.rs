@@ -18,12 +18,13 @@ use std::sync::Arc;
 
 use armageddon_agents::host::{
     AskAdapter, AskChanges, AskSaved, AssistantFinish, AssistantPending, AssistantPreview,
-    EventWorkstream, HostSessionId, HostStore, IntakeStore, Interrupted, NewAsk, RunOutcome,
-    SessionRecord, StoreError, StoredEvent, Submitted, ThreadKey, TriageWrite, WaitingQuestion,
-    agent_role,
+    DrafterGuidance, EventWorkstream, HostSessionId, HostStore, IntakeStore, Interrupted, NewAsk,
+    RunOutcome, SessionRecord, StoreError, StoredEvent, Submitted, ThreadKey, TriageWrite,
+    WaitingQuestion, agent_role,
 };
 use armageddon_agents::mcp::RunRef;
 use armageddon_agents::model::Role;
+use armageddon_agents::prompt::Guidance;
 use armageddon_agents::runtime::BoxFuture;
 use armageddon_core::store::{
     AgentsError, AskChanges as CoreChanges, AskSaved as CoreSaved, NewAsk as CoreAsk,
@@ -37,8 +38,9 @@ use armageddon_proto::local_api::agents::SessionState;
 use armageddon_proto::local_api::agents::asks::{Answer, AskRow, AskState};
 use armageddon_proto::local_api::agents::assistant::Ask;
 use armageddon_proto::local_api::agents::transcript::{Entry, EntryWhat};
-use armageddon_proto::local_api::ids::{AskId, WorkstreamId};
+use armageddon_proto::local_api::ids::{AskId, RuleId, WorkstreamId};
 use armageddon_proto::time::Timestamp;
+use armageddon_proto::{ActionKind, StandardActionKind};
 
 use super::record::{from_core, thread_key, to_core};
 use super::{assistant, errors};
@@ -368,6 +370,15 @@ impl HostStore for CoreStore {
         record: SessionRecord,
         at: Timestamp,
     ) -> BoxFuture<'_, Result<AskChanges, StoreError>> {
+        self.save_with_guides(record, Vec::new(), at)
+    }
+
+    fn save_with_guides(
+        &self,
+        record: SessionRecord,
+        guides: Vec<RuleId>,
+        at: Timestamp,
+    ) -> BoxFuture<'_, Result<AskChanges, StoreError>> {
         Box::pin(async move {
             let next = Next::of(&record)?;
             let panel = record.is_panel();
@@ -381,7 +392,7 @@ impl HostStore for CoreStore {
                         check.validate(s, &setup)?;
                     }
                     next.check(s, None, None)?;
-                    Ok(s.save_session(&next.core, at)
+                    Ok(s.save_session_with_guides(&next.core, &guides, at)
                         .inspect(|r| c.session(&r.asks))?)
                 })
                 .await?;
@@ -775,6 +786,26 @@ impl IntakeStore for CoreStore {
                 .into_iter()
                 .filter_map(|h| h.hello.account.map(|a| (h.bridge, a)))
                 .collect())
+        })
+    }
+
+    fn drafter_guidance(
+        &self,
+        bridge: BridgeId,
+    ) -> BoxFuture<'_, Result<DrafterGuidance, StoreError>> {
+        Box::pin(async move {
+            let kind = ActionKind::from(StandardActionKind::MessageReply);
+            let got = self
+                .read(move |s| s.drafter_guidance(&bridge, &kind))
+                .await?;
+            let (guide_ids, rules) = got.rules.into_iter().unzip();
+            Ok(DrafterGuidance {
+                guide_ids,
+                guidance: Guidance {
+                    rules,
+                    memories: got.memories,
+                },
+            })
         })
     }
 }

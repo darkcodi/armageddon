@@ -870,6 +870,7 @@ fn left(
         open_tools: Vec::new(),
         given_through: None,
         pressed_through: None,
+        pending_guides: Vec::new(),
     };
     f(&mut r);
     let id = r.id.clone();

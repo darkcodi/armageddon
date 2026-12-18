@@ -471,3 +471,126 @@ fn a_threads_new_asks_go_to_its_drafter_in_a_block_with_its_own_nonce() {
     assert_eq!(block["asking"], json!(["e2", "e3"]));
     assert_eq!(block["answer"], json!("e3"));
 }
+
+#[test]
+fn reply_run_with_guidance_separates_guidance_from_data_and_handles_full_book() {
+    use armageddon_agents::prompt::{
+        Guidance, begin_line, end_line, guidance_begin_line, guidance_end_line,
+    };
+    use armageddon_proto::local_api::rules::{
+        MAX_MEMORIES, MAX_MEMORY_CHARS, MAX_RULE_NAME_CHARS, MAX_RULES,
+    };
+
+    let g = &group(vec![ask(dana())])[0];
+    let bare = ReplyRun::new(
+        g,
+        &[sam(), dana()],
+        &me(),
+        Some("Release 2.31"),
+        now(),
+        Nonce::fixed(FIXED),
+    )
+    .unwrap();
+    let empty = ReplyRun::new_with_guidance(
+        g,
+        &[sam(), dana()],
+        &me(),
+        Some("Release 2.31"),
+        &Guidance::default(),
+        now(),
+        Nonce::fixed(FIXED),
+    )
+    .unwrap();
+    assert_eq!(bare, empty);
+    assert!(!bare.system.contains("GUIDANCE"));
+    assert!(!bare.message.contains("GUIDANCE"));
+
+    let guidance = Guidance {
+        rules: vec![
+            "Keep replies under two sentences.".into(),
+            "Never promise dates on Slack.".into(),
+        ],
+        memories: vec!["I own the checkout service.".into()],
+    };
+    let with_g = ReplyRun::new_with_guidance(
+        g,
+        &[sam(), dana()],
+        &me(),
+        Some("Release 2.31"),
+        &guidance,
+        now(),
+        Nonce::fixed(FIXED),
+    )
+    .unwrap();
+    let nonce = with_g.built().nonce();
+    assert!(with_g.system.len() < 4_096);
+    assert!(with_g.system.contains("<<<GUIDANCE n>>>"));
+    assert!(with_g.system.contains(&nonce.to_string()));
+    let lines: Vec<&str> = with_g.message.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            with_g.built().instructions(),
+            &guidance_begin_line(&nonce),
+            with_g.built().guidance().unwrap(),
+            &guidance_end_line(&nonce),
+            &begin_line(&nonce),
+            with_g.built().data().unwrap(),
+            &end_line(&nonce),
+        ]
+    );
+    let g_json: Value = serde_json::from_str(with_g.built().guidance().unwrap()).unwrap();
+    assert_eq!(g_json["rules"], json!(guidance.rules));
+    assert_eq!(g_json["memories"], json!(guidance.memories));
+    // Strict separation: no rule/memory inside DATA, no thread text inside GUIDANCE.
+    assert!(
+        !with_g
+            .built()
+            .data()
+            .unwrap()
+            .contains("Keep replies under two sentences")
+    );
+    assert!(
+        !with_g
+            .built()
+            .data()
+            .unwrap()
+            .contains("I own the checkout service")
+    );
+    assert!(!with_g.built().guidance().unwrap().contains("v2.31.0"));
+
+    // Full book: 100 guide rules (4-byte UTF-8) + 100 memories (4-byte UTF-8).
+    let full = Guidance {
+        rules: (0..MAX_RULES)
+            .map(|i| {
+                let p = format!("rule-{i:03}:");
+                format!("{p}{}", "😀".repeat(MAX_RULE_NAME_CHARS - p.len()))
+            })
+            .collect(),
+        memories: (0..MAX_MEMORIES)
+            .map(|i| {
+                let p = format!("mem-{i:03}:");
+                format!("{p}{}", "🚀".repeat(MAX_MEMORY_CHARS - p.len()))
+            })
+            .collect(),
+    };
+    let full_run = ReplyRun::new_with_guidance(
+        g,
+        &[sam(), dana()],
+        &me(),
+        Some("Release 2.31"),
+        &full,
+        now(),
+        Nonce::fixed(FIXED),
+    )
+    .unwrap();
+    // System prompt stays small (argv-safe on Linux); guidance rides on stdin.
+    assert!(
+        full_run.system.len() < 4_096,
+        "system len {}",
+        full_run.system.len()
+    );
+    let parsed: Value = serde_json::from_str(full_run.built().guidance().unwrap()).unwrap();
+    assert_eq!(parsed["rules"], json!(full.rules));
+    assert_eq!(parsed["memories"], json!(full.memories));
+}

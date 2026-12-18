@@ -16,7 +16,7 @@ use armageddon_proto::local_api::agents::asks::{
     Answer, AskBrief, AskRow, AskState, AskWhat, Question,
 };
 use armageddon_proto::local_api::agents::transcript::{EntryWhat, ToolCall};
-use armageddon_proto::local_api::ids::{AskId, WorkstreamId};
+use armageddon_proto::local_api::ids::{AskId, RuleId, WorkstreamId};
 use armageddon_proto::local_api::proposals::AgentRole;
 use armageddon_proto::time::Timestamp;
 
@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::mcp::{Proposes, RunRef};
 use crate::model::{Role, SessionId};
-use crate::prompt::Nonce;
+use crate::prompt::{Guidance, Nonce};
 use crate::runtime::BoxFuture;
 use armageddon_proto::vocab::RequestKind;
 
@@ -359,6 +359,10 @@ pub struct SessionRecord {
     /// never given again, however often a restart tells it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pressed_through: Option<i64>,
+    /// Enabled `guide` rules given to a drafter's first turn, not yet counted in `applied`:
+    /// taken and counted atomically when the session's first run launches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_guides: Vec<RuleId>,
 }
 
 impl SessionRecord {
@@ -582,6 +586,14 @@ pub trait HostStore: Send + Sync {
         record: SessionRecord,
         at: Timestamp,
     ) -> BoxFuture<'_, Result<AskChanges, StoreError>>;
+    /// As [`Self::save`], and in the same write increments `applied` once for each distinct
+    /// `guide` rule in `guides` given to this newly launched draft run.
+    fn save_with_guides(
+        &self,
+        record: SessionRecord,
+        guides: Vec<RuleId>,
+        at: Timestamp,
+    ) -> BoxFuture<'_, Result<AskChanges, StoreError>>;
     /// Adds an entry to the session's transcript; answers its `n`.
     fn append(
         &self,
@@ -727,6 +739,15 @@ pub struct Current {
     pub history: bool,
 }
 
+/// Enabled `guide` rules and non-removed memories for a new draft run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DrafterGuidance {
+    /// Matching enabled `guide` rules' ids, counted once when the draft run launches.
+    pub guide_ids: Vec<RuleId>,
+    /// The person's rules and memories for the prompt's guidance block.
+    pub guidance: Guidance,
+}
+
 /// The daemon's stored events, for the intake. It mirrors core's store.
 pub trait IntakeStore: Send + Sync {
     /// The cursor. With none yet, it is set to the newest event's seq (0 with none), so the
@@ -757,4 +778,10 @@ pub trait IntakeStore: Send + Sync {
     ) -> BoxFuture<'_, Result<Vec<Event>, StoreError>>;
     /// The person's account on each bridge.
     fn me(&self) -> BoxFuture<'_, Result<Vec<(BridgeId, Account)>, StoreError>>;
+    /// Enabled `guide` rules (matching `bridge` and `message.reply`) and non-removed memories
+    /// for a new draft run.
+    fn drafter_guidance(
+        &self,
+        bridge: BridgeId,
+    ) -> BoxFuture<'_, Result<DrafterGuidance, StoreError>>;
 }

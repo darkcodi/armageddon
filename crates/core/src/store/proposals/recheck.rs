@@ -8,7 +8,7 @@ use armageddon_proto::local_api::agents::SessionBrief;
 use armageddon_proto::local_api::autonomy::Level;
 use armageddon_proto::local_api::dev::{DevContext, DevPropose, Target};
 use armageddon_proto::local_api::events::FoundEvent;
-use armageddon_proto::local_api::ids::SessionId;
+use armageddon_proto::local_api::ids::{RuleId, SessionId};
 use armageddon_proto::local_api::proposals::{
     AgentRole, Author, MAX_SOURCES, Packet, Provenance, Source,
 };
@@ -265,6 +265,19 @@ impl Store {
         check: &dyn PayloadCheck,
         now: jiff::Timestamp,
     ) -> Result<ProposalBrief, CallError> {
+        self.finish_recheck_with_guides(basis, reply, &[], check, now)
+    }
+
+    /// As [`Store::finish_recheck`], and in the same transaction increments `applied` once for
+    /// each distinct `guide` rule in `guides` given to this redraft.
+    pub fn finish_recheck_with_guides(
+        &mut self,
+        basis: &RecheckBasis,
+        reply: &RecheckReply,
+        guides: &[RuleId],
+        check: &dyn PayloadCheck,
+        now: jiff::Timestamp,
+    ) -> Result<ProposalBrief, CallError> {
         // Shared borrows let the ordinary session readers use this same transaction.
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let id = basis.id();
@@ -294,6 +307,7 @@ impl Store {
         if let Some(w) = &row.workstream {
             workstreams::touch(&tx, w, now)?;
         }
+        crate::store::rules::applied_by_ids(&tx, guides)?;
         let brief = answer(&tx, id)?;
         tx.commit()?;
         Ok(brief)

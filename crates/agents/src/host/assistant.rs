@@ -159,6 +159,7 @@ impl AskAdapter {
                 open_tools: Vec::new(),
                 given_through: None,
                 pressed_through: None,
+                pending_guides: Vec::new(),
             }
         };
         let prepared = ask::prepare(request, evidence, self.mask)

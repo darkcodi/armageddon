@@ -1353,3 +1353,190 @@ fn a_rule_or_memory_row_holds_together() {
         r#"UPDATE memories SET version=2, change='{"change":"undone","to":1}'"#,
     ));
 }
+
+#[test]
+fn drafter_guidance_matches_enabled_guides_and_live_memories_in_order() {
+    let mut s = store();
+    let slack: BridgeId = "slack".try_into().unwrap();
+    let email: BridgeId = "email".try_into().unwrap();
+    let reply: ActionKind = "message.reply".try_into().unwrap();
+    let comment: ActionKind = "change.comment".try_into().unwrap();
+
+    let add_part = |s: &mut Store, name: &str, does: RulePart, enabled: bool| {
+        s.add_rule(
+            &AddRule {
+                name: name.to_owned(),
+                does,
+                enabled,
+            },
+            t("10:00"),
+        )
+        .unwrap()
+        .0
+    };
+
+    let g_all = add_part(
+        &mut s,
+        "All drafts concise",
+        RulePart::Guide {
+            bridge: None,
+            kind: None,
+        },
+        true,
+    );
+    let _g_disabled = add_part(
+        &mut s,
+        "Disabled guide",
+        RulePart::Guide {
+            bridge: None,
+            kind: None,
+        },
+        false,
+    );
+    let g_removed = add_part(
+        &mut s,
+        "Removed guide",
+        RulePart::Guide {
+            bridge: None,
+            kind: None,
+        },
+        true,
+    );
+    s.remove_rule(&remove(&g_removed.id, 1), t("10:01"))
+        .unwrap();
+    let g_slack = add_part(
+        &mut s,
+        "Slack casual tone",
+        RulePart::Guide {
+            bridge: Some(slack.clone()),
+            kind: None,
+        },
+        true,
+    );
+    let _g_email = add_part(
+        &mut s,
+        "Email formal tone",
+        RulePart::Guide {
+            bridge: Some(email.clone()),
+            kind: None,
+        },
+        true,
+    );
+    let g_reply = add_part(
+        &mut s,
+        "Replies stay short",
+        RulePart::Guide {
+            bridge: None,
+            kind: Some(reply.clone()),
+        },
+        true,
+    );
+    let _g_comment = add_part(
+        &mut s,
+        "Comments cite lines",
+        RulePart::Guide {
+            bridge: None,
+            kind: Some(comment.clone()),
+        },
+        true,
+    );
+    let g_both = add_part(
+        &mut s,
+        "Slack replies have no sign-off",
+        RulePart::Guide {
+            bridge: Some(slack.clone()),
+            kind: Some(reply.clone()),
+        },
+        true,
+    );
+    // Non-guide rules are excluded.
+    let _hide = add(&mut s, "Hide formatting", "10:00");
+    let _never = add_part(
+        &mut s,
+        "Never general",
+        part(json!({"does": "never", "bridge": "slack", "target": "slack:channel:C1"})),
+        true,
+    );
+    let _ask = add_part(
+        &mut s,
+        "Ask on slack",
+        part(
+            json!({"does": "ask", "bridge": "slack", "kind": "message.reply", "scope": "channel:C1"}),
+        ),
+        true,
+    );
+
+    let m1 = remember(&mut s, "I lead payments.", "10:00");
+    let m_removed = remember(&mut s, "Old team.", "10:00");
+    s.remove_memory(
+        &RemoveMemory {
+            id: m_removed.id,
+            version: 1,
+        },
+        t("10:01"),
+    )
+    .unwrap();
+    let m2 = remember(&mut s, "Prefer UTC timestamps.", "10:02");
+
+    let got = s.drafter_guidance(&slack, &reply).unwrap();
+    assert_eq!(
+        got.rules,
+        vec![
+            (g_all.id.clone(), "All drafts concise".to_owned()),
+            (g_slack.id.clone(), "Slack casual tone".to_owned()),
+            (g_reply.id.clone(), "Replies stay short".to_owned()),
+            (
+                g_both.id.clone(),
+                "Slack replies have no sign-off".to_owned(),
+            ),
+        ]
+    );
+    assert_eq!(got.memories, vec![m1.text, m2.text]);
+
+    // Email replies get all-drafts + email + message.reply (not slack-scoped).
+    let email_got = s.drafter_guidance(&email, &reply).unwrap();
+    let email_names: Vec<&str> = email_got.rules.iter().map(|(_, n)| n.as_str()).collect();
+    assert_eq!(
+        email_names,
+        vec![
+            "All drafts concise",
+            "Email formal tone",
+            "Replies stay short",
+        ]
+    );
+
+    // applied_by_ids increments once per distinct id, never bumps version, and caps at u32::MAX.
+    applied_by_ids(
+        s.connection(),
+        &[g_all.id.clone(), g_all.id.clone(), g_slack.id.clone()],
+    )
+    .unwrap();
+    let book = s.rules_book().unwrap();
+    let by_id = |id: &RuleId| book.rules.iter().find(|r| &r.id == id).unwrap();
+    assert_eq!((by_id(&g_all.id).applied, by_id(&g_all.id).version), (1, 1));
+    assert_eq!(
+        (by_id(&g_slack.id).applied, by_id(&g_slack.id).version),
+        (1, 1)
+    );
+    assert_eq!(by_id(&g_reply.id).applied, 0);
+
+    sql(
+        s.connection(),
+        &format!(
+            "UPDATE rules SET applied = 4294967295 WHERE id = '{}'",
+            g_all.id.as_str()
+        ),
+    )
+    .unwrap();
+    applied_by_ids(s.connection(), std::slice::from_ref(&g_all.id)).unwrap();
+    assert_eq!(
+        s.rules_book()
+            .unwrap()
+            .rules
+            .iter()
+            .find(|r| r.id == g_all.id)
+            .unwrap()
+            .applied,
+        u32::MAX
+    );
+}

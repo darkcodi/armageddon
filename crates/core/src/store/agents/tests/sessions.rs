@@ -655,3 +655,87 @@ fn earlier_pages_go_back_to_the_first_session() {
     });
     assert_eq!(invalid_at(r), "before");
 }
+
+#[test]
+fn save_session_with_guides_counts_applied_atomically_and_rolls_back_on_error() {
+    use armageddon_proto::local_api::rules::{AddRule, RulePart};
+
+    let mut store = Store::open_in_memory().unwrap();
+    let (r1, _) = store
+        .add_rule(
+            &AddRule {
+                name: "Keep it short".into(),
+                does: RulePart::Guide {
+                    bridge: None,
+                    kind: None,
+                },
+                enabled: true,
+            },
+            j("09:00"),
+        )
+        .unwrap();
+    let (r2, _) = store
+        .add_rule(
+            &AddRule {
+                name: "No emojis".into(),
+                does: RulePart::Guide {
+                    bridge: None,
+                    kind: None,
+                },
+                enabled: true,
+            },
+            j("09:00"),
+        )
+        .unwrap();
+
+    let applied_of = |store: &Store, id: &armageddon_proto::local_api::RuleId| {
+        let r = store
+            .rules_book()
+            .unwrap()
+            .rules
+            .into_iter()
+            .find(|r| &r.id == id)
+            .unwrap();
+        (r.applied, r.version)
+    };
+
+    let mut a = record(1, AgentRole::Drafter, "09:00");
+    a.thread = Some("slack:c:1".into());
+    store.save_session(&a, t("09:00")).unwrap();
+    assert_eq!(applied_of(&store, &r1.id), (0, 1));
+
+    // Launching A with guides counts each distinct id once in the same transaction without bumping version.
+    let working_a = moved(&a, Name::Working, "09:01");
+    store
+        .save_session_with_guides(
+            &working_a,
+            &[r1.id.clone(), r1.id.clone(), r2.id.clone()],
+            t("09:01"),
+        )
+        .unwrap();
+    assert_eq!(applied_of(&store, &r1.id), (1, 1));
+    assert_eq!(applied_of(&store, &r2.id), (1, 1));
+
+    // Conflicting save (DrafterBusy on the same thread) rolls back applied cleanly.
+    let mut b = record(2, AgentRole::Drafter, "09:02");
+    b.thread = Some("slack:c:1".into());
+    let err = store.save_session_with_guides(&b, &[r1.id.clone(), r2.id.clone()], t("09:02"));
+    assert!(matches!(err, Err(AgentsError::DrafterBusy { current }) if current == a.id));
+    assert_eq!(applied_of(&store, &r1.id), (1, 1));
+    assert_eq!(applied_of(&store, &r2.id), (1, 1));
+
+    // Applied caps at u32::MAX without wrapping or erroring.
+    store
+        .connection()
+        .execute(
+            "UPDATE rules SET applied = 4294967295 WHERE id = ?1",
+            [r1.id.as_str()],
+        )
+        .unwrap();
+    let mut c = record(3, AgentRole::Drafter, "09:03");
+    c.thread = Some("slack:c:2".into());
+    store
+        .save_session_with_guides(&c, std::slice::from_ref(&r1.id), t("09:03"))
+        .unwrap();
+    assert_eq!(applied_of(&store, &r1.id), (u32::MAX, 1));
+}

@@ -89,6 +89,7 @@ pub use requests::{
     AgentAnswer, AgentRequestStart, NewRequest, Recorded, RequestChanges, RequestState,
     ResultCheck, StoredOutcome, StoredRequest,
 };
+pub use rules::DrafterGuidance;
 pub use scans::{Coverage, ScansReceipt, StoredHello};
 pub use search::{DEFAULT_LIMIT, MAX_LIMIT, SearchQuery, SearchReader};
 

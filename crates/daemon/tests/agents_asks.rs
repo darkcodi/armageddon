@@ -156,6 +156,14 @@ mod store_under_test {
         ) -> BoxFuture<'_, Result<AskChanges, StoreError>> {
             self.waited(move |s| s.save(record, at))
         }
+        fn save_with_guides(
+            &self,
+            record: SessionRecord,
+            guides: Vec<armageddon_proto::local_api::RuleId>,
+            at: Timestamp,
+        ) -> BoxFuture<'_, Result<AskChanges, StoreError>> {
+            self.waited(move |s| s.save_with_guides(record, guides, at))
+        }
         fn append(
             &self,
             id: HostSessionId,

@@ -216,6 +216,7 @@ fn drafter(id: armageddon_agents::host::HostSessionId, ws: &str) -> SessionRecor
         open_tools: vec![],
         given_through: None,
         pressed_through: None,
+        pending_guides: Vec::new(),
     }
 }
 

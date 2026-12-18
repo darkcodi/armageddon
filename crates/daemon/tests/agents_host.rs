@@ -35,6 +35,8 @@ mod push;
 mod recheck;
 #[path = "agents_host/reviews.rs"]
 mod reviews;
+#[path = "agents_host/rules.rs"]
+mod rules;
 
 use armageddon_agents::McpTool;
 use armageddon_agents::fake::{FakeInference, FakeRuntime, HostAction, Script, Step};
@@ -325,6 +327,7 @@ async fn queue_in(
                 open_tools: vec![],
                 given_through: None,
                 pressed_through: None,
+                pending_guides: Vec::new(),
             },
             at,
         )

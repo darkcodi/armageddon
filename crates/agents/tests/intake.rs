@@ -904,3 +904,111 @@ async fn settings_are_refreshed_for_each_part_of_a_split_burst_and_its_replay_re
     }
     gate.open();
 }
+
+#[tokio::test(start_paused = true)]
+async fn drafter_receives_matching_guidance_and_counts_applied_once_on_launch() {
+    use armageddon_proto::ids::BridgeId;
+    use armageddon_proto::local_api::RuleId;
+
+    let r_all = RuleId::try_from("rule_01JFQ000000000000000000001").unwrap();
+    let r_slack = RuleId::try_from("rule_01JFQ000000000000000000002").unwrap();
+    let r_other = RuleId::try_from("rule_01JFQ000000000000000000003").unwrap();
+    let store = MemoryStore::default();
+    store.add_guide_rule(r_all.clone(), None, "Keep replies concise.");
+    store.add_guide_rule(
+        r_slack.clone(),
+        Some(BridgeId::try_from("slack").unwrap()),
+        "No exclamation marks on Slack.",
+    );
+    store.add_guide_rule(
+        r_other.clone(),
+        Some(BridgeId::try_from("second").unwrap()),
+        "Formal sign-off on second bridge.",
+    );
+    store.add_memory("I own checkout latency.");
+
+    let (ga, gb) = (Gate::new(), Gate::new());
+    // Only one runtime script: thread A launches; thread B fails inside `admitted.start`.
+    let x = world(store, vec![drafter(&ga)], vec![asks(1), asks(1), asks(1)]).await;
+
+    // First ask on thread A launches successfully -> matching guide rules counted once.
+    x.add(ask(10, THREAD_A));
+    x.until("drafter A working", |x| {
+        x.drafters().iter().any(working) && !x.sent().is_empty()
+    })
+    .await;
+    assert_eq!(x.store.guide_applied(&r_all), 1);
+    assert_eq!(x.store.guide_applied(&r_slack), 1);
+    assert_eq!(x.store.guide_applied(&r_other), 0);
+    let rec_a = x.drafters().into_iter().next().unwrap();
+    assert!(rec_a.pending_guides.is_empty());
+    let first_turn = &x.sent()[0];
+    let lines: Vec<&str> = first_turn.lines().collect();
+    assert_eq!(lines.len(), 7, "{first_turn}");
+    assert!(lines[1].starts_with("<<<GUIDANCE "));
+    let g_json: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
+    assert_eq!(
+        g_json["rules"],
+        serde_json::json!(["Keep replies concise.", "No exclamation marks on Slack."])
+    );
+    assert_eq!(
+        g_json["memories"],
+        serde_json::json!(["I own checkout latency."])
+    );
+    assert!(!lines[5].contains("Keep replies concise."));
+    assert!(!lines[5].contains("I own checkout latency."));
+
+    // Follow-up ask on the same thread (Host::more) does not re-send guidance or re-count applied.
+    x.add(ask(11, THREAD_A));
+    x.until("more given", |x| x.drafters()[0].given_through == Some(2))
+        .await;
+    ga.open();
+    x.until("more turn sent", |x| x.sent().len() >= 2).await;
+    assert!(!x.sent()[1].contains("<<<GUIDANCE"));
+    assert_eq!(x.store.guide_applied(&r_all), 1);
+    assert_eq!(x.store.guide_applied(&r_slack), 1);
+    assert_eq!(x.store.guide_applied(&r_other), 0);
+
+    // Second thread whose launch fails (`admitted.start` error) leaves `applied` unincremented
+    // and preserves `pending_guides` on the failed record.
+    x.add(ask(12, THREAD_B));
+    x.until("drafter B failed", |x| {
+        x.drafters()
+            .iter()
+            .any(|r| r.id != rec_a.id && matches!(r.state, SessionState::Failed { .. }))
+    })
+    .await;
+    let rec_b = x.drafters().into_iter().find(|r| r.id != rec_a.id).unwrap();
+    assert_eq!(x.store.guide_applied(&r_all), 1);
+    assert_eq!(x.store.guide_applied(&r_slack), 1);
+    assert_eq!(rec_b.pending_guides, vec![r_all.clone(), r_slack.clone()]);
+
+    // After restart, retrying B launches it -> counts once and clears pending_guides.
+    // A further retry after a mid-run failure never double-counts.
+    let crashed = Script {
+        on_start: vec![],
+        turns: vec![vec![Step::Exit(1)]],
+    };
+    let y = world(x.store.copy(), vec![crashed, drafter(&gb)], vec![]).await;
+    w(y.host.retry(&rec_b.id)).await.unwrap();
+    y.until("drafter B failed after launch", |y| {
+        y.store
+            .record(&rec_b.id)
+            .is_some_and(|r| matches!(r.state, SessionState::Failed { .. }) && r.claude_started)
+    })
+    .await;
+    assert_eq!(y.store.guide_applied(&r_all), 2);
+    assert_eq!(y.store.guide_applied(&r_slack), 2);
+    assert_eq!(y.store.guide_applied(&r_other), 0);
+    assert!(y.store.record(&rec_b.id).unwrap().pending_guides.is_empty());
+
+    w(y.host.retry(&rec_b.id)).await.unwrap();
+    y.until("drafter B working on second retry", |y| {
+        y.store.record(&rec_b.id).is_some_and(|r| working(&r))
+    })
+    .await;
+    assert_eq!(y.store.guide_applied(&r_all), 2);
+    assert_eq!(y.store.guide_applied(&r_slack), 2);
+    assert_eq!(y.store.guide_applied(&r_other), 0);
+    gb.open();
+}

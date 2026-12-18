@@ -16,7 +16,7 @@ const PROJECT: &str = "gitlab:project:pay/api";
 const CHANGE: &str = "gitlab:mr:pay/api!120";
 const PIPELINE: &str = "gitlab:pipeline:pay/api:900";
 const ACCOUNT: &str = "user-42";
-const WS: &str = "ws_01JFN00000000000000000000A";
+pub(super) const WS: &str = "ws_01JFN00000000000000000000A";
 const SESSION: &str = "ses_01JFN00000000000000000000A";
 const OTHER_SESSION: &str = "ses_01JFN00000000000000000000B";
 const BRANCH: &str = "armageddon/fix-5f1c";
@@ -81,7 +81,9 @@ fn disable(s: &mut Store) {
     s.apply_coder_project(&op, None, t("11:19")).unwrap();
 }
 
-fn ready() -> (Store, CoderMappingId) {
+/// A coder project and the workstream, with a finished Unverified Coder job (V47) for each of
+/// SESSION and OTHER_SESSION, failures 1 and 2: a push is a finished job's.
+pub(super) fn ready() -> (Store, CoderMappingId) {
     let mut s = world();
     declare(&mut s, declaration());
     let coder = enable(&mut s);
@@ -92,6 +94,9 @@ fn ready() -> (Store, CoderMappingId) {
             [WS],
         )
         .unwrap();
+    for (generation, session) in [(1, SESSION), (2, OTHER_SESSION)] {
+        super::coder_jobs::unverified(s.connection(), generation, session, coder.as_str(), WS);
+    }
     (s, coder)
 }
 
@@ -137,7 +142,7 @@ fn draft(coder: &CoderMappingId) -> PushDraft {
     draft_with(coder, SESSION, payload())
 }
 
-fn propose(s: &mut Store, coder: &CoderMappingId) -> ProposalId {
+pub(super) fn propose(s: &mut Store, coder: &CoderMappingId) -> ProposalId {
     s.propose_push(&draft(coder), t("11:10")).unwrap().0
 }
 
@@ -350,6 +355,71 @@ fn a_push_needs_a_valid_commit_and_the_clean_coder_project_it_was_made_under() {
     );
     assert_eq!(count(&s, "pushes"), 0);
     assert_eq!(count(&s, "proposals WHERE kind='git.push'"), 0);
+}
+
+#[test]
+fn a_push_is_a_finished_unverified_coder_jobs() {
+    let (mut s, coder) = ready();
+    let why = "a push is a finished coder job's";
+    let stranger = "ses_01JFN00000000000000000000C";
+    let e = s
+        .propose_push(&draft_with(&coder, stranger, payload()), t("11:10"))
+        .unwrap_err();
+    assert!(e.to_string().contains(why), "{e}");
+    // A job that ended otherwise has nothing to push.
+    let c = s.connection();
+    super::coder_jobs::intake(c, 3, coder.as_str(), WS);
+    c.execute_batch(&format!(
+        "INSERT INTO agent_sessions (id, role, cwd, claude, model, state, state_name, started_at,
+           ran_ms, host)
+         VALUES ('{stranger}', 'coder', '', 'native-c', '', '{{\"state\":\"working\"}}',
+           'working', 0, 0, '{{}}');
+         INSERT INTO coder_jobs (generation, session_id, claude, binding, claimed_at, phase,
+           outcome, finished_at)
+         VALUES (3, '{stranger}', 'native-c', '{{}}', 0, 'finished', 'failed', 1);"
+    ))
+    .unwrap();
+    let e = s
+        .propose_push(&draft_with(&coder, stranger, payload()), t("11:10"))
+        .unwrap_err();
+    assert!(e.to_string().contains(why), "{e}");
+    assert_eq!(count(&s, "pushes"), 0);
+    propose(&mut s, &coder);
+    assert_eq!(count(&s, "pushes"), 1);
+}
+
+#[test]
+fn v46_upgrades_and_downgrades_with_the_coder_jobs_and_keeps_its_pushes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("coder.db");
+    let (mut s, coder) = ready();
+    propose(&mut s, &coder);
+    s.connection()
+        .execute_batch(&format!("VACUUM INTO '{}'", path.display()))
+        .unwrap();
+    drop(s);
+    let s = Store::open(&path).unwrap();
+    s.connection()
+        .execute_batch(wire_migration::UNDO_V47)
+        .unwrap();
+    assert_eq!(s.schema_version().unwrap(), 46);
+    let old = dump(&s);
+    drop(s);
+    let mut s = Store::open(&path).unwrap();
+    assert_eq!(s.schema_version().unwrap(), Store::known_version());
+    // The push made before keeps; a new one needs its job.
+    assert_eq!(count(&s, "pushes"), 1);
+    assert_eq!(count(&s, "coder_jobs"), 0);
+    let mut other = payload();
+    other["new"] = json!(sha('c'));
+    assert!(
+        s.propose_push(&draft_with(&coder, OTHER_SESSION, other), t("11:11"))
+            .is_err()
+    );
+    s.connection()
+        .execute_batch(wire_migration::UNDO_V47)
+        .unwrap();
+    assert_eq!(dump(&s), old);
 }
 
 #[test]

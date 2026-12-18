@@ -30,9 +30,15 @@ fn gitlab() -> BridgeId {
     "gitlab".parse().unwrap()
 }
 
-/// A store with one approved push, and the effects its approval returned.
-fn approved() -> (Store, armageddon_proto::local_api::ProposalId, Vec<Effect>) {
-    let mut s = Store::open_in_memory().unwrap();
+/// A store with one approved push, the effects its approval returned, and the folder it is in.
+fn approved() -> (
+    Store,
+    armageddon_proto::local_api::ProposalId,
+    Vec<Effect>,
+    tempfile::TempDir,
+) {
+    let db = tempfile::tempdir().unwrap();
+    let mut s = Store::open(&db.path().join("private.db")).unwrap();
     s.insert_bridge(&Registration {
         id: gitlab(),
         name: "gitlab".into(),
@@ -73,6 +79,33 @@ fn approved() -> (Store, armageddon_proto::local_api::ProposalId, Vec<Effect>) {
     let create: CreateWorkstream =
         serde_json::from_value(json!({"key": "ws-key", "title": "Fix !120"})).unwrap();
     let workstream = s.create_workstream(&create, t("11:00")).unwrap().0.id;
+    // A push is a finished Unverified Coder job's (V47): the fixture writes its failure, session
+    // and job.
+    rusqlite::Connection::open(db.path().join("private.db"))
+        .unwrap()
+        .execute_batch(&format!(
+            "INSERT INTO requests (request_id, bridge_id, kind, params, deadline, state, created_at)
+             VALUES ('req_c', 'gitlab', 'object', '{{}}', 0, 'created', 0),
+                    ('req_p', 'gitlab', 'object', '{{}}', 0, 'created', 0);
+             INSERT INTO coder_intake (generation, bridge_id, registration, coder_id, project,
+               scope, change, pipeline, head, workstream, failed, observed_at, change_read,
+               pipeline_read)
+             VALUES (1, 'gitlab', zeroblob(16), '{coder}', 'gitlab:project:pay/api',
+               'project:pay/api', 'gitlab:mr:pay/api!120', 'gitlab:pipeline:pay/api:900',
+               '{base}', '{workstream}', 'test_proration', 0, 'req_c', 'req_p');
+             INSERT INTO agent_sessions (id, role, cwd, claude, model, state, state_name,
+               started_at, ran_ms, host)
+             VALUES ('ses_01JFN00000000000000000000A', 'coder', '', 'native-a', '',
+               '{{\"state\":\"working\"}}', 'working', 0, 0, '{{}}');
+             INSERT INTO coder_jobs (generation, session_id, claude, binding, claimed_at, phase,
+               outcome, finished_at, result)
+             VALUES (1, 'ses_01JFN00000000000000000000A', 'native-a', '{{}}', 0, 'finished',
+               'unverified', 1, '{{}}');",
+            coder = coder.as_str(),
+            base = "a".repeat(40),
+            workstream = workstream.as_str(),
+        ))
+        .unwrap();
     let draft = PushDraft {
         bridge: gitlab(),
         coder,
@@ -111,7 +144,7 @@ fn approved() -> (Store, armageddon_proto::local_api::ProposalId, Vec<Effect>) {
         payload_hash: card.action.unwrap().payload_hash,
     };
     let effects = s.approve(&approve, t("11:12")).unwrap().effects;
-    (s, id, effects)
+    (s, id, effects, db)
 }
 
 /// An executor on `s`, at 11:12: it, its store, its changes and what must outlive it.
@@ -176,7 +209,7 @@ async fn a_new_week_reads_the_workstreams_list_again() {
 
 #[tokio::test]
 async fn an_approved_push_ends_not_sent_and_never_runs() {
-    let (s, id, effects) = approved();
+    let (s, id, effects, _db) = approved();
     assert!(
         matches!(effects.as_slice(), [Effect::Push { .. }]),
         "{effects:?}"

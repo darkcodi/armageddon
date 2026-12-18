@@ -11,9 +11,37 @@ pub(super) fn through_v24(path: &std::path::Path) {
     crate::store::migrate(&mut conn, 24).unwrap();
 }
 
+macro_rules! undo_v47 {
+    () => {
+        "DROP TRIGGER pushes_of_coder;
+DROP TRIGGER coder_jobs_stay;
+DROP TRIGGER coder_phase;
+DROP TRIGGER coder_draft;
+DROP TRIGGER coder_once;
+DROP TRIGGER coder_binding_fixed;
+DROP TRIGGER coder_native_reserved;
+DROP TRIGGER coder_job_session;
+DROP INDEX coder_kept;
+DROP TABLE coder_jobs;
+DROP TRIGGER coder_intake_problem;
+DROP TRIGGER coder_intake_disabled;
+DROP TABLE coder_invalidations;
+DROP TRIGGER coder_intake_stay;
+DROP TRIGGER coder_intake_fixed;
+DROP INDEX coder_intake_by_workstream;
+DROP INDEX coder_intake_by_coder;
+DROP INDEX coder_intake_by_change;
+DROP TABLE coder_intake;
+PRAGMA user_version = 46;"
+    };
+}
+pub(super) const UNDO_V47: &str = undo_v47!();
+
 macro_rules! undo_v46 {
     () => {
-        "DROP INDEX proposals_started;
+        concat!(
+            undo_v47!(),
+            "DROP INDEX proposals_started;
 DROP TABLE done_week;
 DROP TRIGGER workstream_made_done;
 DROP TRIGGER workstream_reopened;
@@ -21,6 +49,7 @@ DROP TRIGGER workstream_done;
 DROP INDEX workstreams_done;
 ALTER TABLE workstreams DROP COLUMN done_at;
 PRAGMA user_version = 45;"
+        )
     };
 }
 pub(super) const UNDO_V46: &str = undo_v46!();

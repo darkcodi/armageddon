@@ -6,7 +6,7 @@
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
     V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V40,
-    V41, V42, V43, V44, V45, V46,
+    V41, V42, V43, V44, V45, V46, V47,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -2826,4 +2826,159 @@ CREATE TABLE done_week (
 ) STRICT;
 CREATE INDEX proposals_started ON proposals (json_extract(state, '$.workstream'))
   WHERE state_name = 'accepted';
+"#;
+
+/// V47. The Coder's jobs. `coder_intake` is one observed failure of one MR's pipeline on one
+/// coder project, with its two reads: written once, then made stale at most once, by its first
+/// cause, and kept. Its key is the `pipeline.failed` event's `change_seq`, never reused.
+/// `coder_invalidations` holds the open failures whose consent went (the coder project disabled
+/// or latched with a problem) for that writer to stale in its own transaction, as
+/// `push_invalidations` does. `coder_jobs` is one Coder job per failure: its reserved session
+/// and native id, fixed; its owner, checkout receipt, run and editor, each written once; its
+/// phase, only forward; its outcome, time and result, written together once; and `settled`,
+/// the proof an uncertain end's editor is gone; and its draft, the push card it made or a final
+/// refusal's words, once. A push is a finished Unverified job's.
+const V47: &str = r#"
+CREATE TABLE coder_intake (
+ generation INTEGER PRIMARY KEY CHECK(generation>0),
+ bridge_id TEXT NOT NULL,
+ registration BLOB NOT NULL CHECK(length(registration)=16),
+ coder_id TEXT NOT NULL,
+ project TEXT NOT NULL,
+ scope TEXT NOT NULL,
+ change TEXT NOT NULL,
+ pipeline TEXT NOT NULL,
+ head TEXT NOT NULL,
+ workstream TEXT NOT NULL REFERENCES workstreams(id),
+ failed TEXT NOT NULL CHECK(length(failed) BETWEEN 1 AND 480),
+ observed_at INTEGER NOT NULL,
+ change_read TEXT NOT NULL UNIQUE REFERENCES requests(request_id),
+ pipeline_read TEXT NOT NULL UNIQUE REFERENCES requests(request_id),
+ stale_at INTEGER,
+ stale_why TEXT CHECK(stale_why IN ('pipeline','closed','merged','disabled','problem','workstream')),
+ CHECK((stale_at IS NULL)=(stale_why IS NULL))
+) STRICT;
+CREATE INDEX coder_intake_by_change ON coder_intake(bridge_id,change) WHERE stale_at IS NULL;
+CREATE INDEX coder_intake_by_coder ON coder_intake(coder_id) WHERE stale_at IS NULL;
+CREATE INDEX coder_intake_by_workstream ON coder_intake(workstream);
+-- Only the first cause is kept, and nothing else ever changes.
+CREATE TRIGGER coder_intake_fixed BEFORE UPDATE ON coder_intake
+WHEN OLD.stale_at IS NOT NULL OR NEW.stale_at IS NULL
+ OR NEW.generation IS NOT OLD.generation OR NEW.bridge_id IS NOT OLD.bridge_id
+ OR NEW.registration IS NOT OLD.registration OR NEW.coder_id IS NOT OLD.coder_id
+ OR NEW.project IS NOT OLD.project OR NEW.scope IS NOT OLD.scope OR NEW.change IS NOT OLD.change
+ OR NEW.pipeline IS NOT OLD.pipeline OR NEW.head IS NOT OLD.head
+ OR NEW.workstream IS NOT OLD.workstream OR NEW.failed IS NOT OLD.failed
+ OR NEW.observed_at IS NOT OLD.observed_at
+ OR NEW.change_read IS NOT OLD.change_read OR NEW.pipeline_read IS NOT OLD.pipeline_read
+BEGIN SELECT RAISE(ABORT,'an observed failure is what it was'); END;
+CREATE TRIGGER coder_intake_stay BEFORE DELETE ON coder_intake
+BEGIN SELECT RAISE(ABORT,'an observed failure is kept'); END;
+-- Consent went: the coder project's writer stales these in the same transaction.
+CREATE TABLE coder_invalidations (
+ generation INTEGER PRIMARY KEY REFERENCES coder_intake(generation),
+ why TEXT NOT NULL CHECK(why IN ('disabled','problem'))
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER coder_intake_disabled AFTER DELETE ON coder_projects
+BEGIN INSERT OR IGNORE INTO coder_invalidations
+ SELECT generation,'disabled' FROM coder_intake WHERE coder_id=OLD.id AND stale_at IS NULL; END;
+CREATE TRIGGER coder_intake_problem AFTER UPDATE OF problem ON coder_projects
+WHEN NEW.problem IS NOT NULL
+BEGIN INSERT OR IGNORE INTO coder_invalidations
+ SELECT generation,'problem' FROM coder_intake WHERE coder_id=NEW.id AND stale_at IS NULL; END;
+
+CREATE TABLE coder_jobs (
+ generation INTEGER PRIMARY KEY REFERENCES coder_intake(generation),
+ session_id TEXT NOT NULL UNIQUE REFERENCES agent_sessions(id),
+ claude TEXT NOT NULL UNIQUE,
+ binding TEXT NOT NULL CHECK(json_valid(binding)),
+ claimed_at INTEGER NOT NULL,
+ phase TEXT NOT NULL CHECK(phase IN
+  ('claimed','creating','prepared','started','finished','cleanup','closed')),
+ owner BLOB CHECK(length(owner) BETWEEN 1 AND 16384),
+ receipt BLOB CHECK(length(receipt) BETWEEN 1 AND 16384),
+ run TEXT UNIQUE REFERENCES agent_ledger(run_id),
+ editor_boot BLOB CHECK(length(editor_boot)=16),
+ editor_pid INTEGER CHECK(editor_pid>0),
+ editor_started INTEGER,
+ cancelled INTEGER NOT NULL DEFAULT 0 CHECK(cancelled IN (0,1)),
+ outcome TEXT CHECK(outcome IN ('unverified','failed','sandbox_unavailable','stale','stopped',
+  'unsettled','uncertain_exit','interrupted')),
+ finished_at INTEGER,
+ result TEXT CHECK(json_valid(result)),
+ settled INTEGER NOT NULL DEFAULT 0 CHECK(settled IN (0,1)),
+ draft TEXT REFERENCES pushes(proposal_id),
+ draft_refused TEXT CHECK(draft_refused IS NULL OR length(draft_refused) BETWEEN 1 AND 300),
+ cleaned INTEGER NOT NULL DEFAULT 0 CHECK(cleaned IN (0,1)),
+ CHECK(receipt IS NULL OR owner IS NOT NULL),
+ CHECK(phase NOT IN ('creating','prepared','started') OR owner IS NOT NULL),
+ CHECK(phase NOT IN ('prepared','started') OR receipt IS NOT NULL),
+ CHECK(phase NOT IN ('claimed','creating','prepared') OR run IS NULL),
+ CHECK(phase!='started' OR run IS NOT NULL),
+ CHECK((editor_boot IS NULL)=(editor_pid IS NULL) AND (editor_pid IS NULL)=(editor_started IS NULL)),
+ CHECK(editor_pid IS NULL OR run IS NOT NULL),
+ CHECK((outcome IS NULL)=(finished_at IS NULL)),
+ CHECK(phase IN ('claimed','creating','prepared','started') OR outcome IS NOT NULL),
+ CHECK(outcome IS NULL OR phase IN ('finished','cleanup','closed')),
+ CHECK(result IS NULL OR outcome IS 'unverified'),
+ CHECK(settled=0 OR outcome IS 'unsettled' OR outcome IS 'uncertain_exit'),
+ CHECK(draft IS NULL OR draft_refused IS NULL),
+ CHECK((draft IS NULL AND draft_refused IS NULL) OR outcome IS 'unverified'),
+ CHECK((phase='closed')=(cleaned=1))
+) STRICT;
+CREATE INDEX coder_kept ON coder_jobs(session_id) WHERE cleaned=0;
+-- A job's session is a Coder's, under the job's native id.
+CREATE TRIGGER coder_job_session BEFORE INSERT ON coder_jobs
+WHEN NOT EXISTS(SELECT 1 FROM agent_sessions
+                WHERE id=NEW.session_id AND role='coder' AND claude=NEW.claude)
+BEGIN SELECT RAISE(ABORT,'a coder job is its coder session''s'); END;
+-- A Coder's native id is never an ordinary session's (as review_native_reserved).
+CREATE TRIGGER coder_native_reserved BEFORE INSERT ON agent_sessions
+WHEN EXISTS(SELECT 1 FROM coder_jobs WHERE claude=NEW.claude)
+BEGIN SELECT RAISE(ABORT,'reserved coder identity'); END;
+-- What a job is never changes.
+CREATE TRIGGER coder_binding_fixed BEFORE UPDATE OF generation,session_id,claude,binding,claimed_at
+ ON coder_jobs
+BEGIN SELECT RAISE(ABORT,'fixed coder binding'); END;
+-- Written once: owner, receipt, run, the editor (all three), the cancel bit, the outcome with
+-- its time and result, settled, cleaned, and the draft or its refusal, never one for the other.
+CREATE TRIGGER coder_once BEFORE UPDATE ON coder_jobs
+WHEN (OLD.owner IS NOT NULL AND NEW.owner IS NOT OLD.owner)
+ OR (OLD.receipt IS NOT NULL AND NEW.receipt IS NOT OLD.receipt)
+ OR (OLD.run IS NOT NULL AND NEW.run IS NOT OLD.run)
+ OR (OLD.editor_pid IS NOT NULL AND (NEW.editor_boot IS NOT OLD.editor_boot
+     OR NEW.editor_pid IS NOT OLD.editor_pid OR NEW.editor_started IS NOT OLD.editor_started))
+ OR (OLD.cancelled=1 AND NEW.cancelled=0)
+ OR (OLD.outcome IS NOT NULL AND (NEW.outcome IS NOT OLD.outcome
+     OR NEW.finished_at IS NOT OLD.finished_at OR NEW.result IS NOT OLD.result))
+ OR (OLD.settled=1 AND NEW.settled=0)
+ OR (OLD.cleaned=1 AND NEW.cleaned=0)
+ OR (OLD.draft IS NOT NULL AND NEW.draft IS NOT OLD.draft)
+ OR (OLD.draft_refused IS NOT NULL AND NEW.draft_refused IS NOT OLD.draft_refused)
+BEGIN SELECT RAISE(ABORT,'a coder job is written once'); END;
+-- A draft, the card propose_push made or a final refusal's words, is written only while the
+-- job is finished and keeps its checkout, and its card is this job's own session's push.
+CREATE TRIGGER coder_draft BEFORE UPDATE OF draft, draft_refused ON coder_jobs
+WHEN (NEW.draft IS NOT OLD.draft OR NEW.draft_refused IS NOT OLD.draft_refused)
+ AND (OLD.phase IS NOT 'finished' OR NEW.phase IS NOT 'finished'
+  OR (NEW.draft IS NOT NULL AND NOT EXISTS(SELECT 1 FROM pushes p
+      WHERE p.proposal_id = NEW.draft AND p.session = NEW.session_id)))
+BEGIN SELECT RAISE(ABORT,'a coder draft is its own finished fix''s'); END;
+-- Phases only move forward: claimed→creating→prepared→started→finished→cleanup→closed,
+-- with finished reachable from any open phase (stale, stopped, interrupted).
+CREATE TRIGGER coder_phase BEFORE UPDATE OF phase ON coder_jobs
+WHEN NEW.phase IS NOT OLD.phase AND NOT (
+ (OLD.phase='claimed' AND NEW.phase IN ('creating','finished')) OR
+ (OLD.phase='creating' AND NEW.phase IN ('prepared','finished')) OR
+ (OLD.phase='prepared' AND NEW.phase IN ('started','finished')) OR
+ (OLD.phase='started' AND NEW.phase='finished') OR
+ (OLD.phase='finished' AND NEW.phase='cleanup') OR
+ (OLD.phase='cleanup' AND NEW.phase='closed'))
+BEGIN SELECT RAISE(ABORT,'a coder job only moves forward'); END;
+CREATE TRIGGER coder_jobs_stay BEFORE DELETE ON coder_jobs
+BEGIN SELECT RAISE(ABORT,'a coder job is kept'); END;
+-- pushes.session is a finished Unverified Coder job's session.
+CREATE TRIGGER pushes_of_coder BEFORE INSERT ON pushes
+WHEN NOT EXISTS(SELECT 1 FROM coder_jobs WHERE session_id=NEW.session AND outcome='unverified')
+BEGIN SELECT RAISE(ABORT,'a push is a finished coder job''s'); END;
 "#;

@@ -462,16 +462,18 @@ fn a_press_is_the_next_version_kept_for_the_owner_until_told() {
         };
         assert_eq!(next.version, now.version + 1);
         assert_eq!(next.updated_at, pin.updated_at, "a press leaves it");
-        assert_eq!(out.owner, ses(1));
         assert_eq!(
-            out.pressed,
-            PinPressed {
-                key: bid("p"),
-                version: now.version,
-                block: bid(block),
-                press: what.clone(),
-                at: Timestamp::from(t("12:00")),
-            }
+            out.told,
+            Some(PinTold {
+                owner: ses(1),
+                pressed: PinPressed {
+                    key: bid("p"),
+                    version: now.version,
+                    block: bid(block),
+                    press: what.clone(),
+                    at: Timestamp::from(t("12:00")),
+                },
+            })
         );
         assert_eq!(listed(&s)[0], *next);
         now = *next;
@@ -535,6 +537,113 @@ fn a_press_is_the_next_version_kept_for_the_owner_until_told() {
         None,
     );
     assert_eq!(listed(&s)[0], now, "nothing refused was written");
+}
+
+/// A built-in pin of `blocks`, by you, as the daemon will make one: no session, no key.
+fn builtin(s: &Store, blocks: &[Block]) -> Pin {
+    s.connection()
+        .execute(
+            "INSERT INTO pins (id, kind, by, title, wide, version, updated_at, blocks)
+             VALUES (?1, 'today', '{\"by\":\"you\"}', 'Today', 0, 1, 0, ?2)",
+            params![PIN, serde_json::to_string(blocks).unwrap()],
+        )
+        .unwrap();
+    listed(s).pop().unwrap()
+}
+
+fn kept_presses(s: &Store) -> i64 {
+    s.connection()
+        .query_row("SELECT count(*) FROM pin_presses", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// A pin no agent owns takes your ticks, each its next version and yours alone: nothing is
+/// kept for anyone, and its own refusals hold as for any pin.
+#[test]
+fn a_pin_no_agent_owns_takes_your_ticks_and_tells_no_one() {
+    let mut s = store();
+    let pin = builtin(
+        &s,
+        &[checklist("today", &[("dana", false), ("ops-7", false)])],
+    );
+    assert_eq!(pin.by, PinBy::You);
+    let tick = |item: &str, done| Press::Tick {
+        item: bid(item),
+        done,
+    };
+    let out = press(&mut s, &pin, "today", tick("dana", true)).unwrap();
+    assert_eq!(out.told, None);
+    let PinsChange::Changed { pin: ticked } = out.change else {
+        panic!()
+    };
+    assert_eq!(ticked.version, 2);
+    let Block::Checklist(list) = &ticked.blocks[0] else {
+        panic!()
+    };
+    assert_eq!(
+        list.items.iter().map(|i| i.done).collect::<Vec<_>>(),
+        [true, false]
+    );
+    assert_eq!(listed(&s)[0], *ticked);
+    assert_eq!(kept_presses(&s), 0, "no one to tell");
+
+    let unticked = pressed(&mut s, &ticked, "today", tick("dana", false));
+    assert_eq!(unticked.version, 3);
+    refused(
+        press(&mut s, &ticked, "today", tick("ops-7", true)),
+        ApiErrorCode::Conflict,
+        None,
+    );
+    refused(
+        press(&mut s, &unticked, "today", tick("nobody", true)),
+        ApiErrorCode::InvalidParams,
+        Some("press.item"),
+    );
+    assert_eq!(listed(&s)[0], unticked, "nothing refused was written");
+    assert_eq!(kept_presses(&s), 0);
+}
+
+/// Any other press on a pin no agent owns is refused at `press`, in words: nothing would read
+/// it. Before its version or its block is looked at, since none of them could make it go.
+#[test]
+fn a_pin_no_agent_owns_takes_no_answers() {
+    let mut s = store();
+    let pin = builtin(
+        &s,
+        &[
+            choice("q", "Which?", &["One", "Two"]),
+            buttons("row", &["Retry"]),
+            input("note"),
+            checklist("today", &[("dana", false)]),
+        ],
+    );
+    let mut stale = pin.clone();
+    stale.version = 9;
+    for (block, what) in [
+        ("q", Press::Choose { index: 0 }),
+        ("row", Press::Button { id: bid("b0") }),
+        (
+            "note",
+            Press::Input {
+                text: "Check the pool".to_owned(),
+            },
+        ),
+    ] {
+        for at in [&pin, &stale] {
+            let e = press(&mut s, at, block, what.clone()).unwrap_err();
+            let CallError::Refused(e) = &e else {
+                panic!("{e:?}")
+            };
+            assert_eq!(e.message, "This pin takes no answers.", "{block}");
+            refused(
+                press(&mut s, at, block, what.clone()),
+                ApiErrorCode::InvalidParams,
+                Some("press"),
+            );
+        }
+    }
+    assert_eq!(listed(&s)[0], pin, "nothing was written");
+    assert_eq!(kept_presses(&s), 0);
 }
 
 #[test]

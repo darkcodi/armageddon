@@ -3,6 +3,8 @@
 //! - An agent's pin is its session's, named by the agent's own key. Each set and each press is
 //!   its next version. A press is recorded at once ([`Pin::press`]) and kept in `pin_presses`
 //!   for the owner until it is told ([`Store::presses_for`], [`Store::press_delivered`]).
+//! - A pin no agent owns (a built-in) takes only your ticks: each is its next version, yours
+//!   alone, kept on the pin and told to no one. Any other press on it is refused at `press`.
 //! - Its owner having ended is read from `agent_sessions` at each read and each press, never
 //!   written on the pin: a session that ended takes no press (`unavailable`), and one queued
 //!   again takes them again.
@@ -49,10 +51,17 @@ pub struct PinSet {
     pub changes: Vec<PinsChange>,
 }
 
-/// What [`Store::press_pin`] did: the pin as it is now, and what its owner is told.
+/// What [`Store::press_pin`] did: the pin as it is now, and what its owner is told, if it has
+/// one. A pin no agent owns (a built-in) takes only your ticks, and tells no one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinPress {
     pub change: PinsChange,
+    pub told: Option<PinTold>,
+}
+
+/// A press kept for the pin's owner until it is told ([`Store::presses_for`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinTold {
     pub owner: SessionId,
     pub pressed: PinPressed,
 }
@@ -527,9 +536,10 @@ impl Store {
     }
 
     /// `pins.press`: your press, recorded ([`Pin::press`]) as the pin's next version and kept
-    /// for its owner. `not_found` for a pin that isn't there, `unavailable` when its owner has
-    /// ended (or it has no agent to answer), `conflict` when it changed since the version
-    /// pressed, `invalid_params` for what it doesn't have.
+    /// for its owner. A pin no agent owns takes only a tick, yours alone, and tells no one.
+    /// `not_found` for a pin that isn't there, `unavailable` when its owner has ended,
+    /// `conflict` when it changed since the version pressed, `invalid_params` for what it
+    /// doesn't have, and at `press` for any other press on a pin no agent owns.
     pub fn press_pin(
         &mut self,
         press: &PressPin,
@@ -541,12 +551,14 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let row = shown(&tx, press.pin.as_str())?.ok_or_else(not_found)?;
-        let (Some(owner), Some(key)) = (row.owner()?, row.key.as_deref()) else {
-            return Err(refused(
-                ApiErrorCode::Unavailable,
-                "This pin has no agent to answer.",
-            ));
+        let owner = match (row.owner()?, row.key.as_deref()) {
+            (Some(owner), Some(key)) => Some((owner, key)),
+            (None, None) => None,
+            _ => return Err(StoreError::decode("pin owner", "a session without its key").into()),
         };
+        if owner.is_none() && !matches!(press.press, Press::Tick { .. }) {
+            return Err(invalid("press", "This pin takes no answers."));
+        }
         if row.ended {
             return Err(refused(
                 ApiErrorCode::Unavailable,
@@ -576,27 +588,33 @@ impl Store {
                 json(&pin.blocks)?,
                 json(&ticked)?
             ])?;
-        let pressed = PinPressed {
-            key: BlockId::try_from(key).map_err(|e| StoreError::decode("pin key", e))?,
-            version: press.version,
-            block: press.block.clone(),
-            press: press.press.clone(),
-            at: Timestamp::from(now),
+        let told = match owner {
+            Some((owner, key)) => {
+                let pressed = PinPressed {
+                    key: BlockId::try_from(key).map_err(|e| StoreError::decode("pin key", e))?,
+                    version: press.version,
+                    block: press.block.clone(),
+                    press: press.press.clone(),
+                    at: Timestamp::from(now),
+                };
+                tx.prepare_cached(
+                    "INSERT INTO pin_presses (pin_id, session, version, pressed)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )?
+                .execute(params![
+                    press.pin.as_str(),
+                    owner.as_str(),
+                    press.version,
+                    json(&pressed)?
+                ])?;
+                Some(PinTold { owner, pressed })
+            }
+            None => None,
         };
-        tx.prepare_cached(
-            "INSERT INTO pin_presses (pin_id, session, version, pressed) VALUES (?1, ?2, ?3, ?4)",
-        )?
-        .execute(params![
-            press.pin.as_str(),
-            owner.as_str(),
-            press.version,
-            json(&pressed)?
-        ])?;
         tx.commit()?;
         Ok(PinPress {
             change: PinsChange::Changed { pin: Box::new(pin) },
-            owner,
-            pressed,
+            told,
         })
     }
 

@@ -241,3 +241,46 @@ async fn a_full_page_evicts_the_oldest_resting_pin_and_pushes_it_removed() {
     .await;
     h.stop_now().await;
 }
+
+/// A pin no agent owns, as QA seeded one: your tick on it is answered and pushed once, with no
+/// one to tell, and an answer to it is refused at `press` in words, never `unavailable`.
+#[tokio::test]
+async fn a_pin_no_agent_owns_takes_your_tick_over_the_socket() {
+    let clock = Arc::new(ManualTimer::new(jiff::Timestamp::now()));
+    let h = started(&clock).await;
+    let blocks = json!([
+        {"block": "checklist", "id": "today", "items": [{"id": "dana", "text": "Reply to Dana"}]},
+        {"block": "choice", "id": "go", "question": "Deploy now?", "choices": ["Yes", "Later"]},
+    ]);
+    db(&h)
+        .execute(
+            "INSERT INTO pins (id, kind, by, title, wide, version, updated_at, blocks)
+             VALUES ('pin_00000000000000000000000001', 'today', '{\"by\":\"you\"}', 'Today', 0,
+               1, 0, ?1)",
+            [blocks.to_string()],
+        )
+        .unwrap();
+    let mut sub = Sub::new(&h, "pins").await;
+    let id = "pin_00000000000000000000000001";
+    let mut app = h.app().await;
+    let tick = json!({"pin": id, "version": 1, "block": "today",
+        "press": {"press": "tick", "item": "dana", "done": true}});
+    let ticked = app.ok("pins.press", tick).await;
+    assert_eq!(ticked["version"], 2, "{ticked}");
+    assert_eq!(ticked["blocks"][0]["items"][0]["done"], true, "{ticked}");
+    let push = next(&mut sub).await;
+    assert_eq!(push["data"], json!({"change": "changed", "pin": ticked}));
+    assert!(sub.check(&h, "a tick").await.is_empty(), "pushed once");
+    let e = app.err("pins.press", choose(id, 2)).await;
+    assert_eq!(
+        (e["code"].clone(), e["path"].clone()),
+        (json!("invalid_params"), json!("press")),
+        "{e}"
+    );
+    assert_eq!(e["message"], "This pin takes no answers.");
+    let kept: i64 = db(&h)
+        .query_row("SELECT count(*) FROM pin_presses", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kept, 0);
+    h.stop_now().await;
+}

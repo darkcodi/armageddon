@@ -40,6 +40,7 @@
 //! open, which the next start's `resume` takes up: that is core's own rule for a call never
 //! answered, and it spends none of the action's rounds on a call that was never made.
 
+mod pins;
 mod wire;
 
 use std::collections::{BTreeSet, HashMap};
@@ -639,9 +640,9 @@ impl Executor {
             withdrawn,
             unread,
             board,
-            // The pins topic pushes these (M9-pins-serve).
-            pins: _,
+            pins,
         } = executed;
+        self.changes.pins(pins);
         for line in unread {
             tracing::warn!("{}", crate::log::masked_line(&line));
         }

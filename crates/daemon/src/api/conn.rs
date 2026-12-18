@@ -426,7 +426,8 @@ impl Conn {
             | Topic::Notifications
             | Topic::Agents
             | Topic::Agent(_)
-            | Topic::Activity => {
+            | Topic::Activity
+            | Topic::Pins => {
                 let which = match Which::of(&topic) {
                     Some(which) => which,
                     None => return Some(Response::error(id, internal("not the task's topic"))),
@@ -461,13 +462,6 @@ impl Conn {
                         }),
                     },
                 )
-            }
-            // Pins' wire precedes their store.
-            Topic::Pins => {
-                return Some(Response::error(
-                    id,
-                    ApiError::new(ApiErrorCode::Unavailable, "pins aren't served yet"),
-                ));
             }
             Topic::BridgeLog(bridge) => {
                 if ctx.registry.get(bridge).is_none() {

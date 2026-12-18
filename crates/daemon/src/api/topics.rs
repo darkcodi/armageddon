@@ -17,6 +17,9 @@
 //! subscriber gets every push after it, and none it already has. `notifications`' snapshot is
 //! empty: notices are moments.
 //!
+//! `pins` pushes the changes each pin write queued in its own store job, in the order they were
+//! committed; a subscribe's snapshot is read in the job that drains them.
+//!
 //! **The lag rule.** Each topic is a broadcast of [`TOPIC_CAPACITY`] encoded lines, shared by
 //! its subscribers. One more than that behind, a subscriber is told `lagged` and its
 //! subscription ends (the connection's forwarder does that). Nothing waits on a subscriber: a
@@ -32,6 +35,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use armageddon_proto::local_api::activity::ActivityPage;
+use armageddon_proto::local_api::pins::PinList;
 use armageddon_proto::local_api::topics::Topic;
 use armageddon_proto::local_api::wire::encode_line;
 use armageddon_proto::local_api::{
@@ -189,6 +193,7 @@ pub enum Which {
     Notifications,
     Briefings,
     Activity,
+    Pins,
 }
 
 impl Which {
@@ -204,7 +209,8 @@ impl Which {
             Topic::Agents => Some(Self::Agents),
             Topic::Agent(id) => Some(Self::Agent(id.clone())),
             Topic::Briefings => Some(Self::Briefings),
-            Topic::BridgeLog(_) | Topic::Pins => None,
+            Topic::Pins => Some(Self::Pins),
+            Topic::BridgeLog(_) => None,
         }
     }
 }
@@ -256,6 +262,8 @@ impl Topics {
             workstreams_hub: Arc::new(Hub::new(capacity)),
             notices_hub: Arc::new(Hub::new(capacity)),
             activity_hub: Arc::new(Hub::new(capacity)),
+            pins_hub: Arc::new(Hub::new(capacity)),
+            pin_list: None,
             executor,
             settled: Settled::new(started),
             health: health::Health::default(),
@@ -319,6 +327,10 @@ struct Task {
     workstreams_hub: Arc<Hub>,
     notices_hub: Arc<Hub>,
     activity_hub: Arc<Hub>,
+    pins_hub: Arc<Hub>,
+    /// The pins, read for the subscribes `respond` answers now in the job that drained their
+    /// changes; `Err` holds the words to refuse them with.
+    pin_list: Option<Result<PinList, String>>,
     /// The Inbox and the workstreams as last pushed.
     live: Live,
     briefings: briefings::Briefings,
@@ -446,6 +458,7 @@ impl Task {
         }
         self.agents.reap(&self.changes);
         self.page = None;
+        self.pin_list = None;
         self.settle().await;
     }
 
@@ -563,6 +576,17 @@ impl Task {
                     Which::Notifications => {
                         (&self.notices_hub, Snapshot::Notifications(Vec::new()))
                     }
+                    Which::Pins => match &self.pin_list {
+                        Some(Ok(list)) => (&self.pins_hub, Snapshot::Pins(Box::new(list.clone()))),
+                        Some(Err(why)) => {
+                            let _ = reply.send(Err(internal(why.clone())));
+                            return;
+                        }
+                        None => {
+                            let _ = reply.send(Err(internal("the pins couldn't be read")));
+                            return;
+                        }
+                    },
                     Which::Activity => match &self.page {
                         Some(Ok(page)) => (&self.activity_hub, Snapshot::Activity(page.clone())),
                         Some(Err(why)) => {
@@ -609,6 +633,18 @@ impl Task {
     /// workstreams.
     async fn apply(&mut self, asks: &[Ask]) {
         let mut dirty = self.changes.take();
+        let pins_asked = asks.iter().any(|a| {
+            matches!(
+                a,
+                Ask::Subscribe {
+                    which: Which::Pins,
+                    ..
+                }
+            )
+        });
+        if std::mem::take(&mut dirty.pins) || pins_asked {
+            self.pins(pins_asked).await;
+        }
         // Check before answering a subscribe even when the request wins
         // the race with a calendar wake. Retry a lost snapshot on demand.
         let retry = self.briefings.missing()
@@ -775,6 +811,40 @@ impl Task {
                 .publish(PushData::Activity(Box::new(item)));
         }
         self.reset(pushes.lost);
+    }
+
+    /// Pushes the pin changes queued, in the order they were committed, and reads the pins for
+    /// the subscribes asked (when `list`) in the same store job: a snapshot answered at the
+    /// hub's `seq` holds exactly the changes pushed before it. A failed read, or changes
+    /// dropped, tells each subscriber to start again.
+    async fn pins(&mut self, list: bool) {
+        let changes = self.changes.clone();
+        let read = self
+            .store
+            .call(move |s| Ok((changes.take_pins(), list.then(|| s.pins()))))
+            .await;
+        let refused = || "the pins couldn't be read".to_owned();
+        match read {
+            Ok((queued, read)) => {
+                for change in queued.changes {
+                    self.pins_hub.publish(PushData::Pins(change));
+                }
+                if queued.reset {
+                    self.pins_hub.reset();
+                }
+                self.pin_list = read.map(|read| {
+                    read.map_err(|e| {
+                        tracing::error!(error = %e, "couldn't read the pins");
+                        refused()
+                    })
+                });
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "couldn't take the pin changes");
+                self.pins_hub.reset();
+                self.pin_list = list.then(|| Err(refused()));
+            }
+        }
     }
 
     /// Tells each subscriber of a topic `lost` to start again (`lagged`): what it holds can't

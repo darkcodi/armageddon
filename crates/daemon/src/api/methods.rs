@@ -114,8 +114,6 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         Method::WorkstreamsMarkLooked => false,
         // The local fix settings contract precedes its durable writer.
         Method::AgentsCoderProjects | Method::AgentsApplyCoderProject => false,
-        // Pins' wire precedes their store.
-        Method::PinsList | Method::PinsUnpin | Method::PinsPress => false,
         // Rules' wire precedes their store.
         Method::RulesList
         | Method::RulesHistory
@@ -217,7 +215,10 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         | Method::SuggestionsAccept
         | Method::AutonomyApply
         | Method::AutonomySet
-        | Method::AutonomyRemoveOverride => true,
+        | Method::AutonomyRemoveOverride
+        | Method::PinsList
+        | Method::PinsUnpin
+        | Method::PinsPress => true,
     }
 }
 
@@ -250,9 +251,21 @@ pub(super) async fn call(
         Params::WorkstreamsMarkLooked(_) => Err(not_served(Method::WorkstreamsMarkLooked)),
         Params::AgentsCoderProjects(_) => Err(not_served(Method::AgentsCoderProjects)),
         Params::AgentsApplyCoderProject(_) => Err(not_served(Method::AgentsApplyCoderProject)),
-        Params::PinsList(_) => Err(not_served(Method::PinsList)),
-        Params::PinsUnpin(_) => Err(not_served(Method::PinsUnpin)),
-        Params::PinsPress(_) => Err(not_served(Method::PinsPress)),
+        // The pins' writes go through the executor, which queues their pushes in the same job.
+        Params::PinsList(_) => {
+            let list = ctx
+                .store
+                .call(|s| Ok(s.pins()))
+                .await
+                .map_err(|e| ApiError::new(ApiErrorCode::Internal, e.to_string()))?
+                .map_err(|e| ApiError::new(ApiErrorCode::Internal, e.to_string()))?;
+            ok(&list)
+        }
+        Params::PinsUnpin(p) => {
+            ctx.executor.unpin_pin(p).await.map_err(pins_error)?;
+            ok(&Empty {})
+        }
+        Params::PinsPress(p) => ok(&ctx.executor.press_pin(p).await.map_err(pins_error)?),
         Params::RulesList(_) => Err(not_served(Method::RulesList)),
         Params::RulesHistory(_) => Err(not_served(Method::RulesHistory)),
         Params::RulesAdd(_) => Err(not_served(Method::RulesAdd)),
@@ -520,6 +533,16 @@ fn found_event(e: StoredEvent) -> FoundEvent {
         revised_at: e.revised_at,
         revision: e.revision,
         late: e.late,
+    }
+}
+
+/// Core's refusal of a pin's write as it is; its database failing is `internal`.
+fn pins_error(e: crate::executor::ExecutorError) -> ApiError {
+    use crate::executor::ExecutorError as E;
+    match e {
+        E::Call(e) => super::proposals::call_error(e),
+        E::Store(e) => ApiError::new(ApiErrorCode::Internal, e.to_string()),
+        E::Uncallable(refused) => refused,
     }
 }
 

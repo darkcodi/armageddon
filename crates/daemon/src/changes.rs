@@ -23,6 +23,11 @@
 //! `activity` subscriber to take a fresh snapshot.
 
 //!
+//! Pins are queued as their changes, in the order their store jobs committed them: each writer
+//! queues inside its own job ([`Changes::pins`]), and the task drains them inside a store job,
+//! with the `pins` snapshot it answers a subscribe with. At most [`MAX_PIN_CHANGES`]: past it
+//! the queue is dropped with a warning and every subscriber starts again from a snapshot.
+//!
 //! The host marks session changes in the committing job ([`Changes::session`]), which reads the
 //! workstreams again too: a board card's agent and line are its sessions' states and asks. Every
 //! writer of a session or an ask marks it, the Coder's job store's included. [`agents`] also keeps the
@@ -66,6 +71,8 @@ pub struct Dirty {
     pub activity: bool,
     /// A workstream entered or left Archived: Activity's set changed under its subscribers.
     pub activity_reset: bool,
+    /// Pin changes were queued: the task drains them.
+    pub pins: bool,
 }
 
 impl Dirty {
@@ -79,6 +86,7 @@ impl Dirty {
             && !self.workstreams
             && !self.activity
             && !self.activity_reset
+            && !self.pins
     }
 }
 
@@ -143,6 +151,18 @@ impl<T: Clone + Eq + std::hash::Hash> Unique<T> {
     }
 }
 
+/// How many pin changes wait for the task at most. Each is a whole pin, and the task drains them
+/// at every wake, so this is never reached unless it is stuck.
+pub const MAX_PIN_CHANGES: usize = 256;
+
+/// The pin changes queued, in store order, as the task drains them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PinsQueued {
+    pub changes: Vec<armageddon_proto::local_api::pins::PinsChange>,
+    /// Changes were dropped: each subscriber starts again from a snapshot.
+    pub reset: bool,
+}
+
 #[derive(Debug, Default)]
 struct ActivityQueue {
     of: Unique<ProposalId>,
@@ -166,6 +186,7 @@ pub struct Changes {
     touched: Mutex<HashSet<WorkstreamId>>,
     notices: Mutex<VecDeque<Queued>>,
     activity: Mutex<ActivityQueue>,
+    pins: Mutex<PinsQueued>,
     wake: Notify,
 }
 
@@ -341,6 +362,33 @@ impl Changes {
         }
     }
 
+    /// Pin changes, inside the store job that committed them, after those queued before.
+    pub fn pins(
+        &self,
+        changes: impl IntoIterator<Item = armageddon_proto::local_api::pins::PinsChange>,
+    ) {
+        let mut queued = self.pins.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = queued.changes.len();
+        queued.changes.extend(changes);
+        if queued.changes.len() == before {
+            return;
+        }
+        if queued.changes.len() > MAX_PIN_CHANGES {
+            queued.changes.clear();
+            queued.reset = true;
+            tracing::warn!("pin changes were dropped: more than {MAX_PIN_CHANGES} waited");
+        }
+        drop(queued);
+        self.dirty().pins = true;
+        self.wake.notify_one();
+    }
+
+    /// The pin changes queued, oldest first, leaving none. Inside a store job, so that they are
+    /// exactly those committed before it.
+    pub fn take_pins(&self) -> PinsQueued {
+        std::mem::take(&mut *self.pins.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
     /// A workstream entered or left Archived.
     pub fn activity_reset(&self) {
         self.dirty().activity_reset = true;
@@ -371,6 +419,30 @@ mod tests {
 
     fn id(s: &str) -> BridgeId {
         BridgeId::try_from(s).unwrap()
+    }
+
+    /// Pin changes wait in the order queued; past the bound they are dropped for a reset.
+    #[test]
+    fn pin_changes_are_taken_in_order_and_dropped_for_a_reset_past_the_bound() {
+        use armageddon_proto::local_api::pins::PinsChange;
+        let removed = |n: usize| PinsChange::Removed {
+            id: format!("pin_{n:026}").as_str().try_into().unwrap(),
+        };
+        let changes = Changes::new();
+        changes.pins([]);
+        assert!(!changes.take().pins, "nothing queued, nothing marked");
+        changes.pins([removed(1), removed(2)]);
+        changes.pins([removed(3)]);
+        assert!(changes.take().pins);
+        let queued = changes.take_pins();
+        assert_eq!(queued.changes, [removed(1), removed(2), removed(3)]);
+        assert!(!queued.reset);
+        assert_eq!(changes.take_pins(), PinsQueued::default());
+        changes.pins((0..=MAX_PIN_CHANGES).map(removed));
+        let queued = changes.take_pins();
+        assert!(queued.changes.is_empty() && queued.reset);
+        changes.pins([removed(1)]);
+        assert_eq!(changes.take_pins().changes, [removed(1)]);
     }
 
     #[test]

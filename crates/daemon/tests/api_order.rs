@@ -72,6 +72,9 @@ async fn a_method_not_served_is_unknown_whatever_its_params_and_whoever_asks() {
         (Method::ProposalsDeferSuggestions, Capability::Operate),
         (Method::ProposalsUndoDefer, Capability::Operate),
         (Method::WorkstreamsMove, Capability::Operate),
+        (Method::PinsList, Capability::Read),
+        (Method::PinsUnpin, Capability::Operate),
+        (Method::PinsPress, Capability::Decide),
     ] {
         assert_eq!(method.capability(), capability);
         assert!(serves(method, true) && serves(method, false));
@@ -83,9 +86,6 @@ async fn a_method_not_served_is_unknown_whatever_its_params_and_whoever_asks() {
             "dev.propose",
             "agents.coder_projects",
             "agents.apply_coder_project",
-            "pins.list",
-            "pins.unpin",
-            "pins.press",
             "rules.list",
             "rules.history",
             "rules.add",

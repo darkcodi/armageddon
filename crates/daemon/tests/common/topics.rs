@@ -22,6 +22,7 @@ impl Model {
             "inbox" => ("rows", "id"),
             "workstreams" => ("workstreams", "id"),
             "activity" => ("items", "id"),
+            "pins" => ("pins", "id"),
             other => panic!("{other}"),
         };
         let items = snapshot
@@ -72,12 +73,20 @@ impl Model {
                 self.items.remove(data["id"].as_str().unwrap());
             }
             ("workstreams", "done") => self.rest["done"] = data["done"].clone(),
+            ("pins", "changed") => {
+                let pin = &data["pin"];
+                self.items
+                    .insert(pin["id"].as_str().unwrap().to_owned(), pin.clone());
+            }
+            ("pins", "removed") => {
+                self.items.remove(data["id"].as_str().unwrap());
+            }
             other => panic!("{other:?}"),
         }
     }
 }
 
-/// A subscriber to `inbox`, `workstreams` or `activity` that keeps the topic's state from its snapshot and
+/// A subscriber to `inbox`, `workstreams`, `activity` or `pins` that keeps the topic's state from its snapshot and
 /// pushes.
 pub struct Sub {
     pub topic: &'static str,

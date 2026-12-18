@@ -1,7 +1,8 @@
 //! Pins (plan §4 M9, the `pins` and `pins-blocks` frames): live panels on the Pins page. A pin
-//! is a head and its [`Block`]s, the one view language: the built-in pins (My MRs, Sprint,
-//! On-call, Today) are made of them by the daemon, and an agent's are its own, set with
-//! `pin_set` ([`SetPin`]). [`PinKind`] says where a pin comes from, never how it looks: a
+//! is a head and its [`Block`]s, the one view language: the built-in pins are made of them (My
+//! MRs and Today by the daemon; On-call by the Investigator as one of an agent's own, so kind
+//! `agent`), and an agent's are its own, set with `pin_set` ([`SetPin`]). There is no Sprint
+//! pin: the person chose none. [`PinKind`] says where a pin comes from, never how it looks: a
 //! decision, a plan, a checklist or progress is a pin of choices, of steps and buttons, of
 //! ticks or of bars.
 //!
@@ -76,7 +77,6 @@ checked_string! {
 #[serde(rename_all = "snake_case")]
 pub enum PinKind {
     MyMrs,
-    Sprint,
     OnCall,
     Today,
     /// Set by an agent with `pin_set`.

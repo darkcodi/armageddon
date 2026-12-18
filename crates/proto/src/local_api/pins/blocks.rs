@@ -74,7 +74,7 @@ pub enum Block {
     Stat {
         stats: Vec<Stat>,
     },
-    /// Bars of done out of total: "Sprint 48 14 of 22".
+    /// Bars of done out of total: "Tests passing 14 of 22".
     Progress {
         bars: Vec<Bar>,
     },

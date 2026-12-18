@@ -14,7 +14,7 @@ fn every_block() -> Value {
             {"label": "p95 now", "value": "910", "unit": "ms", "note": "up from 420 ms"},
             {"label": "Decisions today", "value": "8", "note": "3 more than yesterday"}]},
         {"block": "progress", "bars": [
-            {"label": "Sprint 48", "done": 14, "total": 22, "state": "done"},
+            {"label": "Tests passing", "done": 14, "total": 22, "state": "done"},
             {"label": "Pipeline #456", "done": 6, "total": 9, "unit": "jobs", "state": "working"}]},
         {"block": "pills", "pills": [
             {"label": "Slack", "glyph": "ok"},
@@ -487,6 +487,12 @@ fn a_newer_kind_block_or_glyph_reads() {
     ] {
         assert_eq!(serde_json::to_value(&kind).unwrap(), json!(text));
     }
+    // Sprint is gone (the person chose no Sprint pin): it reads as a kind this build doesn't
+    // know, never as one of its own.
+    assert_eq!(
+        serde_json::from_value::<PinKind>(json!("sprint")).unwrap(),
+        PinKind::Other("sprint".into())
+    );
 }
 
 /// The largest list there can be is within a pin's bytes each, a page and a line: it is never

@@ -288,16 +288,18 @@ fn a_revision_made_after_the_change_rests_on_it() {
     assert_eq!(state(&store, &unchanged), ProposalState::Pending);
 }
 
-/// An edit that moves the reply to another message moves its target.
+/// An edit cannot move a targeted proposal to another target.
 #[test]
-fn an_edit_moves_the_target() {
+fn an_edit_cannot_move_the_target() {
     let mut store = world();
     let id = reply(&mut store, "moved");
     let mut payload = get(&store, &id).action.unwrap().payload;
     payload["in"] = json!(THREAD);
-    store
-        .edit_and_approve(&edit_params(&store, &id, payload), &Accept, t("11:20"))
-        .unwrap();
+    assert_eq!(
+        refused(store.edit_and_approve(&edit_params(&store, &id, payload), &Accept, t("11:20")))
+            .code,
+        ApiErrorCode::Conflict
+    );
     let target: String = store
         .connection()
         .query_row(
@@ -306,7 +308,7 @@ fn an_edit_moves_the_target() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(target, THREAD);
+    assert_eq!(target, DANA);
 }
 
 /// A visible failure keeps its evidence on an edit or deletion. Putting it away
@@ -495,10 +497,10 @@ fn order_the_first_observation_of_an_absent_target_is_not_a_replacement() {
 }
 
 #[test]
-fn order_a_manual_retarget_takes_the_new_targets_current_revision() {
+fn order_a_manual_edit_keeps_its_target_and_records_its_current_revision() {
     let mut store = world();
     let id = reply(&mut store, "retarget");
-    let mut root = dana("root edited before retarget");
+    let mut root = dana("root edited before edit");
     root["id"] = THREAD.into();
     push(&mut store, "slack", vec![root.clone()], t("11:30"));
     set(
@@ -509,26 +511,35 @@ fn order_a_manual_retarget_takes_the_new_targets_current_revision() {
         Level::Countdown { seconds: 60 },
     )
     .unwrap();
-    let edit = edit_params(&store, &id, json!({"in":THREAD,"text":"To the root"}));
+    // Retargeting to the root is refused with Conflict.
+    let bad = edit_params(&store, &id, json!({"in":THREAD,"text":"To the root"}));
+    assert_eq!(
+        refused(store.edit_and_approve(&bad, &Accept, t("11:20"))).code,
+        ApiErrorCode::Conflict
+    );
+    // Editing text on the same target succeeds and binds revision 2 to DANA's current revision.
+    let edit = edit_params(&store, &id, json!({"in":DANA,"text":"Updated reply"}));
     store.edit_and_approve(&edit, &Accept, t("11:20")).unwrap();
     assert_eq!(
         bases(&store, &id),
-        [(1, DANA.into(), 1), (2, THREAD.into(), 2)]
+        [(1, DANA.into(), 1), (2, DANA.into(), 1)]
     );
+    // Editing another message (THREAD) leaves the countdown alone.
+    root["text"] = "root edited after edit".into();
+    push(&mut store, "slack", vec![root], t("11:20"));
+    assert_eq!(state(&store, &id).name(), StateName::CountingDown);
+    // Editing DANA after the edit stales the countdown.
     push(
         &mut store,
         "slack",
-        vec![dana("old target changed"), root.clone()],
-        t("11:20"),
+        vec![dana("target edited after edit")],
+        t("11:19"),
     );
-    assert_eq!(state(&store, &id).name(), StateName::CountingDown);
-    root["text"] = "root edited after retarget".into();
-    push(&mut store, "slack", vec![root], t("11:19"));
     assert_eq!(
         state(&store, &id),
         ProposalState::Stale {
             since: t("11:19").into(),
-            changed: THREAD.try_into().unwrap()
+            changed: DANA.try_into().unwrap()
         }
     );
     assert!(store.wake(t("11:21")).unwrap().effects.is_empty());

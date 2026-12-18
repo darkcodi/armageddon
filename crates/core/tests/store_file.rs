@@ -90,3 +90,53 @@ fn a_file_that_is_not_a_database_is_an_error_not_a_crash() {
     .unwrap();
     assert!(Store::open(&path).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn store_open_enforces_0600_on_database_and_sidecars() {
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("armageddon.db");
+
+    // Newly created database and its WAL/SHM sidecars are restricted to 0600.
+    let store = Store::open(&path).unwrap();
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    for suffix in ["-wal", "-shm"] {
+        let mut side = OsString::from(path.as_os_str());
+        side.push(suffix);
+        let side = std::path::Path::new(&side);
+        if side.exists() {
+            assert_eq!(
+                std::fs::metadata(side).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "{side:?}"
+            );
+        }
+    }
+    drop(store);
+
+    // Pre-existing world-readable DB and sidecars are tightened back to 0600 on open.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut wal = OsString::from(path.as_os_str());
+    wal.push("-wal");
+    let wal = std::path::PathBuf::from(wal);
+    if !wal.exists() {
+        std::fs::write(&wal, b"").unwrap();
+    }
+    std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let _reopened = Store::open(&path).unwrap();
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::metadata(&wal).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}

@@ -824,4 +824,67 @@ fn the_database_keeps_approvals_sends_at() {
     );
 }
 
+#[test]
+fn a_due_countdown_covered_by_a_never_rule_is_withdrawn_without_reserving() {
+    for by_you in [false, true] {
+        let mut store = world();
+        set(
+            &mut store,
+            "slack",
+            "message.reply",
+            None,
+            Level::Countdown { seconds: 120 },
+        )
+        .unwrap();
+        let (id, _) = propose_reply(&mut store, if by_you { "you" } else { "policy" });
+        if by_you {
+            cancel(&mut store, &id, t("11:18")).unwrap();
+            store
+                .approve(&approve_params(&store, &id), t("11:18"))
+                .unwrap();
+        }
+        let (approval, _) = counting(&store, &id);
+        assert_eq!(
+            approval.by,
+            if by_you {
+                Approver::You
+            } else {
+                Approver::Countdown
+            }
+        );
+
+        // Insert an enabled `never` rule directly in SQLite so `reeval::on` didn't already
+        // withdraw the countdown — pinning `countdown::due`'s own guard.
+        let target = get(&store, &id).action.unwrap().payload["in"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let does = json!({
+            "does": "never",
+            "bridge": "slack",
+            "target": target,
+        })
+        .to_string();
+        store
+            .connection()
+            .execute(
+                "INSERT INTO rules (id, version, name, does, origin, enabled, removed, change, updated_at)
+                 VALUES ('rule_01JFK000000000000000000099', 1, 'Never reply here', ?1,
+                         '{\"origin\":\"you_added\"}', 1, 0, '{\"change\":\"added\"}', 1)",
+                [does],
+            )
+            .unwrap();
+
+        let out = store.wake(t("11:20")).unwrap();
+        assert!(out.effects.is_empty(), "must never emit Post: {out:?}");
+        assert_eq!(count(&store, "actions"), 0, "must never reserve an action");
+        assert_eq!(count(&store, "countdowns"), 0);
+        assert!(withdrawn(&store, &approval.idempotency_key).is_some());
+        assert!(matches!(
+            get(&store, &id).brief.state,
+            ProposalState::Hidden { ref rule } if rule.name == "Never reply here"
+        ));
+    }
+}
+
 mod continuity;

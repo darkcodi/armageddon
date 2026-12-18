@@ -530,3 +530,36 @@ fn retained_objects_use_their_recorded_bridge_and_honor_time_filters() {
     q.bridge = Some(BridgeId::try_from("aa").unwrap());
     assert!(store.search_query(&q).unwrap().refs.is_empty());
 }
+
+#[test]
+fn events_search_and_search_page_sanitize_nul_bytes() {
+    use crate::store::SearchQuery;
+    use crate::store::search::fts_query;
+
+    let mut store = Store::open_in_memory().unwrap();
+    add(&mut store, "chat", message(1, 10, "deploy near"));
+    assert_eq!(fts_query("\0"), None);
+    assert_eq!(
+        fts_query("deploy\0missing").as_deref(),
+        Some("\"deploy\" \"missing\"")
+    );
+    assert_eq!(fts_query("deploy\0").as_deref(), Some("\"deploy\""));
+    for text in ["deploy\0missing", "\0", "foo\0bar\0baz"] {
+        assert!(
+            store.search(&SearchQuery::new(text)).unwrap().is_empty(),
+            "search({text:?})"
+        );
+        assert!(
+            store
+                .search_page(&SearchQuery::new(text))
+                .unwrap()
+                .0
+                .is_empty(),
+            "search_page({text:?})"
+        );
+    }
+    assert_eq!(
+        store.search(&SearchQuery::new("deploy\0")).unwrap().len(),
+        1
+    );
+}

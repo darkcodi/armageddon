@@ -92,6 +92,9 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let row = load_or_not_found(&tx, &params.id)?;
+        if super::approve::local(&row) {
+            return Err(invalid_all(vec![super::approve::alone("id")]));
+        }
         let Kind::Action { revision: n, .. } = &row.what else {
             return Err(suggestion_refused("id"));
         };

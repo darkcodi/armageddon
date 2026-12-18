@@ -181,13 +181,35 @@ fn turning_a_hide_rule_on_all_three_ways_hides_only_matching_pending_cards() {
     let act = store.activity_item(&out.activity[0]).unwrap().unwrap();
     assert_eq!(activity_counts(&act), ("Hide nits", 2, 0, 0));
 
-    // Edit while enabled does NOT re-evaluate, even when adding Docs to findings.
+    // Name-only edit while enabled does NOT re-evaluate.
     let (r, out) = store
         .edit_rule(
             &EditRule {
                 id: r.id.clone(),
                 version: r.version,
                 name: Some("Hide style nits".to_owned()),
+                does: None,
+            },
+            t("11:21"),
+        )
+        .unwrap();
+    assert_eq!(out, Executed::default());
+    assert_eq!(state(&store, &docs), ProposalState::Pending);
+    assert_eq!(rule_items(&store).len(), 1);
+    let act = store
+        .activity_item(&rule_items(&store)[0].id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(activity_counts(&act), ("Hide style nits", 2, 0, 0));
+
+    // Editing `does` while enabled re-evaluates immediately: Docs is hidden, while fmt1/nam1
+    // stay hidden without double-counting `applied`.
+    let (r, out) = store
+        .edit_rule(
+            &EditRule {
+                id: r.id.clone(),
+                version: r.version,
+                name: None,
                 does: Some(part(
                     json!({"does": "hide", "kind": "change.comment", "bridge": "gitlab", "findings": ["formatting", "naming", "docs"]}),
                 )),
@@ -195,21 +217,26 @@ fn turning_a_hide_rule_on_all_three_ways_hides_only_matching_pending_cards() {
             t("11:22"),
         )
         .unwrap();
-    assert_eq!(out, Executed::default());
+    assert_eq!(out.withdrawn, vec![docs.clone()]);
+    assert!(out.returned.is_empty());
     assert_eq!(
         state(&store, &docs),
-        ProposalState::Pending,
-        "edit stays enabled: no reeval"
+        ProposalState::Hidden { rule: title(&r) }
     );
-    assert_eq!(rule_items(&store).len(), 1);
-    // Activity item now reads the rule's updated name.
-    let act = store
-        .activity_item(&rule_items(&store)[0].id)
-        .unwrap()
-        .unwrap();
-    assert_eq!(activity_counts(&act), ("Hide style nits", 2, 0, 0));
+    assert_eq!(
+        state(&store, &fmt1),
+        ProposalState::Hidden { rule: title(&r) }
+    );
+    assert_eq!(
+        state(&store, &nam1),
+        ProposalState::Hidden { rule: title(&r) }
+    );
+    assert_eq!(r.applied, 3);
+    assert_eq!(out.activity.len(), 1);
+    let act = store.activity_item(&out.activity[0]).unwrap().unwrap();
+    assert_eq!(activity_counts(&act), ("Hide style nits", 1, 0, 0));
 
-    // Undoing the edit while still enabled does NOT re-evaluate.
+    // Undoing the `does` edit while still enabled brings Docs back and keeps fmt1/nam1 hidden.
     let (r, out) = store
         .undo_rule(
             &UndoRule {
@@ -219,8 +246,19 @@ fn turning_a_hide_rule_on_all_three_ways_hides_only_matching_pending_cards() {
             t("11:23"),
         )
         .unwrap();
-    assert_eq!(out, Executed::default());
-    assert_eq!(r.name, "Hide nits");
+    assert_eq!(out.returned, vec![docs.clone()]);
+    assert!(out.withdrawn.is_empty());
+    assert_eq!(state(&store, &docs), ProposalState::Pending);
+    assert_eq!(
+        state(&store, &fmt1),
+        ProposalState::Hidden { rule: title(&r) }
+    );
+    assert_eq!(
+        state(&store, &nam1),
+        ProposalState::Hidden { rule: title(&r) }
+    );
+    assert_eq!(r.applied, 3);
+    assert_eq!(r.name, "Hide style nits");
 
     // 3) Added enabled directly: hides docs.
     let (r2, out) = add(
@@ -1400,4 +1438,112 @@ fn v52_upgrades_and_downgrades_with_activity_and_lapses_kept() {
         .execute_batch(wire_migration::UNDO_V53)
         .unwrap();
     assert_eq!((schema(s2.connection()), dump(&s2)), old);
+}
+
+#[test]
+fn editing_or_undoing_an_active_never_or_ask_rule_reevaluates_immediately() {
+    let mut store = world();
+    // Put slack message.reply on Countdown so we can watch active edits withdraw countdowns.
+    store
+        .set_autonomy(
+            &armageddon_proto::local_api::autonomy::SetAutonomy {
+                bridge: bridge("slack"),
+                kind: "message.reply".parse().unwrap(),
+                scope: None,
+                level: armageddon_proto::local_api::autonomy::Level::Countdown { seconds: 120 },
+                confirmed: false,
+            },
+            t("11:10"),
+        )
+        .unwrap();
+    let (cd, _) = propose(&mut store, &dev(&previews()[0], "cd-edit"));
+    assert!(matches!(
+        state(&store, &cd),
+        ProposalState::CountingDown { .. }
+    ));
+    let target = get(&store, &cd).action.unwrap().payload["in"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Active `never` rule starts pointing elsewhere, then is edited to cover `target`.
+    let (r, _) = add(
+        &mut store,
+        "Never target",
+        json!({"does": "never", "bridge": "slack", "target": "slack:msg:C9999:1"}),
+        true,
+    );
+    assert!(matches!(
+        state(&store, &cd),
+        ProposalState::CountingDown { .. }
+    ));
+    let (r, out) = store
+        .edit_rule(
+            &EditRule {
+                id: r.id.clone(),
+                version: r.version,
+                name: None,
+                does: Some(part(
+                    json!({"does": "never", "bridge": "slack", "target": target}),
+                )),
+            },
+            t("11:19"),
+        )
+        .unwrap();
+    assert_eq!(out.changed.len(), 1);
+    assert_eq!(out.changed[0].proposal, cd);
+    assert_eq!(
+        state(&store, &cd),
+        ProposalState::Hidden { rule: title(&r) }
+    );
+    assert_eq!(r.applied, 1);
+
+    // Undoing the active edit brings the card back to Pending.
+    let (r, out) = store
+        .undo_rule(
+            &UndoRule {
+                id: r.id.clone(),
+                version: r.version,
+            },
+            t("11:20"),
+        )
+        .unwrap();
+    assert_eq!(out.returned, vec![cd.clone()]);
+    assert_eq!(state(&store, &cd), ProposalState::Pending);
+    assert_eq!(r.applied, 1);
+
+    // Active `ask` rule edited from another kind to `message.reply` in `mentions` withdraws a
+    // live policy countdown.
+    let (cd2, _) = propose(&mut store, &dev(&previews()[0], "cd-ask"));
+    assert!(matches!(
+        state(&store, &cd2),
+        ProposalState::CountingDown { .. }
+    ));
+    let (ask_rule, _) = add(
+        &mut store,
+        "Ask on reply",
+        json!({"does": "ask", "bridge": "slack", "kind": "message.react", "scope": "mentions"}),
+        true,
+    );
+    assert!(matches!(
+        state(&store, &cd2),
+        ProposalState::CountingDown { .. }
+    ));
+    let (ask_rule, out) = store
+        .edit_rule(
+            &EditRule {
+                id: ask_rule.id.clone(),
+                version: ask_rule.version,
+                name: None,
+                does: Some(part(
+                    json!({"does": "ask", "bridge": "slack", "kind": "message.reply", "scope": "mentions"}),
+                )),
+            },
+            t("11:21"),
+        )
+        .unwrap();
+    assert_eq!(out.changed.len(), 1);
+    assert_eq!(out.changed[0].proposal, cd2);
+    assert_eq!(state(&store, &cd2), ProposalState::Pending);
+    assert_eq!(ask_rule.applied, 1);
 }

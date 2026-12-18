@@ -4,6 +4,7 @@
 use std::fmt;
 
 use sha2::{Digest as _, Sha256};
+use zeroize::{Zeroize as _, Zeroizing};
 
 /// The secret a bridge authenticates with. It never prints: `Debug` and `Display`
 /// show `armb_[redacted]`, so it can't reach a log by accident. Only
@@ -57,9 +58,9 @@ impl Token {
 
     /// A new token from the OS's CSPRNG.
     pub fn generate() -> Result<Self, RandomError> {
-        let mut bytes = [0u8; RANDOM_BYTES];
-        getrandom::fill(&mut bytes).map_err(|e| RandomError(e.to_string()))?;
-        Ok(Self(format!("{PREFIX}{}", base64url(&bytes))))
+        let mut bytes = Zeroizing::new([0u8; RANDOM_BYTES]);
+        getrandom::fill(bytes.as_mut()).map_err(|e| RandomError(e.to_string()))?;
+        Ok(Self(format!("{PREFIX}{}", base64url(bytes.as_ref()))))
     }
 
     /// A token read back from somewhere (the keyring), if it has a token's shape.
@@ -83,6 +84,12 @@ impl Token {
     /// The secret itself. Every caller is a place the value is meant to go.
     pub fn expose(&self) -> &str {
         &self.0
+    }
+}
+
+impl Drop for Token {
+    fn drop(&mut self) {
+        self.0.zeroize();
     }
 }
 
@@ -483,5 +490,14 @@ mod tests {
             "armb_[redacted] armb_[redacted] Some(armb_[redacted])"
         );
         assert!(t.expose().ends_with("SECR"));
+    }
+
+    #[test]
+    fn token_zeroizes_on_drop() {
+        let mut t = Token::generate().unwrap();
+        assert!(!t.0.is_empty());
+        t.0.zeroize();
+        assert!(t.0.is_empty());
+        assert!(std::mem::needs_drop::<Token>());
     }
 }

@@ -117,6 +117,9 @@ pub enum StoreError {
     /// A new id needed random bytes the system didn't give: a suggestion made at ingest.
     #[error(transparent)]
     Random(#[from] crate::token::RandomError),
+    /// Could not secure the database file's permissions.
+    #[error("database file: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 impl StoreError {
@@ -140,8 +143,14 @@ pub struct Store {
 
 impl Store {
     /// Opens the database at `path`, creating it if needed, and brings its schema up to date.
+    /// On Unix, the database file and any `-wal` / `-shm` sidecars are restricted to `0o600`.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
-        Self::init(Connection::open(path)?)
+        #[cfg(unix)]
+        create_private_file(path);
+        let store = Self::init(Connection::open(path)?)?;
+        #[cfg(unix)]
+        restrict_db_files(path)?;
+        Ok(store)
     }
 
     /// A database in memory, gone when dropped.
@@ -261,6 +270,52 @@ fn run_steps(conn: &mut Connection, check: bool, known: i64) -> Result<(), Store
 fn now_ns(now: jiff::Timestamp) -> Result<i64, StoreError> {
     let now = Timestamp::from(now);
     time::to_ns(now).ok_or(StoreError::Clock(now))
+}
+
+#[cfg(unix)]
+fn is_memory_path(path: &Path) -> bool {
+    path.as_os_str().is_empty() || path == Path::new(":memory:")
+}
+
+/// Atomically creates a brand-new database file with mode `0o600` before SQLite opens it,
+/// avoiding a brief world-readable creation window. Errors (e.g. `AlreadyExists` or missing
+/// parent directory) are ignored here so `Connection::open` keeps its own error handling.
+#[cfg(unix)]
+fn create_private_file(path: &Path) {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    if is_memory_path(path) {
+        return;
+    }
+    let _ = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path);
+}
+
+/// Restricts the database file and any SQLite WAL/SHM sidecars to `0o600` on Unix.
+#[cfg(unix)]
+fn restrict_db_files(path: &Path) -> Result<(), StoreError> {
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt as _;
+    if is_memory_path(path) {
+        return Ok(());
+    }
+    let private = std::fs::Permissions::from_mode(0o600);
+    let set = |target: &Path, required: bool| -> Result<(), StoreError> {
+        match std::fs::set_permissions(target, private.clone()) {
+            Ok(()) => Ok(()),
+            Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(StoreError::Io(e)),
+        }
+    };
+    set(path, true)?;
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = OsString::from(path.as_os_str());
+        sidecar.push(suffix);
+        set(Path::new(&sidecar), false)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

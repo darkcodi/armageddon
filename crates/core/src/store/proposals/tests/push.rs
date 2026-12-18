@@ -1815,3 +1815,205 @@ fn a_lost_push_keeps_gits_words_cleaned_on_the_unknown_card_and_activity() {
         ProposalState::Unknown { reason: None, .. }
     ));
 }
+
+#[test]
+fn never_rules_stop_git_push_at_propose_reeval_start_and_dispatch_and_draft_is_refused() {
+    use armageddon_proto::local_api::proposals::SaveDraft;
+    use armageddon_proto::local_api::rules::{AddRule, RulePart, SetRuleEnabled};
+
+    let add_never = |s: &mut Store, name: &str, target: &str, enabled: bool| {
+        s.add_rule(
+            &AddRule {
+                name: name.into(),
+                does: serde_json::from_value::<RulePart>(json!({
+                    "does": "never",
+                    "bridge": "gitlab",
+                    "target": target,
+                }))
+                .unwrap(),
+                enabled,
+            },
+            t("11:09"),
+        )
+        .unwrap()
+    };
+
+    // 1) `propose_push` refuses a `never` rule on `change` AND persists `rules.applied`.
+    let (mut s, coder) = ready();
+    let (r_change, _) = add_never(&mut s, "No push to MR", "gitlab:mr:pay/api!120", true);
+    assert_invalid_at(s.propose_push(&draft(&coder), t("11:10")), "payload.change");
+    let got = s
+        .rules_book()
+        .unwrap()
+        .rules
+        .into_iter()
+        .find(|r| r.id == r_change.id)
+        .unwrap();
+    assert_eq!(got.applied, 1);
+
+    // 2) `propose_push` also refuses a `never` rule on `project` AND persists `rules.applied`.
+    let (mut s, coder) = ready();
+    let (r_proj, _) = add_never(&mut s, "No push to project", "gitlab:project:pay/api", true);
+    assert_invalid_at(
+        s.propose_push(&draft(&coder), t("11:10")),
+        "payload.project",
+    );
+    let got = s
+        .rules_book()
+        .unwrap()
+        .rules
+        .into_iter()
+        .find(|r| r.id == r_proj.id)
+        .unwrap();
+    assert_eq!(got.applied, 1);
+
+    // 3) `reeval::on` hides an existing pending `git.push` when a `never` rule targets `project`,
+    // and `reeval::off` keeps it hidden while another `never` rule on `change` covers it.
+    let (mut s, coder) = ready();
+    let id = propose(&mut s, &coder);
+    let (r_proj, out) = add_never(&mut s, "Freeze project", "gitlab:project:pay/api", true);
+    assert_eq!(out.withdrawn, vec![id.clone()]);
+    assert!(matches!(
+        state(&s, &id),
+        ProposalState::Hidden { ref rule } if rule.id == r_proj.id
+    ));
+    let (r_change, _) = add_never(&mut s, "Freeze MR", "gitlab:mr:pay/api!120", true);
+    let (_, out) = s
+        .set_rule_enabled(
+            &SetRuleEnabled {
+                id: r_proj.id.clone(),
+                version: r_proj.version,
+                enabled: false,
+            },
+            t("11:12"),
+        )
+        .unwrap();
+    assert!(out.returned.is_empty());
+    assert!(matches!(
+        state(&s, &id),
+        ProposalState::Hidden { ref rule } if rule.id == r_change.id
+    ));
+    // And re-enabling `r_proj` then turning off `r_change` keeps it hidden under `r_proj`.
+    let (r_proj, _) = s
+        .set_rule_enabled(
+            &SetRuleEnabled {
+                id: r_proj.id.clone(),
+                version: r_proj.version + 1,
+                enabled: true,
+            },
+            t("11:13"),
+        )
+        .unwrap();
+    let (_, out) = s
+        .set_rule_enabled(
+            &SetRuleEnabled {
+                id: r_change.id.clone(),
+                version: r_change.version,
+                enabled: false,
+            },
+            t("11:14"),
+        )
+        .unwrap();
+    assert!(out.returned.is_empty());
+    assert!(matches!(
+        state(&s, &id),
+        ProposalState::Hidden { ref rule } if rule.id == r_proj.id
+    ));
+
+    // 4) `executor::local::start`: a `never` rule added before approving a failed/retriable push
+    // settles `NotSent` with `RULE` precondition and emits NO `Effect::Push`.
+    let (mut s, coder) = ready();
+    let id = propose(&mut s, &coder);
+    let (key, call) = approve(&mut s, &id);
+    let _ = answered(&mut s, &key, call, PushAnswer::Refused("hook".into()));
+    assert!(matches!(state(&s, &id), ProposalState::Failed { .. }));
+    let (r_proj, _) = add_never(&mut s, "Block retry", "gitlab:project:pay/api", true);
+    let approved = s.approve(&approve_params(&s, &id), t("11:16")).unwrap();
+    assert!(
+        approved.effects.is_empty(),
+        "must not emit Effect::Push: {:?}",
+        approved.effects
+    );
+    assert_not_sent(&s, &id, "rule", Some("Block retry"));
+    let got = s
+        .rules_book()
+        .unwrap()
+        .rules
+        .into_iter()
+        .find(|r| r.id == r_proj.id)
+        .unwrap();
+    assert_eq!(got.applied, 1);
+
+    // 5) `push_call_current` returns `false` when bridge disabled (`enabled = 0`) OR when a
+    // `never` rule is added mid-flight, and `NotRun(NotCurrent)` settles `NotSent` with `RULE`.
+    let (mut s, coder) = ready();
+    let id = propose(&mut s, &coder);
+    let (key, call) = approve(&mut s, &id);
+    assert!(s.push_call_current(&key, call, t("11:15")).unwrap());
+    s.set_bridge_enabled(&bridge("gitlab"), false, t("11:15"))
+        .unwrap();
+    assert!(!s.push_call_current(&key, call, t("11:15")).unwrap());
+    s.set_bridge_enabled(&bridge("gitlab"), true, t("11:15"))
+        .unwrap();
+    assert!(s.push_call_current(&key, call, t("11:15")).unwrap());
+    let (r_mid, _) = add_never(&mut s, "Stop in flight", "gitlab:project:pay/api", true);
+    assert!(!s.push_call_current(&key, call, t("11:15")).unwrap());
+    // Read-only `push_call_current` must not increment `applied`.
+    let got = s
+        .rules_book()
+        .unwrap()
+        .rules
+        .into_iter()
+        .find(|r| r.id == r_mid.id)
+        .unwrap();
+    assert_eq!(got.applied, 0);
+    s.push_answered(
+        &key,
+        call,
+        PushAnswer::NotRun(NotRun::NotCurrent),
+        t("11:16"),
+    )
+    .unwrap();
+    assert_not_sent(&s, &id, "rule", Some("Stop in flight"));
+
+    // 6) `save_draft` refuses `git.push` (matching `edit_and_approve`).
+    let (mut s, coder) = ready();
+    let id = propose(&mut s, &coder);
+    assert_invalid_at(
+        s.save_draft(
+            &SaveDraft {
+                id: id.clone(),
+                base_revision: 1,
+                payload: Some(json!({"branch": "other"})),
+            },
+            t("11:12"),
+        ),
+        "id",
+    );
+}
+
+#[test]
+fn a_store_error_during_propose_push_rolls_back_without_orphaning_a_proposal() {
+    let (mut s, coder) = ready();
+    let before = dump(&s);
+    s.connection()
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_pushes_insert BEFORE INSERT ON pushes
+             BEGIN SELECT RAISE(ABORT, 'injected pushes failure'); END;",
+        )
+        .unwrap();
+    let err = s.propose_push(&draft(&coder), t("11:10")).unwrap_err();
+    assert!(
+        matches!(err, CallError::Store(_)),
+        "expected Store error, got {err:?}"
+    );
+    s.connection()
+        .execute_batch("DROP TRIGGER temp.fail_pushes_insert;")
+        .unwrap();
+    let proposals: i64 = s
+        .connection()
+        .query_row("SELECT count(*) FROM proposals", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(proposals, 0, "must not leave an orphaned proposals row");
+    assert_eq!(dump(&s), before);
+}

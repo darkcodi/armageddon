@@ -326,6 +326,11 @@ impl Store {
             .check(bridge, kind, &params.payload)
             .map_err(invalid_all)?;
         let base = revision(&tx, &row.id, *n)?;
+        let hash = PayloadHash::of(kind.as_str(), &params.payload, base.preconditions.as_map())
+            .map_err(|e| invalid("payload", e.to_string()))?;
+        let payload =
+            jcs::to_string(&params.payload).map_err(|e| invalid("payload", e.to_string()))?;
+        readable_target(kind, &params.payload)?;
         if (kind.as_str() == "ticket.transition"
             && !super::fixes::keeps_target(&tx, &row.id, &params.payload)?)
             || (kind.as_str() == "message.send"
@@ -333,17 +338,12 @@ impl Store {
         {
             return Err(conflict(vec![row.conflict()]));
         }
-        if base.preconditions.change_head_sha().is_some()
+        if crate::basis::target_field(kind).is_some()
             && crate::basis::target(kind, &base.payload)
                 != crate::basis::target(kind, &params.payload)
         {
             return Err(conflict(vec![row.conflict()]));
         }
-        let hash = PayloadHash::of(kind.as_str(), &params.payload, base.preconditions.as_map())
-            .map_err(|e| invalid("payload", e.to_string()))?;
-        let payload =
-            jcs::to_string(&params.payload).map_err(|e| invalid("payload", e.to_string()))?;
-        readable_target(kind, &params.payload)?;
         if hash != params.payload_hash {
             return Err(conflict(vec![row.conflict()]));
         }

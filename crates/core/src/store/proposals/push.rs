@@ -33,6 +33,7 @@ use super::{
     CallError, Kind, Row, checked, invalid, invalid_all, load, not_found, ns, workstreams,
 };
 use crate::effects::Executed;
+use crate::store::rules::{self, RuleHit};
 use crate::store::time::from_ns;
 use crate::store::{Store, StoreError};
 use armageddon_proto::local_api::{ApiError, ApiErrorCode};
@@ -73,6 +74,33 @@ const PENDING: &str = "SELECT 1 FROM pushes s JOIN proposals p ON p.id=s.proposa
 
 const CODER: &str = "SELECT project,problem FROM coder_projects
     WHERE bridge_id=?1 AND id=?2";
+
+/// The first enabled `never` rule covering a `git.push`'s `change` or `project`, with the
+/// payload field it matched.
+pub(super) fn never_rule(
+    conn: &Connection,
+    bridge: &BridgeId,
+    change: &str,
+    project: &str,
+) -> Result<Option<(RuleHit, &'static str)>, StoreError> {
+    if let Some(rule) = rules::never_to(conn, bridge, change)? {
+        return Ok(Some((rule, "change")));
+    }
+    if project != change
+        && let Some(rule) = rules::never_to(conn, bridge, project)?
+    {
+        return Ok(Some((rule, "project")));
+    }
+    Ok(None)
+}
+
+/// The project ref of a `git.push` proposal, if `id` is one.
+pub(super) fn project_of(conn: &Connection, id: &ProposalId) -> Result<Option<String>, StoreError> {
+    Ok(conn
+        .prepare_cached("SELECT project FROM pushes WHERE proposal_id=?1")?
+        .query_row([id.as_str()], |r| r.get(0))
+        .optional()?)
+}
 
 /// The first reason the push of `proposal` may no longer go, if any: a recorded stale cause,
 /// its merge request's head moved, or its coder project no longer the one it was drafted
@@ -386,7 +414,16 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut out = Executed::default();
-        let id = propose_push_in(&tx, draft, now, &mut out)?;
+        let id = match propose_push_in(&tx, draft, now, &mut out) {
+            Ok(id) => id,
+            Err(e @ CallError::Refused(_)) => {
+                // Every `Refused` in `propose_push_in` precedes any proposal/push write;
+                // commit so a `never` rule's `applied` count persists.
+                tx.commit()?;
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         tx.commit()?;
         Ok((id, out))
     }
@@ -445,6 +482,18 @@ pub(in crate::store) fn propose_push_in(
     let decided = level_of(tx, bridge, &kind, &payload)?;
     if decided.level == Level::Never {
         return Err(never(tx, bridge, &decided));
+    }
+    if let Some((rule, field)) = never_rule(
+        tx,
+        bridge,
+        draft.payload.change.as_str(),
+        draft.payload.project.as_str(),
+    )? {
+        rules::applied(tx, &rule)?;
+        return Err(invalid(
+            &format!("payload.{field}"),
+            format!("The person's rule \"{}\" stops this", rule.title.name),
+        ));
     }
     let mut pre = Map::new();
     pre.insert(

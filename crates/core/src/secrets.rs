@@ -16,6 +16,7 @@ use std::sync::{Mutex, PoisonError};
 use armageddon_proto::BridgeId;
 use armageddon_proto::local_api::KeyringFailure;
 use serde_json::{Map, Value};
+use zeroize::Zeroize as _;
 
 use crate::token::Token;
 
@@ -79,6 +80,12 @@ impl SecretValue {
 
     pub fn expose(&self) -> &str {
         &self.0
+    }
+}
+
+impl Drop for SecretValue {
+    fn drop(&mut self) {
+        self.0.zeroize();
     }
 }
 
@@ -220,5 +227,14 @@ mod tests {
             let error = BridgeSecrets::from_json(text).unwrap_err();
             assert!(!error.to_string().contains("hunter2"));
         }
+    }
+
+    #[test]
+    fn secret_value_zeroizes_on_drop() {
+        let mut s = SecretValue::new("hunter2");
+        assert_eq!(s.expose(), "hunter2");
+        s.0.zeroize();
+        assert!(s.expose().is_empty());
+        assert!(std::mem::needs_drop::<SecretValue>());
     }
 }

@@ -15,10 +15,10 @@
 //! Each change that moves at least one card writes one `Happened::Rule` Activity row with its
 //! counts and names it in [`Executed::activity`]; a no-op writes none.
 
-use armageddon_proto::IdempotencyKey;
 use armageddon_proto::local_api::proposals::Packet;
 use armageddon_proto::local_api::rules::RulePart;
 use armageddon_proto::local_api::{ProposalId, ProposalState};
+use armageddon_proto::{IdempotencyKey, LocalActionKind};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::activity::add_rule_activity;
@@ -50,6 +50,17 @@ pub(super) const NEVER_CANDIDATES: &str = "SELECT p.id
    AND p.target IS NOT NULL
    AND p.target = ?2
    AND p.state_name IN ('pending', 'counting_down')
+ ORDER BY p.seq";
+
+/// Still-current pending `git.push` proposals whose `pushes.project` matches a `never` rule's
+/// target (since `proposals.target` holds `change` for `git.push`).
+const NEVER_PUSH_PROJECT_CANDIDATES: &str = "SELECT p.id
+ FROM pushes s
+ JOIN proposals p ON p.id = s.proposal_id
+ JOIN bridges b ON b.bridge_id = p.bridge_id AND b.removing = 0
+ WHERE s.bridge_id = ?1
+   AND s.project = ?2
+   AND p.state_name = 'pending'
  ORDER BY p.seq";
 
 /// Live policy-started countdowns on a bridge and kind, for an `ask` rule turning on.
@@ -130,11 +141,21 @@ pub(in crate::store) fn on(
             )?;
         }
         RulePart::Never { bridge, target } => {
-            let ids: Vec<String> = {
+            let mut ids: Vec<String> = {
                 let mut stmt = tx.prepare_cached(NEVER_CANDIDATES)?;
                 stmt.query_map(params![bridge.as_str(), target.as_str()], |r| r.get(0))?
                     .collect::<Result<_, _>>()?
             };
+            let push_ids: Vec<String> = {
+                let mut stmt = tx.prepare_cached(NEVER_PUSH_PROJECT_CANDIDATES)?;
+                stmt.query_map(params![bridge.as_str(), target.as_str()], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?
+            };
+            for id in push_ids {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
             let hidden_state = ProposalState::Hidden {
                 rule: hit.title.clone(),
             };
@@ -235,6 +256,14 @@ pub(in crate::store) fn off(
             let state = ProposalState::Hidden {
                 rule: other.title.clone(),
             };
+            if other.seq == hit.seq {
+                // Same rule still covers this card after an active edit/undo: keep it hidden
+                // without double-counting `applied` or churning `withdrawn`.
+                if row.state != state {
+                    set_state(tx, &row.id, &state, now)?;
+                }
+                continue;
+            }
             set_state(tx, &row.id, &state, now)?;
             rules::applied(tx, &other)?;
             out.withdrawn.push(row.id.clone());
@@ -269,6 +298,12 @@ fn covering_rule(
     };
     if let Some(target) = target
         && let Some(rule) = rules::never_to(tx, bridge, target)?
+    {
+        return Ok(Some(rule));
+    }
+    if kind.local() == Some(LocalActionKind::GitPush)
+        && let Some(project) = super::push::project_of(tx, &row.id)?
+        && let Some(rule) = rules::never_to(tx, bridge, &project)?
     {
         return Ok(Some(rule));
     }

@@ -692,8 +692,12 @@ impl Store {
                                 sp.commit()?;
                                 Ok(id)
                             }
-                            // Dropping the savepoint undoes anything it wrote.
-                            Err(proposals::CallError::Refused(e)) => Err(e.message),
+                            // `propose_push_in` writes nothing before refusal except a `never`
+                            // rule's `applied` count; keep that count.
+                            Err(proposals::CallError::Refused(e)) => {
+                                sp.commit()?;
+                                Err(e.message)
+                            }
                             Err(proposals::CallError::Store(e)) => return Err(e.into()),
                             Err(proposals::CallError::Random(e)) => {
                                 return Err(StoreError::from(e).into());

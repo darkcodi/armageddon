@@ -335,6 +335,11 @@ impl Store {
             } else {
                 reeval::off(&tx, &hit, now, &mut out)?;
             }
+        } else if was_live && row.says.does != says.does {
+            let written = rule_now(&tx, undo.id.as_str())?;
+            let hit = written.hit()?;
+            reeval::off(&tx, &hit, now, &mut out)?;
+            reeval::on(&tx, &hit, &written.says.does, now, &mut out)?;
         }
         let rule = rule_now(&tx, undo.id.as_str())?;
         tx.commit()?;
@@ -543,6 +548,11 @@ impl Store {
             } else {
                 reeval::off(&tx, &hit, now, &mut out)?;
             }
+        } else if was_live && row.says.does != says.does {
+            let written = rule_now(&tx, id)?;
+            let hit = written.hit()?;
+            reeval::off(&tx, &hit, now, &mut out)?;
+            reeval::on(&tx, &hit, &written.says.does, now, &mut out)?;
         }
         let rule = rule_now(&tx, id)?;
         tx.commit()?;

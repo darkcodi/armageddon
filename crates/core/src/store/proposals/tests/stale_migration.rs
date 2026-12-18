@@ -134,9 +134,42 @@ fn v19_keeps_proven_bases_and_outcomes_and_requires_review_when_unsure() {
         Level::Countdown { seconds: 60 },
     )
     .unwrap();
+    // Simulate a legacy V19 database where revision 2 had been manually retargeted to THREAD
+    // before target immutability was enforced on `edit_and_approve`.
     let params = edit_params(&store, &manual, json!({"in":THREAD,"text":"To the root"}));
+    let (preconditions, created_at): (String, i64) = store
+        .connection()
+        .query_row(
+            "SELECT preconditions, created_at FROM revisions WHERE proposal_id = ?1 AND n = 1",
+            [manual.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
     store
-        .edit_and_approve(&params, &Accept, t("11:20"))
+        .connection()
+        .execute(
+            "INSERT INTO revisions
+               (proposal_id, n, payload, preconditions, payload_hash, author, created_at)
+             VALUES (?1, 2, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                manual.as_str(),
+                armageddon_proto::jcs::to_string(&params.payload).unwrap(),
+                preconditions,
+                params.payload_hash.to_string(),
+                serde_json::to_string(&Author::You).unwrap(),
+                created_at + 1
+            ],
+        )
+        .unwrap();
+    store
+        .connection()
+        .execute(
+            "UPDATE proposals SET revision = 2, target = ?2 WHERE id = ?1",
+            rusqlite::params![manual.as_str(), THREAD],
+        )
+        .unwrap();
+    store
+        .approve(&approve_params(&store, &manual), t("11:20"))
         .unwrap();
     assert_eq!(count(&store, "countdowns"), 1);
 

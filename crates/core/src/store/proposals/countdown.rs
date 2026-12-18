@@ -246,6 +246,14 @@ pub(super) fn due(
             withdraw(conn, &id, &key, &ProposalState::Pending, now, out)?;
             continue;
         }
+        if let Some(target) = crate::basis::target(kind, &approved.payload)
+            && let Some(rule) = crate::store::rules::never_to(conn, bridge, target.as_str())?
+        {
+            crate::store::rules::applied(conn, &rule)?;
+            let hidden = ProposalState::Hidden { rule: rule.title };
+            withdraw(conn, &id, &key, &hidden, now, out)?;
+            continue;
+        }
         if approval.by == Approver::Countdown {
             // Your `ask` rule holds it for you: it counts as applied.
             let decided = guard::decided(conn, &id, bridge, kind, &approved.payload)?;

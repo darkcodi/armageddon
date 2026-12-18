@@ -191,7 +191,9 @@ fn exact_selection_and_citations_survive_only_while_current() {
     let selected = selection(&id);
     let first = view(&store, &selected);
     assert_eq!(first.kind().unwrap().as_str(), "message.reply");
-    let edits = edit_params(&store, &id, json!({"in":THREAD,"text":"changed body"}));
+    let mut edited = get(&store, &id).action.unwrap().payload;
+    edited["text"] = json!("changed body");
+    let edits = edit_params(&store, &id, edited);
     store.edit_and_approve(&edits, &Accept, t("11:23")).unwrap();
     let error = store.ask_context(&selected, t("11:24")).err().unwrap();
     assert!(matches!(error, CallError::Refused(e) if e.code==ApiErrorCode::Conflict));

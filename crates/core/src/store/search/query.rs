@@ -199,7 +199,7 @@ impl Search<'_> {
     fn events(&self, page: &mut Page<'_>, hits: &mut SearchHits) -> Result<(), StoreError> {
         // NUL terminates an FTS expression. Keep it a separator inside
         // the quoted word instead of letting it swallow the closing quote.
-        let Some(fts) = fts_query(&self.query.text).map(|q| q.replace('\0', " ")) else {
+        let Some(fts) = fts_query(&self.query.text) else {
             return Ok(());
         };
         let (bridge, from, to) = self.filters();

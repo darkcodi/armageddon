@@ -18,6 +18,7 @@ use jiff::Timestamp;
 
 use super::level::read_level;
 use crate::token::{PREFIX, REDACTED};
+use zeroize::Zeroize as _;
 
 /// The most lines kept.
 pub const MAX_LINES: usize = 10_000;
@@ -203,6 +204,12 @@ struct Secret {
     starts: Vec<usize>,
 }
 
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.value.zeroize();
+    }
+}
+
 impl Secret {
     fn new(value: &str, public: usize) -> Self {
         let bytes = value.as_bytes();
@@ -331,14 +338,22 @@ pub fn keep_bytes(masked: &Masked) -> usize {
     MAX_LINE + longest.min(MAX_STRADDLE)
 }
 
+fn truncate_utf8(text: &mut String, max_bytes: usize) {
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+}
+
 /// Turns the bytes a bridge wrote on one line into the text the ring keeps.
 ///
 /// `raw` is the line without its newline, at most [`keep_bytes`] long; `dropped`
 /// says the bridge wrote more that the reader didn't keep. Invalid UTF-8 becomes
-/// U+FFFD, every secret of `masked` becomes [`REDACTED`], and the text is cut to
-/// [`MAX_LINE`] bytes on a character boundary. A cut can leave the start of a secret
-/// at the end of the text (its rest was dropped); that part goes too, beyond the
-/// token's public `armb_`. Returns the text and whether it was cut.
+/// U+FFFD, every secret of `masked` and any `armb_*` bridge token becomes [`REDACTED`],
+/// and the text is cut to [`MAX_LINE`] bytes on a character boundary. A cut can leave the
+/// start of a secret at the end of the text (its rest was dropped); that part goes too,
+/// beyond the token's public `armb_`. Returns the text and whether it was cut.
 pub fn prepare(raw: &[u8], dropped: bool, masked: &Masked) -> (String, bool) {
     let mut text = String::from_utf8_lossy(raw).into_owned();
     if let Some(done) = masked.mask(&text) {
@@ -346,15 +361,18 @@ pub fn prepare(raw: &[u8], dropped: bool, masked: &Masked) -> (String, bool) {
     }
     let mut cut = dropped;
     if text.len() > MAX_LINE {
-        let mut end = MAX_LINE;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
+        truncate_utf8(&mut text, MAX_LINE);
         cut = true;
     }
     if cut {
         masked.strip_start(&mut text);
+    }
+    if let std::borrow::Cow::Owned(done) = crate::token::mask_all(&text) {
+        text = done;
+        if text.len() > MAX_LINE {
+            truncate_utf8(&mut text, MAX_LINE);
+            cut = true;
+        }
     }
     (text, cut)
 }
@@ -728,5 +746,33 @@ mod tests {
         );
         // A line under 8 bytes is left alone, as a short value is.
         assert_eq!(prepare(b"short", false, &masked).0, "short");
+    }
+
+    #[test]
+    fn cross_bridge_tokens_are_masked_in_prepared_lines() {
+        let other = "armb_OTHERBRIDGESECRET0123456789abcdefghijklm";
+        // Plain cross-bridge token even with empty Masked.
+        let (text, cut) = prepare(
+            format!("Authorization: Bearer {other} ok").as_bytes(),
+            false,
+            &Masked::default(),
+        );
+        assert!(!cut);
+        assert_eq!(text, "Authorization: Bearer armb_[redacted] ok");
+        assert!(!text.contains("OTHERBRIDGE"));
+
+        // Cross-bridge token split by invisible ESCAPED characters.
+        let split = "arm\u{200b}b_OTHER\u{202e}SECRET123";
+        let (text, _) = prepare(split.as_bytes(), false, &token());
+        assert_eq!(text, "armb_[redacted]");
+        assert!(!text.contains("OTHER"));
+
+        // Cross-bridge token near MAX_LINE never leaks secret bytes and stays within MAX_LINE.
+        let mut raw = "x".repeat(MAX_LINE - 10);
+        raw.push_str(other);
+        let (text, cut) = prepare(raw.as_bytes(), false, &Masked::default());
+        assert!(cut);
+        assert!(text.len() <= MAX_LINE);
+        assert!(!text.contains("OTHER"));
     }
 }

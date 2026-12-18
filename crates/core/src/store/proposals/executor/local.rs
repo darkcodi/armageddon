@@ -19,8 +19,8 @@
 
 use armageddon_proto::local_api::bounds::MAX_LABEL_CHARS;
 use armageddon_proto::text::cleaned;
-use armageddon_proto::vocab::REMOTE_REF_AT;
-use armageddon_proto::{IdempotencyKey, PreconditionName, Timestamp};
+use armageddon_proto::vocab::{REMOTE_REF_AT, RULE};
+use armageddon_proto::{BridgeId, IdempotencyKey, PreconditionName, Timestamp};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::{
@@ -28,6 +28,7 @@ use super::{
     load, never_began, settle, unknown_daemon,
 };
 use crate::effects::{Effect, Executed, NotRun, PushAnswer, RefAnswer};
+use crate::store::rules;
 use crate::store::time::from_ns;
 use crate::store::{Store, StoreError};
 
@@ -127,20 +128,26 @@ struct Target {
     remote: String,
     branch: String,
     new: String,
+    change: String,
+    project: String,
 }
 
 fn target(conn: &Connection, a: &Action) -> Result<Target, StoreError> {
-    conn.prepare_cached("SELECT session,remote,branch,new FROM pushes WHERE proposal_id=?1")?
-        .query_row([a.proposal.as_str()], |r| {
-            Ok(Target {
-                session: r.get(0)?,
-                remote: r.get(1)?,
-                branch: r.get(2)?,
-                new: r.get(3)?,
-            })
+    conn.prepare_cached(
+        "SELECT session,remote,branch,new,change,project FROM pushes WHERE proposal_id=?1",
+    )?
+    .query_row([a.proposal.as_str()], |r| {
+        Ok(Target {
+            session: r.get(0)?,
+            remote: r.get(1)?,
+            branch: r.get(2)?,
+            new: r.get(3)?,
+            change: r.get(4)?,
+            project: r.get(5)?,
         })
-        .optional()?
-        .ok_or_else(|| StoreError::decode("git.push", "an action without its push"))
+    })
+    .optional()?
+    .ok_or_else(|| StoreError::decode("git.push", "an action without its push"))
 }
 
 fn name(text: &str) -> Result<PreconditionName, StoreError> {
@@ -161,8 +168,8 @@ pub(super) fn refusal(conn: &Connection, a: &Action) -> Result<Option<Finding>, 
 }
 
 /// Begins an approved push, in its approval's own transaction (which refused a stale one): the
-/// one Push, recorded before it goes. [`Store::push_call_current`] is asked again just before
-/// git starts.
+/// one Push, recorded before it goes, unless an enabled `never` rule covers its change or
+/// project. [`Store::push_call_current`] is asked again just before git starts.
 pub(super) fn start(
     conn: &Connection,
     a: &mut Action,
@@ -170,6 +177,17 @@ pub(super) fn start(
     out: &mut Executed,
 ) -> Result<(), StoreError> {
     let t = target(conn, a)?;
+    if let Some((rule, _)) = super::super::push::never_rule(conn, &a.bridge, &t.change, &t.project)?
+    {
+        rules::applied(conn, &rule)?;
+        a.finding = Some(Finding {
+            precondition: name(RULE)?,
+            found: Some(cut(&rule.title.name)),
+            changed_at: None,
+        });
+        settle(a, ActionState::NotSent, now);
+        return Ok(());
+    }
     let body: Vec<u8> = conn
         .prepare_cached("SELECT body FROM actions WHERE idempotency_key = ?1")?
         .query_row([a.key.as_str()], |row| row.get(0))?;
@@ -212,7 +230,8 @@ fn read(
     Ok(())
 }
 
-/// Nothing ran: the deadline passed, the bridge went, or the push may no longer go.
+/// Nothing ran: the deadline passed, the bridge went, a `never` rule stopped it, or the push
+/// may no longer go.
 fn not_current(conn: &Connection, a: &mut Action, now: Timestamp) -> Result<(), StoreError> {
     if now >= a.approval.deadline {
         a.finding = None;
@@ -220,6 +239,19 @@ fn not_current(conn: &Connection, a: &mut Action, now: Timestamp) -> Result<(), 
     } else if a.orphaned {
         settle(a, ActionState::NotSent, now);
     } else {
+        let t = target(conn, a)?;
+        if let Some((rule, _)) =
+            super::super::push::never_rule(conn, &a.bridge, &t.change, &t.project)?
+        {
+            rules::applied(conn, &rule)?;
+            a.finding = Some(Finding {
+                precondition: name(RULE)?,
+                found: Some(cut(&rule.title.name)),
+                changed_at: None,
+            });
+            settle(a, ActionState::NotSent, now);
+            return Ok(());
+        }
         a.finding = Some(refusal(conn, a)?.unwrap_or(Finding {
             precondition: name(super::super::push::LOCAL_FIX)?,
             found: None,
@@ -344,9 +376,9 @@ fn answer(
 
 impl Store {
     /// Whether the Push `call` of `key` may start now: asked just before git starts. Only the
-    /// open push at that call, before its deadline, of a registration not removed, not stale,
-    /// with its coder project still the one it was drafted under (its id names its selection)
-    /// and clean.
+    /// open push at that call, before its deadline, of an enabled registration not removed, not
+    /// stale, with its coder project still the one it was drafted under (its id names its
+    /// selection) and clean, and with no enabled `never` rule covering its change or project.
     pub fn push_call_current(
         &self,
         key: &IdempotencyKey,
@@ -354,25 +386,31 @@ impl Store {
         now: jiff::Timestamp,
     ) -> Result<bool, StoreError> {
         let tx = self.conn.unchecked_transaction()?;
-        let current = tx
+        let row: Option<(String, String, String)> = tx
             .prepare_cached(
-                "SELECT 1 FROM actions a JOIN local_calls l USING (idempotency_key)
+                "SELECT s.bridge_id, s.change, s.project
+                 FROM actions a JOIN local_calls l USING (idempotency_key)
                  JOIN approvals p USING (idempotency_key)
                  JOIN pushes s ON s.proposal_id=a.proposal_id
                  JOIN bridges b ON b.bridge_id=a.bridge_id
                  JOIN coder_projects c ON c.bridge_id=s.bridge_id AND c.id=s.coder_id
                  LEFT JOIN proposal_heads h ON h.proposal_id=a.proposal_id AND h.n=a.revision
-                 WHERE a.idempotency_key=?1 AND a.orphaned_at IS NULL AND b.removing=0
+                 WHERE a.idempotency_key=?1 AND a.orphaned_at IS NULL
+                   AND b.removing=0 AND b.enabled=1
                    AND l.calling='push' AND l.n=?2 AND p.deadline>?3
                    AND s.stale_at IS NULL AND h.stale_at IS NULL AND c.problem IS NULL",
             )?
-            .exists(params![
-                key.as_str(),
-                call,
-                super::super::ns(Timestamp::from(now))?
-            ])?;
-        tx.commit()?;
-        Ok(current)
+            .query_row(
+                params![key.as_str(), call, super::super::ns(Timestamp::from(now))?],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((bridge, change, project)) = row else {
+            return Ok(false);
+        };
+        let bridge: BridgeId = checked("bridge", &bridge)?;
+        let blocked = super::super::push::never_rule(&tx, &bridge, &change, &project)?.is_some();
+        Ok(!blocked)
     }
 
     /// How the Push `call` of `key` ended (the table in this module). An answer for any other

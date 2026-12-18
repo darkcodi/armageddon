@@ -26,6 +26,25 @@ pub(super) fn before_sending(
     a: &Action,
     now: Timestamp,
 ) -> Result<Option<Finding>, StoreError> {
+    before_sending_in(conn, a, Some(now), true)
+}
+
+/// Read-only form of [`before_sending`] for [`Store::action_call_current_at`]: checks every
+/// guard, rule, and precondition without incrementing `rules.applied`.
+pub(super) fn before_sending_read_only(
+    conn: &Connection,
+    a: &Action,
+    now: Option<Timestamp>,
+) -> Result<Option<Finding>, StoreError> {
+    before_sending_in(conn, a, now, false)
+}
+
+fn before_sending_in(
+    conn: &Connection,
+    a: &Action,
+    now: Option<Timestamp>,
+    record: bool,
+) -> Result<Option<Finding>, StoreError> {
     let kind: String = conn
         .prepare_cached("SELECT kind FROM proposals WHERE id = ?1")?
         .query_row([a.proposal.as_str()], |row| row.get(0))?;
@@ -36,7 +55,7 @@ pub(super) fn before_sending(
             conn,
             &a.proposal,
             a.approval.by,
-            Some(now.as_jiff()),
+            now.as_ref().map(Timestamp::as_jiff),
         )?
     {
         return Ok(Some(Finding {
@@ -58,7 +77,7 @@ pub(super) fn before_sending(
             changed_at: None,
         }));
     }
-    if let Some(finding) = ruled(conn, a, &kind, &revision.payload)? {
+    if let Some(finding) = ruled(conn, a, &kind, &revision.payload, record)? {
         return Ok(Some(finding));
     }
     let Some(target) = basis::target(&kind, &revision.payload) else {
@@ -105,12 +124,13 @@ pub(super) fn before_sending(
 }
 
 /// Your rules, checked again before a Post: a `never` rule on its target stops it, yours too; an
-/// `ask` rule stops what auto or a countdown approved. The rule counts as applied.
+/// `ask` rule stops what auto or a countdown approved. The rule counts as applied when `record`.
 fn ruled(
     conn: &Connection,
     a: &Action,
     kind: &ActionKind,
     payload: &serde_json::Value,
+    record: bool,
 ) -> Result<Option<Finding>, StoreError> {
     let never = match basis::target(kind, payload) {
         Some(target) => rules::never_to(conn, &a.bridge, target.as_str())?,
@@ -127,7 +147,9 @@ fn ruled(
         }
         None => return Ok(None),
     };
-    rules::applied(conn, &rule)?;
+    if record {
+        rules::applied(conn, &rule)?;
+    }
     Ok(Some(Finding {
         precondition: RULE
             .try_into()

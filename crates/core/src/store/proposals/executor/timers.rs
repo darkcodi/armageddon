@@ -67,6 +67,18 @@ impl Store {
         if !current || !post {
             return Ok(current);
         }
+        let Some(action) = load(&tx, key)? else {
+            return Ok(false);
+        };
+        if let Some(now) = now
+            && Timestamp::from(now) >= action.approval.deadline
+        {
+            return Ok(false);
+        }
+        if super::check::before_sending_read_only(&tx, &action, now.map(Timestamp::from))?.is_some()
+        {
+            return Ok(false);
+        }
         let bound: Option<(String, String)> = tx
             .prepare_cached(
                 "SELECT p.proposal,a.by FROM approvals a

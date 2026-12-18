@@ -259,7 +259,10 @@ pub enum Press {
     /// An item ticked, or not.
     Tick { item: BlockId, done: bool },
     /// A field's words: 1 to [`MAX_INPUT_CHARS`], one line.
-    Input { text: String },
+    Input {
+        #[schemars(length(min = 1, max = MAX_INPUT_CHARS))]
+        text: String,
+    },
 }
 
 impl PressPin {
@@ -294,6 +297,7 @@ pub struct SetPin {
     /// Your name for the pin.
     pub key: BlockId,
     /// Up to 80 characters.
+    #[schemars(length(min = 1, max = MAX_PIN_TITLE_CHARS))]
     pub title: String,
     /// The workstream's id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -305,6 +309,7 @@ pub struct SetPin {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<Timestamp>,
     /// 1 to 12 blocks.
+    #[schemars(length(min = 1, max = MAX_BLOCKS))]
     pub blocks: Vec<Block>,
 }
 

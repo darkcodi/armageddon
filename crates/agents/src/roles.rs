@@ -96,7 +96,6 @@ pub const ASSISTANT: RoleSpec = RoleSpec {
         READ[1],
         READ[2],
         McpTool::WorkstreamNote,
-        McpTool::PinSet,
         McpTool::ProposeAction,
         McpTool::AskUser,
     ],
@@ -110,7 +109,14 @@ pub const INVESTIGATOR: RoleSpec = RoleSpec {
     role: Role::Investigator,
     kind: RoleKind::Session,
     tools: &[],
-    mcp_allowed: READ_PROPOSE,
+    // Its pins: a press comes back to it as its next turn.
+    mcp_allowed: &[
+        READ[0],
+        READ[1],
+        READ[2],
+        McpTool::PinSet,
+        McpTool::ProposeAction,
+    ],
     // The daemon answers it itself for pre-allowed searches, and asks the person otherwise.
     mcp_asks: &[McpTool::BridgeRequest],
     dir: DirKind::Empty,

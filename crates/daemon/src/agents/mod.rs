@@ -22,6 +22,7 @@ pub(crate) use store::{PushJob, push_job, unoffered};
 mod tests;
 
 mod answers;
+mod presses;
 pub(crate) use answers::Pending;
 pub(crate) use tools::Submission;
 mod launch;
@@ -146,6 +147,7 @@ pub(crate) struct Commands {
 pub(crate) struct Agents {
     pub commands: Commands,
     answers: tokio::task::JoinHandle<()>,
+    presses: tokio::task::JoinHandle<()>,
     reviews: crate::links::reviews::Worker,
     incidents: Option<crate::links::incidents::Worker>,
     fixes: Option<crate::links::fixes::Worker>,
@@ -332,6 +334,11 @@ impl Agents {
             },
         ));
         let _ = links.changes().intake.set(Arc::downgrade(&intake));
+        let presses = tokio::spawn(presses::deliver(
+            host.clone(),
+            delivery.clone(),
+            links.changes().clone(),
+        ));
         let answers = tokio::spawn(answers::deliver(host.clone(), delivery, rx));
         let fixes = enable_fixes.then(|| {
             let publisher = publish_moves
@@ -379,6 +386,7 @@ impl Agents {
             },
             intake,
             answers,
+            presses,
             reviews,
             incidents,
             fixes,
@@ -422,6 +430,8 @@ impl Agents {
         self.reviews.close().await;
         self.answers.abort();
         let _ = self.answers.await;
+        self.presses.abort();
+        let _ = self.presses.await;
         self.intake.close().await;
         self.commands.host.close().await;
     }

@@ -302,8 +302,8 @@ So the driver drops it. The rest of the schema, `$defs` and `$ref` included, wor
 | --- | --- | --- | --- | --- |
 | `triage`, `summarize` | `""` | — | — | The inference flags above |
 | `drafter` | `""` | read, `propose_action` | Anything else | |
-| `assistant` | `""` | read, `workstream_note`, `pin_set`, `propose_action`, `ask_user` | Anything else | |
-| `investigator` | `""` | read, `propose_action` | `bridge_request`, which the daemon answers itself: every search, unless the person set its bridge to ask | |
+| `assistant` | `""` | read, `workstream_note`, `propose_action`, `ask_user` | Anything else | |
+| `investigator` | `""` | read, `pin_set`, `propose_action` | `bridge_request`, which the daemon answers itself: every search, unless the person set its bridge to ask | A press on its pin comes back to it as its next turn |
 | `reviewer` | `"Read,Grep,Glob"` | read, `propose_action` | Anything else | `--restricted` refuses Read, Grep and Glob outside the worktree, symlinks followed, without asking (the spike's `confine` check) |
 | `coder` | `"Read,Grep,Glob,Edit,Write,Bash"` | read, `propose_action` | Every `Bash` call Claude Code doesn't judge read-only (`Edit` and `Write` too, in the default mode; measured 16 Dec) | `"sandbox": {"enabled": true, "failIfUnavailable": true, "allowUnsandboxedCommands": false}`. The daemon refuses anything outside the worktree; `armctl hook` does the same as a `PreToolUse` hook. Reads stay open, the person's choice on 16 Dec: the sandbox hides no folder, so what the coder reads can reach the model provider |
 

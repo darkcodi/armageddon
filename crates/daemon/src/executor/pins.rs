@@ -6,7 +6,7 @@
 //!
 //! [`Executed`]: armageddon_core::effects::Executed
 
-use armageddon_core::store::{CallError, StoreError};
+use armageddon_core::store::{CallError, PinSet, Store, StoreError};
 use armageddon_proto::local_api::pins::{Pin, PinsChange, PressPin, SetPin, UnpinPin};
 use armageddon_proto::local_api::{PinId, SessionId};
 
@@ -22,6 +22,11 @@ impl Executor {
             .call(move |s| {
                 Ok(s.press_pin(&press, timer.now()).map(|pressed| {
                     changes.pins([pressed.change.clone()]);
+                    // Kept for its owner, the deliverer tells it. A built-in pin's tick is
+                    // told to no one.
+                    if pressed.told.is_some() {
+                        changes.presses.notify_one();
+                    }
                     pressed.change
                 }))
             })
@@ -52,19 +57,52 @@ impl Executor {
     }
 
     /// An agent session's `pin_set`: the pin of its key, new or its next version, after any
-    /// pin evicted for room. The timer is armed again for its `until`.
-    pub async fn set_pin(&self, session: SessionId, set: SetPin) -> Result<PinId, ExecutorError> {
+    /// pin evicted for room, and that version. The timer is armed again for its `until`.
+    pub async fn set_pin(
+        &self,
+        session: SessionId,
+        set: SetPin,
+    ) -> Result<(PinId, u32), ExecutorError> {
         let (changes, timer) = (self.changes.clone(), self.timer.clone());
         let pin = self
             .store
             .call(move |s| {
-                Ok(s.set_pin(&session, &set, timer.now()).map(|done| {
+                Ok(s.set_pin(&session, &set, timer.now()).and_then(|done| {
+                    let pin = set_version(&done)?;
                     changes.pins(done.changes);
-                    done.pin
+                    Ok(pin)
                 }))
             })
             .await??;
         self.rearm();
         Ok(pin)
+    }
+
+    /// [`Self::set_pin`] inside a store job of the caller's, the one that checked the session
+    /// may set it.
+    pub(crate) fn set_pin_in(
+        &self,
+        s: &mut Store,
+        session: &SessionId,
+        set: &SetPin,
+    ) -> Result<(PinId, u32), CallError> {
+        let done = s.set_pin(session, set, self.timer.now())?;
+        let pin = set_version(&done)?;
+        self.changes.pins(done.changes);
+        self.rearm();
+        Ok(pin)
+    }
+}
+
+/// The pin set, and its version: core's changes end with it, anything else its record broken.
+fn set_version(done: &PinSet) -> Result<(PinId, u32), CallError> {
+    match done.changes.last() {
+        Some(PinsChange::Changed { pin }) if pin.id == done.pin => {
+            Ok((done.pin.clone(), pin.version))
+        }
+        _ => Err(CallError::Store(StoreError::Decode {
+            what: "pin_set",
+            message: format!("{} isn't the last change", done.pin),
+        })),
     }
 }

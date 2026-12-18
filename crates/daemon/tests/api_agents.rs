@@ -40,6 +40,7 @@ fn session(n: u32) -> SessionRecord {
         question: None,
         open_tools: vec![],
         given_through: None,
+        pressed_through: None,
         state: SessionState::Queued {
             why: Held::AtOnce,
             since: at,

@@ -557,3 +557,154 @@ fn pins_is_a_topic() {
         json!({"change": "removed", "id": "pin_01JFQ0000000000000000BILLQ"})
     );
 }
+
+/// `pin_set`'s schema, as a model sees it: every bound `check` holds, from the same constant.
+#[test]
+fn set_pins_schema_carries_the_bounds_check_holds() {
+    let schema = schemars::generate::SchemaSettings::draft2020_12()
+        .with(|s| s.inline_subschemas = true)
+        .into_generator()
+        .into_root_schema_for::<SetPin>()
+        .to_value();
+    let block = |kind: &str| -> Value {
+        schema["properties"]["blocks"]["items"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["properties"]["block"]["const"] == kind)
+            .unwrap_or_else(|| panic!("no {kind} block"))["properties"]
+            .clone()
+    };
+    let text = |v: &Value, min: usize, max: usize, at: &str| {
+        assert_eq!(
+            (&v["minLength"], &v["maxLength"]),
+            (&json!(min), &json!(max)),
+            "{at}"
+        );
+    };
+    let list = |v: &Value, min: Option<usize>, max: usize, at: &str| {
+        assert_eq!(v["minItems"], min.map_or(Value::Null, |m| json!(m)), "{at}");
+        assert_eq!(v["maxItems"], json!(max), "{at}");
+    };
+    let top = &schema["properties"];
+    text(&top["title"], 1, MAX_PIN_TITLE_CHARS, "title");
+    list(&top["blocks"], Some(1), MAX_BLOCKS, "blocks");
+
+    let stat = block("stat");
+    list(&stat["stats"], Some(1), MAX_STATS, "stats");
+    let s = &stat["stats"]["items"]["properties"];
+    text(&s["label"], 1, MAX_BLOCK_LABEL_CHARS, "stat.label");
+    text(&s["value"], 1, MAX_STAT_CHARS, "stat.value");
+    text(&s["unit"], 1, MAX_STAT_CHARS, "stat.unit");
+    text(&s["note"], 1, MAX_STAT_NOTE_CHARS, "stat.note");
+
+    let progress = block("progress");
+    list(&progress["bars"], Some(1), MAX_BARS, "bars");
+    let b = &progress["bars"]["items"]["properties"];
+    for f in ["label", "start", "end"] {
+        text(&b[f], 1, MAX_BLOCK_LABEL_CHARS, f);
+    }
+    text(&b["unit"], 1, MAX_STAT_CHARS, "bar.unit");
+    assert_eq!(b["total"]["minimum"], json!(1));
+
+    let pills = block("pills");
+    list(&pills["pills"], Some(1), MAX_PILLS, "pills");
+    let p = &pills["pills"]["items"]["properties"];
+    text(&p["label"], 1, MAX_BLOCK_LABEL_CHARS, "pill.label");
+    text(&p["note"], 1, MAX_BLOCK_LABEL_CHARS, "pill.note");
+
+    let table = block("table");
+    list(&table["columns"], Some(1), MAX_COLUMNS, "columns");
+    let label = &table["columns"]["items"]["properties"]["label"];
+    text(label, 1, MAX_BLOCK_LABEL_CHARS, "column.label");
+    list(&table["rows"], None, MAX_ROWS, "rows");
+    list(&table["rows"]["items"], Some(1), MAX_COLUMNS, "row");
+    let cell = &table["rows"]["items"]["items"]["properties"];
+    text(&cell["lead"], 1, MAX_LEAD_CHARS, "cell.lead");
+    text(&cell["text"], 1, MAX_LINE_CHARS, "cell.text");
+
+    let items = block("list");
+    list(&items["items"], Some(1), MAX_ITEMS, "list.items");
+    let i = &items["items"]["items"]["properties"];
+    text(&i["text"], 1, MAX_LINE_CHARS, "list.text");
+    text(&i["note"], 1, MAX_NOTE_CHARS, "list.note");
+
+    let chart = block("chart");
+    text(&chart["unit"], 1, MAX_STAT_CHARS, "chart.unit");
+    list(&chart["points"], Some(2), MAX_POINTS, "points");
+    list(&chart["guide"], None, MAX_POINTS, "guide");
+    list(&chart["marks"], None, MAX_MARKS, "marks");
+    let mark = &chart["marks"]["items"]["properties"]["label"];
+    text(mark, 1, MAX_BLOCK_LABEL_CHARS, "mark.label");
+    let caption = &chart["caption"]["properties"];
+    text(&caption["start"], 1, MAX_NOTE_CHARS, "caption.start");
+    text(&caption["end"], 1, MAX_NOTE_CHARS, "caption.end");
+
+    let facts = block("facts");
+    list(&facts["facts"], Some(1), MAX_FACTS, "facts");
+    let f = &facts["facts"]["items"]["properties"];
+    text(&f["label"], 1, MAX_BLOCK_LABEL_CHARS, "fact.label");
+    text(&f["value"], 1, MAX_LINE_CHARS, "fact.value");
+
+    text(
+        &block("text")["markdown"],
+        1,
+        MAX_MARKDOWN_CHARS,
+        "markdown",
+    );
+
+    let section = block("section");
+    text(&section["title"], 1, MAX_QUESTION_CHARS, "section.title");
+    list(&section["lines"], Some(1), MAX_ITEMS, "section.lines");
+    text(
+        &section["lines"]["items"],
+        1,
+        MAX_LINE_CHARS,
+        "section.line",
+    );
+
+    let input = block("input");
+    text(
+        &input["placeholder"],
+        1,
+        MAX_PLACEHOLDER_CHARS,
+        "placeholder",
+    );
+    text(&input["button"], 1, MAX_BUTTON_CHARS, "input.button");
+
+    let buttons = block("buttons");
+    list(&buttons["buttons"], Some(1), MAX_BUTTONS, "buttons");
+    let button = &buttons["buttons"]["items"]["properties"]["label"];
+    text(button, 1, MAX_BUTTON_CHARS, "button.label");
+
+    let choice = block("choice");
+    text(&choice["question"], 1, MAX_QUESTION_CHARS, "question");
+    list(&choice["choices"], Some(2), MAX_CHOICES, "choices");
+    text(&choice["choices"]["items"], 1, MAX_CHOICE_CHARS, "choice");
+
+    let checklist = block("checklist");
+    list(&checklist["items"], Some(1), MAX_ITEMS, "checklist.items");
+    let c = &checklist["items"]["items"]["properties"];
+    text(&c["text"], 1, MAX_LINE_CHARS, "check.text");
+    text(&c["note"], 1, MAX_NOTE_CHARS, "check.note");
+
+    let flow = block("flow");
+    list(&flow["boxes"], Some(2), MAX_FLOW_BOXES, "boxes");
+    text(&flow["boxes"]["items"], 1, MAX_FLOW_LABEL_CHARS, "box");
+    text(&flow["note"], 1, MAX_FLOW_NOTE_CHARS, "flow.note");
+    text(&flow["caption"], 1, MAX_CAPTION_CHARS, "flow.caption");
+
+    let press = serde_json::to_value(schemars::schema_for!(Press)).unwrap();
+    let input = press["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["properties"]["press"]["const"] == "input")
+        .unwrap();
+    text(
+        &input["properties"]["text"],
+        1,
+        MAX_INPUT_CHARS,
+        "press.text",
+    );
+}

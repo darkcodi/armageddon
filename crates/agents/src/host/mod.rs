@@ -24,6 +24,7 @@ pub mod launch;
 mod live;
 #[cfg(any(test, feature = "fake"))]
 pub mod memory;
+mod pins;
 mod restart;
 pub mod review;
 mod sealed;
@@ -41,6 +42,7 @@ use tokio::sync::{mpsc, oneshot};
 
 pub use intake::{DrafterConfig, Intake, IntakeParts};
 pub use launch::{Launch, LaunchFor, Launcher};
+pub use pins::{PinTold, words as press_words};
 pub use restart::{Reasked, Requests};
 pub use store::{
     ANSWER_LOST, BridgeWait, Ends, EventWorkstream, GO_ON, HostSessionId, HostStore, IntakeStore,
@@ -182,6 +184,8 @@ pub(crate) enum Cmd {
     Answer(AskId, Answer, Timestamp, Reply),
     /// None withdraws an unsubmitted wait without waking the agent.
     Bridge(BridgeWait, Option<Data>, Reply),
+    /// The person's press on one of the session's pins.
+    Press(Box<PinTold>, Reply),
 }
 
 impl Cmd {
@@ -193,7 +197,8 @@ impl Cmd {
             | Cmd::Message(_, _, tx)
             | Cmd::More(_, _, tx)
             | Cmd::Answer(_, _, _, tx)
-            | Cmd::Bridge(_, _, tx) => tx,
+            | Cmd::Bridge(_, _, tx)
+            | Cmd::Press(_, tx) => tx,
         };
         let _ = tx.send(r);
     }
@@ -322,6 +327,7 @@ impl Host {
             question: None,
             open_tools: Vec::new(),
             given_through,
+            pressed_through: None,
         };
         p.store.save(record.clone(), at.into()).await?;
         let id = record.id.clone();
@@ -412,6 +418,19 @@ impl Host {
         answer: Data,
     ) -> Result<(), HostError> {
         self.command(session, |r| Cmd::Bridge(wait, Some(answer), r))
+            .await
+    }
+
+    /// The person's press on one of the session's pins, told once by its seq: the run under
+    /// way takes it as its next message, or it joins the turn held for the next run; at rest,
+    /// the session runs again with it. A press it was given already changes nothing. `Ended`
+    /// for a session that has ended: the press isn't told.
+    pub async fn pin_pressed(
+        &self,
+        session: &HostSessionId,
+        told: PinTold,
+    ) -> Result<(), HostError> {
+        self.command(session, |r| Cmd::Press(Box::new(told), r))
             .await
     }
 

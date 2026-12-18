@@ -99,20 +99,8 @@ pub struct BridgeRequest {
     pub why: String,
 }
 
-/// Pins a line to a workstream. (M9 settles what pins are; this is its first shape.)
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct PinSet {
-    /// The workstream's id.
-    #[schemars(length(min = 1, max = 128))]
-    pub workstream: String,
-    /// The pin: up to 280 characters.
-    #[schemars(length(min = 1, max = 280))]
-    pub text: String,
-    /// When the pin stops mattering (RFC 3339).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub until: Option<Timestamp>,
-}
+/// Sets a pin of the session's own: proto's `SetPin`, whose `check` holds its bounds.
+pub type PinSet = armageddon_proto::local_api::pins::SetPin;
 
 /// A claim the proposal relies on, and whether a source shows it: proto's `Claim`, with a
 /// schema for the model.
@@ -287,9 +275,15 @@ impl Check for BridgeRequest {
 }
 
 impl Check for PinSet {
+    /// Each problem at its field, as proto's check finds them.
     fn check(&self) -> Result<(), String> {
-        workstream("workstream", &self.workstream)?;
-        chars("text", &self.text, 1, 280)
+        PinSet::check(self).map_err(|problems| {
+            problems
+                .iter()
+                .map(|p| format!("{}: {}", p.path, p.message))
+                .collect::<Vec<_>>()
+                .join("; ")
+        })
     }
 }
 
@@ -414,7 +408,13 @@ pub fn description(tool: McpTool) -> &'static str {
              current state, a change's diff. The answer doesn't come back from this call: \
              it arrives later as a new message in this conversation."
         }
-        McpTool::PinSet => "Pins a short line to a workstream, where the person sees it first.",
+        McpTool::PinSet => {
+            "Pins a small panel to the person's Pins page: a title and 1 to 12 blocks, each a \
+             stat, progress, pills, table, list, chart, facts, text, section, input, buttons, \
+             choice, checklist or flow. Set it again with the same key to change it. When the \
+             person chooses, presses, ticks or writes on it, that arrives later as a new \
+             message in this conversation."
+        }
         McpTool::ProposeAction => {
             "Proposes an action, such as a reply or a ticket comment, for the person to \
              approve. It never sends anything: the person sees the proposal in Armageddon \
@@ -454,10 +454,47 @@ pub fn input_schema(tool: McpTool) -> Value {
         McpTool::WorkstreamGet => schema::<WorkstreamGet>(),
         McpTool::WorkstreamNote => schema::<WorkstreamNote>(),
         McpTool::BridgeRequest => schema::<BridgeRequest>(),
-        McpTool::PinSet => schema::<PinSet>(),
+        McpTool::PinSet => pin_schema(),
         McpTool::ProposeAction => schema::<ProposeAction>(),
         McpTool::AskUser => schema::<AskUser>(),
     }
+}
+
+/// `pin_set`'s schema, trimmed for the model: proto's descriptions are for proto's readers, so
+/// only the pin's own fields keep theirs, and the person's answers (`chosen`, `pressed`), which
+/// an agent never sets, aren't offered. Every bound stays.
+fn pin_schema() -> Value {
+    fn trim(v: &mut Value) {
+        match v {
+            Value::Object(o) => {
+                o.remove("description");
+                if let Some(Value::Object(props)) = o.get_mut("properties") {
+                    props.remove("chosen");
+                    props.remove("pressed");
+                }
+                if let Some(Value::Array(required)) = o.get_mut("required") {
+                    required.retain(|r| r != "chosen" && r != "pressed");
+                }
+                o.values_mut().for_each(trim);
+            }
+            Value::Array(a) => a.iter_mut().for_each(trim),
+            _ => {}
+        }
+    }
+    let mut v = schema::<PinSet>();
+    if let Some(Value::Object(props)) = v.get_mut("properties") {
+        for field in props.values_mut() {
+            let words = field.get("description").cloned();
+            trim(field);
+            if let (Some(words), Value::Object(o)) = (words, field) {
+                o.insert("description".into(), words);
+            }
+        }
+    }
+    if let Value::Object(o) = &mut v {
+        o.remove("description");
+    }
+    v
 }
 
 /// A role's tools, in plan §3.5's order.

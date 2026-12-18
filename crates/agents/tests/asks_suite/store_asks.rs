@@ -79,6 +79,7 @@ fn record(n: u32, role: Role, workstream: Option<&WorkstreamId>) -> SessionRecor
         question: None,
         open_tools: Vec::new(),
         given_through: None,
+        pressed_through: None,
     }
 }
 

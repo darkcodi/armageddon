@@ -425,6 +425,45 @@ fn a_pin_you_unpinned_leaves_and_is_never_set_again() {
     }
 }
 
+/// What a restart reads: every owner's kept presses, oldest first, a page after a seq.
+#[test]
+fn pending_presses_reads_every_owners_presses_in_order_a_page_at_a_time() {
+    let mut s = store();
+    session(&s, 1, "investigator");
+    session(&s, 2, "investigator");
+    let one = set(&mut s, 1, &pin_set("p", vec![input("note")]), "10:00");
+    let two = set(&mut s, 2, &pin_set("p", vec![input("note")]), "10:00");
+    let words = |w: &str| Press::Input { text: w.to_owned() };
+    let one = pressed(&mut s, &one, "note", words("a"));
+    pressed(&mut s, &two, "note", words("b"));
+    pressed(&mut s, &one, "note", words("c"));
+    let owed = s.pending_presses(0, 10).unwrap();
+    let seen: Vec<_> = owed
+        .iter()
+        .map(|o| (o.session.clone(), o.press.pressed.press.clone()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (ses(1), words("a")),
+            (ses(2), words("b")),
+            (ses(1), words("c"))
+        ]
+    );
+    assert_eq!(owed[0].press, s.presses_for(&ses(1)).unwrap()[0]);
+    assert_eq!(owed[1].press.pin, two.id);
+    // A page, then the page after it.
+    let first = s.pending_presses(0, 2).unwrap();
+    assert_eq!(first, owed[..2]);
+    assert_eq!(s.pending_presses(first[1].press.seq, 2).unwrap(), owed[2..]);
+    // A press told is no longer read.
+    assert!(s.press_delivered(owed[1].press.seq).unwrap());
+    assert_eq!(
+        s.pending_presses(0, 10).unwrap(),
+        [owed[0].clone(), owed[2].clone()]
+    );
+}
+
 #[test]
 fn a_press_is_the_next_version_kept_for_the_owner_until_told() {
     let mut s = store();

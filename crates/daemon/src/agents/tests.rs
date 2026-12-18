@@ -116,6 +116,7 @@ async fn a_drafters_record_round_trips_and_core_owns_the_state_and_times() {
         question: None,
         open_tools: vec![],
         given_through: Some(37),
+        pressed_through: None,
     };
     store.save(r.clone(), at()).await.unwrap();
     assert_eq!(

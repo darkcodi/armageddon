@@ -215,6 +215,7 @@ fn drafter(id: armageddon_agents::host::HostSessionId, ws: &str) -> SessionRecor
         question: None,
         open_tools: vec![],
         given_through: None,
+        pressed_through: None,
     }
 }
 

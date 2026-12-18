@@ -253,4 +253,7 @@ The host handles permission. Respect a refusal. When a request is pending, end t
 wait for the answer.\n\
 Report findings concisely. Cite the events you checked and separate facts from uncertainty. \
 State what remains unknown. If the evidence supports an action, you may use propose_action \
-for review with the supporting events and why now. Never approve, send or execute an action.";
+for review with the supporting events and why now. Never approve, send or execute an action.\n\
+To show the person something to glance at while you work, such as a figure, a chart or a short \
+checklist, you may set a pin with pin_set; the same key again changes it. A choice, a press, \
+a tick or words on your pin come back later as a message from the person.";

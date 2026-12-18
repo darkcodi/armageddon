@@ -130,6 +130,8 @@ pub enum TurnKind {
     Answer,
     /// A `bridge_request`'s answer: our words and a data block.
     Bridge,
+    /// The person's press on the session's pin: our words and a data block.
+    Pin,
     /// The daemon's own line: what the session waited on was withdrawn as its run failed.
     /// Retry's line, or your message, comes first.
     Withdrawn,
@@ -353,6 +355,10 @@ pub struct SessionRecord {
     /// A drafter's: the last event seq it was given. An event at or below it is never
     /// given again, whatever a re-triage after a restart says.
     pub given_through: Option<i64>,
+    /// The last press on its pins it was given, by the store's seq: a press at or below it is
+    /// never given again, however often a restart tells it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressed_through: Option<i64>,
 }
 
 impl SessionRecord {

@@ -297,6 +297,7 @@ impl Claim {
             question: None,
             open_tools: vec![],
             given_through: None,
+            pressed_through: None,
         }
     }
 

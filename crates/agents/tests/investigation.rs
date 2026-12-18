@@ -291,13 +291,7 @@ fn only_the_investigator_tools_and_policy_are_named() {
     for tool in spec.mcp_allowed.iter().chain(spec.mcp_asks) {
         assert!(system.contains(tool.name()), "{tool:?}");
     }
-    for tool in [
-        "ask_user",
-        "workstream_note",
-        "pin_set",
-        "proposals_get",
-        "Bash",
-    ] {
+    for tool in ["ask_user", "workstream_note", "proposals_get", "Bash"] {
         assert!(!system.contains(tool));
     }
     assert!(system.contains("permission"));

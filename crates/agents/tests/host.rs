@@ -869,6 +869,7 @@ fn left(
         question: None,
         open_tools: Vec::new(),
         given_through: None,
+        pressed_through: None,
     };
     f(&mut r);
     let id = r.id.clone();

@@ -2,7 +2,8 @@
 //!
 //! - An agent's pin is its session's, named by the agent's own key. Each set and each press is
 //!   its next version. A press is recorded at once ([`Pin::press`]) and kept in `pin_presses`
-//!   for the owner until it is told ([`Store::presses_for`], [`Store::press_delivered`]).
+//!   for the owner until it is told ([`Store::presses_for`], [`Store::pending_presses`],
+//!   [`Store::press_delivered`]).
 //! - A built-in pin (V51) is no agent's: Today by you, or a bridge's My MRs, one row each kept
 //!   across its rests. The daemon sets it ([`Store::set_builtin_pin`]) and rests it
 //!   ([`Store::rest_builtin_pin`]); a bridge's leaves with the bridge. Your tick on Today
@@ -78,6 +79,13 @@ pub struct PendingPress {
     pub seq: i64,
     pub pin: PinId,
     pub pressed: PinPressed,
+}
+
+/// A press kept for its owner, and the owner: what [`Store::pending_presses`] reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwedPress {
+    pub session: SessionId,
+    pub press: PendingPress,
 }
 
 /// Which built-in pin a set or a rest names: Today, yours alone, or a bridge's My MRs.
@@ -900,20 +908,30 @@ impl Store {
                 "SELECT seq, pin_id, pressed FROM pin_presses WHERE session = ?1 ORDER BY seq",
             )?
             .query_map([session.as_str()], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?
+            .map(|r| pending(r?))
+            .collect()
+    }
+
+    /// Up to `limit` presses kept for any owner, after the press `after`, oldest first: what
+    /// a restart has still to tell.
+    pub fn pending_presses(&self, after: i64, limit: usize) -> Result<Vec<OwedPress>, StoreError> {
+        self.conn
+            .prepare_cached(
+                "SELECT seq, pin_id, pressed, session FROM pin_presses WHERE seq > ?1
+                 ORDER BY seq LIMIT ?2",
+            )?
+            .query_map(
+                params![after, i64::try_from(limit).unwrap_or(i64::MAX)],
+                |r| Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get::<_, String>(3)?)),
+            )?
             .map(|r| {
-                let (seq, pin, pressed) = r?;
-                Ok(PendingPress {
-                    seq,
-                    pin: PinId::try_from(pin.as_str())
-                        .map_err(|e| StoreError::decode("pressed pin", e))?,
-                    pressed: serde_json::from_str(&pressed)
-                        .map_err(|e| StoreError::decode("pin press", e))?,
+                let (row, session) = r?;
+                Ok(OwedPress {
+                    session: SessionId::try_from(session.as_str())
+                        .map_err(|e| StoreError::decode("pressed pin's session", e))?,
+                    press: pending(row)?,
                 })
             })
             .collect()
@@ -927,6 +945,15 @@ impl Store {
             .execute([seq])?
             != 0)
     }
+}
+
+/// A `pin_presses` row's seq, pin and press, read.
+fn pending((seq, pin, pressed): (i64, String, String)) -> Result<PendingPress, StoreError> {
+    Ok(PendingPress {
+        seq,
+        pin: PinId::try_from(pin.as_str()).map_err(|e| StoreError::decode("pressed pin", e))?,
+        pressed: serde_json::from_str(&pressed).map_err(|e| StoreError::decode("pin press", e))?,
+    })
 }
 
 /// The bridge's built-in pins leave with it ([`Store::forget_bridge`]): each `Removed`, kept

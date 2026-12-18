@@ -64,13 +64,18 @@ fn decide(key: &str, until: Option<jiff::Timestamp>) -> SetPin {
 }
 
 async fn set(h: &Harness, n: u32, pin: SetPin) -> String {
-    h.daemon()
-        .executor()
-        .set_pin(ses(n), pin)
+    let (id, version) = h.daemon().executor().set_pin(ses(n), pin).await.unwrap();
+    // The version the page shows.
+    let listed = h
+        .daemon()
+        .store()
+        .call(|s| Ok(s.pins()))
         .await
         .unwrap()
-        .as_str()
-        .to_owned()
+        .unwrap();
+    let shown = listed.pins.iter().find(|p| p.id == id).unwrap();
+    assert_eq!(version, shown.version);
+    id.as_str().to_owned()
 }
 
 /// The next push, within 10 s.

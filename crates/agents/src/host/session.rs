@@ -42,7 +42,7 @@ use super::store::{
 };
 use super::tools::HostRun;
 use super::transcript::{cut, cut_short, outcome, tool_call, words};
-use super::{Begin, Cmd, HostError, Reply, Shared};
+use super::{Begin, Cmd, HostError, PinTold, Reply, Shared};
 use crate::governor::day::micros;
 use crate::governor::{RunId, Ticket, Waiting};
 use crate::mcp::catalogue::{AskUser, BridgeRequest};
@@ -175,11 +175,31 @@ fn give(rec: &mut SessionRecord, turn: Turn, through: i64) {
     rec.given_through = Some(rec.given_through.map_or(through, |g| g.max(through)));
 }
 
+/// A press on its pins into the record: joined to the turn its next run sends, given once.
+fn give_press(rec: &mut SessionRecord, turn: Turn, seq: i64) {
+    hold(rec, turn);
+    rec.pressed_through = Some(rec.pressed_through.map_or(seq, |g| g.max(seq)));
+}
+
+/// A press joined to the record's held turn, unless it was given already: `Full` when the
+/// held turn can't take it.
+fn held_press(rec: &mut SessionRecord, told: &PinTold) -> Result<(), HostError> {
+    if told.given(rec) {
+        return Ok(());
+    }
+    let turn = told.turn(rec)?;
+    if !rec.holds(&turn) {
+        return Err(HostError::Full);
+    }
+    give_press(rec, turn, told.seq);
+    Ok(())
+}
+
 /// Words of ours with `data` in a block, under the playbook's nonce when the session has
 /// one (the same markers its instructions name), else a fresh one.
-fn with_data(
+pub(super) fn with_data(
     rec: &SessionRecord,
-    words: &'static str,
+    words: &str,
     note: &'static str,
     data: &Data,
 ) -> Result<String, PromptError> {
@@ -655,6 +675,7 @@ impl Task {
             Cmd::Bridge(key, data, reply) => {
                 self.bridge_at_rest(rec, &key, data.as_ref(), reply).await
             }
+            Cmd::Press(told, reply) => self.press_at_rest(rec, &told, reply).await,
             Cmd::Retry(reply) => {
                 if !matches!(rec.state, SessionState::Failed { retry: true, .. }) {
                     let _ = reply.send(Err(HostError::Conflict(
@@ -812,6 +833,22 @@ impl Task {
                     }
                     Some(Cmd::Answer(ask, _, _, r)) => {
                         let _ = r.send(self.ended_ask(&ask).await);
+                    }
+                    Some(Cmd::Press(told, r)) => {
+                        // Joined to the turn its run will send.
+                        let mut next = rec.clone();
+                        let held = held_press(&mut next, &told);
+                        if held.is_err() || next == rec {
+                            let _ = r.send(held);
+                            continue;
+                        }
+                        let saved = self.save(&next).await;
+                        let ok = saved.is_ok();
+                        let _ = r.send(saved);
+                        if !ok {
+                            return After::Lost;
+                        }
+                        rec = next;
                     }
                     Some(Cmd::Bridge(key, data, r)) => {
                         // Joined to the turn its run will send.
@@ -1055,6 +1092,16 @@ impl Task {
                             Err(e) => {
                                 let _ = r.send(Err(e));
                             }
+                        }
+                    }
+                    Some(Cmd::Press(told, r)) => {
+                        let sent = self.press_in_run(&mut rec, &mut run, &handle, &told).await;
+                        if let Err(HostError::Store(e)) = &sent {
+                            let e = e.clone();
+                            let _ = r.send(sent);
+                            self.broke(&mut run, &handle, e).await;
+                        } else {
+                            let _ = r.send(sent);
                         }
                     }
                     Some(Cmd::Bridge(key, data, r)) => {
@@ -2042,6 +2089,95 @@ impl Task {
         let ok = result.is_ok();
         let _ = reply.send(result);
         ok.then_some(rec)
+    }
+
+    /// A press on its pins to a session with no process: it runs again with the press as its
+    /// turn, or, needing you, live or queued, holds it for its next run. One that has ended
+    /// isn't told (M9-pins-rest).
+    async fn press_at_rest(
+        &mut self,
+        mut rec: SessionRecord,
+        told: &PinTold,
+        reply: Reply,
+    ) -> Option<SessionRecord> {
+        if told.given(&rec) {
+            let _ = reply.send(Ok(()));
+            return Some(rec);
+        }
+        match rec.state {
+            SessionState::Idle => {
+                let turn = match told.turn(&rec) {
+                    Ok(t) if rec.holds(&t) && Destination::Next.fits(&rec, &t) => t,
+                    Ok(_) => {
+                        let _ = reply.send(Err(HostError::Full));
+                        return Some(rec);
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                        return Some(rec);
+                    }
+                };
+                give_press(&mut rec, turn, told.seq);
+                self.run(rec, Some(reply)).await
+            }
+            SessionState::Done { .. } | SessionState::Failed { .. } | SessionState::Stopped => {
+                let _ = reply.send(Err(HostError::Ended));
+                Some(rec)
+            }
+            _ => {
+                let result = self.hold_press(&mut rec, told).await;
+                let keep = !matches!(result, Err(HostError::Store(_)));
+                let _ = reply.send(result);
+                keep.then_some(rec)
+            }
+        }
+    }
+
+    /// A press held for the session's next run, saved with what it was given.
+    pub(super) async fn hold_press(
+        &self,
+        rec: &mut SessionRecord,
+        told: &PinTold,
+    ) -> Result<(), HostError> {
+        let mut next = rec.clone();
+        held_press(&mut next, told)?;
+        if next != *rec {
+            self.save(&next).await?;
+            *rec = next;
+        }
+        Ok(())
+    }
+
+    /// A press while the process runs: held for your answer while it needs you, else the
+    /// run's next message (or the next run's, once its input is closed). The record says it
+    /// was given before it is sent.
+    async fn press_in_run(
+        &self,
+        rec: &mut SessionRecord,
+        run: &mut Running,
+        handle: &SessionHandle,
+        told: &PinTold,
+    ) -> Result<(), HostError> {
+        if told.given(rec) {
+            return Ok(());
+        }
+        if rec.question.is_some()
+            || matches!(rec.state, SessionState::NeedsYou { .. })
+            || run.closing
+            || rec.queued_turn.is_some()
+        {
+            return self.hold_press(rec, told).await;
+        }
+        let turn = told.turn(rec)?;
+        if !rec.holds(&turn) || !Destination::Next.fits(rec, &turn) {
+            return Err(HostError::Full);
+        }
+        let mut next = rec.clone();
+        next.pressed_through = Some(rec.pressed_through.map_or(told.seq, |g| g.max(told.seq)));
+        self.save(&next).await?;
+        *rec = next;
+        self.send_or_hold(rec, run, handle, turn).await?;
+        Ok(())
     }
 
     /// A held answer never starts a driver. Keep the old wait on a failed save.

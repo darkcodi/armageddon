@@ -25,6 +25,8 @@ mod investigate;
 mod live;
 #[path = "agents_host/offer.rs"]
 mod offer;
+#[path = "agents_host/pins.rs"]
+mod pins;
 #[path = "agents_host/push.rs"]
 mod push;
 #[path = "agents_host/recheck.rs"]
@@ -320,6 +322,7 @@ async fn queue_in(
                 question: None,
                 open_tools: vec![],
                 given_through: None,
+                pressed_through: None,
             },
             at,
         )

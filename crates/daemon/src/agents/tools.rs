@@ -23,7 +23,7 @@ use armageddon_proto::local_api::dev::{DevContext, DevPropose, Target};
 use armageddon_proto::local_api::proposals::Author;
 use armageddon_proto::local_api::proposals::{GetProposal, Provenance, Source};
 use armageddon_proto::local_api::workstreams::{AddNote, GetWorkstream};
-use armageddon_proto::local_api::{NoticeKind, StateName};
+use armageddon_proto::local_api::{ApiError, ApiErrorCode, NoticeKind, StateName};
 use serde_json::{Value, json};
 
 use crate::changes::Queued;
@@ -55,6 +55,24 @@ fn refused(reason: &str) -> ToolError {
 fn call_error(e: CallError) -> ToolError {
     match e {
         CallError::Refused(e) => data(&e).map_or(ToolError::Unavailable, ToolError::Invalid),
+        _ => ToolError::Unavailable,
+    }
+}
+
+/// Core's refusal of a pin, in the tool's words: a problem keeps its field and reason, so the
+/// model can fix its pin; a full page and an ended session say so; the rest is unavailable.
+fn pin_refused(e: CallError) -> ToolError {
+    let CallError::Refused(e) = e else {
+        return ToolError::Unavailable;
+    };
+    match e.code {
+        ApiErrorCode::InvalidParams => data(&e).map_or(ToolError::Unavailable, ToolError::Invalid),
+        // The session was read in this job: only the workstream can be missing.
+        ApiErrorCode::NotFound => {
+            let at = ApiError::invalid_params(Some("workstream".into()), e.message);
+            data(&at).map_or(ToolError::Unavailable, ToolError::Invalid)
+        }
+        ApiErrorCode::Unavailable => refused(&e.message),
         _ => ToolError::Unavailable,
     }
 }
@@ -360,8 +378,21 @@ impl DaemonTools for Tools {
             })
         })
     }
-    fn pin_set(&self, _: &HostRun, _: CallKey, _: PinSet) -> BoxFuture<'_, ToolResult<Done>> {
-        Box::pin(async { Err(ToolError::Unavailable) })
+    fn pin_set(&self, run: &HostRun, key: CallKey, a: PinSet) -> BoxFuture<'_, ToolResult<Done>> {
+        let owner = run.clone();
+        // Core checks the pin's bounds: its problems keep their fields.
+        self.job(run, McpTool::PinSet, move |this, s, rec| {
+            owner.once(key, || {
+                let (pin, version) = this
+                    .executor
+                    .set_pin_in(s, &rec.id, &a)
+                    .map_err(pin_refused)?;
+                Ok(Done {
+                    words: DoneWords::Pinned,
+                    data: data(&json!({"pin": pin, "version": version}))?,
+                })
+            })
+        })
     }
     fn dropped(&self, _: &HostRun, tool: McpTool, _: Option<CallKey>) {
         tracing::debug!(?tool, "agent tool call interrupted");

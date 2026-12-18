@@ -223,6 +223,7 @@ impl ReviewCandidate {
             question: None,
             open_tools: Vec::new(),
             given_through: None,
+            pressed_through: None,
         }
     }
 }

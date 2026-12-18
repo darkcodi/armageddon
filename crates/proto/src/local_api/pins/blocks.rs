@@ -72,14 +72,17 @@ pub const MAX_CAPTION_CHARS: usize = 120;
 pub enum Block {
     /// Big figures side by side: "p95 now 910 ms", "14 of 22".
     Stat {
+        #[schemars(length(min = 1, max = MAX_STATS))]
         stats: Vec<Stat>,
     },
     /// Bars of done out of total: "Tests passing 14 of 22".
     Progress {
+        #[schemars(length(min = 1, max = MAX_BARS))]
         bars: Vec<Bar>,
     },
     /// The state of a few things at a glance: "GitLab rate-limited".
     Pills {
+        #[schemars(length(min = 1, max = MAX_PILLS))]
         pills: Vec<Pill>,
     },
     Table(Table),
@@ -87,24 +90,30 @@ pub enum Block {
     Chart(Chart),
     /// Labels and values: "Service checkout".
     Facts {
+        #[schemars(length(min = 1, max = MAX_FACTS))]
         facts: Vec<Fact>,
     },
     /// Markdown: paragraphs, **bold**, *italic*, `code`, bullet and numbered lists. Never a
     /// link, an image, HTML or a heading.
     Text {
+        #[schemars(length(min = 1, max = MAX_MARKDOWN_CHARS))]
         markdown: String,
     },
     /// A titled group of lines, open or folded: "Queries run 3".
     Section {
+        #[schemars(length(min = 1, max = MAX_QUESTION_CHARS))]
         title: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         open: bool,
+        #[schemars(length(min = 1, max = MAX_ITEMS), inner(length(min = 1, max = MAX_LINE_CHARS)))]
         lines: Vec<String>,
     },
     /// A field and its button: "Note to Investigator … Send". The words go to the owner.
     Input {
         id: BlockId,
+        #[schemars(length(min = 1, max = MAX_PLACEHOLDER_CHARS))]
         placeholder: String,
+        #[schemars(length(min = 1, max = MAX_BUTTON_CHARS))]
         button: String,
     },
     Buttons(Buttons),
@@ -136,31 +145,40 @@ pub enum Glyph {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Stat {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = MAX_BLOCK_LABEL_CHARS))]
     pub label: Option<String>,
     /// As the source writes it: "910", "14".
+    #[schemars(length(min = 1, max = MAX_STAT_CHARS))]
     pub value: String,
     /// "ms", "of 22".
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = MAX_STAT_CHARS))]
     pub unit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = MAX_STAT_NOTE_CHARS))]
     pub note: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Bar {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = MAX_BLOCK_LABEL_CHARS))]
     pub label: Option<String>,
     pub done: u32,
     /// At least 1, and at least `done`.
+    #[schemars(range(min = 1))]
     pub total: u32,
     /// "jobs".
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = MAX_STAT_CHARS))]
     pub unit: Option<String>,
     pub state: BarState,
     /// Words under its start and its end: "Done", "Ends Fri 18 Dec".
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = MAX_BLOCK_LABEL_CHARS))]
     pub start: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = MAX_BLOCK_LABEL_CHARS))]
     pub end: Option<String>,
 }
 
@@ -174,10 +192,12 @@ pub enum BarState {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Pill {
+    #[schemars(length(min = 1, max = MAX_BLOCK_LABEL_CHARS))]
     pub label: String,
     pub glyph: Glyph,
     /// "rate-limited".
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = MAX_BLOCK_LABEL_CHARS))]
     pub note: Option<String>,
 }
 
@@ -185,15 +205,18 @@ pub struct Pill {
 /// comes in.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Table {
+    #[schemars(length(min = 1, max = MAX_COLUMNS))]
     pub columns: Vec<Column>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort: Option<Sort>,
     /// Each row has a cell for each column.
+    #[schemars(length(max = MAX_ROWS), inner(length(min = 1, max = MAX_COLUMNS)))]
     pub rows: Vec<Vec<Cell>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Column {
+    #[schemars(length(min = 1, max = MAX_BLOCK_LABEL_CHARS))]
     pub label: String,
     #[serde(default, skip_serializing_if = "is_start")]
     pub align: Align,
@@ -225,7 +248,9 @@ pub struct Sort {
 pub struct Cell {
     /// In tabular grey before the text: "!123".
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = MAX_LEAD_CHARS))]
     pub lead: Option<String>,
+    #[schemars(length(min = 1, max = MAX_LINE_CHARS))]
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glyph: Option<Glyph>,
@@ -235,6 +260,7 @@ pub struct Cell {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct List {
     pub marker: Marker,
+    #[schemars(length(min = 1, max = MAX_ITEMS))]
     pub items: Vec<ListItem>,
 }
 
@@ -253,8 +279,10 @@ pub struct ListItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glyph: Option<Glyph>,
     /// `code` spans show in mono.
+    #[schemars(length(min = 1, max = MAX_LINE_CHARS))]
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = MAX_NOTE_CHARS))]
     pub note: Option<String>,
 }
 
@@ -264,17 +292,21 @@ pub struct Chart {
     pub style: ChartStyle,
     /// "ms".
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = MAX_STAT_CHARS))]
     pub unit: Option<String>,
     /// In time order: 2 to 500, or to 60 bars.
+    #[schemars(length(min = 2, max = MAX_POINTS))]
     pub points: Vec<Point>,
     /// A line chart's dashed guide, in time order: a burndown's ideal.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = MAX_POINTS))]
     pub guide: Vec<Point>,
     /// Drawn dashed across: "800".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threshold: Option<Number>,
     /// Moments marked: "v2.31.0".
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = MAX_MARKS))]
     pub marks: Vec<Mark>,
     /// A bar chart's one bar in the accent colour, by index.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -301,20 +333,25 @@ pub struct Point {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Mark {
     pub at: Timestamp,
+    #[schemars(length(min = 1, max = MAX_BLOCK_LABEL_CHARS))]
     pub label: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Caption {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = MAX_NOTE_CHARS))]
     pub start: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = MAX_NOTE_CHARS))]
     pub end: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Fact {
+    #[schemars(length(min = 1, max = MAX_BLOCK_LABEL_CHARS))]
     pub label: String,
+    #[schemars(length(min = 1, max = MAX_LINE_CHARS))]
     pub value: String,
     /// The value in mono: "/payments/authorize".
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -326,6 +363,7 @@ pub struct Fact {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Buttons {
     pub id: BlockId,
+    #[schemars(length(min = 1, max = MAX_BUTTONS))]
     pub buttons: Vec<Button>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub awaits: bool,
@@ -337,6 +375,7 @@ pub struct Buttons {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Button {
     pub id: BlockId,
+    #[schemars(length(min = 1, max = MAX_BUTTON_CHARS))]
     pub label: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub primary: bool,
@@ -356,7 +395,9 @@ pub enum ButtonIcon {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Choice {
     pub id: BlockId,
+    #[schemars(length(min = 1, max = MAX_QUESTION_CHARS))]
     pub question: String,
+    #[schemars(length(min = 2, max = MAX_CHOICES), inner(length(min = 1, max = MAX_CHOICE_CHARS)))]
     pub choices: Vec<String>,
     /// The choice you made, by index: the person's, never the agent's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -367,17 +408,20 @@ pub struct Choice {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Checklist {
     pub id: BlockId,
+    #[schemars(length(min = 1, max = MAX_ITEMS))]
     pub items: Vec<CheckItem>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CheckItem {
     pub id: BlockId,
+    #[schemars(length(min = 1, max = MAX_LINE_CHARS))]
     pub text: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub done: bool,
     /// "Reviewer done".
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = MAX_NOTE_CHARS))]
     pub note: Option<String>,
 }
 
@@ -385,13 +429,16 @@ pub struct CheckItem {
 /// caption: "checkout → payments → db pool". Drawn by the app: never an image.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Flow {
+    #[schemars(length(min = 2, max = MAX_FLOW_BOXES), inner(length(min = 1, max = MAX_FLOW_LABEL_CHARS)))]
     pub boxes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub highlight: Option<u8>,
     /// Under the highlighted box: "/payments/authorize".
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = MAX_FLOW_NOTE_CHARS))]
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = MAX_CAPTION_CHARS))]
     pub caption: Option<String>,
 }
 

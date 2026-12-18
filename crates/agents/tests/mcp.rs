@@ -314,6 +314,7 @@ fn plan_tools(role: Role) -> Vec<&'static str> {
             "events_get",
             "workstream_get",
             "bridge_request",
+            "pin_set",
             "propose_action",
         ],
         Role::Assistant => vec![
@@ -321,7 +322,6 @@ fn plan_tools(role: Role) -> Vec<&'static str> {
             "events_get",
             "workstream_get",
             "workstream_note",
-            "pin_set",
             "propose_action",
             "ask_user",
         ],
@@ -361,7 +361,7 @@ async fn a_tool_outside_the_role_is_refused_before_the_host_hears_of_it() {
     for (i, (tool, args)) in [
         ("ask_user", json!({"question": "Why?"})),
         ("workstream_note", json!({"workstream": "w", "text": "t"})),
-        ("pin_set", json!({"workstream": "w", "text": "t"})),
+        ("pin_set", a_pin()),
         (
             "bridge_request",
             json!({"bridge": "slack", "kind": "search", "params": {}, "why": "w"}),
@@ -453,11 +453,6 @@ async fn bad_arguments_get_an_error_result_that_names_where() {
         (
             "workstream_note",
             json!({"workstream": "w", "text": "t".repeat(4001)}),
-            "text",
-        ),
-        (
-            "pin_set",
-            json!({"workstream": "w", "text": "t".repeat(281)}),
             "text",
         ),
         (
@@ -826,11 +821,6 @@ async fn a_repeated_write_has_one_effect_and_the_same_answer() {
             json!({"workstream": "w", "text": "t"}),
             McpTool::WorkstreamNote,
         ),
-        (
-            "pin_set",
-            json!({"workstream": "w", "text": "t"}),
-            McpTool::PinSet,
-        ),
         ("ask_user", json!({"question": "Ship?"}), McpTool::AskUser),
     ];
     let mut id = 0;
@@ -847,6 +837,155 @@ async fn a_repeated_write_has_one_effect_and_the_same_answer() {
     let (text, _) = result_text(&c.call(99, "propose_action", proposal()).await);
     assert!(text.starts_with(armageddon_agents::mcp::DoneWords::ProposalSaved.text()));
     c.close().await.unwrap();
+}
+
+/// A pin the Investigator may set: one block of text.
+fn a_pin() -> Value {
+    json!({"key": "p95", "title": "On-call: checkout p95",
+        "blocks": [{"block": "text", "markdown": "Up from 420 ms."}]})
+}
+
+#[tokio::test]
+async fn a_repeated_pin_set_has_one_effect_and_the_same_answer() {
+    let host = FakeHost::new(Role::Investigator);
+    let mut c = Client::start(&host, Bounds::default());
+    c.init().await;
+    let first = block(&result_text(&c.call(1, "pin_set", a_pin()).await).0).1;
+    let again = block(&result_text(&c.call(2, "pin_set", a_pin()).await).0).1;
+    assert_eq!(first["pin"], again["pin"]);
+    assert_eq!(host.effects(McpTool::PinSet), 1);
+    c.close().await.unwrap();
+}
+
+/// Proto's check runs before the host hears of a pin: each problem at its field, so the model
+/// can fix its pin.
+#[tokio::test]
+async fn a_pin_past_its_bounds_is_refused_at_its_field() {
+    let host = FakeHost::new(Role::Investigator);
+    let mut c = Client::start(&host, Bounds::default());
+    c.init().await;
+    let with = |f: &dyn Fn(&mut Value)| {
+        let mut pin = a_pin();
+        f(&mut pin);
+        pin
+    };
+    let text = json!({"block": "text", "markdown": "t"});
+    let cases: Vec<(Value, &str)> = vec![
+        (with(&|p| p["title"] = json!("t".repeat(81))), "title:"),
+        (with(&|p| p["title"] = json!(" ")), "title:"),
+        (with(&|p| p["blocks"] = json!([])), "blocks:"),
+        (
+            with(&|p| p["blocks"] = Value::Array(vec![text.clone(); 13])),
+            "blocks:",
+        ),
+        (
+            with(&|p| {
+                p["blocks"] = json!([{"block": "choice", "id": "q", "question": "Which?",
+                    "choices": ["One"]}]);
+            }),
+            "blocks[0].choices:",
+        ),
+        (
+            with(&|p| {
+                p["blocks"] = json!([{"block": "choice", "id": "q", "question": "Which?",
+                    "choices": ["One", "Two"], "chosen": 0}]);
+            }),
+            "blocks[0].chosen:",
+        ),
+        (
+            with(&|p| p["blocks"] = json!([{"block": "gauge", "value": 3}])),
+            "blocks[0].block:",
+        ),
+        (
+            with(&|p| {
+                let cell = json!({"text": "c".repeat(200)});
+                let row = Value::Array(vec![cell; 6]);
+                let table = json!({"block": "table", "columns": vec![json!({"label": "C"}); 6],
+                    "rows": vec![row; 50]});
+                p["blocks"] = json!([table.clone(), table]);
+            }),
+            "bytes in all; at most 65536",
+        ),
+        (with(&|p| p["key"] = json!("no spaces")), "key"),
+        (with(&|p| p["session"] = json!("ses_1")), "session"),
+    ];
+    for (i, (args, field)) in cases.into_iter().enumerate() {
+        let v = c
+            .call(i64::try_from(i).unwrap(), "pin_set", args.clone())
+            .await;
+        let (text, is_error) = result_text(&v);
+        assert!(is_error, "{args}: {text}");
+        assert!(text.starts_with(server::BAD_ARGUMENTS), "{text}");
+        let problem = block(&text).1["problem"].as_str().unwrap().to_owned();
+        assert!(problem.contains(field), "{field} in {problem}");
+    }
+    assert!(host.calls().is_empty(), "{:?}", host.calls());
+    c.close().await.unwrap();
+}
+
+/// What the model reads of `pin_set`: under 8 KiB, every bound of proto's schema still there,
+/// and nothing the person answers offered to it.
+#[test]
+fn pin_sets_schema_is_trimmed_for_the_model_and_keeps_every_bound() {
+    const BOUNDS: [&str; 6] = [
+        "minLength",
+        "maxLength",
+        "minItems",
+        "maxItems",
+        "minimum",
+        "maximum",
+    ];
+    fn bounds(v: &Value, at: &str, out: &mut BTreeSet<String>) {
+        match v {
+            Value::Object(o) => {
+                for (k, x) in o {
+                    if BOUNDS.contains(&k.as_str()) {
+                        out.insert(format!("{at}/{k}={x}"));
+                    }
+                    bounds(x, &format!("{at}/{k}"), out);
+                }
+            }
+            Value::Array(a) => {
+                for (i, x) in a.iter().enumerate() {
+                    bounds(x, &format!("{at}/{i}"), out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let trimmed = input_schema(McpTool::PinSet);
+    let bytes = serde_json::to_string(&trimmed).unwrap().len();
+    assert!(bytes < 8 * 1024, "{bytes} bytes");
+    let full = schemars::generate::SchemaSettings::draft2020_12()
+        .with(|s| s.inline_subschemas = true)
+        .into_generator()
+        .into_root_schema_for::<catalogue::PinSet>()
+        .to_value();
+    let (mut want, mut have) = (BTreeSet::new(), BTreeSet::new());
+    bounds(&full, "", &mut want);
+    bounds(&trimmed, "", &mut have);
+    want.retain(|b| !b.contains("/chosen/") && !b.contains("/pressed/"));
+    assert!(want.len() > 60, "{}", want.len());
+    assert_eq!(have, want);
+    let text = trimmed.to_string();
+    for gone in ["\"chosen\"", "\"pressed\"", "Block::Unknown", "DESIGN"] {
+        assert!(!text.contains(gone), "{gone}");
+    }
+    // Only the pin's own fields keep their words.
+    assert!(trimmed.get("description").is_none());
+    assert_eq!(
+        trimmed["properties"]["key"]["description"],
+        "Your name for the pin."
+    );
+    assert_eq!(
+        text.matches("\"description\"").count(),
+        trimmed["properties"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter(|p| p.get("description").is_some())
+            .count()
+    );
 }
 
 #[tokio::test]

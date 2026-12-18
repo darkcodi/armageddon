@@ -30,7 +30,7 @@ pub fn text(
 /// [`text`] with a given nonce: data that contains it is refused.
 pub fn text_with(
     nonce: Nonce,
-    words: &'static str,
+    words: &str,
     note: &'static str,
     data: &Data,
 ) -> Result<String, PromptError> {

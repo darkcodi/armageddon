@@ -250,6 +250,9 @@ impl Task {
                     Cmd::Bridge(key, data, reply) => {
                         let _ = reply.send(self.held_bridge(&mut rec, &key, data.as_ref()).await);
                     }
+                    Cmd::Press(told, reply) => {
+                        let _ = reply.send(self.hold_press(&mut rec, &told).await);
+                    }
                     Cmd::Answer(ask, _, _, reply) => {
                         let _ = reply.send(self.ended_ask(&ask).await);
                     }

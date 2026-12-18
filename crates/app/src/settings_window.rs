@@ -5,10 +5,12 @@
 
 pub mod add_dialog;
 mod agents;
+mod appearance;
 mod attention;
 pub(crate) mod autonomy;
 mod bridge_pages;
 pub mod form_view;
+mod general;
 mod incident;
 pub mod log_view;
 mod recent;
@@ -126,6 +128,8 @@ pub struct SettingsWindow {
     attention: Option<Entity<attention::Page>>,
     agents: Option<Entity<agents::Agents>>,
     rules: Option<Entity<rules::Rules>>,
+    appearance: Option<Entity<appearance::Page>>,
+    general: Option<Entity<general::Page>>,
     /// The daemon's bridges, as the store last had them.
     bridges: Vec<Bridge>,
     page: Page,
@@ -308,6 +312,8 @@ impl SettingsWindow {
             attention: None,
             agents: None,
             rules: None,
+            appearance: None,
+            general: None,
             bridges,
             page,
             wanted: None,
@@ -785,6 +791,18 @@ impl SettingsWindow {
                     .rules
                     .get_or_insert_with(|| cx.new(|cx| rules::Rules::new(window, cx)));
                 Some(rules.clone().into_any_element())
+            }
+            Page::Appearance => {
+                let page = self
+                    .appearance
+                    .get_or_insert_with(|| cx.new(appearance::Page::new));
+                Some(page.clone().into_any_element())
+            }
+            Page::General => {
+                let page = self
+                    .general
+                    .get_or_insert_with(|| cx.new(|cx| general::Page::new(window, cx)));
+                Some(page.clone().into_any_element())
             }
             // An empty list means none only once the bridges are known.
             Page::Bridges

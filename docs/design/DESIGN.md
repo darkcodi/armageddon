@@ -633,13 +633,19 @@ A press on a pin only answers its agent. Anything it leads to comes as its own c
 
 | Frame | Size | What it shows |
 | --- | --- | --- |
+| [`settings-appearance`](mock/png/settings-appearance.dark.png) | 1440×900 | Settings · Appearance |
 | [`settings-attention`](mock/png/settings-attention.dark.png) | 1440×900 | Settings · Attention |
 | [`settings-autonomy`](mock/png/settings-autonomy.dark.png) | 1440×900 | Settings · Autonomy |
+| [`settings-general`](mock/png/settings-general.dark.png) | 1440×900 | Settings · General |
 | [`settings-rules`](mock/png/settings-rules.dark.png) | 1440×900 | Settings · Rules and memory |
 
 A rule's history opens in place under its row, newest change first, with Undo on the newest.
 A removed rule or memory stays in its place as "Removed", with Undo, until the page is left or
 read again.
+
+Appearance is System, Light or Dark. System follows the system's setting, and a choice re-themes
+every open window at once.
+General shows the app's version and the data folder, with Show in Files (Show in Finder on macOS).
 
 ### P1 · First run
 

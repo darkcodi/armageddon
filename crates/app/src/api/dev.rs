@@ -8,6 +8,8 @@ use std::ffi::OsString;
 pub const SOCKET: &str = "ARMAGEDDON_DEV_SOCKET";
 /// The cache folder, in place of the platform's.
 pub const CACHE: &str = "ARMAGEDDON_DEV_CACHE";
+/// The folder of the app's appearance file, in place of the one beside `config.toml`.
+pub const CONFIG: &str = "ARMAGEDDON_DEV_CONFIG";
 /// The program Start runs, in place of `armageddond`. With [`SOCKET`] set and this not, Start
 /// runs nothing: a daemon started then would use the person's own socket and data.
 pub const DAEMON: &str = "ARMAGEDDON_DEV_DAEMON";

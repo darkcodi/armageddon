@@ -31,7 +31,7 @@ pub(crate) type Service = Arc<dyn Fn(Operation, flume::Receiver<()>) -> Outcome 
 
 pub(crate) fn host_service() -> Option<Service> {
     if cfg!(test)
-        || [dev::SOCKET, dev::CACHE, dev::DAEMON]
+        || [dev::SOCKET, dev::CACHE, dev::CONFIG, dev::DAEMON]
             .into_iter()
             .any(|k| dev::var(k).is_some())
     {

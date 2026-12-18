@@ -1,11 +1,16 @@
 //! The theme (plan §3.6): `armageddon-theme.json` into gpui-component's registry, and
 //! `armageddon-states.json` (states, identity palette, chrome, surface, diff) as a global. Both
-//! are embedded, so the app needs no file at run time. The app follows the system's light or dark
-//! setting and re-themes live.
+//! are embedded, so the app needs no file at run time. The app is light or dark as the person
+//! chose in Settings → Appearance ([`crate::appearance`]), System by default, which follows the
+//! system's setting; either way it re-themes live.
+
+use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, anyhow};
-use gpui::{App, Global, Hsla, Window};
+use gpui::{App, Global, Hsla, Window, WindowAppearance};
 use gpui_component::{Theme, ThemeMode, ThemeRegistry, ThemeSet};
+
+use crate::appearance::Appearance;
 use serde::Deserialize;
 
 pub const THEME_JSON: &str = include_str!("../../../docs/design/tokens/armageddon-theme.json");
@@ -17,6 +22,17 @@ pub const DARK: &str = "Armageddon Dark";
 /// Registers both themes, makes them the light and dark themes, sets the [`States`] global, and
 /// picks the mode the system asks for.
 pub fn init(cx: &mut App) -> Result<()> {
+    // Tests keep no file: each starts at System, and one that wants a file names it.
+    let file = if cfg!(test) {
+        None
+    } else {
+        crate::appearance::host_file()
+    };
+    init_with(file, cx)
+}
+
+/// [`init`], with the person's appearance kept at `file` (none: System, kept for this run only).
+pub fn init_with(file: Option<PathBuf>, cx: &mut App) -> Result<()> {
     ThemeRegistry::global_mut(cx).load_themes_from_str(THEME_JSON)?;
     let (light, dark) = {
         let themes = ThemeRegistry::global(cx).themes();
@@ -33,20 +49,155 @@ pub fn init(cx: &mut App) -> Result<()> {
     theme.dark_theme = dark;
 
     cx.set_global(States::parse_with_theme(STATES_JSON, THEME_JSON)?);
-    let mode = pinned_mode().unwrap_or_else(|| cx.window_appearance().into());
+    let chosen = file
+        .as_deref()
+        .map_or(Appearance::System, crate::appearance::read);
+    cx.set_global(Chosen {
+        appearance: chosen,
+        pinned: pinned_mode(),
+        file,
+        kept: true,
+        writing: false,
+        next: None,
+        native: None,
+    });
+    tell_platform(cx);
+    let mode = mode(cx, cx.window_appearance().into());
     Theme::change(mode, None, cx);
     Ok(())
 }
 
-/// Follows the system's light or dark setting for as long as `window` lives.
+/// The person's appearance, and how keeping it went.
+pub struct Chosen {
+    pub appearance: Appearance,
+    /// The debug pin, which wins over any choice.
+    pinned: Option<ThemeMode>,
+    /// Where the choice is kept; `None` keeps it for this run only.
+    pub file: Option<PathBuf>,
+    /// The last write that ended kept its choice (true before any).
+    pub kept: bool,
+    writing: bool,
+    /// A choice made while another was being written, written after it.
+    next: Option<Appearance>,
+    /// What the platform was last told to draw its own parts in (macOS's window chrome: the
+    /// traffic lights, border and title bar); `None` follows the system.
+    pub native: Option<WindowAppearance>,
+}
+
+impl Global for Chosen {}
+
+/// Tells the platform the mode its own window parts take: the pinned or chosen one, or the
+/// system's for System. Before any mode is worked out, so the system's is the system's own.
+fn tell_platform(cx: &mut App) {
+    let chosen = cx.global::<Chosen>();
+    let forced = chosen.pinned.or(match chosen.appearance {
+        Appearance::System => None,
+        Appearance::Light => Some(ThemeMode::Light),
+        Appearance::Dark => Some(ThemeMode::Dark),
+    });
+    let native = forced.map(|mode| {
+        if mode.is_dark() {
+            WindowAppearance::Dark
+        } else {
+            WindowAppearance::Light
+        }
+    });
+    cx.global_mut::<Chosen>().native = native;
+    cx.set_window_appearance(native);
+}
+
+/// The mode to draw in, given the system's: the debug pin, else the choice, else the system's.
+fn mode(cx: &App, system: ThemeMode) -> ThemeMode {
+    let Some(chosen) = cx.try_global::<Chosen>() else {
+        return pinned_mode().unwrap_or(system);
+    };
+    chosen.pinned.unwrap_or(match chosen.appearance {
+        Appearance::System => system,
+        Appearance::Light => ThemeMode::Light,
+        Appearance::Dark => ThemeMode::Dark,
+    })
+}
+
+/// Draws `window` in the chosen mode, and follows the system's light or dark setting while the
+/// choice is System, for as long as `window` lives.
 pub fn follow_system(window: &mut Window, cx: &mut App) {
-    if pinned_mode().is_some() {
+    let now = mode(cx, window.appearance().into());
+    Theme::change(now, Some(window), cx);
+    window
+        .observe_window_appearance(|window, cx| {
+            system_changed(window.appearance().into(), Some(window), cx)
+        })
+        .detach();
+}
+
+/// The system's setting is now `system`: the app takes it only while the choice is System.
+pub(crate) fn system_changed(system: ThemeMode, window: Option<&mut Window>, cx: &mut App) {
+    let now = mode(cx, system);
+    if Theme::global(cx).mode != now {
+        Theme::change(now, window, cx);
+    }
+}
+
+#[cfg(test)]
+impl Chosen {
+    /// The debug pin, as `ARMAGEDDON_DEV_APPEARANCE` would set it.
+    pub(crate) fn pin(&mut self, mode: Option<ThemeMode>) {
+        self.pinned = mode;
+    }
+
+    /// A write is under way or waiting.
+    pub(crate) fn writing_now(&self) -> bool {
+        self.writing || self.next.is_some()
+    }
+}
+
+/// The person chose `appearance`: every open window takes it at once, and it is kept for the
+/// next start, off the UI thread. The last choice is the one kept.
+pub fn choose(appearance: Appearance, cx: &mut App) {
+    let Some(chosen) = cx.try_global::<Chosen>() else {
+        return;
+    };
+    if chosen.appearance == appearance {
         return;
     }
-    Theme::sync_system_appearance(Some(window), cx);
-    window
-        .observe_window_appearance(|window, cx| Theme::sync_system_appearance(Some(window), cx))
-        .detach();
+    cx.global_mut::<Chosen>().appearance = appearance;
+    tell_platform(cx);
+    let now = mode(cx, cx.window_appearance().into());
+    // Refreshes every window, the mode changed or not (the page shows the choice).
+    Theme::change(now, None, cx);
+    keep(appearance, cx);
+}
+
+fn keep(appearance: Appearance, cx: &mut App) {
+    let chosen = cx.global_mut::<Chosen>();
+    let Some(path) = chosen.file.clone() else {
+        return;
+    };
+    if chosen.writing {
+        chosen.next = Some(appearance);
+        return;
+    }
+    chosen.writing = true;
+    let write = cx
+        .background_executor()
+        .spawn(async move { crate::appearance::write(&path, appearance) });
+    cx.spawn(async move |cx| {
+        let written = write.await;
+        cx.update(|cx| {
+            if let Err(why) = &written {
+                crate::api::log(format_args!("couldn't keep the appearance: {why}"));
+            }
+            let chosen = cx.global_mut::<Chosen>();
+            chosen.writing = false;
+            chosen.kept = written.is_ok();
+            if let Some(next) = chosen.next.take() {
+                keep(next, cx);
+            } else {
+                cx.refresh_windows();
+            }
+        })
+    })
+    .detach();
 }
 
 /// Debug builds only: `ARMAGEDDON_DEV_APPEARANCE=light|dark` pins the mode, for pictures taken on

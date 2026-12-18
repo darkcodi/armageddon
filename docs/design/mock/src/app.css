@@ -276,7 +276,8 @@ code, .mono, pre { font-family: "JetBrains Mono", ui-monospace, monospace; font-
 .win[data-snav="jira"] .nav-item[data-k="jira"], .win[data-snav="gitlab"] .nav-item[data-k="gitlab"],
 .win[data-snav="splunk"] .nav-item[data-k="splunk"], .win[data-snav="confluence"] .nav-item[data-k="confluence"],
 .win[data-snav="autonomy"] .nav-item[data-k="autonomy"], .win[data-snav="rules"] .nav-item[data-k="rules"],
-.win[data-snav="attention"] .nav-item[data-k="attention"] { background: var(--sidebar-active-background); }
+.win[data-snav="attention"] .nav-item[data-k="attention"], .win[data-snav="appearance"] .nav-item[data-k="appearance"],
+.win[data-snav="general"] .nav-item[data-k="general"] { background: var(--sidebar-active-background); }
 .win[data-needs="none"] .nav-item .n.needs { display: none; }
 
 /* Content: panes side by side, each with a 52 px bar on top that holds its title. */

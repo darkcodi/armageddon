@@ -301,7 +301,7 @@ pub struct CoderAcquired {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SettleDone {
     /// The failure was recorded: its workstream's effects, to carry.
-    Observed(crate::effects::Executed),
+    Observed(Box<crate::effects::Executed>),
     /// Final, with the word the row keeps.
     Word(&'static str),
     /// Unreadable now: final, with no word.
@@ -351,8 +351,7 @@ const TRIGGER: &str = "SELECT {EVENT_COLUMNS},
   WHERE a.bridge_id=e.bridge_id))
  FROM events e WHERE e.change_seq=?1 AND e.bridge_id=?2";
 
-const READ: &str =
-    "SELECT kind,params,deadline,outcome,outcome_at,coalesce(sent_at,created_at),finished_at
+const READ: &str = "SELECT kind,params,deadline,outcome,outcome_at,created_at,finished_at
  FROM requests WHERE request_id=?1 AND bridge_id=?2 AND state='completed'
  AND result_valid=1 AND error IS NULL AND agent_session IS NULL
  AND length(CAST(result AS BLOB))<=65536";
@@ -372,15 +371,7 @@ const CONSENT: &str = "SELECT c.id,c.selection,c.registration,c.account,c.projec
 const ACTIVE: &str = "SELECT 1 FROM workstreams WHERE id=?1 AND state NOT IN ('done','archived')";
 
 fn read(conn: &Connection, bridge: &BridgeId, id: &str) -> Result<Option<CoderRead>, StoreError> {
-    type Row = (
-        String,
-        String,
-        i64,
-        String,
-        Option<i64>,
-        i64,
-        Option<i64>,
-    );
+    type Row = (String, String, i64, String, Option<i64>, i64, Option<i64>);
     let row: Option<Row> = conn
         .prepare_cached(READ)?
         .query_row(params![id, bridge.as_str()], |r| {
@@ -395,8 +386,9 @@ fn read(conn: &Connection, bridge: &BridgeId, id: &str) -> Result<Option<CoderRe
             ))
         })
         .optional()?;
-    // A read the bridge answers inline never passes `sent`: it was submitted when it was
-    // made, which is the time its reservation took.
+    // `created_at` is the time the reservation was committed, before any byte left the daemon:
+    // an inline answer has no `sent_at`, and an async bridge can stamp `outcome.at` before the
+    // daemon records its 202 Accepted as `sent_at`.
     let Some((kind, params, deadline, outcome, outcome_at, submitted, Some(finished))) = row else {
         return Ok(None);
     };

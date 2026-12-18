@@ -1856,7 +1856,7 @@ fn the_settle_reuses_the_mrs_active_workstream_and_refuses_an_ambiguous_one() {
                 let SettleDone::Observed(executed) = out.as_ref().unwrap() else {
                     panic!("{name}")
                 };
-                assert!(executed == &Default::default(), "{name}");
+                assert!(executed.as_ref() == &Default::default(), "{name}");
             }
         }
     }
@@ -1897,25 +1897,121 @@ fn the_settle_refuses_and_fails_without_a_card() {
 
 #[test]
 fn a_failure_superseded_before_its_row_existed_is_never_observed() {
-    // The MR's merge arrived first; the trigger was stamped after it, so no staling saw the
-    // row it would have staled. The settle's own check decides, not the selection.
-    let mut s = coded();
-    super::results::push(
-        &mut s,
-        "gitlab",
-        vec![change("change.merged", "11:09", CHANGE, "merged")],
-        t("11:09"),
+    // The MR's merge (even with no fields.state) or a later pipeline arrived first; the
+    // trigger was stamped after it, so no staling saw the row it would have staled. The
+    // settle's own checks decide, not the selection.
+    let merged_without_state = json!({"kind":"change.merged","id":"gitlab:event:pay/api!120:merged",
+        "subject":CHANGE,"scope":"project:pay/api","occurred_at":Timestamp::from(t("11:09"))});
+    let later_pipeline = pipeline(
+        "gitlab:pipeline:pay/api#5533",
+        "pipeline.succeeded",
+        "11:09",
+        CHANGE,
     );
+    for (name, event, why) in [
+        ("prior merge", merged_without_state, "merged"),
+        ("prior later pipeline", later_pipeline, "pipeline"),
+    ] {
+        let mut s = coded();
+        super::results::push(&mut s, "gitlab", vec![event], t("11:09"));
+        let g = readied(&mut s, CHANGE);
+        let out = s
+            .coder_settle(id(g), t("11:59"), |a| {
+                panic!("{name}: a superseded failure never reaches the decision: {a:?}")
+            })
+            .unwrap();
+        assert_eq!(out, Some(SettleDone::Word(why)), "{name}");
+        assert_eq!(
+            acquired(&s, g),
+            ("stale".into(), Some(why.into())),
+            "{name}"
+        );
+        assert_eq!(count(&s, "coder_intake"), 0, "{name}");
+        assert!(s.coder_unoffered(0, 10).unwrap().is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn a_tombstoned_trigger_stales_an_unstarted_observed_failure_by_its_pipeline() {
+    let mut s = coded();
     let g = readied(&mut s, CHANGE);
     let out = s
         .coder_settle(id(g), t("11:59"), |a| {
-            panic!("a superseded failure never reaches the decision: {a:?}")
+            assert!(a.is_some());
+            CoderSettled::Agrees {
+                head: HEAD.parse().unwrap(),
+                failed: "test_proration".into(),
+            }
         })
         .unwrap();
-    assert_eq!(out, Some(SettleDone::Word("merged")));
-    assert_eq!(acquired(&s, g), ("stale".into(), Some("merged".into())));
-    assert_eq!(count(&s, "coder_intake"), 0);
+    assert!(matches!(out, Some(SettleDone::Observed(_))));
+    assert_eq!(s.coder_unoffered(0, 10).unwrap().len(), 1);
+    let tombstone = json!({"kind":"pipeline.failed","id":PIPELINE,"subject":PIPELINE,
+        "scope":"project:pay/api","occurred_at":Timestamp::from(t("11:01")),
+        "deleted":true});
+    super::results::push(&mut s, "gitlab", vec![tombstone], t("12:00"));
+    let why: Option<String> = s
+        .connection()
+        .query_row(
+            "SELECT stale_why FROM coder_intake WHERE generation=?1",
+            [g as i64],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(why.as_deref(), Some("pipeline"));
     assert!(s.coder_unoffered(0, 10).unwrap().is_empty());
+}
+
+#[test]
+fn turning_the_coder_off_before_commit_does_not_promote_a_stamped_failure() {
+    let mut s = coded();
+    let g = stamped(&mut s, "11:01", CHANGE);
+    assert_eq!(acquired(&s, g).0, "intake");
+    coder_off(&mut s);
+    assert!(!commit(&mut s));
+    assert_eq!(acquired(&s, g), ("stale".into(), Some("disabled".into())));
+    assert!(s.coder_work(None, 10).unwrap().is_empty());
+}
+
+#[test]
+fn a_read_answered_before_sent_at_reads_back_with_its_creation_time() {
+    let mut s = coded();
+    let g = stamped(&mut s, "11:01", CHANGE);
+    assert!(commit(&mut s));
+    let CoderStep::Dispatch(first) = s.advance_coder(id(g), t("11:41"), t("11:51"), 4).unwrap()
+    else {
+        panic!()
+    };
+    // An async bridge stamps outcome.at (11:42) before the daemon records 202 as sent_at (11:43).
+    s.request_sent(&first.id, t("11:43")).unwrap();
+    let outcome: RequestOutcome = serde_json::from_value(json!({
+        "request_id": first.id,
+        "status": "completed",
+        "at": Timestamp::from(t("11:42")),
+        "result": {"ref": CHANGE, "fields": {"head_sha": HEAD}}
+    }))
+    .unwrap();
+    s.record_outcome(&first.bridge, &outcome, &ResultCheck::Valid, t("11:44"))
+        .unwrap();
+    let CoderStep::Dispatch(second) = s.advance_coder(id(g), t("11:45"), t("11:55"), 4).unwrap()
+    else {
+        panic!()
+    };
+    answered(&mut s, "11:46", PIPELINE, &second.id);
+    assert_eq!(
+        s.advance_coder(id(g), t("11:47"), t("11:57"), 4).unwrap(),
+        CoderStep::Ready
+    );
+    s.coder_settle(id(g), t("11:48"), |a| {
+        let a = a.expect("reads back whole");
+        assert_eq!(a.change_read.submitted_at, Timestamp::from(t("11:41")));
+        assert!(a.change_read.submitted_at <= a.change_read.outcome.at);
+        CoderSettled::Agrees {
+            head: HEAD.parse().unwrap(),
+            failed: "test_proration".into(),
+        }
+    })
+    .unwrap();
 }
 
 #[test]

@@ -202,15 +202,19 @@ pub(super) const RANGE: &str =
     "SELECT {EVENT_COLUMNS},e.change_seq, NULL,e.rowid,e.occurred_at,e.scope,e.subject
  FROM events e WHERE e.change_seq>?1 AND e.change_seq<=?2 ORDER BY e.change_seq LIMIT ?3";
 
+struct IntakeFlags {
+    include_work: bool,
+    fixes: bool,
+    coders: bool,
+}
+
 fn select_work(
     tx: &Transaction<'_>,
     after: i64,
     write: &TriageWrite,
     select_incident: Option<&dyn Fn(&IntakeEvent) -> bool>,
     select: &dyn Fn(&IntakeEvent) -> bool,
-    include_work: bool,
-    fix_intake_enabled: bool,
-    coder_intake_enabled: bool,
+    flags: IntakeFlags,
 ) -> Result<WorkQueued, AgentsError> {
     let mut stmt = tx.prepare_cached(&RANGE.replace("{EVENT_COLUMNS}", EVENT_COLUMNS))?;
     let mut rows = stmt.query(params![after, write.through, MAX_INTAKE_BATCH + 1])?;
@@ -227,17 +231,17 @@ fn select_work(
         {
             picks.reviews.push(id);
         }
-        if include_work {
+        if flags.include_work {
             if let Some(choose) = select_incident
                 && choose(&e)
             {
                 picks.incidents |= super::incident::select(tx, &e, write.at, &mut picks.executed)?;
             }
             picks.commitments |= commitments::select(tx, e.seq)?;
-            if fix_intake_enabled {
+            if flags.fixes {
                 picks.fixes |= crate::store::fixes::intake::select(tx, e.seq)?;
             }
-            if coder_intake_enabled {
+            if flags.coders {
                 picks.coders |= super::coder::intake::select(tx, e.seq)?;
             }
         }
@@ -359,9 +363,11 @@ impl Store {
                 w,
                 select_incident,
                 select,
-                include_work,
-                self.fix_intake_enabled,
-                self.coder_intake_enabled,
+                IntakeFlags {
+                    include_work,
+                    fixes: self.fix_intake_enabled,
+                    coders: self.coder_intake_enabled,
+                },
             )?
         } else {
             WorkQueued::default()

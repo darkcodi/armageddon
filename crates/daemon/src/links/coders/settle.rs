@@ -67,8 +67,8 @@ async fn scan(
                     return Err(());
                 }
                 Ok(Some(SettleDone::Observed(executed))) => {
-                    if executed != Default::default() {
-                        executor.carry(executed);
+                    if *executed != Default::default() {
+                        executor.carry(*executed);
                     }
                     // A failure was recorded: offer it.
                     offered.notify_one();

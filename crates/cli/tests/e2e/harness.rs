@@ -293,9 +293,16 @@ impl E2e {
 
     /// Opt into the agent host with all paths supplied by the test.
     pub async fn boot_with_agents(&mut self, agents: armageddond::agents::Config) {
+        self.boot_with(|config| config.tuning.agents = Some(agents))
+            .await;
+    }
+
+    /// Start the daemon on this test's folders, with `tune` applied to its config last:
+    /// the agent host, and the git the Coder pushes with.
+    pub async fn boot_with(&mut self, tune: impl FnOnce(&mut Config)) {
         assert!(self.running.is_none());
         let mut config = self.config();
-        config.tuning.agents = Some(agents);
+        tune(&mut config);
         self.running = Some(Daemon::start(config).await.unwrap());
     }
 

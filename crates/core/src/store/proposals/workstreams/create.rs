@@ -220,14 +220,14 @@ pub(in crate::store) fn review_workstream(
 /// the review links its own, titled by the merge request's label from its trigger.
 pub(in crate::store) fn coder_workstream(
     conn: &Connection,
-    id: &WorkstreamId,
     bridge: &BridgeId,
     change: &Ref,
     identity: &[u8],
     trigger: &Event,
     now: jiff::Timestamp,
     out: &mut Executed,
-) -> Result<(), StoreError> {
+) -> Result<WorkstreamId, StoreError> {
+    let id = crate::ids::workstream_id(now)?;
     let source = Source {
         bridge: bridge.clone(),
         identity: identity.to_vec(),
@@ -238,9 +238,15 @@ pub(in crate::store) fn coder_workstream(
        VALUES(?1,?2,'next',?3,?3,'normal')",
         params![id.as_str(), source.label, now_ns(now)?],
     )?;
-    link_sources(conn, id, std::iter::once((change, Some(&source))), now, out)?;
-    out.touched(id);
-    Ok(())
+    link_sources(
+        conn,
+        &id,
+        std::iter::once((change, Some(&source))),
+        now,
+        out,
+    )?;
+    out.touched(&id);
+    Ok(id)
 }
 
 /// Ownership is exact, even though the visible timeline also keeps mentions.

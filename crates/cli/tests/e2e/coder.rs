@@ -20,6 +20,8 @@ use crate::private_mock::{PrivateMock, read_db, start};
 use crate::requests;
 
 const STORY: &str = include_str!("../../../../fixtures/scenarios/gitlab.toml");
+
+mod intake;
 const START: &str = "2026-12-15T11:17:00Z";
 const SCOPE: &str = "project:pay/api";
 const MR: &str = "gitlab:mr:pay/api!120";
@@ -48,7 +50,11 @@ fn git(root: &Path, args: &[&str]) -> String {
         .args(args)
         .output()
         .unwrap();
-    assert!(output.status.success(), "private Git fixture failed");
+    assert!(
+        output.status.success(),
+        "private Git fixture failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     String::from_utf8(output.stdout)
         .unwrap()
         .trim_end()
@@ -58,6 +64,10 @@ fn git(root: &Path, args: &[&str]) -> String {
 // Build the two trees directly in a bare repository. The one hunk and
 // failure transcript are data, never a checkout or a test command.
 fn repository(e: &E2e, diff: &ChangeDiffResult) -> (String, String) {
+    repository_at(e.root.path(), diff)
+}
+
+fn repository_at(dir: &Path, diff: &ChangeDiffResult) -> (String, String) {
     let [file] = diff.files.as_slice() else {
         panic!("one proration hunk")
     };
@@ -69,7 +79,7 @@ fn repository(e: &E2e, diff: &ChangeDiffResult) -> (String, String) {
         .unwrap()
         .strip_prefix("@@ -40,5 +40,5 @@ ")
         .unwrap();
-    let root = e.path("billing.git");
+    let root = dir.join("billing.git");
     fs::create_dir(&root).unwrap();
     git(
         &root,
@@ -85,7 +95,7 @@ fn repository(e: &E2e, diff: &ChangeDiffResult) -> (String, String) {
                 source.push('\n');
             }
         }
-        fs::write(e.path("hunk"), &source).unwrap();
+        fs::write(dir.join("hunk"), &source).unwrap();
         let blob = git(&root, &["hash-object", "-w", "--no-filters", "../hunk"]);
         git(
             &root,
@@ -120,6 +130,7 @@ fn repository(e: &E2e, diff: &ChangeDiffResult) -> (String, String) {
         &root,
         &["update-ref", "refs/heads/billing-minor-units", &head],
     );
+    fs::remove_file(root.join("index")).unwrap();
     assert_eq!(git(&root, &["rev-parse", "main"]), base);
     assert_eq!(git(&root, &["rev-parse", "billing-minor-units^"]), base);
     assert_eq!(git(&root, &["rev-parse", "billing-minor-units"]), head);

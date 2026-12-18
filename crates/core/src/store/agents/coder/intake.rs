@@ -69,6 +69,14 @@ const A_TOMBSTONE: &str = "UPDATE coder_acquire SET stage='stale',why='pipeline'
  AND NOT EXISTS(SELECT 1 FROM events t WHERE t.change_seq=coder_acquire.seq
   AND t.deleted=0 AND t.kind='pipeline.failed')";
 
+const I_TOMBSTONE: &str = concat!(
+    "UPDATE coder_intake AS i SET stale_at=?3,stale_why='pipeline'
+ WHERE i.bridge_id=?1 AND i.pipeline=?2 AND i.stale_at IS NULL
+ AND NOT EXISTS(SELECT 1 FROM events t WHERE t.change_seq=i.generation
+  AND t.deleted=0 AND t.kind='pipeline.failed') AND ",
+    unstarted!()
+);
+
 const UNOFFERED: &str = "SELECT generation,bridge_id,registration,pipeline,change
  FROM coder_intake i WHERE generation>?1 AND stale_at IS NULL
  AND NOT EXISTS(SELECT 1 FROM coder_jobs j WHERE j.generation=i.generation)
@@ -111,7 +119,7 @@ const ACQUIRE: &str = "SELECT stage,bridge_id,registration,coder_id,change,pipel
 
 // The open stages are named exactly as V50's partial indexes write them, so the planner can
 // use those: `stage='work'` alone is not provably inside the index's WHERE.
-const WORK: &str = "SELECT seq,change_read IS NOT NULL FROM coder_acquire
+const WORK: &str = "SELECT seq,change_read IS NOT NULL AND pipeline_read IS NULL FROM coder_acquire
  WHERE stage='work' AND stage IN ('intake','work','waiting','ready')
  AND seq>?1 ORDER BY seq LIMIT ?2";
 
@@ -127,11 +135,21 @@ const PENDING: &str = "SELECT state,deadline FROM requests
     AND state IN ('created','sent') AND created_at<=?4 AND agent_session IS NULL";
 
 // The MR ended at or after the trigger: judged at the settle, from the events on the MR.
-const SETTLE_ENDED: &str = "SELECT 1 FROM events e JOIN events t ON t.change_seq=?1
+const SETTLE_ENDED: &str = "SELECT e.kind,coalesce(json_extract(e.event,'$.fields.state'),'')
+ FROM events e JOIN events t ON t.change_seq=?1
  WHERE e.bridge_id=?2 AND e.subject=?3 AND e.deleted=0 AND e.kind GLOB 'change.*'
  AND (e.kind IN ('change.closed','change.merged')
   OR json_extract(e.event,'$.fields.state') IN ('closed','merged'))
- AND e.occurred_at>=t.occurred_at LIMIT 1";
+ AND e.occurred_at>=t.occurred_at ORDER BY e.occurred_at LIMIT 1";
+
+// Another pipeline on the MR at or after the trigger: judged at the settle too, in case it
+// arrived before the trigger was stamped. `CROSS JOIN` keeps `event_refs` outer so SQLite
+// visits only events that reference this MR, never every event on the bridge.
+const SETTLE_PIPELINE: &str = "SELECT 1 FROM events t
+ CROSS JOIN event_refs r
+ CROSS JOIN events e ON e.rowid=r.event
+ WHERE t.change_seq=?1 AND r.ref=?3 AND e.bridge_id=?2 AND e.deleted=0
+ AND e.kind GLOB 'pipeline.*' AND e.id<>t.id AND e.occurred_at>=t.occurred_at LIMIT 1";
 
 fn corrupt() -> StoreError {
     StoreError::decode("coder acquisition", "invalid stored acquisition")
@@ -158,6 +176,11 @@ pub(in crate::store) fn ingested(
         // A tombstone of a trigger: the rows it left, by their pipeline column.
         conn.prepare_cached(A_TOMBSTONE)?
             .execute(params![bridge.as_str(), event.subject.as_str()])?;
+        conn.prepare_cached(I_TOMBSTONE)?.execute(params![
+            bridge.as_str(),
+            event.subject.as_str(),
+            now
+        ])?;
         return Ok(());
     }
     let kind = event.kind.as_str();
@@ -248,6 +271,14 @@ pub(in crate::store) fn select(conn: &Connection, seq: i64) -> Result<bool, Stor
     if !conn.prepare_cached(LIVE)?.exists(params![seq, pipeline])? {
         conn.prepare_cached(
             "UPDATE coder_acquire SET stage='stale',why='pipeline',waiting=NULL
+             WHERE seq=?1 AND stage='intake'",
+        )?
+        .execute([seq])?;
+        return Ok(false);
+    }
+    if settings::coder(conn)?.is_none() {
+        conn.prepare_cached(
+            "UPDATE coder_acquire SET stage='stale',why='disabled',waiting=NULL
              WHERE seq=?1 AND stage='intake'",
         )?
         .execute([seq])?;
@@ -520,28 +551,28 @@ pub(super) fn ended_after(
     bridge: &str,
     change: &str,
 ) -> Result<Option<&'static str>, StoreError> {
-    if !conn
+    let found: Option<(String, String)> = conn
         .prepare_cached(SETTLE_ENDED)?
-        .exists(params![seq, bridge, change])?
-    {
-        return Ok(None);
-    }
-    let state: String = conn
-        .prepare_cached(
-            "SELECT coalesce(json_extract(e.event,'$.fields.state'),'') FROM events e
-             JOIN events t ON t.change_seq=?1
-             WHERE e.bridge_id=?2 AND e.subject=?3 AND e.deleted=0 AND e.kind GLOB 'change.*'
-             AND (e.kind IN ('change.closed','change.merged')
-              OR json_extract(e.event,'$.fields.state') IN ('closed','merged'))
-             AND e.occurred_at>=t.occurred_at ORDER BY e.occurred_at LIMIT 1",
-        )?
-        .query_row(params![seq, bridge, change], |r| r.get(0))
-        .optional()?
-        .unwrap_or_default();
-    Ok(match state.as_str() {
-        "merged" => Some("merged"),
-        _ => Some("closed"),
-    })
+        .query_row(params![seq, bridge, change], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    Ok(
+        found.map(|(kind, state)| match (kind.as_str(), state.as_str()) {
+            ("change.merged", _) | (_, "merged") => "merged",
+            _ => "closed",
+        }),
+    )
+}
+
+/// Another pipeline on the merge request at or after the trigger.
+pub(super) fn pipeline_after(
+    conn: &Connection,
+    seq: i64,
+    bridge: &str,
+    change: &str,
+) -> Result<bool, StoreError> {
+    Ok(conn
+        .prepare_cached(SETTLE_PIPELINE)?
+        .exists(params![seq, bridge, change])?)
 }
 
 /// Whether the trigger is still live, by the row's pipeline column.
@@ -678,6 +709,7 @@ fn staling_and_offering_never_scan_the_failures() {
     for (sql, indexes) in [
         (PIPELINE, &["coder_intake_by_change"] as &[&str]),
         (ENDED, &["coder_intake_by_change"]),
+        (I_TOMBSTONE, &["coder_intake_by_change"]),
         (UNOFFERED, &["INTEGER PRIMARY KEY"]),
     ] {
         let mut st = s
@@ -716,6 +748,14 @@ fn the_acquisition_reads_use_bounded_index_lookups() {
         (WORK, &["coder_acquire_by_stage"]),
         (READY, &["coder_acquire_by_stage"]),
         (SETTLE_ENDED, &["events_by_thread", "events_by_change"]),
+        (
+            SETTLE_PIPELINE,
+            &[
+                "SEARCH r USING PRIMARY KEY",
+                "events_by_change",
+                "INTEGER PRIMARY KEY",
+            ],
+        ),
     ] {
         let mut st = s
             .connection()

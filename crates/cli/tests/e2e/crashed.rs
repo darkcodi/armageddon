@@ -372,6 +372,8 @@ fn done_once(crash: &Crash, state: &Path, point: PausePoint, end: &str) {
             assert_eq!(calls, ["post"], "at {}", point.name());
             assert!(asks >= 1, "at {}: never asked", point.name());
         }
+        // The Coder's reads have no action to count: coder/intake.rs restarts there.
+        PausePoint::CoderBetweenReads => panic!("not an approve's crash point"),
     }
     second.kill();
     // A late observer must find the same committed outcome even when no
@@ -500,6 +502,7 @@ async fn killed_after_the_answer_of_a_post_whose_outcome_is_unknown() {
 
 #[test]
 fn every_pause_point_has_its_test() {
-    // A point added to the daemon is a crash test to add here.
-    assert_eq!(PausePoint::ALL.len(), 4);
+    // A point added to the daemon is a crash test to add here: the executor's here, the
+    // Coder's in coder/intake.rs, which restarts between its two reads.
+    assert_eq!(PausePoint::ALL.len(), 5);
 }

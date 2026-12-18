@@ -1116,10 +1116,14 @@ fn settle(
     if !intake::live(tx, id.0, &row.pipeline)? {
         return conclude(tx, id, "stale", Some("pipeline"));
     }
-    // The MR ended at or after the trigger, even if that cause arrived between the trigger's
-    // ingest and this settle: a superseded failure is never observed.
+    // The MR ended or ran another pipeline at or after the trigger, even if that cause
+    // arrived before the trigger was stamped or before this settle: a superseded failure is
+    // never observed.
     if let Some(why) = intake::ended_after(tx, id.0, &row.bridge, &row.change)? {
         return conclude(tx, id, "stale", Some(why));
+    }
+    if intake::pipeline_after(tx, id.0, &row.bridge, &row.change)? {
+        return conclude(tx, id, "stale", Some("pipeline"));
     }
     let bad = || StoreError::decode("coder acquisition", "invalid row");
     let acquired = intake::acquired(tx, id.0)?;
@@ -1146,16 +1150,9 @@ fn settle(
             let workstream = match linked.as_slice() {
                 [one] => one.clone(),
                 [] => {
-                    let made = crate::ids::workstream_id(now).map_err(StoreError::from)?;
-                    let trigger = acquired
-                        .as_ref()
-                        .ok_or_else(|| bad())?
-                        .trigger
-                        .event
-                        .clone();
-                    proposals::coder_workstream(
+                    let trigger = acquired.as_ref().ok_or_else(&bad)?.trigger.event.clone();
+                    let made = proposals::coder_workstream(
                         tx,
-                        &made,
                         &bridge,
                         &change,
                         &row.registration,
@@ -1186,7 +1183,7 @@ fn settle(
                 "UPDATE coder_acquire SET stage='observed' WHERE seq=?1 AND stage='ready'",
             )?
             .execute([id.0])?;
-            Ok(Some(SettleDone::Observed(out)))
+            Ok(Some(SettleDone::Observed(Box::new(out))))
         }
         CoderSettled::Refused(why) => conclude(tx, id, "refused", Some(why)),
         CoderSettled::Stale(why) => conclude(tx, id, "stale", Some(why)),

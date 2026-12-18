@@ -14,7 +14,7 @@ use crate::{
     git::coder::{
         self, Lease, Parked, Receipt, Source,
         changes::Changes,
-        commit::{Commit, Preview, Signature},
+        commit::{Commit, Identity, Preview},
     },
     governor::RunId,
     prompt::Built,
@@ -202,6 +202,15 @@ pub struct Review {
 }
 
 impl Review {
+    /// A review with no report and nothing observed, for tests of what holds a review.
+    #[cfg(test)]
+    pub(crate) fn empty() -> Self {
+        Self {
+            claim: Err(NoReport::Missing),
+            observed: Err(coder::Error::Directory),
+        }
+    }
+
     /// Coverage is always NoChecksReported or PartialUnverified. Never
     /// parse the summary to infer changes, check results or authority.
     pub fn claim(&self) -> Result<&Report, NoReport> {
@@ -346,7 +355,7 @@ impl Review {
         &self,
         current: Current<'_>,
         parked: &Parked,
-        signature: &Signature,
+        identity: &Identity,
         at: i64,
         mask: fn(&str) -> Cow<'_, str>,
     ) -> Result<Option<(Commit, Preview)>, Error> {
@@ -369,7 +378,7 @@ impl Review {
                 current.binding,
                 parked,
                 changes.identity(),
-                signature,
+                identity,
                 at,
                 &message(report, mask),
             )

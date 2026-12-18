@@ -527,6 +527,8 @@ mod host;
 mod cleanup;
 #[path = "tree/commit.rs"]
 mod commit;
+#[path = "tree/draft.rs"]
+mod draft;
 #[path = "tree/launcher.rs"]
 mod launcher;
 #[path = "tree/push.rs"]

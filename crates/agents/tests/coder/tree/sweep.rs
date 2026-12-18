@@ -368,7 +368,7 @@ impl World {
         self.dirs[&n].symlink_metadata().is_ok()
     }
 
-    fn store_dir(&self, n: usize) -> PathBuf {
+    pub(super) fn store_dir(&self, n: usize) -> PathBuf {
         let store = self.dirs[&n].join("commit");
         fs::create_dir_all(store.join("objects/ab")).unwrap();
         fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();

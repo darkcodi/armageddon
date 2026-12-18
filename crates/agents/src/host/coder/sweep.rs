@@ -46,6 +46,10 @@ pub struct Swept {
     pub changed: usize,
     /// In use by a live lease: retried later.
     pub busy: usize,
+    /// Finished fixes proposed for a push: a card made, or the push refused.
+    pub drafted: usize,
+    /// Fixes that can't be drafted any more: their checkout or commit changed.
+    pub undraftable: usize,
     /// Closing stopped the pass between steps.
     pub stopped: bool,
     /// A writer call failed or lost its reply: the pass stopped, and the
@@ -104,6 +108,11 @@ async fn page(store: &dyn CoderStore, after: &mut Option<HostSessionId>) -> Resu
     Ok(rows)
 }
 
+/// A commit of the checkout is recorded: for a push, or as a fix still to propose.
+fn recorded(k: &Kept) -> bool {
+    k.commit || matches!(k.fix.as_deref(), Some(Fix::Ready(_)))
+}
+
 /// The snapshot must belong to the claim's own session.
 fn owned(k: &Kept) -> bool {
     k.claim.checked_id(&k.claim.key).is_ok()
@@ -128,6 +137,67 @@ async fn reconcile(k: &Kept) -> Option<bool> {
     .await
     .ok()
     .flatten()
+}
+
+enum Drafted {
+    /// Nothing to propose: no ready fix, or already drafted.
+    None,
+    Now,
+    /// Its checkout or commit store changed: no push can be drafted.
+    Never,
+    /// In use: tried again at the next pass.
+    Later,
+}
+
+/// A finished, certain job's ready fix, once: its commit's files recomputed from the sealed
+/// store under the checkout's lock, then proposed. The writer keeps the first answer.
+async fn draft(shared: &Shared, k: &Kept) -> Result<Drafted> {
+    let (Some(fix), false) = (&k.fix, k.drafted) else {
+        return Ok(Drafted::None);
+    };
+    let Fix::Ready(ready) = fix.as_ref() else {
+        return Ok(Drafted::None);
+    };
+    let (Some(Snapshot::Prepared(receipt)), Some(source)) = (&k.snapshot, &k.source) else {
+        return Ok(Drafted::Never);
+    };
+    if !owned(k) {
+        return Ok(Drafted::Never);
+    }
+    let config = &shared.config;
+    let binding = &k.claim.binding;
+    let (r, root, s, b) = (
+        receipt.clone(),
+        config.root.clone(),
+        source.clone(),
+        binding.clone(),
+    );
+    let parked = match tokio::task::spawn_blocking(move || r.recover(&root, &s, &b)).await {
+        Ok(Ok(parked)) => parked,
+        Ok(Err(git::Error::Busy)) => return Ok(Drafted::Later),
+        _ => return Ok(Drafted::Never),
+    };
+    let preview = receipt
+        .preview(
+            &config.root,
+            &config.git,
+            source,
+            binding,
+            &parked,
+            &ready.commit,
+        )
+        .await;
+    drop(parked);
+    let preview = match preview {
+        Ok(preview) => preview,
+        Err(git::Error::Busy) => return Ok(Drafted::Later),
+        Err(_) => return Ok(Drafted::Never),
+    };
+    let Ok(draft) = crate::playbook::coder::draft::draft(binding, ready, &preview) else {
+        return Ok(Drafted::Never);
+    };
+    write(shared.store.propose_push(k.claim.clone(), draft)).await?;
+    Ok(Drafted::Now)
 }
 
 enum Removal {
@@ -256,7 +326,7 @@ impl CoderHost {
                             found.uncertain += 1;
                         }
                     }
-                    Phase::Finished { uncertain: false } if !k.commit && owned(&k) => {
+                    Phase::Finished { uncertain: false } if !recorded(&k) && owned(&k) => {
                         let Some(Snapshot::Prepared(receipt)) = k.snapshot else {
                             continue;
                         };
@@ -341,6 +411,16 @@ impl CoderHost {
                         continue;
                     }
                     Phase::Finished { uncertain: false } => {
+                        // A fix not yet proposed keeps its checkout until it is.
+                        match draft(shared, &k).await? {
+                            Drafted::None => {}
+                            Drafted::Now => swept.drafted += 1,
+                            Drafted::Never => swept.undraftable += 1,
+                            Drafted::Later => {
+                                swept.kept += 1;
+                                continue;
+                            }
+                        }
                         let now = shared.wall.now();
                         if !write(store.retire(k.claim.clone(), now, RETAIN)).await? {
                             swept.kept += 1;

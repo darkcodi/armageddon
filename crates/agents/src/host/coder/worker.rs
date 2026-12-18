@@ -131,6 +131,7 @@ pub(super) async fn drive(shared: &Arc<Shared>, active: &Active) -> Result<()> {
             job.claim,
             None,
             Outcome::Stale,
+            None,
             active.stop.subscribe(),
         )
         .await;
@@ -140,7 +141,8 @@ pub(super) async fn drive(shared: &Arc<Shared>, active: &Active) -> Result<()> {
     let mut interrupt = Some(tx);
     let mut stop = active.stop.subscribe();
     let mut run = None;
-    let work = execute(shared, &job, &mut run, stop.clone(), rx);
+    let mut fix = None;
+    let work = execute(shared, &job, &mut run, &mut fix, stop.clone(), rx);
     let outcome = {
         tokio::pin!(work);
         tokio::select! {
@@ -157,7 +159,7 @@ pub(super) async fn drive(shared: &Arc<Shared>, active: &Active) -> Result<()> {
         }
     };
     drop(interrupt);
-    close(shared, job.claim, run, outcome, stop).await
+    close(shared, job.claim, run, outcome, fix, stop).await
 }
 
 async fn close(
@@ -165,6 +167,7 @@ async fn close(
     claim: Claim,
     run: Option<RunId>,
     outcome: Outcome,
+    fix: Option<Fix>,
     stop: watch::Receiver<bool>,
 ) -> Result<()> {
     let uncertain = matches!(outcome, Outcome::UncertainExit | Outcome::Unsettled);
@@ -172,7 +175,7 @@ async fn close(
         claim,
         run,
         outcome,
-        fix: None,
+        fix,
         stop,
     }))
     .await?;
@@ -248,6 +251,7 @@ async fn execute(
     shared: &Arc<Shared>,
     job: &Job,
     started: &mut Option<RunId>,
+    fix: &mut Option<Fix>,
     mut stop: watch::Receiver<bool>,
     signal: oneshot::Receiver<()>,
 ) -> Result<Outcome> {
@@ -415,8 +419,85 @@ async fn execute(
     if job.fresh(shared).await?.is_none() {
         return Ok(Outcome::Stale);
     }
-    Ok(match run.finish(checkout.current()).await {
-        Ok(review) => Outcome::Unverified(Box::new(review)),
-        Err(_) => Outcome::Failed,
+    let Ok(review) = run.finish(checkout.current()).await else {
+        return Ok(Outcome::Failed);
+    };
+    *fix = fixed(&checkout, &review).await;
+    Ok(Outcome::Unverified(Box::new(review)))
+}
+
+/// Before the finish, while the review is in hand: the person's identity and remote from
+/// their mirror, the branch rules, then the commit of exactly the reviewed edits, and the
+/// push it would be, checked whole. None when there were no edits to push.
+async fn fixed(checkout: &Checkout, review: &result::Review) -> Option<Fix> {
+    if review.assessment() != result::Assessment::Edits {
+        return None;
+    }
+    Some(match ready(checkout, review).await {
+        Ok(ready) => Fix::Ready(Box::new(ready)),
+        Err(words) => Fix::Withheld(words),
     })
+}
+
+async fn ready(checkout: &Checkout, review: &result::Review) -> std::result::Result<Ready, String> {
+    let shared = &checkout.shared;
+    let job = &checkout.job;
+    let binding = &job.claim.binding;
+    let config = &shared.config;
+    let mirror = std::path::Path::new(job.source.directory.as_str());
+    let seen = crate::git::mirror::read(
+        &config.transport,
+        &config.git,
+        mirror,
+        &binding.candidate.source,
+    )
+    .await?;
+    let identity = coder::draft::identity(&seen)?;
+    let remote = coder::draft::remote(&seen, &binding.candidate.project)?;
+    let branch = coder::draft::branch(binding, &seen)?;
+    let (receipt, root, source, held) = (
+        checkout.receipt.clone(),
+        config.root.clone(),
+        job.source.clone(),
+        binding.clone(),
+    );
+    let parked = tokio::task::spawn_blocking(move || receipt.recover(&root, &source, &held))
+        .await
+        .ok()
+        .and_then(|p| p.ok())
+        .ok_or("The fix's checkout couldn't be held to commit it.")?;
+    let at = shared.wall.now().as_second();
+    let committed = review
+        .commit(checkout.current(), &parked, &identity, at, config.mask)
+        .await;
+    drop(parked);
+    let (commit, preview) = match committed {
+        Ok(Some(made)) => made,
+        Ok(None) => {
+            return Err(
+                "Only files your ignore rules leave out changed, so there's nothing to push."
+                    .into(),
+            );
+        }
+        Err(e) => return Err(format!("The fix couldn't be committed: {e}")),
+    };
+    let e = &job.evidence;
+    let ready = Ready {
+        author: who(&identity.author),
+        committer: who(&identity.committer),
+        commit,
+        remote,
+        branch,
+        evidence_at: e.change.received_at.min(e.pipeline.received_at),
+    };
+    // Checked whole now, so the draft after the finish can only fail on the disk.
+    coder::draft::draft(binding, &ready, &preview)?;
+    Ok(ready)
+}
+
+fn who(s: &git::commit::Signature) -> armageddon_proto::local_action::Signature {
+    armageddon_proto::local_action::Signature {
+        name: s.name().to_owned(),
+        email: s.email().to_owned(),
+    }
 }

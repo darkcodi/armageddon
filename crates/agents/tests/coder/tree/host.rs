@@ -134,7 +134,7 @@ pub(super) struct Record {
     pub(super) proposed: Option<Proposed>,
 }
 pub(super) struct Store {
-    current: Mutex<Job>,
+    pub(super) current: Mutex<Job>,
     row: Mutex<Record>,
     fault: &'static str,
     gate: Gate,
@@ -291,14 +291,37 @@ impl CoderStore for Store {
             self.reply("lost finish", ())
         })
     }
-    fn kept(&self, _: Option<HostSessionId>, _: usize) -> Write<'_, Vec<Kept>> {
-        Box::pin(async { Ok(vec![]) })
+    /// The job once it has finished certain, as the sweep reads it.
+    fn kept(&self, after: Option<HostSessionId>, _: usize) -> Write<'_, Vec<Kept>> {
+        Box::pin(async move {
+            let r = self.row();
+            let (Some(claim), Some(terminal)) = (&r.owner, &r.terminal) else {
+                return Ok(vec![]);
+            };
+            if after.is_some_and(|a| &a >= claim.session())
+                || matches!(terminal, Outcome::UncertainExit | Outcome::Unsettled)
+            {
+                return Ok(vec![]);
+            }
+            Ok(vec![Kept {
+                claim: claim.clone(),
+                snapshot: r.prepared.clone().map(Snapshot::Prepared),
+                phase: Phase::Finished { uncertain: false },
+                commit: false,
+                fix: r.fix.clone().map(Box::new),
+                drafted: r.proposed.is_some(),
+                source: Some(self.current.lock().unwrap().source.clone()),
+                run: r.run.clone(),
+                editor: r.editor,
+            }])
+        })
     }
     fn interrupt(&self, _: Claim) -> Write<'_, bool> {
         panic!("no restart here")
     }
+    /// Every checkout is still needed here.
     fn retire(&self, _: Claim, _: jiff::Timestamp, _: std::time::Duration) -> Write<'_, bool> {
-        panic!("no restart here")
+        Box::pin(async { Ok(false) })
     }
     fn cleaned(&self, _: Claim) -> Write<'_, ()> {
         panic!("no restart here")
@@ -352,9 +375,9 @@ pub(super) struct World {
     pub(super) repo: Repo,
     pub(super) store: Arc<Store>,
     governor: Governor,
-    runtime: Arc<dyn Admit>,
-    wall: Arc<ManualWall>,
-    host: CoderHost,
+    pub(super) runtime: Arc<dyn Admit>,
+    pub(super) wall: Arc<ManualWall>,
+    pub(super) host: CoderHost,
     peers: mpsc::Receiver<Peer>,
 }
 fn answer(nonce: &str, change: &str) -> String {
@@ -373,17 +396,28 @@ fn label(o: &Outcome) -> &'static str {
         Outcome::UncertainExit => "uncertain exit",
     }
 }
-fn config(repo: &Repo) -> Config {
+pub(super) fn config(repo: &Repo) -> Config {
     Config {
         root: repo.root.clone(),
         claude_tmp: repo.root.with_file_name("claude-tmp"),
         git: GIT.into(),
         mask: |s| Cow::Borrowed(s),
-        transport: Transport::new(GIT.into(), [], std::time::Duration::from_secs(10)),
+        transport: Transport::new(
+            GIT.into(),
+            [
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("HOME".into(), home(repo).into_os_string()),
+            ],
+            std::time::Duration::from_secs(10),
+        ),
     }
 }
+/// The person's own HOME for git: no global config until a test writes one.
+pub(super) fn home(repo: &Repo) -> std::path::PathBuf {
+    repo.root.with_file_name("home")
+}
 impl World {
-    async fn new(fault: &'static str) -> Self {
+    pub(super) async fn new(fault: &'static str) -> Self {
         Self::with(fault, |tx, _| Script(tx)).await
     }
     /// The same host and writer double over another runtime.
@@ -490,7 +524,7 @@ impl World {
             .unwrap();
         (p, answer(nonce, "changed"))
     }
-    async fn report(&mut self, bytes: &[u8]) {
+    pub(super) async fn report(&mut self, bytes: &[u8]) {
         let (mut p, answer) = self.peer().await;
         fs::write(p.spec.cwd().join("plain"), bytes).unwrap();
         p.report(&answer).await;
@@ -524,7 +558,7 @@ impl World {
         let dir = self.repo.dir().join("tree");
         assert_eq!(fs::read(dir.join("plain")).unwrap(), bytes);
     }
-    async fn replay(&mut self) {
+    pub(super) async fn replay(&mut self) {
         let host = CoderHost::new(
             self.store.clone(),
             self.runtime.clone(),
@@ -849,6 +883,8 @@ async fn stale_or_cancelled_settlement_never_reports() {
             if late == "stale" { "stale" } else { "stopped" }
         );
         assert_eq!(w.ledger().entries()[0].charge.unwrap().usd, 15000);
+        // The edits' fix is never recorded with a late finish.
+        assert_eq!(w.store.row().fix, None);
         w.kept(b"late");
         assert_eq!(wait(w.host.shutdown()).await, Ok(()));
     }
@@ -869,6 +905,8 @@ async fn a_blocked_report_with_edits_stays_unverified() {
         panic!("missing local observations")
     };
     assert_eq!(review.assessment(), Assessment::Blocked { edits: true });
+    // Only a reported, observed fix is committed for a push.
+    assert_eq!(w.store.row().fix, None);
     assert_eq!(
         review.claim().unwrap().coverage,
         Coverage::PartialUnverified

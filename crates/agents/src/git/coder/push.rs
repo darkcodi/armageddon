@@ -566,7 +566,7 @@ fn listed(stdout: &[u8], name: &str) -> RefOutcome {
     }
 }
 
-enum Ran {
+pub(in crate::git) enum Ran {
     Exited {
         code: Option<i32>,
         stdout: Vec<u8>,
@@ -578,7 +578,7 @@ enum Ran {
 }
 
 /// One git that reaches a remote, against `git_dir` alone, in a group of its own.
-async fn run(t: &Transport, git_dir: &Path, args: &[&str]) -> Ran {
+pub(in crate::git) async fn run(t: &Transport, git_dir: &Path, args: &[&str]) -> Ran {
     let mut named = OsString::from("--git-dir=");
     named.push(git_dir);
     let mut command = Command::new(&t.git);

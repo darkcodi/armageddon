@@ -175,6 +175,10 @@ async fn an_editor_proven_gone_is_settled_and_never_signalled() {
     started(&mut w, 3, Some(reused)).await;
     // Begun, but the identity never committed: the gate never opened.
     started(&mut w, 4, None).await;
+    // The fix committed, then a crash before its finish: no fix is recorded, so the
+    // settled job is never drafted (the double refuses a draft) and its store goes.
+    started(&mut w, 5, None).await;
+    let store = w.store_dir(5);
 
     assert_eq!(live.seen().unwrap(), Seen::Ours);
     assert_eq!(rebooted.seen().unwrap(), Seen::Gone);
@@ -182,11 +186,12 @@ async fn an_editor_proven_gone_is_settled_and_never_signalled() {
     let found = wait(w.host.recover()).await.unwrap();
     assert_eq!(
         (found.settled, found.killed, found.uncertain),
-        (4, 0, 0),
+        (5, 0, 0),
         "{found:?}"
     );
     assert!(alive(&live), "a stranger's process is never signalled");
-    for n in 1..=4 {
+    assert!(!store.exists());
+    for n in 1..=5 {
         assert!(w.get(n, |r| r.settled && r.cleaned), "{n}");
         assert!(!w.exists(n), "{n}");
     }

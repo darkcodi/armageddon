@@ -486,5 +486,15 @@ mod tests {
             assert!(!matches!(decided, Outcome::Unverified(_)));
             assert_eq!(kept, None);
         }
+        // A current, unstopped Unverified finish keeps it; stale or stopped, it doesn't.
+        let unverified = || Outcome::Unverified(Box::new(Review::empty()));
+        let (outcome, kept) = decided(unverified(), fix(), true, false);
+        assert!(matches!(outcome, Outcome::Unverified(_)));
+        assert_eq!(kept, fix());
+        for (current, stopped) in [(false, false), (true, true)] {
+            let (outcome, kept) = decided(unverified(), fix(), current, stopped);
+            assert!(!matches!(outcome, Outcome::Unverified(_)));
+            assert_eq!(kept, None);
+        }
     }
 }

@@ -79,6 +79,15 @@ impl Signature {
     }
 }
 
+/// Who a commit is by: its author and its committer, each a [`Signature`],
+/// as the person's git config gives them for their own role.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Identity {
+    pub author: Signature,
+    pub committer: Signature,
+}
+
 /// Private writer record. The push verifies `store` and `seal` again and
 /// sends `sha` only. `left_out` lists ignored additions it never includes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,7 +97,7 @@ pub struct Commit {
     pub base: CommitSha,
     pub tree: String,
     pub left_out: Vec<String>,
-    signature: Signature,
+    identity: Identity,
     at: i64,
     message: String,
     store: Id,
@@ -96,8 +105,8 @@ pub struct Commit {
 }
 
 impl Commit {
-    pub fn signature(&self) -> &Signature {
-        &self.signature
+    pub fn identity(&self) -> &Identity {
+        &self.identity
     }
     pub fn message(&self) -> &str {
         &self.message
@@ -141,21 +150,22 @@ impl Plumbing<'_> {
         &self,
         args: &[&str],
         input: &[u8],
-        identity: Option<(&Signature, i64)>,
+        identity: Option<(&Identity, i64)>,
         limit: u64,
     ) -> Result<(Option<i32>, Vec<u8>)> {
         let mut command = self.git.command();
         command
             .env("GIT_INDEX_FILE", self.index)
             .stdin(Stdio::piped());
-        if let Some((s, at)) = identity {
+        if let Some((who, at)) = identity {
             let date = format!("@{at} +0000");
+            let (a, c) = (&who.author, &who.committer);
             command
-                .env("GIT_AUTHOR_NAME", &s.name)
-                .env("GIT_AUTHOR_EMAIL", &s.email)
+                .env("GIT_AUTHOR_NAME", &a.name)
+                .env("GIT_AUTHOR_EMAIL", &a.email)
                 .env("GIT_AUTHOR_DATE", &date)
-                .env("GIT_COMMITTER_NAME", &s.name)
-                .env("GIT_COMMITTER_EMAIL", &s.email)
+                .env("GIT_COMMITTER_NAME", &c.name)
+                .env("GIT_COMMITTER_EMAIL", &c.email)
                 .env("GIT_COMMITTER_DATE", &date);
         }
         let mut child = command.args(args).spawn().map_err(|_| Error::Commit)?;
@@ -316,11 +326,14 @@ impl Plumbing<'_> {
                 MAX_MESSAGE as u64 + 4096,
             )
             .await?;
-        let s = &commit.signature;
-        let line = format!("{} <{}> {} +0000", s.name, s.email, commit.at);
+        let line = |s: &Signature| format!("{} <{}> {} +0000", s.name, s.email, commit.at);
         let expected = format!(
-            "tree {}\nparent {}\nauthor {line}\ncommitter {line}\n\n{}",
-            commit.tree, commit.base, commit.message
+            "tree {}\nparent {}\nauthor {}\ncommitter {}\n\n{}",
+            commit.tree,
+            commit.base,
+            line(&commit.identity.author),
+            line(&commit.identity.committer),
+            commit.message
         );
         if body != expected.as_bytes() {
             return Err(Error::Commit);
@@ -369,7 +382,7 @@ impl Receipt {
         binding: &Binding,
         parked: &Parked,
         expected: Digest32,
-        signature: &Signature,
+        identity: &Identity,
         at: i64,
         message: &str,
     ) -> Result<Option<(Commit, Preview)>> {
@@ -384,12 +397,12 @@ impl Receipt {
             cwd: parked.cwd.clone(),
         };
         let receipt = self.clone();
-        let (root, program, source, binding, signature, message) = (
+        let (root, program, source, binding, identity, message) = (
             root.to_owned(),
             git.to_owned(),
             source.clone(),
             binding.clone(),
-            signature.clone(),
+            identity.clone(),
             message.to_owned(),
         );
         let deadline = Instant::now() + TIME;
@@ -415,7 +428,7 @@ impl Receipt {
                     &parked,
                     &source,
                     &observed,
-                    &signature,
+                    &identity,
                     at,
                     &message,
                     deadline,
@@ -458,7 +471,7 @@ impl Receipt {
         parked: &Parked,
         source: &Source,
         observed: &Observed,
-        signature: &Signature,
+        identity: &Identity,
         at: i64,
         message: &str,
         deadline: Instant,
@@ -534,7 +547,7 @@ impl Receipt {
                 .run(
                     &["commit-tree", &tree, "-p", base, "-F", "-"],
                     message.as_bytes(),
-                    Some((signature, at)),
+                    Some((identity, at)),
                     256,
                 )
                 .await?;
@@ -547,7 +560,7 @@ impl Receipt {
                 base: binding.candidate.head.clone(),
                 tree,
                 left_out: ignored.into_iter().collect(),
-                signature: signature.clone(),
+                identity: identity.clone(),
                 at,
                 message: message.to_owned(),
                 store: (0, 0),

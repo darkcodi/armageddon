@@ -4,7 +4,7 @@ use super::{result::Case, result::answer, *};
 use armageddon_agents::{
     git::coder::{
         Parked,
-        commit::{Commit, Preview, Signature},
+        commit::{Commit, Identity, Preview, Signature},
     },
     governor::RunId,
     playbook::coder::result::{Current, Error as Refusal, Exit, Review, message},
@@ -16,6 +16,14 @@ pub(super) const AT: i64 = 1_765_800_000;
 
 pub(super) fn me() -> Signature {
     Signature::new("Dana Ward", "dana@example.com").unwrap()
+}
+
+/// The person as author and committer both.
+pub(super) fn who() -> Identity {
+    Identity {
+        author: me(),
+        committer: me(),
+    }
 }
 
 fn mask(s: &str) -> Cow<'_, str> {
@@ -37,7 +45,7 @@ pub(super) async fn make(
     r: &Review,
     p: &Parked,
 ) -> Result<Option<(Commit, Preview)>, Refusal> {
-    r.commit(c.current(), p, &me(), AT, mask).await
+    r.commit(c.current(), p, &who(), AT, mask).await
 }
 
 /// Read the private commit store the way a later push will.
@@ -227,7 +235,7 @@ async fn only_observed_and_reported_edits_commit_and_ignored_only_makes_none() {
         ..c.current()
     };
     assert_eq!(
-        r.commit(current, &p, &me(), AT, mask).await.err(),
+        r.commit(current, &p, &who(), AT, mask).await.err(),
         Some(Refusal::Authority)
     );
     assert!(!c.f.dir().join("commit").exists());
@@ -267,8 +275,14 @@ async fn a_changed_store_or_record_is_never_previewed() {
         ("message", json!("Something else\n")),
         ("at", json!(AT + 1)),
         (
-            "signature",
-            json!({"name": "Someone", "email": "x@example.com"}),
+            "identity",
+            json!({"author": {"name": "Someone", "email": "x@example.com"},
+                   "committer": json["identity"]["committer"]}),
+        ),
+        (
+            "identity",
+            json!({"author": json["identity"]["author"],
+                   "committer": {"name": "Someone", "email": "x@example.com"}}),
         ),
     ] {
         let mut forged = json.clone();
@@ -331,4 +345,51 @@ async fn claude_codes_empty_write_marker_in_the_tree_is_never_part_of_the_fix() 
     ))
     .unwrap();
     assert!(!tree.lines().any(|l| l.starts_with(".claude")), "{tree}");
+}
+
+#[tokio::test]
+async fn the_commit_is_by_the_person_alone_with_no_trailer() {
+    let c = Case::new().await;
+    let (r, p) = review(&c, "changed", |cwd| {
+        fs::write(cwd.join("plain"), "fixed\n").unwrap();
+    })
+    .await;
+    // Author and committer each as git config gives them for their own role.
+    let identity = Identity {
+        author: me(),
+        committer: Signature::new("Dana W", "dana@work.example").unwrap(),
+    };
+    let (commit, _) = r
+        .commit(c.current(), &p, &identity, AT, mask)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(commit.identity(), &identity);
+    let object =
+        String::from_utf8(store(&c, &["cat-file", "commit", commit.sha.as_str()])).unwrap();
+    assert!(object.contains(&format!(
+        "\nauthor Dana Ward <dana@example.com> {AT} +0000\n"
+    )));
+    assert!(object.contains(&format!(
+        "\ncommitter Dana W <dana@work.example> {AT} +0000\n"
+    )));
+    let message = object.split_once("\n\n").unwrap().1;
+    assert_eq!(message, commit.message());
+    let last = message.lines().last().unwrap();
+    assert_eq!(
+        last,
+        "Checks reported, not verified: tests passed, build failed."
+    );
+    for trailer in [
+        "co-authored-by",
+        "assisted-by",
+        "signed-off-by",
+        "generated",
+        "claude",
+    ] {
+        assert!(
+            !message.to_lowercase().contains(trailer),
+            "{trailer}: {message}"
+        );
+    }
 }

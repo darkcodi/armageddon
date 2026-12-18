@@ -479,6 +479,8 @@ async fn ready(checkout: &Checkout, review: &result::Review) -> std::result::Res
                     .into(),
             );
         }
+        // Its own words: nothing went wrong, the fix can't go this way.
+        Err(e @ result::Error::Lfs) => return Err(e.to_string()),
         Err(e) => return Err(format!("The fix couldn't be committed: {e}")),
     };
     let e = &job.evidence;

@@ -81,6 +81,16 @@ impl Repo {
     }
 
     fn make(format: &str, mode: &str) -> Self {
+        Self::build(format, mode, false)
+    }
+
+    /// A base whose attributes give Git LFS `*.bin` and, through a macro in `sub/`, `*.dat`.
+    /// `a.bin` holds a pointer, as a checkout without filters has it.
+    pub(super) fn lfs() -> Self {
+        Self::build("sha1", "100755", true)
+    }
+
+    fn build(format: &str, mode: &str, lfs: bool) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().canonicalize().unwrap();
         let src = dir.join("original.git");
@@ -103,20 +113,43 @@ impl Repo {
         let tree = git(&src, &["mktree"], &format!("100644 blob {old}\tprivate\n"));
         let parent = git(&src, &["commit-tree", &tree], "ancestor");
         let body = blob(&src, CONTENT);
-        let attrs = blob(&src, "* text eol=crlf filter=deny\n");
+        let attrs = blob(
+            &src,
+            if lfs {
+                "* text eol=crlf filter=deny\n*.bin filter=lfs diff=lfs merge=lfs -text\n[attr]big filter=lfs\n"
+            } else {
+                "* text eol=crlf filter=deny\n"
+            },
+        );
         let row = if mode == "160000" {
             format!("160000 commit {parent}")
         } else {
             format!("{mode} blob {body}")
         };
         let nested = git(&src, &["mktree"], &format!("{row}\trun\n"));
-        let tree = git(
-            &src,
-            &["mktree"],
-            &format!(
-                "100644 blob {attrs}\t.gitattributes\n100644 blob {body}\tplain\n040000 tree {nested}\tsrc\n"
-            ),
+        let mut rows = format!(
+            "100644 blob {attrs}\t.gitattributes\n100644 blob {body}\tplain\n040000 tree {nested}\tsrc\n"
         );
+        if lfs {
+            let pointer = blob(
+                &src,
+                &format!(
+                    "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 12\n",
+                    "4d".repeat(32)
+                ),
+            );
+            let text = blob(&src, "plain text\n");
+            let rules = blob(&src, "*.dat big\n");
+            let sub = git(
+                &src,
+                &["mktree"],
+                &format!("100644 blob {rules}\t.gitattributes\n100644 blob {text}\tkeep.txt\n"),
+            );
+            rows.push_str(&format!(
+                "100644 blob {pointer}\ta.bin\n100644 blob {text}\ta.txt\n040000 tree {sub}\tsub\n"
+            ));
+        }
+        let tree = git(&src, &["mktree"], &rows);
         let head = git(&src, &["commit-tree", &tree, "-p", &parent], "observed");
         git(&src, &["update-ref", "refs/heads/main", &parent], "");
         git(

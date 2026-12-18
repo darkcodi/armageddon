@@ -362,6 +362,77 @@ fn block<T>(
     })
 }
 
+/// Whether the fix puts new bytes where Git LFS keeps a pointer: an added path, or a modified
+/// one whose bytes differ, that the base's tree marks `filter=lfs`. Our commit runs no filter,
+/// so the whole file would go where the pointer belongs. A deletion or a mode-only change
+/// pushes right without LFS. When the fix changes a `.gitattributes`, the edited tree's rules
+/// are asked too, and only ever to refuse more. No attributes of the person's apply: meta has
+/// no `info/`, and the cleared environment has no home, system file or global config.
+async fn lfs(git: &Plumbing<'_>, base: &str, files: &[Change]) -> Result<bool> {
+    let entering = files
+        .iter()
+        .filter(|f| match (&f.old, &f.new) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some(old), Some(new)) => old.sha256 != new.sha256 || old.bytes != new.bytes,
+        })
+        .map(|f| f.path.as_str())
+        .collect::<Vec<_>>();
+    if entering.is_empty() {
+        return Ok(false);
+    }
+    // The base's tree as the index, which `check-attr --cached` reads its rules from alone
+    // (git 1.7.8; `--source` would need 2.40). A base git can't read fails here, closed.
+    git.ok(&["read-tree", &format!("{base}^{{tree}}")], &[], 0)
+        .await?;
+    if filtered(git, &entering, true).await? {
+        return Ok(true);
+    }
+    let rules = files
+        .iter()
+        .any(|f| f.path == ".gitattributes" || f.path.ends_with("/.gitattributes"));
+    Ok(rules && filtered(git, &entering, false).await?)
+}
+
+/// Whether any of `paths` has `filter=lfs`: by the base's index alone when `cached`, else by
+/// the edited tree's rules.
+async fn filtered(git: &Plumbing<'_>, paths: &[&str], cached: bool) -> Result<bool> {
+    let mut input = Vec::new();
+    for path in paths {
+        input.extend_from_slice(path.as_bytes());
+        input.push(0);
+    }
+    let mut args = vec!["check-attr"];
+    if cached {
+        args.push("--cached");
+    }
+    args.extend(["-z", "--stdin", "filter"]);
+    let limit = (input.len() + paths.len() * 64) as u64;
+    let out = git.ok(&args, &input, limit).await?;
+    lfs_listed(&out, paths).ok_or(Error::Commit)
+}
+
+/// `check-attr -z` output: exactly `path\0filter\0value\0` for each path, in order. None for
+/// anything else, which never reads as "not LFS".
+fn lfs_listed(out: &[u8], paths: &[&str]) -> Option<bool> {
+    let text = std::str::from_utf8(out).ok()?;
+    let fields = text.strip_suffix('\0')?.split('\0').collect::<Vec<_>>();
+    if fields.len() != paths.len() * 3 {
+        return None;
+    }
+    let mut kept = false;
+    for (entry, path) in fields.chunks(3).zip(paths) {
+        let [named, attribute, value] = entry else {
+            return None;
+        };
+        if named != path || *attribute != "filter" {
+            return None;
+        }
+        kept |= *value == "lfs";
+    }
+    Some(kept)
+}
+
 /// What the person will see for a commit: its own diff, recomputed from
 /// objects, and the ignored additions it leaves out.
 pub struct Preview {
@@ -499,6 +570,29 @@ impl Receipt {
             .filter(|f| f.status == FileStatus::Added)
             .map(|f| f.path.as_str())
             .collect::<Vec<_>>();
+        let mut closed = std::pin::pin!(closed);
+        // Before any store exists: new bytes where Git LFS keeps a pointer are never committed.
+        // The base's tree is read into an index of ours alone, gone again on every path; one a
+        // killed attempt left goes first.
+        self.discard(root, "attrs")?;
+        let attrs = dir.join("attrs");
+        mkdir(&attrs)?;
+        let attributes = Plumbing {
+            git: Git {
+                program,
+                root: &dir,
+                objects: None,
+                alternate: None,
+            },
+            index: &attrs.join("index"),
+            len: base.len(),
+        };
+        let kept = block(deadline, closed.as_mut(), lfs(&attributes, base, files));
+        let removed = self.discard(root, "attrs");
+        if kept? {
+            return Err(Error::Lfs);
+        }
+        removed?;
         // Exclusive: an earlier attempt is never adopted or overwritten.
         fs::DirBuilder::new()
             .mode(0o700)
@@ -679,5 +773,35 @@ impl Receipt {
             .await
             .map_err(|_| Error::Limit)?
             .map_err(|_| Error::Directory)?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_whole_check_attr_answer_says_whether_lfs_keeps_a_path() {
+        let paths = ["a.bin", "sub/x.dat"];
+        let answer = |text: &str| lfs_listed(text.as_bytes(), &paths);
+        assert_eq!(
+            answer("a.bin\0filter\0lfs\0sub/x.dat\0filter\0unspecified\0"),
+            Some(true)
+        );
+        assert_eq!(
+            answer("a.bin\0filter\0unset\0sub/x.dat\0filter\0deny\0"),
+            Some(false)
+        );
+        for broken in [
+            "",
+            "a.bin\0filter\0lfs\0",
+            "a.bin\0filter\0lfs\0sub/x.dat\0filter\0unspecified",
+            "sub/x.dat\0filter\0unspecified\0a.bin\0filter\0lfs\0",
+            "a.bin\0diff\0lfs\0sub/x.dat\0filter\0unspecified\0",
+            "a.bin\0filter\0lfs\0sub/x.dat\0filter\0unspecified\0x\0filter\0lfs\0",
+        ] {
+            assert_eq!(answer(broken), None, "{broken:?}");
+        }
+        assert_eq!(lfs_listed(b"a.bin\0filter\0\xff\0", &["a.bin"]), None);
     }
 }

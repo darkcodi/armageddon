@@ -425,7 +425,14 @@ impl World {
         fault: &'static str,
         runtime: impl FnOnce(mpsc::Sender<Peer>, &Repo) -> R,
     ) -> Self {
-        let repo = Repo::new();
+        Self::over(Repo::new(), fault, runtime).await
+    }
+    /// The same over another repository.
+    pub(super) async fn over<R: AgentRuntime + 'static>(
+        repo: Repo,
+        fault: &'static str,
+        runtime: impl FnOnce(mpsc::Sender<Peer>, &Repo) -> R,
+    ) -> Self {
         let book = Arc::new(Book {
             hold: fault == "charge",
             ..Book::default()
@@ -499,7 +506,7 @@ impl World {
         assert_eq!(self.governor.status().total.running, 1);
         assert!(self.ledger().entries()[0].charge.is_none());
     }
-    async fn peer(&mut self) -> (Peer, String) {
+    pub(super) async fn peer(&mut self) -> (Peer, String) {
         let mut p = wait(self.peers.recv()).await.unwrap();
         {
             let r = self.store.row();

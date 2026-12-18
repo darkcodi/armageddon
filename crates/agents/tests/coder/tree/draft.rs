@@ -244,3 +244,23 @@ async fn a_branch_that_isnt_the_mrs_own_gets_no_fix() {
         assert!(!w.repo.dir().join("commit").exists(), "{words}");
     }
 }
+
+#[tokio::test]
+async fn a_fix_to_a_file_git_lfs_keeps_gets_no_card_and_says_why() {
+    let mut w = World::over(Repo::lfs(), "", |tx, _| super::driver::Script(tx)).await;
+    person(&w);
+    w.offer().await;
+    let (mut p, answer) = w.peer().await;
+    fs::write(p.spec.cwd().join("a.bin"), "the whole file\n").unwrap();
+    p.report(&answer).await;
+    p.leader();
+    p.spec.writers_gone();
+    w.finished().await;
+    assert_eq!(w.outcome(), "unverified");
+    assert_eq!(
+        withheld(w.store.row().fix.clone()),
+        "This fix changes a file Git LFS keeps, which can't be pushed from here."
+    );
+    assert!(!w.repo.dir().join("commit").exists());
+    assert_eq!(w.host.sweep().await.drafted, 0);
+}

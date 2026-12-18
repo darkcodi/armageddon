@@ -45,6 +45,8 @@ pub enum Error {
     Changed,
     #[error("Only reported and observed edits can be committed.")]
     NoEdits,
+    #[error("This fix changes a file Git LFS keeps, which can't be pushed from here.")]
+    Lfs,
 }
 
 impl Current<'_> {
@@ -386,6 +388,7 @@ impl Review {
             .map_err(|e| match e {
                 coder::Error::Binding => Error::Authority,
                 coder::Error::Changed => Error::Changed,
+                coder::Error::Lfs => Error::Lfs,
                 _ => Error::Unavailable,
             })
     }

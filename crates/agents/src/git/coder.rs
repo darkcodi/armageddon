@@ -66,6 +66,8 @@ pub enum Error {
     Changed,
     #[error("The commit author's name or email cannot be used exactly.")]
     Signature,
+    #[error("This fix changes a file Git LFS keeps, which can't be pushed from here.")]
+    Lfs,
 }
 
 impl From<review::Error> for Error {
@@ -346,7 +348,7 @@ impl Receipt {
         for entry in fs::read_dir(dir)? {
             if !matches!(
                 entry?.file_name().to_str(),
-                Some("lock" | "meta" | "tree" | "commit" | "push")
+                Some("lock" | "meta" | "tree" | "commit" | "push" | "attrs")
             ) {
                 return Err(Error::Directory);
             }

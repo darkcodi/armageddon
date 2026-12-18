@@ -393,3 +393,172 @@ async fn the_commit_is_by_the_person_alone_with_no_trailer() {
         );
     }
 }
+
+const LFS: &str = "This fix changes a file Git LFS keeps, which can't be pushed from here.";
+
+/// A fix to the LFS fixture: withheld, with no commit store, or committed.
+async fn lfs(edit: impl FnOnce(&Path)) -> (Case, Result<Option<(Commit, Preview)>, Refusal>) {
+    let c = Case::with(Repo::lfs()).await;
+    let (r, p) = review(&c, "changed", edit).await;
+    let made = make(&c, &r, &p).await;
+    (c, made)
+}
+
+async fn withheld(edit: impl FnOnce(&Path)) {
+    let (c, made) = lfs(edit).await;
+    assert_eq!(made.err(), Some(Refusal::Lfs));
+    assert!(!c.f.dir().join("commit").exists());
+}
+
+#[tokio::test]
+async fn new_bytes_where_git_lfs_keeps_a_pointer_withhold_the_whole_fix() {
+    assert_eq!(Refusal::Lfs.to_string(), LFS);
+    // The pointer itself, edited.
+    withheld(|cwd| fs::write(cwd.join("a.bin"), "the whole file\n").unwrap()).await;
+    // A new file under the base's pattern, and one under a macro in a nested rules file.
+    withheld(|cwd| {
+        fs::create_dir(cwd.join("assets")).unwrap();
+        fs::write(cwd.join("assets/new.bin"), "binary\n").unwrap();
+    })
+    .await;
+    withheld(|cwd| fs::write(cwd.join("sub/x.dat"), "data\n").unwrap()).await;
+    // One LFS file withholds the plain edit beside it.
+    withheld(|cwd| {
+        fs::write(cwd.join("a.txt"), "fixed\n").unwrap();
+        fs::write(cwd.join("a.bin"), "the whole file\n").unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_bases_rules_hold_whatever_the_coder_writes_in_its_own() {
+    // The fix drops the pattern and edits the file it covered.
+    withheld(|cwd| {
+        fs::write(cwd.join(".gitattributes"), "* text eol=crlf\n").unwrap();
+        fs::write(cwd.join("a.bin"), "the whole file\n").unwrap();
+    })
+    .await;
+    // A rules file the fix adds says otherwise for the file it edits.
+    withheld(|cwd| {
+        fs::write(cwd.join("sub/.gitattributes"), "*.dat -filter\n").unwrap();
+        fs::write(cwd.join("sub/x.dat"), "data\n").unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_pattern_the_fix_adds_withholds_a_file_it_edits_under_it() {
+    withheld(|cwd| {
+        let rules = fs::read_to_string(cwd.join(".gitattributes")).unwrap();
+        fs::write(
+            cwd.join(".gitattributes"),
+            format!("{rules}*.txt filter=lfs\n"),
+        )
+        .unwrap();
+        fs::write(cwd.join("a.txt"), "fixed\n").unwrap();
+    })
+    .await;
+    // In a nested rules file, through the base's macro.
+    withheld(|cwd| {
+        fs::write(cwd.join("sub/.gitattributes"), "*.dat big\n*.txt big\n").unwrap();
+        fs::write(cwd.join("sub/keep.txt"), "fixed\n").unwrap();
+    })
+    .await;
+    // Only a new pattern, no new bytes under it: committed as a hand edit would be.
+    let (_, made) = lfs(|cwd| {
+        let rules = fs::read_to_string(cwd.join(".gitattributes")).unwrap();
+        fs::write(
+            cwd.join(".gitattributes"),
+            format!("{rules}*.txt filter=lfs\n"),
+        )
+        .unwrap();
+    })
+    .await;
+    assert!(made.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn deleting_or_only_marking_an_lfs_file_executable_commits() {
+    let (_, made) = lfs(|cwd| fs::remove_file(cwd.join("a.bin")).unwrap()).await;
+    let (_, preview) = made.unwrap().unwrap();
+    assert_eq!(preview.files[0].path, "a.bin");
+    assert_eq!(preview.files[0].status, FileStatus::Deleted);
+    let (_, made) = lfs(|cwd| {
+        fs::set_permissions(cwd.join("a.bin"), fs::Permissions::from_mode(0o755)).unwrap();
+    })
+    .await;
+    let (_, preview) = made.unwrap().unwrap();
+    assert_eq!(preview.files[0].path, "a.bin");
+    assert!(preview.files[0].lines.is_empty());
+    // Plain files beside LFS ones commit as ever.
+    let (_, made) = lfs(|cwd| fs::write(cwd.join("a.txt"), "fixed\n").unwrap()).await;
+    assert!(made.unwrap().is_some());
+}
+
+/// git as 2.39 has it, Xcode 16's: `check-attr` takes no `--source` (2.40).
+fn git_2_39(c: &Case) -> PathBuf {
+    let path = c.f.root.with_file_name("git-2.39");
+    fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    check-attr) attr=1 ;;\n    \
+             --source*) [ -n \"$attr\" ] && {{ echo \"error: unknown option\" >&2; exit 129; }} ;;\n  \
+             esac\ndone\nexec {GIT} \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[tokio::test]
+async fn git_older_than_2_40_still_withholds_lfs_and_commits_the_rest() {
+    let c = Case::with(Repo::lfs()).await;
+    let (r, p) = review(&c, "changed", |cwd| {
+        fs::write(cwd.join("a.bin"), "the whole file\n").unwrap();
+    })
+    .await;
+    let git = git_2_39(&c);
+    let current = Current {
+        git: &git,
+        ..c.current()
+    };
+    assert_eq!(
+        r.commit(current, &p, &who(), AT, mask).await.err(),
+        Some(Refusal::Lfs)
+    );
+    assert!(!c.f.dir().join("commit").exists());
+    let c = Case::with(Repo::lfs()).await;
+    let (r, p) = review(&c, "changed", |cwd| {
+        fs::write(cwd.join("a.txt"), "fixed\n").unwrap();
+    })
+    .await;
+    let git = git_2_39(&c);
+    let current = Current {
+        git: &git,
+        ..c.current()
+    };
+    assert!(
+        r.commit(current, &p, &who(), AT, mask)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // Nothing of the attributes' read is left beside the checkout.
+    assert!(!c.f.dir().join("attrs").exists());
+}
+
+#[tokio::test]
+async fn an_attributes_index_a_killed_attempt_left_is_removed_by_the_next() {
+    let c = Case::with(Repo::lfs()).await;
+    let (r, p) = review(&c, "changed", |cwd| {
+        fs::write(cwd.join("a.txt"), "fixed\n").unwrap();
+    })
+    .await;
+    let left = c.f.dir().join("attrs");
+    fs::create_dir(&left).unwrap();
+    fs::set_permissions(&left, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(left.join("index.lock"), "half").unwrap();
+    assert!(make(&c, &r, &p).await.unwrap().is_some());
+    assert!(!left.exists());
+}

@@ -25,7 +25,7 @@ use armageddon_proto::local_api::{
 use serde_json::Value;
 
 use super::*;
-use crate::harness::{DEADLINE, armctl, signal};
+use crate::harness::{DEADLINE, alive, armctl, signal};
 use crate::killed::Process;
 use crate::m4;
 
@@ -103,6 +103,28 @@ impl Child {
         assert!(self.daemon.is_none());
         self.daemon = Some(Process::start_with(self.root.path(), &self.env));
         Api::connect(&self.path("run/api.sock")).await
+    }
+
+    /// SIGTERM, as for an upgrade: the daemon stops its bridges and exits 0.
+    fn terminate(&mut self) {
+        let mut daemon = self.daemon.take().unwrap();
+        let bridges = holders(self);
+        signal(daemon.proc.pid(), "TERM");
+        let deadline = Instant::now() + DEADLINE;
+        let ended = loop {
+            if let Some(status) = daemon.proc.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the daemon still runs {DEADLINE:?} after SIGTERM"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert!(ended.success(), "{ended:?}");
+        for pid in bridges.into_iter().flatten() {
+            assert!(!alive(pid), "bridge {pid} outlived the daemon's SIGTERM");
+        }
     }
 
     /// SIGKILL, and every bridge with it, as a machine that lost power.
@@ -557,13 +579,27 @@ fn searched(c: &Child) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn production_investigates_across_a_kill_and_posts_only_once_approved() {
+async fn production_investigates_across_a_stop_and_a_kill_and_posts_only_once_approved() {
     let mut c = Child::new();
     let mut api = c.start().await;
     let first = ready(&c, &mut api).await;
     let id = session(&c).await;
     let row = permission(&c).await;
     assert_eq!(row.session.as_str(), id);
+    quiet(&c, 0);
+
+    // Stopped by SIGTERM while the permission waits, as for an upgrade: the next start asks
+    // the same.
+    drop(api);
+    let before = holders(&c);
+    c.terminate();
+    let api = c.start().await;
+    hellos(&c, before).await;
+    let kept = permission(&c).await;
+    assert_eq!(
+        (kept.id.as_str(), kept.session.as_str()),
+        (row.id.as_str(), id.as_str())
+    );
     quiet(&c, 0);
 
     // Killed while the permission waits, with every bridge, as a machine that lost power.

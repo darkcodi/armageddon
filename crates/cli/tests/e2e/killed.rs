@@ -93,7 +93,8 @@ impl Secrets for FileSecrets {
 }
 
 /// The daemon, when this binary is run as one: with `ARMAGEDDON_E2E_ROOT` and
-/// `ARMAGEDDON_E2E_PORT` set, it serves that folder on that port until it is killed. Without
+/// `ARMAGEDDON_E2E_PORT` set, it serves that folder on that port until it is killed, or until
+/// SIGTERM stops it as the daemon's own binary stops: `Running::stop`, then exit 0. Without
 /// them, as in any test run, it returns at once.
 #[test]
 #[ignore = "the daemon a test runs as a process of its own"]
@@ -121,9 +122,12 @@ pub(crate) fn daemon_process() {
                 ..Tuning::default()
             },
         };
-        let _running = Daemon::start(config).await.unwrap();
+        use tokio::signal::unix::{SignalKind, signal as listen};
+        let mut term = listen(SignalKind::terminate()).unwrap();
+        let running = Daemon::start(config).await.unwrap();
         println!("{READY}");
-        std::future::pending::<()>().await;
+        term.recv().await;
+        running.stop().await;
     });
 }
 

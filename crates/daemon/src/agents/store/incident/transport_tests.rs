@@ -17,9 +17,13 @@ use crate::{
     supervisor::{Supervisor, SupervisorConfig},
     timer::ManualTimer,
 };
+use armageddon_agents::runtime::BoxFuture;
 use armageddon_agents::{
     fake::{FakeRuntime, ManualWall},
-    governor::{GovernedRuntime, Governor, Limits},
+    governor::{
+        Charge, Entry, GovernedRuntime, Governor, Ledger, LedgerError, Limits, Micros, Reservation,
+        RunId,
+    },
     host::{
         Host, HostSessionId, HostStore, Parts, PermissionParts, Reasked,
         memory::{FakeLauncher, FakeRequests, FakeTools, MemoryStore},
@@ -79,11 +83,12 @@ struct Fixture {
 const WAIT: Duration = Duration::from_secs(5);
 
 /// How a fixture's daemon starts: its clock, a grant to alter as a restart reads it back,
-/// and whether its source has yet to say hello.
+/// whether its source has yet to say hello, and a gate its ledger's charges wait at.
 struct Restart {
     at: armageddon_proto::Timestamp,
     tamper: Option<super::writer::Tamper>,
     quiet: bool,
+    gate: Option<Arc<Gate>>,
 }
 
 impl Restart {
@@ -92,7 +97,57 @@ impl Restart {
             at,
             tamper: None,
             quiet: false,
+            gate: None,
         }
+    }
+}
+
+/// Where the ledger's charges wait until the test opens it: a run that has settled stops
+/// there, at its slot's charge.
+struct Gate {
+    reached: tokio::sync::Notify,
+    open: tokio::sync::Semaphore,
+}
+
+impl Default for Gate {
+    fn default() -> Self {
+        Self {
+            reached: tokio::sync::Notify::new(),
+            open: tokio::sync::Semaphore::new(0),
+        }
+    }
+}
+
+impl Gate {
+    async fn reached(&self) {
+        timeout(WAIT, self.reached.notified())
+            .await
+            .expect("no charge reached the ledger");
+    }
+    fn open(&self) {
+        self.open
+            .add_permits(tokio::sync::Semaphore::MAX_PERMITS / 2);
+    }
+}
+
+struct GatedLedger(CoreLedger, Arc<Gate>);
+
+impl Ledger for GatedLedger {
+    fn reserve(&self, r: Reservation) -> BoxFuture<'_, Result<(), LedgerError>> {
+        self.0.reserve(r)
+    }
+    fn charge(&self, id: RunId, charge: Charge) -> BoxFuture<'_, Result<(), LedgerError>> {
+        Box::pin(async move {
+            self.1.reached.notify_one();
+            let _ = self.1.open.acquire().await;
+            self.0.charge(id, charge).await
+        })
+    }
+    fn since(&self, from: jiff::Timestamp) -> BoxFuture<'_, Result<Vec<Entry>, LedgerError>> {
+        self.0.since(from)
+    }
+    fn session_total(&self, session: String) -> BoxFuture<'_, Result<Option<Micros>, LedgerError>> {
+        self.0.session_total(session)
     }
 }
 impl Fixture {
@@ -125,7 +180,12 @@ impl Fixture {
         claim: job::Claim,
         max: u32,
         capture: Option<mpsc::Sender<job::Finish>>,
-        Restart { at, tamper, quiet }: Restart,
+        Restart {
+            at,
+            tamper,
+            quiet,
+            gate,
+        }: Restart,
     ) -> Self {
         let k = &claim.key;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -210,13 +270,13 @@ impl Fixture {
         }));
         let api = Arc::new(api);
         let wall = Arc::new(ManualWall::new(at.as_jiff(), jiff::tz::TimeZone::UTC));
-        let governor = Governor::open(
-            Limits::proposed(),
-            Arc::new(CoreLedger::new(store)),
-            wall.clone(),
-        )
-        .await
-        .unwrap();
+        let ledger: Arc<dyn Ledger> = match gate {
+            None => Arc::new(CoreLedger::new(store)),
+            Some(gate) => Arc::new(GatedLedger(CoreLedger::new(store), gate)),
+        };
+        let governor = Governor::open(Limits::proposed(), ledger, wall.clone())
+            .await
+            .unwrap();
         let role = claim.candidate.role;
         let store: Arc<dyn HostStore> = match capture {
             None => api.clone(),
@@ -299,14 +359,24 @@ impl Fixture {
         .await
         .unwrap();
     }
-    async fn close(mut self) {
+    async fn close(self) {
+        drop(self.shut().await);
+    }
+    /// Closes in the daemon's order, the host first, and keeps its folder.
+    async fn shut(mut self) -> tempfile::TempDir {
         timeout(WAIT, self.host.close()).await.unwrap();
         self.links.shutdown().await;
         self.server.abort();
         let _ = self.server.await;
         assert!(self.calls.try_recv().is_err());
         drop((self.links, self.api, self.host));
-        self.thread.join();
+        // Off the runtime: a task that still holds the store can run on and let it go.
+        let thread = self.thread;
+        timeout(WAIT, tokio::task::spawn_blocking(move || thread.join()))
+            .await
+            .expect("a task still holds the store")
+            .unwrap();
+        self.dir
     }
 }
 
@@ -571,9 +641,16 @@ async fn an_open_limit_or_lost_authority_never_permits_a_post() {
         f.ended().await;
         drop(held);
         assert_eq!(f.count("SELECT attempts FROM incident_reads"), 0, "{stop}");
+        // A shutdown leaves the reserved read and its run open for the next start.
+        let (failed, open) = if stop == "shutdown" { (0, 1) } else { (1, 0) };
         assert_eq!(
             f.count("SELECT count(*) FROM agent_ledger WHERE failed=1"),
-            1,
+            failed,
+            "{stop}"
+        );
+        assert_eq!(
+            f.count("SELECT count(*) FROM agent_ledger WHERE charged_at IS NULL"),
+            open,
             "{stop}"
         );
         f.close().await;

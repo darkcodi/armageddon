@@ -444,8 +444,8 @@ async fn queue(
 }
 
 /// A run a stopped daemon left open, taken back by its own incident. Admitted, it runs on
-/// as the same run; settled, it is charged nothing. Dropped, it is charged as
-/// [`Governor::open`] charges a run left open.
+/// as the same run; settled, it is charged nothing; kept, it stays open for the next start.
+/// Dropped, it is charged as [`Governor::open`] charges a run left open.
 pub struct LeftOpen {
     shared: Arc<Shared>,
     reservation: Option<Reservation>,
@@ -453,8 +453,9 @@ pub struct LeftOpen {
 
 impl LeftOpen {
     /// Waits for a slot like any run, then runs on under the same id. Refused, the run is
-    /// charged nothing.
-    pub(crate) async fn admit(mut self) -> Result<Permit, Refused> {
+    /// charged nothing. A wait given up leaves the run with this, to settle or
+    /// [`keep`](Self::keep).
+    pub(crate) async fn admit(&mut self) -> Result<Permit, Refused> {
         let Some(r) = self.reservation.clone() else {
             return Err(Refused::Off);
         };
@@ -462,7 +463,7 @@ impl LeftOpen {
         let mut guard = match queue(&sh, r.role, r.most, r.session.clone()).await {
             Ok(guard) => guard,
             Err(refused) => {
-                let _ = self.settle(true).await;
+                let _ = self.charge_nothing(true).await;
                 return Err(refused);
             }
         };
@@ -483,6 +484,16 @@ impl LeftOpen {
 
     /// Ends the run without running it: charged nothing, as a run that ended now.
     pub(crate) async fn settle(mut self, failed: bool) -> Result<(), LedgerError> {
+        self.charge_nothing(failed).await
+    }
+
+    /// Leaves the run open in the ledger, writing nothing, as a daemon that stops leaves it:
+    /// the next [`Governor::open`] keeps it for its incident again.
+    pub(crate) fn keep(mut self) {
+        self.reservation = None;
+    }
+
+    async fn charge_nothing(&mut self, failed: bool) -> Result<(), LedgerError> {
         let Some(r) = self.reservation.take() else {
             return Ok(());
         };
@@ -754,6 +765,16 @@ impl Permit {
             session_total: None,
             estimated: false,
         });
+    }
+
+    /// Frees the run's slot and writes nothing: the ledger keeps the run open, as a daemon
+    /// that stops leaves it. Only for an incident's zero-cost run, which the next
+    /// [`Governor::open`] keeps for its incident to take back rather than charges.
+    pub(crate) fn leave_open(mut self) {
+        self.state = PermitState::Released;
+        let mut s = self.shared.today();
+        s.unadmit(self.role, self.most);
+        s.dispatch();
     }
 
     /// What a run with no reported cost is charged: its most, or 0 with no budget.

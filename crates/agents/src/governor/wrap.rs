@@ -158,11 +158,13 @@ pub struct IncidentSlot(Permit);
 
 /// An incident's own run, left open by a daemon that stopped and taken back after the
 /// restart. Only the incident worker holds one: admitted it is the same run's slot, settled
-/// it is charged nothing, dropped it is charged as a run left open.
+/// it is charged nothing, kept it stays open for the next start, dropped it is charged as a
+/// run left open.
 pub struct IncidentReclaim(super::LeftOpen);
 
 impl IncidentReclaim {
-    pub(crate) async fn admit(self) -> Result<IncidentSlot, RuntimeError> {
+    /// A wait given up leaves the run with this, to settle or keep.
+    pub(crate) async fn admit(&mut self) -> Result<IncidentSlot, RuntimeError> {
         self.0
             .admit()
             .await
@@ -173,6 +175,11 @@ impl IncidentReclaim {
     pub(crate) async fn settle(self, failed: bool) -> Result<(), super::LedgerError> {
         self.0.settle(failed).await
     }
+
+    /// The daemon is closing: the run stays open for its incident at the next start.
+    pub(crate) fn keep(self) {
+        self.0.keep();
+    }
 }
 
 impl IncidentSlot {
@@ -182,6 +189,12 @@ impl IncidentSlot {
 
     pub(crate) async fn finish(self, failed: bool) -> Result<(), super::LedgerError> {
         self.0.settle(0, failed, Some(0), false).await
+    }
+
+    /// The daemon is closing: frees the slot and leaves the run open, for its incident to
+    /// take back at the next start.
+    pub(crate) fn leave_open(self) {
+        self.0.leave_open();
     }
 }
 

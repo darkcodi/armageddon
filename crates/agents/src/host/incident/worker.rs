@@ -115,14 +115,37 @@ struct Inbox {
 
 impl Inbox {
     async fn command(&mut self) -> Option<Cmd> {
-        tokio::select! {
+        let received = tokio::select! {
             biased;
             _=self.closing.wait_for(|v|*v)=>None,
-            cmd=self.commands.recv()=>match cmd {
-                Some(Cmd::Stop(reply))=>{self.stop=Some(reply);None}
-                other=>other,
+            cmd=self.commands.recv()=>Some(cmd),
+        };
+        match received {
+            None => {
+                self.drain();
+                None
+            }
+            Some(Some(Cmd::Stop(reply))) => {
+                self.stop = Some(reply);
+                None
+            }
+            Some(other) => other,
+        }
+    }
+
+    /// The daemon is closing. A Stop the person sent before it still stops the run.
+    fn drain(&mut self) {
+        while let Ok(cmd) = self.commands.try_recv() {
+            match cmd {
+                Cmd::Stop(reply) => self.stop = Some(reply),
+                other => other.reply(Err(unavailable())),
             }
         }
+    }
+
+    /// Whether the daemon's closing alone, with no Stop, ended a wait.
+    fn left(&self) -> bool {
+        self.stop.is_none() && *self.closing.borrow()
     }
 
     /// Never start the next phase if Stop arrived during a writer job.
@@ -177,7 +200,10 @@ async fn drive(
         Some(Ok(slot)) => {
             let result = execute(shared, writer, &mut job, &slot, inbox).await;
             // An uncertain begin remains owned by this claim until recovery.
-            closed(slot, result, inbox).await?
+            match closed(slot, result, inbox).await? {
+                Some(outcome) => outcome,
+                None => return Ok(()),
+            }
         }
     };
     let outcome = match outcome {
@@ -188,21 +214,32 @@ async fn drive(
 }
 
 /// Charges the run's slot, then the outcome as it stands once that is written.
+///
+/// None: the daemon's closing alone ended the begun run's wait. Its slot is freed and
+/// nothing is written, so the session, its permission, its read and its ledger run stay
+/// as a daemon that stopped leaves them, for the next start to resume.
 async fn closed(
     slot: IncidentSlot,
     result: Result<Outcome, HostError>,
     inbox: &mut Inbox,
-) -> Result<Outcome, HostError> {
+) -> Result<Option<Outcome>, HostError> {
+    if matches!(result, Ok(Outcome::Stopped)) && inbox.left() {
+        slot.leave_open();
+        return Ok(None);
+    }
     let failed = !matches!(result, Ok(Outcome::Observed | Outcome::Searched(_)));
     let settled = tokio::time::timeout(WRITE, slot.finish(failed)).await;
     let outcome = result?;
-    Ok(if !matches!(settled, Ok(Ok(()))) {
+    // An outcome already reached stands through the daemon's closing: only a Stop ends it.
+    let stopped = inbox.stop.is_some()
+        || (inbox.wait(std::future::ready(())).await.is_none() && !inbox.left());
+    Ok(Some(if !matches!(settled, Ok(Ok(()))) {
         Outcome::Failed
-    } else if inbox.stop.is_some() || inbox.wait(std::future::ready(())).await.is_none() {
+    } else if stopped {
         Outcome::Stopped
     } else {
         outcome
-    })
+    }))
 }
 
 /// What a resumed run had done before the restart, from its frozen plan.
@@ -700,6 +737,10 @@ async fn resumed(
         }
     };
     let Some((commands, active, counted)) = registered else {
+        if *shared.closing.borrow() {
+            reclaim.keep();
+            return Ok(());
+        }
         let _ = tokio::time::timeout(WRITE, reclaim.settle(true)).await;
         return finish(shared, writer, p, Outcome::Interrupted).await;
     };
@@ -723,7 +764,7 @@ async fn drive_resumed(
     shared: &Shared,
     mut job: Pending,
     r: Resumed,
-    reclaim: IncidentReclaim,
+    mut reclaim: IncidentReclaim,
     inbox: &mut Inbox,
 ) -> Result<(), HostError> {
     let writer = shared.parts.store.incidents().ok_or_else(unavailable)?;
@@ -736,16 +777,27 @@ async fn drive_resumed(
             .is_some(),
         None => true,
     };
-    let outcome = if !source {
-        let _ = tokio::time::timeout(WRITE, reclaim.settle(true)).await;
-        Outcome::Stopped
+    let admitted = if source {
+        inbox.wait(reclaim.admit()).await
     } else {
-        match inbox.wait(reclaim.admit()).await {
-            None => Outcome::Stopped,
-            Some(Err(_)) => Outcome::Failed,
-            Some(Ok(slot)) => {
-                let result = carry_on(shared, writer, &mut job, &slot, r, inbox).await;
-                closed(slot, result, inbox).await?
+        None
+    };
+    let outcome = match admitted {
+        // Closing before its slot is back: the run stays open for the next start.
+        None if inbox.left() => {
+            reclaim.keep();
+            return Ok(());
+        }
+        None => {
+            let _ = tokio::time::timeout(WRITE, reclaim.settle(true)).await;
+            Outcome::Stopped
+        }
+        Some(Err(_)) => Outcome::Failed,
+        Some(Ok(slot)) => {
+            let result = carry_on(shared, writer, &mut job, &slot, r, inbox).await;
+            match closed(slot, result, inbox).await? {
+                Some(outcome) => outcome,
+                None => return Ok(()),
             }
         }
     };

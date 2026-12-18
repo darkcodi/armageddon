@@ -677,6 +677,9 @@ impl Running {
         let _ = topics_task.await;
         drop(registry);
         drop(executor);
+        // The agents' host closes first, while the executor, links and store are still open.
+        // That keeps a stop from losing an investigation: one whose search has settled writes
+        // its report and card then, and a begun one is left as it stands for the next start.
         parts.close().await;
         tracing::info!("the daemon has stopped");
         drop(_locks);

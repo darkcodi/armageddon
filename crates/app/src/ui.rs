@@ -395,8 +395,11 @@ pub fn button(
             .line_height(px(16.))
             .child(label.clone())
     };
+    // No words: the caller draws its own content (an icon before words), with no label's gap.
     let labelled = |button: Button| {
-        if small {
+        if label.is_empty() {
+            button
+        } else if small {
             button.child(small_label())
         } else {
             button.label(label.clone())

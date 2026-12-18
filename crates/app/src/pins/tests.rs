@@ -18,6 +18,48 @@ pub(crate) mod probe {
         DRAWN.with(|d| d.borrow_mut().take()).unwrap_or_default()
     }
 
+    /// A bar drawn: where, and its colour.
+    pub type Bar = (gpui::Bounds<gpui::Pixels>, gpui::Hsla);
+
+    thread_local! {
+        static BARS: RefCell<Option<Vec<Bar>>> =
+            const { RefCell::new(None) };
+        static RUNS: RefCell<Option<Vec<crate::inbox::markdown::Piece>>> =
+            const { RefCell::new(None) };
+    }
+
+    /// Keeps the bars and the text's pieces the next draws give.
+    pub fn start_shapes() {
+        BARS.with(|d| *d.borrow_mut() = Some(Vec::new()));
+        RUNS.with(|d| *d.borrow_mut() = Some(Vec::new()));
+    }
+
+    /// The bars painted, each with its colour.
+    pub fn take_bars() -> Vec<Bar> {
+        BARS.with(|d| d.borrow_mut().take()).unwrap_or_default()
+    }
+
+    /// The text's pieces drawn, with their looks.
+    pub fn take_runs() -> Vec<crate::inbox::markdown::Piece> {
+        RUNS.with(|d| d.borrow_mut().take()).unwrap_or_default()
+    }
+
+    pub(crate) fn bar(at: gpui::Bounds<gpui::Pixels>, color: gpui::Hsla) {
+        BARS.with(|d| {
+            if let Some(d) = d.borrow_mut().as_mut() {
+                d.push((at, color));
+            }
+        });
+    }
+
+    pub(crate) fn runs(pieces: &[crate::inbox::markdown::Piece]) {
+        RUNS.with(|d| {
+            if let Some(d) = d.borrow_mut().as_mut() {
+                d.extend(pieces.iter().cloned());
+            }
+        });
+    }
+
     pub(crate) fn put(s: &str) {
         DRAWN.with(|d| {
             if let Some(d) = d.borrow_mut().as_mut() {
@@ -730,4 +772,442 @@ fn a_sortable_column_sorts_by_keys(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("space");
     assert_eq!(order(cx), ["Sam", "Pipeline", "Coder"]);
     assert!(fake.received().iter().all(|r| r.method != "pins.press"));
+}
+
+/// Frame pins-blocks' blocks, each group on a pin of its own: (pin id, its blocks' indices).
+fn sheet() -> Vec<Value> {
+    let blocks: Vec<Value> = serde_json::from_value(fixture("objects/pin-blocks.json")).unwrap();
+    let groups: [&[usize]; 16] = [
+        &[0],
+        &[1],
+        &[2],
+        &[3],
+        &[4],
+        &[5],
+        &[6],
+        &[7],
+        &[8],
+        &[9],
+        &[10, 11],
+        &[12, 13],
+        &[14],
+        &[15],
+        &[16],
+        &[17],
+    ];
+    groups
+        .iter()
+        .enumerate()
+        .map(|(n, at)| {
+            let blocks: Vec<Value> = at.iter().map(|i| blocks[*i].clone()).collect();
+            let waits = blocks
+                .iter()
+                .any(|b| b["block"] == "choice" && b["chosen"].is_null());
+            json!({
+                "id": format!("pin_01JFQ00000000000000BLOCK{n:02}"),
+                "kind": "agent",
+                "title": format!("Sheet {n}"),
+                "by": {"by": "agent", "role": "investigator",
+                       "session": "ses_01JFN0000000000INVESTIGAT1"},
+                "version": 1,
+                "updated_at": "2026-12-15T11:23:00Z",
+                "waits_on_you": waits,
+                "blocks": blocks,
+            })
+        })
+        .collect()
+}
+
+fn sheet_pin(n: usize) -> String {
+    format!("pin_01JFQ00000000000000BLOCK{n:02}")
+}
+
+fn sheet_rig(cx: &mut TestAppContext) -> (Rig, &mut VisualTestContext) {
+    let (rig, cx) = rig(cx, Some(sheet()), |_| {});
+    wait(cx, "the sheet", |cx| {
+        drawn(cx).iter().any(|w| w == "Sheet 15")
+    });
+    (rig, cx)
+}
+
+#[gpui::test]
+fn every_block_of_the_sheet_draws_its_words(cx: &mut TestAppContext) {
+    let (_rig, cx) = sheet_rig(cx);
+    let words = drawn(cx);
+    for w in [
+        // Pills.
+        "Slack",
+        "GitLab",
+        "rate-limited",
+        "Confluence",
+        "needs settings",
+        "Pipeline",
+        "running",
+        // Facts.
+        "Service",
+        "checkout",
+        "Top endpoint",
+        "/payments/authorize",
+        "Region",
+        "eu-west-1",
+        // Bar and area captions.
+        "5xx per 10 min · 09:30",
+        "11:20",
+        "Slack events · 24 h",
+        "now",
+        // Text: a paragraph read whole, then its list.
+        "Latency rose 4 min after v2.31.0 reached production. The DB pool change in !121 is the likely cause.",
+        "Roll back v2.31.0",
+        "Re-run the p95 search after 15 min",
+        // Sections: titles, counts, the open one's lines.
+        "Queries run",
+        "3",
+        "p95 by endpoint, last 2 h",
+        "Deploys, today",
+        "Ruled out",
+        "2",
+        // A field's button, and the buttons after it.
+        "Send",
+        "Re-run search",
+        // Flow.
+        "checkout",
+        "payments",
+        "db pool",
+        "The request path behind the p95 rise",
+    ] {
+        assert!(words.iter().any(|x| x == w), "{w}: {words:?}");
+    }
+    // A folded section's lines aren't drawn.
+    assert!(!words.iter().any(|w| w == "A Splunk ingest delay"));
+    // Nothing is left unshown.
+    assert!(!words.iter().any(|w| w == UNSHOWN), "{words:?}");
+}
+
+#[gpui::test]
+fn text_reads_bold_and_code_and_nothing_else(cx: &mut TestAppContext) {
+    let (_rig, cx) = sheet_rig(cx);
+    probe::start_shapes();
+    drawn(cx);
+    let runs = probe::take_runs();
+    let look = |text: &str| {
+        runs.iter()
+            .find(|p| p.text == text)
+            .unwrap_or_else(|| panic!("{text}: {runs:?}"))
+            .look
+    };
+    assert!(look("v2.31.0").bold && !look("v2.31.0").code);
+    assert!(look("!121").code && !look("!121").bold);
+    assert_eq!(
+        look(" reached production. The DB pool change in "),
+        Default::default()
+    );
+}
+
+#[test]
+fn markdown_parts_are_paragraphs_and_lists() {
+    use super::blocks::{Part, parts};
+    assert_eq!(
+        parts("One line\nand the next\n\n- a\n- b\n  more of b\n\n1. first\n2. second\nAfter"),
+        vec![
+            Part::Paragraph("One line and the next".into()),
+            Part::Bullets(vec!["a".into(), "b more of b".into()]),
+            Part::Numbered(vec!["first".into(), "second After".into()]),
+        ]
+    );
+    // A blank line ends a list; "10. x" is an item, "2026. y" isn't.
+    assert_eq!(
+        parts("* x\n\n* y\n\n10. ten\n\n2026. year"),
+        vec![
+            Part::Bullets(vec!["x".into()]),
+            Part::Bullets(vec!["y".into()]),
+            Part::Numbered(vec!["ten".into()]),
+            Part::Paragraph("2026. year".into()),
+        ]
+    );
+}
+
+#[gpui::test]
+fn a_section_folds_and_opens_by_click_and_by_keys(cx: &mut TestAppContext) {
+    let (rig, cx) = sheet_rig(cx);
+    let pin = sheet_pin(10);
+    let ruled = format!("pin-{pin}-1-section");
+    assert!(!drawn(cx).iter().any(|w| w == "A Splunk ingest delay"));
+    click(cx, &ruled);
+    assert!(
+        drawn(cx).iter().any(|w| w == "A Splunk ingest delay"),
+        "opened"
+    );
+    // By keys: its head has the focus, Enter folds it, Space opens it.
+    let focus = rig
+        .view
+        .read_with(cx, |v, _| v.handles.get(&ruled).cloned())
+        .unwrap();
+    cx.update(|w, cx| focus.focus(w, cx));
+    cx.simulate_keystrokes("enter");
+    assert!(
+        !drawn(cx).iter().any(|w| w == "A Splunk ingest delay"),
+        "folded"
+    );
+    cx.simulate_keystrokes("space");
+    assert!(
+        drawn(cx).iter().any(|w| w == "A Splunk ingest delay"),
+        "open again"
+    );
+    // The other stays as it was, and nothing went to the owner.
+    assert!(drawn(cx).iter().any(|w| w == "Deploys, today"));
+    assert!(rig.requests("pins.press").is_empty());
+}
+
+#[gpui::test]
+fn bars_rise_from_zero_with_one_accent(cx: &mut TestAppContext) {
+    let mut pins = sheet();
+    // A negative value draws no bar.
+    pins[7]["blocks"][0]["points"][1]["value"] = json!(-5);
+    probe::start_shapes();
+    let (_rig, cx) = rig(cx, Some(pins), |_| {});
+    wait(cx, "the bars", |_| {
+        let bars = probe::take_bars();
+        probe::start_shapes();
+        !bars.is_empty()
+    });
+    drawn(cx);
+    let bars = probe::take_bars();
+    let chart = &sheet()[7]["blocks"][0];
+    let n = chart["points"].as_array().unwrap().len();
+    assert_eq!(bars.len(), n - 1, "all but the negative one");
+    let accent = chart["accent"].as_u64().unwrap() as usize;
+    let hot = cx.update(|_, cx| cx.theme().chart_1);
+    let lit: Vec<usize> = (0..bars.len()).filter(|i| bars[*i].1 == hot).collect();
+    // The accent is the bar at its index among the points, one fewer for the bar left out.
+    assert_eq!(lit, vec![accent - 1]);
+    // One baseline: every bar ends on it, and the tallest is the largest value.
+    let bottom = bars[0].0.bottom();
+    assert!(
+        bars.iter()
+            .all(|(b, _)| (b.bottom() - bottom).abs() < px(0.5))
+    );
+    let tallest = bars
+        .iter()
+        .map(|(b, _)| b.size.height)
+        .fold(px(0.), |a, b| a.max(b));
+    assert!((tallest - px(80.)).abs() < px(0.5), "{tallest:?}");
+}
+
+/// The field of the sheet's input block, and its key.
+fn field(rig: &Rig, cx: &mut VisualTestContext) -> gpui::Entity<gpui_component::input::InputState> {
+    let key = format!("pin-{}-0-input", sheet_pin(11));
+    rig.view
+        .read_with(cx, |v, _| v.inputs.get(&key).map(|(s, _)| s.clone()))
+        .unwrap()
+}
+
+fn value(
+    state: &gpui::Entity<gpui_component::input::InputState>,
+    cx: &mut VisualTestContext,
+) -> String {
+    cx.update(|_, cx| state.read(cx).value().to_string())
+}
+
+#[gpui::test]
+fn a_field_sends_its_words_on_send_or_enter_then_clears(cx: &mut TestAppContext) {
+    let (rig, cx) = sheet_rig(cx);
+    let state = field(&rig, cx);
+    let send = format!("pin-{}-0-send", sheet_pin(11));
+    // Blank: nothing goes.
+    click(cx, &send);
+    cx.update(|w, cx| gpui::Focusable::focus_handle(state.read(cx), cx).focus(w, cx));
+    cx.simulate_input("   ");
+    cx.simulate_keystrokes("enter");
+    std::thread::sleep(Duration::from_millis(50));
+    cx.run_until_parked();
+    assert!(presses(&rig).is_empty());
+    // Words, by Send.
+    cx.update(|w, cx| state.update(cx, |s, cx| s.set_value("", w, cx)));
+    cx.simulate_input("Check the canary too");
+    click(cx, &send);
+    wait(cx, "the press", |_| presses(&rig).len() == 1);
+    assert_eq!(
+        presses(&rig)[0],
+        json!({"pin": sheet_pin(11), "version": 1, "block": "note",
+               "press": {"press": "input", "text": "Check the canary too"}})
+    );
+    wait(cx, "the field clears", |cx| value(&state, cx).is_empty());
+    // And by Enter.
+    cx.update(|w, cx| gpui::Focusable::focus_handle(state.read(cx), cx).focus(w, cx));
+    cx.simulate_input("And the replicas");
+    cx.simulate_keystrokes("enter");
+    wait(cx, "the second press", |_| presses(&rig).len() == 2);
+    assert_eq!(presses(&rig)[1]["press"]["text"], json!("And the replicas"));
+}
+
+#[gpui::test]
+fn a_field_keeps_its_words_when_refused(cx: &mut TestAppContext) {
+    let (rig, cx) = sheet_rig(cx);
+    rig.fake.answer_with(
+        "pins.press",
+        serde_json::from_value(fixture("errors/conflict.pin.json")["response"].clone()).unwrap(),
+    );
+    let state = field(&rig, cx);
+    cx.update(|w, cx| gpui::Focusable::focus_handle(state.read(cx), cx).focus(w, cx));
+    cx.simulate_input("Keep me");
+    cx.simulate_keystrokes("enter");
+    wait(cx, "the refusal", |cx| {
+        drawn(cx)
+            .iter()
+            .any(|w| w == "It changed in the meantime. Look again, then try again")
+    });
+    assert_eq!(value(&state, cx), "Keep me");
+}
+
+/// The field takes what `Press::Input` carries and stops there: nothing longer is sent.
+#[gpui::test]
+fn a_field_stops_at_the_wires_limit(cx: &mut TestAppContext) {
+    use armageddon_proto::local_api::pins::MAX_INPUT_CHARS;
+    let (rig, cx) = sheet_rig(cx);
+    let state = field(&rig, cx);
+    cx.update(|w, cx| gpui::Focusable::focus_handle(state.read(cx), cx).focus(w, cx));
+    let full = "é".repeat(MAX_INPUT_CHARS);
+    cx.simulate_input(&full);
+    assert_eq!(value(&state, cx).chars().count(), MAX_INPUT_CHARS);
+    // One more character, typed or pasted with more, isn't taken.
+    cx.simulate_input("x");
+    cx.simulate_input("yz");
+    assert_eq!(value(&state, cx), full);
+    cx.simulate_keystrokes("enter");
+    wait(cx, "the press", |_| presses(&rig).len() == 1);
+    let sent = presses(&rig)[0]["press"]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(sent.chars().count(), MAX_INPUT_CHARS);
+    // A line break is never taken either.
+    assert!(!super::blocks::fits("two\nlines"));
+}
+
+/// Where the sheet's blocks sit: the frame's arrow, icon, flow and the buttons after a field.
+#[gpui::test]
+fn the_sheets_layout_follows_the_frame(cx: &mut TestAppContext) {
+    let (_rig, cx) = sheet_rig(cx);
+    let bounds = |cx: &mut VisualTestContext, s: String| {
+        cx.debug_bounds(Box::leak(s.clone().into_boxed_str()))
+            .unwrap_or_else(|| panic!("{s} isn't drawn"))
+    };
+    // The table comes sorted descending by Waiting on: its arrow points down.
+    let table = sheet_pin(3);
+    assert!(drawn_at(cx, &format!("pin-{table}-0-col-3-down")));
+    assert!(!drawn_at(cx, &format!("pin-{table}-0-col-3-up")));
+    // Re-run search: its icon before its words, at the button's start.
+    let rerun = format!("pin-{}-1-button-rerun", sheet_pin(11));
+    let (button, icon) = (
+        bounds(cx, rerun.clone()),
+        bounds(cx, format!("{rerun}-icon")),
+    );
+    assert!(
+        icon.left() - button.left() < px(16.),
+        "{icon:?} in {button:?}"
+    );
+    // It sits 12 under the field, not at the pin's foot.
+    let input = bounds(cx, format!("pin-{}-0-input", sheet_pin(11)));
+    assert!(
+        (button.top() - input.bottom() - px(12.)).abs() < px(1.),
+        "{input:?} {button:?}"
+    );
+    // Text: a list 8 under its paragraph, as the frame's `p + ul`.
+    let text = format!("pin-{}-0", sheet_pin(9));
+    let (p, ul) = (
+        bounds(cx, format!("{text}-part-0")),
+        bounds(cx, format!("{text}-part-1")),
+    );
+    assert_eq!(ul.top() - p.bottom(), px(8.));
+    // The flow's boxes fit their figure, the outlined one no wider for its note.
+    let at = "flow-checkout-payments-db pool";
+    let figure = bounds(cx, format!("{at}-figure"));
+    let boxes: Vec<_> = (0..3)
+        .map(|n| bounds(cx, format!("{at}-box-{n}")))
+        .collect();
+    for b in &boxes {
+        assert!(
+            b.left() >= figure.left() && b.right() <= figure.right(),
+            "{b:?} {figure:?}"
+        );
+    }
+    assert!(boxes[1].size.width <= px(96.), "{:?}", boxes[1]);
+}
+
+/// A bare area ends with no dot; a line keeps its own (frame pins-blocks).
+#[gpui::test]
+fn an_area_draws_no_latest_dot(cx: &mut TestAppContext) {
+    let sheet = sheet();
+    let (line, area) = (sheet[5].clone(), sheet[8].clone());
+    assert_eq!(line["blocks"][0]["style"], json!("line"));
+    assert_eq!(area["blocks"][0]["style"], json!("area"));
+    let (_rig, cx) = rig(cx, Some(vec![line, area]), |_| {});
+    wait(cx, "both charts", |cx| {
+        drawn(cx).iter().any(|w| w == "Sheet 8")
+    });
+    crate::chart::drawn::start();
+    drawn(cx);
+    assert_eq!(crate::chart::drawn::take().dots, 1);
+}
+
+/// A list's side note takes at most half its row, cut short, and the item keeps its words.
+#[gpui::test]
+fn a_long_side_note_is_cut_and_leaves_the_item_its_words(cx: &mut TestAppContext) {
+    let (_rig, cx) = sheet_rig(cx);
+    let at = format!("pin-{}-0-item-2", sheet_pin(4));
+    let row = cx
+        .debug_bounds(Box::leak(at.clone().into_boxed_str()))
+        .unwrap();
+    let note = cx
+        .debug_bounds(Box::leak(format!("{at}-note").into_boxed_str()))
+        .unwrap();
+    assert!(
+        note.size.width <= row.size.width / 2. + px(0.5),
+        "{note:?} in {row:?}"
+    );
+    assert!(note.right() <= row.right(), "{note:?} in {row:?}");
+    // Here the note (152 px whole) is longer than half the row: it stops at the half.
+    assert!(drawn(cx).iter().any(|w| w == "Asks to run a search"));
+    assert!(
+        (note.size.width - row.size.width / 2.).abs() < px(0.5),
+        "{note:?}: not cut"
+    );
+}
+
+/// A checklist's note follows the list's rule: at most half the row.
+#[gpui::test]
+fn a_long_checklist_note_is_cut_too(cx: &mut TestAppContext) {
+    let mut pins = sheet();
+    pins[14]["blocks"][0]["items"][1]["note"] =
+        json!("Waiting on Dana to answer the thread from Monday");
+    let (_rig, cx) = rig(cx, Some(pins), |_| {});
+    wait(cx, "the sheet", |cx| {
+        drawn(cx).iter().any(|w| w == "Sheet 14")
+    });
+    let at = format!("pin-{}-0-tick-dana", sheet_pin(14));
+    let row = cx
+        .debug_bounds(Box::leak(at.clone().into_boxed_str()))
+        .unwrap();
+    let note = cx
+        .debug_bounds(Box::leak(format!("{at}-note").into_boxed_str()))
+        .unwrap();
+    assert!(
+        note.size.width <= row.size.width / 2. + px(0.5),
+        "{note:?} in {row:?}"
+    );
+    assert!(note.right() <= row.right(), "{note:?} in {row:?}");
+}
+
+/// Stats wrapped in a narrow pin sit 16 under each other, not their 40 across.
+#[gpui::test]
+fn stats_wrap_16_under_each_other(cx: &mut TestAppContext) {
+    let (_rig, cx) = sheet_rig(cx);
+    let mut at = |n: usize| {
+        let s = format!("pin-{}-0-stat-{n}", sheet_pin(0));
+        cx.debug_bounds(Box::leak(s.into_boxed_str())).unwrap()
+    };
+    let (a, b) = (at(0), at(1));
+    // 101 + 40 + 152 is more than the pin's 288: the second wraps.
+    assert_eq!(a.left(), b.left(), "{a:?} {b:?}");
+    assert_eq!(b.top() - a.bottom(), px(16.));
 }

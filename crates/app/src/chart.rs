@@ -646,8 +646,13 @@ impl Plot {
             if let Ok(path) = stroke.build() {
                 window.paint_path(path, c.line);
             }
-            dot(window, *last, 4.5, c.background);
-            dot(window, *last, 2.5, c.line);
+            // The latest value, but on a bare area (frame pins-blocks).
+            if look.axes || !look.fill {
+                #[cfg(test)]
+                drawn::with(|d| d.dots += 1);
+                dot(window, *last, 4.5, c.background);
+                dot(window, *last, 2.5, c.line);
+            }
         }
         for ((at, words, said), kept) in times.iter().zip(&row.times) {
             if *kept {
@@ -899,6 +904,8 @@ pub(crate) mod drawn {
         pub left_out: Vec<String>,
         /// The line's first and last point, when there is one.
         pub line: Option<(Point<Pixels>, Point<Pixels>)>,
+        /// The latest values' dots drawn.
+        pub dots: usize,
     }
 
     thread_local! {

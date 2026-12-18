@@ -42,6 +42,10 @@ pub(crate) struct Local {
     pub(crate) said: Option<Said>,
     /// The version its agent was found finished at: its controls rest until it changes.
     pub(crate) stopped: Option<u32>,
+    /// Sections you folded or opened, against the open the owner sent.
+    pub(crate) sections: HashMap<usize, bool>,
+    /// A field whose words the owner took: it clears on the next draw.
+    pub(crate) clear: Option<usize>,
 }
 
 /// Words under a block after its press failed.

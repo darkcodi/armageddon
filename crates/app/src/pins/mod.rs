@@ -51,6 +51,14 @@ pub(crate) struct Pins {
     handles: HashMap<String, FocusHandle>,
     /// The pin whose ⋯ menu is open.
     menu: Option<PinId>,
+    /// Each input block's field, by its key, and what listens for its Enter.
+    inputs: HashMap<
+        String,
+        (
+            gpui::Entity<gpui_component::input::InputState>,
+            gpui::Subscription,
+        ),
+    >,
     _timer: gpui::Task<()>,
 }
 
@@ -83,8 +91,22 @@ impl Pins {
             local: HashMap::new(),
             handles: HashMap::new(),
             menu: None,
+            inputs: HashMap::new(),
             _timer: timer,
         }
+    }
+
+    /// The pin `id` as the store has it now.
+    fn pin_now(&self, id: &PinId, cx: &App) -> Option<Pin> {
+        let store = Store::global(cx)?;
+        let client = store.read(cx).client();
+        client
+            .pins
+            .as_ref()?
+            .pins
+            .iter()
+            .find(|p| &p.id == id)
+            .cloned()
     }
 
     fn handle(&mut self, key: String, cx: &App) -> FocusHandle {
@@ -117,6 +139,7 @@ impl Pins {
         };
         let answer = store.update(cx, |s, _| s.call(&params));
         let (pin_id, version) = (pin.id.clone(), pin.version);
+        let input = matches!(params.press, Press::Input { .. });
         cx.spawn(async move |this, cx| {
             let result = answer.await;
             let _ = this.update(cx, |this, cx| {
@@ -128,6 +151,10 @@ impl Pins {
                             store.update(cx, |s, cx| s.pin_answered(pin, cx));
                         }
                         local.changing.remove(&block);
+                        // The owner took the words: the field clears.
+                        if input {
+                            local.clear = Some(block);
+                        }
                     }
                     Err(e) => {
                         let (words, gone) = refused(&e);
@@ -369,15 +396,24 @@ impl Pins {
                 .get(&pin.id)
                 .and_then(|l| l.said(Some(i), pin.version))
                 .map(|w| said(w, cx));
-            // A row of buttons at the end sits at the pin's foot.
-            let foot =
-                last && matches!(block, armageddon_proto::local_api::pins::Block::Buttons(_));
+            use armageddon_proto::local_api::pins::Block;
+            // A row of buttons at the end sits at the pin's foot, unless it follows a field.
+            let foot = last
+                && matches!(block, Block::Buttons(_))
+                && !matches!(previous, Some(Block::Input { .. }));
+            // Sections one after another are ruled apart.
+            let ruled = matches!(
+                (previous, block),
+                (Some(Block::Section { .. }), Block::Section { .. })
+            );
+            let rule = cx.theme().border;
             card = card.child(
                 v_flex()
                     .w_full()
                     .min_w_0()
                     .when(foot, |s| s.mt_auto().pt(px(16.)))
                     .when(!foot && previous.is_some(), |s| s.mt(px(gap)))
+                    .when(ruled, |s| s.border_t_1().border_color(rule).pt(px(8.)))
                     .child(drawn)
                     .children(words),
             );

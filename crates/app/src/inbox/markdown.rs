@@ -92,7 +92,7 @@ pub fn markdown(src: &str) -> Vec<Block> {
 
 /// A paragraph's inline marks: `code`, **bold**, *italic* and _italic_. A mark without its
 /// closing twin is text.
-fn inline(src: &str) -> Vec<Piece> {
+pub(crate) fn inline(src: &str) -> Vec<Piece> {
     let chars: Vec<char> = src.chars().collect();
     let mut pieces: Vec<Piece> = Vec::new();
     let mut look = Look::default();

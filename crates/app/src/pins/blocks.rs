@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 
 use armageddon_proto::local_api::pins::{
     Align, Bar, BarState, Block, ButtonIcon, Buttons, Cell, Chart, ChartStyle, Checklist, Choice,
-    Glyph, List, Marker, Pin, Press, Stat, Table,
+    Fact, Flow, Glyph, List, Marker, Pill, Pin, Press, Stat, Table,
 };
 use gpui::{
     AnyElement, App, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
@@ -32,8 +32,14 @@ pub(super) fn drawn(block: &Block) -> bool {
         | Block::Table(_)
         | Block::Checklist(_)
         | Block::Buttons(_) => true,
-        Block::Chart(c) => c.style == ChartStyle::Line,
-        _ => false,
+        Block::Pills { .. }
+        | Block::Chart(_)
+        | Block::Facts { .. }
+        | Block::Text { .. }
+        | Block::Section { .. }
+        | Block::Input { .. }
+        | Block::Flow(_) => true,
+        Block::Unknown => false,
     }
 }
 
@@ -44,6 +50,7 @@ pub(super) fn gap(previous: Option<&Block>, block: &Block) -> f32 {
         (Some(Block::Choice(_)), Block::Choice(_)) => 20.,
         (Some(Block::Progress { .. }), Block::Chart(_)) => 20.,
         (Some(Block::Stat { .. }), Block::Progress { .. }) => 16.,
+        (Some(Block::Section { .. }), Block::Section { .. }) => 8.,
         _ => 12.,
     }
 }
@@ -58,9 +65,22 @@ pub(super) fn draw(
 ) -> AnyElement {
     let at = format!("pin-{}-{i}", pin.id.as_str());
     match &pin.blocks[i] {
-        Block::Stat { stats } => stat(stats, cx),
+        Block::Stat { stats } => stat(stats, &at, cx),
         Block::Progress { bars } => progress(bars, cx),
+        Block::Chart(c) if c.style == ChartStyle::Bar => bars(c, cx),
         Block::Chart(c) => chart(c, cx),
+        Block::Pills { pills } => self::pills(pills, &at, cx),
+        Block::Facts { facts } => self::facts(facts, window, cx),
+        Block::Text { markdown } => text(markdown, &at, cx),
+        Block::Section { title, open, lines } => {
+            section(view, pin, i, (title, *open, lines), &at, window, cx)
+        }
+        Block::Input {
+            placeholder,
+            button,
+            ..
+        } => input(view, pin, i, (placeholder, button), ready, &at, window, cx),
+        Block::Flow(f) => flow(f, cx),
         Block::List(l) => list(l, &at, cx),
         Block::Choice(c) => choice(view, pin, i, c, ready, &at, cx),
         Block::Table(table) => self::table(view, pin, i, table, &at, window, cx),
@@ -84,7 +104,7 @@ fn selector(s: String) -> impl Fn() -> String {
 
 /// Big figures: one beside its note ("910 ms up from 420 ms"), or several side by side, each
 /// with its label above and its note under.
-fn stat(stats: &[Stat], cx: &App) -> AnyElement {
+fn stat(stats: &[Stat], at: &str, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let (fg, muted) = (theme.foreground, theme.muted_foreground);
     let figure = |s: &Stat| {
@@ -125,9 +145,11 @@ fn stat(stats: &[Stat], cx: &App) -> AnyElement {
     h_flex()
         .items_start()
         .flex_wrap()
-        .gap(px(40.))
-        .children(stats.iter().map(|s| {
+        .gap_x(px(40.))
+        .gap_y(px(16.))
+        .children(stats.iter().enumerate().map(|(n, s)| {
             v_flex()
+                .debug_selector(selector(format!("{at}-stat-{n}")))
                 .children(s.label.as_ref().map(|l| {
                     t(12., 400, muted, visible(l))
                         .line_height(px(16.))
@@ -232,8 +254,19 @@ fn chart(c: &Chart, cx: &App) -> AnyElement {
             .collect(),
         unit: c.unit.clone(),
     };
-    let look = match c.caption {
-        None => Look {
+    let look = match (c.style, &c.caption) {
+        // An area: its fill to a baseline, the caption under it.
+        (ChartStyle::Area, _) => Look {
+            height: 88.,
+            top: 4.,
+            bottom: 84.,
+            axes: false,
+            fill: true,
+            across: 4.,
+            label: 12.,
+            quiet: true,
+        },
+        (_, None) => Look {
             height: 156.,
             top: 12.,
             bottom: 132.,
@@ -243,7 +276,7 @@ fn chart(c: &Chart, cx: &App) -> AnyElement {
             label: 12.,
             quiet: true,
         },
-        Some(_) => Look {
+        (_, Some(_)) => Look {
             height: 78.,
             top: 4.,
             bottom: 72.,
@@ -292,19 +325,33 @@ fn chart(c: &Chart, cx: &App) -> AnyElement {
 
 /// A state's glyph, as DESIGN draws it.
 pub(super) fn glyph(g: Glyph, id: String, cx: &App) -> AnyElement {
+    glyph_sized(g, id, 16, cx)
+}
+
+/// [`glyph`] at `side`; a pill's are 14, and its ok is a bare check (frame pins-blocks).
+fn glyph_sized(g: Glyph, id: String, side: u32, cx: &App) -> AnyElement {
     let states = States::current(cx);
     let muted = cx.theme().muted_foreground;
     let inner = match g {
-        Glyph::Ok => ui::icon("circle-check", 16, states.good.foreground.0).into_any_element(),
-        Glyph::Failed => ui::icon("circle-x", 16, states.failed.foreground.0).into_any_element(),
-        Glyph::Working => ui::spinner_sized(SharedString::from(id), states.working.solid.0, 14.)
-            .into_any_element(),
-        Glyph::Waiting => ui::icon("clock", 16, muted).into_any_element(),
+        Glyph::Ok => ui::icon(
+            if side < 16 { "check" } else { "circle-check" },
+            side,
+            states.good.foreground.0,
+        )
+        .into_any_element(),
+        Glyph::Failed => ui::icon("circle-x", side, states.failed.foreground.0).into_any_element(),
+        Glyph::Working => ui::spinner_sized(
+            SharedString::from(id),
+            states.working.solid.0,
+            side as f32 - 2.,
+        )
+        .into_any_element(),
+        Glyph::Waiting => ui::icon("clock", side, muted).into_any_element(),
         Glyph::NeedsYou => ui::dot(states.needs_you.solid.0).into_any_element(),
         Glyph::Degraded => {
-            ui::icon("circle-dashed", 16, states.degraded.foreground.0).into_any_element()
+            ui::icon("circle-dashed", side, states.degraded.foreground.0).into_any_element()
         }
-        Glyph::Alert => ui::icon("bell-ring", 16, states.failed.foreground.0).into_any_element(),
+        Glyph::Alert => ui::icon("bell-ring", side, states.failed.foreground.0).into_any_element(),
         Glyph::Unknown => div().into_any_element(),
     };
     ui::glyph_box().child(inner).into_any_element()
@@ -400,6 +447,7 @@ fn list(l: &List, at: &str, cx: &App) -> AnyElement {
             };
             let glyphs = l.marker == Marker::Glyph;
             h_flex()
+                .debug_selector(selector(format!("{at}-item-{n}")))
                 .items_start()
                 .gap(px(if glyphs { 10. } else { 4. }))
                 .py(px(if glyphs { 6. } else { 4. }))
@@ -413,11 +461,14 @@ fn list(l: &List, at: &str, cx: &App) -> AnyElement {
                         .min_w_0()
                         .child(spans(&item.text, 13., fg, cx)),
                 )
+                // A note takes at most half the row, so the item's words keep theirs.
                 .children(item.note.as_ref().map(|note| {
                     t(12., 400, muted, visible(note))
+                        .debug_selector(selector(format!("{at}-item-{n}-note")))
                         .pl(px(8.))
-                        .flex_none()
-                        .whitespace_nowrap()
+                        .max_w(relative(0.5))
+                        .min_w_0()
+                        .truncate()
                 }))
         }))
         .into_any_element()
@@ -646,9 +697,16 @@ fn table(
         .pb(px(8.))
         .children(table.columns.iter().enumerate().map(|(c, col)| {
             let id = format!("{at}-col-{c}");
-            let arrow = sort
-                .filter(|(s, _)| *s == c)
-                .map(|(_, d)| ui::icon(if d { "arrow-up" } else { "arrow-down" }, 12, head));
+            let arrow = sort.filter(|(s, _)| *s == c).map(|(_, d)| {
+                // Descending points down, as the frame's "Waiting on ↓".
+                let way = if d { "down" } else { "up" };
+                div()
+                    .debug_selector({
+                        let s = format!("{id}-{way}");
+                        move || s.clone()
+                    })
+                    .child(ui::icon(&format!("arrow-{way}"), 12, head))
+            });
             let label = h_flex()
                 .relative()
                 .min_w_0()
@@ -788,7 +846,7 @@ fn checklist(
                 .items_start()
                 .gap(px(10.))
                 .py(px(4.))
-                .debug_selector(selector(id))
+                .debug_selector(selector(id.clone()))
                 .child(div().mt(px(2.)).child(box_))
                 .child(
                     t(
@@ -800,11 +858,14 @@ fn checklist(
                     .flex_1()
                     .min_w_0(),
                 )
+                // As a list's: at most half the row, so the item's words keep theirs.
                 .children(item.note.as_ref().map(|n| {
                     t(12., 400, subtle, visible(n))
+                        .debug_selector(selector(format!("{id}-note")))
                         .pl(px(8.))
-                        .flex_none()
-                        .whitespace_nowrap()
+                        .max_w(relative(0.5))
+                        .min_w_0()
+                        .truncate()
                 })),
         );
     }
@@ -848,23 +909,646 @@ fn buttons(
             };
             let target = pin.clone();
             let press = button.id.clone();
+            let words = label(&button.label);
+            // An icon goes before the words (frame pins-blocks): the words then follow it as a
+            // child, the library drawing its own label first. Busy shows its spinner instead.
+            let icon = button.icon == Some(ButtonIcon::Refresh) && st != ButtonState::Busy;
+            let faded = if st == ButtonState::Disabled {
+                fg.opacity(ui::DISABLED_OPACITY)
+            } else {
+                fg
+            };
             ui::button(
                 SharedString::from(id.clone()),
-                label(&button.label),
+                if icon { String::new() } else { words.clone() },
                 kind,
                 ButtonHeight::Regular,
                 st,
                 cx,
             )
-            .debug_selector(selector(id))
-            .when(button.icon == Some(ButtonIcon::Refresh), |b| {
-                b.child(ui::icon("refresh-cw", 16, fg))
+            .debug_selector(selector(id.clone()))
+            .when(icon, |b| {
+                b.accessibility_label(SharedString::from(words.clone()))
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .debug_selector(selector(format!("{id}-icon")))
+                                    .child(ui::icon("refresh-cw", 16, faded)),
+                            )
+                            .child(words.clone()),
+                    )
             })
             .when(st == ButtonState::Ready, |b| {
                 b.on_click(cx.listener(move |this, _, _, cx| {
                     this.press(&target, i, Press::Button { id: press.clone() }, cx)
                 }))
             })
+        }))
+        .into_any_element()
+}
+
+/// Bars from 0, grey but the accent's, the caption under them (frame pins-blocks).
+fn bars(c: &Chart, cx: &App) -> AnyElement {
+    let values: Vec<f64> = c
+        .points
+        .iter()
+        .map(|p| p.value.as_f64().filter(|v| v.is_finite()).unwrap_or(0.))
+        .collect();
+    let accent = c.accent.map(usize::from);
+    let theme = cx.theme();
+    let (grey, hot, grid) = (theme.chart_4.opacity(0.55), theme.chart_1, theme.chart_grid);
+    let subtle = States::current(cx).foreground_subtle.0;
+    let (top, bottom) = (4., 84.);
+    let paint = move |bounds: gpui::Bounds<gpui::Pixels>, window: &mut Window| {
+        let o = bounds.origin;
+        let width = f32::from(bounds.size.width);
+        let n = values.len().max(1) as f32;
+        let gap = (width / n / 3.).min(8.);
+        let each = ((width - gap * (n - 1.)) / n).max(1.);
+        let most = values.iter().copied().fold(0., f64::max);
+        window.paint_quad(gpui::fill(
+            gpui::Bounds::new(
+                gpui::point(o.x, o.y + px(bottom)),
+                gpui::size(bounds.size.width, px(1.)),
+            ),
+            grid,
+        ));
+        for (n, v) in values.iter().enumerate() {
+            let part = if most > 0. { (v / most) as f32 } else { 0. };
+            // A bar of no height, or below 0, isn't drawn.
+            let height = (bottom - top) * part.min(1.);
+            if height <= 0. {
+                continue;
+            }
+            let x = o.x + px(n as f32 * (each + gap));
+            let at = gpui::Bounds::new(
+                gpui::point(x, o.y + px(bottom - height)),
+                gpui::size(px(each), px(height)),
+            );
+            let color = if accent == Some(n) { hot } else { grey };
+            #[cfg(test)]
+            super::tests::probe::bar(at, color);
+            window.paint_quad(gpui::fill(at, color).corner_radii(px(3.0_f32.min(height / 2.))));
+        }
+    };
+    v_flex()
+        .w_full()
+        .child(
+            div().w_full().h(px(88.)).child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| paint(bounds, window),
+                )
+                .size_full(),
+            ),
+        )
+        .children(c.caption.as_ref().map(|cap| {
+            h_flex()
+                .justify_between()
+                .gap(px(8.))
+                .mt(px(4.))
+                .child(t(
+                    12.,
+                    400,
+                    subtle,
+                    visible(cap.start.as_deref().unwrap_or("")),
+                ))
+                .child(t(
+                    12.,
+                    400,
+                    subtle,
+                    visible(cap.end.as_deref().unwrap_or("")),
+                ))
+        }))
+        .into_any_element()
+}
+
+/// Sources and states, each in a pill: "✓ Slack", "◌ GitLab rate-limited".
+fn pills(pills: &[Pill], at: &str, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let (fg, muted, fill) = (theme.foreground, theme.muted_foreground, theme.secondary);
+    h_flex()
+        .flex_wrap()
+        .gap(px(8.))
+        .children(pills.iter().enumerate().map(|(n, p)| {
+            h_flex()
+                .flex_none()
+                .h(px(24.))
+                .pl(px(8.))
+                .pr(px(10.))
+                .gap(px(6.))
+                .rounded(px(12.))
+                .bg(fill)
+                .child(glyph_sized(p.glyph, format!("{at}-p{n}"), 14, cx))
+                .child(t(12., 400, fg, visible(&p.label)).whitespace_nowrap())
+                .children(
+                    p.note
+                        .as_ref()
+                        .map(|note| t(12., 400, muted, visible(note)).whitespace_nowrap()),
+                )
+        }))
+        .into_any_element()
+}
+
+/// Labels and values, the labels in a column as wide as the widest, 24 before the values.
+fn facts(facts: &[Fact], window: &mut Window, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let (fg, muted) = (theme.foreground, theme.muted_foreground);
+    let widest = facts
+        .iter()
+        .map(|f| {
+            let words = visible(&f.label);
+            let run = TextRun {
+                len: words.len(),
+                font: gpui::font(SANS),
+                color: muted,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            f32::from(
+                window
+                    .text_system()
+                    .shape_line(SharedString::from(words), px(13.), &[run], None)
+                    .width,
+            )
+        })
+        .fold(0., f32::max);
+    v_flex()
+        .gap(px(6.))
+        .children(facts.iter().map(|f| {
+            h_flex()
+                .items_start()
+                .child(
+                    t(13., 400, muted, visible(&f.label))
+                        .w(px(widest.ceil() + 24.))
+                        .flex_none(),
+                )
+                .child(
+                    t(13., 400, fg, visible(&f.value))
+                        .flex_1()
+                        .min_w_0()
+                        .when(f.mono, |s| s.mono()),
+                )
+        }))
+        .into_any_element()
+}
+
+/// A text block's parts: paragraphs and lists, as [`text`] draws them.
+#[derive(Debug, PartialEq)]
+pub(super) enum Part {
+    Paragraph(String),
+    Bullets(Vec<String>),
+    Numbered(Vec<String>),
+}
+
+/// `markdown` in its parts. A blank line ends a paragraph or a list; a line "- ", "* " or "1. "
+/// is a list's item; any other line break joins with a space. Inline marks are read later.
+pub(super) fn parts(markdown: &str) -> Vec<Part> {
+    let mut parts: Vec<Part> = Vec::new();
+    let mut open = false;
+    for line in markdown.split('\n') {
+        let line = line.trim();
+        if line.is_empty() {
+            open = false;
+            continue;
+        }
+        let bullet = line.strip_prefix("- ").or_else(|| line.strip_prefix("* "));
+        let number = line
+            .split_once(". ")
+            .filter(|(n, _)| !n.is_empty() && n.len() <= 3 && n.chars().all(|c| c.is_ascii_digit()))
+            .map(|(_, rest)| rest);
+        match (bullet, number, parts.last_mut()) {
+            (Some(item), _, Some(Part::Bullets(items))) if open => items.push(item.to_owned()),
+            (Some(item), _, _) => parts.push(Part::Bullets(vec![item.to_owned()])),
+            (None, Some(item), Some(Part::Numbered(items))) if open => items.push(item.to_owned()),
+            (None, Some(item), _) => parts.push(Part::Numbered(vec![item.to_owned()])),
+            (None, None, Some(Part::Paragraph(p))) if open => {
+                p.push(' ');
+                p.push_str(line);
+            }
+            // A list item's next line is more of it.
+            (None, None, Some(Part::Bullets(items) | Part::Numbered(items))) if open => {
+                if let Some(last) = items.last_mut() {
+                    last.push(' ');
+                    last.push_str(line);
+                }
+            }
+            (None, None, _) => parts.push(Part::Paragraph(line.to_owned())),
+        }
+        open = true;
+    }
+    parts
+}
+
+/// One paragraph's words, its **bold**, *italic* and `code` read: nothing else is.
+fn rich(src: &str, color: Hsla, cx: &App) -> AnyElement {
+    let mut words = String::new();
+    let mut runs = Vec::new();
+    let pieces = crate::inbox::markdown::inline(src);
+    for piece in &pieces {
+        let shown = visible(&piece.text);
+        if shown.is_empty() {
+            continue;
+        }
+        let mut font = if piece.look.code {
+            ui::mono_font()
+        } else {
+            gpui::font(SANS)
+        };
+        font.weight = if piece.look.bold {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        };
+        if piece.look.italic {
+            font.style = gpui::FontStyle::Italic;
+        }
+        font.fallbacks = Some(crate::assets::fallbacks());
+        words.push_str(&shown);
+        runs.push(TextRun {
+            len: shown.len(),
+            font,
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+    }
+    #[cfg(test)]
+    {
+        super::tests::probe::put(&words);
+        super::tests::probe::runs(&pieces);
+    }
+    let _ = cx;
+    div()
+        .min_w_0()
+        .text_size(px(13.))
+        .line_height(px(20.))
+        .child(StyledText::new(SharedString::from(words)).with_runs(runs))
+        .into_any_element()
+}
+
+/// Markdown's subset: paragraphs, bullet and numbered lists, bold, italic and code.
+fn text(markdown: &str, at: &str, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let (fg, muted) = (theme.foreground, theme.muted_foreground);
+    // The frame's list: its words 16 in, after a 4 px dot (or the item's number), muted.
+    let item = |marker: AnyElement, words: &str| {
+        h_flex()
+            .items_start()
+            .child(h_flex().flex_none().min_w(px(16.)).pr(px(4.)).child(marker))
+            .child(div().flex_1().min_w_0().child(rich(words, fg, cx)))
+    };
+    let dot = || {
+        div()
+            .ml(px(4.))
+            .mt(px(8.))
+            .size(px(4.))
+            .rounded_full()
+            .bg(muted)
+            .into_any_element()
+    };
+    let number = |n: usize| {
+        t(13., 400, muted, format!("{n}."))
+            .line_height(px(20.))
+            .tabular()
+            .into_any_element()
+    };
+    v_flex()
+        .gap(px(8.))
+        .children(parts(markdown).into_iter().enumerate().map(|(n, part)| {
+            let part = match part {
+                Part::Paragraph(p) => rich(&p, fg, cx),
+                Part::Bullets(items) => v_flex()
+                    .children(items.iter().map(|w| item(dot(), w)))
+                    .into_any_element(),
+                Part::Numbered(items) => v_flex()
+                    .children(
+                        items
+                            .iter()
+                            .enumerate()
+                            .map(|(n, w)| item(number(n + 1), w)),
+                    )
+                    .into_any_element(),
+            };
+            div()
+                .debug_selector(selector(format!("{at}-part-{n}")))
+                .child(part)
+        }))
+        .into_any_element()
+}
+
+/// A titled group of lines, open or folded here: "› Ruled out 2".
+#[allow(clippy::too_many_arguments)]
+fn section(
+    view: &mut Pins,
+    pin: &Pin,
+    i: usize,
+    (title, open, lines): (&str, bool, &[String]),
+    at: &str,
+    window: &mut Window,
+    cx: &mut Context<Pins>,
+) -> AnyElement {
+    let theme = cx.theme();
+    let states = States::current(cx);
+    let (fg, muted, subtle) = (
+        theme.foreground,
+        theme.muted_foreground,
+        states.foreground_subtle.0,
+    );
+    let surface = states.surface.0;
+    let open = view
+        .local
+        .get(&pin.id)
+        .and_then(|l| l.sections.get(&i).copied())
+        .unwrap_or(open);
+    let id = format!("{at}-section");
+    let focus = view.handle(id.clone(), cx);
+    let toggle = {
+        let pin_id = pin.id.clone();
+        move |view: &mut Pins| {
+            let local = view.local.entry(pin_id.clone()).or_default();
+            local.sections.insert(i, !open);
+        }
+    };
+    let head = h_flex()
+        .id(SharedString::from(id.clone()))
+        .debug_selector(selector(id))
+        .relative()
+        .h(px(28.))
+        .gap(px(6.))
+        .rounded(px(4.))
+        .cursor_pointer()
+        .track_focus(&focus)
+        .when(ui::ring_shown(&focus, window), |s| {
+            s.child(ui::focus_ring_over(4., surface, cx))
+        })
+        .on_key_down(cx.listener({
+            let toggle = toggle.clone();
+            move |this, e: &gpui::KeyDownEvent, _, cx| {
+                if e.keystroke.modifiers.modified() || e.is_held {
+                    return;
+                }
+                if matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                    toggle(this);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+        }))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            toggle(this);
+            cx.notify();
+        }))
+        .child(ui::icon(
+            if open {
+                "chevron-down"
+            } else {
+                "chevron-right"
+            },
+            14,
+            muted,
+        ))
+        .child(
+            t(13., 600, fg, visible(title))
+                .flex_1()
+                .min_w_0()
+                .truncate(),
+        )
+        .child(t(12., 400, subtle, lines.len().to_string()).tabular());
+    v_flex()
+        .child(head)
+        .when(open, |s| {
+            s.child(
+                v_flex()
+                    .py(px(4.))
+                    .pl(px(20.))
+                    .gap(px(4.))
+                    .children(lines.iter().map(|l| t(13., 400, muted, visible(l)))),
+            )
+        })
+        .into_any_element()
+}
+
+/// A field and its button. The words, as typed, go to the owner on the button or Enter.
+#[allow(clippy::too_many_arguments)]
+fn input(
+    view: &mut Pins,
+    pin: &Pin,
+    i: usize,
+    (placeholder, button): (&str, &str),
+    ready: bool,
+    at: &str,
+    window: &mut Window,
+    cx: &mut Context<Pins>,
+) -> AnyElement {
+    use gpui_component::input::{InputEvent, InputState};
+    let key = format!("{at}-input");
+    let placeholder = visible(placeholder);
+    let state = match view.inputs.get(&key) {
+        Some((state, _)) => state.clone(),
+        None => {
+            // It takes what the wire can carry, one line, and no more: an edit past that is refused
+            // whole, so nothing longer is ever sent.
+            let state = gpui::AppContext::new(cx, |cx| {
+                InputState::new(window, cx)
+                    .placeholder(placeholder.clone())
+                    .validate(|s, _| fits(s))
+            });
+            let pin_id = pin.id.clone();
+            let listen = cx.subscribe(&state, move |this, state, e: &InputEvent, cx| {
+                if let InputEvent::PressEnter { .. } = e
+                    && let Some(pin) = this.pin_now(&pin_id, cx)
+                {
+                    let text = state.read(cx).value().to_string();
+                    send(this, &pin, i, text, cx);
+                }
+            });
+            view.inputs.insert(key.clone(), (state.clone(), listen));
+            state
+        }
+    };
+    if let Some(local) = view.local.get_mut(&pin.id)
+        && local.clear == Some(i)
+    {
+        local.clear = None;
+        state.update(cx, |s, cx| s.set_value("", window, cx));
+    }
+    let pressing = view.local.get(&pin.id).and_then(|l| l.pressing) == Some(i);
+    let st = if pressing {
+        ButtonState::Busy
+    } else {
+        state_of(ready)
+    };
+    let id = format!("{at}-send");
+    let target = pin.clone();
+    let words = state.clone();
+    h_flex()
+        .gap(px(8.))
+        .debug_selector(selector(key))
+        .child(div().flex_1().min_w_0().child(ui::text_field(
+            &state,
+            false,
+            ui::FieldLook {
+                focused: false,
+                problem: false,
+                disabled: !ready,
+            },
+            None,
+            None,
+            window,
+            cx,
+        )))
+        .child(
+            ui::button(
+                SharedString::from(id.clone()),
+                label(button),
+                ButtonKind::Secondary,
+                ButtonHeight::Regular,
+                st,
+                cx,
+            )
+            .debug_selector(selector(id))
+            .when(st == ButtonState::Ready, |b| {
+                b.on_click(cx.listener(move |this, _, _, cx| {
+                    let text = words.read(cx).value().to_string();
+                    send(this, &target, i, text, cx)
+                }))
+            }),
+        )
+        .into_any_element()
+}
+
+/// Whether a field's words fit the wire's `Press::Input`: one line, at most its characters.
+pub(super) fn fits(s: &str) -> bool {
+    use armageddon_proto::local_api::pins::MAX_INPUT_CHARS;
+    !s.contains(['\n', '\r']) && s.chars().count() <= MAX_INPUT_CHARS
+}
+
+/// Sends a field's words, when there are some and they fit.
+fn send(view: &mut Pins, pin: &Pin, i: usize, text: String, cx: &mut Context<Pins>) {
+    use armageddon_proto::local_api::pins::MAX_INPUT_CHARS;
+    if text.trim().is_empty() {
+        return;
+    }
+    if !fits(&text) {
+        view.local.entry(pin.id.clone()).or_default().said = Some(super::data::Said {
+            block: Some(i),
+            words: format!("At most {MAX_INPUT_CHARS} characters"),
+            at: None,
+        });
+        cx.notify();
+        return;
+    }
+    view.press(pin, i, Press::Input { text }, cx);
+}
+
+fn state_of(ready: bool) -> ButtonState {
+    state(ready)
+}
+
+/// Boxes in a row, arrows between them, one outlined with its note under it, and the caption
+/// under the figure.
+fn flow(f: &Flow, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let states = States::current(cx);
+    let (fg, muted, line, hot) = (
+        theme.foreground,
+        theme.muted_foreground,
+        states.border_strong.0,
+        theme.chart_1,
+    );
+    let (surface, panel) = (states.surface.0, states.code_background.0);
+    let highlight = f.highlight.map(usize::from);
+    let arrow = move || {
+        canvas(
+            |_, _, _| {},
+            move |b, _, window, _| {
+                let y = b.origin.y + px(18.);
+                let (a, z) = (b.origin.x + px(2.), b.origin.x + b.size.width - px(2.));
+                let mut path = gpui::PathBuilder::stroke(px(1.25));
+                path.move_to(gpui::point(a, y));
+                path.line_to(gpui::point(z, y));
+                path.move_to(gpui::point(z - px(4.), y - px(4.)));
+                path.line_to(gpui::point(z, y));
+                path.line_to(gpui::point(z - px(4.), y + px(4.)));
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, muted);
+                }
+            },
+        )
+        .flex_basis(px(32.))
+        .flex_shrink(1.)
+        .min_w(px(12.))
+        .h(px(36.))
+    };
+    // 96 px boxes and 32 px arrows where they fit; in a narrow pin, both give way.
+    let mut row = h_flex().items_start().justify_center().w_full().px(px(8.));
+    let at = format!("flow-{}", f.boxes.join("-"));
+    for (n, words) in f.boxes.iter().enumerate() {
+        if n > 0 {
+            row = row.child(arrow());
+        }
+        let lit = highlight == Some(n);
+        row = row.child(
+            // A box keeps its words whole: in a narrow pin the arrows give way first.
+            v_flex()
+                .relative()
+                .flex_basis(px(96.))
+                .flex_shrink(1.)
+                .items_center()
+                .child(
+                    h_flex()
+                        .debug_selector(selector(format!("{at}-box-{n}")))
+                        .w_full()
+                        .h(px(36.))
+                        .px(px(4.))
+                        .justify_center()
+                        .rounded(px(8.))
+                        .bg(surface)
+                        .map(|s| {
+                            if lit {
+                                s.border_2().border_color(hot)
+                            } else {
+                                s.border_1().border_color(line)
+                            }
+                        })
+                        .child(t(12., 500, fg, visible(words)).whitespace_nowrap()),
+                )
+                // The note sits under its box, centred, and sizes nothing.
+                .when(lit, |s| {
+                    s.children(f.note.as_ref().map(|note| {
+                        h_flex()
+                            .absolute()
+                            .top(px(44.))
+                            .left(px(-200.))
+                            .right(px(-200.))
+                            .justify_center()
+                            .child(t(12., 400, muted, visible(note)).whitespace_nowrap())
+                    }))
+                }),
+        );
+    }
+    v_flex()
+        .w_full()
+        .child(
+            div()
+                .debug_selector(selector(format!("{at}-figure")))
+                .w_full()
+                .h(px(112.))
+                .pt(px(40.))
+                .rounded(px(8.))
+                .bg(panel)
+                .overflow_hidden()
+                .child(row),
+        )
+        .children(f.caption.as_ref().map(|c| {
+            t(12., 400, muted, visible(c))
+                .mt(px(8.))
+                .line_height(px(16.))
         }))
         .into_any_element()
 }

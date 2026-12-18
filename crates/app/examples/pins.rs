@@ -32,29 +32,61 @@ fn main() {
                 &std::fs::read(fixtures.join("objects/pin-blocks.json")).unwrap(),
             )
             .unwrap();
-            Some(Value::Array(
-                blocks
-                    .into_iter()
-                    .enumerate()
-                    .map(|(n, block)| {
-                        let kind = block["block"].as_str().unwrap().to_owned();
-                        let wide = matches!(kind.as_str(), "table" | "chart") && n < 9;
-                        json!({
-                            "id": format!("pin_01JFQ00000000000000BLOCK{n:02}"),
-                            "kind": "agent",
-                            "title": kind,
-                            "by": {"by": "agent", "role": "investigator",
-                                   "session": "ses_01JFN0000000000INVESTIGAT1"},
-                            "wide": wide,
-                            "version": 1,
-                            "updated_at": "2026-12-15T11:23:00Z",
-                            "waits_on_you": matches!(kind.as_str(), "choice") && block["chosen"].is_null()
-                                || kind == "buttons" && block["awaits"] == true && block["pressed"].is_null(),
-                            "blocks": [block],
-                        })
+            // As frame pins-blocks groups them: its label, its blocks, whether wide.
+            let sheet: [(&str, &[usize], bool); 15] = [
+                ("Stat", &[0], false),
+                ("Progress", &[1], false),
+                ("Status pills", &[2], false),
+                ("Table", &[3], true),
+                ("List", &[4], false),
+                ("Chart · line", &[5], true),
+                ("Facts", &[6], false),
+                ("Chart · bar", &[7], false),
+                ("Chart · area", &[8], false),
+                ("Text", &[9], false),
+                ("Section", &[10, 11], false),
+                ("Button and text field", &[12, 13], false),
+                ("Choice", &[14], false),
+                ("Choice · after", &[15], false),
+                ("Checklist", &[16], false),
+            ];
+            let mut pins: Vec<Value> = sheet
+                .iter()
+                .enumerate()
+                .map(|(n, (title, at, wide))| {
+                    let blocks: Vec<Value> = at.iter().map(|i| blocks[*i].clone()).collect();
+                    let waits = blocks.iter().any(|b| {
+                        b["block"] == "choice" && b["chosen"].is_null()
+                            || b["block"] == "buttons"
+                                && b["awaits"] == true
+                                && b["pressed"].is_null()
+                    });
+                    json!({
+                        "id": format!("pin_01JFQ00000000000000BLOCK{n:02}"),
+                        "kind": "agent",
+                        "title": title,
+                        "by": {"by": "agent", "role": "investigator",
+                               "session": "ses_01JFN0000000000INVESTIGAT1"},
+                        "wide": wide,
+                        "version": 1,
+                        "updated_at": "2026-12-15T11:23:00Z",
+                        "waits_on_you": waits,
+                        "blocks": blocks,
                     })
-                    .collect(),
-            ))
+                })
+                .collect();
+            pins.push(json!({
+                "id": "pin_01JFQ00000000000000BLOCK15",
+                "kind": "agent",
+                "title": "Image with a caption",
+                "by": {"by": "agent", "role": "investigator",
+                       "session": "ses_01JFN0000000000INVESTIGAT1"},
+                "version": 1,
+                "updated_at": "2026-12-15T11:23:00Z",
+                "waits_on_you": false,
+                "blocks": [blocks[17].clone()],
+            }));
+            Some(Value::Array(pins))
         }
         _ => {
             let golden: Value =

@@ -532,6 +532,9 @@ impl job::IncidentStore for Writer {
                 for entry in closed.entries {
                     changes.entry(&c.session, entry)
                 }
+                if !closed.pins.is_empty() {
+                    changes.pins(closed.pins);
+                }
             }
             Ok(())
         })

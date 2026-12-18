@@ -115,7 +115,8 @@ fn projected(
     let draft = chart
         .zip(dest)
         .map(|(chart, dest)| card(r, dest, chart, samples()));
-    Some(IncidentPublication { report, draft })
+    let pin = crate::store::proposals::incident::expected_pin(r, &report);
+    Some(IncidentPublication { report, draft, pin })
 }
 
 fn card(
@@ -599,6 +600,7 @@ fn no_callback_after_source_loss_resolution_or_a_bad_charge() {
     }
 }
 mod guards;
+mod oncall;
 mod unavailable;
 
 #[test]

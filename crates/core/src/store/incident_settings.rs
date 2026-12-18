@@ -8,6 +8,7 @@ use armageddon_proto::local_api::agents::incident::{
     MAX_CHANNELS,
 };
 use armageddon_proto::local_api::bounds::{MAX_INBOX_BYTES, json_len};
+use armageddon_proto::local_api::pins::PinsChange;
 use armageddon_proto::local_api::{ApiError, ApiErrorCode};
 use armageddon_proto::{Bounded, BridgeId, BridgeState, Hello};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -298,6 +299,16 @@ impl Store {
         request: &ApplyIncidentSettings,
         now: jiff::Timestamp,
     ) -> Result<IncidentSettings, CallError> {
+        Ok(self.apply_incident_settings_with_changes(request, now)?.0)
+    }
+
+    /// [`Self::apply_incident_settings`], also returning any On-call pin rested because its
+    /// saved search was removed or replaced.
+    pub fn apply_incident_settings_with_changes(
+        &mut self,
+        request: &ApplyIncidentSettings,
+        now: jiff::Timestamp,
+    ) -> Result<(IncidentSettings, Vec<PinsChange>), CallError> {
         request.check().map_err(invalid_all)?;
         let tx = self
             .conn
@@ -321,13 +332,16 @@ impl Store {
             return Err(unavailable());
         }
         current.view.check_change(request).map_err(invalid_all)?;
-        if let Some(id) = previous
-            && tx
+        let mut pins = Vec::new();
+        if let Some(id) = previous {
+            if tx
                 .prepare_cached(REMOVE)?
                 .execute(params![bridge.as_str(), id.as_str()])?
                 != 1
-        {
-            return Err(conflict());
+            {
+                return Err(conflict());
+            }
+            super::pins::rest_oncall_key(&tx, id, None, now, &mut pins)?;
         }
         if let IncidentChange::Set { config, .. } = &request.change {
             let channel = if let Some(c) = &config.channel {
@@ -353,7 +367,7 @@ impl Store {
         let after = snapshot(&tx, bridge, revision(&tx, bridge)?, MAX_INBOX_BYTES)?.view;
         request.check_result(&after).map_err(|_| unavailable())?;
         tx.commit()?;
-        Ok(after)
+        Ok((after, pins))
     }
 }
 

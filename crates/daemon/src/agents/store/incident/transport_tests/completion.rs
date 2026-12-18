@@ -700,3 +700,197 @@ async fn retire_by_settings(remove: bool) {
     drop((writer, executor));
     f.close().await;
 }
+
+fn live_executor(f: &Fixture) -> (Arc<crate::executor::Executor>, Writer) {
+    let changes = f.links.changes().clone();
+    let executor = crate::executor::Executor::start(
+        f.api.store.clone(),
+        f.links.clone(),
+        f.supervisor.clone(),
+        f.clock.clone(),
+        changes.clone(),
+        Default::default(),
+    );
+    let writer = Writer {
+        store: f.api.store.clone(),
+        changes,
+        timer: f.clock.clone(),
+        access: Access::Scripted(f.links.clone()),
+        carry: Some(executor.clone()),
+        tamper: None,
+    };
+    (executor, writer)
+}
+
+#[tokio::test]
+async fn settled_search_sets_oncall_pin_refuses_press_and_removal_pushes_removed() {
+    use armageddon_core::clock::Clock as _;
+    use armageddon_proto::local_api::agents::incident::{
+        ApplyIncidentSettings, GetIncidentSettings, IncidentChange,
+    };
+    use armageddon_proto::local_api::pins::{
+        Block, BlockId, ChartStyle, Glyph, Marker, PinBy, PinKind, PinsChange, Press, PressPin,
+    };
+    let (f, finish) = captured(true, SERIES).await;
+    let id = finish.claim.candidate.session.clone();
+    let (executor, writer) = live_executor(&f);
+    let changes = f.links.changes().clone();
+    changes.take_pins();
+    writer.finish(finish).await.unwrap();
+    let queued = changes.take_pins();
+    assert_eq!(queued.changes.len(), 1);
+    let PinsChange::Changed { pin } = &queued.changes[0] else {
+        panic!("expected Changed: {:?}", queued.changes);
+    };
+    assert_eq!(pin.kind, PinKind::Agent);
+    assert_eq!(
+        pin.by,
+        PinBy::Agent {
+            role: armageddon_proto::local_api::proposals::AgentRole::Investigator,
+            session: id,
+        }
+    );
+    assert_eq!(pin.bridge, None);
+    assert_eq!(pin.title, "On-call: Latency");
+    assert!(pin.wide);
+    assert_eq!(pin.until, None);
+    assert!(!pin.waits_on_you);
+    assert_eq!(pin.blocks.len(), 3);
+    assert!(matches!(
+        &pin.blocks[0],
+        Block::Stat { stats } if stats[0].value == "860"
+            && stats[0].unit.as_deref() == Some("ms")
+            && stats[0].note.as_deref() == Some("from 802 ms at 11:20 UTC")
+    ));
+    assert!(matches!(
+        &pin.blocks[1],
+        Block::Chart(c) if c.style == ChartStyle::Line
+            && c.points.len() == 3
+            && c.threshold == Some(serde_json::from_value(json!(800)).unwrap())
+            && c.marks.is_empty()
+    ));
+    match &pin.blocks[2] {
+        Block::List(l) => {
+            assert_eq!(l.marker, Marker::Glyph);
+            assert_eq!(l.items[0].glyph, Some(Glyph::Alert));
+            assert_eq!(l.items[0].text, "Alert observed at 11:21 UTC");
+            assert_eq!(l.items[0].note.as_deref(), Some("Scan coverage is stale"));
+        }
+        other => panic!("expected list: {other:?}"),
+    }
+    let listed = f
+        .api
+        .store
+        .call(|s| Ok(s.pins().unwrap().pins))
+        .await
+        .unwrap();
+    assert_eq!(listed, vec![(**pin).clone()]);
+
+    // Any press on the On-call pin is refused and leaves pin_presses empty.
+    let press = PressPin {
+        pin: pin.id.clone(),
+        version: pin.version,
+        block: BlockId::try_from("chart").unwrap(),
+        press: Press::Button {
+            id: BlockId::try_from("x").unwrap(),
+        },
+    };
+    assert!(executor.press_pin(press).await.is_err());
+    assert_eq!(f.count("SELECT count(*) FROM pin_presses"), 0);
+
+    // Removing the saved search through api::agents::incident::commit pushes Removed.
+    let bridge = f.key.bridge.clone();
+    let reads = changes.clone();
+    let ex = executor.clone();
+    let now = f.clock.now();
+    f.api
+        .store
+        .call(move |s| {
+            let get = GetIncidentSettings { bridge };
+            let view = s.incident_settings(&get).unwrap();
+            let p = ApplyIncidentSettings {
+                bridge: get.bridge,
+                revision: view.revision,
+                change: IncidentChange::Remove {
+                    id: view.saved.unwrap().id,
+                },
+            };
+            crate::api::agents::incident::commit(s, &p, now, &reads, &ex).unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        changes.take_pins().changes,
+        vec![PinsChange::Removed { id: pin.id.clone() }]
+    );
+    let listed = f
+        .api
+        .store
+        .call(|s| Ok(s.pins().unwrap().pins))
+        .await
+        .unwrap();
+    assert!(listed.is_empty());
+    executor.shutdown().await;
+    drop((writer, executor));
+    f.close().await;
+}
+
+#[tokio::test]
+async fn resolved_alert_and_forgotten_bridge_push_oncall_pin_removed() {
+    use armageddon_proto::local_api::pins::PinsChange;
+    for how in ["resolved", "forget_bridge"] {
+        let (f, finish) = captured(false, &[(20, 42), (21, 90)]).await;
+        let (executor, writer) = live_executor(&f);
+        let changes = f.links.changes().clone();
+        changes.take_pins();
+        writer.finish(finish).await.unwrap();
+        let queued = changes.take_pins();
+        assert_eq!(queued.changes.len(), 1, "{how}");
+        let PinsChange::Changed { pin } = &queued.changes[0] else {
+            panic!("{how}: {:?}", queued.changes);
+        };
+        let bridge = f.key.bridge.clone();
+        let ex = executor.clone();
+        f.api
+            .store
+            .call(move |s| {
+                if how == "resolved" {
+                    let resolved = serde_json::from_value(json!({
+                        "id": "splunk:resolved:1",
+                        "kind": "alert.resolved",
+                        "scope": "saved:latency",
+                        "subject": "splunk:search:ops/p95",
+                        "occurred_at": t(32),
+                        "fields": {"severity": "high"},
+                    }))
+                    .unwrap();
+                    let receipt =
+                        s.ingest_events_with_changes(&bridge, &[resolved], t(32).as_jiff())?;
+                    assert!(receipt.response.rejected.is_empty());
+                    ex.carry(receipt.executed);
+                } else {
+                    let out = s.forget_bridge(&bridge, t(32).as_jiff())?;
+                    ex.carry(out);
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            changes.take_pins().changes,
+            vec![PinsChange::Removed { id: pin.id.clone() }],
+            "{how}"
+        );
+        let listed = f
+            .api
+            .store
+            .call(|s| Ok(s.pins().unwrap().pins))
+            .await
+            .unwrap();
+        assert!(listed.is_empty(), "{how}");
+        executor.shutdown().await;
+        drop((writer, executor));
+        f.close().await;
+    }
+}

@@ -129,7 +129,10 @@ pub(crate) fn commit(
     changes: &Changes,
     executor: &Executor,
 ) -> Result<IncidentSettings, CallError> {
-    let after = s.apply_incident_settings(p, now)?;
+    let (after, pins) = s.apply_incident_settings_with_changes(p, now)?;
+    if !pins.is_empty() {
+        changes.pins(pins);
+    }
     changes.recheck_reads();
     executor.rearm();
     Ok(after)

@@ -10,6 +10,7 @@ use armageddon_proto::local_api::agents::{
     asks::{Answer, AskRow, AskState, PermissionChoice},
     transcript::{Entry, EntryWhat},
 };
+use armageddon_proto::local_api::pins::PinsChange;
 use sha2::{Digest, Sha256};
 
 pub struct IncidentPending {
@@ -32,6 +33,7 @@ pub struct IncidentClosed {
     pub saved: Option<Saved>,
     pub entries: Vec<Entry>,
     pub(super) activity: Vec<armageddon_proto::local_api::ActivityId>,
+    pub pins: Vec<PinsChange>,
 }
 
 const PENDING: &str = "SELECT session_id,binding,run FROM incident_sessions
@@ -221,6 +223,7 @@ impl Store {
                 saved: None,
                 entries: Vec::new(),
                 activity: Vec::new(),
+                pins: Vec::new(),
             });
         }
         let old = sessions::read(&tx, &c.session)?.ok_or_else(corrupt)?.record;
@@ -265,7 +268,18 @@ impl Store {
         } else {
             (r, end.outcome())
         };
-        let closed = complete(&tx, c, run.is_some(), r, outcome, digest)?;
+        let mut closed = complete(&tx, c, run.is_some(), r, outcome, digest)?;
+        if matches!(end, IncidentEnd::Denied | IncidentEnd::Expired)
+            && let Some(mapping) = &c.mapping_id
+        {
+            crate::store::pins::rest_oncall_key(
+                &tx,
+                mapping,
+                Some(ns(c.alert.at)?),
+                now.as_jiff(),
+                &mut closed.pins,
+            )?;
+        }
         tx.commit()?;
         Ok(closed)
     }
@@ -332,6 +346,7 @@ pub(super) fn complete(
         saved: Some(saved),
         entries,
         activity,
+        pins: Vec::new(),
     })
 }
 

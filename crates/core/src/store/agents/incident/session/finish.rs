@@ -8,6 +8,7 @@ use armageddon_proto::{
     local_api::{
         ProposalId,
         agents::{incident::IncidentChannel, transcript::Entry},
+        pins::SetPin,
         proposals::{Chart, Context, Packet, Point},
     },
     payloads::MessageSend,
@@ -89,6 +90,7 @@ pub struct IncidentCard {
 pub struct IncidentPublication {
     pub report: IncidentReport,
     pub draft: Option<IncidentCard>,
+    pub pin: Option<SetPin>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

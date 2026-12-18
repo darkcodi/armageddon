@@ -4,7 +4,7 @@
 use super::super::settlement_snapshot;
 use super::{Guard, job, transport::Binding};
 use armageddon_agents::playbook::incident::{
-    Change, CheckedSearch, Destination, DraftError, IncidentDraft, Report, Sample,
+    Change, CheckedSearch, Destination, DraftError, IncidentDraft, Report, Sample, oncall_pin,
 };
 use armageddon_core::store::{
     IncidentBasis, IncidentCard, IncidentDestination, IncidentPublication, IncidentReceipt,
@@ -125,9 +125,15 @@ fn publication(
         Some(Err(DraftError::Changed)) => return None,
         _ => None,
     };
+    let pin = g
+        .evidence
+        .mapping
+        .as_ref()
+        .and_then(|m| oncall_pin(&result.report, &m.id, &g.claim.workstream));
     Some(IncidentPublication {
         report: report(result.report),
         draft,
+        pin,
     })
 }
 

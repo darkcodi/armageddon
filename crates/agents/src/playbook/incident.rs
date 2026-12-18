@@ -3,11 +3,13 @@
 //! A local draft requires a configured route. Nothing authorizes a read or send.
 
 mod draft;
+mod pin;
 pub mod search;
 pub use draft::{
     Channel, ConfiguredRoute, Destination, DraftBasis, DraftError, IncidentDraft, SavedSearch,
     SavedSeries, Unit, draft,
 };
+pub use pin::{oncall_key, oncall_pin};
 
 use std::{borrow::Cow, collections::HashSet};
 

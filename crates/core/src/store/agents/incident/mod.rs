@@ -92,6 +92,7 @@ pub(in crate::store) fn ingested(
     e: &Event,
     now: jiff::Timestamp,
     new: bool,
+    out: &mut Executed,
 ) -> Result<(), StoreError> {
     if e.subject.ref_type() != "search" {
         return Ok(());
@@ -129,6 +130,12 @@ pub(in crate::store) fn ingested(
         end,
         e.id.as_str()
     ])?;
+    if valid
+        && e.kind.as_str() == "alert.resolved"
+        && let Some(scope) = &e.scope
+    {
+        crate::store::pins::rest_oncall_resolved(conn, bridge, &e.subject, scope, at, now, out)?;
+    }
     if !new || !valid || !serious(e) || e.edited_at.is_some() {
         return Ok(());
     }

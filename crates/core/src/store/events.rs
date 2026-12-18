@@ -145,6 +145,7 @@ impl Store {
                         event,
                         clock,
                         self.incident_intake_enabled && matches!(outcome, Outcome::Accepted),
+                        &mut out,
                     )?;
                 }
                 super::fixes::intake::ingested(

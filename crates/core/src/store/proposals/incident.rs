@@ -21,6 +21,10 @@ use armageddon_proto::{
         autonomy::Level,
         coverage::{ScopeCoverage, ScopeHealth},
         dev::{DevContext, DevPropose, Target},
+        pins::{
+            Block, Chart as PinChart, ChartStyle, Glyph, List, ListItem, Marker, Point as PinPoint,
+            SetPin, Stat,
+        },
         proposals::{AgentRole, Author, Context, Provenance},
     },
 };
@@ -258,6 +262,142 @@ fn failed(e: CallError) -> AgentsError {
     }
 }
 
+/// Independently rebuilds the On-call pin from the frozen receipt and verified report,
+/// matching `agents::playbook::incident::oncall_pin` so core rejects any guessed or tampered
+/// pin projection.
+pub(crate) fn expected_pin(r: &IncidentReceipt, p: &IncidentReport) -> Option<SetPin> {
+    p.chart.as_ref()?;
+    let g = &r.grant;
+    let m = g.evidence.mapping.as_ref()?;
+    let suffix = match p.unit.as_str() {
+        "ms" => " ms",
+        "%" => "%",
+        _ => return None,
+    };
+    if p.metric.len() > 48
+        || !p.metric.starts_with(|c: char| c.is_ascii_alphabetic())
+        || p.metric.trim() != p.metric
+        || !p
+            .metric
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-' | b'_'))
+    {
+        return None;
+    }
+    let first = p.samples.first()?;
+    let last = p.samples.last()?;
+    for s in &p.samples {
+        if !safe_number(&s.point.value)
+            || (p.unit == "%" && s.point.value.as_f64().is_none_or(|v| v > 100.0))
+        {
+            return None;
+        }
+    }
+    let fmt_dec = |n: &serde_json::Number| {
+        let s = n.to_string();
+        s.strip_suffix(".0").unwrap_or(&s).to_owned()
+    };
+    let first_val = fmt_dec(&first.point.value);
+    let last_val = fmt_dec(&last.point.value);
+    let alert = &g.claim.alert;
+    let day = |at: Timestamp| at.as_jiff().as_second().div_euclid(86_400);
+    let same_day = day(p.window.from()) == day(g.now);
+    let short_time = |at: Timestamp| {
+        let full = at.utc_minute();
+        if same_day {
+            full.split_once(' ')
+                .map_or(full.clone(), |(_, t)| t.to_owned())
+        } else {
+            full
+        }
+    };
+    let alert_consistent = p
+        .samples
+        .iter()
+        .find(|s| s.point.at == alert.at)
+        .is_none_or(|s| {
+            alert.value.as_ref().and_then(serde_json::Number::as_f64) == s.point.value.as_f64()
+        });
+    let threshold = alert.threshold.as_ref().filter(|t| {
+        alert_consistent
+            && safe_number(t)
+            && (p.unit != "%" || t.as_f64().is_some_and(|v| v <= 100.0))
+    });
+    let coverage = &g.evidence.coverage;
+    let from = g.evidence.coverage_from;
+    let scanned_until = coverage.timeline.last().map_or(from, |s| s.to);
+    let has_gaps = coverage.timeline.first().is_some_and(|s| s.from > from)
+        || coverage.timeline.windows(2).any(|w| w[1].from > w[0].to)
+        || coverage.unscanned_tail(scanned_until, g.now);
+    let failed = coverage
+        .timeline
+        .iter()
+        .any(|s| s.to > p.window.from() && s.status == ScanStatus::Failed);
+    let note = match coverage.health {
+        ScopeHealth::Stale { .. } => Some("Scan coverage is stale"),
+        ScopeHealth::Broken => Some("Scan coverage is unreliable"),
+        ScopeHealth::Fresh | ScopeHealth::Archived => {
+            if failed {
+                Some("Scans failed")
+            } else if partial(r) {
+                Some("Partial scan coverage")
+            } else if has_gaps {
+                Some("Scan data has gaps")
+            } else if p.at_limit {
+                Some("Search limit reached")
+            } else {
+                None
+            }
+        }
+    };
+    let stat_note = (first_val != last_val)
+        .then(|| format!("from {first_val}{suffix} at {}", short_time(first.point.at)));
+    let set = SetPin {
+        key: crate::store::pins::oncall_key(&m.id).ok()?,
+        title: format!("On-call: {}", p.metric),
+        workstream: Some(g.claim.workstream.clone()),
+        wide: true,
+        until: None,
+        blocks: vec![
+            Block::Stat {
+                stats: vec![Stat {
+                    label: None,
+                    value: last_val,
+                    unit: Some(p.unit.clone()),
+                    note: stat_note,
+                }],
+            },
+            Block::Chart(PinChart {
+                style: ChartStyle::Line,
+                unit: Some(p.unit.clone()),
+                points: p
+                    .samples
+                    .iter()
+                    .map(|s| PinPoint {
+                        at: s.point.at,
+                        value: s.point.value.clone(),
+                    })
+                    .collect(),
+                guide: Vec::new(),
+                threshold: threshold.cloned(),
+                marks: Vec::new(),
+                accent: None,
+                caption: None,
+            }),
+            Block::List(List {
+                marker: Marker::Glyph,
+                items: vec![ListItem {
+                    glyph: Some(Glyph::Alert),
+                    text: format!("Alert observed at {}", short_time(alert.at)),
+                    note: note.map(str::to_owned),
+                }],
+            }),
+        ],
+    };
+    set.check().ok()?;
+    Some(set)
+}
+
 pub(in crate::store) fn publish(
     tx: &Connection,
     r: &IncidentReceipt,
@@ -266,7 +406,10 @@ pub(in crate::store) fn publish(
     check: &dyn PayloadCheck,
 ) -> Result<Option<Published>, AgentsError> {
     // A post for an unavailable route is an inconsistent projection.
-    if !valid_report(r, &p.report) || (unavailable && p.draft.is_some()) {
+    if !valid_report(r, &p.report)
+        || (unavailable && p.draft.is_some())
+        || p.pin != expected_pin(r, &p.report)
+    {
         return Ok(None);
     }
     let mut out = Published {
@@ -274,75 +417,84 @@ pub(in crate::store) fn publish(
         proposal: None,
         executed: Executed::default(),
     };
-    let Some(d) = p.draft else {
-        return Ok(Some(out));
-    };
-    if !valid_card(r, &p.report, &d) {
-        return Ok(None);
-    }
     let c = &r.grant.claim;
-    let channel = &d.basis.channel;
-    let invalid = || StoreError::decode("incident", "invalid post");
-    let params = DevPropose {
-        key: format!("incident-{}", c.key.generation)
-            .try_into()
-            .map_err(|_| invalid())?,
-        bridge: channel.bridge.clone(),
-        kind: "message.send".try_into().map_err(|_| invalid())?,
-        workstream: Target::None,
-        packet: Box::new(d.packet),
-        payload: serde_json::to_value(d.payload).map_err(|_| invalid())?,
-        context: DevContext {
-            charts: d.context.charts,
-            ..Default::default()
-        },
-        cause: None,
-    };
-    if params.check().is_err() {
-        return Ok(None);
-    }
-    if super::autonomy::scoped_level(
-        tx,
-        &params.bridge,
-        &params.kind,
-        &params.payload,
-        Some(&channel.scope),
-    )?
-    .level
-        == Level::Never
-    {
-        return Ok(Some(out));
-    }
-    let made = match make_in_scope(tx, &params, check, Some(&channel.scope)) {
-        Ok(m) => m,
-        Err(CallError::Refused(_)) => return Ok(None),
-        Err(e) => return Err(failed(e)),
-    };
-    if made.target.as_deref() != Some(channel.to.as_str()) {
-        return Ok(None);
-    }
     let now = r.grant.now.as_jiff();
-    let seq = known_session(tx, &c.session)?;
-    let id = insert_card(
-        tx,
-        Some(seq),
-        Some(&c.workstream),
-        &params,
-        &params.packet,
-        &made,
-        &Author::Agent {
-            role: AgentRole::Investigator,
-        },
-        None,
-        now,
-    )
-    .map_err(failed)?;
-    tx.execute("INSERT INTO incident_posts(generation,proposal,bridge,scope,target) VALUES(?1,?2,?3,?4,?5)",
-        rusqlite::params![i64::try_from(c.key.generation).map_err(|_|invalid())?,id.as_str(),channel.bridge.as_str(),channel.scope.as_str(),channel.to.as_str()])?;
-    workstreams::touch(tx, &c.workstream, now)?;
-    out.executed.touched(&c.workstream);
-    go(tx, &id, &made, now, &mut out.executed).map_err(failed)?;
-    out.proposal = Some(id);
+    if let Some(d) = p.draft {
+        if !valid_card(r, &p.report, &d) {
+            return Ok(None);
+        }
+        let channel = &d.basis.channel;
+        let invalid = || StoreError::decode("incident", "invalid post");
+        let params = DevPropose {
+            key: format!("incident-{}", c.key.generation)
+                .try_into()
+                .map_err(|_| invalid())?,
+            bridge: channel.bridge.clone(),
+            kind: "message.send".try_into().map_err(|_| invalid())?,
+            workstream: Target::None,
+            packet: Box::new(d.packet),
+            payload: serde_json::to_value(d.payload).map_err(|_| invalid())?,
+            context: DevContext {
+                charts: d.context.charts,
+                ..Default::default()
+            },
+            cause: None,
+        };
+        if params.check().is_err() {
+            return Ok(None);
+        }
+        if super::autonomy::scoped_level(
+            tx,
+            &params.bridge,
+            &params.kind,
+            &params.payload,
+            Some(&channel.scope),
+        )?
+        .level
+            != Level::Never
+        {
+            let made = match make_in_scope(tx, &params, check, Some(&channel.scope)) {
+                Ok(m) => m,
+                Err(CallError::Refused(_)) => return Ok(None),
+                Err(e) => return Err(failed(e)),
+            };
+            if made.target.as_deref() != Some(channel.to.as_str()) {
+                return Ok(None);
+            }
+            let seq = known_session(tx, &c.session)?;
+            let id = insert_card(
+                tx,
+                Some(seq),
+                Some(&c.workstream),
+                &params,
+                &params.packet,
+                &made,
+                &Author::Agent {
+                    role: AgentRole::Investigator,
+                },
+                None,
+                now,
+            )
+            .map_err(failed)?;
+            tx.execute(
+                "INSERT INTO incident_posts(generation,proposal,bridge,scope,target) VALUES(?1,?2,?3,?4,?5)",
+                rusqlite::params![
+                    i64::try_from(c.key.generation).map_err(|_| invalid())?,
+                    id.as_str(),
+                    channel.bridge.as_str(),
+                    channel.scope.as_str(),
+                    channel.to.as_str()
+                ],
+            )?;
+            workstreams::touch(tx, &c.workstream, now)?;
+            out.executed.touched(&c.workstream);
+            go(tx, &id, &made, now, &mut out.executed).map_err(failed)?;
+            out.proposal = Some(id);
+        }
+    }
+    if let Some(pin) = &p.pin {
+        crate::store::pins::set_oncall_in(tx, &c.session, pin, now, &mut out.executed)?;
+    }
     Ok(Some(out))
 }
 

@@ -139,6 +139,24 @@ fn a_message_is_bounded_text_with_line_feeds() {
     assert_eq!(paths(with("message", json!(over))), ["message"]);
 }
 
+/// A user or host ssh would read as an option.
+const LEADING_DASHES: [&str; 6] = [
+    "ssh://-oProxyCommand=x@gitlab.acme.dev/pay/api.git",
+    "ssh://-V/pay/api.git",
+    "ssh://git@-V:22/pay/api.git",
+    "ssh://git@-oProxyCommand=x/pay/api.git",
+    "https://-x@gitlab.acme.dev/pay/api.git",
+    "https://-gitlab.acme.dev/pay/api.git",
+];
+
+/// A dash anywhere else is a name's own.
+const INNER_DASHES: [&str; 4] = [
+    "ssh://my-host/pay/api.git",
+    "ssh://git-bot@gitlab-1.acme.dev/pay/api.git",
+    "https://a-b@h-/pay/api.git",
+    "https://gitlab.acme.dev/-pay/api.git",
+];
+
 #[test]
 fn a_remote_is_ssh_or_https_without_secrets() {
     for good in [
@@ -148,7 +166,10 @@ fn a_remote_is_ssh_or_https_without_secrets() {
         "https://gitlab.acme.dev/pay/api%20x.git",
         "ssh://git@[2001:db8::1]:22/pay/api.git",
         "ssh://gitlab/pay/api",
-    ] {
+    ]
+    .into_iter()
+    .chain(INNER_DASHES)
+    {
         assert!(RemoteUrl::try_from(good).is_ok(), "{good}");
     }
     for bad in [
@@ -176,7 +197,10 @@ fn a_remote_is_ssh_or_https_without_secrets() {
         "https://gitlab.acme.dev/pay api.git",
         "https://gitlab.acme.dev/pay/\u{e9}.git",
         "https://gitlab.acme.dev\\pay/api.git",
-    ] {
+    ]
+    .into_iter()
+    .chain(LEADING_DASHES)
+    {
         assert!(RemoteUrl::try_from(bad).is_err(), "{bad}");
     }
     let edge = format!("https://h/{}", "a".repeat(MAX_REMOTE_URL_BYTES - 10));
@@ -216,4 +240,36 @@ fn the_described_limits_are_the_checked_ones() {
         ),
         (200, 254, 4_000, 2_048)
     );
+}
+
+/// A user or host starting with `-` is refused in words, and the schema a model's draft meets
+/// first says the same of each remote: the pattern and the check agree.
+#[test]
+fn a_leading_dash_is_refused_by_the_schema_and_the_check_alike() {
+    let file = crate::schemas::files()
+        .into_iter()
+        .find(|file| file.path == "local-action/git.push.json")
+        .unwrap();
+    let schema = jsonschema::validator_for(&file.schema).unwrap();
+    for bad in LEADING_DASHES {
+        let e = RemoteUrl::try_from(bad).unwrap_err().to_string();
+        assert!(
+            e.contains("starts with -, which ssh would read as an option"),
+            "{bad}: {e}"
+        );
+        assert!(
+            !schema.is_valid(&with("remote", json!(bad))),
+            "the schema takes {bad}"
+        );
+    }
+    for good in INNER_DASHES
+        .into_iter()
+        .chain(["ssh://git@gitlab.acme.dev/pay/api.git"])
+    {
+        assert!(RemoteUrl::try_from(good).is_ok(), "{good}");
+        assert!(
+            schema.is_valid(&with("remote", json!(good))),
+            "the schema refuses {good}"
+        );
+    }
 }

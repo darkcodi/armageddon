@@ -18,9 +18,9 @@
       "type": "string"
     },
     "RemoteUrl": {
-      "description": "ssh:// or https://: no password, query or fragment",
+      "description": "ssh:// or https://: no password, query or fragment, and no user or host starting with -",
       "maxLength": 2048,
-      "pattern": "^(ssh|https)://([^/@:%\\s]+@)?[^/@%\\s]+/[^\\s#?]+$",
+      "pattern": "^(ssh|https)://([^-/@:%\\s][^/@:%\\s]*@)?[^-/@%\\s][^/@%\\s]*/[^\\s#?]+$",
       "type": "string"
     },
     "Signature": {

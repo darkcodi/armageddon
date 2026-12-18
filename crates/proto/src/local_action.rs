@@ -160,14 +160,15 @@ impl Signature {
 checked_string! {
     /// A remote to push to: `ssh://` or `https://`, a host with an optional port and a path.
     /// No password and no user name with `:`, no `%` before the path, no query or fragment,
-    /// no whitespace or control character: at most 2048 bytes.
+    /// no whitespace or control character: at most 2048 bytes. No user or host starts with `-`,
+    /// which ssh would read as an option.
     pub struct RemoteUrl;
     check = check_remote;
     schema = {
         "type": "string",
-        "pattern": r"^(ssh|https)://([^/@:%\s]+@)?[^/@%\s]+/[^\s#?]+$",
+        "pattern": r"^(ssh|https)://([^-/@:%\s][^/@:%\s]*@)?[^-/@%\s][^/@%\s]*/[^\s#?]+$",
         "maxLength": MAX_REMOTE_URL_BYTES,
-        "description": "ssh:// or https://: no password, query or fragment"
+        "description": "ssh:// or https://: no password, query or fragment, and no user or host starting with -"
     };
 }
 
@@ -202,6 +203,9 @@ fn check_remote(value: &str) -> Result<(), InvalidValue> {
             if user.is_empty() || user.contains(':') || host.contains('@') {
                 return bad("its user has a password or isn't a plain name");
             }
+            if user.starts_with('-') {
+                return bad("its user starts with -, which ssh would read as an option");
+            }
             host
         }
         None => authority,
@@ -226,6 +230,9 @@ fn check_remote(value: &str) -> Result<(), InvalidValue> {
             None => (host, None),
         }
     };
+    if name.starts_with('-') {
+        return bad("its host starts with -, which ssh would read as an option");
+    }
     if name.is_empty()
         || (!host.starts_with('[')
             && !name

@@ -32,10 +32,15 @@ pub(super) fn columns(conn: &Connection, table: &str, schema: &str) -> Vec<Strin
     .collect()
 }
 
-/// Every table, index and trigger, each as its SQL with its spaces collapsed.
+/// Every table, index and trigger of ours, each as its SQL with its spaces collapsed.
+/// SQLite's own tables, such as `sqlite_sequence`, are left out: AUTOINCREMENT leaves it
+/// behind in a database undone to an older version, where a fresh one has none.
 pub(super) fn schema(conn: &Connection) -> Vec<String> {
     let mut all: Vec<String> = conn
-        .prepare("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL")
+        .prepare(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master
+             WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'",
+        )
         .unwrap()
         .query_map([], |r| {
             let sql: String = r.get(3)?;

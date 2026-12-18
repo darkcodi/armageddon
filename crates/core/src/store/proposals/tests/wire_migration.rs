@@ -11,15 +11,43 @@ pub(super) fn through_v24(path: &std::path::Path) {
     crate::store::migrate(&mut conn, 24).unwrap();
 }
 
+macro_rules! undo_v52 {
+    () => {
+        "CREATE TABLE pin_presses_v48 (
+ seq INTEGER PRIMARY KEY,
+ pin_id TEXT NOT NULL REFERENCES pins(id),
+ session TEXT NOT NULL REFERENCES agent_sessions(id),
+ version INTEGER NOT NULL,
+ pressed TEXT NOT NULL CHECK(json_valid(pressed)),
+ UNIQUE(pin_id, version)
+) STRICT;
+INSERT INTO pin_presses_v48 (seq,pin_id,session,version,pressed)
+ SELECT seq,pin_id,session,version,pressed FROM pin_presses;
+DROP TABLE pin_presses;
+ALTER TABLE pin_presses_v48 RENAME TO pin_presses;
+CREATE INDEX pin_presses_of ON pin_presses(session, seq);
+CREATE TRIGGER pin_presses_owner BEFORE INSERT ON pin_presses
+WHEN NOT EXISTS(SELECT 1 FROM pins WHERE id=NEW.pin_id AND session=NEW.session)
+BEGIN SELECT RAISE(ABORT,'a press is told to its pin''s owner'); END;
+CREATE TRIGGER pin_presses_fixed BEFORE UPDATE ON pin_presses
+BEGIN SELECT RAISE(ABORT,'a press is what it was'); END;
+PRAGMA user_version = 51;"
+    };
+}
+pub(super) const UNDO_V52: &str = undo_v52!();
+
 macro_rules! undo_v51 {
     () => {
-        "DROP INDEX briefing_promises;
+        concat!(
+            undo_v52!(),
+            "DROP INDEX briefing_promises;
 CREATE INDEX briefing_promises ON commitments (due, created_at, id) WHERE due IS NOT NULL;
 ALTER TABLE commitments DROP COLUMN done_at;
 DROP TRIGGER pins_builtin_bridge;
 DROP TRIGGER pins_builtin_kind;
 DROP INDEX pins_builtin;
 PRAGMA user_version = 50;"
+        )
     };
 }
 pub(super) const UNDO_V51: &str = undo_v51!();

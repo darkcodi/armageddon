@@ -6,7 +6,7 @@
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
     V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V40,
-    V41, V42, V43, V44, V45, V46, V47, V48, V49, V50, V51,
+    V41, V42, V43, V44, V45, V46, V47, V48, V49, V50, V51, V52,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -3314,4 +3314,29 @@ ALTER TABLE commitments ADD COLUMN done_at INTEGER;
 DROP INDEX briefing_promises;
 CREATE INDEX briefing_promises ON commitments (due, created_at, id)
  WHERE due IS NOT NULL AND done_at IS NULL;
+"#;
+
+/// V52. `pin_presses` keeps its seqs. The deliverer deletes each press once its owner has been
+/// told it; without AUTOINCREMENT the next press would take a told one's seq again, and a
+/// session's `pressed_through` and cursor would skip it. The rows keep the seqs they had, and
+/// the seqs never start over: `sqlite_sequence` stands at the copied max.
+const V52: &str = r#"
+CREATE TABLE pin_presses_v52 (
+ seq INTEGER PRIMARY KEY AUTOINCREMENT,
+ pin_id TEXT NOT NULL REFERENCES pins(id),
+ session TEXT NOT NULL REFERENCES agent_sessions(id),
+ version INTEGER NOT NULL,
+ pressed TEXT NOT NULL CHECK(json_valid(pressed)),
+ UNIQUE(pin_id, version)
+) STRICT;
+INSERT INTO pin_presses_v52 (seq,pin_id,session,version,pressed)
+ SELECT seq,pin_id,session,version,pressed FROM pin_presses;
+DROP TABLE pin_presses;
+ALTER TABLE pin_presses_v52 RENAME TO pin_presses;
+CREATE INDEX pin_presses_of ON pin_presses(session, seq);
+CREATE TRIGGER pin_presses_owner BEFORE INSERT ON pin_presses
+WHEN NOT EXISTS(SELECT 1 FROM pins WHERE id=NEW.pin_id AND session=NEW.session)
+BEGIN SELECT RAISE(ABORT,'a press is told to its pin''s owner'); END;
+CREATE TRIGGER pin_presses_fixed BEFORE UPDATE ON pin_presses
+BEGIN SELECT RAISE(ABORT,'a press is what it was'); END;
 "#;

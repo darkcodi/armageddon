@@ -31,6 +31,7 @@ mod invariants;
 mod lapse_watch;
 mod lapses;
 mod migration;
+mod pin_presses;
 mod pins_builtin;
 mod pins_migration;
 mod preview;

@@ -326,9 +326,68 @@ fn each_outcome_says_what_happened_to_the_push() {
             with(json!({"state":"unknown","approval":approval,"since":"2026-12-15T11:31:03Z"})),
             Some("Did it push? The branch couldn't be read back · Check in GitLab [No Yes]"),
         ),
+        (
+            with(
+                json!({"state":"unknown","approval":approval,"since":"2026-12-15T11:31:03Z","reason":"   "}),
+            ),
+            Some("Did it push? The branch couldn't be read back · Check in GitLab [No Yes]"),
+        ),
+        (
+            with(
+                json!({"state":"unknown","approval":approval,"since":"2026-12-15T11:31:03Z","reason":"Permission denied (publickey)"}),
+            ),
+            Some("Did it push? Permission denied (publickey) · Check in GitLab [No Yes]"),
+        ),
+        (
+            with(
+                json!({"state":"unknown","approval":approval,"since":"2026-12-15T11:31:03Z","reason":"fatal: bad\u{202e}ref"}),
+            ),
+            Some("Did it push? fatal: bad\\u{202e}ref · Check in GitLab [No Yes]"),
+        ),
     ];
     for (p, want) in cases {
         assert_eq!(line_of(&p).as_deref(), want, "{:?}", p.brief.state);
+    }
+}
+
+/// A 200-char lost-push reason (the wire's `MAX_LABEL_CHARS` ceiling) stays inside the card and
+/// keeps "Check in GitLab" and No / Yes reachable at both 1440×900 and 1024×680.
+#[gpui::test]
+fn a_max_length_lost_push_reason_wraps_inside_the_card(cx: &mut TestAppContext) {
+    let approval = json!(pushes()[SENT].brief.state)["approval"].clone();
+    let long = format!(
+        "Permission denied (publickey): {}",
+        "remote rejected pack ".repeat(10)
+    )
+    .chars()
+    .take(armageddon_proto::local_api::bounds::MAX_LABEL_CHARS)
+    .collect::<String>();
+    assert_eq!(
+        long.chars().count(),
+        armageddon_proto::local_api::bounds::MAX_LABEL_CHARS
+    );
+    let p = push(PENDING, |v| {
+        v["brief"]["state"] = json!({
+            "state": "unknown",
+            "approval": approval,
+            "since": "2026-12-15T11:31:03Z",
+            "reason": long,
+        });
+    });
+    let id = p.brief.id.as_str().to_owned();
+    let (_, cx) = opened(cx, p);
+    for (w, h) in [(1440., 900.), (1024., 680.)] {
+        cx.simulate_resize(gpui::size(gpui::px(w), gpui::px(h)));
+        cx.run_until_parked();
+        let no = cx
+            .debug_bounds(format!("{id}-act-0").leak())
+            .expect("No button");
+        let yes = cx
+            .debug_bounds(format!("{id}-act-1").leak())
+            .expect("Yes button");
+        assert!(no.right() <= yes.left(), "{w}: {no:?} {yes:?}");
+        assert!(yes.right() <= gpui::px(w), "{w}: {yes:?}");
+        assert!(state_line::tests::link_point(&id).is_some(), "{w}: link");
     }
 }
 

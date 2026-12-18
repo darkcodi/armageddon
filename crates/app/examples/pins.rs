@@ -89,6 +89,18 @@ fn main() {
             }));
             Some(Value::Array(pins))
         }
+        Some("--resting") => {
+            let mut golden: Value =
+                serde_json::from_slice(&std::fs::read(fixtures.join("objects/pins.json")).unwrap())
+                    .unwrap();
+            for pin in golden.as_array_mut().unwrap() {
+                if pin["by"]["by"] == "agent" {
+                    pin["resting"] = json!(true);
+                    pin["waits_on_you"] = json!(false);
+                }
+            }
+            Some(golden)
+        }
         _ => {
             let golden: Value =
                 serde_json::from_slice(&std::fs::read(fixtures.join("objects/pins.json")).unwrap())

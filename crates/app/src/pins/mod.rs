@@ -119,16 +119,33 @@ impl Pins {
     /// Sends `press` on block `block` of `pin`, at the version drawn. It answers only the
     /// pin's owner; what comes back replaces the pin when newer.
     fn press(&mut self, pin: &Pin, block: usize, press: Press, cx: &mut Context<Self>) {
+        if pin.resting {
+            return;
+        }
         let Some(id) = pin.blocks.get(block).and_then(|b| b.id()).cloned() else {
             return;
         };
-        let local = self.local.entry(pin.id.clone()).or_default();
-        if !local.ready(pin.version) {
-            return;
-        }
         let Some(store) = Store::global(cx) else {
             return;
         };
+        let (live, wake) = {
+            let client = store.read(cx).client();
+            (
+                client.live() && client.has_snapshot(&Topic::Pins),
+                client.pin_wake(&pin.id),
+            )
+        };
+        if !live {
+            return;
+        }
+        let at = data::Stamp {
+            version: pin.version,
+            wake,
+        };
+        let local = self.local.entry(pin.id.clone()).or_default();
+        if !local.ready(at) {
+            return;
+        }
         local.pressing = Some(block);
         local.said = None;
         let params = PressPin {
@@ -138,7 +155,7 @@ impl Pins {
             press,
         };
         let answer = store.update(cx, |s, _| s.call(&params));
-        let (pin_id, version) = (pin.id.clone(), pin.version);
+        let pin_id = pin.id.clone();
         let by_agent = matches!(pin.by, PinBy::Agent { .. });
         let input = matches!(params.press, Press::Input { .. });
         cx.spawn(async move |this, cx| {
@@ -160,12 +177,12 @@ impl Pins {
                     Err(e) => {
                         let (words, gone) = refused(&e, by_agent);
                         if gone {
-                            local.stopped = Some(version);
+                            local.stopped = Some(at);
                         }
                         local.said = Some(data::Said {
                             block: Some(block),
                             words,
-                            at: gone.then_some(version),
+                            at: gone.then_some(at),
                         });
                     }
                 }
@@ -292,7 +309,7 @@ impl Pins {
                         h_flex()
                             .gap(px(8.))
                             .min_w_0()
-                            .when(pin.waits_on_you, |s| {
+                            .when(pin.waits_on_you && !pin.resting, |s| {
                                 s.child(ui::dot(states.needs_you.solid.0).debug_selector({
                                     let s = format!("pin-{id}-waits");
                                     move || s.clone()
@@ -391,8 +408,18 @@ impl Pins {
         let muted = cx.theme().muted_foreground;
         let head = self.head(pin, live, window, cx);
         let id = pin.id.as_str().to_owned();
+        let wake = Store::global(cx)
+            .map(|s| s.read(cx).client().pin_wake(&pin.id))
+            .unwrap_or(0);
+        let at = data::Stamp {
+            version: pin.version,
+            wake,
+        };
         let local = self.local.entry(pin.id.clone()).or_default();
-        let ready = live && local.ready(pin.version);
+        if pin.resting {
+            local.changing.clear();
+        }
+        let ready = live && !pin.resting && local.ready(at);
         let mut card = v_flex()
             .id(SharedString::from(format!("pin-{id}")))
             .group(SharedString::from(format!("pin-{id}")))
@@ -409,7 +436,7 @@ impl Pins {
             .pb(px(20.))
             .when(pin.wide && columns > 1, |s| s.col_span(2))
             .child(head);
-        if let Some(words) = local.said(None, pin.version) {
+        if let Some(words) = local.said(None, at) {
             card = card.child(said(words, cx));
         }
         if !showable(pin) {
@@ -427,7 +454,7 @@ impl Pins {
             let words = self
                 .local
                 .get(&pin.id)
-                .and_then(|l| l.said(Some(i), pin.version))
+                .and_then(|l| l.said(Some(i), at))
                 .map(|w| said(w, cx));
             use armageddon_proto::local_api::pins::Block;
             // A row of buttons at the end sits at the pin's foot, unless it follows a field.

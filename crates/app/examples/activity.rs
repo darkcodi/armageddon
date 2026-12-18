@@ -25,6 +25,17 @@ fn main() {
         Some("--move") => fixtures::transition(true, true),
         Some("--unguarded") => fixtures::transition(false, true),
         Some("--not-sent") => fixtures::transition(true, false),
+        Some("--unknown-push") => fixtures::unknown_push("Permission denied (publickey)"),
+        Some("--unknown-push-long") => {
+            let long: String = format!(
+                "Permission denied (publickey): {}",
+                "remote rejected pack ".repeat(10)
+            )
+            .chars()
+            .take(armageddon_proto::local_api::bounds::MAX_LABEL_CHARS)
+            .collect();
+            fixtures::unknown_push(&long)
+        }
         _ => (fixtures::page(), fixtures::posted()),
     };
     let snapshot = serde_json::json!({"topic":"activity","seq":3300,"snapshot":initial});

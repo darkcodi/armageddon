@@ -28,8 +28,8 @@ use armageddon_proto::local_api::wire::{
 use armageddon_proto::local_api::workstreams::WorkstreamList;
 use armageddon_proto::local_api::{
     Bridge, BridgesChange, Call, Capability, ClientHello, ClientKind, CoverageChange,
-    DecideRefused, HelloResult, Method, Notice, ProposalBrief, PushData, ScopeSummary, Snapshot,
-    Subscribed, Topic, WorkstreamsChange,
+    DecideRefused, HelloResult, Method, Notice, PinId, ProposalBrief, PushData, ScopeSummary,
+    Snapshot, Subscribed, Topic, WorkstreamsChange,
 };
 use futures::channel::oneshot;
 use jiff::Timestamp;
@@ -191,6 +191,8 @@ pub struct Client {
     /// Every pin, while the Pins page watches them: kept through a disconnect, so the page
     /// still shows them, and dropped when it stops watching.
     pub(crate) pins: Option<armageddon_proto::local_api::pins::PinList>,
+    /// Per-pin wake count, bumped when a live push or replacement snapshot confirms `!resting`.
+    pin_wakes: HashMap<PinId, u64>,
     /// When the data was last true: `None` while live, or when nothing is known.
     known_at: Option<Timestamp>,
     /// Whether any data is known at all, live or cached.
@@ -256,6 +258,7 @@ impl Client {
             activity: Default::default(),
             sessions: Default::default(),
             pins: None,
+            pin_wakes: HashMap::new(),
             known_at: None,
             known: false,
             generation: 0,
@@ -329,6 +332,11 @@ impl Client {
             return None;
         }
         Some((self.due_epoch, self.due.clone()?))
+    }
+
+    /// How many times a live push or replacement snapshot has confirmed `id` is active.
+    pub(crate) fn pin_wake(&self, id: &PinId) -> u64 {
+        self.pin_wakes.get(id).copied().unwrap_or(0)
     }
 
     /// The last seq applied of `topic`, once its snapshot came.
@@ -533,7 +541,10 @@ impl Client {
             Topic::Briefings => self.due = None,
             Topic::Agents => self.sessions.list_snapshot(None),
             Topic::Agent(_) => self.sessions.session_snapshot(None),
-            Topic::Pins => self.pins = None,
+            Topic::Pins => {
+                self.pins = None;
+                self.pin_wakes.clear();
+            }
             _ => {}
         }
         // A quick return to the same page must not accept the old watch's answer.
@@ -781,7 +792,10 @@ impl Client {
                 self.due = page.due;
                 self.due_epoch += 1;
             }
-            Snapshot::Pins(list) => self.pins = Some(*list),
+            Snapshot::Pins(list) => {
+                crate::pins::data::snapshot(self.pins.as_ref(), &mut self.pin_wakes, &list);
+                self.pins = Some(*list);
+            }
         }
         if let Some(watch) = self.watched.get_mut(&topic) {
             watch.seq = Some(seq);
@@ -833,7 +847,7 @@ impl Client {
         }
         if let PushData::Pins(change) = data {
             if let Some(list) = &mut self.pins {
-                crate::pins::data::apply(list, change);
+                crate::pins::data::apply(list, &mut self.pin_wakes, change);
             }
             self.generation += 1;
             return;

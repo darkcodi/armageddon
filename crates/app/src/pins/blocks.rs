@@ -496,10 +496,11 @@ fn choice(
     cx: &mut Context<Pins>,
 ) -> AnyElement {
     let fg = cx.theme().foreground;
-    let changing = view
-        .local
-        .get(&pin.id)
-        .is_some_and(|l| l.changing.contains(&i));
+    let changing = !pin.resting
+        && view
+            .local
+            .get(&pin.id)
+            .is_some_and(|l| l.changing.contains(&i));
     let made = c
         .chosen
         .and_then(|n| c.choices.get(n as usize))
@@ -1408,6 +1409,9 @@ pub(super) fn fits(s: &str) -> bool {
 /// Sends a field's words, when there are some and they fit.
 fn send(view: &mut Pins, pin: &Pin, i: usize, text: String, cx: &mut Context<Pins>) {
     use armageddon_proto::local_api::pins::MAX_INPUT_CHARS;
+    if pin.resting {
+        return;
+    }
     if text.trim().is_empty() {
         return;
     }

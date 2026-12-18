@@ -53,17 +53,56 @@ fn main() {
     }
     if let Some(i) = std::env::args().skip_while(|a| a != "--push").nth(1) {
         let big = i == "big";
+        let unknown_reason = match i.as_str() {
+            "unknown" => Some("Permission denied (publickey)".to_owned()),
+            "unknown-long" => Some(
+                format!(
+                    "Permission denied (publickey): {}",
+                    "remote rejected pack ".repeat(10)
+                )
+                .chars()
+                .take(armageddon_proto::local_api::bounds::MAX_LABEL_CHARS)
+                .collect(),
+            ),
+            _ => None,
+        };
         // big is the rich push with a diff at the daemon's bound.
-        let i = ["pending", "rich", "sent", "not-sent", "big"]
-            .iter()
-            .position(|v| *v == i)
-            .map(|n| if big { 1 } else { n })
-            .unwrap();
+        let i = [
+            "pending",
+            "rich",
+            "sent",
+            "not-sent",
+            "big",
+            "unknown",
+            "unknown-long",
+        ]
+        .iter()
+        .position(|v| *v == i)
+        .map(|n| {
+            if big {
+                1
+            } else if unknown_reason.is_some() {
+                0
+            } else {
+                n
+            }
+        })
+        .unwrap();
         let pushes: serde_json::Value =
             serde_json::from_str(include_str!("../../../fixtures/app/push.json")).unwrap();
         let mut push = pushes["proposals"][i].clone();
         if big {
             push["action"]["context"]["push"] = big_diff();
+        }
+        if let Some(reason) = unknown_reason {
+            let approval = pushes["proposals"][2]["brief"]["state"]["approval"].clone();
+            push["brief"]["state"] = json!({
+                "state": "unknown",
+                "approval": approval,
+                "since": "2026-12-15T11:31:03Z",
+                "reason": reason,
+            });
+            push["brief"]["needs_you"] = json!(true);
         }
         let topic: serde_json::Value = serde_json::from_str(include_str!(
             "../../../fixtures/local_api/topics/inbox.json"

@@ -1376,3 +1376,257 @@ fn an_unpin_refused_on_your_pin_says_why(cx: &mut TestAppContext) {
     assert!(!drawn(cx).iter().any(|w| w == AGENT_GONE));
     assert_eq!(rig.requests("pins.unpin").len(), 1);
 }
+
+/// A resting pin never draws the amber waits_on_you dot (even if inconsistent), disables every
+/// pressable block (Choice unanswered & Change, Checklist, Buttons, Input click & Enter), keeps
+/// local reading controls (Section, Table sort), and still lets you Unpin it.
+#[gpui::test]
+fn a_resting_pin_draws_no_dot_rests_every_pressable_block_and_still_unpins(
+    cx: &mut TestAppContext,
+) {
+    let blocks: Vec<Value> = serde_json::from_value(fixture("objects/pin-blocks.json")).unwrap();
+    let pin_id = "pin_01JFQ00000000000000RESTALL";
+    let bad_id = "pin_01JFQ00000000000000RESTBAD";
+    let mut answered = blocks[15].clone();
+    answered["id"] = json!("rounding2");
+    // Start active so we can focus the input before resting flips true, proving a stale
+    // PressEnter on a previously-focused field cannot fire a press.
+    let active = json!({
+        "id": pin_id,
+        "kind": "agent",
+        "title": "Ended investigator",
+        "by": {"by": "agent", "role": "investigator", "session": "ses_01JFN0000000000INVESTIGAT1"},
+        "wide": true,
+        "version": 2,
+        "updated_at": "2026-12-15T11:23:00Z",
+        "waits_on_you": true,
+        "resting": false,
+        "blocks": [
+            blocks[14].clone(), // Choice unanswered
+            answered,           // Choice answered (Change)
+            blocks[16].clone(), // Checklist
+            blocks[13].clone(), // Buttons (re-run)
+            blocks[12].clone(), // Input
+            blocks[11].clone(), // Section (folded: "A Splunk ingest delay")
+            blocks[3].clone(),  // Table (sortable col 3)
+        ],
+    });
+    // Invalid inconsistent pin (resting + waits_on_you) still must not draw an amber dot.
+    let bad = json!({
+        "id": bad_id,
+        "kind": "agent",
+        "title": "Inconsistent rest",
+        "by": {"by": "agent", "role": "coder", "session": "ses_01JFN000000000000000CODER1"},
+        "wide": false,
+        "version": 1,
+        "updated_at": "2026-12-15T11:23:00Z",
+        "waits_on_you": true,
+        "resting": true,
+        "blocks": [blocks[14].clone()],
+    });
+    let (rig, cx) = rig(cx, Some(vec![active.clone(), bad]), |_| {});
+    wait(cx, "the pins", |cx| {
+        drawn(cx).iter().any(|w| w == "Ended investigator")
+    });
+    assert!(drawn_at(cx, &format!("pin-{pin_id}-waits")));
+    assert!(
+        !drawn_at(cx, &format!("pin-{bad_id}-waits")),
+        "resting pin never draws amber dot even if waits_on_you is true"
+    );
+
+    // Focus and type into the input before the session ends.
+    let input_key = format!("pin-{pin_id}-4-input");
+    let state = rig
+        .view
+        .read_with(cx, |v, _| v.inputs.get(&input_key).map(|(s, _)| s.clone()))
+        .unwrap();
+    cx.update(|w, cx| gpui::Focusable::focus_handle(state.read(cx), cx).focus(w, cx));
+    cx.simulate_input("Check again");
+
+    // Push resting: true at the same version.
+    let mut resting = active.clone();
+    resting["resting"] = json!(true);
+    resting["waits_on_you"] = json!(false);
+    rig.push(json!({"topic": "pins", "seq": 13, "data": {"change": "changed", "pin": resting}}));
+    wait(cx, "resting applied", |cx| {
+        !drawn_at(cx, &format!("pin-{pin_id}-waits"))
+    });
+
+    // Try every pressable control: unanswered Choice, answered Change, Checklist, Buttons, Input.
+    click(cx, &format!("pin-{pin_id}-0-choice-0"));
+    click(cx, &format!("pin-{pin_id}-1-change"));
+    assert!(
+        !drawn_at(cx, &format!("pin-{pin_id}-1-choice-0")),
+        "Change must stay disabled on a resting pin"
+    );
+    let tick = cx
+        .debug_bounds(Box::leak(
+            format!("pin-{pin_id}-2-tick-dana").into_boxed_str(),
+        ))
+        .unwrap();
+    cx.simulate_click(
+        gpui::point(tick.left() + px(8.), tick.center().y),
+        Default::default(),
+    );
+    click(cx, &format!("pin-{pin_id}-3-button-rerun"));
+    click(cx, &format!("pin-{pin_id}-4-send"));
+    // Keyboard activation on the previously-focused input must not fire a press either.
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    std::thread::sleep(Duration::from_millis(50));
+    cx.run_until_parked();
+    assert!(
+        presses(&rig).is_empty(),
+        "no pressable block may fire on a resting pin: {:?}",
+        presses(&rig)
+    );
+
+    // Local reading controls (Section fold and Table sort) still work on a resting pin.
+    assert!(!drawn(cx).iter().any(|w| w == "A Splunk ingest delay"));
+    click(cx, &format!("pin-{pin_id}-5-section"));
+    assert!(drawn(cx).iter().any(|w| w == "A Splunk ingest delay"));
+    assert!(drawn_at(cx, &format!("pin-{pin_id}-6-col-3-down")));
+    click(cx, &format!("pin-{pin_id}-6-col-3"));
+    assert!(drawn_at(cx, &format!("pin-{pin_id}-6-col-3-up")));
+
+    // ⋯ -> Unpin still works on a resting pin.
+    click(cx, &format!("pin-{pin_id}-more"));
+    click(cx, &format!("pin-{pin_id}-unpin"));
+    wait(cx, "unpin sent", |_| !rig.requests("pins.unpin").is_empty());
+    assert_eq!(rig.requests("pins.unpin")[0].params, json!({"pin": pin_id}));
+}
+
+/// Live `resting: false -> true -> false` at the same version disables and re-enables controls,
+/// and settles an answered Choice that was mid-"Change" back to "You chose …".
+#[gpui::test]
+fn live_resting_and_resuming_at_same_version_toggles_controls_and_clears_change(
+    cx: &mut TestAppContext,
+) {
+    let mut initial = golden();
+    initial[2]["blocks"][0]["chosen"] = json!(0);
+    let (rig, cx) = rig(cx, Some(initial.clone()), |_| {});
+    wait(cx, "the pins", |cx| {
+        drawn(cx).iter().any(|w| w == "Billing: two questions")
+    });
+    // BILLING has block 0 (answered, chosen: 0) and block 1 (unanswered).
+    assert!(drawn_at(cx, &format!("pin-{BILLING}-waits")));
+    click(cx, &format!("pin-{BILLING}-0-change"));
+    assert!(drawn_at(cx, &format!("pin-{BILLING}-0-choice-0")));
+
+    // Session ends: resting: true at the same version (3).
+    let mut rest = initial[2].clone();
+    rest["resting"] = json!(true);
+    rest["waits_on_you"] = json!(false);
+    rig.push(json!({"topic": "pins", "seq": 13, "data": {"change": "changed", "pin": rest}}));
+    wait(cx, "rested", |cx| {
+        !drawn_at(cx, &format!("pin-{BILLING}-waits"))
+    });
+    assert!(
+        !drawn_at(cx, &format!("pin-{BILLING}-0-choice-0")),
+        "mid-Change settles back to You chose"
+    );
+    click(cx, &format!("pin-{BILLING}-1-choice-0"));
+    std::thread::sleep(Duration::from_millis(50));
+    cx.run_until_parked();
+    assert!(presses(&rig).is_empty());
+
+    // Session resumes: resting: false at the exact same version (3).
+    let mut resumed = initial[2].clone();
+    resumed["resting"] = json!(false);
+    resumed["waits_on_you"] = json!(true);
+    rig.push(json!({"topic": "pins", "seq": 14, "data": {"change": "changed", "pin": resumed}}));
+    wait(cx, "resumed", |cx| {
+        drawn_at(cx, &format!("pin-{BILLING}-waits"))
+    });
+    assert!(
+        !drawn_at(cx, &format!("pin-{BILLING}-0-choice-0")),
+        "cleared Change stays settled on resume"
+    );
+    click(cx, &format!("pin-{BILLING}-1-choice-0"));
+    wait(cx, "press after resume", |_| presses(&rig).len() == 1);
+    assert_eq!(presses(&rig)[0]["version"], json!(3));
+}
+
+/// Press race (`Unavailable` -> `local.stopped` + `AGENT_GONE`) followed by `resting: true` and
+/// later `resting: false` at the same version wakes the pin's controls and clears `AGENT_GONE`.
+#[gpui::test]
+fn press_race_unavailable_wakes_on_same_version_resume(cx: &mut TestAppContext) {
+    let (rig, cx) = live(cx);
+    rig.fake.answer_with(
+        "pins.press",
+        Response::error(0, ApiError::new(ApiErrorCode::Unavailable, "ended")),
+    );
+    click(cx, &format!("pin-{BILLING}-1-choice-0"));
+    wait(cx, "agent gone", |cx| {
+        drawn(cx).iter().any(|w| w == AGENT_GONE)
+    });
+
+    // Resting push catches up at the same version: controls stay rested and AGENT_GONE stays.
+    let mut rest = golden()[2].clone();
+    rest["resting"] = json!(true);
+    rest["waits_on_you"] = json!(false);
+    rig.push(json!({"topic": "pins", "seq": 13, "data": {"change": "changed", "pin": rest}}));
+    wait(cx, "rest push", |cx| {
+        !drawn_at(cx, &format!("pin-{BILLING}-waits"))
+    });
+    assert!(drawn(cx).iter().any(|w| w == AGENT_GONE));
+    click(cx, &format!("pin-{BILLING}-1-choice-1"));
+    std::thread::sleep(Duration::from_millis(50));
+    cx.run_until_parked();
+    assert_eq!(presses(&rig).len(), 1);
+
+    // Session resumes at the exact same version (3): AGENT_GONE clears and next press sends.
+    let mut resumed = golden()[2].clone();
+    resumed["resting"] = json!(false);
+    resumed["waits_on_you"] = json!(true);
+    rig.push(json!({"topic": "pins", "seq": 14, "data": {"change": "changed", "pin": resumed}}));
+    wait(cx, "woke up", |cx| {
+        drawn_at(cx, &format!("pin-{BILLING}-waits")) && !drawn(cx).iter().any(|w| w == AGENT_GONE)
+    });
+    click(cx, &format!("pin-{BILLING}-1-choice-1"));
+    wait(cx, "second press at same version", |_| {
+        presses(&rig).len() == 2
+    });
+    assert_eq!(presses(&rig)[1]["version"], json!(3));
+}
+
+/// If `resting: true` arrives while a press is in flight, then `Unavailable` returns, a later
+/// `resting: false` at the same version still wakes the pin cleanly.
+#[gpui::test]
+fn resting_before_unavailable_still_wakes_on_same_version_resume(cx: &mut TestAppContext) {
+    let (rig, cx) = live(cx);
+    rig.fake.silence("pins.press");
+    click(cx, &format!("pin-{BILLING}-1-choice-0"));
+    wait(cx, "press sent", |_| presses(&rig).len() == 1);
+    let req_id = rig.requests("pins.press")[0].id;
+
+    // resting: true arrives before the RPC response.
+    let mut rest = golden()[2].clone();
+    rest["resting"] = json!(true);
+    rest["waits_on_you"] = json!(false);
+    rig.push(json!({"topic": "pins", "seq": 13, "data": {"change": "changed", "pin": rest}}));
+    wait(cx, "rest push", |cx| {
+        !drawn_at(cx, &format!("pin-{BILLING}-waits"))
+    });
+
+    // Now the in-flight RPC returns Unavailable.
+    let err = Response::error(req_id, ApiError::new(ApiErrorCode::Unavailable, "ended"));
+    rig.fake
+        .send(&armageddon_proto::local_api::wire::encode_line(&err).unwrap())
+        .unwrap();
+    wait(cx, "agent gone", |cx| {
+        drawn(cx).iter().any(|w| w == AGENT_GONE)
+    });
+
+    // Session resumes at the same version (3).
+    let mut resumed = golden()[2].clone();
+    resumed["resting"] = json!(false);
+    resumed["waits_on_you"] = json!(true);
+    rig.push(json!({"topic": "pins", "seq": 14, "data": {"change": "changed", "pin": resumed}}));
+    wait(cx, "woke up", |cx| {
+        drawn_at(cx, &format!("pin-{BILLING}-waits")) && !drawn(cx).iter().any(|w| w == AGENT_GONE)
+    });
+    click(cx, &format!("pin-{BILLING}-1-choice-1"));
+    wait(cx, "second press", |_| presses(&rig).len() == 2);
+    assert_eq!(presses(&rig)[1]["version"], json!(3));
+}

@@ -92,3 +92,28 @@ pub fn transition(guarded: bool, sent: bool) -> (ActivityPage, Proposal) {
     page.items.insert(0, serde_json::from_value(row).unwrap());
     (page, serde_json::from_value(p).unwrap())
 }
+
+/// A git.push in `ProposalState::Unknown` with git's stderr words attached.
+#[allow(dead_code)]
+pub fn unknown_push(reason: &str) -> (ActivityPage, Proposal) {
+    let mut pushes: Value =
+        serde_json::from_str(include_str!("../../../../fixtures/app/push.json")).unwrap();
+    let approval = pushes["proposals"][2]["brief"]["state"]["approval"].clone();
+    let mut p = pushes["proposals"][0].take();
+    let at = "2026-12-15T11:31:03Z";
+    p["brief"]["state"] = json!({
+        "state": "unknown",
+        "approval": approval,
+        "since": at,
+        "reason": reason,
+    });
+    let row = json!({
+        "id": "actv_01JFA000000000000000000120",
+        "at": at,
+        "workstream": p["brief"]["workstream"],
+        "item": {"type": "action", "proposal": p["brief"]},
+    });
+    let mut page = page();
+    page.items.insert(0, serde_json::from_value(row).unwrap());
+    (page, serde_json::from_value(p).unwrap())
+}

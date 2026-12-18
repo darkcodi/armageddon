@@ -1066,3 +1066,74 @@ fn a_send_your_rule_stopped_says_so() {
         Some("Not sent · your rule")
     );
 }
+
+#[test]
+fn unknown_reason_shows_in_settled_detail_and_not_the_compact_row() {
+    let mut item = json!(attempt());
+    let approval = item["item"]["proposal"]["state"]["approval"].take();
+    item["item"]["proposal"]["what"]["kind"] = json!("git.push");
+    item["item"]["proposal"]["state"] = json!({
+        "state": "unknown",
+        "approval": approval,
+        "since": "2026-12-15T11:31:03Z",
+        "reason": "Permission denied (publickey)\u{202e}",
+    });
+    let row: ActivityItem = serde_json::from_value(item.clone()).unwrap();
+    // Compact row stays minimal.
+    let line = words::line(&row, jiff::Timestamp::UNIX_EPOCH);
+    assert_eq!(line.title, "Push · Outcome unknown");
+    assert_eq!(line.state, "Outcome unknown");
+    // Detail settled line carries the sanitized reason.
+    let Happened::Action { proposal, .. } = &row.item else {
+        panic!("an action")
+    };
+    assert_eq!(
+        words::settled(&proposal.what, &proposal.state, |_| String::new()).as_deref(),
+        Some("Outcome unknown · Permission denied (publickey)\\u{202e}")
+    );
+    // Blank or None reason falls back to None (detail uses "Outcome unknown").
+    for blank in [Value::Null, json!("   ")] {
+        let mut without = item.clone();
+        without["item"]["proposal"]["state"]["reason"] = blank;
+        let row: ActivityItem = serde_json::from_value(without).unwrap();
+        let Happened::Action { proposal, .. } = &row.item else {
+            panic!("an action")
+        };
+        assert_eq!(
+            words::settled(&proposal.what, &proposal.state, |_| String::new()),
+            None
+        );
+    }
+}
+
+#[gpui::test]
+fn activity_detail_draws_lost_push_reason_while_list_stays_minimal(cx: &mut TestAppContext) {
+    let mut item = json!(attempt());
+    let approval = item["item"]["proposal"]["state"]["approval"].take();
+    item["item"]["proposal"]["state"] = json!({
+        "state": "unknown",
+        "approval": approval,
+        "since": "2026-12-15T11:31:03Z",
+        "reason": "Permission denied (publickey)",
+    });
+    let row: ActivityItem = serde_json::from_value(item).unwrap();
+    let (r, cx) = rig(cx, |f| {
+        snapshot(
+            f,
+            ActivityPage {
+                items: vec![row.clone()],
+                next: None,
+            },
+        )
+    });
+    wait(cx, |cx| {
+        cx.debug_bounds("activity-result-Outcome unknown · Permission denied (publickey)")
+            .is_some()
+    });
+    r.view.read_with(cx, |a, _| {
+        assert_eq!(
+            words::line(&a.page.items[0], jiff::Timestamp::UNIX_EPOCH).state,
+            "Outcome unknown"
+        );
+    });
+}

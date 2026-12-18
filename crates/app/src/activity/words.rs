@@ -61,6 +61,9 @@ pub(super) fn settled(
             "ticket_status" => "Not sent · ticket status changed".into(),
             other => format!("Not sent · {} changed", visible(other)),
         },
+        State::Unknown {
+            reason: Some(why), ..
+        } if !why.trim().is_empty() => format!("Outcome unknown · {}", visible(why.trim())),
         _ => return None,
     })
 }

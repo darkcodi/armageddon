@@ -184,12 +184,17 @@ pub fn line(f: &Facts) -> Option<Line> {
             )
             .button("Dismiss")
         }
-        ProposalState::Unknown { .. } if push => {
-            let mut line = Line::new(
-                Mark::Dot(Tone::NeedsYou),
-                "Did it push?",
-                " The branch couldn't be read back · ",
-            );
+        ProposalState::Unknown { reason, .. } if push => {
+            let rest = match reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(crate::agents::words::visible)
+            {
+                Some(why) => format!(" {why} · "),
+                None => " The branch couldn't be read back · ".to_owned(),
+            };
+            let mut line = Line::new(Mark::Dot(Tone::NeedsYou), "Did it push?", rest);
             line.link = Some(format!("Check in {source}"));
             line.opens_link = target_url(f);
             line.button("No").button("Yes")
@@ -540,7 +545,7 @@ fn arc(window: &mut Window, c: Point<Pixels>, r: f32, from: f32, to: f32, color:
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use armageddon_proto::local_api::proposals::Proposal;
 
     use super::*;
@@ -880,6 +885,15 @@ mod tests {
             l.opens_link.as_deref(),
             Some("https://gitlab.acme.dev/pay/api/-/merge_requests/120")
         );
+        // A non-push Unknown ignores any reason and keeps its bridge-specific wording.
+        let mut with_reason = unknown.clone();
+        if let ProposalState::Unknown { reason, .. } = &mut with_reason.brief.state {
+            *reason = Some("Permission denied (publickey)".into());
+        }
+        let l = unknown_line(&with_reason);
+        assert_eq!(l.bold, "Did it post?");
+        assert_eq!(l.rest, " Slack didn't confirm · ");
+        assert_eq!(l.link.as_deref(), Some("Check in Slack"));
         // Nothing else opens a page from the line's words.
         for (state, l, _) in lines() {
             if state != "unknown" {

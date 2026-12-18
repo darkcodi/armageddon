@@ -85,7 +85,7 @@ pub(super) use upgrade::review_legacy_approvals;
 pub(in crate::store) use workstreams::Arrived;
 pub(in crate::store) use workstreams::add_note_in;
 pub(super) use workstreams::create::{
-    incident_workstream, review_workstream, subject as link_subject,
+    coder_workstream, incident_workstream, review_workstream, subject as link_subject,
 };
 pub(super) use workstreams::read::{found, head as search_head};
 pub(super) use workstreams::review::upgrade_review_posts;

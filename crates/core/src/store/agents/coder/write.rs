@@ -11,9 +11,10 @@ use armageddon_proto::local_api::proposals::{AgentRole, Author};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::{
-    CoderClaim, CoderClaimed, CoderDraft, CoderEditor, CoderFacts, CoderFix, CoderKept, CoderKey,
-    CoderMade, CoderObserved, CoderOutcome, CoderPhase, CoderProposed, CoderPushJob, CoderSnapshot,
-    corrupt, facts, generation,
+    AcquireId, CoderAcquired, CoderClaim, CoderClaimed, CoderDraft, CoderEditor, CoderFacts,
+    CoderFix, CoderKept, CoderKey, CoderMade, CoderObserved, CoderOutcome, CoderPhase,
+    CoderProposed, CoderPushJob, CoderSettled, CoderSnapshot, SettleDone, corrupt, facts,
+    generation, intake,
 };
 use crate::effects::Executed;
 use crate::store::agents::{
@@ -1059,72 +1060,207 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let g = i64::try_from(o.generation)
-            .ok()
-            .filter(|g| *g > 0)
-            .ok_or_else(|| conflict("no such failure"))?;
-        let project: Option<(String, String)> = tx
-            .prepare_cached(
-                "SELECT project,scope FROM coder_projects
-                 WHERE bridge_id=?1 AND id=?2 AND registration=?3 AND problem IS NULL",
-            )?
-            .query_row(
-                params![o.bridge.as_str(), o.coder.as_str(), o.registration],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let Some((project, scope)) = project else {
-            return Err(conflict("Local fixes are no longer enabled here."));
-        };
-        let trigger = tx
-            .prepare_cached(
-                "SELECT 1 FROM events WHERE change_seq=?1 AND bridge_id=?2
-                 AND kind='pipeline.failed' AND deleted=0",
-            )?
-            .exists(params![g, o.bridge.as_str()])?;
-        let reads = tx
-            .prepare_cached(
-                "SELECT count(*) FROM requests WHERE request_id IN (?1,?2) AND bridge_id=?3
-                 AND state='completed' AND result_valid=1",
-            )?
-            .query_row(
-                params![
-                    o.change_read.as_str(),
-                    o.pipeline_read.as_str(),
-                    o.bridge.as_str()
-                ],
-                |r| r.get::<_, i64>(0),
-            )?;
-        let active = tx
-            .prepare_cached(super::ACTIVE)?
-            .exists([o.workstream.as_str()])?;
-        if !trigger || reads != 2 || !active || o.change_read == o.pipeline_read {
-            return Err(conflict("not an observed failure"));
-        }
-        tx.execute(
-            "INSERT INTO coder_intake(generation,bridge_id,registration,coder_id,project,scope,
-               change,pipeline,head,workstream,failed,observed_at,change_read,pipeline_read)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
-            params![
-                g,
-                o.bridge.as_str(),
-                o.registration,
-                o.coder.as_str(),
-                project,
-                scope,
-                o.change.as_str(),
-                o.pipeline.as_str(),
-                o.head.as_str(),
-                o.workstream.as_str(),
-                o.failed,
-                ns(o.observed_at)?,
-                o.change_read.as_str(),
-                o.pipeline_read.as_str()
-            ],
-        )?;
+        observe(&tx, o)?;
         tx.commit()?;
         Ok(())
     }
+
+    /// Settles one acquisition: `decide` runs inside the transaction on its reads (the agents'
+    /// offline selection), and an agreed failure is recorded on the merge request's active
+    /// workstream, or a new one. A refusal ends the acquisition with its word; a superseded
+    /// or unreadable one ends stale or failed. Nothing is offered. `None` when the row is no
+    /// longer at `ready`.
+    pub fn coder_settle(
+        &mut self,
+        id: AcquireId,
+        now: jiff::Timestamp,
+        decide: impl FnOnce(Option<&CoderAcquired>) -> CoderSettled,
+    ) -> Result<Option<SettleDone>, AgentsError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let out = settle(&tx, id, now, decide)?;
+        tx.commit()?;
+        Ok(out)
+    }
+}
+
+/// One settle's end, with the word the row keeps.
+fn conclude(
+    tx: &Connection,
+    id: AcquireId,
+    stage: &str,
+    why: Option<&'static str>,
+) -> Result<Option<SettleDone>, AgentsError> {
+    tx.prepare_cached(
+        "UPDATE coder_acquire SET stage=?2,why=?3,waiting=NULL
+         WHERE seq=?1 AND stage='ready'",
+    )?
+    .execute(params![id.0, stage, why])?;
+    Ok(Some(match stage {
+        "refused" | "stale" => SettleDone::Word(why.unwrap_or("refused")),
+        _ => SettleDone::Failed,
+    }))
+}
+
+fn settle(
+    tx: &Connection,
+    id: AcquireId,
+    now: jiff::Timestamp,
+    decide: impl FnOnce(Option<&CoderAcquired>) -> CoderSettled,
+) -> Result<Option<SettleDone>, AgentsError> {
+    let Some(row) = intake::settle_row(tx, id.0)? else {
+        return Ok(None);
+    };
+    // The trigger, by the row's pipeline column: a tombstone or a revision ends stale.
+    if !intake::live(tx, id.0, &row.pipeline)? {
+        return conclude(tx, id, "stale", Some("pipeline"));
+    }
+    // The MR ended at or after the trigger, even if that cause arrived between the trigger's
+    // ingest and this settle: a superseded failure is never observed.
+    if let Some(why) = intake::ended_after(tx, id.0, &row.bridge, &row.change)? {
+        return conclude(tx, id, "stale", Some(why));
+    }
+    let bad = || StoreError::decode("coder acquisition", "invalid row");
+    let acquired = intake::acquired(tx, id.0)?;
+    match decide(acquired.as_ref()) {
+        CoderSettled::Agrees { head, failed } => {
+            // The merge request's active workstream, or a new one.
+            let linked: Vec<String> = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT l.workstream_id FROM workstream_links l
+                     JOIN workstreams w ON w.id=l.workstream_id
+                     WHERE l.ref=?1 AND w.state NOT IN ('done','archived')
+                     ORDER BY l.workstream_id LIMIT 2",
+                )?;
+                let mut rows = stmt.query([&row.change])?;
+                let mut ids = Vec::new();
+                while let Some(r) = rows.next()? {
+                    ids.push(r.get(0)?);
+                }
+                ids
+            };
+            let bridge: armageddon_proto::BridgeId = row.bridge.parse().map_err(|_| bad())?;
+            let change = row.change.parse().map_err(|_| bad())?;
+            let mut out = Executed::default();
+            let workstream = match linked.as_slice() {
+                [one] => one.clone(),
+                [] => {
+                    let made = crate::ids::workstream_id(now).map_err(StoreError::from)?;
+                    let trigger = acquired
+                        .as_ref()
+                        .ok_or_else(|| bad())?
+                        .trigger
+                        .event
+                        .clone();
+                    proposals::coder_workstream(
+                        tx,
+                        &made,
+                        &bridge,
+                        &change,
+                        &row.registration,
+                        &trigger,
+                        now,
+                        &mut out,
+                    )?;
+                    made.as_str().to_owned()
+                }
+                _ => return conclude(tx, id, "stale", Some("workstream")),
+            };
+            let observed = CoderObserved {
+                generation: id.sequence(),
+                bridge,
+                registration: row.registration,
+                coder: row.coder.parse().map_err(|_| bad())?,
+                workstream: workstream.parse().map_err(|_| bad())?,
+                change,
+                pipeline: row.pipeline.parse().map_err(|_| bad())?,
+                head,
+                failed,
+                observed_at: now.into(),
+                change_read: row.change_read.parse().map_err(|_| bad())?,
+                pipeline_read: row.pipeline_read.parse().map_err(|_| bad())?,
+            };
+            observe(tx, &observed)?;
+            tx.prepare_cached(
+                "UPDATE coder_acquire SET stage='observed' WHERE seq=?1 AND stage='ready'",
+            )?
+            .execute([id.0])?;
+            Ok(Some(SettleDone::Observed(out)))
+        }
+        CoderSettled::Refused(why) => conclude(tx, id, "refused", Some(why)),
+        CoderSettled::Stale(why) => conclude(tx, id, "stale", Some(why)),
+        CoderSettled::Failed => conclude(tx, id, "failed", None),
+    }
+}
+
+/// The observed failure's row, with every check its writer makes: the project still granted,
+/// the trigger live, both reads committed and valid, the workstream active.
+pub(in crate::store) fn observe(conn: &Connection, o: &CoderObserved) -> Result<(), AgentsError> {
+    let g = i64::try_from(o.generation)
+        .ok()
+        .filter(|g| *g > 0)
+        .ok_or_else(|| conflict("no such failure"))?;
+    let project: Option<(String, String)> = conn
+        .prepare_cached(
+            "SELECT project,scope FROM coder_projects
+                 WHERE bridge_id=?1 AND id=?2 AND registration=?3 AND problem IS NULL",
+        )?
+        .query_row(
+            params![o.bridge.as_str(), o.coder.as_str(), o.registration],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((project, scope)) = project else {
+        return Err(conflict("Local fixes are no longer enabled here."));
+    };
+    let trigger = conn
+        .prepare_cached(
+            "SELECT 1 FROM events WHERE change_seq=?1 AND bridge_id=?2
+                 AND kind='pipeline.failed' AND deleted=0",
+        )?
+        .exists(params![g, o.bridge.as_str()])?;
+    let reads = conn
+        .prepare_cached(
+            "SELECT count(*) FROM requests WHERE request_id IN (?1,?2) AND bridge_id=?3
+                 AND state='completed' AND result_valid=1",
+        )?
+        .query_row(
+            params![
+                o.change_read.as_str(),
+                o.pipeline_read.as_str(),
+                o.bridge.as_str()
+            ],
+            |r| r.get::<_, i64>(0),
+        )?;
+    let active = conn
+        .prepare_cached(super::ACTIVE)?
+        .exists([o.workstream.as_str()])?;
+    if !trigger || reads != 2 || !active || o.change_read == o.pipeline_read {
+        return Err(conflict("not an observed failure"));
+    }
+    conn.execute(
+        "INSERT INTO coder_intake(generation,bridge_id,registration,coder_id,project,scope,
+               change,pipeline,head,workstream,failed,observed_at,change_read,pipeline_read)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+        params![
+            g,
+            o.bridge.as_str(),
+            o.registration,
+            o.coder.as_str(),
+            project,
+            scope,
+            o.change.as_str(),
+            o.pipeline.as_str(),
+            o.head.as_str(),
+            o.workstream.as_str(),
+            o.failed,
+            ns(o.observed_at)?,
+            o.change_read.as_str(),
+            o.pipeline_read.as_str()
+        ],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

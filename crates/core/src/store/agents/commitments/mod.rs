@@ -26,6 +26,8 @@ pub struct WorkQueued {
     pub commitments: bool,
     pub fixes: bool,
     pub incidents: bool,
+    /// Observed failures the Coder may acquire, promoted to work at this commit.
+    pub coders: bool,
     pub executed: crate::effects::Executed,
 }
 

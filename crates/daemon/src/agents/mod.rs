@@ -233,7 +233,6 @@ impl Agents {
         let coder_wall = wall.clone();
         let coder_writer = enable_coder
             .then(|| store::coder_writer(store.clone(), links.changes().clone(), executor.clone()));
-        let offers = (store.clone(), links.changes().clone(), timer.clone());
         let mut core = CoreStore::with_changes(store.clone(), links.changes().clone());
         if enable_commitments {
             commitments::recover(&store).await?;
@@ -269,6 +268,17 @@ impl Agents {
             store
                 .call(|s| {
                     s.enable_fix_intake();
+                    Ok(())
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        // The Coder's intake stamps failures only while its reader and settler will run:
+        // the writer is the Coder host's, made only when the host can start.
+        if enable_coder {
+            store
+                .call(|s| {
+                    s.enable_coder_intake();
                     Ok(())
                 })
                 .await
@@ -349,7 +359,7 @@ impl Agents {
             commitments::Worker::start(
                 store,
                 links.changes().clone(),
-                executor,
+                executor.clone(),
                 timer,
                 drivers.inference.clone(),
                 cwd.clone(),
@@ -361,13 +371,11 @@ impl Agents {
             None => None,
         };
         let coders = coder.as_ref().map(|host| {
-            let (store, changes, timer) = offers;
             crate::links::coders::Worker::start(
-                store,
+                links.clone(),
                 host.clone(),
-                changes,
+                executor.clone(),
                 roles.subscribe(),
-                timer,
             )
         });
         let reviews = if enable_review {

@@ -44,9 +44,9 @@ pub use assistant::{
     AssistantPreview, AssistantSubmit,
 };
 pub use coder::{
-    CoderClaim, CoderClaimed, CoderConsent, CoderDraft, CoderEditor, CoderFacts, CoderFix,
-    CoderKept, CoderKey, CoderMade, CoderObserved, CoderOutcome, CoderPhase, CoderProposed,
-    CoderPushJob, CoderRead, CoderSnapshot,
+    AcquireId, CoderAcquired, CoderClaim, CoderClaimed, CoderConsent, CoderDraft, CoderEditor,
+    CoderFacts, CoderFix, CoderKept, CoderKey, CoderMade, CoderObserved, CoderOutcome, CoderPhase,
+    CoderProposed, CoderPushJob, CoderRead, CoderSettled, CoderSnapshot, CoderStep, SettleDone,
 };
 pub use entries::MAX_ENTRIES;
 pub use fetched::{FETCH_AGAIN, Fetched, MAX_FETCHED, MAX_FETCHED_BYTES, MAX_REF_BYTES, Missing};

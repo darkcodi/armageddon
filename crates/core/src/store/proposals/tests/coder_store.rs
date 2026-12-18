@@ -5,9 +5,9 @@ use super::*;
 use crate::store::agents::{LedgerCharge, LedgerReservation, MayPropose, SessionRecord};
 use crate::store::events::last_change;
 use crate::store::{
-    CoderClaim, CoderClaimed, CoderDraft, CoderEditor, CoderFix, CoderKey, CoderMade,
-    CoderObserved, CoderOutcome, CoderPhase, CoderProposed, CoderPushJob, CoderSnapshot,
-    NewRequest, PushDraft, ResultCheck,
+    AcquireId, CoderClaim, CoderClaimed, CoderDraft, CoderEditor, CoderFix, CoderKey, CoderMade,
+    CoderObserved, CoderOutcome, CoderPhase, CoderProposed, CoderPushJob, CoderSettled,
+    CoderSnapshot, CoderStep, NewRequest, PushDraft, ResultCheck, SettleDone, TriageWrite,
 };
 use armageddon_proto::local_api::agents::coder::{
     ApplyCoderProject, CoderProjectChange, GetCoderProjects,
@@ -19,6 +19,7 @@ use armageddon_proto::local_api::proposals::StateName;
 use armageddon_proto::local_api::workstreams::Line;
 use armageddon_proto::local_api::{CoderMappingId, SessionId, WorkstreamId};
 use armageddon_proto::{RequestOutcome, Timestamp};
+use rusqlite::params;
 use std::time::Duration;
 
 const PROJECT: &str = "gitlab:project:pay/api";
@@ -83,6 +84,17 @@ fn disable(s: &mut Store, at: &str) {
         },
     };
     s.apply_coder_project(&op, None, t(at)).unwrap();
+}
+
+fn coder_off(s: &mut Store) {
+    let mut settings = s.agent_settings().unwrap();
+    for r in &mut settings.roles {
+        if r.role == AgentRole::Coder {
+            r.at_once = 0;
+        }
+    }
+    s.put_agent_settings(&PutAgentSettings { settings })
+        .unwrap();
 }
 
 fn coder_on(s: &mut Store) {
@@ -1375,4 +1387,555 @@ fn the_coder_is_offered_each_open_failure_with_no_job_oldest_first() {
         case(&mut w.s);
         assert!(w.s.coder_unoffered(0, 10).unwrap().is_empty(), "{name}");
     }
+}
+
+// ==== The Coder's acquisition (M8d-coder-acquire) ====
+
+/// A world whose Coder may acquire: the project, the Coder, the intake and its cursor on.
+fn coded() -> Store {
+    let mut s = super::world();
+    enable(&mut s);
+    coder_on(&mut s);
+    s.enable_coder_intake();
+    s.begin_intake().unwrap();
+    s
+}
+
+/// The trigger, a failed pipeline on `mr` at `at`: its generation.
+fn stamped(s: &mut Store, at: &str, mr: &str) -> u64 {
+    let event = json!({"kind":"pipeline.failed","id":PIPELINE,"subject":PIPELINE,
+        "scope":"project:pay/api","occurred_at":Timestamp::from(t(at)),"refs":[mr],
+        "fields":{"status":"failed","ref":"fix/rounding","sha":HEAD,
+            "failed_jobs":["test_proration"]}});
+    super::results::push(s, "gitlab", vec![event], t(at));
+    u64::try_from(last_change(s.connection()).unwrap()).unwrap()
+}
+
+/// One acquisition's stage and why.
+fn acquired(s: &Store, generation: u64) -> (String, Option<String>) {
+    s.connection()
+        .query_row(
+            "SELECT stage,why FROM coder_acquire WHERE seq=?1",
+            [i64::try_from(generation).unwrap()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+}
+
+fn id(generation: u64) -> AcquireId {
+    AcquireId(i64::try_from(generation).unwrap())
+}
+
+/// The batch's triage: its cursor commit.
+fn commit(s: &mut Store) -> bool {
+    let w = TriageWrite {
+        at: t("11:33").into(),
+        through: last_change(s.connection()).unwrap(),
+        events: Vec::new(),
+        record: "opaque".into(),
+    };
+    s.record_triage_with_work(&w, |_| false).unwrap().coders
+}
+
+/// One read of `subject`, as its delivery answers it.
+fn answered(s: &mut Store, at: &str, subject: &str, request: &armageddon_proto::RequestId) {
+    s.request_sent(request, t(at)).unwrap();
+    let outcome: RequestOutcome = serde_json::from_value(
+        json!({"request_id":request,"status":"completed","at":Timestamp::from(t(at)),
+            "result":{"ref":subject,"fields":{"head_sha":HEAD}}}),
+    )
+    .unwrap();
+    s.record_outcome(&bridge("gitlab"), &outcome, &ResultCheck::Valid, t(at))
+        .unwrap();
+}
+
+/// The acquisition of a failure on `mr`: promoted, its two reads answered, ready to settle.
+fn readied(s: &mut Store, mr: &str) -> u64 {
+    let g = stamped(s, "11:01", mr);
+    assert!(commit(s), "the cursor promotes the acquisition");
+    for (n, subject) in [1, 2].into_iter().zip([mr, PIPELINE]) {
+        let at = format!("11:4{n}");
+        let CoderStep::Dispatch(request) = s.advance_coder(id(g), t(&at), t("12:00"), 4).unwrap()
+        else {
+            panic!("read {n} was not dispatched");
+        };
+        assert_eq!(request.bridge, bridge("gitlab"));
+        assert_eq!(request.kind.as_str(), "object");
+        assert_eq!(json!(request.params), json!({"ref":subject}));
+        answered(s, &at, subject, &request.id);
+    }
+    assert_eq!(acquired(s, g).0, "work");
+    assert!(matches!(
+        s.advance_coder(id(g), t("11:50"), t("12:00"), 4).unwrap(),
+        CoderStep::Ready
+    ));
+    assert_eq!(acquired(s, g).0, "ready");
+    g
+}
+
+#[test]
+fn the_stamp_takes_one_fresh_single_mr_failure_and_nothing_else() {
+    let edited = json!({"edited_at":Timestamp::from(t("11:01"))});
+    let other = json!("gitlab:mr:pay/api!121");
+    for (name, event, rows) in [
+        ("fresh", json!({}), 1),
+        (
+            "history",
+            json!({"occurred_at":Timestamp::from(t("10:59"))}),
+            0,
+        ),
+        ("edited", edited, 0),
+        ("two merge requests", json!({"refs":[CHANGE, other]}), 0),
+        (
+            "a scope with no project",
+            json!({"scope":"project:pay/web"}),
+            0,
+        ),
+        ("no failure", json!({"kind":"pipeline.succeeded"}), 0),
+    ] {
+        let mut s = coded();
+        let at = event
+            .get("occurred_at")
+            .cloned()
+            .unwrap_or(json!(Timestamp::from(t("11:01"))));
+        let mut trigger = json!({"kind":"pipeline.failed","id":PIPELINE,"subject":PIPELINE,
+            "scope":"project:pay/api","occurred_at":at,"refs":[CHANGE],
+            "fields":{"status":"failed","ref":"fix/rounding","sha":HEAD,
+                "failed_jobs":["test_proration"]}});
+        for (key, value) in event.as_object().unwrap() {
+            trigger[key.as_str()] = value.clone();
+        }
+        super::results::push(&mut s, "gitlab", vec![trigger], t("11:05"));
+        assert_eq!(count(&s, "coder_acquire"), rows, "{name}");
+        if rows == 1 {
+            let row: (String, String, String) = s
+                .connection()
+                .query_row("SELECT stage,change,pipeline FROM coder_acquire", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .unwrap();
+            assert_eq!(row, ("intake".into(), CHANGE.into(), PIPELINE.into()));
+        }
+    }
+    // The Coder off, or the cursor or the worker absent: no acquisition at all.
+    for (name, on, intake, cursor) in [
+        ("the Coder off", false, true, true),
+        ("the worker absent", true, false, true),
+        ("no cursor", true, true, false),
+    ] {
+        let mut s = super::world();
+        enable(&mut s);
+        if on {
+            coder_on(&mut s);
+        } else {
+            coder_off(&mut s);
+        }
+        if intake {
+            s.enable_coder_intake();
+        }
+        if cursor {
+            s.begin_intake().unwrap();
+        }
+        super::results::push(
+            &mut s,
+            "gitlab",
+            vec![
+                json!({"kind":"pipeline.failed","id":PIPELINE,"subject":PIPELINE,
+                "scope":"project:pay/api","occurred_at":Timestamp::from(t("11:01")),
+                "refs":[CHANGE],
+                "fields":{"status":"failed","failed_jobs":["test_proration"]}}),
+            ],
+            t("11:05"),
+        );
+        assert_eq!(count(&s, "coder_acquire"), 0, "{name}");
+    }
+}
+
+#[test]
+fn an_acquisition_is_promoted_only_by_the_committed_cursor() {
+    let mut s = coded();
+    let g = stamped(&mut s, "11:01", CHANGE);
+    assert_eq!(acquired(&s, g).0, "intake");
+    assert!(s.coder_work(None, 10).unwrap().is_empty());
+    assert!(commit(&mut s));
+    assert_eq!(
+        s.coder_work(None, 10).unwrap(),
+        vec![(id(g), false)],
+        "the merge request read is not made yet"
+    );
+}
+
+#[test]
+fn the_two_reads_are_reserved_one_at_a_time_and_then_ready() {
+    let mut s = coded();
+    let g = stamped(&mut s, "11:01", CHANGE);
+    assert!(commit(&mut s));
+    // A read in flight is the sweeper's, never a second reservation.
+    let CoderStep::Dispatch(first) = s.advance_coder(id(g), t("11:41"), t("11:51"), 4).unwrap()
+    else {
+        panic!("the merge request read was not dispatched");
+    };
+    let CoderStep::Waiting { request, deadline } =
+        s.advance_coder(id(g), t("11:42"), t("11:52"), 4).unwrap()
+    else {
+        panic!("the waiting read was not reported");
+    };
+    assert_eq!(request, first.id);
+    assert_eq!(deadline, t("11:51").into());
+    assert_eq!(acquired(&s, g), ("waiting".into(), None));
+    // No bridge capacity: the second read waits, and the first stays reserved.
+    answered(&mut s, "11:43", CHANGE, &first.id);
+    assert_eq!(acquired(&s, g).0, "work");
+    assert!(matches!(
+        s.advance_coder(id(g), t("11:44"), t("11:54"), 0).unwrap(),
+        CoderStep::Busy
+    ));
+    let CoderStep::Dispatch(second) = s.advance_coder(id(g), t("11:45"), t("11:55"), 4).unwrap()
+    else {
+        panic!("the pipeline read was not dispatched");
+    };
+    assert_eq!(json!(second.params), json!({"ref":PIPELINE}));
+    assert_ne!(first.id, second.id);
+    answered(&mut s, "11:46", PIPELINE, &second.id);
+    assert!(matches!(
+        s.advance_coder(id(g), t("11:47"), t("11:57"), 4).unwrap(),
+        CoderStep::Ready
+    ));
+    assert_eq!(s.coder_ready(None, 10).unwrap(), vec![id(g)]);
+    assert_eq!(acquired(&s, g).0, "ready");
+    // Ready is final for the reads loop: no third read is reserved.
+    assert!(s.coder_work(None, 10).unwrap().is_empty());
+}
+
+#[test]
+fn a_read_that_never_answers_expires_its_acquisition() {
+    let mut s = coded();
+    let g = stamped(&mut s, "11:01", CHANGE);
+    assert!(commit(&mut s));
+    let CoderStep::Dispatch(first) = s.advance_coder(id(g), t("11:41"), t("11:51"), 4).unwrap()
+    else {
+        panic!()
+    };
+    let CoderStep::Waiting { request, deadline } =
+        s.advance_coder(id(g), t("11:42"), t("12:00"), 4).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(request, first.id);
+    assert_eq!(deadline, t("11:51").into());
+    assert!(matches!(
+        s.advance_coder(id(g), t("11:52"), t("12:00"), 4).unwrap(),
+        CoderStep::Expired
+    ));
+    assert_eq!(acquired(&s, g).0, "expired");
+}
+
+#[test]
+fn an_acquisition_in_flight_survives_a_reopen_of_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("coder.db");
+    let g = {
+        let mut s = Store::open(&path).unwrap();
+        super::populate(&mut s);
+        enable(&mut s);
+        coder_on(&mut s);
+        s.enable_coder_intake();
+        s.begin_intake().unwrap();
+        let g = stamped(&mut s, "11:01", CHANGE);
+        assert!(commit(&mut s));
+        let CoderStep::Dispatch(_) = s.advance_coder(id(g), t("11:41"), t("12:00"), 4).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(acquired(&s, g).0, "waiting");
+        g
+    };
+    let mut s = Store::open(&path).unwrap();
+    s.enable_coder_intake();
+    assert_eq!(
+        acquired(&s, g).0,
+        "waiting",
+        "the read in flight is the sweeper's"
+    );
+    // The read in flight when the store closed: delivered and answered after the reopen,
+    // never reserved again.
+    let waiting: String = s
+        .connection()
+        .query_row("SELECT waiting FROM coder_acquire", [], |r| r.get(0))
+        .unwrap();
+    let request: armageddon_proto::RequestId = waiting.parse().unwrap();
+    answered(&mut s, "11:53", CHANGE, &request);
+    assert_eq!(acquired(&s, g).0, "work");
+    assert_eq!(
+        s.coder_work(None, 10).unwrap(),
+        vec![(id(g), true)],
+        "the merge request read is made"
+    );
+    let CoderStep::Dispatch(second) = s.advance_coder(id(g), t("11:54"), t("12:00"), 4).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(json!(second.params), json!({"ref":PIPELINE}));
+}
+
+#[test]
+fn an_open_acquisition_stales_by_its_first_cause() {
+    const NEXT: &str = "gitlab:pipeline:pay/api#5532";
+    let tombstone = json!({"kind":"pipeline.failed","id":PIPELINE,"subject":PIPELINE,
+        "scope":"project:pay/api","occurred_at":Timestamp::from(t("11:01")),
+        "deleted":true});
+    for (name, event, why, stage) in [
+        (
+            "a later pipeline",
+            pipeline(NEXT, "pipeline.succeeded", "11:09", CHANGE),
+            "pipeline",
+            "work",
+        ),
+        (
+            "a later failure",
+            pipeline(NEXT, "pipeline.failed", "11:09", CHANGE),
+            "pipeline",
+            "work",
+        ),
+        (
+            "the MR closed",
+            change("change.closed", "11:09", CHANGE, "closed"),
+            "closed",
+            "work",
+        ),
+        (
+            "the MR merged",
+            change("change.merged", "11:09", CHANGE, "merged"),
+            "merged",
+            "work",
+        ),
+        (
+            "a tombstoned trigger",
+            tombstone.clone(),
+            "pipeline",
+            "waiting",
+        ),
+        (
+            "a tombstoned trigger at intake",
+            tombstone,
+            "pipeline",
+            "intake",
+        ),
+    ] {
+        let mut s = coded();
+        let g = stamped(&mut s, "11:01", CHANGE);
+        if stage != "intake" {
+            assert!(commit(&mut s));
+        }
+        if stage == "waiting" {
+            let CoderStep::Dispatch(_) = s.advance_coder(id(g), t("11:41"), t("11:51"), 4).unwrap()
+            else {
+                panic!()
+            };
+        }
+        super::results::push(&mut s, "gitlab", vec![event], t("11:10"));
+        assert_eq!(
+            acquired(&s, g),
+            ("stale".into(), Some(why.into())),
+            "{name}"
+        );
+    }
+    // An older report arriving late stales nothing.
+    let mut s = coded();
+    let g = stamped(&mut s, "11:05", CHANGE);
+    assert!(commit(&mut s));
+    super::results::push(
+        &mut s,
+        "gitlab",
+        vec![pipeline(NEXT, "pipeline.succeeded", "11:01", CHANGE)],
+        t("11:10"),
+    );
+    assert_eq!(acquired(&s, g).0, "work");
+}
+
+#[test]
+fn the_settle_records_the_agreed_failure_on_a_new_workstream_of_its_mr() {
+    let mut s = coded();
+    let g = readied(&mut s, CHANGE);
+    let out = s
+        .coder_settle(id(g), t("11:59"), |a| {
+            assert!(a.is_some(), "the acquisition reads back");
+            CoderSettled::Agrees {
+                head: HEAD.parse().unwrap(),
+                failed: "test_proration".into(),
+            }
+        })
+        .unwrap();
+    let Some(SettleDone::Observed(executed)) = &out else {
+        panic!("a new workstream reached the board")
+    };
+    assert!(!executed.workstreams.is_empty());
+    assert_eq!(acquired(&s, g).0, "observed");
+    assert_eq!(count(&s, "coder_intake"), 1);
+    let ws: String = s
+        .connection()
+        .query_row("SELECT workstream FROM coder_intake", [], |r| r.get(0))
+        .unwrap();
+    let linked: i64 = s
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM workstream_links WHERE workstream_id=?1 AND ref=?2",
+            params![ws, CHANGE],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(linked, 1, "the new workstream links the merge request");
+    assert_eq!(s.coder_unoffered(0, 10).unwrap().len(), 1, "it is offered");
+}
+
+#[test]
+fn the_settle_reuses_the_mrs_active_workstream_and_refuses_an_ambiguous_one() {
+    const W1: &str = "ws_01JFN00000000000000000000B";
+    const W2: &str = "ws_01JFN00000000000000000000C";
+    for (name, workstreams, want) in [
+        ("one active", vec![(W1, "doing")], W1),
+        ("an archived one only", vec![(W1, "archived")], "new"),
+        ("no workstream", vec![], "new"),
+        ("two active", vec![(W1, "doing"), (W2, "waiting")], "stale"),
+    ] {
+        let mut s = coded();
+        let g = readied(&mut s, CHANGE);
+        for (ws, state) in workstreams.clone() {
+            s.connection()
+                .execute(
+                    "INSERT INTO workstreams (id, title, state, created_at, updated_at)
+                     VALUES (?1, 'Another', ?2, 0, 0)",
+                    params![ws, state],
+                )
+                .unwrap();
+            s.connection()
+                .execute(
+                    "INSERT INTO workstream_links(workstream_id,ref,n) VALUES (?1,?2,0)",
+                    params![ws, CHANGE],
+                )
+                .unwrap();
+        }
+        let out = s
+            .coder_settle(id(g), t("11:59"), |a| {
+                assert!(a.is_some(), "{name}");
+                CoderSettled::Agrees {
+                    head: HEAD.parse().unwrap(),
+                    failed: "test_proration".into(),
+                }
+            })
+            .unwrap();
+        let (stage, why) = acquired(&s, g);
+        match want {
+            "stale" => {
+                assert_eq!(
+                    (stage.as_str(), why.as_deref()),
+                    ("stale", Some("workstream")),
+                    "{name}"
+                );
+                assert_eq!(count(&s, "coder_intake"), 0, "{name}");
+            }
+            "new" => {
+                assert_eq!(stage, "observed", "{name}");
+                let Some(SettleDone::Observed(executed)) = &out else {
+                    panic!("{name}")
+                };
+                assert!(!executed.workstreams.is_empty(), "{name}");
+                let ws: String = s
+                    .connection()
+                    .query_row("SELECT workstream FROM coder_intake", [], |r| r.get(0))
+                    .unwrap();
+                assert!(!workstreams.iter().any(|(w, _)| *w == ws), "{name}");
+            }
+            _ => {
+                assert_eq!(stage, "observed", "{name}");
+                let ws: String = s
+                    .connection()
+                    .query_row("SELECT workstream FROM coder_intake", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(ws, want, "{name}");
+                let SettleDone::Observed(executed) = out.as_ref().unwrap() else {
+                    panic!("{name}")
+                };
+                assert!(executed == &Default::default(), "{name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_settle_refuses_and_fails_without_a_card() {
+    let mut s = coded();
+    let g = readied(&mut s, CHANGE);
+    let out = s
+        .coder_settle(id(g), t("11:59"), |a| {
+            assert!(a.is_some());
+            CoderSettled::Refused("evidence")
+        })
+        .unwrap();
+    assert_eq!(out, Some(SettleDone::Word("evidence")));
+    assert_eq!(acquired(&s, g), ("refused".into(), Some("evidence".into())));
+    assert_eq!(count(&s, "coder_intake"), 0);
+    assert!(s.coder_unoffered(0, 10).unwrap().is_empty());
+    // Unreadable now: final, with no word.
+    let mut s = coded();
+    let g = readied(&mut s, CHANGE);
+    s.connection()
+        .execute(
+            "UPDATE requests SET result_valid=0, result_problem='not a change'",
+            [],
+        )
+        .unwrap();
+    let out = s
+        .coder_settle(id(g), t("11:59"), |a| {
+            assert!(a.is_none(), "an invalid read reads back as nothing");
+            CoderSettled::Failed
+        })
+        .unwrap();
+    assert_eq!(out, Some(SettleDone::Failed));
+    assert_eq!(acquired(&s, g), ("failed".into(), None));
+}
+
+#[test]
+fn a_failure_superseded_before_its_row_existed_is_never_observed() {
+    // The MR's merge arrived first; the trigger was stamped after it, so no staling saw the
+    // row it would have staled. The settle's own check decides, not the selection.
+    let mut s = coded();
+    super::results::push(
+        &mut s,
+        "gitlab",
+        vec![change("change.merged", "11:09", CHANGE, "merged")],
+        t("11:09"),
+    );
+    let g = readied(&mut s, CHANGE);
+    let out = s
+        .coder_settle(id(g), t("11:59"), |a| {
+            panic!("a superseded failure never reaches the decision: {a:?}")
+        })
+        .unwrap();
+    assert_eq!(out, Some(SettleDone::Word("merged")));
+    assert_eq!(acquired(&s, g), ("stale".into(), Some("merged".into())));
+    assert_eq!(count(&s, "coder_intake"), 0);
+    assert!(s.coder_unoffered(0, 10).unwrap().is_empty());
+}
+
+#[test]
+fn a_settled_acquisition_is_final_and_never_settled_again() {
+    let mut s = coded();
+    let g = readied(&mut s, CHANGE);
+    s.coder_settle(id(g), t("11:59"), |a| {
+        assert!(a.is_some());
+        CoderSettled::Agrees {
+            head: HEAD.parse().unwrap(),
+            failed: "test_proration".into(),
+        }
+    })
+    .unwrap();
+    assert_eq!(
+        s.coder_settle(id(g), t("12:00"), |a| {
+            panic!("an observed acquisition reads back: {a:?}")
+        })
+        .unwrap(),
+        None
+    );
+    assert_eq!(count(&s, "coder_intake"), 1);
 }

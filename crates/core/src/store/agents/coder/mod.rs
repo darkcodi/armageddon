@@ -26,7 +26,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value};
 
 use super::{AgentsError, conflict, ns, settings};
-use crate::store::{StoreError, events, proposals, time::from_ns};
+use crate::store::{NewRequest, StoreError, events, proposals, time::from_ns};
 
 /// The exact observed failure a job answers: `generation` is its pipeline event's
 /// `change_seq`, never reused.
@@ -37,6 +37,38 @@ pub struct CoderKey {
     pub pipeline: Ref,
     pub change: Ref,
     pub generation: u64,
+}
+
+/// One acquisition of a failed pipeline's reads (V50), by the `pipeline.failed` event's
+/// `change_seq`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AcquireId(pub(in crate::store) i64);
+
+impl AcquireId {
+    /// The acquisition's row: the trigger event's `change_seq`, positive.
+    pub fn sequence(self) -> u64 {
+        self.0.unsigned_abs()
+    }
+}
+
+/// One step of an acquisition, as [`Store::advance_coder`](crate::store::Store::advance_coder)
+/// derives it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CoderStep {
+    /// Reserve and post this object read: the MR first, then the pipeline.
+    Dispatch(NewRequest),
+    /// A read is in flight: the ordinary request sweeper owns it, across a restart.
+    Waiting {
+        request: RequestId,
+        deadline: Timestamp,
+    },
+    /// No bridge capacity for another read now.
+    Busy,
+    /// Both reads answered: the settle may run.
+    Ready,
+    Stale,
+    Failed,
+    Expired,
 }
 
 /// A job's whole identity. Every write compares all of it, `binding` byte for byte.
@@ -231,6 +263,49 @@ impl CoderOutcome {
     pub fn uncertain(self) -> bool {
         matches!(self, Self::Unsettled | Self::UncertainExit)
     }
+}
+
+/// What the settle's caller makes of an acquisition's reads: the agents' offline selection,
+/// run inside the settle's transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CoderSettled {
+    /// The reads agree: this failure, at this head, its first failed job.
+    Agrees { head: CommitSha, failed: String },
+    /// The reads disagree, in one word kept on the row.
+    Refused(&'static str),
+    /// Its consent went while it was being read, in one word.
+    Stale(&'static str),
+    /// Unreadable now: no job, no retry.
+    Failed,
+}
+
+/// One acquisition ready to settle: its row, both reads, the trigger and today's consent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoderAcquired {
+    pub bridge: BridgeId,
+    pub registration: [u8; 16],
+    pub coder: CoderMappingId,
+    pub change: Ref,
+    pub pipeline: Ref,
+    /// The trigger, as the event record keeps it.
+    pub trigger: FoundEvent,
+    /// The trigger's registration (its event's link source, as `facts` reads it).
+    pub trigger_registration: Vec<u8>,
+    pub change_read: CoderRead,
+    pub pipeline_read: CoderRead,
+    pub consent: CoderConsent,
+}
+
+/// What one settle did. [`None`](Option::None) when the row was no longer at `ready`:
+/// staled or settled by someone else, with its word on the row.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SettleDone {
+    /// The failure was recorded: its workstream's effects, to carry.
+    Observed(crate::effects::Executed),
+    /// Final, with the word the row keeps.
+    Word(&'static str),
+    /// Unreadable now: final, with no word.
+    Failed,
 }
 
 /// One observed failure, its two reads committed, for [`Store::coder_observed`]. The

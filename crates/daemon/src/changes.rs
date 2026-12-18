@@ -207,6 +207,7 @@ impl Changes {
         if !receipt.ids.is_empty() {
             self.reviews.notify_one();
             self.fixes.notify_one();
+            self.coders.notify_one();
             self.recheck_reads();
         }
         if let Some(tx) = self.answers.get() {

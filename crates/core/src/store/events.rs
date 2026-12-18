@@ -160,7 +160,13 @@ impl Store {
                     event,
                     matches!(outcome, Outcome::Accepted),
                 )?;
-                super::agents::coder::intake::ingested(&tx, bridge, event, now)?;
+                super::agents::coder::intake::ingested(
+                    &tx,
+                    bridge,
+                    event,
+                    now,
+                    self.coder_intake_enabled && matches!(outcome, Outcome::Accepted),
+                )?;
             }
             match result {
                 Ok(Outcome::Accepted) => response.accepted = response.accepted.saturating_add(1),

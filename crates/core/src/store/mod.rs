@@ -57,15 +57,16 @@ pub use agents::review::session::{
 };
 pub use agents::review::{ReviewEvidence, ReviewId, ReviewRead, ReviewStep};
 pub use agents::{
-    AgentsError, AskChanges, AskSaved, AssistantFinish, AssistantFinished, AssistantInput,
-    AssistantOutcome, AssistantPending, AssistantPreview, AssistantSubmit, CoderClaim,
-    CoderClaimed, CoderConsent, CoderDraft, CoderEditor, CoderFacts, CoderFix, CoderKept, CoderKey,
-    CoderMade, CoderObserved, CoderOutcome, CoderPhase, CoderProposed, CoderPushJob, CoderRead,
-    CoderSnapshot, FETCH_AGAIN, Fetched, IntakeEvent, Interrupted, LedgerCharge, LedgerEntry,
-    LedgerReservation, MAX_ASK_KEY_BYTES, MAX_ENTRIES, MAX_FETCHED, MAX_FETCHED_BYTES,
-    MAX_HOST_BYTES, MAX_INTAKE_BATCH, MAX_INTAKE_BYTES, MAX_LEDGER_SESSION_BYTES, MAX_REF_BYTES,
-    MAX_RULE_BYTES, MAX_THREAD_BYTES, MayPropose, Missing, NewAsk, RunEnded, RunOf, RunOutcome,
-    Saved, SessionRecord, StoredSession, StoredTriage, TRIAGE_KEPT_NS, TriageWrite,
+    AcquireId, AgentsError, AskChanges, AskSaved, AssistantFinish, AssistantFinished,
+    AssistantInput, AssistantOutcome, AssistantPending, AssistantPreview, AssistantSubmit,
+    CoderAcquired, CoderClaim, CoderClaimed, CoderConsent, CoderDraft, CoderEditor, CoderFacts,
+    CoderFix, CoderKept, CoderKey, CoderMade, CoderObserved, CoderOutcome, CoderPhase,
+    CoderProposed, CoderPushJob, CoderRead, CoderSettled, CoderSnapshot, CoderStep, FETCH_AGAIN,
+    Fetched, IntakeEvent, Interrupted, LedgerCharge, LedgerEntry, LedgerReservation,
+    MAX_ASK_KEY_BYTES, MAX_ENTRIES, MAX_FETCHED, MAX_FETCHED_BYTES, MAX_HOST_BYTES,
+    MAX_INTAKE_BATCH, MAX_INTAKE_BYTES, MAX_LEDGER_SESSION_BYTES, MAX_REF_BYTES, MAX_RULE_BYTES,
+    MAX_THREAD_BYTES, MayPropose, Missing, NewAsk, RunEnded, RunOf, RunOutcome, Saved,
+    SessionRecord, SettleDone, StoredSession, StoredTriage, TRIAGE_KEPT_NS, TriageWrite,
 };
 pub use attention::NoticeAttention;
 pub use bridges::keyring::{
@@ -130,6 +131,8 @@ pub struct Store {
     conn: Connection,
     fix_intake_enabled: bool,
     incident_intake_enabled: bool,
+    /// The Coder's intake: a failed pipeline is acquired only while its worker will run.
+    coder_intake_enabled: bool,
     incident_writer: Option<[u8; 16]>,
     zone: Option<jiff::tz::TimeZone>,
 }
@@ -157,6 +160,7 @@ impl Store {
             conn,
             fix_intake_enabled: false,
             incident_intake_enabled: false,
+            coder_intake_enabled: false,
             incident_writer: None,
             zone: None,
         })

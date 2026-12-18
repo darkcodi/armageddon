@@ -731,6 +731,9 @@ impl IntakeStore for CoreStore {
                     if queued.fixes {
                         changes.fixes.notify_one();
                     }
+                    if queued.coders {
+                        changes.coders.notify_one();
+                    }
                     queued.reviews
                 } else {
                     s.record_triage_with_reviews(&w, select)?

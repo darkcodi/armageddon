@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use armageddon_bridge::{PreparedRequest, RequestDelivery, client::REQUEST_RETRY_WAITS};
-use armageddon_core::store::{FixId, NewRequest, ReviewId};
+use armageddon_core::store::{AcquireId, FixId, NewRequest, ReviewId};
 use armageddon_proto::{ErrorCode, ErrorDetail, RequestCall, RequestId, RequestReply};
 
 use super::{Callable, Links, lock, requests::Send};
@@ -13,6 +13,8 @@ use super::{Callable, Links, lock, requests::Send};
 enum Owner {
     Review(ReviewId),
     Fix(FixId),
+    /// One Coder acquisition's read: the merge request's, then the pipeline's.
+    Coder(AcquireId),
 }
 
 pub(super) struct Reservation {
@@ -31,6 +33,13 @@ impl Reservation {
     pub(super) fn fix(id: FixId, row: NewRequest) -> Self {
         Self {
             owner: Owner::Fix(id),
+            row,
+        }
+    }
+
+    pub(super) fn coder(id: AcquireId, row: NewRequest) -> Self {
+        Self {
+            owner: Owner::Coder(id),
             row,
         }
     }
@@ -67,6 +76,7 @@ impl Reservation {
                             match owner {
                                 Owner::Review(_) => "Review request no longer available.",
                                 Owner::Fix(_) => "Linked change request no longer available.",
+                                Owner::Coder(_) => "Failing pipeline read no longer available.",
                             },
                         );
                         changes.requests(s.request_failed_with_changes(
@@ -108,6 +118,7 @@ async fn current(links: &Links, owner: Owner, request: &RequestId) -> bool {
                 .review_request_current(id, &request, timer.now())
                 .unwrap_or(false)),
             Owner::Fix(id) => s.fix_request_current(id, &request, timer.now()),
+            Owner::Coder(id) => s.coder_request_current(id, &request, timer.now()),
         })
         .await
         .unwrap_or(false)
@@ -129,7 +140,6 @@ async fn revoked(links: &Links, owner: Owner, request: &RequestId) {
         }
     }
 }
-
 async fn deliver(
     links: &Links,
     owner: Owner,
@@ -139,6 +149,7 @@ async fn deliver(
     let allowed = match owner {
         Owner::Review(_) => matches!(call.kind.as_str(), "object" | "change.diff"),
         Owner::Fix(_) => call.kind.as_str() == "object" && call.params.contains_key("ref"),
+        Owner::Coder(_) => call.kind.as_str() == "object" && call.params.contains_key("ref"),
     };
     if !allowed || call.params.len() != 1 {
         return None;

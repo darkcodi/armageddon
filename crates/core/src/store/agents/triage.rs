@@ -210,6 +210,7 @@ fn select_work(
     select: &dyn Fn(&IntakeEvent) -> bool,
     include_work: bool,
     fix_intake_enabled: bool,
+    coder_intake_enabled: bool,
 ) -> Result<WorkQueued, AgentsError> {
     let mut stmt = tx.prepare_cached(&RANGE.replace("{EVENT_COLUMNS}", EVENT_COLUMNS))?;
     let mut rows = stmt.query(params![after, write.through, MAX_INTAKE_BATCH + 1])?;
@@ -235,6 +236,9 @@ fn select_work(
             picks.commitments |= commitments::select(tx, e.seq)?;
             if fix_intake_enabled {
                 picks.fixes |= crate::store::fixes::intake::select(tx, e.seq)?;
+            }
+            if coder_intake_enabled {
+                picks.coders |= super::coder::intake::select(tx, e.seq)?;
             }
         }
     }
@@ -357,6 +361,7 @@ impl Store {
                 select,
                 include_work,
                 self.fix_intake_enabled,
+                self.coder_intake_enabled,
             )?
         } else {
             WorkQueued::default()

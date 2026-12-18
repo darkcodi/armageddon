@@ -196,6 +196,18 @@ struct World {
 fn world() -> World {
     let dir = tempfile::tempdir().unwrap();
     let (s, key) = observed(&dir.path().join("private.db"));
+    world_over(dir, s, key)
+}
+
+/// A restart: the same data folder, its store opened afresh, and a new writer.
+async fn reopen(w: World) -> World {
+    w.executor.shutdown().await;
+    let World { dir, key, .. } = w;
+    let s = Store::open(&dir.path().join("private.db")).unwrap();
+    world_over(dir, s, key)
+}
+
+fn world_over(dir: tempfile::TempDir, s: Store, key: Key) -> World {
     let (thread, store) = StoreThread::spawn(s, 4).unwrap();
     let clock = Arc::new(ManualTimer::new(jiff::Timestamp::now()));
     let changes = Arc::new(Changes::new());
@@ -447,7 +459,7 @@ async fn a_restart_recovers_each_phase_a_crash_left_from_the_rows() {
                         &claim,
                         Some(run.as_str()),
                         jiff::Timestamp::now().into(),
-                        |_, _| (CoderOutcome::UncertainExit, None),
+                        |_, _| (CoderOutcome::UncertainExit, None, None),
                     ))
                 })
                 .await
@@ -530,7 +542,7 @@ async fn unverified(w: &World, c: &armageddon_agents::host::coder::Claim, result
                 &claim,
                 Some(run.as_str()),
                 jiff::Timestamp::now().into(),
-                |_, _| (CoderOutcome::Unverified, Some(result)),
+                |_, _| (CoderOutcome::Unverified, Some(result), None),
             ))
         })
         .await
@@ -794,5 +806,158 @@ async fn an_unreadable_record_holds_up_only_its_own_job() {
             .unwrap()
     );
     host.shutdown().await.unwrap();
+    w.executor.shutdown().await;
+}
+
+/// The notes on the job's workstream, oldest first: (text, author).
+fn notes(w: &World) -> Vec<(String, String)> {
+    let db = rusqlite::Connection::open(w.dir.path().join("private.db")).unwrap();
+    db.prepare("SELECT text,author FROM notes ORDER BY rowid")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn by_the_coder(text: &str) -> Vec<(String, String)> {
+    vec![(text.into(), r#"{"by":"agent","role":"coder"}"#.into())]
+}
+
+/// The job's run charged, then its Unverified finish handed to the writer as the worker
+/// hands it, with `fix`.
+async fn finished(w: &World, c: &armageddon_agents::host::coder::Claim, fix: Option<Fix>) {
+    use armageddon_agents::host::coder::{Finish, Outcome};
+    use armageddon_agents::playbook::coder::result::Review;
+    let run = run_of(c);
+    w.store
+        .call(move |s| {
+            Ok(s.ledger_charge(
+                &run,
+                &LedgerCharge {
+                    usd: 10_000,
+                    at: jiff::Timestamp::now().into(),
+                    failed: false,
+                    session_total: None,
+                    estimated: false,
+                },
+            ))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let outcome = Outcome::Unverified(Box::new(Review::empty()));
+    let run = Some(RunId::kept(run_of(c)));
+    w.writer
+        .finish(Finish::fake(c.clone(), run, outcome, fix))
+        .await
+        .unwrap();
+}
+
+/// A fix withheld at its finish, and a Coder that left nothing to commit: each finish leaves
+/// the Coder's one note saying why there's no push, written with the finish itself, and a
+/// restart adds none.
+#[tokio::test]
+async fn a_finish_with_no_push_leaves_the_coders_one_note_across_a_restart() {
+    let cases = [
+        (
+            Some(Fix::Withheld("The edits touch CI files.".into())),
+            "No push was proposed. The edits touch CI files.",
+        ),
+        (
+            None,
+            "No push was proposed. The Coder's work couldn't be checked.",
+        ),
+    ];
+    for (fix, words) in cases {
+        let w = world();
+        let c = claim(&w).await.claim;
+        advance(&w, &c, 3).await;
+        w.changes.take();
+        finished(&w, &c, fix.clone()).await;
+        assert_eq!(notes(&w), by_the_coder(words));
+        assert!(w.changes.take().workstreams, "{words}");
+        let w = reopen(w).await;
+        let session = c.session().as_str().to_owned();
+        let gone = w
+            .writer
+            .propose_push(c.clone(), draft(&session))
+            .await
+            .unwrap();
+        assert_eq!(gone, Proposed::Gone);
+        assert_eq!(notes(&w), by_the_coder(words));
+        w.executor.shutdown().await;
+    }
+}
+
+/// A draft the sweep can't make is refused for good through the writer: the job keeps the
+/// refusal, the Coder's note says why, and after a restart neither a refusal nor the fix's
+/// own push adds a card or a note.
+#[tokio::test]
+async fn a_draft_that_cant_be_made_is_refused_once_with_the_coders_note() {
+    let why = "The fix's commit couldn't be read back to show its push.";
+    let w = world();
+    let c = claim(&w).await.claim;
+    advance(&w, &c, 3).await;
+    finished(&w, &c, serde_json::from_value(ready()).unwrap()).await;
+    assert_eq!(notes(&w), vec![]);
+    w.changes.take();
+    let refused = w.writer.refuse_draft(c.clone(), why.into()).await.unwrap();
+    assert_eq!(refused, Proposed::Refused(why.into()));
+    assert!(w.changes.take().workstreams);
+    let note = by_the_coder(&format!("No push was proposed. {why}"));
+    assert_eq!(notes(&w), note);
+    assert!(w.writer.kept(None, 8).await.unwrap()[0].drafted);
+    let w = reopen(w).await;
+    let again = w
+        .writer
+        .refuse_draft(c.clone(), "Other.".into())
+        .await
+        .unwrap();
+    assert_eq!(again, Proposed::Refused(why.into()));
+    let session = c.session().as_str().to_owned();
+    let proposed = w.writer.propose_push(c, draft(&session)).await.unwrap();
+    assert_eq!(proposed, Proposed::Refused(why.into()));
+    assert_eq!(w.sql::<i64>("SELECT count(*) FROM pushes"), 0);
+    assert_eq!(notes(&w), note);
+    w.executor.shutdown().await;
+}
+
+/// A push refused when proposed leaves the Coder's one note with its words, across a restart;
+/// a card leaves none, even when a refusal follows.
+#[tokio::test]
+async fn a_refused_push_leaves_one_note_and_a_card_none() {
+    let w = world();
+    let c = claim(&w).await.claim;
+    advance(&w, &c, 3).await;
+    finished(&w, &c, serde_json::from_value(ready()).unwrap()).await;
+    let session = c.session().as_str().to_owned();
+    let mut d = draft(&session);
+    d.payload.message = "Another fix\n".into();
+    w.changes.take();
+    let refused = w.writer.propose_push(c.clone(), d).await.unwrap();
+    assert!(matches!(refused, Proposed::Refused(_)));
+    assert!(w.changes.take().workstreams);
+    let note = by_the_coder("No push was proposed. The push isn't the fix this job made.");
+    assert_eq!(notes(&w), note);
+    let w = reopen(w).await;
+    w.writer.propose_push(c, draft(&session)).await.unwrap();
+    assert_eq!(notes(&w), note);
+    w.executor.shutdown().await;
+    // A card: no note, now or after a refusal is asked for.
+    let w = world();
+    let c = claim(&w).await.claim;
+    advance(&w, &c, 3).await;
+    finished(&w, &c, serde_json::from_value(ready()).unwrap()).await;
+    let session = c.session().as_str().to_owned();
+    let card = w
+        .writer
+        .propose_push(c.clone(), draft(&session))
+        .await
+        .unwrap();
+    assert!(matches!(card, Proposed::Card(_)));
+    let still = w.writer.refuse_draft(c, "Words.".into()).await.unwrap();
+    assert_eq!(still, card);
+    assert_eq!(notes(&w), vec![]);
     w.executor.shutdown().await;
 }

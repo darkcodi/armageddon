@@ -608,6 +608,35 @@ pub(super) fn next(conn: &Connection) -> Result<Option<i64>, StoreError> {
 // ---------------------------------------------------------------------------------------------
 // The calls that write.
 
+/// A note on an existing workstream, inside the caller's transaction, as `workstreams.note`
+/// writes it: newest first on its page, and the workstream touched.
+pub(in crate::store) fn add_note_in(
+    conn: &Connection,
+    id: &WorkstreamId,
+    text: &str,
+    by: Author,
+    now: jiff::Timestamp,
+) -> Result<Note, StoreError> {
+    let note = Note {
+        id: crate::ids::note_id(now)?,
+        text: text.to_owned(),
+        by,
+        at: Timestamp::from(now),
+    };
+    conn.prepare_cached(
+        "INSERT INTO notes (id, workstream_id, text, author, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?
+    .execute(params![
+        note.id.as_str(),
+        id.as_str(),
+        note.text,
+        json("author", &note.by)?,
+        now_ns(now)?
+    ])?;
+    touch(conn, id, now)?;
+    Ok(note)
+}
+
 /// A row can become an action result after the page was read. It then
 /// disappears from unread arrivals without needing an acknowledgment.
 pub(super) const SHOWN: &str = "SELECT w.event, w.looked_revision IS NULL AND
@@ -636,23 +665,7 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         must_exist(&tx, &params.id)?;
-        let note = Note {
-            id: crate::ids::note_id(now)?,
-            text: params.text.clone(),
-            by,
-            at: Timestamp::from(now),
-        };
-        tx.prepare_cached(
-            "INSERT INTO notes (id, workstream_id, text, author, at) VALUES (?1, ?2, ?3, ?4, ?5)",
-        )?
-        .execute(params![
-            note.id.as_str(),
-            params.id.as_str(),
-            note.text,
-            json("author", &note.by)?,
-            now_ns(now)?
-        ])?;
-        touch(&tx, &params.id, now)?;
+        let note = add_note_in(&tx, &params.id, &params.text, by, now)?;
         tx.commit()?;
         Ok(note)
     }

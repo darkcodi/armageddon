@@ -131,6 +131,8 @@ async fn a_finished_fix_is_committed_in_the_persons_name_and_proposed_once() {
     // Drafted: a later sweep proposes nothing more.
     assert_eq!(w.host.sweep().await.drafted, 0);
     assert_eq!(w.store.row().drafts.len(), 1);
+    // A card: no why at finish or since.
+    assert!(w.store.row().unproposed.is_empty());
 }
 
 #[tokio::test]
@@ -175,6 +177,14 @@ async fn a_changed_commit_store_is_never_drafted() {
     let swept = w.host.sweep().await;
     assert_eq!((swept.drafted, swept.undraftable), (0, 1));
     assert!(w.store.row().drafts.is_empty());
+    // Refused for good, with why: a later pass neither drafts nor refuses it again.
+    assert_eq!(
+        w.store.row().unproposed,
+        ["The fix's commit couldn't be read back to show its push."]
+    );
+    let swept = w.host.sweep().await;
+    assert_eq!((swept.drafted, swept.undraftable), (0, 0));
+    assert_eq!(w.store.row().unproposed.len(), 1);
 }
 
 #[tokio::test]
@@ -261,6 +271,89 @@ async fn a_fix_to_a_file_git_lfs_keeps_gets_no_card_and_says_why() {
         withheld(w.store.row().fix.clone()),
         "This fix changes a file Git LFS keeps, which can't be pushed from here."
     );
+    // The same words go to the writer with the finish, for the Coder's note.
+    assert_eq!(
+        w.store.row().unproposed,
+        ["This fix changes a file Git LFS keeps, which can't be pushed from here."]
+    );
     assert!(!w.repo.dir().join("commit").exists());
     assert_eq!(w.host.sweep().await.drafted, 0);
+    assert_eq!(w.store.row().unproposed.len(), 1);
+}
+
+#[tokio::test]
+async fn a_connected_repository_gone_since_the_finish_refuses_the_draft_and_says_why() {
+    let mut w = World::new("").await;
+    person(&w);
+    finish(&mut w).await;
+    fs::rename(&w.repo.src, w.repo.src.with_extension("moved")).unwrap();
+    let swept = w.host.sweep().await;
+    assert_eq!((swept.drafted, swept.undraftable), (0, 1));
+    assert!(w.store.row().drafts.is_empty());
+    assert_eq!(
+        w.store.row().unproposed,
+        ["Your connected repository or the Coder's setup changed after the fix was made."]
+    );
+}
+
+/// A Coder that ran and left nothing to commit says so with its finish, in the person's
+/// terms; its own report is never repeated as the Coder's word.
+#[tokio::test]
+async fn a_coder_that_leaves_no_fix_says_why_with_its_finish() {
+    type Case = (bool, Option<&'static str>, &'static str);
+    let cases: [Case; 5] = [
+        (false, Some("unchanged"), "The Coder changed no files."),
+        (
+            false,
+            Some("changed"),
+            "The Coder said it changed files, but none changed.",
+        ),
+        (
+            true,
+            Some("unchanged"),
+            "The Coder changed files but reported no change.",
+        ),
+        (
+            true,
+            Some("blocked"),
+            "The Coder stopped before finishing the fix.",
+        ),
+        (true, None, "The Coder ended without reporting what it did."),
+    ];
+    for (edits, reported, words) in cases {
+        let mut w = World::new("").await;
+        person(&w);
+        w.offer().await;
+        let (mut p, answer) = w.peer().await;
+        if edits {
+            fs::write(p.spec.cwd().join("plain"), "attempt").unwrap();
+        }
+        let report = match reported {
+            Some(change) => answer.replace("\"changed\"", &format!("\"{change}\"")),
+            None => "No report, only words.".to_owned(),
+        };
+        p.report(&report).await;
+        p.leader();
+        p.spec.writers_gone();
+        w.finished().await;
+        assert_eq!(w.outcome(), "unverified", "{words}");
+        assert_eq!(w.store.row().fix, None, "{words}");
+        assert_eq!(w.store.row().unproposed, [words]);
+        assert_eq!(w.host.sweep().await.drafted, 0, "{words}");
+    }
+}
+
+#[tokio::test]
+async fn a_private_copy_changed_since_the_finish_refuses_the_draft_and_says_why() {
+    let mut w = World::new("").await;
+    person(&w);
+    finish(&mut w).await;
+    fs::write(w.repo.dir().join("stray"), "x").unwrap();
+    let swept = w.host.sweep().await;
+    assert_eq!((swept.drafted, swept.undraftable), (0, 1));
+    assert!(w.store.row().drafts.is_empty());
+    assert_eq!(
+        w.store.row().unproposed,
+        ["The fix's private copy of your repository was changed after the fix was made."]
+    );
 }

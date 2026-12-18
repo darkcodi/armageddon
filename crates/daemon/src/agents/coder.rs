@@ -163,6 +163,9 @@ mod tests {
         fn propose_push(&self, _: Claim, _: Draft) -> Write<'_, Proposed> {
             no()
         }
+        fn refuse_draft(&self, _: Claim, _: String) -> Write<'_, Proposed> {
+            no()
+        }
     }
 
     struct Closed;

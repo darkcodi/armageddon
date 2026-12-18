@@ -48,7 +48,8 @@ pub struct Swept {
     pub busy: usize,
     /// Finished fixes proposed for a push: a card made, or the push refused.
     pub drafted: usize,
-    /// Fixes that can't be drafted any more: their checkout or commit changed.
+    /// Fixes that can't be drafted any more, refused for good with why: their checkout or
+    /// commit changed, or their push can't be made.
     pub undraftable: usize,
     /// Closing stopped the pass between steps.
     pub stopped: bool,
@@ -143,10 +144,23 @@ enum Drafted {
     /// Nothing to propose: no ready fix, or already drafted.
     None,
     Now,
-    /// Its checkout or commit store changed: no push can be drafted.
-    Never,
+    /// No push can be drafted, and why, in a whole sentence: its checkout or commit store
+    /// changed, or its push can't be made.
+    Never(String),
     /// In use: tried again at the next pass.
     Later,
+}
+
+/// The fix's checkout, or its record, isn't the one it was made in.
+const COPY: &str = "The fix's private copy of your repository was changed after the fix was made.";
+/// The connected repository or the approved setup changed since.
+const SETUP: &str =
+    "Your connected repository or the Coder's setup changed after the fix was made.";
+/// The commit's files couldn't be recomputed from its sealed store.
+const UNREAD: &str = "The fix's commit couldn't be read back to show its push.";
+
+fn never(words: &str) -> Result<Drafted> {
+    Ok(Drafted::Never(words.into()))
 }
 
 /// A finished, certain job's ready fix, once: its commit's files recomputed from the sealed
@@ -159,10 +173,10 @@ async fn draft(shared: &Shared, k: &Kept) -> Result<Drafted> {
         return Ok(Drafted::None);
     };
     let (Some(Snapshot::Prepared(receipt)), Some(source)) = (&k.snapshot, &k.source) else {
-        return Ok(Drafted::Never);
+        return never(COPY);
     };
     if !owned(k) {
-        return Ok(Drafted::Never);
+        return never(COPY);
     }
     let config = &shared.config;
     let binding = &k.claim.binding;
@@ -175,7 +189,8 @@ async fn draft(shared: &Shared, k: &Kept) -> Result<Drafted> {
     let parked = match tokio::task::spawn_blocking(move || r.recover(&root, &s, &b)).await {
         Ok(Ok(parked)) => parked,
         Ok(Err(git::Error::Busy)) => return Ok(Drafted::Later),
-        _ => return Ok(Drafted::Never),
+        Ok(Err(git::Error::Binding)) => return never(SETUP),
+        _ => return never(COPY),
     };
     let preview = receipt
         .preview(
@@ -191,10 +206,11 @@ async fn draft(shared: &Shared, k: &Kept) -> Result<Drafted> {
     let preview = match preview {
         Ok(preview) => preview,
         Err(git::Error::Busy) => return Ok(Drafted::Later),
-        Err(_) => return Ok(Drafted::Never),
+        Err(_) => return never(UNREAD),
     };
-    let Ok(draft) = crate::playbook::coder::draft::draft(binding, ready, &preview) else {
-        return Ok(Drafted::Never);
+    let draft = match crate::playbook::coder::draft::draft(binding, ready, &preview) {
+        Ok(draft) => draft,
+        Err(words) => return Ok(Drafted::Never(words)),
     };
     write(shared.store.propose_push(k.claim.clone(), draft)).await?;
     Ok(Drafted::Now)
@@ -415,7 +431,11 @@ impl CoderHost {
                         match draft(shared, &k).await? {
                             Drafted::None => {}
                             Drafted::Now => swept.drafted += 1,
-                            Drafted::Never => swept.undraftable += 1,
+                            Drafted::Never(why) => {
+                                // Kept as the job's refusal, with the Coder's note: final.
+                                write(store.refuse_draft(k.claim.clone(), why)).await?;
+                                swept.undraftable += 1;
+                            }
                             Drafted::Later => {
                                 swept.kept += 1;
                                 continue;

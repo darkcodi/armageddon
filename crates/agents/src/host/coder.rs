@@ -39,7 +39,7 @@ use crate::{
         self as coder,
         driver::Driver,
         plan::{self, Binding, Setup},
-        result::Review,
+        result::{Assessment, Review},
     },
     runtime::BoxFuture,
 };
@@ -247,6 +247,18 @@ pub struct Finish {
 }
 
 impl Finish {
+    /// A finish as the worker hands it to the writer, for the daemon's tests of its writer.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn fake(claim: Claim, run: Option<RunId>, outcome: Outcome, fix: Option<Fix>) -> Self {
+        Self {
+            claim,
+            run,
+            outcome,
+            fix,
+            stop: watch::channel(false).1,
+        }
+    }
+
     /// Consume at the writer's commit point, after comparing the exact
     /// owner and phase. A stale or cancelled owner may only close its own
     /// record. Preserve uncertainty even when a cancellation also arrived.
@@ -260,6 +272,34 @@ impl Finish {
         let stopped = cancelled || *self.stop.borrow();
         decided(self.outcome, self.fix, current, stopped)
     }
+}
+
+/// Why no push will come of a finish, in a whole sentence for the person, when none will: the
+/// fix was withheld, or the Coder left no edits to commit. None when a push may yet be drafted,
+/// and for any end but Unverified, whose own words already say what happened. The editor's
+/// report is its claim, never repeated as the Coder's word.
+pub fn unproposed(outcome: &Outcome, fix: Option<&Fix>) -> Option<String> {
+    let Outcome::Unverified(review) = outcome else {
+        return None;
+    };
+    match fix {
+        Some(Fix::Withheld(words)) => return Some(words.clone()),
+        // Its draft is still to come: a card, or a refusal that says why.
+        Some(Fix::Ready(_)) => return None,
+        None => {}
+    }
+    Some(
+        match review.assessment() {
+            Assessment::Edits => return None,
+            Assessment::NoEdits => "The Coder changed no files.",
+            Assessment::ClaimedEditsOnly => "The Coder said it changed files, but none changed.",
+            Assessment::EditsDespiteUnchanged => "The Coder changed files but reported no change.",
+            Assessment::Blocked { .. } => "The Coder stopped before finishing the fix.",
+            Assessment::NoReport { .. } => "The Coder ended without reporting what it did.",
+            Assessment::Unavailable => "The Coder's work couldn't be checked.",
+        }
+        .into(),
+    )
 }
 
 fn decided(
@@ -408,6 +448,12 @@ pub trait CoderStore: Send + Sync {
     /// and proposes nothing. Gone when the job isn't such a job: nothing changes.
     /// The bridge, coder project, session and workstream come from the job.
     fn propose_push(&self, claim: Claim, draft: Draft) -> Write<'_, Proposed>;
+    /// Refuse the push of a finished, certain job's ready fix for good, in `why`, when it
+    /// can't be drafted. In one transaction the job is marked drafted with that refusal and
+    /// the Coder's note on its workstream says so. Every later call, and any propose_push,
+    /// returns the first answer and writes nothing; a card already made stands. Gone when the
+    /// job isn't such a job: nothing changes.
+    fn refuse_draft(&self, claim: Claim, why: String) -> Write<'_, Proposed>;
 }
 
 pub struct Config {
@@ -606,6 +652,25 @@ mod tests {
             let (outcome, kept) = decided(unverified(), fix(), current, stopped);
             assert!(!matches!(outcome, Outcome::Unverified(_)));
             assert_eq!(kept, None);
+        }
+    }
+
+    #[test]
+    fn only_an_unverified_end_with_no_ready_fix_says_why_no_push_comes() {
+        let withheld = Fix::Withheld("Your git config has no user.name.".into());
+        let unverified = || Outcome::Unverified(Box::new(Review::empty()));
+        assert_eq!(
+            unproposed(&unverified(), Some(&withheld)).as_deref(),
+            Some("Your git config has no user.name.")
+        );
+        // Nothing observed, so nothing to commit: said in the person's terms.
+        assert_eq!(
+            unproposed(&unverified(), None).as_deref(),
+            Some("The Coder's work couldn't be checked.")
+        );
+        // Every other end has its own words.
+        for outcome in [Outcome::Failed, Outcome::Stale, Outcome::Stopped] {
+            assert_eq!(unproposed(&outcome, Some(&withheld)), None);
         }
     }
 }

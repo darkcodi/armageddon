@@ -205,8 +205,8 @@ pub struct Review {
 
 impl Review {
     /// A review with no report and nothing observed, for tests of what holds a review.
-    #[cfg(test)]
-    pub(crate) fn empty() -> Self {
+    #[cfg(any(test, feature = "fake"))]
+    pub fn empty() -> Self {
         Self {
             claim: Err(NoReport::Missing),
             observed: Err(coder::Error::Directory),

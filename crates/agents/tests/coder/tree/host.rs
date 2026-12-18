@@ -156,6 +156,8 @@ pub(super) struct Record {
     /// Every draft that reached the writer, and the one answer it gave.
     pub(super) drafts: Vec<Draft>,
     pub(super) proposed: Option<Proposed>,
+    /// Each why the writer was given for a job with no push: at finish, then at refuse_draft.
+    pub(super) unproposed: Vec<String>,
 }
 pub(super) struct Store {
     pub(super) current: Mutex<Job>,
@@ -299,6 +301,7 @@ impl CoderStore for Store {
             assert!(r.owner.as_ref() == Some(&f.claim));
             assert_eq!(f.run, r.run);
             let (outcome, fix) = f.decided(!r.stale, r.cancelled);
+            r.unproposed.extend(unproposed(&outcome, fix.as_ref()));
             r.fix = fix;
             if matches!(outcome, Outcome::Unverified(_)) {
                 let id = r.run.as_ref().unwrap();
@@ -391,6 +394,24 @@ impl CoderStore for Store {
             r.proposed = Some(answer.clone());
             drop(r);
             self.reply("lost draft", answer)
+        })
+    }
+    fn refuse_draft(&self, c: Claim, why: String) -> Write<'_, Proposed> {
+        Box::pin(async move {
+            let mut r = self.row();
+            if r.owner.as_ref() != Some(&c)
+                || !matches!(r.terminal, Some(Outcome::Unverified(_)))
+                || !matches!(r.fix, Some(Fix::Ready(_)))
+            {
+                return Ok(Proposed::Gone);
+            }
+            if let Some(answer) = r.proposed.clone() {
+                return Ok(answer);
+            }
+            let answer = Proposed::Refused(why.clone());
+            r.unproposed.push(why);
+            r.proposed = Some(answer.clone());
+            Ok(answer)
         })
     }
 }

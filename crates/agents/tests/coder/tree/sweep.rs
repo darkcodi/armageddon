@@ -81,6 +81,9 @@ impl CoderStore for Rows {
     fn propose_push(&self, _: Claim, _: Draft) -> Write<'_, Proposed> {
         unused()
     }
+    fn refuse_draft(&self, _: Claim, _: String) -> Write<'_, Proposed> {
+        unused()
+    }
     fn existing(&self, _: Key) -> Write<'_, Option<Claim>> {
         Box::pin(async { Ok(None) })
     }

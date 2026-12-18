@@ -473,13 +473,16 @@ impl CoderStore for Writer {
                         _ => None,
                     };
                     match kept.transpose() {
-                        Ok(kept) => (outcome(&o), kept),
+                        // Why no push will come of it, for the Coder's note: core writes it with
+                        // an Unverified end only.
+                        Ok(kept) => (outcome(&o), kept, unproposed(&o, fix.as_ref())),
                         // A result that can't be written is no proof: the fix ends failed.
-                        Err(_) => (store::CoderOutcome::Failed, None),
+                        Err(_) => (store::CoderOutcome::Failed, None, None),
                     }
                 },
             )?;
             if let Some((_, saved)) = ended {
+                // A session write marks the workstreams too, the Coder's note on them included.
                 changes.session(&saved.asks);
             }
             Ok(())
@@ -575,10 +578,27 @@ impl CoderStore for Writer {
             let (proposed, executed) = s.propose_coder_push(&flatten(&c)?, &draft, check, now())?;
             if matches!(proposed, store::CoderProposed::Card(_)) {
                 changes.proposals();
+            }
+            // A card, or a refusal's note by the Coder, is on the workstream.
+            if !matches!(proposed, store::CoderProposed::Gone) {
                 changes.workstreams();
             }
             executor.carry(executed);
             Ok(match proposed {
+                store::CoderProposed::Card(id) => Proposed::Card(id),
+                store::CoderProposed::Refused(words) => Proposed::Refused(words),
+                store::CoderProposed::Gone => Proposed::Gone,
+            })
+        })
+    }
+
+    fn refuse_draft(&self, c: Claim, why: String) -> Write<'_, Proposed> {
+        self.write(move |s, _, changes| {
+            let refused = s.refuse_coder_draft(&flatten(&c)?, &why, now())?;
+            if matches!(refused, store::CoderProposed::Refused(_)) {
+                changes.workstreams();
+            }
+            Ok(match refused {
                 store::CoderProposed::Card(id) => Proposed::Card(id),
                 store::CoderProposed::Refused(words) => Proposed::Refused(words),
                 store::CoderProposed::Gone => Proposed::Gone,

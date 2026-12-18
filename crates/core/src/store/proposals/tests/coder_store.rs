@@ -302,7 +302,7 @@ fn finish(w: &mut World, c: &CoderClaim, outcome: CoderOutcome) {
     let result = (outcome == CoderOutcome::Unverified).then(|| r#"{"assessment":"edits"}"#.into());
     let run = (column(&w.s, "SELECT run FROM coder_jobs")).clone();
     w.s.finish_coder(c, run.as_deref(), t("11:10").into(), |_, _| {
-        (outcome, result)
+        (outcome, result, None)
     })
     .unwrap()
     .unwrap();
@@ -520,7 +520,7 @@ fn an_unverified_fix_needs_its_run_charged_and_keeps_its_result() {
         t("11:10").into(),
         |current, cancelled| {
             assert!(current && !cancelled);
-            (CoderOutcome::Unverified, r.clone())
+            (CoderOutcome::Unverified, r.clone(), None)
         },
     );
     assert!(early.is_err());
@@ -541,7 +541,7 @@ fn an_unverified_fix_needs_its_run_charged_and_keeps_its_result() {
     // A second finish finds it ended.
     let again =
         w.s.finish_coder(&c, Some("run-1"), t("11:11").into(), |_, _| {
-            (CoderOutcome::Failed, None)
+            (CoderOutcome::Failed, None, None)
         });
     assert!(again.unwrap().is_none());
 }
@@ -596,7 +596,7 @@ fn a_cancel_or_a_stale_failure_is_what_finish_decides_from() {
     );
     w.s.finish_coder(&c, None, t("11:08").into(), |current, cancelled| {
         assert!(current && cancelled);
-        (CoderOutcome::Stopped, None)
+        (CoderOutcome::Stopped, None, None)
     })
     .unwrap()
     .unwrap();
@@ -611,7 +611,7 @@ fn a_cancel_or_a_stale_failure_is_what_finish_decides_from() {
         t("11:10").into(),
         |current, cancelled| {
             assert!(!current && !cancelled);
-            (CoderOutcome::Stale, None)
+            (CoderOutcome::Stale, None, None)
         },
     )
     .unwrap()
@@ -1036,4 +1036,174 @@ fn a_draft_that_isnt_the_jobs_own_fix_is_refused_for_good() {
         );
         assert_eq!(count(&w.s, "pushes"), 0, "{name}");
     }
+}
+
+/// The notes on the job's workstream: (text, author), oldest first.
+fn notes(s: &Store) -> Vec<(String, String)> {
+    s.connection()
+        .prepare("SELECT text,author FROM notes WHERE workstream_id=?1 ORDER BY rowid")
+        .unwrap()
+        .query_map([WS], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn by_the_coder(text: &str) -> (String, String) {
+    (text.into(), r#"{"by":"agent","role":"coder"}"#.into())
+}
+
+/// Finishes the job as `outcome`, with `why` no push will come of it.
+fn finish_why(w: &mut World, c: &CoderClaim, outcome: CoderOutcome, why: &str) {
+    let result = (outcome == CoderOutcome::Unverified).then(|| r#"{"assessment":"edits"}"#.into());
+    let run = column(&w.s, "SELECT run FROM coder_jobs");
+    w.s.finish_coder(c, run.as_deref(), t("11:10").into(), |_, _| {
+        (outcome, result, Some(why.into()))
+    })
+    .unwrap()
+    .unwrap();
+}
+
+#[test]
+fn an_unverified_finish_with_no_push_leaves_the_coders_one_note() {
+    let mut w = world();
+    let c = started(&mut w);
+    charge(&mut w.s);
+    finish_why(
+        &mut w,
+        &c,
+        CoderOutcome::Unverified,
+        "Your git config has no user.name.",
+    );
+    let note = by_the_coder("No push was proposed. Your git config has no user.name.");
+    assert_eq!(notes(&w.s), vec![note.clone()]);
+    // The finish is once: a second one writes nothing.
+    let run = column(&w.s, "SELECT run FROM coder_jobs");
+    let again =
+        w.s.finish_coder(&c, run.as_deref(), t("11:12").into(), |_, _| {
+            (
+                CoderOutcome::Unverified,
+                Some("{}".into()),
+                Some("Again.".into()),
+            )
+        });
+    assert!(again.unwrap().is_none());
+    assert_eq!(notes(&w.s), vec![note]);
+    // Any other end has its own words: no note, even when a why came with it.
+    for outcome in [
+        CoderOutcome::Stale,
+        CoderOutcome::Stopped,
+        CoderOutcome::Failed,
+    ] {
+        let mut w = world();
+        let c = started(&mut w);
+        finish_why(&mut w, &c, outcome, "Your git config has no user.name.");
+        assert_eq!(notes(&w.s), vec![], "{outcome:?}");
+    }
+}
+
+#[test]
+fn a_refused_push_leaves_the_coders_one_note_with_its_words() {
+    let mut w = world();
+    let c = unverified(&mut w);
+    let differs = "The push isn't the fix this job made.";
+    assert_eq!(
+        draft_of(&mut w, &c, &parts(), CoderFix::Differs),
+        CoderProposed::Refused(differs.into())
+    );
+    let note = by_the_coder("No push was proposed. The push isn't the fix this job made.");
+    assert_eq!(notes(&w.s), vec![note.clone()]);
+    assert_eq!(
+        draft_of(&mut w, &c, &parts(), CoderFix::Ready),
+        CoderProposed::Refused(differs.into())
+    );
+    assert_eq!(notes(&w.s), vec![note]);
+    // A card leaves none.
+    let mut w = world();
+    let c = unverified(&mut w);
+    assert!(matches!(
+        draft_of(&mut w, &c, &parts(), CoderFix::Ready),
+        CoderProposed::Card(_)
+    ));
+    assert_eq!(notes(&w.s), vec![]);
+}
+
+#[test]
+fn a_draft_agents_cant_make_is_refused_for_good_with_the_coders_note() {
+    let why = "The fix's commit couldn't be read back to show its push.";
+    let mut w = world();
+    let c = unverified(&mut w);
+    let updated = |s: &Store| -> i64 {
+        s.connection()
+            .query_row(
+                "SELECT updated_at FROM workstreams WHERE id=?1",
+                [WS],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert!(updated(&w.s) < t("11:11").as_nanosecond() as i64);
+    assert_eq!(
+        w.s.refuse_coder_draft(&c, why, t("11:11")).unwrap(),
+        CoderProposed::Refused(why.into())
+    );
+    // The note moves its workstream up, as any note does.
+    assert_eq!(updated(&w.s), t("11:11").as_nanosecond() as i64);
+    assert_eq!(
+        column(&w.s, "SELECT draft_refused FROM coder_jobs").as_deref(),
+        Some(why)
+    );
+    assert!(w.s.coder_kept(None, 1).unwrap()[0].drafted);
+    let note = by_the_coder(&format!("No push was proposed. {why}"));
+    assert_eq!(notes(&w.s), vec![note.clone()]);
+    // Final: another refusal or a good draft gets the same answer, and nothing more.
+    assert_eq!(
+        w.s.refuse_coder_draft(&c, "Other words.", t("11:12"))
+            .unwrap(),
+        CoderProposed::Refused(why.into())
+    );
+    assert_eq!(
+        draft_of(&mut w, &c, &parts(), CoderFix::Ready),
+        CoderProposed::Refused(why.into())
+    );
+    assert_eq!(count(&w.s, "pushes"), 0);
+    assert_eq!(notes(&w.s), vec![note]);
+    // A card stands: nothing is refused or noted.
+    let mut w = world();
+    let c = unverified(&mut w);
+    let CoderProposed::Card(card) = draft_of(&mut w, &c, &parts(), CoderFix::Ready) else {
+        panic!("a card")
+    };
+    assert_eq!(
+        w.s.refuse_coder_draft(&c, why, t("11:12")).unwrap(),
+        CoderProposed::Card(card)
+    );
+    assert_eq!(column(&w.s, "SELECT draft_refused FROM coder_jobs"), None);
+    assert_eq!(notes(&w.s), vec![]);
+    // Unfinished, finished otherwise, or stale: Gone, nothing written.
+    let mut w = world();
+    let c = started(&mut w);
+    assert_eq!(
+        w.s.refuse_coder_draft(&c, why, t("11:11")).unwrap(),
+        CoderProposed::Gone
+    );
+    finish(&mut w, &c, CoderOutcome::Failed);
+    assert_eq!(
+        w.s.refuse_coder_draft(&c, why, t("11:11")).unwrap(),
+        CoderProposed::Gone
+    );
+    let mut w = world();
+    let c = unverified(&mut w);
+    disable(&mut w.s, "11:10");
+    assert_eq!(
+        w.s.refuse_coder_draft(&c, why, t("11:11")).unwrap(),
+        CoderProposed::Gone
+    );
+    assert_eq!(column(&w.s, "SELECT draft_refused FROM coder_jobs"), None);
+    assert_eq!(notes(&w.s), vec![]);
+    // No words: refused as a conflict, nothing written.
+    let mut w = world();
+    let c = unverified(&mut w);
+    assert!(w.s.refuse_coder_draft(&c, "  ", t("11:11")).is_err());
+    assert_eq!(column(&w.s, "SELECT draft_refused FROM coder_jobs"), None);
 }

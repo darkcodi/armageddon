@@ -7,7 +7,7 @@ use std::time::Duration;
 use armageddon_proto::Timestamp;
 use armageddon_proto::local_api::agents::{Failure, Held, SessionState};
 use armageddon_proto::local_api::ids::SessionId;
-use armageddon_proto::local_api::proposals::AgentRole;
+use armageddon_proto::local_api::proposals::{AgentRole, Author};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::{
@@ -67,6 +67,13 @@ const MISMATCH: &str = "The fix's push doesn't match its merge request.";
 
 /// The most of a refusal's words a job keeps (V47's `draft_refused`), cut on a character.
 const REFUSAL_BYTES: usize = 300;
+
+/// What a job's note says when its chance of a card ends without one; the reason follows.
+const UNPROPOSED: &str = "No push was proposed.";
+
+/// The job's own workstream, which its notes go on.
+const WORKSTREAM: &str = "SELECT i.workstream FROM coder_jobs j
+ JOIN coder_intake i ON i.generation=j.generation WHERE j.session_id=?1";
 
 const CLAIM_OF: &str = "SELECT j.session_id,j.claude,j.binding,i.bridge_id,i.registration,
  i.pipeline,i.change FROM coder_jobs j JOIN coder_intake i ON i.generation=j.generation
@@ -140,6 +147,54 @@ fn cut(text: &str, most: usize) -> &str {
         .find(|&i| text.is_char_boundary(i))
         .unwrap_or(0);
     text.get(..end).unwrap_or_default()
+}
+
+/// The Coder's one note on the job's workstream: no push was proposed, and `why`, a whole
+/// sentence. Written in the transaction that ends the job's chance of a card, so it is never
+/// lost or doubled.
+fn unproposed(
+    tx: &Transaction,
+    c: &CoderClaim,
+    why: &str,
+    now: jiff::Timestamp,
+) -> Result<(), AgentsError> {
+    let workstream: String = tx
+        .prepare_cached(WORKSTREAM)?
+        .query_row([c.session.as_str()], |r| r.get(0))?;
+    let text = format!("{UNPROPOSED} {}", why.trim());
+    let most = armageddon_proto::local_api::workstreams::MAX_NOTE_CHARS;
+    proposals::add_note_in(
+        tx,
+        &workstream.parse().map_err(|_| corrupt())?,
+        cut(&text, most),
+        Author::Agent {
+            role: AgentRole::Coder,
+        },
+        now,
+    )?;
+    Ok(())
+}
+
+fn draft_row(tx: &Transaction, c: &CoderClaim) -> Result<DraftRow, AgentsError> {
+    Ok(tx
+        .prepare_cached(DRAFT)?
+        .query_row([c.session.as_str()], |r| {
+            Ok(DraftRow {
+                card: r.get(0)?,
+                refused: r.get(1)?,
+                phase: r.get(2)?,
+                outcome: r.get(3)?,
+                result: r.get(4)?,
+                stale: r.get(5)?,
+                bridge: r.get(6)?,
+                coder: r.get(7)?,
+                workstream: r.get(8)?,
+                project: r.get(9)?,
+                change: r.get(10)?,
+                pipeline: r.get(11)?,
+                head: r.get(12)?,
+            })
+        })?)
 }
 
 fn open(phase: &str) -> bool {
@@ -527,13 +582,16 @@ impl Store {
 
     /// Ends an open job of this run once. `decide` is given whether the failure is still
     /// fixable and whether the job was cancelled, inside this transaction, and names the
-    /// outcome. Unverified needs the run charged. None when the job had already ended.
+    /// outcome, its result, and why no push will come of it, if none will. Unverified needs
+    /// the run charged. An Unverified end with a `why` leaves the Coder's note saying so on the
+    /// job's workstream, in this transaction; any other end has its own words and leaves none.
+    /// None when the job had already ended.
     pub fn finish_coder(
         &mut self,
         c: &CoderClaim,
         run: Option<&str>,
         at: Timestamp,
-        decide: impl FnOnce(bool, bool) -> (CoderOutcome, Option<String>),
+        decide: impl FnOnce(bool, bool) -> (CoderOutcome, Option<String>, Option<String>),
     ) -> Result<Option<(CoderOutcome, Saved)>, AgentsError> {
         let tx = self
             .conn
@@ -548,7 +606,7 @@ impl Store {
             return Ok(None);
         }
         let current = facts(&tx, &c.key)?.is_some();
-        let (outcome, result) = decide(current, j.cancelled);
+        let (outcome, result, why) = decide(current, j.cancelled);
         if (outcome == CoderOutcome::Unverified) != result.is_some() {
             return Err(conflict("a fix's result is its unverified review"));
         }
@@ -563,6 +621,9 @@ impl Store {
             return Err(conflict("an unverified fix needs its run charged"));
         }
         let saved = end(&tx, c, &j, outcome, result.as_deref(), at)?;
+        if let (CoderOutcome::Unverified, Some(why)) = (outcome, why) {
+            unproposed(&tx, c, &why, at.into())?;
+        }
         tx.commit()?;
         Ok(Some((outcome, saved)))
     }
@@ -588,25 +649,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         invalidations(&tx, now.into())?;
         known(&tx, c)?;
-        let row = tx
-            .prepare_cached(DRAFT)?
-            .query_row([c.session.as_str()], |r| {
-                Ok(DraftRow {
-                    card: r.get(0)?,
-                    refused: r.get(1)?,
-                    phase: r.get(2)?,
-                    outcome: r.get(3)?,
-                    result: r.get(4)?,
-                    stale: r.get(5)?,
-                    bridge: r.get(6)?,
-                    coder: r.get(7)?,
-                    workstream: r.get(8)?,
-                    project: r.get(9)?,
-                    change: r.get(10)?,
-                    pipeline: r.get(11)?,
-                    head: r.get(12)?,
-                })
-            })?;
+        let row = draft_row(&tx, c)?;
         let mut out = Executed::default();
         let answer = if let Some(card) = row.card {
             CoderProposed::Card(card.parse().map_err(|_| corrupt())?)
@@ -673,12 +716,52 @@ impl Store {
                         "UPDATE coder_jobs SET draft_refused=?2 WHERE session_id=?1",
                         params![c.session.as_str(), words],
                     )?;
+                    unproposed(&tx, c, words, now)?;
                     CoderProposed::Refused(words.to_owned())
                 }
             }
         };
         tx.commit()?;
         Ok((answer, out))
+    }
+
+    /// Refuses the push of a finished, current, Unverified job's fix for good, in `why`, when
+    /// agents can't draft it. In one transaction the job keeps the refusal, as a refused
+    /// proposal's, and the Coder's note on its workstream says so. A card or refusal already
+    /// kept is returned with nothing written; any other job is Gone, with nothing written.
+    pub fn refuse_coder_draft(
+        &mut self,
+        c: &CoderClaim,
+        why: &str,
+        now: jiff::Timestamp,
+    ) -> Result<CoderProposed, AgentsError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        invalidations(&tx, now.into())?;
+        known(&tx, c)?;
+        let row = draft_row(&tx, c)?;
+        let answer = if let Some(card) = row.card {
+            CoderProposed::Card(card.parse().map_err(|_| corrupt())?)
+        } else if let Some(words) = row.refused {
+            CoderProposed::Refused(words)
+        } else if row.phase != "finished"
+            || row.outcome.as_deref() != Some("unverified")
+            || row.stale
+        {
+            CoderProposed::Gone
+        } else {
+            // The schema refuses an empty one: a refusal always says why.
+            let words = cut(why.trim(), REFUSAL_BYTES);
+            tx.execute(
+                "UPDATE coder_jobs SET draft_refused=?2 WHERE session_id=?1",
+                params![c.session.as_str(), words],
+            )?;
+            unproposed(&tx, c, words, now)?;
+            CoderProposed::Refused(words.to_owned())
+        };
+        tx.commit()?;
+        Ok(answer)
     }
 
     /// Jobs whose checkout was never reported cleaned, by session after `after`.

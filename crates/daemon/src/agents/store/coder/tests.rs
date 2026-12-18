@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use armageddon_agents::governor::{Admit, Admitted, SystemWall, Ticket, Waiting};
+use armageddon_agents::host::HostSessionId;
 use armageddon_agents::host::coder::{
     Claimed, CoderHost, CoderStore, Config, Draft, Fix, Key, Proposed, Snapshot,
 };
@@ -959,5 +960,172 @@ async fn a_refused_push_leaves_one_note_and_a_card_none() {
     let still = w.writer.refuse_draft(c, "Words.".into()).await.unwrap();
     assert_eq!(still, card);
     assert_eq!(notes(&w), vec![]);
+    w.executor.shutdown().await;
+}
+
+/// Runs `sql` on the store's file with `trigger` lifted for it and put back: how an upgrade's
+/// migration rewrites a row that a running daemon never may.
+fn rewrite(w: &World, trigger: &str, sql: &str) {
+    let db = rusqlite::Connection::open(w.dir.path().join("private.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let kept: String = db
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE name = ?1",
+            [trigger],
+            |r| r.get(0),
+        )
+        .unwrap();
+    db.execute_batch(&format!(
+        "BEGIN; DROP TRIGGER {trigger}; {sql}; {kept}; COMMIT;"
+    ))
+    .unwrap();
+}
+
+/// Job `c`'s binding as `f` rewrites it.
+fn rebind(w: &World, c: &armageddon_agents::host::coder::Claim, f: impl FnOnce(&str) -> String) {
+    let session = c.session().as_str().to_owned();
+    let binding: String = w.sql(&format!(
+        "SELECT binding FROM coder_jobs WHERE session_id='{session}'"
+    ));
+    let binding = f(&binding).replace('\'', "''");
+    rewrite(
+        w,
+        "coder_binding_fixed",
+        &format!("UPDATE coder_jobs SET binding='{binding}' WHERE session_id='{session}'"),
+    );
+}
+
+/// The push of job `c` can't run: its record doesn't read back as its job's.
+async fn no_push(w: &World, c: &armageddon_agents::host::coder::Claim) -> bool {
+    let session = c.session().as_str().parse().unwrap();
+    w.store
+        .call(move |s| Ok(super::push_job(s, &session)))
+        .await
+        .unwrap()
+        .unwrap()
+        .is_none()
+}
+
+/// Every session a sweep sees, a page of one at a time: a page whose only row is left out
+/// never ends it early.
+async fn swept(w: &World) -> Vec<HostSessionId> {
+    let (mut seen, mut after) = (Vec::new(), None);
+    loop {
+        let page = w.writer.kept(after.clone(), 1).await.unwrap();
+        let Some(k) = page.last() else { break };
+        after = Some(k.claim.session().clone());
+        seen.push(k.claim.session().clone());
+    }
+    seen
+}
+
+/// A claim an upgrade reshaped (its binding no longer reads, or reads but writes back other
+/// bytes) leaves its job out of every page, with the good job beside it kept, swept and
+/// proposed. Asked for by its own key, it is an error, and only that key's.
+#[tokio::test]
+async fn a_claim_that_no_longer_reads_back_holds_up_only_its_own_job() {
+    fn another_shape(_: &str) -> String {
+        r#"{"shape":2}"#.to_owned()
+    }
+    fn a_field_it_no_longer_has(b: &str) -> String {
+        let mut v: Value = serde_json::from_str(b).unwrap();
+        v["retired"] = json!(1);
+        serde_json::to_string(&v).unwrap()
+    }
+    fn its_fields_in_another_order(b: &str) -> String {
+        let v: Value = serde_json::from_str(b).unwrap();
+        let sorted = serde_json::to_string(&v).unwrap();
+        assert_ne!(sorted, b, "sorting moves its fields");
+        sorted
+    }
+    type Drift = fn(&str) -> String;
+    let drifts: [(&str, Drift); 3] = [
+        ("another shape", another_shape),
+        ("a field it no longer has", a_field_it_no_longer_has),
+        ("its fields in another order", its_fields_in_another_order),
+    ];
+    for (drift, f) in drifts {
+        let w = world();
+        let db = w.dir.path().join("private.db");
+        let other = w.store.call(move |s| Ok(failure(s, &db, 1))).await.unwrap();
+        let broken = claim_of(&w, other.clone()).await.claim;
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        let good = claim_of(&w, w.key.clone()).await.claim;
+        let phase = || {
+            w.sql::<String>(&format!(
+                "SELECT phase FROM coder_jobs WHERE session_id='{}'",
+                broken.session().as_str()
+            ))
+        };
+        let before = phase();
+        rebind(&w, &broken, f);
+
+        assert_eq!(swept(&w).await, [good.session().clone()], "{drift}");
+        let kept = w.writer.kept(None, 8).await.unwrap();
+        assert_eq!(kept.len(), 1, "{drift}");
+        assert!(w.writer.existing(other.clone()).await.is_err(), "{drift}");
+        assert!(no_push(&w, &broken).await, "{drift}");
+        assert!(
+            w.writer.claim(other, Native::random()).await.is_err(),
+            "{drift}"
+        );
+        let again = w.writer.existing(w.key.clone()).await.unwrap();
+        assert!(again.as_ref() == Some(&good), "{drift}");
+
+        advance(&w, &good, 3).await;
+        unverified(
+            &w,
+            &good,
+            json!({"assessment": "edits", "fix": ready()}).to_string(),
+        )
+        .await;
+        let session = good.session().as_str().to_owned();
+        let card = w.writer.propose_push(good.clone(), draft(&session)).await;
+        assert!(matches!(card, Ok(Proposed::Card(_))), "{drift}: {card:?}");
+        let host = w.host();
+        host.recover().await.unwrap();
+        assert_eq!(phase(), before, "{drift}: left as it was");
+        host.shutdown().await.unwrap();
+        w.executor.shutdown().await;
+    }
+}
+
+/// A claim that reads back but names another job's failure means the store can't be trusted:
+/// the sweep stops, as for a snapshot of another session, and the key's own calls refuse.
+#[tokio::test]
+async fn a_claim_that_names_another_job_stops_the_sweep() {
+    let w = world();
+    let db = w.dir.path().join("private.db");
+    let other = w.store.call(move |s| Ok(failure(s, &db, 1))).await.unwrap();
+    let broken = claim_of(&w, other.clone()).await.claim;
+    let good = claim_of(&w, w.key.clone()).await.claim;
+    let theirs: String = w.sql(&format!(
+        "SELECT binding FROM coder_jobs WHERE session_id='{}'",
+        good.session().as_str()
+    ));
+    rebind(&w, &broken, |_| theirs);
+    assert!(w.writer.kept(None, 8).await.is_err());
+    assert!(w.writer.existing(other).await.is_err());
+    assert!(
+        no_push(&w, &broken).await,
+        "its push can't run, and nothing else stops"
+    );
+    w.executor.shutdown().await;
+}
+
+/// A checkout directory an upgrade's rules no longer accept leaves its project's jobs out of
+/// the page; the page itself still answers.
+#[tokio::test]
+async fn a_directory_that_no_longer_reads_back_leaves_its_jobs_out() {
+    let w = world();
+    let c = claim_of(&w, w.key.clone()).await.claim;
+    assert_eq!(swept(&w).await, [c.session().clone()]);
+    rewrite(
+        &w,
+        "coder_fixed",
+        "UPDATE coder_projects SET directory='private/local/api.git'",
+    );
+    assert!(swept(&w).await.is_empty());
+    assert!(w.writer.kept(None, 8).await.unwrap().is_empty());
     w.executor.shutdown().await;
 }

@@ -79,22 +79,34 @@ fn flatten(c: &Claim) -> Result<store::CoderClaim, AgentsError> {
 }
 
 /// A stored claim, checked: its binding reads back to the same bytes and names its key and
-/// its session.
-fn expand(c: store::CoderClaim) -> Result<Claim, AgentsError> {
-    let binding: Binding = serde_json::from_str(&c.binding).map_err(|_| inconsistent())?;
+/// its session. Ok(None) when it no longer reads back as written, as after an upgrade that
+/// changed its shape. One that reads back but names another key or session is inconsistent.
+fn expand(c: store::CoderClaim) -> Result<Option<Claim>, AgentsError> {
+    let (Ok(binding), Ok(native)) = (
+        serde_json::from_str::<Binding>(&c.binding),
+        Native::parse(&c.claude),
+    ) else {
+        return Ok(None);
+    };
     let claim = Claim {
         key: unkey(c.key),
-        native: Native::parse(&c.claude).map_err(|_| inconsistent())?,
+        native,
         binding,
     };
-    if claim.native.as_str() != c.claude
-        || claim.session() != &c.session
-        || !names(&claim.key, &claim.binding)
-        || serde_json::to_string(&claim.binding).ok().as_deref() != Some(c.binding.as_str())
-    {
+    if claim.session() != &c.session || !names(&claim.key, &claim.binding) {
         return Err(inconsistent());
     }
-    Ok(claim)
+    if claim.native.as_str() != c.claude
+        || serde_json::to_string(&claim.binding).ok().as_deref() != Some(c.binding.as_str())
+    {
+        return Ok(None);
+    }
+    Ok(Some(claim))
+}
+
+/// A claim for the one key asked: one that doesn't read back fails only that key's call.
+fn expand_one(c: store::CoderClaim) -> Result<Claim, AgentsError> {
+    expand(c)?.ok_or_else(inconsistent)
 }
 
 fn read(r: store::CoderRead, registration: [u8; 16]) -> Read {
@@ -263,11 +275,19 @@ fn encode(s: &Snapshot, c: &Claim) -> Result<store::CoderSnapshot, AgentsError> 
     })
 }
 
-/// One job's record. A snapshot that no longer reads back leaves the job out (its checkout
-/// can't be found), and a fix that no longer reads back reads as none, each with a warning,
-/// so one record never stalls every other job.
+/// One job's record. A claim, snapshot or checkout directory that no longer reads back leaves
+/// the job out, and a fix that no longer reads back reads as none, each with a warning, so a
+/// record an upgrade reshaped never stalls every other job. A record that reads back but names
+/// another key or session is inconsistent: the store can't be trusted, and the sweep stops.
+///
+/// A job left out is never cleaned: its checkout stays on disk, and an editor it left running is
+/// never reconciled. The warning is its only trace.
 fn kept(k: store::CoderKept) -> Result<Option<Kept>, AgentsError> {
-    let claim = expand(k.claim)?;
+    let session = k.claim.session.clone();
+    let Some(claim) = expand(k.claim)? else {
+        tracing::warn!(%session, "a Coder job's claim doesn't read back: left out");
+        return Ok(None);
+    };
     let snapshot = match k.snapshot.map(|s| snapshot(s, &claim)).transpose()? {
         Some(None) => {
             tracing::warn!(
@@ -290,6 +310,19 @@ fn kept(k: store::CoderKept) -> Result<Option<Kept>, AgentsError> {
             );
             None
         });
+    let source = match k.directory.map(ReviewDirectory::try_from).transpose() {
+        Ok(directory) => directory.map(|directory| Source {
+            directory,
+            current: claim.binding.setup.clone(),
+        }),
+        Err(_) => {
+            tracing::warn!(
+                session = %claim.session(),
+                "a Coder job's checkout directory doesn't read back: left out"
+            );
+            return Ok(None);
+        }
+    };
     Ok(Some(Kept {
         snapshot,
         phase: match k.phase {
@@ -300,15 +333,7 @@ fn kept(k: store::CoderKept) -> Result<Option<Kept>, AgentsError> {
         commit: k.commit,
         fix: fix.flatten().map(Box::new),
         drafted: k.drafted,
-        source: k
-            .directory
-            .map(|d| {
-                Ok::<_, AgentsError>(Source {
-                    directory: ReviewDirectory::try_from(d).map_err(|_| inconsistent())?,
-                    current: claim.binding.setup.clone(),
-                })
-            })
-            .transpose()?,
+        source,
         run: k.run.map(RunId::kept),
         editor: k.editor.map(|e| Editor {
             boot: e.boot,
@@ -347,7 +372,8 @@ pub(crate) fn push_job(
     let Some(job) = s.coder_push_job(session)? else {
         return Ok(None);
     };
-    let Ok(claim) = expand(job.claim) else {
+    // Reshaped by an upgrade or naming another job: either way the push can't run.
+    let Ok(Some(claim)) = expand(job.claim) else {
         tracing::warn!(%session, "a pushed Coder job's claim doesn't read back");
         return Ok(None);
     };
@@ -392,7 +418,7 @@ impl Writer {
 
 impl CoderStore for Writer {
     fn existing(&self, k: Key) -> Write<'_, Option<Claim>> {
-        self.write(move |s, _, _| s.coder_existing(&key(&k))?.map(expand).transpose())
+        self.write(move |s, _, _| s.coder_existing(&key(&k))?.map(expand_one).transpose())
     }
 
     fn claim(&self, k: Key, native: Native) -> Write<'_, Claimed> {
@@ -416,14 +442,14 @@ impl CoderStore for Writer {
             })?;
             Ok(match claimed {
                 store::CoderClaimed::Refused => Claimed::Refused,
-                store::CoderClaimed::Existing(c) => Claimed::Existing(Box::new(expand(c)?)),
+                store::CoderClaimed::Existing(c) => Claimed::Existing(Box::new(expand_one(c)?)),
                 store::CoderClaimed::New {
                     claim,
                     facts,
                     saved,
                 } => {
                     changes.session(&saved.asks);
-                    Claimed::New(Box::new(job(expand(claim)?, &facts)?))
+                    Claimed::New(Box::new(job(expand_one(claim)?, &facts)?))
                 }
             })
         })

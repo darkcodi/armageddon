@@ -204,6 +204,7 @@ impl Store {
             }
         }
         list.more = more(total, list.workstreams.len());
+        list.done = super::done::count(&self.conn)?;
         list.fit();
         Ok(list)
     }

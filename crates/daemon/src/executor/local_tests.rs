@@ -114,17 +114,21 @@ fn approved() -> (Store, armageddon_proto::local_api::ProposalId, Vec<Effect>) {
     (s, id, effects)
 }
 
-#[tokio::test]
-async fn an_approved_push_ends_not_sent_and_never_runs() {
-    let (s, id, effects) = approved();
-    assert!(
-        matches!(effects.as_slice(), [Effect::Push { .. }]),
-        "{effects:?}"
-    );
+/// An executor on `s`, at 11:12: it, its store, its changes and what must outlive it.
+fn start(
+    s: Store,
+) -> (
+    Arc<Executor>,
+    crate::store::StoreHandle,
+    Arc<Changes>,
+    StoreThread,
+    tempfile::TempDir,
+) {
     let dir = tempfile::tempdir().unwrap();
     let (thread, store) = StoreThread::spawn(s, 4).unwrap();
     let clock = Arc::new(ManualTimer::new(t("11:12")));
     let changes = Arc::new(Changes::new());
+    let changes_kept = changes.clone();
     let supervisor = Arc::new(Supervisor::new(SupervisorConfig {
         daemon_url: "http://127.0.0.1:47999".to_owned(),
         state_root: dir.path().join("bridges"),
@@ -152,6 +156,33 @@ async fn an_approved_push_ends_not_sent_and_never_runs() {
         changes,
         Default::default(),
     );
+    (executor, store, changes_kept, thread, dir)
+}
+
+#[tokio::test]
+async fn a_new_week_reads_the_workstreams_list_again() {
+    let (executor, store, changes, thread, _dir) = start(Store::open_in_memory().unwrap());
+    changes.take();
+    executor.carry(Executed::default());
+    assert!(!changes.take().workstreams);
+    executor.carry(Executed {
+        board: true,
+        ..Executed::default()
+    });
+    assert!(changes.take().workstreams);
+    executor.shutdown().await;
+    drop((executor, store, thread));
+}
+
+#[tokio::test]
+async fn an_approved_push_ends_not_sent_and_never_runs() {
+    let (s, id, effects) = approved();
+    assert!(
+        matches!(effects.as_slice(), [Effect::Push { .. }]),
+        "{effects:?}"
+    );
+    let (executor, store, changes, thread, _dir) = start(s);
+    drop(changes);
     let mut changed = executor.changes();
     executor.carry(Executed {
         effects,

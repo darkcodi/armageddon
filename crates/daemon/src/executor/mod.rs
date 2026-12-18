@@ -638,6 +638,7 @@ impl Executor {
             suggested,
             withdrawn,
             unread,
+            board,
         } = executed;
         for line in unread {
             tracing::warn!("{}", crate::log::masked_line(&line));
@@ -673,6 +674,9 @@ impl Executor {
             || !watches.is_empty()
         {
             self.changes.touch_workstreams(&workstreams);
+        } else if board {
+            // A new week for the done count: the list reads again, with no workstream changed.
+            self.changes.workstreams();
         }
         let at = now.into();
         for change in &changed {
@@ -902,6 +906,7 @@ impl Executor {
                     suggested: Vec::new(),
                     withdrawn: Vec::new(),
                     unread: Vec::new(),
+                    board: false,
                 },
             ))
         })

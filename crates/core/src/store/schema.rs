@@ -6,7 +6,7 @@
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
     V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V40,
-    V41, V42, V43, V44, V45,
+    V41, V42, V43, V44, V45, V46,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -2799,4 +2799,31 @@ CREATE TRIGGER autonomy_coder_added AFTER INSERT ON coder_projects
 BEGIN UPDATE autonomy_revision SET counter=counter+1; END;
 CREATE TRIGGER autonomy_coder_removed AFTER DELETE ON coder_projects
 BEGIN UPDATE autonomy_revision SET counter=counter+1; END;
+"#;
+
+/// V46. The board's foot: the workstreams done this week. `done_at` is when a workstream last
+/// entered `done`. It is kept when the workstream is archived afterwards, and cleared when it
+/// goes back to next, doing or waiting: one archived straight from doing was never done and
+/// has none. `done_week` holds the Monday 00:00 the board counts from, which the store moves
+/// forward at its start and on its wakes, never back. `proposals_started` serves the board's
+/// started line.
+const V46: &str = r#"
+ALTER TABLE workstreams ADD COLUMN done_at INTEGER;
+UPDATE workstreams SET done_at=updated_at WHERE state='done';
+CREATE INDEX workstreams_done ON workstreams(done_at) WHERE done_at IS NOT NULL;
+-- Both state writers set updated_at to the moment of the change.
+CREATE TRIGGER workstream_done AFTER UPDATE OF state ON workstreams
+WHEN NEW.state='done' AND OLD.state<>'done'
+BEGIN UPDATE workstreams SET done_at=NEW.updated_at WHERE id=NEW.id; END;
+CREATE TRIGGER workstream_reopened AFTER UPDATE OF state ON workstreams
+WHEN NEW.state IN ('next','doing','waiting')
+BEGIN UPDATE workstreams SET done_at=NULL WHERE id=NEW.id AND done_at IS NOT NULL; END;
+CREATE TRIGGER workstream_made_done AFTER INSERT ON workstreams WHEN NEW.state='done'
+BEGIN UPDATE workstreams SET done_at=NEW.updated_at WHERE id=NEW.id; END;
+CREATE TABLE done_week (
+ one INTEGER PRIMARY KEY CHECK(one=1),
+ since INTEGER NOT NULL
+) STRICT;
+CREATE INDEX proposals_started ON proposals (json_extract(state, '$.workstream'))
+  WHERE state_name = 'accepted';
 "#;

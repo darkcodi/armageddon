@@ -512,6 +512,10 @@ impl Live {
         };
         // As in the Inbox, no push can update the count of older entries.
         pushes.lost.workstreams |= touched.len() > MAX_WORKSTREAMS || old.more != next.more;
+        // The board's foot: a workstream done or reopened, or a new week.
+        if let Some(done) = next.done.filter(|_| old.done != next.done) {
+            pushes.workstreams.push(WorkstreamsChange::Done { done });
+        }
         let ids: HashSet<_> = next.workstreams.iter().map(|w| &w.id).collect();
         for gone in old.workstreams.iter().filter(|w| !ids.contains(&w.id)) {
             pushes.workstreams.push(WorkstreamsChange::Removed {
@@ -669,6 +673,37 @@ mod tests {
         let mut next = Pushes::default();
         live.take_workstreams(list, &changes.take_touched(), &mut next);
         assert!(!next.lost.workstreams && next.workstreams.is_empty());
+    }
+
+    #[test]
+    fn the_done_count_is_pushed_when_it_changes_and_only_then() {
+        let mut live = holding();
+        let mut list = live.workstreams().unwrap();
+        let since: armageddon_proto::Timestamp = "2026-12-14T00:00:00Z".parse().unwrap();
+        let done = |count| armageddon_proto::local_api::workstreams::DoneCount { count, since };
+        let take = |live: &mut Live, list: &WorkstreamList| {
+            let mut pushes = Pushes::default();
+            live.take_workstreams(list.clone(), &HashSet::new(), &mut pushes);
+            pushes.workstreams
+        };
+        list.done = Some(done(3));
+        let pushed = take(&mut live, &list);
+        assert!(
+            matches!(&pushed[..], [WorkstreamsChange::Done { done: d }] if *d == done(3)),
+            "{pushed:?}"
+        );
+        assert!(take(&mut live, &list).is_empty());
+        // A new week: the same count from a later Monday.
+        let monday: armageddon_proto::Timestamp = "2026-12-21T00:00:00Z".parse().unwrap();
+        list.done = Some(armageddon_proto::local_api::workstreams::DoneCount {
+            count: 3,
+            since: monday,
+        });
+        let pushed = take(&mut live, &list);
+        assert!(
+            matches!(&pushed[..], [WorkstreamsChange::Done { done: d }] if d.since == monday),
+            "{pushed:?}"
+        );
     }
 
     #[test]

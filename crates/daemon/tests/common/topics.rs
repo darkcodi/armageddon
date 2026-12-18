@@ -71,6 +71,7 @@ impl Model {
             ("workstreams", "removed") => {
                 self.items.remove(data["id"].as_str().unwrap());
             }
+            ("workstreams", "done") => self.rest["done"] = data["done"].clone(),
             other => panic!("{other:?}"),
         }
     }

@@ -11,9 +11,25 @@ pub(super) fn through_v24(path: &std::path::Path) {
     crate::store::migrate(&mut conn, 24).unwrap();
 }
 
+macro_rules! undo_v46 {
+    () => {
+        "DROP INDEX proposals_started;
+DROP TABLE done_week;
+DROP TRIGGER workstream_made_done;
+DROP TRIGGER workstream_reopened;
+DROP TRIGGER workstream_done;
+DROP INDEX workstreams_done;
+ALTER TABLE workstreams DROP COLUMN done_at;
+PRAGMA user_version = 45;"
+    };
+}
+pub(super) const UNDO_V46: &str = undo_v46!();
+
 macro_rules! undo_v45 {
     () => {
-        "DROP TRIGGER autonomy_coder_removed;
+        concat!(
+            undo_v46!(),
+            "DROP TRIGGER autonomy_coder_removed;
 DROP TRIGGER autonomy_coder_added;
 DROP TRIGGER push_problem;
 DROP TRIGGER push_disabled;
@@ -36,6 +52,7 @@ DROP TRIGGER actions_local_fixed;
 DROP TRIGGER actions_local;
 ALTER TABLE actions DROP COLUMN local;
 PRAGMA user_version = 44;"
+        )
     };
 }
 pub(super) const UNDO_V45: &str = undo_v45!();

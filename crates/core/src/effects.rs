@@ -124,6 +124,9 @@ pub struct Executed {
     /// Proposals withdrawn before you decided, gone from the Inbox or from *Deferred*: a
     /// suggestion whose facts went away, or an action whose bridge was removed or changed senders.
     pub withdrawn: Vec<ProposalId>,
+    /// A new week began for the board's done count: the workstreams list reads again, though
+    /// no workstream changed.
+    pub board: bool,
 }
 
 impl Executed {

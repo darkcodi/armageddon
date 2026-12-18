@@ -401,8 +401,10 @@ async fn each_workstream_change_is_pushed_and_one_done_leaves_the_list() {
     a.ok("workstreams.set_state", json!({"id": ws, "state": "done"}))
         .await;
     let pushes = sub.check(&h, "done").await;
-    assert_eq!(changes(&pushes), ["removed"]);
+    // It leaves the list and counts as done this week.
+    assert_eq!(changes(&pushes), ["done", "removed"]);
     assert!(sub.model.items.is_empty());
+    assert_eq!(sub.model.rest["done"]["count"], 1);
 }
 
 /// Delivery regardless of the machine's local hour.

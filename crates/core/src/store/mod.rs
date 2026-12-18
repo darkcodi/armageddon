@@ -123,6 +123,7 @@ pub struct Store {
     fix_intake_enabled: bool,
     incident_intake_enabled: bool,
     incident_writer: Option<[u8; 16]>,
+    zone: Option<jiff::tz::TimeZone>,
 }
 
 impl Store {
@@ -149,7 +150,19 @@ impl Store {
             fix_intake_enabled: false,
             incident_intake_enabled: false,
             incident_writer: None,
+            zone: None,
         })
+    }
+
+    /// The zone the board's week is counted in, Monday 00:00: the machine's, read at each call
+    /// unless [`Store::set_zone`] gave one.
+    pub(crate) fn zone(&self) -> jiff::tz::TimeZone {
+        self.zone.clone().unwrap_or_else(jiff::tz::TimeZone::system)
+    }
+
+    /// Counts the board's week in `zone` instead of the machine's: for tests.
+    pub fn set_zone(&mut self, zone: jiff::tz::TimeZone) {
+        self.zone = Some(zone);
     }
 
     /// The schema version of the open database.

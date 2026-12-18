@@ -169,8 +169,9 @@ pub enum AgentState {
     Other,
 }
 
-/// "12 done this week": workstreams moved to done since `since`, Monday 00:00 in the machine's
-/// zone as it is then.
+/// "12 done this week": workstreams moved to done since `since`, archived afterwards included,
+/// Monday 00:00 in the machine's zone as it is then. One archived straight from doing was never
+/// done and isn't counted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoneCount {
     pub count: u32,

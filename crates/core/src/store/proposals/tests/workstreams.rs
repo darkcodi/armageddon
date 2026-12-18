@@ -27,6 +27,7 @@ use crate::effects::{Effect, Ended, Executed};
 use crate::store::WATCH_LIFE;
 
 mod create;
+mod done;
 mod fixes;
 mod lines;
 mod moves;

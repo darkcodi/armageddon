@@ -114,6 +114,7 @@ impl Store {
             super::local::next(&self.conn)?,
             countdown::next(&self.conn)?,
             workstreams::next(&self.conn)?,
+            workstreams::done::next(&self.conn, &self.zone())?,
             crate::store::lapses::next(&self.conn)?,
             crate::store::agents::triage::next(&self.conn)?,
             if self.incident_intake_enabled
@@ -141,6 +142,7 @@ impl Store {
     /// actions with no call in flight: Post again after one that never
     /// connected, ask again after a Get with no answer, or ask 15 minutes after the deadline.
     pub fn wake(&mut self, now: jiff::Timestamp) -> Result<Executed, CallError> {
+        let zone = self.zone();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -156,6 +158,7 @@ impl Store {
         super::super::push::invalidated(&tx, now, &mut out)?;
         countdown::due(&tx, now, &mut out)?;
         workstreams::due(&tx, now, &mut out)?;
+        workstreams::done::roll(&tx, now, &zone, &mut out)?;
         crate::store::lapses::due(&tx, now, &mut out)?;
         crate::store::agents::triage::due(&tx, now)?;
 
@@ -193,11 +196,14 @@ impl Store {
     /// may have reached its bridge is sent (no Post can have gone); every other one still open
     /// begins with a Get.
     pub fn resume(&mut self, now: jiff::Timestamp) -> Result<Executed, StoreError> {
-        let now = Timestamp::from(now);
+        let zone = self.zone();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut out = Executed::default();
+        // The board counts from this week's Monday from the start.
+        workstreams::done::roll(&tx, now, &zone, &mut out)?;
+        let now = Timestamp::from(now);
         tx.execute(
             "UPDATE actions SET calling = NULL
              WHERE calling IS NOT NULL AND state NOT IN ('reserved', 'sent', 'accepted')",

@@ -76,7 +76,7 @@ const UNREAD: &str = "the remote's branch couldn't be read";
 
 /// How git reaches a remote: the program, the daemon's own environment and how long one git
 /// may run, long enough for the person to answer an askpass dialog.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Transport {
     git: PathBuf,
     env: Vec<(OsString, OsString)>,
@@ -93,6 +93,19 @@ impl Transport {
     ) -> Self {
         let env = env.into_iter().filter(|(name, _)| kept(name)).collect();
         Self { git, env, deadline }
+    }
+}
+
+/// The kept variables by name only: their values are the person's tokens and keys, and must
+/// never reach a log line or an error.
+impl std::fmt::Debug for Transport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names = self.env.iter().map(|(name, _)| name).collect::<Vec<_>>();
+        f.debug_struct("Transport")
+            .field("git", &self.git)
+            .field("env", &names)
+            .field("deadline", &self.deadline)
+            .finish()
     }
 }
 
@@ -666,6 +679,28 @@ impl Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_transport_never_prints_a_variables_value() {
+        let t = Transport::new(
+            "/usr/bin/git".into(),
+            [
+                ("CLOUD_TOKEN".into(), "canary-7f3a9c".into()),
+                ("GIT_ASKPASS".into(), "/canary/askpass-9d2e".into()),
+            ],
+            Duration::from_secs(30),
+        );
+        let printed = format!("{t:?} {t:#?}");
+        assert!(
+            printed.contains("CLOUD_TOKEN") && printed.contains("GIT_ASKPASS"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("/usr/bin/git") && printed.contains("30s"),
+            "{printed}"
+        );
+        assert!(!printed.contains("canary"), "{printed}");
+    }
 
     #[test]
     fn only_the_transport_variables_of_git_are_kept() {

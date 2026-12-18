@@ -203,10 +203,13 @@ fn read_call(effects: &[Effect]) -> Option<u32> {
         .filter_map(|e| match e {
             Effect::RemoteRef {
                 call,
+                session,
                 remote,
                 branch,
                 ..
             } => {
+                // The job whose setup the push had.
+                assert_eq!(session, SESSION);
                 assert_eq!(branch, BRANCH);
                 assert_eq!(remote, "ssh://git@gitlab.example/pay/api.git");
                 Some(*call)

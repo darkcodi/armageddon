@@ -202,6 +202,7 @@ fn read(
     l.wake_at = None;
     out.effects.push(Effect::RemoteRef {
         key: a.key.clone(),
+        session: t.session,
         remote: t.remote,
         branch: t.branch,
         call: l.n,

@@ -6,8 +6,8 @@ use crate::store::agents::{LedgerCharge, LedgerReservation, MayPropose, SessionR
 use crate::store::events::last_change;
 use crate::store::{
     CoderClaim, CoderClaimed, CoderDraft, CoderEditor, CoderFix, CoderKey, CoderMade,
-    CoderObserved, CoderOutcome, CoderPhase, CoderProposed, CoderSnapshot, NewRequest, PushDraft,
-    ResultCheck,
+    CoderObserved, CoderOutcome, CoderPhase, CoderProposed, CoderPushJob, CoderSnapshot,
+    NewRequest, PushDraft, ResultCheck,
 };
 use armageddon_proto::local_api::agents::coder::{
     ApplyCoderProject, CoderProjectChange, GetCoderProjects,
@@ -719,6 +719,43 @@ fn kept_pages_by_session_and_drops_what_was_cleaned() {
     w.s.coder_cleaned(&c).unwrap();
     assert!(w.s.coder_kept(None, 8).unwrap().is_empty());
     assert!(w.s.retire_coder(&c, t("11:12"), Duration::ZERO).unwrap().0);
+}
+
+/// A push's task and its read find the job by its session, before and after its checkout
+/// is cleaned, and nothing for another session.
+#[test]
+fn a_push_finds_its_job_by_session_even_once_cleaned() {
+    let mut w = world();
+    let c = started(&mut w);
+    let other: SessionId = "ses_01JFN00000000000000000000Z".parse().unwrap();
+    assert_eq!(w.s.coder_push_job(&other).unwrap(), None);
+    let open = w.s.coder_push_job(&c.session).unwrap().unwrap();
+    let kept = w.s.coder_kept(None, 8).unwrap().remove(0);
+    let Some(CoderSnapshot::Prepared(receipt)) = kept.snapshot else {
+        panic!("a started job has its receipt");
+    };
+    assert_eq!(
+        open,
+        CoderPushJob {
+            claim: c.clone(),
+            receipt: Some(receipt),
+            directory: kept.directory,
+            cleaned: false,
+        }
+    );
+    assert!(open.directory.is_some());
+    finish(&mut w, &c, CoderOutcome::Failed);
+    assert!(w.s.retire_coder(&c, t("11:11"), Duration::ZERO).unwrap().0);
+    w.s.coder_cleaned(&c).unwrap();
+    assert!(w.s.coder_kept(None, 8).unwrap().is_empty());
+    let cleaned = w.s.coder_push_job(&c.session).unwrap().unwrap();
+    assert_eq!(
+        cleaned,
+        CoderPushJob {
+            cleaned: true,
+            ..open
+        }
+    );
 }
 
 /// The push of the job's own fix.

@@ -12,9 +12,11 @@ pub(crate) mod recheck;
 mod record;
 mod store;
 
+pub(crate) use coder::{root as coder_root, transport as git_transport};
 pub use ledger::CoreLedger;
 pub use record::{from_core, thread_key, to_core};
 pub use store::CoreStore;
+pub(crate) use store::{PushJob, push_job};
 
 #[cfg(test)]
 mod tests;
@@ -152,6 +154,7 @@ pub(crate) struct Agents {
 }
 
 impl Agents {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn start(
         config: Config,
         data: &Path,
@@ -160,6 +163,7 @@ impl Agents {
         registry: Arc<Registry>,
         executor: Arc<Executor>,
         timer: Arc<dyn Timer>,
+        git: armageddon_agents::git::coder::push::Transport,
     ) -> Result<Option<Self>, String> {
         let links = registry.links().clone();
         let enable_review = config.review_sessions();
@@ -343,7 +347,7 @@ impl Agents {
         });
         // Last: nothing after it can fail, so the host is shut down on every way out.
         let coder = match coder_writer {
-            Some(writer) => Some(coder::start(data, writer, coder_runtime, coder_wall).await?),
+            Some(writer) => Some(coder::start(data, writer, coder_runtime, coder_wall, git).await?),
             None => None,
         };
         let reviews = if enable_review {

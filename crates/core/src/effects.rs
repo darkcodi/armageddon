@@ -54,17 +54,20 @@ pub enum Effect {
     /// approval. Just before git starts, ask
     /// [`Store::push_call_current`](crate::store::Store::push_call_current); answer with
     /// [`Store::push_answered`](crate::store::Store::push_answered) and this `call`, exactly once,
-    /// even when the task dies: then with [`PushAnswer::Lost`].
+    /// even when the task dies: then with [`PushAnswer::Lost`]. A daemon killed mid-push may
+    /// leave git running, and its push may still land: the restart only ever reads the branch.
     Push {
         key: IdempotencyKey,
         session: String,
         body: Vec<u8>,
         call: u32,
     },
-    /// Read `refs/heads/<branch>` at `remote` (`git ls-remote`), read only. Answer with
+    /// Read `refs/heads/<branch>` at `remote` (`git ls-remote`), read only, with the transport
+    /// setup of `session`'s job. Answer with
     /// [`Store::remote_ref_answered`](crate::store::Store::remote_ref_answered) and this `call`.
     RemoteRef {
         key: IdempotencyKey,
+        session: String,
         remote: String,
         branch: String,
         call: u32,

@@ -319,6 +319,49 @@ fn kept(k: store::CoderKept) -> Result<Option<Kept>, AgentsError> {
     }))
 }
 
+/// What an approved push of a Coder job's fix, or a read of its branch, runs with.
+pub(crate) struct PushJob {
+    /// The checkout's receipt. None when the job never prepared one, its checkout was cleaned,
+    /// or it doesn't read back as this job's: the push can't run.
+    pub receipt: Option<Receipt>,
+    /// The connected mirror and its setup as the job's record keeps them. None while its coder
+    /// project isn't enabled.
+    pub source: Option<Source>,
+}
+
+/// The job of `session`, as its push and its read need it. Ok(None): no such job, or its
+/// record doesn't read back.
+pub(crate) fn push_job(
+    s: &Store,
+    session: &armageddon_proto::local_api::ids::SessionId,
+) -> Result<Option<PushJob>, AgentsError> {
+    let Some(job) = s.coder_push_job(session)? else {
+        return Ok(None);
+    };
+    let Ok(claim) = expand(job.claim) else {
+        tracing::warn!(%session, "a pushed Coder job's claim doesn't read back");
+        return Ok(None);
+    };
+    let receipt = match job.receipt {
+        Some(b) if !job.cleaned => match serde_json::from_slice::<Receipt>(&b) {
+            Ok(r) if r.session() == claim.session() => Some(r),
+            _ => {
+                tracing::warn!(%session, "a pushed Coder job's receipt doesn't read back");
+                None
+            }
+        },
+        _ => None,
+    };
+    let source = job
+        .directory
+        .and_then(|d| ReviewDirectory::try_from(d).ok())
+        .map(|directory| Source {
+            directory,
+            current: claim.binding.setup.clone(),
+        });
+    Ok(Some(PushJob { receipt, source }))
+}
+
 impl Writer {
     fn write<T, F>(&self, job: F) -> Write<'_, T>
     where

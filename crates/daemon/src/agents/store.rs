@@ -9,6 +9,8 @@
 
 mod coder;
 mod incident;
+
+pub(crate) use coder::{PushJob, push_job};
 mod review;
 
 use armageddon_agents::host::store::Current;

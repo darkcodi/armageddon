@@ -153,6 +153,19 @@ pub struct CoderKept {
     pub editor: Option<CoderEditor>,
 }
 
+/// What a push of a job's fix, or a read of its branch, needs of the job: whether or not
+/// its checkout was cleaned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoderPushJob {
+    pub claim: CoderClaim,
+    /// Its Prepared snapshot (the checkout's receipt), if it got that far.
+    pub receipt: Option<Vec<u8>>,
+    /// Its coder project's directory, while that project is still enabled.
+    pub directory: Option<String>,
+    /// Its checkout was reported cleaned.
+    pub cleaned: bool,
+}
+
 /// A push for the person to approve, as the daemon builds it from a ready fix. Core adds the
 /// bridge, coder project, session and workstream from the job itself.
 #[derive(Clone, Debug, PartialEq)]

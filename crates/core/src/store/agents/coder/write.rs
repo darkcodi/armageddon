@@ -12,8 +12,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 
 use super::{
     CoderClaim, CoderClaimed, CoderDraft, CoderEditor, CoderFacts, CoderFix, CoderKept, CoderKey,
-    CoderMade, CoderObserved, CoderOutcome, CoderPhase, CoderProposed, CoderSnapshot, corrupt,
-    facts, generation,
+    CoderMade, CoderObserved, CoderOutcome, CoderPhase, CoderProposed, CoderPushJob, CoderSnapshot,
+    corrupt, facts, generation,
 };
 use crate::effects::Executed;
 use crate::store::agents::{
@@ -80,6 +80,12 @@ const KEPT: &str = "SELECT j.generation,i.bridge_id,i.registration,i.pipeline,i.
  (SELECT c.directory FROM coder_projects c WHERE c.id=i.coder_id)
  FROM coder_jobs j INDEXED BY coder_kept JOIN coder_intake i ON i.generation=j.generation
  WHERE j.cleaned=0 AND j.session_id>?1 ORDER BY j.session_id LIMIT ?2";
+
+/// One job by its session, cleaned or not, for [`Store::coder_push_job`].
+const PUSH_JOB: &str = "SELECT j.generation,i.bridge_id,i.registration,i.pipeline,i.change,
+ j.claude,j.binding,j.receipt,j.cleaned,
+ (SELECT c.directory FROM coder_projects c WHERE c.id=i.coder_id)
+ FROM coder_jobs j JOIN coder_intake i ON i.generation=j.generation WHERE j.session_id=?1";
 
 /// A push that still needs its checkout: waiting for you, or approved and not started.
 /// A Push that started (`pushed_at`) no longer does: in flight it holds push-git's own
@@ -765,6 +771,61 @@ impl Store {
             });
         }
         Ok(out)
+    }
+
+    /// The job of `session`, cleaned or not: the receipt a push runs from, and the claim and
+    /// directory whose setup a push and a read of its branch use.
+    pub fn coder_push_job(&self, session: &SessionId) -> Result<Option<CoderPushJob>, AgentsError> {
+        let row = self
+            .conn
+            .prepare_cached(PUSH_JOB)?
+            .query_row([session.as_str()], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, [u8; 16]>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, Option<Vec<u8>>>(7)?,
+                    r.get::<_, bool>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                ))
+            })
+            .optional()?;
+        let Some((
+            g,
+            bridge,
+            registration,
+            pipeline,
+            change,
+            claude,
+            binding,
+            receipt,
+            cleaned,
+            directory,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        Ok(Some(CoderPushJob {
+            claim: CoderClaim {
+                key: CoderKey {
+                    bridge: bridge.try_into().map_err(|_| corrupt())?,
+                    registration,
+                    pipeline: pipeline.try_into().map_err(|_| corrupt())?,
+                    change: change.try_into().map_err(|_| corrupt())?,
+                    generation: u64::try_from(g).map_err(|_| corrupt())?,
+                },
+                session: session.clone(),
+                claude,
+                binding,
+            },
+            receipt,
+            directory,
+            cleaned,
+        }))
     }
 
     /// Restart only: an open job that never began ends interrupted. None when it began or

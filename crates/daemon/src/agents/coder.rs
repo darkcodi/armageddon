@@ -16,9 +16,16 @@ const GIT: &str = "/usr/bin/git";
 /// own askpass or key dialog, short enough that a hung remote never holds a Coder.
 const GIT_DEADLINE: Duration = Duration::from_secs(120);
 
-/// How the Coder's git reaches the person's remote: with the daemon's own environment.
-fn transport() -> Transport {
+/// How the daemon's git reaches the person's remote, for the Coder and for an approved push:
+/// with the daemon's own environment.
+pub(crate) fn transport() -> Transport {
     Transport::new(GIT.into(), std::env::vars_os(), GIT_DEADLINE)
+}
+
+/// The Coder's root under `data`, the folder [`private_root`] makes: what an approved push
+/// runs from. None while `data` can't be found.
+pub(crate) fn root(data: &Path) -> Option<PathBuf> {
+    Some(data.canonicalize().ok()?.join("coder"))
 }
 
 /// `<data>/coder`, only ours: made 0700, or an existing folder (never a link) set to 0700.
@@ -47,6 +54,7 @@ pub(super) async fn start(
     store: Arc<dyn CoderStore>,
     runtime: Arc<dyn Admit>,
     wall: Arc<dyn Wall>,
+    transport: Transport,
 ) -> Result<CoderHost, String> {
     let data = data
         .canonicalize()
@@ -56,7 +64,7 @@ pub(super) async fn start(
         claude_tmp: data.join("claude-tmp"),
         git: GIT.into(),
         mask: armageddon_core::token::mask_all,
-        transport: transport(),
+        transport,
     };
     recovered(CoderHost::new(store, runtime, wall, config)).await
 }

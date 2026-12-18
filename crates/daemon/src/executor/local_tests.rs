@@ -1,5 +1,5 @@
-//! The stand-in for local git calls until M8d-push-exec: an approved push it is handed ends
-//! `not_sent`, recorded as never run, and nothing waits on it.
+//! An executor with no git set up (`ExecutorConfig::local` None): an approved push it is handed
+//! ends `failed` in words, with nothing run, and nothing waits on it.
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -157,6 +157,22 @@ fn start(
     StoreThread,
     tempfile::TempDir,
 ) {
+    let (executor, store, changes, thread, dir, _) = start_with(s, Default::default());
+    (executor, store, changes, thread, dir)
+}
+
+/// As [`start`], with `config`, and its clock.
+fn start_with(
+    s: Store,
+    config: super::ExecutorConfig,
+) -> (
+    Arc<Executor>,
+    crate::store::StoreHandle,
+    Arc<Changes>,
+    StoreThread,
+    tempfile::TempDir,
+    Arc<ManualTimer>,
+) {
     let dir = tempfile::tempdir().unwrap();
     let (thread, store) = StoreThread::spawn(s, 4).unwrap();
     let clock = Arc::new(ManualTimer::new(t("11:12")));
@@ -185,11 +201,11 @@ fn start(
         store.clone(),
         links,
         supervisor,
-        clock,
+        clock.clone(),
         changes,
-        Default::default(),
+        config,
     );
-    (executor, store, changes_kept, thread, dir)
+    (executor, store, changes_kept, thread, dir, clock)
 }
 
 #[tokio::test]
@@ -208,7 +224,7 @@ async fn a_new_week_reads_the_workstreams_list_again() {
 }
 
 #[tokio::test]
-async fn an_approved_push_ends_not_sent_and_never_runs() {
+async fn an_approved_push_without_git_is_refused_and_never_runs() {
     let (s, id, effects, _db) = approved();
     assert!(
         matches!(effects.as_slice(), [Effect::Push { .. }]),
@@ -227,23 +243,70 @@ async fn an_approved_push_ends_not_sent_and_never_runs() {
         .unwrap();
     assert_eq!(
         (change.from, change.to),
-        (StateName::Sending, StateName::NotSent)
+        (StateName::Sending, StateName::Failed)
     );
     let state = store
         .call(move |s| Ok(s.proposal(&GetProposal { id }).unwrap().brief.state))
         .await
         .unwrap();
-    let ProposalState::NotSent {
-        precondition,
-        found,
-        ..
-    } = state
-    else {
-        panic!("{state:?}")
-    };
-    // Only a Push answered as never run ends here, found nothing: git was not started.
-    assert_eq!((precondition.as_str(), found), ("the local fix", None));
+    assert!(matches!(state, ProposalState::Failed { .. }), "{state:?}");
+    // Its words are the card's: nothing ran.
+    let json = serde_json::to_string(&state).unwrap();
+    assert!(json.contains("Git isn't set up for this daemon."), "{json}");
     executor.shutdown().await;
     // In memory: nothing to close, so the writer thread is left to end with its handles.
+    drop((executor, store, thread));
+}
+
+/// A push no longer current when git is to start (here, its approval's deadline passed) never
+/// reaches git: it expires, with nothing run.
+#[tokio::test]
+async fn a_push_past_its_deadline_when_git_is_to_start_never_runs() {
+    let (s, id, effects, _db) = approved();
+    let root = tempfile::tempdir().unwrap();
+    let ran = root.path().join("ran");
+    let git = root.path().join("git");
+    std::fs::write(
+        &git,
+        format!("#!/bin/sh\necho ran >> {}\nexit 1\n", ran.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&git, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let local = super::LocalGit {
+        root: root.path().join("coder"),
+        transport: armageddon_agents::git::coder::push::Transport::new(
+            git,
+            [],
+            Duration::from_secs(5),
+        ),
+    };
+    let config = super::ExecutorConfig {
+        local: Some(Arc::new(local)),
+        ..Default::default()
+    };
+    let (executor, store, changes, thread, _dir, clock) = start_with(s, config);
+    drop(changes);
+    // Approved at 11:12: its deadline is 11:27.
+    clock.set(t("11:28"));
+    let mut changed = executor.changes();
+    executor.carry(Executed {
+        effects,
+        ..Executed::default()
+    });
+    let change = tokio::time::timeout(Duration::from_secs(10), changed.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (change.from, change.to),
+        (StateName::Sending, StateName::Expired)
+    );
+    let state = store
+        .call(move |s| Ok(s.proposal(&GetProposal { id }).unwrap().brief.state))
+        .await
+        .unwrap();
+    assert!(matches!(state, ProposalState::Expired { .. }), "{state:?}");
+    assert!(!ran.exists());
+    executor.shutdown().await;
     drop((executor, store, thread));
 }

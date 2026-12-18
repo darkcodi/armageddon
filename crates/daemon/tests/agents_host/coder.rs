@@ -24,13 +24,13 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-const PROJECT: &str = "gitlab:project:pay/api";
-const PIPELINE: &str = "gitlab:pipeline:pay/api#5520";
-const MR: &str = "gitlab:mr:pay/api!120";
-const SOURCE: &str = "billing-minor-units";
-const WAIT: Duration = Duration::from_secs(20);
+pub(super) const PROJECT: &str = "gitlab:project:pay/api";
+pub(super) const PIPELINE: &str = "gitlab:pipeline:pay/api#5520";
+pub(super) const MR: &str = "gitlab:mr:pay/api!120";
+pub(super) const SOURCE: &str = "billing-minor-units";
+pub(super) const WAIT: Duration = Duration::from_secs(20);
 
-fn git(dir: &Path, args: &[&str], input: &str) -> String {
+pub(super) fn git(dir: &Path, args: &[&str], input: &str) -> String {
     let mut child = Command::new("/usr/bin/git")
         .current_dir(dir)
         .env_clear()
@@ -68,7 +68,7 @@ fn git(dir: &Path, args: &[&str], input: &str) -> String {
 }
 
 /// The person's bare repository, with the failed pipeline's head on its source branch.
-fn repo(dir: &Path) -> (String, String) {
+pub(super) fn repo(dir: &Path) -> (String, String) {
     git(dir, &["init", "--bare", "--template=", "api.git"], "");
     let src = dir.join("api.git");
     let body = git(
@@ -88,10 +88,10 @@ fn repo(dir: &Path) -> (String, String) {
 }
 
 /// Claude Code, scripted: each admitted Coder is handed to the test.
-struct Script(mpsc::Sender<Peer>);
+pub(super) struct Script(mpsc::Sender<Peer>);
 
-struct Peer {
-    spec: AdmittedCoder,
+pub(super) struct Peer {
+    pub spec: AdmittedCoder,
     commands: mpsc::Receiver<Control>,
     events: mpsc::Sender<AgentEvent>,
 }
@@ -122,7 +122,7 @@ impl AgentRuntime for Script {
 
 impl Peer {
     /// Takes the prompt, waits for the editor's gate, edits the checkout and reports.
-    async fn edit_and_report(mut self) {
+    pub(super) async fn edit_and_report(mut self) {
         let Some(Control::Send(input, ack)) = timeout(WAIT, self.commands.recv()).await.unwrap()
         else {
             panic!("no prompt")
@@ -186,7 +186,15 @@ fn what(c: Option<&Control>) -> &'static str {
     }
 }
 
-async fn start(h: &mut Harness) -> mpsc::Receiver<Peer> {
+pub(super) async fn start(h: &mut Harness) -> mpsc::Receiver<Peer> {
+    start_with(h, |_| {}).await
+}
+
+/// As [`start`], with `tune` applied to the daemon's config last.
+pub(super) async fn start_with(
+    h: &mut Harness,
+    tune: impl FnOnce(&mut armageddond::daemon::Config),
+) -> mpsc::Receiver<Peer> {
     h.stop().await;
     let (tx, peers) = mpsc::channel(2);
     let launcher = Arc::new(armageddon_agents::host::memory::FakeLauncher::new(
@@ -199,12 +207,13 @@ async fn start(h: &mut Harness) -> mpsc::Receiver<Peer> {
         inference: Arc::new(FakeInference::default()),
         launcher,
     })));
+    tune(&mut config);
     h.running = Some(Daemon::start(config).await.unwrap());
     h.base = format!("http://{}", h.daemon().local_addr());
     peers
 }
 
-fn sql<T: rusqlite::types::FromSql>(h: &Harness, q: &str) -> T {
+pub(super) fn sql<T: rusqlite::types::FromSql>(h: &Harness, q: &str) -> T {
     rusqlite::Connection::open(h.data.join("armageddon.db"))
         .unwrap()
         .query_row(q, [], |r| r.get(0))
@@ -212,7 +221,7 @@ fn sql<T: rusqlite::types::FromSql>(h: &Harness, q: &str) -> T {
 }
 
 /// What the Coder's intake (M8d) will record: the event and its two reads, then the failure.
-async fn observe(h: &Harness, directory: String, head: &str) -> Key {
+pub(super) async fn observe(h: &Harness, directory: String, head: &str) -> Key {
     h.app()
         .await
         .ok(
@@ -330,7 +339,7 @@ async fn observe(h: &Harness, directory: String, head: &str) -> Key {
     key
 }
 
-fn line(sub: &Sub) -> Value {
+pub(super) fn line(sub: &Sub) -> Value {
     let (_, card) = sub.model.items.iter().next().unwrap();
     card.get("line").cloned().unwrap_or(Value::Null)
 }

@@ -18,6 +18,10 @@
 //!   (a panic, an abort, the daemon stopping) queues `NoAnswer` once its call began, and
 //!   `NotDelivered` for a Post whose call never began. One answerer task records the queue in
 //!   order through `post_answered` and `get_answered`, and carries what they return.
+//! - **Push and RemoteRef** (SPEC §15.2): one local task each, answered through the same guard
+//!   and answerer ([`local`]). A Push runs `git push` from its Coder job's checkout, once,
+//!   after `push_call_current` said it may; a read runs `git ls-remote`. Neither is retried
+//!   here, and a Push cut before its answer is `Lost`: core settles it with a read.
 //! - **WakeAt:** one timer for every action. The waker reads `next_wake()`, sleeps on the
 //!   daemon's [`Timer`] until then or until any carry pokes it, and runs `wake(now)`, at once
 //!   for a time already past.
@@ -40,6 +44,7 @@
 //! open, which the next start's `resume` takes up: that is core's own rule for a call never
 //! answered, and it spends none of the action's rounds on a call that was never made.
 
+mod local;
 mod pins;
 mod wire;
 
@@ -50,7 +55,7 @@ use std::time::Duration;
 
 use armageddon_bridge::PreparedAction;
 use armageddon_core::effects::{
-    Changed, Effect, Executed, GetAnswer, NotRun, PostAnswer, PushAnswer, Pushed, RefAnswer,
+    Changed, Effect, Executed, GetAnswer, PostAnswer, PushAnswer, Pushed, RefAnswer,
 };
 use armageddon_core::store::{
     BridgeLag, CallError, Mode, PayloadCheck, Store, StoreError, StoredHello,
@@ -75,7 +80,10 @@ use tokio::runtime::Handle;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
+pub use local::LocalGit;
 pub use wire::{get_answer, post_answer};
+
+use local::{Local, LocalTask};
 
 use crate::changes::{Changes, Queued};
 use crate::links::{ActionCaller, Known, Links};
@@ -85,8 +93,8 @@ use crate::store::{StoreCallError, StoreHandle};
 use crate::supervisor::Supervisor;
 use crate::timer::{RECHECK, Timer};
 
-/// The executor's limits.
-#[derive(Clone, Copy, Debug)]
+/// The executor's limits, and how it runs its local git calls.
+#[derive(Clone, Debug)]
 pub struct ExecutorConfig {
     /// How long a call waits for one of its bridge's permits: a call's time (SPEC §17.3).
     pub permit_wait: Duration,
@@ -98,6 +106,9 @@ pub struct ExecutorConfig {
     /// call's connect and answer (SPEC §17.3), and some to record it. Past it, the action is
     /// answered as it stands, and the call goes on.
     pub check_wait: Duration,
+    /// Where the Coder's checkouts are and how git reaches a remote. None: an approved push
+    /// is refused, with nothing run, and a read has no answer.
+    pub local: Option<Arc<LocalGit>>,
 }
 
 impl Default for ExecutorConfig {
@@ -107,6 +118,7 @@ impl Default for ExecutorConfig {
             drain: Duration::from_secs(2),
             changes: 256,
             check_wait: Duration::from_secs(27),
+            local: None,
         }
     }
 }
@@ -269,6 +281,7 @@ impl Executor {
     ) -> Arc<Self> {
         let (tx, rx) = mpsc::unbounded_channel();
         let (open, _) = watch::channel(0);
+        let (changed, _) = broadcast::channel(config.changes.max(1));
         let executor = Arc::new_cyclic(|me| Self {
             store,
             links,
@@ -277,7 +290,7 @@ impl Executor {
             changes,
             config,
             runtime: Handle::current(),
-            changed: broadcast::channel(config.changes.max(1)).0,
+            changed,
             answers: Answers {
                 tx,
                 open: Arc::new(open),
@@ -705,8 +718,27 @@ impl Executor {
                     call,
                 } => self.call(bridge, key, call, Call::Post(body)),
                 Effect::Get { bridge, key, call } => self.call(bridge, key, call, Call::Get),
-                Effect::Push { key, call, .. } => self.unserved(key, call, true),
-                Effect::RemoteRef { key, call, .. } => self.unserved(key, call, false),
+                Effect::Push {
+                    key,
+                    session,
+                    body,
+                    call,
+                } => self.local(key, call, Local::Push { session, body }),
+                Effect::RemoteRef {
+                    key,
+                    session,
+                    remote,
+                    branch,
+                    call,
+                } => self.local(
+                    key,
+                    call,
+                    Local::Ref {
+                        session,
+                        remote,
+                        branch,
+                    },
+                ),
                 // Nothing to arm here: the poke below has the waker read `next_wake()` again,
                 // which `at` (an action's or a countdown's) is among.
                 Effect::WakeAt { at } => {
@@ -917,41 +949,33 @@ impl Executor {
         .await
     }
 
-    /// Starts one call. Once stopped, none starts: core's call stays open for `resume`.
-    /// Until M8d-push-exec serves the executor's local calls, none runs: each is answered at
-    /// once, a Push as never run and a read as unanswered, so nothing waits on it.
-    fn unserved(&self, key: IdempotencyKey, call: u32, push: bool) {
-        tracing::error!(
-            key = key.as_str(),
-            call,
-            "a local git call isn't served yet: answered without running"
-        );
-        let store = self.store.clone();
-        let timer = self.timer.clone();
-        let carrier = self.me.clone();
-        self.runtime.spawn(async move {
-            let recorded = store
-                .call(move |s| {
-                    let now = timer.now();
-                    if push {
-                        s.push_answered(&key, call, PushAnswer::NotRun(NotRun::NotCurrent), now)
-                    } else {
-                        let why = RefAnswer::NoAnswer("not served".to_owned());
-                        s.remote_ref_answered(&key, call, why, now)
-                    }
-                })
-                .await;
-            match recorded {
-                Ok(executed) => {
-                    if let Some(me) = carrier.upgrade() {
-                        me.carry(executed);
-                    }
-                }
-                Err(e) => tracing::error!(error = %e, "a local call's answer wasn't recorded"),
-            }
-        });
+    /// Starts one local git call (SPEC §15.2). Once stopped, none starts: core's call stays
+    /// open for `resume`, which turns a Push into a read and never pushes again.
+    fn local(&self, key: IdempotencyKey, call: u32, what: Local) {
+        let mut calls = lock(&self.calls);
+        if self.closed() {
+            tracing::info!(
+                key = key.as_str(),
+                "the daemon is stopping: this local call is left to the next start"
+            );
+            return;
+        }
+        let kind = match what {
+            Local::Push { .. } => Kind::Push,
+            Local::Ref { .. } => Kind::Ref,
+        };
+        let task = LocalTask {
+            store: self.store.clone(),
+            timer: self.timer.clone(),
+            git: self.config.local.clone(),
+            what,
+            guard: Answer::with(key, call, kind, &self.answers),
+        };
+        while calls.try_join_next().is_some() {}
+        calls.spawn_on(task.run(), &self.runtime);
     }
 
+    /// Starts one call. Once stopped, none starts: core's call stays open for `resume`.
     fn call(&self, bridge: BridgeId, key: IdempotencyKey, call: u32, what: Call) {
         // Still in the store job that chose the call: the registration can't have
         // been replaced yet. Look it up before locking the set of tasks.
@@ -1145,6 +1169,8 @@ impl Unreached {
 enum Reply {
     Post(PostAnswer),
     Get(GetAnswer),
+    Push(PushAnswer),
+    Ref(RefAnswer),
 }
 
 struct Answered {
@@ -1169,12 +1195,24 @@ impl Answers {
     }
 }
 
+/// What a guarded call is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Post,
+    Get,
+    /// A local `git push`.
+    Push,
+    /// A local read of the remote's branch.
+    Ref,
+}
+
 /// The guard that answers a call exactly once: by [`Answer::answer`], or, dropped unanswered,
-/// with `NoAnswer` once the call began and `NotDelivered` for a Post that never began.
+/// with `NoAnswer` once the call began and `NotDelivered` for a Post that never began. A local
+/// Push dropped unanswered is `Lost`, whether or not git had started: only a read settles it.
 struct Answer {
     key: IdempotencyKey,
     call: u32,
-    post: bool,
+    kind: Kind,
     /// Set just before the call's future is first polled: from then on, the bridge may have
     /// had it.
     began: bool,
@@ -1184,11 +1222,16 @@ struct Answer {
 impl Answer {
     /// Counts the call open until the answerer has recorded its answer.
     fn new(key: IdempotencyKey, call: u32, post: bool, answers: &Answers) -> Self {
+        let kind = if post { Kind::Post } else { Kind::Get };
+        Self::with(key, call, kind, answers)
+    }
+
+    fn with(key: IdempotencyKey, call: u32, kind: Kind, answers: &Answers) -> Self {
         answers.open.send_modify(|n| *n += 1);
         Self {
             key,
             call,
-            post,
+            kind,
             began: false,
             to: Some((answers.tx.clone(), answers.open.clone())),
         }
@@ -1200,10 +1243,11 @@ impl Answer {
 
     /// No call was made: nothing reached the bridge.
     fn unreached(self, why: String) {
-        let reply = if self.post {
-            Reply::Post(PostAnswer::NotDelivered(why))
-        } else {
-            Reply::Get(GetAnswer::NoAnswer(why))
+        let reply = match self.kind {
+            Kind::Post => Reply::Post(PostAnswer::NotDelivered(why)),
+            Kind::Get => Reply::Get(GetAnswer::NoAnswer(why)),
+            Kind::Push => Reply::Push(PushAnswer::Refused(why)),
+            Kind::Ref => Reply::Ref(RefAnswer::NoAnswer(why)),
         };
         self.answer(reply);
     }
@@ -1221,16 +1265,15 @@ impl Answer {
 
 impl Drop for Answer {
     fn drop(&mut self) {
-        let reply = match (self.post, self.began) {
-            (true, false) => Reply::Post(PostAnswer::NotDelivered(
+        let cut = || "the call was cut before its answer".to_owned();
+        let reply = match (self.kind, self.began) {
+            (Kind::Post, false) => Reply::Post(PostAnswer::NotDelivered(
                 "the call was cut before it began".into(),
             )),
-            (true, true) => Reply::Post(PostAnswer::NoAnswer(
-                "the call was cut before its answer".into(),
-            )),
-            (false, _) => Reply::Get(GetAnswer::NoAnswer(
-                "the call was cut before its answer".into(),
-            )),
+            (Kind::Post, true) => Reply::Post(PostAnswer::NoAnswer(cut())),
+            (Kind::Get, _) => Reply::Get(GetAnswer::NoAnswer(cut())),
+            (Kind::Push, _) => Reply::Push(PushAnswer::Lost(cut())),
+            (Kind::Ref, _) => Reply::Ref(RefAnswer::NoAnswer(cut())),
         };
         self.give(reply);
     }
@@ -1266,6 +1309,8 @@ async fn answerer(me: Weak<Executor>, mut rx: mpsc::UnboundedReceiver<Answered>)
                     let executed = match reply {
                         Reply::Post(answer) => s.post_answered(&key, call, answer, now),
                         Reply::Get(answer) => s.get_answered(&key, call, answer, now),
+                        Reply::Push(answer) => s.push_answered(&key, call, answer, now),
+                        Reply::Ref(answer) => s.remote_ref_answered(&key, call, answer, now),
                     };
                     match executed {
                         Ok(executed) => {
@@ -1631,6 +1676,27 @@ mod tests {
         ));
         assert!(matches!(all[1].reply, Reply::Post(PostAnswer::NoAnswer(_))));
         assert!(matches!(all[2].reply, Reply::Get(GetAnswer::NoAnswer(_))));
+    }
+
+    /// A local Push cut at any point is Lost once, never NotRun: git may have started, so only
+    /// a read settles it. A read cut has no answer.
+    #[tokio::test]
+    async fn a_local_push_cut_is_lost_once_and_a_cut_read_has_no_answer() {
+        let (answers, mut rx) = answers();
+        let pushing = Answer::with(key(), 1, Kind::Push, &answers);
+        let task = tokio::spawn(async move {
+            let _guard = pushing;
+            std::future::pending::<()>().await;
+        });
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        drop(Answer::with(key(), 2, Kind::Ref, &answers));
+        let all = drained(&mut rx);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].call, 1);
+        assert!(matches!(all[0].reply, Reply::Push(PushAnswer::Lost(_))));
+        assert!(matches!(all[1].reply, Reply::Ref(RefAnswer::NoAnswer(_))));
+        assert_eq!(*answers.open.borrow(), 2);
     }
 
     fn waited(checks: &Arc<Checks>, call: u32) -> CheckWait {

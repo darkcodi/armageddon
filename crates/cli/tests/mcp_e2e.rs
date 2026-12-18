@@ -123,7 +123,9 @@ async fn it_relays_a_whole_session_and_exits_when_claude_closes() {
     r.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
         .await;
     let v = r.ask(1, "tools/list", json!({})).await;
-    assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 7);
+    let tools = v["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 6);
+    assert!(tools.iter().all(|t| t["name"] != "pin_set"));
     let v = r
         .ask(
             2,

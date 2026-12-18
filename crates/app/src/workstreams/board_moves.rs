@@ -167,7 +167,7 @@ impl Workstreams {
         self.board.menu = Some((h.id.clone(), h.state, h.updated_at));
         self.board.selected = Some(h.id.clone());
         self.board.notice = None;
-        self.menu_focus.focus(w, cx);
+        self.menu_items[0].focus(w, cx);
         cx.notify();
     }
 
@@ -207,11 +207,14 @@ impl Workstreams {
             .occlude()
             .track_focus(&self.menu_area)
             .on_mouse_down_out(cx.listener(|v, _, _, cx| v.close_menu(cx)));
-        let mut first = true;
-        for (to, name) in LANES.into_iter().zip(["Doing", "Waiting", "Next"]) {
-            if to == from {
-                continue;
+        let items = self.menu_items.clone();
+        panel = panel.on_key_down(cx.listener(move |_, e: &gpui::KeyDownEvent, w, cx| {
+            if crate::ui::menu_key(e, &items, w, cx) {
+                cx.stop_propagation();
             }
+        }));
+        let others = LANES.into_iter().zip(["Doing", "Waiting", "Next"]);
+        for (n, (to, name)) in others.filter(|(to, _)| *to != from).enumerate() {
             let id = format!("ws-move-{}", name.to_lowercase());
             panel = panel.child(
                 h_flex()
@@ -224,7 +227,7 @@ impl Workstreams {
                     .border_color(gpui::transparent_black())
                     .focusable()
                     .tab_stop(true)
-                    .when(first, |d| d.track_focus(&self.menu_focus))
+                    .track_focus(&self.menu_items[n])
                     .hover(|d| d.bg(t.accent))
                     .focus_visible(|d| d.border_color(t.ring))
                     .cursor_pointer()
@@ -240,7 +243,6 @@ impl Workstreams {
                         }
                     })),
             );
-            first = false;
         }
         // Below the card, so the menu never hides the card it moves.
         div()

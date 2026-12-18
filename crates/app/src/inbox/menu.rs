@@ -2,20 +2,52 @@
 use super::*;
 use gpui::{Anchor, MouseButton, anchored, deferred};
 
+/// Every item either menu can show, each with a focus handle of its own.
+const ITEMS: [&str; 14] = [
+    "show-raw",
+    "walkthrough",
+    "investigate",
+    "open-stream",
+    "defer",
+    "reject",
+    "dismiss",
+    "not-like-this",
+    "feedback",
+    "defer-hour",
+    "defer-tomorrow",
+    "defer-replies",
+    "defer-monday",
+    "pick-time",
+];
+
+/// The Defer panel's items: the rest are the main menu's.
+fn in_defer(id: &str) -> bool {
+    id.starts_with("defer-") || id == "pick-time"
+}
+
 pub(super) struct Controls {
-    first: FocusHandle,
-    hour: FocusHandle,
-    defer: FocusHandle,
+    items: Vec<FocusHandle>,
     held: bool,
 }
 
 impl Controls {
     pub(super) fn new(cx: &App) -> Self {
         Self {
-            first: cx.focus_handle().tab_stop(true),
-            hour: cx.focus_handle().tab_stop(true),
-            defer: cx.focus_handle().tab_stop(true),
+            items: ui::menu_items(ITEMS.len(), cx),
             held: false,
+        }
+    }
+
+    /// Item `id`'s handle; every id the menus draw is in [`ITEMS`].
+    fn handle(&self, id: &str) -> Option<&FocusHandle> {
+        let at = ITEMS.iter().position(|i| *i == id)?;
+        self.items.get(at)
+    }
+
+    /// Puts the focus on item `id`.
+    fn focus(&self, id: &str, w: &mut Window, cx: &mut App) {
+        if let Some(h) = self.handle(id) {
+            h.focus(w, cx);
         }
     }
 }
@@ -49,7 +81,7 @@ impl Card {
             c.menu = !c.menu;
             c.defer_open = false;
             if c.menu {
-                c.menu_focus.first.focus(w, cx);
+                c.menu_focus.focus("show-raw", w, cx);
             }
             cx.notify();
         }));
@@ -112,7 +144,7 @@ impl Card {
         if self.current_preference(t, cx) {
             self.menu = true;
             self.defer_open = false;
-            self.menu_focus.first.focus(w, cx);
+            self.menu_focus.focus("not-like-this", w, cx);
             cx.notify();
         }
     }
@@ -122,7 +154,7 @@ impl Card {
             && !matches!(self.proposal.brief.what, What::Suggestion(_))
             && self.preference_target(cx.entity_id(), cx).is_some()
         {
-            self.menu_focus.defer.focus(w, cx);
+            self.menu_focus.focus("defer", w, cx);
         } else {
             self.menu = false;
             self.focus.focus(w, cx);
@@ -134,7 +166,7 @@ impl Card {
     pub(in crate::inbox) fn open_defer(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.menu = true;
         self.defer_open = true;
-        self.menu_focus.hour.focus(w, cx);
+        self.menu_focus.focus("defer-hour", w, cx);
         cx.notify();
     }
 
@@ -210,16 +242,14 @@ impl Card {
         let t = cx.theme().clone();
         let subtle = States::current(cx).foreground_subtle.0;
         let target = self.preference_target(cx.entity_id(), cx);
+        // The items drawn, in their order, so ↑ and ↓ go through them.
+        let drawn = std::cell::RefCell::new(Vec::new());
         let item = |id: &'static str,
                     glyph: Option<&'static str>,
                     label: String,
                     key: Option<&'static str>,
                     choice: Choice| {
-            let first = if suggestion {
-                "not-like-this"
-            } else {
-                "show-raw"
-            };
+            drawn.borrow_mut().push(id);
             h_flex()
                 .id(id)
                 .debug_selector(move || id.into())
@@ -230,11 +260,7 @@ impl Card {
                 .gap(px(8.))
                 .rounded(px(6.))
                 .items_center()
-                .focusable()
-                .tab_stop(true)
-                .when(id == first, |s| s.track_focus(&self.menu_focus.first))
-                .when(id == "defer", |s| s.track_focus(&self.menu_focus.defer))
-                .when(id == "defer-hour", |s| s.track_focus(&self.menu_focus.hour))
+                .when_some(self.menu_focus.handle(id), |s, h| s.track_focus(h))
                 .bg(t.popover)
                 .when(id == "defer" && self.defer_open, |s| s.bg(t.accent))
                 .hover(|s| s.bg(t.accent))
@@ -399,6 +425,22 @@ impl Card {
                     Choice::Pick,
                 ))
         });
+        // Each panel takes ↑ ↓ Home End over its own items.
+        let keys = |defer: bool| {
+            let items: Vec<FocusHandle> = drawn
+                .borrow()
+                .iter()
+                .filter(|id| in_defer(id) == defer)
+                .filter_map(|id| self.menu_focus.handle(id).cloned())
+                .collect();
+            cx.listener(move |_, e: &gpui::KeyDownEvent, w, cx| {
+                if ui::menu_key(e, &items, w, cx) {
+                    cx.stop_propagation();
+                }
+            })
+        };
+        let menu = menu.on_key_down(keys(false));
+        let submenu = submenu.map(|s| s.on_key_down(keys(true)));
         let show_main = !suggestion || !self.defer_open;
         let popup = h_flex()
             .key_context("InboxMenu")
@@ -441,5 +483,32 @@ impl Card {
                 .with_priority(2),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+impl Card {
+    /// The menu item with the focus, if one has it.
+    pub(in crate::inbox) fn menu_focused(&self, w: &Window) -> Option<&'static str> {
+        ITEMS
+            .into_iter()
+            .find(|id| self.menu_focus.handle(id).is_some_and(|h| h.is_focused(w)))
+    }
+}
+
+#[test]
+fn every_item_the_menus_draw_has_a_handle() {
+    // The menus' code, above this test (whose own text would match).
+    let src = include_str!("menu.rs");
+    let src = src.split("#[cfg(test)]").next().unwrap_or_default();
+    let items: Vec<&str> = src
+        .split("item(")
+        .skip(1)
+        .filter_map(|rest| rest.trim_start().strip_prefix('"')?.split('"').next())
+        .collect();
+    // Each of ITEMS is drawn somewhere, and nothing else is.
+    assert_eq!(items.len(), ITEMS.len(), "{items:?}");
+    for id in items {
+        assert!(ITEMS.contains(&id), "{id} has no handle");
     }
 }

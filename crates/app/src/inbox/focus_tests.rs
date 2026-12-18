@@ -353,3 +353,23 @@ fn triage_can_cancel_the_countdown_with_focus_and_the_timer(cx: &mut TestAppCont
     );
     assert!(r.sent(STOP).is_empty());
 }
+
+#[gpui::test]
+fn the_menu_takes_home_and_end(cx: &mut TestAppContext) {
+    let (r, cx) = rig(id(4), |_| {}, |_| {}, cx);
+    cx.simulate_keystrokes(KEY);
+    assert!(cx.debug_bounds("focus-default").is_some());
+    // End: the last, 2 h.
+    cx.simulate_keystrokes("down end");
+    enter(cx);
+    until(cx, &[], |_| !r.sent(START).is_empty());
+    assert_eq!(r.sent(START)[0].params, json!({"minutes":120}));
+    r.push(active(), cx);
+    // Home: the first, End focus.
+    cx.simulate_keystrokes(KEY);
+    assert!(cx.debug_bounds("focus-stop").is_some());
+    cx.simulate_keystrokes("down down home");
+    enter(cx);
+    until(cx, &[], |_| !r.sent(STOP).is_empty());
+    assert_eq!(r.sent(START).len(), 1);
+}

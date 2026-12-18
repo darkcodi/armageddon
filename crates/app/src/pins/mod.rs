@@ -232,6 +232,7 @@ impl Pins {
         let id = pin.id.as_str().to_owned();
         let more_id = format!("pin-{id}-more");
         let focus = self.handle(more_id.clone(), cx);
+        let unpin = self.handle(format!("pin-{id}-unpin"), cx);
         let open = self.menu.as_ref() == Some(&pin.id);
         let shown = open || focus.is_focused(window);
         let more = {
@@ -249,14 +250,19 @@ impl Pins {
                 let s = more_id.clone();
                 move || s.clone()
             })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.menu = if this.menu.as_ref() == Some(&pin_id) {
-                    None
-                } else {
-                    Some(pin_id.clone())
-                };
-                cx.notify();
-            }))
+            .on_click({
+                let unpin = unpin.clone();
+                cx.listener(move |this, _, w, cx| {
+                    this.menu = if this.menu.as_ref() == Some(&pin_id) {
+                        None
+                    } else {
+                        // Open, the focus goes to its item, as in every menu.
+                        unpin.focus(w, cx);
+                        Some(pin_id.clone())
+                    };
+                    cx.notify();
+                })
+            })
         };
         let group = SharedString::from(format!("pin-{id}"));
         let byline = h_flex()
@@ -303,15 +309,26 @@ impl Pins {
                         s.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.))
                     })
                     .child(more)
-                    .when(open, |s| s.child(self.menu_panel(pin, live, cx))),
+                    .when(open, |s| {
+                        s.child(self.menu_panel(pin, live, (&unpin, &focus), cx))
+                    }),
             )
             .into_any_element()
     }
 
-    fn menu_panel(&self, pin: &Pin, live: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// The ⋯ menu: Unpin. Its keys are a menu's, and Escape closes it back to ⋯.
+    fn menu_panel(
+        &self,
+        pin: &Pin,
+        live: bool,
+        (unpin, more): (&FocusHandle, &FocusHandle),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let t = cx.theme();
         let item = format!("pin-{}-unpin", pin.id.as_str());
         let target = pin.clone();
+        let items = vec![unpin.clone()];
+        let more = more.clone();
         div()
             .absolute()
             .top(px(28.))
@@ -328,13 +345,27 @@ impl Pins {
                 this.menu = None;
                 cx.notify();
             }))
+            .on_key_down(cx.listener(move |_, e: &gpui::KeyDownEvent, w, cx| {
+                if ui::menu_key(e, &items, w, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_action(cx.listener(move |this, _: &crate::keys::Dismiss, w, cx| {
+                this.menu = None;
+                more.focus(w, cx);
+                cx.notify();
+            }))
             .child(
                 h_flex()
                     .id(SharedString::from(item.clone()))
                     .debug_selector(move || item.clone())
+                    .track_focus(unpin)
                     .h(px(28.))
-                    .px(px(8.))
+                    .px(px(6.))
                     .rounded(px(6.))
+                    .border_2()
+                    .border_color(gpui::transparent_black())
+                    .focus_visible(|s| s.border_color(t.ring))
                     .items_center()
                     .hover(|s| s.bg(t.accent))
                     .when(!live, |s| s.opacity(ui::DISABLED_OPACITY))

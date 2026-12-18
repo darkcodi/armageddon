@@ -402,3 +402,41 @@ fn a_menu_closed_by_a_change_returns_focus_to_the_board(cx: &mut TestAppContext)
         assert_eq!(selected.as_str(), "ws_01JFW000000000000000000PS7", "{keys}");
     }
 }
+
+/// Which of the Move to menu's items has the focus.
+fn menu_at(r: &Rig, cx: &mut VisualTestContext) -> Option<usize> {
+    let items = r.view(cx).read_with(cx, |v, _| v.menu_items.clone());
+    cx.update(|w, _| items.iter().position(|h| h.is_focused(w)))
+}
+
+#[gpui::test]
+fn the_menu_takes_arrows_home_and_end(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |_| {});
+    cx.simulate_keystrokes("g w j j j shift-f10");
+    let selected = r.view(cx).read_with(cx, |v, _| v.board.selected.clone());
+    assert_eq!(menu_at(&r, cx), Some(0));
+    // ↓ and ↑ go round its two items; the board's selection stays.
+    for (key, at) in [
+        ("down", 1),
+        ("down", 0),
+        ("up", 1),
+        ("up", 0),
+        ("end", 1),
+        ("home", 0),
+    ] {
+        cx.simulate_keystrokes(key);
+        assert_eq!(menu_at(&r, cx), Some(at), "after {key}");
+    }
+    assert_eq!(
+        r.view(cx).read_with(cx, |v, _| v.board.selected.clone()),
+        selected
+    );
+    assert!(cx.debug_bounds("ws-move-next").is_some(), "still open");
+    // A modified arrow isn't the menu's.
+    cx.simulate_keystrokes("shift-down");
+    assert_eq!(menu_at(&r, cx), Some(0));
+    cx.simulate_keystrokes("end");
+    enter(cx);
+    wait(cx, |_| r.requests(MOVE).len() == 1);
+    assert_eq!(moves(&r)[0]["to"], "next");
+}

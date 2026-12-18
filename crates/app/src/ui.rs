@@ -562,6 +562,37 @@ pub fn ring_shown(focus: &gpui::FocusHandle, window: &gpui::Window) -> bool {
     focus.is_focused(window) && window.last_input_was_keyboard()
 }
 
+/// Focus handles for a menu's items, as many as it can hold: item `n` tracks the `n`th.
+pub fn menu_items(n: usize, cx: &App) -> Vec<gpui::FocusHandle> {
+    (0..n).map(|_| cx.focus_handle().tab_stop(true)).collect()
+}
+
+/// A key as a menu takes it, over its items' handles in their order on screen: ↓ and ↑ move the
+/// focus to the next and the previous item, round from either end, and Home and End to the first
+/// and the last. With no item focused, ↓ and Home go to the first, ↑ and End to the last. Only
+/// unmodified keys; true when it took the key (the caller then stops its propagation).
+pub fn menu_key(
+    e: &gpui::KeyDownEvent,
+    items: &[gpui::FocusHandle],
+    window: &mut gpui::Window,
+    cx: &mut App,
+) -> bool {
+    let n = items.len();
+    if n == 0 || e.keystroke.modifiers.modified() || e.prefer_character_input {
+        return false;
+    }
+    let at = items.iter().position(|h| h.is_focused(window));
+    let to = match e.keystroke.key.as_str() {
+        "down" => at.map_or(0, |i| (i + 1) % n),
+        "up" => at.map_or(n - 1, |i| (i + n - 1) % n),
+        "home" => 0,
+        "end" => n - 1,
+        _ => return false,
+    };
+    items[to].focus(window, cx);
+    true
+}
+
 /// How far the focus ring reaches outside its control: the 2 px gap and the 2 px ring.
 pub const RING_OUTSET: f32 = 4.;
 

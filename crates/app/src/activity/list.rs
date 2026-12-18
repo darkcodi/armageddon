@@ -11,6 +11,9 @@ use gpui::{AnyElement, SharedString, div, list};
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use jiff::tz::TimeZone;
 
+/// The filter menu's items: each filter, and Include archived.
+pub(super) const MENU_ITEMS: usize = FILTERS.len() + 1;
+
 const FILTERS: [(ActivityFilter, &str); 5] = [
     (ActivityFilter::All, "All"),
     (ActivityFilter::AsYou, "Sent as you"),
@@ -163,8 +166,16 @@ impl Activity {
             .on_mouse_down_out(cx.listener(|a, _, _, cx| {
                 a.menu = false;
                 cx.notify();
-            }));
-        for i in 0..=FILTERS.len() {
+            }))
+            .on_key_down({
+                let items = self.menu_items.clone();
+                cx.listener(move |_, e: &gpui::KeyDownEvent, w, cx| {
+                    if ui::menu_key(e, &items, w, cx) {
+                        cx.stop_propagation();
+                    }
+                })
+            });
+        for i in 0..MENU_ITEMS {
             let mut query = self.query.clone();
             let (name, on) = if let Some(&(filter, name)) = FILTERS.get(i) {
                 query.filter = filter;
@@ -179,8 +190,7 @@ impl Activity {
                 h_flex()
                     .id(SharedString::from(label.clone()))
                     .debug_selector(move || label)
-                    .focusable()
-                    .tab_stop(true)
+                    .track_focus(&self.menu_items[i])
                     .focus_ring(cx)
                     .h(px(30.))
                     .px(px(8.))
@@ -236,7 +246,12 @@ impl Render for Activity {
                     .debug_selector(|| "activity-filter".into())
                     .on_click(cx.listener(|a, _, w, cx| {
                         a.menu = !a.menu;
-                        a.filter_focus.focus(w, cx);
+                        // Open, the focus goes to its first item, as in every menu.
+                        if a.menu {
+                            a.menu_items[0].focus(w, cx);
+                        } else {
+                            a.filter_focus.focus(w, cx);
+                        }
                         cx.notify();
                     })),
                 )
@@ -313,8 +328,13 @@ impl Render for Activity {
         h_flex()
             .size_full()
             .on_action(cx.listener(|a, _: &keys::Dismiss, w, cx| {
+                // Escape closes the menu back to its button.
+                if a.menu {
+                    a.filter_focus.focus(w, cx);
+                } else {
+                    a.focus.focus(w, cx);
+                }
                 a.menu = false;
-                a.focus.focus(w, cx);
                 cx.notify();
             }))
             .child(pane)

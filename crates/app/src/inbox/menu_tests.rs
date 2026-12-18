@@ -566,3 +566,94 @@ fn a_competing_decision_blocks_a_pending_pick(cx: &mut TestAppContext) {
     assert!(!cx.update(|_, cx| r.card_busy(cx)));
     only_local(&r, "");
 }
+
+/// The menu item with the focus on the shown card.
+fn on_item(r: &Rig, cx: &mut VisualTestContext) -> Option<&'static str> {
+    let card = r.inbox(cx).read_with(cx, |v, _| v.shown_card()).unwrap();
+    cx.update(|w, cx| card.read(cx).menu_focused(w))
+}
+
+#[gpui::test]
+fn the_menus_take_arrows_home_and_end_each_over_its_own_items(cx: &mut TestAppContext) {
+    let (r, cx) = rig(id(1), |_| {}, |_| {}, cx);
+    click(cx, MORE);
+    assert_eq!(on_item(&r, cx), Some("show-raw"));
+    // ↓ walks the drawn items in their order, and round from the last.
+    let mut order = vec!["show-raw"];
+    for _ in 0..12 {
+        cx.simulate_keystrokes("down");
+        let at = on_item(&r, cx).unwrap();
+        if at == "show-raw" {
+            break;
+        }
+        order.push(at);
+    }
+    let drawn: Vec<&str> = order
+        .iter()
+        .copied()
+        .filter(|id| cx.debug_bounds(id).is_some())
+        .collect();
+    assert_eq!(order, drawn);
+    assert_eq!(order.first(), Some(&"show-raw"));
+    assert_eq!(order.last(), Some(&"feedback"));
+    assert!(
+        order.contains(&"defer") && order.contains(&"dismiss"),
+        "{order:?}"
+    );
+    for (key, at) in [
+        ("up", "feedback"),
+        ("home", "show-raw"),
+        ("end", "feedback"),
+    ] {
+        cx.simulate_keystrokes(key);
+        assert_eq!(on_item(&r, cx), Some(at), "after {key}");
+    }
+    // Defer's panel: its own round, from For 1 hour to Pick a time.
+    while on_item(&r, cx) != Some("defer") {
+        cx.simulate_keystrokes("up");
+    }
+    enter(cx);
+    assert_eq!(on_item(&r, cx), Some("defer-hour"));
+    cx.simulate_keystrokes("up");
+    assert_eq!(on_item(&r, cx), Some("pick-time"));
+    cx.simulate_keystrokes("down");
+    assert_eq!(on_item(&r, cx), Some("defer-hour"));
+    cx.simulate_keystrokes("down");
+    assert_eq!(on_item(&r, cx), Some("defer-tomorrow"));
+    cx.simulate_keystrokes("end");
+    assert_eq!(on_item(&r, cx), Some("pick-time"));
+    only_local(&r, "");
+}
+
+#[gpui::test]
+fn in_triage_the_arrows_stay_in_an_open_menu(cx: &mut TestAppContext) {
+    let (r, cx) = rig(id(1), |_| {}, |_| {}, cx);
+    cx.simulate_resize(size(px(1024.), px(680.)));
+    cx.simulate_keystrokes(super::more::TOGGLE);
+    click(cx, MORE);
+    assert_eq!(on_item(&r, cx), Some("show-raw"));
+    cx.simulate_keystrokes("down");
+    assert_ne!(on_item(&r, cx), Some("show-raw"));
+    assert!(on_item(&r, cx).is_some());
+    assert_eq!(super::selected(&r, cx), Some(id(1)), "the card stays");
+    only_local(&r, "");
+}
+
+#[gpui::test]
+fn the_filter_menu_takes_home_and_end_too(cx: &mut TestAppContext) {
+    let (r, cx) = rig(id(1), |_| {}, |_| {}, cx);
+    click(cx, "inbox-filter");
+    let v = r.inbox(cx);
+    let at = |cx: &mut VisualTestContext| {
+        let options = v.read_with(cx, |v, _| v.filters.options.clone());
+        cx.update(|w, _| options.iter().position(|h| h.is_focused(w)))
+    };
+    cx.simulate_keystrokes("down");
+    let from = at(cx).unwrap();
+    for (key, to) in [("end", 3), ("down", 0), ("up", 3), ("home", 0), ("up", 3)] {
+        cx.simulate_keystrokes(key);
+        assert_eq!(at(cx), Some(to), "after {key} (from {from})");
+    }
+    assert!(cx.debug_bounds("filter-decided").is_some(), "still open");
+    only_local(&r, "");
+}

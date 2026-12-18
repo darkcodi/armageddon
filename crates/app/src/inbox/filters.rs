@@ -18,7 +18,7 @@ pub(super) struct Filters {
     kind: Filter,
     pub(super) menu: bool,
     focus: FocusHandle,
-    options: [FocusHandle; OPTIONS.len()],
+    pub(in crate::inbox) options: [FocusHandle; OPTIONS.len()],
     pub(super) rows: Vec<ProposalBrief>,
     next: Option<Cursor>,
     task: Option<Task<()>>,

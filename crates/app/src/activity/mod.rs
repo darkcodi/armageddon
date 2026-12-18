@@ -24,6 +24,8 @@ pub(crate) struct Activity {
     detail_focus: FocusHandle,
     scroll: gpui::ScrollHandle,
     filter_focus: FocusHandle,
+    /// The filter menu's items: the filters, then Include archived.
+    menu_items: Vec<FocusHandle>,
     _timer: gpui::Task<()>,
     menu: bool,
     pub(crate) after_toggle: bool,
@@ -79,6 +81,7 @@ impl Activity {
             detail_focus: cx.focus_handle(),
             scroll: gpui::ScrollHandle::new(),
             filter_focus: cx.focus_handle().tab_stop(true),
+            menu_items: crate::ui::menu_items(list::MENU_ITEMS, cx),
             menu: false,
             after_toggle: false,
             query: ListActivity::default(),

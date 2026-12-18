@@ -116,7 +116,8 @@ pub(crate) struct Workstreams {
     board: board::Board,
     new_button: FocusHandle,
     done_button: FocusHandle,
-    menu_focus: FocusHandle,
+    /// The Move to menu's items: the two lanes a card isn't in.
+    menu_items: Vec<FocusHandle>,
     menu_area: FocusHandle,
     page: Option<Workstream>,
     accounts: Option<Accounts>,
@@ -153,7 +154,7 @@ impl Workstreams {
             board,
             new_button: cx.focus_handle().tab_stop(true),
             done_button: cx.focus_handle().tab_stop(true),
-            menu_focus: cx.focus_handle().tab_stop(true),
+            menu_items: crate::ui::menu_items(2, cx),
             menu_area: cx.focus_handle(),
             page,
             accounts: None,

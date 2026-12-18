@@ -689,10 +689,16 @@ fn a_chart_stays_inside_its_canvas(cx: &mut TestAppContext) {
     }
 }
 
-/// A sortable column's head is a tab stop in the window's order, and sorts on Enter and Space;
-/// an unsortable one isn't.
-#[gpui::test]
-fn a_sortable_column_sorts_by_keys(cx: &mut TestAppContext) {
+/// The whole window, its keys bound, on the Pins page with the golden pins: the folder, the
+/// fake daemon and the page.
+fn shell_rig(
+    cx: &mut TestAppContext,
+) -> (
+    tempfile::TempDir,
+    FakeDaemon,
+    gpui::Entity<Pins>,
+    &mut VisualTestContext,
+) {
     let dir = tempfile::tempdir().unwrap();
     let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
     let pins = golden();
@@ -735,6 +741,14 @@ fn a_sortable_column_sorts_by_keys(cx: &mut TestAppContext) {
     wait(cx, "the pins", |cx| {
         drawn(cx).iter().any(|w| w == "Waiting on")
     });
+    (dir, fake, view, cx)
+}
+
+/// A sortable column's head is a tab stop in the window's order, and sorts on Enter and Space;
+/// an unsortable one isn't.
+#[gpui::test]
+fn a_sortable_column_sorts_by_keys(cx: &mut TestAppContext) {
+    let (_dir, fake, view, cx) = shell_rig(cx);
     let order = |cx: &mut VisualTestContext| {
         let words = drawn(cx);
         let from = words.iter().position(|w| w == "Waiting on").unwrap();
@@ -1210,4 +1224,53 @@ fn stats_wrap_16_under_each_other(cx: &mut TestAppContext) {
     // 101 + 40 + 152 is more than the pin's 288: the second wraps.
     assert_eq!(a.left(), b.left(), "{a:?} {b:?}");
     assert_eq!(b.top() - a.bottom(), px(16.));
+}
+
+/// Enter down and up: GPUI clicks a focused element on its release.
+fn enter(cx: &mut VisualTestContext) {
+    let keystroke = gpui::Keystroke::parse("enter").unwrap();
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(gpui::KeyUpEvent { keystroke });
+    cx.run_until_parked();
+}
+
+/// ⋯ by keys: open, its item has the focus; the arrows keep it there; Escape closes it back to ⋯.
+#[gpui::test]
+fn the_pins_menu_works_by_keys(cx: &mut TestAppContext) {
+    let (_dir, fake, view, cx) = shell_rig(cx);
+    let more_key = format!("pin-{SPRINT}-more");
+    let more = view
+        .read_with(cx, |v, _| v.handles.get(&more_key).cloned())
+        .unwrap();
+    cx.update(|w, cx| more.focus(w, cx));
+    enter(cx);
+    let unpin_key = format!("pin-{SPRINT}-unpin");
+    assert!(
+        cx.debug_bounds(Box::leak(unpin_key.clone().into_boxed_str()))
+            .is_some()
+    );
+    let unpin = view
+        .read_with(cx, |v, _| v.handles.get(&unpin_key).cloned())
+        .unwrap();
+    assert!(cx.update(|w, _| unpin.is_focused(w)), "its item");
+    for key in ["down", "up", "end", "home"] {
+        cx.simulate_keystrokes(key);
+        assert!(cx.update(|w, _| unpin.is_focused(w)), "after {key}");
+    }
+    cx.simulate_keystrokes("escape");
+    assert!(
+        cx.debug_bounds(Box::leak(unpin_key.clone().into_boxed_str()))
+            .is_none()
+    );
+    assert!(cx.update(|w, _| more.is_focused(w)), "back on ⋯");
+    // Open again, Enter unpins.
+    enter(cx);
+    enter(cx);
+    wait(cx, "the unpin", |_| {
+        fake.received().iter().any(|r| r.method == "pins.unpin")
+    });
 }

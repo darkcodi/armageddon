@@ -721,7 +721,8 @@ fn keyboard_can_filter_without_touching_the_mouse(cx: &mut TestAppContext) {
     assert!(cx.update(|w, cx| r.view.read(cx).filter_focus.is_focused(w)));
     enter(cx);
     assert!(cx.debug_bounds("activity-filter-1").is_some());
-    cx.simulate_keystrokes("tab tab");
+    // Open, the menu has the focus on its first item.
+    cx.simulate_keystrokes("tab");
     enter(cx);
     wait(cx, |cx| r.view.read_with(cx, |a, _| !a.paging));
     assert_eq!(
@@ -980,4 +981,38 @@ fn history_keeps_a_push_diff_only_for_the_revision_approved() {
     let later: Proposal = serde_json::from_value(later).unwrap();
     let h = detail::history(&push_item(&sent), later).unwrap();
     assert!(h.proposal.action.unwrap().context.push.is_none());
+}
+
+/// Which of the filter menu's items has the focus.
+fn menu_at(r: &Rig, cx: &mut VisualTestContext) -> Option<usize> {
+    let items = r.view.read_with(cx, |a, _| a.menu_items.clone());
+    cx.update(|w, _| items.iter().position(|h| h.is_focused(w)))
+}
+
+#[gpui::test]
+fn the_filter_menu_takes_arrows_and_escape_returns_to_its_button(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |f| {
+        f.answer_with("activity.list", Response::ok(0, &data::empty()).unwrap())
+    });
+    cx.simulate_keystrokes("shift-tab");
+    enter(cx);
+    assert_eq!(menu_at(&r, cx), Some(0));
+    let last = super::list::MENU_ITEMS - 1;
+    for (key, at) in [
+        ("down", 1),
+        ("end", last),
+        ("down", 0),
+        ("up", last),
+        ("home", 0),
+    ] {
+        cx.simulate_keystrokes(key);
+        assert_eq!(menu_at(&r, cx), Some(at), "after {key}");
+    }
+    assert!(r.requests("activity.list").is_empty());
+    cx.simulate_keystrokes("escape");
+    assert!(cx.debug_bounds("activity-filter-1").is_none());
+    assert!(cx.update(|w, cx| r.view.read(cx).filter_focus.is_focused(w)));
+    // Escape again, with no menu: back to the rows, as before.
+    cx.simulate_keystrokes("escape");
+    assert!(cx.update(|w, cx| r.view.read(cx).focus.is_focused(w)));
 }

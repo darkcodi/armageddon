@@ -164,7 +164,7 @@ pub fn bind(cx: &mut App) {
     for context in [
         INBOX_LIST,
         "GroupReview",
-        "InboxCard && triage && !editing",
+        "InboxCard && triage && !editing && !InboxMenu",
         "InboxAsk && !Input",
     ] {
         cx.bind_keys([

@@ -376,6 +376,9 @@ impl Shell {
                 match e.keystroke.key.as_str() {
                     "up" => s.move_focus(n - 1, n, cx),
                     "down" => s.move_focus(1, n, cx),
+                    // Home and End, as every menu: the first and the last.
+                    "home" => s.focus_at(0, cx),
+                    "end" => s.focus_at(n - 1, cx),
                     "enter" | "space" if !e.is_held => {
                         if let Some(&(choice, _, _)) = state.choices().get(s.attention.index) {
                             s.choose_focus(visit, choice, w, cx)
@@ -440,6 +443,11 @@ impl Shell {
                 .child(panel)
                 .into_any_element(),
         )
+    }
+
+    fn focus_at(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.attention.index = index;
+        cx.notify();
     }
 
     fn move_focus(&mut self, delta: usize, n: usize, cx: &mut Context<Self>) {

@@ -2077,8 +2077,8 @@ impl Render for InboxView {
             .on_key_down(
                 cx.listener(move |this, key: &gpui::KeyDownEvent, window, cx| {
                     if this.filters.menu {
-                        if matches!(key.keystroke.key.as_str(), "up" | "down") {
-                            this.move_option(key.keystroke.key == "down", window, cx);
+                        if !this.writing_answer(cx) {
+                            ui::menu_key(key, &this.filters.options, window, cx);
                         }
                         return;
                     }

@@ -366,6 +366,8 @@ Request:
 | --- | --- | --- |
 | `protocol` | yes | `"1.<minor>"` |
 | `bridge.name`, `bridge.version` | yes | For display |
+| `bridge.display_name` | no | Human-facing display name (1 to 64 characters, no control or invisible characters) |
+| `bridge.icon` | no | Lucide icon slug (`^[a-z][a-z0-9-]*$`, 1 to 64 ASCII characters) |
 | `base_url` | yes | Where the bridge serves §9, loopback only |
 | `system` | yes | The ref system this bridge speaks for (§6.1) |
 | `state`, `message` | yes, no | §7.4 |
@@ -393,10 +395,12 @@ Errors: `422 invalid_hello`, with `error.problems: [{ "path": "scopes[1].id", "m
 - a scope id declared twice, or an action or request kind declared twice;
 - a missing `test.echo` or `test.ping`;
 - a `bridge.name`, `bridge.version`, `account.name`, `account.display_name`, scope `label` or
-  `kind`, or action or request `label` over 100 characters, or a hello `message` over 300; or
-  one holding a character that hides or reorders what is shown (a control or format character,
-  U+2028, U+2029, or a default-ignorable one): the app shows these texts as they are, and such a
-  character lets one pass for another (`DMs ` with U+202E before `gnp.exe` shows as `DMs exe.png`);
+  `kind`, or action or request `label` over 100 characters, a `bridge.display_name` empty or over
+  64 characters, or a hello `message` over 300; or one holding a character that hides or reorders
+  what is shown (a control or format character, U+2028, U+2029, or a default-ignorable one): the
+  app shows these texts as they are, and such a character lets one pass for another (`DMs ` with
+  U+202E before `gnp.exe` shows as `DMs exe.png`);
+- a `bridge.icon` not matching `^[a-z][a-z0-9-]*$` or longer than 64 ASCII characters;
 - more than 100 event kinds, action kinds or request kinds, or more than 20 preconditions for
   one action kind;
 - schemas (`settings_schema`, `payload_schema`, `params_schema` and `result_schema`) of more

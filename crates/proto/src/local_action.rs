@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::Problem;
 use crate::ids::{BranchName, CommitSha, Ref};
 use crate::limits::InvalidValue;
-use crate::local_api::agents::review::{contains_merge_request, is_review_project};
 use crate::local_api::bounds::MAX_LABEL_CHARS;
 use crate::macros::checked_string;
+use crate::text::is_escaped;
 
 /// A commit message, in characters.
 pub const MAX_COMMIT_MESSAGE_CHARS: usize = 4_000;
@@ -89,7 +89,7 @@ impl GitPush {
         if self.new == self.base {
             problems.push(Problem::new("new", "differs from base"));
         }
-        if !is_review_project(&self.project) {
+        if !is_project_ref(&self.project) {
             problems.push(Problem::new("project", "a project"));
         } else if !contains_merge_request(&self.project, &self.change) {
             problems.push(Problem::new("change", "an MR of the project"));
@@ -249,6 +249,29 @@ fn check_remote(value: &str) -> Result<(), InvalidValue> {
         return bad("its port isn't 1 to 65535");
     }
     Ok(())
+}
+
+fn component(part: &str) -> bool {
+    !matches!(part, "" | "." | "..")
+}
+
+fn is_project_ref(project: &Ref) -> bool {
+    project.ref_type() == "project"
+        && project.key().split('/').all(component)
+        && !project.key().contains(['!', ':', '\\'])
+        && !project.key().chars().any(is_escaped)
+}
+
+fn contains_merge_request(project: &Ref, subject: &Ref) -> bool {
+    is_project_ref(project)
+        && subject.ref_type() == "mr"
+        && project.system() == subject.system()
+        && subject.key().split_once('!').is_some_and(|(name, iid)| {
+            name == project.key()
+                && !iid.is_empty()
+                && !iid.starts_with('0')
+                && iid.bytes().all(|b| b.is_ascii_digit())
+        })
 }
 
 #[cfg(test)]

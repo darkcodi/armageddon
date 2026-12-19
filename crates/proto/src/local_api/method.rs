@@ -11,10 +11,7 @@ use super::agents::asks::{AnswerPermission, AnswerQuestion, AskRow, GetWaitingAs
 use super::agents::assistant::{
     Ask, AskDetails, AskReceipt, Assistant, GetAskDetails, GetAssistant,
 };
-use super::agents::coder::{ApplyCoderProject, CoderProjects, GetCoderProjects};
-use super::agents::incident::{ApplyIncidentSettings, GetIncidentSettings, IncidentSettings};
 use super::agents::live::{HandBack, LiveHandover, LiveStarted, OpenLive};
-use super::agents::review::{ApplyReviewProject, GetReviewProjects, ReviewProjects};
 use super::agents::settings::{AgentSettings, GetAgentSettings, PutAgentSettings};
 use super::agents::transcript::{Entry, GetTranscript, SendMessage, TranscriptPage};
 use super::agents::{
@@ -57,7 +54,7 @@ use super::topics::{Subscribe, Subscribed, Unsubscribe};
 use super::triage::{
     DismissTriageEvent, EventTriageDetail, GetEventTriage, ListTriageEvents, TriageEventList,
 };
-use super::wire::{ApiError, ApiErrorCode, Request, params_as};
+use super::wire::{ApiError, Request, params_as};
 use super::workstreams::{
     AddCommitment, AddNote, AddWatch, Commitment, CreateWorkstream, GetTimeline, GetWorkstream,
     ListWorkstreams, MarkLooked, MarkShown, MoveWorkstream, Note, SetWorkstreamState, TimelinePage,
@@ -174,12 +171,6 @@ macro_rules! methods {
                 let invalid = |mut error: ApiError| {
                     if matches!(method, Method::AgentsAsk | Method::AgentsAskDetails | Method::AgentsAssistant) {
                         error.message = "invalid assistant parameters".into();
-                    } else if matches!(method, Method::AgentsApplyReviewProject | Method::AgentsReviewProjects) {
-                        error = ApiError::new(ApiErrorCode::InvalidParams, "invalid review project parameters");
-                    } else if matches!(method, Method::AgentsApplyCoderProject | Method::AgentsCoderProjects) {
-                        error = ApiError::new(ApiErrorCode::InvalidParams, "invalid coder project parameters");
-                    } else if matches!(method, Method::AgentsIncidentSettings | Method::AgentsApplyIncidentSettings) {
-                        error = ApiError::new(ApiErrorCode::InvalidParams, "invalid incident settings parameters");
                     }
                     error
                 };
@@ -310,15 +301,6 @@ methods! {
     ProposalsDeferSuggestions = "proposals.defer_suggestions", Operate, DeferSuggestions => SuggestionReceipt;
     ProposalsUndoDefer = "proposals.undo_defer", Operate, UndoDefer => SuggestionReceipt;
     ProposalsSuggestionDeferral = "proposals.suggestion_deferral", Read, GetSuggestionDeferral => SuggestionDeferral;
-    // M8a. The local directory is private to the app and daemon.
-    AgentsReviewProjects = "agents.review_projects", Decide, GetReviewProjects => ReviewProjects;
-    AgentsApplyReviewProject = "agents.apply_review_project", Decide, ApplyReviewProject => ReviewProjects;
-
-    // M8c. The saved query is private to the app and daemon.
-    AgentsIncidentSettings = "agents.incident_settings", Decide, GetIncidentSettings => IncidentSettings;
-    AgentsApplyIncidentSettings = "agents.apply_incident_settings", Decide, ApplyIncidentSettings => IncidentSettings;
-    AgentsCoderProjects = "agents.coder_projects", Decide, GetCoderProjects => CoderProjects;
-    AgentsApplyCoderProject = "agents.apply_coder_project", Decide, ApplyCoderProject => CoderProjects;
 
     // M5: attention.
     /// The palette and its full results view; local, never asking a bridge.

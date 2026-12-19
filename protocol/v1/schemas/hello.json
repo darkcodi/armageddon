@@ -69,6 +69,22 @@
     "BridgeInfo": {
       "description": "The bridge, for display.",
       "properties": {
+        "display_name": {
+          "description": "Optional human-facing display name (e.g. `\"GitLab\"`, `\"Slack\"`).",
+          "maxLength": 64,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "icon": {
+          "description": "Optional Lucide icon slug matching `^[a-z][a-z0-9-]*$` (e.g. `\"git-merge\"`).",
+          "maxLength": 64,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "name": {
           "maxLength": 100,
           "type": "string"

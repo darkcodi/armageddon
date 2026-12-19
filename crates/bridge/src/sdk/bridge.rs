@@ -161,6 +161,8 @@ impl Default for Options {
 pub struct Describe {
     name: String,
     version: String,
+    display_name: Option<String>,
+    icon: Option<String>,
     system: String,
     settings_schema: Option<Value>,
     event_kinds: Vec<String>,
@@ -197,6 +199,8 @@ impl Describe {
         Self {
             name: name.into(),
             version: version.into(),
+            display_name: None,
+            icon: None,
             system: system.into(),
             settings_schema: None,
             event_kinds: Vec::new(),
@@ -204,6 +208,18 @@ impl Describe {
             requests: Vec::new(),
             starting: None,
         }
+    }
+
+    /// Optional human-facing display name (SPEC §8.1), such as `"GitLab"` or `"Slack"`.
+    pub fn display_name(mut self, display_name: impl Into<String>) -> Self {
+        self.display_name = Some(display_name.into());
+        self
+    }
+
+    /// Optional Lucide icon slug (SPEC §8.1), such as `"git-merge"` or `"message-square"`.
+    pub fn icon(mut self, icon: impl Into<String>) -> Self {
+        self.icon = Some(icon.into());
+        self
     }
 
     /// The settings it starts with on a state folder that has none yet, at revision
@@ -420,6 +436,13 @@ impl Describe {
                 "longer than options.scan_overlap, or scans never catch up",
             ));
         }
+        let info = BridgeInfo {
+            name: self.name,
+            version: self.version,
+            display_name: self.display_name,
+            icon: self.icon,
+        };
+        problems.extend(info.check());
         let Ok(system) = system else {
             return Err(problems);
         };
@@ -427,10 +450,7 @@ impl Describe {
             return Err(problems);
         }
         Ok(Described {
-            info: BridgeInfo {
-                name: self.name,
-                version: self.version,
-            },
+            info,
             system,
             settings_schema: self.settings_schema,
             starting: self.starting,
@@ -686,5 +706,24 @@ mod tests {
                 "options.scan_step"
             ]
         );
+    }
+
+    #[test]
+    fn display_name_and_icon_are_populated_and_checked() {
+        let described = Describe::new("GitLab", "0.1.0", "gitlab")
+            .display_name("GitLab")
+            .icon("git-merge")
+            .check(&Options::default())
+            .unwrap();
+        assert_eq!(described.info.display_name.as_deref(), Some("GitLab"));
+        assert_eq!(described.info.icon.as_deref(), Some("git-merge"));
+
+        let problems = Describe::new("Bad", "0.1.0", "bad")
+            .display_name("   ")
+            .icon("Not_A_Slug")
+            .check(&Options::default())
+            .unwrap_err();
+        let paths: Vec<&str> = problems.iter().map(|p| p.path.as_str()).collect();
+        assert_eq!(paths, ["bridge.display_name", "bridge.icon"]);
     }
 }

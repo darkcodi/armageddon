@@ -474,6 +474,12 @@ pub struct HelloFacts {
     /// The bridge's own name and version.
     pub name: String,
     pub version: String,
+    /// Optional human-facing display name from `hello.bridge.display_name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// Optional Lucide icon slug from `hello.bridge.icon`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     pub system: System,
     /// Who actions are performed as: "acts as @zzz".
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -494,6 +500,8 @@ impl HelloFacts {
             protocol: hello.protocol,
             name: hello.bridge.name.clone(),
             version: hello.bridge.version.clone(),
+            display_name: hello.bridge.display_name.clone(),
+            icon: hello.bridge.icon.clone(),
             system: hello.system.clone(),
             account: hello.account.clone(),
             scopes: hello.scopes.to_vec(),

@@ -135,6 +135,8 @@ impl SplunkBridge {
 impl Bridge for SplunkBridge {
     fn describe(&self) -> Describe {
         Describe::new("Splunk", env!("CARGO_PKG_VERSION"), "splunk")
+            .display_name("Splunk")
+            .icon("activity")
             .settings_schema(settings::schema())
             .event_kinds(EVENT_KINDS)
             .request_labelled("search", "Search logs with SPL")

@@ -39,7 +39,6 @@ pub mod error;
 pub mod events;
 pub mod hello;
 pub mod ids;
-pub mod incident_post;
 pub mod jcs;
 pub mod limits;
 pub mod local_action;

@@ -211,6 +211,8 @@ impl SentryBridge {
 impl Bridge for SentryBridge {
     fn describe(&self) -> Describe {
         Describe::new("Sentry", env!("CARGO_PKG_VERSION"), "sentry")
+            .display_name("Sentry")
+            .icon("bug")
             .settings_schema(settings::schema())
             .event_kinds(EVENT_KINDS)
             .action(

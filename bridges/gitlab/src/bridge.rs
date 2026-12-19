@@ -122,6 +122,8 @@ impl GitLabBridge {
 impl Bridge for GitLabBridge {
     fn describe(&self) -> Describe {
         Describe::new("GitLab", env!("CARGO_PKG_VERSION"), "gitlab")
+            .display_name("GitLab")
+            .icon("git-merge")
             .settings_schema(settings::schema())
             .event_kinds(EVENT_KINDS)
             .action(

@@ -254,6 +254,7 @@ impl Hello {
                 "a settings schema is a JSON object (SPEC §14)",
             ));
         }
+        problems.extend(self.bridge.check());
         problems.extend(self.text_problems());
         problems.extend(self.schema_size_problem());
 
@@ -293,6 +294,9 @@ fn json_bytes(value: &Value) -> usize {
     count.0
 }
 
+/// Maximum length of a bridge's optional display name or icon slug, in characters.
+pub const MAX_BRIDGE_META_CHARS: usize = 64;
+
 /// The bridge, for display.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BridgeInfo {
@@ -300,6 +304,51 @@ pub struct BridgeInfo {
     pub name: String,
     #[schemars(length(max = 100))]
     pub version: String,
+    /// Optional human-facing display name (e.g. `"GitLab"`, `"Slack"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 64))]
+    pub display_name: Option<String>,
+    /// Optional Lucide icon slug matching `^[a-z][a-z0-9-]*$` (e.g. `"git-merge"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 64))]
+    pub icon: Option<String>,
+}
+
+impl BridgeInfo {
+    /// Checks optional display metadata, returning problems rooted at `bridge.*`.
+    pub fn check(&self) -> Vec<Problem> {
+        let mut problems = Vec::new();
+        if let Some(display_name) = &self.display_name {
+            if let Some(why) = short_text_problem(display_name, MAX_BRIDGE_META_CHARS) {
+                problems.push(Problem::new("bridge.display_name", why));
+            } else if display_name.trim().is_empty() {
+                problems.push(Problem::new("bridge.display_name", "must not be empty"));
+            }
+        }
+        if let Some(icon) = &self.icon
+            && !is_valid_icon_slug(icon)
+        {
+            problems.push(Problem::new(
+                "bridge.icon",
+                format!(
+                    "must be 1 to {MAX_BRIDGE_META_CHARS} ASCII characters matching \
+                     ^[a-z][a-z0-9-]*$"
+                ),
+            ));
+        }
+        problems
+    }
+}
+
+fn is_valid_icon_slug(icon: &str) -> bool {
+    let bytes = icon.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_BRIDGE_META_CHARS {
+        return false;
+    }
+    bytes[0].is_ascii_lowercase()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
 /// Who actions are performed as: the source's user id, handle and display name. The app shows
@@ -869,5 +918,91 @@ mod tests {
             response.warnings[0].code,
             WarningCode::Other("window_clamped".into())
         );
+    }
+
+    #[test]
+    fn bridge_display_name_and_icon_are_optional_validated_and_exposed_in_hello_facts() {
+        // Legacy hello without display_name/icon stays valid and omits both keys.
+        let legacy: Hello = from_value(hello()).unwrap();
+        assert_eq!(legacy.bridge.display_name, None);
+        assert_eq!(legacy.bridge.icon, None);
+        assert!(legacy.check().is_empty());
+        let legacy_wire = serde_json::to_value(&legacy).unwrap();
+        assert!(legacy_wire["bridge"].get("display_name").is_none());
+        assert!(legacy_wire["bridge"].get("icon").is_none());
+        let legacy_facts =
+            crate::local_api::HelloFacts::from_hello(&legacy, jiff::Timestamp::UNIX_EPOCH.into());
+        assert_eq!(legacy_facts.display_name, None);
+        assert_eq!(legacy_facts.icon, None);
+
+        // Valid display_name and icon round-trip and propagate into HelloFacts.
+        let mut rich = hello();
+        rich["bridge"]["display_name"] = json!("GitLab");
+        rich["bridge"]["icon"] = json!("git-merge");
+        let parsed: Hello = from_value(rich.clone()).unwrap();
+        assert!(parsed.check().is_empty());
+        assert_eq!(parsed.bridge.display_name.as_deref(), Some("GitLab"));
+        assert_eq!(parsed.bridge.icon.as_deref(), Some("git-merge"));
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap()["bridge"],
+            rich["bridge"]
+        );
+        let facts =
+            crate::local_api::HelloFacts::from_hello(&parsed, jiff::Timestamp::UNIX_EPOCH.into());
+        assert_eq!(facts.display_name.as_deref(), Some("GitLab"));
+        assert_eq!(facts.icon.as_deref(), Some("git-merge"));
+
+        // Max-length display_name (64 chars) and icon (64 ASCII chars) pass.
+        let mut at_max = hello();
+        at_max["bridge"]["display_name"] = json!("é".repeat(MAX_BRIDGE_META_CHARS));
+        at_max["bridge"]["icon"] = json!(format!("a{}", "-0".repeat(31)) + "z");
+        assert_eq!(
+            at_max["bridge"]["icon"].as_str().unwrap().len(),
+            MAX_BRIDGE_META_CHARS
+        );
+        assert!(from_value::<Hello>(at_max).unwrap().check().is_empty());
+
+        // Invalid display_name cases: empty, whitespace-only, >64 chars, control/bidi/line-break.
+        for bad_name in [
+            "".to_owned(),
+            "   ".to_owned(),
+            "é".repeat(MAX_BRIDGE_META_CHARS + 1),
+            "Git\nLab".to_owned(),
+            "Git\u{202e}Lab".to_owned(),
+            "Git\u{200b}Lab".to_owned(),
+            "Git\u{0007}Lab".to_owned(),
+        ] {
+            let mut value = hello();
+            value["bridge"]["display_name"] = json!(bad_name);
+            let found: Vec<String> = from_value::<Hello>(value)
+                .unwrap()
+                .check()
+                .into_iter()
+                .map(|p| p.path)
+                .collect();
+            assert_eq!(found, ["bridge.display_name"], "{bad_name:?}");
+        }
+
+        // Invalid icon slugs: empty, uppercase, leading digit/dash, underscore, space, >64, non-ASCII.
+        for bad_icon in [
+            "".to_owned(),
+            "Git-merge".to_owned(),
+            "1icon".to_owned(),
+            "-icon".to_owned(),
+            "git_merge".to_owned(),
+            "git merge".to_owned(),
+            "a".repeat(MAX_BRIDGE_META_CHARS + 1),
+            "café".to_owned(),
+        ] {
+            let mut value = hello();
+            value["bridge"]["icon"] = json!(bad_icon);
+            let found: Vec<String> = from_value::<Hello>(value)
+                .unwrap()
+                .check()
+                .into_iter()
+                .map(|p| p.path)
+                .collect();
+            assert_eq!(found, ["bridge.icon"], "{bad_icon:?}");
+        }
     }
 }

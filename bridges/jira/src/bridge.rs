@@ -147,6 +147,8 @@ impl JiraBridge {
 impl Bridge for JiraBridge {
     fn describe(&self) -> Describe {
         Describe::new("Jira", env!("CARGO_PKG_VERSION"), "jira")
+            .display_name("Jira")
+            .icon("ticket")
             .settings_schema(settings::schema())
             .event_kinds(EVENT_KINDS)
             .action(

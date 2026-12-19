@@ -191,6 +191,8 @@ impl SlackBridge {
 impl Bridge for SlackBridge {
     fn describe(&self) -> Describe {
         Describe::new("Slack", env!("CARGO_PKG_VERSION"), "slack")
+            .display_name("Slack")
+            .icon("message-square")
             .settings_schema(settings::schema())
             .event_kinds(EVENT_KINDS)
             .action(

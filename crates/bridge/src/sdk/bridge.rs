@@ -9,9 +9,12 @@ use std::time::Duration;
 use crate::Pacer;
 
 use armageddon_proto::actions::ActionRequest;
+use armageddon_proto::check::{CheckRequest, CheckResponse};
 use armageddon_proto::error::Problem;
-use armageddon_proto::hello::{Account, ActionKindDecl, BridgeInfo, RequestKindDecl, Scope};
-use armageddon_proto::limits::{DEFAULT_MAX_IN_FLIGHT, MAX_PRECONDITIONS};
+use armageddon_proto::hello::{
+    Account, ActionKindDecl, BridgeInfo, PreconditionDecl, RequestKindDecl, Scope,
+};
+use armageddon_proto::limits::{DEFAULT_MAX_IN_FLIGHT, MAX_KINDS, MAX_PRECONDITIONS};
 use armageddon_proto::requests::RequestCall;
 use armageddon_proto::text::Bounded;
 use armageddon_proto::vocab::{StandardActionKind, StandardRequestKind};
@@ -29,6 +32,56 @@ use super::requests::Answered;
 use super::scans::Scanned;
 use super::settings::{SecretStore, Settings};
 use super::shared::{Described, Shared};
+
+/// What [`Bridge::check_preconditions`] answered for `POST /v1/check` (SPEC §9.7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckOutcome {
+    /// `200 OK` with the check result.
+    Reply(CheckResponse),
+    /// An HTTP error (e.g. `422`, `429`, `502`, `503`), never `200`.
+    Error {
+        code: ErrorCode,
+        message: String,
+        retry_after_seconds: Option<u64>,
+    },
+}
+
+impl CheckOutcome {
+    pub fn ok() -> Self {
+        Self::Reply(CheckResponse::Ok)
+    }
+
+    pub fn failed(
+        precondition: PreconditionName,
+        found: impl Into<String>,
+        message: Option<String>,
+    ) -> Self {
+        Self::Reply(CheckResponse::Failed {
+            precondition,
+            found: found.into(),
+            message,
+        })
+    }
+
+    pub fn unsupported(precondition: PreconditionName, message: impl Into<String>) -> Self {
+        Self::Reply(CheckResponse::Unsupported {
+            precondition,
+            message: message.into(),
+        })
+    }
+
+    pub fn error(
+        code: ErrorCode,
+        message: impl Into<String>,
+        retry_after_seconds: Option<u64>,
+    ) -> Self {
+        Self::Error {
+            code,
+            message: message.into(),
+            retry_after_seconds,
+        }
+    }
+}
 
 /// A bridge, as its author writes it. The SDK does the protocol: it serves SPEC §9, checks the
 /// token, says hello, keeps the settings and secrets, and pushes through a durable outbox.
@@ -114,6 +167,25 @@ pub trait Bridge: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// Evaluates named preconditions without performing any outside write (`POST /v1/check`,
+    /// SPEC §9.7, §12.4). The default returns [`CheckResponse::Ok`] for empty preconditions and
+    /// [`CheckResponse::Unsupported`] for any unhandled precondition name.
+    fn check_preconditions(
+        &self,
+        req: &CheckRequest,
+        ctx: &Ctx,
+    ) -> impl Future<Output = CheckOutcome> + Send {
+        let _ = ctx;
+        let reply = match req.preconditions.names().next() {
+            None => CheckResponse::Ok,
+            Some(precondition) => CheckResponse::Unsupported {
+                message: format!("this bridge does not evaluate precondition {precondition}"),
+                precondition,
+            },
+        };
+        async move { CheckOutcome::Reply(reply) }
+    }
+
     /// How the SDK runs this bridge.
     fn options(&self) -> Options {
         Options::default()
@@ -168,6 +240,8 @@ pub struct Describe {
     event_kinds: Vec<String>,
     actions: Vec<DeclaredAction>,
     requests: Vec<Asked>,
+    preconditions: Vec<PreconditionDecl>,
+    precondition_problems: Vec<Problem>,
     starting: Option<Starting>,
 }
 
@@ -218,6 +292,8 @@ impl Describe {
             event_kinds: Vec::new(),
             actions: Vec::new(),
             requests: Vec::new(),
+            preconditions: Vec::new(),
+            precondition_problems: Vec::new(),
             starting: None,
         }
     }
@@ -404,6 +480,64 @@ impl Describe {
         self
     }
 
+    /// Declares an open precondition object that this bridge evaluates (SPEC §8.1, §12.4).
+    pub fn precondition(mut self, decl: PreconditionDecl) -> Self {
+        self.preconditions.push(decl);
+        self
+    }
+
+    /// Convenience builder for declaring an open precondition object (SPEC §8.1, §12.4).
+    /// Invalid names or action kinds are recorded and reported when [`Describe`] is checked.
+    pub fn precondition_decl<S: Into<String>>(
+        mut self,
+        name: impl Into<String>,
+        for_actions: impl IntoIterator<Item = S>,
+        params: Option<Value>,
+        about: impl Into<String>,
+        is_default: bool,
+    ) -> Self {
+        let index = self.preconditions.len();
+        let name_str = name.into();
+        let name = match PreconditionName::try_from(name_str.as_str()) {
+            Ok(name) => name,
+            Err(e) => {
+                self.precondition_problems.push(Problem::new(
+                    format!("preconditions[{index}].name"),
+                    e.to_string(),
+                ));
+                return self;
+            }
+        };
+        let mut bounded: Bounded<ActionKind, MAX_KINDS> = Bounded::new();
+        for (j, kind) in for_actions.into_iter().enumerate() {
+            let kind_str = kind.into();
+            match ActionKind::try_from(kind_str.as_str()) {
+                Ok(kind) => {
+                    if let Err(e) = bounded.try_push(kind) {
+                        self.precondition_problems.push(Problem::new(
+                            format!("preconditions[{index}].for"),
+                            e.to_string(),
+                        ));
+                    }
+                }
+                Err(e) => {
+                    self.precondition_problems.push(Problem::new(
+                        format!("preconditions[{index}].for[{j}]"),
+                        e.to_string(),
+                    ));
+                }
+            }
+        }
+        self.preconditions.push(PreconditionDecl {
+            name,
+            for_actions: bounded,
+            params,
+            about: about.into(),
+            default: is_default,
+        });
+        self
+    }
+
     /// Checks every name, adds `test.echo` and `test.ping`, and checks the whole as hello
     /// would be checked (SPEC §8.1).
     pub(crate) fn check(self, options: &Options) -> Result<Described, Vec<Problem>> {
@@ -517,6 +651,16 @@ impl Describe {
                 "longer than options.scan_overlap, or scans never catch up",
             ));
         }
+        problems.extend(self.precondition_problems);
+        if self.preconditions.len() > MAX_KINDS {
+            problems.push(Problem::new(
+                "preconditions",
+                format!(
+                    "{} declared; a bridge declares at most {MAX_KINDS} (SPEC §8.1)",
+                    self.preconditions.len()
+                ),
+            ));
+        }
         let info = BridgeInfo {
             name: self.name,
             version: self.version,
@@ -539,6 +683,7 @@ impl Describe {
             event_kinds,
             action_kinds,
             request_kinds,
+            preconditions: self.preconditions,
             max_in_flight: options.max_in_flight,
             scan_overlap: options.scan_overlap,
             scan_step: options.scan_step,

@@ -19,8 +19,9 @@ use std::time::Duration;
 use armageddon_proto::error::{ErrorBody, from_slice};
 use armageddon_proto::limits::MAX_CALL_BODY_BYTES;
 use armageddon_proto::{
-    ActionReply, ActionRequest, ErrorCode, Health, IdempotencyKey, LoopbackUrl, ProtocolVersion,
-    RequestCall, RequestId, RequestReply, SettingsGet, SettingsPut, SettingsPutReply,
+    ActionReply, ActionRequest, CheckRequest, CheckResponse, ErrorCode, Health, IdempotencyKey,
+    LoopbackUrl, ProtocolVersion, RequestCall, RequestId, RequestReply, SettingsGet, SettingsPut,
+    SettingsPutReply,
 };
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, RETRY_AFTER};
 use reqwest::{Method, StatusCode};
@@ -381,6 +382,23 @@ impl BridgeClient {
         self.typed(
             Method::PUT,
             "/v1/settings",
+            Some(&body),
+            self.timeouts.call,
+            StatusCode::OK,
+        )
+        .await
+    }
+
+    /// `POST /v1/check` (SPEC §9.7): evaluates named preconditions without performing any outside
+    /// write. Read-only, 10 s timeout, loopback-only.
+    pub async fn check_preconditions(
+        &self,
+        req: &CheckRequest,
+    ) -> Result<CheckResponse, CallError> {
+        let body = serialise(req)?;
+        self.typed(
+            Method::POST,
+            "/v1/check",
             Some(&body),
             self.timeouts.call,
             StatusCode::OK,

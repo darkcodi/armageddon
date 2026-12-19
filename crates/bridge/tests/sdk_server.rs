@@ -407,3 +407,46 @@ async fn a_panic_in_validate_or_restart_required_is_answered() {
     );
     assert!(!started.lines.text().contains("fell over"));
 }
+
+#[tokio::test]
+async fn check_endpoint_requires_auth_and_answers_via_bridge_client() {
+    use armageddon_bridge::client::BridgeClient;
+    use armageddon_proto::{CheckRequest, CheckResponse, Preconditions};
+
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let started = start(Room::default(), &daemon, dir.path()).await;
+
+    // Missing token -> 401.
+    let (status, _) = body(
+        http()
+            .post(started.url("/v1/check"))
+            .header("content-type", "application/json")
+            .body(r#"{"preconditions":{}}"#)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 401);
+
+    let client = BridgeClient::new(started.running.base_url().clone(), TOKEN).unwrap();
+    assert_eq!(
+        client
+            .check_preconditions(&CheckRequest::default())
+            .await
+            .unwrap(),
+        CheckResponse::Ok
+    );
+
+    let mut map = serde_json::Map::new();
+    map.insert("room.unknown".into(), json!(true));
+    let req = CheckRequest {
+        preconditions: Preconditions::try_from(map).unwrap(),
+        ignore_receipts: Vec::new(),
+    };
+    assert!(matches!(
+        client.check_preconditions(&req).await.unwrap(),
+        CheckResponse::Unsupported { precondition, .. } if precondition.as_str() == "room.unknown"
+    ));
+}

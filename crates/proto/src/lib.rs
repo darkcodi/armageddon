@@ -34,6 +34,7 @@ mod serde_util;
 
 pub mod actions;
 pub mod batch;
+pub mod check;
 pub mod commitment;
 pub mod error;
 pub mod events;
@@ -60,6 +61,7 @@ pub use actions::{
 pub use batch::{
     EventsPush, EventsResponse, OutcomesPush, PerItem, PushResponse, Rejection, ScansPush,
 };
+pub use check::{CheckRequest, CheckResponse};
 pub use error::{ErrorBody, ErrorCode, ErrorDetail, ItemError, Problem, RetryDefault};
 pub use events::{
     Actor, Attachment, ContextItem, Event, FieldValue, Fields, Location, MessageFields, Reaction,

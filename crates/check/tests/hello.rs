@@ -86,7 +86,12 @@ fn only_check_one_failed(report: &Report) -> String {
     let Verdict::Fail(why) = &report.checks[0].verdict else {
         panic!("{}", report.lines());
     };
-    assert_eq!(report.checks.len(), 14, "{}", report.lines());
+    assert_eq!(
+        report.checks.len(),
+        armageddon_check::CHECKS.len(),
+        "{}",
+        report.lines()
+    );
     assert!(
         report.checks[1..]
             .iter()
@@ -188,4 +193,29 @@ fn a_catastrophic_pattern_is_accepted_and_matches_in_linear_time() {
         started.elapsed()
     );
     assert!(problem.ends_with("does not match \"^(a+)+$\""), "{problem}");
+}
+
+#[tokio::test]
+async fn an_invalid_precondition_declaration_fails_check_one_at_its_path() {
+    let mut hello = hello();
+    hello["preconditions"] = json!([{
+        "name": "wrong.exists",
+        "about": "The target still exists."
+    }]);
+    let why = only_check_one_failed(&checked(hello).await);
+    assert!(why.contains("preconditions[0].name"), "{why}");
+}
+
+#[test]
+fn valid_hello_preconditions_are_accepted() {
+    let mut hello = hello();
+    hello["preconditions"] = json!([{
+        "name": "slack.thread_quiet_since",
+        "params": {"type": "object", "properties": {"since": {"type": "string"}}},
+        "about": "No new replies in this thread since drafting.",
+        "default": false
+    }]);
+    let hello: armageddon_proto::Hello = serde_json::from_value(hello).unwrap();
+    let mode = armageddon_core::store::Mode::Url(BASE_URL.try_into().unwrap());
+    assert!(armageddond::ingest::hello::check(&hello, &mode).is_ok());
 }

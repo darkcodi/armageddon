@@ -90,8 +90,9 @@ pub use playbooks::{
     PlaybookList, PlaybookPreset, UpdatePlaybook, builtin_presets,
 };
 pub use proposals::{
-    ActionBrief, ActionDetail, AgentRole, Approval, Approver, Cause, Context, Packet, Proposal,
-    ProposalBrief, ProposalState, Provenance, StateName, Suggestion, What,
+    ActionBrief, ActionDetail, AgentRole, Approval, Approver, Cause, Context,
+    MAX_PROPOSAL_RECHECKS, Packet, PreconditionDisplay, Proposal, ProposalBrief, ProposalState,
+    Provenance, StateName, Suggestion, What,
 };
 pub use recent::RecentItem;
 pub use topics::{

@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use armageddon_bridge::client::BridgeClient;
 use armageddon_proto::settings::SettingsSchema;
-use armageddon_proto::{BridgeState, Hello, ScanStatus};
+use armageddon_proto::{
+    BridgeState, CheckRequest, CheckResponse, Hello, Preconditions, ScanStatus,
+};
 use serde_json::{Map, Value, json};
 
 use crate::daemon::{ReportSeen, Seen, State};
@@ -209,6 +211,11 @@ impl Run {
             ),
             ("GET", format!("/v1/actions/{}", key()), None),
             ("POST", "/v1/requests".to_owned(), body(ping(&request_id()))),
+            (
+                "POST",
+                "/v1/check".to_owned(),
+                body(json!({"preconditions": {}})),
+            ),
         ];
         let mut wrong = Vec::new();
         for (method, path, body) in &calls {
@@ -789,6 +796,68 @@ impl Run {
             Pass(format!(
                 "{} refused with 503 or 429, each sent again after its backoff; nothing lost",
                 plural(refused, "push", "pushes")
+            ))
+        } else {
+            Fail(findings(&wrong))
+        }
+    }
+
+    /// Check 15: `POST /v1/check` requires auth, answers `ok` for empty preconditions, answers
+    /// `unsupported` for an unknown precondition, and `hello.preconditions` objects are valid.
+    pub(crate) async fn check_preconditions(&self) -> Verdict {
+        let mut wrong = Vec::new();
+        let empty_bytes = serde_json::to_vec(&json!({"preconditions": {}})).ok();
+        for (auth, how) in [
+            (Auth::None, "without a token"),
+            (Auth::Wrong, "with a wrong token"),
+        ] {
+            match self
+                .raw
+                .call("POST", "/v1/check", empty_bytes.clone(), auth)
+                .await
+            {
+                Ok((401, _)) => {}
+                Ok((status, _)) => wrong.push(format!("POST /v1/check {how}: {status}, not 401")),
+                Err(e) => wrong.push(format!("POST /v1/check {how}: {e}")),
+            }
+        }
+
+        match self
+            .client
+            .check_preconditions(&CheckRequest::default())
+            .await
+        {
+            Ok(CheckResponse::Ok) => {}
+            Ok(other) => wrong.push(format!(
+                "POST /v1/check with empty preconditions answered {other:?}, not ok"
+            )),
+            Err(e) => wrong.push(format!("POST /v1/check with empty preconditions: {e}")),
+        }
+
+        let unknown_name = "unknown.never_declared_precondition";
+        let mut map = Map::new();
+        map.insert(unknown_name.to_owned(), Value::Bool(true));
+        let unknown_req = match Preconditions::try_from(map) {
+            Ok(preconditions) => CheckRequest {
+                preconditions,
+                ignore_receipts: Vec::new(),
+            },
+            Err(e) => return Fail(format!("internal check request error: {e}")),
+        };
+        match self.client.check_preconditions(&unknown_req).await {
+            Ok(CheckResponse::Unsupported { precondition, .. })
+                if precondition.as_str() == unknown_name => {}
+            Ok(other) => wrong.push(format!(
+                "POST /v1/check with {unknown_name} answered {other:?}, not unsupported"
+            )),
+            Err(e) => wrong.push(format!("POST /v1/check with {unknown_name}: {e}")),
+        }
+
+        let declared = self.current().preconditions.len();
+        if wrong.is_empty() {
+            Pass(format!(
+                "auth enforced, empty -> ok, unknown -> unsupported ({} declared in hello)",
+                plural(declared, "precondition", "preconditions")
             ))
         } else {
             Fail(findings(&wrong))

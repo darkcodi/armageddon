@@ -14,10 +14,10 @@ use armageddon_proto::error::{Problem, from_value};
 use armageddon_proto::schemas;
 use armageddon_proto::settings::SettingsSchema;
 use armageddon_proto::{
-    ActionReply, ActionRequest, CoverageResponse, ErrorBody, Event, EventsResponse, Health, Hello,
-    HelloResponse, Outcome, PushResponse, RequestCall, RequestReply, ScanReport, SettingsGet,
-    SettingsPut, SettingsPutReply, StandardActionKind, StandardEventKind, StandardRequestKind,
-    StatusPush,
+    ActionReply, ActionRequest, CheckRequest, CheckResponse, CoverageResponse, ErrorBody, Event,
+    EventsResponse, Health, Hello, HelloResponse, Outcome, PushResponse, RequestCall, RequestReply,
+    ScanReport, SettingsGet, SettingsPut, SettingsPutReply, StandardActionKind, StandardEventKind,
+    StandardRequestKind, StatusPush,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -188,6 +188,8 @@ fn reader(section: &str, index: usize) -> Option<Reader> {
                 other => vec![Problem::new("params", format!("{other:?}"))],
             })
         },
+        ("9.7", 0) => |v| round_trip::<CheckRequest>(v, no_check),
+        ("9.7", 1) => |v| round_trip::<CheckResponse>(v, no_check),
         ("10.1", 0) => |v| round_trip::<Event>(v, Event::check),
         ("11.1", 0) => |v| round_trip::<ScanReport>(v, ScanReport::check),
         ("12.4", 0) | ("12.5", 0) | ("13.3", 0) => |v| round_trip::<Outcome>(v, Outcome::check),
@@ -220,6 +222,8 @@ fn every_json_example_reads_as_its_type() {
         ("9.3", 0),
         ("9.4", 0),
         ("9.6", 0),
+        ("9.7", 0),
+        ("9.7", 1),
         ("10.1", 0),
         ("11.1", 0),
         ("12.4", 0),
@@ -415,6 +419,8 @@ fn schema_of(section: &str, index: usize) -> Option<&'static str> {
         ("9.3", 0) => "settings-put.json",
         ("9.4", 0) => "action.json",
         ("9.6", 0) => "request.json",
+        ("9.7", 0) => "check-request.json",
+        ("9.7", 1) => "check-response.json",
         ("10.1", 0) => "event.json",
         ("11.1", 0) => "scan-report.json",
         ("12.4", 0) | ("12.5", 0) | ("13.3", 0) => "outcome.json",
@@ -456,7 +462,7 @@ fn every_json_example_passes_its_schema() {
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
-    assert_eq!(checked, 22);
+    assert_eq!(checked, 24);
 }
 
 /// A break the parser refuses, the schema refuses too: each is a SPEC example with one thing
@@ -653,6 +659,8 @@ fn parses(path: &str, value: &Value) -> bool {
         "settings-put.json" => ok::<SettingsPut>(value),
         "action.json" => ok::<ActionRequest>(value),
         "request.json" => ok::<RequestCall>(value),
+        "check-request.json" => ok::<CheckRequest>(value),
+        "check-response.json" => ok::<CheckResponse>(value),
         "event.json" => ok::<Event>(value),
         "scan-report.json" => ok::<ScanReport>(value),
         "outcome.json" => ok::<Outcome>(value),

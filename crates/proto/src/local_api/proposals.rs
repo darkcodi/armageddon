@@ -92,6 +92,8 @@ pub const MAX_WATCH_KINDS: usize = 20;
 /// A page unless asked for another number, and the most a page gives.
 pub const PAGE: u32 = 50;
 pub const MAX_PAGE: u32 = 200;
+/// Maximum automatic agent re-checks for a stale proposal before leaving it for the person.
+pub const MAX_PROPOSAL_RECHECKS: u32 = 3;
 
 /// The page size asked for, within 1 to [`MAX_PAGE`]; [`PAGE`] when `None`.
 pub fn page_limit(limit: Option<u32>) -> u32 {
@@ -135,6 +137,9 @@ pub struct ProposalBrief {
     /// Set whether focus is on or not ([`FocusOn`](super::attention::FocusOn)).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub breaks_through: Option<BreakThrough>,
+    /// How many times a stale proposal has been sent back to an agent for re-check.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub recheck_count: u32,
 }
 
 /// An action, or a suggestion. `{"type": "action", ...}` or `{"type": "suggestion", ...}`.
@@ -240,6 +245,19 @@ impl Proposal {
     }
 }
 
+/// One precondition rendered on an approval card, naming the bridge that evaluates it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PreconditionDisplay {
+    /// The bridge that evaluates this precondition (may differ from the action's bridge for
+    /// cross-bridge preconditions).
+    pub bridge: BridgeId,
+    pub name: PreconditionName,
+    pub about: String,
+    pub value: Value,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub is_default: bool,
+}
+
 /// The current revision of an action, and what it rests on.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActionDetail {
@@ -252,6 +270,27 @@ pub struct ActionDetail {
     /// Fixed with the revision; see the module doc.
     #[serde(default)]
     pub preconditions: Preconditions,
+    /// Human-readable precondition summaries, including cross-bridge checks.
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub precondition_displays: Vec<PreconditionDisplay>,
+    /// Event/subject refs that, when updated in the event stream, mark this proposal stale.
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub depends_on: Vec<Ref>,
+    /// How many times a stale proposal has been sent back to an agent for re-check.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub recheck_count: u32,
+    /// Once a precondition check fails, the proposal can never auto-send and requires explicit
+    /// approval (`Ask`).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub recheck_requires_ask: bool,
     /// [`PayloadHash::of`] the kind, `payload` and `preconditions`.
     pub payload_hash: PayloadHash,
     /// An edit you left without approving.
@@ -1609,5 +1648,34 @@ mod tests {
         let state: ProposalState = serde_json::from_value(with_reason.clone()).unwrap();
         assert!(state.needs_you());
         assert_eq!(serde_json::to_value(&state).unwrap(), with_reason);
+    }
+
+    #[test]
+    fn precondition_displays_depends_on_and_recheck_fields_round_trip() {
+        assert_eq!(MAX_PROPOSAL_RECHECKS, 3);
+        let display = PreconditionDisplay {
+            bridge: "slack".parse().unwrap(),
+            name: "slack.thread_quiet_since".try_into().unwrap(),
+            about: "No new replies in this thread since drafting.".into(),
+            value: json!({"thread": "slack:msg:C0123:1", "since": "2026-12-15T10:00:00Z"}),
+            is_default: true,
+        };
+        let wire = serde_json::to_value(&display).unwrap();
+        assert_eq!(wire["is_default"], true);
+        assert_eq!(
+            serde_json::from_value::<PreconditionDisplay>(wire).unwrap(),
+            display
+        );
+
+        let non_default = PreconditionDisplay {
+            is_default: false,
+            ..display
+        };
+        let nd_wire = serde_json::to_value(&non_default).unwrap();
+        assert!(nd_wire.get("is_default").is_none());
+        assert_eq!(
+            serde_json::from_value::<PreconditionDisplay>(nd_wire).unwrap(),
+            non_default
+        );
     }
 }

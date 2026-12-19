@@ -376,6 +376,7 @@ Request:
 | `event_kinds` | yes | The kinds it may emit (§15.1) |
 | `action_kinds` | yes | The actions it performs. `description` is optional (at most 300 characters, for agents and the UI). `payload_schema` is a JSON Schema (draft 2020-12) for the payload; it is `null` for a standard kind (§15.2), whose schema is `schemas/action-payload/<kind>.json`. `preconditions` lists the precondition names it checks (§12.4). `test.echo` MUST be present |
 | `request_kinds` | yes | The requests it answers. `label` is optional: a few words the app shows for what the bridge answers ("Search pages"). `description` is optional (at most 300 characters, for agents and the UI). `sensitive` is optional (default `false`): when `true`, calling the request may warrant asking the person first. `params_schema` and `result_schema` are optional for non-standard kinds. `test.ping` MUST be present |
+| `preconditions` | no | Open precondition declarations the bridge can evaluate via `POST /v1/check` and before acting (§12.4). Each has `name` (`<system>.<slug>`), optional `for` (action kinds it applies to; empty for cross-bridge checks), optional `params` (JSON Schema or parameter shape), `about` (human-readable sentence shown on approval cards, 1 to 300 characters), and optional `default` (boolean; when `true`, attached automatically) |
 | `settings_schema` | no | §14. Absent means the bridge has no settings the app can edit |
 | `limits.max_in_flight` | no | How many daemon calls it accepts at once (default 4) |
 
@@ -401,15 +402,18 @@ Errors: `422 invalid_hello`, with `error.problems: [{ "path": "scopes[1].id", "m
   or a default-ignorable one): the app shows these texts as they are, and such a character lets
   one pass for another (`DMs ` with U+202E before `gnp.exe` shows as `DMs exe.png`);
 - a `bridge.icon` not matching `^[a-z][a-z0-9-]*$` or longer than 64 ASCII characters;
-- more than 100 event kinds, action kinds or request kinds, or more than 20 preconditions for
-  one action kind;
-- schemas (`settings_schema`, `payload_schema`, `params_schema` and `result_schema`) of more
-  than 256 KiB together, as compact JSON. Compiling a schema takes up to about 175 times its size
-  in memory (a 46 MB peak at 256 KiB of string properties), so an over-size hello is refused
-  before any schema is compiled, the problem at the schema that passes the bound;
+- a `preconditions` entry whose `name` is duplicated or does not start with `<system>.` followed
+  by `[a-z][a-z0-9_.-]*`, whose `about` is empty, over 300 characters, or holds a control or
+  invisible character, or whose `for` names an action kind not declared in `action_kinds`;
+- more than 100 event kinds, action kinds, request kinds or precondition declarations, or more
+  than 20 preconditions for one action kind;
+- schemas (`settings_schema`, `payload_schema`, `params_schema`, `result_schema` and
+  `preconditions[].params`) of more than 256 KiB together, as compact JSON. Compiling a schema
+  takes up to about 175 times its size in memory (a 46 MB peak at 256 KiB of string properties),
+  so an over-size hello is refused before any schema is compiled, the problem at the schema that
+  passes the bound;
 - a vendor action kind without a `payload_schema` (§15.4);
 - `git.push`, the daemon's own action, which no bridge declares (§15.2);
-- a standard action kind with a precondition §15.2 doesn't list for it;
 - an invalid schema, or a non-loopback `base_url`;
 - a `format: secret` in the settings schema where §14's subset doesn't reach it;
 - for a URL-mode bridge, a `base_url` other than the one registered for it (§7.1);
@@ -625,6 +629,51 @@ Request:
 
 A bridge SHOULD remember request ids, with their state, for at least 24 hours. §13 has the
 semantics and the standard kinds.
+
+### 9.7 `POST /v1/check`
+
+Read-only precondition check. The daemon calls this to verify whether named preconditions still
+hold before execution or when re-checking a stale proposal, without performing any outside write.
+
+Request:
+
+```json
+{
+  "preconditions": {
+    "slack.thread_quiet_since": {
+      "thread": "slack:msg:C0123:1734259000.000050",
+      "since": "2026-12-15T10:00:00Z"
+    }
+  },
+  "ignore_receipts": [
+    "slack:msg:C0123:1734259300.000200"
+  ]
+}
+```
+
+Response `200`:
+
+```json
+{
+  "status": "failed",
+  "precondition": "slack.thread_quiet_since",
+  "found": "2026-12-15T10:04:12Z",
+  "message": "New reply posted in thread at 2026-12-15T10:04:12Z"
+}
+```
+
+| Status / Body | Meaning |
+| --- | --- |
+| `200` `{ "status": "ok" }` | Every requested precondition holds (including when `preconditions` is `{}`) |
+| `200` `{ "status": "failed", "precondition": "…", "found": "…", "message": "…" }` | One precondition no longer holds (`message` is optional) |
+| `200` `{ "status": "unsupported", "precondition": "…", "message": "…" }` | The bridge does not evaluate that precondition |
+| `401` `unauthorized` | Missing or invalid bridge token |
+| `422` / `429` / `502` / `503` | Malformed request, rate-limited (`Retry-After`), or upstream unavailable |
+
+- **Read-only guarantee:** `POST /v1/check` MUST NOT mutate the outside system.
+- **`ignore_receipts`:** Refs of Armageddon's own prior action receipts. Checks such as
+  `<system>.thread_quiet_since` exclude those refs so Armageddon does not trip over its own
+  posts.
 
 ---
 
@@ -851,8 +900,13 @@ moment of acting. If any fails, nothing is done.
 | `exists` | any | The target ref still exists (value `true`) |
 | `not_replied_since` | message actions | The user (`account`) has posted nothing in the target thread since this timestamp |
 
-- A bridge lists in hello which preconditions it checks for each action kind.
-- A precondition a bridge doesn't check MUST NOT be ignored: `422 unsupported_precondition`.
+- A bridge declares open precondition objects in `hello.preconditions` (§8.1) using its system
+  prefix (`<system>.<slug>`, e.g. `gitlab.head_sha`, `slack.thread_quiet_since`), and may also
+  list legacy or open precondition names on `action_kinds[].preconditions`. Preconditions with
+  an empty `for` list may be evaluated across bridges via `POST /v1/check` (§9.7) before an
+  action on another bridge.
+- A precondition a bridge doesn't check MUST NOT be ignored: `422 unsupported_precondition` on
+  `POST /v1/actions`, or `200 { "status": "unsupported", … }` on `POST /v1/check`.
   The daemon only sends preconditions the bridge declared.
 - A failed precondition gives a `rejected` outcome with code `precondition_failed`, its
   `field` the precondition (`preconditions.ticket_status`), and a message saying which one and
@@ -1354,6 +1408,7 @@ bridge through the protocol.
 | 12 | A `scan` request (if the bridge is configured): events and scan reports arrive, every declared scope is reported, each report comes after its events, and every event validates against §10 |
 | 13 | **Stable ids**: a second `scan` of the same window gives the same ids for the same happenings, with no spurious edits |
 | 14 | Retry behaviour: the checker answers some pushes with `503` and `429`, and the bridge retries with backoff and loses nothing |
+| 15 | `POST /v1/check`: requires auth (`401` without/wrong token), answers `200 ok` for empty preconditions, answers `200 unsupported` for an unknown precondition, and any `hello.preconditions` objects are valid |
 
 - **1**: "valid" is what the daemon accepts: the checker runs the daemon's own check of a
   hello (§8.1), schemas and patterns included.

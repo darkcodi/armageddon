@@ -1,9 +1,12 @@
 //! The bridge's server (SPEC §9): loopback only, every call checked against the token before
 //! anything else, bodies within 1 MiB (§18), and every error a §16 body.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use armageddon_proto::actions::{ActionReply, ActionRequest};
+use armageddon_proto::check::CheckRequest;
 use armageddon_proto::error::from_slice;
 use armageddon_proto::limits::MAX_CALL_BODY_BYTES;
 use armageddon_proto::requests::{RequestCall, RequestReply};
@@ -23,7 +26,8 @@ use serde::Serialize;
 
 use super::actions;
 use super::auth::TokenCheck;
-use super::guard::{Panicked, caught};
+use super::bridge::{CheckOutcome, Ctx};
+use super::guard::{Panicked, caught, guarded};
 use super::keys::Accept;
 use super::requests;
 use super::settings::{PutError, Settings};
@@ -35,6 +39,11 @@ pub(crate) trait Hooks: Send + Sync + 'static {
     fn restart_required(&self, old: &Settings, new: &Settings) -> bool;
     fn check_payload(&self, action: &ActionRequest) -> Vec<armageddon_proto::Problem>;
     fn check_params(&self, call: &RequestCall) -> Vec<armageddon_proto::Problem>;
+    fn check_preconditions(
+        &self,
+        req: CheckRequest,
+        ctx: Ctx,
+    ) -> Pin<Box<dyn Future<Output = CheckOutcome> + Send + '_>>;
 }
 
 impl<B: super::Bridge> Hooks for B {
@@ -52,6 +61,14 @@ impl<B: super::Bridge> Hooks for B {
 
     fn check_params(&self, call: &RequestCall) -> Vec<armageddon_proto::Problem> {
         super::Bridge::check_params(self, call)
+    }
+
+    fn check_preconditions(
+        &self,
+        req: CheckRequest,
+        ctx: Ctx,
+    ) -> Pin<Box<dyn Future<Output = CheckOutcome> + Send + '_>> {
+        Box::pin(async move { super::Bridge::check_preconditions(self, &req, &ctx).await })
     }
 }
 
@@ -76,6 +93,7 @@ pub(crate) fn router(shared: Arc<Shared>, hooks: Arc<dyn Hooks>, token: TokenChe
         .route("/v1/actions", post(action_post))
         .route("/v1/actions/{key}", get(action_get))
         .route("/v1/requests", post(request_post))
+        .route("/v1/check", post(check_post))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_CALL_BODY_BYTES))
@@ -488,6 +506,61 @@ async fn request_post(
             ErrorCode::Internal,
             "the request can't be recorded",
         ),
+    }
+}
+
+async fn check_post(State(app): State<Arc<App>>, bytes: Result<Bytes, BytesRejection>) -> Response {
+    let bytes = match body(bytes) {
+        Ok(bytes) => bytes,
+        Err(response) => return response,
+    };
+    let req: CheckRequest = match from_slice(&bytes) {
+        Ok(req) => req,
+        Err(e) => return detail(StatusCode::BAD_REQUEST, e.to_detail()),
+    };
+    let ctx = Ctx(app.shared.clone());
+    match guarded(app.hooks.check_preconditions(req, ctx)).await {
+        Ok(CheckOutcome::Reply(reply)) => json(StatusCode::OK, &reply),
+        Ok(CheckOutcome::Error {
+            code,
+            message,
+            retry_after_seconds,
+        }) => {
+            let status = match code {
+                ErrorCode::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+                ErrorCode::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::UpstreamError => StatusCode::BAD_GATEWAY,
+                ErrorCode::NotFound => StatusCode::NOT_FOUND,
+                ErrorCode::Unauthorized => StatusCode::UNAUTHORIZED,
+                ErrorCode::Conflict => StatusCode::CONFLICT,
+                ErrorCode::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+                ErrorCode::InvalidJson | ErrorCode::InvalidField => StatusCode::BAD_REQUEST,
+                ErrorCode::InvalidPayload
+                | ErrorCode::InvalidParams
+                | ErrorCode::InvalidSettings
+                | ErrorCode::InvalidHello
+                | ErrorCode::UnsupportedPrecondition
+                | ErrorCode::PreconditionFailed
+                | ErrorCode::UnknownKind
+                | ErrorCode::Expired => StatusCode::UNPROCESSABLE_ENTITY,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            let mut response = error(status, code, message);
+            if let Some(secs) = retry_after_seconds {
+                response
+                    .headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, secs.into());
+            }
+            response
+        }
+        Err(Panicked) => {
+            app.shared.log.error("check: check_preconditions panicked");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+                "the bridge failed while checking preconditions",
+            )
+        }
     }
 }
 

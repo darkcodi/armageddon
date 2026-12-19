@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use armageddon_proto::hello::{ActionKindDecl, BridgeInfo, HelloLimits, RequestKindDecl, Scope};
+use armageddon_proto::hello::{
+    ActionKindDecl, BridgeInfo, HelloLimits, PreconditionDecl, RequestKindDecl, Scope,
+};
 use armageddon_proto::limits::{MAX_MESSAGE_CHARS, MAX_SCOPES};
 use armageddon_proto::text::Bounded;
 use armageddon_proto::vocab::StandardRequestKind;
@@ -45,6 +47,7 @@ pub(crate) struct Described {
     pub(crate) event_kinds: Vec<EventKind>,
     pub(crate) action_kinds: Vec<ActionKindDecl>,
     pub(crate) request_kinds: Vec<RequestKindDecl>,
+    pub(crate) preconditions: Vec<PreconditionDecl>,
     pub(crate) max_in_flight: u32,
     pub(crate) scan_overlap: std::time::Duration,
     pub(crate) scan_step: std::time::Duration,
@@ -436,6 +439,7 @@ impl Shared {
             event_kinds: bounded(d.event_kinds.clone(), "event_kinds")?,
             action_kinds: bounded(d.action_kinds.clone(), "action_kinds")?,
             request_kinds: bounded(request_kinds, "request_kinds")?,
+            preconditions: bounded(d.preconditions.clone(), "preconditions")?,
             settings_schema: d.settings_schema.clone(),
             limits: Some(HelloLimits {
                 max_in_flight: Some(d.max_in_flight),

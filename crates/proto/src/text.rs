@@ -254,6 +254,10 @@ impl<T, const MAX: usize> Bounded<T, MAX> {
         self.0
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Adds an item, unless the list is full.
     pub fn try_push(&mut self, item: T) -> Result<(), InvalidValue> {
         if self.0.len() >= MAX {
@@ -355,6 +359,10 @@ pub struct Batch<T, const MAX: usize>(Vec<T>);
 impl<T, const MAX: usize> Batch<T, MAX> {
     pub fn into_vec(self) -> Vec<T> {
         self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 }
 

@@ -47,6 +47,14 @@ pub struct Hello {
     pub action_kinds: Bounded<ActionKindDecl, MAX_KINDS>,
     /// The requests it answers; at most 100. `test.ping` must be one.
     pub request_kinds: Bounded<RequestKindDecl, MAX_KINDS>,
+    /// Open precondition declarations the bridge can evaluate (SPEC §8.1, §12.4); at most 100.
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "Bounded::is_empty"
+    )]
+    #[schemars(transform = allow_null)]
+    pub preconditions: Bounded<PreconditionDecl, MAX_KINDS>,
     /// The bridge's settings as a JSON Schema (SPEC §14). Absent: nothing the app can edit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_schema: Option<Value>,
@@ -81,6 +89,11 @@ impl Hello {
             }
             if let Some(schema) = &r.result_schema {
                 out.push((format!("request_kinds[{i}].result_schema"), schema));
+            }
+        }
+        for (i, p) in self.preconditions.iter().enumerate() {
+            if let Some(schema) = &p.params {
+                out.push((format!("preconditions[{i}].params"), schema));
             }
         }
         out
@@ -233,19 +246,6 @@ impl Hello {
                     "a vendor action kind declares its payload_schema (SPEC §15.4)",
                 ));
             }
-            if let Some(standard) = declared.kind.standard() {
-                for (j, name) in declared.preconditions.iter().enumerate() {
-                    let supported = name
-                        .known()
-                        .is_some_and(|known| standard.preconditions().contains(&known));
-                    if !supported {
-                        problems.push(Problem::new(
-                            format!("action_kinds[{i}].preconditions[{j}]"),
-                            format!("{standard} has no precondition {name} (SPEC §15.2)"),
-                        ));
-                    }
-                }
-            }
         }
 
         let mut request_kinds = BTreeSet::new();
@@ -255,6 +255,44 @@ impl Hello {
                     format!("request_kinds[{i}].kind"),
                     format!("{} is declared twice", declared.kind),
                 ));
+            }
+        }
+
+        let prefix = format!("{}.", self.system.as_str());
+        let mut precondition_names = BTreeSet::new();
+        for (i, decl) in self.preconditions.iter().enumerate() {
+            if !precondition_names.insert(&decl.name) {
+                problems.push(Problem::new(
+                    format!("preconditions[{i}].name"),
+                    format!("{} is declared twice", decl.name),
+                ));
+            }
+            let valid_prefixed = decl
+                .name
+                .as_str()
+                .strip_prefix(&prefix)
+                .is_some_and(is_valid_precondition_suffix);
+            if !valid_prefixed {
+                problems.push(Problem::new(
+                    format!("preconditions[{i}].name"),
+                    format!("must start with `{prefix}` followed by [a-z][a-z0-9_.-]* (SPEC §8.1)"),
+                ));
+            }
+            if let Some(why) = short_text_problem(&decl.about, MAX_MESSAGE_CHARS) {
+                problems.push(Problem::new(format!("preconditions[{i}].about"), why));
+            } else if decl.about.trim().is_empty() {
+                problems.push(Problem::new(
+                    format!("preconditions[{i}].about"),
+                    "must not be empty",
+                ));
+            }
+            for (j, kind) in decl.for_actions.iter().enumerate() {
+                if !action_kinds.contains(kind) {
+                    problems.push(Problem::new(
+                        format!("preconditions[{i}].for[{j}]"),
+                        format!("{kind} is not declared in action_kinds (SPEC §8.1)"),
+                    ));
+                }
             }
         }
 
@@ -436,6 +474,47 @@ pub struct RequestKindDecl {
     pub params_schema: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_schema: Option<Value>,
+}
+
+/// An open precondition a bridge declares and evaluates (SPEC §8.1, §12.4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PreconditionDecl {
+    /// System-prefixed precondition name (`<system>.<slug>`, e.g. `gitlab.head_sha`).
+    pub name: PreconditionName,
+    /// Action kinds this precondition applies to. Empty is allowed for cross-bridge preconditions.
+    #[serde(
+        default,
+        rename = "for",
+        deserialize_with = "or_default",
+        skip_serializing_if = "Bounded::is_empty"
+    )]
+    #[schemars(transform = allow_null)]
+    pub for_actions: Bounded<ActionKind, MAX_KINDS>,
+    /// Optional JSON Schema or parameter shape description for this precondition's value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<Value>,
+    /// Human-readable sentence shown on approval cards (at most 300 characters).
+    #[schemars(length(max = 300))]
+    pub about: String,
+    /// When true, the daemon attaches this precondition automatically and agents cannot remove it.
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "is_default"
+    )]
+    #[schemars(with = "Option<bool>")]
+    pub default: bool,
+}
+
+fn is_valid_precondition_suffix(suffix: &str) -> bool {
+    let bytes = suffix.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    bytes[0].is_ascii_lowercase()
+        && bytes[1..].iter().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')
+        })
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -662,8 +741,6 @@ mod tests {
                 "scopes[1].id",
                 "action_kinds",
                 "request_kinds",
-                "action_kinds[0].preconditions[1]",
-                "action_kinds[0].preconditions[2]",
                 "action_kinds[1].payload_schema",
                 "action_kinds[2].kind",
                 "request_kinds[1].kind",
@@ -1103,5 +1180,95 @@ mod tests {
                 "request_kinds[0].description"
             ]
         );
+    }
+
+    #[test]
+    fn open_precondition_declarations_validate_and_propagate_to_hello_facts() {
+        let mut value = hello();
+        value["action_kinds"] = json!([
+            {
+                "kind": "message.reply",
+                "label": "Reply",
+                "preconditions": ["exists", "slack.thread_quiet_since"]
+            },
+            {"kind": "test.echo", "label": "Test", "preconditions": []}
+        ]);
+        value["preconditions"] = json!([
+            {
+                "name": "slack.exists",
+                "for": ["message.reply"],
+                "about": "The target message still exists.",
+                "default": true
+            },
+            {
+                "name": "slack.thread_quiet_since",
+                "params": {"type": "object", "properties": {"since": {"type": "string"}}},
+                "about": "No new replies in this thread since drafting."
+            }
+        ]);
+        let parsed: Hello = from_value(value.clone()).unwrap();
+        assert!(parsed.check().is_empty(), "{:?}", parsed.check());
+        assert_eq!(parsed.preconditions.len(), 2);
+        assert!(parsed.preconditions[0].default);
+        assert!(!parsed.preconditions[1].default);
+        assert!(parsed.preconditions[1].for_actions.is_empty());
+
+        let facts =
+            crate::local_api::HelloFacts::from_hello(&parsed, jiff::Timestamp::UNIX_EPOCH.into());
+        assert_eq!(facts.preconditions, parsed.preconditions.to_vec());
+
+        // Invalid declarations: bad prefix, duplicate name, empty/unsafe about, unknown action in `for`.
+        let mut bad = value;
+        bad["preconditions"] = json!([
+            {
+                "name": "gitlab.head_sha",
+                "for": ["ticket.comment"],
+                "about": "   "
+            },
+            {
+                "name": "slack.ok",
+                "about": "Valid first"
+            },
+            {
+                "name": "slack.ok",
+                "about": "Bad\u{202e}about"
+            },
+            {
+                "name": "slack.BadCap",
+                "about": "Bad suffix"
+            }
+        ]);
+        let found: Vec<String> = from_value::<Hello>(bad)
+            .unwrap()
+            .check()
+            .into_iter()
+            .map(|p| p.path)
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "preconditions[0].name",
+                "preconditions[0].about",
+                "preconditions[0].for[0]",
+                "preconditions[2].name",
+                "preconditions[2].about",
+                "preconditions[3].name",
+            ]
+        );
+
+        // `params` counts toward `MAX_HELLO_SCHEMA_BYTES`.
+        let mut huge = hello();
+        huge["preconditions"] = json!([{
+            "name": "slack.huge",
+            "params": {"type": "object", "title": "x".repeat(MAX_HELLO_SCHEMA_BYTES + 1)},
+            "about": "Huge schema"
+        }]);
+        let found: Vec<String> = from_value::<Hello>(huge)
+            .unwrap()
+            .check()
+            .into_iter()
+            .map(|p| p.path)
+            .collect();
+        assert_eq!(found, ["preconditions[0].params"]);
     }
 }

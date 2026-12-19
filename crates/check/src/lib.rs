@@ -24,7 +24,7 @@ use serde_json::Value;
 pub use checks::TEST_SECRET;
 
 /// The checks, by number, with a name for the report.
-pub const CHECKS: [(u8, &str); 14] = [
+pub const CHECKS: [(u8, &str); 15] = [
     (1, "hello"),
     (2, "token"),
     (3, "health"),
@@ -39,6 +39,7 @@ pub const CHECKS: [(u8, &str); 14] = [
     (12, "scan"),
     (13, "stable ids"),
     (14, "retries"),
+    (15, "check"),
 ];
 
 /// The bridge to check.
@@ -317,6 +318,7 @@ fn section(number: u8) -> Option<&'static str> {
         12 => "§11.1",
         13 => "§6.2",
         14 => "§17.1",
+        15 => "§9.7",
         _ => return None,
     })
 }
@@ -485,6 +487,7 @@ async fn all(
     done.push(check(12, run.scan_request().await));
     done.push(check(13, run.stable_ids().await));
     done.push(check(14, run.retries().await));
+    done.push(check(15, run.check_preconditions().await));
 }
 
 #[cfg(test)]

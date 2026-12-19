@@ -6,7 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::hello::{Account, Health, Hello, Scope};
+use crate::hello::{Account, Health, Hello, PreconditionDecl, Scope};
 use crate::ids::{
     BridgeId, IdempotencyKey, LoopbackUrl, ProtocolVersion, RequestId, Revision, ScopeId, System,
 };
@@ -488,6 +488,13 @@ pub struct HelloFacts {
     pub event_kinds: Vec<EventKind>,
     pub action_kinds: Vec<ActionKindFacts>,
     pub request_kinds: Vec<RequestKindFacts>,
+    /// Open preconditions this bridge declared in hello.
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub preconditions: Vec<PreconditionDecl>,
     /// Whether it declared a settings schema: whether there is a form.
     pub has_settings: bool,
 }
@@ -528,6 +535,7 @@ impl HelloFacts {
                     params_schema: decl.params_schema.clone(),
                 })
                 .collect(),
+            preconditions: hello.preconditions.to_vec(),
             has_settings: hello.settings_schema.is_some(),
         }
     }

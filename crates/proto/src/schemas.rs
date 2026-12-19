@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 
 use crate::actions::{ActionReply, ActionRequest};
 use crate::batch::{EventsPush, EventsResponse, OutcomesPush, PushResponse, ScansPush};
+use crate::check::{CheckRequest, CheckResponse};
 use crate::error::ErrorBody;
 use crate::events::Event;
 use crate::hello::{Health, Hello, HelloResponse, StatusPush};
@@ -166,6 +167,16 @@ pub fn files() -> Vec<SchemaFile> {
             "request-reply.json",
             &["9.6"],
             "`POST /v1/requests`: the response",
+        ),
+        SchemaFile::of::<CheckRequest>(
+            "check-request.json",
+            &["9.7", "12.4"],
+            "`POST /v1/check`: the request",
+        ),
+        SchemaFile::of::<CheckResponse>(
+            "check-response.json",
+            &["9.7", "12.4"],
+            "`POST /v1/check`: the response",
         ),
         SchemaFile::of::<Event>("event.json", &["10.1"], "An event"),
         SchemaFile::of::<ScanReport>("scan-report.json", &["11.1"], "A scan report"),

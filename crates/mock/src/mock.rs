@@ -1,21 +1,22 @@
 //! The mock as a [`Bridge`]: configure, scans, actions and requests, all from its world.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use armageddon_bridge::sdk::{
-    Acted, Answered, Bridge, Configured, Ctx, Describe, Level, Options, Scanned, Settings,
-    SettleError,
+    Acted, Answered, Bridge, CheckOutcome, Configured, Ctx, Describe, Level, Options, Scanned,
+    Settings, SettleError,
 };
 use armageddon_proto::actions::{ActionRequest, Receipt};
+use armageddon_proto::check::{CheckRequest, CheckResponse};
 use armageddon_proto::error::{ErrorDetail, Problem};
-use armageddon_proto::hello::Scope;
+use armageddon_proto::hello::{PreconditionDecl, Scope};
 use armageddon_proto::requests::{ChangeDiffResult, ObjectResult, RequestCall};
 use armageddon_proto::{
-    ErrorCode, Event, IdempotencyKey, ScanReport, ScanStatus, Timestamp, Window,
+    ErrorCode, Event, IdempotencyKey, PreconditionName, ScanReport, ScanStatus, Timestamp, Window,
 };
 use jiff::SignedDuration;
 use serde_json::{Map, Value, json};
@@ -44,6 +45,8 @@ pub struct Mock {
     unstable_ids: Option<Arc<std::sync::atomic::AtomicU64>>,
     /// The story's now, when it is given (`--now`): else the clock's at the first start.
     story_at: Option<Timestamp>,
+    /// Open precondition declarations exposed in `hello.preconditions`.
+    extra_preconditions: Vec<PreconditionDecl>,
 }
 
 impl Mock {
@@ -57,7 +60,51 @@ impl Mock {
             options: Options::default(),
             unstable_ids: None,
             story_at: None,
+            extra_preconditions: Vec::new(),
         }
+    }
+
+    /// Declares open preconditions in `hello.preconditions` (SPEC §8.1, §12.4).
+    pub fn with_preconditions(mut self, preconditions: Vec<PreconditionDecl>) -> Self {
+        self.extra_preconditions = preconditions;
+        self
+    }
+
+    /// Declares `<system>.exists` and `<system>.thread_quiet_since` in `hello.preconditions`.
+    pub fn with_standard_preconditions(mut self) -> Self {
+        let sys = &self.story.system;
+        let mut decls = Vec::new();
+        if let Ok(name) = PreconditionName::try_from(format!("{sys}.exists").as_str()) {
+            decls.push(PreconditionDecl {
+                name,
+                for_actions: Default::default(),
+                params: Some(json!({
+                    "type": "object",
+                    "required": ["ref"],
+                    "properties": {"ref": {"type": "string"}}
+                })),
+                about: "The target still exists".into(),
+                default: true,
+            });
+        }
+        if let Ok(name) = PreconditionName::try_from(format!("{sys}.thread_quiet_since").as_str()) {
+            decls.push(PreconditionDecl {
+                name,
+                for_actions: Default::default(),
+                params: Some(json!({
+                    "type": "object",
+                    "required": ["thread", "since"],
+                    "properties": {
+                        "thread": {"type": "string"},
+                        "since": {"type": "string"}
+                    }
+                })),
+                about: "No new replies in this thread since drafting".into(),
+                default: false,
+            });
+        }
+        self.extra_preconditions = decls;
+        self
     }
 
     /// Plays the story with its now at `at`, exactly, whatever the clock says by the time the
@@ -680,7 +727,113 @@ impl Bridge for Mock {
                 None => describe.request(kind.clone()),
             };
         }
+        let preconditions = if !self.extra_preconditions.is_empty() {
+            self.extra_preconditions.clone()
+        } else if story.system == "mock" {
+            self.clone()
+                .with_standard_preconditions()
+                .extra_preconditions
+        } else {
+            Vec::new()
+        };
+        for decl in preconditions {
+            describe = describe.precondition(decl);
+        }
         describe
+    }
+
+    async fn check_preconditions(&self, req: &CheckRequest, ctx: &Ctx) -> CheckOutcome {
+        if req.preconditions.is_empty() {
+            return CheckOutcome::ok();
+        }
+        let ignore: HashSet<&str> = req.ignore_receipts.iter().map(|r| r.as_str()).collect();
+        let story = &self.story;
+        let prefix = format!("{}.", story.system);
+        let checked = self.with_world(ctx, |world| {
+            for (name, expected) in req.preconditions.as_map() {
+                let Ok(precondition) = PreconditionName::try_from(name.as_str()) else {
+                    return CheckOutcome::error(
+                        ErrorCode::InvalidPayload,
+                        format!("invalid precondition name {name}"),
+                        None,
+                    );
+                };
+                let suffix = name
+                    .strip_prefix(&prefix)
+                    .or_else(|| name.strip_prefix("mock."));
+                match suffix {
+                    Some("exists") => {
+                        let target = expected
+                            .as_str()
+                            .or_else(|| expected.get("ref").and_then(Value::as_str))
+                            .or_else(|| expected.get("target").and_then(Value::as_str));
+                        let Some(target) = target else {
+                            return CheckOutcome::failed(
+                                precondition,
+                                "missing target",
+                                Some("expected a ref string or {\"ref\": ...}".into()),
+                            );
+                        };
+                        if world.item(story, target).is_none()
+                            && world.object(story, target).is_none()
+                        {
+                            return CheckOutcome::failed(
+                                precondition,
+                                "absent",
+                                Some(format!("{target} does not exist")),
+                            );
+                        }
+                    }
+                    Some("thread_quiet_since") => {
+                        let thread = expected
+                            .get("thread")
+                            .or_else(|| expected.get("ref"))
+                            .or_else(|| expected.get("in"))
+                            .and_then(Value::as_str);
+                        let since = expected
+                            .get("since")
+                            .and_then(Value::as_str)
+                            .and_then(|t| Timestamp::parse(t).ok());
+                        let (Some(thread), Some(since)) = (thread, since) else {
+                            return CheckOutcome::failed(
+                                precondition,
+                                "invalid params",
+                                Some("expected {\"thread\": ..., \"since\": <RFC3339>}".into()),
+                            );
+                        };
+                        let root = world.item(story, thread).map_or(thread, Item::subject);
+                        let latest = world
+                            .items(story)
+                            .filter(|i| i.subject() == root && !ignore.contains(i.id.as_str()))
+                            .map(|i| world.real(i.at))
+                            .filter(|at| *at > since)
+                            .max();
+                        if let Some(at) = latest {
+                            return CheckOutcome::failed(
+                                precondition,
+                                at.to_string(),
+                                Some(format!("new message in {root} at {at}")),
+                            );
+                        }
+                    }
+                    _ => {
+                        return CheckOutcome::Reply(CheckResponse::Unsupported {
+                            precondition,
+                            message: format!("mock bridge does not support precondition {name}"),
+                        });
+                    }
+                }
+            }
+            CheckOutcome::ok()
+        });
+        match checked {
+            Ok(outcome) => outcome,
+            Err(e) => CheckOutcome::error(
+                ErrorCode::Internal,
+                format!("mock world can't be read: {e}"),
+                None,
+            ),
+        }
     }
 
     /// Each value against its property in the scenario's schema: its type, an integer's

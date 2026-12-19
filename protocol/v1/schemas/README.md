@@ -28,6 +28,8 @@ can use it without a resolver.
 | [`action-reply.json`](action-reply.json) | §9.4, §9.5 | `POST /v1/actions` and `GET /v1/actions/{idempotency_key}`: the response |
 | [`request.json`](request.json) | §9.6, §13 | `POST /v1/requests`: the request |
 | [`request-reply.json`](request-reply.json) | §9.6 | `POST /v1/requests`: the response |
+| [`check-request.json`](check-request.json) | §9.7, §12.4 | `POST /v1/check`: the request |
+| [`check-response.json`](check-response.json) | §9.7, §12.4 | `POST /v1/check`: the response |
 | [`event.json`](event.json) | §10.1 | An event |
 | [`scan-report.json`](scan-report.json) | §11.1 | A scan report |
 | [`outcome.json`](outcome.json) | §12.5, §13.3 | The outcome of an action or a request |

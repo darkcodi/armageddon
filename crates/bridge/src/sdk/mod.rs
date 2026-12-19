@@ -80,7 +80,7 @@ use armageddon_proto::error::Problem;
 use tokio::task::JoinHandle;
 
 pub use actions::Acted;
-pub use bridge::{Bridge, Configured, Ctx, Describe, Options};
+pub use bridge::{Bridge, CheckOutcome, Configured, Ctx, Describe, Options};
 pub use clock::{Clock, SystemClock};
 pub use env::{
     EX_CONFIG, EX_TEMPFAIL, Env, EnvError, Token, VAR_BRIDGE_ID, VAR_PROTOCOL, VAR_STATE_DIR,

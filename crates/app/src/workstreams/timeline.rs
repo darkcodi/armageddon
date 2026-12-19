@@ -107,6 +107,19 @@ impl Workstreams {
         } else {
             ButtonState::Disabled
         };
+        let mut right = h_flex().gap(px(6.)).items_center().child(
+            div().debug_selector(|| "ws-timeline-replay".into()).child(
+                button(
+                    "ws-replay",
+                    "Replay",
+                    ButtonKind::Plain,
+                    ButtonHeight::Small,
+                    state,
+                    cx,
+                )
+                .on_click(cx.listener(|v, _, _, cx| v.toggle_timeline_replay(cx))),
+            ),
+        );
         if let Some(filter) = h.filter {
             let mut bar = h_flex().rounded(px(8.)).bg(theme.secondary).p(px(2.));
             for (i, (f, name)) in FILTERS.iter().copied().enumerate() {
@@ -126,9 +139,9 @@ impl Workstreams {
                         ),
                 );
             }
-            top = top.child(bar);
+            right = right.child(bar);
         } else {
-            top = top.child(
+            right = right.child(
                 div().debug_selector(|| "ws-show-all".into()).child(
                     button(
                         "ws-all",
@@ -144,7 +157,12 @@ impl Workstreams {
                 ),
             );
         }
-        let mut panel = v_flex().w_full().gap(px(10.)).child(top);
+        top = top.child(right);
+        let mut panel = v_flex()
+            .w_full()
+            .gap(px(10.))
+            .child(top)
+            .children(self.replay_panel.clone());
         let items = if h.filter.is_some() {
             &h.items[..]
         } else {

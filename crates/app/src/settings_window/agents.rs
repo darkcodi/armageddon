@@ -267,9 +267,22 @@ impl Agents {
         };
         let mut total = group(cx);
         for key in [AtOnce(None), Day(None)] {
+            let label = if key == Day(None) {
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(text(13., 400, cx.theme().foreground, key.label()))
+                    .child(caption("All agent runs and triage", cx))
+                    .into_any_element()
+            } else {
+                text(13., 400, cx.theme().foreground, key.label())
+                    .flex_1()
+                    .into_any_element()
+            };
             total = total.child(
                 group_row(key == AtOnce(None), cx)
-                    .child(text(13., 400, cx.theme().foreground, key.label()).flex_1())
+                    .child(label)
                     .child(control(key, false)),
             );
         }

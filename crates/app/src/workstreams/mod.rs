@@ -14,6 +14,7 @@ pub(crate) use words::state as state_label;
 use crate::agents::words::{self as agent, visible};
 use crate::api::{client::CallError, store::Store, words::call_error};
 use crate::clock::Clock;
+use crate::inbox::replay::{ReplayEvent, ReplayPanel};
 use crate::inbox::triage_audit::{AuditEvent, EventTriageInspector};
 use crate::inbox::{list::RowId, look, markdown};
 use crate::theme::States;
@@ -139,6 +140,8 @@ pub(crate) struct Workstreams {
         Entity<EventTriageInspector>,
     )>,
     _triage_sub: Option<gpui::Subscription>,
+    replay_panel: Option<Entity<ReplayPanel>>,
+    _replay_sub: Option<gpui::Subscription>,
     menu: bool,
     form: Option<Form>,
     busy: bool,
@@ -178,6 +181,8 @@ impl Workstreams {
             history: Default::default(),
             triage_inspector: None,
             _triage_sub: None,
+            replay_panel: None,
+            _replay_sub: None,
             menu: false,
             form: None,
             held: false,
@@ -240,6 +245,47 @@ impl Workstreams {
             }),
         );
         self.triage_inspector = Some((section, bridge, event_id, inspector));
+        cx.notify();
+    }
+
+    pub(super) fn toggle_timeline_replay(&mut self, cx: &mut Context<Self>) {
+        if self.replay_panel.is_some() {
+            self.replay_panel = None;
+            self._replay_sub = None;
+            cx.notify();
+            return;
+        }
+        let mut events = Vec::new();
+        let items: &[TimelineItem] = if self.history.filter.is_some() {
+            &self.history.items[..]
+        } else if let Some(page) = &self.page {
+            &page.timeline[..page.timeline.len().min(3)]
+        } else {
+            &[]
+        };
+        for item in items {
+            if let TimelineItem::Event { event } = item {
+                events.push(armageddon_proto::local_api::triage::EventRef {
+                    bridge: event.bridge.clone(),
+                    id: event.event.id.clone(),
+                });
+            }
+        }
+        let panel = cx.new(|cx| ReplayPanel::for_workstream(events, cx));
+        self._replay_sub = Some(cx.subscribe(
+            &panel,
+            |this, _, event: &ReplayEvent, cx| match event {
+                ReplayEvent::OpenSession(session) => {
+                    cx.emit(Open::Session(session.clone()));
+                }
+                ReplayEvent::Close => {
+                    this.replay_panel = None;
+                    this._replay_sub = None;
+                    cx.notify();
+                }
+            },
+        ));
+        self.replay_panel = Some(panel);
         cx.notify();
     }
 

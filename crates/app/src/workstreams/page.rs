@@ -576,6 +576,10 @@ impl Render for Workstreams {
             .on_action(cx.listener(|v, _: &crate::keys::Dismiss, w, cx| {
                 if v.form.is_some() || v.menu {
                     v.cancel(w, cx);
+                } else if v.replay_panel.is_some() {
+                    v.replay_panel = None;
+                    v._replay_sub = None;
+                    cx.notify();
                 } else if v.triage_inspector.is_some() {
                     v.triage_inspector = None;
                     v._triage_sub = None;

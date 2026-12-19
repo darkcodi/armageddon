@@ -5,16 +5,16 @@
 
 use armageddon_proto::local_api::agents::SessionBrief;
 use armageddon_proto::local_api::triage::{
-    DismissTriageEvent, EventTriage, EventTriageDetail, GetEventTriage, NeedsYouEvent,
+    DismissTriageEvent, EventRef, EventTriage, EventTriageDetail, GetEventTriage, NeedsYouEvent,
     TriageOutcome, WorkstreamDecision,
 };
 use armageddon_proto::local_api::{Method, SessionId, WorkstreamId};
 use armageddon_proto::{BridgeId, EventId};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Context, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
-    Window, div, px,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
 };
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use jiff::tz::TimeZone;
@@ -23,6 +23,7 @@ use crate::agents::words as agent_words;
 use crate::api::store::Store;
 use crate::clock::Clock;
 use crate::inbox::look::{cut, preview_box};
+use crate::inbox::replay::{ReplayEvent, ReplayPanel};
 use crate::inbox::words;
 use crate::theme::States;
 use crate::ui::{self, ButtonHeight, ButtonKind, ButtonState, icon, text};
@@ -61,6 +62,8 @@ pub struct EventTriageInspector {
     dismissing: bool,
     dismissed: bool,
     dismiss_error: Option<String>,
+    replay: Option<Entity<ReplayPanel>>,
+    _replay_sub: Option<Subscription>,
     focus: FocusHandle,
     _task: Option<Task<()>>,
 }
@@ -138,6 +141,8 @@ impl EventTriageInspector {
             dismissing: false,
             dismissed: false,
             dismiss_error: None,
+            replay: None,
+            _replay_sub: None,
             focus: cx.focus_handle(),
             _task: None,
         };
@@ -161,6 +166,8 @@ impl EventTriageInspector {
             dismissing: false,
             dismissed: false,
             dismiss_error: None,
+            replay: None,
+            _replay_sub: None,
             focus: cx.focus_handle(),
             _task: None,
         };
@@ -170,6 +177,35 @@ impl EventTriageInspector {
 
     pub fn key(&self) -> (&BridgeId, &EventId) {
         (&self.bridge, &self.event_id)
+    }
+
+    fn toggle_replay(&mut self, cx: &mut Context<Self>) {
+        if self.replay.is_some() {
+            self.replay = None;
+            self._replay_sub = None;
+            cx.notify();
+            return;
+        }
+        let target = EventRef {
+            bridge: self.bridge.clone(),
+            id: self.event_id.clone(),
+        };
+        let panel = cx.new(|cx| ReplayPanel::for_events(vec![target], cx));
+        self._replay_sub = Some(cx.subscribe(
+            &panel,
+            |this, _, event: &ReplayEvent, cx| match event {
+                ReplayEvent::OpenSession(session) => {
+                    cx.emit(AuditEvent::OpenSession(session.clone()));
+                }
+                ReplayEvent::Close => {
+                    this.replay = None;
+                    this._replay_sub = None;
+                    cx.notify();
+                }
+            },
+        ));
+        self.replay = Some(panel);
+        cx.notify();
     }
 
     /// Updates fallback info when a push refreshes the `NeedsYouEvent` in the Inbox.
@@ -730,8 +766,27 @@ impl EventTriageInspector {
                 .w_full()
                 .mt(px(8.))
                 .gap(px(8.))
-                .child(text(13., 600, theme.foreground, "Triage decision"))
-                .child(self.render_audit_body(cx)),
+                .child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .child(text(13., 600, theme.foreground, "Triage decision"))
+                        .child(
+                            ui::button(
+                                "triage-audit-replay",
+                                "Replay triage",
+                                ButtonKind::Plain,
+                                ButtonHeight::Small,
+                                ButtonState::Ready,
+                                cx,
+                            )
+                            .debug_selector(|| "triage-audit-replay".into())
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_replay(cx))),
+                        ),
+                )
+                .child(self.render_audit_body(cx))
+                .children(self.replay.clone()),
         );
 
         h_flex()
@@ -747,13 +802,20 @@ impl EventTriageInspector {
 
     fn render_inspector(&self, closable: bool, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let mut head = h_flex()
-            .w_full()
-            .justify_between()
-            .items_center()
-            .child(text(12., 600, theme.muted_foreground, "Triage decision"));
+        let mut actions = h_flex().gap(px(4.)).items_center().child(
+            ui::button(
+                "triage-audit-replay",
+                "Replay triage",
+                ButtonKind::Plain,
+                ButtonHeight::Small,
+                ButtonState::Ready,
+                cx,
+            )
+            .debug_selector(|| "triage-audit-replay".into())
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_replay(cx))),
+        );
         if closable {
-            head = head.child(
+            actions = actions.child(
                 ui::button(
                     "triage-inspector-close",
                     "Close",
@@ -766,6 +828,12 @@ impl EventTriageInspector {
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(AuditEvent::Close))),
             );
         }
+        let head = h_flex()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .child(text(12., 600, theme.muted_foreground, "Triage decision"))
+            .child(actions);
         v_flex()
             .w_full()
             .gap(px(10.))
@@ -773,6 +841,7 @@ impl EventTriageInspector {
             .debug_selector(|| "event-triage-inspector".into())
             .child(head)
             .child(self.render_audit_body(cx))
+            .children(self.replay.clone())
             .into_any_element()
     }
 }
@@ -809,7 +878,7 @@ mod tests {
     use std::rc::Rc;
 
     use armageddon_proto::local_api::wire::Response;
-    use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext, size};
+    use gpui::{Entity, TestAppContext, VisualTestContext, size};
 
     use super::*;
     use crate::api::fake::FakeDaemon;
@@ -924,6 +993,13 @@ mod tests {
                 .any(|e| matches!(e, AuditEvent::OpenSession(_))),
             "expected clicking run row to emit OpenSession"
         );
+
+        // Clicking Replay triage opens ReplayPanel and fires triage.replay.
+        let replay_at = vcx.debug_bounds("triage-audit-replay").unwrap().center();
+        vcx.simulate_click(replay_at, gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert!(daemon.wait_for("triage.replay", 1));
+        assert!(vcx.debug_bounds("replay-panel").is_some());
 
         // Clicking Dismiss calls triage.dismiss_event.
         let dismiss_at = vcx.debug_bounds("event-dismiss").unwrap().center();

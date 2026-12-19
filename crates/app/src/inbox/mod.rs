@@ -14,6 +14,7 @@ pub mod markdown;
 pub mod preview;
 pub mod push;
 pub mod reactions;
+pub mod replay;
 pub mod state_line;
 pub mod title;
 pub mod triage_audit;

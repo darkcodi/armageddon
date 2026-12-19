@@ -12,6 +12,7 @@ mod bridge_pages;
 pub mod form_view;
 mod general;
 pub mod log_view;
+mod playbooks;
 mod recent;
 mod rules;
 mod secret_input;
@@ -49,23 +50,26 @@ pub enum Page {
     Rules,
     Attention,
     Agents,
+    Playbooks,
     Appearance,
     General,
 }
 
 impl Page {
     /// The pages after Bridges, in the nav's order, with their icons.
-    const REST: [(Page, &'static str, &'static str); 6] = [
+    const REST: [(Page, &'static str, &'static str); 7] = [
         (Page::Autonomy, "shield-check", "Autonomy"),
         (Page::Rules, "list-checks", "Rules and memory"),
         (Page::Attention, "bell", "Attention"),
         (Page::Agents, "square-terminal", "Agents"),
+        (Page::Playbooks, "layers", "Playbooks"),
         (Page::Appearance, "sun-moon", "Appearance"),
         (Page::General, "settings", "General"),
     ];
 
     /// The page in the words `--settings` takes and Restart's file keeps: `bridges`,
-    /// `bridge:ID`, `autonomy`, `rules`, `attention`, `agents`, `appearance`, `general`.
+    /// `bridge:ID`, `autonomy`, `rules`, `attention`, `agents`, `playbooks`, `appearance`,
+    /// `general`.
     pub fn words(&self) -> String {
         match self {
             Page::Bridges => "bridges".into(),
@@ -74,6 +78,7 @@ impl Page {
             Page::Rules => "rules".into(),
             Page::Attention => "attention".into(),
             Page::Agents => "agents".into(),
+            Page::Playbooks => "playbooks".into(),
             Page::Appearance => "appearance".into(),
             Page::General => "general".into(),
         }
@@ -123,6 +128,7 @@ pub struct SettingsWindow {
     autonomy: Option<Entity<autonomy::Page>>,
     attention: Option<Entity<attention::Page>>,
     agents: Option<Entity<agents::Agents>>,
+    playbooks: Option<Entity<playbooks::Playbooks>>,
     rules: Option<Entity<rules::Rules>>,
     appearance: Option<Entity<appearance::Page>>,
     general: Option<Entity<general::Page>>,
@@ -239,6 +245,11 @@ impl SettingsWindow {
         {
             form.update(cx, |form, cx| form.save(window, cx));
         }
+        if self.page == Page::Playbooks
+            && let Some(form) = &self.playbooks
+        {
+            form.update(cx, |form, cx| form.save(window, cx));
+        }
         if let Page::Bridge(id) = &self.page
             && let Some(form) = self.forms.get(id).cloned()
         {
@@ -298,6 +309,7 @@ impl SettingsWindow {
             autonomy: None,
             attention: None,
             agents: None,
+            playbooks: None,
             rules: None,
             appearance: None,
             general: None,
@@ -537,6 +549,11 @@ impl SettingsWindow {
             {
                 form.update(cx, |form, cx| form.open(window, cx));
             }
+            if page == Page::Playbooks
+                && let Some(form) = &self.playbooks
+            {
+                form.update(cx, |form, cx| form.open(window, cx));
+            }
             if page == Page::Rules
                 && let Some(rules) = &self.rules
             {
@@ -762,6 +779,12 @@ impl SettingsWindow {
                     .agents
                     .get_or_insert_with(|| cx.new(|cx| agents::Agents::new(window, cx)));
                 Some(form.clone().into_any_element())
+            }
+            Page::Playbooks => {
+                let page = self
+                    .playbooks
+                    .get_or_insert_with(|| cx.new(|cx| playbooks::Playbooks::new(window, cx)));
+                Some(page.clone().into_any_element())
             }
             Page::Rules => {
                 let rules = self
@@ -1053,6 +1076,7 @@ mod tests {
                 Rules,
                 Attention,
                 Agents,
+                Playbooks,
                 Appearance,
                 General
             ]
@@ -1072,6 +1096,7 @@ mod tests {
                 "Rules and memory",
                 "Attention",
                 "Agents",
+                "Playbooks",
                 "Appearance",
                 "General"
             ]

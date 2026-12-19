@@ -123,98 +123,6 @@ fn config_flags(spec: &SessionSpec) -> Result<Vec<String>, SpecError> {
     Ok(a)
 }
 
-/// A fresh, confined file reader. The checked review batch is its only
-/// output. This launch has no generic Reviewer MCP capabilities.
-pub(super) fn reviewer_args(
-    spec: &crate::runtime::AdmittedReviewer,
-) -> Result<Vec<String>, SpecError> {
-    let mut args: Vec<String> = [
-        "-p",
-        "--verbose",
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-        "--session-id",
-        spec.ticket.session.as_str(),
-        "--restricted",
-        "--disable-slash-commands",
-        "--tools",
-        "Read,Grep,Glob",
-        "--strict-mcp-config",
-        "--permission-prompt-tool",
-        "stdio",
-        "--settings",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
-    args.extend([
-        canonical(&json!({"autoMemoryEnabled":false,"includeGitInstructions":false,"permissions":{"allow":[]}}))?,
-        "--model".into(), spec.model.as_str().into(), "--system-prompt".into(), spec.system.clone(),
-    ]);
-    if let Some(b) = spec.ticket.budget {
-        args.extend(["--max-budget-usd".into(), b.arg()]);
-    }
-    Ok(args)
-}
-
-/// One admitted Coder turn: the six tools, fenced by the hook and the
-/// sandbox, every ask answered by the runtime itself. No MCP server, no
-/// pre-allowed rule, nothing of the person's settings (`--restricted`).
-pub(super) fn coder_args(
-    spec: &crate::runtime::AdmittedCoder,
-    hook: &HookCommand,
-) -> Result<Vec<String>, SpecError> {
-    let role = crate::roles::CODER;
-    let mut s = Map::new();
-    s.insert("autoMemoryEnabled".into(), json!(false));
-    s.insert("includeGitInstructions".into(), json!(false));
-    s.insert("permissions".into(), json!({ "allow": [] }));
-    fence_settings(&mut s, Some(hook), role.sandbox);
-    // Unattended: its sandbox's proxy refuses every host without asking
-    // (2.1.351 otherwise asks as SandboxNetworkAccess). Sessions a person
-    // drives keep asking them.
-    if let Some(Value::Object(sandbox)) = s.get_mut("sandbox") {
-        sandbox.insert(
-            "network".into(),
-            json!({ "strictAllowlist": true, "allowedDomains": [] }),
-        );
-    }
-    let mut args: Vec<String> = [
-        "-p",
-        "--verbose",
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-        "--session-id",
-        spec.ticket.session.as_str(),
-        "--restricted",
-        "--disable-slash-commands",
-        "--tools",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
-    args.extend([
-        role.tools_arg(),
-        "--strict-mcp-config".into(),
-        "--permission-prompt-tool".into(),
-        "stdio".into(),
-        "--settings".into(),
-        canonical(&Value::Object(s))?,
-        "--model".into(),
-        spec.model.as_str().into(),
-        "--system-prompt".into(),
-        spec.system.clone(),
-    ]);
-    if let Some(b) = spec.ticket.budget {
-        args.extend(["--max-budget-usd".into(), b.arg()]);
-    }
-    Ok(args)
-}
-
 /// The persistent panel is always tool-free, including on resume. No
 /// endpoint, config, pre-allowed rules or hooks are inherited from Assistant.
 pub(super) fn assistant_args(
@@ -394,36 +302,6 @@ fn shell_quote(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_the_unattended_coder_refuses_every_host_without_asking() {
-        let (gone, _proof) = tokio::sync::oneshot::channel();
-        let spec = crate::runtime::AdmittedCoder {
-            ticket: crate::governor::Ticket {
-                role: crate::Role::Coder,
-                session: crate::SessionId::random(),
-                budget: None,
-                resumed: false,
-            },
-            model: "opus".parse().unwrap(),
-            cwd: "/w".into(),
-            system: "s".into(),
-            gone,
-            gate: None,
-            tmp: "/d/claude-tmp/s".into(),
-        };
-        let hook = HookCommand {
-            argv: vec!["/a/armctl".into(), "hook".into()],
-        };
-        let args = coder_args(&spec, &hook).unwrap();
-        let i = args.iter().position(|a| a == "--settings").unwrap();
-        let s: Value = serde_json::from_str(&args[i + 1]).unwrap();
-        assert_eq!(
-            s["sandbox"]["network"],
-            json!({"strictAllowlist": true, "allowedDomains": []})
-        );
-        assert_eq!(s["sandbox"]["failIfUnavailable"], true);
-    }
 
     #[test]
     fn quotes_what_the_shell_would_split_or_expand() {

@@ -389,7 +389,6 @@ impl SessionRecord {
                 .queued_turn
                 .as_ref()
                 .is_some_and(|t| t.kind == TurnKind::Incident)
-            || (bound && !super::incident::valid_record(self))
         {
             return Err(StoreError::Conflict("Inconsistent incident session".into()));
         }
@@ -531,14 +530,6 @@ pub struct Interrupted {
 /// The daemon's store, for the host. Each call is one write or one read; none waits on
 /// anything but the store.
 pub trait HostStore: Send + Sync {
-    fn incidents(&self) -> Option<&dyn super::incident::IncidentStore> {
-        None
-    }
-
-    fn reviews(&self) -> Option<&dyn super::review::ReviewStore> {
-        None
-    }
-
     fn submit_assistant(
         &self,
         _request: Ask,

@@ -10,7 +10,6 @@ use tokio::sync::mpsc;
 use super::day::{Micros, micros};
 use super::{Governor, Outcome, Permit, RunId, Waiting};
 use crate::model::{AgentEvent, Role, RuntimeCaps, SessionId};
-use crate::playbook::commitments::{CommitmentRequest, Completed, ExtractError};
 use crate::playbook::reply::{RedraftError, RedraftRequest};
 use crate::runtime::{
     AgentRuntime, BoxFuture, Generated, Inference, InferenceError, RuntimeError, SessionHandle,
@@ -42,36 +41,6 @@ impl Drop for Unused {
 }
 
 impl<I: Inference> Inference for GovernedInference<I> {
-    fn commitments(
-        &self,
-        request: CommitmentRequest,
-    ) -> BoxFuture<'_, Result<Completed, ExtractError>> {
-        Box::pin(async move {
-            let permit = self
-                .governor
-                .permit(Role::Summarize, request.budget())
-                .await
-                .map_err(|e| match e {
-                    super::Refused::Ledger(_) => ExtractError::Unavailable,
-                    _ => ExtractError::Refused,
-                })?;
-            let id = permit.id().clone();
-            let mut held = Unused(Some(permit));
-            let (admitted, prepared, running) = request.preflight(id).await?;
-            let permit = held.0.take().ok_or(ExtractError::Unavailable)?;
-            let result = self.inner.admitted_commitments(admitted).await;
-            finish_call(permit, &result)
-                .await
-                .map_err(|_| ExtractError::Settlement)?;
-            let bytes = serde_json::to_vec(&result?.value).map_err(|_| ExtractError::Answer)?;
-            let candidates = prepared.finish(&bytes).map_err(|_| ExtractError::Answer)?;
-            Ok(Completed {
-                running,
-                candidates,
-            })
-        })
-    }
-
     fn redraft_json(
         &self,
         request: RedraftRequest,
@@ -150,73 +119,8 @@ impl<R> GovernedRuntime<R> {
     }
 }
 
-/// Issued only by the incident worker. Neither this nor its admission can
-/// be converted into a runtime ticket, a generic permit or a model call.
-pub struct IncidentTicket(pub(crate) SessionId);
-
-pub struct IncidentSlot(Permit);
-
-/// An incident's own run, left open by a daemon that stopped and taken back after the
-/// restart. Only the incident worker holds one: admitted it is the same run's slot, settled
-/// it is charged nothing, kept it stays open for the next start, dropped it is charged as a
-/// run left open.
-pub struct IncidentReclaim(super::LeftOpen);
-
-impl IncidentReclaim {
-    /// A wait given up leaves the run with this, to settle or keep.
-    pub(crate) async fn admit(&mut self) -> Result<IncidentSlot, RuntimeError> {
-        self.0
-            .admit()
-            .await
-            .map(IncidentSlot)
-            .map_err(RuntimeError::Refused)
-    }
-
-    pub(crate) async fn settle(self, failed: bool) -> Result<(), super::LedgerError> {
-        self.0.settle(failed).await
-    }
-
-    /// The daemon is closing: the run stays open for its incident at the next start.
-    pub(crate) fn keep(self) {
-        self.0.keep();
-    }
-}
-
-impl IncidentSlot {
-    pub(crate) fn run(&self) -> &RunId {
-        self.0.id()
-    }
-
-    pub(crate) async fn finish(self, failed: bool) -> Result<(), super::LedgerError> {
-        self.0.settle(0, failed, Some(0), false).await
-    }
-
-    /// The daemon is closing: frees the slot and leaves the run open, for its incident to
-    /// take back at the next start.
-    pub(crate) fn leave_open(self) {
-        self.0.leave_open();
-    }
-}
-
 /// Sessions through the governor in two steps: object-safe, for the agent host.
 pub trait Admit: Send + Sync {
-    fn admit_incident(
-        &self,
-        _: IncidentTicket,
-    ) -> BoxFuture<'_, Result<IncidentSlot, RuntimeError>> {
-        Box::pin(async { Err(RuntimeError::Gone) })
-    }
-
-    /// The incident's run `run`, if the governor kept it open across the restart.
-    fn reclaim_incident(&self, _: &IncidentTicket, _run: &RunId) -> Option<IncidentReclaim> {
-        None
-    }
-
-    /// Charges every run kept open that no incident took back. Called once, after them.
-    fn charge_left_open(&self) -> BoxFuture<'_, Result<(), RuntimeError>> {
-        Box::pin(async { Ok(()) })
-    }
-
     /// Build an interactive launch from this runtime's own program and
     /// environment. The app owns that process, outside headless admission.
     fn live_launch(&self, _spec: &SessionSpec) -> Result<crate::claude::LaunchSpec, RuntimeError> {
@@ -308,57 +212,6 @@ impl Admitted {
         self.forward_started(started, permit, session, false).await
     }
 
-    /// The Coder driver retains the slot until the last writer is gone,
-    /// even if the leader has already reported its cost and exited.
-    pub(crate) fn start_coder(
-        mut self,
-        id: &RunId,
-        spec: crate::runtime::AdmittedCoder,
-    ) -> Option<(Permit, SessionHandle)> {
-        if self.ticket.role != Role::Coder
-            || self.ticket.resumed
-            || self.ticket != spec.ticket
-            || self.run() != Some(id)
-        {
-            return None;
-        }
-        let handle = self.inner.admitted_coder(spec)?;
-        Some((self.permit.take()?, handle))
-    }
-
-    pub(crate) async fn start_review(
-        mut self,
-        guard: crate::runtime::ReviewGuard,
-        model: armageddon_proto::local_api::ids::ModelName,
-        system: String,
-        tmp: std::path::PathBuf,
-    ) -> Result<(SessionId, SessionHandle), RuntimeError> {
-        let ledger = self.run().ok_or(RuntimeError::Gone)?;
-        if self.ticket.role != Role::Reviewer
-            || self.ticket.resumed
-            || guard.lease.run().0
-                != format!("{}/{}", guard.lease.binding().session, ledger.as_str())
-        {
-            return Err(RuntimeError::Gone);
-        }
-        let session = self.ticket.session.clone();
-        let permit = self.permit.take().ok_or(RuntimeError::Gone)?;
-        let started = self
-            .inner
-            .admitted_reviewer(crate::runtime::AdmittedReviewer {
-                ticket: self.ticket.clone(),
-                guard,
-                model,
-                system,
-                tmp,
-            })
-            .await;
-        let handle = self
-            .forward_started(started, permit, session.as_str().into(), true)
-            .await?;
-        Ok((session, handle))
-    }
-
     pub(crate) async fn start_assistant(
         mut self,
         cwd: std::path::PathBuf,
@@ -417,38 +270,6 @@ impl Drop for Admitted {
 }
 
 impl<R: AgentRuntime + 'static> Admit for GovernedRuntime<R> {
-    fn admit_incident(
-        &self,
-        ticket: IncidentTicket,
-    ) -> BoxFuture<'_, Result<IncidentSlot, RuntimeError>> {
-        Box::pin(async move {
-            self.governor
-                .reserve_for(
-                    Role::Investigator,
-                    Some(0),
-                    Some(ticket.0.as_str().to_owned()),
-                )
-                .await
-                .map(IncidentSlot)
-                .map_err(RuntimeError::Refused)
-        })
-    }
-
-    fn reclaim_incident(&self, ticket: &IncidentTicket, run: &RunId) -> Option<IncidentReclaim> {
-        self.governor
-            .reclaim(run, ticket.0.as_str())
-            .map(IncidentReclaim)
-    }
-
-    fn charge_left_open(&self) -> BoxFuture<'_, Result<(), RuntimeError>> {
-        Box::pin(async move {
-            self.governor
-                .charge_left_open()
-                .await
-                .map_err(|e| RuntimeError::Refused(super::Refused::Ledger(e.0)))
-        })
-    }
-
     fn live_launch(&self, spec: &SessionSpec) -> Result<crate::claude::LaunchSpec, RuntimeError> {
         self.inner.live_launch(spec)
     }

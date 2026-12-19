@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::os::unix::process::ExitStatusExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,15 +25,9 @@ use crate::claude::argv::{self, LaunchSpec, Start};
 use crate::claude::env::clean_env;
 use crate::claude::group;
 use crate::claude::leftovers;
-use crate::claude::strays::{self, Mark};
 use crate::claude::wire::{self, Inbound};
-use crate::mcp::hook;
-use crate::model::{AgentEvent, PermissionAnswer, RequestId, Role, RuntimeCaps};
-use crate::permissions::{RunFacts, builtin::unattended};
-use crate::playbook::coder::gate::Gate;
-use crate::runtime::{
-    AdmittedCoder, AgentRuntime, BoxFuture, Command, DropHook, RuntimeError, SessionHandle,
-};
+use crate::model::{AgentEvent, PermissionAnswer, RequestId, RuntimeCaps};
+use crate::runtime::{AgentRuntime, BoxFuture, Command, DropHook, RuntimeError, SessionHandle};
 use crate::spec::{McpConfigFile, SessionSpec, SpecError};
 
 /// How long a stopped `claude` has between SIGTERM and SIGKILL.
@@ -48,9 +42,6 @@ const MAX_LINE: usize = 32 << 20;
 const MAX_STDERR_LINE: usize = 16 << 10;
 /// How often a group whose leader has exited is looked at.
 const POLL: Duration = Duration::from_millis(50);
-/// How long a guarded session looks for its group's end after KILL, before
-/// it reports the end unproven.
-const KILLED: Duration = Duration::from_secs(5);
 /// How long stdout and stderr may stay open once `claude` has exited (a child holding
 /// them). Until then both are read to the end: the last stderr line says why it died.
 const PIPES_AFTER_EXIT: Duration = Duration::from_secs(2);
@@ -65,14 +56,6 @@ pub struct ClaudeRuntime {
     wire_log: Option<PathBuf>,
     /// Where each session's group is listed until the session sees it end (the probe's).
     started: Option<group::Started>,
-    /// The Coder's hook program and the daemon's API socket. No Coder starts without them.
-    coder_fence: Option<CoderFence>,
-}
-
-#[derive(Debug, Clone)]
-struct CoderFence {
-    armctl: PathBuf,
-    api_socket: PathBuf,
 }
 
 impl ClaudeRuntime {
@@ -88,89 +71,7 @@ impl ClaudeRuntime {
             grace: DEFAULT_GRACE,
             wire_log: None,
             started: None,
-            coder_fence: None,
         }
-    }
-
-    /// Lets this runtime start an admitted Coder: `armctl` is its PreToolUse
-    /// hook (`armctl hook --role coder`), and Bash may not name `api_socket`.
-    /// Both absolute.
-    pub fn with_coder_fence(
-        mut self,
-        armctl: impl Into<PathBuf>,
-        api_socket: impl Into<PathBuf>,
-    ) -> Self {
-        self.coder_fence = Some(CoderFence {
-            armctl: armctl.into(),
-            api_socket: api_socket.into(),
-        });
-        self
-    }
-
-    /// The environment of an admitted run: the clean one, without `GIT_*`
-    /// (never resolve a helper relative to untrusted checkout contents), a
-    /// `PATH` of absolute folders only, and `CLAUDE_CODE_TMPDIR` at `tmp`, a
-    /// folder of the run's own that this makes (0700, in `<data>/claude-tmp`)
-    /// and cleanup removes ([`leftovers`]). Claude Code's scratch for the run,
-    /// background tasks' whole output among it, then stays out of the shared
-    /// `/tmp/claude-<uid>`. The Coder's sandboxed Bash may write there, as it
-    /// could in `/tmp` before.
-    fn admitted_env(&self, tmp: &Path) -> Result<Vec<(OsString, OsString)>, RuntimeError> {
-        leftovers::make_tmp(tmp).map_err(RuntimeError::Spawn)?;
-        let mut env = clean_env(self.parent_env.iter().cloned());
-        env.push(("CLAUDE_CODE_TMPDIR".into(), tmp.into()));
-        Ok(env)
-    }
-
-    fn coder(&self, mut spec: AdmittedCoder) -> Option<SessionHandle> {
-        let fence = self.coder_fence.as_ref()?;
-        if !self.program.is_absolute()
-            || !fence.armctl.is_absolute()
-            || !fence.api_socket.is_absolute()
-        {
-            return None;
-        }
-        let worktree = spec.cwd.canonicalize().ok()?;
-        let gate = spec.take_gate()?;
-        let hook = hook::command(
-            fence.armctl.to_str()?,
-            Role::Coder,
-            Some(&worktree),
-            Some(&fence.api_socket),
-        );
-        let nonce = Mark::nonce().ok()?;
-        let mut env = self.admitted_env(&spec.tmp).ok()?;
-        env.push((strays::VAR.into(), nonce.clone().into()));
-        let launch = LaunchSpec {
-            program: self.program.clone(),
-            args: argv::coder_args(&spec, &hook).ok()?,
-            env,
-            cwd: worktree.clone(),
-        };
-        let settings_dir = admitted_settings_dir(&spec.tmp, &worktree)?;
-        let facts = RunFacts {
-            session: spec.ticket.session.clone(),
-            role: Role::Coder,
-            workstream: None,
-            worktree: Some(worktree),
-            api_socket: Some(fence.api_socket.clone()),
-        };
-        let guard = Guard::Coder {
-            gone: spec.gone,
-            facts,
-            nonce,
-            mark: None,
-        };
-        spawn_guarded(
-            &launch,
-            self.grace,
-            None,
-            None,
-            Some(guard),
-            Some(gate),
-            Some(&settings_dir),
-        )
-        .ok()
     }
 
     pub fn with_grace(mut self, grace: Duration) -> Self {
@@ -222,24 +123,6 @@ impl ClaudeRuntime {
 }
 
 impl AgentRuntime for ClaudeRuntime {
-    /// Starts the editor through its gate, in a group of its own. Its asks
-    /// are answered here ([`unattended`]) and never reach the driver. The
-    /// writers are gone only once the leader's exit is known and its group
-    /// has ended.
-    ///
-    /// On Linux that also ends every Bash process, though none is in the
-    /// group (measured on 2.1.351): Claude Code starts each Bash call in a
-    /// session of its own, `sh` then `bwrap --die-with-parent
-    /// --unshare-pid`, and that chain dies with claude, the kernel ending
-    /// the sandbox's PID namespace with its init, `setsid` children
-    /// included. On macOS (seatbelt, no PID namespace) only the group and
-    /// its session are seen, and a child that called `setsid` can outlive
-    /// the run: sandboxed, with no network and writes only in the tree,
-    /// whose commit holds only the reviewed bytes.
-    fn admitted_coder(&self, spec: AdmittedCoder) -> Option<SessionHandle> {
-        self.coder(spec)
-    }
-
     /// Claude Code's config folder is this runtime's: `CLAUDE_CONFIG_DIR`,
     /// else `HOME/.claude`, from the environment it was given.
     fn forget(
@@ -253,35 +136,6 @@ impl AgentRuntime for ClaudeRuntime {
                 .map(|(k, v)| (k.as_os_str(), v.as_os_str())),
         );
         leftovers::remove(config.as_deref(), run, step)
-    }
-
-    fn admitted_reviewer(
-        &self,
-        spec: crate::runtime::AdmittedReviewer,
-    ) -> BoxFuture<'_, Result<SessionHandle, RuntimeError>> {
-        Box::pin(async move {
-            if !self.program.is_absolute() {
-                return Err(RuntimeError::Spawn(std::io::ErrorKind::InvalidInput.into()));
-            }
-            let cwd: PathBuf = spec.guard.lease.cwd().into();
-            let settings_dir = admitted_settings_dir(&spec.tmp, &cwd)
-                .ok_or_else(|| RuntimeError::Spawn(std::io::ErrorKind::InvalidInput.into()))?;
-            let launch = LaunchSpec {
-                program: self.program.clone(),
-                args: argv::reviewer_args(&spec)?,
-                env: self.admitted_env(&spec.tmp)?,
-                cwd,
-            };
-            spawn_guarded(
-                &launch,
-                self.grace,
-                None,
-                None,
-                Some(Guard::Review(spec.guard)),
-                None,
-                Some(&settings_dir),
-            )
-        })
     }
 
     fn admitted_assistant(
@@ -324,21 +178,6 @@ impl AgentRuntime for ClaudeRuntime {
     }
 }
 
-/// Private sibling folder `<data>/claude-settings` for an admitted run's read-only
-/// `--settings` file: outside both `CLAUDE_CODE_TMPDIR` (`<data>/claude-tmp/<run>`) and `cwd`.
-fn admitted_settings_dir(tmp: &Path, cwd: &Path) -> Option<PathBuf> {
-    let tmp_parent = tmp.parent().filter(|p| p.is_absolute())?;
-    let dir = tmp_parent.with_file_name("claude-settings");
-    if !dir.is_absolute()
-        || dir == tmp_parent
-        || dir.starts_with(cwd)
-        || dir.starts_with(tmp_parent)
-    {
-        return None;
-    }
-    Some(dir)
-}
-
 /// Starts `launch` and the task that drives it. The process leads a group of its own,
 /// listed in `started`, when given, until the task has seen it end.
 pub(crate) fn spawn(
@@ -347,31 +186,6 @@ pub(crate) fn spawn(
     tap: Option<WireTap>,
     started: Option<&group::Started>,
 ) -> Result<SessionHandle, RuntimeError> {
-    spawn_guarded(launch, grace, tap, started, None, None, None)
-}
-
-/// What an admitted session keeps until its group has ended.
-enum Guard {
-    Review(crate::runtime::ReviewGuard),
-    Coder {
-        gone: oneshot::Sender<()>,
-        facts: RunFacts,
-        /// The value of [`strays::VAR`] in its environment.
-        nonce: String,
-        /// Set once the leader is started.
-        mark: Option<Mark>,
-    },
-}
-
-fn spawn_guarded(
-    launch: &LaunchSpec,
-    grace: Duration,
-    tap: Option<WireTap>,
-    started: Option<&group::Started>,
-    guard: Option<Guard>,
-    gate: Option<Gate>,
-    settings_base: Option<&Path>,
-) -> Result<SessionHandle, RuntimeError> {
     // Keep the file until the group exits, independent of the MCP handshake.
     let mut args = launch.args.clone();
     let json = args
@@ -379,18 +193,13 @@ fn spawn_guarded(
         .position(|pair| pair[0] == "--settings")
         .map(|i| i + 1)
         .ok_or_else(|| RuntimeError::Other("session settings missing".into()))?;
-    let settings =
-        McpConfigFile::settings_in(settings_base, &args[json]).map_err(RuntimeError::Spawn)?;
+    let settings = McpConfigFile::settings_in(None, &args[json]).map_err(RuntimeError::Spawn)?;
     args[json] = settings
         .path()
         .to_str()
         .ok_or_else(|| RuntimeError::Other("settings path is not UTF-8".into()))?
         .to_owned();
-    let mut command = match gate {
-        Some(gate) => gate.command(&launch.program),
-        None => Process::new(&launch.program),
-    };
-    let mut child = command
+    let mut child = Process::new(&launch.program)
         .args(args)
         .env_clear()
         .envs(launch.env.iter().map(|(k, v)| (k, v)))
@@ -411,27 +220,12 @@ fn spawn_guarded(
         group::kill(pid);
         return Err(RuntimeError::Other("no pipes to the agent".into()));
     };
-    let mut guard = guard;
-    if let Some(Guard::Coder { nonce, mark, .. }) = &mut guard {
-        match Mark::new(nonce, pid) {
-            Ok(m) => *mark = Some(m),
-            Err(_) => {
-                group::kill(pid);
-                return Err(RuntimeError::Other("the run's start can't be read".into()));
-            }
-        }
-    }
 
     let (in_tx, in_rx) = mpsc::channel(16);
     let (err_tx, err_rx) = mpsc::channel(DIAGNOSTICS);
     let (write_tx, write_rx) = mpsc::unbounded_channel();
     let tasks = vec![
-        tokio::spawn(read_stdout(
-            BufReader::new(stdout),
-            in_tx,
-            tap.clone(),
-            matches!(guard, Some(Guard::Review(_))),
-        )),
+        tokio::spawn(read_stdout(BufReader::new(stdout), in_tx, tap.clone())),
         tokio::spawn(read_stderr(BufReader::new(stderr), err_tx, tap.clone())),
         tokio::spawn(write_stdin(stdin, write_rx, tap)),
     ];
@@ -460,7 +254,6 @@ fn spawn_guarded(
         stderr: err_rx,
     };
     let st = State {
-        guard,
         settings,
         pgid: pid,
         grace,
@@ -476,9 +269,6 @@ fn spawn_guarded(
         exited_at: None,
         kill_at: None,
         killed: false,
-        watch_until: None,
-        strays_until: None,
-        strays: Strays::Unchecked,
         group_gone: false,
         exited_sent: false,
         stop_waiters: Vec::new(),
@@ -486,30 +276,6 @@ fn spawn_guarded(
     };
     tokio::spawn(drive(io, st, tasks));
     Ok(SessionHandle::new(cmd_tx, ev_rx, Some(pid), Some(on_drop)))
-}
-
-/// The look for processes that carry a Coder's mark ([`strays`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Strays {
-    /// Not looked for since the group was seen gone, or not yet cleared.
-    Unchecked,
-    /// A pass after the group's end found none.
-    Cleared,
-    /// One was still there at the bound.
-    Outlived,
-}
-
-/// The one rule for reporting every writer gone: the leader's exit is known,
-/// its group has ended, and for a marked run a pass after that end found no
-/// process carrying the mark.
-fn proven(
-    exit: Option<(Option<i32>, Option<i32>)>,
-    group_gone: bool,
-    strays: Option<Strays>,
-) -> bool {
-    group_gone
-        && exit.is_some_and(|(c, s)| c.is_some() || s.is_some())
-        && strays.is_none_or(|s| s == Strays::Cleared)
 }
 
 fn lock(slot: &Mutex<Option<u32>>) -> std::sync::MutexGuard<'_, Option<u32>> {
@@ -530,7 +296,6 @@ struct Io {
 }
 
 struct State {
-    guard: Option<Guard>,
     settings: McpConfigFile,
     pgid: u32,
     grace: Duration,
@@ -550,13 +315,6 @@ struct State {
     exited_at: Option<Instant>,
     kill_at: Option<Instant>,
     killed: bool,
-    /// A guarded session's bound on looking for its group's end after KILL.
-    watch_until: Option<Instant>,
-    /// A Coder's bound on waiting, after its group, for the last process
-    /// carrying its mark ([`strays`]).
-    strays_until: Option<Instant>,
-    /// Where the look for processes carrying a Coder's mark stands.
-    strays: Strays,
     group_gone: bool,
     exited_sent: bool,
     stop_waiters: Vec<Reply>,
@@ -569,9 +327,8 @@ async fn drive(mut io: Io, mut st: State, tasks: Vec<JoinHandle<()>>) {
         if st.exit.is_some()
             && !st.stdout_open
             && !st.stderr_open
-            && (st.group_gone || (st.killed && !st.watching()))
+            && (st.group_gone || st.killed)
             && !st.exited_sent
-            && st.strays_settled()
         {
             st.finish();
         }
@@ -595,18 +352,11 @@ async fn drive(mut io: Io, mut st: State, tasks: Vec<JoinHandle<()>>) {
             _ = sleep_until(kill_at), if st.kill_at.is_some() && !st.group_gone && !st.killed => {
                 group::kill(st.pgid);
                 st.killed = true;
-                st.watch_until = st.guard.is_some().then(|| Instant::now() + KILLED);
             }
-            _ = sleep(POLL), if st.exit.is_some() && !st.group_gone && st.watching() => {
+            _ = sleep(POLL), if st.exit.is_some() && !st.group_gone && !st.killed => {
                 st.check_group();
             }
-            // Wakes the loop, whose first check looks again.
-            _ = sleep(POLL), if st.waiting_for_strays() => {}
             _ = sleep_until(pipes_until), if st.exit.is_some() && (st.stdout_open || st.stderr_open) => {
-                if matches!(st.guard, Some(Guard::Review(_))) && st.stdout_open {
-                    // An incomplete stream cannot establish a unique result.
-                    st.push(AgentEvent::Diagnostic { line: String::new() });
-                }
                 st.stdout_open = false;
                 st.stderr_open = false;
             }
@@ -627,7 +377,7 @@ async fn drive(mut io: Io, mut st: State, tasks: Vec<JoinHandle<()>>) {
             },
             l = io.stderr.recv(), if st.stderr_open => match l {
                 Some(line) => {
-                    if st.guard.is_none() && st.queue.len() < QUEUE + DIAGNOSTICS {
+                    if st.queue.len() < QUEUE + DIAGNOSTICS {
                         st.push(AgentEvent::Diagnostic { line });
                     }
                 }
@@ -641,50 +391,6 @@ async fn drive(mut io: Io, mut st: State, tasks: Vec<JoinHandle<()>>) {
 }
 
 impl State {
-    /// Whether the group's end is still looked for: until KILL, and for a
-    /// guarded session up to [`KILLED`] after it.
-    fn watching(&self) -> bool {
-        !self.killed || self.watch_until.is_some_and(|t| Instant::now() < t)
-    }
-
-    /// Whether the end may be reported now. Only a Coder whose group is gone
-    /// waits, up to [`KILLED`], until no process carries its mark.
-    fn strays_settled(&mut self) -> bool {
-        if !self.group_gone || self.strays != Strays::Unchecked || !self.has_mark() {
-            return true;
-        }
-        self.look_for_strays();
-        if self.strays == Strays::Cleared {
-            return true;
-        }
-        let now = Instant::now();
-        if now >= *self.strays_until.get_or_insert(now + KILLED) {
-            self.strays = Strays::Outlived;
-            return true;
-        }
-        false
-    }
-
-    fn has_mark(&self) -> bool {
-        matches!(&self.guard, Some(Guard::Coder { mark: Some(_), .. }))
-    }
-
-    /// One pass over the processes, made only once the group is seen gone.
-    fn look_for_strays(&mut self) {
-        if let Some(Guard::Coder {
-            mark: Some(mark), ..
-        }) = &self.guard
-            && self.group_gone
-            && !mark.carried()
-        {
-            self.strays = Strays::Cleared;
-        }
-    }
-
-    fn waiting_for_strays(&self) -> bool {
-        self.strays_until.is_some() && self.strays == Strays::Unchecked && !self.exited_sent
-    }
-
     fn push(&mut self, e: AgentEvent) {
         if self.consumer {
             self.queue.push_back(e);
@@ -787,13 +493,6 @@ impl State {
                     self.push(e);
                 }
                 Inbound::Permission(p) => {
-                    if let Some(Guard::Coder { facts, .. }) = &self.guard {
-                        // Nobody to ask: answered here, never forwarded. A
-                        // refused call is in the result's permission_denials.
-                        let answer = unattended(facts, &p);
-                        let _ = self.write(wire::answer_line(&p.request_id, &p.input, &answer));
-                        continue;
-                    }
                     self.pending.insert(p.request_id.clone(), p.input.clone());
                     self.push(AgentEvent::PermissionRequest(p));
                 }
@@ -813,26 +512,6 @@ impl State {
     }
 
     fn finish(&mut self) {
-        if self.guard.is_some() && !self.group_gone {
-            // KILL may have been sent without confirming the group's exit.
-            // In that case the caller must retain the checkout for reconciliation.
-            self.check_group();
-            // Seen gone only now: the mark is looked for once, here, never assumed.
-            self.look_for_strays();
-        }
-        let marked = self.has_mark();
-        if let Some(guard) = self.guard.take() {
-            let gone = match guard {
-                Guard::Review(guard) => {
-                    drop(guard.lease);
-                    guard.gone
-                }
-                Guard::Coder { gone, .. } => gone,
-            };
-            if proven(self.exit, self.group_gone, marked.then_some(self.strays)) {
-                let _ = gone.send(());
-            }
-        }
         self.settings.remove();
         *lock(&self.slot) = None;
         self.cancel_pending();
@@ -861,40 +540,11 @@ async fn write_stdin(
     // The sender is gone: closing stdin tells `claude` no more is coming.
 }
 
-// Bound the entire review stream as well as individual lines. An unread
-// line could hide a second result. Fail closed even on invalid UTF-8.
-async fn read_review<R: AsyncBufRead + Unpin>(mut r: R, out: mpsc::Sender<Vec<Inbound>>) {
-    let mut remaining = MAX_LINE;
-    loop {
-        let line = match read_line_capped(&mut r, remaining.min(4 << 20)).await {
-            Ok(Some(Ok(line))) if line.ends_with(b"\n") => line,
-            Ok(None) => return,
-            _ => break,
-        };
-        remaining -= line.len();
-        let Some(items) = wire::review_line(&line) else {
-            break;
-        };
-        if !items.is_empty() && out.send(items).await.is_err() {
-            return;
-        }
-    }
-    let _ = out
-        .send(vec![Inbound::Event(AgentEvent::Diagnostic {
-            line: String::new(),
-        })])
-        .await;
-}
-
 async fn read_stdout<R: AsyncBufRead + Unpin>(
     mut r: R,
     out: mpsc::Sender<Vec<Inbound>>,
     tap: Option<WireTap>,
-    review: bool,
 ) {
-    if review {
-        return read_review(r, out).await;
-    }
     loop {
         let items = match read_line_capped(&mut r, MAX_LINE).await {
             Ok(Some(Ok(line))) => {
@@ -1021,22 +671,6 @@ async fn read_line_capped<R: AsyncBufRead + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn writers_are_gone_only_with_a_known_exit_an_ended_group_and_no_marked_stray() {
-        let code = Some((Some(0), None));
-        let signal = Some((None, Some(9)));
-        assert!(proven(code, true, None));
-        assert!(proven(signal, true, None));
-        assert!(proven(code, true, Some(Strays::Cleared)));
-        // A group first seen gone with no pass after it proves nothing.
-        assert!(!proven(code, true, Some(Strays::Unchecked)));
-        assert!(!proven(code, true, Some(Strays::Outlived)));
-        assert!(!proven(code, false, None));
-        assert!(!proven(code, false, Some(Strays::Cleared)));
-        assert!(!proven(None, true, None));
-        assert!(!proven(Some((None, None)), true, Some(Strays::Cleared)));
-    }
 
     /// The group ends while a process outside it (setsid) still holds the pipes, so the
     /// session itself finishes only later: its number is forgotten at once all the same.

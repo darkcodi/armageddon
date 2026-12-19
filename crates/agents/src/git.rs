@@ -2,9 +2,6 @@
 //! The caller keeps the canonical pair it created, with the repository and its
 //! configuration outside the sandbox. Never discover either path from the coder.
 
-pub mod coder;
-pub mod mirror;
-pub mod review;
 pub mod version;
 
 use std::fs::OpenOptions;

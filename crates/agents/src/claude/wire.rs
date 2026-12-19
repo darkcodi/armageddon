@@ -63,55 +63,6 @@ pub fn parse_line(line: &str) -> Vec<Inbound> {
     parse_value(v)
 }
 
-/// Reviewers have no control endpoint. Require explicit launch and result
-/// fields before the tolerant session decoder supplies any defaults.
-pub(super) fn review_line(line: &[u8]) -> Option<Vec<Inbound>> {
-    // A second result or session_id field must not replace the first.
-    use serde::de::{Deserializer, Error, MapAccess, Visitor};
-    struct Envelope;
-    impl<'de> Visitor<'de> for Envelope {
-        type Value = Value;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("one review event")
-        }
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-            let mut fields = serde_json::Map::new();
-            while let Some((key, value)) = map.next_entry()? {
-                if fields.insert(key, value).is_some() {
-                    return Err(A::Error::custom("duplicate review field"));
-                }
-            }
-            Ok(Value::Object(fields))
-        }
-    }
-    let mut de = serde_json::Deserializer::from_slice(line);
-    let v = de.deserialize_map(Envelope).ok()?;
-    de.end().ok()?;
-    match v.get("type")?.as_str()? {
-        "system" if v["subtype"] == "init" => {
-            if !v["tools"].as_array()?.iter().all(Value::is_string) || !v["mcp_servers"].is_array()
-            {
-                return None;
-            }
-        }
-        "result" => {
-            v["is_error"].as_bool()?;
-            // Check before the shared decoder discards non-string reasons.
-            if v["subtype"] == "success" && !v["startup_failure_reason"].is_null() {
-                return None;
-            }
-            for name in ["errors", "permission_denials"] {
-                if v.get(name).is_some_and(|list| !list.is_array()) {
-                    return None;
-                }
-            }
-        }
-        "control_request" | "control_cancel_request" => return None,
-        _ => {}
-    }
-    Some(parse_value(v))
-}
-
 fn parse_value(v: Value) -> Vec<Inbound> {
     match v.get("type").and_then(Value::as_str).unwrap_or("") {
         "system" if v.get("subtype").and_then(Value::as_str) == Some("init") => {

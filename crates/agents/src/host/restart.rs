@@ -57,8 +57,6 @@ pub(super) async fn run(shared: &Arc<Shared>) -> Result<(), HostError> {
     let p = &shared.parts;
     let now: armageddon_proto::time::Timestamp = p.wall.now().into();
     let panel = super::assistant::recover(shared).await?;
-    let reviews = super::review::interrupt(shared).await?;
-    super::incident::interrupt(shared).await?;
     let interrupted = p.store.interrupt_runs().await?;
     for row in interrupted.asks.removed {
         let session: HostSessionId = row.session.clone();
@@ -192,6 +190,5 @@ pub(super) async fn run(shared: &Arc<Shared>) -> Result<(), HostError> {
     if let Some(p) = panel {
         super::assistant::resume(shared, p)?;
     }
-    super::review::resume(shared, reviews)?;
     Ok(())
 }

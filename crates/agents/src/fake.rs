@@ -549,14 +549,6 @@ impl Inference for FakeInference {
         Box::pin(async move { r })
     }
 
-    fn admitted_commitments(
-        &self,
-        admitted: crate::playbook::commitments::AdmittedCommitments,
-    ) -> BoxFuture<'_, Answer> {
-        let (req, schema) = admitted.into_parts();
-        self.generate_json(req, schema)
-    }
-
     fn admitted_redraft(
         &self,
         admitted: crate::playbook::reply::AdmittedRedraft,
@@ -1083,11 +1075,4 @@ pub mod injection {
             event,
         })
     }
-}
-
-/// Echo the generated tag in a scripted review without exposing the prompt.
-pub fn review_nonce(spec: &crate::runtime::AdmittedReviewer) -> Option<&str> {
-    spec.system
-        .split_ascii_whitespace()
-        .find(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
 }

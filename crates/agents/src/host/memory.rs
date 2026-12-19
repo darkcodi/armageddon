@@ -123,23 +123,9 @@ pub struct Card {
 
 /// A [`HostStore`] in memory.
 #[derive(Clone, Default)]
-pub struct MemoryStore(
-    Arc<Mutex<Inner>>,
-    Option<Arc<dyn super::review::ReviewStore>>,
-    Option<Arc<dyn super::incident::IncidentStore>>,
-);
+pub struct MemoryStore(Arc<Mutex<Inner>>);
 
 impl MemoryStore {
-    pub fn with_incidents(mut self, store: Arc<dyn super::incident::IncidentStore>) -> Self {
-        self.2 = Some(store);
-        self
-    }
-
-    pub fn with_reviews(mut self, store: Arc<dyn super::review::ReviewStore>) -> Self {
-        self.1 = Some(store);
-        self
-    }
-
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -149,22 +135,13 @@ impl MemoryStore {
         self.lock().sessions.insert(record.id.clone(), record);
     }
 
-    /// Model the separate durable binding. Replacing host JSON with seed()
-    /// cannot acquire or remove ownership.
-    pub fn seed_incident(&self, claim: &super::incident::Claim) {
-        let mut g = self.lock();
-        let r = claim.record();
-        g.incidents.insert(r.id.clone());
-        g.sessions.insert(r.id.clone(), r);
-    }
-
     /// A store of its own holding what this one holds now: what a daemon that died here
     /// would find when it starts again.
     pub fn copy(&self) -> MemoryStore {
         let mut inner = self.lock().clone();
         // A daemon of its own: it records again.
         inner.refuse_records = 0;
-        MemoryStore(Arc::new(Mutex::new(inner)), None, None)
+        MemoryStore(Arc::new(Mutex::new(inner)))
     }
 
     pub fn record(&self, id: &HostSessionId) -> Option<SessionRecord> {
@@ -406,14 +383,6 @@ impl Inner {
 }
 
 impl HostStore for MemoryStore {
-    fn incidents(&self) -> Option<&dyn super::incident::IncidentStore> {
-        self.2.as_deref()
-    }
-
-    fn reviews(&self) -> Option<&dyn super::review::ReviewStore> {
-        self.1.as_deref()
-    }
-
     fn submit_assistant(
         &self,
         request: Ask,

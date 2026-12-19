@@ -42,7 +42,8 @@ use rustix::{
     io::Errno,
 };
 
-use crate::fdtree::{self, Id, Progress, Step, id, kind, open_dir};
+use crate::fdtree::{self, Id, id, kind, open_dir};
+pub use crate::fdtree::{Progress, Step};
 use crate::model::SessionId;
 
 /// The longest slug Claude Code uses whole as a folder name (measured, 2.1.348).

@@ -31,9 +31,6 @@ mod state;
 pub mod wall;
 pub mod wrap;
 
-#[cfg(test)]
-mod left_tests;
-
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -197,9 +194,6 @@ struct Shared {
     state: Mutex<State>,
     ledger: Arc<dyn Ledger>,
     wall: Arc<dyn Wall>,
-    /// Zero-cost investigator runs a stopped daemon left open, by run id: each is taken back
-    /// by its incident ([`Governor::reclaim`]) or charged by [`Governor::charge_left_open`].
-    left_open: Mutex<BTreeMap<RunId, Reservation>>,
 }
 
 impl Shared {
@@ -243,9 +237,7 @@ impl std::fmt::Debug for Governor {
 impl Governor {
     /// A governor over what `ledger` already holds for today. A run it holds open, left by a
     /// daemon that stopped, is charged its most at the time it was reserved (0 with no
-    /// budget), marked estimated. A zero-cost investigator run is kept open instead, for its
-    /// incident to take back ([`reclaim`](Self::reclaim)) or for
-    /// [`charge_left_open`](Self::charge_left_open) to charge the same way.
+    /// budget), marked estimated.
     pub async fn open(
         limits: Limits,
         ledger: Arc<dyn Ledger>,
@@ -255,19 +247,10 @@ impl Governor {
         let today = day_of(now, &tz);
         let start = start_of(today, &tz).unwrap_or(now);
         let mut state = State::new(limits, today);
-        let mut left_open = BTreeMap::new();
         for e in ledger.since(start).await? {
             let r = &e.reservation;
             let charge = match e.charge {
                 Some(c) => c,
-                // An incident may resume its run after the restart: it costs nothing.
-                None if r.role == Role::Investigator
-                    && r.most == Some(0)
-                    && r.session.is_some() =>
-                {
-                    left_open.insert(r.id.clone(), r.clone());
-                    continue;
-                }
                 None => {
                     let c = Charge {
                         usd: r.most.unwrap_or(0),
@@ -293,7 +276,6 @@ impl Governor {
                 state: Mutex::new(state),
                 ledger,
                 wall,
-                left_open: Mutex::new(left_open),
             }),
         })
     }
@@ -352,39 +334,6 @@ impl Governor {
             state: PermitState::Open,
         })
     }
-
-    /// Takes back a run a stopped daemon left open for `session`: only a zero-cost
-    /// investigator's, and only once. Nothing is written until it is admitted or settled.
-    pub(crate) fn reclaim(&self, run: &RunId, session: &str) -> Option<LeftOpen> {
-        let mut left = lock_left(&self.shared);
-        if left.get(run)?.session.as_deref() != Some(session) {
-            return None;
-        }
-        let reservation = left.remove(run)?;
-        Some(LeftOpen {
-            shared: Arc::clone(&self.shared),
-            reservation: Some(reservation),
-        })
-    }
-
-    /// Charges every run still left open the way [`open`](Self::open) charges any other:
-    /// its most (0), failed, estimated. Called once the incidents have taken theirs back.
-    pub(crate) async fn charge_left_open(&self) -> Result<(), LedgerError> {
-        let rest = std::mem::take(&mut *lock_left(&self.shared));
-        for (_, r) in rest {
-            LeftOpen {
-                shared: Arc::clone(&self.shared),
-                reservation: Some(r),
-            }
-            .abandon()
-            .await?;
-        }
-        Ok(())
-    }
-}
-
-fn lock_left(sh: &Shared) -> MutexGuard<'_, BTreeMap<RunId, Reservation>> {
-    sh.left_open.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Waits for a slot for `role` with at most `most`. The guard holds the admission: its
@@ -440,120 +389,6 @@ async fn queue(
             guard.stage = Stage::Done;
             Err(Refused::Off)
         }
-    }
-}
-
-/// A run a stopped daemon left open, taken back by its own incident. Admitted, it runs on
-/// as the same run; settled, it is charged nothing; kept, it stays open for the next start.
-/// Dropped, it is charged as [`Governor::open`] charges a run left open.
-pub struct LeftOpen {
-    shared: Arc<Shared>,
-    reservation: Option<Reservation>,
-}
-
-impl LeftOpen {
-    /// Waits for a slot like any run, then runs on under the same id. Refused, the run is
-    /// charged nothing. A wait given up leaves the run with this, to settle or
-    /// [`keep`](Self::keep).
-    pub(crate) async fn admit(&mut self) -> Result<Permit, Refused> {
-        let Some(r) = self.reservation.clone() else {
-            return Err(Refused::Off);
-        };
-        let sh = Arc::clone(&self.shared);
-        let mut guard = match queue(&sh, r.role, r.most, r.session.clone()).await {
-            Ok(guard) => guard,
-            Err(refused) => {
-                let _ = self.charge_nothing(true).await;
-                return Err(refused);
-            }
-        };
-        {
-            let mut s = sh.lock();
-            s.admitted.remove(&guard.key);
-            guard.stage = Stage::Done;
-        }
-        self.reservation = None;
-        Ok(Permit {
-            shared: sh,
-            id: r.id,
-            role: r.role,
-            most: r.most,
-            state: PermitState::Open,
-        })
-    }
-
-    /// Ends the run without running it: charged nothing, as a run that ended now.
-    pub(crate) async fn settle(mut self, failed: bool) -> Result<(), LedgerError> {
-        self.charge_nothing(failed).await
-    }
-
-    /// Leaves the run open in the ledger, writing nothing, as a daemon that stops leaves it:
-    /// the next [`Governor::open`] keeps it for its incident again.
-    pub(crate) fn keep(mut self) {
-        self.reservation = None;
-    }
-
-    async fn charge_nothing(&mut self, failed: bool) -> Result<(), LedgerError> {
-        let Some(r) = self.reservation.take() else {
-            return Ok(());
-        };
-        let charge = Charge {
-            usd: 0,
-            at: self.shared.wall.now(),
-            failed,
-            session_total: Some(0),
-            estimated: false,
-        };
-        self.shared.charged(r, charge).await
-    }
-
-    async fn abandon(mut self) -> Result<(), LedgerError> {
-        let Some(r) = self.reservation.take() else {
-            return Ok(());
-        };
-        let charge = left_charge(&r);
-        self.shared.charged(r, charge).await
-    }
-}
-
-/// What [`Governor::open`] charges a run a stopped daemon left open.
-fn left_charge(r: &Reservation) -> Charge {
-    Charge {
-        usd: r.most.unwrap_or(0),
-        at: r.at,
-        failed: true,
-        session_total: None,
-        estimated: true,
-    }
-}
-
-impl Drop for LeftOpen {
-    fn drop(&mut self) {
-        let Some(r) = self.reservation.take() else {
-            return;
-        };
-        let charge = left_charge(&r);
-        let sh = Arc::clone(&self.shared);
-        // With no runtime it stays open in the ledger: the next `open()` charges it.
-        if let Ok(h) = tokio::runtime::Handle::try_current() {
-            h.spawn(async move {
-                let _ = sh.charged(r, charge).await;
-            });
-        }
-    }
-}
-
-impl Shared {
-    /// Charges a run that never held a slot here, counting it for the day it is charged in.
-    async fn charged(&self, r: Reservation, charge: Charge) -> Result<(), LedgerError> {
-        let written = self.ledger.charge(r.id.clone(), charge).await;
-        let (now, tz) = (self.wall.now(), self.wall.tz());
-        let mut s = self.lock();
-        s.roll(now, &tz);
-        if day_of(charge.at, &tz) >= day_of(now, &tz) {
-            s.spend(r.role, charge.usd, charge.failed);
-        }
-        written
     }
 }
 
@@ -765,16 +600,6 @@ impl Permit {
             session_total: None,
             estimated: false,
         });
-    }
-
-    /// Frees the run's slot and writes nothing: the ledger keeps the run open, as a daemon
-    /// that stops leaves it. Only for an incident's zero-cost run, which the next
-    /// [`Governor::open`] keeps for its incident to take back rather than charges.
-    pub(crate) fn leave_open(mut self) {
-        self.state = PermitState::Released;
-        let mut s = self.shared.today();
-        s.unadmit(self.role, self.most);
-        s.dispatch();
     }
 
     /// What a run with no reported cost is charged: its most, or 0 with no budget.

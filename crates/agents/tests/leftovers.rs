@@ -15,8 +15,7 @@ use std::{
 
 use armageddon_agents::{
     SessionId,
-    claude::leftovers::{Error, Run, SLUG_MAX, config_dir, make_tmp, remove, slug},
-    git::coder::{Progress, Step},
+    claude::leftovers::{Error, Progress, Run, SLUG_MAX, Step, config_dir, make_tmp, remove, slug},
 };
 use planted::{Planted, plant};
 

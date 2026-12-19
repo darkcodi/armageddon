@@ -9,9 +9,6 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::model::{AgentEvent, PermissionAnswer, RequestId, RuntimeCaps, Usage};
-use crate::playbook::commitments::{
-    AdmittedCommitments, CommitmentRequest, Completed, ExtractError,
-};
 use crate::playbook::reply::{AdmittedRedraft, RedraftError, RedraftRequest};
 use crate::spec::{InferenceRequest, SessionSpec, SpecError};
 
@@ -41,91 +38,8 @@ impl AdmittedAssistant {
     }
 }
 
-/// A single admitted review. The process driver owns the checkout even
-/// if the consumer disappears. No caller-supplied command or tool list.
-pub struct AdmittedReviewer {
-    pub(crate) ticket: crate::governor::Ticket,
-    pub(crate) model: armageddon_proto::local_api::ids::ModelName,
-    pub(crate) system: String,
-    pub(crate) guard: ReviewGuard,
-    /// The run's own `CLAUDE_CODE_TMPDIR`, made by the launcher.
-    pub(crate) tmp: std::path::PathBuf,
-}
-
-impl AdmittedReviewer {
-    pub fn ticket(&self) -> &crate::governor::Ticket {
-        &self.ticket
-    }
-    pub fn cwd(&self) -> &std::path::Path {
-        self.guard.lease.cwd()
-    }
-    pub fn tmp(&self) -> &std::path::Path {
-        &self.tmp
-    }
-}
-
-pub(crate) struct ReviewGuard {
-    pub lease: crate::git::review::Lease,
-    pub gone: oneshot::Sender<()>,
-}
-
-/// A one-turn Coder. No tool dispatcher, endpoint or launch command.
-/// Only the supervised backend can attest that every writer has exited.
-pub struct AdmittedCoder {
-    pub(crate) ticket: crate::governor::Ticket,
-    pub(crate) model: armageddon_proto::local_api::ids::ModelName,
-    pub(crate) cwd: std::path::PathBuf,
-    pub(crate) system: String,
-    pub(crate) gone: oneshot::Sender<()>,
-    pub(crate) gate: Option<crate::playbook::coder::gate::Gate>,
-    /// The run's own `CLAUDE_CODE_TMPDIR`, made by the launcher.
-    pub(crate) tmp: std::path::PathBuf,
-}
-
-impl AdmittedCoder {
-    /// The launcher must start the editor through this gate
-    /// (Gate::command), in a process group of its own, and report its pid.
-    /// The editor execs only once the host has recorded who it is.
-    pub fn take_gate(&mut self) -> Option<crate::playbook::coder::gate::Gate> {
-        self.gate.take()
-    }
-    pub fn ticket(&self) -> &crate::governor::Ticket {
-        &self.ticket
-    }
-    pub fn model(&self) -> &str {
-        self.model.as_str()
-    }
-    pub fn cwd(&self) -> &std::path::Path {
-        &self.cwd
-    }
-    pub fn tmp(&self) -> &std::path::Path {
-        &self.tmp
-    }
-    pub fn system(&self) -> &str {
-        &self.system
-    }
-    /// Independent of the event stream, including its leader's Exited event.
-    pub fn writers_gone(self) {
-        let _ = self.gone.send(());
-    }
-}
-
 /// Sessions with tools: Claude Code now, others later. Object-safe, for `dyn`.
 pub trait AgentRuntime: Send + Sync {
-    /// Nonblocking handoff. None means nothing started. Claude Code's runtime
-    /// and private scripts implement this. There is no fallback to the
-    /// ordinary session launcher.
-    fn admitted_coder(&self, _spec: AdmittedCoder) -> Option<SessionHandle> {
-        None
-    }
-
-    fn admitted_reviewer(
-        &self,
-        _spec: AdmittedReviewer,
-    ) -> BoxFuture<'_, Result<SessionHandle, RuntimeError>> {
-        Box::pin(async { Err(RuntimeError::Gone) })
-    }
-
     fn admitted_assistant(
         &self,
         _spec: AdmittedAssistant,
@@ -161,25 +75,6 @@ pub trait AgentRuntime: Send + Sync {
 /// One structured call: Claude now, others later. Object-safe; [`generate`] is the typed
 /// way in.
 pub trait Inference: Send + Sync {
-    /// Only the governor can forward a selection after its durable claim.
-    fn commitments(
-        &self,
-        _request: CommitmentRequest,
-    ) -> BoxFuture<'_, Result<Completed, ExtractError>> {
-        Box::pin(async { Err(ExtractError::Refused) })
-    }
-
-    fn admitted_commitments(
-        &self,
-        _request: AdmittedCommitments,
-    ) -> BoxFuture<'_, Result<Generated<Value>, InferenceError>> {
-        Box::pin(async {
-            Err(InferenceError::Spawn(
-                "commitment backend unavailable".into(),
-            ))
-        })
-    }
-
     /// Only a governed inference accepts a playbook's redraft request.
     fn redraft_json(
         &self,

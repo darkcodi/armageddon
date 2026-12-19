@@ -17,8 +17,6 @@ pub use assistant::{
 };
 
 pub use asks::Backoff;
-pub mod coder;
-pub mod incident;
 pub mod intake;
 pub mod launch;
 mod live;
@@ -26,7 +24,6 @@ mod live;
 pub mod memory;
 mod pins;
 mod restart;
-pub mod review;
 mod sealed;
 mod session;
 pub mod store;
@@ -153,8 +150,6 @@ pub type SettingsSource = Arc<dyn Fn(Role) -> Option<RoleSettings> + Send + Sync
 pub(crate) struct Shared {
     settings: SettingsSource,
     panel: assistant::Panel,
-    reviews: review::Workers,
-    incidents: incident::Workers,
     live_pids: Arc<Mutex<std::collections::HashSet<u32>>>,
     parts: Parts,
     tasks: Mutex<HashMap<HostSessionId, mpsc::Sender<Cmd>>>,
@@ -250,8 +245,6 @@ impl Host {
         let host = Host(Arc::new(Shared {
             settings,
             panel: Default::default(),
-            reviews: Default::default(),
-            incidents: Default::default(),
             live_pids: Default::default(),
             parts,
             tasks: Mutex::default(),

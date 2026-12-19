@@ -35,6 +35,10 @@ use super::dev::{DevPropose, Proposed};
 use super::events::{FoundEvent, GetEvent, SearchEvents, SearchResult};
 use super::hello::{ClientHello, HelloResult};
 use super::pins::{ListPins, Pin, PinList, PressPin, UnpinPin};
+use super::playbooks::{
+    CreatePlaybook, DeletePlaybook, GetPlaybook, ListPlaybooks, Playbook, PlaybookList,
+    UpdatePlaybook,
+};
 use super::proposals::{
     AcceptSuggestion, AnswerUnknown, Approve, ApproveGroup, ApproveWorkstream, CancelCountdown,
     DeferProposal, DeferSuggestions, DismissProposal, EditAndApprove, GetProposal,
@@ -52,7 +56,8 @@ use super::search::{SearchHits, SearchQuery};
 use super::status::{GetStatus, Status};
 use super::topics::{Subscribe, Subscribed, Unsubscribe};
 use super::triage::{
-    DismissTriageEvent, EventTriageDetail, GetEventTriage, ListTriageEvents, TriageEventList,
+    DismissTriageEvent, EventTriageDetail, GetEventTriage, ListTriageEvents, ReplayTriage,
+    ReplayTriageResult, TriageEventList,
 };
 use super::wire::{ApiError, Request, params_as};
 use super::workstreams::{
@@ -227,6 +232,7 @@ methods! {
     EventsTriage = "events.triage", Read, GetEventTriage => EventTriageDetail;
     TriageList = "triage.list", Read, ListTriageEvents => TriageEventList;
     TriageDismissEvent = "triage.dismiss_event", Operate, DismissTriageEvent => Empty;
+    TriageReplay = "triage.replay", Decide, ReplayTriage => ReplayTriageResult;
     Subscribe = "subscribe", Read, Subscribe => Subscribed;
     Unsubscribe = "unsubscribe", Read, Unsubscribe => Empty;
 
@@ -333,6 +339,12 @@ methods! {
     MemoriesEdit = "memories.edit", Decide, EditMemory => Memory;
     MemoriesRemove = "memories.remove", Decide, RemoveMemory => Memory;
     MemoriesUndo = "memories.undo", Decide, UndoMemory => Memory;
+    // Plain-English playbooks.
+    PlaybooksList = "playbooks.list", Read, ListPlaybooks => PlaybookList;
+    PlaybooksGet = "playbooks.get", Read, GetPlaybook => Playbook;
+    PlaybooksCreate = "playbooks.create", Decide, CreatePlaybook => Playbook;
+    PlaybooksUpdate = "playbooks.update", Decide, UpdatePlaybook => Playbook;
+    PlaybooksDelete = "playbooks.delete", Decide, DeletePlaybook => Empty;
 }
 
 impl fmt::Display for Method {

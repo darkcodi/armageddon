@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::Problem;
 use crate::ids::{BridgeId, EventId, Ref};
 use crate::serde_util::{is_default, or_default};
 use crate::time::Timestamp;
@@ -9,6 +10,7 @@ use crate::time::Timestamp;
 use super::agents::SessionBrief;
 use super::events::FoundEvent;
 use super::ids::{SessionId, WorkstreamId};
+use super::proposals::done;
 
 /// The most needs-you events the Inbox snapshot carries; past it, the oldest are counted in
 /// [`Inbox::events_more`](super::inbox::Inbox::events_more).
@@ -17,6 +19,12 @@ pub const MAX_INBOX_EVENTS: usize = 200;
 pub const DEFAULT_TRIAGE_LIST_LIMIT: u32 = 100;
 /// The most triage audit rows `triage.list` gives.
 pub const MAX_TRIAGE_LIST_LIMIT: u32 = 500;
+/// The most events one `triage.replay` call may replay.
+pub const MAX_REPLAY_EVENTS: u32 = 50;
+
+const fn default_true() -> bool {
+    true
+}
 
 /// How triage handled an event. `{"kind": "decided"}`, `{"kind": "skipped", "reason": "..."}`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +176,124 @@ pub struct TriageEventList {
 pub struct DismissTriageEvent {
     pub bridge: BridgeId,
     pub id: EventId,
+}
+
+/// One stored event reference for `triage.replay`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventRef {
+    pub bridge: BridgeId,
+    pub id: EventId,
+}
+
+/// Which events `triage.replay` replays.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReplaySelection {
+    Events {
+        events: Vec<EventRef>,
+    },
+    Range {
+        from: Timestamp,
+        to: Timestamp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bridge: Option<BridgeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+}
+
+impl ReplaySelection {
+    /// Clamped event limit for `Range` selections (1..=[`MAX_REPLAY_EVENTS`]), defaulting to
+    /// [`MAX_REPLAY_EVENTS`]. For `Events`, returns the selection length capped at
+    /// [`MAX_REPLAY_EVENTS`].
+    pub fn limit(&self) -> u32 {
+        match self {
+            Self::Events { events } => u32::try_from(events.len())
+                .unwrap_or(MAX_REPLAY_EVENTS)
+                .min(MAX_REPLAY_EVENTS),
+            Self::Range { limit, .. } => limit
+                .unwrap_or(MAX_REPLAY_EVENTS)
+                .clamp(1, MAX_REPLAY_EVENTS),
+        }
+    }
+}
+
+/// Which world-state context `triage.replay` uses when re-evaluating events.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayContext {
+    /// Reconstruct rules, playbooks, and workstreams as they were when the event arrived.
+    #[default]
+    AtThatTime,
+    /// Evaluate against the current rules, playbooks, and workstreams.
+    Now,
+}
+
+/// `triage.replay`: re-run triage over selected stored events (dry-run by default).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayTriage {
+    pub selection: ReplaySelection,
+    #[serde(default)]
+    pub context: ReplayContext,
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+}
+
+impl ReplayTriage {
+    pub fn check(&self) -> Result<(), Vec<Problem>> {
+        let mut problems = Vec::new();
+        match &self.selection {
+            ReplaySelection::Events { events } => {
+                if events.is_empty() || events.len() > MAX_REPLAY_EVENTS as usize {
+                    problems.push(Problem::new(
+                        "selection.events",
+                        format!("1 to {MAX_REPLAY_EVENTS} events"),
+                    ));
+                }
+            }
+            ReplaySelection::Range { from, to, .. } => {
+                if from >= to {
+                    problems.push(Problem::new("selection.to", "must be after from"));
+                }
+            }
+        }
+        done(problems)
+    }
+
+    /// Clamped limit for range selections (1..=[`MAX_REPLAY_EVENTS`]).
+    pub fn limit(&self) -> u32 {
+        self.selection.limit()
+    }
+}
+
+/// Before-and-after comparison for one replayed event.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayComparison {
+    pub bridge: BridgeId,
+    pub event_id: EventId,
+    pub event_title: String,
+    pub occurred_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old: Option<EventTriage>,
+    pub new: EventTriage,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub changed: bool,
+}
+
+/// `triage.replay`'s answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayTriageResult {
+    #[serde(default, deserialize_with = "or_default")]
+    pub items: Vec<ReplayComparison>,
+    pub dry_run: bool,
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub executed_runs: Vec<SessionId>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub cost_micros: u64,
 }
 
 #[cfg(test)]
@@ -442,5 +568,138 @@ mod tests {
         assert_eq!(parsed_dismiss.to_value().unwrap(), req_dismiss.params);
 
         let _: <DismissTriageEvent as Call>::Result = Empty {};
+    }
+
+    #[test]
+    fn replay_triage_defaults_round_trip_and_validation() {
+        assert_eq!(ReplayTriage::METHOD, Method::TriageReplay);
+        assert_eq!(Method::parse("triage.replay"), Some(Method::TriageReplay));
+        assert_eq!(Method::TriageReplay.capability(), Capability::Decide);
+
+        let default_req: ReplayTriage = serde_json::from_value(json!({
+            "selection": {
+                "kind": "events",
+                "events": [{"bridge": "slack", "id": "slack:msg:C0123:1"}]
+            }
+        }))
+        .unwrap();
+        assert_eq!(default_req.context, ReplayContext::AtThatTime);
+        assert!(default_req.dry_run);
+        assert_eq!(default_req.check(), Ok(()));
+        round_trip(&default_req);
+
+        // Empty and >MAX_REPLAY_EVENTS are refused.
+        let empty = ReplayTriage {
+            selection: ReplaySelection::Events { events: Vec::new() },
+            context: ReplayContext::Now,
+            dry_run: false,
+        };
+        assert_eq!(
+            empty
+                .check()
+                .unwrap_err()
+                .into_iter()
+                .map(|p| p.path)
+                .collect::<Vec<_>>(),
+            ["selection.events"]
+        );
+
+        let too_many = ReplayTriage {
+            selection: ReplaySelection::Events {
+                events: vec![
+                    EventRef {
+                        bridge: "slack".parse().unwrap(),
+                        id: "slack:msg:C0123:1".parse().unwrap(),
+                    };
+                    MAX_REPLAY_EVENTS as usize + 1
+                ],
+            },
+            context: ReplayContext::Now,
+            dry_run: true,
+        };
+        assert_eq!(
+            too_many
+                .check()
+                .unwrap_err()
+                .into_iter()
+                .map(|p| p.path)
+                .collect::<Vec<_>>(),
+            ["selection.events"]
+        );
+
+        // Range selection: from < to passes; from >= to fails; limit clamps to 1..=MAX_REPLAY_EVENTS.
+        let range = ReplayTriage {
+            selection: ReplaySelection::Range {
+                from: T1.parse().unwrap(),
+                to: T2.parse().unwrap(),
+                bridge: Some("slack".parse().unwrap()),
+                limit: None,
+            },
+            context: ReplayContext::Now,
+            dry_run: false,
+        };
+        assert_eq!(range.check(), Ok(()));
+        assert_eq!(range.limit(), MAX_REPLAY_EVENTS);
+        round_trip(&range);
+
+        let range_zero = ReplayTriage {
+            selection: ReplaySelection::Range {
+                from: T1.parse().unwrap(),
+                to: T2.parse().unwrap(),
+                bridge: None,
+                limit: Some(0),
+            },
+            context: ReplayContext::AtThatTime,
+            dry_run: true,
+        };
+        assert_eq!(range_zero.limit(), 1);
+
+        let range_over = ReplayTriage {
+            selection: ReplaySelection::Range {
+                from: T1.parse().unwrap(),
+                to: T2.parse().unwrap(),
+                bridge: None,
+                limit: Some(MAX_REPLAY_EVENTS + 99),
+            },
+            context: ReplayContext::AtThatTime,
+            dry_run: true,
+        };
+        assert_eq!(range_over.limit(), MAX_REPLAY_EVENTS);
+
+        let bad_range = ReplayTriage {
+            selection: ReplaySelection::Range {
+                from: T2.parse().unwrap(),
+                to: T1.parse().unwrap(),
+                bridge: None,
+                limit: None,
+            },
+            context: ReplayContext::AtThatTime,
+            dry_run: true,
+        };
+        assert_eq!(
+            bad_range
+                .check()
+                .unwrap_err()
+                .into_iter()
+                .map(|p| p.path)
+                .collect::<Vec<_>>(),
+            ["selection.to"]
+        );
+
+        let result = ReplayTriageResult {
+            items: vec![ReplayComparison {
+                bridge: "slack".parse().unwrap(),
+                event_id: "slack:msg:C0123:1".parse().unwrap(),
+                event_title: "Direct question".into(),
+                occurred_at: T1.parse().unwrap(),
+                old: Some(sample_decision()),
+                new: sample_decision(),
+                changed: true,
+            }],
+            dry_run: false,
+            executed_runs: vec![SES.parse().unwrap()],
+            cost_micros: 15_000,
+        };
+        round_trip(&result);
     }
 }

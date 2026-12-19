@@ -100,6 +100,9 @@ fn result_again(method: Method, value: &Value) -> Value {
     use armageddon_proto::local_api::dev::DevPropose;
     use armageddon_proto::local_api::events::{GetEvent, SearchEvents};
     use armageddon_proto::local_api::pins::{ListPins, PressPin, UnpinPin};
+    use armageddon_proto::local_api::playbooks::{
+        CreatePlaybook, DeletePlaybook, GetPlaybook, ListPlaybooks, UpdatePlaybook,
+    };
     use armageddon_proto::local_api::proposals::*;
     use armageddon_proto::local_api::recent::{CheckAction, GetRecent};
     use armageddon_proto::local_api::rules::{
@@ -110,7 +113,7 @@ fn result_again(method: Method, value: &Value) -> Value {
     use armageddon_proto::local_api::status::GetStatus;
     use armageddon_proto::local_api::topics::{Subscribe, Unsubscribe};
     use armageddon_proto::local_api::triage::{
-        DismissTriageEvent, GetEventTriage, ListTriageEvents,
+        DismissTriageEvent, GetEventTriage, ListTriageEvents, ReplayTriage,
     };
     use armageddon_proto::local_api::workstreams::*;
     match method {
@@ -137,6 +140,7 @@ fn result_again(method: Method, value: &Value) -> Value {
         Method::EventsTriage => of::<GetEventTriage>(value),
         Method::TriageList => of::<ListTriageEvents>(value),
         Method::TriageDismissEvent => of::<DismissTriageEvent>(value),
+        Method::TriageReplay => of::<ReplayTriage>(value),
         // The snapshot is a `Value` until it is read as its topic's type.
         Method::Subscribe => {
             let _: fn(&Value) -> Value = of::<Subscribe>;
@@ -225,6 +229,11 @@ fn result_again(method: Method, value: &Value) -> Value {
         Method::MemoriesEdit => of::<EditMemory>(value),
         Method::MemoriesRemove => of::<RemoveMemory>(value),
         Method::MemoriesUndo => of::<UndoMemory>(value),
+        Method::PlaybooksList => of::<ListPlaybooks>(value),
+        Method::PlaybooksGet => of::<GetPlaybook>(value),
+        Method::PlaybooksCreate => of::<CreatePlaybook>(value),
+        Method::PlaybooksUpdate => of::<UpdatePlaybook>(value),
+        Method::PlaybooksDelete => of::<DeletePlaybook>(value),
     }
 }
 
@@ -1059,6 +1068,7 @@ fn every_method_needs_the_capability_of_plan_3_3() {
         ("events.triage", Read),
         ("triage.list", Read),
         ("triage.dismiss_event", Operate),
+        ("triage.replay", Decide),
         ("subscribe", Read),
         ("unsubscribe", Read),
         ("workstreams.list", Read),
@@ -1141,6 +1151,11 @@ fn every_method_needs_the_capability_of_plan_3_3() {
         ("memories.edit", Decide),
         ("memories.remove", Decide),
         ("memories.undo", Decide),
+        ("playbooks.list", Read),
+        ("playbooks.get", Read),
+        ("playbooks.create", Decide),
+        ("playbooks.update", Decide),
+        ("playbooks.delete", Decide),
     ];
     assert_eq!(table.len(), Method::ALL.len());
     for (name, capability) in table {

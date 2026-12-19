@@ -148,10 +148,24 @@ impl Hello {
                 &a.label,
                 MAX_LABEL_CHARS,
             ));
+            if let Some(description) = &a.description {
+                texts.push((
+                    format!("action_kinds[{i}].description"),
+                    description,
+                    MAX_MESSAGE_CHARS,
+                ));
+            }
         }
         for (i, r) in self.request_kinds.iter().enumerate() {
             if let Some(label) = &r.label {
                 texts.push((format!("request_kinds[{i}].label"), label, MAX_LABEL_CHARS));
+            }
+            if let Some(description) = &r.description {
+                texts.push((
+                    format!("request_kinds[{i}].description"),
+                    description,
+                    MAX_MESSAGE_CHARS,
+                ));
             }
         }
         texts
@@ -384,6 +398,10 @@ pub struct ActionKindDecl {
     pub kind: ActionKind,
     #[schemars(length(max = 100))]
     pub label: String,
+    /// Optional description of what this action does, for agents and the UI (at most 300 chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 300))]
+    pub description: Option<String>,
     /// A JSON Schema for the payload; `null` for a standard kind, whose schema is SPEC's.
     #[serde(default)]
     pub payload_schema: Option<Value>,
@@ -401,6 +419,19 @@ pub struct RequestKindDecl {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(max = 100))]
     pub label: Option<String>,
+    /// Optional description of what this request reads, for agents and the UI (at most 300 chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 300))]
+    pub description: Option<String>,
+    /// Whether this request may read sensitive or high-volume data and warrants asking the person
+    /// before an agent invokes it.
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "is_default"
+    )]
+    #[schemars(with = "Option<bool>")]
+    pub sensitive: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params_schema: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1004,5 +1035,73 @@ mod tests {
                 .collect();
             assert_eq!(found, ["bridge.icon"], "{bad_icon:?}");
         }
+    }
+
+    #[test]
+    fn action_and_request_descriptions_and_sensitive_flag_validate_and_propagate() {
+        let mut value = hello();
+        value["action_kinds"] = json!([{
+            "kind": "test.echo",
+            "label": "Test",
+            "description": "Echo back a test payload.",
+            "payload_schema": {"type": "object"},
+            "preconditions": []
+        }]);
+        value["request_kinds"] = json!([
+            {
+                "kind": "search",
+                "label": "Search logs with SPL",
+                "description": "Run an SPL search over a time window",
+                "sensitive": true,
+                "params_schema": {"type": "object"}
+            },
+            {"kind": "test.ping"}
+        ]);
+        let parsed: Hello = from_value(value.clone()).unwrap();
+        assert!(parsed.check().is_empty());
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap()["request_kinds"],
+            value["request_kinds"]
+        );
+
+        let facts =
+            crate::local_api::HelloFacts::from_hello(&parsed, jiff::Timestamp::UNIX_EPOCH.into());
+        assert_eq!(
+            facts.action_kinds[0].description.as_deref(),
+            Some("Echo back a test payload.")
+        );
+        assert_eq!(
+            facts.action_kinds[0].payload_schema,
+            Some(json!({"type": "object"}))
+        );
+        assert_eq!(
+            facts.request_kinds[0].description.as_deref(),
+            Some("Run an SPL search over a time window")
+        );
+        assert!(facts.request_kinds[0].sensitive);
+        assert_eq!(
+            facts.request_kinds[0].params_schema,
+            Some(json!({"type": "object"}))
+        );
+        assert!(!facts.request_kinds[1].sensitive);
+        assert_eq!(facts.request_kinds[1].description, None);
+
+        // Over-long or unsafe descriptions are rejected at their exact paths.
+        let mut bad = value;
+        bad["action_kinds"][0]["description"] = json!("a".repeat(MAX_MESSAGE_CHARS + 1));
+        bad["request_kinds"][0]["description"] = json!("Run \u{202e}SPL");
+        let found: Vec<String> = from_value::<Hello>(bad)
+            .unwrap()
+            .check()
+            .into_iter()
+            .map(|p| p.path)
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "action_kinds[0].description",
+                "request_kinds[0].description"
+            ]
+        );
     }
 }

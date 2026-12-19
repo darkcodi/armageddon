@@ -374,8 +374,8 @@ Request:
 | `account` | no | **Who actions are performed as**: the source's user id, handle and display name. The app shows it on every card ("Posts as @zzz"), and the daemon uses it to recognise the user's own activity |
 | `scopes` | yes | What the bridge watches. Each has an `id` (§6.3), a `label`, a free-form `kind` (`channel`, `search`, `project`, `queue`, …) and `interval_seconds`, how often it is scanned. `null` means "on events only" (e.g. real webhooks), which is never counted as stale |
 | `event_kinds` | yes | The kinds it may emit (§15.1) |
-| `action_kinds` | yes | The actions it performs. `payload_schema` is a JSON Schema (draft 2020-12) for the payload; it is `null` for a standard kind (§15.2), whose schema is `schemas/action-payload/<kind>.json`. `preconditions` lists the precondition names it checks (§12.4). `test.echo` MUST be present |
-| `request_kinds` | yes | The requests it answers. `label` is optional: a few words the app shows for what the bridge answers ("Search pages"). `params_schema` and `result_schema` are optional for non-standard kinds. `test.ping` MUST be present |
+| `action_kinds` | yes | The actions it performs. `description` is optional (at most 300 characters, for agents and the UI). `payload_schema` is a JSON Schema (draft 2020-12) for the payload; it is `null` for a standard kind (§15.2), whose schema is `schemas/action-payload/<kind>.json`. `preconditions` lists the precondition names it checks (§12.4). `test.echo` MUST be present |
+| `request_kinds` | yes | The requests it answers. `label` is optional: a few words the app shows for what the bridge answers ("Search pages"). `description` is optional (at most 300 characters, for agents and the UI). `sensitive` is optional (default `false`): when `true`, calling the request may warrant asking the person first. `params_schema` and `result_schema` are optional for non-standard kinds. `test.ping` MUST be present |
 | `settings_schema` | no | §14. Absent means the bridge has no settings the app can edit |
 | `limits.max_in_flight` | no | How many daemon calls it accepts at once (default 4) |
 
@@ -396,10 +396,10 @@ Errors: `422 invalid_hello`, with `error.problems: [{ "path": "scopes[1].id", "m
 - a missing `test.echo` or `test.ping`;
 - a `bridge.name`, `bridge.version`, `account.name`, `account.display_name`, scope `label` or
   `kind`, or action or request `label` over 100 characters, a `bridge.display_name` empty or over
-  64 characters, or a hello `message` over 300; or one holding a character that hides or reorders
-  what is shown (a control or format character, U+2028, U+2029, or a default-ignorable one): the
-  app shows these texts as they are, and such a character lets one pass for another (`DMs ` with
-  U+202E before `gnp.exe` shows as `DMs exe.png`);
+  64 characters, or a hello `message` or action/request `description` over 300; or one holding a
+  character that hides or reorders what is shown (a control or format character, U+2028, U+2029,
+  or a default-ignorable one): the app shows these texts as they are, and such a character lets
+  one pass for another (`DMs ` with U+202E before `gnp.exe` shows as `DMs exe.png`);
 - a `bridge.icon` not matching `^[a-z][a-z0-9-]*$` or longer than 64 ASCII characters;
 - more than 100 event kinds, action kinds or request kinds, or more than 20 preconditions for
   one action kind;

@@ -52,6 +52,7 @@ pub mod inbox;
 pub mod method;
 pub mod paths;
 pub mod pins;
+pub mod playbooks;
 pub mod proposals;
 pub mod recent;
 pub mod rules;
@@ -79,11 +80,15 @@ pub use coverage::{ScopeCoverage, ScopeHealth, ScopeSummary, Segment};
 pub use hello::{ClientHello, ClientKind, DecideRefused, HelloResult};
 pub use ids::{
     ActivityId, AskId, CoderMappingId, CommitmentId, Cursor, DeferralId, IncidentMappingId, LiveId,
-    MemoryId, ModelName, NoteId, PinId, ProposalId, ReviewMappingId, RuleId, SessionId, WatchId,
-    WorkstreamId,
+    MemoryId, ModelName, NoteId, PinId, PlaybookId, ProposalId, ReviewMappingId, RuleId, SessionId,
+    WatchId, WorkstreamId,
 };
 pub use inbox::{AskedKind, Behind, HealthKind, Inbox, InboxChange, Notice, NoticeKind, Summary};
 pub use method::{Call, Capability, Empty, Method, Params};
+pub use playbooks::{
+    CreatePlaybook, DeletePlaybook, GetPlaybook, ListPlaybooks, Playbook, PlaybookBudget,
+    PlaybookList, PlaybookPreset, UpdatePlaybook, builtin_presets,
+};
 pub use proposals::{
     ActionBrief, ActionDetail, AgentRole, Approval, Approver, Cause, Context, Packet, Proposal,
     ProposalBrief, ProposalState, Provenance, StateName, Suggestion, What,
@@ -93,8 +98,9 @@ pub use topics::{
     BridgesChange, CoverageChange, PushData, Snapshot, Subscribed, Topic, WorkstreamsChange,
 };
 pub use triage::{
-    DismissTriageEvent, EventTriage, EventTriageDetail, GetEventTriage, ListTriageEvents,
-    NeedsYouEvent, TriageEventList, TriageEventRow, TriageOutcome, WorkstreamDecision,
+    DismissTriageEvent, EventRef, EventTriage, EventTriageDetail, GetEventTriage, ListTriageEvents,
+    NeedsYouEvent, ReplayComparison, ReplayContext, ReplaySelection, ReplayTriage,
+    ReplayTriageResult, TriageEventList, TriageEventRow, TriageOutcome, WorkstreamDecision,
 };
 pub use wire::{
     ApiError, ApiErrorCode, CallFailure, ErrorDetails, Incoming, KeyringFailure, Lagged, LineError,

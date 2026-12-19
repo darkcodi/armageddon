@@ -166,9 +166,19 @@ pub struct Describe {
     system: String,
     settings_schema: Option<Value>,
     event_kinds: Vec<String>,
-    actions: Vec<(String, String, Option<Value>, Vec<String>)>,
+    actions: Vec<DeclaredAction>,
     requests: Vec<Asked>,
     starting: Option<Starting>,
+}
+
+/// An action kind as [`Describe`] was told it.
+#[derive(Clone, Debug)]
+struct DeclaredAction {
+    kind: String,
+    label: String,
+    description: Option<String>,
+    payload_schema: Option<Value>,
+    preconditions: Vec<String>,
 }
 
 /// The settings a bridge starts with on a state folder that has none yet.
@@ -184,6 +194,8 @@ pub(crate) struct Starting {
 struct Asked {
     kind: String,
     label: Option<String>,
+    description: Option<String>,
+    sensitive: bool,
     params_schema: Option<Value>,
     result_schema: Option<Value>,
 }
@@ -259,12 +271,31 @@ impl Describe {
         label: impl Into<String>,
         preconditions: impl IntoIterator<Item = S>,
     ) -> Self {
-        self.actions.push((
-            kind.into(),
-            label.into(),
-            None,
-            preconditions.into_iter().map(Into::into).collect(),
-        ));
+        self.actions.push(DeclaredAction {
+            kind: kind.into(),
+            label: label.into(),
+            description: None,
+            payload_schema: None,
+            preconditions: preconditions.into_iter().map(Into::into).collect(),
+        });
+        self
+    }
+
+    /// A standard action kind it performs, with a short description for agents and the UI.
+    pub fn action_described<S: Into<String>>(
+        mut self,
+        kind: impl Into<String>,
+        label: impl Into<String>,
+        description: impl Into<String>,
+        preconditions: impl IntoIterator<Item = S>,
+    ) -> Self {
+        self.actions.push(DeclaredAction {
+            kind: kind.into(),
+            label: label.into(),
+            description: Some(description.into()),
+            payload_schema: None,
+            preconditions: preconditions.into_iter().map(Into::into).collect(),
+        });
         self
     }
 
@@ -276,12 +307,13 @@ impl Describe {
         payload_schema: Value,
         preconditions: impl IntoIterator<Item = S>,
     ) -> Self {
-        self.actions.push((
-            kind.into(),
-            label.into(),
-            Some(payload_schema),
-            preconditions.into_iter().map(Into::into).collect(),
-        ));
+        self.actions.push(DeclaredAction {
+            kind: kind.into(),
+            label: label.into(),
+            description: None,
+            payload_schema: Some(payload_schema),
+            preconditions: preconditions.into_iter().map(Into::into).collect(),
+        });
         self
     }
 
@@ -291,6 +323,8 @@ impl Describe {
         self.requests.push(Asked {
             kind: kind.into(),
             label: None,
+            description: None,
+            sensitive: false,
             params_schema: None,
             result_schema: None,
         });
@@ -303,7 +337,48 @@ impl Describe {
         self.requests.push(Asked {
             kind: kind.into(),
             label: Some(label.into()),
+            description: None,
+            sensitive: false,
             params_schema: None,
+            result_schema: None,
+        });
+        self
+    }
+
+    /// A standard request kind marked `sensitive`, with a label and description for agents.
+    pub fn sensitive_request(
+        mut self,
+        kind: impl Into<String>,
+        label: impl Into<String>,
+        description: impl Into<String>,
+    ) -> Self {
+        self.requests.push(Asked {
+            kind: kind.into(),
+            label: Some(label.into()),
+            description: Some(description.into()),
+            sensitive: true,
+            params_schema: None,
+            result_schema: None,
+        });
+        self
+    }
+
+    /// A request kind with full tool metadata: label, description, sensitivity flag, and optional
+    /// params schema.
+    pub fn request_described(
+        mut self,
+        kind: impl Into<String>,
+        label: impl Into<String>,
+        description: impl Into<String>,
+        sensitive: bool,
+        params_schema: Option<Value>,
+    ) -> Self {
+        self.requests.push(Asked {
+            kind: kind.into(),
+            label: Some(label.into()),
+            description: Some(description.into()),
+            sensitive,
+            params_schema,
             result_schema: None,
         });
         self
@@ -321,6 +396,8 @@ impl Describe {
         self.requests.push(Asked {
             kind: kind.into(),
             label: Some(label.into()),
+            description: None,
+            sensitive: false,
             params_schema: Some(params_schema),
             result_schema: Some(result_schema),
         });
@@ -349,10 +426,8 @@ impl Describe {
             }
         }
         let mut action_kinds = Vec::new();
-        for (i, (kind, label, payload_schema, preconditions)) in
-            self.actions.into_iter().enumerate()
-        {
-            let kind = match ActionKind::try_from(kind.as_str()) {
+        for (i, action) in self.actions.into_iter().enumerate() {
+            let kind = match ActionKind::try_from(action.kind.as_str()) {
                 Ok(kind) => kind,
                 Err(e) => {
                     problems.push(Problem::new(
@@ -363,7 +438,7 @@ impl Describe {
                 }
             };
             let mut names = Vec::new();
-            for (j, name) in preconditions.iter().enumerate() {
+            for (j, name) in action.preconditions.iter().enumerate() {
                 match PreconditionName::try_from(name.as_str()) {
                     Ok(name) => names.push(name),
                     Err(e) => problems.push(Problem::new(
@@ -385,8 +460,9 @@ impl Describe {
             };
             action_kinds.push(ActionKindDecl {
                 kind,
-                label,
-                payload_schema,
+                label: action.label,
+                description: action.description,
+                payload_schema: action.payload_schema,
                 preconditions,
             });
         }
@@ -397,6 +473,7 @@ impl Describe {
             action_kinds.push(ActionKindDecl {
                 kind: StandardActionKind::TestEcho.into(),
                 label: "Test".to_owned(),
+                description: None,
                 payload_schema: None,
                 preconditions: Bounded::new(),
             });
@@ -407,6 +484,8 @@ impl Describe {
                 Ok(kind) => request_kinds.push(RequestKindDecl {
                     kind,
                     label: asked.label,
+                    description: asked.description,
+                    sensitive: asked.sensitive,
                     params_schema: asked.params_schema,
                     result_schema: asked.result_schema,
                 }),
@@ -420,6 +499,8 @@ impl Describe {
             request_kinds.push(RequestKindDecl {
                 kind: StandardRequestKind::TestPing.into(),
                 label: None,
+                description: None,
+                sensitive: false,
                 params_schema: None,
                 result_schema: None,
             });
@@ -725,5 +806,48 @@ mod tests {
             .unwrap_err();
         let paths: Vec<&str> = problems.iter().map(|p| p.path.as_str()).collect();
         assert_eq!(paths, ["bridge.display_name", "bridge.icon"]);
+    }
+
+    #[test]
+    fn sensitive_and_described_tools_populate_declarations() {
+        let described = Describe::new("Logs", "0.1.0", "logs")
+            .action_described("message.send", "Send", "Post a status update", ["exists"])
+            .sensitive_request("search", "Search logs", "Run a log search")
+            .request_described(
+                "object",
+                "Read object",
+                "Fetch one item by ref",
+                false,
+                Some(serde_json::json!({"type": "object"})),
+            )
+            .check(&Options::default())
+            .unwrap();
+
+        let action = described
+            .action_kinds
+            .iter()
+            .find(|a| a.kind.as_str() == "message.send")
+            .unwrap();
+        assert_eq!(action.description.as_deref(), Some("Post a status update"));
+
+        let search = described
+            .request_kinds
+            .iter()
+            .find(|r| r.kind.as_str() == "search")
+            .unwrap();
+        assert!(search.sensitive);
+        assert_eq!(search.description.as_deref(), Some("Run a log search"));
+
+        let object = described
+            .request_kinds
+            .iter()
+            .find(|r| r.kind.as_str() == "object")
+            .unwrap();
+        assert!(!object.sensitive);
+        assert_eq!(object.description.as_deref(), Some("Fetch one item by ref"));
+        assert_eq!(
+            object.params_schema,
+            Some(serde_json::json!({"type": "object"}))
+        );
     }
 }

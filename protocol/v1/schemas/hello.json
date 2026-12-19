@@ -36,6 +36,14 @@
     "ActionKindDecl": {
       "description": "An action kind a bridge performs.",
       "properties": {
+        "description": {
+          "description": "Optional description of what this action does, for agents and the UI (at most 300 chars).",
+          "maxLength": 300,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "kind": {
           "$ref": "#/$defs/ActionKind"
         },
@@ -174,6 +182,14 @@
     "RequestKindDecl": {
       "description": "A request kind a bridge answers.",
       "properties": {
+        "description": {
+          "description": "Optional description of what this request reads, for agents and the UI (at most 300 chars).",
+          "maxLength": 300,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "kind": {
           "$ref": "#/$defs/RequestKind"
         },
@@ -186,7 +202,14 @@
           ]
         },
         "params_schema": true,
-        "result_schema": true
+        "result_schema": true,
+        "sensitive": {
+          "description": "Whether this request may read sensitive or high-volume data and warrants asking the person before an agent invokes it.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
       },
       "required": [
         "kind"

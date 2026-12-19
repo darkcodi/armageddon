@@ -98,6 +98,13 @@ checked_string! {
 }
 
 checked_string! {
+    /// A plain-English playbook: `pb_` and a ULID.
+    pub struct PlaybookId;
+    check = |value| check_prefixed_ulid(value, "playbook id", "pb_");
+    schema = {"type": "string", "pattern": "^pb_[A-Za-z0-9]{26}$"};
+}
+
+checked_string! {
     /// A model as Claude Code takes it: the id it reports (`claude-opus-5-5`) or an alias
     /// (`opus`). 1 to 100 of `[A-Za-z0-9._:[]-]`, the first a letter or digit, so it never
     /// reads as a flag of claude's.
@@ -109,6 +116,14 @@ checked_string! {
         ascii_grammar(value, "model", alnum, allowed, 100)
     };
     schema = {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:\\[\\]-]{0,99}$"};
+}
+
+impl ModelName {
+    /// Builds a `ModelName` from a static valid model alias for built-in presets.
+    pub(crate) fn preset(name: &'static str) -> Self {
+        debug_assert!(Self::try_from(name).is_ok());
+        Self(name.to_owned())
+    }
 }
 
 /// Where a page ends: given back as `before` for the next one. Opaque to the client.

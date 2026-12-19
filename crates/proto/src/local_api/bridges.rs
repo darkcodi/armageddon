@@ -512,6 +512,8 @@ impl HelloFacts {
                 .map(|decl| ActionKindFacts {
                     kind: decl.kind.clone(),
                     label: decl.label.clone(),
+                    description: decl.description.clone(),
+                    payload_schema: decl.payload_schema.clone(),
                     preconditions: decl.preconditions.to_vec(),
                 })
                 .collect(),
@@ -521,6 +523,9 @@ impl HelloFacts {
                 .map(|decl| RequestKindFacts {
                     kind: decl.kind.clone(),
                     label: decl.label.clone(),
+                    description: decl.description.clone(),
+                    sensitive: decl.sensitive,
+                    params_schema: decl.params_schema.clone(),
                 })
                 .collect(),
             has_settings: hello.settings_schema.is_some(),
@@ -528,20 +533,30 @@ impl HelloFacts {
     }
 }
 
-/// A request kind a bridge answers, without its schemas.
+/// A request kind a bridge answers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestKindFacts {
     pub kind: RequestKind,
     /// What the app shows for it: "Search pages".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub sensitive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params_schema: Option<Value>,
 }
 
-/// An action kind a bridge performs, without its payload schema.
+/// An action kind a bridge performs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionKindFacts {
     pub kind: ActionKind,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_schema: Option<Value>,
     #[serde(default, deserialize_with = "or_default")]
     pub preconditions: Vec<PreconditionName>,
 }

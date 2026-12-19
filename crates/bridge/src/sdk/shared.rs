@@ -407,6 +407,8 @@ impl Shared {
                 RequestKindDecl {
                     kind: StandardRequestKind::Scan.into(),
                     label: None,
+                    description: None,
+                    sensitive: false,
                     params_schema: None,
                     result_schema: None,
                 },

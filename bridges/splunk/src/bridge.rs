@@ -139,7 +139,11 @@ impl Bridge for SplunkBridge {
             .icon("activity")
             .settings_schema(settings::schema())
             .event_kinds(EVENT_KINDS)
-            .request_labelled("search", "Search logs with SPL")
+            .sensitive_request(
+                "search",
+                "Search logs with SPL",
+                "Run an SPL search over a time window",
+            )
             .request_labelled("thread", "Lines around a log line")
             .request_labelled("object", "A log line or a watched query")
             .vendor_request(

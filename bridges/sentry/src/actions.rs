@@ -1,13 +1,16 @@
 //! Actions (SPEC §12, §15.2): a comment on an issue, a new status, and an assignment. Each one
 //! is the person's approved write, done exactly as sent, once, after its preconditions hold.
 
-use armageddon_bridge::sdk::{Acted, Ctx};
+use std::collections::HashMap;
+
+use armageddon_bridge::sdk::{Acted, CheckOutcome, Ctx};
 use armageddon_proto::actions::{ActionRequest, Receipt};
+use armageddon_proto::check::CheckRequest;
 use armageddon_proto::error::Problem;
 use armageddon_proto::payloads::{
     Assignee, StandardPayload, TicketAssign, TicketComment, TicketTransition,
 };
-use armageddon_proto::{ErrorCode, ErrorDetail, Link, OpaqueId, Ref};
+use armageddon_proto::{ErrorCode, ErrorDetail, Link, Name, OpaqueId, PreconditionName, Ref};
 use serde_json::{Value, json};
 
 use crate::bridge::Session;
@@ -17,7 +20,9 @@ use crate::model::Issue;
 use crate::requests::Target;
 
 const EXISTS: &str = "exists";
+const SENTRY_EXISTS: &str = "sentry.exists";
 const STATUS: &str = "ticket_status";
+const SENTRY_STATUS: &str = "sentry.ticket_status";
 const MAX_ACTOR_ID: usize = 20;
 const STATUSES: &str = "resolved, resolved_in_next_release, unresolved or archived";
 
@@ -129,10 +134,243 @@ fn check_text(path: &str, text: &str, problems: &mut Vec<Problem>) {
 }
 
 fn issue_id(ticket: &Ref) -> Option<&str> {
-    match Target::parse(ticket.as_str()) {
+    issue_id_str(ticket.as_str())
+}
+
+fn issue_id_str(ticket: &str) -> Option<&str> {
+    match Target::parse(ticket) {
         Some(Target::Issue(id)) => Some(id),
         _ => None,
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ParsedPrecondition {
+    Exists { issue_id: String, expected: bool },
+    TicketStatus { issue_id: String, expected: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PreconditionError {
+    Unsupported,
+    Invalid(String),
+}
+
+fn parse_ticket_field(
+    obj: &serde_json::Map<String, Value>,
+    default_ticket: Option<&str>,
+    name: &str,
+) -> Result<String, PreconditionError> {
+    match obj.get("ticket").or_else(|| obj.get("ref")) {
+        Some(Value::String(text)) => issue_id_str(text)
+            .map(str::to_owned)
+            .ok_or_else(|| PreconditionError::Invalid("not a Sentry issue ref".to_owned())),
+        Some(_) => Err(PreconditionError::Invalid(format!(
+            "{name}.ticket must be a Sentry issue ref string"
+        ))),
+        None => default_ticket.map(str::to_owned).ok_or_else(|| {
+            PreconditionError::Invalid(format!("{name} requires a \"ticket\" issue ref"))
+        }),
+    }
+}
+
+fn parse_status_str(text: &str, name: &str) -> Result<String, PreconditionError> {
+    Name::try_from(text).map_err(|e| PreconditionError::Invalid(format!("{name}: {e}")))?;
+    if text.trim().is_empty() {
+        return Err(PreconditionError::Invalid(format!(
+            "{name} status must not be empty"
+        )));
+    }
+    Ok(text.to_owned())
+}
+
+fn parse_precondition(
+    name: &str,
+    value: &Value,
+    default_ticket: Option<&str>,
+) -> Result<ParsedPrecondition, PreconditionError> {
+    match name {
+        EXISTS | SENTRY_EXISTS => match value {
+            Value::Bool(expected) => {
+                let issue_id = default_ticket.map(str::to_owned).ok_or_else(|| {
+                    PreconditionError::Invalid(format!("{name} requires an object with \"ticket\""))
+                })?;
+                Ok(ParsedPrecondition::Exists {
+                    issue_id,
+                    expected: *expected,
+                })
+            }
+            Value::Object(obj) => {
+                let issue_id = parse_ticket_field(obj, default_ticket, name)?;
+                let expected = match obj.get("exists") {
+                    None => true,
+                    Some(Value::Bool(v)) => *v,
+                    Some(_) => {
+                        return Err(PreconditionError::Invalid(format!(
+                            "{name}.exists must be a boolean"
+                        )));
+                    }
+                };
+                Ok(ParsedPrecondition::Exists { issue_id, expected })
+            }
+            _ => Err(PreconditionError::Invalid(format!(
+                "{name} must be a boolean or an object"
+            ))),
+        },
+        STATUS | SENTRY_STATUS => match value {
+            Value::String(status) => {
+                let expected = parse_status_str(status, name)?;
+                let issue_id = default_ticket.map(str::to_owned).ok_or_else(|| {
+                    PreconditionError::Invalid(format!(
+                        "{name} requires an object with \"ticket\" and \"status\""
+                    ))
+                })?;
+                Ok(ParsedPrecondition::TicketStatus { issue_id, expected })
+            }
+            Value::Object(obj) => {
+                let issue_id = parse_ticket_field(obj, default_ticket, name)?;
+                let expected = match obj.get("status") {
+                    Some(Value::String(status)) => parse_status_str(status, name)?,
+                    _ => {
+                        return Err(PreconditionError::Invalid(format!(
+                            "{name} requires a non-empty \"status\" string"
+                        )));
+                    }
+                };
+                Ok(ParsedPrecondition::TicketStatus { issue_id, expected })
+            }
+            _ => Err(PreconditionError::Invalid(format!(
+                "{name} must be a string or an object"
+            ))),
+        },
+        _ => Err(PreconditionError::Unsupported),
+    }
+}
+
+/// Fetches an issue once per id, treating 404 as `None`.
+async fn fetch_cached<'a>(
+    session: &Session,
+    cache: &'a mut HashMap<String, Option<Issue>>,
+    issue_id: &str,
+) -> Result<Option<&'a Issue>, client::Error> {
+    if !cache.contains_key(issue_id) {
+        let org = session.organization.slug.as_str();
+        let fetched = match session.sentry.issue(org, issue_id).await {
+            Ok(issue) => Some(issue),
+            Err(client::Error::Status { status: 404, .. }) => None,
+            Err(e) => return Err(e),
+        };
+        cache.insert(issue_id.to_owned(), fetched);
+    }
+    Ok(cache.get(issue_id).and_then(Option::as_ref))
+}
+
+fn check_read_failed(error: client::Error, ctx: &Ctx) -> CheckOutcome {
+    match &error {
+        client::Error::Unauthorized => {
+            ctx.reconfigure();
+            CheckOutcome::error(ErrorCode::UpstreamError, error.to_string(), None)
+        }
+        client::Error::RateLimited { retry_after } => CheckOutcome::error(
+            ErrorCode::RateLimited,
+            error.to_string(),
+            retry_after.map(|d| d.as_secs()),
+        ),
+        client::Error::Network(_) | client::Error::NoAnswer(_) => {
+            CheckOutcome::error(ErrorCode::Unavailable, error.to_string(), None)
+        }
+        _ => CheckOutcome::error(ErrorCode::UpstreamError, error.to_string(), None),
+    }
+}
+
+/// Read-only precondition evaluation (`POST /v1/check`, SPEC §9.7, §12.4).
+pub async fn check_preconditions(
+    session: Option<&Session>,
+    req: &CheckRequest,
+    ctx: &Ctx,
+) -> CheckOutcome {
+    if req.preconditions.is_empty() {
+        return CheckOutcome::ok();
+    }
+    let mut exists_checks = Vec::new();
+    let mut status_checks = Vec::new();
+    for (name, value) in req.preconditions.as_map() {
+        let Ok(precondition) = PreconditionName::try_from(name.as_str()) else {
+            return CheckOutcome::error(
+                ErrorCode::InvalidPayload,
+                format!("invalid precondition name {name}"),
+                None,
+            );
+        };
+        match parse_precondition(name, value, None) {
+            Ok(ParsedPrecondition::Exists { issue_id, expected }) => {
+                exists_checks.push((precondition, issue_id, expected));
+            }
+            Ok(ParsedPrecondition::TicketStatus { issue_id, expected }) => {
+                status_checks.push((precondition, issue_id, expected));
+            }
+            Err(PreconditionError::Unsupported) => {
+                return CheckOutcome::unsupported(
+                    precondition,
+                    format!("Sentry bridge does not evaluate precondition {name}"),
+                );
+            }
+            Err(PreconditionError::Invalid(why)) => {
+                return CheckOutcome::error(ErrorCode::InvalidPayload, why, None);
+            }
+        }
+    }
+    let Some(session) = session else {
+        return CheckOutcome::error(ErrorCode::Unavailable, "the bridge is not configured", None);
+    };
+    let mut cache: HashMap<String, Option<Issue>> = HashMap::new();
+    for (precondition, issue_id, expected) in exists_checks {
+        let found = match fetch_cached(session, &mut cache, &issue_id).await {
+            Ok(found) => found,
+            Err(e) => return check_read_failed(e, ctx),
+        };
+        match (expected, found) {
+            (true, None) => {
+                return CheckOutcome::failed(
+                    precondition,
+                    "absent",
+                    Some(format!("{} does not exist", issue_ref(&issue_id))),
+                );
+            }
+            (false, Some(_)) => {
+                return CheckOutcome::failed(
+                    precondition,
+                    "true",
+                    Some(format!("{} still exists", issue_ref(&issue_id))),
+                );
+            }
+            _ => {}
+        }
+    }
+    for (precondition, issue_id, expected) in status_checks {
+        let found = match fetch_cached(session, &mut cache, &issue_id).await {
+            Ok(found) => found,
+            Err(e) => return check_read_failed(e, ctx),
+        };
+        let Some(issue) = found else {
+            return CheckOutcome::failed(
+                precondition,
+                "absent",
+                Some(format!("{} does not exist", issue_ref(&issue_id))),
+            );
+        };
+        if !same_status(&issue.status, &expected) {
+            return CheckOutcome::failed(
+                precondition,
+                &issue.status,
+                Some(format!(
+                    "{} is {} (expected {expected})",
+                    issue.short_id, issue.status
+                )),
+            );
+        }
+    }
+    CheckOutcome::ok()
 }
 
 /// The `assignedTo` value for `sentry:user:<id>` or `sentry:team:<id>`.
@@ -247,33 +485,70 @@ async fn checked_issue(
             "not a Sentry issue ref",
         )));
     };
-    let preconditions = &action.preconditions;
-    let exists = match preconditions.exists() {
-        Some(Ok(v)) => Some(v),
-        Some(Err(e)) => return Err(stop(rejected(ErrorCode::InvalidPayload, e.to_string()))),
-        None => None,
-    };
-    let org = session.organization.slug.as_str();
-    let issue = match session.sentry.issue(org, id).await {
-        Ok(issue) => {
-            if exists == Some(false) {
-                return Err(stop(Acted::precondition_failed(EXISTS, json!(true))));
+    let mut exists_checks = Vec::new();
+    let mut status_checks = Vec::new();
+    for (name, value) in action.preconditions.as_map() {
+        match parse_precondition(name, value, Some(id)) {
+            Ok(ParsedPrecondition::Exists { issue_id, expected }) => {
+                exists_checks.push((name.as_str(), issue_id, expected));
             }
-            issue
-        }
-        Err(client::Error::Status { status: 404, .. }) if exists == Some(true) => {
-            return Err(stop(Acted::precondition_failed_finding_nothing(EXISTS)));
-        }
-        Err(e) => return Err(read_failed(e)),
-    };
-    if let Some(wanted) = preconditions.ticket_status() {
-        let wanted =
-            wanted.map_err(|e| stop(rejected(ErrorCode::InvalidPayload, e.to_string())))?;
-        if !same_status(&issue.status, wanted.as_str()) {
-            return Err(stop(Acted::precondition_failed(STATUS, &issue.status)));
+            Ok(ParsedPrecondition::TicketStatus { issue_id, expected }) => {
+                status_checks.push((name.as_str(), issue_id, expected));
+            }
+            Err(PreconditionError::Unsupported) => {
+                return Err(stop(rejected(
+                    ErrorCode::UnsupportedPrecondition,
+                    format!("this bridge doesn't check {name}"),
+                )));
+            }
+            Err(PreconditionError::Invalid(why)) => {
+                return Err(stop(rejected(ErrorCode::InvalidPayload, why)));
+            }
         }
     }
-    Ok(issue)
+
+    let mut cache: HashMap<String, Option<Issue>> = HashMap::new();
+    for (name, target_id, expected) in exists_checks {
+        let found = fetch_cached(session, &mut cache, &target_id)
+            .await
+            .map_err(read_failed)?;
+        match (expected, found) {
+            (true, None) => {
+                return Err(stop(Acted::precondition_failed_finding_nothing(name)));
+            }
+            (false, Some(_)) => {
+                return Err(stop(Acted::precondition_failed(name, json!(true))));
+            }
+            _ => {}
+        }
+    }
+    for (name, target_id, expected) in status_checks {
+        let found = fetch_cached(session, &mut cache, &target_id)
+            .await
+            .map_err(read_failed)?;
+        let Some(issue) = found else {
+            if target_id == id {
+                return Err(read_failed(client::Error::Status {
+                    status: 404,
+                    path: format!("organizations/{}/issues/{id}/", session.organization.slug),
+                }));
+            }
+            return Err(stop(Acted::precondition_failed_finding_nothing(name)));
+        };
+        if !same_status(&issue.status, &expected) {
+            return Err(stop(Acted::precondition_failed(name, &issue.status)));
+        }
+    }
+    fetch_cached(session, &mut cache, id)
+        .await
+        .map_err(read_failed)?;
+    match cache.remove(id).flatten() {
+        Some(issue) => Ok(issue),
+        None => Err(read_failed(client::Error::Status {
+            status: 404,
+            path: format!("organizations/{}/issues/{id}/", session.organization.slug),
+        })),
+    }
 }
 
 fn issue_receipt(issue: &Issue) -> Receipt {
@@ -419,5 +694,92 @@ mod tests {
         ] {
             assert_eq!(actor(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn parse_precondition_supports_scalar_and_object_forms() {
+        assert_eq!(
+            parse_precondition("exists", &json!(true), Some("4002")),
+            Ok(ParsedPrecondition::Exists {
+                issue_id: "4002".into(),
+                expected: true,
+            })
+        );
+        assert_eq!(
+            parse_precondition(
+                "sentry.exists",
+                &json!({"ticket": "sentry:issue:4002", "exists": false}),
+                None
+            ),
+            Ok(ParsedPrecondition::Exists {
+                issue_id: "4002".into(),
+                expected: false,
+            })
+        );
+        assert_eq!(
+            parse_precondition(
+                "sentry.exists",
+                &json!({"ticket": "sentry:issue:4002"}),
+                None
+            ),
+            Ok(ParsedPrecondition::Exists {
+                issue_id: "4002".into(),
+                expected: true,
+            })
+        );
+        assert_eq!(
+            parse_precondition("ticket_status", &json!("unresolved"), Some("4002")),
+            Ok(ParsedPrecondition::TicketStatus {
+                issue_id: "4002".into(),
+                expected: "unresolved".into(),
+            })
+        );
+        assert_eq!(
+            parse_precondition(
+                "sentry.ticket_status",
+                &json!({"ticket": "sentry:issue:4002", "status": "resolved"}),
+                None
+            ),
+            Ok(ParsedPrecondition::TicketStatus {
+                issue_id: "4002".into(),
+                expected: "resolved".into(),
+            })
+        );
+        assert_eq!(
+            parse_precondition("sentry.ticket_status", &json!("resolved"), Some("4002")),
+            Ok(ParsedPrecondition::TicketStatus {
+                issue_id: "4002".into(),
+                expected: "resolved".into(),
+            })
+        );
+
+        assert!(matches!(
+            parse_precondition("sentry.exists", &json!(true), None),
+            Err(PreconditionError::Invalid(_))
+        ));
+        assert!(matches!(
+            parse_precondition("exists", &json!("yes"), Some("4002")),
+            Err(PreconditionError::Invalid(_))
+        ));
+        assert!(matches!(
+            parse_precondition(
+                "sentry.ticket_status",
+                &json!({"ticket": "sentry:issue:4002"}),
+                None
+            ),
+            Err(PreconditionError::Invalid(_))
+        ));
+        assert!(matches!(
+            parse_precondition(
+                "sentry.ticket_status",
+                &json!({"ticket": "jira:issue:PAY-1", "status": "resolved"}),
+                None
+            ),
+            Err(PreconditionError::Invalid(_))
+        ));
+        assert_eq!(
+            parse_precondition("gitlab.head_sha", &json!("abc"), None),
+            Err(PreconditionError::Unsupported)
+        );
     }
 }

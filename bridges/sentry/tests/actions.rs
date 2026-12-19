@@ -362,3 +362,246 @@ async fn payloads_the_bridge_cannot_do_are_refused() {
     );
     assert!(writes(&started).is_empty());
 }
+
+#[tokio::test]
+async fn prefixed_and_object_preconditions_work_for_actions() {
+    let started = start().await;
+    let payload = json!({"ticket": "sentry:issue:4002", "text": "Prefixed check passed."});
+
+    // Failing prefixed object ticket_status writes nothing.
+    let stale = act(
+        &started,
+        1,
+        "ticket.comment",
+        payload.clone(),
+        json!({
+            "sentry.exists": {"ticket": "sentry:issue:4002", "exists": true},
+            "sentry.ticket_status": {"ticket": "sentry:issue:4002", "status": "resolved"}
+        }),
+    )
+    .await;
+    assert_eq!(stale["status"], "rejected", "{stale}");
+    assert_eq!(stale["error"]["code"], "precondition_failed", "{stale}");
+    assert_eq!(
+        stale["error"]["field"], "preconditions.sentry.ticket_status",
+        "{stale}"
+    );
+    assert_eq!(stale["error"]["found"], "unresolved", "{stale}");
+
+    // Failing prefixed scalar ticket_status writes nothing.
+    let stale_scalar = act(
+        &started,
+        2,
+        "ticket.comment",
+        payload.clone(),
+        json!({"sentry.ticket_status": "resolved"}),
+    )
+    .await;
+    assert_eq!(stale_scalar["status"], "rejected", "{stale_scalar}");
+    assert_eq!(
+        stale_scalar["error"]["field"], "preconditions.sentry.ticket_status",
+        "{stale_scalar}"
+    );
+    assert_eq!(stale_scalar["error"]["found"], "unresolved");
+
+    // Failing prefixed exists on missing issue writes nothing.
+    let missing = act(
+        &started,
+        3,
+        "ticket.comment",
+        json!({"ticket": "sentry:issue:4999", "text": "Gone."}),
+        json!({"sentry.exists": {"ticket": "sentry:issue:4999", "exists": true}}),
+    )
+    .await;
+    assert_eq!(missing["status"], "rejected", "{missing}");
+    assert_eq!(missing["error"]["code"], "precondition_failed", "{missing}");
+    assert_eq!(
+        missing["error"]["field"], "preconditions.sentry.exists",
+        "{missing}"
+    );
+    assert!(writes(&started).is_empty());
+
+    // Passing prefixed object preconditions succeed and write once.
+    let ok = act(
+        &started,
+        4,
+        "ticket.comment",
+        payload,
+        json!({
+            "sentry.exists": {"ticket": "sentry:issue:4002", "exists": true},
+            "sentry.ticket_status": {"ticket": "sentry:issue:4002", "status": "unresolved"}
+        }),
+    )
+    .await;
+    assert_eq!(ok["status"], "succeeded", "{ok}");
+    assert_eq!(
+        writes(&started),
+        [write(
+            "POST",
+            "/4002/comments/",
+            json!({"text": "Prefixed check passed."})
+        )]
+    );
+}
+
+#[tokio::test]
+async fn check_endpoint_evaluates_preconditions_without_writing() {
+    let started = start().await;
+
+    // Empty preconditions -> ok.
+    let (status, body) = started
+        .post("/v1/check", &json!({"preconditions": {}}))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, json!({"status": "ok"}));
+
+    // Passing sentry.exists and sentry.ticket_status -> ok.
+    let (status, body) = started
+        .post(
+            "/v1/check",
+            &json!({
+                "preconditions": {
+                    "sentry.exists": {"ticket": "sentry:issue:4002", "exists": true},
+                    "sentry.ticket_status": {"ticket": "sentry:issue:4002", "status": "unresolved"}
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, json!({"status": "ok"}));
+
+    // Passing case-insensitive status check on resolved issue 4004 -> ok.
+    let (status, body) = started
+        .post(
+            "/v1/check",
+            &json!({
+                "preconditions": {
+                    "sentry.ticket_status": {"ticket": "sentry:issue:4004", "status": "Resolved"}
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, json!({"status": "ok"}));
+
+    // Failing sentry.ticket_status reports actual status in `found`.
+    let (status, body) = started
+        .post(
+            "/v1/check",
+            &json!({
+                "preconditions": {
+                    "sentry.ticket_status": {"ticket": "sentry:issue:4002", "status": "resolved"}
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"], "failed", "{body}");
+    assert_eq!(body["precondition"], "sentry.ticket_status");
+    assert_eq!(body["found"], "unresolved");
+    assert!(body["message"].as_str().is_some());
+
+    // Failing sentry.exists on missing issue -> failed.
+    let (status, body) = started
+        .post(
+            "/v1/check",
+            &json!({
+                "preconditions": {
+                    "sentry.exists": {"ticket": "sentry:issue:4999", "exists": true}
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"], "failed", "{body}");
+    assert_eq!(body["precondition"], "sentry.exists");
+    assert_eq!(body["found"], "absent");
+
+    // Failing sentry.exists with exists: false on existing issue -> failed.
+    let (status, body) = started
+        .post(
+            "/v1/check",
+            &json!({
+                "preconditions": {
+                    "sentry.exists": {"ticket": "sentry:issue:4002", "exists": false}
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"], "failed", "{body}");
+    assert_eq!(body["precondition"], "sentry.exists");
+    assert_eq!(body["found"], "true");
+
+    // Passing sentry.exists with exists: false on missing issue -> ok.
+    let (status, body) = started
+        .post(
+            "/v1/check",
+            &json!({
+                "preconditions": {
+                    "sentry.exists": {"ticket": "sentry:issue:4999", "exists": false}
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, json!({"status": "ok"}));
+
+    // Unsupported precondition -> 200 unsupported.
+    let (status, body) = started
+        .post(
+            "/v1/check",
+            &json!({"preconditions": {"gitlab.head_sha": "deadbeef"}}),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"], "unsupported", "{body}");
+    assert_eq!(body["precondition"], "gitlab.head_sha");
+
+    // Invalid params -> 422 invalid_payload.
+    let (status, body) = started
+        .post(
+            "/v1/check",
+            &json!({"preconditions": {"sentry.exists": true}}),
+        )
+        .await;
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_payload");
+
+    // Upstream 500 -> 502 upstream_error.
+    started.world.lock().unwrap().fail = Some(("/issues/4002/", 500));
+    let (status, body) = started
+        .post(
+            "/v1/check",
+            &json!({
+                "preconditions": {
+                    "sentry.exists": {"ticket": "sentry:issue:4002", "exists": true}
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, 502, "{body}");
+    assert_eq!(body["error"]["code"], "upstream_error");
+
+    // Upstream 429 -> 429 rate_limited.
+    {
+        let mut world = started.world.lock().unwrap();
+        world.fail = Some(("/issues/4002/", 429));
+        world.retry_after = Some("120");
+    }
+    let (status, body) = started
+        .post(
+            "/v1/check",
+            &json!({
+                "preconditions": {
+                    "sentry.exists": {"ticket": "sentry:issue:4002", "exists": true}
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, 429, "{body}");
+    assert_eq!(body["error"]["code"], "rate_limited");
+
+    // Strictly read-only: zero writes across every check call.
+    assert!(writes(&started).is_empty());
+}

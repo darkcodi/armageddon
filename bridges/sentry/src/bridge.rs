@@ -5,14 +5,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use armageddon_bridge::sdk::{
-    Acted, Answered, Bridge, Configured, Ctx, Describe, Level, Scanned, Settings,
+    Acted, Answered, Bridge, CheckOutcome, Configured, Ctx, Describe, Level, Scanned, Settings,
 };
 use armageddon_proto::actions::ActionRequest;
+use armageddon_proto::check::CheckRequest;
 use armageddon_proto::error::Problem;
 use armageddon_proto::hello::{Account, Scope};
 use armageddon_proto::requests::RequestCall;
 use armageddon_proto::{BridgeState, ErrorCode, OpaqueId, ScopeId, Timestamp, Window};
 use reqwest::Url;
+use serde_json::json;
 use tokio::task::JoinHandle;
 
 use crate::client::{self, Organization, Project, Sentry, User};
@@ -210,29 +212,85 @@ impl SentryBridge {
 
 impl Bridge for SentryBridge {
     fn describe(&self) -> Describe {
+        let ticket_actions = ["ticket.comment", "ticket.transition", "ticket.assign"];
+        let ticket_preconditions = [
+            "exists",
+            "ticket_status",
+            "sentry.exists",
+            "sentry.ticket_status",
+        ];
         Describe::new("Sentry", env!("CARGO_PKG_VERSION"), "sentry")
             .display_name("Sentry")
             .icon("bug")
             .settings_schema(settings::schema())
             .event_kinds(EVENT_KINDS)
-            .action(
+            .action_described(
                 "ticket.comment",
                 "Comment on an issue",
-                ["exists", "ticket_status"],
+                "Post a markdown comment on a Sentry issue",
+                ticket_preconditions,
             )
-            .action(
+            .action_described(
                 "ticket.transition",
                 "Resolve, reopen or archive an issue",
-                ["exists", "ticket_status"],
+                "Change a Sentry issue's status (resolved, resolved_in_next_release, unresolved, or archived), optionally with a comment",
+                ticket_preconditions,
             )
-            .action(
+            .action_described(
                 "ticket.assign",
                 "Assign an issue",
-                ["exists", "ticket_status"],
+                "Assign a Sentry issue to yourself, another user, or a team",
+                ticket_preconditions,
             )
-            .request_labelled("object", "Read an issue and its stack trace")
-            .request_labelled("thread", "Read an issue's activity")
-            .request_labelled("search", "Find issues")
+            .request_described(
+                "object",
+                "Read an issue and its stack trace",
+                "Read a Sentry issue's metadata, releases, and latest event stack trace",
+                false,
+                None,
+            )
+            .request_described(
+                "thread",
+                "Read an issue's activity",
+                "Read a Sentry issue's comments, assignments, regressions, and status changes",
+                false,
+                None,
+            )
+            .request_described(
+                "search",
+                "Find issues",
+                "Search Sentry issues by query across all projects, assigned issues, or one project",
+                false,
+                None,
+            )
+            .precondition_decl(
+                "sentry.exists",
+                ticket_actions,
+                Some(json!({
+                    "type": "object",
+                    "required": ["ticket"],
+                    "properties": {
+                        "ticket": {"type": "string", "description": "Sentry issue ref"},
+                        "exists": {"type": "boolean", "default": true}
+                    }
+                })),
+                "The Sentry issue still exists",
+                true,
+            )
+            .precondition_decl(
+                "sentry.ticket_status",
+                ticket_actions,
+                Some(json!({
+                    "type": "object",
+                    "required": ["ticket", "status"],
+                    "properties": {
+                        "ticket": {"type": "string", "description": "Sentry issue ref"},
+                        "status": {"type": "string", "description": "Expected Sentry issue status"}
+                    }
+                })),
+                "The Sentry issue is still in this status",
+                true,
+            )
     }
 
     fn validate(&self, settings: &Settings) -> Vec<Problem> {
@@ -314,6 +372,10 @@ impl Bridge for SentryBridge {
             return Answered::failed(ErrorCode::Unavailable, "the bridge is not configured");
         };
         requests::answer(&session, call, ctx).await
+    }
+
+    async fn check_preconditions(&self, req: &CheckRequest, ctx: &Ctx) -> CheckOutcome {
+        actions::check_preconditions(self.session().as_deref(), req, ctx).await
     }
 }
 

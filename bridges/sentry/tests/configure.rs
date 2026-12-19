@@ -422,3 +422,118 @@ async fn a_successful_reconfigure_cancels_any_pending_retry_timer() {
     assert_eq!(calls(&seen), expected_calls);
     assert_eq!(hellos(&daemon).len(), hellos_before);
 }
+
+#[tokio::test]
+async fn hello_declares_descriptions_open_preconditions_and_unconfigured_check() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let running = started(&daemon, dir.path()).await;
+
+    let hello = wait_for_hello(&daemon, |_| true).await;
+    assert!(hello.check().is_empty(), "{:?}", hello.check());
+
+    let expected_preconditions = [
+        "exists",
+        "ticket_status",
+        "sentry.exists",
+        "sentry.ticket_status",
+    ];
+    for kind in ["ticket.comment", "ticket.transition", "ticket.assign"] {
+        let decl = hello
+            .action_kinds
+            .iter()
+            .find(|a| a.kind.as_str() == kind)
+            .unwrap();
+        assert!(
+            decl.description
+                .as_deref()
+                .is_some_and(|d| !d.trim().is_empty()),
+            "{kind} missing description"
+        );
+        let names: Vec<&str> = decl.preconditions.iter().map(|p| p.as_str()).collect();
+        assert_eq!(names, expected_preconditions, "{kind}");
+    }
+
+    for kind in ["object", "thread", "search"] {
+        let decl = hello
+            .request_kinds
+            .iter()
+            .find(|r| r.kind.as_str() == kind)
+            .unwrap();
+        assert!(
+            decl.description
+                .as_deref()
+                .is_some_and(|d| !d.trim().is_empty()),
+            "{kind} missing description"
+        );
+    }
+
+    assert_eq!(hello.preconditions.len(), 2);
+    let exists = hello
+        .preconditions
+        .iter()
+        .find(|p| p.name.as_str() == "sentry.exists")
+        .unwrap();
+    assert_eq!(
+        exists
+            .for_actions
+            .iter()
+            .map(|k| k.as_str())
+            .collect::<Vec<_>>(),
+        ["ticket.comment", "ticket.transition", "ticket.assign"]
+    );
+    assert_eq!(exists.about, "The Sentry issue still exists");
+    assert!(exists.default);
+    let exists_params = exists.params.as_ref().unwrap();
+    assert!(exists_params["properties"]["ticket"].is_object());
+    assert!(exists_params["properties"]["exists"].is_object());
+
+    let status = hello
+        .preconditions
+        .iter()
+        .find(|p| p.name.as_str() == "sentry.ticket_status")
+        .unwrap();
+    assert_eq!(
+        status
+            .for_actions
+            .iter()
+            .map(|k| k.as_str())
+            .collect::<Vec<_>>(),
+        ["ticket.comment", "ticket.transition", "ticket.assign"]
+    );
+    assert_eq!(status.about, "The Sentry issue is still in this status");
+    assert!(status.default);
+    let status_params = status.params.as_ref().unwrap();
+    assert!(status_params["properties"]["ticket"].is_object());
+    assert!(status_params["properties"]["status"].is_object());
+
+    // POST /v1/check works when unconfigured for empty and unknown preconditions.
+    let url = running.base_url().endpoint("/v1/check");
+    let (code, body) = call(
+        reqwest::Method::POST,
+        url.clone(),
+        Some(json!({"preconditions": {}})),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["status"], "ok");
+
+    let (code, body) = call(
+        reqwest::Method::POST,
+        url.clone(),
+        Some(json!({"preconditions": {"unknown.check": true}})),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["status"], "unsupported");
+    assert_eq!(body["precondition"], "unknown.check");
+
+    let (code, body) = call(
+        reqwest::Method::POST,
+        url,
+        Some(json!({"preconditions": {"sentry.exists": {"ticket": "sentry:issue:4002"}}})),
+    )
+    .await;
+    assert_eq!(code, 503, "{body}");
+    assert_eq!(body["error"]["code"], "unavailable");
+}

@@ -3,7 +3,6 @@
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -88,9 +87,21 @@ impl Session {
 }
 
 #[derive(Default)]
+struct RetryState {
+    generation: u64,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[derive(Default)]
 pub struct SlackBridge {
     session: Mutex<Option<Arc<Session>>>,
-    retrying: Arc<AtomicBool>,
+    retry: Arc<Mutex<RetryState>>,
+}
+
+impl Drop for SlackBridge {
+    fn drop(&mut self) {
+        self.cancel_retry();
+    }
 }
 
 impl SlackBridge {
@@ -109,18 +120,40 @@ impl SlackBridge {
         *self.session.lock().unwrap_or_else(PoisonError::into_inner) = session;
     }
 
+    fn cancel_retry(&self) {
+        let mut state = self.retry.lock().unwrap_or_else(PoisonError::into_inner);
+        state.generation = state.generation.wrapping_add(1);
+        if let Some(task) = state.task.take() {
+            task.abort();
+        }
+    }
+
     /// The SDK runs configure again only when asked, so a problem needs a timer.
     fn retry_later(&self, after: Duration, ctx: &Ctx) {
-        if self.retrying.swap(true, Ordering::SeqCst) {
-            return;
+        let mut state = self.retry.lock().unwrap_or_else(PoisonError::into_inner);
+        state.generation = state.generation.wrapping_add(1);
+        if let Some(task) = state.task.take() {
+            task.abort();
         }
-        let retrying = self.retrying.clone();
+        let generation = state.generation;
+        let retry = self.retry.clone();
         let ctx = ctx.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             ctx.sleep(after).await;
-            retrying.store(false, Ordering::SeqCst);
-            ctx.reconfigure();
+            let should_reconfigure = {
+                let mut state = retry.lock().unwrap_or_else(PoisonError::into_inner);
+                if state.generation == generation {
+                    state.task = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_reconfigure {
+                ctx.reconfigure();
+            }
         });
+        state.task = Some(task);
     }
 
     fn not_configured(&self, error: claude::Error, ctx: &Ctx) -> Configured {
@@ -176,6 +209,7 @@ impl Bridge for SlackBridge {
     }
 
     async fn configure(&self, settings: &Settings, ctx: &Ctx) -> Configured {
+        self.cancel_retry();
         self.set_session(None);
         let config = match Config::read(settings) {
             Read::Ready(config) => config,
@@ -315,6 +349,23 @@ enum Unready {
     Again(String),
 }
 
+const CHANNEL_ACCESS_ERRORS: [&str; 7] = [
+    "channel_not_found",
+    "not_in_channel",
+    "is_archived",
+    "access_denied",
+    "missing_scope",
+    "restricted_action",
+    "invalid_channel",
+];
+
+fn is_channel_access_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    CHANNEL_ACCESS_ERRORS
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
 fn read_first(config: &Config, ran: &Ran) -> Result<(Profile, Vec<Channel>), Unready> {
     let mut replies = ran.replies.iter();
     let me = match replies.next() {
@@ -332,13 +383,20 @@ fn read_first(config: &Config, ran: &Ran) -> Result<(Profile, Vec<Channel>), Unr
     let mut channels = Vec::new();
     for id in &config.channels {
         let name = match replies.next() {
-            Some(Ok(Reply::Ok(text))) => slack::parse_channel_name(text, id).ok(),
-            Some(Ok(Reply::Failed(_))) => None,
+            Some(Ok(Reply::Ok(text))) => {
+                slack::parse_channel_name(text, id).map_err(|_| Unready::Channel(id.clone()))?
+            }
+            Some(Ok(Reply::Failed(text))) => {
+                if is_channel_access_error(text) {
+                    return Err(Unready::Channel(id.clone()));
+                }
+                return Err(Unready::Again(format!(
+                    "Slack refused to read channel {id}: {}",
+                    one_line(text)
+                )));
+            }
             Some(Err(missing)) => return Err(unread(&format!("channel {id}"), missing)),
             None => return Err(Unready::Again(format!("No answer for channel {id}"))),
-        };
-        let Some(name) = name else {
-            return Err(Unready::Channel(id.clone()));
         };
         channels.push(Channel {
             id: id.clone(),
@@ -483,14 +541,22 @@ mod tests {
     #[test]
     fn a_channel_the_person_can_not_read_needs_settings() {
         let config = config(&["C06NKSERR6V"]);
-        let refused = ran(vec![
-            Ok(profile()),
-            Ok(Reply::Failed("channel_not_found".into())),
-        ]);
-        assert_eq!(
-            read_first(&config, &refused),
-            Err(Unready::Channel("C06NKSERR6V".into()))
-        );
+        for err in [
+            "channel_not_found",
+            "not_in_channel",
+            "is_archived",
+            "access_denied",
+            "missing_scope",
+            "restricted_action",
+            "invalid_channel",
+        ] {
+            let refused = ran(vec![Ok(profile()), Ok(Reply::Failed(err.into()))]);
+            assert_eq!(
+                read_first(&config, &refused),
+                Err(Unready::Channel("C06NKSERR6V".into())),
+                "{err}"
+            );
+        }
         let other = ran(vec![
             Ok(profile()),
             Ok(channel("Channel: #other (C0OTHER0001)")),
@@ -499,6 +565,28 @@ mod tests {
             read_first(&config, &other),
             Err(Unready::Channel("C06NKSERR6V".into()))
         );
+    }
+
+    #[test]
+    fn a_transient_channel_error_is_tried_again_later() {
+        let config = config(&["C06NKSERR6V"]);
+        for err in [
+            "ratelimited",
+            "rate_limited",
+            "service_unavailable",
+            "timeout",
+            "internal_error",
+            "fatal_error",
+        ] {
+            let transient = ran(vec![Ok(profile()), Ok(Reply::Failed(err.into()))]);
+            assert_eq!(
+                read_first(&config, &transient),
+                Err(Unready::Again(format!(
+                    "Slack refused to read channel C06NKSERR6V: {err}"
+                ))),
+                "{err}"
+            );
+        }
     }
 
     #[test]

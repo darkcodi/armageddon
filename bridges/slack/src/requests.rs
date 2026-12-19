@@ -462,26 +462,30 @@ pub(crate) fn read_thread(channel: &str, ts: &str) -> Call {
     )
 }
 
-/// A search for the one second of the message, in its channel.
+/// A search for the one second of the message, in its channel or DM.
 fn find_message(channel: &str, ts: &str) -> Call {
     let second: u64 = ts
         .split('.')
         .next()
         .and_then(|s| s.parse().ok())
         .unwrap_or_default();
-    Call::new(
-        slack::SEARCH,
-        json!({
-            "filters": format!("in:<#{channel}>"),
-            "after": second.saturating_sub(1).to_string(),
-            "before": (second + 1).to_string(),
-            "sort": "timestamp",
-            "include_context": false,
-            "include_bots": true,
-            "limit": SEARCH_PAGE,
-            "natural_language_query": "",
-        }),
-    )
+    let mut input = json!({
+        "after": second.saturating_sub(1).to_string(),
+        "before": (second + 1).to_string(),
+        "sort": "timestamp",
+        "include_context": false,
+        "include_bots": true,
+        "limit": SEARCH_PAGE,
+        "natural_language_query": "",
+    });
+    if let Some(map) = input.as_object_mut() {
+        if channel.starts_with('D') {
+            map.insert("channel_types".into(), json!("im,mpim"));
+        } else {
+            map.insert("filters".into(), json!(format!("in:<#{channel}>")));
+        }
+    }
+    Call::new(slack::SEARCH, input)
 }
 
 /// The search input for a query in Slack's own syntax, narrowed to a scope.
@@ -616,5 +620,23 @@ mod tests {
         assert_eq!(channel["filters"], "is:thread in:<#C0PAY00001>");
         assert_eq!(channel.get("keywords"), None);
         assert_eq!(search_base("deploy", Some("channel:nope"), me), None);
+    }
+
+    #[test]
+    fn find_message_uses_channel_types_for_dms_and_filters_for_channels() {
+        let dm = find_message("D01234567", "1797328750.000300");
+        assert_eq!(dm.tool, slack::SEARCH);
+        assert_eq!(dm.input["channel_types"], "im,mpim");
+        assert_eq!(dm.input.get("filters"), None);
+        assert_eq!(dm.input["after"], "1797328749");
+        assert_eq!(dm.input["before"], "1797328751");
+
+        let public = find_message("C0PAY00001", "1797328750.000300");
+        assert_eq!(public.input["filters"], "in:<#C0PAY00001>");
+        assert_eq!(public.input.get("channel_types"), None);
+
+        let private = find_message("G0PRIV0001", "1797328750.000300");
+        assert_eq!(private.input["filters"], "in:<#G0PRIV0001>");
+        assert_eq!(private.input.get("channel_types"), None);
     }
 }

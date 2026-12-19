@@ -39,6 +39,10 @@ echo run >> "$dir/runs"
 n=$(wc -l < "$dir/runs" | tr -d ' ')
 printf '%s\n' "$@" > "$dir/args.$n"
 cat > "$dir/prompt.$n"
+if [ -f "$dir/raw.$n" ]; then
+  cat "$dir/raw.$n"
+  exit 0
+fi
 count=$(grep -o '"tool":"' "$dir/prompt.$n" | wc -l | tr -d ' ')
 answer='{"results":['
 k=0
@@ -91,6 +95,11 @@ impl Fake {
     /// The mod's whole answer in run `run`.
     pub fn answer_mod(&self, run: usize, answer: &Value) {
         std::fs::write(self.file(&format!("mod.{run}")), answer.to_string()).unwrap();
+    }
+
+    /// Raw JSON output from `claude` in run `run`, e.g. a login error report.
+    pub fn raw_report(&self, run: usize, report: &Value) {
+        std::fs::write(self.file(&format!("raw.{run}")), report.to_string()).unwrap();
     }
 
     /// The calls of a run, as (tool, input).

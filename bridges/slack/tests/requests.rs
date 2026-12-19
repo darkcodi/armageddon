@@ -147,6 +147,58 @@ async fn a_lone_message_the_search_does_not_show_yet_fails() {
 }
 
 #[tokio::test]
+async fn a_dm_thread_searches_im_and_mpim_without_channel_filter() {
+    let fake = Fake::new();
+    let dm = "D0DANA0001";
+    let dm_thread = json!({"messages": format!(
+        "Channel: DM ({dm})\n\n\
+         === THREAD PARENT MESSAGE ===\n\
+         From: dana <dana@example.com> (U0DANA0001)\n\
+         Time: 2026-12-15 01:59:10 PST\n\
+         Message TS: {DANA}\n\
+         > hey, can we deploy?\n\n\
+         No thread messsages\n"),
+        "pagination_info": "There are no more messages in this thread.\n"});
+    let dm_hit = format!(
+        "Channel: DM (ID: {dm})\n\
+         Participants: Zed Ward (ID: {ME}), Dana Kim (ID: U0DANA0001)\n\
+         From: Dana Kim <dana@example.com> (ID: U0DANA0001) \n\
+         Time: 2026-12-15 01:59:10 PST\n\
+         Message_ts: {DANA}\n\
+         Permalink: [link](https://acme.slack.com/archives/{dm}/p{})\n\
+         Text: \n> hey, can we deploy?\n",
+        DANA.replace('.', "")
+    );
+    fake.answer(1, 1, &dm_thread);
+    fake.answer(1, 2, &search(&[dm_hit], None));
+
+    let reading = fake
+        .request("thread", json!({"ref": format!("slack:msg:{dm}:{DANA}")}))
+        .await;
+
+    assert_eq!(fake.runs(), 1);
+    assert_eq!(
+        fake.calls(1),
+        [
+            (
+                "slack_read_thread".to_owned(),
+                json!({"channel_id": dm, "message_ts": DANA, "limit": 1000})
+            ),
+            (
+                "slack_search_public_and_private".to_owned(),
+                json!({"channel_types": "im,mpim", "after": "1797328749",
+                       "before": "1797328751", "sort": "timestamp", "include_context": false,
+                       "include_bots": true, "limit": 20, "natural_language_query": ""})
+            ),
+        ]
+    );
+    let events = events(&reading);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["kind"], "message.dm");
+    assert_eq!(events[0]["location"]["label"], "Dana Kim");
+}
+
+#[tokio::test]
 async fn a_thread_slack_cannot_find_is_not_found() {
     let fake = Fake::new();
     fake.fail(1, 1, "channel_not_found");

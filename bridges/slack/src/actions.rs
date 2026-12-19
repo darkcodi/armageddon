@@ -155,6 +155,9 @@ pub async fn act(session: &Session, action: &ActionRequest, dir: &Path) -> Actin
             None => Acted::unknown("no answer to the write"),
         },
     };
+    if matches!(acted, Acted::Failed(_) | Acted::Rejected(_)) {
+        remove_mark(&mark);
+    }
     actor.done(acted)
 }
 
@@ -165,6 +168,11 @@ fn make_mark(dir: &Path, mark: &Path) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     OpenOptions::new().write(true).create_new(true).open(mark)?;
     Ok(())
+}
+
+/// Removes the mark after a definitively unsent failure so the key can be retried.
+fn remove_mark(mark: &Path) {
+    let _ = std::fs::remove_file(mark);
 }
 
 fn code_of(error: &claude::Error) -> ErrorCode {
@@ -278,15 +286,19 @@ impl Actor<'_> {
         Acted::failed(code_of(error), why)
     }
 
-    /// Whether the action asks that its target still exists.
-    fn wants_exists(&self) -> bool {
-        matches!(self.action.preconditions.exists(), Some(Ok(true)))
+    /// What the action asks about its target's existence, or an error if not a bool.
+    fn exists(&self) -> Result<Option<bool>, Box<Acted>> {
+        match self.action.preconditions.exists() {
+            None => Ok(None),
+            Some(Ok(wanted)) => Ok(Some(wanted)),
+            Some(Err(e)) => Err(Box::new(invalid_precondition(EXISTS, &e.to_string()))),
+        }
     }
 
-    /// A read that failed: a gone target fails `exists`, if the action asks it.
-    fn gone_or_failed(&self, why: &str) -> Acted {
+    /// A read that failed: a gone target fails `exists`, if the action asks that it exists.
+    fn gone_or_failed(&self, why: &str, wanted_exists: Option<bool>) -> Acted {
         let (code, why) = refused(why);
-        if code == ErrorCode::NotFound && self.wants_exists() {
+        if code == ErrorCode::NotFound && wanted_exists == Some(true) {
             Acted::precondition_failed_finding_nothing(EXISTS)
         } else {
             Acted::failed(code, why)
@@ -297,13 +309,19 @@ impl Actor<'_> {
         let Some((channel, ts)) = message_ref(reply.r#in.as_str()) else {
             return Err(Box::new(invalid("in", "not a Slack message ref")));
         };
+        let exists = self.exists()?;
         // The reply goes to the root: Slack does not take a reply's ts as a thread.
         let located = match self.reader.locate(channel, ts).await {
             Ok(Ok(located)) => located,
-            Ok(Err((ErrorCode::NotFound, why))) => return Err(Box::new(self.gone_or_failed(&why))),
+            Ok(Err((ErrorCode::NotFound, why))) => {
+                return Err(Box::new(self.gone_or_failed(&why, exists)));
+            }
             Ok(Err((code, why))) => return Err(Box::new(Acted::failed(code, why))),
             Err(error) => return Err(Box::new(self.stopped(&error))),
         };
+        if exists == Some(false) {
+            return Err(Box::new(Acted::precondition_failed(EXISTS, json!(true))));
+        }
         if let Some(since) = self.action.preconditions.not_replied_since() {
             let since = match since {
                 Ok(since) => since,
@@ -348,7 +366,8 @@ impl Actor<'_> {
         let Some(to) = target(send.to.as_str()) else {
             return Err(Box::new(invalid("to", "not a Slack channel or user ref")));
         };
-        if self.wants_exists() {
+        let exists = self.exists()?;
+        if let Some(wanted) = exists {
             let read = if is_user_id(to) {
                 Call::new(
                     slack::READ_USER_PROFILE,
@@ -358,8 +377,11 @@ impl Actor<'_> {
                 Call::new(slack::READ_CHANNEL, json!({"channel_id": to, "limit": 1}))
             };
             match self.reader.read_one(read).await {
+                Ok(Ok(_)) if !wanted => {
+                    return Err(Box::new(Acted::precondition_failed(EXISTS, json!(true))));
+                }
                 Ok(Ok(_)) => {}
-                Ok(Err(why)) => return Err(Box::new(self.gone_or_failed(&why))),
+                Ok(Err(why)) => return Err(Box::new(self.gone_or_failed(&why, exists))),
                 Err(error) => return Err(Box::new(self.stopped(&error))),
             }
         }
@@ -376,15 +398,20 @@ impl Actor<'_> {
         let Some((channel, ts)) = message_ref(react.on.as_str()) else {
             return Err(Box::new(invalid("on", "not a Slack message ref")));
         };
-        if self.wants_exists() {
+        let exists = self.exists()?;
+        if let Some(wanted) = exists {
             let answer = self.reader.read_one(read_thread(channel, ts)).await;
             let found = match answer {
                 Ok(Ok(text)) => crate::messages::parse_thread(&text, channel, ts),
                 Ok(Err(why)) => Err(why),
                 Err(error) => return Err(Box::new(self.stopped(&error))),
             };
-            if let Err(why) = found {
-                return Err(Box::new(self.gone_or_failed(&why)));
+            match found {
+                Ok(_) if !wanted => {
+                    return Err(Box::new(Acted::precondition_failed(EXISTS, json!(true))));
+                }
+                Ok(_) => {}
+                Err(why) => return Err(Box::new(self.gone_or_failed(&why, exists))),
             }
         }
         Ok(Write {

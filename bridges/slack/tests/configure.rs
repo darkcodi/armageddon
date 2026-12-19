@@ -343,6 +343,75 @@ async fn a_channel_it_can_not_read_needs_settings() {
     .await;
     assert_eq!(hello.state, BridgeState::NeedsSettings);
     assert!(hello.scopes.is_empty());
+    // Permanent channel errors do not schedule a retry timer.
+    assert!(!w.clock.sleeps().contains(&Duration::from_secs(60)));
+    assert!(!w.clock.sleeps().contains(&Duration::from_secs(600)));
+}
+
+#[tokio::test]
+async fn a_transient_channel_error_is_an_error_and_retries_in_a_minute() {
+    let w = world().await;
+    w.fake.answer(&good_run(json!("ratelimited"), true));
+
+    let (status, _) = put_settings(&w.running, w.settings()).await;
+    assert_eq!(status, 200);
+
+    let hello = wait_for_hello(&w.daemon, |h| h.state == BridgeState::Error).await;
+    assert!(
+        hello
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("ratelimited") && m.contains("Trying again in a minute")),
+        "{hello:?}"
+    );
+    assert_eq!(w.fake.runs(), 1);
+
+    w.fake.answer(&good_run(pay_team(), false));
+    w.clock.advance(Duration::from_secs(60));
+    let hello = wait_for_hello(&w.daemon, |h| h.state == BridgeState::Ok).await;
+    assert_eq!(hello.account.unwrap().name.as_deref(), Some("zzz"));
+    assert_eq!(w.fake.runs(), 2);
+}
+
+#[tokio::test]
+async fn a_successful_configure_cancels_a_pending_retry_timer() {
+    let w = world().await;
+    w.fake.crash("Error: transient outage\n");
+
+    let (status, _) = put_settings(&w.running, w.settings()).await;
+    assert_eq!(status, 200);
+    wait_for_hello(&w.daemon, |h| h.state == BridgeState::Error).await;
+    assert_eq!(w.fake.runs(), 1);
+
+    // Ensure the 60s retry task is armed on the fake clock before recovering.
+    let armed = tokio::time::timeout(WAIT, async {
+        while !w.clock.sleeps().contains(&Duration::from_secs(60)) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    assert!(armed.is_ok(), "retry timer was never scheduled");
+
+    // Recover before 60s via updated settings.
+    w.clock.advance(Duration::from_secs(10));
+    w.fake.answer(&good_run(pay_team(), false));
+    let mut updated = w.settings();
+    updated["watch_dms"] = json!(false);
+    let (status, _) = put_settings(&w.running, updated).await;
+    assert_eq!(status, 200);
+    wait_for_hello(&w.daemon, |h| h.state == BridgeState::Ok).await;
+    assert_eq!(w.fake.runs(), 2);
+    let ok_hellos = hellos(&w.daemon).len();
+
+    // Advance past the original 60s retry deadline (total elapsed 70s, still < 120s scan interval).
+    w.clock.advance(Duration::from_secs(60));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(w.fake.runs(), 2, "stale retry timer triggered reconfigure");
+    assert_eq!(
+        hellos(&w.daemon).len(),
+        ok_hellos,
+        "stale retry timer sent a spurious hello"
+    );
 }
 
 #[tokio::test]

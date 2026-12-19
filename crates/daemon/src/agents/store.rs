@@ -12,27 +12,35 @@ use std::sync::Arc;
 
 use armageddon_agents::host::{
     AskAdapter, AskChanges, AskSaved, AssistantFinish, AssistantPending, AssistantPreview,
-    DrafterGuidance, EventWorkstream, HostSessionId, HostStore, IntakeStore, Interrupted, NewAsk,
-    RunOutcome, SessionRecord, StoreError, StoredEvent, Submitted, ThreadKey, TriageWrite,
-    WaitingQuestion, agent_role,
+    BudgetVerdict, DrafterGuidance, EventWorkstream, HostSessionId, HostStore, IntakeStore,
+    Interrupted, NewAsk, RunOutcome, SessionRecord, StoreError, StoredEvent, Submitted, ThreadKey,
+    TriageWrite, WaitingQuestion, agent_role,
 };
 use armageddon_agents::mcp::RunRef;
 use armageddon_agents::model::Role;
 use armageddon_agents::prompt::Guidance;
 use armageddon_agents::runtime::BoxFuture;
+use armageddon_agents::triage::{OpenProposal, OpenRun, OpenWork, OpenWorkstream, WorkstreamOp};
 use armageddon_core::store::{
     AgentsError, AskChanges as CoreChanges, AskSaved as CoreSaved, NewAsk as CoreAsk,
-    NewEventDecision, RunOutcome as CoreOutcome, SessionRecord as CoreRecord, Store,
-    StoreError as CoreError, TriageWrite as CoreTriage,
+    NewEventDecision, OpenWorkContext, PlaybookBudgetCheck, RunOutcome as CoreOutcome,
+    SessionRecord as CoreRecord, Store, StoreError as CoreError, TriageWrite as CoreTriage,
 };
 use armageddon_proto::Event;
 use armageddon_proto::hello::Account;
-use armageddon_proto::ids::{BridgeId, Ref};
+use armageddon_proto::ids::{BridgeId, EventId, OpaqueId, Ref};
 use armageddon_proto::local_api::agents::SessionState;
 use armageddon_proto::local_api::agents::asks::{Answer, AskRow, AskState};
 use armageddon_proto::local_api::agents::assistant::Ask;
 use armageddon_proto::local_api::agents::transcript::{Entry, EntryWhat};
-use armageddon_proto::local_api::ids::{AskId, RuleId, WorkstreamId};
+use armageddon_proto::local_api::bounds::MAX_LABEL_CHARS;
+use armageddon_proto::local_api::ids::{AskId, PlaybookId, RuleId, WorkstreamId};
+use armageddon_proto::local_api::playbooks::Playbook;
+use armageddon_proto::local_api::triage::WorkstreamDecision;
+use armageddon_proto::local_api::workstreams::{
+    CreateWorkstream, GetWorkstream, Priority, SetWorkstreamState, WorkstreamState,
+};
+use armageddon_proto::text::cleaned;
 use armageddon_proto::time::Timestamp;
 use armageddon_proto::{ActionKind, StandardActionKind};
 
@@ -547,6 +555,56 @@ impl HostStore for CoreStore {
     }
 }
 
+fn ws_state_label(state: WorkstreamState) -> &'static str {
+    match state {
+        WorkstreamState::Next => "next",
+        WorkstreamState::Doing => "doing",
+        WorkstreamState::Waiting => "waiting",
+        WorkstreamState::Done => "done",
+        WorkstreamState::Archived => "archived",
+    }
+}
+
+/// Converts core's [`OpenWorkContext`] into the agent triage/playbook [`OpenWork`] view.
+pub(crate) fn open_work_from_core(ctx: OpenWorkContext) -> OpenWork {
+    OpenWork {
+        workstreams: ctx
+            .workstreams
+            .into_iter()
+            .map(|w| OpenWorkstream {
+                id: w.id,
+                title: w.title,
+                state: ws_state_label(w.state).to_owned(),
+                goal: w.goal,
+                latest_note: w.latest_note,
+            })
+            .collect(),
+        runs: ctx
+            .runs
+            .into_iter()
+            .map(|r| OpenRun {
+                id: r.id,
+                playbook: r.playbook,
+                workstream: r.workstream,
+                state: r.state,
+                started_at: r.started_at,
+            })
+            .collect(),
+        proposals: ctx
+            .proposals
+            .into_iter()
+            .map(|p| OpenProposal {
+                id: p.id,
+                bridge: p.bridge,
+                kind: p.kind,
+                state: p.state,
+                summary: p.summary,
+                workstream: p.workstream,
+            })
+            .collect(),
+    }
+}
+
 impl IntakeStore for CoreStore {
     fn begin_intake(&self) -> BoxFuture<'_, Result<i64, StoreError>> {
         Box::pin(async move { self.read(|s| s.begin_intake()).await })
@@ -575,6 +633,7 @@ impl IntakeStore for CoreStore {
                             }),
                             answered: e.answered,
                             history: e.history,
+                            sent_by_armageddon: e.sent_by_armageddon,
                         },
                     )
                 })
@@ -584,22 +643,16 @@ impl IntakeStore for CoreStore {
 
     fn current(&self, seqs: Vec<i64>) -> BoxFuture<'_, Result<Vec<Current>, StoreError>> {
         Box::pin(async move {
-            self.read(move |s| {
-                let mut found = Vec::new();
-                for seq in seqs {
-                    if let Some(e) = s.events_after(seq.saturating_sub(1), 1)?.first()
-                        && e.seq == seq
-                    {
-                        found.push(Current {
-                            seq,
-                            answered: e.answered,
-                            history: e.history,
-                        });
-                    }
-                }
-                Ok(found)
-            })
-            .await
+            let flags = self.read(move |s| s.event_current_flags(&seqs)).await?;
+            Ok(flags
+                .into_iter()
+                .map(|(seq, answered, history, sent_by_armageddon)| Current {
+                    seq,
+                    answered,
+                    history,
+                    sent_by_armageddon,
+                })
+                .collect())
         })
     }
 
@@ -685,6 +738,142 @@ impl IntakeStore for CoreStore {
                     memories: got.memories,
                 },
             })
+        })
+    }
+
+    fn enabled_playbooks(&self) -> BoxFuture<'_, Result<Vec<Playbook>, StoreError>> {
+        Box::pin(async move { self.read(|s| s.enabled_playbooks()).await })
+    }
+
+    fn open_work(
+        &self,
+        bridge: BridgeId,
+        subject: Ref,
+        refs: Vec<Ref>,
+    ) -> BoxFuture<'_, Result<OpenWork, StoreError>> {
+        Box::pin(async move {
+            let ctx = self
+                .read(move |s| s.open_work_for_event(&bridge, &subject, &refs, None))
+                .await?;
+            Ok(open_work_from_core(ctx))
+        })
+    }
+
+    fn apply_workstream_op(
+        &self,
+        _bridge: BridgeId,
+        _event_id: EventId,
+        _subject: Ref,
+        _refs: Vec<Ref>,
+        op: WorkstreamOp,
+    ) -> BoxFuture<'_, Result<WorkstreamDecision, StoreError>> {
+        Box::pin(async move {
+            match op {
+                WorkstreamOp::None | WorkstreamOp::Hide => Ok(WorkstreamDecision::None),
+                WorkstreamOp::Link { workstream } => {
+                    self.write(move |s, changes| {
+                        match s.workstream(&GetWorkstream {
+                            id: workstream.clone(),
+                        }) {
+                            Ok(_) => {
+                                changes.touch_workstreams(std::slice::from_ref(&workstream));
+                                Ok(WorkstreamDecision::Linked { workstream })
+                            }
+                            Err(_) => Ok(WorkstreamDecision::None),
+                        }
+                    })
+                    .await
+                }
+                WorkstreamOp::Create { title, doing } => {
+                    let clean_title = cleaned(&title, MAX_LABEL_CHARS);
+                    if clean_title.is_empty() {
+                        return Ok(WorkstreamDecision::None);
+                    }
+                    self.write(move |s, changes| {
+                        let at = now();
+                        let req_id = armageddon_core::ids::request_id(at)
+                            .map_err(|e| Refused::Host(StoreError::Failed(e.to_string())))?;
+                        let key = OpaqueId::try_from(req_id.as_str())
+                            .map_err(|e| Refused::Host(StoreError::Failed(e.to_string())))?;
+                        let params = CreateWorkstream {
+                            key,
+                            title: clean_title,
+                            goal: None,
+                            priority: Priority::Normal,
+                            links: Vec::new(),
+                        };
+                        let Ok((head, _)) = s.create_workstream(&params, at) else {
+                            return Ok(WorkstreamDecision::None);
+                        };
+                        let ws_id = head.id;
+                        if doing {
+                            let _ = s.set_workstream_state(
+                                &SetWorkstreamState {
+                                    id: ws_id.clone(),
+                                    state: WorkstreamState::Doing,
+                                },
+                                at,
+                            );
+                        }
+                        changes.touch_workstreams(std::slice::from_ref(&ws_id));
+                        Ok(WorkstreamDecision::Created { workstream: ws_id })
+                    })
+                    .await
+                }
+            }
+        })
+    }
+
+    fn check_playbook_budget(
+        &self,
+        playbook_id: PlaybookId,
+        subject_key: String,
+        now: Timestamp,
+    ) -> BoxFuture<'_, Result<BudgetVerdict, StoreError>> {
+        Box::pin(async move {
+            let check = self
+                .read(move |s| s.check_playbook_budget(&playbook_id, &subject_key, now))
+                .await?;
+            Ok(match check {
+                PlaybookBudgetCheck::Allowed => BudgetVerdict::Allowed,
+                PlaybookBudgetCheck::Blocked { reason } => BudgetVerdict::Blocked { reason },
+            })
+        })
+    }
+
+    fn record_playbook_run(
+        &self,
+        session_id: HostSessionId,
+        playbook_id: PlaybookId,
+        subject_key: String,
+        now: Timestamp,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        Box::pin(async move {
+            self.write(move |s, _| {
+                s.record_playbook_run(&session_id, &playbook_id, &subject_key, now)?;
+                Ok(())
+            })
+            .await
+        })
+    }
+
+    fn on_armageddon_sent(
+        &self,
+        bridge: BridgeId,
+        _event_id: EventId,
+        subject: Ref,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        Box::pin(async move {
+            self.write(move |s, changes| {
+                if let Ok(ow) = s.open_work_for_event(&bridge, &subject, &[], None)
+                    && !ow.workstreams.is_empty()
+                {
+                    let ids: Vec<WorkstreamId> = ow.workstreams.into_iter().map(|w| w.id).collect();
+                    changes.touch_workstreams(&ids);
+                }
+                Ok(())
+            })
+            .await
         })
     }
 }

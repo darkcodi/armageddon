@@ -1125,3 +1125,305 @@ async fn triage_api_methods_and_live_inbox_events() {
     drop((app, reader, core));
     h.stop_now().await;
 }
+
+#[tokio::test]
+async fn playbooks_crud_and_presets() {
+    let h = Harness::start(Options::default()).await;
+    let mut app = h.app().await;
+    let mut reader = h.client("armctl").await;
+
+    // Initially empty list + 5 built-in system-agnostic presets.
+    let initial = reader.ok("playbooks.list", json!({})).await;
+    assert!(initial["playbooks"].as_array().unwrap().is_empty());
+    let presets = initial["presets"].as_array().unwrap();
+    assert_eq!(presets.len(), 5);
+
+    // Invalid playbook fields are rejected with invalid_params.
+    let invalid = app
+        .err(
+            "playbooks.create",
+            json!({
+                "name": "   ",
+                "when": "",
+                "model": "sonnet"
+            }),
+        )
+        .await;
+    assert_eq!(invalid["code"], "invalid_params");
+
+    // Create a playbook.
+    let created = app
+        .ok(
+            "playbooks.create",
+            json!({
+                "name": "Reply helper",
+                "enabled": true,
+                "when": "A direct question asks for my input.",
+                "do_instructions": "Draft a concise reply.",
+                "model": "sonnet",
+                "budget": {
+                    "max_runs_per_hour": 5,
+                    "max_open_per_subject": 2,
+                    "per_run_micros": 250_000
+                },
+                "preset": "reply"
+            }),
+        )
+        .await;
+    let id = created["id"].as_str().unwrap().to_owned();
+    assert!(id.starts_with("pb_"));
+    assert_eq!(created["name"], "Reply helper");
+    assert_eq!(created["budget"]["max_runs_per_hour"], 5);
+
+    // Duplicate name is rejected with conflict.
+    let dup = app
+        .err(
+            "playbooks.create",
+            json!({
+                "name": "Reply helper",
+                "when": "Another trigger",
+                "model": "haiku"
+            }),
+        )
+        .await;
+    assert_eq!(dup["code"], "conflict");
+
+    // Get and list return it.
+    assert_eq!(reader.ok("playbooks.get", json!({"id": id})).await, created);
+    let listed = reader.ok("playbooks.list", json!({})).await;
+    assert_eq!(listed["playbooks"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["playbooks"][0]["id"], id);
+
+    // Update it.
+    let updated = app
+        .ok(
+            "playbooks.update",
+            json!({
+                "id": id,
+                "name": "Reply helper v2",
+                "enabled": false,
+                "when": "Updated trigger criteria.",
+                "do_instructions": "",
+                "model": "haiku",
+                "budget": {
+                    "max_runs_per_hour": 10,
+                    "max_open_per_subject": 1
+                }
+            }),
+        )
+        .await;
+    assert_eq!(updated["name"], "Reply helper v2");
+    assert_eq!(updated["enabled"], false);
+    assert_eq!(updated["model"], "haiku");
+    assert_eq!(reader.ok("playbooks.get", json!({"id": id})).await, updated);
+
+    // Delete it; subsequent get returns not_found.
+    assert_eq!(
+        app.ok("playbooks.delete", json!({"id": id})).await,
+        json!({})
+    );
+    assert_eq!(
+        reader.err("playbooks.get", json!({"id": id})).await["code"],
+        "not_found"
+    );
+
+    drop((app, reader));
+    h.stop_now().await;
+}
+
+#[tokio::test]
+async fn triage_replay_dry_run_and_execute() {
+    use armageddon_agents::fake::{FakeInference, FakeRuntime, Script, Step};
+    use armageddon_agents::governor::{GovernedInference, GovernedRuntime};
+    use armageddon_agents::host::memory::FakeLauncher;
+    use armageddon_agents::host::{IntakeStore, RecordedDecision, TriageWrite};
+    use armageddon_proto::BridgeId;
+    use armageddon_proto::local_api::triage::{TriageOutcome, WorkstreamDecision};
+    use armageddond::agents::{Config, CoreStore, Drivers};
+    use armageddond::daemon::Daemon;
+    use std::sync::Arc;
+
+    // Seed playbook, event, and an old triage decision before starting the injected host.
+    let mut h = Harness::start(Options::default()).await;
+    let mut app = h.app().await;
+    let pb = app
+        .ok(
+            "playbooks.create",
+            json!({
+                "name": "Direct questions",
+                "enabled": true,
+                "when": "Someone asks a direct question.",
+                "do_instructions": "Draft a clear reply.",
+                "model": "sonnet"
+            }),
+        )
+        .await;
+    let pb_id = pb["id"].as_str().unwrap().to_owned();
+
+    let bridge = BridgeId::try_from("chat").unwrap();
+    let ev_time: armageddon_proto::Timestamp = "2026-12-15T10:00:00Z".parse().unwrap();
+    let core = CoreStore::new(h.daemon().store().clone());
+    let start = core.begin_intake().await.unwrap();
+    h.daemon()
+        .store()
+        .call({
+            let bridge = bridge.clone();
+            move |s| {
+                let ev = serde_json::from_value(json!({
+                    "id": "chat:msg:C1:1",
+                    "kind": "message.dm",
+                    "occurred_at": ev_time,
+                    "scope": "dms",
+                    "subject": "chat:msg:C1:1",
+                    "title": "Release question",
+                    "text": "Can we ship today?"
+                }))
+                .unwrap();
+                s.ingest_events(&bridge, &[ev], ev_time.into()).unwrap();
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+    let after = core.events_after(start, 10).await.unwrap();
+    let seq = after[0].0;
+    core.record_triage(TriageWrite {
+        at: ev_time,
+        through: seq,
+        events: vec![seq],
+        record: "{}".into(),
+        decisions: vec![RecordedDecision {
+            bridge: bridge.clone(),
+            event_id: "chat:msg:C1:1".parse().unwrap(),
+            event_revision: 1,
+            outcome: TriageOutcome::Decided,
+            playbook: None,
+            workstream: WorkstreamDecision::None,
+            needs_you: false,
+            reason: "Old decision before playbook".into(),
+            runs: Vec::new(),
+        }],
+    })
+    .await
+    .unwrap();
+    drop((core, app));
+    h.stop().await;
+
+    let verdict = || {
+        FakeInference::value(json!({
+            "verdicts": [{
+                "event": "e1",
+                "playbook": pb_id,
+                "workstream_action": "none",
+                "workstream_id": null,
+                "workstream_title": null,
+                "workstream_state": null,
+                "needs_you": true,
+                "why": "Matches Direct questions playbook."
+            }]
+        }))
+    };
+    let launcher = Arc::new(FakeLauncher::new(h.root.path()));
+    let model = FakeInference::new([verdict(), verdict(), verdict()]);
+    let runtime = FakeRuntime::new([Script {
+        on_start: vec![],
+        turns: vec![vec![Step::Hang]],
+    }]);
+    let mut config = h.config();
+    let launch_clone = launcher.clone();
+    config.tuning.agents = Some(Config::Injected(Box::new(move |gov| Drivers {
+        runtime: Arc::new(GovernedRuntime::new(runtime, gov.clone())),
+        inference: Arc::new(GovernedInference::new(model, gov)),
+        launcher: launch_clone,
+    })));
+    h.running = Some(Daemon::start(config).await.unwrap());
+    h.base = format!("http://{}", h.daemon().local_addr());
+
+    let mut app = h.app().await;
+
+    // Invalid selection is rejected with invalid_params.
+    let bad = app
+        .err(
+            "triage.replay",
+            json!({
+                "selection": {"kind": "events", "events": []},
+                "dry_run": true
+            }),
+        )
+        .await;
+    assert_eq!(bad["code"], "invalid_params");
+
+    // Dry run with AtThatTime: side-by-side Old vs New comparison, zero runs launched.
+    let dry_hist = app
+        .ok(
+            "triage.replay",
+            json!({
+                "selection": {
+                    "kind": "events",
+                    "events": [{"bridge": "chat", "id": "chat:msg:C1:1"}]
+                },
+                "context": "at_that_time",
+                "dry_run": true
+            }),
+        )
+        .await;
+    assert_eq!(dry_hist["dry_run"], true);
+    assert!(
+        dry_hist
+            .get("executed_runs")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+    );
+    assert!(launcher.launched().is_empty());
+    let items = dry_hist["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["changed"], true);
+    assert!(!items[0]["old"]["needs_you"].as_bool().unwrap_or(false));
+    assert_eq!(items[0]["new"]["needs_you"], true);
+    assert_eq!(items[0]["new"]["playbook"], pb_id);
+
+    // Dry run with Now context also launches zero runs.
+    let dry_now = app
+        .ok(
+            "triage.replay",
+            json!({
+                "selection": {
+                    "kind": "range",
+                    "from": "2026-12-15T09:00:00Z",
+                    "to": "2026-12-15T11:00:00Z",
+                    "bridge": "chat"
+                },
+                "context": "now",
+                "dry_run": true
+            }),
+        )
+        .await;
+    assert_eq!(dry_now["items"].as_array().unwrap().len(), 1);
+    assert!(launcher.launched().is_empty());
+
+    // Run for real (`dry_run: false`): launches the playbook run and returns executed_runs.
+    let live = app
+        .ok(
+            "triage.replay",
+            json!({
+                "selection": {
+                    "kind": "events",
+                    "events": [{"bridge": "chat", "id": "chat:msg:C1:1"}]
+                },
+                "context": "now",
+                "dry_run": false
+            }),
+        )
+        .await;
+    assert_eq!(live["dry_run"], false);
+    let runs = live["executed_runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(live["items"][0]["new"]["runs"], json!(runs));
+    common::api::until("replayed playbook run launched", async || {
+        launcher.launched().len() == 1
+    })
+    .await;
+
+    drop((app, launcher));
+    h.stop_now().await;
+}

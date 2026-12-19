@@ -160,6 +160,12 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         | Method::EventsTriage
         | Method::TriageList
         | Method::TriageDismissEvent
+        | Method::TriageReplay
+        | Method::PlaybooksList
+        | Method::PlaybooksGet
+        | Method::PlaybooksCreate
+        | Method::PlaybooksUpdate
+        | Method::PlaybooksDelete
         | Method::Search
         | Method::Subscribe
         | Method::Unsubscribe
@@ -548,6 +554,44 @@ pub(super) async fn call(
                 })
                 .await
                 .map_err(store_error)?;
+            ok(&Empty {})
+        }
+        Params::TriageReplay(p) => super::replay::call(ctx, p).await,
+        Params::PlaybooksList(_) => {
+            let list = ctx
+                .store
+                .call(|s| s.list_playbooks())
+                .await
+                .map_err(store_error)?;
+            ok(&list)
+        }
+        Params::PlaybooksGet(p) => ok(&read(ctx, move |s| s.get_playbook(&p.id)).await?),
+        Params::PlaybooksCreate(p) => {
+            let now: Timestamp = ctx.timer.now().into();
+            let created = ctx
+                .store
+                .call(move |s| Ok(s.create_playbook(&p, now)))
+                .await
+                .map_err(store_error)?
+                .map_err(super::proposals::call_error)?;
+            ok(&created)
+        }
+        Params::PlaybooksUpdate(p) => {
+            let now: Timestamp = ctx.timer.now().into();
+            let updated = ctx
+                .store
+                .call(move |s| Ok(s.update_playbook(&p, now)))
+                .await
+                .map_err(store_error)?
+                .map_err(super::proposals::call_error)?;
+            ok(&updated)
+        }
+        Params::PlaybooksDelete(p) => {
+            ctx.store
+                .call(move |s| Ok(s.delete_playbook(&p.id)))
+                .await
+                .map_err(store_error)?
+                .map_err(super::proposals::call_error)?;
             ok(&Empty {})
         }
     }

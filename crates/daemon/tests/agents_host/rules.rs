@@ -6,9 +6,20 @@ use super::*;
 use armageddon_agents::fake::Gate;
 use armageddon_proto::local_api::agents::SessionState;
 
-fn verdict_ask() -> Result<armageddon_agents::Generated<Value>, armageddon_agents::InferenceError> {
+fn verdict_ask(
+    pb_id: &str,
+) -> Result<armageddon_agents::Generated<Value>, armageddon_agents::InferenceError> {
     FakeInference::value(json!({"verdicts":[
-        {"event":"e1","kind":"ask","needs_you":true,"playbook":"reply","why_now":"Dana asked."}
+        {
+            "event": "e1",
+            "playbook": pb_id,
+            "workstream_action": "none",
+            "workstream_id": null,
+            "workstream_title": null,
+            "workstream_state": null,
+            "needs_you": true,
+            "why": "Dana asked."
+        }
     ]}))
 }
 
@@ -27,6 +38,19 @@ async fn drafter_gets_matching_guides_and_memories_and_counts_applied_once_acros
     );
     let (status, body) = h.push("b1", "/v1/hello", &hello).await;
     assert_eq!(status, 200, "{body}");
+    let pb = app
+        .ok(
+            "playbooks.create",
+            json!({
+                "name": "Reply drafting",
+                "enabled": true,
+                "when": "Someone asks a direct question.",
+                "do_instructions": "Draft a concise reply.",
+                "model": "sonnet"
+            }),
+        )
+        .await;
+    let pb_id = pb["id"].as_str().unwrap().to_owned();
 
     // Seed rules and memories via the local API:
     // Matching: all-drafts guide, b1-scoped guide, b1+message.reply guide.
@@ -98,13 +122,17 @@ async fn drafter_gets_matching_guides_and_memories_and_counts_applied_once_acros
     drop(app);
     h.stop().await;
 
-    // Start daemon with ONE working drafter script (second thread's launch will fail at start).
+    // Start daemon with ONE working playbook script (second thread's launch will fail at start).
     let gate = Gate::default();
     let launcher = Arc::new(FakeLauncher::new(h.root.path()));
-    let model = FakeInference::new([verdict_ask(), verdict_ask(), verdict_ask()]);
+    let model = FakeInference::new([
+        verdict_ask(&pb_id),
+        verdict_ask(&pb_id),
+        verdict_ask(&pb_id),
+    ]);
     let runtime = FakeRuntime::new([Script {
         on_start: vec![],
-        turns: vec![vec![Step::Gate(gate.clone())], vec![Step::Hang]],
+        turns: vec![vec![Step::Gate(gate.clone())]],
     }]);
     let record = runtime.record();
     let mut config = h.config();
@@ -176,26 +204,21 @@ async fn drafter_gets_matching_guides_and_memories_and_counts_applied_once_acros
         assert_eq!(counts[r["id"].as_str().unwrap()], (0, 1));
     }
 
-    // 2) Follow-up asking message in the SAME thread (`Host::more`) -> no GUIDANCE re-sent, no double-count.
-    let session = launcher.launched()[0].0.session.clone();
+    // 2) Follow-up asking message in the SAME thread hits max_open_per_subject=1 while the first
+    //    run is open -> blocked by budget, no second launch, no double-count.
     let mut q2 = question(2);
     q2["subject"] = thread_subject;
     push(&h, &[q2]).await;
-    // `Host::more` persists `given_through = 2` before `handle.send` waits on `gate`.
-    until("second ask given to running drafter", async || {
-        stored(&h, &session).await.given_through == Some(2)
+    until("second ask triaged under budget", async || {
+        cursor(&h).await == Some(2)
     })
     .await;
-    gate.open();
-    until("second turn sent via more", async || {
-        cursor(&h).await == Some(2) && turns(&record).len() >= 2
-    })
-    .await;
-    assert!(!turns(&record)[1].contains("<<<GUIDANCE"));
+    assert_eq!(launcher.launched().len(), 1);
     let counts = applied_map(&mut app).await;
     for r in [&r_all, &r_b1, &r_both] {
         assert_eq!(counts[r["id"].as_str().unwrap()], (1, 1));
     }
+    gate.open();
 
     // 3) Asking message in a DIFFERENT thread whose drafter fails to launch (no script left) ->
     // `applied` does NOT increment!

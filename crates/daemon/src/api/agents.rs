@@ -277,7 +277,7 @@ fn command_error(e: HostError) -> ApiError {
         | H::Store(S::Conflict(_) | S::DrafterBusy { .. }) => Code::Conflict,
         H::Invalid(_) | H::Store(S::Invalid(_)) => Code::InvalidParams,
         H::AskEnded { state } | H::Store(S::AskEnded { state }) => return ended(state),
-        H::Busy | H::Gone | H::Full => Code::Unavailable,
+        H::Busy | H::Gone | H::Full | H::Refused(_) => Code::Unavailable,
         H::Store(S::Failed(_)) => {
             return ApiError::new(
                 Code::Internal,

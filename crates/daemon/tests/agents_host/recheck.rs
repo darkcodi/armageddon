@@ -5,7 +5,6 @@ use armageddon_agents::fake::{Answer, Gate};
 use armageddon_agents::governor::{Governor, Outcome};
 use armageddon_agents::playbook::reply::AdmittedRedraft;
 use armageddon_agents::runtime::BoxFuture;
-use armageddon_agents::triage::collector::MAX_EVENTS;
 use armageddon_agents::{Inference, InferenceError, InferenceRequest};
 use common::api::Client;
 use std::time::Duration;
@@ -75,8 +74,78 @@ async fn settings(app: &mut Client, model: &str) {
 }
 
 async fn stale(answers: impl IntoIterator<Item = Answer>) -> Card {
-    let mut h = Harness::prepare(Options::default());
+    let mut h = Harness::start(Options::default()).await;
     let fake = Fake::start().await;
+    let mut app = h.app().await;
+    app.ok("bridges.register", url("b1", "B1", &fake.url)).await;
+    let mut hello = common::hello(&fake.url);
+    hello["action_kinds"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"kind":"message.reply","label":"Reply",
+        "payload_schema":null,"preconditions":["exists","not_replied_since"]}));
+    let (status, body) = h.push("b1", "/v1/hello", &hello).await;
+    assert_eq!(status, 200, "{body}");
+
+    let q = question(1);
+    push(&h, std::slice::from_ref(&q)).await;
+    // Queue a Role::Drafter session bound to q's thread so `proposals.recheck` owns it.
+    let store = CoreStore::new(h.daemon().store().clone());
+    let at = jiff::Timestamp::now().into();
+    let first = Turn::of("draft reply", TurnKind::First);
+    let drafter_id = store.new_id().unwrap();
+    store
+        .save(
+            SessionRecord {
+                id: drafter_id.clone(),
+                claude: SessionId::random(),
+                setup: SessionSetup {
+                    role: Role::Drafter,
+                    cwd: h.data.join("agents"),
+                    model: None,
+                    prompt: None,
+                    budget_usd: None,
+                    workstream: None,
+                    first: first.clone(),
+                    ends: Ends::Done,
+                    proposes: Proposes::Reply {
+                        bridge: "b1".parse().unwrap(),
+                        r#in: q["id"].as_str().unwrap().parse().unwrap(),
+                    },
+                    thread: Some(armageddon_agents::host::ThreadKey {
+                        bridge: "b1".parse().unwrap(),
+                        subject: q["subject"].as_str().unwrap().parse().unwrap(),
+                    }),
+                    nonce: None,
+                },
+                model: "opus".into(),
+                state: SessionState::Queued {
+                    why: Held::AtOnce,
+                    since: at,
+                },
+                started_at: at,
+                ended_at: None,
+                ran_ms: 0,
+                running_since: None,
+                cost_micros: None,
+                claude_started: false,
+                cut_mid_turn: false,
+                resumed_after_restart: false,
+                queued_turn: Some(first),
+                bridge_waits: vec![],
+                question: None,
+                open_tools: vec![],
+                given_through: Some(1),
+                pressed_through: None,
+                pending_guides: Vec::new(),
+            },
+            at,
+        )
+        .await
+        .unwrap();
+    drop((store, app));
+    h.stop().await;
+
     let gate = Gate::new();
     let runtime = FakeRuntime::new([Script {
         on_start: vec![],
@@ -84,14 +153,18 @@ async fn stale(answers: impl IntoIterator<Item = Answer>) -> Card {
     }]);
     let record = runtime.record();
     let model = Model {
-        triage: FakeInference::new([
-            FakeInference::value(json!({"verdicts":[
-                {"event":"e1","kind":"ask","needs_you":true,"playbook":"reply","why_now":"Can we ship?"}
-            ]})),
-            FakeInference::value(json!({"verdicts":[
-                {"event":"e1","kind":"update","needs_you":false,"playbook":"none","why_now":"Edited."}
-            ]})),
-        ]),
+        triage: FakeInference::new([FakeInference::value(json!({"verdicts":[
+            {
+                "event": "e1",
+                "playbook": null,
+                "workstream_action": "none",
+                "workstream_id": null,
+                "workstream_title": null,
+                "workstream_state": null,
+                "needs_you": false,
+                "why": "Edited."
+            }
+        ]}))]),
         replies: FakeInference::new(answers),
         release: Arc::default(),
     };
@@ -111,26 +184,7 @@ async fn stale(answers: impl IntoIterator<Item = Answer>) -> Card {
     h.base = format!("http://{}", h.daemon().local_addr());
     let gov = rx.await.unwrap();
     let mut app = h.app().await;
-    app.ok("bridges.register", url("b1", "B1", &fake.url)).await;
-    let mut hello = common::hello(&fake.url);
-    hello["action_kinds"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"kind":"message.reply","label":"Reply",
-        "payload_schema":null,"preconditions":["exists","not_replied_since"]}));
-    let (status, body) = h.push("b1", "/v1/hello", &hello).await;
-    assert_eq!(status, 200, "{body}");
 
-    // Fill a burst so intake runs immediately. Only the first message is
-    // someone else's and goes to the model.
-    let q = question(1);
-    let mut batch = vec![q.clone()];
-    for n in 2..=u32::try_from(MAX_EVENTS).unwrap() {
-        let mut own = question(n);
-        own["actor"]["is_me"] = json!(true);
-        batch.push(own);
-    }
-    push(&h, &batch).await;
     until("the original drafter", async || !turns(&record).is_empty()).await;
     let run = &launcher.launched()[0].0;
     let args = json!({"bridge":"b1","kind":"message.reply","payload":{"in":q["id"],"text":"original answer"},

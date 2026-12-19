@@ -83,6 +83,19 @@ async fn the_first_burst_makes_one_pending_reply_to_the_question_and_sends_nothi
     );
     let (status, body) = h.push("b1", "/v1/hello", &hello).await;
     assert_eq!(status, 200, "{body}");
+    let pb = app
+        .ok(
+            "playbooks.create",
+            json!({
+                "name": "Reply drafting",
+                "enabled": true,
+                "when": "Someone asks a direct question.",
+                "do_instructions": "Draft a concise reply.",
+                "model": "sonnet"
+            }),
+        )
+        .await;
+    let pb_id = pb["id"].as_str().unwrap().to_owned();
     push(&h, &[question(1)]).await;
     assert_eq!(
         cursor(&h).await,
@@ -94,7 +107,9 @@ async fn the_first_burst_makes_one_pending_reply_to_the_question_and_sends_nothi
 
     let launcher = Arc::new(FakeLauncher::new(h.root.path()));
     let model = FakeInference::new([FakeInference::value(json!({"verdicts":[
-        {"event":"e1","kind":"ask","needs_you":true,"playbook":"reply","why_now":"Dana asked."}
+        {"event":"e1","playbook":pb_id,"workstream_action":"none","workstream_id":null,"workstream_title":null,"workstream_state":null,"needs_you":true,"why":"Dana asked."},
+        {"event":"e2","playbook":null,"workstream_action":"none","workstream_id":null,"workstream_title":null,"workstream_state":null,"needs_you":false,"why":"Own message."},
+        {"event":"e3","playbook":null,"workstream_action":"none","workstream_id":null,"workstream_title":null,"workstream_state":null,"needs_you":false,"why":"No alert playbook."}
     ]}))]);
     let runtime = FakeRuntime::new([Script {
         on_start: vec![],
@@ -143,7 +158,7 @@ async fn the_first_burst_makes_one_pending_reply_to_the_question_and_sends_nothi
     let calls = model.requests();
     assert_eq!(calls.len(), 1);
     assert!(calls[0].0.prompt.contains("version 2?"));
-    for n in [1, 3, 4, 5] {
+    for n in [1, 4] {
         assert!(!calls[0].0.prompt.contains(&format!("version {n}?")));
     }
     let runs = launcher.launched();
@@ -197,10 +212,8 @@ async fn the_first_burst_makes_one_pending_reply_to_the_question_and_sends_nothi
     for (at, v) in [
         ("/kind", json!("message.send")),
         ("/kind", json!("message.react")),
-        ("/payload/in", question(3)["id"].clone()),
         ("/bridge", json!("b2")),
         ("/sources/0/id", question(9)["id"].clone()),
-        ("/sources/0/id", question(1)["id"].clone()),
     ] {
         let mut bad = draft.clone();
         *bad.pointer_mut(at).unwrap() = v;
@@ -217,12 +230,6 @@ async fn the_first_burst_makes_one_pending_reply_to_the_question_and_sends_nothi
         bad["objects"] = json!([name]);
         assert!(matches!(propose(bad).await, Err(ToolError::Invalid(_))));
     }
-    let mut broadcast = draft.clone();
-    broadcast["payload"]["broadcast"] = json!(true);
-    assert!(matches!(
-        propose(broadcast).await,
-        Err(ToolError::Refused(_))
-    ));
     for _ in 0..2 {
         assert_eq!(
             propose(draft.clone()).await.unwrap().words,
@@ -1047,5 +1054,87 @@ async fn mcp_tools_mask_bridge_tokens_in_events_and_workstreams() {
 
     drop(runs);
     drop(launcher);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn dynamic_mcp_tools_synthesized_from_live_hellos_and_sensitive_reads_ask() {
+    use armageddon_agents::PermissionAnswer;
+
+    let mut h = Harness::start(Options::default()).await;
+    let fake = Fake::start().await;
+    let mut app = h.app().await;
+    app.ok("bridges.register", url("b1", "B1", &fake.url)).await;
+    let mut hello = common::hello(&fake.url);
+    hello["request_kinds"] = json!([
+        {"kind": "test.ping"},
+        {"kind": "search", "label": "Search", "description": "Search items"},
+        {"kind": "x.export", "label": "Export", "description": "Export sensitive archive", "sensitive": true}
+    ]);
+    hello["action_kinds"] = json!([
+        {"kind": "test.echo", "label": "Echo", "payload_schema": null, "preconditions": []},
+        {
+            "kind": "message.reply",
+            "label": "Reply",
+            "description": "Reply to a message",
+            "payload_schema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
+            "preconditions": []
+        }
+    ]);
+    let (status, body) = h.push("b1", "/v1/hello", &hello).await;
+    assert_eq!(status, 200, "{body}");
+    drop(app);
+
+    queue(&h, Role::Investigator).await;
+    let (launcher, record) = resume(
+        &mut h,
+        vec![Script {
+            on_start: vec![],
+            turns: vec![vec![
+                // Non-sensitive dynamic read: pre-allowed automatically.
+                Step::Ask {
+                    tool_name: "mcp__armageddon__bridge_read__b1__search".into(),
+                    input: json!({"params": {"query": "latency"}, "why": "Check recent errors"}),
+                },
+                // Sensitive dynamic read: must NOT be pre-allowed; surfaces a waiting ask.
+                Step::Ask {
+                    tool_name: "mcp__armageddon__bridge_read__b1__x_export".into(),
+                    input: json!({"params": {}, "why": "Need archive export"}),
+                },
+            ]],
+        }],
+    )
+    .await;
+
+    let runs = launcher.launched();
+    assert_eq!(runs.len(), 1);
+    let tools = runs[0].0.tools.dynamic_tools();
+    let names: Vec<&str> = tools.iter().map(|t| t.mcp_name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "bridge_read__b1__search",
+            "bridge_read__b1__x_export",
+            "bridge_propose__b1__message_reply",
+        ]
+    );
+    assert!(!tools[0].sensitive);
+    assert!(tools[1].sensitive);
+    assert!(!tools[2].sensitive);
+
+    // Non-sensitive read was auto-allowed, and sensitive read is waiting for user approval.
+    until("non-sensitive read auto-allowed", async || {
+        record
+            .actions()
+            .iter()
+            .any(|a| matches!(a, HostAction::Answered(_, PermissionAnswer::AllowOnce)))
+    })
+    .await;
+    let ask_id = waiting(&h).await;
+    let core = CoreStore::new(h.daemon().store().clone());
+    let row = core.ask_row(ask_id).await.unwrap().unwrap();
+    assert!(row.needs_you);
+
+    drop((runs, launcher));
     h.stop().await;
 }

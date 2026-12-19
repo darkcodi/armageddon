@@ -13,6 +13,7 @@ mod store;
 pub use ledger::CoreLedger;
 pub use record::{from_core, thread_key, to_core};
 pub use store::CoreStore;
+pub(crate) use store::open_work_from_core;
 
 #[cfg(test)]
 mod tests;
@@ -62,6 +63,9 @@ pub(crate) struct Commands {
     pub rechecks: Arc<recheck::Rechecks>,
     pub cwd: PathBuf,
     pub settings: settings::Running,
+    pub inference: Arc<dyn Inference>,
+    pub triage: armageddon_agents::triage::TriageConfig,
+    pub intake_store: Arc<CoreStore>,
 }
 
 pub(crate) struct Agents {
@@ -146,6 +150,7 @@ impl Agents {
             .map_err(|_| "Agents already started")?;
         let delivery = store.clone();
         let permissions = store.clone();
+        let pre_links = links.clone();
         let handovers = handovers::Handovers::recover(&store).await?;
         let tools = Arc::new(tools::Tools {
             store,
@@ -164,8 +169,9 @@ impl Agents {
                 config: PermissionConfig::new(Duration::from_secs(20 * 60)),
                 pre_allowed: Arc::new(move || {
                     let store = permissions.clone();
+                    let links = pre_links.clone();
                     Box::pin(async move {
-                        match store.call(|s| Ok(s.agent_settings())).await {
+                        let base = match store.call(|s| Ok(s.agent_settings())).await {
                             Ok(Ok(settings)) => PreAllowed::except(settings.investigator_ask),
                             _ => {
                                 tracing::error!(
@@ -173,7 +179,23 @@ impl Agents {
                                 );
                                 PreAllowed::none()
                             }
+                        };
+                        let mut hellos = links.live_hellos();
+                        if hellos.is_empty()
+                            && let Ok(stored) = store.call(|s| s.live_hellos()).await
+                        {
+                            hellos = stored;
                         }
+                        let dynamic = armageddon_agents::mcp::dynamic::tools_from_hellos(&hellos);
+                        let mut pre = base.with_dynamic_tools(&dynamic);
+                        for (bridge, hello) in &hellos {
+                            for req in &hello.request_kinds {
+                                if req.sensitive {
+                                    pre = pre.with_sensitive(bridge.clone(), req.kind.clone());
+                                }
+                            }
+                        }
+                        pre
                     })
                 }),
                 backoff: Default::default(),
@@ -185,9 +207,9 @@ impl Agents {
         let intake = Arc::new(Intake::start_with_timing(
             host.clone(),
             IntakeParts {
-                store: core,
+                store: core.clone(),
                 inference: drivers.inference.clone(),
-                triage,
+                triage: triage.clone(),
                 drafter,
                 wall,
             },
@@ -204,9 +226,12 @@ impl Agents {
             commands: Commands {
                 host,
                 handovers,
-                rechecks: Arc::new(recheck::Rechecks::new(drivers.inference)),
+                rechecks: Arc::new(recheck::Rechecks::new(drivers.inference.clone())),
                 cwd,
                 settings: running,
+                inference: drivers.inference,
+                triage,
+                intake_store: core,
             },
             intake,
             answers,

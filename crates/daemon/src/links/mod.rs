@@ -114,6 +114,8 @@ pub struct Known {
     pub schemas: Schemas,
     /// What the local API shows of it.
     pub facts: HelloFacts,
+    /// The full accepted hello, for dynamic MCP tool synthesis and sensitive-request checks.
+    pub hello: Hello,
 }
 
 impl Known {
@@ -141,6 +143,7 @@ impl Known {
             told_secret_in_settings: AtomicBool::new(false),
             schemas,
             facts: HelloFacts::from_hello(hello, at.into()),
+            hello: hello.clone(),
         }
     }
 }
@@ -902,6 +905,21 @@ impl Links {
     /// The hello's facts, for checking results: `None` before a hello.
     pub fn known(&self, id: &BridgeId) -> Option<Arc<Known>> {
         lock(&self.bridges).get(id).and_then(|l| l.known.clone())
+    }
+
+    /// Connected enabled bridges' latest accepted `Hello` payloads, sorted by bridge id.
+    pub(crate) fn live_hellos(&self) -> Vec<(BridgeId, Hello)> {
+        let mut out: Vec<(BridgeId, Hello)> = lock(&self.bridges)
+            .iter()
+            .filter(|(_, link)| link.enabled && !link.unpublished)
+            .filter_map(|(id, link)| {
+                link.known
+                    .as_ref()
+                    .map(|known| (id.clone(), known.hello.clone()))
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+        out
     }
 
     /// Registry publishes a change of mode or enablement before Links.

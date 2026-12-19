@@ -465,6 +465,9 @@ impl DaemonTools for Tools {
     fn dropped(&self, _: &HostRun, tool: McpTool, _: Option<CallKey>) {
         tracing::debug!(?tool, "agent tool call interrupted");
     }
+    fn dynamic_tools(&self) -> Vec<armageddon_agents::mcp::DynamicToolSpec> {
+        armageddon_agents::mcp::dynamic::tools_from_hellos(&self.links.live_hellos())
+    }
 }
 
 pub(crate) struct Submission {

@@ -299,3 +299,217 @@ fn proposal_reads_validate_before_attention_and_leave_the_store_alone() {
     }
     assert_eq!(store.proposal(&request).unwrap(), original);
 }
+
+#[test]
+fn inbox_surfaces_active_needs_you_events_without_playbook_runs_and_counts_them() {
+    use crate::store::{NewEventDecision, TriageWrite, events::last_change};
+    use armageddon_proto::Event;
+    use armageddon_proto::local_api::ids::SessionId;
+    use armageddon_proto::local_api::triage::{
+        DismissTriageEvent, TriageOutcome, WorkstreamDecision,
+    };
+
+    let mut store = world();
+    let slack = bridge("slack");
+    store.begin_intake().unwrap();
+
+    let push_ev = |store: &mut Store, id: &str, occurred: &str, text: &str| {
+        let ev: Event = serde_json::from_value(json!({
+            "id": id,
+            "kind": "message.mention",
+            "occurred_at": format!("2026-12-15T{occurred}:00Z"),
+            "scope": "c",
+            "subject": id,
+            "subject_title": format!("Thread {id}"),
+            "text": text,
+        }))
+        .unwrap();
+        let (resp, _) = store
+            .ingest_events(&slack, &[PerItem::Valid(ev)], t(occurred))
+            .unwrap();
+        assert!(resp.rejected.is_empty());
+        last_change(store.connection()).unwrap()
+    };
+
+    let seq_a = push_ev(&mut store, "slack:msg:c:a", "10:01", "no playbook");
+    let seq_b = push_ev(&mut store, "slack:msg:c:b", "10:02", "playbook no run");
+    let seq_c = push_ev(&mut store, "slack:msg:c:c", "10:03", "superseded to false");
+    let seq_d = push_ev(&mut store, "slack:msg:c:d", "10:04", "upgraded to true");
+    let seq_e = push_ev(&mut store, "slack:msg:c:e", "10:05", "will be dismissed");
+    let seq_f = push_ev(&mut store, "slack:msg:c:f", "10:06", "will be deleted");
+
+    let ses: SessionId = "ses_01JFQ000000000000000000001".parse().unwrap();
+    let mk =
+        |id: &str, needs_you: bool, playbook: Option<&str>, runs: Vec<SessionId>, reason: &str| {
+            NewEventDecision {
+                bridge: slack.clone(),
+                event_id: id.parse().unwrap(),
+                event_revision: 1,
+                outcome: TriageOutcome::Decided,
+                playbook: playbook.map(str::to_owned),
+                workstream: WorkstreamDecision::None,
+                needs_you,
+                reason: reason.into(),
+                runs,
+            }
+        };
+
+    // First batch: A (playbook=None with run -> included!), B (playbook=Some, no run -> included!),
+    // C (needs_you=true), D (needs_you=false), E (needs_you=true), F (needs_you=true).
+    store
+        .record_triage(&TriageWrite {
+            at: t("10:10").into(),
+            through: seq_f,
+            events: vec![seq_a, seq_b, seq_c, seq_d, seq_e, seq_f],
+            record: "{}".into(),
+            decisions: vec![
+                mk(
+                    "slack:msg:c:a",
+                    true,
+                    None,
+                    vec![ses.clone()],
+                    "no playbook",
+                ),
+                mk("slack:msg:c:b", true, Some("reply"), vec![], "no run yet"),
+                mk("slack:msg:c:c", true, None, vec![], "initial"),
+                mk("slack:msg:c:d", false, None, vec![], "initial false"),
+                mk("slack:msg:c:e", true, None, vec![], "dismiss me"),
+                mk("slack:msg:c:f", true, None, vec![], "delete me"),
+            ],
+        })
+        .unwrap();
+
+    // Second batch: edit C and D so their latest decisions flip.
+    let seq_c2 = push_ev(&mut store, "slack:msg:c:c", "10:03", "edited C");
+    let seq_d2 = push_ev(&mut store, "slack:msg:c:d", "10:04", "edited D");
+    store
+        .record_triage(&TriageWrite {
+            at: t("10:12").into(),
+            through: seq_d2,
+            events: vec![seq_c2, seq_d2],
+            record: "{}".into(),
+            decisions: vec![
+                NewEventDecision {
+                    event_revision: 2,
+                    ..mk("slack:msg:c:c", false, None, vec![], "resolved")
+                },
+                NewEventDecision {
+                    event_revision: 2,
+                    ..mk("slack:msg:c:d", true, None, vec![], "now needs you")
+                },
+            ],
+        })
+        .unwrap();
+
+    // Dismiss E and delete F.
+    assert!(
+        store
+            .dismiss_triage_event(
+                &DismissTriageEvent {
+                    bridge: slack.clone(),
+                    id: "slack:msg:c:e".parse().unwrap(),
+                },
+                t("10:13").into(),
+            )
+            .unwrap()
+    );
+    let tomb: Event = serde_json::from_value(json!({
+        "id": "slack:msg:c:f",
+        "kind": "message.mention",
+        "occurred_at": "2026-12-15T10:06:00Z",
+        "subject": "slack:msg:c:f",
+        "deleted": true,
+    }))
+    .unwrap();
+    store
+        .ingest_events(&slack, &[PerItem::Valid(tomb)], t("10:14"))
+        .unwrap();
+
+    // Add one pending proposal so we verify needs_you sums proposals + events.
+    let _prop = reply(&mut store, "with-events");
+
+    let zone = jiff::tz::TimeZone::UTC;
+    let active = store
+        .start_focus(&Default::default(), t("10:15"), &zone)
+        .unwrap();
+    let inbox = store.inbox_in(t("10:16"), &zone).unwrap();
+    let ids: Vec<&str> = inbox.events.iter().map(|e| e.event_id.as_str()).collect();
+    // Newest first: D (10:12), then B and A (10:10, B has higher id than A).
+    assert_eq!(ids, ["slack:msg:c:d", "slack:msg:c:b", "slack:msg:c:a"]);
+    assert_eq!(inbox.events_more, 0);
+    assert_eq!(inbox.events[2].runs, vec![ses.clone()]);
+    assert_eq!(inbox.summary.needs_you, 1 + 3);
+    assert_eq!(active.held, 1 + 3);
+    assert_eq!(inbox.summary.focus, Some(active));
+
+    // Linking a run to B (which has playbook = Some("reply")) removes B from Inbox.
+    assert!(
+        store
+            .link_triage_run(&slack, &"slack:msg:c:b".parse().unwrap(), &ses)
+            .unwrap()
+    );
+    let after = store.inbox_in(t("10:17"), &zone).unwrap();
+    let after_ids: Vec<&str> = after.events.iter().map(|e| e.event_id.as_str()).collect();
+    assert_eq!(after_ids, ["slack:msg:c:d", "slack:msg:c:a"]);
+    assert_eq!(after.summary.needs_you, 1 + 2);
+    assert_eq!(after.summary.focus.unwrap().held, 1 + 2);
+}
+
+#[test]
+fn inbox_caps_needs_you_events_at_max_inbox_events_and_counts_events_more() {
+    use crate::store::{NewEventDecision, TriageWrite, events::last_change};
+    use armageddon_proto::Event;
+    use armageddon_proto::local_api::triage::{
+        MAX_INBOX_EVENTS, TriageOutcome, WorkstreamDecision,
+    };
+
+    let mut store = world();
+    let slack = bridge("slack");
+    store.begin_intake().unwrap();
+
+    let total = MAX_INBOX_EVENTS + 5;
+    let items: Vec<PerItem<Event>> = (0..total)
+        .map(|i| {
+            serde_json::from_value(json!({
+                "id": format!("slack:msg:c:ev{i:03}"),
+                "kind": "message.mention",
+                "occurred_at": "2026-12-15T10:00:00Z",
+                "scope": "c",
+                "subject": format!("slack:msg:c:ev{i:03}"),
+                "text": format!("event {i}"),
+            }))
+            .unwrap()
+        })
+        .collect();
+    let (resp, _) = store.ingest_events(&slack, &items, t("10:00")).unwrap();
+    assert!(resp.rejected.is_empty());
+    let through = last_change(store.connection()).unwrap();
+
+    let decisions = (0..total)
+        .map(|i| NewEventDecision {
+            bridge: slack.clone(),
+            event_id: format!("slack:msg:c:ev{i:03}").parse().unwrap(),
+            event_revision: 1,
+            outcome: TriageOutcome::Decided,
+            playbook: None,
+            workstream: WorkstreamDecision::None,
+            needs_you: true,
+            reason: "needs attention".into(),
+            runs: Vec::new(),
+        })
+        .collect();
+    store
+        .record_triage(&TriageWrite {
+            at: t("10:01").into(),
+            through,
+            events: Vec::new(),
+            record: "{}".into(),
+            decisions,
+        })
+        .unwrap();
+
+    let inbox = store.inbox(t("10:02"), t("00:00").into()).unwrap();
+    assert_eq!(inbox.events.len(), MAX_INBOX_EVENTS);
+    assert_eq!(inbox.events_more, 5);
+    assert_eq!(inbox.summary.needs_you, u32::try_from(total).unwrap());
+}

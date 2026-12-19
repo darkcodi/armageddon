@@ -57,7 +57,8 @@ pub use sessions::{
     MAX_HOST_BYTES, MAX_THREAD_BYTES, MayPropose, Saved, SessionRecord, StoredSession,
 };
 pub use triage::{
-    IntakeEvent, MAX_INTAKE_BATCH, MAX_INTAKE_BYTES, StoredTriage, TRIAGE_KEPT_NS, TriageWrite,
+    IntakeEvent, MAX_INTAKE_BATCH, MAX_INTAKE_BYTES, NewEventDecision, StoredTriage,
+    TRIAGE_KEPT_NS, TriageWrite,
 };
 
 /// Why an agents' call did nothing. Each maps to one answer of the local API.

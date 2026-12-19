@@ -3,7 +3,7 @@
 
 use armageddon_proto::BridgeId;
 use armageddon_proto::local_api::agents::settings::{
-    AgentSettings, PutAgentSettings, RoleSettings, TotalSettings,
+    AgentSettings, PutAgentSettings, RoleSettings, TotalSettings, TriageTiming,
 };
 use armageddon_proto::local_api::proposals::AgentRole;
 use rusqlite::{Connection, TransactionBehavior, params};
@@ -16,6 +16,8 @@ use crate::store::{Store, StoreError};
 struct Limits {
     roles: Vec<RoleSettings>,
     total: TotalSettings,
+    #[serde(default)]
+    triage_timing: TriageTiming,
 }
 
 fn defaults() -> Result<Limits, StoreError> {
@@ -42,6 +44,7 @@ fn defaults() -> Result<Limits, StoreError> {
             at_once: 6,
             per_day_micros: None,
         },
+        triage_timing: TriageTiming::default(),
     })
 }
 
@@ -107,6 +110,7 @@ pub(super) fn read(conn: &Connection) -> Result<AgentSettings, StoreError> {
             roles: limits.roles,
             total: limits.total,
             investigator_ask,
+            triage_timing: limits.triage_timing,
         },
     };
     put.check()
@@ -144,6 +148,7 @@ impl Store {
         let limits = serde_json::to_string(&Limits {
             roles,
             total: s.total.clone(),
+            triage_timing: s.triage_timing.clone(),
         })
         .map_err(|e| StoreError::decode("agent settings", e))?;
         let tx = self

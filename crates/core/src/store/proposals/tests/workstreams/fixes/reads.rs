@@ -15,6 +15,7 @@ fn start() -> (Store, FixId) {
             through,
             events: vec![],
             record: "nothing selected".into(),
+            decisions: Vec::new(),
         },
         |_| false,
     )

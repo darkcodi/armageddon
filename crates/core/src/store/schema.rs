@@ -6,7 +6,7 @@
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
     V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V40,
-    V41, V42, V43, V44, V45, V46, V47, V48, V49, V50, V51, V52, V53, V54, V55,
+    V41, V42, V43, V44, V45, V46, V47, V48, V49, V50, V51, V52, V53, V54, V55, V56,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -3620,4 +3620,34 @@ BEGIN
  WHERE bridge_id=NEW.bridge_id;
  UPDATE incident_intake SET stage='stale' WHERE bridge_id=NEW.bridge_id AND stage IN ('intake','waiting','ready');
 END;
+"#;
+
+/// V56: per-event triage audit decisions and their linked agent sessions.
+const V56: &str = r#"
+CREATE TABLE event_triage_decisions (
+  id              INTEGER PRIMARY KEY,
+  record_seq      INTEGER REFERENCES triage_records(seq) ON DELETE SET NULL,
+  at              INTEGER NOT NULL,
+  bridge_id       TEXT    NOT NULL,
+  event_id        TEXT    NOT NULL,
+  event_revision  INTEGER NOT NULL CHECK (event_revision >= 1),
+  outcome_kind    TEXT    NOT NULL CHECK (outcome_kind IN ('skipped', 'decided', 'fallback')),
+  outcome_reason  TEXT    NOT NULL DEFAULT '',
+  playbook        TEXT,
+  workstream_kind TEXT    NOT NULL DEFAULT 'none' CHECK (workstream_kind IN ('none', 'linked', 'created')),
+  workstream_id   TEXT    REFERENCES workstreams(id) ON DELETE SET NULL,
+  needs_you       INTEGER NOT NULL DEFAULT 0 CHECK (needs_you IN (0, 1)),
+  reason          TEXT    NOT NULL DEFAULT '',
+  dismissed_at    INTEGER
+) STRICT;
+CREATE INDEX event_triage_by_event ON event_triage_decisions (bridge_id, event_id, at DESC, id DESC);
+CREATE INDEX event_triage_by_time ON event_triage_decisions (at DESC, id DESC);
+CREATE INDEX event_triage_needs_you ON event_triage_decisions (at DESC, id DESC)
+  WHERE needs_you = 1 AND dismissed_at IS NULL;
+
+CREATE TABLE event_triage_runs (
+  decision_id INTEGER NOT NULL REFERENCES event_triage_decisions(id) ON DELETE CASCADE,
+  session_id  TEXT    NOT NULL,
+  PRIMARY KEY (decision_id, session_id)
+) STRICT;
 "#;

@@ -152,6 +152,7 @@ fn settle_next(s: &mut Store, n: Next<'_>) -> (IncidentFinish, crate::store::Inc
         events: vec![],
         at: at(scan_to),
         record: "opaque".into(),
+        decisions: Vec::new(),
     };
     s.record_triage_with_incidents(&tw, |_| false, |_| true)
         .unwrap();
@@ -578,6 +579,7 @@ fn oncall_pin_rests_on_newer_resolved_search_change_bridge_removal_and_refusal()
         events: vec![],
         at: at("11:35"),
         record: "opaque".into(),
+        decisions: Vec::new(),
     };
     s.record_triage_with_incidents(&tw, |_| false, |_| true)
         .unwrap();

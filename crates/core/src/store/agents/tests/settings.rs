@@ -1,5 +1,7 @@
 use super::*;
-use armageddon_proto::local_api::agents::settings::{AgentSettings, PutAgentSettings};
+use armageddon_proto::local_api::agents::settings::{
+    AgentSettings, PutAgentSettings, TriageTiming,
+};
 
 fn register(store: &mut Store, name: &str) -> BridgeId {
     let id: BridgeId = name.parse().unwrap();
@@ -156,4 +158,61 @@ fn an_exhausted_revision_cannot_block_removal_or_reapply_a_stale_override() {
         put(&mut store, stale),
         Err(AgentsError::Conflict(_))
     ));
+}
+
+#[test]
+fn triage_timing_defaults_from_legacy_json_and_persists_custom_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("triage-timing.db");
+    let mut store = Store::open(&path).unwrap();
+
+    // Legacy JSON written before triage_timing existed reads back TriageTiming::default().
+    let initial = store.agent_settings().unwrap();
+    assert_eq!(initial.triage_timing, TriageTiming::default());
+    let legacy = serde_json::json!({
+        "roles": initial.roles,
+        "total": initial.total,
+    });
+    store
+        .conn
+        .execute(
+            "UPDATE agent_settings SET limits = ?1 WHERE singleton = 1",
+            [legacy.to_string()],
+        )
+        .unwrap();
+    let from_legacy = store.agent_settings().unwrap();
+    assert_eq!(from_legacy.triage_timing, TriageTiming::default());
+
+    // Saving custom timing with fast_lane_cooldown_seconds: None persists and reads back identically.
+    let mut custom = from_legacy;
+    custom.triage_timing = TriageTiming {
+        debounce_seconds: 45,
+        cooldown_seconds: 900,
+        fast_lane_cooldown_seconds: None,
+    };
+    let saved = put(&mut store, custom.clone()).unwrap();
+    assert_eq!(saved.triage_timing, custom.triage_timing);
+    assert_eq!(saved.triage_timing.fast_lane_cooldown_seconds, None);
+    drop(store);
+
+    let mut reopened = Store::open(&path).unwrap();
+    assert_eq!(reopened.agent_settings().unwrap(), saved);
+
+    // Updating back to Some(...) also round-trips, and out-of-range timing is rejected.
+    let mut with_fast = saved.clone();
+    with_fast.triage_timing = TriageTiming {
+        debounce_seconds: 5,
+        cooldown_seconds: 0,
+        fast_lane_cooldown_seconds: Some(15),
+    };
+    let saved_fast = put(&mut reopened, with_fast.clone()).unwrap();
+    assert_eq!(saved_fast.triage_timing, with_fast.triage_timing);
+
+    let mut bad = saved_fast.clone();
+    bad.triage_timing.debounce_seconds = 0;
+    assert!(matches!(
+        put(&mut reopened, bad),
+        Err(AgentsError::Invalid { .. })
+    ));
+    assert_eq!(reopened.agent_settings().unwrap(), saved_fast);
 }

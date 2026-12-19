@@ -1433,6 +1433,7 @@ fn commit(s: &mut Store) -> bool {
         through: last_change(s.connection()).unwrap(),
         events: Vec::new(),
         record: "opaque".into(),
+        decisions: Vec::new(),
     };
     s.record_triage_with_work(&w, |_| false).unwrap().coders
 }

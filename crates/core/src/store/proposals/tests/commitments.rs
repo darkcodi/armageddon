@@ -50,6 +50,7 @@ fn write(s: &Store) -> TriageWrite {
         events: Vec::new(),
         at: t("11:33").into(),
         record: "opaque".into(),
+        decisions: Vec::new(),
     }
 }
 fn triage(s: &mut Store) -> bool {

@@ -11,9 +11,20 @@ pub(super) fn through_v24(path: &std::path::Path) {
     crate::store::migrate(&mut conn, 24).unwrap();
 }
 
+macro_rules! undo_v56 {
+    () => {
+        "DROP TABLE event_triage_runs;
+DROP TABLE event_triage_decisions;
+PRAGMA user_version = 55;
+"
+    };
+}
+
 macro_rules! undo_v55 {
     () => {
-        "PRAGMA foreign_keys = OFF;
+        concat!(
+            undo_v56!(),
+            "PRAGMA foreign_keys = OFF;
 CREATE TEMP TABLE bridges_v54_tmp AS
   SELECT bridge_id, name, created_at, enabled, removing, mode, program, path, args, cwd, url,
          last_heard_at, watched_since, keyring_generation, keyring_epoch, link_source
@@ -207,6 +218,7 @@ BEGIN
 END;
 PRAGMA foreign_keys = ON;
 PRAGMA user_version = 54;"
+        )
     };
 }
 
@@ -1181,5 +1193,39 @@ fn v23_last_sender_is_the_baseline_but_first_ever_hello_is_not_a_change() {
         } else {
             assert_eq!(get(&store, &card), armed);
         }
+    }
+}
+
+#[test]
+fn v55_to_v56_upgrade_adds_event_triage_tables_and_preserves_existing_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v55.db");
+    let mut store = Store::open(&path).unwrap();
+    populate(&mut store);
+    store.connection().execute_batch(undo_v56!()).unwrap();
+    let old = Connection::open_in_memory().unwrap();
+    for step in &MIGRATIONS[..55] {
+        old.execute_batch(step).unwrap();
+    }
+    assert_eq!(schema(store.connection()), schema(&old));
+    let before: Vec<_> = tables(&old)
+        .iter()
+        .map(|name| {
+            let cols = columns(&old, name, "main");
+            (
+                name.clone(),
+                cols.clone(),
+                rows(store.connection(), name, &cols),
+            )
+        })
+        .collect();
+    drop(store);
+
+    let upgraded = Store::open(&path).unwrap();
+    let fresh = Store::open_in_memory().unwrap();
+    assert_eq!(upgraded.schema_version().unwrap(), Store::known_version());
+    assert_eq!(schema(upgraded.connection()), schema(fresh.connection()));
+    for (name, cols, data) in before {
+        assert_eq!(rows(upgraded.connection(), &name, &cols), data, "{name}");
     }
 }

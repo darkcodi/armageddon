@@ -35,6 +35,7 @@ fn record(s: &Store) -> TriageWrite {
         through: crate::store::events::last_change(s.connection()).unwrap(),
         events: Vec::new(),
         record: "opaque model verdict: Review".into(),
+        decisions: Vec::new(),
     }
 }
 fn rule(e: &IntakeEvent) -> bool {

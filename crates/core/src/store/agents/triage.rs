@@ -8,13 +8,23 @@
 //! (those the rules dropped too), so after a restart each event is triaged once: never twice,
 //! never none. Records are kept [`TRIAGE_KEPT_NS`] for replay.
 
-use armageddon_proto::Timestamp;
+use std::collections::BTreeSet;
+
+use armageddon_proto::local_api::bounds::{MAX_GOAL_CHARS, MAX_LABEL_CHARS};
+use armageddon_proto::local_api::events::FoundEvent;
+use armageddon_proto::local_api::ids::{SessionId, WorkstreamId};
+use armageddon_proto::local_api::triage::{
+    DismissTriageEvent, EventTriage, EventTriageDetail, GetEventTriage, ListTriageEvents,
+    NeedsYouEvent, TriageEventList, TriageEventRow, TriageOutcome, WorkstreamDecision,
+};
+use armageddon_proto::local_api::workstreams::WorkstreamTitle;
+use armageddon_proto::text::cleaned;
+use armageddon_proto::{BridgeId, Event, EventId, Ref, Timestamp};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::commitments::{self, WorkQueued};
 use super::review::ReviewId;
-use super::{AgentsError, conflict, invalid, ns, review};
-use armageddon_proto::local_api::workstreams::WorkstreamTitle;
+use super::{AgentsError, conflict, from_col, invalid, ns, review, sessions};
 
 use crate::store::events::{EVENT_COLUMNS, last_change, read_event};
 use crate::store::time::from_ns;
@@ -30,6 +40,20 @@ const MAX_RECORD_BYTES: usize = 8 * 1024 * 1024;
 /// The records one wake drops.
 const DROP_BATCH: i64 = 500;
 
+/// One per-event triage decision to record alongside a triage batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewEventDecision {
+    pub bridge: BridgeId,
+    pub event_id: EventId,
+    pub event_revision: u32,
+    pub outcome: TriageOutcome,
+    pub playbook: Option<String>,
+    pub workstream: WorkstreamDecision,
+    pub needs_you: bool,
+    pub reason: String,
+    pub runs: Vec<SessionId>,
+}
+
 /// A batch's triage, with how far it read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TriageWrite {
@@ -41,6 +65,8 @@ pub struct TriageWrite {
     pub events: Vec<i64>,
     /// The record, as JSON core keeps and never reads.
     pub record: String,
+    /// Per-event triage decisions recorded with this batch.
+    pub decisions: Vec<NewEventDecision>,
 }
 
 /// A record as kept.
@@ -356,6 +382,9 @@ impl Store {
                 format!("{e} is not after {after} and up to {}", w.through),
             ));
         }
+        if w.decisions.iter().any(|d| d.event_revision == 0) {
+            return Err(invalid("decisions", "event_revision must be at least 1"));
+        }
         let picks = if let Some(select) = select {
             select_work(
                 &tx,
@@ -374,15 +403,216 @@ impl Store {
         };
         let events = serde_json::to_string(&w.events)
             .map_err(|e| StoreError::decode("a record's events", e))?;
+        let at_ns = ns(w.at)?;
         tx.prepare_cached(
             "INSERT INTO triage_records (at, after, through, events, record)
              VALUES (?1, ?2, ?3, ?4, ?5)",
         )?
-        .execute(params![ns(w.at)?, after, w.through, events, w.record])?;
+        .execute(params![at_ns, after, w.through, events, w.record])?;
+        let record_seq = tx.last_insert_rowid();
+        if !w.decisions.is_empty() {
+            let mut insert_decision = tx.prepare_cached(
+                "INSERT INTO event_triage_decisions
+                   (record_seq, at, bridge_id, event_id, event_revision,
+                    outcome_kind, outcome_reason, playbook,
+                    workstream_kind, workstream_id, needs_you, reason)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            )?;
+            let mut insert_run = tx.prepare_cached(
+                "INSERT OR IGNORE INTO event_triage_runs (decision_id, session_id)
+                 VALUES (?1, ?2)",
+            )?;
+            for d in &w.decisions {
+                let (outcome_kind, outcome_reason) = encode_outcome(&d.outcome);
+                let (workstream_kind, workstream_id) = encode_workstream(&d.workstream);
+                insert_decision.execute(params![
+                    record_seq,
+                    at_ns,
+                    d.bridge.as_str(),
+                    d.event_id.as_str(),
+                    i64::from(d.event_revision),
+                    outcome_kind,
+                    outcome_reason,
+                    d.playbook.as_deref(),
+                    workstream_kind,
+                    workstream_id,
+                    d.needs_you,
+                    d.reason.as_str(),
+                ])?;
+                let decision_id = tx.last_insert_rowid();
+                for session_id in &d.runs {
+                    insert_run.execute(params![decision_id, session_id.as_str()])?;
+                }
+            }
+        }
         tx.prepare_cached("UPDATE agent_intake SET cursor = ?1 WHERE only = 1")?
             .execute([w.through])?;
         tx.commit()?;
         Ok(picks)
+    }
+
+    /// Attaches `session` to the newest triage decision recorded for `(bridge, event_id)`.
+    /// Returns `true` if a new link was added.
+    pub fn link_triage_run(
+        &mut self,
+        bridge: &BridgeId,
+        event_id: &EventId,
+        session: &SessionId,
+    ) -> Result<bool, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let decision_id: Option<i64> = tx
+            .prepare_cached(
+                "SELECT id FROM event_triage_decisions
+                 WHERE bridge_id = ?1 AND event_id = ?2
+                 ORDER BY at DESC, id DESC
+                 LIMIT 1",
+            )?
+            .query_row(params![bridge.as_str(), event_id.as_str()], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        let changed = match decision_id {
+            Some(id) => tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO event_triage_runs (decision_id, session_id)
+                     VALUES (?1, ?2)",
+                )?
+                .execute(params![id, session.as_str()])?,
+            None => 0,
+        };
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    /// `events.triage`: per-event triage audit history and associated sessions.
+    pub fn event_triage(&self, params: &GetEventTriage) -> Result<EventTriageDetail, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let event = {
+            let mut stmt = tx.prepare_cached(&format!(
+                "SELECT {EVENT_COLUMNS} FROM events e
+                 WHERE e.bridge_id = ?1 AND e.id = ?2 AND e.deleted = 0"
+            ))?;
+            let mut rows = stmt.query(params![params.bridge.as_str(), params.id.as_str()])?;
+            match rows.next()? {
+                Some(row) => Some(found_event(read_event(row)?)),
+                None => None,
+            }
+        };
+        let mut decisions = Vec::new();
+        {
+            let mut stmt = tx.prepare_cached(&format!(
+                "SELECT {DECISION_COLUMNS}
+                 FROM event_triage_decisions d
+                 WHERE d.bridge_id = ?1 AND d.event_id = ?2
+                 ORDER BY d.at DESC, d.id DESC"
+            ))?;
+            let mut rows = stmt.query(params![params.bridge.as_str(), params.id.as_str()])?;
+            while let Some(row) = rows.next()? {
+                decisions.push(read_decision(&tx, row)?);
+            }
+        }
+        let mut seen = BTreeSet::new();
+        let mut runs = Vec::new();
+        for decision in &decisions {
+            for session_id in &decision.runs {
+                if seen.insert(session_id.clone())
+                    && let Some(brief) = sessions::brief_by_id(&tx, session_id)?
+                {
+                    runs.push(brief);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(EventTriageDetail {
+            event,
+            decisions,
+            runs,
+        })
+    }
+
+    /// `triage.list`: filtered list of triaged events, newest first.
+    pub fn list_triage_events(
+        &self,
+        params: &ListTriageEvents,
+    ) -> Result<TriageEventList, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let from = params.from.map(ns).transpose()?;
+        let to = params.to.map(ns).transpose()?;
+        let limit = params.limit();
+        let mut items = Vec::new();
+        let mut more = false;
+        {
+            let mut stmt = tx.prepare_cached(&format!(
+                "SELECT {DECISION_COLUMNS}, e.occurred_at, e.subject, e.event
+                 FROM event_triage_decisions d
+                 JOIN events e ON e.bridge_id = d.bridge_id AND e.id = d.event_id AND e.deleted = 0
+                 WHERE (?1 IS NULL OR d.bridge_id = ?1)
+                   AND (?2 = 0 OR d.needs_you = 1)
+                   AND (?3 = 1 OR d.dismissed_at IS NULL)
+                   AND (?4 IS NULL OR d.at >= ?4)
+                   AND (?5 IS NULL OR d.at < ?5)
+                 ORDER BY d.at DESC, d.id DESC
+                 LIMIT ?6"
+            ))?;
+            let mut rows = stmt.query(params![
+                params.bridge.as_ref().map(|b| b.as_str()),
+                params.needs_you_only,
+                params.include_dismissed,
+                from,
+                to,
+                i64::from(limit) + 1,
+            ])?;
+            while let Some(row) = rows.next()? {
+                if items.len() == usize::try_from(limit).unwrap_or(usize::MAX) {
+                    more = true;
+                    break;
+                }
+                let decision = read_decision(&tx, row)?;
+                let occurred_at = from_ns(row.get(14)?);
+                let subject = Ref::try_from(row.get::<_, String>(15)?)
+                    .map_err(|e| StoreError::decode("event subject", e))?;
+                let event_json: String = row.get(16)?;
+                let event: Event = serde_json::from_str(&event_json)
+                    .map_err(|e| StoreError::decode("event", e))?;
+                items.push(TriageEventRow {
+                    decision,
+                    event_title: event_title(&event),
+                    event_summary: event_summary(&event),
+                    occurred_at,
+                    subject,
+                });
+            }
+        }
+        tx.commit()?;
+        Ok(TriageEventList { items, more })
+    }
+
+    /// `triage.dismiss_event`: marks active needs-you decisions for `(bridge, id)` as dismissed.
+    /// Returns `true` if any row changed.
+    pub fn dismiss_triage_event(
+        &mut self,
+        params: &DismissTriageEvent,
+        now: Timestamp,
+    ) -> Result<bool, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx
+            .prepare_cached(
+                "UPDATE event_triage_decisions
+                 SET dismissed_at = ?1
+                 WHERE bridge_id = ?2 AND event_id = ?3
+                   AND needs_you = 1 AND dismissed_at IS NULL",
+            )?
+            .execute(params![
+                ns(now)?,
+                params.bridge.as_str(),
+                params.id.as_str()
+            ])?;
+        tx.commit()?;
+        Ok(changed > 0)
     }
 
     /// The stored events after `cursor`, by change seq: at most `limit` (within
@@ -422,4 +652,216 @@ impl Store {
         })
         .collect()
     }
+}
+
+const DECISION_COLUMNS: &str = "d.id, d.record_seq, d.at, d.bridge_id, d.event_id, \
+    d.event_revision, d.outcome_kind, d.outcome_reason, d.playbook, d.workstream_kind, \
+    d.workstream_id, d.needs_you, d.reason, d.dismissed_at";
+
+const INBOX_EVENTS_FROM: &str = "FROM event_triage_decisions d
+    JOIN events e ON e.bridge_id = d.bridge_id AND e.id = d.event_id AND e.deleted = 0
+    WHERE d.needs_you = 1
+      AND d.dismissed_at IS NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM event_triage_decisions newer
+        WHERE newer.bridge_id = d.bridge_id
+          AND newer.event_id = d.event_id
+          AND newer.id > d.id
+      )
+      AND (d.playbook IS NULL OR NOT EXISTS (
+        SELECT 1 FROM event_triage_runs r WHERE r.decision_id = d.id
+      ))";
+
+fn encode_outcome(outcome: &TriageOutcome) -> (&'static str, &str) {
+    match outcome {
+        TriageOutcome::Skipped { reason } => ("skipped", reason.as_str()),
+        TriageOutcome::Decided => ("decided", ""),
+        TriageOutcome::Fallback { reason } => ("fallback", reason.as_str()),
+    }
+}
+
+fn decode_outcome(kind: &str, reason: String) -> Result<TriageOutcome, StoreError> {
+    match kind {
+        "skipped" => Ok(TriageOutcome::Skipped { reason }),
+        "decided" => Ok(TriageOutcome::Decided),
+        "fallback" => Ok(TriageOutcome::Fallback { reason }),
+        other => Err(StoreError::decode("triage outcome", other)),
+    }
+}
+
+fn encode_workstream(ws: &WorkstreamDecision) -> (&'static str, Option<&str>) {
+    match ws {
+        WorkstreamDecision::None => ("none", None),
+        WorkstreamDecision::Linked { workstream } => ("linked", Some(workstream.as_str())),
+        WorkstreamDecision::Created { workstream } => ("created", Some(workstream.as_str())),
+    }
+}
+
+fn decode_workstream(kind: &str, id: Option<String>) -> Result<WorkstreamDecision, StoreError> {
+    let id = id
+        .map(|w| {
+            w.parse::<WorkstreamId>()
+                .map_err(|e| StoreError::decode("a decision's workstream", e))
+        })
+        .transpose()?;
+    match (kind, id) {
+        ("none", _) => Ok(WorkstreamDecision::None),
+        ("linked", Some(workstream)) => Ok(WorkstreamDecision::Linked { workstream }),
+        ("created", Some(workstream)) => Ok(WorkstreamDecision::Created { workstream }),
+        ("linked" | "created", None) => Ok(WorkstreamDecision::None),
+        (other, _) => Err(StoreError::decode("workstream decision", other)),
+    }
+}
+
+fn found_event(stored: StoredEvent) -> FoundEvent {
+    let mut event = stored.event;
+    event.raw = None;
+    FoundEvent {
+        bridge: stored.bridge,
+        event,
+        observed_at: stored.observed_at,
+        received_at: stored.received_at,
+        revised_at: stored.revised_at,
+        revision: stored.revision,
+        late: stored.late,
+    }
+}
+
+fn event_title(event: &Event) -> String {
+    for raw in [event.title.as_deref(), event.subject_title.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        let clean = cleaned(raw, MAX_LABEL_CHARS);
+        if !clean.is_empty() {
+            return clean;
+        }
+    }
+    cleaned(event.kind.as_str(), MAX_LABEL_CHARS)
+}
+
+fn event_summary(event: &Event) -> String {
+    event
+        .text
+        .as_ref()
+        .map(|t| cleaned(t.as_str(), MAX_GOAL_CHARS))
+        .unwrap_or_default()
+}
+
+fn read_decision_runs(conn: &Connection, decision_id: i64) -> Result<Vec<SessionId>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT session_id FROM event_triage_runs
+         WHERE decision_id = ?1
+         ORDER BY session_id",
+    )?;
+    let rows = stmt.query_map([decision_id], |r| r.get::<_, String>(0))?;
+    rows.map(|r| {
+        r?.parse()
+            .map_err(|e| StoreError::decode("a triage run's session id", e))
+    })
+    .collect()
+}
+
+fn read_decision(conn: &Connection, row: &rusqlite::Row<'_>) -> Result<EventTriage, StoreError> {
+    let decision_id: i64 = row.get(0)?;
+    let record_seq = row
+        .get::<_, Option<i64>>(1)?
+        .map(|s| from_col(s, "a triage record's seq"))
+        .transpose()?;
+    let at = from_ns(row.get(2)?);
+    let bridge = BridgeId::try_from(row.get::<_, String>(3)?)
+        .map_err(|e| StoreError::decode("bridge id", e))?;
+    let event_id = EventId::try_from(row.get::<_, String>(4)?)
+        .map_err(|e| StoreError::decode("event id", e))?;
+    let event_revision = u32::try_from(row.get::<_, i64>(5)?)
+        .map_err(|e| StoreError::decode("event revision", e))?;
+    let outcome = decode_outcome(&row.get::<_, String>(6)?, row.get(7)?)?;
+    let playbook: Option<String> = row.get(8)?;
+    let workstream = decode_workstream(&row.get::<_, String>(9)?, row.get(10)?)?;
+    let needs_you: bool = row.get(11)?;
+    let reason: String = row.get(12)?;
+    let dismissed_at = row.get::<_, Option<i64>>(13)?.map(from_ns);
+    let runs = read_decision_runs(conn, decision_id)?;
+    Ok(EventTriage {
+        record_seq,
+        at,
+        bridge,
+        event_id,
+        event_revision,
+        outcome,
+        playbook,
+        workstream,
+        needs_you,
+        reason,
+        runs,
+        dismissed: dismissed_at.is_some(),
+        dismissed_at,
+    })
+}
+
+/// How many active needs-you events without a playbook run are currently surfaced in Inbox.
+pub(crate) fn inbox_events_count(conn: &Connection) -> Result<u32, StoreError> {
+    let n: i64 = conn
+        .prepare_cached(&format!("SELECT count(*) {INBOX_EVENTS_FROM}"))?
+        .query_row([], |r| r.get(0))?;
+    Ok(u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+/// Active needs-you events for the Inbox, newest first, at most `limit`, and the total count.
+pub(crate) fn inbox_events(
+    conn: &Connection,
+    limit: usize,
+) -> Result<(Vec<NeedsYouEvent>, u32), StoreError> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT d.id, d.bridge_id, d.event_id, d.event_revision, d.at,
+                d.workstream_id, d.reason, d.playbook,
+                e.occurred_at, e.subject, e.event
+         {INBOX_EVENTS_FROM}
+         ORDER BY d.at DESC, d.id DESC
+         LIMIT ?1"
+    ))?;
+    let mut rows = stmt.query([i64::try_from(limit).unwrap_or(i64::MAX)])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let decision_id: i64 = row.get(0)?;
+        let bridge = BridgeId::try_from(row.get::<_, String>(1)?)
+            .map_err(|e| StoreError::decode("bridge id", e))?;
+        let event_id = EventId::try_from(row.get::<_, String>(2)?)
+            .map_err(|e| StoreError::decode("event id", e))?;
+        let event_revision = u32::try_from(row.get::<_, i64>(3)?)
+            .map_err(|e| StoreError::decode("event revision", e))?;
+        let triaged_at = from_ns(row.get(4)?);
+        let workstream = row
+            .get::<_, Option<String>>(5)?
+            .map(|w| {
+                w.parse::<WorkstreamId>()
+                    .map_err(|e| StoreError::decode("a decision's workstream", e))
+            })
+            .transpose()?;
+        let reason: String = row.get(6)?;
+        let playbook: Option<String> = row.get(7)?;
+        let occurred_at = from_ns(row.get(8)?);
+        let subject = Ref::try_from(row.get::<_, String>(9)?)
+            .map_err(|e| StoreError::decode("event subject", e))?;
+        let event_json: String = row.get(10)?;
+        let event: Event =
+            serde_json::from_str(&event_json).map_err(|e| StoreError::decode("event", e))?;
+        let runs = read_decision_runs(conn, decision_id)?;
+        out.push(NeedsYouEvent {
+            bridge,
+            event_id,
+            event_revision,
+            occurred_at,
+            triaged_at,
+            subject,
+            title: event_title(&event),
+            summary: event_summary(&event),
+            workstream,
+            reason,
+            playbook,
+            runs,
+        });
+    }
+    let total = inbox_events_count(conn)?;
+    Ok((out, total))
 }

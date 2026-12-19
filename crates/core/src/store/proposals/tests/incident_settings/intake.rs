@@ -36,6 +36,7 @@ fn write(s: &Store) -> TriageWrite {
         events: vec![],
         at: t("11:25").into(),
         record: "opaque".into(),
+        decisions: Vec::new(),
     }
 }
 fn commit(s: &mut Store) -> WorkQueued {

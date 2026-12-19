@@ -234,7 +234,8 @@ impl Store {
         )?;
         let rules = Rules::new(&settings, Calendar::new(&settings, zone).date(now))?;
         let (_, asks) = super::agents::asks::waiting(&tx, 0)?;
-        let held = rules.held(&tx, asks)?;
+        let events = super::agents::triage::inbox_events_count(&tx)?;
+        let held = rules.held(&tx, asks.saturating_add(events))?;
         tx.commit()?;
         Ok(FocusOn {
             started_at: now.into(),

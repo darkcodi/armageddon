@@ -10,6 +10,7 @@ fn write(at: jiff::Timestamp, through: i64, events: &[i64]) -> TriageWrite {
         through,
         events: events.to_vec(),
         record: format!(r#"{{"through":{through}}}"#),
+        decisions: Vec::new(),
     }
 }
 
@@ -655,4 +656,447 @@ fn an_event_carries_its_workstream() {
             .map(|t| Some(t.to_owned()))
             .to_vec()
     );
+}
+
+#[test]
+fn per_event_decisions_persist_link_runs_and_read_back_with_session_briefs() {
+    use crate::store::NewEventDecision;
+    use armageddon_proto::local_api::triage::{GetEventTriage, TriageOutcome, WorkstreamDecision};
+
+    let mut store = Store::open_in_memory().unwrap();
+    let start = store.begin_intake().unwrap();
+    assert_eq!(start, 0);
+
+    let ws_linked = workstream(&store, 10, "Linked WS", "doing");
+    let ws_created = workstream(&store, 11, "Created WS", "next");
+
+    let mut raw_event = message("slack:msg:c:1", "09:10", Some("c"), "Need eyes on deploy");
+    raw_event["title"] = "Deploy alert".into();
+    raw_event["raw"] = json!({"secret_raw_blob": true});
+    send(&mut store, raw_event, "09:10");
+    send(
+        &mut store,
+        message("slack:msg:c:2", "09:11", Some("c"), "Bot noise"),
+        "09:11",
+    );
+    let seqs = seqs(&store, 0, 10);
+    assert_eq!(seqs.len(), 2);
+
+    // Create one real session in agent_sessions; reference a second unknown session id too.
+    let mut rec = record(1, AgentRole::Drafter, "09:12");
+    rec.workstream = Some(ws_linked.clone());
+    store.save_session(&rec, t("09:12")).unwrap();
+    let ses1 = rec.id.clone();
+    let ses2 = sid(2);
+    let ses_missing = sid(99);
+    let mut rec2 = record(2, AgentRole::Investigator, "09:13");
+    store.save_session(&rec2, t("09:13")).unwrap();
+    go(&mut store, &mut rec2, Name::Working, "09:14").unwrap();
+
+    let slack: BridgeId = "slack".parse().unwrap();
+    let ev1: armageddon_proto::EventId = "slack:msg:c:1".parse().unwrap();
+    let ev2: armageddon_proto::EventId = "slack:msg:c:2".parse().unwrap();
+
+    // event_revision = 0 is rejected cleanly.
+    let bad = TriageWrite {
+        at: t("09:15"),
+        through: seqs[0],
+        events: vec![seqs[0]],
+        record: "{}".into(),
+        decisions: vec![NewEventDecision {
+            bridge: slack.clone(),
+            event_id: ev1.clone(),
+            event_revision: 0,
+            outcome: TriageOutcome::Decided,
+            playbook: None,
+            workstream: WorkstreamDecision::None,
+            needs_you: true,
+            reason: "bad rev".into(),
+            runs: Vec::new(),
+        }],
+    };
+    assert!(matches!(
+        store.record_triage(&bad),
+        Err(AgentsError::Invalid {
+            path: "decisions",
+            ..
+        })
+    ));
+
+    // Commit first batch with two decisions.
+    let first_write = TriageWrite {
+        at: t("09:15"),
+        through: seqs[1],
+        events: vec![seqs[0]],
+        record: r#"{"batch":1}"#.into(),
+        decisions: vec![
+            NewEventDecision {
+                bridge: slack.clone(),
+                event_id: ev1.clone(),
+                event_revision: 1,
+                outcome: TriageOutcome::Decided,
+                playbook: Some("reply".into()),
+                workstream: WorkstreamDecision::Linked {
+                    workstream: ws_linked.clone(),
+                },
+                needs_you: true,
+                reason: "Direct question".into(),
+                runs: vec![ses_missing.clone(), ses1.clone(), ses1.clone()],
+            },
+            NewEventDecision {
+                bridge: slack.clone(),
+                event_id: ev2.clone(),
+                event_revision: 1,
+                outcome: TriageOutcome::Skipped {
+                    reason: "bot noise".into(),
+                },
+                playbook: None,
+                workstream: WorkstreamDecision::Created {
+                    workstream: ws_created.clone(),
+                },
+                needs_you: false,
+                reason: "Filtered out".into(),
+                runs: Vec::new(),
+            },
+        ],
+    };
+    store.record_triage(&first_write).unwrap();
+
+    // Edit ev1 so a second decision is recorded at a later timestamp.
+    let mut edited = message(
+        "slack:msg:c:1",
+        "09:10",
+        Some("c"),
+        "Need eyes on deploy ASAP",
+    );
+    edited["title"] = "Deploy alert".into();
+    send(&mut store, edited, "09:16");
+    let after_edit = store.events_after(seqs[1], 10).unwrap();
+    assert_eq!(after_edit.len(), 1);
+    let second_write = TriageWrite {
+        at: t("09:17"),
+        through: after_edit[0].seq,
+        events: vec![after_edit[0].seq],
+        record: r#"{"batch":2}"#.into(),
+        decisions: vec![NewEventDecision {
+            bridge: slack.clone(),
+            event_id: ev1.clone(),
+            event_revision: 2,
+            outcome: TriageOutcome::Fallback {
+                reason: "timeout".into(),
+            },
+            playbook: None,
+            workstream: WorkstreamDecision::Linked {
+                workstream: ws_linked.clone(),
+            },
+            needs_you: true,
+            reason: "Model timed out".into(),
+            runs: vec![ses1.clone()],
+        }],
+    };
+    store.record_triage(&second_write).unwrap();
+
+    // link_triage_run attaches to newest decision only, is idempotent, and returns false when absent.
+    assert!(store.link_triage_run(&slack, &ev1, &ses2).unwrap());
+    assert!(!store.link_triage_run(&slack, &ev1, &ses2).unwrap());
+    let unknown_ev: armageddon_proto::EventId = "slack:msg:c:999".parse().unwrap();
+    assert!(!store.link_triage_run(&slack, &unknown_ev, &ses2).unwrap());
+
+    // event_triage returns FoundEvent without raw, decisions newest-first, and unique existing briefs.
+    let detail = store
+        .event_triage(&GetEventTriage {
+            bridge: slack.clone(),
+            id: ev1.clone(),
+        })
+        .unwrap();
+    let found = detail.event.as_ref().unwrap();
+    assert_eq!(found.event.id, ev1);
+    assert_eq!(found.revision, 2);
+    assert_eq!(found.event.raw, None);
+
+    assert_eq!(detail.decisions.len(), 2);
+    let newest = &detail.decisions[0];
+    let older = &detail.decisions[1];
+    assert_eq!(newest.event_revision, 2);
+    assert_eq!(newest.at, t("09:17"));
+    assert_eq!(
+        newest.outcome,
+        TriageOutcome::Fallback {
+            reason: "timeout".into()
+        }
+    );
+    assert_eq!(newest.playbook, None);
+    assert_eq!(newest.runs, vec![ses1.clone(), ses2.clone()]);
+    assert!(newest.record_seq.is_some());
+
+    assert_eq!(older.event_revision, 1);
+    assert_eq!(older.at, t("09:15"));
+    assert_eq!(older.outcome, TriageOutcome::Decided);
+    assert_eq!(older.playbook.as_deref(), Some("reply"));
+    assert_eq!(
+        older.workstream,
+        WorkstreamDecision::Linked {
+            workstream: ws_linked.clone()
+        }
+    );
+    assert_eq!(older.runs, vec![ses1.clone(), ses_missing.clone()]);
+    assert!(older.record_seq.is_some());
+    assert!(newest.record_seq > older.record_seq);
+
+    // Unique existing sessions only: ses1 and ses2 (ses_missing omitted).
+    let brief_ids: Vec<SessionId> = detail.runs.iter().map(|b| b.id.clone()).collect();
+    assert_eq!(brief_ids, vec![ses1.clone(), ses2.clone()]);
+
+    // Deleting the event returns event: None while preserving audit decisions.
+    let mut tomb = message("slack:msg:c:1", "09:10", Some("c"), "");
+    tomb["deleted"] = true.into();
+    send(&mut store, tomb, "09:18");
+    let after_delete = store
+        .event_triage(&GetEventTriage {
+            bridge: slack.clone(),
+            id: ev1.clone(),
+        })
+        .unwrap();
+    assert_eq!(after_delete.event, None);
+    assert_eq!(after_delete.decisions.len(), 2);
+
+    // 30-day retention drops triage_records -> record_seq becomes None (ON DELETE SET NULL).
+    let future = j("09:17") + SignedDuration::from_nanos(TRIAGE_KEPT_NS);
+    store.wake(future).unwrap();
+    let after_drop = store
+        .event_triage(&GetEventTriage {
+            bridge: slack.clone(),
+            id: ev1.clone(),
+        })
+        .unwrap();
+    assert_eq!(after_drop.decisions.len(), 2);
+    assert!(after_drop.decisions.iter().all(|d| d.record_seq.is_none()));
+
+    // Deleting a linked workstream sets workstream_id = NULL, which decodes cleanly as None.
+    store
+        .connection()
+        .execute(
+            "DELETE FROM workstreams WHERE id = ?1",
+            [ws_created.as_str()],
+        )
+        .unwrap();
+    let ev2_detail = store
+        .event_triage(&GetEventTriage {
+            bridge: slack,
+            id: ev2,
+        })
+        .unwrap();
+    assert_eq!(ev2_detail.decisions.len(), 1);
+    assert_eq!(ev2_detail.decisions[0].workstream, WorkstreamDecision::None);
+}
+
+#[test]
+fn list_triage_events_filters_orders_derives_titles_and_dismisses() {
+    use crate::store::NewEventDecision;
+    use armageddon_proto::local_api::triage::{
+        DismissTriageEvent, ListTriageEvents, TriageOutcome, WorkstreamDecision,
+    };
+
+    let mut store = Store::open_in_memory().unwrap();
+    // Register slack and jira bridges.
+    messages(&mut store, 0, 0);
+    let slack: BridgeId = "slack".parse().unwrap();
+    let jira: BridgeId = "jira".parse().unwrap();
+    store
+        .insert_bridge(&Registration {
+            id: jira.clone(),
+            name: "jira".into(),
+            created_at: t("08:00"),
+            enabled: true,
+            removing: false,
+            mode: Mode::Url(LoopbackUrl::try_from("http://127.0.0.1:47901").unwrap()),
+        })
+        .unwrap();
+
+    store.begin_intake().unwrap();
+
+    // 1. Event with explicit title and multiline text.
+    let mut e1 = message(
+        "slack:msg:c:1",
+        "09:01",
+        Some("c"),
+        "  First line\n\tsecond line  ",
+    );
+    e1["title"] = "  Explicit\nTitle  ".into();
+    send(&mut store, e1, "09:01");
+
+    // 2. Event with no title, falling back to subject_title.
+    let mut e2 = message("slack:msg:c:2", "09:02", Some("c"), "Check PAY-42");
+    e2["subject_title"] = "#team-payments: release planning".into();
+    send(&mut store, e2, "09:02");
+
+    // 3. Event on jira with neither title nor subject_title, falling back to kind, no text.
+    let e3: Event = serde_json::from_value(json!({
+        "id": "jira:issue:PAY-42",
+        "kind": "issue.updated",
+        "occurred_at": "2026-12-15T09:03:00Z",
+        "subject": "jira:issue:PAY-42",
+        "request_id": "req_01JFQ000000000000000000001"
+    }))
+    .unwrap();
+    let (resp, _) = store
+        .ingest_events(&jira, &[PerItem::Valid(e3)], j("09:03"))
+        .unwrap();
+    assert!(resp.rejected.is_empty());
+
+    // 4. Event that will be deleted.
+    send(
+        &mut store,
+        message("slack:msg:c:4", "09:04", Some("c"), "will delete"),
+        "09:04",
+    );
+
+    let seqs = seqs(&store, 0, 10);
+    assert_eq!(seqs.len(), 4);
+
+    let mk = |bridge: &BridgeId, id: &str, needs_you: bool, reason: &str| NewEventDecision {
+        bridge: bridge.clone(),
+        event_id: id.parse().unwrap(),
+        event_revision: 1,
+        outcome: TriageOutcome::Decided,
+        playbook: None,
+        workstream: WorkstreamDecision::None,
+        needs_you,
+        reason: reason.into(),
+        runs: Vec::new(),
+    };
+
+    store
+        .record_triage(&TriageWrite {
+            at: t("09:10"),
+            through: seqs[0],
+            events: vec![seqs[0]],
+            record: "{}".into(),
+            decisions: vec![mk(&slack, "slack:msg:c:1", true, "r1")],
+        })
+        .unwrap();
+    store
+        .record_triage(&TriageWrite {
+            at: t("09:11"),
+            through: seqs[1],
+            events: vec![seqs[1]],
+            record: "{}".into(),
+            decisions: vec![mk(&slack, "slack:msg:c:2", false, "r2")],
+        })
+        .unwrap();
+    store
+        .record_triage(&TriageWrite {
+            at: t("09:12"),
+            through: seqs[2],
+            events: vec![seqs[2]],
+            record: "{}".into(),
+            decisions: vec![mk(&jira, "jira:issue:PAY-42", true, "r3")],
+        })
+        .unwrap();
+    store
+        .record_triage(&TriageWrite {
+            at: t("09:13"),
+            through: seqs[3],
+            events: vec![seqs[3]],
+            record: "{}".into(),
+            decisions: vec![mk(&slack, "slack:msg:c:4", true, "r4")],
+        })
+        .unwrap();
+
+    // Delete slack:msg:c:4 so it is excluded from triage.list.
+    let mut tomb = message("slack:msg:c:4", "09:04", Some("c"), "");
+    tomb["deleted"] = true.into();
+    send(&mut store, tomb, "09:14");
+
+    // Unfiltered list: 3 live events, newest first, with clean derived titles and summaries.
+    let all = store
+        .list_triage_events(&ListTriageEvents::default())
+        .unwrap();
+    assert!(!all.more);
+    assert_eq!(all.items.len(), 3);
+    assert_eq!(all.items[0].decision.event_id.as_str(), "jira:issue:PAY-42");
+    assert_eq!(all.items[0].event_title, "issue.updated");
+    assert_eq!(all.items[0].event_summary, "");
+    assert_eq!(all.items[1].decision.event_id.as_str(), "slack:msg:c:2");
+    assert_eq!(all.items[1].event_title, "#team-payments: release planning");
+    assert_eq!(all.items[1].event_summary, "Check PAY-42");
+    assert_eq!(all.items[2].decision.event_id.as_str(), "slack:msg:c:1");
+    assert_eq!(all.items[2].event_title, "Explicit Title");
+    assert_eq!(all.items[2].event_summary, "First line second line");
+
+    // Bridge filter + needs_you_only filter.
+    let slack_needs = store
+        .list_triage_events(&ListTriageEvents {
+            bridge: Some(slack.clone()),
+            needs_you_only: true,
+            ..ListTriageEvents::default()
+        })
+        .unwrap();
+    assert_eq!(slack_needs.items.len(), 1);
+    assert_eq!(
+        slack_needs.items[0].decision.event_id.as_str(),
+        "slack:msg:c:1"
+    );
+
+    // Time range filter: from inclusive, to exclusive.
+    let window = store
+        .list_triage_events(&ListTriageEvents {
+            from: Some(t("09:11")),
+            to: Some(t("09:12")),
+            ..ListTriageEvents::default()
+        })
+        .unwrap();
+    assert_eq!(window.items.len(), 1);
+    assert_eq!(window.items[0].decision.event_id.as_str(), "slack:msg:c:2");
+
+    // Limit + more flag.
+    let page = store
+        .list_triage_events(&ListTriageEvents {
+            limit: Some(2),
+            ..ListTriageEvents::default()
+        })
+        .unwrap();
+    assert_eq!(page.items.len(), 2);
+    assert!(page.more);
+
+    // Dismissing a needs_you=false event does nothing.
+    assert!(
+        !store
+            .dismiss_triage_event(
+                &DismissTriageEvent {
+                    bridge: slack.clone(),
+                    id: "slack:msg:c:2".parse().unwrap(),
+                },
+                t("09:20"),
+            )
+            .unwrap()
+    );
+
+    // Dismissing slack:msg:c:1 marks it dismissed and hides it unless include_dismissed is set.
+    let dismiss = DismissTriageEvent {
+        bridge: slack.clone(),
+        id: "slack:msg:c:1".parse().unwrap(),
+    };
+    assert!(store.dismiss_triage_event(&dismiss, t("09:20")).unwrap());
+    assert!(!store.dismiss_triage_event(&dismiss, t("09:21")).unwrap());
+
+    let without_dismissed = store
+        .list_triage_events(&ListTriageEvents::default())
+        .unwrap();
+    assert_eq!(without_dismissed.items.len(), 2);
+
+    let with_dismissed = store
+        .list_triage_events(&ListTriageEvents {
+            include_dismissed: true,
+            ..ListTriageEvents::default()
+        })
+        .unwrap();
+    assert_eq!(with_dismissed.items.len(), 3);
+    let dismissed_row = with_dismissed
+        .items
+        .iter()
+        .find(|r| r.decision.event_id.as_str() == "slack:msg:c:1")
+        .unwrap();
+    assert!(dismissed_row.decision.dismissed);
+    assert_eq!(dismissed_row.decision.dismissed_at, Some(t("09:20")));
 }

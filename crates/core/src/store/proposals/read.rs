@@ -8,6 +8,7 @@ use armageddon_proto::local_api::proposals::{
     ActionDetail, Draft, GetProposal, ListProposals, MAX_REVISIONS_SHOWN, Packet, ProposalFilter,
     ProposalPage, RevisionEntry, page_limit,
 };
+use armageddon_proto::local_api::triage::MAX_INBOX_EVENTS;
 use armageddon_proto::local_api::{
     Behind, Context, Cursor, Inbox, Proposal, ProposalBrief, Summary,
 };
@@ -218,16 +219,22 @@ impl Store {
         }
         let total = self.count(&format!("state_name IN {IN_INBOX}"), [])?;
         let shown = u32::try_from(briefs.len()).unwrap_or(u32::MAX);
-        let (asks, waiting) = crate::store::agents::asks::inbox(&self.conn)?;
+        let (asks, waiting) = crate::store::agents::asks::inbox(&tx)?;
+        let (events, total_events) =
+            crate::store::agents::triage::inbox_events(&tx, MAX_INBOX_EVENTS)?;
         if let Some(active) = &mut focus {
-            active.held = rules.held(&tx, waiting)?;
+            active.held = rules.held(&tx, waiting.saturating_add(total_events))?;
         }
         let asks_shown = u32::try_from(asks.len()).unwrap_or(u32::MAX);
+        let events_shown = u32::try_from(events.len()).unwrap_or(u32::MAX);
         let mut inbox = Inbox::new(
             briefs,
             total.saturating_sub(shown),
             Summary {
-                needs_you: self.count("needs_you = 1", [])?.saturating_add(waiting),
+                needs_you: self
+                    .count("needs_you = 1", [])?
+                    .saturating_add(waiting)
+                    .saturating_add(total_events),
                 counts: Counts {
                     deferred: self.count("state_name = 'deferred'", [])?,
                     hidden: self.count("state_name = 'hidden'", [])?,
@@ -243,6 +250,8 @@ impl Store {
         );
         inbox.asks = asks;
         inbox.asks_more = waiting.saturating_sub(asks_shown);
+        inbox.events = events;
+        inbox.events_more = total_events.saturating_sub(events_shown);
         tx.commit()?;
         inbox.fit();
         Ok(inbox)

@@ -272,6 +272,18 @@ pub(super) fn read(conn: &Connection, id: &SessionId) -> Result<Option<StoredSes
         .transpose()
 }
 
+pub(super) fn brief_by_id(
+    conn: &Connection,
+    id: &SessionId,
+) -> Result<Option<SessionBrief>, StoreError> {
+    let Some(s) = read(conn, id)? else {
+        return Ok(None);
+    };
+    let mut b = brief(conn, &s.record)?;
+    b.fit();
+    Ok(Some(b))
+}
+
 /// The brief the app shows, before it is fit.
 fn brief(conn: &Connection, r: &SessionRecord) -> Result<SessionBrief, StoreError> {
     Ok(SessionBrief {

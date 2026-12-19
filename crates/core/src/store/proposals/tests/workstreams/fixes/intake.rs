@@ -18,6 +18,7 @@ fn triage(s: &mut Store) -> bool {
         through: last_change(s.connection()).unwrap(),
         events: vec![],
         record: "opaque".into(),
+        decisions: Vec::new(),
     };
     s.record_triage_with_work(&write, |_| false).unwrap().fixes
 }
@@ -188,6 +189,7 @@ fn intake_and_triage_rollback_together_and_neither_replay_nor_an_opinion_can_gra
         through: seq,
         events: vec![],
         record: "Mine".into(),
+        decisions: Vec::new(),
     };
     s.connection()
         .execute_batch(
@@ -544,6 +546,7 @@ fn a_new_head_can_start_once_after_the_superseded_one() {
                 through: before,
                 events: vec![],
                 record: "opaque".into(),
+                decisions: Vec::new(),
             },
             |_| false,
         )

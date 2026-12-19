@@ -99,13 +99,14 @@ impl Rules {
         })
     }
 
-    pub(in crate::store) fn held(&self, conn: &Connection, asks: u32) -> Result<u32, StoreError> {
+    /// Non-breakthrough proposals plus `other` (waiting asks and active needs-you events).
+    pub(in crate::store) fn held(&self, conn: &Connection, other: u32) -> Result<u32, StoreError> {
         let n: i64 = conn
             .prepare_cached(&held_sql())?
             .query_row(params![self.severities, self.people, self.due], |r| {
                 r.get(0)
             })?;
-        Ok(asks.saturating_add(u32::try_from(n).unwrap_or(u32::MAX)))
+        Ok(other.saturating_add(u32::try_from(n).unwrap_or(u32::MAX)))
     }
 
     pub(in crate::store) fn reason(

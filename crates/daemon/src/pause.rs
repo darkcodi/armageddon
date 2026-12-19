@@ -16,18 +16,14 @@ pub enum PausePoint {
     AnswerRecorded,
     /// A pushed action outcome is read; `outcome_pushed` hasn't run.
     OutcomeReceived,
-    /// A Coder acquisition's merge request read has settled; its pipeline read is not yet
-    /// reserved.
-    CoderBetweenReads,
 }
 
 impl PausePoint {
-    pub const ALL: [PausePoint; 5] = [
+    pub const ALL: [PausePoint; 4] = [
         Self::Approved,
         Self::PostAnswered,
         Self::AnswerRecorded,
         Self::OutcomeReceived,
-        Self::CoderBetweenReads,
     ];
 
     /// The name [`PAUSE_VAR`] takes.
@@ -37,7 +33,6 @@ impl PausePoint {
             Self::PostAnswered => "post-answered",
             Self::AnswerRecorded => "answer-recorded",
             Self::OutcomeReceived => "outcome-received",
-            Self::CoderBetweenReads => "coder-between-reads",
         }
     }
 }

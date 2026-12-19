@@ -21,7 +21,6 @@ use crate::relay::Relay;
 
 mod ask;
 mod permission;
-mod promise;
 
 const MESSAGE: &str = "slack:msg:C0123:1734259200.000100";
 const THREAD: &str = "slack:msg:C0123:1734259000.000050";
@@ -289,40 +288,9 @@ async fn dana_live() {
     .await;
 }
 
-pub(super) async fn boot_scripted(e: &mut E2e, steps: &Value) {
-    let (program, env) = scripted(e, steps);
-    boot(e, program, env).await;
-}
-
 async fn boot(e: &mut E2e, program: PathBuf, env: Env) {
     e.boot_with_agents(Config::Injected(drivers(e, program, env)))
         .await;
-}
-
-pub(super) async fn boot_scripted_review(e: &mut E2e, steps: &Value) {
-    let (program, env) = scripted(e, steps);
-    e.boot_with_agents(Config::InjectedReview(drivers(e, program, env)))
-        .await;
-}
-
-pub(super) fn scripted_fixes(e: &E2e, steps: &Value) -> impl Fn(&E2e) -> Config + use<> {
-    let (program, env) = scripted(e, steps);
-    move |e| Config::InjectedFixes(drivers(e, program.clone(), env.clone()))
-}
-
-pub(super) fn scripted_moves(e: &E2e, steps: &Value) -> impl Fn(&E2e) -> Config + use<> {
-    let (program, env) = scripted(e, steps);
-    move |e| Config::InjectedMoves(drivers(e, program.clone(), env.clone()))
-}
-
-pub(super) fn scripted_incidents(e: &E2e) -> impl Fn(&E2e) -> Config + use<> {
-    let (program, env) = scripted(e, &json!({}));
-    move |e| Config::InjectedIncidents(drivers(e, program.clone(), env.clone()))
-}
-
-pub(super) fn scripted_investigators(e: &E2e, steps: &Value) -> impl Fn(&E2e) -> Config + use<> {
-    let (program, env) = scripted(e, steps);
-    move |e| Config::InjectedInvestigators(drivers(e, program.clone(), env.clone()))
 }
 
 fn drivers(e: &E2e, program: PathBuf, env: Env) -> Box<dyn FnOnce(Governor) -> Drivers + Send> {

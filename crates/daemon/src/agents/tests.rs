@@ -692,22 +692,43 @@ async fn panel_publication_survives_dropped_waiters_and_is_silent_on_replay_and_
 }
 
 fn review_candidate(store: &CoreStore) -> SessionRecord {
-    use armageddon_agents::host::review::ReviewCandidate;
-    use armageddon_proto::local_api::agents::settings::RoleSettings;
-
-    ReviewCandidate {
-        session: store.new_id().unwrap(),
+    SessionRecord {
+        id: store.new_id().unwrap(),
         claude: SessionId::random(),
-        settings: RoleSettings {
-            role: armageddon_agents::host::agent_role(Role::Reviewer),
-            model: "sonnet".try_into().unwrap(),
-            at_once: 1,
-            per_run_micros: None,
-            per_day_micros: None,
+        setup: SessionSetup {
+            role: Role::Reviewer,
+            cwd: "review".into(),
+            model: Some("sonnet".into()),
+            prompt: None,
+            budget_usd: None,
+            workstream: None,
+            first: Turn::of("", TurnKind::Review),
+            ends: Ends::Done,
+            proposes: Proposes::Any,
+            thread: None,
+            nonce: None,
         },
-        at: at(),
+        model: "sonnet".into(),
+        state: SessionState::Queued {
+            why: Held::AtOnce,
+            since: at(),
+        },
+        started_at: at(),
+        ended_at: None,
+        ran_ms: 0,
+        running_since: None,
+        cost_micros: None,
+        claude_started: false,
+        cut_mid_turn: false,
+        resumed_after_restart: false,
+        queued_turn: None,
+        bridge_waits: Vec::new(),
+        question: None,
+        open_tools: Vec::new(),
+        given_through: None,
+        pressed_through: None,
+        pending_guides: Vec::new(),
     }
-    .record(None)
 }
 
 #[tokio::test]
@@ -787,44 +808,6 @@ async fn a_marker_without_a_review_binding_cannot_be_recovered() {
     thread.join();
 }
 
-#[test]
-fn production_and_the_scripted_review_host_both_consume_ready_requests() {
-    use super::Config;
-
-    assert!(Config::Production.review_sessions());
-    assert!(
-        Config::InjectedReview(Box::new(|_| panic!("unexpected driver start"))).review_sessions()
-    );
-    assert!(!Config::Injected(Box::new(|_| panic!("unexpected driver start"))).review_sessions());
-}
-
-#[test]
-fn linked_moves_share_production_and_scripted_publication_only() {
-    use super::Config;
-    let make = |_| panic!("unexpected driver start");
-    let review = Config::InjectedReview(Box::new(make));
-    assert!(review.review_sessions());
-    for config in [
-        Config::Injected(Box::new(make)),
-        Config::InjectedCommitments(Box::new(make)),
-        review,
-    ] {
-        assert!(!config.fix_reads());
-        assert!(!config.publish_moves());
-    }
-    let reads = Config::InjectedFixes(Box::new(make));
-    assert!(reads.fix_reads());
-    assert!(!reads.publish_moves());
-    assert!(!reads.review_sessions());
-
-    let moves = Config::InjectedMoves(Box::new(make));
-    assert!(!moves.review_sessions());
-    for config in [moves, Config::Production] {
-        assert!(config.fix_reads());
-        assert!(config.publish_moves());
-    }
-}
-
 #[tokio::test]
 async fn ordinary_writes_cannot_reserve_an_incident_or_queue_an_incident_turn() {
     let (thread, handle) = StoreThread::spawn(Store::open_in_memory().unwrap(), 8).unwrap();
@@ -844,5 +827,3 @@ async fn ordinary_writes_cannot_reserve_an_incident_or_queue_an_incident_turn() 
     drop(store);
     thread.join();
 }
-
-mod incidents;

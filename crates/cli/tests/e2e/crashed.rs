@@ -372,8 +372,6 @@ fn done_once(crash: &Crash, state: &Path, point: PausePoint, end: &str) {
             assert_eq!(calls, ["post"], "at {}", point.name());
             assert!(asks >= 1, "at {}: never asked", point.name());
         }
-        // The Coder's reads have no action to count: coder/intake.rs restarts there.
-        PausePoint::CoderBetweenReads => panic!("not an approve's crash point"),
     }
     second.kill();
     // A late observer must find the same committed outcome even when no

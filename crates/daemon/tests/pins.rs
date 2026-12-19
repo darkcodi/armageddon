@@ -787,45 +787,6 @@ fn table_rows(pin: &Value) -> Vec<Vec<TableCell>> {
         .collect()
 }
 
-fn seed_live_coder_job(h: &Harness, bridge: &str, mr: &str) {
-    let ws = seed_workstream(h, 99);
-    let sid = ses(99);
-    let conn = db(h);
-    conn.execute(
-        "INSERT INTO agent_sessions (id, role, cwd, claude, model, state, state_name,
-           started_at, ran_ms, host)
-         VALUES (?1, 'coder', '', ?1, '', '{\"state\":\"working\"}', 'working', 0, 0, '{}')",
-        [sid.as_str()],
-    )
-    .unwrap();
-    for req in [
-        "req_00000000000000000000000001",
-        "req_00000000000000000000000002",
-    ] {
-        conn.execute(
-            "INSERT INTO requests (request_id, bridge_id, kind, params, deadline, state, created_at)
-             VALUES (?1, ?2, 'object', '{}', 0, 'completed', 0)",
-            rusqlite::params![req, bridge],
-        )
-        .unwrap();
-    }
-    conn.execute(
-        "INSERT INTO coder_intake (generation, bridge_id, registration, coder_id, project, scope,
-           change, pipeline, head, workstream, failed, observed_at, change_read, pipeline_read)
-         VALUES (1, ?1, X'0102030405060708090a0b0c0d0e0f10', 'coder_1', 'pay/api',
-           'project:pay/api', ?2, 'gitlab:pipeline:pay/api#5520', 'aaa', ?3, 'test_proration',
-           0, 'req_00000000000000000000000001', 'req_00000000000000000000000002')",
-        rusqlite::params![bridge, mr, ws],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO coder_jobs (generation, session_id, claude, binding, claimed_at, phase)
-         VALUES (1, ?1, ?1, '{}', 0, 'claimed')",
-        [sid.as_str()],
-    )
-    .unwrap();
-}
-
 /// Opening your MR sets My MRs (ignoring non-change bridges and others' MRs, even when you
 /// comment on them); approval, pipeline, duplicate field refreshes, and pipeline staleness
 /// on a new `head_sha` update the table live.
@@ -1043,10 +1004,9 @@ async fn my_mrs_sets_from_events_updates_columns_and_clears_stale_pipeline() {
     h.stop_now().await;
 }
 
-/// Unrelated comments don't churn My MRs' version (content guard), and a live Coder job on a
-/// failed pipeline flips `Waiting on` from `You` to `Coder` on the agents wake.
+/// Unrelated comments don't churn My MRs' version (content guard).
 #[tokio::test]
-async fn my_mrs_content_guard_skips_churn_and_live_coder_updates_waiting_on() {
+async fn my_mrs_content_guard_skips_churn() {
     let clock = Arc::new(ManualTimer::new(local(15, 9, 0)));
     let h = started(&clock).await;
     let mut app = h.app().await;
@@ -1115,25 +1075,6 @@ async fn my_mrs_content_guard_skips_churn_and_live_coder_updates_waiting_on() {
     assert_eq!(
         app.ok("pins.list", json!({})).await["pins"][0]["version"],
         1
-    );
-
-    // A live Coder job on !120 + `dirty.agents` wake flips `Waiting on` to `Coder`.
-    seed_live_coder_job(&h, "gitlab", "gitlab:mr:pay/api!120");
-    h.daemon().registry().links().changes().agents();
-    let push = next(&mut sub).await;
-    assert_eq!(push["data"]["pin"]["version"], 2);
-    assert_eq!(
-        table_rows(&push["data"]["pin"]),
-        vec![vec![
-            (
-                Some("!120".to_owned()),
-                "Billing minor units".to_owned(),
-                None
-            ),
-            (None, "Failed".to_owned(), Some("failed".to_owned())),
-            (None, "0 of 2".to_owned(), None),
-            (None, "Coder".to_owned(), None),
-        ]]
     );
     h.stop_now().await;
 }

@@ -220,9 +220,6 @@ impl Conn {
                     .ok()
                     .and_then(|m| Method::parse(&m.method))
                 {
-                    Some(Method::AgentsIncidentSettings | Method::AgentsApplyIncidentSettings) => {
-                        "Check the investigation request.".into()
-                    }
                     Some(
                         Method::BridgesRegister
                         | Method::BridgesUpdate
@@ -292,11 +289,6 @@ impl Conn {
                 return;
             }
         };
-        if !super::agents::incident::unambiguous(line, &request, &params) {
-            let error = ApiError::invalid_params(None, "Check the investigation settings.");
-            self.answer(Response::error(id, error)).await;
-            return;
-        }
         drop(request);
         match params {
             Params::Subscribe(p) => {
@@ -373,8 +365,6 @@ impl Conn {
         // Capture identity and wall time at dispatch. A later hello, disconnect,
         // or a slower earlier call must not change the morning's boundary.
         let action = (self.hello == Some(true)
-            // Reading private settings needs Decide but is passive.
-            && !matches!(params.method(), Method::AgentsReviewProjects | Method::AgentsIncidentSettings)
             && matches!(
                 params.method().capability(),
                 Capability::Operate | Capability::Decide

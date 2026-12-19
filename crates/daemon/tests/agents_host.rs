@@ -8,33 +8,19 @@
     clippy::indexing_slicing
 )]
 
-#[path = "agents_host/acquire.rs"]
-mod acquire;
 #[path = "agents_host/api.rs"]
 mod api;
 #[path = "agents_host/assistant.rs"]
 mod assistant;
-#[path = "agents_host/coder.rs"]
-mod coder;
-#[path = "agents_host/commitments.rs"]
-mod commitments;
 mod common;
-#[path = "agents_host/fixes.rs"]
-mod fixes;
 #[path = "agents_host/investigate.rs"]
 mod investigate;
 #[path = "agents_host/live.rs"]
 mod live;
-#[path = "agents_host/offer.rs"]
-mod offer;
 #[path = "agents_host/pins.rs"]
 mod pins;
-#[path = "agents_host/push.rs"]
-mod push;
 #[path = "agents_host/recheck.rs"]
 mod recheck;
-#[path = "agents_host/reviews.rs"]
-mod reviews;
 #[path = "agents_host/rules.rs"]
 mod rules;
 
@@ -72,11 +58,23 @@ fn question(n: u32) -> Value {
     e
 }
 
+async fn fast_triage(app: &mut common::api::Client) {
+    let mut settings = app.ok("agents.settings_get", json!({})).await;
+    settings["triage_timing"] = json!({
+        "debounce_seconds": 1,
+        "cooldown_seconds": 0,
+        "fast_lane_cooldown_seconds": 0,
+    });
+    app.ok("agents.settings_put", json!({"settings": settings}))
+        .await;
+}
+
 #[tokio::test]
 async fn the_first_burst_makes_one_pending_reply_to_the_question_and_sends_nothing() {
     let mut h = Harness::start(Options::default()).await;
     let fake = Fake::start().await;
     let mut app = h.app().await;
+    fast_triage(&mut app).await;
     app.ok("bridges.register", url("b1", "B1", &fake.url)).await;
     let mut hello = common::hello(&fake.url);
     hello["event_kinds"] = json!(["message.dm", "alert.fired"]);

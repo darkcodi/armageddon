@@ -143,14 +143,6 @@ impl Process {
         Self::spawn(root, &[("PATH".into(), path)])
     }
 
-    /// The daemon with agents on as in production, in `env` alone: its own PATH (where it
-    /// finds `claude`), HOME, TMPDIR and XDG_RUNTIME_DIR, never the test's or the person's.
-    pub(crate) fn start_with(root: &Path, env: &[(OsString, OsString)]) -> Self {
-        let mut env = env.to_vec();
-        env.push((AGENTS.into(), "production".into()));
-        Self::spawn(root, &env)
-    }
-
     fn spawn(root: &Path, env: &[(OsString, OsString)]) -> Self {
         let port = free_port();
         let mut child = Command::new(std::env::current_exe().unwrap())

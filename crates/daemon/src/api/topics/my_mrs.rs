@@ -1,6 +1,6 @@
 //! The built-in My MRs pin (M9-pins-mymrs): one wide table pin per bridge that declares
-//! `change.*` event kinds and has open MRs of yours, built strictly from stored events (plus
-//! local `coder_jobs` state for `Waiting on: Coder`; no bridge object reads).
+//! `change.*` event kinds and has open MRs of yours, built strictly from stored events (no bridge
+//! object reads).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -195,14 +195,8 @@ fn build_blocks(source: &MyMrsSource) -> Option<Vec<Block>> {
     let mut rows: Vec<(Timestamp, &Ref, Vec<Cell>)> = Vec::new();
     for (subject, events) in by_subject {
         let pipeline = source.pipelines.get(subject);
-        let coder_active = source.coder_active.contains(subject);
-        if let Some((last_at, cells)) = fold_mr(
-            subject,
-            &events,
-            pipeline,
-            source.account.as_ref(),
-            coder_active,
-        ) {
+        if let Some((last_at, cells)) = fold_mr(subject, &events, pipeline, source.account.as_ref())
+        {
             rows.push((last_at, subject, cells));
         }
     }
@@ -255,7 +249,6 @@ fn fold_mr(
     events: &[&Event],
     pipeline_event: Option<&Event>,
     account: Option<&Account>,
-    coder_active: bool,
 ) -> Option<(Timestamp, Vec<Cell>)> {
     let mut explicit_author: Option<bool> = None;
     let mut opened_by_me = false;
@@ -426,14 +419,8 @@ fn fold_mr(
         })
         .and_then(|r| display_reviewer(r));
 
-    let waiting_text = if draft {
+    let waiting_text = if draft || pipeline_kind == PipelineKind::Failed {
         "You".to_owned()
-    } else if pipeline_kind == PipelineKind::Failed {
-        if coder_active {
-            "Coder".to_owned()
-        } else {
-            "You".to_owned()
-        }
     } else if pipeline_kind == PipelineKind::Running {
         "Pipeline".to_owned()
     } else if approvals_required.is_some_and(|req| req > 0 && got.unwrap_or(0) < req) {
@@ -622,7 +609,6 @@ mod tests {
                 })),
             ],
             pipelines: BTreeMap::new(),
-            coder_active: BTreeSet::new(),
         };
         let t = table(&source);
         assert_eq!(t.rows.len(), 1);
@@ -668,7 +654,6 @@ mod tests {
                 })),
             ],
             pipelines: BTreeMap::from([(mr, pipe)]),
-            coder_active: BTreeSet::new(),
         };
         let t = table(&source);
         assert_eq!(t.rows[0][1].text, "—");
@@ -752,7 +737,6 @@ mod tests {
                     "fields": {"status": "failed"},
                 })),
             )]),
-            coder_active: BTreeSet::from([mr_failed]),
         };
         let t = table(&source);
         // Ordered newest activity first: !125 (08:10), !123 (08:08), !120 (08:01).
@@ -767,7 +751,7 @@ mod tests {
         );
         assert_eq!(
             (t.rows[2][0].lead.as_deref(), t.rows[2][3].text.as_str()),
-            (Some("!120"), "Coder")
+            (Some("!120"), "You")
         );
     }
 }

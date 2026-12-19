@@ -1,9 +1,6 @@
 //! Stored agent sessions are readable without a running model. Commands go only to
 //! the daemon's host, after the connection has checked the method's capability.
 
-pub(crate) mod incident;
-mod review;
-
 use armageddon_agents::host::{AskAdapter, Host, HostError, StoreError};
 use armageddon_agents::prompt::Nonce;
 use armageddon_core::store::{AgentsError, Store};
@@ -21,7 +18,6 @@ use std::sync::Arc;
 use super::{Ctx, peer::Verdict, permissions::PermissionView};
 use crate::agents::handovers::App;
 use crate::agents::investigate::Start;
-use crate::changes::Changes;
 use crate::executor::Executor;
 use armageddon_proto::local_api::agents::settings::{AgentSettings, PutAgentSettings};
 
@@ -117,23 +113,16 @@ pub(super) async fn call(
         }
         Params::AgentsTranscript(p) => visible(ctx, peer, move |s| s.transcript(&p)).await,
         Params::AgentsSettingsGet(_) => stored(ctx, |s| s.agent_settings()).await,
-        Params::AgentsReviewProjects(p) => review::get(ctx, p).await,
-        Params::AgentsApplyReviewProject(p) => review::apply(ctx, p).await,
-        Params::AgentsIncidentSettings(p) => incident::get(ctx, p).await,
-        Params::AgentsApplyIncidentSettings(p) => incident::apply(ctx, p).await,
         Params::AgentsSettingsPut(p) => {
             p.check().map_err(invalid)?;
             let limits = crate::agents::settings::limits(&p.settings)
                 .map_err(|why| ApiError::invalid_params(Some("settings".into()), why))?;
             let running = ctx.agents.as_ref().map(|a| a.settings.clone());
-            let links = ctx.registry.links().clone();
             let executor = ctx.executor.clone();
             stored(ctx, move |s| {
-                let saved = put_settings(s, &p, links.changes(), &executor)?;
-                if let Some(running) = running
-                    && running.publish(&saved, limits)
-                {
-                    links.review_binding_changed();
+                let saved = put_settings(s, &p, &executor)?;
+                if let Some(running) = running {
+                    running.publish(&saved, limits);
                 }
                 Ok(saved)
             })
@@ -299,18 +288,14 @@ fn command_error(e: HostError) -> ApiError {
     ApiError::new(code, e.to_string())
 }
 
-/// In the writer job. Any committed revision retires every ready incident
-/// (core's `incident_policy`), and an ask gate can retire a pending move,
-/// without returning effects. Wake the executor and fixed reads for both.
+/// In the writer job: persist the new settings revision and wake the executor.
 pub(crate) fn put_settings(
     s: &mut Store,
     p: &PutAgentSettings,
-    changes: &Changes,
     executor: &Executor,
 ) -> Result<AgentSettings, AgentsError> {
     let saved = s.put_agent_settings(p)?;
     executor.rearm();
-    changes.recheck_reads();
     Ok(saved)
 }
 

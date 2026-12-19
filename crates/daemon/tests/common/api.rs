@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use armageddon_agents::git::coder::push::Transport;
 use armageddon_core::bridge_run::backoff::Backoff;
 use armageddon_core::secrets::{BridgeSecrets, MemorySecrets, Secrets};
 use armageddon_core::token::Token;
@@ -153,15 +152,6 @@ impl Harness {
                 inherited_env: vec![("PATH".into(), "/usr/bin:/bin".into())],
                 dev: o.dev,
                 topics_hold: o.topics_hold.clone(),
-                // Never the person's git setup: this harness's HOME, with no config in it.
-                git: Transport::new(
-                    "/usr/bin/git".into(),
-                    [
-                        ("PATH".into(), "/usr/bin:/bin".into()),
-                        ("HOME".into(), self.home.clone().into_os_string()),
-                    ],
-                    Duration::from_secs(120),
-                ),
                 ..Tuning::default()
             },
         }

@@ -43,9 +43,8 @@ impl Running {
         self.timing.subscribe()
     }
 
-    /// Return whether queued reviews need to recheck their saved settings.
-    pub(crate) fn publish(&self, settings: &AgentSettings, limits: Limits) -> bool {
-        let before = self.roles.send_replace(settings.roles.clone());
+    pub(crate) fn publish(&self, settings: &AgentSettings, limits: Limits) {
+        let _ = self.roles.send_replace(settings.roles.clone());
         self.governor.set_limits(limits);
         let next_timing = collector_timing(&settings.triage_timing);
         self.timing.send_if_modified(|current| {
@@ -56,8 +55,6 @@ impl Running {
                 true
             }
         });
-        let reviewer = |s: &&RoleSettings| s.role == agent_role(Role::Reviewer);
-        before.iter().find(reviewer) != settings.roles.iter().find(reviewer)
     }
 }
 

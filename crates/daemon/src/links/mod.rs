@@ -29,15 +29,9 @@
 //!   under the guard, the guard is dropped, and only then are the tasks aborted and awaited.
 
 mod calls;
-pub(crate) mod coders;
-mod fixed;
-pub(crate) mod fixes;
 mod health;
 mod heard;
-pub(crate) mod incident_search;
-pub(crate) mod incidents;
 mod requests;
-pub(crate) mod reviews;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -289,7 +283,6 @@ pub struct Links {
     keeper: Mutex<Option<JoinHandle<()>>>,
     /// Wakes the sweeper: a request with an earlier deadline than it sleeps for.
     sweep: Arc<Notify>,
-    review_publication: tokio::sync::watch::Sender<()>,
     sweeper: Mutex<Option<JoinHandle<()>>>,
     /// The bridges' tasks running: health loops and requests.
     tasks: Arc<AtomicUsize>,
@@ -342,7 +335,6 @@ impl Links {
             keep: Arc::new(Notify::new()),
             keeper: Mutex::new(None),
             sweep: Arc::new(Notify::new()),
-            review_publication: tokio::sync::watch::Sender::new(()),
             sweeper: Mutex::new(None),
             tasks: Arc::new(AtomicUsize::new(0)),
             closed: AtomicBool::new(false),
@@ -500,7 +492,6 @@ impl Links {
         if link.token.as_ref().map(Token::expose) != token.as_ref().map(Token::expose) {
             link.token = token;
             self.rebuild(link);
-            self.review_publication.send_replace(());
         }
         self.ensure_health(id, link);
     }
@@ -623,29 +614,17 @@ impl Links {
         }
     }
 
-    pub(crate) fn review_publication(&self) -> tokio::sync::watch::Receiver<()> {
-        self.review_publication.subscribe()
-    }
-
-    /// Wake recovered reviews when the writer revokes a prerequisite,
-    /// even if the bridge will never publish another hello.
-    pub(crate) fn review_binding_changed(&self) {
-        self.review_publication.send_replace(());
-    }
-
     /// Retire queued calls in the writer, before the async reset or restart.
     pub(crate) fn suspend_sender(&self, id: &BridgeId) {
         if let Some(sender) = lock(&self.bridges).get(id).and_then(|l| l.sender.as_ref()) {
             sender.retire();
         }
-        self.review_binding_changed();
     }
 
     pub(crate) fn retire_sender(&self, id: &BridgeId) {
         if let Some(link) = lock(&self.bridges).get_mut(id) {
             link.retire();
         }
-        self.review_binding_changed();
     }
 
     pub(crate) fn publish_hello(
@@ -682,7 +661,6 @@ impl Links {
         link.restart_required = None;
         self.rebuild(link);
         drop(bridges);
-        self.review_binding_changed();
         self.config.changes.bridge(id);
         self.config.changes.coverage(id);
     }
@@ -769,7 +747,6 @@ impl Links {
         }
         self.ensure_health(id, link);
         drop(bridges);
-        self.review_publication.send_replace(());
         self.config.changes.bridge(id);
         self.config.changes.coverage(id);
     }
@@ -932,25 +909,11 @@ impl Links {
     /// A regenerated URL still shows the previous account until its first
     /// hello with the new token.
     pub(crate) fn approval_hello(&self, registration: &Registration) -> Option<Arc<Known>> {
-        self.published_hello(registration, false)
-    }
-
-    /// A new connection needs a live sender with a hello from this run.
-    pub(crate) fn review_hello(&self, registration: &Registration) -> Option<Arc<Known>> {
-        self.published_hello(registration, true)
-    }
-
-    fn published_hello(&self, registration: &Registration, connecting: bool) -> Option<Arc<Known>> {
         let bridges = lock(&self.bridges);
         let link = bridges.get(&registration.id)?;
         if link.url_mode != matches!(registration.mode, Mode::Url(_))
             || link.enabled != registration.enabled
             || link.regenerated_at.is_some()
-            || (connecting
-                && (!link.enabled
-                    || link.restored_url
-                    || link.unpublished
-                    || link.client.is_none()))
             || (link.enabled && !link.sender.as_ref().is_some_and(Authority::live))
         {
             return None;

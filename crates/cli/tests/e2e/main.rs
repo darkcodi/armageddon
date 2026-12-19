@@ -12,7 +12,6 @@ mod autonomy;
 mod backoff;
 mod backstop;
 mod cards;
-mod coder;
 mod crashed;
 mod dana;
 #[cfg(target_os = "linux")]
@@ -23,17 +22,13 @@ mod focus_day;
 mod found;
 mod harness;
 mod heard;
-mod incident;
 mod killed;
 mod m4;
-mod move_on_fix;
 #[cfg(target_os = "linux")]
 mod orphans;
-mod private_mock;
 mod relay;
 mod reply;
 mod requests;
-mod review;
 mod scan_run;
 mod slept;
 mod story;

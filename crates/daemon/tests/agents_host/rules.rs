@@ -18,6 +18,7 @@ async fn drafter_gets_matching_guides_and_memories_and_counts_applied_once_acros
     let mut h = Harness::start(Options::default()).await;
     let fake = Fake::start().await;
     let mut app = h.app().await;
+    fast_triage(&mut app).await;
     app.ok("bridges.register", url("b1", "B1", &fake.url)).await;
     let mut hello = common::hello(&fake.url);
     hello["event_kinds"] = json!(["message.dm"]);

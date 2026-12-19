@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use armageddon_core::bridge_run::backoff::Backoff;
@@ -173,7 +173,6 @@ impl std::error::Error for SupervisorError {}
 /// sets it, whether the task returns, panics or is aborted. Until then the bridge
 /// counts as running, however its stop is going, so a bridge never has two runs.
 struct Entry {
-    launch: Weak<Launch>,
     process: Arc<Mutex<Option<Lifetime>>>,
     state: watch::Receiver<RunState>,
     stop: watch::Sender<Option<StopReason>>,
@@ -283,7 +282,7 @@ impl Supervisor {
         drop(tokio::spawn(run::bridge(run::Run {
             process: process.clone(),
             cfg: self.cfg.clone(),
-            launch: launch.clone(),
+            launch,
             state_dir,
             log,
             state: state_tx,
@@ -293,7 +292,6 @@ impl Supervisor {
         bridges.insert(
             id.clone(),
             Entry {
-                launch: Arc::downgrade(&launch),
                 process,
                 state: state_rx.clone(),
                 stop: stop_tx,
@@ -370,37 +368,6 @@ impl Supervisor {
         lock(&self.bridges)
             .get(id)
             .map(|e| e.state.borrow().clone())
-    }
-
-    /// Compare decoded fields against current launch values without reading
-    /// the keyring or keeping a credential cache. Drop the supervisor lock
-    /// before scanning. Short values match a whole field or a delimited
-    /// literal, never a common character inside an unrelated word.
-    pub(crate) fn live_secret_check(&self) -> impl Fn(&str) -> bool + use<> {
-        let runs: Vec<_> = lock(&self.bridges)
-            .values()
-            .filter(|entry| !entry.ended())
-            .filter_map(|entry| entry.launch.upgrade())
-            .filter(|launch| !launch.secrets.is_empty())
-            .collect();
-        move |field| {
-            runs.iter().any(|launch| {
-                launch.secrets.iter().any(|value| {
-                    let secret = value.expose();
-                    match secret.len() {
-                        0 => false,
-                        1..8 => field.match_indices(secret).any(|(at, _)| {
-                            let word = |c: char| c.is_alphanumeric() || c == '_';
-                            !field.get(..at).is_some_and(|s| s.ends_with(word))
-                                && !field
-                                    .get(at + secret.len()..)
-                                    .is_some_and(|s| s.starts_with(word))
-                        }),
-                        _ => field.contains(secret),
-                    }
-                })
-            })
-        }
     }
 
     /// Identity of the current spawn attempt. The child can say hello

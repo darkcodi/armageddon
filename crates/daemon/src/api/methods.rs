@@ -112,8 +112,6 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         Method::DevPropose => dev,
         // An id alone cannot tell us which arrivals the person saw.
         Method::WorkstreamsMarkLooked => false,
-        // The local fix settings contract precedes its durable writer.
-        Method::AgentsCoderProjects | Method::AgentsApplyCoderProject => false,
         Method::Hello
         | Method::BriefingsGet
         | Method::BriefingsSeen
@@ -130,10 +128,6 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         | Method::AgentsWaiting
         | Method::AgentsTranscript
         | Method::AgentsSettingsGet
-        | Method::AgentsReviewProjects
-        | Method::AgentsApplyReviewProject
-        | Method::AgentsIncidentSettings
-        | Method::AgentsApplyIncidentSettings
         | Method::AgentsStop
         | Method::AgentsAnswerPermission
         | Method::AgentsAnswerQuestion
@@ -251,8 +245,6 @@ pub(super) async fn call(
             ))
         }
         Params::WorkstreamsMarkLooked(_) => Err(not_served(Method::WorkstreamsMarkLooked)),
-        Params::AgentsCoderProjects(_) => Err(not_served(Method::AgentsCoderProjects)),
-        Params::AgentsApplyCoderProject(_) => Err(not_served(Method::AgentsApplyCoderProject)),
         // The pins' writes go through the executor, which queues their pushes in the same job.
         Params::PinsList(_) => {
             let list = ctx
@@ -330,10 +322,6 @@ pub(super) async fn call(
         | Params::AgentsWaiting(_)
         | Params::AgentsTranscript(_)
         | Params::AgentsSettingsGet(_)
-        | Params::AgentsReviewProjects(_)
-        | Params::AgentsApplyReviewProject(_)
-        | Params::AgentsIncidentSettings(_)
-        | Params::AgentsApplyIncidentSettings(_)
         | Params::AgentsStop(_)
         | Params::AgentsAnswerPermission(_)
         | Params::AgentsAnswerQuestion(_)

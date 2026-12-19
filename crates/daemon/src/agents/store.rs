@@ -7,12 +7,6 @@
 //! while the session needs you. The store's thread runs one job at a time, so nothing comes
 //! between the check and the write.
 
-mod coder;
-mod incident;
-
-pub(crate) use coder::{PushJob, push_job, unoffered};
-mod review;
-
 use armageddon_agents::host::store::Current;
 use std::sync::Arc;
 
@@ -50,12 +44,6 @@ use crate::store::StoreHandle;
 /// Core's store, for the host and its intake.
 #[derive(Clone)]
 pub struct CoreStore {
-    /// The triage commit selects work at its cursor: the commitments', the fixes', the
-    /// incidents' or the Coder's intake is on.
-    pub(super) commitments: bool,
-    pub(super) incident_carry: Option<Arc<dyn crate::executor::Carry>>,
-    reviews: Option<Arc<review::Writer>>,
-    investigations: Option<Arc<incident::Writer>>,
     store: StoreHandle,
     changes: Arc<Changes>,
 }
@@ -78,60 +66,14 @@ impl From<CoreError> for Refused {
     }
 }
 
-/// The Coder host's writer over this store.
-pub(super) fn coder_writer(
-    store: StoreHandle,
-    changes: Arc<crate::changes::Changes>,
-    executor: Arc<crate::executor::Executor>,
-) -> Arc<dyn armageddon_agents::host::coder::CoderStore> {
-    Arc::new(coder::Writer {
-        store,
-        changes,
-        executor,
-    })
-}
-
 impl CoreStore {
-    pub(super) fn enable_investigations(
-        &mut self,
-        registry: Arc<crate::registry::Registry>,
-        timer: Arc<dyn crate::timer::Timer>,
-    ) {
-        self.investigations = Some(Arc::new(incident::Writer::new(self, registry, timer)));
-    }
-
-    pub(super) fn enable_review(
-        &mut self,
-        data: std::path::PathBuf,
-        registry: Arc<crate::registry::Registry>,
-        executor: Arc<crate::executor::Executor>,
-    ) {
-        self.reviews = Some(Arc::new(review::Writer {
-            store: self.store.clone(),
-            config: armageddon_agents::host::review::ReviewConfig {
-                data,
-                git: "/usr/bin/git".into(),
-                mask: armageddon_core::token::mask_all,
-            },
-            registry,
-            executor,
-        }));
-    }
-
     pub fn new(store: StoreHandle) -> Self {
         Self::with_changes(store, Arc::default())
     }
 
     /// Mark commits on the store thread, even if the host drops the waiting future.
     pub fn with_changes(store: StoreHandle, changes: Arc<Changes>) -> Self {
-        Self {
-            store,
-            changes,
-            reviews: None,
-            investigations: None,
-            commitments: false,
-            incident_carry: None,
-        }
+        Self { store, changes }
     }
 
     /// One read: core's own error, as the host's.
@@ -290,18 +232,6 @@ fn now() -> jiff::Timestamp {
 }
 
 impl HostStore for CoreStore {
-    fn incidents(&self) -> Option<&dyn armageddon_agents::host::incident::IncidentStore> {
-        self.investigations
-            .as_deref()
-            .map(|w| w as &dyn armageddon_agents::host::incident::IncidentStore)
-    }
-
-    fn reviews(&self) -> Option<&dyn armageddon_agents::host::review::ReviewStore> {
-        self.reviews
-            .as_deref()
-            .map(|writer| writer as &dyn armageddon_agents::host::review::ReviewStore)
-    }
-
     fn assistant(&self) -> BoxFuture<'_, Result<Option<HostSessionId>, StoreError>> {
         Box::pin(self.read(|s| Ok(s.assistant()?.session)))
     }
@@ -342,25 +272,9 @@ impl HostStore for CoreStore {
             let Some(stored) = s.agent_session_record(&id)? else {
                 return Ok(None);
             };
-            if let Some(binding) = s.incident_claim(&id)? {
-                return Ok(Some(incident::session(s, stored, binding)?));
-            }
             let record = from_core(stored).map_err(Refused::Host)?;
             assistant::check_marker(&record, s.assistant()?.session.as_ref() == Some(&id))?;
-            if s.coder_session(&id)? {
-                if !record.is_coder() || record.setup.role != Role::Coder {
-                    return Err(conflict("Missing coder marker.".into()));
-                }
-            } else if record.setup.role == Role::Reviewer
-                && s.session_brief(&id)?
-                    .is_some_and(|brief| brief.automatic_review)
-            {
-                if record.setup.first.kind != armageddon_agents::host::TurnKind::Review {
-                    return Err(conflict("Missing review marker.".into()));
-                }
-            } else {
-                ordinary(&record).map_err(Refused::Host)?;
-            }
+            ordinary(&record).map_err(Refused::Host)?;
             Ok(Some(record))
         }))
     }
@@ -531,13 +445,6 @@ impl HostStore for CoreStore {
         a: NewAsk,
         next: Option<SessionRecord>,
     ) -> BoxFuture<'_, Result<AskSaved, StoreError>> {
-        if let Some(record) = next.as_ref().filter(|r| r.is_incident()) {
-            return incident::permission(
-                self.investigations.as_deref(),
-                incident::Permission::Ask(Box::new(a)),
-                record.clone(),
-            );
-        }
         Box::pin(async move {
             let next = Next::of_some(next)?;
             let a = new_ask(a);
@@ -562,13 +469,6 @@ impl HostStore for CoreStore {
         at: Timestamp,
         next: SessionRecord,
     ) -> BoxFuture<'_, Result<AskSaved, StoreError>> {
-        if next.is_incident() {
-            return incident::permission(
-                self.investigations.as_deref(),
-                incident::Permission::Answer(id, answer, at),
-                next,
-            );
-        }
         Box::pin(async move {
             let next = Next::of(&next)?;
             self.write(move |s, c| {
@@ -613,13 +513,6 @@ impl HostStore for CoreStore {
         at: Timestamp,
         next: Option<SessionRecord>,
     ) -> BoxFuture<'_, Result<AskSaved, StoreError>> {
-        if let Some(record) = next.as_ref().filter(|r| r.is_incident()) {
-            return incident::permission(
-                self.investigations.as_deref(),
-                incident::Permission::Expire(id, at),
-                record.clone(),
-            );
-        }
         Box::pin(async move {
             let next = Next::of_some(next)?;
             self.write(move |s, c| {
@@ -735,57 +628,8 @@ impl IntakeStore for CoreStore {
                 record: write.record,
                 decisions,
             };
-            let commitments = self.commitments;
-            let incident_carry = self.incident_carry.clone();
             self.write(move |s, changes| {
-                // Selection uses deterministic rules over the committed range.
-                // Neither a model verdict nor the caller's list supplies a trigger.
-                use armageddon_agents::triage::{Playbook, Rule, Ruled, TriageEvent, Why, rule};
-                let selected = |e: &armageddon_core::store::IntakeEvent, playbook, reason| {
-                    let event = TriageEvent {
-                        bridge: Some(e.event.bridge.clone()),
-                        event: e.event.event.clone(),
-                        workstream: e.workstream.as_ref().map(|w| w.title.clone()),
-                        answered: e.answered,
-                        history: e.history,
-                    };
-                    matches!(rule(&event), Ruled::Decided(v)
-                        if v.playbook == Some(playbook)
-                        && matches!(v.why, Why::Rule { rule } if rule == reason))
-                };
-                let select = |e: &_| selected(e, Playbook::Review, Rule::ReviewRequested);
-                let ids = if commitments {
-                    // Core includes Mine even when the triage input is empty.
-                    let queued = if let Some(carry) = incident_carry {
-                        let mut work = s.record_triage_with_incidents(&w, select, |e| {
-                            selected(e, Playbook::Investigate, Rule::Alert)
-                        })?;
-                        if !work.executed.workstreams.is_empty() {
-                            carry.carry(std::mem::take(&mut work.executed));
-                        }
-                        if work.incidents {
-                            changes.incidents.notify_one();
-                        }
-                        work
-                    } else {
-                        s.record_triage_with_work(&w, select)?
-                    };
-                    if queued.commitments {
-                        changes.commitments.notify_one();
-                    }
-                    if queued.fixes {
-                        changes.fixes.notify_one();
-                    }
-                    if queued.coders {
-                        changes.coders.notify_one();
-                    }
-                    queued.reviews
-                } else {
-                    s.record_triage_with_reviews(&w, select)?
-                };
-                if !ids.is_empty() {
-                    changes.reviews.notify_one();
-                }
+                s.record_triage(&w)?;
                 if has_decisions {
                     changes.proposals();
                 }

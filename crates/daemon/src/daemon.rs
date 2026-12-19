@@ -26,7 +26,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use armageddon_agents::git::coder::push::Transport;
 use armageddon_core::bridge_run::env::inherited;
 use armageddon_core::clock::Clock;
 use armageddon_core::secrets::Secrets;
@@ -36,7 +35,7 @@ use tokio::task::JoinHandle;
 
 use crate::api::{self, ApiConfig, ApiServer, ApiSocket, Ctx, Info, Limits, SocketError, Topics};
 use crate::changes::Changes;
-use crate::executor::{Carrier, Carry, Executor, ExecutorConfig, LocalGit};
+use crate::executor::{Carrier, Carry, Executor, ExecutorConfig};
 use crate::ingest::{BindError, IngestConfig, IngestListener, IngestServer, StatusBoard};
 use crate::links::{Links, LinksConfig};
 use crate::registry::{
@@ -86,9 +85,6 @@ pub struct Tuning {
     pub agents: Option<crate::agents::Config>,
     /// Tests only: holds the topics task.
     pub topics_hold: Option<api::topics::Hold>,
-    /// How git reaches the person's remotes, for the Coder and an approved push: the daemon's
-    /// own environment and `/usr/bin/git`, 120 s a call. Tests give their own HOME.
-    pub git: Transport,
 }
 
 impl Default for Tuning {
@@ -107,7 +103,6 @@ impl Default for Tuning {
             dev: false,
             agents: None,
             topics_hold: None,
-            git: crate::agents::git_transport(),
         }
     }
 }
@@ -481,15 +476,7 @@ async fn assemble(
         supervisor.clone(),
         timer.clone(),
         changes.clone(),
-        ExecutorConfig {
-            local: crate::agents::coder_root(&data_dir).map(|root| {
-                Arc::new(LocalGit {
-                    root,
-                    transport: tuning.git.clone(),
-                })
-            }),
-            ..ExecutorConfig::default()
-        },
+        ExecutorConfig::default(),
     );
     if let Some(parts) = parts.as_mut() {
         parts.executor = Some(executor.clone());
@@ -510,7 +497,6 @@ async fn assemble(
             registry.clone(),
             executor.clone(),
             timer.clone(),
-            tuning.git.clone(),
         )
         .await
         .map_err(StartError::Other)?;
@@ -545,7 +531,6 @@ async fn assemble(
         }),
     };
     let ctx = Arc::new(Ctx {
-        review_checks: Arc::new(tokio::sync::Semaphore::new(2)),
         agents: parts
             .as_ref()
             .and_then(|p| p.agents.as_ref())
@@ -734,12 +719,6 @@ impl Running {
     /// What carries out core's decisions: approvals and the rest go through it.
     pub fn executor(&self) -> &Arc<Executor> {
         &self.executor
-    }
-
-    /// The local Coder's host while it runs. Its intake (M8d) offers it a recorded failure;
-    /// private tests offer one directly.
-    pub fn coder(&self) -> Option<&armageddon_agents::host::coder::CoderHost> {
-        self.parts.agents.as_ref()?.commands.coder.as_ref()
     }
 
     /// Live triage collector timing updates while the agent host runs.

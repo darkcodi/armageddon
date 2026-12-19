@@ -352,7 +352,6 @@ pub async fn events(State(ingest): State<Ingest>, request: Request) -> Response 
                     // Even a duplicate refreshes the actor and severity
                     // (SPEC §10.2), and `fields` on a duplicate change event.
                     if receipt.through.is_some() || receipt.response.duplicates != 0 {
-                        changes.recheck_reads();
                         changes.proposals();
                         if parsed.events.iter().any(|item| {
                             item.valid().is_some_and(|e| {

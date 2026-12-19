@@ -81,7 +81,6 @@ use tokio::runtime::Handle;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
-pub use local::LocalGit;
 pub use wire::{get_answer, post_answer};
 
 use local::{Local, LocalTask};
@@ -94,7 +93,7 @@ use crate::store::{StoreCallError, StoreHandle};
 use crate::supervisor::Supervisor;
 use crate::timer::{RECHECK, Timer};
 
-/// The executor's limits, and how it runs its local git calls.
+/// The executor's limits.
 #[derive(Clone, Debug)]
 pub struct ExecutorConfig {
     /// How long a call waits for one of its bridge's permits: a call's time (SPEC §17.3).
@@ -107,9 +106,6 @@ pub struct ExecutorConfig {
     /// call's connect and answer (SPEC §17.3), and some to record it. Past it, the action is
     /// answered as it stands, and the call goes on.
     pub check_wait: Duration,
-    /// Where the Coder's checkouts are and how git reaches a remote. None: an approved push
-    /// is refused, with nothing run, and a read has no answer.
-    pub local: Option<Arc<LocalGit>>,
 }
 
 impl Default for ExecutorConfig {
@@ -119,7 +115,6 @@ impl Default for ExecutorConfig {
             drain: Duration::from_secs(2),
             changes: 256,
             check_wait: Duration::from_secs(27),
-            local: None,
         }
     }
 }
@@ -719,27 +714,8 @@ impl Executor {
                     call,
                 } => self.call(bridge, key, call, Call::Post(body)),
                 Effect::Get { bridge, key, call } => self.call(bridge, key, call, Call::Get),
-                Effect::Push {
-                    key,
-                    session,
-                    body,
-                    call,
-                } => self.local(key, call, Local::Push { session, body }),
-                Effect::RemoteRef {
-                    key,
-                    session,
-                    remote,
-                    branch,
-                    call,
-                } => self.local(
-                    key,
-                    call,
-                    Local::Ref {
-                        session,
-                        remote,
-                        branch,
-                    },
-                ),
+                Effect::Push { key, call, .. } => self.local(key, call, Local::Push),
+                Effect::RemoteRef { key, call, .. } => self.local(key, call, Local::Ref),
                 // Nothing to arm here: the poke below has the waker read `next_wake()` again,
                 // which `at` (an action's or a countdown's) is among.
                 Effect::WakeAt { at } => {
@@ -962,13 +938,10 @@ impl Executor {
             return;
         }
         let kind = match what {
-            Local::Push { .. } => Kind::Push,
-            Local::Ref { .. } => Kind::Ref,
+            Local::Push => Kind::Push,
+            Local::Ref => Kind::Ref,
         };
         let task = LocalTask {
-            store: self.store.clone(),
-            timer: self.timer.clone(),
-            git: self.config.local.clone(),
             what,
             guard: Answer::with(key, call, kind, &self.answers),
         };
@@ -1557,9 +1530,6 @@ impl ApprovedRows for GroupApproved {
         self.rows.iter().collect()
     }
 }
-
-#[cfg(test)]
-mod local_tests;
 
 #[cfg(test)]
 mod tests {

@@ -1044,10 +1044,6 @@ impl Registry {
         Some(self.links.status(id, &registered))
     }
 
-    pub(crate) fn live_secret_check(&self) -> impl Fn(&str) -> bool + use<> {
-        self.supervisor.live_secret_check()
-    }
-
     /// The bridges' calls: health, settings, requests.
     pub fn links(&self) -> &Arc<Links> {
         &self.links
@@ -1547,16 +1543,6 @@ impl Registry {
             Some(b) if b.registration.removing => Err(RegistryError::Removing(id.clone())),
             Some(b) => Ok(b),
         }
-    }
-
-    /// Serialize a project settings job with edits to this registration.
-    /// Don't allocate a new lock for an arbitrary unknown id.
-    pub(crate) async fn review_guard(
-        &self,
-        id: &BridgeId,
-    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        self.get(id)?;
-        Some(self.lock_for(id).lock_owned().await)
     }
 
     fn lock_for(&self, id: &BridgeId) -> Arc<tokio::sync::Mutex<()>> {

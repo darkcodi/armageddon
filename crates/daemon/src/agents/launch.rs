@@ -60,13 +60,8 @@ pub(super) fn drivers(program: PathBuf, socket: &Path, governor: Governor) -> Dr
         .or_else(|| socket.parent().map(PathBuf::from))
         .unwrap_or_default()
         .join("arm-mcp");
-    // The Coder's PreToolUse hook and the socket its Bash may not name. Without armctl
-    // beside the daemon, no Coder starts.
-    let mut claude =
+    let claude =
         ClaudeRuntime::new(&program, std::env::vars_os()).with_grace(Duration::from_secs(2));
-    if let Some(armctl) = &armctl {
-        claude = claude.with_coder_fence(armctl, socket);
-    }
     Drivers {
         runtime: Arc::new(GovernedRuntime::new(claude, governor.clone())),
         inference: Arc::new(GovernedInference::new(

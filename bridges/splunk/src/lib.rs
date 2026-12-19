@@ -2,6 +2,7 @@
 
 pub mod alerts;
 pub mod bridge;
+pub mod check;
 pub mod client;
 pub mod counts;
 pub mod events;

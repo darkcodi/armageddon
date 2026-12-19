@@ -156,6 +156,12 @@ struct Entry<T> {
 }
 
 #[derive(Debug, Default, Deserialize)]
+struct SavedSearchFeed {
+    #[serde(default)]
+    entry: Vec<Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct Messages {
     #[serde(default)]
     messages: Vec<Message>,
@@ -231,6 +237,24 @@ impl Splunk {
         self.send(Method::GET, path, &query, None, TIMEOUT).await
     }
 
+    /// Whether a saved search in `app` with `name` exists (read-only `GET`).
+    pub async fn saved_search_exists(&self, app: &str, name: &str) -> Result<bool, Error> {
+        let mut url = self.api.clone();
+        url.path_segments_mut()
+            .map_err(|()| Error::Network("Splunk URL can't take a path".to_owned()))?
+            .pop_if_empty()
+            .extend(["servicesNS", "-", app, "saved", "searches", name]);
+        let path = "servicesNS/-/saved/searches";
+        match self
+            .send_url::<SavedSearchFeed>(Method::GET, url, path, &[], None, TIMEOUT)
+            .await
+        {
+            Ok(feed) => Ok(!feed.entry.is_empty()),
+            Err(Error::Status { status: 404, .. }) => Ok(false),
+            Err(other) => Err(other),
+        }
+    }
+
     async fn send<T: DeserializeOwned>(
         &self,
         method: Method,
@@ -239,10 +263,22 @@ impl Splunk {
         form: Option<&[(&str, String)]>,
         timeout: Duration,
     ) -> Result<T, Error> {
-        let mut url = self
+        let url = self
             .api
             .join(path)
             .map_err(|e| Error::Network(e.to_string()))?;
+        self.send_url(method, url, path, query, form, timeout).await
+    }
+
+    async fn send_url<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        mut url: Url,
+        path: &str,
+        query: &[(&str, String)],
+        form: Option<&[(&str, String)]>,
+        timeout: Duration,
+    ) -> Result<T, Error> {
         {
             let mut pairs = url.query_pairs_mut();
             for (key, value) in query {

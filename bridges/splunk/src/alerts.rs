@@ -129,6 +129,44 @@ pub fn key(text: &str) -> String {
     out
 }
 
+/// Decodes a ref key produced by [`key`], rejecting path traversal, slashes, control characters,
+/// and malformed percent-escapes.
+pub fn decode_key(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = hex_nibble(*bytes.get(i + 1)?)?;
+            let lo = hex_nibble(*bytes.get(i + 2)?)?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    if decoded.is_empty()
+        || decoded == "."
+        || decoded == ".."
+        || decoded.contains('/')
+        || decoded.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(decoded)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn job_url(web: &Url, app: &str, sid: &str) -> Option<String> {
     let mut url = web.clone();
     url.path_segments_mut()
@@ -218,6 +256,24 @@ mod tests {
         assert_eq!(key("custody - deposit"), "custody%20-%20deposit");
         assert_eq!(key("50% done\tnow"), "50%25%20done%09now");
         assert_eq!(key("spot-trading-uat"), "spot-trading-uat");
+    }
+
+    #[test]
+    fn decode_key_round_trips_safe_names_and_rejects_traversal() {
+        assert_eq!(
+            decode_key(&key("custody gw silence")),
+            Some("custody gw silence".to_owned())
+        );
+        assert_eq!(decode_key(&key("50% CPU")), Some("50% CPU".to_owned()));
+        assert_eq!(
+            decode_key("spot-trading-uat"),
+            Some("spot-trading-uat".to_owned())
+        );
+        for bad in [
+            "", ".", "..", "%2E%2E", "a/b", "a%2Fb", "bad%ZZ", "%C0%AF", "a%00b",
+        ] {
+            assert_eq!(decode_key(bad), None, "{bad}");
+        }
     }
 
     #[test]

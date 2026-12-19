@@ -64,6 +64,7 @@ impl<'a> Target<'a> {
 pub fn table_params_schema() -> Value {
     json!({
         "type": "object",
+        "description": "Run a read-only SPL query that returns tabular rows",
         "required": ["query"],
         "additionalProperties": false,
         "properties": {
@@ -539,6 +540,14 @@ fn line_spl(line: LineRef<'_>) -> String {
         quoted(line.bucket),
         quoted(line.offset)
     )
+}
+
+/// Whether the log line `line` still exists in Splunk (read-only search).
+pub(crate) async fn line_exists(
+    session: &Session,
+    line: LineRef<'_>,
+) -> Result<bool, client::Error> {
+    Ok(fetch(session, line).await?.is_some())
 }
 
 /// The line a ref names, with all its fields, or `None` when Splunk no longer has it.

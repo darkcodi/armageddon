@@ -453,6 +453,32 @@ pub async fn serve(
                 fired_page(&query, many).to_string(),
             )
         }
+        (Method::GET, path) if path.starts_with("/servicesNS/-/") => {
+            let Some(rest) = path.strip_prefix("/servicesNS/-/") else {
+                return (StatusCode::NOT_FOUND, HeaderMap::new(), "{}".into());
+            };
+            let Some((app, name)) = rest.split_once("/saved/searches/") else {
+                return (StatusCode::NOT_FOUND, HeaderMap::new(), "{}".into());
+            };
+            let known = app == "search"
+                && matches!(
+                    name,
+                    "custody-gw-errors" | "custody%20gw%20silence" | "spot-fix-api-bork-uat"
+                );
+            if known {
+                let body = json!({
+                    "entry": [{
+                        "name": name,
+                        "acl": {"app": app},
+                        "content": {}
+                    }]
+                });
+                (StatusCode::OK, HeaderMap::new(), body.to_string())
+            } else {
+                let body = json!({"messages": [{"type": "ERROR", "text": "Not Found"}]});
+                (StatusCode::NOT_FOUND, HeaderMap::new(), body.to_string())
+            }
+        }
         _ => (StatusCode::NOT_FOUND, HeaderMap::new(), "{}".into()),
     }
 }

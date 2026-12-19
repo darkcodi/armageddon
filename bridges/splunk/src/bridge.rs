@@ -5,14 +5,17 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use armageddon_bridge::sdk::{
-    Answered, Bridge, Configured, Ctx, Describe, Level, Scanned, Settings,
+    Answered, Bridge, CheckOutcome, Configured, Ctx, Describe, Level, Scanned, Settings,
 };
+use armageddon_proto::check::CheckRequest;
 use armageddon_proto::error::Problem;
 use armageddon_proto::hello::{Account, Scope};
 use armageddon_proto::requests::RequestCall;
 use armageddon_proto::{BridgeState, ErrorCode, OpaqueId, ScopeId, Timestamp, Window};
+use serde_json::json;
 use tokio::task::JoinHandle;
 
+use crate::check;
 use crate::client::{self, Splunk, User};
 use crate::events::EVENT_KINDS;
 use crate::requests::{self, TABLE};
@@ -23,6 +26,8 @@ use crate::settings::{self, Config, Read};
 pub const QUERY_PREFIX: &str = "query:";
 /// The scope of one Splunk user's fired alerts: the prefix, then the user's name.
 pub const OWNER_PREFIX: &str = "owner:";
+/// Open precondition name: check whether a referenced Splunk object still exists.
+pub const PRECONDITION_EXISTS: &str = "splunk.exists";
 
 const RETRY_CONFIGURE: Duration = Duration::from_secs(60);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
@@ -144,13 +149,45 @@ impl Bridge for SplunkBridge {
                 "Search logs with SPL",
                 "Run an SPL search over a time window",
             )
-            .request_labelled("thread", "Lines around a log line")
-            .request_labelled("object", "A log line or a watched query")
+            .request_described(
+                "thread",
+                "Lines around a log line",
+                "Read surrounding log lines from the same host, source, and sourcetype",
+                false,
+                None,
+            )
+            .request_described(
+                "object",
+                "A log line or a watched query",
+                "Read a log line with its fields or a watched query definition by ref",
+                false,
+                None,
+            )
             .vendor_request(
                 TABLE,
                 "Run SPL that makes a table",
                 requests::table_params_schema(),
                 requests::table_result_schema(),
+            )
+            .precondition_decl(
+                PRECONDITION_EXISTS,
+                std::iter::empty::<&str>(),
+                Some(json!({
+                    "type": "object",
+                    "required": ["ref"],
+                    "properties": {
+                        "ref": {
+                            "type": "string",
+                            "description": "Splunk ref of a saved search, watched query, or log line"
+                        },
+                        "exists": {
+                            "type": "boolean",
+                            "description": "Whether the object is expected to exist (default: true)"
+                        }
+                    }
+                })),
+                "The Splunk object still exists",
+                false,
             )
     }
 
@@ -226,6 +263,11 @@ impl Bridge for SplunkBridge {
             return Answered::failed(ErrorCode::Unavailable, "the bridge is not configured");
         };
         requests::answer(&session, call, ctx).await
+    }
+
+    async fn check_preconditions(&self, req: &CheckRequest, ctx: &Ctx) -> CheckOutcome {
+        let session = self.session();
+        check::evaluate(session.as_deref(), req, ctx).await
     }
 }
 

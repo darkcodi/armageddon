@@ -811,3 +811,317 @@ async fn only_decide_sees_search_arguments_in_permission_views() {
         h.stop_now().await;
     }
 }
+
+#[tokio::test]
+async fn settings_put_updates_triage_timing_and_broadcasts_live_collector_timing() {
+    use armageddon_agents::fake::{FakeInference, FakeRuntime};
+    use armageddon_agents::governor::{GovernedInference, GovernedRuntime};
+    use armageddon_agents::host::memory::FakeLauncher;
+    use armageddon_agents::triage::CollectorTiming;
+    use armageddond::agents::{Config, Drivers};
+    use armageddond::daemon::Daemon;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let mut h = Harness::prepare(Options::default());
+    let launcher = Arc::new(FakeLauncher::new(h.root.path()));
+    let model = FakeInference::new([]);
+    let runtime = FakeRuntime::new([]);
+    let mut config = h.config();
+    config.tuning.agents = Some(Config::Injected(Box::new(move |gov| Drivers {
+        runtime: Arc::new(GovernedRuntime::new(runtime, gov.clone())),
+        inference: Arc::new(GovernedInference::new(model, gov)),
+        launcher,
+    })));
+    h.running = Some(Daemon::start(config).await.unwrap());
+    h.base = format!("http://{}", h.daemon().local_addr());
+
+    let mut timing_rx = h.daemon().triage_timing().expect("agent host running");
+    assert_eq!(
+        *timing_rx.borrow_and_update(),
+        CollectorTiming {
+            debounce: Duration::from_secs(20),
+            cooldown: Duration::from_secs(300),
+            fast_lane_cooldown: Some(Duration::from_secs(30)),
+        }
+    );
+
+    let mut app = h.app().await;
+    let mut settings = app.ok("agents.settings_get", json!({})).await;
+    settings["triage_timing"] = json!({
+        "debounce_seconds": 5,
+        "cooldown_seconds": 60,
+        "fast_lane_cooldown_seconds": 10
+    });
+    let saved = app
+        .ok("agents.settings_put", json!({"settings": settings}))
+        .await;
+    assert_eq!(
+        saved["triage_timing"],
+        json!({
+            "debounce_seconds": 5,
+            "cooldown_seconds": 60,
+            "fast_lane_cooldown_seconds": 10
+        })
+    );
+    assert!(timing_rx.has_changed().unwrap());
+    assert_eq!(
+        *timing_rx.borrow_and_update(),
+        CollectorTiming {
+            debounce: Duration::from_secs(5),
+            cooldown: Duration::from_secs(60),
+            fast_lane_cooldown: Some(Duration::from_secs(10)),
+        }
+    );
+
+    // Disable fast lane (`null`) and verify broadcast + persistence.
+    let mut disable_fast = saved;
+    disable_fast["triage_timing"]["fast_lane_cooldown_seconds"] = Value::Null;
+    let saved2 = app
+        .ok("agents.settings_put", json!({"settings": disable_fast}))
+        .await;
+    assert_eq!(
+        saved2["triage_timing"]["fast_lane_cooldown_seconds"],
+        Value::Null
+    );
+    assert!(timing_rx.has_changed().unwrap());
+    assert_eq!(
+        *timing_rx.borrow_and_update(),
+        CollectorTiming {
+            debounce: Duration::from_secs(5),
+            cooldown: Duration::from_secs(60),
+            fast_lane_cooldown: None,
+        }
+    );
+
+    // Invalid debounce is rejected with invalid_params.
+    let mut bad = saved2.clone();
+    bad["triage_timing"]["debounce_seconds"] = json!(0);
+    let err = app
+        .err("agents.settings_put", json!({"settings": bad}))
+        .await;
+    assert_eq!(err["code"], "invalid_params");
+    assert_eq!(err["path"], "settings.triage_timing.debounce_seconds");
+
+    drop(app);
+    h.restart().await;
+    assert_eq!(
+        h.app().await.ok("agents.settings_get", json!({})).await["triage_timing"],
+        saved2["triage_timing"]
+    );
+    h.stop_now().await;
+}
+
+#[tokio::test]
+async fn triage_api_methods_and_live_inbox_events() {
+    use armageddon_agents::host::{IntakeStore, RecordedDecision, TriageWrite};
+    use armageddon_proto::BridgeId;
+    use armageddon_proto::local_api::triage::{TriageOutcome, WorkstreamDecision};
+    use armageddond::agents::CoreStore;
+
+    let h = Harness::start(Options::default()).await;
+    let mut app = h.app().await;
+    let mut reader = h.client("armctl").await;
+
+    let snap = app.ok("subscribe", json!({"topic": "inbox"})).await;
+    assert_eq!(snap["snapshot"]["needs_you"], 0);
+    assert!(
+        snap["snapshot"]
+            .get("events")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+    );
+
+    let bridge = BridgeId::try_from("slack").unwrap();
+    let at: armageddon_proto::Timestamp = "2026-12-15T11:20:00Z".parse().unwrap();
+    let core = CoreStore::with_changes(
+        h.daemon().store().clone(),
+        h.daemon().registry().links().changes().clone(),
+    );
+    let start = core.begin_intake().await.unwrap();
+
+    // Seed two events and a session linked to the first event.
+    let ses = session(7);
+    let ses_id = ses.id.clone();
+    h.daemon()
+        .store()
+        .call({
+            let bridge = bridge.clone();
+            move |s| {
+                let mut r = armageddond::agents::to_core(&ses).unwrap();
+                s.save_session(&r, r.started_at).unwrap();
+                r.state = SessionState::Stopped;
+                r.ended_at = Some(r.started_at);
+                s.save_session(&r, r.started_at).unwrap();
+                let ev1 = serde_json::from_value(json!({
+                    "id": "slack:msg:C1:1",
+                    "kind": "message.dm",
+                    "occurred_at": at,
+                    "scope": "dms",
+                    "subject": "slack:msg:C1:1",
+                    "title": "Direct question",
+                    "text": "Can you approve the release?"
+                }))
+                .unwrap();
+                let ev2 = serde_json::from_value(json!({
+                    "id": "slack:msg:C1:2",
+                    "kind": "message.channel",
+                    "occurred_at": at,
+                    "scope": "general",
+                    "subject": "slack:msg:C1:2",
+                    "title": "Bot status",
+                    "text": "Build green"
+                }))
+                .unwrap();
+                s.ingest_events(&bridge, &[ev1, ev2], at.into()).unwrap();
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+    let after = core.events_after(start, 10).await.unwrap();
+    assert_eq!(after.len(), 2);
+    let through = after[1].0;
+    let seqs: Vec<i64> = after.iter().map(|(s, _)| *s).collect();
+    core.record_triage(TriageWrite {
+        at,
+        through,
+        events: seqs,
+        record: "{}".into(),
+        decisions: vec![
+            RecordedDecision {
+                bridge: bridge.clone(),
+                event_id: "slack:msg:C1:1".parse().unwrap(),
+                event_revision: after[0].1.revision,
+                outcome: TriageOutcome::Decided,
+                playbook: None,
+                workstream: WorkstreamDecision::None,
+                needs_you: true,
+                reason: "Direct question needs your call".into(),
+                runs: vec![ses_id.clone()],
+            },
+            RecordedDecision {
+                bridge: bridge.clone(),
+                event_id: "slack:msg:C1:2".parse().unwrap(),
+                event_revision: after[1].1.revision,
+                outcome: TriageOutcome::Skipped {
+                    reason: "noise".into(),
+                },
+                playbook: None,
+                workstream: WorkstreamDecision::None,
+                needs_you: false,
+                reason: "Automated status".into(),
+                runs: Vec::new(),
+            },
+        ],
+    })
+    .await
+    .unwrap();
+
+    // Live Inbox pushes InboxChange::Event and InboxChange::Summary with needs_you == 1.
+    let mut saw_event = false;
+    let mut saw_summary_one = false;
+    for _ in 0..4 {
+        let p = app.push().await;
+        assert_eq!(p["topic"], "inbox");
+        match p["data"]["change"].as_str() {
+            Some("event") => {
+                assert_eq!(p["data"]["event"]["event_id"], "slack:msg:C1:1");
+                assert_eq!(p["data"]["event"]["event_revision"], 1);
+                saw_event = true;
+            }
+            Some("summary") if p["data"]["summary"]["needs_you"] == 1 => {
+                saw_summary_one = true;
+            }
+            other => panic!("unexpected inbox push: {other:?} ({p})"),
+        }
+        if saw_event && saw_summary_one {
+            break;
+        }
+    }
+    assert!(saw_event && saw_summary_one);
+
+    // events.triage returns event, decision history, and linked session brief.
+    let detail = reader
+        .ok(
+            "events.triage",
+            json!({"bridge": "slack", "id": "slack:msg:C1:1"}),
+        )
+        .await;
+    assert_eq!(detail["event"]["event"]["id"], "slack:msg:C1:1");
+    assert_eq!(detail["decisions"].as_array().unwrap().len(), 1);
+    assert_eq!(detail["decisions"][0]["needs_you"], true);
+    assert_eq!(detail["decisions"][0]["runs"], json!([ses_id.as_str()]));
+    assert_eq!(detail["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(detail["runs"][0]["id"], ses_id.as_str());
+
+    // triage.list returns all non-dismissed by default, and supports needs_you_only.
+    let all = reader.ok("triage.list", json!({})).await;
+    assert_eq!(all["items"].as_array().unwrap().len(), 2);
+    let only_needs_you = reader
+        .ok("triage.list", json!({"needs_you_only": true}))
+        .await;
+    assert_eq!(only_needs_you["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        only_needs_you["items"][0]["decision"]["event_id"],
+        "slack:msg:C1:1"
+    );
+
+    // triage.dismiss_event requires Operate capability (app/armctl has Operate) and emits EventRemoved + Summary(0).
+    let dismissed = app
+        .ok(
+            "triage.dismiss_event",
+            json!({"bridge": "slack", "id": "slack:msg:C1:1"}),
+        )
+        .await;
+    assert_eq!(dismissed, json!({}));
+
+    let mut saw_removed = false;
+    let mut saw_summary_zero = false;
+    for _ in 0..4 {
+        let p = app.push().await;
+        assert_eq!(p["topic"], "inbox");
+        match p["data"]["change"].as_str() {
+            Some("event_removed") => {
+                assert_eq!(p["data"]["event"]["event_id"], "slack:msg:C1:1");
+                saw_removed = true;
+            }
+            Some("summary") if p["data"]["summary"]["needs_you"] == 0 => {
+                saw_summary_zero = true;
+            }
+            other => panic!("unexpected inbox push after dismiss: {other:?} ({p})"),
+        }
+        if saw_removed && saw_summary_zero {
+            break;
+        }
+    }
+    assert!(saw_removed && saw_summary_zero);
+
+    // Dismissed event is excluded by default and included with include_dismissed: true.
+    let after_dismiss = reader
+        .ok("triage.list", json!({"needs_you_only": true}))
+        .await;
+    assert!(after_dismiss["items"].as_array().unwrap().is_empty());
+    let with_dismissed = reader
+        .ok(
+            "triage.list",
+            json!({"needs_you_only": true, "include_dismissed": true}),
+        )
+        .await;
+    assert_eq!(with_dismissed["items"].as_array().unwrap().len(), 1);
+    assert_eq!(with_dismissed["items"][0]["decision"]["dismissed"], true);
+
+    // Second dismiss is idempotent.
+    assert_eq!(
+        app.ok(
+            "triage.dismiss_event",
+            json!({"bridge": "slack", "id": "slack:msg:C1:1"}),
+        )
+        .await,
+        json!({})
+    );
+
+    drop((app, reader, core));
+    h.stop_now().await;
+}

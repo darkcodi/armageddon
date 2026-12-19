@@ -225,6 +225,7 @@ async fn the_intake_reads_new_events_and_moves_the_cursor_with_the_triage() {
         through: *seq,
         events: vec![*seq],
         record: "{}".into(),
+        decisions: vec![],
     };
     store.record_triage(write.clone()).await.unwrap();
     assert_eq!(store.begin_intake().await.unwrap(), *seq);
@@ -232,6 +233,164 @@ async fn the_intake_reads_new_events_and_moves_the_cursor_with_the_triage() {
         store.record_triage(write).await,
         Err(StoreError::Conflict(_))
     ));
+    drop((handle, store));
+    thread.join();
+}
+
+#[tokio::test]
+async fn triage_decisions_persist_revision_and_mark_inbox() {
+    use armageddon_agents::host::RecordedDecision;
+    use armageddon_proto::local_api::triage::{
+        GetEventTriage, ListTriageEvents, TriageOutcome, WorkstreamDecision,
+    };
+
+    let (thread, handle) = StoreThread::spawn(Store::open_in_memory().unwrap(), 8).unwrap();
+    let changes = Arc::new(crate::changes::Changes::new());
+    let store = CoreStore::with_changes(handle.clone(), changes.clone());
+    let start = store.begin_intake().await.unwrap();
+    let bridge = BridgeId::try_from("slack").unwrap();
+    let event_id: armageddon_proto::EventId = "slack:msg:C1:42".parse().unwrap();
+
+    handle
+        .call({
+            let bridge = bridge.clone();
+            move |s| {
+                let item = serde_json::from_value(serde_json::json!({
+                    "id": "slack:msg:C1:42",
+                    "kind": "message.channel",
+                    "occurred_at": at(),
+                    "scope": "c",
+                    "subject": "slack:msg:C1:42",
+                    "title": "Direct question",
+                    "text": "Can you check this?"
+                }))
+                .unwrap();
+                s.ingest_events(&bridge, &[item], at().into())?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+    let events = store.events_after(start, 10).await.unwrap();
+    assert_eq!(events.len(), 1);
+    let (seq1, e1) = &events[0];
+    assert_eq!(e1.revision, 1);
+
+    // Clear any initial dirty marks before recording triage.
+    let _ = changes.take();
+
+    store
+        .record_triage(TriageWrite {
+            at: at(),
+            through: *seq1,
+            events: vec![*seq1],
+            record: "{}".into(),
+            decisions: vec![RecordedDecision {
+                bridge: bridge.clone(),
+                event_id: event_id.clone(),
+                event_revision: e1.revision,
+                outcome: TriageOutcome::Decided,
+                playbook: None,
+                workstream: WorkstreamDecision::None,
+                needs_you: true,
+                reason: "Needs direct attention".into(),
+                runs: Vec::new(),
+            }],
+        })
+        .await
+        .unwrap();
+
+    // Recording a triage decision marks proposals dirty so Topic::Inbox refreshes.
+    assert!(changes.take().proposals);
+
+    let (detail, list, inbox) = handle
+        .call({
+            let bridge = bridge.clone();
+            let event_id = event_id.clone();
+            move |s| {
+                let detail = s.event_triage(&GetEventTriage {
+                    bridge: bridge.clone(),
+                    id: event_id,
+                })?;
+                let list = s.list_triage_events(&ListTriageEvents {
+                    bridge: Some(bridge),
+                    needs_you_only: true,
+                    ..ListTriageEvents::default()
+                })?;
+                let inbox = s.inbox_in(at().into(), &TimeZone::UTC)?;
+                Ok((detail, list, inbox))
+            }
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(detail.decisions.len(), 1);
+    assert_eq!(detail.decisions[0].event_revision, 1);
+    assert!(detail.decisions[0].needs_you);
+    assert_eq!(list.items.len(), 1);
+    assert_eq!(inbox.events.len(), 1);
+    assert_eq!(inbox.events[0].event_id, event_id);
+    assert_eq!(inbox.summary.needs_you, 1);
+
+    // Editing the event bumps its revision to 2, which events_after propagates.
+    handle
+        .call({
+            let bridge = bridge.clone();
+            move |s| {
+                let item = serde_json::from_value(serde_json::json!({
+                    "id": "slack:msg:C1:42",
+                    "kind": "message.channel",
+                    "occurred_at": at(),
+                    "scope": "c",
+                    "subject": "slack:msg:C1:42",
+                    "title": "Direct question",
+                    "text": "Actually never mind, sorted it out."
+                }))
+                .unwrap();
+                s.ingest_events(&bridge, &[item], at().into())?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+    let revised = store.events_after(*seq1, 10).await.unwrap();
+    assert_eq!(revised.len(), 1);
+    let (seq2, e2) = &revised[0];
+    assert_eq!(e2.revision, 2);
+
+    // Superseding with needs_you: false also marks proposals dirty so Inbox drops it.
+    let _ = changes.take();
+    store
+        .record_triage(TriageWrite {
+            at: at(),
+            through: *seq2,
+            events: vec![*seq2],
+            record: "{}".into(),
+            decisions: vec![RecordedDecision {
+                bridge: bridge.clone(),
+                event_id: event_id.clone(),
+                event_revision: e2.revision,
+                outcome: TriageOutcome::Decided,
+                playbook: None,
+                workstream: WorkstreamDecision::None,
+                needs_you: false,
+                reason: "Resolved by sender".into(),
+                runs: Vec::new(),
+            }],
+        })
+        .await
+        .unwrap();
+    assert!(changes.take().proposals);
+
+    let inbox_after = handle
+        .call(|s| s.inbox_in(at().into(), &TimeZone::UTC))
+        .await
+        .unwrap();
+    assert!(inbox_after.events.is_empty());
+    assert_eq!(inbox_after.summary.needs_you, 0);
+
     drop((handle, store));
     thread.join();
 }

@@ -21,6 +21,7 @@ fn seed(n: usize) -> (StoreThread, StoreHandle) {
                 at: time(6).into(),
                 events: vec![],
                 record: "{}".into(),
+                decisions: vec![],
             },
             |_| false,
             |_| true,

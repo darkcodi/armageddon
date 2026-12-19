@@ -98,6 +98,7 @@ async fn only_the_second_commit_wakes_the_investigator() {
             at: time(6).into(),
             events: vec![],
             record: "{}".into(),
+            decisions: vec![],
         };
         api.record_triage(write.clone()).await.unwrap();
         let touched = changes.take_touched();

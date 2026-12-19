@@ -66,6 +66,7 @@ fn seed(s: &mut Store, name: &str, count: u32) -> Vec<ReviewId> {
                 through,
                 events: vec![],
                 record: "{}".into(),
+                decisions: vec![],
             },
             |_| true,
         )

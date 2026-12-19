@@ -110,6 +110,7 @@ pub(super) fn seed(mut s: Store, mapped: bool, channel: bool, ask: bool) -> (Sto
         through,
         events: vec![],
         record: "{}".into(),
+        decisions: vec![],
     };
     s.record_triage_with_incidents(
         &write,

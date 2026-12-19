@@ -296,6 +296,20 @@ impl job::IncidentStore for Writer {
                     if Some(&actual) != expected.as_ref() {
                         return Err(invalid());
                     }
+                    match s.link_triage_run(
+                        &actual.key.bridge,
+                        &actual.alert.event,
+                        &actual.candidate.session,
+                    ) {
+                        Ok(true) => changes.proposals(),
+                        Ok(false) => {}
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %e,
+                                "could not link incident session to triage"
+                            );
+                        }
+                    }
                     Ok(job::Claimed::New(Box::new(actual)))
                 }
             }

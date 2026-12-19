@@ -238,6 +238,7 @@ impl Agents {
         )
         .await
         .map_err(|e| e.to_string())?;
+        let running = settings::Running::new(governor.clone(), roles, &settings.triage_timing);
         let drivers = make(governor.clone());
         let coder_runtime = drivers.runtime.clone();
         let coder_wall = wall.clone();
@@ -347,7 +348,7 @@ impl Agents {
             .map_err(|e| e.to_string())?;
         let incidents = (investigate && core.incidents().is_some())
             .then(|| crate::links::incidents::Worker::start(links.clone(), host.clone()));
-        let intake = Arc::new(Intake::start(
+        let intake = Arc::new(Intake::start_with_timing(
             host.clone(),
             IntakeParts {
                 store: core,
@@ -356,6 +357,7 @@ impl Agents {
                 drafter,
                 wall,
             },
+            Some(running.timing()),
         ));
         let _ = links.changes().intake.set(Arc::downgrade(&intake));
         let presses = tokio::spawn(presses::deliver(
@@ -389,7 +391,7 @@ impl Agents {
                 links.clone(),
                 host.clone(),
                 executor.clone(),
-                roles.subscribe(),
+                running.roles.subscribe(),
             )
         });
         let reviews = if enable_review {
@@ -403,7 +405,7 @@ impl Agents {
                 handovers,
                 rechecks: Arc::new(recheck::Rechecks::new(drivers.inference)),
                 cwd,
-                settings: settings::Running { governor, roles },
+                settings: running,
                 coder,
             },
             intake,

@@ -742,6 +742,13 @@ impl Running {
         self.parts.agents.as_ref()?.commands.coder.as_ref()
     }
 
+    /// Live triage collector timing updates while the agent host runs.
+    pub fn triage_timing(
+        &self,
+    ) -> Option<watch::Receiver<armageddon_agents::triage::CollectorTiming>> {
+        Some(self.parts.agents.as_ref()?.commands.settings.timing())
+    }
+
     /// A command bridge's process id while it runs: a diagnostic, off the wire.
     pub fn bridge_pid(&self, id: &armageddon_proto::BridgeId) -> Option<u32> {
         self.registry.bridge_pid(id)

@@ -12,6 +12,7 @@ use armageddon_proto::{
             transcript::{Entry, EntryWhat, ToolCall, TranscriptPage},
         },
         briefings::NeedsYou,
+        triage::EventTriageDetail,
     },
 };
 
@@ -110,6 +111,14 @@ impl PermissionView for Briefing {
             if let NeedsYou::Ask { ask } = row {
                 ask.withhold_search();
             }
+        }
+    }
+}
+
+impl PermissionView for EventTriageDetail {
+    fn withhold_search(&mut self) {
+        for run in &mut self.runs {
+            head(run);
         }
     }
 }

@@ -163,6 +163,9 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         | Method::Coverage
         | Method::EventsSearch
         | Method::EventsGet
+        | Method::EventsTriage
+        | Method::TriageList
+        | Method::TriageDismissEvent
         | Method::Search
         | Method::Subscribe
         | Method::Unsubscribe
@@ -521,6 +524,43 @@ pub(super) async fn call(
             let more = more || fits < events.len();
             events.truncate(fits);
             ok(&SearchResult { events, more })
+        }
+        Params::EventsTriage(p) => {
+            use super::permissions::PermissionView;
+            let detail = ctx
+                .store
+                .call(move |s| s.event_triage(&p))
+                .await
+                .map_err(store_error)?
+                .for_peer(peer);
+            ok(&detail)
+        }
+        Params::TriageList(p) => {
+            let mut list = ctx
+                .store
+                .call(move |s| s.list_triage_events(&p))
+                .await
+                .map_err(store_error)?;
+            let fits = fitting(list.items.iter());
+            if fits < list.items.len() {
+                list.items.truncate(fits);
+                list.more = true;
+            }
+            ok(&list)
+        }
+        Params::TriageDismissEvent(p) => {
+            let now: Timestamp = ctx.timer.now().into();
+            let changes = ctx.changes.clone();
+            ctx.store
+                .call(move |s| {
+                    if s.dismiss_triage_event(&p, now)? {
+                        changes.proposals();
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(store_error)?;
+            ok(&Empty {})
         }
     }
 }

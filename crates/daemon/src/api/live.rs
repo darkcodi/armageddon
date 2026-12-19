@@ -32,18 +32,19 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use armageddon_core::store::{CallError, NoticeAttention, Store, StoreError};
-use armageddon_proto::Timestamp;
 use armageddon_proto::local_api::activity::{
     ActivityFilter, ActivityItem, ActivityPage, ListActivity,
 };
 use armageddon_proto::local_api::bridges::Bridge;
 use armageddon_proto::local_api::proposals::PAGE;
 use armageddon_proto::local_api::proposals::{GetProposal, ProposalBrief};
+use armageddon_proto::local_api::triage::NeedsYouEvent;
 use armageddon_proto::local_api::workstreams::{ListWorkstreams, MAX_WORKSTREAMS, WorkstreamList};
 use armageddon_proto::local_api::{
     ActivityId, Behind, Inbox, InboxChange, Lag, Notice, NoticeKind, ProposalId, Summary,
     WorkstreamId, WorkstreamsChange,
 };
+use armageddon_proto::{BridgeId, EventId, Timestamp};
 use jiff::tz::TimeZone;
 
 use crate::changes::{ActivityQueued, Changes, agents::Asks};
@@ -440,6 +441,7 @@ impl Live {
         pushes.lost.inbox |= asks.lost
             || old.more != next.more
             || old.asks_more != next.asks_more
+            || old.events_more != next.events_more
             || old.asks.iter().any(|a| {
                 !next.asks.iter().any(|b| b.id == a.id)
                     && !asks.removed.iter().any(|b| b.id == a.id)
@@ -487,6 +489,30 @@ impl Live {
             pushes.inbox.push(InboxChange::Row {
                 row: Box::new(row.clone()),
             });
+        }
+        let next_events: HashSet<(&BridgeId, &EventId)> = next
+            .events
+            .iter()
+            .map(|e| (&e.bridge, &e.event_id))
+            .collect();
+        for event in &old.events {
+            if !next_events.contains(&(&event.bridge, &event.event_id)) {
+                pushes.inbox.push(InboxChange::EventRemoved {
+                    event: Box::new(event.clone()),
+                });
+            }
+        }
+        let old_events: HashMap<(&BridgeId, &EventId), &NeedsYouEvent> = old
+            .events
+            .iter()
+            .map(|e| ((&e.bridge, &e.event_id), e))
+            .collect();
+        for event in next.events.iter().rev() {
+            if old_events.get(&(&event.bridge, &event.event_id)) != Some(&event) {
+                pushes.inbox.push(InboxChange::Event {
+                    event: Box::new(event.clone()),
+                });
+            }
         }
         if next.summary != old.summary {
             pushes.inbox.push(InboxChange::Summary {
@@ -873,5 +899,87 @@ mod tests {
         assert!(start.as_jiff() <= now);
         assert!(next > now);
         assert!(next.duration_since(start.as_jiff()) <= jiff::SignedDuration::from_hours(25));
+    }
+
+    #[test]
+    fn live_inbox_diffs_needs_you_events_and_summary() {
+        let mut live = holding();
+        let at = jiff::Timestamp::now();
+        let mut inbox = live.inbox().unwrap();
+        let base_needs_you = inbox.summary.needs_you;
+
+        let ev1 = NeedsYouEvent {
+            bridge: "slack".parse().unwrap(),
+            event_id: "slack:msg:C1:1".parse().unwrap(),
+            event_revision: 1,
+            occurred_at: SINCE.parse().unwrap(),
+            triaged_at: SINCE.parse().unwrap(),
+            subject: "slack:msg:C1:1".parse().unwrap(),
+            title: "Direct question".into(),
+            summary: "Can you check PAY-42?".into(),
+            workstream: None,
+            reason: "Needs direct reply".into(),
+            playbook: None,
+            runs: Vec::new(),
+        };
+
+        let take = |live: &mut Live, inbox: &Inbox| {
+            let mut pushes = Pushes::default();
+            live.take_inbox(inbox.clone(), Vec::new(), Asks::default(), at, &mut pushes);
+            pushes
+        };
+
+        // Appearing: emits InboxChange::Event and InboxChange::Summary with updated needs_you.
+        inbox.events.push(ev1.clone());
+        inbox.summary.needs_you = base_needs_you + 1;
+        let pushes = take(&mut live, &inbox);
+        assert!(!pushes.lost.inbox);
+        assert_eq!(pushes.inbox.len(), 2, "{:?}", pushes.inbox);
+        assert!(matches!(
+            &pushes.inbox[0],
+            InboxChange::Event { event } if **event == ev1
+        ));
+        assert!(matches!(
+            &pushes.inbox[1],
+            InboxChange::Summary { summary } if summary.needs_you == base_needs_you + 1
+        ));
+
+        // Identical read: emits nothing.
+        let pushes = take(&mut live, &inbox);
+        assert!(!pushes.lost.inbox);
+        assert!(pushes.inbox.is_empty(), "{:?}", pushes.inbox);
+
+        // Updated content for the same (bridge, event_id): emits InboxChange::Event only.
+        let mut ev1_updated = ev1.clone();
+        ev1_updated.event_revision = 2;
+        ev1_updated.reason = "Escalated".into();
+        inbox.events[0] = ev1_updated.clone();
+        let pushes = take(&mut live, &inbox);
+        assert!(!pushes.lost.inbox);
+        assert_eq!(pushes.inbox.len(), 1, "{:?}", pushes.inbox);
+        assert!(matches!(
+            &pushes.inbox[0],
+            InboxChange::Event { event } if **event == ev1_updated
+        ));
+
+        // Dismissed: emits InboxChange::EventRemoved and InboxChange::Summary with decremented needs_you.
+        inbox.events.clear();
+        inbox.summary.needs_you = base_needs_you;
+        let pushes = take(&mut live, &inbox);
+        assert!(!pushes.lost.inbox);
+        assert_eq!(pushes.inbox.len(), 2, "{:?}", pushes.inbox);
+        assert!(matches!(
+            &pushes.inbox[0],
+            InboxChange::EventRemoved { event } if **event == ev1_updated
+        ));
+        assert!(matches!(
+            &pushes.inbox[1],
+            InboxChange::Summary { summary } if summary.needs_you == base_needs_you
+        ));
+
+        // Omitted count change resets subscribers to a fresh snapshot.
+        inbox.events_more = 1;
+        let pushes = take(&mut live, &inbox);
+        assert!(pushes.lost.inbox);
     }
 }

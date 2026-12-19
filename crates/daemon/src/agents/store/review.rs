@@ -309,6 +309,14 @@ impl ReviewStore for Writer {
                     changes.session(&saved.asks);
                     changes.pins(saved.pins);
                     executor.carry(effects);
+                    match s.link_triage_run(&j.claim.key.bridge, &j.claim.trigger, &j.claim.session)
+                    {
+                        Ok(true) => changes.proposals(),
+                        Ok(false) => {}
+                        Err(e) => {
+                            tracing::warn!(error = %e, "could not link review session to triage");
+                        }
+                    }
                     ReviewClaimed::New(Box::new(job(*j)?))
                 }
             })

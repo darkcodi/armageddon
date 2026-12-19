@@ -28,8 +28,8 @@ use armageddon_agents::prompt::Guidance;
 use armageddon_agents::runtime::BoxFuture;
 use armageddon_core::store::{
     AgentsError, AskChanges as CoreChanges, AskSaved as CoreSaved, NewAsk as CoreAsk,
-    RunOutcome as CoreOutcome, SessionRecord as CoreRecord, Store, StoreError as CoreError,
-    TriageWrite as CoreTriage,
+    NewEventDecision, RunOutcome as CoreOutcome, SessionRecord as CoreRecord, Store,
+    StoreError as CoreError, TriageWrite as CoreTriage,
 };
 use armageddon_proto::Event;
 use armageddon_proto::hello::Account;
@@ -675,6 +675,7 @@ impl IntakeStore for CoreStore {
                         StoredEvent {
                             bridge: e.event.bridge,
                             event: e.event.event,
+                            revision: e.event.revision,
                             workstream: e.workstream.map(|w| EventWorkstream {
                                 id: w.id,
                                 title: w.title,
@@ -711,11 +712,28 @@ impl IntakeStore for CoreStore {
 
     fn record_triage(&self, write: TriageWrite) -> BoxFuture<'_, Result<(), StoreError>> {
         Box::pin(async move {
+            let decisions: Vec<NewEventDecision> = write
+                .decisions
+                .into_iter()
+                .map(|d| NewEventDecision {
+                    bridge: d.bridge,
+                    event_id: d.event_id,
+                    event_revision: d.event_revision,
+                    outcome: d.outcome,
+                    playbook: d.playbook,
+                    workstream: d.workstream,
+                    needs_you: d.needs_you,
+                    reason: d.reason,
+                    runs: d.runs,
+                })
+                .collect();
+            let has_decisions = !decisions.is_empty();
             let w = CoreTriage {
                 at: write.at,
                 through: write.through,
                 events: write.events,
                 record: write.record,
+                decisions,
             };
             let commitments = self.commitments;
             let incident_carry = self.incident_carry.clone();
@@ -767,6 +785,9 @@ impl IntakeStore for CoreStore {
                 };
                 if !ids.is_empty() {
                     changes.reviews.notify_one();
+                }
+                if has_decisions {
+                    changes.proposals();
                 }
                 Ok(())
             })

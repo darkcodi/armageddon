@@ -87,6 +87,9 @@ async fn a_method_not_served_is_unknown_whatever_its_params_and_whoever_asks() {
         (Method::MemoriesEdit, Capability::Decide),
         (Method::MemoriesRemove, Capability::Decide),
         (Method::MemoriesUndo, Capability::Decide),
+        (Method::EventsTriage, Capability::Read),
+        (Method::TriageList, Capability::Read),
+        (Method::TriageDismissEvent, Capability::Operate),
     ] {
         assert_eq!(method.capability(), capability);
         assert!(serves(method, true) && serves(method, false));

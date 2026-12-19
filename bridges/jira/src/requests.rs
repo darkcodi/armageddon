@@ -200,7 +200,12 @@ fn failed(error: &client::Error) -> Answered {
         _ => ErrorCode::UpstreamError,
     };
     let message = error.to_string();
-    Answered::failed(code, events::cut(&message, MAX_MESSAGE_CHARS))
+    Answered::failed(code, cut_chars(&message))
+}
+
+/// The first [`MAX_MESSAGE_CHARS`] characters of `text`.
+fn cut_chars(text: &str) -> String {
+    text.chars().take(MAX_MESSAGE_CHARS).collect()
 }
 
 async fn object(
@@ -237,10 +242,7 @@ async fn object(
 fn checked<T: DeserializeOwned>(value: Value) -> Result<T, Answered> {
     serde_json::from_value(value).map_err(|e| {
         let message = format!("Jira gave a value the protocol does not allow: {e}");
-        Answered::failed(
-            ErrorCode::UpstreamError,
-            events::cut(&message, MAX_MESSAGE_CHARS),
-        )
+        Answered::failed(ErrorCode::UpstreamError, cut_chars(&message))
     })
 }
 
@@ -374,5 +376,39 @@ mod tests {
         assert_eq!(search_words("a\\\"b*c?d~e"), "a b c d e");
         assert_eq!(search_words("café d'été"), "café d'été");
         assert_eq!(search_words("\"*\" ()"), "");
+    }
+
+    #[test]
+    fn failed_truncates_by_characters_not_bytes() {
+        let short_detail = "é".repeat(250);
+        let short_error = client::Error::Network(short_detail);
+        let short_full = short_error.to_string();
+        assert!(short_full.len() > MAX_MESSAGE_CHARS);
+        assert!(short_full.chars().count() <= MAX_MESSAGE_CHARS);
+        match failed(&short_error) {
+            Answered::Failed(detail) => {
+                assert_eq!(detail.code, ErrorCode::UpstreamError);
+                assert_eq!(detail.message, short_full);
+            }
+            other => panic!("not failed: {other:?}"),
+        }
+
+        let long_error = client::Error::Network("é".repeat(350));
+        let long_full = long_error.to_string();
+        assert!(long_full.chars().count() > MAX_MESSAGE_CHARS);
+        match failed(&long_error) {
+            Answered::Failed(detail) => {
+                assert_eq!(detail.code, ErrorCode::UpstreamError);
+                assert_eq!(detail.message.chars().count(), MAX_MESSAGE_CHARS);
+                assert_eq!(
+                    detail.message,
+                    long_full
+                        .chars()
+                        .take(MAX_MESSAGE_CHARS)
+                        .collect::<String>()
+                );
+            }
+            other => panic!("not failed: {other:?}"),
+        }
     }
 }

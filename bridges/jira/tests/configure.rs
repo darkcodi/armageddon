@@ -310,3 +310,33 @@ async fn an_outage_is_an_error_and_configure_tries_again_a_minute_later() {
     assert_eq!(hello.account.unwrap().name.as_deref(), Some("Zed Ward"));
     assert_eq!(calls(&seen).len(), 2);
 }
+
+#[tokio::test]
+async fn a_successful_reconfigure_cancels_the_stale_retry_timer() {
+    let (jira, seen) = fake_jira(1).await;
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::manual();
+    let running = start(&daemon, dir.path(), &jira, clock.clone()).await;
+    wait_for_hello(&daemon, |_| true).await;
+
+    let secrets = json!({"api_token": CLASSIC_TOKEN});
+    let (status, _) = put_settings(&running, site(&jira), secrets.clone()).await;
+    assert_eq!(status, 200);
+    wait_for_hello(&daemon, |h| h.state == BridgeState::Error).await;
+    assert_eq!(calls(&seen).len(), 1);
+
+    clock.advance(Duration::from_secs(5));
+    let updated = json!({"site": jira, "email": EMAIL, "projects": ["pay", "ops"]});
+    let (status, _) = put_settings(&running, updated, secrets).await;
+    assert_eq!(status, 200);
+    wait_for_hello(&daemon, |h| h.state == BridgeState::Ok).await;
+    assert_eq!(calls(&seen).len(), 2);
+    let ok_hellos = hellos(&daemon).len();
+
+    // Advancing past the original 60s retry window must not trigger a spurious reconfigure.
+    clock.advance(Duration::from_secs(60));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(calls(&seen).len(), 2);
+    assert_eq!(hellos(&daemon).len(), ok_hellos);
+}

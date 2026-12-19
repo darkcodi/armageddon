@@ -11,8 +11,9 @@ use armageddon_proto::actions::ActionRequest;
 use armageddon_proto::error::Problem;
 use armageddon_proto::hello::{Account, Scope};
 use armageddon_proto::requests::RequestCall;
-use armageddon_proto::{BridgeState, ErrorCode, OpaqueId, ScopeId, Window};
+use armageddon_proto::{BridgeState, ErrorCode, OpaqueId, ScopeId, Timestamp, Window};
 use reqwest::Url;
+use tokio::task::JoinHandle;
 
 use crate::client::{self, Jira, Route, User};
 use crate::events::EVENT_KINDS;
@@ -26,6 +27,7 @@ pub const WATCHING: &str = "watching";
 pub const PROJECT_PREFIX: &str = "project:";
 
 const RETRY_CONFIGURE: Duration = Duration::from_secs(60);
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
 const MAX_ACCOUNT_NAME: usize = 100;
 
 /// A configured bridge: the client, and who it acts as.
@@ -36,13 +38,25 @@ pub struct Session {
 }
 
 #[derive(Default)]
+struct RetryTimer {
+    generation: u64,
+    handle: Option<JoinHandle<()>>,
+}
+
+#[derive(Default)]
 pub struct JiraBridge {
     session: Mutex<Option<Arc<Session>>>,
-    retrying: Arc<AtomicBool>,
+    retry: Arc<Mutex<RetryTimer>>,
     /// A scan was rate-limited, and the state says so until a scan goes through.
     limited: AtomicBool,
     /// Atlassian's gateway, unless a test gives its own.
     gateway: Option<Url>,
+}
+
+impl Drop for JiraBridge {
+    fn drop(&mut self) {
+        self.cancel_retry();
+    }
 }
 
 impl JiraBridge {
@@ -52,10 +66,9 @@ impl JiraBridge {
 
     /// A bridge that reaches the gateway at `gateway`: for tests.
     pub fn with_gateway(gateway: Url) -> Self {
-        Self {
-            gateway: Some(gateway),
-            ..Self::default()
-        }
+        let mut bridge = Self::default();
+        bridge.gateway = Some(gateway);
+        bridge
     }
 
     pub fn session(&self) -> Option<Arc<Session>> {
@@ -76,18 +89,39 @@ impl JiraBridge {
         }
     }
 
+    fn cancel_retry(&self) {
+        let mut retry = self.retry.lock().unwrap_or_else(PoisonError::into_inner);
+        retry.generation = retry.generation.wrapping_add(1);
+        if let Some(handle) = retry.handle.take() {
+            handle.abort();
+        }
+    }
+
     /// The SDK runs configure again only when asked, so an outage needs a timer.
     fn retry_later(&self, ctx: &Ctx) {
-        if self.retrying.swap(true, Ordering::SeqCst) {
-            return;
+        let mut retry = self.retry.lock().unwrap_or_else(PoisonError::into_inner);
+        retry.generation = retry.generation.wrapping_add(1);
+        if let Some(handle) = retry.handle.take() {
+            handle.abort();
         }
-        let retrying = self.retrying.clone();
+        let generation = retry.generation;
+        let state = self.retry.clone();
         let ctx = ctx.clone();
-        tokio::spawn(async move {
+        retry.handle = Some(tokio::spawn(async move {
             ctx.sleep(RETRY_CONFIGURE).await;
-            retrying.store(false, Ordering::SeqCst);
-            ctx.reconfigure();
-        });
+            let current = {
+                let mut retry = state.lock().unwrap_or_else(PoisonError::into_inner);
+                if retry.generation == generation {
+                    retry.handle = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if current {
+                ctx.reconfigure();
+            }
+        }));
     }
 
     fn not_configured(&self, error: client::Error, ctx: &Ctx) -> Configured {
@@ -140,6 +174,7 @@ impl Bridge for JiraBridge {
     }
 
     async fn configure(&self, settings: &Settings, ctx: &Ctx) -> Configured {
+        self.cancel_retry();
         self.set_session(None);
         let config = match Config::read(settings) {
             Read::Ready(config) => config,
@@ -188,10 +223,11 @@ impl Bridge for JiraBridge {
         }
         match &result.stopped {
             Some(client::Error::Unauthorized) => ctx.reconfigure(),
-            Some(client::Error::RateLimited { .. }) => {
+            Some(client::Error::RateLimited { retry_after }) => {
                 self.limited.store(true, Ordering::SeqCst);
                 let message = "Rate-limited by Jira".to_owned();
-                ctx.set_status(BridgeState::Degraded, Some(message), None);
+                let until = rate_limit_until(ctx.now(), *retry_after);
+                ctx.set_status(BridgeState::Degraded, Some(message), until);
             }
             Some(_) => {}
             None => {
@@ -245,6 +281,14 @@ fn configured(config: &Config, me: &User) -> Result<Configured, String> {
     Ok(configured)
 }
 
+fn rate_limit_until(now: Timestamp, retry_after: Option<Duration>) -> Option<Timestamp> {
+    let wait = retry_after?.min(MAX_RETRY_AFTER);
+    if wait.is_zero() {
+        return None;
+    }
+    now.as_jiff().checked_add(wait).ok().map(Timestamp::from)
+}
+
 fn scope(id: &str, label: &str, kind: &str, interval: Option<u32>) -> Result<Scope, String> {
     Ok(Scope {
         id: ScopeId::try_from(id).map_err(|e| format!("scope {id}: {e}"))?,
@@ -252,4 +296,24 @@ fn scope(id: &str, label: &str, kind: &str, interval: Option<u32>) -> Result<Sco
         kind: kind.to_owned(),
         interval_seconds: interval,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_limit_until_adds_capped_retry_after() {
+        let now = Timestamp::parse("2026-12-15T10:00:00Z").unwrap();
+        assert_eq!(rate_limit_until(now, None), None);
+        assert_eq!(rate_limit_until(now, Some(Duration::ZERO)), None);
+        assert_eq!(
+            rate_limit_until(now, Some(Duration::from_secs(120))),
+            Some(Timestamp::parse("2026-12-15T10:02:00Z").unwrap())
+        );
+        assert_eq!(
+            rate_limit_until(now, Some(Duration::from_secs(9_000))),
+            Some(Timestamp::parse("2026-12-15T11:00:00Z").unwrap())
+        );
+    }
 }

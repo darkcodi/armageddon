@@ -38,6 +38,8 @@ pub struct World {
     pub writes: Vec<(String, String, Value)>,
     /// Answers every call whose path holds the text with this status.
     pub fail: Option<(&'static str, u16)>,
+    /// Optional `Retry-After` header sent alongside a `fail` answer.
+    pub retry_after: Option<String>,
 }
 
 pub type Shared = Arc<Mutex<World>>;
@@ -430,24 +432,32 @@ pub async fn serve(
     uri: Uri,
     headers: HeaderMap,
     body: String,
-) -> (StatusCode, String) {
+) -> (StatusCode, HeaderMap, String) {
     let path = uri.path().to_owned();
     let query = uri.query().unwrap_or_default().to_owned();
-    let fail = {
+    let (fail, retry_after) = {
         let mut world = world.lock().unwrap();
         world.calls.push(format!("{method} {path}?{query}"));
-        world.fail
+        (world.fail, world.retry_after.clone())
     };
     if let Some((part, status)) = fail
         && path.contains(part)
     {
-        return (StatusCode::from_u16(status).unwrap(), "{}".into());
+        let mut reply_headers = HeaderMap::new();
+        if let Some(value) = retry_after {
+            reply_headers.insert(header::RETRY_AFTER, value.parse().unwrap());
+        }
+        return (
+            StatusCode::from_u16(status).unwrap(),
+            reply_headers,
+            "{}".into(),
+        );
     }
     let auth = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
     if auth != Some(AUTH) {
-        return (StatusCode::UNAUTHORIZED, "{}".into());
+        return (StatusCode::UNAUTHORIZED, HeaderMap::new(), "{}".into());
     }
     if method != Method::GET {
         let body: Value = serde_json::from_str(&body).unwrap();
@@ -457,13 +467,17 @@ pub async fn serve(
             .push((method.to_string(), path.clone(), body.clone()));
         let n = world.writes.len();
         return match answer_write(&path, &body, n) {
-            Some((status, answer)) => (StatusCode::from_u16(status).unwrap(), answer.to_string()),
-            None => (StatusCode::NOT_FOUND, "{}".into()),
+            Some((status, answer)) => (
+                StatusCode::from_u16(status).unwrap(),
+                HeaderMap::new(),
+                answer.to_string(),
+            ),
+            None => (StatusCode::NOT_FOUND, HeaderMap::new(), "{}".into()),
         };
     }
     match answer(&path, &query) {
-        Some(body) => (StatusCode::OK, body.to_string()),
-        None => (StatusCode::NOT_FOUND, "{}".into()),
+        Some(body) => (StatusCode::OK, HeaderMap::new(), body.to_string()),
+        None => (StatusCode::NOT_FOUND, HeaderMap::new(), "{}".into()),
     }
 }
 

@@ -216,6 +216,31 @@ async fn a_failed_precondition_writes_nothing() {
     .await;
     assert_eq!(gone["status"], "rejected");
     assert_eq!(gone["error"]["field"], "preconditions.exists");
+
+    let exists_false = act(
+        &started,
+        3,
+        "ticket.comment",
+        json!({"ticket": "jira:issue:PAY-42", "text": "Should not write."}),
+        json!({"exists": false}),
+    )
+    .await;
+    assert_eq!(exists_false["status"], "rejected", "{exists_false}");
+    assert_eq!(exists_false["error"]["code"], "precondition_failed");
+    assert_eq!(exists_false["error"]["field"], "preconditions.exists");
+    assert_eq!(exists_false["error"]["found"], "true");
+
+    let invalid_exists = act(
+        &started,
+        4,
+        "ticket.comment",
+        json!({"ticket": "jira:issue:PAY-42", "text": "Should not write."}),
+        json!({"exists": "yes"}),
+    )
+    .await;
+    assert_eq!(invalid_exists["status"], "rejected", "{invalid_exists}");
+    assert_eq!(invalid_exists["error"]["code"], "invalid_payload");
+    assert_eq!(invalid_exists["error"]["field"], "preconditions.exists");
     assert!(writes(&started).is_empty());
 }
 

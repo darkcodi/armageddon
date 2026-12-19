@@ -370,3 +370,64 @@ async fn the_sdk_pushes_each_scope_events_before_its_report() {
         ]
     );
 }
+
+#[tokio::test]
+async fn rate_limit_surfaces_retry_after_until_and_clears_on_recovery() {
+    let world = Shared::default();
+    {
+        let mut w = world.lock().unwrap();
+        w.fail = Some(("/search/jql", 429));
+        w.retry_after = Some("120".to_owned());
+    }
+    let jira = fake_jira(world.clone()).await;
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::manual_at(now());
+    let gateway = reqwest::Url::parse(&jira).unwrap();
+    let running = Sdk::new(
+        JiraBridge::with_gateway(gateway),
+        testing::env(&daemon.url, dir.path()),
+    )
+    .clock(clock.clone())
+    .log(Lines::default().log())
+    .start()
+    .await
+    .unwrap();
+    let base = running.base_url().endpoint("");
+    let base = base.trim_end_matches('/');
+    let values = json!({"site": jira, "email": EMAIL, "projects": ["PAY"], "interval_minutes": 5});
+    let status = put_settings(base, values, json!({"api_token": API_TOKEN})).await;
+    assert_eq!(status, 200);
+
+    let seen = daemon
+        .wait_for(WITHIN, |seen| {
+            reports(seen).len() >= 3
+                && seen
+                    .iter()
+                    .any(|s| s.path == "/v1/status" && s.body["state"] == "degraded")
+        })
+        .await;
+    let degraded = seen
+        .iter()
+        .rfind(|s| s.path == "/v1/status" && s.body["state"] == "degraded")
+        .unwrap();
+    assert_eq!(degraded.body["until"], "2026-12-15T10:02:00Z");
+
+    {
+        let mut w = world.lock().unwrap();
+        w.fail = None;
+        w.retry_after = None;
+    }
+    clock.advance(std::time::Duration::from_secs(300));
+    let seen = daemon
+        .wait_for(WITHIN, |seen| {
+            seen.iter()
+                .any(|s| s.path == "/v1/status" && s.body["state"] == "ok")
+        })
+        .await;
+    let recovered = seen
+        .iter()
+        .rfind(|s| s.path == "/v1/status" && s.body["state"] == "ok")
+        .unwrap();
+    assert!(recovered.body.get("until").is_none(), "{}", recovered.body);
+}

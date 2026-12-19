@@ -195,9 +195,26 @@ async fn checked_issue(
         )));
     };
     let preconditions = &action.preconditions;
+    let exists = match preconditions.exists() {
+        Some(Ok(v)) => Some(v),
+        Some(Err(e)) => {
+            let mut detail = e.to_detail();
+            detail.code = ErrorCode::InvalidPayload;
+            return Err(stop(Acted::Rejected(detail)));
+        }
+        None => None,
+    };
     let issue = match session.jira.issue(key, "status").await {
-        Ok(issue) => issue,
-        Err(client::Error::Status { status: 404, .. }) if preconditions.exists().is_some() => {
+        Ok(issue) => {
+            if exists == Some(false) {
+                return Err(stop(Acted::precondition_failed(
+                    EXISTS,
+                    serde_json::json!(true),
+                )));
+            }
+            issue
+        }
+        Err(client::Error::Status { status: 404, .. }) if exists == Some(true) => {
             return Err(stop(Acted::precondition_failed_finding_nothing(EXISTS)));
         }
         Err(e) => return Err(read_failed(e)),

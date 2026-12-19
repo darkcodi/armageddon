@@ -237,6 +237,16 @@ impl Jira {
         let mut end = first.total;
         for _ in 0..MAX_CHANGELOG_PAGES {
             let start = end.saturating_sub(PER_PAGE);
+            if start == 0
+                && first.start_at == 0
+                && let Ok(keep) = usize::try_from(end)
+                && keep <= first.values.len()
+            {
+                let mut values = first.values;
+                values.truncate(keep);
+                values.append(&mut histories);
+                return Ok(Paged::complete(values));
+            }
             let page: ChangelogPage = self.get(&path, &page_query(start, end - start)).await?;
             let older = page
                 .values

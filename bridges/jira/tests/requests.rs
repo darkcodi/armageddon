@@ -96,6 +96,7 @@ async fn an_object_agrees_with_the_scanned_events() {
 #[tokio::test]
 async fn a_thread_is_every_event_of_the_issue() {
     let started = start().await;
+    let before = started.world.lock().unwrap().calls.len();
     let ref_ = "jira:comment:PAY-42:10260";
     let outcome = completed(&started, 1, "thread", json!({"ref": ref_})).await;
     let events = answered(&started, 1);
@@ -104,11 +105,13 @@ async fn a_thread_is_every_event_of_the_issue() {
     assert_eq!(events.len(), 157);
     let ids: Vec<&str> = events.iter().map(|e| e["id"].as_str().unwrap()).collect();
     assert_eq!(ids[0], "jira:issue:PAY-42");
-    assert_eq!(ids[1], "jira:changelog:PAY-42:30000");
+    let expected_old: Vec<String> = (0..150)
+        .map(|i| format!("jira:changelog:PAY-42:{}", 30_000 + i))
+        .collect();
+    assert_eq!(ids[1..151], expected_old);
     assert_eq!(
-        ids[150..],
+        ids[151..],
         [
-            "jira:changelog:PAY-42:30149",
             "jira:changelog:PAY-42:40230",
             "jira:changelog:PAY-42:40240",
             "jira:assignment:PAY-42:created",
@@ -129,9 +132,10 @@ async fn a_thread_is_every_event_of_the_issue() {
     }
     assert_eq!(from_thread, from_scan);
 
-    // The thread reads the whole changelog: the first page, then back from the last one.
+    // The thread reads the whole changelog: the first page, then back from the last one,
+    // reusing page 0 instead of re-fetching startAt=0.
     let calls = started.world.lock().unwrap().calls.clone();
-    let pages: Vec<(String, String)> = calls
+    let pages: Vec<(String, String)> = calls[before..]
         .iter()
         .filter(|c| c.contains("/issue/PAY-42/changelog?"))
         .map(|c| {
@@ -142,10 +146,7 @@ async fn a_thread_is_every_event_of_the_issue() {
             )
         })
         .collect();
-    assert_eq!(
-        pages[pages.len() - 3..],
-        pairs(&[("0", "100"), ("52", "100"), ("0", "52")])
-    );
+    assert_eq!(pages, pairs(&[("0", "100"), ("52", "100")]));
 }
 
 #[tokio::test]

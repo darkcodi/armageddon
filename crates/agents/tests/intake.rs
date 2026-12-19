@@ -1,7 +1,7 @@
 //! The intake (M6-host-intake): stored events read by a cursor, triaged once in bursts, and
 //! a thread's asks drafted by its one drafter. On a MemoryStore holding the events, a
 //! FakeInference answering triage, FakeRuntime drafters, FakeTools making the cards, and
-//! tokio's clock paused, so the collector's minute passes at once.
+//! tokio's clock paused, so the collector's debounce and cooldown pass at once.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -593,7 +593,7 @@ async fn an_intake_whose_records_keep_failing_waits_five_minutes_at_most() {
     let quiet = json!({"verdicts": []});
     let x = world(store, vec![], vec![quiet; 8]).await;
     x.add(stored(message(10, THREAD_A, "message.channel", "lunch?")));
-    // Longer than `until`'s bound: 685 s of the paused clock.
+    // Longer than `until`'s bound: 775 s of the paused clock.
     within(Duration::from_secs(900), "recorded", async {
         while x.store.cursor() != Some(1) {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -601,9 +601,9 @@ async fn an_intake_whose_records_keep_failing_waits_five_minutes_at_most() {
     })
     .await;
     let at = x.store.record_attempts();
-    // Each wait, then the collector's 10 s quiet.
+    // Each wait, then the collector's 20 s debounce.
     let gaps: Vec<u64> = at.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
-    assert_eq!(gaps, [15, 20, 30, 50, 90, 170, 310]);
+    assert_eq!(gaps, [25, 30, 40, 60, 100, 180, 320]);
 }
 
 /// A drafter needing you for its question holds what comes meanwhile, within a bound: new
@@ -1060,4 +1060,207 @@ async fn more_falls_back_to_fresh_nonce_instead_of_dropping_message() {
     );
     assert!(second.contains("<<<DATA "), "{second}");
     g2.open();
+}
+
+// ---------------------------------------------------------------- debounce + cooldown timing
+
+/// A normal channel message with `mentions_me: false` (not fast-lane).
+fn ambient(n: u32, text: &str) -> StoredEvent {
+    let mut e = message(n, THREAD_A, "message.channel", text);
+    e.mentions_me = false;
+    stored(e)
+}
+
+/// A direct message (fast-lane).
+fn dm(n: u32, text: &str) -> StoredEvent {
+    let mut e = message(n, THREAD_B, "message.dm", text);
+    e.mentions_me = false;
+    stored(e)
+}
+
+#[tokio::test(start_paused = true)]
+async fn steady_stream_waits_out_cooldown_without_flushing_early() {
+    let quiet = json!({"verdicts": []});
+    let x = world(MemoryStore::default(), vec![], vec![quiet; 3]).await;
+
+    // First burst runs after 20s debounce.
+    x.add(ambient(1, "first"));
+    x.until("first burst recorded", |x| x.store.cursor() == Some(1))
+        .await;
+    assert_eq!(x.inference.requests().len(), 1);
+    let first_run = tokio::time::Instant::now();
+
+    // Immediately flood 30 ambient events (>= MAX_EVENTS).
+    for n in 2..=31 {
+        x.add(ambient(n, &format!("msg {n}")));
+    }
+    // Wait until the first 25 are read into the collector, then verify cooldown blocks flush.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(x.store.cursor(), Some(1));
+    assert_eq!(x.inference.requests().len(), 1);
+    let reads_during_wait = x.store.reads().len();
+
+    // Still waiting near the end of the 300s cooldown, with no extra store polls.
+    tokio::time::sleep(Duration::from_secs(285)).await;
+    assert_eq!(x.store.cursor(), Some(1));
+    assert_eq!(x.inference.requests().len(), 1);
+    assert_eq!(
+        x.store.reads().len(),
+        reads_during_wait,
+        "must not busy-poll store while collector is full during cooldown"
+    );
+
+    // At 300s after first_run, the 25-event batch flushes.
+    x.until("second burst recorded", |x| x.store.cursor() == Some(26))
+        .await;
+    let second_run = tokio::time::Instant::now();
+    assert!(
+        second_run.duration_since(first_run) >= Duration::from_secs(300),
+        "flushed before cooldown elapsed: {:?}",
+        second_run.duration_since(first_run)
+    );
+    assert_eq!(x.inference.requests().len(), 2);
+
+    // The remaining 5 events wait out the next 300s cooldown too.
+    tokio::time::sleep(Duration::from_secs(290)).await;
+    assert_eq!(x.store.cursor(), Some(26));
+    assert_eq!(x.inference.requests().len(), 2);
+    x.until("third burst recorded", |x| x.store.cursor() == Some(31))
+        .await;
+    assert_eq!(x.inference.requests().len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn fast_lane_event_arriving_during_cooldown_shortens_deadline() {
+    let quiet = json!({"verdicts": []});
+    let x = world(MemoryStore::default(), vec![], vec![quiet; 2]).await;
+
+    x.add(ambient(1, "first"));
+    x.until("first burst", |x| x.store.cursor() == Some(1))
+        .await;
+    let first_run = tokio::time::Instant::now();
+
+    // Normal event arrives at +10s: would wait until +300s.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    x.add(ambient(2, "ambient"));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(x.store.cursor(), Some(1));
+
+    // DM arrives at +15s: pulls into the same batch and shortens deadline to max(+30s, +30s).
+    x.add(dm(3, "ping"));
+    tokio::time::sleep(Duration::from_secs(14)).await;
+    assert_eq!(x.store.cursor(), Some(1));
+
+    x.until("fast-lane burst", |x| x.store.cursor() == Some(3))
+        .await;
+    let elapsed = tokio::time::Instant::now().duration_since(first_run);
+    assert!(
+        elapsed >= Duration::from_secs(30) && elapsed < Duration::from_secs(35),
+        "expected fast-lane flush around 30s, got {elapsed:?}"
+    );
+    assert_eq!(x.inference.requests().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn fast_lane_disabled_makes_dm_wait_full_cooldown() {
+    let quiet = json!({"verdicts": []});
+    let (_tx, rx) = tokio::sync::watch::channel(CollectorTiming {
+        debounce: Duration::from_secs(20),
+        cooldown: Duration::from_secs(300),
+        fast_lane_cooldown: None,
+    });
+    let x = world_with_timing(MemoryStore::default(), vec![], vec![quiet; 2], rx).await;
+
+    x.add(ambient(1, "first"));
+    x.until("first burst", |x| x.store.cursor() == Some(1))
+        .await;
+    let first_run = tokio::time::Instant::now();
+
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    x.add(dm(2, "urgent dm"));
+    tokio::time::sleep(Duration::from_secs(290)).await;
+    assert_eq!(
+        x.store.cursor(),
+        Some(1),
+        "DM must wait full cooldown when fast_lane_cooldown is None"
+    );
+
+    x.until("full cooldown burst", |x| x.store.cursor() == Some(2))
+        .await;
+    let elapsed = tokio::time::Instant::now().duration_since(first_run);
+    assert!(
+        elapsed >= Duration::from_secs(300),
+        "flushed before full cooldown: {elapsed:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_timing_update_shortening_cooldown_wakes_and_flushes() {
+    let quiet = json!({"verdicts": []});
+    let (tx, rx) = tokio::sync::watch::channel(CollectorTiming::default());
+    let x = world_with_timing(MemoryStore::default(), vec![], vec![quiet; 2], rx).await;
+
+    x.add(ambient(1, "first"));
+    x.until("first burst", |x| x.store.cursor() == Some(1))
+        .await;
+    let first_run = tokio::time::Instant::now();
+
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    x.add(ambient(2, "waiting"));
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    // At +40s: still waiting on the 300s cooldown.
+    assert_eq!(x.store.cursor(), Some(1));
+
+    // Shorten cooldown to 30s live: both debounce (+30s) and cooldown (+30s) are now elapsed.
+    tx.send(CollectorTiming {
+        debounce: Duration::from_secs(20),
+        cooldown: Duration::from_secs(30),
+        fast_lane_cooldown: Some(Duration::from_secs(30)),
+    })
+    .unwrap();
+
+    x.until("woken and flushed", |x| x.store.cursor() == Some(2))
+        .await;
+    let elapsed = tokio::time::Instant::now().duration_since(first_run);
+    assert!(
+        elapsed < Duration::from_secs(45),
+        "expected immediate flush after timing update at +40s, got {elapsed:?}"
+    );
+    assert_eq!(x.inference.requests().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn skipped_only_and_rule_only_drains_do_not_set_cooldown() {
+    let quiet = json!({"verdicts": []});
+    let x = world(MemoryStore::default(), vec![], vec![quiet]).await;
+
+    // 1) Skipped-only events (history) drain immediately with 0 model calls.
+    for n in 1..=3 {
+        let mut h = ambient(n, "backfill");
+        h.history = true;
+        x.add(h);
+    }
+    x.until("history recorded", |x| x.store.cursor() == Some(3))
+        .await;
+    assert!(x.inference.requests().is_empty());
+
+    // 2) Rule-only event (alert.resolved) settles with 0 model calls after debounce.
+    let mut resolved = message(4, THREAD_A, "alert.resolved", "ok");
+    resolved.mentions_me = false;
+    x.add(stored(resolved));
+    x.until("rule-only recorded", |x| x.store.cursor() == Some(4))
+        .await;
+    assert!(x.inference.requests().is_empty());
+
+    // 3) Next ambient event should only wait the 20s debounce, NOT the 300s cooldown.
+    let t0 = tokio::time::Instant::now();
+    x.add(ambient(5, "real event"));
+    x.until("real event triaged", |x| x.store.cursor() == Some(5))
+        .await;
+    let elapsed = tokio::time::Instant::now().duration_since(t0);
+    assert!(
+        elapsed >= Duration::from_secs(20) && elapsed < Duration::from_secs(25),
+        "expected 20s debounce (no cooldown), got {elapsed:?}"
+    );
+    assert_eq!(x.inference.requests().len(), 1);
 }

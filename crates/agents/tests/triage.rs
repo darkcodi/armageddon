@@ -8,7 +8,10 @@ use std::time::{Duration, Instant};
 use armageddon_agents::fake::FakeInference;
 use armageddon_agents::prompt::is_escaped;
 use armageddon_agents::runtime::schema_for;
-use armageddon_agents::triage::collector::{Collector, MAX_AGE, QUIET};
+use armageddon_agents::triage::collector::{
+    Collector, CollectorTiming, DEFAULT_COOLDOWN, DEFAULT_DEBOUNCE, DEFAULT_FAST_LANE_COOLDOWN,
+    MAX_EVENTS,
+};
 use armageddon_agents::triage::schema::{TriageAnswer, WHY_NOW_MAX};
 use armageddon_agents::triage::view::TriageData;
 use armageddon_agents::triage::{
@@ -691,55 +694,85 @@ fn the_schema_is_the_golden_one() {
 // ---- the collector -------------------------------------------------------------------------
 
 #[test]
-fn a_burst_flushes_after_a_quiet_spell() {
+fn a_burst_flushes_after_debounce() {
     let t0 = Instant::now();
     let mut c = Collector::default();
     assert_eq!(c.next_deadline(), None);
     assert!(c.push(te(1, "message.channel", json!({})), t0).is_none());
-    assert_eq!(c.next_deadline(), Some(t0 + QUIET));
+    assert_eq!(c.next_deadline(), Some(t0 + DEFAULT_DEBOUNCE));
     assert!(
         c.push(
             te(2, "message.channel", json!({})),
-            t0 + Duration::from_secs(8)
+            t0 + Duration::from_secs(15)
         )
         .is_none()
     );
-    assert!(c.due(t0 + Duration::from_secs(12)).is_none());
-    assert_eq!(c.next_deadline(), Some(t0 + Duration::from_secs(18)));
-    assert_eq!(
-        c.due(t0 + Duration::from_secs(18)).map(|b| b.len()),
-        Some(2)
-    );
+    assert!(c.due(t0 + Duration::from_secs(19)).is_none());
+    assert_eq!(c.next_deadline(), Some(t0 + DEFAULT_DEBOUNCE));
+    assert_eq!(c.due(t0 + DEFAULT_DEBOUNCE).map(|b| b.len()), Some(2));
     assert!(c.is_empty());
     assert_eq!(c.next_deadline(), None);
 }
 
 #[test]
-fn a_burst_that_never_goes_quiet_flushes_at_its_age() {
+fn after_a_run_events_wait_out_cooldown_even_at_max_events() {
     let t0 = Instant::now();
     let mut c = Collector::default();
-    for i in 0..12 {
-        let now = t0 + Duration::from_secs(5 * i);
-        assert!(
-            c.push(te(i as usize, "message.channel", json!({})), now)
-                .is_none()
-        );
+    c.record_run(t0);
+    for i in 1..=MAX_EVENTS {
+        let now = t0 + Duration::from_secs(10);
+        assert!(c.push(te(i, "message.channel", json!({})), now).is_none());
         assert!(c.due(now).is_none());
     }
-    assert_eq!(c.next_deadline(), Some(t0 + MAX_AGE));
-    assert_eq!(c.due(t0 + MAX_AGE).map(|b| b.len()), Some(12));
+    assert_eq!(c.next_deadline(), Some(t0 + DEFAULT_COOLDOWN));
+    assert_eq!(
+        c.due(t0 + DEFAULT_COOLDOWN).map(|b| b.len()),
+        Some(MAX_EVENTS)
+    );
 }
 
 #[test]
-fn a_full_burst_flushes_at_once() {
+fn a_full_burst_flushes_at_once_when_cooldown_has_elapsed() {
     let t0 = Instant::now();
     let mut c = Collector::default();
-    for i in 1..25 {
+    for i in 1..MAX_EVENTS {
         assert!(c.push(te(i, "message.channel", json!({})), t0).is_none());
     }
-    let b = c.push(te(25, "message.channel", json!({})), t0).unwrap();
-    assert_eq!(b.len(), 25);
+    let b = c
+        .push(te(MAX_EVENTS, "message.channel", json!({})), t0)
+        .unwrap();
+    assert_eq!(b.len(), MAX_EVENTS);
     assert!(c.is_empty());
+}
+
+#[test]
+fn a_fast_lane_event_shortens_cooldown_unless_disabled() {
+    let t0 = Instant::now();
+    let mut c = Collector::default();
+    c.record_run(t0);
+    assert!(
+        c.push(te(1, "message.dm", json!({})), t0 + Duration::from_secs(10))
+            .is_none()
+    );
+    let fast = DEFAULT_FAST_LANE_COOLDOWN.unwrap();
+    assert_eq!(c.next_deadline(), Some(t0 + fast));
+    assert_eq!(c.due(t0 + fast).map(|b| b.len()), Some(1));
+
+    let mut disabled = Collector::new(
+        CollectorTiming {
+            debounce: DEFAULT_DEBOUNCE,
+            cooldown: DEFAULT_COOLDOWN,
+            fast_lane_cooldown: None,
+        },
+        MAX_EVENTS,
+    );
+    disabled.record_run(t0);
+    assert!(
+        disabled
+            .push(te(2, "message.dm", json!({})), t0 + Duration::from_secs(10))
+            .is_none()
+    );
+    assert_eq!(disabled.next_deadline(), Some(t0 + DEFAULT_COOLDOWN));
 }
 
 #[test]
@@ -753,7 +786,7 @@ fn an_edit_replaces_the_waiting_event_in_place() {
         t0 + Duration::from_secs(1),
     );
     assert_eq!(c.len(), 2);
-    let b = c.due(t0 + Duration::from_secs(11)).unwrap();
+    let b = c.due(t0 + DEFAULT_DEBOUNCE).unwrap();
     assert_eq!(b[0].event.text.as_ref().map(|t| t.as_str()), Some("edited"));
     assert_eq!(b[1].event.id, event(2, "message.channel", json!({})).id);
 }

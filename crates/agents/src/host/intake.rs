@@ -44,7 +44,8 @@ use crate::prompt::{Nonce, PromptError};
 use crate::runtime::Inference;
 use crate::triage::collector::MAX_EVENTS;
 use crate::triage::{
-    Collector, RecordEvent, Ruled, TriageConfig, TriageEvent, rule, triage_with_settings,
+    Collector, CollectorTiming, RecordEvent, Ruled, TriageConfig, TriageEvent, rule,
+    triage_with_settings,
 };
 
 /// How long the intake waits before reading again after it failed, doubling each time it
@@ -78,14 +79,24 @@ pub struct Intake {
 }
 
 impl Intake {
-    /// Starts the intake's task on `host`.
+    /// Starts the intake's task on `host` with default collector timing.
     pub fn start(host: Host, parts: IntakeParts) -> Self {
+        Self::start_with_timing(host, parts, None)
+    }
+
+    /// Starts the intake's task on `host`, optionally following live collector timing updates.
+    pub fn start_with_timing(
+        host: Host,
+        parts: IntakeParts,
+        timing: Option<watch::Receiver<CollectorTiming>>,
+    ) -> Self {
         let (newest, rx) = watch::channel(0);
         let task = tokio::spawn(async move {
             let mut task = Task {
                 host,
                 parts,
                 newest: rx,
+                timing,
                 failing: None,
             };
             task.main().await;
@@ -171,6 +182,7 @@ struct Task {
     host: Host,
     parts: IntakeParts,
     newest: watch::Receiver<i64>,
+    timing: Option<watch::Receiver<CollectorTiming>>,
     /// How long it last waited, while it fails and no record has landed since.
     failing: Option<Duration>,
 }
@@ -212,15 +224,22 @@ impl Task {
             through: cursor,
             ..Read::default()
         };
-        let mut collector = Collector::default();
+        let mut timing_open = self.timing.is_some();
+        let initial_timing = self
+            .timing
+            .as_mut()
+            .map(|rx| *rx.borrow_and_update())
+            .unwrap_or_default();
+        let mut collector = Collector::new(initial_timing, MAX_EVENTS);
         // A crash after the push committed can leave events past the cursor with
         // no wakeup. Read through that backlog before relying on new notifications.
         let mut catching_up = true;
         loop {
-            while read.marks < MAX_EVENTS
+            while collector.has_capacity()
+                && read.marks < MAX_EVENTS
                 && (*self.newest.borrow_and_update() > read.through || catching_up)
             {
-                let room = MAX_EVENTS - read.marks;
+                let room = (MAX_EVENTS - read.marks).min(collector.remaining_capacity());
                 let batch = store.events_after(read.through, room).await?;
                 if batch.is_empty() {
                     catching_up = false;
@@ -247,32 +266,61 @@ impl Task {
                     }
                     read.seqs.push(seq);
                     read.stored.insert(te.key(), (seq, stored));
-                    if let Some(burst) = collector.push(te, now()) {
-                        cursor = self.burst(burst, &mut read, cursor).await?;
-                    }
+                    collector.insert(te, now());
                 }
-                if !collector.is_empty()
-                    && (read.marks == MAX_EVENTS
-                        || collector.next_deadline().is_some_and(|d| d <= now()))
-                {
-                    cursor = self.burst(collector.take(), &mut read, cursor).await?;
+                if should_flush(&collector, &read, now()) {
+                    let (next_cursor, ran_model) =
+                        self.burst(collector.take(), &mut read, cursor).await?;
+                    cursor = next_cursor;
+                    if ran_model {
+                        collector.record_run(now());
+                    }
                 }
                 if collector.is_empty() && read.through > cursor {
                     // The rules settled the whole batch: recorded now, never read again.
+                    // Skipped-only drains never set `last_run`.
                     let marks = std::mem::take(&mut read.seqs);
                     cursor = self.record(marks, &mut read, cursor, None).await?;
                 }
             }
+            if should_flush(&collector, &read, now()) {
+                let (next_cursor, ran_model) =
+                    self.burst(collector.take(), &mut read, cursor).await?;
+                cursor = next_cursor;
+                if ran_model {
+                    collector.record_run(now());
+                }
+                continue;
+            }
+            let can_read = collector.has_capacity() && read.marks < MAX_EVENTS;
             let due = collector.next_deadline().map(Instant::from_std);
             tokio::select! {
-                changed = self.newest.changed() => {
+                changed = wait_newest(&mut self.newest, can_read) => {
                     if changed.is_err() {
                         return Err(Stop::Ended);
                     }
                 }
+                timing = timing_changed(self.timing.as_mut()), if timing_open => {
+                    match timing {
+                        Ok(t) => collector.set_timing(t),
+                        Err(_) => {
+                            if let Some(rx) = self.timing.as_mut() {
+                                collector.set_timing(*rx.borrow_and_update());
+                            }
+                            timing_open = false;
+                        }
+                    }
+                }
                 () = sleep_until(due), if due.is_some() => {
-                    if let Some(burst) = collector.due(now()) {
-                        cursor = self.burst(burst, &mut read, cursor).await?;
+                    if !collector.is_empty()
+                        && collector.next_deadline().is_some_and(|d| d <= now())
+                    {
+                        let (next_cursor, ran_model) =
+                            self.burst(collector.take(), &mut read, cursor).await?;
+                        cursor = next_cursor;
+                        if ran_model {
+                            collector.record_run(now());
+                        }
                     }
                 }
             }
@@ -280,13 +328,13 @@ impl Task {
     }
 
     /// Triages `burst`, gives its asks to their drafters, then records it: the cursor moves
-    /// to the last seq read.
+    /// to the last seq read. Returns `(cursor, ran_model)`.
     async fn burst(
         &mut self,
         mut burst: Vec<TriageEvent>,
         read: &mut Read,
         cursor: i64,
-    ) -> Result<i64, Stop> {
+    ) -> Result<(i64, bool), Stop> {
         let at = self.parts.wall.now().into();
         let revisions = read.stored.values().map(|(seq, _)| *seq).collect();
         let current = self.parts.store.current(revisions).await?;
@@ -315,6 +363,7 @@ impl Task {
             || self.host.0.snapshot(crate::model::Role::Triage),
         )
         .await;
+        let ran_model = !triaged.record.calls.is_empty();
         let asking: Vec<Asking> = triaged
             .verdicts
             .iter()
@@ -354,7 +403,10 @@ impl Task {
             self.draft(group, read).await?;
         }
         let seqs = std::mem::take(&mut read.seqs);
-        self.record(seqs, read, cursor, Some(triaged.record)).await
+        let next_cursor = self
+            .record(seqs, read, cursor, Some(triaged.record))
+            .await?;
+        Ok((next_cursor, ran_model))
     }
 
     async fn record(
@@ -574,8 +626,37 @@ impl Task {
     }
 }
 
+fn should_flush(collector: &Collector, read: &Read, at: std::time::Instant) -> bool {
+    if collector.is_empty() {
+        return false;
+    }
+    let full = !collector.has_capacity() || read.marks >= MAX_EVENTS;
+    (full && collector.cooldown_elapsed(at)) || collector.next_deadline().is_some_and(|d| d <= at)
+}
+
 fn now() -> std::time::Instant {
     Instant::now().into_std()
+}
+
+async fn wait_newest(newest: &mut watch::Receiver<i64>, can_read: bool) -> Result<(), ()> {
+    if can_read {
+        newest.changed().await.map_err(|_| ())
+    } else {
+        while newest.changed().await.is_ok() {}
+        Err(())
+    }
+}
+
+async fn timing_changed(
+    rx: Option<&mut watch::Receiver<CollectorTiming>>,
+) -> Result<CollectorTiming, watch::error::RecvError> {
+    match rx {
+        Some(rx) => {
+            rx.changed().await?;
+            Ok(*rx.borrow_and_update())
+        }
+        None => std::future::pending().await,
+    }
 }
 
 async fn sleep_until(at: Option<Instant>) {

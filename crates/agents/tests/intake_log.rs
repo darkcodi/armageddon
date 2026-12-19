@@ -35,8 +35,8 @@ impl Lines {
 }
 
 /// A store that refuses four records: the intake waits 5, 10, 20 then 40 s before it reads
-/// again (each burst then waits the collector's 10 s quiet), says so once, and once more when
-/// the fifth records.
+/// again (each burst then waits the collector's 20 s debounce), says so once, and once more
+/// when the fifth records.
 #[tokio::test(start_paused = true)]
 async fn an_intake_whose_records_fail_waits_longer_each_time_and_says_so_once() {
     use tracing_subscriber::util::SubscriberInitExt;
@@ -54,7 +54,7 @@ async fn an_intake_whose_records_fail_waits_longer_each_time_and_says_so_once() 
     x.until("recorded", |x| x.store.cursor() == Some(1)).await;
     let at = x.store.record_attempts();
     let gaps: Vec<u64> = at.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
-    assert_eq!(gaps, [15, 20, 30, 50]);
+    assert_eq!(gaps, [25, 30, 40, 60]);
     assert_eq!(x.inference.requests().len(), 5);
     assert_eq!(x.store.triages().len(), 1);
     assert_eq!(lines.with("the intake can't go on"), 1);
@@ -66,7 +66,7 @@ async fn an_intake_whose_records_fail_waits_longer_each_time_and_says_so_once() 
         .await;
     let at = x.store.record_attempts();
     assert_eq!(at.len(), 7);
-    assert_eq!((at[6] - at[5]).as_secs(), 15);
+    assert_eq!((at[6] - at[5]).as_secs(), 25);
     assert_eq!(lines.with("the intake can't go on"), 2);
     assert_eq!(lines.with("the intake records its triage again"), 2);
 }

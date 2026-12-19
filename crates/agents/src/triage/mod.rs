@@ -31,7 +31,7 @@ use crate::prompt::{Nonce, data_json, mask_tokens, without_escaped};
 use crate::runtime::{Inference, InferenceError, schema_for};
 use crate::spec::{Budget, InferenceRequest};
 
-pub use collector::Collector;
+pub use collector::{Collector, CollectorTiming};
 pub use rules::{Ruled, rule};
 use schema::{ModelKind, TriageAnswer, WHY_NOW_MAX};
 use view::{TriageData, view};

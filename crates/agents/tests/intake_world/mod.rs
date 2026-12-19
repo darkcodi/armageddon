@@ -26,7 +26,7 @@ pub use armageddon_agents::mcp::catalogue::ProposeAction;
 pub use armageddon_agents::mcp::{CallKey, DoneWords, Proposes, RunRef, ToolHost};
 pub use armageddon_agents::model::McpTool;
 pub use armageddon_agents::permissions::{PermissionConfig, PreAllowed};
-pub use armageddon_agents::triage::TriageConfig;
+pub use armageddon_agents::triage::{CollectorTiming, TriageConfig};
 pub use armageddon_agents::{AgentEvent, Role, RunResult};
 pub use armageddon_proto::Event;
 pub use armageddon_proto::ids::{BridgeId, Ref};
@@ -80,6 +80,34 @@ pub async fn configured(
     settings: Option<SettingsSource>,
     max_events: usize,
 ) -> World {
+    configured_with_timing(store, scripts, answers, settings, max_events, None).await
+}
+
+pub async fn world_with_timing(
+    store: MemoryStore,
+    scripts: Vec<Script>,
+    answers: Vec<Value>,
+    timing: tokio::sync::watch::Receiver<CollectorTiming>,
+) -> World {
+    configured_with_timing(
+        store,
+        scripts,
+        answers,
+        None,
+        armageddon_agents::triage::MAX_EVENTS,
+        Some(timing),
+    )
+    .await
+}
+
+pub async fn configured_with_timing(
+    store: MemoryStore,
+    scripts: Vec<Script>,
+    answers: Vec<Value>,
+    settings: Option<SettingsSource>,
+    max_events: usize,
+    timing: Option<tokio::sync::watch::Receiver<CollectorTiming>>,
+) -> World {
     let wall = ManualWall::new("2026-12-15T09:30:00Z".parse().unwrap(), TimeZone::UTC);
     let ledger = MemoryLedger::default();
     let gov = Governor::open(roomy(), Arc::new(ledger.clone()), Arc::new(wall.clone()))
@@ -115,7 +143,7 @@ pub async fn configured(
     .await
     .unwrap();
     let inference = FakeInference::new(answers.into_iter().map(FakeInference::value));
-    let intake = Intake::start(
+    let intake = Intake::start_with_timing(
         host.clone(),
         IntakeParts {
             store: Arc::new(store.clone()),
@@ -131,6 +159,7 @@ pub async fn configured(
             },
             wall: Arc::new(wall),
         },
+        timing,
     );
     // Its cursor set: events stored from here on are after it.
     within(BOUND, "the intake to begin", async {
@@ -193,8 +222,8 @@ impl World {
         self.store.sessions()
     }
 
-    /// Waits for `done`, up to ten minutes of the paused clock: past the collector's quiet
-    /// and its oldest event's minute, and still a few milliseconds of real time.
+    /// Waits for `done`, up to ten minutes of the paused clock: past the collector's debounce
+    /// and cooldown, and still a few milliseconds of real time.
     pub async fn until(&self, what: &str, done: impl Fn(&World) -> bool) {
         within(PAUSED_BOUND, what, async {
             while !done(self) {

@@ -673,3 +673,32 @@ fn narrow_tab_reaches_the_search_button(cx: &mut TestAppContext) {
     enter(cx);
     assert!(cx.debug_bounds("palette").is_some());
 }
+
+#[gpui::test]
+fn opening_an_event_hit_shows_triage_inspector_and_run_navigates_to_agents(
+    cx: &mut TestAppContext,
+) {
+    let (r, cx) = rig(id(1), |_| {}, |_| {}, cx);
+    query(cx, "pay-42");
+    hit(cx);
+    // Find the first event hit row in the search results.
+    let event_index = r.shell.read_with(cx, |s, _| {
+        s.palette_event_index()
+            .expect("expected an event hit in golden search results")
+    });
+    let row_selector: &'static str = format!("palette-row-{event_index}").leak();
+    click(cx, row_selector);
+    until(cx, &[], |cx| {
+        cx.debug_bounds("triage-audit-decision").is_some()
+    });
+    assert!(!r.sent("events.triage").is_empty());
+    assert!(cx.debug_bounds("palette-detail").is_some());
+    assert!(cx.debug_bounds("event-triage-inspector").is_some());
+    assert!(cx.debug_bounds("triage-run-0").is_some());
+
+    click(cx, "triage-run-0");
+    until(cx, &[], |cx| {
+        cx.debug_bounds("palette").is_none()
+            && r.shell.read_with(cx, |s, _| s.place()) == crate::shell::Place::Agents
+    });
+}

@@ -20,6 +20,11 @@ pub(crate) enum OpenSession {
         session: SessionId,
         bar: EntityId,
     },
+    TriageRun {
+        session: SessionId,
+        bridge: BridgeId,
+        event_id: EventId,
+    },
     Investigation {
         session: SessionId,
         target: Investigation,
@@ -48,6 +53,12 @@ impl InboxView {
                 (a.entity_id() == *bar && a.read(cx).row().session == *session)
                     .then(|| session.clone())
             }
+            OpenSession::TriageRun {
+                session,
+                bridge,
+                event_id,
+            } => (self.selected.as_ref() == Some(&RowId::Event(bridge.clone(), event_id.clone())))
+                .then(|| session.clone()),
             OpenSession::Investigation { session, target } => {
                 (self.investigation_target(cx) == Some(*target)).then(|| session.clone())
             }

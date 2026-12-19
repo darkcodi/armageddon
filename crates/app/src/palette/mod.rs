@@ -9,7 +9,11 @@ use super::*;
 use crate::{
     agents::words::visible,
     clock::Clock,
-    inbox::{list, words},
+    inbox::{
+        list,
+        triage_audit::{AuditEvent, EventTriageInspector},
+        words,
+    },
 };
 use armageddon_proto::{
     BridgeId,
@@ -44,6 +48,8 @@ pub(super) struct Palette {
     selected: Option<usize>,
     control: Option<Control>,
     detail: Option<usize>,
+    triage_inspector: Option<Entity<EventTriageInspector>>,
+    _triage_sub: Option<Subscription>,
     message: Option<&'static str>,
     ask_problem: Option<&'static str>,
     task: Option<Task<()>>,
@@ -80,6 +86,15 @@ impl Shell {
             .iter()
             .flat_map(|p| p.items.iter().map(|i| i.title.clone()))
             .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn palette_event_index(&self) -> Option<usize> {
+        self.palette
+            .as_ref()?
+            .items
+            .iter()
+            .position(|i| i.event.is_some())
     }
 
     pub(super) fn watch_palette(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -171,6 +186,8 @@ impl Shell {
             items: vec![],
             selected: None,
             detail: None,
+            triage_inspector: None,
+            _triage_sub: None,
             control: None,
             message: None,
             ask_problem: None,
@@ -198,6 +215,8 @@ impl Shell {
     fn escape_search(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = &mut self.palette else { return };
         if p.detail.take().is_some() {
+            p.triage_inspector = None;
+            p._triage_sub = None;
             p.control = None;
             p.message = None;
             p.generation += 1;

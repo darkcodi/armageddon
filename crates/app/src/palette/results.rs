@@ -325,7 +325,8 @@ impl Palette {
                 .min_h_0()
                 .overflow_y_scroll()
                 .child(rich(&plain(&item.title), 14., t.foreground, cx))
-                .child(rich(&plain(&item.detail), 13., t.muted_foreground, cx));
+                .child(rich(&plain(&item.detail), 13., t.muted_foreground, cx))
+                .children(self.triage_inspector.clone());
             panel = panel.child(detail);
             if item.link.is_some() {
                 panel = panel.child(

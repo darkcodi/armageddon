@@ -335,3 +335,120 @@ async fn unfamiliar_roles_are_never_replaced_by_defaults(cx: &mut TestAppContext
     save(cx);
     assert!(open.puts().is_empty());
 }
+
+#[test]
+fn triage_timing_validation_and_empty_fast_lane() {
+    use armageddon_proto::local_api::agents::settings::{
+        MAX_TRIAGE_COOLDOWN_SECS, MAX_TRIAGE_DEBOUNCE_SECS, MIN_TRIAGE_DEBOUNCE_SECS,
+    };
+
+    let s = example();
+    let changed = edited(
+        &s,
+        &[
+            (TriageDebounce, &MIN_TRIAGE_DEBOUNCE_SECS.to_string()),
+            (TriageCooldown, "0"),
+            (TriageFastLaneCooldown, ""),
+        ],
+    )
+    .unwrap();
+    assert!(form::supported(&changed));
+    assert_eq!(
+        changed.triage_timing.debounce_seconds,
+        MIN_TRIAGE_DEBOUNCE_SECS
+    );
+    assert_eq!(changed.triage_timing.cooldown_seconds, 0);
+    assert_eq!(changed.triage_timing.fast_lane_cooldown_seconds, None);
+
+    let max_ok = edited(
+        &s,
+        &[
+            (TriageDebounce, &MAX_TRIAGE_DEBOUNCE_SECS.to_string()),
+            (TriageCooldown, &MAX_TRIAGE_COOLDOWN_SECS.to_string()),
+            (
+                TriageFastLaneCooldown,
+                &MAX_TRIAGE_COOLDOWN_SECS.to_string(),
+            ),
+        ],
+    )
+    .unwrap();
+    assert!(form::supported(&max_ok));
+    assert_eq!(
+        max_ok.triage_timing.fast_lane_cooldown_seconds,
+        Some(MAX_TRIAGE_COOLDOWN_SECS)
+    );
+
+    let over_debounce = (MAX_TRIAGE_DEBOUNCE_SECS + 1).to_string();
+    let over_cooldown = (MAX_TRIAGE_COOLDOWN_SECS + 1).to_string();
+    for (field, bad) in [
+        (TriageDebounce, ""),
+        (TriageDebounce, "0"),
+        (TriageDebounce, "-1"),
+        (TriageDebounce, over_debounce.as_str()),
+        (TriageDebounce, "10.5"),
+        (TriageCooldown, ""),
+        (TriageCooldown, "-1"),
+        (TriageCooldown, over_cooldown.as_str()),
+        (TriageFastLaneCooldown, "-1"),
+        (TriageFastLaneCooldown, over_cooldown.as_str()),
+        (TriageFastLaneCooldown, "abc"),
+    ] {
+        assert_eq!(
+            edited(&s, &[(field, bad)]).unwrap_err().field,
+            field,
+            "expected {field:?} to reject {bad:?}"
+        );
+    }
+}
+
+#[gpui::test]
+async fn triage_timing_dirty_revert_and_save_null_fast_lane(cx: &mut TestAppContext) {
+    let mut loaded = example();
+    loaded.triage_timing.debounce_seconds = 20;
+    loaded.triage_timing.cooldown_seconds = 300;
+    loaded.triage_timing.fast_lane_cooldown_seconds = Some(30);
+    let next_rev = loaded.revision + 1;
+    let (open, cx) = open(cx, |d| {
+        d.answer_with(GET, Response::ok(0, &loaded).unwrap());
+        d.handle(PUT, move |r| {
+            let mut settings = r.params["settings"].clone();
+            settings["revision"] = json!(next_rev);
+            Some((Response::ok(r.id, &settings).ok()?, vec![]))
+        });
+    })
+    .await;
+
+    assert!(!open.form.read_with(cx, |f, cx| f.dirty(cx)));
+
+    // Edit and revert restores original values cleanly.
+    open.edit(TriageDebounce, "45", cx);
+    assert!(open.form.read_with(cx, |f, cx| f.dirty(cx)));
+    click(cx, "agent-settings-revert");
+    assert!(!open.form.read_with(cx, |f, cx| f.dirty(cx)));
+    assert_eq!(open.draft(cx).triage_timing, loaded.triage_timing);
+
+    // Edit all three including clearing fast lane cooldown to None -> saves null on wire.
+    open.edit(TriageDebounce, "15", cx);
+    open.edit(TriageCooldown, "120", cx);
+    open.edit(TriageFastLaneCooldown, "", cx);
+    assert!(open.form.read_with(cx, |f, cx| f.dirty(cx)));
+    save(cx);
+    assert!(open.daemon.wait_for(PUT, 1));
+    until(&open.form, cx, |f| f.pending == Pending::Idle).await;
+
+    let puts = open.puts();
+    assert_eq!(puts.len(), 1);
+    assert_eq!(puts[0]["triage_timing"]["debounce_seconds"], json!(15));
+    assert_eq!(puts[0]["triage_timing"]["cooldown_seconds"], json!(120));
+    assert!(
+        puts[0]["triage_timing"]
+            .get("fast_lane_cooldown_seconds")
+            .is_some_and(Value::is_null),
+        "fast_lane_cooldown_seconds must serialize explicitly as null when off"
+    );
+    assert!(!open.form.read_with(cx, |f, cx| f.dirty(cx)));
+    assert_eq!(
+        open.draft(cx).triage_timing.fast_lane_cooldown_seconds,
+        None
+    );
+}

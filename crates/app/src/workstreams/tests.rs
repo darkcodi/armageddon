@@ -901,3 +901,35 @@ fn palette_navigation_leaves_a_workstream_note_in_its_field(cx: &mut TestAppCont
     );
     assert!(r.writes().is_empty());
 }
+
+#[gpui::test]
+fn clicking_a_timeline_event_opens_triage_inspector_and_run_navigates_to_agents(
+    cx: &mut TestAppContext,
+) {
+    let (r, cx) = page(cx);
+    cx.simulate_resize(size(px(1440.), px(1600.)));
+    cx.run_until_parked();
+    // Click an event row on the workstream page ("Since you last looked" or Timeline).
+    let target = if cx.debug_bounds("ws-event-seen-0").is_some() {
+        "ws-event-seen-0"
+    } else {
+        "ws-event-tl-0"
+    };
+    click(cx, target);
+    wait(cx, |cx| cx.debug_bounds("triage-audit-decision").is_some());
+    assert!(
+        r.fake
+            .received()
+            .iter()
+            .any(|req| req.method == "events.triage"),
+        "expected events.triage call"
+    );
+    assert!(cx.debug_bounds("event-triage-inspector").is_some());
+    assert!(cx.debug_bounds("triage-run-0").is_some());
+
+    // Clicking a run row opens the session in Agents.
+    click(cx, "triage-run-0");
+    wait(cx, |cx| {
+        r.shell.read_with(cx, |s, _| s.place()) == Place::Agents
+    });
+}

@@ -352,6 +352,7 @@ impl Workstreams {
             let key = match d.id() {
                 RowId::Proposal(id) => id.to_string(),
                 RowId::Ask(session, id) => format!("{session}-{id}"),
+                RowId::Event(bridge, id) => format!("{bridge}-{id}"),
             };
             let row = h_flex()
                 .w_full()
@@ -456,7 +457,8 @@ impl Workstreams {
                     .children(
                         p.since_looked
                             .iter()
-                            .map(|e| timeline::event_line(e, false, cx)),
+                            .enumerate()
+                            .map(|(i, e)| self.event_line(e, false, "seen", i, cx)),
                     )
                     .children(more(p.since_looked_more, cx)),
             );
@@ -582,6 +584,10 @@ impl Render for Workstreams {
             .on_action(cx.listener(|v, _: &crate::keys::Dismiss, w, cx| {
                 if v.form.is_some() || v.menu {
                     v.cancel(w, cx);
+                } else if v.triage_inspector.is_some() {
+                    v.triage_inspector = None;
+                    v._triage_sub = None;
+                    cx.notify();
                 } else if v.id.is_none() && v.board.menu.is_some() {
                     v.close_menu(cx);
                 } else if v.id.is_some() {

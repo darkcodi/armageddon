@@ -19,6 +19,16 @@ impl InboxView {
             return;
         }
         self.groups.leave();
+        if let Some(event) = id.event(inbox).cloned() {
+            self.scroll.scroll_to_item(self.item_of(inbox, ix));
+            if let Some(card) = self.shown_card() {
+                self.keep_draft(&card, cx);
+            }
+            self.at = ix;
+            self.show_event(event, cx);
+            cx.notify();
+            return;
+        }
         let Some(row) = id.ask(inbox).cloned() else {
             return;
         };
@@ -84,6 +94,46 @@ impl InboxView {
                 title,
                 right,
                 line: format!("{role} is waiting for you"),
+                cancel: None,
+            },
+            window,
+            cx,
+        )
+    }
+
+    pub(super) fn event_row(&self, id: &RowId, window: &Window, cx: &Context<Self>) -> AnyElement {
+        let Some(store) = Store::global(cx) else {
+            return div().into_any_element();
+        };
+        let Some(event) = store.read(cx).inbox().and_then(|i| id.event(i)) else {
+            return div().into_any_element();
+        };
+        let states = States::current(cx);
+        let title_text = agent_words::visible(&event.title);
+        let line_src = if !event.reason.trim().is_empty() {
+            &event.reason
+        } else {
+            &event.summary
+        };
+        let line = agent_words::visible(line_src);
+        let age =
+            words::span(Clock::current(cx).as_second() - event.triaged_at.as_jiff().as_second());
+        let title = h_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(px(6.))
+            .items_center()
+            .child(ui::dot(states.needs_you.solid.0))
+            .child(cut(13., 500, cx.theme().foreground, title_text).flex_1());
+        let right = text(12., 400, states.foreground_subtle.0, age)
+            .flex_none()
+            .into_any_element();
+        self.row_box(
+            id.clone(),
+            RowLine {
+                title,
+                right,
+                line,
                 cancel: None,
             },
             window,

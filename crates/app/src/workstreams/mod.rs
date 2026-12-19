@@ -14,14 +14,15 @@ pub(crate) use words::state as state_label;
 use crate::agents::words::{self as agent, visible};
 use crate::api::{client::CallError, store::Store, words::call_error};
 use crate::clock::Clock;
+use crate::inbox::triage_audit::{AuditEvent, EventTriageInspector};
 use crate::inbox::{list::RowId, look, markdown};
 use crate::theme::States;
 use crate::ui::{self, ButtonHeight, ButtonKind, ButtonState, StyledExt as _, button, icon, text};
 use armageddon_proto::local_api::{
-    Capability, Cursor, Topic, WorkstreamId, agents::asks::AskRow, proposals::ProposalBrief,
-    workstreams::*,
+    Capability, Cursor, SessionId, Topic, WorkstreamId, agents::asks::AskRow,
+    proposals::ProposalBrief, workstreams::*,
 };
-use armageddon_proto::{BridgeId, OpaqueId, Timestamp};
+use armageddon_proto::{BridgeId, EventId, OpaqueId, Timestamp};
 use forms::Form;
 use gpui::{
     App, Context, Entity, FocusHandle, ScrollHandle, SharedString, Window, div, prelude::*, px,
@@ -106,8 +107,10 @@ pub(crate) enum Open {
     New,
     Index,
     Card(WorkstreamId, u64),
+    Workstream(WorkstreamId),
     Inbox(Decision),
     Agent(u64, crate::agents::links::Target),
+    Session(SessionId),
 }
 
 pub(crate) struct Workstreams {
@@ -129,6 +132,13 @@ pub(crate) struct Workstreams {
     read_error: Option<String>,
     generation: u64,
     history: timeline::History,
+    triage_inspector: Option<(
+        &'static str,
+        BridgeId,
+        EventId,
+        Entity<EventTriageInspector>,
+    )>,
+    _triage_sub: Option<gpui::Subscription>,
     menu: bool,
     form: Option<Form>,
     busy: bool,
@@ -166,6 +176,8 @@ impl Workstreams {
             read_error: None,
             generation: 0,
             history: Default::default(),
+            triage_inspector: None,
+            _triage_sub: None,
             menu: false,
             form: None,
             held: false,
@@ -179,6 +191,58 @@ impl Workstreams {
         }
         v
     }
+    pub(super) fn inspect_event(
+        &mut self,
+        section: &'static str,
+        bridge: BridgeId,
+        event_id: EventId,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((s, b, id, _)) = &self.triage_inspector
+            && *s == section
+            && *b == bridge
+            && *id == event_id
+        {
+            self.triage_inspector = None;
+            self._triage_sub = None;
+            cx.notify();
+            return;
+        }
+        let inspector = cx
+            .new(|cx| EventTriageInspector::for_event(bridge.clone(), event_id.clone(), true, cx));
+        self._triage_sub = Some(
+            cx.subscribe(&inspector, |this, source, act: &AuditEvent, cx| {
+                if !this
+                    .triage_inspector
+                    .as_ref()
+                    .is_some_and(|(_, _, _, e)| e == &source)
+                {
+                    return;
+                }
+                match act {
+                    AuditEvent::OpenSession(session) => {
+                        cx.emit(Open::Session(session.clone()));
+                    }
+                    AuditEvent::OpenWorkstream(ws_id) => {
+                        if this.id.as_ref() != Some(ws_id) {
+                            cx.emit(Open::Workstream(ws_id.clone()));
+                        }
+                    }
+                    AuditEvent::CreateWorkstream => {
+                        cx.emit(Open::New);
+                    }
+                    AuditEvent::Close => {
+                        this.triage_inspector = None;
+                        this._triage_sub = None;
+                        cx.notify();
+                    }
+                }
+            }),
+        );
+        self.triage_inspector = Some((section, bridge, event_id, inspector));
+        cx.notify();
+    }
+
     pub fn may_leave(&mut self, cx: &mut Context<Self>) -> bool {
         if self.form.is_some() || self.busy {
             self.issue = Some(

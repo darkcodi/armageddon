@@ -16,6 +16,7 @@ pub mod push;
 pub mod reactions;
 pub mod state_line;
 pub mod title;
+pub mod triage_audit;
 pub mod words;
 
 #[cfg(test)]

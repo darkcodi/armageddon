@@ -53,7 +53,7 @@ impl Shell {
                 cx.open_url(&url);
                 return;
             }
-            Target::Detail => return self.show_detail(i, cx),
+            Target::Detail => return self.show_detail(i, w, cx),
             _ => {}
         }
 
@@ -86,7 +86,7 @@ impl Shell {
             Target::Decision(proposal) => {
                 let decision = Decision::Proposal(proposal);
                 if !self.inbox.read(cx).can_open_decision(&decision, cx) {
-                    return self.show_detail(i, cx);
+                    return self.show_detail(i, w, cx);
                 }
                 self.close_palette(w, cx);
                 self.go(Place::Inbox, w, cx);
@@ -125,10 +125,46 @@ impl Shell {
         }
     }
 
-    fn show_detail(&mut self, i: usize, cx: &mut Context<Self>) {
+    fn show_detail(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let event = self
+            .palette
+            .as_ref()
+            .and_then(|p| p.items.get(i))
+            .and_then(|item| item.event.clone());
+        let inspector = event.map(|(bridge, event_id)| {
+            let view = cx.new(|cx| EventTriageInspector::for_event(bridge, event_id, false, cx));
+            let sub = cx.subscribe_in(&view, w, |shell, _, act: &AuditEvent, w, cx| match act {
+                AuditEvent::OpenSession(session) => {
+                    let session = session.clone();
+                    shell.close_palette(w, cx);
+                    shell.go(Place::Agents, w, cx);
+                    if let Some(agents) = &shell.agents {
+                        agents.update(cx, |a, cx| a.open(session, w, cx));
+                    }
+                }
+                AuditEvent::OpenWorkstream(ws_id) => {
+                    let ws_id = ws_id.clone();
+                    shell.close_palette(w, cx);
+                    shell.visit(shell.place_for(&ws_id), Some(ws_id), w, cx);
+                }
+                AuditEvent::CreateWorkstream => {
+                    shell.close_palette(w, cx);
+                    shell.new_workstream(w, cx);
+                }
+                AuditEvent::Close => {}
+            });
+            (view, sub)
+        });
         if let Some(p) = &mut self.palette {
             p.generation += 1;
             p.detail = Some(i);
+            if let Some((view, sub)) = inspector {
+                p.triage_inspector = Some(view);
+                p._triage_sub = Some(sub);
+            } else {
+                p.triage_inspector = None;
+                p._triage_sub = None;
+            }
             p.control = None;
             p.message = None;
             cx.notify();

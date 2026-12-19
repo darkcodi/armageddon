@@ -5,7 +5,7 @@ use crate::agents::{
     Agents,
     links::{Destination, Route, Target},
 };
-use crate::inbox::list::OpenWorkstream;
+use crate::inbox::list::{CreateWorkstreamRequest, OpenWorkstream};
 use crate::workstreams::Open;
 use armageddon_proto::local_api::WorkstreamId;
 use armageddon_proto::local_api::agents::GetAgent;
@@ -63,6 +63,16 @@ impl Shell {
             },
         )
         .detach();
+        cx.subscribe_in(
+            &self.inbox,
+            window,
+            |shell, _, _: &CreateWorkstreamRequest, w, cx| {
+                if shell.place == Place::Inbox {
+                    shell.new_workstream(w, cx);
+                }
+            },
+        )
+        .detach();
     }
 
     // Check this before changing the destination view's selection, too.
@@ -112,6 +122,15 @@ impl Shell {
                 }
                 Open::New => shell.new_workstream(w, cx),
                 Open::Index => shell.visit(Place::Workstreams, None, w, cx),
+                Open::Workstream(id) => {
+                    shell.visit(shell.place_for(id), Some(id.clone()), w, cx);
+                }
+                Open::Session(session) => {
+                    shell.go(Place::Agents, w, cx);
+                    if let Some(agents) = &shell.agents {
+                        agents.update(cx, |a, cx| a.open(session.clone(), w, cx));
+                    }
+                }
                 Open::Card(id, generation) => {
                     if !shell.overlay_open
                         && !shell.focus_menu_open()

@@ -210,6 +210,8 @@ impl Shell {
         let input = p.input.entity_id();
         p.task = None;
         p.detail = None;
+        p.triage_inspector = None;
+        p._triage_sub = None;
         p.control = None;
         p.message = None;
         p.ask_problem = None;

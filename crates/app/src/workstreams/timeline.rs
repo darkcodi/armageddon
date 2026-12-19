@@ -153,7 +153,7 @@ impl Workstreams {
         let mut day = None;
         let tz = jiff::tz::TimeZone::system();
         let today = Clock::current(cx).to_zoned_datetime(tz.clone()).date();
-        for item in items {
+        for (index, item) in items.iter().enumerate() {
             let at = at(item);
             let time = at.as_jiff().to_zoned_datetime(tz.clone());
             if h.filter.is_some() && day != Some(time.date()) {
@@ -169,7 +169,7 @@ impl Workstreams {
                 day = Some(date);
             }
             panel = panel.child(match item {
-                TimelineItem::Event { event } => event_line(event, true, cx),
+                TimelineItem::Event { event } => self.event_line(event, true, "tl", index, cx),
                 TimelineItem::Action { proposal } => {
                     let (glyph, label) = match &proposal.state {
                         ProposalState::Sent { .. } => ("send", "Sent as you"),
@@ -231,6 +231,75 @@ impl Workstreams {
         }
         panel
     }
+    pub(super) fn event_line(
+        &self,
+        e: &FoundEvent,
+        timeline: bool,
+        prefix: &'static str,
+        index: usize,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let icon = match e.event.kind.as_str() {
+            "change.approved" => "thumbs-up",
+            "change.opened" => "git-pull-request",
+            "ticket.assigned" => "user-round-plus",
+            "pipeline.succeeded" => "check",
+            kind if kind.starts_with("message.") => "message-square",
+            _ => "file-text",
+        };
+        let selected = self
+            .triage_inspector
+            .as_ref()
+            .is_some_and(|(s, b, id, _)| *s == prefix && *b == e.bridge && *id == e.event.id);
+        let bridge = e.bridge.clone();
+        let event_id = e.event.id.clone();
+        let mut clickable = v_flex()
+            .id((prefix, index))
+            .debug_selector(move || format!("ws-event-{prefix}-{index}"))
+            .gap(px(4.))
+            .w_full()
+            .rounded(px(8.))
+            .px(px(6.))
+            .py(px(4.))
+            .mx(px(-6.))
+            .cursor_pointer()
+            .when(selected, |d| d.bg(States::current(cx).selected_row.0))
+            .when(!selected, |d| d.hover(|s| s.bg(cx.theme().list_hover)))
+            .on_click(cx.listener(move |v, _, _, cx| {
+                v.inspect_event(prefix, bridge.clone(), event_id.clone(), cx);
+            }))
+            .child(line(
+                timeline.then_some(icon),
+                words::event(e),
+                words::when(e.event.occurred_at, cx),
+                cx,
+            ));
+        if !e.event.deleted
+            && let Some(body) = &e.event.text
+        {
+            clickable = clickable.child(div().pl(px(if timeline { 26. } else { 0. })).child(
+                look::rich(
+                    &words::literal(body.as_str()),
+                    13.,
+                    cx.theme().muted_foreground,
+                    cx,
+                ),
+            ));
+        }
+        let mut container = v_flex().w_full().gap(px(6.)).child(clickable);
+        if let Some((s, b, id, inspector)) = &self.triage_inspector
+            && *s == prefix
+            && *b == e.bridge
+            && *id == e.event.id
+        {
+            container = container.child(
+                div()
+                    .pl(px(if timeline { 26. } else { 0. }))
+                    .child(inspector.clone()),
+            );
+        }
+        container
+    }
 }
 
 fn line(glyph: Option<&'static str>, title: String, time: String, cx: &App) -> gpui::Div {
@@ -241,36 +310,4 @@ fn line(glyph: Option<&'static str>, title: String, time: String, cx: &App) -> g
         .children(glyph.map(|g| icon(g, 16, cx.theme().muted_foreground)))
         .child(div().flex_1().min_w_0().child(words::plain(&title, cx)))
         .child(text(12., 400, cx.theme().muted_foreground, time).flex_none())
-}
-
-pub(super) fn event_line(e: &FoundEvent, timeline: bool, cx: &App) -> gpui::Div {
-    let icon = match e.event.kind.as_str() {
-        "change.approved" => "thumbs-up",
-        "change.opened" => "git-pull-request",
-        "ticket.assigned" => "user-round-plus",
-        "pipeline.succeeded" => "check",
-        kind if kind.starts_with("message.") => "message-square",
-        _ => "file-text",
-    };
-    let mut row = v_flex().gap(px(4.)).w_full().child(line(
-        timeline.then_some(icon),
-        words::event(e),
-        words::when(e.event.occurred_at, cx),
-        cx,
-    ));
-    if !e.event.deleted
-        && let Some(body) = &e.event.text
-    {
-        row = row.child(
-            div()
-                .pl(px(if timeline { 26. } else { 0. }))
-                .child(look::rich(
-                    &words::literal(body.as_str()),
-                    13.,
-                    cx.theme().muted_foreground,
-                    cx,
-                )),
-        );
-    }
-    row
 }

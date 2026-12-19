@@ -182,6 +182,8 @@ impl Agents {
                 let mut input = InputState::new(window, cx);
                 if field.budget() {
                     input = input.placeholder("No limit");
+                } else if field == TriageFastLaneCooldown {
+                    input = input.placeholder("Off");
                 }
                 input.set_value(value, window, cx);
                 input
@@ -221,6 +223,7 @@ fn sized(field: Field, narrow: bool) -> gpui::Div {
     match field {
         Model(_) => d.flex_1(),
         AtOnce(_) => d.w(px(66.)).flex_none(),
+        TriageDebounce | TriageCooldown | TriageFastLaneCooldown => d.w(px(96.)).flex_none(),
         _ if narrow => d.flex_1(),
         _ => d.w(px(116.)).flex_none(),
     }
@@ -329,6 +332,67 @@ impl Agents {
                 )
                 .mt(px(8.)),
             )
+    }
+
+    fn triage_timing(
+        &self,
+        problem: Option<Field>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let mut rows = group(cx);
+        let items = [
+            (
+                TriageDebounce,
+                "Debounce (seconds)",
+                "Wait for related events before triaging",
+                "agent-triage-debounce",
+            ),
+            (
+                TriageCooldown,
+                "Cooldown (seconds)",
+                "Minimum time between triage runs",
+                "agent-triage-cooldown",
+            ),
+            (
+                TriageFastLaneCooldown,
+                "Fast lane cooldown (seconds)",
+                "Shorter cooldown for DMs and mentions; leave blank to turn off",
+                "agent-triage-fast-lane",
+            ),
+        ];
+        for (i, (key, title, help, selector)) in items.into_iter().enumerate() {
+            let look = FieldLook {
+                disabled: self.locked(cx),
+                problem: problem == Some(key),
+                focused: false,
+            };
+            rows = rows.child(
+                group_row(i == 0, cx)
+                    .debug_selector(move || selector.into())
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(text(13., 400, cx.theme().foreground, title))
+                            .child(caption(help, cx)),
+                    )
+                    .child(sized(key, false).child(ui::text_field(
+                        &self.inputs[&key],
+                        false,
+                        look,
+                        None,
+                        None,
+                        window,
+                        cx,
+                    ))),
+            );
+        }
+        v_flex()
+            .mt(px(24.))
+            .child(section("Triage timing", cx))
+            .child(rows)
     }
 
     fn permissions(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
@@ -566,13 +630,10 @@ impl Render for Agents {
             < super::SIDEBAR_WIDTH + super::COLUMN_WIDTH + 40.;
         let mut content = column().pt(px(12.)).pb(px(28.)).flex_none();
         if let Some(saved) = &self.saved {
-            content = content.child(self.roles(
-                saved,
-                narrow,
-                draft.as_ref().err().map(|e| e.field),
-                window,
-                cx,
-            ));
+            let problem = draft.as_ref().err().map(|e| e.field);
+            content = content
+                .child(self.roles(saved, narrow, problem, window, cx))
+                .child(self.triage_timing(problem, window, cx));
         }
         content = content.child(self.permissions(window, cx));
         root.child(

@@ -18,9 +18,11 @@ use armageddon_proto::local_api::bridges::HelloFacts;
 use armageddon_proto::local_api::proposals::{
     Proposal, ProposalBrief, ProposalState, Suggestion, What,
 };
+use armageddon_proto::local_api::triage::NeedsYouEvent;
 use armageddon_proto::local_api::{
-    AskId, Bridge, Capability, ProposalId, SessionId, Topic, agents::asks::AskRow,
+    AskId, Bridge, Capability, ProposalId, SessionId, Topic, WorkstreamId, agents::asks::AskRow,
 };
+use armageddon_proto::{BridgeId, EventId};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
@@ -39,6 +41,7 @@ use crate::inbox::card::{Act, Approval, Card, Size as CardSize, revision_of};
 use crate::inbox::look::{cut, preview_box};
 use crate::inbox::state_line;
 use crate::inbox::title::{broadcast, reply, title};
+use crate::inbox::triage_audit::{AuditEvent, EventTriageInspector};
 use crate::inbox::words;
 use crate::keys::{
     self, CancelCountdown, Dismiss, EditCard, NextCard, OpenBridges, OpenCard, PreviousCard,
@@ -105,8 +108,10 @@ pub fn shows(store: &Store) -> Shows {
         Some(inbox)
             if !inbox.rows.is_empty()
                 || !inbox.asks.is_empty()
+                || !inbox.events.is_empty()
                 || inbox.more > 0
                 || inbox.asks_more > 0
+                || inbox.events_more > 0
                 || inbox.summary.focus.as_ref().is_some_and(|f| f.held > 0) =>
         {
             Shows::List
@@ -124,6 +129,7 @@ pub fn shows(store: &Store) -> Shows {
 pub enum RowId {
     Proposal(ProposalId),
     Ask(SessionId, AskId),
+    Event(BridgeId, EventId),
 }
 
 impl RowId {
@@ -135,6 +141,13 @@ impl RowId {
             .asks
             .iter()
             .find(|a| &a.id == id && &a.session == session)
+    }
+
+    fn event<'a>(&self, inbox: &'a InboxState) -> Option<&'a NeedsYouEvent> {
+        let Self::Event(bridge, id) = self else {
+            return None;
+        };
+        inbox.find_event(bridge, id)
     }
 }
 
@@ -163,19 +176,39 @@ pub(crate) fn through(row: &ProposalBrief) -> bool {
 }
 
 pub fn entries(inbox: &InboxState) -> Vec<Entry> {
-    visible_entries(inbox, false, None)
+    let empty = HashMap::new();
+    visible_entries(inbox, false, None, &empty)
 }
 
-/// Stable newest first. Ties keep wire order, with proposals before asks.
+#[cfg(test)]
+pub fn entries_with_workstreams(
+    inbox: &InboxState,
+    workstreams: &HashMap<WorkstreamId, String>,
+) -> Vec<Entry> {
+    visible_entries(inbox, false, None, workstreams)
+}
+
+/// Stable newest first. Ties keep wire order, with proposals before asks before events.
 /// The first visible member sets each workstream's place and title.
-fn visible_entries(inbox: &InboxState, reveal: bool, keep: Option<&RowId>) -> Vec<Entry> {
+fn visible_entries(
+    inbox: &InboxState,
+    reveal: bool,
+    keep: Option<&RowId>,
+    workstreams: &HashMap<WorkstreamId, String>,
+) -> Vec<Entry> {
     let focus = inbox.summary.focus.as_ref().filter(|_| !reveal);
     let mut loose = Vec::new();
-    let mut groups: Vec<(&armageddon_proto::local_api::WorkstreamId, &str, Vec<Entry>)> =
-        Vec::new();
+    let mut groups: Vec<(&WorkstreamId, &str, Vec<Entry>)> = Vec::new();
     let mut suggestions = Vec::new();
     let mut rows = Vec::new();
+    let mut known_ws: HashMap<&WorkstreamId, &str> = workstreams
+        .iter()
+        .map(|(id, title)| (id, title.as_str()))
+        .collect();
     for row in &inbox.rows {
+        if let Some(ws) = row.workstream.as_ref() {
+            known_ws.entry(&ws.id).or_insert(ws.title.as_str());
+        }
         if focus.is_some()
             && !through(row)
             && !matches!(keep, Some(RowId::Proposal(id)) if *id == row.id)
@@ -186,25 +219,46 @@ fn visible_entries(inbox: &InboxState, reveal: bool, keep: Option<&RowId>) -> Ve
         if matches!(row.what, What::Suggestion(_)) {
             suggestions.push(entry);
         } else {
-            rows.push((row.created_at, row.workstream.as_ref(), entry));
+            rows.push((
+                row.created_at,
+                row.workstream.as_ref().map(|w| (&w.id, w.title.as_str())),
+                entry,
+            ));
         }
     }
     for ask in &inbox.asks {
+        if let Some(ws) = ask.workstream.as_ref() {
+            known_ws.entry(&ws.id).or_insert(ws.title.as_str());
+        }
         let key = RowId::Ask(ask.session.clone(), ask.id.clone());
         if focus.is_none() || keep == Some(&key) {
-            rows.push((ask.asked_at, ask.workstream.as_ref(), Entry::Row(key)));
+            rows.push((
+                ask.asked_at,
+                ask.workstream.as_ref().map(|w| (&w.id, w.title.as_str())),
+                Entry::Row(key),
+            ));
+        }
+    }
+    for event in &inbox.events {
+        let key = RowId::Event(event.bridge.clone(), event.event_id.clone());
+        if focus.is_none() || keep == Some(&key) {
+            let ws = event
+                .workstream
+                .as_ref()
+                .and_then(|id| known_ws.get(id).map(|title| (id, *title)));
+            rows.push((event.triaged_at, ws, Entry::Row(key)));
         }
     }
     // With just one exception there is nothing to group (frame focus).
     let lone = focus.is_some() && rows.len() + suggestions.len() == 1;
     rows.sort_by_key(|r| std::cmp::Reverse(r.0));
     for (_, ws, entry) in rows {
-        if let Some(ws) = ws
+        if let Some((ws_id, ws_title)) = ws
             && !lone
         {
-            match groups.iter_mut().find(|(id, _, _)| *id == &ws.id) {
+            match groups.iter_mut().find(|(id, _, _)| *id == ws_id) {
                 Some((_, _, rows)) => rows.push(entry),
-                None => groups.push((&ws.id, ws.title.as_str(), vec![entry])),
+                None => groups.push((ws_id, ws_title, vec![entry])),
             }
         } else {
             loose.push(entry);
@@ -229,7 +283,10 @@ fn visible_entries(inbox: &InboxState, reveal: bool, keep: Option<&RowId>) -> Ve
             out.push(Entry::Held(held, focus.until.as_jiff()));
         }
     } else {
-        let more = inbox.more.saturating_add(inbox.asks_more);
+        let more = inbox
+            .more
+            .saturating_add(inbox.asks_more)
+            .saturating_add(inbox.events_more);
         if more > 0 {
             out.push(Entry::More(more));
         }
@@ -308,6 +365,8 @@ pub struct InboxView {
     selected: Option<RowId>,
     ask: Option<Entity<AskBar>>,
     ask_focus: FocusHandle,
+    event_card: Option<(BridgeId, EventId, Entity<EventTriageInspector>)>,
+    workstream_titles: HashMap<WorkstreamId, String>,
     focus_list: bool,
     revealed: Option<Period>,
     retained: Option<RowId>,
@@ -346,7 +405,9 @@ pub(crate) struct OpenWorkstream(
     pub armageddon_proto::local_api::WorkstreamId,
     pub gpui::EntityId,
 );
+pub(crate) struct CreateWorkstreamRequest;
 impl gpui::EventEmitter<OpenWorkstream> for InboxView {}
+impl gpui::EventEmitter<CreateWorkstreamRequest> for InboxView {}
 impl gpui::EventEmitter<OpenSession> for InboxView {}
 
 impl InboxView {
@@ -374,6 +435,8 @@ impl InboxView {
             selected: None,
             ask: None,
             ask_focus: cx.focus_handle(),
+            event_card: None,
+            workstream_titles: HashMap::new(),
             focus_list: false,
             revealed: None,
             retained: None,
@@ -433,6 +496,7 @@ impl InboxView {
             self.retained
                 .as_ref()
                 .filter(|r| Some(*r) == self.selected.as_ref()),
+            &self.workstream_titles,
         )
     }
 
@@ -488,6 +552,10 @@ impl InboxView {
     pub fn card_holds(&self, focus: &FocusHandle, window: &Window, cx: &App) -> bool {
         if self.ask.is_some() {
             return self.ask_focus == *focus || self.ask_focus.contains(focus, window);
+        }
+        if let Some((_, _, inspector)) = &self.event_card {
+            let own = inspector.focus_handle(cx);
+            return own == *focus || own.contains(focus, window);
         }
         self.card.as_ref().is_some_and(|(_, card)| {
             let own = card.focus_handle(cx);
@@ -548,16 +616,24 @@ impl InboxView {
     }
 
     pub(crate) fn matches_card(&self, open: &OpenWorkstream, cx: &App) -> bool {
-        self.shown
-            && self.shown_card().is_some_and(|c| {
-                c.entity_id() == open.1
-                    && c.read(cx)
-                        .proposal()
-                        .brief
-                        .workstream
-                        .as_ref()
-                        .is_some_and(|w| w.id == open.0)
-            })
+        if !self.shown {
+            return false;
+        }
+        if let Some((_, _, inspector)) = &self.event_card
+            && inspector.entity_id() == open.1
+            && inspector.read(cx).linked_workstream().as_ref() == Some(&open.0)
+        {
+            return true;
+        }
+        self.shown_card().is_some_and(|c| {
+            c.entity_id() == open.1
+                && c.read(cx)
+                    .proposal()
+                    .brief
+                    .workstream
+                    .as_ref()
+                    .is_some_and(|w| w.id == open.0)
+        })
     }
 
     pub(crate) fn can_interrupt(&self, cx: &App) -> bool {
@@ -646,6 +722,7 @@ impl InboxView {
         self.failed = None;
         self.put_card(id.clone(), card, cx);
         self.ask = None;
+        self.event_card = None;
         self.selected = Some(RowId::Proposal(id));
         self.follow(cx);
         cx.notify();
@@ -737,6 +814,19 @@ impl InboxView {
         let Some(store) = Store::global(cx) else {
             return;
         };
+        self.workstream_titles = store
+            .read(cx)
+            .client()
+            .data()
+            .workstreams
+            .as_ref()
+            .map(|list| {
+                list.workstreams
+                    .iter()
+                    .map(|w| (w.id.clone(), w.title.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let Some(inbox) = store.read(cx).inbox() else {
             return;
         };
@@ -803,6 +893,10 @@ impl InboxView {
                 self.show_ask(row.clone(), inbox.epoch(), cx);
                 return;
             }
+            if let Some(event) = order[i].event(inbox) {
+                self.show_event(event.clone(), cx);
+                return;
+            }
         } else if order.is_empty() || !final_card {
             // Apply a withdrawal before leaving the edit. A pending edit that
             // merely fell outside the snapshot is still the person's to keep.
@@ -829,10 +923,57 @@ impl InboxView {
         self.selected = None;
         self.card = None;
         self.ask = None;
+        self.event_card = None;
         self._card_acts = None;
         self.fetching = None;
         self.attempt = None;
         self.failed = None;
+    }
+
+    pub(super) fn show_event(&mut self, event: NeedsYouEvent, cx: &mut Context<Self>) {
+        let bridge = event.bridge.clone();
+        let event_id = event.event_id.clone();
+        if let Some((b, id, inspector)) = &self.event_card
+            && *b == bridge
+            && *id == event_id
+        {
+            inspector.update(cx, |i, cx| i.update_fallback(event, cx));
+            return;
+        }
+        self.clear_card();
+        self.selected = Some(RowId::Event(bridge.clone(), event_id.clone()));
+        let inspector = cx.new(|cx| EventTriageInspector::for_inbox(event, cx));
+        let sub_bridge = bridge.clone();
+        let sub_event_id = event_id.clone();
+        self._card_acts = Some(cx.subscribe(
+            &inspector,
+            move |this, source, act: &AuditEvent, cx| {
+                if !this
+                    .event_card
+                    .as_ref()
+                    .is_some_and(|(_, _, e)| e == &source)
+                {
+                    return;
+                }
+                match act {
+                    AuditEvent::OpenSession(session) => {
+                        cx.emit(OpenSession::TriageRun {
+                            session: session.clone(),
+                            bridge: sub_bridge.clone(),
+                            event_id: sub_event_id.clone(),
+                        });
+                    }
+                    AuditEvent::OpenWorkstream(ws_id) => {
+                        cx.emit(OpenWorkstream(ws_id.clone(), source.entity_id()));
+                    }
+                    AuditEvent::CreateWorkstream => {
+                        cx.emit(CreateWorkstreamRequest);
+                    }
+                    AuditEvent::Close => {}
+                }
+            },
+        ));
+        self.event_card = Some((bridge, event_id, inspector));
     }
 
     /// Take the row's state immediately, including during an edit. A read
@@ -907,6 +1048,7 @@ impl InboxView {
             self.retention = None;
         }
         self.ask = None;
+        self.event_card = None;
         self.selected = Some(RowId::Proposal(id.clone()));
         if let Some(store) = Store::global(cx)
             && let Some(inbox) = store.read(cx).inbox()
@@ -1340,6 +1482,8 @@ impl InboxView {
         }
         if self.ask.is_some() {
             window.focus(&self.ask_focus, cx);
+        } else if let Some((_, _, inspector)) = &self.event_card {
+            window.focus(&inspector.focus_handle(cx), cx);
         } else if let Some(card) = self.shown_card() {
             let c = card.read(cx);
             if c.needs_review() && !c.editing() && !c.busy() {
@@ -1625,6 +1769,7 @@ impl InboxView {
         let label = match &id {
             RowId::Proposal(id) => format!("row-{id}"),
             RowId::Ask(session, ask) => format!("row-{session}-{ask}"),
+            RowId::Event(bridge, event_id) => format!("row-event-{bridge}-{event_id}"),
         };
         let hover = theme.list_hover;
         // The theme's list_active is capped at 0.2 alpha as gpui-component loads it: the
@@ -1709,6 +1854,7 @@ impl InboxView {
                 Entry::Group(title) => self.heading(title, None, cx),
                 Entry::Workstream(id, title, n) => self.heading(title, Some((id, *n)), cx),
                 Entry::Row(id @ RowId::Ask(..)) => self.ask_row(id, window, cx),
+                Entry::Row(id @ RowId::Event(..)) => self.event_row(id, window, cx),
                 Entry::Held(n, until) => self.held(*n, *until, cx),
                 Entry::Row(RowId::Proposal(id)) => match rows.iter().find(|r| &r.id == id) {
                     Some(brief) => self.row(brief, &bridges, window, cx),
@@ -1860,6 +2006,8 @@ impl InboxView {
             Some(self.skeleton_card(cx))
         } else if let Some(bar) = &self.ask {
             Some(self.ask_card(bar, cx))
+        } else if let Some((_, _, inspector)) = &self.event_card {
+            Some(inspector.clone().into_any_element())
         } else if let Some((_, words)) = self
             .failed
             .as_ref()
@@ -1889,10 +2037,13 @@ impl InboxView {
             .when_some(body, |s, body| {
                 s.child(
                     div()
-                        .id(self.ask.as_ref().map_or_else(
-                            || SharedString::from("card-scroll"),
-                            |a| SharedString::from(format!("ask-scroll-{}", a.read(cx).row().id)),
-                        ))
+                        .id(if let Some(a) = &self.ask {
+                            SharedString::from(format!("ask-scroll-{}", a.read(cx).row().id))
+                        } else if let Some((b, id, _)) = &self.event_card {
+                            SharedString::from(format!("event-scroll-{b}-{id}"))
+                        } else {
+                            SharedString::from("card-scroll")
+                        })
                         .absolute()
                         .top(px(if self.triage { 0. } else { BAR_HEIGHT }))
                         .left_0()
@@ -2487,5 +2638,117 @@ mod tests {
     #[gpui::test]
     fn rows_are_the_list(cx: &mut TestAppContext) {
         assert_eq!(shows_in("cards.json", cx), Shows::List);
+    }
+
+    fn sample_needs_you_event(
+        bridge: &str,
+        id: &str,
+        triaged_at: &str,
+        workstream: Option<WorkstreamId>,
+    ) -> NeedsYouEvent {
+        NeedsYouEvent {
+            bridge: bridge.parse().unwrap(),
+            event_id: id.parse().unwrap(),
+            event_revision: 1,
+            occurred_at: "2026-12-15T10:00:00Z".parse().unwrap(),
+            triaged_at: triaged_at.parse().unwrap(),
+            subject: id.parse().unwrap(),
+            title: format!("Event {id}"),
+            summary: format!("Summary for {id}"),
+            workstream,
+            reason: "Needs direct attention".into(),
+            playbook: None,
+            runs: Vec::new(),
+        }
+    }
+
+    #[gpui::test]
+    fn a_needs_you_event_or_events_more_is_never_quiet(cx: &mut TestAppContext) {
+        let event =
+            sample_needs_you_event("source-a", "source-a:msg:1", "2026-12-15T11:20:00Z", None);
+        let (_, cx) = opened(
+            "inbox-quiet.json",
+            |api| {
+                let inbox = api.inbox.as_mut().unwrap();
+                inbox.events = vec![event.clone()];
+                inbox.summary.needs_you = 1;
+            },
+            cx,
+        );
+        assert_eq!(
+            cx.update(|_, cx| shows(Store::global(cx).unwrap().read(cx))),
+            Shows::List
+        );
+        assert!(cx.debug_bounds("event-triage-card").is_some());
+    }
+
+    #[gpui::test]
+    fn events_more_alone_is_never_quiet(cx: &mut TestAppContext) {
+        let (_, cx) = opened(
+            "inbox-quiet.json",
+            |api| {
+                let inbox = api.inbox.as_mut().unwrap();
+                inbox.events_more = 2;
+                inbox.summary.needs_you = 2;
+            },
+            cx,
+        );
+        assert_eq!(
+            cx.update(|_, cx| shows(Store::global(cx).unwrap().read(cx))),
+            Shows::List
+        );
+    }
+
+    #[test]
+    fn visible_entries_groups_known_workstream_events_and_counts_events_more() {
+        let ws_known: WorkstreamId = "ws_01JFW0000000000000000KNOWN".parse().unwrap();
+        let ws_unknown: WorkstreamId = "ws_01JFW00000000000000UNKNOWN".parse().unwrap();
+        let ev_loose = sample_needs_you_event(
+            "source-a",
+            "source-a:msg:loose",
+            "2026-12-15T11:25:00Z",
+            Some(ws_unknown),
+        );
+        let ev_grouped_old = sample_needs_you_event(
+            "source-a",
+            "source-a:msg:old",
+            "2026-12-15T11:10:00Z",
+            Some(ws_known.clone()),
+        );
+        let ev_grouped_new = sample_needs_you_event(
+            "source-a",
+            "source-a:msg:new",
+            "2026-12-15T11:20:00Z",
+            Some(ws_known.clone()),
+        );
+
+        let mut raw = armageddon_proto::local_api::inbox::Inbox::new(
+            Vec::new(),
+            1,
+            armageddon_proto::local_api::inbox::Summary::default(),
+        );
+        raw.asks_more = 2;
+        raw.events = vec![
+            ev_grouped_old.clone(),
+            ev_loose.clone(),
+            ev_grouped_new.clone(),
+        ];
+        raw.events_more = 3;
+        let state = InboxState::snapshot(raw, None);
+
+        let mut titles = HashMap::new();
+        titles.insert(ws_known.clone(), "Release coordination".to_owned());
+
+        let got = entries_with_workstreams(&state, &titles);
+        assert_eq!(
+            got,
+            vec![
+                Entry::Row(RowId::Event(ev_loose.bridge, ev_loose.event_id)),
+                Entry::Workstream(ws_known, "Release coordination".to_owned(), 2),
+                Entry::Row(RowId::Event(ev_grouped_new.bridge, ev_grouped_new.event_id)),
+                Entry::Row(RowId::Event(ev_grouped_old.bridge, ev_grouped_old.event_id)),
+                Entry::More(6),
+            ]
+        );
     }
 }

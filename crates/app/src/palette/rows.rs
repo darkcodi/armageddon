@@ -33,6 +33,7 @@ pub(super) struct Item {
     pub matched: Vec<String>,
     pub detail: String,
     pub link: Option<String>,
+    pub event: Option<(BridgeId, armageddon_proto::EventId)>,
     pub key: String,
 }
 
@@ -48,6 +49,7 @@ impl Item {
             matched: vec![],
             detail: String::new(),
             link: None,
+            event: None,
             key: String::new(),
         }
     }
@@ -224,6 +226,7 @@ impl Palette {
             if !e.deleted {
                 row.link = e.url.as_ref().and_then(web).map(str::to_owned);
             }
+            row.event = Some((found.bridge.clone(), e.id.clone()));
             self.push_hit(
                 Events,
                 format!("{}:{}", found.bridge, e.id),

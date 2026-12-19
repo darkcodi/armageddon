@@ -2,7 +2,8 @@
 
 use armageddon_proto::local_api::agents::settings::{
     AgentSettings, MAX_DAY_BUDGET_MICROS, MAX_ROLE_AT_ONCE, MAX_RUN_BUDGET_MICROS,
-    MAX_TOTAL_AT_ONCE, MIN_BUDGET_MICROS, PutAgentSettings,
+    MAX_TOTAL_AT_ONCE, MAX_TRIAGE_COOLDOWN_SECS, MAX_TRIAGE_DEBOUNCE_SECS, MIN_BUDGET_MICROS,
+    MIN_TRIAGE_DEBOUNCE_SECS, PutAgentSettings,
 };
 use armageddon_proto::local_api::proposals::AgentRole;
 
@@ -12,6 +13,9 @@ pub(super) enum Field {
     AtOnce(Option<usize>),
     Run(usize),
     Day(Option<usize>),
+    TriageDebounce,
+    TriageCooldown,
+    TriageFastLaneCooldown,
 }
 
 use Field::*;
@@ -27,6 +31,9 @@ impl Field {
             AtOnce(_) => "At once",
             Run(_) => "Per run ($)",
             Day(_) => "Per day ($)",
+            TriageDebounce => "Debounce (s)",
+            TriageCooldown => "Cooldown (s)",
+            TriageFastLaneCooldown => "Fast lane cooldown (s)",
         }
     }
 }
@@ -83,6 +90,14 @@ pub(super) fn fields(s: &AgentSettings) -> Vec<(Field, String)> {
     let mut values = vec![
         (AtOnce(None), s.total.at_once.to_string()),
         (Day(None), dollars(s.total.per_day_micros)),
+        (TriageDebounce, s.triage_timing.debounce_seconds.to_string()),
+        (TriageCooldown, s.triage_timing.cooldown_seconds.to_string()),
+        (
+            TriageFastLaneCooldown,
+            s.triage_timing
+                .fast_lane_cooldown_seconds
+                .map_or_else(String::new, |v| v.to_string()),
+        ),
     ];
     for (i, r) in s.roles.iter().enumerate() {
         values.extend([
@@ -102,6 +117,26 @@ fn count(s: &str, min: u32, max: u32) -> Result<u32, String> {
         .ok_or_else(|| format!("Enter a whole number from {min} to {max}."))
 }
 
+fn seconds(s: &str, min: u64, max: u64) -> Result<u64, String> {
+    s.parse::<u64>()
+        .ok()
+        .filter(|v| s.bytes().all(|c| c.is_ascii_digit()) && (min..=max).contains(v))
+        .ok_or_else(|| format!("Enter a whole number from {min} to {max} seconds."))
+}
+
+fn optional_seconds(s: &str, max: u64) -> Result<Option<u64>, String> {
+    if s.is_empty() {
+        return Ok(None);
+    }
+    s.parse::<u64>()
+        .ok()
+        .filter(|v| s.bytes().all(|c| c.is_ascii_digit()) && *v <= max)
+        .map(Some)
+        .ok_or_else(|| {
+            format!("Enter a whole number from 0 to {max} seconds, or leave blank to turn off.")
+        })
+}
+
 #[derive(Debug)]
 pub(super) struct Problem {
     pub field: Field,
@@ -114,7 +149,16 @@ pub(super) fn edited(
     read: impl Fn(Field) -> String,
 ) -> Result<AgentSettings, Problem> {
     let roles = (0..s.roles.len()).flat_map(|i| [Model(i), AtOnce(Some(i)), Run(i), Day(Some(i))]);
-    for field in [AtOnce(None), Day(None)].into_iter().chain(roles) {
+    for field in [
+        AtOnce(None),
+        Day(None),
+        TriageDebounce,
+        TriageCooldown,
+        TriageFastLaneCooldown,
+    ]
+    .into_iter()
+    .chain(roles)
+    {
         let value = read(field);
         let mut apply = || -> Result<(), String> {
             match field {
@@ -128,12 +172,24 @@ pub(super) fn edited(
                 Run(i) => s.roles[i].per_run_micros = amount(&value, MAX_RUN_BUDGET_MICROS)?,
                 Day(Some(i)) => s.roles[i].per_day_micros = amount(&value, MAX_DAY_BUDGET_MICROS)?,
                 Day(None) => s.total.per_day_micros = amount(&value, MAX_DAY_BUDGET_MICROS)?,
+                TriageDebounce => {
+                    s.triage_timing.debounce_seconds =
+                        seconds(&value, MIN_TRIAGE_DEBOUNCE_SECS, MAX_TRIAGE_DEBOUNCE_SECS)?
+                }
+                TriageCooldown => {
+                    s.triage_timing.cooldown_seconds = seconds(&value, 0, MAX_TRIAGE_COOLDOWN_SECS)?
+                }
+                TriageFastLaneCooldown => {
+                    s.triage_timing.fast_lane_cooldown_seconds =
+                        optional_seconds(&value, MAX_TRIAGE_COOLDOWN_SECS)?
+                }
             }
             Ok(())
         };
         if let Err(why) = apply() {
             let label = match field {
                 AtOnce(None) | Day(None) => "All roles",
+                TriageDebounce | TriageCooldown | TriageFastLaneCooldown => "Triage timing",
                 Model(i) | AtOnce(Some(i)) | Run(i) | Day(Some(i)) => name(s.roles[i].role),
             };
             return Err(Problem {

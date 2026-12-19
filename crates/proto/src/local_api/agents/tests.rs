@@ -204,6 +204,7 @@ fn a_handover_is_bounded_and_runs_nothing_it_cannot_name() {
 fn settings() -> AgentSettings {
     AgentSettings {
         investigator_ask: Vec::new(),
+        triage_timing: TriageTiming::default(),
         revision: 4,
         roles: AgentRole::ALL
             .iter()
@@ -808,6 +809,100 @@ fn investigator_asks_are_optional_and_each_bridge_occurs_once() {
     assert_eq!(
         paths(PutAgentSettings { settings: s }.check()),
         ["settings.investigator_ask"]
+    );
+}
+
+#[test]
+fn triage_timing_defaults_round_trip_and_bounds() {
+    assert_eq!(
+        TriageTiming::default(),
+        TriageTiming {
+            debounce_seconds: DEFAULT_TRIAGE_DEBOUNCE_SECS,
+            cooldown_seconds: DEFAULT_TRIAGE_COOLDOWN_SECS,
+            fast_lane_cooldown_seconds: Some(DEFAULT_TRIAGE_FAST_LANE_COOLDOWN_SECS),
+        }
+    );
+
+    // Legacy JSON omitting fields deserializes to the defaults (including Some(30)).
+    assert_eq!(of::<TriageTiming>(json!({})), TriageTiming::default());
+
+    // Explicit `None` must serialize as `null` so it round-trips as `None` rather than `Some(30)`.
+    let disabled_fast = TriageTiming {
+        debounce_seconds: DEFAULT_TRIAGE_DEBOUNCE_SECS,
+        cooldown_seconds: DEFAULT_TRIAGE_COOLDOWN_SECS,
+        fast_lane_cooldown_seconds: None,
+    };
+    let wire = serde_json::to_value(&disabled_fast).unwrap();
+    assert_eq!(
+        wire,
+        json!({
+            "debounce_seconds": 20,
+            "cooldown_seconds": 300,
+            "fast_lane_cooldown_seconds": null
+        })
+    );
+    assert_eq!(of::<TriageTiming>(wire), disabled_fast);
+
+    // Legacy AgentSettings JSON without `triage_timing` defaults cleanly, default
+    // `triage_timing` is omitted on serialization, and non-default `triage_timing`
+    // (including fast_lane = None) round-trips intact.
+    let mut s = settings();
+    let default_wire = serde_json::to_value(&s).unwrap();
+    assert!(default_wire.get("triage_timing").is_none());
+    assert_eq!(of::<AgentSettings>(default_wire), s);
+
+    s.triage_timing = disabled_fast;
+    let custom_wire = serde_json::to_value(&s).unwrap();
+    assert_eq!(
+        custom_wire["triage_timing"]["fast_lane_cooldown_seconds"],
+        Value::Null
+    );
+    assert_eq!(of::<AgentSettings>(custom_wire), s);
+
+    // Boundary checks: valid extremes pass.
+    for timing in [
+        TriageTiming {
+            debounce_seconds: MIN_TRIAGE_DEBOUNCE_SECS,
+            cooldown_seconds: 0,
+            fast_lane_cooldown_seconds: None,
+        },
+        TriageTiming {
+            debounce_seconds: MAX_TRIAGE_DEBOUNCE_SECS,
+            cooldown_seconds: MAX_TRIAGE_COOLDOWN_SECS,
+            fast_lane_cooldown_seconds: Some(MAX_TRIAGE_COOLDOWN_SECS),
+        },
+        TriageTiming {
+            debounce_seconds: DEFAULT_TRIAGE_DEBOUNCE_SECS,
+            cooldown_seconds: 10,
+            fast_lane_cooldown_seconds: Some(0),
+        },
+    ] {
+        let mut s = settings();
+        s.triage_timing = timing;
+        assert_eq!(PutAgentSettings { settings: s }.check(), Ok(()));
+    }
+
+    // Invalid bounds report their exact paths.
+    let mut s = settings();
+    s.triage_timing = TriageTiming {
+        debounce_seconds: MIN_TRIAGE_DEBOUNCE_SECS - 1,
+        cooldown_seconds: MAX_TRIAGE_COOLDOWN_SECS + 1,
+        fast_lane_cooldown_seconds: Some(MAX_TRIAGE_COOLDOWN_SECS + 1),
+    };
+    assert_eq!(
+        paths(PutAgentSettings { settings: s }.check()),
+        [
+            "settings.triage_timing.debounce_seconds",
+            "settings.triage_timing.cooldown_seconds",
+            "settings.triage_timing.fast_lane_cooldown_seconds",
+        ]
+    );
+
+    let mut s = settings();
+    s.triage_timing.debounce_seconds = MAX_TRIAGE_DEBOUNCE_SECS + 1;
+    assert_eq!(
+        paths(PutAgentSettings { settings: s }.check()),
+        ["settings.triage_timing.debounce_seconds"]
     );
 }
 

@@ -114,6 +114,9 @@ fn result_again(method: Method, value: &Value) -> Value {
     use armageddon_proto::local_api::search::SearchQuery;
     use armageddon_proto::local_api::status::GetStatus;
     use armageddon_proto::local_api::topics::{Subscribe, Unsubscribe};
+    use armageddon_proto::local_api::triage::{
+        DismissTriageEvent, GetEventTriage, ListTriageEvents,
+    };
     use armageddon_proto::local_api::workstreams::*;
     match method {
         Method::Hello => of::<ClientHello>(value),
@@ -136,6 +139,9 @@ fn result_again(method: Method, value: &Value) -> Value {
         Method::Coverage => of::<GetCoverage>(value),
         Method::EventsSearch => of::<SearchEvents>(value),
         Method::EventsGet => of::<GetEvent>(value),
+        Method::EventsTriage => of::<GetEventTriage>(value),
+        Method::TriageList => of::<ListTriageEvents>(value),
+        Method::TriageDismissEvent => of::<DismissTriageEvent>(value),
         // The snapshot is a `Value` until it is read as its topic's type.
         Method::Subscribe => {
             let _: fn(&Value) -> Value = of::<Subscribe>;
@@ -1061,6 +1067,9 @@ fn every_method_needs_the_capability_of_plan_3_3() {
         ("coverage", Read),
         ("events.search", Read),
         ("events.get", Read),
+        ("events.triage", Read),
+        ("triage.list", Read),
+        ("triage.dismiss_event", Operate),
         ("subscribe", Read),
         ("unsubscribe", Read),
         ("workstreams.list", Read),
@@ -3039,6 +3048,17 @@ fn the_m5_fixtures_tell_the_frames_story() {
                 None => inbox.asks.push(*ask),
             },
             InboxChange::AskRemoved { ask } => inbox.asks.retain(|a| a.id != ask.id),
+            InboxChange::Event { event } => match inbox
+                .events
+                .iter_mut()
+                .find(|e| e.bridge == event.bridge && e.event_id == event.event_id)
+            {
+                Some(known) => *known = *event,
+                None => inbox.events.push(*event),
+            },
+            InboxChange::EventRemoved { event } => inbox
+                .events
+                .retain(|e| !(e.bridge == event.bridge && e.event_id == event.event_id)),
         }
     }
     assert_eq!(focus.as_ref(), Some(&started));

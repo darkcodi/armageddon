@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::BridgeId;
 use crate::error::Problem;
+use crate::serde_util::is_default;
 
 use crate::local_api::ids::ModelName;
 use crate::local_api::proposals::{AgentRole, done};
@@ -24,6 +25,56 @@ pub const MAX_RUN_BUDGET_MICROS: u64 = 100_000_000;
 /// The most a day's budget may be: $1,000.
 pub const MAX_DAY_BUDGET_MICROS: u64 = 1_000_000_000;
 
+/// Default triage debounce window, in seconds.
+pub const DEFAULT_TRIAGE_DEBOUNCE_SECS: u64 = 20;
+/// Minimum triage debounce window, in seconds.
+pub const MIN_TRIAGE_DEBOUNCE_SECS: u64 = 1;
+/// Maximum triage debounce window, in seconds.
+pub const MAX_TRIAGE_DEBOUNCE_SECS: u64 = 600;
+/// Default triage cooldown between runs, in seconds.
+pub const DEFAULT_TRIAGE_COOLDOWN_SECS: u64 = 300;
+/// Maximum triage cooldown (and fast-lane cooldown), in seconds.
+pub const MAX_TRIAGE_COOLDOWN_SECS: u64 = 3600;
+/// Default fast-lane triage cooldown, in seconds.
+pub const DEFAULT_TRIAGE_FAST_LANE_COOLDOWN_SECS: u64 = 30;
+
+const fn default_triage_debounce_secs() -> u64 {
+    DEFAULT_TRIAGE_DEBOUNCE_SECS
+}
+
+const fn default_triage_cooldown_secs() -> u64 {
+    DEFAULT_TRIAGE_COOLDOWN_SECS
+}
+
+const fn default_triage_fast_lane_cooldown_secs() -> Option<u64> {
+    Some(DEFAULT_TRIAGE_FAST_LANE_COOLDOWN_SECS)
+}
+
+/// Triage debounce and cooldown timing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriageTiming {
+    /// Debounce window before triaging buffered events, in seconds.
+    #[serde(default = "default_triage_debounce_secs")]
+    pub debounce_seconds: u64,
+    /// Cooldown between triage runs, in seconds.
+    #[serde(default = "default_triage_cooldown_secs")]
+    pub cooldown_seconds: u64,
+    /// Shorter cooldown for fast-lane events, in seconds; `None` disables the fast lane.
+    /// Serialized as `null` when `None` so it round-trips distinctly from an omitted field.
+    #[serde(default = "default_triage_fast_lane_cooldown_secs")]
+    pub fast_lane_cooldown_seconds: Option<u64>,
+}
+
+impl Default for TriageTiming {
+    fn default() -> Self {
+        Self {
+            debounce_seconds: DEFAULT_TRIAGE_DEBOUNCE_SECS,
+            cooldown_seconds: DEFAULT_TRIAGE_COOLDOWN_SECS,
+            fast_lane_cooldown_seconds: Some(DEFAULT_TRIAGE_FAST_LANE_COOLDOWN_SECS),
+        }
+    }
+}
+
 /// `agents.settings_get`'s answer, and what `agents.settings_put` takes back.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSettings {
@@ -36,6 +87,9 @@ pub struct AgentSettings {
     /// all investigator reads, including searches. Sorted by bridge id on output.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub investigator_ask: Vec<BridgeId>,
+    /// Triage debounce and cooldown timing.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub triage_timing: TriageTiming,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +184,28 @@ impl PutAgentSettings {
             s.total.per_day_micros,
             MAX_DAY_BUDGET_MICROS,
         );
+        if !(MIN_TRIAGE_DEBOUNCE_SECS..=MAX_TRIAGE_DEBOUNCE_SECS)
+            .contains(&s.triage_timing.debounce_seconds)
+        {
+            problems.push(Problem::new(
+                "settings.triage_timing.debounce_seconds",
+                format!("{MIN_TRIAGE_DEBOUNCE_SECS} to {MAX_TRIAGE_DEBOUNCE_SECS} seconds"),
+            ));
+        }
+        if s.triage_timing.cooldown_seconds > MAX_TRIAGE_COOLDOWN_SECS {
+            problems.push(Problem::new(
+                "settings.triage_timing.cooldown_seconds",
+                format!("0 to {MAX_TRIAGE_COOLDOWN_SECS} seconds"),
+            ));
+        }
+        if let Some(fast) = s.triage_timing.fast_lane_cooldown_seconds
+            && fast > MAX_TRIAGE_COOLDOWN_SECS
+        {
+            problems.push(Problem::new(
+                "settings.triage_timing.fast_lane_cooldown_seconds",
+                format!("0 to {MAX_TRIAGE_COOLDOWN_SECS} seconds"),
+            ));
+        }
         done(problems)
     }
 }

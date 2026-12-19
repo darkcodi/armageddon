@@ -54,6 +54,9 @@ use super::rules::{
 use super::search::{SearchHits, SearchQuery};
 use super::status::{GetStatus, Status};
 use super::topics::{Subscribe, Subscribed, Unsubscribe};
+use super::triage::{
+    DismissTriageEvent, EventTriageDetail, GetEventTriage, ListTriageEvents, TriageEventList,
+};
 use super::wire::{ApiError, ApiErrorCode, Request, params_as};
 use super::workstreams::{
     AddCommitment, AddNote, AddWatch, Commitment, CreateWorkstream, GetTimeline, GetWorkstream,
@@ -230,6 +233,9 @@ methods! {
     Coverage = "coverage", Read, GetCoverage => CoverageReport;
     EventsSearch = "events.search", Read, SearchEvents => SearchResult;
     EventsGet = "events.get", Read, GetEvent => FoundEvent;
+    EventsTriage = "events.triage", Read, GetEventTriage => EventTriageDetail;
+    TriageList = "triage.list", Read, ListTriageEvents => TriageEventList;
+    TriageDismissEvent = "triage.dismiss_event", Operate, DismissTriageEvent => Empty;
     Subscribe = "subscribe", Read, Subscribe => Subscribed;
     Unsubscribe = "unsubscribe", Read, Unsubscribe => Empty;
 

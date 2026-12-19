@@ -17,6 +17,7 @@ use super::activity::Lag;
 use super::agents::asks::AskRow;
 use super::attention::{FocusOn, Show};
 use super::proposals::ProposalBrief;
+use super::triage::NeedsYouEvent;
 
 /// The most rows the snapshot carries; past it, the oldest are counted in [`Inbox::more`].
 pub const MAX_INBOX_ROWS: usize = 1_000;
@@ -52,18 +53,31 @@ pub struct Inbox {
     /// The oldest asks, left out to keep within the bounds.
     #[serde(default, skip_serializing_if = "is_default")]
     pub asks_more: u32,
+    /// Events flagged as needing you without a playbook, newest first, at most
+    /// [`MAX_INBOX_EVENTS`](super::triage::MAX_INBOX_EVENTS).
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub events: Vec<NeedsYouEvent>,
+    /// The oldest needs-you events, left out to keep within the bounds.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub events_more: u32,
     #[serde(flatten)]
     pub summary: Summary,
 }
 
 impl Inbox {
-    /// Proposals' rows alone, with no asks.
+    /// Proposals' rows alone, with no asks or events.
     pub fn new(rows: Vec<ProposalBrief>, more: u32, summary: Summary) -> Self {
         Self {
             rows,
             more,
             asks: Vec::new(),
             asks_more: 0,
+            events: Vec::new(),
+            events_more: 0,
             summary,
         }
     }
@@ -141,6 +155,10 @@ pub enum InboxChange {
     Ask { ask: Box<AskRow> },
     /// An ask left the Inbox, in its final state: answered, withdrawn or expired.
     AskRemoved { ask: Box<AskRow> },
+    /// A needs-you event came or changed: add or replace it.
+    Event { event: Box<NeedsYouEvent> },
+    /// A needs-you event left the Inbox: dismissed or superseded.
+    EventRemoved { event: Box<NeedsYouEvent> },
 }
 
 /// A push on `notifications`: one notice, shown as its `show` says. The daemon decides that

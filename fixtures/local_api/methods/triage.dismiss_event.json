@@ -1,0 +1,14 @@
+{
+  "request": {
+    "id": 272,
+    "method": "triage.dismiss_event",
+    "params": {
+      "bridge": "slack",
+      "id": "slack:msg:C0123:1734259200.000100"
+    }
+  },
+  "response": {
+    "id": 272,
+    "result": {}
+  }
+}

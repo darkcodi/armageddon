@@ -22,7 +22,7 @@
 //! | [`ProposalBrief`] | [`MAX_BRIEF_BYTES`] | nothing: its texts are cut, its payload is a [`gist`] |
 //! | [`Proposal`] | [`MAX_PROPOSAL_BYTES`] | the oldest context events, revisions older than the current one, charts, objects, the diff; never a push's diff (`context.push`), which is the whole change approved |
 //! | [`Workstream`] | [`MAX_WORKSTREAM_BYTES`] | the oldest timeline items, the oldest events since you looked, the oldest notes |
-//! | [`Inbox`] | [`MAX_INBOX_BYTES`] | the oldest rows, counted in `more`; then the oldest asks, counted in `asks_more` |
+//! | [`Inbox`] | [`MAX_INBOX_BYTES`] | the oldest rows, counted in `more`; then the oldest asks, counted in `asks_more`; then the oldest needs-you events, counted in `events_more` |
 //! | An agents' list, a session: [`AgentList`](super::agents::AgentList), [`AgentSession`](super::agents::AgentSession) | [`MAX_PAGE_BYTES`] | the oldest ended sessions, then the oldest current ones (`current_more`); a session's oldest entries |
 //! | [`SearchHits`] | [`MAX_SEARCH_BYTES`] for the palette, [`MAX_PAGE_BYTES`] for a section's page | its texts are cut, each event's text to a [`snippet`] around its match; then the largest section's last hit, named in `more` |
 //! | [`Briefing`] | [`MAX_PAGE_BYTES`] | past [`MAX_BRIEFING_ROWS`] a list, then the largest list's last row, each counted in its list's `more` |
@@ -52,6 +52,7 @@ use super::proposals::{
 };
 use super::recent::{RecentCall, RecentItem, RecentPage};
 use super::search::{MAX_MATCHED, MAX_SEARCH_BYTES, MAX_SNIPPET_CHARS, SearchHits, Section};
+use super::triage::{MAX_INBOX_EVENTS, NeedsYouEvent};
 use super::wire::MAX_LINE;
 use super::workstreams::{
     Line, Linked, MAX_COMMITMENT_CHARS, MAX_COMMITMENTS, MAX_DECISIONS, MAX_FAILED_CHARS,
@@ -768,12 +769,24 @@ impl Summary {
     }
 }
 
+impl NeedsYouEvent {
+    pub fn fit(&mut self) {
+        cut_text(&mut self.title, MAX_LABEL_CHARS);
+        cut_text(&mut self.summary, MAX_GOAL_CHARS);
+        cut_text(&mut self.reason, MAX_REASON_CHARS);
+        cut_opt(&mut self.playbook, MAX_LABEL_CHARS);
+    }
+}
+
 impl Inbox {
     /// At most [`MAX_INBOX_ROWS`](super::inbox::MAX_INBOX_ROWS) rows, each fit, then within
     /// [`MAX_INBOX_BYTES`]; the rows left out are the oldest, counted in `more`.
     ///
     /// Then its asks: at most [`MAX_INBOX_ASKS`](super::inbox::MAX_INBOX_ASKS), each fit, and
     /// past the budget still, the oldest left out and counted in `asks_more`.
+    ///
+    /// Then its needs-you events: at most [`MAX_INBOX_EVENTS`], each fit, and past the budget
+    /// still, the oldest left out and counted in `events_more`.
     pub fn fit(&mut self) {
         self.fit_with_budget(MAX_INBOX_BYTES)
     }
@@ -788,8 +801,11 @@ impl Inbox {
             &mut self.asks_more,
         );
         self.asks.iter_mut().for_each(AskRow::fit);
+        keep_counted(&mut self.events, MAX_INBOX_EVENTS, &mut self.events_more);
+        self.events.iter_mut().for_each(NeedsYouEvent::fit);
         shed_counted(self, budget, |i| (&mut i.rows, &mut i.more));
         shed_counted(self, budget, |i| (&mut i.asks, &mut i.asks_more));
+        shed_counted(self, budget, |i| (&mut i.events, &mut i.events_more));
     }
 }
 
@@ -799,6 +815,7 @@ impl InboxChange {
             Self::Row { row } | Self::Removed { row } => row.fit(),
             Self::Summary { summary } => summary.fit(),
             Self::Ask { ask } | Self::AskRemoved { ask } => ask.fit(),
+            Self::Event { event } | Self::EventRemoved { event } => event.fit(),
         }
     }
 }
@@ -2007,6 +2024,73 @@ mod tests {
         assert_eq!(inbox.more, expected.more);
         assert_eq!(inbox.rows.len(), expected.rows.len());
         assert_eq!(inbox.asks, expected.asks);
+    }
+
+    fn small_needs_you_event() -> NeedsYouEvent {
+        of(json!({
+            "bridge": "slack",
+            "event_id": "slack:msg:C0123:1",
+            "event_revision": 1,
+            "occurred_at": T,
+            "triaged_at": T,
+            "subject": "slack:msg:C0123:1",
+            "title": "Direct question",
+            "summary": "Can you check PAY-42?",
+            "reason": "Needs your decision"
+        }))
+    }
+
+    #[test]
+    fn omitted_inbox_events_at_the_cap() {
+        let mut inbox = small_inbox();
+        inbox.events.push(small_needs_you_event());
+        check_cap(
+            inbox,
+            MAX_INBOX_EVENTS,
+            |i| (&mut i.events, &mut i.events_more),
+            Inbox::fit,
+        );
+    }
+
+    #[test]
+    fn omitted_inbox_events_at_the_byte_budget() {
+        for (before, after) in TWO_DROPS {
+            let mut inbox = small_inbox();
+            inbox.events.push(small_needs_you_event());
+            let mut expected = inbox.clone();
+            expected.rows.clear();
+            expected.more = 1;
+            expected.asks.clear();
+            expected.asks_more = 1;
+            expected.events_more = after;
+            inbox.events_more = before;
+            inbox.events.resize(3, small_needs_you_event());
+            inbox.fit_with_budget(json_len(&expected));
+            assert_eq!(inbox, expected);
+        }
+    }
+
+    #[test]
+    fn needs_you_event_fit_cuts_overlong_text_fields() {
+        let mut event = small_needs_you_event();
+        event.title = "t".repeat(MAX_LABEL_CHARS + 10);
+        event.summary = "s".repeat(MAX_GOAL_CHARS + 10);
+        event.reason = "r".repeat(MAX_REASON_CHARS + 10);
+        event.playbook = Some("p".repeat(MAX_LABEL_CHARS + 10));
+        let mut change = InboxChange::Event {
+            event: Box::new(event),
+        };
+        change.fit();
+        let InboxChange::Event { event } = change else {
+            panic!();
+        };
+        assert_eq!(event.title.chars().count(), MAX_LABEL_CHARS);
+        assert_eq!(event.summary.chars().count(), MAX_GOAL_CHARS);
+        assert_eq!(event.reason.chars().count(), MAX_REASON_CHARS);
+        assert_eq!(
+            event.playbook.as_deref().map(|p| p.chars().count()),
+            Some(MAX_LABEL_CHARS)
+        );
     }
 
     // M5.

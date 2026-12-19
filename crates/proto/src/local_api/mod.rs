@@ -58,6 +58,7 @@ pub mod rules;
 pub mod search;
 pub mod status;
 pub mod topics;
+pub mod triage;
 pub mod wire;
 pub mod workstreams;
 
@@ -90,6 +91,10 @@ pub use proposals::{
 pub use recent::RecentItem;
 pub use topics::{
     BridgesChange, CoverageChange, PushData, Snapshot, Subscribed, Topic, WorkstreamsChange,
+};
+pub use triage::{
+    DismissTriageEvent, EventTriage, EventTriageDetail, GetEventTriage, ListTriageEvents,
+    NeedsYouEvent, TriageEventList, TriageEventRow, TriageOutcome, WorkstreamDecision,
 };
 pub use wire::{
     ApiError, ApiErrorCode, CallFailure, ErrorDetails, Incoming, KeyringFailure, Lagged, LineError,

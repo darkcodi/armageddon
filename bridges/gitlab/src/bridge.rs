@@ -5,13 +5,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use armageddon_bridge::sdk::{
-    Acted, Answered, Bridge, Configured, Ctx, Describe, Level, Scanned, Settings,
+    Acted, Answered, Bridge, CheckOutcome, Configured, Ctx, Describe, Level, Scanned, Settings,
 };
 use armageddon_proto::actions::ActionRequest;
+use armageddon_proto::check::CheckRequest;
 use armageddon_proto::error::Problem;
 use armageddon_proto::hello::{Account, Scope};
 use armageddon_proto::requests::RequestCall;
 use armageddon_proto::{BridgeState, ErrorCode, OpaqueId, ScopeId, Timestamp, Window};
+use serde_json::json;
 use tokio::task::JoinHandle;
 
 use crate::client::{self, GitLab, User};
@@ -27,6 +29,12 @@ pub const PROJECT_PREFIX: &str = "project:";
 
 const RETRY_CONFIGURE: Duration = Duration::from_secs(60);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
+const ACTION_PRECONDITIONS: [&str; 4] = [
+    "exists",
+    "change_head_sha",
+    "gitlab.exists",
+    "gitlab.head_sha",
+];
 
 /// A configured bridge: the client, and who it acts as.
 pub struct Session {
@@ -126,20 +134,60 @@ impl Bridge for GitLabBridge {
             .icon("git-merge")
             .settings_schema(settings::schema())
             .event_kinds(EVENT_KINDS)
-            .action(
+            .action_described(
                 "change.comment",
                 "Comment on an MR",
-                ["exists", "change_head_sha"],
+                "Post a comment, thread reply, or inline diff comment on a GitLab merge request",
+                ACTION_PRECONDITIONS,
             )
-            .action(
+            .action_described(
                 "change.approve",
                 "Approve an MR",
-                ["exists", "change_head_sha"],
+                "Approve a GitLab merge request at its current head commit",
+                ACTION_PRECONDITIONS,
             )
-            .request_labelled("object", "Read an MR or a pipeline")
-            .request_labelled("change.diff", "Read an MR's diff")
-            .request_labelled("thread", "Read an MR's threads")
-            .request_labelled("search", "Find MRs")
+            .request_described(
+                "object",
+                "Read an MR or a pipeline",
+                "Fetch current details, state, approvals, and failed jobs for a GitLab MR or pipeline",
+                false,
+                None,
+            )
+            .request_described(
+                "change.diff",
+                "Read an MR's diff",
+                "Fetch the unified file diffs for the newest version of a GitLab merge request",
+                false,
+                None,
+            )
+            .request_described(
+                "thread",
+                "Read an MR's threads",
+                "Fetch all comments, review requests, approvals, and pushes on a GitLab merge request",
+                false,
+                None,
+            )
+            .request_described(
+                "search",
+                "Find MRs",
+                "Search GitLab merge requests by title or description",
+                false,
+                None,
+            )
+            .precondition_decl(
+                "gitlab.exists",
+                ["change.comment", "change.approve"],
+                Some(json!({"change": "<mr ref>", "exists": true})),
+                "The merge request still exists",
+                true,
+            )
+            .precondition_decl(
+                "gitlab.head_sha",
+                ["change.comment", "change.approve"],
+                Some(json!({"change": "<mr ref>", "sha": "<40 hex>"})),
+                "The MR head is still this commit",
+                true,
+            )
     }
 
     fn validate(&self, settings: &Settings) -> Vec<Problem> {
@@ -230,6 +278,10 @@ impl Bridge for GitLabBridge {
             return Answered::failed(ErrorCode::Unavailable, "the bridge is not configured");
         };
         requests::answer(&session, call, ctx).await
+    }
+
+    async fn check_preconditions(&self, req: &CheckRequest, ctx: &Ctx) -> CheckOutcome {
+        actions::check_preconditions(self.session().as_deref(), req, ctx).await
     }
 }
 

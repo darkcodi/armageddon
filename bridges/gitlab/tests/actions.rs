@@ -231,6 +231,69 @@ async fn exists_precondition_rejects_false_on_existing_mr_and_invalid_values() {
 }
 
 #[tokio::test]
+async fn actions_accept_gitlab_prefixed_object_and_scalar_preconditions() {
+    let started = start().await;
+    let mr_ref = "gitlab:mr:pay/api!118";
+    let payload = json!({"change": mr_ref, "text": "Looks good"});
+
+    let ok = act(
+        &started,
+        1,
+        "change.comment",
+        payload.clone(),
+        json!({
+            "gitlab.exists": {"change": mr_ref, "exists": true},
+            "gitlab.head_sha": {"change": mr_ref, "sha": HEAD_118},
+        }),
+    )
+    .await;
+    assert_eq!(ok["status"], "succeeded", "{ok}");
+    assert_eq!(posts(&started).len(), 1);
+
+    let moved = act(
+        &started,
+        2,
+        "change.comment",
+        payload,
+        json!({
+            "gitlab.head_sha": {"change": mr_ref, "sha": HEAD_120},
+        }),
+    )
+    .await;
+    assert_eq!(moved["status"], "rejected", "{moved}");
+    assert_eq!(moved["error"]["code"], "precondition_failed");
+    assert_eq!(moved["error"]["field"], "preconditions.gitlab.head_sha");
+    assert_eq!(moved["error"]["found"], HEAD_118);
+    assert_eq!(posts(&started).len(), 1);
+
+    let missing = act(
+        &started,
+        3,
+        "change.approve",
+        json!({"change": "gitlab:mr:pay/api!999"}),
+        json!({
+            "gitlab.exists": {"change": "gitlab:mr:pay/api!999", "exists": true},
+        }),
+    )
+    .await;
+    assert_eq!(missing["status"], "rejected", "{missing}");
+    assert_eq!(missing["error"]["code"], "precondition_failed");
+    assert_eq!(missing["error"]["field"], "preconditions.gitlab.exists");
+    assert_eq!(posts(&started).len(), 1);
+
+    let scalar = act(
+        &started,
+        4,
+        "change.approve",
+        json!({"change": mr_ref}),
+        json!({"gitlab.exists": true, "gitlab.head_sha": HEAD_118}),
+    )
+    .await;
+    assert_eq!(scalar["status"], "succeeded", "{scalar}");
+    assert_eq!(posts(&started).len(), 2);
+}
+
+#[tokio::test]
 async fn an_approval_names_the_head_it_was_checked_at() {
     let started = start().await;
     let approved = act(

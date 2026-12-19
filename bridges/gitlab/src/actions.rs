@@ -1,11 +1,16 @@
 //! Actions (SPEC §12, §15.2): a comment on an MR, and an approval. Each one is the person's
 //! approved write, done exactly as sent, once, after its preconditions hold.
 
-use armageddon_bridge::sdk::{Acted, Ctx};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+
+use armageddon_bridge::sdk::{Acted, CheckOutcome, Ctx};
 use armageddon_proto::actions::{ActionRequest, Receipt};
+use armageddon_proto::check::CheckRequest;
 use armageddon_proto::error::Problem;
+use armageddon_proto::ids::CommitSha;
 use armageddon_proto::payloads::{ChangeApprove, ChangeComment, Side, StandardPayload};
-use armageddon_proto::{ErrorCode, ErrorDetail, Link, OpaqueId, Ref};
+use armageddon_proto::{ErrorCode, ErrorDetail, Link, OpaqueId, PreconditionName, Ref};
 use serde_json::{Map, Value, json};
 
 use crate::bridge::Session;
@@ -15,6 +20,9 @@ use crate::requests::Target;
 
 const EXISTS: &str = "exists";
 const HEAD_SHA: &str = "change_head_sha";
+const GITLAB_EXISTS: &str = "gitlab.exists";
+const GITLAB_HEAD_SHA: &str = "gitlab.head_sha";
+const MAX_RETRY_AFTER_SECS: u64 = 3600;
 
 /// Problems with a payload that its schema can't see: each at its path below `payload`.
 pub fn check(action: &ActionRequest) -> Vec<Problem> {
@@ -148,6 +156,295 @@ fn write_failed(error: client::Error) -> Stop {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExistsSpec<'a> {
+    target: Option<(&'a str, u64)>,
+    exists: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HeadShaSpec<'a> {
+    target: Option<(&'a str, u64)>,
+    sha: CommitSha,
+}
+
+fn parse_mr_ref(text: &str) -> Result<(&str, u64), String> {
+    match Target::parse(text) {
+        Some(Target::Mr { path, iid }) => Ok((path, iid)),
+        _ => Err(format!("not a GitLab MR ref: {text}")),
+    }
+}
+
+fn parse_exists(value: &Value) -> Result<ExistsSpec<'_>, String> {
+    match value {
+        Value::Bool(exists) => Ok(ExistsSpec {
+            target: None,
+            exists: *exists,
+        }),
+        Value::Object(obj) => {
+            let target = match obj.get("change") {
+                Some(v) => {
+                    let text = v.as_str().ok_or_else(|| {
+                        "precondition change must be a GitLab MR ref string".to_owned()
+                    })?;
+                    Some(parse_mr_ref(text)?)
+                }
+                None => None,
+            };
+            let exists = match obj.get("exists") {
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| "precondition exists must be a boolean".to_owned())?,
+                None if target.is_some() => true,
+                None => {
+                    return Err(
+                        "expected a boolean or {\"change\": \"<mr ref>\", \"exists\": <bool>}"
+                            .to_owned(),
+                    );
+                }
+            };
+            Ok(ExistsSpec { target, exists })
+        }
+        _ => Err("expected a boolean or {\"change\": \"<mr ref>\", \"exists\": <bool>}".to_owned()),
+    }
+}
+
+fn parse_head_sha(value: &Value) -> Result<HeadShaSpec<'_>, String> {
+    match value {
+        Value::String(s) => {
+            let sha = CommitSha::try_from(s.as_str()).map_err(|e| e.to_string())?;
+            Ok(HeadShaSpec { target: None, sha })
+        }
+        Value::Object(obj) => {
+            let target = match obj.get("change") {
+                Some(v) => {
+                    let text = v.as_str().ok_or_else(|| {
+                        "precondition change must be a GitLab MR ref string".to_owned()
+                    })?;
+                    Some(parse_mr_ref(text)?)
+                }
+                None => None,
+            };
+            let sha_text = obj
+                .get("sha")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "precondition sha must be a commit SHA string".to_owned())?;
+            let sha = CommitSha::try_from(sha_text).map_err(|e| e.to_string())?;
+            Ok(HeadShaSpec { target, sha })
+        }
+        _ => Err(
+            "expected a commit SHA string or {\"change\": \"<mr ref>\", \"sha\": \"<sha>\"}"
+                .to_owned(),
+        ),
+    }
+}
+
+async fn fetch_mr_cached<'a, 'b>(
+    session: &Session,
+    cache: &'b mut HashMap<(&'a str, u64), Option<MergeRequest>>,
+    target: (&'a str, u64),
+) -> Result<Option<&'b MergeRequest>, client::Error> {
+    match cache.entry(target) {
+        Entry::Occupied(entry) => Ok(entry.into_mut().as_ref()),
+        Entry::Vacant(entry) => {
+            let fetched = match session
+                .gitlab
+                .merge_request(Project::Path(target.0), target.1)
+                .await
+            {
+                Ok(mr) => Some(mr),
+                Err(client::Error::Status { status: 404, .. }) => None,
+                Err(e) => return Err(e),
+            };
+            Ok(entry.insert(fetched).as_ref())
+        }
+    }
+}
+
+enum ParsedCheck<'a> {
+    Exists {
+        name: PreconditionName,
+        target: (&'a str, u64),
+        exists: bool,
+    },
+    HeadSha {
+        name: PreconditionName,
+        target: (&'a str, u64),
+        sha: CommitSha,
+    },
+}
+
+fn check_upstream_error(error: client::Error, ctx: &Ctx) -> CheckOutcome {
+    match error {
+        client::Error::Unauthorized => {
+            ctx.reconfigure();
+            CheckOutcome::error(ErrorCode::Unauthorized, error.to_string(), None)
+        }
+        client::Error::RateLimited { retry_after } => CheckOutcome::error(
+            ErrorCode::RateLimited,
+            error.to_string(),
+            retry_after.map(|d| d.as_secs().min(MAX_RETRY_AFTER_SECS)),
+        ),
+        client::Error::Network(_) | client::Error::NoAnswer(_) => {
+            CheckOutcome::error(ErrorCode::Unavailable, error.to_string(), None)
+        }
+        other => CheckOutcome::error(ErrorCode::UpstreamError, other.to_string(), None),
+    }
+}
+
+/// Evaluates named preconditions without performing any write (`POST /v1/check`, SPEC §9.7).
+pub async fn check_preconditions(
+    session: Option<&Session>,
+    req: &CheckRequest,
+    ctx: &Ctx,
+) -> CheckOutcome {
+    if req.preconditions.is_empty() {
+        return CheckOutcome::ok();
+    }
+
+    let mut exists_checks = Vec::new();
+    let mut sha_checks = Vec::new();
+    for (name, value) in req.preconditions.as_map() {
+        let Ok(precondition) = PreconditionName::try_from(name.as_str()) else {
+            return CheckOutcome::error(
+                ErrorCode::InvalidPayload,
+                format!("invalid precondition name {name}"),
+                None,
+            );
+        };
+        match name.as_str() {
+            GITLAB_EXISTS | EXISTS => match parse_exists(value) {
+                Ok(ExistsSpec {
+                    target: Some(target),
+                    exists,
+                }) => exists_checks.push(ParsedCheck::Exists {
+                    name: precondition,
+                    target,
+                    exists,
+                }),
+                Ok(ExistsSpec { target: None, .. }) => {
+                    return CheckOutcome::error(
+                        ErrorCode::InvalidPayload,
+                        format!("{name}: missing required \"change\" MR ref"),
+                        None,
+                    );
+                }
+                Err(why) => {
+                    return CheckOutcome::error(
+                        ErrorCode::InvalidPayload,
+                        format!("{name}: {why}"),
+                        None,
+                    );
+                }
+            },
+            GITLAB_HEAD_SHA | HEAD_SHA => match parse_head_sha(value) {
+                Ok(HeadShaSpec {
+                    target: Some(target),
+                    sha,
+                }) => sha_checks.push(ParsedCheck::HeadSha {
+                    name: precondition,
+                    target,
+                    sha,
+                }),
+                Ok(HeadShaSpec { target: None, .. }) => {
+                    return CheckOutcome::error(
+                        ErrorCode::InvalidPayload,
+                        format!("{name}: missing required \"change\" MR ref"),
+                        None,
+                    );
+                }
+                Err(why) => {
+                    return CheckOutcome::error(
+                        ErrorCode::InvalidPayload,
+                        format!("{name}: {why}"),
+                        None,
+                    );
+                }
+            },
+            _ => {
+                return CheckOutcome::unsupported(
+                    precondition,
+                    format!("GitLab bridge does not support precondition {name}"),
+                );
+            }
+        }
+    }
+
+    let Some(session) = session else {
+        return CheckOutcome::error(ErrorCode::Unavailable, "the bridge is not configured", None);
+    };
+
+    let mut fetched: HashMap<(&str, u64), Option<MergeRequest>> = HashMap::new();
+    for check in exists_checks.into_iter().chain(sha_checks) {
+        match check {
+            ParsedCheck::Exists {
+                name,
+                target: (path, iid),
+                exists,
+            } => {
+                let mr = match fetch_mr_cached(session, &mut fetched, (path, iid)).await {
+                    Ok(mr) => mr,
+                    Err(e) => return check_upstream_error(e, ctx),
+                };
+                if exists && mr.is_none() {
+                    return CheckOutcome::failed(
+                        name,
+                        "absent",
+                        Some(format!("MR {path}!{iid} was not found")),
+                    );
+                }
+                if !exists && mr.is_some() {
+                    return CheckOutcome::failed(
+                        name,
+                        "true",
+                        Some(format!("MR {path}!{iid} already exists")),
+                    );
+                }
+            }
+            ParsedCheck::HeadSha {
+                name,
+                target: (path, iid),
+                sha: wanted,
+            } => {
+                let mr = match fetch_mr_cached(session, &mut fetched, (path, iid)).await {
+                    Ok(mr) => mr,
+                    Err(e) => return check_upstream_error(e, ctx),
+                };
+                match mr {
+                    None => {
+                        return CheckOutcome::failed(
+                            name,
+                            "absent",
+                            Some(format!("MR {path}!{iid} was not found")),
+                        );
+                    }
+                    Some(mr) => match mr.sha.as_deref() {
+                        Some(actual) if actual.eq_ignore_ascii_case(wanted.as_str()) => {}
+                        Some(actual) => {
+                            return CheckOutcome::failed(
+                                name,
+                                actual.to_owned(),
+                                Some(format!(
+                                    "MR {path}!{iid} head is {actual}, expected {wanted}"
+                                )),
+                            );
+                        }
+                        None => {
+                            return CheckOutcome::failed(
+                                name,
+                                "none",
+                                Some(format!("MR {path}!{iid} has no head commit SHA")),
+                            );
+                        }
+                    },
+                }
+            }
+        }
+    }
+
+    CheckOutcome::ok()
+}
+
 /// The MR, once every precondition of the action holds (SPEC §12.4).
 async fn checked_mr(
     session: &Session,
@@ -155,31 +452,79 @@ async fn checked_mr(
     path: &str,
     iid: u64,
 ) -> Result<MergeRequest, Stop> {
-    let preconditions = &action.preconditions;
-    let exists = match preconditions.exists() {
-        Some(Ok(v)) => Some(v),
-        Some(Err(e)) => return Err(stop(rejected(ErrorCode::InvalidPayload, e.to_string()))),
-        None => None,
-    };
+    let mut exists_checks: Vec<(&str, ExistsSpec<'_>)> = Vec::new();
+    let mut sha_checks: Vec<(&str, HeadShaSpec<'_>)> = Vec::new();
+    for (name, value) in action.preconditions.as_map() {
+        match name.as_str() {
+            EXISTS | GITLAB_EXISTS => {
+                let spec = parse_exists(value)
+                    .map_err(|e| stop(rejected(ErrorCode::InvalidPayload, e)))?;
+                exists_checks.push((name.as_str(), spec));
+            }
+            HEAD_SHA | GITLAB_HEAD_SHA => {
+                let spec = parse_head_sha(value)
+                    .map_err(|e| stop(rejected(ErrorCode::InvalidPayload, e)))?;
+                sha_checks.push((name.as_str(), spec));
+            }
+            other => {
+                return Err(stop(rejected(
+                    ErrorCode::UnsupportedPrecondition,
+                    format!("this bridge doesn't check {other}"),
+                )));
+            }
+        }
+    }
+
     let mr = match session.gitlab.merge_request(Project::Path(path), iid).await {
         Ok(mr) => mr,
-        Err(client::Error::Status { status: 404, .. }) if exists == Some(true) => {
-            return Err(stop(Acted::precondition_failed_finding_nothing(EXISTS)));
+        Err(e @ client::Error::Status { status: 404, .. }) => {
+            if let Some((name, _)) = exists_checks
+                .iter()
+                .find(|(_, spec)| spec.target.unwrap_or((path, iid)) == (path, iid) && spec.exists)
+            {
+                return Err(stop(Acted::precondition_failed_finding_nothing(name)));
+            }
+            return Err(read_failed(e));
         }
         Err(e) => return Err(read_failed(e)),
     };
-    if exists == Some(false) {
-        return Err(stop(Acted::precondition_failed(EXISTS, json!(true))));
-    }
-    if let Some(wanted) = preconditions.change_head_sha() {
-        let wanted =
-            wanted.map_err(|e| stop(rejected(ErrorCode::InvalidPayload, e.to_string())))?;
-        match mr.sha.as_deref() {
-            Some(sha) if sha.eq_ignore_ascii_case(wanted.as_str()) => {}
-            Some(sha) => return Err(stop(Acted::precondition_failed(HEAD_SHA, sha))),
-            None => return Err(stop(Acted::precondition_failed_finding_nothing(HEAD_SHA))),
+
+    let mut fetched: HashMap<(&str, u64), Option<MergeRequest>> = HashMap::new();
+    for (name, spec) in &exists_checks {
+        let target = spec.target.unwrap_or((path, iid));
+        let found = if target == (path, iid) {
+            true
+        } else {
+            fetch_mr_cached(session, &mut fetched, target)
+                .await
+                .map_err(read_failed)?
+                .is_some()
+        };
+        if spec.exists && !found {
+            return Err(stop(Acted::precondition_failed_finding_nothing(name)));
+        }
+        if !spec.exists && found {
+            return Err(stop(Acted::precondition_failed(name, json!(true))));
         }
     }
+
+    for (name, spec) in &sha_checks {
+        let target = spec.target.unwrap_or((path, iid));
+        let actual_sha = if target == (path, iid) {
+            mr.sha.as_deref()
+        } else {
+            fetch_mr_cached(session, &mut fetched, target)
+                .await
+                .map_err(read_failed)?
+                .and_then(|other| other.sha.as_deref())
+        };
+        match actual_sha {
+            Some(sha) if sha.eq_ignore_ascii_case(spec.sha.as_str()) => {}
+            Some(sha) => return Err(stop(Acted::precondition_failed(name, sha))),
+            None => return Err(stop(Acted::precondition_failed_finding_nothing(name))),
+        }
+    }
+
     Ok(mr)
 }
 
@@ -492,10 +837,17 @@ async fn approve(
 /// A push came between the read and the approval, and GitLab approved nothing.
 async fn head_moved(session: &Session, action: &ActionRequest, path: &str, iid: u64) -> Stop {
     let now = session.gitlab.merge_request(Project::Path(path), iid).await;
-    match (action.preconditions.change_head_sha(), now) {
-        (Some(_), Ok(mr)) => match mr.sha {
-            Some(sha) => stop(Acted::precondition_failed(HEAD_SHA, sha)),
-            None => stop(Acted::precondition_failed_finding_nothing(HEAD_SHA)),
+    let sha_precondition = if action.preconditions.as_map().contains_key(GITLAB_HEAD_SHA) {
+        Some(GITLAB_HEAD_SHA)
+    } else if action.preconditions.as_map().contains_key(HEAD_SHA) {
+        Some(HEAD_SHA)
+    } else {
+        None
+    };
+    match (sha_precondition, now) {
+        (Some(name), Ok(mr)) => match mr.sha {
+            Some(sha) => stop(Acted::precondition_failed(name, sha)),
+            None => stop(Acted::precondition_failed_finding_nothing(name)),
         },
         _ => stop(Acted::Failed(
             ErrorDetail::new(
@@ -538,5 +890,52 @@ mod tests {
         let added = "@@ -0,0 +1,2 @@\n+a\n+b\n";
         assert_eq!(diff_lines(added, Side::New, 2), (None, Some(2)));
         assert_eq!(diff_lines("", Side::New, 7), (Some(7), Some(7)));
+    }
+
+    #[test]
+    fn precondition_parsers_accept_scalar_and_object_forms() {
+        let sha = "a41c9e2f0b6d4c1e9a7f3b5d2c8e6a4f1b0d9c7e";
+        assert_eq!(
+            parse_exists(&json!(true)).unwrap(),
+            ExistsSpec {
+                target: None,
+                exists: true
+            }
+        );
+        assert_eq!(
+            parse_exists(&json!({"change": "gitlab:mr:pay/api!118", "exists": false})).unwrap(),
+            ExistsSpec {
+                target: Some(("pay/api", 118)),
+                exists: false
+            }
+        );
+        assert_eq!(
+            parse_exists(&json!({"change": "gitlab:mr:pay/api!118"})).unwrap(),
+            ExistsSpec {
+                target: Some(("pay/api", 118)),
+                exists: true
+            }
+        );
+        assert!(parse_exists(&json!("yes")).is_err());
+        assert!(parse_exists(&json!({})).is_err());
+        assert!(parse_exists(&json!({"change": "jira:issue:PAY-1", "exists": true})).is_err());
+
+        assert_eq!(
+            parse_head_sha(&json!(sha)).unwrap(),
+            HeadShaSpec {
+                target: None,
+                sha: CommitSha::try_from(sha).unwrap()
+            }
+        );
+        assert_eq!(
+            parse_head_sha(&json!({"change": "gitlab:mr:pay/api!118", "sha": sha})).unwrap(),
+            HeadShaSpec {
+                target: Some(("pay/api", 118)),
+                sha: CommitSha::try_from(sha).unwrap()
+            }
+        );
+        assert!(parse_head_sha(&json!("short")).is_err());
+        assert!(parse_head_sha(&json!({"change": "gitlab:mr:pay/api!118"})).is_err());
+        assert!(parse_head_sha(&json!(true)).is_err());
     }
 }

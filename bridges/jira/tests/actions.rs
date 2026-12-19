@@ -241,7 +241,62 @@ async fn a_failed_precondition_writes_nothing() {
     assert_eq!(invalid_exists["status"], "rejected", "{invalid_exists}");
     assert_eq!(invalid_exists["error"]["code"], "invalid_payload");
     assert_eq!(invalid_exists["error"]["field"], "preconditions.exists");
+
+    let prefixed_wrong_status = act(
+        &started,
+        5,
+        "ticket.comment",
+        json!({"ticket": "jira:issue:PAY-42", "text": "Should not write."}),
+        json!({
+            "jira.exists": {"ticket": "jira:issue:PAY-42", "exists": true},
+            "jira.ticket_status": {"ticket": "jira:issue:PAY-42", "status": "Done"}
+        }),
+    )
+    .await;
+    assert_eq!(
+        prefixed_wrong_status["status"], "rejected",
+        "{prefixed_wrong_status}"
+    );
+    assert_eq!(
+        prefixed_wrong_status["error"]["code"],
+        "precondition_failed"
+    );
+    assert_eq!(
+        prefixed_wrong_status["error"]["field"],
+        "preconditions.jira.ticket_status"
+    );
+    assert_eq!(prefixed_wrong_status["error"]["found"], "In Progress");
+
+    let prefixed_missing = act(
+        &started,
+        6,
+        "ticket.assign",
+        json!({"ticket": "jira:issue:PAY-99", "assignee": "me"}),
+        json!({"jira.exists": {"ticket": "jira:issue:PAY-99", "exists": true}}),
+    )
+    .await;
+    assert_eq!(prefixed_missing["status"], "rejected", "{prefixed_missing}");
+    assert_eq!(prefixed_missing["error"]["code"], "precondition_failed");
+    assert_eq!(
+        prefixed_missing["error"]["field"],
+        "preconditions.jira.exists"
+    );
     assert!(writes(&started).is_empty());
+
+    // System-prefixed object preconditions pass when they hold.
+    let prefixed_ok = act(
+        &started,
+        7,
+        "ticket.comment",
+        json!({"ticket": "jira:issue:PAY-42", "text": "Prefixed ok."}),
+        json!({
+            "jira.exists": {"ticket": "jira:issue:PAY-42", "exists": true},
+            "jira.ticket_status": {"ticket": "jira:issue:PAY-42", "status": "In Progress"}
+        }),
+    )
+    .await;
+    assert_eq!(prefixed_ok["status"], "succeeded", "{prefixed_ok}");
+    assert_eq!(writes(&started).len(), 1);
 }
 
 #[tokio::test]

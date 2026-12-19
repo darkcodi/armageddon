@@ -2,13 +2,19 @@
 //! assignment. Each one is the person's approved write, done exactly as sent, once, after its
 //! preconditions hold.
 
-use armageddon_bridge::sdk::{Acted, Ctx};
+use std::collections::HashMap;
+
+use armageddon_bridge::sdk::{Acted, CheckOutcome, Ctx};
 use armageddon_proto::actions::{ActionRequest, Receipt};
+use armageddon_proto::check::CheckRequest;
 use armageddon_proto::error::Problem;
+use armageddon_proto::limits::MAX_LABEL_CHARS;
 use armageddon_proto::payloads::{
     Assignee, StandardPayload, TextFormat, TicketAssign, TicketComment, TicketTransition,
 };
-use armageddon_proto::{ErrorCode, ErrorDetail, Link, OpaqueId, Ref};
+use armageddon_proto::text::cleaned;
+use armageddon_proto::{ErrorCode, ErrorDetail, Link, Name, OpaqueId, PreconditionName, Ref};
+use serde_json::Value;
 
 use crate::adf;
 use crate::bridge::Session;
@@ -17,7 +23,10 @@ use crate::model::{Issue, Transition};
 use crate::requests::Target;
 
 const EXISTS: &str = "exists";
+const JIRA_EXISTS: &str = "jira.exists";
 const STATUS: &str = "ticket_status";
+const JIRA_STATUS: &str = "jira.ticket_status";
+const MAX_CHECK_RETRY_AFTER_SECS: u64 = 3600;
 /// What Jira Cloud takes in one comment.
 const MAX_COMMENT_CHARS: usize = 32_767;
 const MAX_ACCOUNT_ID: usize = 128;
@@ -75,7 +84,11 @@ fn check_text(path: &str, text: &str, problems: &mut Vec<Problem>) {
 }
 
 fn issue_key(ticket: &Ref) -> Option<&str> {
-    match Target::parse(ticket.as_str()) {
+    issue_key_str(ticket.as_str())
+}
+
+fn issue_key_str(ticket: &str) -> Option<&str> {
+    match Target::parse(ticket) {
         Some(Target::Issue { key }) => Some(key),
         _ => None,
     }
@@ -182,53 +195,333 @@ fn write_failed(error: client::Error) -> Stop {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ParsedPrecondition<'a> {
+    Exists {
+        ticket: Option<&'a str>,
+        expected: bool,
+    },
+    TicketStatus {
+        ticket: Option<&'a str>,
+        status: &'a str,
+    },
+}
+
+/// Parses one precondition value accepted by the Jira bridge (`exists` / `jira.exists` and
+/// `ticket_status` / `jira.ticket_status`, in scalar or object form). Returns `Ok(None)` for
+/// names this bridge does not evaluate.
+fn parse_precondition<'a>(
+    name: &str,
+    value: &'a Value,
+) -> Result<Option<ParsedPrecondition<'a>>, String> {
+    match name {
+        EXISTS | JIRA_EXISTS => match value {
+            Value::Bool(expected) => Ok(Some(ParsedPrecondition::Exists {
+                ticket: None,
+                expected: *expected,
+            })),
+            Value::Object(map) => {
+                let ticket = parse_object_ticket(map)?;
+                let expected = match map.get("exists") {
+                    Some(v) => v
+                        .as_bool()
+                        .ok_or_else(|| "exists must be a boolean".to_owned())?,
+                    None => true,
+                };
+                Ok(Some(ParsedPrecondition::Exists { ticket, expected }))
+            }
+            _ => Err("expected a boolean or {\"ticket\": ..., \"exists\": bool}".to_owned()),
+        },
+        STATUS | JIRA_STATUS => match value {
+            Value::String(status) => {
+                let status = parse_status_name(status)?;
+                Ok(Some(ParsedPrecondition::TicketStatus {
+                    ticket: None,
+                    status,
+                }))
+            }
+            Value::Object(map) => {
+                let ticket = parse_object_ticket(map)?;
+                let status = map
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "status must be a non-empty status name".to_owned())?;
+                let status = parse_status_name(status)?;
+                Ok(Some(ParsedPrecondition::TicketStatus { ticket, status }))
+            }
+            _ => Err("expected a status name or {\"ticket\": ..., \"status\": ...}".to_owned()),
+        },
+        _ => Ok(None),
+    }
+}
+
+fn parse_object_ticket(map: &serde_json::Map<String, Value>) -> Result<Option<&str>, String> {
+    let raw = match map.get("ticket").or_else(|| map.get("ref")) {
+        Some(raw) => raw,
+        None => return Ok(None),
+    };
+    let text = raw
+        .as_str()
+        .ok_or_else(|| "ticket must be a Jira issue ref".to_owned())?;
+    issue_key_str(text)
+        .map(Some)
+        .ok_or_else(|| "ticket must be a Jira issue ref".to_owned())
+}
+
+fn parse_status_name(status: &str) -> Result<&str, String> {
+    if status.trim().is_empty() {
+        return Err("status must be a non-empty status name".to_owned());
+    }
+    Name::try_from(status).map_err(|e| e.to_string())?;
+    Ok(status)
+}
+
+enum Fetched {
+    Found(Box<Issue>),
+    Missing,
+}
+
+async fn fetch_issue<'a, 'b>(
+    session: &Session,
+    key: &'a str,
+    cache: &'b mut HashMap<&'a str, Fetched>,
+) -> Result<&'b Fetched, client::Error> {
+    if !cache.contains_key(key) {
+        let fetched = match session.jira.issue(key, "status").await {
+            Ok(issue) => Fetched::Found(Box::new(issue)),
+            Err(client::Error::Status { status: 404, .. }) => Fetched::Missing,
+            Err(e) => return Err(e),
+        };
+        cache.insert(key, fetched);
+    }
+    cache
+        .get(key)
+        .ok_or_else(|| client::Error::Network(format!("issue {key} missing from cache")))
+}
+
+/// Read-only precondition evaluation (`POST /v1/check`, SPEC §9.7, §12.4).
+pub async fn check_preconditions(
+    session: Option<&Session>,
+    req: &CheckRequest,
+    ctx: &Ctx,
+) -> CheckOutcome {
+    if req.preconditions.is_empty() {
+        return CheckOutcome::ok();
+    }
+    let mut exists_checks: Vec<(PreconditionName, &str, bool)> = Vec::new();
+    let mut status_checks: Vec<(PreconditionName, &str, &str)> = Vec::new();
+    for (name, value) in req.preconditions.as_map() {
+        let Ok(precondition) = PreconditionName::try_from(name.as_str()) else {
+            return CheckOutcome::error(
+                ErrorCode::InvalidPayload,
+                format!("invalid precondition name {name}"),
+                None,
+            );
+        };
+        match parse_precondition(name, value) {
+            Ok(None) => {
+                return CheckOutcome::unsupported(
+                    precondition,
+                    format!("Jira bridge does not support precondition {name}"),
+                );
+            }
+            Err(why) => {
+                return CheckOutcome::error(
+                    ErrorCode::InvalidPayload,
+                    format!("preconditions.{name}: {why}"),
+                    None,
+                );
+            }
+            Ok(Some(ParsedPrecondition::Exists { ticket, expected })) => {
+                let Some(key) = ticket else {
+                    return CheckOutcome::error(
+                        ErrorCode::InvalidPayload,
+                        format!("preconditions.{name}: ticket is required"),
+                        None,
+                    );
+                };
+                exists_checks.push((precondition, key, expected));
+            }
+            Ok(Some(ParsedPrecondition::TicketStatus { ticket, status })) => {
+                let Some(key) = ticket else {
+                    return CheckOutcome::error(
+                        ErrorCode::InvalidPayload,
+                        format!("preconditions.{name}: ticket is required"),
+                        None,
+                    );
+                };
+                status_checks.push((precondition, key, status));
+            }
+        }
+    }
+    let Some(session) = session else {
+        return CheckOutcome::error(ErrorCode::Unavailable, "the bridge is not configured", None);
+    };
+    let mut cache: HashMap<&str, Fetched> = HashMap::new();
+    for (precondition, key, expected) in exists_checks {
+        let fetched = match fetch_issue(session, key, &mut cache).await {
+            Ok(fetched) => fetched,
+            Err(e) => return check_read_error(e, ctx),
+        };
+        match fetched {
+            Fetched::Found(_) if !expected => {
+                return CheckOutcome::failed(
+                    precondition,
+                    "true",
+                    Some(format!("jira:issue:{key} still exists")),
+                );
+            }
+            Fetched::Missing if expected => {
+                return CheckOutcome::failed(
+                    precondition,
+                    "absent",
+                    Some(format!("jira:issue:{key} does not exist")),
+                );
+            }
+            Fetched::Found(_) | Fetched::Missing => {}
+        }
+    }
+    for (precondition, key, wanted) in status_checks {
+        let fetched = match fetch_issue(session, key, &mut cache).await {
+            Ok(fetched) => fetched,
+            Err(e) => return check_read_error(e, ctx),
+        };
+        match fetched {
+            Fetched::Found(issue) => match issue.fields.status.as_ref().map(|s| s.name.as_str()) {
+                Some(status) if status == wanted => {}
+                Some(status) => {
+                    let found = cleaned(status, MAX_LABEL_CHARS);
+                    return CheckOutcome::failed(
+                        precondition,
+                        found.clone(),
+                        Some(format!(
+                            "jira:issue:{key} is in status {found}, expected {wanted}"
+                        )),
+                    );
+                }
+                None => {
+                    return CheckOutcome::failed(
+                        precondition,
+                        "none",
+                        Some(format!("jira:issue:{key} has no status, expected {wanted}")),
+                    );
+                }
+            },
+            Fetched::Missing => {
+                return CheckOutcome::failed(
+                    precondition,
+                    "absent",
+                    Some(format!("jira:issue:{key} does not exist")),
+                );
+            }
+        }
+    }
+    CheckOutcome::ok()
+}
+
+fn check_read_error(error: client::Error, ctx: &Ctx) -> CheckOutcome {
+    match &error {
+        client::Error::Unauthorized => {
+            ctx.reconfigure();
+            CheckOutcome::error(ErrorCode::Unauthorized, error.to_string(), None)
+        }
+        client::Error::RateLimited { retry_after } => CheckOutcome::error(
+            ErrorCode::RateLimited,
+            error.to_string(),
+            retry_after.map(|d| d.as_secs().min(MAX_CHECK_RETRY_AFTER_SECS)),
+        ),
+        client::Error::Network(_) | client::Error::NoAnswer(_) => {
+            CheckOutcome::error(ErrorCode::Unavailable, error.to_string(), None)
+        }
+        _ => CheckOutcome::error(ErrorCode::UpstreamError, error.to_string(), None),
+    }
+}
+
 /// The issue, once every precondition of the action holds (SPEC §12.4).
 async fn checked_issue(
     session: &Session,
     action: &ActionRequest,
     ticket: &Ref,
 ) -> Result<Issue, Stop> {
-    let Some(key) = issue_key(ticket) else {
+    let Some(action_key) = issue_key(ticket) else {
         return Err(stop(rejected(
             ErrorCode::InvalidPayload,
             "not a Jira issue ref",
         )));
     };
-    let preconditions = &action.preconditions;
-    let exists = match preconditions.exists() {
-        Some(Ok(v)) => Some(v),
-        Some(Err(e)) => {
-            let mut detail = e.to_detail();
-            detail.code = ErrorCode::InvalidPayload;
-            return Err(stop(Acted::Rejected(detail)));
+    let mut exists_checks: Vec<(&str, &str, bool)> = Vec::new();
+    let mut status_checks: Vec<(&str, &str, &str)> = Vec::new();
+    for (name, value) in action.preconditions.as_map() {
+        match parse_precondition(name, value) {
+            Ok(Some(ParsedPrecondition::Exists { ticket, expected })) => {
+                exists_checks.push((name.as_str(), ticket.unwrap_or(action_key), expected));
+            }
+            Ok(Some(ParsedPrecondition::TicketStatus { ticket, status })) => {
+                status_checks.push((name.as_str(), ticket.unwrap_or(action_key), status));
+            }
+            Ok(None) => {
+                return Err(stop(Acted::Rejected(
+                    ErrorDetail::new(
+                        ErrorCode::UnsupportedPrecondition,
+                        format!("this bridge doesn't check {name}"),
+                    )
+                    .with_field(format!("preconditions.{name}")),
+                )));
+            }
+            Err(why) => {
+                return Err(stop(Acted::Rejected(
+                    ErrorDetail::new(ErrorCode::InvalidPayload, why)
+                        .with_field(format!("preconditions.{name}")),
+                )));
+            }
         }
-        None => None,
-    };
-    let issue = match session.jira.issue(key, "status").await {
-        Ok(issue) => {
-            if exists == Some(false) {
+    }
+    let mut cache: HashMap<&str, Fetched> = HashMap::new();
+    for (name, key, expected) in exists_checks {
+        match fetch_issue(session, key, &mut cache)
+            .await
+            .map_err(read_failed)?
+        {
+            Fetched::Found(_) if !expected => {
                 return Err(stop(Acted::precondition_failed(
-                    EXISTS,
+                    name,
                     serde_json::json!(true),
                 )));
             }
-            issue
-        }
-        Err(client::Error::Status { status: 404, .. }) if exists == Some(true) => {
-            return Err(stop(Acted::precondition_failed_finding_nothing(EXISTS)));
-        }
-        Err(e) => return Err(read_failed(e)),
-    };
-    if let Some(wanted) = preconditions.ticket_status() {
-        let wanted =
-            wanted.map_err(|e| stop(rejected(ErrorCode::InvalidPayload, e.to_string())))?;
-        match issue.fields.status.as_ref().map(|s| s.name.as_str()) {
-            Some(status) if status == wanted.as_str() => {}
-            Some(status) => return Err(stop(Acted::precondition_failed(STATUS, status))),
-            None => return Err(stop(Acted::precondition_failed_finding_nothing(STATUS))),
+            Fetched::Missing if expected => {
+                return Err(stop(Acted::precondition_failed_finding_nothing(name)));
+            }
+            Fetched::Found(_) | Fetched::Missing => {}
         }
     }
-    Ok(issue)
+    for (name, key, wanted) in status_checks {
+        match fetch_issue(session, key, &mut cache)
+            .await
+            .map_err(read_failed)?
+        {
+            Fetched::Found(issue) => match issue.fields.status.as_ref().map(|s| s.name.as_str()) {
+                Some(status) if status == wanted => {}
+                Some(status) => return Err(stop(Acted::precondition_failed(name, status))),
+                None => return Err(stop(Acted::precondition_failed_finding_nothing(name))),
+            },
+            Fetched::Missing => {
+                return Err(read_failed(client::Error::Status {
+                    status: 404,
+                    path: format!("issue/{key}"),
+                }));
+            }
+        }
+    }
+    fetch_issue(session, action_key, &mut cache)
+        .await
+        .map_err(read_failed)?;
+    match cache.remove(action_key) {
+        Some(Fetched::Found(issue)) => Ok(*issue),
+        _ => Err(read_failed(client::Error::Status {
+            status: 404,
+            path: format!("issue/{action_key}"),
+        })),
+    }
 }
 
 fn issue_receipt(session: &Session, issue: &Issue) -> Receipt {
@@ -405,5 +698,80 @@ mod tests {
         ] {
             assert_eq!(account_id(&user(bad)), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn parse_precondition_accepts_standard_and_prefixed_shapes() {
+        use serde_json::json;
+
+        assert_eq!(
+            parse_precondition("exists", &json!(true)),
+            Ok(Some(ParsedPrecondition::Exists {
+                ticket: None,
+                expected: true,
+            }))
+        );
+        assert_eq!(
+            parse_precondition("jira.exists", &json!(false)),
+            Ok(Some(ParsedPrecondition::Exists {
+                ticket: None,
+                expected: false,
+            }))
+        );
+        assert_eq!(
+            parse_precondition(
+                "jira.exists",
+                &json!({"ticket": "jira:issue:PAY-42", "exists": true})
+            ),
+            Ok(Some(ParsedPrecondition::Exists {
+                ticket: Some("PAY-42"),
+                expected: true,
+            }))
+        );
+        assert_eq!(
+            parse_precondition("jira.exists", &json!({"ticket": "jira:issue:PAY-42"})),
+            Ok(Some(ParsedPrecondition::Exists {
+                ticket: Some("PAY-42"),
+                expected: true,
+            }))
+        );
+        assert!(parse_precondition("exists", &json!("yes")).is_err());
+        assert!(
+            parse_precondition(
+                "jira.exists",
+                &json!({"ticket": "jira:issue:PAY-42", "exists": "yes"})
+            )
+            .is_err()
+        );
+        assert!(
+            parse_precondition("jira.exists", &json!({"ticket": "gitlab:mr:pay/api!1"})).is_err()
+        );
+
+        assert_eq!(
+            parse_precondition("ticket_status", &json!("In Progress")),
+            Ok(Some(ParsedPrecondition::TicketStatus {
+                ticket: None,
+                status: "In Progress",
+            }))
+        );
+        assert_eq!(
+            parse_precondition(
+                "jira.ticket_status",
+                &json!({"ticket": "jira:issue:PAY-42", "status": "In Progress"})
+            ),
+            Ok(Some(ParsedPrecondition::TicketStatus {
+                ticket: Some("PAY-42"),
+                status: "In Progress",
+            }))
+        );
+        assert!(parse_precondition("ticket_status", &json!("   ")).is_err());
+        assert!(
+            parse_precondition(
+                "jira.ticket_status",
+                &json!({"ticket": "jira:issue:PAY-42"})
+            )
+            .is_err()
+        );
+        assert_eq!(parse_precondition("other.unknown", &json!(true)), Ok(None));
     }
 }

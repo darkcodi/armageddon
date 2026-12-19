@@ -5,14 +5,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use armageddon_bridge::sdk::{
-    Acted, Answered, Bridge, Configured, Ctx, Describe, Level, Scanned, Settings,
+    Acted, Answered, Bridge, CheckOutcome, Configured, Ctx, Describe, Level, Scanned, Settings,
 };
 use armageddon_proto::actions::ActionRequest;
+use armageddon_proto::check::CheckRequest;
 use armageddon_proto::error::Problem;
 use armageddon_proto::hello::{Account, Scope};
 use armageddon_proto::requests::RequestCall;
 use armageddon_proto::{BridgeState, ErrorCode, OpaqueId, ScopeId, Timestamp, Window};
 use reqwest::Url;
+use serde_json::json;
 use tokio::task::JoinHandle;
 
 use crate::client::{self, Jira, Route, User};
@@ -29,6 +31,13 @@ pub const PROJECT_PREFIX: &str = "project:";
 const RETRY_CONFIGURE: Duration = Duration::from_secs(60);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
 const MAX_ACCOUNT_NAME: usize = 100;
+const JIRA_ACTIONS: [&str; 3] = ["ticket.comment", "ticket.transition", "ticket.assign"];
+const JIRA_PRECONDITIONS: [&str; 4] = [
+    "exists",
+    "ticket_status",
+    "jira.exists",
+    "jira.ticket_status",
+];
 
 /// A configured bridge: the client, and who it acts as.
 pub struct Session {
@@ -151,24 +160,65 @@ impl Bridge for JiraBridge {
             .icon("ticket")
             .settings_schema(settings::schema())
             .event_kinds(EVENT_KINDS)
-            .action(
+            .action_described(
                 "ticket.comment",
                 "Comment on an issue",
-                ["exists", "ticket_status"],
+                "Post a plain-text comment on a Jira issue",
+                JIRA_PRECONDITIONS,
             )
-            .action(
+            .action_described(
                 "ticket.transition",
                 "Move an issue to another status",
-                ["exists", "ticket_status"],
+                "Transition a Jira issue to another workflow status, optionally with a comment",
+                JIRA_PRECONDITIONS,
             )
-            .action(
+            .action_described(
                 "ticket.assign",
                 "Assign an issue",
-                ["exists", "ticket_status"],
+                "Assign a Jira issue to yourself or another Jira user",
+                JIRA_PRECONDITIONS,
             )
-            .request_labelled("object", "Read an issue")
-            .request_labelled("thread", "Read an issue's history and comments")
-            .request_labelled("search", "Find issues")
+            .request_described(
+                "object",
+                "Read an issue",
+                "Read a Jira issue's current fields and description",
+                false,
+                None,
+            )
+            .request_described(
+                "thread",
+                "Read an issue's history and comments",
+                "Read a Jira issue's creation, changelog edits, and comments",
+                false,
+                None,
+            )
+            .request_described(
+                "search",
+                "Find issues",
+                "Search Jira issues by text query, optionally within a configured scope",
+                false,
+                None,
+            )
+            .precondition_decl(
+                "jira.exists",
+                JIRA_ACTIONS,
+                Some(json!({
+                    "ticket": "<issue ref>",
+                    "exists": true
+                })),
+                "The Jira issue still exists",
+                true,
+            )
+            .precondition_decl(
+                "jira.ticket_status",
+                JIRA_ACTIONS,
+                Some(json!({
+                    "ticket": "<issue ref>",
+                    "status": "<status name>"
+                })),
+                "The Jira issue is still in this status",
+                true,
+            )
     }
 
     fn validate(&self, settings: &Settings) -> Vec<Problem> {
@@ -261,6 +311,11 @@ impl Bridge for JiraBridge {
             return Answered::failed(ErrorCode::Unavailable, "the bridge is not configured");
         };
         requests::answer(&session, call, ctx).await
+    }
+
+    async fn check_preconditions(&self, req: &CheckRequest, ctx: &Ctx) -> CheckOutcome {
+        let session = self.session();
+        actions::check_preconditions(session.as_deref(), req, ctx).await
     }
 }
 

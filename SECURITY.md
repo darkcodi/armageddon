@@ -2,7 +2,7 @@
 
 ## Architecture & Security Invariants
 
-Armageddon is a local, single-user engineering assistant built in Rust (no JavaScript or TypeScript anywhere in the application, CLI, daemon, or build tooling). Its design is enforced by six core invariants verified in automated tests:
+Armageddon is a local, single-user engineering assistant built in Rust (no JavaScript or TypeScript in the application, CLI, daemon, or build tooling; the sole exception is the built-in Slack bridge's embedded 84-line Claude Code plugin hook `bridges/slack/mod/hooks/register.js`, which is restricted to six allowlisted Slack MCP tools and refuses any model turn). Its design is enforced by six core invariants verified in automated tests:
 
 1. **Explicit Approval Binding (I1):** Agents can only read and propose. Nothing leaves the machine without an approval bound to the exact revision, canonical RFC 8785 (JCS) payload hash, bridge registration, sender account, and preconditions — or an explicit autonomy policy set by the user. `git.push` proposals are strictly Ask/Never, never auto-approved or counted down, and run against an isolated Git directory with `--atomic --force-with-lease`.
 2. **At-Most-Once Execution (I2):** Every outgoing action is durably recorded under an idempotency key before dispatch. Uncertain outcomes become `unknown` and are never blindly retried.

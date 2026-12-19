@@ -1,11 +1,13 @@
-//! `armctl bridge`: the mock bridge, which plays a scenario from `fixtures/scenarios/` as a
-//! real bridge would, for the app, the daemon and QA to work against; and the checker, which
-//! plays the daemon and drives a bridge through SPEC §20.2's checks.
+//! `armctl bridge`: the built-in bridges (`run`), the mock bridge (`mock`), which plays a
+//! scenario from `fixtures/scenarios/` as a real bridge would, for the app, the daemon and QA to
+//! work against; and the checker (`check`), which plays the daemon and drives a bridge through
+//! SPEC §20.2's checks.
 
 use std::process::ExitCode;
 
-use armageddon_bridge::sdk::{Env, Log, Sdk};
+use armageddon_bridge::sdk::{Bridge, Env, Log, Sdk};
 use armageddon_mock::{Fault, Mock, Outcome, Scenario, StoryClock, another_story, queue, story_in};
+use armageddon_proto::local_api::BuiltinBridge;
 use clap::Subcommand;
 
 /// The exit code for what a restart can't mend (SPEC §7.2).
@@ -19,6 +21,13 @@ pub struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Run a built-in bridge, as the daemon runs a command-mode bridge. Reads ARMAGEDDON_URL,
+    /// ARMAGEDDON_BRIDGE_ID, ARMAGEDDON_TOKEN, ARMAGEDDON_PROTOCOL (1) and ARMAGEDDON_STATE_DIR.
+    Run {
+        /// Which built-in bridge to run (gitlab, jira, sentry, slack, splunk).
+        #[arg(value_name = "BRIDGE")]
+        bridge: BuiltinBridge,
+    },
     /// Check a bridge against SPEC §20.2. The checker plays the daemon on a port of its own and
     /// drives the bridge through the fourteen checks, one line each: pass, FAIL with what it
     /// saw, or not run with why. It exits 1 when a check fails. It sends no action but
@@ -120,6 +129,7 @@ fn outcome_for_kind(text: &str) -> Result<(String, Outcome), String> {
 
 pub fn run(args: Args) -> ExitCode {
     match args.command {
+        Command::Run { bridge } => run_builtin(bridge),
         Command::Check {
             command,
             url,
@@ -145,6 +155,30 @@ pub fn run(args: Args) -> ExitCode {
 
 /// The most a `--settings` file may hold.
 const MAX_SETTINGS_FILE: u64 = 1 << 20;
+
+fn run_builtin(kind: BuiltinBridge) -> ExitCode {
+    match kind {
+        BuiltinBridge::Gitlab => run_sdk(gitlab_bridge::GitLabBridge::new()),
+        BuiltinBridge::Jira => run_sdk(jira_bridge::JiraBridge::new()),
+        BuiltinBridge::Sentry => run_sdk(sentry_bridge::SentryBridge::new()),
+        BuiltinBridge::Slack => run_sdk(slack_bridge::SlackBridge::new()),
+        BuiltinBridge::Splunk => run_sdk(splunk_bridge::SplunkBridge::new()),
+    }
+}
+
+fn run_sdk<B: Bridge>(bridge: B) -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            Log::stderr().error(format!("the runtime can't start: {e}"));
+            return ExitCode::FAILURE;
+        }
+    };
+    runtime.block_on(armageddon_bridge::sdk::run(bridge))
+}
 
 fn check(
     command: Option<String>,

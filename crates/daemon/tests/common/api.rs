@@ -148,6 +148,7 @@ impl Harness {
                 lookup: Lookup {
                     home: Some(self.home.clone().into()),
                     path: Some(format!("{}:/usr/bin:/bin", self.bin.display()).into()),
+                    ..Lookup::default()
                 },
                 inherited_env: vec![("PATH".into(), "/usr/bin:/bin".into())],
                 dev: o.dev,

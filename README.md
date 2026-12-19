@@ -1,8 +1,8 @@
 # Armageddon
 
-A local, always-on engineering assistant written in pure Rust — UI included, with no JavaScript or TypeScript anywhere.
+A local, always-on engineering assistant written in Rust — UI, daemon, CLI, and build tooling included (with one narrow exception: the built-in Slack bridge embeds an 84-line Claude Code plugin hook in `bridges/slack/mod/hooks/register.js` to invoke Claude Code's `claude.ai Slack` connector with zero model turns).
 
-Armageddon watches Slack, Jira, GitLab, Splunk, Confluence, and anything else exposed through a [bridge](protocol/v1/SPEC.md). It turns incoming activity into **workstreams**, prepares replies, reviews, incident reports, and code fixes with governed Claude Code agents, and puts **decisions** in front of you. **Nothing leaves your machine unless you approved that exact revision, payload, and preconditions** (or set an explicit autonomy level for it).
+Armageddon ships with built-in bridges for **GitLab**, **Jira**, **Sentry**, **Slack**, and **Splunk** (`armctl bridge run <kind>`), and also supports any custom [Bridge Protocol v1](protocol/v1/SPEC.md) command or URL bridge. It turns incoming activity into **workstreams**, prepares replies, reviews, incident reports, and code fixes with governed Claude Code agents, and puts **decisions** in front of you. **Nothing leaves your machine unless you approved that exact revision, payload, and preconditions** (or set an explicit autonomy level for it).
 
 <p align="center">
   <picture>
@@ -95,7 +95,8 @@ Set **hide**, **never**, **ask**, and **guide** rules (or accept rules Armageddo
 | [`crates/agents`](crates/agents) | `AgentRuntime` / `Inference` traits, Claude Code driver, prompt framing, playbooks (Drafter, Reviewer, Investigator, Coder, Assistant), and sandboxed Git checkout/push |
 | [`crates/daemon`](crates/daemon) | `armageddond` — bridge supervisor, HTTP ingest, local Unix-socket API, executor, scheduler, MCP server, and agent host |
 | [`crates/app`](crates/app) | `armageddon` — native GPUI desktop application (Linux Wayland/X11 and macOS); never links `core` |
-| [`crates/cli`](crates/cli) | `armctl` — CLI (`status`, `bridges`, `events`, `coverage`, `scan`, `service`, `doctor`, `bridge mock`, `bridge check`) plus MCP and hook shims |
+| [`crates/cli`](crates/cli) | `armctl` — CLI (`status`, `bridges`, `events`, `coverage`, `scan`, `service`, `doctor`, `bridge run`, `bridge mock`, `bridge check`) plus MCP and hook shims |
+| [`bridges/*`](bridges) | Built-in Bridge Protocol v1 implementations (`gitlab`, `jira`, `sentry`, `slack`, `splunk`) dispatched by `armctl bridge run <kind>` |
 | [`crates/term`](crates/term) | Embedded GPUI terminal (`alacritty_terminal` PTY) for live agent takeover |
 | [`crates/desktop`](crates/desktop) | Platform integration (OS notifications, service files, desktop helpers) |
 | [`crates/mock`](crates/mock) | Deterministic mock bridge engine and fixture scenarios |
@@ -141,6 +142,9 @@ armctl doctor --probe
 ### Bridges & Local Testing
 
 ```sh
+# Run a built-in bridge (gitlab, jira, sentry, slack, splunk) — normally managed by armageddond
+armctl bridge run gitlab
+
 # Run the built-in mock bridge against the fixture scenarios
 armctl bridge mock --help
 

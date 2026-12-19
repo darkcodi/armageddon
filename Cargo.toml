@@ -6,7 +6,7 @@
 
 [workspace]
 resolver = "3"
-members = ["crates/*", "xtask"]
+members = ["crates/*", "bridges/*", "xtask"]
 # Spikes (M0) are throwaway Cargo workspaces of their own. third_party holds
 # copies of upstream crates, kept as upstream wrote them (no fmt, no clippy).
 exclude = ["spikes", "third_party"]
@@ -25,6 +25,11 @@ armageddon-core = { path = "crates/core" }
 armageddon-desktop = { path = "crates/desktop" }
 armageddon-mock = { path = "crates/mock" }
 armageddon-proto = { path = "crates/proto" }
+gitlab-bridge = { path = "bridges/gitlab" }
+jira-bridge = { path = "bridges/jira" }
+sentry-bridge = { path = "bridges/sentry" }
+slack-bridge = { path = "bridges/slack" }
+splunk-bridge = { path = "bridges/splunk" }
 
 # Theirs.
 anyhow = "=1.0.105"

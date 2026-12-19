@@ -1,0 +1,234 @@
+//! The fired alerts of a Splunk user's saved searches, as `alert.fired` events.
+//!
+//! Splunk lists every fired alert the token's user can see, newest first, and keeps each one
+//! for a day by default. A scan reads pages until it is past the window, and keeps the alerts
+//! the owner owns.
+
+use armageddon_proto::{Event, Timestamp, Window};
+use reqwest::Url;
+use serde_json::{Map, Value, json};
+
+use crate::bridge::Session;
+use crate::client::Fired;
+use crate::events::{self, from_millis, millis};
+use crate::scan::ScanResult;
+
+const PAGE: usize = 100;
+const MAX_PAGES: usize = 5;
+/// How long Splunk keeps a fired alert unless the alert says otherwise (`alert.expires`).
+const KEPT_MILLIS: i64 = 24 * 60 * 60 * 1000;
+
+pub async fn scan(session: &Session, scope: &str, owner: &str, window: Window) -> ScanResult {
+    let mut result = ScanResult::default();
+    let (from, to) = (millis(window.from()), millis(window.to()));
+    let web = events::web_base(&session.config.base_url);
+    let (mut past, mut ended) = (false, false);
+    for page in 0..MAX_PAGES {
+        let fired = match session.splunk.fired_alerts(page * PAGE, PAGE).await {
+            Ok(fired) => fired,
+            Err(e) => {
+                result.stopped = Some(e);
+                return result;
+            }
+        };
+        for alert in &fired.entry {
+            let Some(at) = trigger_time(alert) else {
+                let missed = format!("fired alert {} has no trigger time", alert.name);
+                result.missed.push(missed);
+                continue;
+            };
+            if millis(at) < from {
+                past = true;
+                break;
+            }
+            if millis(at) >= to || !alert.acl.owner.eq_ignore_ascii_case(owner) {
+                continue;
+            }
+            match fired_event(alert, at, scope, &web) {
+                Ok(event) => result.found.events.push(event),
+                Err(why) => result.found.problems.push(why),
+            }
+        }
+        if past {
+            break;
+        }
+        if fired.entry.len() < PAGE {
+            ended = true;
+            break;
+        }
+    }
+    if !past && !ended {
+        let missed = format!(
+            "more than {} fired alerts since the window",
+            PAGE * MAX_PAGES
+        );
+        result.missed.push(missed);
+    }
+    if ended && from < to - KEPT_MILLIS {
+        let missed = "the window starts before the oldest fired alert Splunk keeps";
+        result.missed.push(missed.to_owned());
+    }
+    result
+}
+
+/// When the alert fired: Splunk's `trigger_time`, or the seconds that end its name.
+pub fn trigger_time(alert: &Fired) -> Option<Timestamp> {
+    let seconds = match &alert.content.trigger_time {
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(text)) => text.trim().parse::<f64>().ok(),
+        _ => None,
+    };
+    let seconds = seconds.or_else(|| {
+        let (_, tail) = alert.name.rsplit_once('_')?;
+        let digits = !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit());
+        digits.then(|| tail.parse::<f64>().ok()).flatten()
+    })?;
+    // Seconds since 1970 fit in an f64 to the millisecond.
+    let ms = (seconds * 1000.0).round();
+    (ms.is_finite() && ms >= 0.0)
+        .then(|| from_millis(ms as i64))
+        .flatten()
+}
+
+/// Splunk's severity, 1 (debug) to 6 (fatal), in the protocol's words.
+fn severity(value: Option<&Value>) -> Option<&'static str> {
+    let level = match value? {
+        Value::Number(n) => n.as_u64()?,
+        Value::String(text) => text.trim().parse().ok()?,
+        _ => return None,
+    };
+    Some(match level {
+        1 | 2 => "info",
+        3 => "low",
+        4 => "medium",
+        5 => "high",
+        6 => "critical",
+        _ => return None,
+    })
+}
+
+/// A name as a ref's key takes it: no whitespace and no control characters (SPEC §6.1).
+pub fn key(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if c.is_whitespace() || c.is_control() || c == '%' {
+            let mut bytes = [0; 4];
+            for b in c.encode_utf8(&mut bytes).bytes() {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn job_url(web: &Url, app: &str, sid: &str) -> Option<String> {
+    let mut url = web.clone();
+    url.path_segments_mut()
+        .ok()?
+        .pop_if_empty()
+        .extend(["app", app, "search"]);
+    url.query_pairs_mut().append_pair("sid", sid);
+    Some(url.to_string())
+}
+
+pub fn fired_event(alert: &Fired, at: Timestamp, scope: &str, web: &Url) -> Result<Event, String> {
+    let content = &alert.content;
+    let name = content.savedsearch_name.trim();
+    let app = alert.acl.app.trim();
+    let sid = content.sid.trim();
+    if name.is_empty() || app.is_empty() || sid.is_empty() {
+        return Err(format!(
+            "fired alert {}: no saved search, app or job",
+            alert.name
+        ));
+    }
+    let alert_ref = format!("splunk:search:{}/{}", key(app), key(name));
+    let mut fields = Map::new();
+    if let Some(severity) = severity(content.severity.as_ref()) {
+        fields.insert("severity".into(), json!(severity));
+    }
+    fields.insert("alert_name".into(), json!(name));
+    fields.insert("app".into(), json!(app));
+    fields.insert("owner".into(), json!(alert.acl.owner));
+    fields.insert("sid".into(), json!(sid));
+    let value = json!({
+        "id": format!("splunk:fired:{}/{}:{}", key(app), key(name), key(sid)),
+        "kind": "alert.fired",
+        "occurred_at": at,
+        "scope": scope,
+        "subject": alert_ref,
+        "subject_title": name,
+        "text": format!("Alert {name} fired"),
+        "text_format": "plain",
+        "location": { "label": app },
+        "url": job_url(web, app, sid),
+        "fields": fields,
+    });
+    let bad = |why: String| format!("fired alert {name}: {why}");
+    let event: Event = serde_json::from_value(value).map_err(|e| bad(e.to_string()))?;
+    if let Some(problem) = event.check().first() {
+        return Err(bad(format!("{}: {}", problem.path, problem.message)));
+    }
+    Ok(event)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::{Acl, FiredContent};
+
+    fn alert(name: &str, trigger: Option<Value>) -> Fired {
+        Fired {
+            name: name.into(),
+            acl: Acl {
+                app: "search".into(),
+                owner: "tf-api-custody-alerting".into(),
+            },
+            content: FiredContent {
+                savedsearch_name: "custody gw silence".into(),
+                sid: "scheduler_x_at_1797328500_7".into(),
+                severity: Some(json!("5")),
+                trigger_time: trigger,
+            },
+        }
+    }
+
+    #[test]
+    fn the_trigger_time_comes_from_splunk_or_the_name() {
+        let at = |s: &str| Some(Timestamp::parse(s).unwrap());
+        let given = alert("x", Some(json!(1797328530)));
+        assert_eq!(trigger_time(&given), at("2026-12-15T09:55:30Z"));
+        let text = alert("x", Some(json!("1797328530.250")));
+        assert_eq!(trigger_time(&text), at("2026-12-15T09:55:30.25Z"));
+        let named = alert("scheduler_x_at_1797328500_7_1797328530", None);
+        assert_eq!(trigger_time(&named), at("2026-12-15T09:55:30Z"));
+        assert_eq!(trigger_time(&alert("scheduler_x", None)), None);
+    }
+
+    #[test]
+    fn a_ref_key_keeps_no_whitespace() {
+        assert_eq!(key("custody - deposit"), "custody%20-%20deposit");
+        assert_eq!(key("50% done\tnow"), "50%25%20done%09now");
+        assert_eq!(key("spot-trading-uat"), "spot-trading-uat");
+    }
+
+    #[test]
+    fn severity_one_to_six_is_info_to_critical() {
+        let words: Vec<Option<&str>> = (0..=7).map(|n| severity(Some(&json!(n)))).collect();
+        assert_eq!(
+            words,
+            [
+                None,
+                Some("info"),
+                Some("info"),
+                Some("low"),
+                Some("medium"),
+                Some("high"),
+                Some("critical"),
+                None
+            ]
+        );
+    }
+}

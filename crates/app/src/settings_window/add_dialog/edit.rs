@@ -145,6 +145,7 @@ impl SettingsWindow {
 impl Kind {
     fn from_mode(mode: &Mode) -> Self {
         match mode {
+            Mode::Builtin { .. } => Kind::Builtin,
             Mode::Command(_) => Kind::Command,
             Mode::Url { .. } => Kind::Url,
         }
@@ -175,6 +176,7 @@ fn fields(b: &Bridge) -> Option<Fields> {
         ..Default::default()
     };
     match &b.mode {
+        Mode::Builtin { builtin } => fields.builtin = Some(*builtin),
         Mode::Url { base_url } => fields.address = base_url.to_string(),
         Mode::Command(c) => {
             fields.program = display(&c.program);
@@ -207,6 +209,7 @@ impl Editor {
             return Err(Field::Name);
         }
         let mode = match &self.original.mode {
+            Mode::Builtin { builtin } => NewMode::Builtin { builtin: *builtin },
             Mode::Url { .. } => NewMode::Url {
                 base_url: LoopbackUrl::try_from(fields.address.as_str())
                     .map_err(|_| Field::Address)?,
@@ -624,10 +627,15 @@ impl AddDialog {
         let [cancel, save] = self.buttons.clone();
         let (id, warning, changed) = if let Some(e) = &self.edit {
             let mode = match e.original.mode {
+                Mode::Builtin { .. } => "Built-in",
                 Mode::Command(_) => "Command",
                 Mode::Url { .. } => "URL",
             };
             let warning = match e.original.mode {
+                Mode::Builtin { .. } if e.original.enabled => {
+                    "Renaming a running built-in bridge restarts it."
+                }
+                Mode::Builtin { .. } => "Its settings and credentials stay the same.",
                 Mode::Url { .. } => {
                     "The address must be on this computer. The access token stays the same."
                 }

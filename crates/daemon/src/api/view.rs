@@ -39,6 +39,7 @@ pub fn mode(mode: &StoredMode) -> Mode {
         StoredMode::Url(base_url) => Mode::Url {
             base_url: base_url.clone(),
         },
+        StoredMode::Builtin(builtin) => Mode::Builtin { builtin: *builtin },
         StoredMode::Command(spec) => Mode::Command(Command {
             program: spec.program.clone(),
             args: spec.args.clone(),

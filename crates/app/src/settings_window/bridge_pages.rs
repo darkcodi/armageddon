@@ -636,9 +636,7 @@ impl SettingsWindow {
         let mut buttons = Vec::new();
         // A URL bridge's Regenerate… is under its token row; a command bridge's token is out
         // of sight, and Regenerate… shows if it is gone or unreadable.
-        if words::action(bridge) == Some(Action::Regenerate)
-            && matches!(bridge.mode, Mode::Command(_))
-        {
+        if words::action(bridge) == Some(Action::Regenerate) && bridge.mode.is_managed() {
             buttons.push((
                 "token-regenerate",
                 self.button(bridge, "token-regenerate", "Regenerate…", cx)
@@ -682,8 +680,8 @@ impl SettingsWindow {
                     })),
             ));
         }
-        // Show log, at the left: a command bridge's process writes the log.
-        let log = matches!(bridge.mode, Mode::Command(_)).then(|| {
+        // Show log, at the left: a managed bridge's process writes the log.
+        let log = bridge.mode.is_managed().then(|| {
             let id = bridge.id.clone();
             div().debug_selector(|| "show-log".into()).child(
                 ui::button(
@@ -850,7 +848,7 @@ impl SettingsWindow {
         let command = self
             .bridges
             .iter()
-            .any(|b| b.id == id && matches!(b.mode, Mode::Command(_)));
+            .any(|b| b.id == id && b.mode.is_managed());
         let params = RegenerateToken { id: id.clone() };
         self.call(
             id,
@@ -1807,6 +1805,10 @@ fn connection(bridge: &Bridge, at: At, token: Option<AnyElement>, cx: &App) -> i
     let (fg, muted) = (theme.foreground, theme.muted_foreground);
     let mut rows: Vec<(&'static str, String, bool)> = Vec::new();
     match &bridge.mode {
+        Mode::Builtin { builtin } => {
+            rows.push(("Mode", "Built-in".into(), false));
+            rows.push(("Bridge", builtin.label().into(), false));
+        }
         Mode::Command(command) => {
             rows.push(("Mode", "Command".into(), false));
             rows.push((
@@ -1824,7 +1826,7 @@ fn connection(bridge: &Bridge, at: At, token: Option<AnyElement>, cx: &App) -> i
         rows.push(("Version", hello.version.clone(), false));
     }
     match &bridge.mode {
-        Mode::Command(_) => {
+        Mode::Command(_) | Mode::Builtin { .. } => {
             if let Some(started) = bridge.process_started_at
                 && running(&bridge.status)
             {

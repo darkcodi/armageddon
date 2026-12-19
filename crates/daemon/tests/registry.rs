@@ -1267,6 +1267,7 @@ async fn the_program_is_kept_as_entered_and_its_resolved_path_is_what_runs() {
     let lookup = Lookup {
         home: Some(home.path().into()),
         path: Some(on_path.path().into()),
+        ..Lookup::default()
     };
     let entered = |id_: &str, program: &str| NewBridge {
         mode: NewMode::Command {
@@ -1294,7 +1295,7 @@ async fn the_program_is_kept_as_entered_and_its_resolved_path_is_what_runs() {
             .into_iter()
             .map(|b| match b.registration.mode {
                 Mode::Command(spec) => (spec.program, spec.path),
-                Mode::Url(_) => panic!("a command bridge"),
+                Mode::Url(_) | Mode::Builtin(_) => panic!("a command bridge"),
             })
             .collect::<Vec<_>>()
     };
@@ -1681,5 +1682,114 @@ async fn a_second_register_of_an_id_held_at_the_keyring_is_refused_at_once() {
     assert_eq!(first.registration.id, id("gitlab"));
     assert_eq!(named.registration.id, id("gitlab-2"));
     assert_eq!(d.registry.list().len(), 2);
+    d.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn builtin_bridge_launches_sibling_armctl_and_scopes_claude_config_dir() {
+    use armageddon_proto::local_api::BuiltinBridge;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let data = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let fake_armctl = bin.path().join("armctl");
+    let log_dir = out.path().display();
+    let script = format!(
+        "#!/bin/sh\n\
+         printf '%s\\n' \"$*\" > \"{log_dir}/$ARMAGEDDON_BRIDGE_ID.args\"\n\
+         printf '%s' \"${{CLAUDE_CONFIG_DIR:-}}\" > \"{log_dir}/$ARMAGEDDON_BRIDGE_ID.claude\"\n\
+         sleep 30\n"
+    );
+    std::fs::write(&fake_armctl, script).unwrap();
+    std::fs::set_permissions(&fake_armctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let lookup = Lookup {
+        armctl: Some(fake_armctl),
+        claude_config_dir: Some("/custom/claude".into()),
+        ..Lookup::default()
+    };
+    let secrets = Arc::new(MemorySecrets::new());
+    let d = open_full(data.path(), secrets, SECOND, SECOND, lookup).await;
+
+    let gitlab = d
+        .registry
+        .register(NewBridge {
+            id: Some("gitlab".into()),
+            name: "GitLab".into(),
+            mode: NewMode::Builtin {
+                builtin: BuiltinBridge::Gitlab,
+            },
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    let slack = d
+        .registry
+        .register(NewBridge {
+            id: Some("slack".into()),
+            name: "Slack".into(),
+            mode: NewMode::Builtin {
+                builtin: BuiltinBridge::Slack,
+            },
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        gitlab.registration.mode,
+        Mode::Builtin(BuiltinBridge::Gitlab)
+    );
+    assert_eq!(slack.registration.mode, Mode::Builtin(BuiltinBridge::Slack));
+
+    // Built-in tokens are managed by the daemon and never revealed.
+    assert!(matches!(
+        d.registry.token(&id("gitlab")).await,
+        Err(RegistryError::NotRevealed(_))
+    ));
+
+    let wait_for = |name: &str| {
+        let p = out.path().join(name);
+        async move {
+            let deadline = Instant::now() + 10 * SECOND;
+            while !p.exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {}",
+                    p.display()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            std::fs::read_to_string(&p).unwrap()
+        }
+    };
+    assert_eq!(wait_for("gitlab.args").await.trim(), "bridge run gitlab");
+    assert_eq!(wait_for("slack.args").await.trim(), "bridge run slack");
+    assert_eq!(wait_for("gitlab.claude").await, "");
+    assert_eq!(wait_for("slack.claude").await, "/custom/claude");
+
+    // Restart succeeds for a built-in bridge.
+    d.registry.restart(&id("gitlab")).await.unwrap();
+
+    // Update allows renaming a built-in bridge.
+    let renamed = d
+        .registry
+        .update(Changed {
+            id: id("gitlab"),
+            name: "Work GitLab".into(),
+            mode: NewMode::Builtin {
+                builtin: BuiltinBridge::Gitlab,
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(renamed.registration.name, "Work GitLab");
+    assert_eq!(
+        renamed.registration.mode,
+        Mode::Builtin(BuiltinBridge::Gitlab)
+    );
+
+    d.registry.remove(&id("gitlab")).await.unwrap();
+    d.registry.remove(&id("slack")).await.unwrap();
     d.close().await;
 }

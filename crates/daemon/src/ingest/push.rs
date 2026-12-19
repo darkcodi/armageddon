@@ -237,7 +237,7 @@ async fn hello_inner(ingest: &Ingest, request: Request) -> Result<(HelloResponse
     // The schemas are compiled on a blocking thread: CPU work, and a dependency that could
     // panic on odd input must not take a worker down.
     // In the bridge's turn (`Links::check_turn`), which the blocking task holds until it ends.
-    let command = matches!(mode, armageddon_core::store::Mode::Command(_));
+    let command = mode.is_managed();
     let checked = Arc::new(parsed);
     let checking = checked.clone();
     let links = ingest.links.clone();

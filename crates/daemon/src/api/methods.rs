@@ -73,7 +73,7 @@
 
 use std::time::Duration;
 
-use armageddon_core::store::{CallError, Mode as StoredMode, SearchQuery, Store, StoredEvent};
+use armageddon_core::store::{CallError, SearchQuery, Store, StoredEvent};
 use armageddon_proto::local_api::bridges::{
     BridgeList, BridgeToken, LogPage, RegisterBridge, ScanStarted, TokenReveal, UpdateBridge,
 };
@@ -649,9 +649,10 @@ async fn register(ctx: &Ctx, p: RegisterBridge) -> Result<BridgeId, ApiError> {
 /// Waits, up to [`SPAWN_WAIT`], for a command bridge that should run to have its process (or
 /// to have ended it already).
 async fn spawned(ctx: &Ctx, id: &BridgeId) {
-    let runs = ctx.registry.get(id).is_some_and(|b| {
-        b.registration.enabled && matches!(b.registration.mode, StoredMode::Command(_))
-    });
+    let runs = ctx
+        .registry
+        .get(id)
+        .is_some_and(|b| b.registration.enabled && b.registration.mode.is_managed());
     let Some(mut state) = ctx.supervisor.watch(id).filter(|_| runs) else {
         return;
     };
@@ -675,6 +676,7 @@ fn new_mode(mode: NewMode) -> RegistryMode {
         NewMode::Url { base_url } => RegistryMode::Url {
             url: base_url.as_str().to_owned(),
         },
+        NewMode::Builtin { builtin } => RegistryMode::Builtin { builtin },
         NewMode::Command(c) => RegistryMode::Command {
             program: c.program,
             args: c.args,

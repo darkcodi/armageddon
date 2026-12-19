@@ -69,8 +69,9 @@ pub use attention::{Attention, BreakThrough, ClockTime, FocusOn, Show};
 pub use autonomy::{Autonomy, Level};
 pub use bounds::gist;
 pub use bridges::{
-    ActionKindFacts, Bridge, BridgeLine, BridgeStatus, BridgeToken, DaemonEvent, DaemonLine, Event,
-    HelloFacts, HelloRefused, LogLevel, LogLine, Mode, NewMode, RequestKindFacts,
+    ActionKindFacts, Bridge, BridgeLine, BridgeStatus, BridgeToken, BuiltinBridge, DaemonEvent,
+    DaemonLine, Event, HelloFacts, HelloRefused, LogLevel, LogLine, Mode, NewMode,
+    RequestKindFacts,
 };
 pub use briefings::{Briefing, BriefingKind, BriefingsDue};
 pub use coverage::{ScopeCoverage, ScopeHealth, ScopeSummary, Segment};

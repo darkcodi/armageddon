@@ -19,7 +19,10 @@ Contents: [Constraints](#1-constraints-and-invariants) · [Fixes before code](#2
 ## 1. Constraints and invariants
 
 - **Rust only**, UI included. No JavaScript or TypeScript anywhere, build and CI included: CI runs
-  `cargo xtask`. gpui-kit's JavaScript extension runtime (`gpui-shell`) is never enabled.
+  `cargo xtask`. gpui-kit's JavaScript extension runtime (`gpui-shell`) is never enabled. One
+  scoped exception (decided 19 Dec): the built-in Slack bridge embeds an 84-line Claude Code
+  plugin hook (`bridges/slack/mod/hooks/register.js`) to invoke Claude Code's `claude.ai Slack`
+  MCP connector with zero model turns.
 - **Linux** (Fedora, Wayland and X11) **and macOS**, both checked in every milestone.
 - **Local, one user.** No remote hosts.
 - **Claude Code only** for agents now. Agents and inference sit behind traits so Pi and Ollama can
@@ -1208,7 +1211,7 @@ comment you approve.
 | # | Question | Recommendation |
 | --- | --- | --- |
 | D1 | Port Jarvis's code or rewrite it? (vision's open question) | Rewrite, reading Jarvis for four pieces: payload canonicalisation, the executor's states, the doctor checks and the redaction patterns. Jarvis runs its engine on threads inside an egui app (or in `jarvisctl daemon` behind a database lease) and was built Windows-first, so its boundaries differ from ours |
-| D2 | Where do bridges live? | Outside this repo, one project each. This repo ships the spec, the schemas, the SDK, the mock and the checker |
+| D2 | Where do bridges live? | Five built-in bridges (`gitlab`, `jira`, `sentry`, `slack`, `splunk`) live in `bridges/` and run via `armctl bridge run <kind>` under `Mode::Builtin` (decided 19 Dec). Third-party bridges remain separate projects against SPEC v1, using the SDK, mock and checker shipped here |
 | D3 | Bridges beyond loopback? | Not in v1. Fix the two frames (F2) |
 | D4 | How is the macOS app distributed? | A locally built, unsigned `Armageddon.app` for now. Sign and notarise only if it is ever shared |
 | D5 | Can `armctl` approve? | Not in v1: decisions happen in the app |

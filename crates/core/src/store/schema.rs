@@ -6,14 +6,14 @@
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
     V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V40,
-    V41, V42, V43, V44, V45, V46, V47, V48, V49, V50, V51, V52, V53, V54,
+    V41, V42, V43, V44, V45, V46, V47, V48, V49, V50, V51, V52, V53, V54, V55,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
 /// (<https://sqlite.org/lang_altertable.html#otheralter>): `migrate` runs them with
 /// `foreign_keys` off around their transaction, which the pragma can't change inside one, and
 /// commits only once `foreign_key_check` finds nothing.
-pub const REBUILDS: &[i64] = &[10, 53];
+pub const REBUILDS: &[i64] = &[10, 53, 55];
 
 /// Times are integer nanoseconds since 1970, UTC ([`super::time`]).
 const V1: &str = r#"
@@ -3399,4 +3399,225 @@ CREATE TABLE finding_dismissals (
 ) STRICT;
 CREATE INDEX finding_dismissals_by_key ON finding_dismissals (bridge_id, kind, finding, at);
 CREATE INDEX finding_dismissals_by_at ON finding_dismissals (at);
+"#;
+
+/// V55: built-in bridges (`mode = 'builtin'`, `builtin` in `gitlab`, `jira`, `sentry`, `slack`,
+/// `splunk`). Rebuilds `bridges` in place (so 55 is in [`REBUILDS`]), preserving every column,
+/// row, foreign key, and trigger.
+const V55: &str = r#"
+CREATE TABLE bridges_v55 (
+  bridge_id          TEXT PRIMARY KEY,
+  name               TEXT NOT NULL,
+  created_at         INTEGER NOT NULL,
+  enabled            INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+  removing           INTEGER NOT NULL DEFAULT 0 CHECK (removing IN (0, 1)),
+  mode               TEXT NOT NULL CHECK (mode IN ('command', 'url', 'builtin')),
+  program            TEXT,
+  path               TEXT,
+  args               TEXT,
+  cwd                TEXT,
+  url                TEXT,
+  builtin            TEXT CHECK (builtin IS NULL OR builtin IN ('gitlab', 'jira', 'sentry', 'slack', 'splunk')),
+  last_heard_at      INTEGER,
+  watched_since      INTEGER NOT NULL DEFAULT 0,
+  keyring_generation TEXT,
+  keyring_epoch      BLOB,
+  link_source        BLOB NOT NULL DEFAULT X'',
+  CHECK (mode = 'command' AND program IS NOT NULL AND path IS NOT NULL AND args IS NOT NULL
+         AND url IS NULL AND builtin IS NULL
+      OR mode = 'url' AND url IS NOT NULL AND program IS NULL AND path IS NULL AND args IS NULL
+         AND cwd IS NULL AND builtin IS NULL
+      OR mode = 'builtin' AND builtin IS NOT NULL AND program IS NULL AND path IS NULL
+         AND args IS NULL AND cwd IS NULL AND url IS NULL)
+) STRICT;
+
+INSERT INTO bridges_v55 (
+  bridge_id, name, created_at, enabled, removing, mode, program, path, args, cwd, url,
+  last_heard_at, watched_since, keyring_generation, keyring_epoch, link_source
+)
+SELECT
+  bridge_id, name, created_at, enabled, removing, mode, program, path, args, cwd, url,
+  last_heard_at, watched_since, keyring_generation, keyring_epoch, link_source
+FROM bridges;
+
+DROP TRIGGER commitment_link;
+DROP VIEW commitment_owners;
+DROP TRIGGER attention_duplicate;
+DROP TRIGGER coder_declared;
+DROP TRIGGER coder_redeclared;
+DROP TABLE bridges;
+ALTER TABLE bridges_v55 RENAME TO bridges;
+
+CREATE VIEW commitment_owners AS
+ SELECT l.ref,l.workstream_id,b.bridge_id,
+  CASE WHEN length(b.link_source)=0 THEN a.registration ELSE b.link_source END AS registration,
+  json_extract(h.hello,'$.system') AS system
+ FROM workstream_links l JOIN hellos h ON json_extract(h.hello,'$.system')=substr(l.ref,1,instr(l.ref,':')-1)
+ JOIN bridges b ON b.bridge_id=h.bridge_id LEFT JOIN commitment_alias a ON a.bridge_id=b.bridge_id
+ WHERE l.source_bridge IS NULL AND b.removing=0 AND json_extract(h.hello,'$.account.id') IS NOT NULL
+  AND json_extract(h.hello,'$.system') IN ('slack','jira')
+  AND NOT EXISTS(SELECT 1 FROM hellos x WHERE json_extract(x.hello,'$.system')=json_extract(h.hello,'$.system')
+   AND x.bridge_id<>b.bridge_id)
+  AND NOT EXISTS(SELECT 1 FROM awaiting_hello x WHERE x.system=json_extract(h.hello,'$.system'));
+
+CREATE TRIGGER commitment_link AFTER INSERT ON workstream_links WHEN NEW.source_bridge IS NULL
+BEGIN
+ INSERT INTO commitment_legacy SELECT * FROM commitment_owners WHERE ref=NEW.ref AND workstream_id=NEW.workstream_id;
+END;
+
+CREATE TRIGGER attention_duplicate AFTER UPDATE OF event ON events
+WHEN NEW.change_seq = OLD.change_seq AND NEW.change_seq <=
+  (SELECT last_change FROM attention_detached WHERE bridge_id = NEW.bridge_id)
+BEGIN
+  INSERT OR IGNORE INTO attention_refreshed (bridge_id, event_id)
+    SELECT bridge_id, NEW.id FROM bridges WHERE bridge_id = NEW.bridge_id AND removing = 0;
+END;
+
+CREATE TRIGGER coder_declared AFTER INSERT ON hellos
+BEGIN
+ UPDATE coder_projects SET problem=CASE
+   WHEN json_extract(NEW.hello,'$.account.id') IS NOT account THEN 'account_changed'
+   WHEN json_extract(NEW.hello,'$.system') IS NOT substr(project,1,instr(project,':')-1)
+    OR registration IS NOT (SELECT coalesce(nullif(b.link_source,x''),a.registration) FROM bridges b
+     LEFT JOIN commitment_alias a ON a.bridge_id=b.bridge_id WHERE b.bridge_id=NEW.bridge_id)
+    THEN 'registration_changed'
+   ELSE 'missing_declaration' END
+ WHERE bridge_id=NEW.bridge_id AND problem IS NULL AND (
+   json_extract(NEW.hello,'$.account.id') IS NOT account
+   OR json_extract(NEW.hello,'$.system') IS NOT substr(project,1,instr(project,':')-1)
+   OR registration IS NOT (SELECT coalesce(nullif(b.link_source,x''),a.registration) FROM bridges b
+     LEFT JOIN commitment_alias a ON a.bridge_id=b.bridge_id WHERE b.bridge_id=NEW.bridge_id)
+   OR NOT EXISTS(SELECT 1 FROM json_each(NEW.hello,'$.event_kinds') WHERE value='pipeline.failed')
+   OR NOT EXISTS(SELECT 1 FROM json_each(NEW.hello,'$.request_kinds')
+     WHERE json_extract(value,'$.kind')='object'));
+END;
+
+CREATE TRIGGER coder_redeclared AFTER UPDATE OF hello ON hellos
+BEGIN
+ UPDATE coder_projects SET problem=CASE
+   WHEN json_extract(NEW.hello,'$.account.id') IS NOT account THEN 'account_changed'
+   WHEN json_extract(NEW.hello,'$.system') IS NOT substr(project,1,instr(project,':')-1)
+    OR registration IS NOT (SELECT coalesce(nullif(b.link_source,x''),a.registration) FROM bridges b
+     LEFT JOIN commitment_alias a ON a.bridge_id=b.bridge_id WHERE b.bridge_id=NEW.bridge_id)
+    THEN 'registration_changed'
+   ELSE 'missing_declaration' END
+ WHERE bridge_id=NEW.bridge_id AND problem IS NULL AND (
+   json_extract(NEW.hello,'$.account.id') IS NOT account
+   OR json_extract(NEW.hello,'$.system') IS NOT substr(project,1,instr(project,':')-1)
+   OR registration IS NOT (SELECT coalesce(nullif(b.link_source,x''),a.registration) FROM bridges b
+     LEFT JOIN commitment_alias a ON a.bridge_id=b.bridge_id WHERE b.bridge_id=NEW.bridge_id)
+   OR NOT EXISTS(SELECT 1 FROM json_each(NEW.hello,'$.event_kinds') WHERE value='pipeline.failed')
+   OR NOT EXISTS(SELECT 1 FROM json_each(NEW.hello,'$.request_kinds')
+     WHERE json_extract(value,'$.kind')='object'));
+END;
+
+CREATE TRIGGER agent_settings_on_removal AFTER DELETE ON bridges
+BEGIN
+  UPDATE agent_settings SET revision = revision + 1 WHERE singleton = 1 AND revision < 4294967295;
+END;
+
+CREATE TRIGGER attention_on_removal AFTER DELETE ON bridges
+BEGIN
+  UPDATE attention SET revision = revision + 1 WHERE singleton = 1 AND revision < 4294967295;
+  INSERT INTO attention_detached (bridge_id, last_change)
+    VALUES (OLD.bridge_id, (SELECT last FROM event_changes WHERE only = 1))
+    ON CONFLICT (bridge_id) DO UPDATE SET last_change = excluded.last_change;
+END;
+
+CREATE TRIGGER clear_scopes_on_registration AFTER INSERT ON bridges
+BEGIN
+  DELETE FROM target_scopes WHERE bridge_id=NEW.bridge_id;
+END;
+
+CREATE TRIGGER autonomy_registration_added AFTER INSERT ON bridges
+BEGIN UPDATE autonomy_revision SET counter = counter + 1; END;
+
+CREATE TRIGGER autonomy_registration_removed AFTER DELETE ON bridges
+BEGIN UPDATE autonomy_revision SET counter = counter + 1; END;
+
+CREATE TRIGGER autonomy_registration_edited
+AFTER UPDATE OF name, mode, program, path, args, cwd, url, builtin ON bridges
+BEGIN UPDATE autonomy_revision SET counter = counter + 1; END;
+
+CREATE TRIGGER autonomy_registration_state AFTER UPDATE OF enabled, removing ON bridges
+WHEN OLD.enabled <> NEW.enabled OR OLD.removing <> NEW.removing
+BEGIN UPDATE autonomy_revision SET counter = counter + 1; END;
+
+CREATE TRIGGER keyring_registered AFTER INSERT ON bridges
+BEGIN
+  SELECT RAISE(ABORT, 'legacy keyring item awaiting deletion')
+    WHERE NEW.keyring_generation IS NULL AND EXISTS (
+      SELECT 1 FROM keyring_journal
+      WHERE bridge_id = NEW.bridge_id AND state = 'retired' AND generation IS NULL);
+  UPDATE bridges SET keyring_epoch = randomblob(16) WHERE bridge_id = NEW.bridge_id;
+  UPDATE keyring_journal SET state = 'lost' WHERE bridge_id = NEW.bridge_id AND state = 'staged';
+END;
+
+CREATE TRIGGER keyring_edited
+AFTER UPDATE OF name, mode, program, path, args, cwd, url, builtin ON bridges
+BEGIN UPDATE bridges SET keyring_epoch = randomblob(16) WHERE bridge_id = NEW.bridge_id; END;
+
+CREATE TRIGGER keyring_state AFTER UPDATE OF enabled, removing ON bridges
+WHEN OLD.enabled <> NEW.enabled OR OLD.removing <> NEW.removing
+BEGIN UPDATE bridges SET keyring_epoch = randomblob(16) WHERE bridge_id = NEW.bridge_id; END;
+
+CREATE TRIGGER keyring_switched AFTER UPDATE OF keyring_generation ON bridges
+WHEN OLD.keyring_generation IS NOT NEW.keyring_generation
+BEGIN
+  UPDATE bridges SET keyring_epoch = randomblob(16) WHERE bridge_id = NEW.bridge_id;
+  UPDATE autonomy_revision SET counter = counter + 1;
+END;
+
+CREATE TRIGGER retire_autonomy_review AFTER DELETE ON bridges
+BEGIN
+  UPDATE autonomy_review SET pending = 0 WHERE bridge_id = OLD.bridge_id AND pending = 1;
+END;
+
+CREATE TRIGGER workstream_registration AFTER INSERT ON bridges
+BEGIN
+  UPDATE bridges SET link_source=randomblob(16) WHERE bridge_id=NEW.bridge_id;
+END;
+
+CREATE TRIGGER review_sender_changed AFTER UPDATE OF link_source ON bridges
+WHEN NEW.link_source IS NOT OLD.link_source
+BEGIN DELETE FROM review_projects WHERE bridge_id=OLD.bridge_id; END;
+
+CREATE TRIGGER review_off AFTER UPDATE OF enabled,removing ON bridges
+WHEN NEW.enabled=0 OR NEW.removing=1
+BEGIN DELETE FROM review_intake WHERE bridge_id=OLD.bridge_id; END;
+
+CREATE TRIGGER commitment_off AFTER UPDATE OF enabled,removing,link_source ON bridges
+WHEN NEW.enabled=0 OR NEW.removing=1 OR NEW.link_source IS NOT OLD.link_source
+BEGIN
+ DELETE FROM commitment_intake WHERE bridge_id=NEW.bridge_id;
+ DELETE FROM commitment_legacy WHERE bridge_id=NEW.bridge_id AND NEW.link_source IS NOT OLD.link_source;
+END;
+
+CREATE TRIGGER fix_off AFTER UPDATE OF enabled,removing,link_source ON bridges
+WHEN NEW.enabled=0 OR NEW.removing=1 OR NEW.link_source IS NOT OLD.link_source
+BEGIN UPDATE fix_intake SET stage='stale',waiting=NULL
+ WHERE (gitlab=NEW.bridge_id OR jira=NEW.bridge_id) AND stage NOT IN ('stale','failed','expired'); END;
+
+CREATE TRIGGER incident_registration AFTER UPDATE OF enabled,removing,link_source ON bridges
+WHEN NEW.enabled=0 OR NEW.removing=1 OR OLD.link_source IS NOT NEW.link_source
+BEGIN
+ UPDATE incident_searches SET retired='source' WHERE bridge_id=NEW.bridge_id AND retired IS NULL;
+ UPDATE incident_searches SET retired='channel'
+  WHERE json_extract(config,'$.channel.bridge')=NEW.bridge_id AND retired IS NULL;
+END;
+
+CREATE TRIGGER incident_removed AFTER DELETE ON bridges
+BEGIN
+ UPDATE incident_searches SET retired='channel'
+  WHERE json_extract(config,'$.channel.bridge')=OLD.bridge_id AND retired IS NULL;
+END;
+
+CREATE TRIGGER incident_reset AFTER UPDATE OF enabled,removing,link_source ON bridges
+WHEN NEW.enabled<>OLD.enabled OR NEW.removing<>OLD.removing OR NEW.link_source IS NOT OLD.link_source
+BEGIN
+ UPDATE incident_watches SET complete_until=NULL,after_scan=(SELECT coalesce(max(seq),0) FROM scan_reports),
+   since=CASE WHEN NEW.link_source IS NOT OLD.link_source THEN NULL ELSE since END
+ WHERE bridge_id=NEW.bridge_id;
+ UPDATE incident_intake SET stage='stale' WHERE bridge_id=NEW.bridge_id AND stage IN ('intake','waiting','ready');
+END;
 "#;

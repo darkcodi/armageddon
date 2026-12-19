@@ -38,7 +38,7 @@ use armageddon_core::store::{
 use armageddon_core::token::{Digest, Token};
 use armageddon_proto::local_api::KeyringFailure;
 use armageddon_proto::local_api::autonomy::AutonomyRevision;
-use armageddon_proto::local_api::bridges::{BlockedReason, StopReason};
+use armageddon_proto::local_api::bridges::{BlockedReason, BuiltinBridge, StopReason};
 use armageddon_proto::{BridgeId, LoopbackUrl};
 use generations::Purpose;
 
@@ -92,19 +92,30 @@ pub struct RegistryConfig {
     pub carrier: Arc<Carrier>,
 }
 
-/// Where a program as entered is looked for: `~/` is HOME, a bare name is found on PATH.
+/// Where a program as entered is looked for: `~/` is HOME, a bare name is found on PATH, and
+/// built-in bridges run the `armctl` beside the daemon.
 #[derive(Clone, Debug, Default)]
 pub struct Lookup {
     pub home: Option<OsString>,
     pub path: Option<OsString>,
+    /// The `armctl` binary beside `armageddond`, used to launch built-in bridges.
+    pub armctl: Option<PathBuf>,
+    /// Inherited by the built-in Slack bridge when set in the daemon's environment so it finds
+    /// the same Claude Code sign-in as Armageddon's agents.
+    pub claude_config_dir: Option<OsString>,
 }
 
 impl Lookup {
-    /// The daemon's own HOME and PATH.
+    /// The daemon's own HOME, PATH, sibling `armctl`, and `CLAUDE_CONFIG_DIR`.
     pub fn from_env() -> Self {
+        let armctl = std::env::current_exe()
+            .ok()
+            .map(|p| p.with_file_name("armctl"));
         Self {
             home: std::env::var_os("HOME"),
             path: std::env::var_os("PATH"),
+            armctl,
+            claude_config_dir: std::env::var_os("CLAUDE_CONFIG_DIR"),
         }
     }
 }
@@ -139,6 +150,25 @@ pub enum NewMode {
     Url {
         url: String,
     },
+    Builtin {
+        builtin: BuiltinBridge,
+    },
+}
+
+fn new_mode_family(mode: &NewMode) -> u8 {
+    match mode {
+        NewMode::Command { .. } => 0,
+        NewMode::Url { .. } => 1,
+        NewMode::Builtin { .. } => 2,
+    }
+}
+
+fn stored_mode_family(mode: &Mode) -> u8 {
+    match mode {
+        Mode::Command(_) => 0,
+        Mode::Url(_) => 1,
+        Mode::Builtin(_) => 2,
+    }
 }
 
 /// One environment variable. A secret one (locked in the app) goes to the keyring.
@@ -498,7 +528,7 @@ impl Registry {
         let id = reservation.id.clone();
         let lock = self.lock_for(&id);
         let _guard = lock.lock().await;
-        let command = matches!(checked.mode, Mode::Command(_));
+        let command = checked.mode.is_managed();
         let basis = self.basis(&id, None).await?;
         let registration = Registration {
             id: id.clone(),
@@ -593,10 +623,7 @@ impl Registry {
         } else {
             self.basis(&id, Some(&bridge)).await?
         };
-        if review.is_some()
-            && matches!(changed.mode, NewMode::Command { .. })
-                != matches!(old.mode, Mode::Command(_))
-        {
+        if review.is_some() && new_mode_family(&changed.mode) != stored_mode_family(&old.mode) {
             return Err(RegistryError::invalid(
                 "mode",
                 "the connection type cannot change",
@@ -605,7 +632,7 @@ impl Registry {
         let name = check_name(&changed.name)?;
         let old_spec = match &old.mode {
             Mode::Command(spec) => Some(spec),
-            Mode::Url(_) => None,
+            Mode::Url(_) | Mode::Builtin(_) => None,
         };
         let checked = self.check_mode(changed.mode, old_spec)?;
         let declared: BTreeSet<_> = old_spec
@@ -614,7 +641,7 @@ impl Registry {
             .filter(|v| v.value == EnvValue::Secret)
             .map(|v| &v.name)
             .collect();
-        let command = matches!(checked.mode, Mode::Command(_));
+        let command = checked.mode.is_managed();
         let must_read =
             !declared.is_empty() || !checked.given.is_empty() || (command && old.enabled);
         let (item, pending) = if must_read {
@@ -678,6 +705,7 @@ impl Registry {
         let moved = match (&old.mode, &checked.mode) {
             (Mode::Url(a), Mode::Url(b)) => a != b,
             (Mode::Command(a), Mode::Command(b)) => editing && (a != b || pending.is_some()),
+            (Mode::Builtin(a), Mode::Builtin(b)) => editing && a != b,
             _ => true,
         };
         let retire = if moved { self.caller(&id) } else { None };
@@ -720,7 +748,7 @@ impl Registry {
                 },
             )
             .await?;
-        let was_command = old_spec.is_some();
+        let was_command = old.mode.is_managed();
         let enabled = old.enabled;
         let stopped = if was_command && (!command || !enabled) {
             match self.supervisor.stop(&id, StopReason::Restart).await {
@@ -791,7 +819,7 @@ impl Registry {
                 self.links.changes().reset_health(id);
             }
         });
-        let command = matches!(bridge.registration.mode, Mode::Command(_));
+        let command = bridge.registration.mode.is_managed();
         if !enabled {
             self.links.disable(id).await;
             if command {
@@ -903,7 +931,7 @@ impl Registry {
 
         match &bridge.registration.mode {
             Mode::Url(_) => Ok(Some(item.token)),
-            Mode::Command(_) => {
+            Mode::Command(_) | Mode::Builtin(_) => {
                 if bridge.registration.enabled {
                     let launch = self.launch(id, &item)?;
                     if let Err(e) = self
@@ -967,7 +995,7 @@ impl Registry {
         let lock = self.lock_for(id);
         let _guard = lock.lock().await;
         let bridge = self.live(id)?;
-        if !matches!(bridge.registration.mode, Mode::Command(_)) {
+        if !bridge.registration.mode.is_managed() {
             return Err(RegistryError::NotCommand(id.clone()));
         }
         if !bridge.registration.enabled {
@@ -1117,6 +1145,7 @@ impl Registry {
                 LoopbackUrl::try_from(url.as_str())
                     .map_err(|_| RegistryError::invalid("mode.base_url", "not a loopback URL"))?,
             ),
+            NewMode::Builtin { builtin } => Mode::Builtin(builtin),
             NewMode::Command {
                 program,
                 args,
@@ -1237,9 +1266,7 @@ impl Registry {
             Ok(item) => {
                 self.set_token(id, Some(&item.token));
                 self.set_error(id, None);
-                if bridge.registration.enabled
-                    && matches!(bridge.registration.mode, Mode::Command(_))
-                {
+                if bridge.registration.enabled && bridge.registration.mode.is_managed() {
                     self.start(id, &item);
                 }
             }
@@ -1273,48 +1300,95 @@ impl Registry {
 
     fn launch(&self, id: &BridgeId, item: &BridgeSecrets) -> Result<Launch, RegistryError> {
         let bridge = self.live(id)?;
-        let Mode::Command(spec) = bridge.registration.mode else {
-            return Err(RegistryError::Unknown(id.clone()));
-        };
-        let mut env = Vec::with_capacity(spec.env.len());
-        let mut secrets = Vec::new();
-        for var in spec.env {
-            let value = match var.value {
-                EnvValue::Plain(value) => value,
-                EnvValue::Secret => match item.env.get(&var.name) {
-                    Some(value) => {
-                        secrets.push(value.clone());
-                        value.expose().to_owned()
-                    }
-                    None => {
-                        self.set_error(id, Some(BridgeError::SecretMissing(var.name.clone())));
-                        return Err(RegistryError::SecretMissing(var.name));
-                    }
-                },
-            };
-            env.push((var.name, value));
-        }
-        let cwd = match spec.cwd {
-            Some(cwd) => match absolute_folder(&cwd, self.lookup.home.as_deref()) {
-                Ok(cwd) => Some(PathBuf::from(cwd)),
-                Err(why) => {
-                    self.set_error(id, Some(BridgeError::Start(format!("its folder: {why}"))));
-                    return Err(RegistryError::invalid("mode.cwd", why));
+        match bridge.registration.mode {
+            Mode::Url(_) => Err(RegistryError::Unknown(id.clone())),
+            Mode::Builtin(builtin) => {
+                let Some(armctl) = self
+                    .lookup
+                    .armctl
+                    .as_deref()
+                    .and_then(|p| p.to_str())
+                    .map(str::to_owned)
+                else {
+                    let why = "no armctl binary path beside armageddond";
+                    self.set_error(id, Some(BridgeError::Start(why.to_owned())));
+                    return Err(RegistryError::invalid("mode.builtin", why));
+                };
+                let mut env = Vec::new();
+                if builtin == BuiltinBridge::Slack
+                    && let Some(dir) = self
+                        .lookup
+                        .claude_config_dir
+                        .as_deref()
+                        .and_then(|v| v.to_str())
+                        .filter(|v| !v.is_empty())
+                {
+                    env.push(("CLAUDE_CONFIG_DIR".to_owned(), dir.to_owned()));
                 }
-            },
-            None => None,
-        };
-        Ok(Launch {
-            id: id.clone(),
-            command: BridgeCommand {
-                program: spec.path,
-                args: spec.args,
-                env,
-                cwd,
-            },
-            token: item.token.clone(),
-            secrets,
-        })
+                Ok(Launch {
+                    id: id.clone(),
+                    command: BridgeCommand {
+                        program: armctl,
+                        args: vec![
+                            "bridge".to_owned(),
+                            "run".to_owned(),
+                            builtin.as_str().to_owned(),
+                        ],
+                        env,
+                        cwd: None,
+                    },
+                    token: item.token.clone(),
+                    secrets: Vec::new(),
+                })
+            }
+            Mode::Command(spec) => {
+                let mut env = Vec::with_capacity(spec.env.len());
+                let mut secrets = Vec::new();
+                for var in spec.env {
+                    let value = match var.value {
+                        EnvValue::Plain(value) => value,
+                        EnvValue::Secret => match item.env.get(&var.name) {
+                            Some(value) => {
+                                secrets.push(value.clone());
+                                value.expose().to_owned()
+                            }
+                            None => {
+                                self.set_error(
+                                    id,
+                                    Some(BridgeError::SecretMissing(var.name.clone())),
+                                );
+                                return Err(RegistryError::SecretMissing(var.name));
+                            }
+                        },
+                    };
+                    env.push((var.name, value));
+                }
+                let cwd = match spec.cwd {
+                    Some(cwd) => match absolute_folder(&cwd, self.lookup.home.as_deref()) {
+                        Ok(cwd) => Some(PathBuf::from(cwd)),
+                        Err(why) => {
+                            self.set_error(
+                                id,
+                                Some(BridgeError::Start(format!("its folder: {why}"))),
+                            );
+                            return Err(RegistryError::invalid("mode.cwd", why));
+                        }
+                    },
+                    None => None,
+                };
+                Ok(Launch {
+                    id: id.clone(),
+                    command: BridgeCommand {
+                        program: spec.path,
+                        args: spec.args,
+                        env,
+                        cwd,
+                    },
+                    token: item.token.clone(),
+                    secrets,
+                })
+            }
+        }
     }
 
     /// Starts a command bridge; what goes wrong becomes its error. Its token is mapped in the
@@ -1424,13 +1498,11 @@ impl Registry {
                         return Ok(None);
                     }
                 }
-                // An enabled command update restarts its process even
+                // An enabled managed bridge update restarts its process even
                 // if only the name changed. A URL rename keeps its sender.
                 let retiring = basis.registration().filter(|old| match &change {
                     KeyringChange::Update { mode, .. } | KeyringChange::Edit { mode, .. } => {
-                        pending.is_some()
-                            || &old.mode != mode
-                            || (old.enabled && matches!(mode, Mode::Command(_)))
+                        pending.is_some() || &old.mode != mode || (old.enabled && mode.is_managed())
                     }
                     KeyringChange::Rotate => true,
                     KeyringChange::Register(_) => false,

@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use armageddon_proto::ids::Revision;
 use armageddon_proto::local_api::bridges::{BridgeStatus, RestartBridge, Settings};
-use armageddon_proto::local_api::{ApiErrorCode, Bridge, Mode};
+use armageddon_proto::local_api::{ApiErrorCode, Bridge};
 use armageddon_proto::settings::{Secret, SettingsSchema};
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
@@ -649,10 +649,7 @@ impl FormView {
             self.tick_pending = false;
         }
         self.bridge = bridge.clone();
-        if self.restart.is_some()
-            && matches!(bridge.mode, Mode::Command(_))
-            && !bridge.restart_required
-        {
+        if self.restart.is_some() && bridge.mode.is_managed() && !bridge.restart_required {
             // The process started again since: the new settings are used.
             if self.restart_seen_required {
                 self.restart = None;
@@ -1104,7 +1101,7 @@ impl FormView {
                 .into_any_element(),
             );
         }
-        let command = matches!(self.bridge.mode, Mode::Command(_));
+        let command = self.bridge.mode.is_managed();
         let restart = match (&self.restart, command && self.bridge.restart_required) {
             (Some(changed), _) => Some(changed.clone()),
             (None, true) => Some(Vec::new()),

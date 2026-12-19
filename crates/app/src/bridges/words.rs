@@ -150,13 +150,14 @@ fn fresh(bridge: &Bridge) -> String {
 fn program(bridge: &Bridge) -> &str {
     match &bridge.mode {
         Mode::Command(c) => &c.program,
+        Mode::Builtin { builtin } => builtin.label(),
         Mode::Url { .. } => "",
     }
 }
 
 fn starting(bridge: &Bridge) -> Line {
     match bridge.mode {
-        Mode::Command(_) => Line::new(Glyph::Working, "Starting"),
+        Mode::Command(_) | Mode::Builtin { .. } => Line::new(Glyph::Working, "Starting"),
         Mode::Url { .. } => Line::new(Glyph::Working, "Waiting for it to connect"),
     }
 }
@@ -493,7 +494,7 @@ pub fn last_step(bridge: &Bridge) -> Last {
             G::Working,
             format!("Waiting for {name} to connect…"),
             match bridge.mode {
-                Mode::Command(_) => "This usually takes a few seconds",
+                Mode::Command(_) | Mode::Builtin { .. } => "This usually takes a few seconds",
                 Mode::Url { .. } => "It connects once it has the token",
             },
         ),
@@ -846,7 +847,7 @@ pub fn missing_secret(bridge: &Bridge) -> bool {
 /// Offer Restart for an enabled command unless it's being removed or a
 /// required secret is known to be missing. Restart cannot supply a value.
 pub fn can_restart(bridge: &Bridge) -> bool {
-    matches!(bridge.mode, Mode::Command(_))
+    bridge.mode.is_managed()
         && bridge.enabled
         && !missing_secret(bridge)
         && !matches!(
@@ -1046,17 +1047,18 @@ pub fn regenerate_confirm(bridge: &Bridge) -> (String, String) {
         Mode::Url { .. } => format!(
             "The current token stops working at once, so {name} disconnects until you paste the new one into it."
         ),
-        Mode::Command(_) => format!(
+        Mode::Command(_) | Mode::Builtin { .. } => format!(
             "The current token stops working at once, and {name} restarts with the new one."
         ),
     };
     (format!("Regenerate the {name} token?"), body)
 }
 
-/// The bridge's mode for its row, "Command" or "URL", and its version once it has said hello:
-/// drawn "Command · 1.4.2". The version is the bridge's own text, of any length.
+/// The bridge's mode for its row, "Built-in", "Command" or "URL", and its version once it has
+/// said hello: drawn "Built-in · 0.1.0". The version is the bridge's own text, of any length.
 pub fn mode_and_version(bridge: &Bridge) -> (&'static str, Option<&str>) {
     let mode = match bridge.mode {
+        Mode::Builtin { .. } => "Built-in",
         Mode::Command(_) => "Command",
         Mode::Url { .. } => "URL",
     };

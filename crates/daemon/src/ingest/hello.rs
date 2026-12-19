@@ -75,7 +75,9 @@ pub fn check_for_port(
                 ),
             ));
         }
-        Mode::Command(_) if daemon_port.is_some_and(|p| loopback_port(&hello.base_url) == p) => {
+        Mode::Command(_) | Mode::Builtin(_)
+            if daemon_port.is_some_and(|p| loopback_port(&hello.base_url) == p) =>
+        {
             problems.push(Problem::new(
                 "base_url",
                 "base_url must not point at the daemon's own port",

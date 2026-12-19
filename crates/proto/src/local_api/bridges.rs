@@ -54,6 +54,84 @@ pub struct Bridge {
     pub last_seen_at: Option<Timestamp>,
 }
 
+/// One of the bridges shipped inside Armageddon (`armctl bridge run <kind>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuiltinBridge {
+    Gitlab,
+    Jira,
+    Sentry,
+    Slack,
+    Splunk,
+}
+
+impl BuiltinBridge {
+    /// Every built-in bridge, in display order.
+    pub const ALL: [Self; 5] = [
+        Self::Gitlab,
+        Self::Jira,
+        Self::Sentry,
+        Self::Slack,
+        Self::Splunk,
+    ];
+
+    /// The stable wire, database, and CLI name (`gitlab`, `jira`, `sentry`, `slack`, `splunk`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Gitlab => "gitlab",
+            Self::Jira => "jira",
+            Self::Sentry => "sentry",
+            Self::Slack => "slack",
+            Self::Splunk => "splunk",
+        }
+    }
+
+    /// The default human-readable bridge name (`GitLab`, `Jira`, `Sentry`, `Slack`, `Splunk`).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Gitlab => "GitLab",
+            Self::Jira => "Jira",
+            Self::Sentry => "Sentry",
+            Self::Slack => "Slack",
+            Self::Splunk => "Splunk",
+        }
+    }
+
+    /// Short description shown in the Add bridge picker.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Gitlab => "Merge requests, reviews, and pipelines",
+            Self::Jira => "Jira Cloud issues, transitions, and comments",
+            Self::Sentry => "Alerts, issues, and stack traces",
+            Self::Slack => "Channels, DMs, and mentions via Claude Code",
+            Self::Splunk => "Watched queries, count alerts, and log search",
+        }
+    }
+}
+
+impl fmt::Display for BuiltinBridge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for BuiltinBridge {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "gitlab" => Ok(Self::Gitlab),
+            "jira" => Ok(Self::Jira),
+            "sentry" => Ok(Self::Sentry),
+            "slack" => Ok(Self::Slack),
+            "splunk" => Ok(Self::Splunk),
+            other => Err(format!(
+                "unknown built-in bridge `{other}` (expected gitlab, jira, sentry, slack, or splunk)"
+            )),
+        }
+    }
+}
+
 /// How a bridge runs (SPEC §7.1), as registered.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
@@ -63,6 +141,15 @@ pub enum Mode {
     /// It runs on its own (SPEC §7.3), serving at the address the person gave; the daemon
     /// refuses a hello from any other.
     Url { base_url: LoopbackUrl },
+    /// A bridge shipped inside Armageddon; the daemon runs its sibling `armctl bridge run`.
+    Builtin { builtin: BuiltinBridge },
+}
+
+impl Mode {
+    /// Whether the daemon supervises the bridge's process (command or built-in).
+    pub fn is_managed(&self) -> bool {
+        matches!(self, Self::Command(_) | Self::Builtin { .. })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +187,7 @@ pub struct EnvVar {
 pub enum NewMode {
     Command(NewCommand),
     Url { base_url: LoopbackUrl },
+    Builtin { builtin: BuiltinBridge },
 }
 
 #[derive(Deserialize)]
@@ -107,6 +195,7 @@ pub enum NewMode {
 enum ModeName {
     Command,
     Url,
+    Builtin,
 }
 
 #[derive(Deserialize)]
@@ -122,6 +211,8 @@ struct NewModeWire {
     cwd: Option<String>,
     #[serde(default)]
     base_url: Option<LoopbackUrl>,
+    #[serde(default)]
+    builtin: Option<BuiltinBridge>,
 }
 
 impl TryFrom<NewModeWire> for NewMode {
@@ -139,6 +230,9 @@ impl TryFrom<NewModeWire> for NewMode {
             })),
             ModeName::Url => Ok(Self::Url {
                 base_url: wire.base_url.ok_or("a URL-mode bridge needs `base_url`")?,
+            }),
+            ModeName::Builtin => Ok(Self::Builtin {
+                builtin: wire.builtin.ok_or("a built-in bridge needs `builtin`")?,
             }),
         }
     }

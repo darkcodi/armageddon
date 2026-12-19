@@ -16,6 +16,11 @@ armageddond = { path = "../daemon" }
 armageddon-mock.workspace = true
 armageddon-proto.workspace = true
 clap.workspace = true
+gitlab-bridge.workspace = true
+jira-bridge.workspace = true
+sentry-bridge.workspace = true
+slack-bridge.workspace = true
+splunk-bridge.workspace = true
 # Times printed to the second.
 jiff.workspace = true
 serde_json.workspace = true

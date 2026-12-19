@@ -1,0 +1,25 @@
+[package]
+name = "sentry-bridge"
+description = "An Armageddon bridge for Sentry"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+armageddon-bridge = { workspace = true, features = ["sdk"] }
+armageddon-proto.workspace = true
+reqwest = { workspace = true, features = ["rustls"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[dev-dependencies]
+armageddon-bridge = { workspace = true, features = ["sdk", "testing"] }
+axum.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

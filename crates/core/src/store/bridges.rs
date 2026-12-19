@@ -3,6 +3,7 @@
 
 pub(super) mod keyring;
 
+use armageddon_proto::local_api::BuiltinBridge;
 use armageddon_proto::{BridgeId, LoopbackUrl, Timestamp};
 use rusqlite::{Connection, TransactionBehavior, params};
 
@@ -29,6 +30,15 @@ pub enum Mode {
     Command(CommandSpec),
     /// It runs on its own and pushes to the daemon (SPEC §7.3).
     Url(LoopbackUrl),
+    /// A bridge shipped inside Armageddon; the daemon starts its sibling `armctl bridge run`.
+    Builtin(BuiltinBridge),
+}
+
+impl Mode {
+    /// Whether the daemon supervises the bridge's process (command or built-in).
+    pub fn is_managed(&self) -> bool {
+        matches!(self, Self::Command(_) | Self::Builtin(_))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,12 +78,13 @@ where
     move |e| StoreError::decode(what, e)
 }
 
-/// The `mode, program, path, args, cwd, url` columns of a mode.
+/// The `mode, program, path, args, cwd, url, builtin` columns of a mode.
 type ModeColumns<'a> = (
     &'static str,
     Option<&'a str>,
     Option<&'a str>,
     Option<String>,
+    Option<&'a str>,
     Option<&'a str>,
     Option<&'a str>,
 );
@@ -87,8 +98,18 @@ fn mode_columns(mode: &Mode) -> ModeColumns<'_> {
             Some(serde_json::Value::from(c.args.clone()).to_string()),
             c.cwd.as_deref(),
             None,
+            None,
         ),
-        Mode::Url(url) => ("url", None, None, None, None, Some(url.as_str())),
+        Mode::Url(url) => ("url", None, None, None, None, Some(url.as_str()), None),
+        Mode::Builtin(builtin) => (
+            "builtin",
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(builtin.as_str()),
+        ),
     }
 }
 
@@ -116,12 +137,12 @@ fn insert(
     generation: Option<&str>,
 ) -> Result<(), StoreError> {
     let created_at = to_ns(bridge.created_at).ok_or(StoreError::Clock(bridge.created_at))?;
-    let (mode, program, path, args, cwd, url) = mode_columns(&bridge.mode);
+    let (mode, program, path, args, cwd, url, builtin) = mode_columns(&bridge.mode);
     tx.execute(
         "INSERT INTO bridges
                (bridge_id, name, created_at, enabled, removing, mode, program, path, args, cwd,
-                url, watched_since, keyring_generation)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?3, ?12)",
+                url, builtin, watched_since, keyring_generation)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?3, ?13)",
         params![
             bridge.id.as_str(),
             bridge.name,
@@ -134,6 +155,7 @@ fn insert(
             args,
             cwd,
             url,
+            builtin,
             generation
         ],
     )?;
@@ -169,12 +191,23 @@ fn update(tx: &Connection, id: &BridgeId, name: &str, mode: &Mode) -> Result<boo
             require_hello(tx, id)?;
         }
     }
-    let (kind, program, path, args, cwd, url) = mode_columns(mode);
+    let (kind, program, path, args, cwd, url, builtin) = mode_columns(mode);
     let changed = tx.execute(
         "UPDATE bridges
-             SET name = ?2, mode = ?3, program = ?4, path = ?5, args = ?6, cwd = ?7, url = ?8
+             SET name = ?2, mode = ?3, program = ?4, path = ?5, args = ?6, cwd = ?7, url = ?8,
+                 builtin = ?9
              WHERE bridge_id = ?1",
-        params![id.as_str(), name, kind, program, path, args, cwd, url],
+        params![
+            id.as_str(),
+            name,
+            kind,
+            program,
+            path,
+            args,
+            cwd,
+            url,
+            builtin
+        ],
     )?;
     if changed != 1 {
         return Ok(false);
@@ -185,7 +218,7 @@ fn update(tx: &Connection, id: &BridgeId, name: &str, mode: &Mode) -> Result<boo
 }
 
 const COLUMNS: &str =
-    "bridge_id, name, created_at, enabled, removing, mode, program, path, args, cwd, url";
+    "bridge_id, name, created_at, enabled, removing, mode, program, path, args, cwd, url, builtin";
 
 fn registration(conn: &Connection, row: &rusqlite::Row<'_>) -> Result<Registration, StoreError> {
     let id: String = row.get(0)?;
@@ -205,6 +238,15 @@ fn registration(conn: &Connection, row: &rusqlite::Row<'_>) -> Result<Registrati
                 cwd: row.get(9)?,
                 env: env(conn, &id)?,
             })
+        }
+        "builtin" => {
+            let builtin: Option<String> = row.get(11)?;
+            Mode::Builtin(
+                builtin
+                    .unwrap_or_default()
+                    .parse::<BuiltinBridge>()
+                    .map_err(decode("builtin"))?,
+            )
         }
         _ => {
             let url: Option<String> = row.get(10)?;

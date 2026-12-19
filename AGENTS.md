@@ -17,7 +17,10 @@ has no `CLAUDE.md`, so don't add one.
 | Architecture and principles | [`docs/vision.md`](docs/vision.md) |
 
 Never negotiable:
-- Rust only, the UI and the build included. No JavaScript or TypeScript anywhere.
+- Rust only, the UI and the build included. No JavaScript or TypeScript anywhere, with one
+  scoped exception: the built-in Slack bridge embeds an 84-line Claude Code plugin hook
+  (`bridges/slack/mod/hooks/register.js`) to invoke Claude Code's `claude.ai Slack` MCP
+  connector with zero model turns.
 - Linux (Wayland and X11) and macOS, both, in every milestone.
 - The product sends nothing the person hasn't approved, directly or through an autonomy level
   they set (plan §1).

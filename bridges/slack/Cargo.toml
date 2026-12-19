@@ -1,0 +1,24 @@
+[package]
+name = "slack-bridge"
+description = "An Armageddon bridge for Slack, through Claude Code and its Slack connector"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+armageddon-bridge = { workspace = true, features = ["sdk"] }
+armageddon-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt-multi-thread", "time"] }
+
+[dev-dependencies]
+armageddon-bridge = { workspace = true, features = ["sdk", "testing"] }
+reqwest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

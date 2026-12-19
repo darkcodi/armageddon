@@ -262,9 +262,10 @@ impl SettingsWindow {
         let Page::Bridge(id) = &self.page else {
             return;
         };
-        let command = self.bridges.iter().any(|b| {
-            &b.id == id && matches!(b.mode, armageddon_proto::local_api::Mode::Command(_))
-        });
+        let command = self
+            .bridges
+            .iter()
+            .any(|b| &b.id == id && b.mode.is_managed());
         if command && crate::api::store::acting("show-log", cx) == crate::ui::ButtonState::Ready {
             self.open_log(id.clone(), window, cx);
         }

@@ -372,6 +372,123 @@ mod bridges {
         store.insert_bridge(&command("confluence")).unwrap();
     }
 
+    #[test]
+    fn v54_to_v55_preserves_bridges_triggers_and_supports_builtin_mode() {
+        use armageddon_proto::local_api::BuiltinBridge;
+        use std::collections::BTreeSet;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("armageddon.db");
+        let objects_before: BTreeSet<(String, String)>;
+        {
+            let mut conn = rusqlite::Connection::open(&path).unwrap();
+            conn.pragma_update(None, "synchronous", "OFF").unwrap();
+            conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+            let tx = conn.transaction().unwrap();
+            for sql in &super::super::schema::MIGRATIONS[..54] {
+                tx.execute_batch(sql).unwrap();
+            }
+            tx.pragma_update(None, "user_version", 54).unwrap();
+            tx.execute(
+                "INSERT INTO bridges
+                   (bridge_id, name, created_at, enabled, removing, mode, program, path, args,
+                    watched_since)
+                 VALUES ('cmd', 'Cmd', 100, 1, 0, 'command', 'c', '/bin/c', '[]', 100)",
+                [],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO bridges
+                   (bridge_id, name, created_at, enabled, removing, mode, url, watched_since)
+                 VALUES ('url', 'Url', 200, 0, 0, 'url', 'http://127.0.0.1:47900', 200)",
+                [],
+            )
+            .unwrap();
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT type, name FROM sqlite_master WHERE type IN ('trigger', 'view')",
+                    )
+                    .unwrap();
+                objects_before = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .collect();
+            }
+            tx.commit().unwrap();
+        }
+
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), Store::known_version());
+        let objects_after: BTreeSet<(String, String)> = {
+            let mut stmt = store
+                .connection()
+                .prepare("SELECT type, name FROM sqlite_master WHERE type IN ('trigger', 'view')")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(objects_before, objects_after);
+
+        // Existing rows survive; new builtin rows round-trip and update cleanly.
+        let builtin = Registration {
+            id: BridgeId::try_from("gitlab").unwrap(),
+            name: "GitLab".into(),
+            created_at: t("09:02").into(),
+            enabled: true,
+            removing: false,
+            mode: Mode::Builtin(BuiltinBridge::Gitlab),
+        };
+        store.insert_bridge(&builtin).unwrap();
+        let all = store.bridges().unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(all.contains(&builtin));
+
+        let rev_before: i64 = store
+            .connection()
+            .query_row("SELECT counter FROM autonomy_revision", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            store
+                .update_bridge(
+                    &builtin.id,
+                    "Work GitLab",
+                    &Mode::Builtin(BuiltinBridge::Jira)
+                )
+                .unwrap()
+        );
+        let rev_after: i64 = store
+            .connection()
+            .query_row("SELECT counter FROM autonomy_revision", [], |r| r.get(0))
+            .unwrap();
+        assert!(rev_after > rev_before);
+
+        // Mixed builtin columns or unknown builtin kinds are refused by CHECK.
+        assert!(
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO bridges (bridge_id, name, created_at, enabled, mode, builtin)
+                     VALUES ('bad', 'Bad', 0, 1, 'builtin', 'unknown')",
+                    [],
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO bridges (bridge_id, name, created_at, enabled, mode, program, path, args, builtin)
+                     VALUES ('bad2', 'Bad2', 0, 1, 'builtin', 'x', '/bin/x', '[]', 'gitlab')",
+                    [],
+                )
+                .is_err()
+        );
+    }
+
     fn heard_at(hm: &str, s: i64) -> armageddon_proto::Timestamp {
         t(hm)
             .checked_add(jiff::SignedDuration::from_secs(s))

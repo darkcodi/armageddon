@@ -18,8 +18,8 @@ use std::fmt;
 use std::time::Duration;
 
 use armageddon_proto::local_api::bridges::{
-    GetBridge, NewCommand, NewEnvVar, NewMode, RegisterBridge, RemoveBridge, RestartBridge,
-    TestBridge, UpdateBridge,
+    BuiltinBridge, GetBridge, NewCommand, NewEnvVar, NewMode, RegisterBridge, RemoveBridge,
+    RestartBridge, TestBridge, UpdateBridge,
 };
 use armageddon_proto::local_api::wire::{ApiErrorCode, KeyringFailure};
 use armageddon_proto::local_api::{Bridge, BridgeStatus, Mode};
@@ -30,9 +30,10 @@ use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::api::client::{CallError, KEYRING_PATIENCE};
 
-/// How the bridge runs: the form's Command / URL.
+/// How the bridge runs: the form's Built-in / Command / URL.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Kind {
+    Builtin,
     #[default]
     Command,
     Url,
@@ -83,6 +84,8 @@ impl fmt::Debug for EnvRow {
 pub struct Fields {
     pub name: String,
     pub kind: Kind,
+    /// Which built-in bridge is selected when `kind == Kind::Builtin`.
+    pub builtin: Option<BuiltinBridge>,
     pub program: String,
     pub args: Vec<String>,
     pub env: Vec<EnvRow>,
@@ -257,6 +260,9 @@ struct Sent {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Shape {
+    Builtin {
+        builtin: BuiltinBridge,
+    },
     Command {
         program: String,
         args: Vec<String>,
@@ -272,6 +278,7 @@ enum Shape {
 impl Shape {
     fn of_bridge(mode: &Mode) -> Shape {
         match mode {
+            Mode::Builtin { builtin } => Shape::Builtin { builtin: *builtin },
             Mode::Command(c) => Shape::Command {
                 program: c.program.clone(),
                 args: c.args.clone(),
@@ -402,8 +409,8 @@ impl Add {
     /// "1 of 2", "2 of 3": the step and how many there are.
     pub fn counted(&self) -> (u8, u8) {
         match (self.fields.kind, self.step) {
-            (Kind::Command, Step::Form) => (1, 2),
-            (Kind::Command, _) => (2, 2),
+            (Kind::Builtin | Kind::Command, Step::Form) => (1, 2),
+            (Kind::Builtin | Kind::Command, _) => (2, 2),
             (Kind::Url, Step::Form) => (1, 3),
             (Kind::Url, Step::Token) => (2, 3),
             (Kind::Url, Step::Connect) => (3, 3),
@@ -422,11 +429,12 @@ impl Add {
             )
     }
 
-    /// Whether the form is filled enough to go on: a name, and a program or an address.
+    /// Whether the form is filled enough to go on: a name, and a built-in, program, or address.
     pub fn filled(&self) -> bool {
         let f = &self.fields;
         !f.name.trim().is_empty()
             && match f.kind {
+                Kind::Builtin => f.builtin.is_some(),
                 Kind::Command => !f.program.trim().is_empty(),
                 Kind::Url => !f.address.trim().is_empty(),
             }
@@ -437,6 +445,9 @@ impl Add {
     fn mode(&self) -> Result<NewMode, Field> {
         let f = &self.fields;
         Ok(match f.kind {
+            Kind::Builtin => NewMode::Builtin {
+                builtin: f.builtin.ok_or(Field::Form)?,
+            },
             Kind::Command => NewMode::Command(NewCommand {
                 program: f.program.trim().to_owned(),
                 args: f.args.clone(),
@@ -466,6 +477,7 @@ impl Add {
     /// What this flow sends now, secret values aside.
     fn sending(&self, mode: &NewMode) -> Sent {
         let shape = match mode {
+            NewMode::Builtin { builtin } => Shape::Builtin { builtin: *builtin },
             NewMode::Command(c) => Shape::Command {
                 program: c.program.clone(),
                 args: c.args.clone(),
@@ -594,6 +606,23 @@ impl Add {
         }
     }
 
+    /// Picks a built-in bridge. If the Name field is empty or still matches the previously
+    /// picked built-in's default label, returns the new default name so the input stays in sync.
+    pub fn set_builtin(&mut self, builtin: BuiltinBridge) -> Option<String> {
+        let previous = self.fields.builtin.map(BuiltinBridge::label);
+        self.fields.builtin = Some(builtin);
+        self.cleared();
+        let current = self.fields.name.trim();
+        if current.is_empty() || previous.is_some_and(|label| current == label) {
+            let next = builtin.label().to_owned();
+            self.fields.name = next.clone();
+            self.edited_at(Field::Name);
+            Some(next)
+        } else {
+            None
+        }
+    }
+
     /// The lock on variable `ix`: a secret, kept in the keyring, or not. One already kept,
     /// opened, is to be typed again. Its new state, if there is such a variable.
     pub fn toggle_secret(&mut self, ix: usize) -> Option<bool> {
@@ -700,7 +729,7 @@ impl Add {
     /// From the form to the next step, once the daemon has what it says.
     fn advance(&mut self) {
         self.step = match self.fields.kind {
-            Kind::Command => Step::Connect,
+            Kind::Builtin | Kind::Command => Step::Connect,
             Kind::Url => Step::Token,
         };
         self.held = false;
@@ -746,7 +775,7 @@ impl Add {
             }));
         }
         Some(match self.fields.kind {
-            Kind::Command => {
+            Kind::Builtin | Kind::Command => {
                 self.calling = Some(Called::Restart);
                 Effect::Restart(RestartBridge { id })
             }
@@ -1675,5 +1704,45 @@ mod tests {
         let printed = format!("{add:?} {:?}", add.fields.env);
         assert!(!printed.contains(SECRET), "{printed}");
         assert!(printed.contains("zed@acme.dev"));
+    }
+
+    #[test]
+    fn builtin_flow_auto_fills_name_and_registers_builtin_mode() {
+        let mut add = Add::new(Kind::Builtin);
+        assert!(!add.filled());
+        assert_eq!(add.counted(), (1, 2));
+
+        assert_eq!(
+            add.set_builtin(BuiltinBridge::Gitlab),
+            Some("GitLab".into())
+        );
+        assert!(add.filled());
+        // Switching before the user edits the name updates it to the new label.
+        assert_eq!(add.set_builtin(BuiltinBridge::Jira), Some("Jira".into()));
+        assert_eq!(add.fields().name, "Jira");
+        // Once the user types a custom name, picking another built-in keeps it.
+        add.typed(Typed {
+            name: "Work Jira".into(),
+            ..Typed::default()
+        });
+        assert_eq!(add.set_builtin(BuiltinBridge::Sentry), None);
+        assert_eq!(add.fields().name, "Work Jira");
+
+        let r = registered(add.next(&[]));
+        assert_eq!(r.id, Some(id("work-jira")));
+        assert_eq!(r.name, "Work Jira");
+        assert_eq!(
+            r.mode,
+            NewMode::Builtin {
+                builtin: BuiltinBridge::Sentry
+            }
+        );
+        assert_eq!(
+            add.answered(Called::Register, Answer::Done, &[], now()),
+            None
+        );
+        assert_eq!(add.step, Step::Connect);
+        assert_eq!(add.counted(), (2, 2));
+        assert!(matches!(add.try_again(), Some(Effect::Restart(_))));
     }
 }

@@ -124,7 +124,7 @@ stream-json
 --permission-prompt-tool
 stdio
 --settings
-{"autoMemoryEnabled":false,"hooks":{"PreToolUse":[{"hooks":[{"command":"/usr/bin/armctl hook --run r1","type":"command"}],"matcher":"*"}]},"includeGitInstructions":false,"permissions":{"allow":["mcp__armageddon__events_search","mcp__armageddon__events_get","mcp__armageddon__workstream_get","mcp__armageddon__workstream_note","mcp__armageddon__propose_action","mcp__armageddon__ask_user"]}}
+{"autoMemoryEnabled":false,"hooks":{"PreToolUse":[{"hooks":[{"command":"/usr/bin/armctl hook --run r1","type":"command"}],"matcher":"*"}]},"includeGitInstructions":false,"permissions":{"allow":["mcp__armageddon__events_search","mcp__armageddon__events_get","mcp__armageddon__workstream_get","mcp__armageddon__workstream_note","mcp__armageddon__propose_action","mcp__armageddon__withdraw_proposal","mcp__armageddon__ask_user"]}}
 --model
 opus
 --append-system-prompt
@@ -149,7 +149,7 @@ stream-json
 --permission-prompt-tool
 stdio
 --settings
-{"autoMemoryEnabled":false,"hooks":{"PreToolUse":[{"hooks":[{"command":"/usr/bin/armctl hook --run r1","type":"command"}],"matcher":"*"}]},"includeGitInstructions":false,"permissions":{"allow":["mcp__armageddon__events_search","mcp__armageddon__events_get","mcp__armageddon__workstream_get","mcp__armageddon__workstream_note","mcp__armageddon__propose_action","mcp__armageddon__ask_user"]}}
+{"autoMemoryEnabled":false,"hooks":{"PreToolUse":[{"hooks":[{"command":"/usr/bin/armctl hook --run r1","type":"command"}],"matcher":"*"}]},"includeGitInstructions":false,"permissions":{"allow":["mcp__armageddon__events_search","mcp__armageddon__events_get","mcp__armageddon__workstream_get","mcp__armageddon__workstream_note","mcp__armageddon__propose_action","mcp__armageddon__withdraw_proposal","mcp__armageddon__ask_user"]}}
 --model
 opus
 --append-system-prompt
@@ -166,7 +166,7 @@ PROMPT
 --mcp-config
 /run/armageddon/mcp/r1/mcp.json
 --settings
-{"autoMemoryEnabled":false,"hooks":{"PreToolUse":[{"hooks":[{"command":"/usr/bin/armctl hook --run r1","type":"command"}],"matcher":"*"}]},"includeGitInstructions":false,"permissions":{"allow":["mcp__armageddon__events_search","mcp__armageddon__events_get","mcp__armageddon__workstream_get","mcp__armageddon__workstream_note","mcp__armageddon__propose_action","mcp__armageddon__ask_user"]}}
+{"autoMemoryEnabled":false,"hooks":{"PreToolUse":[{"hooks":[{"command":"/usr/bin/armctl hook --run r1","type":"command"}],"matcher":"*"}]},"includeGitInstructions":false,"permissions":{"allow":["mcp__armageddon__events_search","mcp__armageddon__events_get","mcp__armageddon__workstream_get","mcp__armageddon__workstream_note","mcp__armageddon__propose_action","mcp__armageddon__withdraw_proposal","mcp__armageddon__ask_user"]}}
 --model
 opus
 --append-system-prompt

@@ -20,8 +20,8 @@ use tokio::sync::{mpsc, oneshot};
 use super::asks::RunAsk;
 use super::store::HostSessionId;
 use crate::mcp::catalogue::{
-    AskUser, BridgeRequest, EventsGet, EventsSearch, PinSet, ProposeAction, WorkstreamGet,
-    WorkstreamNote,
+    AskUser, BridgeRequest, EventsGet, EventsSearch, PinSet, ProposeAction, WithdrawProposal,
+    WorkstreamGet, WorkstreamNote,
 };
 use crate::mcp::host::ToolResult;
 use crate::mcp::{CallKey, Data, Done, RunRecord, RunRef, ToolError, ToolHost};
@@ -91,6 +91,19 @@ pub trait DaemonTools: Send + Sync {
         key: CallKey,
         a: ProposeAction,
     ) -> BoxFuture<'_, ToolResult<Done>>;
+    /// Withdraws a pending or stale proposal that is no longer appropriate.
+    fn withdraw_proposal(
+        &self,
+        _run: &HostRun,
+        _key: CallKey,
+        _a: WithdrawProposal,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        Box::pin(async move {
+            Err(ToolError::Refused(Data::from(serde_json::json!(
+                "withdraw_proposal is not supported by this host."
+            ))))
+        })
+    }
     fn dropped(&self, run: &HostRun, tool: McpTool, key: Option<CallKey>);
 
     /// Dynamic bridge tools synthesized from connected bridges' `Hello` declarations.
@@ -238,6 +251,16 @@ impl ToolHost for HostTools {
                 .map(|w| w.as_str().to_owned());
             self.daemon.propose_action(&run, key, a).await
         })
+    }
+
+    fn withdraw_proposal(
+        &self,
+        run: &RunRef,
+        key: CallKey,
+        a: WithdrawProposal,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        let run = self.get(run);
+        Box::pin(async move { self.daemon.withdraw_proposal(&run?, key, a).await })
     }
 
     fn ask_user(&self, run: &RunRef, key: CallKey, a: AskUser) -> BoxFuture<'_, ToolResult<Done>> {

@@ -14,14 +14,17 @@ pub mod dynamic;
 pub mod endpoint;
 pub mod hook;
 pub mod host;
+pub mod provenance;
 pub mod relay;
 pub mod result;
 pub mod rpc;
 pub mod server;
 
+pub use catalogue::{AgentPrecondition, WithdrawProposal};
 pub use dynamic::{DynamicToolKind, DynamicToolSpec, tools_from_hellos};
 pub use host::{
     CallKey, Data, Done, DoneWords, ONLY_THIS_REPLY, Proposes, REPLY_KEYS, REPLY_KEYS_ONLY,
     RunRecord, RunRef, ToolError, ToolHost,
 };
+pub use provenance::{ProvenanceCheck, RunDataProvenance};
 pub use server::{Bounds, Server};

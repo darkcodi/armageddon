@@ -4,4 +4,5 @@
 pub mod ask;
 pub mod generic;
 pub mod investigate;
+pub mod recheck;
 pub mod reply;

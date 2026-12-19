@@ -473,6 +473,10 @@ struct DynamicProposeArgs {
     target: Option<String>,
     #[serde(default)]
     sources: Vec<EventRef>,
+    #[serde(default)]
+    preconditions: Vec<catalogue::AgentPrecondition>,
+    #[serde(default)]
+    depends_on: Vec<armageddon_proto::ids::Ref>,
 }
 
 async fn dispatch_resolved<H: ToolHost + ?Sized>(
@@ -577,6 +581,12 @@ async fn dispatch_dynamic<H: ToolHost + ?Sized>(
                 }
                 (None, _) => None,
             };
+            if let Err(e) = catalogue::check_preconditions_and_depends(
+                &parsed.preconditions,
+                &parsed.depends_on,
+            ) {
+                return bad(e, max);
+            }
             let action = catalogue::ProposeAction {
                 bridge: spec.bridge.clone(),
                 kind: kind.clone(),
@@ -589,6 +599,8 @@ async fn dispatch_dynamic<H: ToolHost + ?Sized>(
                 risk: None,
                 alternatives: Vec::new(),
                 workstream: record.workstream.as_ref().map(|w| w.as_str().to_owned()),
+                preconditions: parsed.preconditions,
+                depends_on: parsed.depends_on,
             };
             let packet = action.packet(
                 Provenance::Dev,
@@ -660,6 +672,7 @@ async fn dispatch<H: ToolHost + ?Sized>(
             },
             Err(e) => bad(e, max),
         },
+        McpTool::WithdrawProposal => writing!(catalogue::WithdrawProposal, withdraw_proposal),
         McpTool::AskUser => writing!(catalogue::AskUser, ask_user),
     }
 }
@@ -687,6 +700,7 @@ pub fn sentences() -> Vec<&'static str> {
             W::Pinned,
             W::ProposalSaved,
             W::ProposalRevised,
+            W::ProposalWithdrawn,
             W::Asked,
             W::AnswerCame,
             W::RequestSent,

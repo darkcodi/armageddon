@@ -5,11 +5,12 @@
 
 use armageddon_proto::Timestamp;
 use armageddon_proto::ids::{BridgeId, EventId, Ref};
+use armageddon_proto::local_api::ids::ProposalId;
 use armageddon_proto::local_api::proposals::{
     Claim, MAX_ALTERNATIVES, MAX_CLAIMS, MAX_CONTEXT_OBJECTS, MAX_PACKET_TEXT_CHARS, MAX_SOURCES,
     MAX_WHY_NOW_CHARS, Packet, Provenance,
 };
-use armageddon_proto::vocab::{ActionKind, EventKind, RequestKind};
+use armageddon_proto::vocab::{ActionKind, EventKind, PreconditionName, RequestKind};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -129,6 +130,26 @@ impl From<CheckedClaim> for Claim {
     }
 }
 
+/// Maximum preconditions an agent may attach to one proposal.
+pub const MAX_AGENT_PRECONDITIONS: usize = 16;
+
+/// Maximum watched refs an agent may attach to `depends_on` on one proposal.
+pub const MAX_DEPENDS_ON: usize = 20;
+
+/// One precondition an agent attaches to a proposed action (Proposal §12).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentPrecondition {
+    /// Optional bridge id that evaluates this precondition; defaults to the action's bridge.
+    /// Set to another bridge for cross-bridge preconditions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge: Option<BridgeId>,
+    /// System-prefixed precondition name declared in that bridge's `Hello`.
+    pub name: PreconditionName,
+    /// Expected value or parameter object grounded in tool data from this run.
+    pub value: Value,
+}
+
 /// Proposes an action for the person to approve, with what its card shows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -169,6 +190,25 @@ pub struct ProposeAction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 128))]
     pub workstream: Option<String>,
+    /// Preconditions bridges must verify before executing the action (Proposal §12).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = MAX_AGENT_PRECONDITIONS))]
+    pub preconditions: Vec<AgentPrecondition>,
+    /// Event or subject refs that, if updated in the event stream, mark this proposal stale.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = MAX_DEPENDS_ON))]
+    pub depends_on: Vec<Ref>,
+}
+
+/// Withdraws a pending or stale proposal that is no longer appropriate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WithdrawProposal {
+    /// The proposal's id (`prop_...`).
+    pub proposal_id: ProposalId,
+    /// Plain-English reason why the proposal is withdrawn: up to 1,000 characters.
+    #[schemars(length(min = 1, max = 1000))]
+    pub reason: String,
 }
 
 /// A choice on the question card.
@@ -344,7 +384,40 @@ impl Check for ProposeAction {
         if let Some(w) = &self.workstream {
             workstream("workstream", w)?;
         }
+        check_preconditions_and_depends(&self.preconditions, &self.depends_on)?;
         Ok(())
+    }
+}
+
+pub(crate) fn check_preconditions_and_depends(
+    preconditions: &[AgentPrecondition],
+    depends_on: &[Ref],
+) -> Result<(), String> {
+    count(
+        "preconditions",
+        preconditions.len(),
+        0,
+        MAX_AGENT_PRECONDITIONS,
+    )?;
+    let pre_bytes = serde_json::to_vec(preconditions).map_or(usize::MAX, |v| v.len());
+    if pre_bytes > MAX_OBJECT_BYTES {
+        return Err(format!(
+            "preconditions: larger than {MAX_OBJECT_BYTES} bytes"
+        ));
+    }
+    count("depends_on", depends_on.len(), 0, MAX_DEPENDS_ON)?;
+    for (i, r) in depends_on.iter().enumerate() {
+        if depends_on[..i].contains(r) {
+            return Err(format!("depends_on[{i}]: duplicate ref"));
+        }
+    }
+    Ok(())
+}
+
+impl Check for WithdrawProposal {
+    fn check(&self) -> Result<(), String> {
+        chars("reason", self.reason.trim(), 1, 1000)?;
+        chars("reason", &self.reason, 1, 1000)
     }
 }
 
@@ -419,9 +492,14 @@ pub fn description(tool: McpTool) -> &'static str {
             "Proposes an action, such as a reply or a ticket comment, for the person to \
              approve. It never sends anything: the person sees the proposal in Armageddon \
              and decides. Say why now, name the events it is based on, and list the claims \
-             it relies on with whether a source shows each; a summary, the risk and \
-             alternatives are there when they help the person decide. Repeating the same \
-             proposal returns the first one."
+             it relies on with whether a source shows each; a summary, the risk, \
+             alternatives, preconditions and depends_on refs are there when they help keep \
+             the proposal safe and current. Repeating the same proposal returns the first \
+             one."
+        }
+        McpTool::WithdrawProposal => {
+            "Withdraws a pending or stale proposal that is no longer appropriate, giving \
+             a short reason for the person. Repeating the same withdrawal is safe."
         }
         McpTool::AskUser => {
             "Asks the person a question. The answer doesn't come back from this call: it \
@@ -456,6 +534,7 @@ pub fn input_schema(tool: McpTool) -> Value {
         McpTool::BridgeRequest => schema::<BridgeRequest>(),
         McpTool::PinSet => pin_schema(),
         McpTool::ProposeAction => schema::<ProposeAction>(),
+        McpTool::WithdrawProposal => schema::<WithdrawProposal>(),
         McpTool::AskUser => schema::<AskUser>(),
     }
 }

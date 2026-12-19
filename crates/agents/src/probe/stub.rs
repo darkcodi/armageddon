@@ -29,6 +29,7 @@ fn input_schema(tool: McpTool) -> Value {
         McpTool::WorkstreamNote | McpTool::PinSet => "text",
         McpTool::BridgeRequest => "request",
         McpTool::ProposeAction => "summary",
+        McpTool::WithdrawProposal => "reason",
         McpTool::AskUser => "question",
     };
     json!({"type": "object", "properties": {field: {"type": "string"}}, "required": [field],

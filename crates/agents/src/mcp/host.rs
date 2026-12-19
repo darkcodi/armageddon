@@ -44,8 +44,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::catalogue::{
-    AskUser, BridgeRequest, EventsGet, EventsSearch, PinSet, ProposeAction, WorkstreamGet,
-    WorkstreamNote,
+    AskUser, BridgeRequest, EventsGet, EventsSearch, PinSet, ProposeAction, WithdrawProposal,
+    WorkstreamGet, WorkstreamNote,
 };
 use crate::model::{McpTool, Role};
 use crate::runtime::BoxFuture;
@@ -178,6 +178,7 @@ pub enum DoneWords {
     Pinned,
     ProposalSaved,
     ProposalRevised,
+    ProposalWithdrawn,
     Asked,
     AnswerCame,
     RequestSent,
@@ -204,6 +205,7 @@ impl DoneWords {
                 "Your earlier proposal for this was updated with these details, and still \
                  waits for the person. Nothing has been sent. Don't say it was done."
             }
+            Self::ProposalWithdrawn => "Proposal withdrawn. Nothing was sent or executed.",
             Self::Asked => {
                 "Asked. The answer will come later as a new message in this conversation; \
                  end your turn now."
@@ -290,6 +292,18 @@ pub trait ToolHost: Send + Sync {
         key: CallKey,
         a: ProposeAction,
     ) -> BoxFuture<'_, ToolResult<Done>>;
+    fn withdraw_proposal(
+        &self,
+        _run: &RunRef,
+        _key: CallKey,
+        _a: WithdrawProposal,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        Box::pin(async move {
+            Err(ToolError::Refused(Data::from(serde_json::json!(
+                "withdraw_proposal is not supported by this host."
+            ))))
+        })
+    }
     fn ask_user(&self, run: &RunRef, key: CallKey, a: AskUser) -> BoxFuture<'_, ToolResult<Done>>;
 
     /// A call that was stopped (its time bound) or cancelled by the client, and so may not

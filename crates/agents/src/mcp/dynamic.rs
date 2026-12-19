@@ -87,6 +87,22 @@ fn is_dynamic_with_prefix(name: &str, prefix: &str) -> bool {
 pub fn tools_from_hellos(hellos: &[(BridgeId, Hello)]) -> Vec<DynamicToolSpec> {
     let mut used = BTreeSet::new();
     let mut out = Vec::new();
+    let cross_bridge_preconditions: Vec<(BridgeId, String, String)> = hellos
+        .iter()
+        .flat_map(|(bridge, hello)| {
+            hello
+                .preconditions
+                .iter()
+                .filter(|p| p.for_actions.is_empty())
+                .map(|p| {
+                    (
+                        bridge.clone(),
+                        p.name.as_str().to_owned(),
+                        clean_text(&p.about, 120),
+                    )
+                })
+        })
+        .collect();
     for (bridge, hello) in hellos {
         let display = clean_text(
             hello
@@ -180,9 +196,44 @@ pub fn tools_from_hellos(hellos: &[(BridgeId, Hello)]) -> Vec<DynamicToolSpec> {
             } else {
                 format!("{base_desc}.")
             };
-            let description = format!(
+            let mut description = format!(
                 "{lead} Creates a proposal for the person to review and approve; never sends or executes it directly."
             );
+            let default_preconditions: Vec<String> = hello
+                .preconditions
+                .iter()
+                .filter(|p| p.default && p.for_actions.iter().any(|k| k == &a.kind))
+                .map(|p| {
+                    format_precondition_note(None, p.name.as_str(), &clean_text(&p.about, 120))
+                })
+                .collect();
+            if !default_preconditions.is_empty() {
+                description.push_str(" Default preconditions checked automatically: ");
+                description.push_str(&default_preconditions.join("; "));
+                description.push('.');
+            }
+            let optional_preconditions: Vec<String> = hello
+                .preconditions
+                .iter()
+                .filter(|p| !p.default && p.for_actions.iter().any(|k| k == &a.kind))
+                .map(|p| {
+                    format_precondition_note(None, p.name.as_str(), &clean_text(&p.about, 120))
+                })
+                .collect();
+            if !optional_preconditions.is_empty() {
+                description.push_str(" Optional preconditions: ");
+                description.push_str(&optional_preconditions.join("; "));
+                description.push('.');
+            }
+            if !cross_bridge_preconditions.is_empty() {
+                let cross: Vec<String> = cross_bridge_preconditions
+                    .iter()
+                    .map(|(b, name, about)| format_precondition_note(Some(b), name, about))
+                    .collect();
+                description.push_str(" Available cross-bridge preconditions: ");
+                description.push_str(&cross.join("; "));
+                description.push('.');
+            }
             let payload_schema = a
                 .payload_schema
                 .clone()
@@ -219,6 +270,27 @@ pub fn tools_from_hellos(hellos: &[(BridgeId, Hello)]) -> Vec<DynamicToolSpec> {
                             "additionalProperties": false
                         },
                         "maxItems": 20
+                    },
+                    "preconditions": {
+                        "type": "array",
+                        "description": "Optional preconditions that bridges verify before executing the action. Set `bridge` for cross-bridge preconditions.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "bridge": { "type": "string" },
+                                "name": { "type": "string" },
+                                "value": {}
+                            },
+                            "required": ["name", "value"],
+                            "additionalProperties": false
+                        },
+                        "maxItems": 16
+                    },
+                    "depends_on": {
+                        "type": "array",
+                        "description": "Optional event or subject refs that mark this proposal stale if updated.",
+                        "items": { "type": "string" },
+                        "maxItems": 20
                     }
                 },
                 "required": ["payload", "why_now"],
@@ -235,6 +307,18 @@ pub fn tools_from_hellos(hellos: &[(BridgeId, Hello)]) -> Vec<DynamicToolSpec> {
         }
     }
     out
+}
+
+fn format_precondition_note(bridge: Option<&BridgeId>, name: &str, about: &str) -> String {
+    let label = match bridge {
+        Some(b) => format!("{b}/{name}"),
+        None => name.to_owned(),
+    };
+    if about.is_empty() {
+        label
+    } else {
+        format!("{label} ({about})")
+    }
 }
 
 fn clean_text(text: &str, max: usize) -> String {
@@ -413,5 +497,97 @@ mod tests {
             assert!(t.mcp_name.len() <= MAX_TOOL_NAME_LEN, "{}", t.mcp_name);
             assert!(is_dynamic_read(&t.mcp_name), "{}", t.mcp_name);
         }
+    }
+
+    #[test]
+    fn hello_preconditions_and_cross_bridge_preconditions_surface_in_propose_descriptions() {
+        let code_bridge: BridgeId = "vcs-main".parse().expect("vcs bridge");
+        let chat_bridge: BridgeId = "chat-main".parse().expect("chat bridge");
+        let code_hello: Hello = from_value(json!({
+            "protocol": "1.0",
+            "bridge": {"name": "Code", "version": "1.0.0"},
+            "base_url": "http://127.0.0.1:47902",
+            "system": "vcs",
+            "state": "ok",
+            "scopes": [],
+            "event_kinds": ["change.review_requested"],
+            "action_kinds": [
+                {"kind": "test.echo", "label": "Echo"},
+                {"kind": "change.approve", "label": "Approve change", "description": "Approve a change request"}
+            ],
+            "request_kinds": [{"kind": "test.ping"}],
+            "preconditions": [
+                {
+                    "name": "vcs.head_sha",
+                    "for": ["change.approve"],
+                    "about": "The change head commit has not moved.",
+                    "default": true
+                },
+                {
+                    "name": "vcs.pipeline_green",
+                    "for": ["change.approve"],
+                    "about": "The latest pipeline passed.",
+                    "default": false
+                }
+            ]
+        }))
+        .expect("code hello");
+        let chat_hello: Hello = from_value(json!({
+            "protocol": "1.0",
+            "bridge": {"name": "Chat", "version": "1.0.0"},
+            "base_url": "http://127.0.0.1:47903",
+            "system": "chat",
+            "state": "ok",
+            "scopes": [],
+            "event_kinds": ["message.dm"],
+            "action_kinds": [{"kind": "test.echo", "label": "Echo"}],
+            "request_kinds": [{"kind": "test.ping"}],
+            "preconditions": [
+                {
+                    "name": "chat.thread_quiet_since",
+                    "for": [],
+                    "about": "No new replies in this thread since drafting.",
+                    "default": false
+                }
+            ]
+        }))
+        .expect("chat hello");
+
+        let tools = tools_from_hellos(&[(code_bridge, code_hello), (chat_bridge, chat_hello)]);
+        let approve = tools
+            .iter()
+            .find(|t| t.mcp_name == "bridge_propose__vcs_main__change_approve")
+            .expect("approve tool");
+        assert!(
+            approve
+                .description
+                .contains("Default preconditions checked automatically: vcs.head_sha"),
+            "{}",
+            approve.description
+        );
+        assert!(
+            approve
+                .description
+                .contains("Optional preconditions: vcs.pipeline_green"),
+            "{}",
+            approve.description
+        );
+        assert!(
+            approve.description.contains(
+                "Available cross-bridge preconditions: chat-main/chat.thread_quiet_since"
+            ),
+            "{}",
+            approve.description
+        );
+        assert!(
+            approve.input_schema["properties"]
+                .get("preconditions")
+                .is_some()
+        );
+        assert!(
+            approve.input_schema["properties"]
+                .get("depends_on")
+                .is_some()
+        );
     }
 }

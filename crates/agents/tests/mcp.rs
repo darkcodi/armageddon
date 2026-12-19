@@ -323,6 +323,7 @@ fn plan_tools(role: Role) -> Vec<&'static str> {
             "workstream_get",
             "workstream_note",
             "propose_action",
+            "withdraw_proposal",
             "ask_user",
         ],
     }
@@ -467,7 +468,7 @@ async fn bad_arguments_get_an_error_result_that_names_where() {
         ),
         (
             "propose_action",
-            json!({"bridge": "slack", "kind": "message.reply", "payload": {}, "why_now": "w", "sources": [{"bridge": "s", "id": "slack:message:2"}], "preconditions": []}),
+            json!({"bridge": "slack", "kind": "message.reply", "payload": {}, "why_now": "w", "sources": [{"bridge": "s", "id": "slack:message:2"}], "preconditions": [{"name": "chat.quiet"}]}),
             "preconditions",
         ),
         ("ask_user", long_choices.take(), "choices"),
@@ -535,7 +536,8 @@ fn each_schema_is_one_plain_object_with_no_draft_and_no_refs() {
         required,
         ["bridge", "kind", "payload", "why_now", "sources"].into()
     );
-    assert!(p["properties"].get("preconditions").is_none());
+    assert!(p["properties"].get("preconditions").is_some());
+    assert!(p["properties"].get("depends_on").is_some());
 }
 
 #[test]
@@ -1497,7 +1499,8 @@ async fn dynamic_tools_from_hello_are_listed_and_dispatched_through_bridge_reque
     assert!(!read_err, "{read_text}");
     assert!(read_text.starts_with(DoneWords::RequestSent.text()));
 
-    // Calling a dynamic write ALWAYS dispatches to ToolHost::propose_action (never executes).
+    // Calling a dynamic write ALWAYS dispatches to ToolHost::propose_action (never executes),
+    // forwarding agent preconditions (including cross-bridge) and depends_on refs.
     let prop_res = c
         .call(
             3,
@@ -1505,7 +1508,15 @@ async fn dynamic_tools_from_hello_are_listed_and_dispatched_through_bridge_reque
             json!({
                 "payload": {"text": "On it!"},
                 "why_now": "Answer the teammate's question.",
-                "summary": "Reply in thread"
+                "summary": "Reply in thread",
+                "preconditions": [
+                    {
+                        "bridge": "chat-main",
+                        "name": "chat.thread_quiet_since",
+                        "value": {"thread": "chat:msg:C1:1", "since": "2026-12-15T10:00:00Z"}
+                    }
+                ],
+                "depends_on": ["chat:msg:C1:1"]
             }),
         )
         .await;
@@ -1523,6 +1534,12 @@ async fn dynamic_tools_from_hello_are_listed_and_dispatched_through_bridge_reque
     assert_eq!(calls[1].1["bridge"], "chat-main");
     assert_eq!(calls[1].1["kind"], "message.reply");
     assert_eq!(calls[1].1["payload"]["text"], "On it!");
+    assert_eq!(
+        calls[1].1["preconditions"][0]["name"],
+        "chat.thread_quiet_since"
+    );
+    assert_eq!(calls[1].1["preconditions"][0]["bridge"], "chat-main");
+    assert_eq!(calls[1].1["depends_on"][0], "chat:msg:C1:1");
 
     // Drafter cannot call dynamic read tools (only roles with BridgeRequest or Assistant).
     host.set_role(Role::Drafter);
@@ -1629,4 +1646,93 @@ fn hook_allows_dynamic_bridge_tools_for_permitted_roles_and_still_fails_closed()
             "expected deny for {bad}"
         );
     }
+}
+
+#[tokio::test]
+async fn withdraw_proposal_works_through_mcp_server_and_hook_enforces_role() {
+    use armageddon_agents::mcp::DoneWords;
+    use armageddon_agents::mcp::hook::{Fence, Verdict, judge};
+
+    let host = FakeHost::new(Role::Assistant);
+    let mut c = Client::start(&host, Bounds::default());
+    c.init().await;
+
+    let res = c
+        .call(
+            1,
+            "withdraw_proposal",
+            json!({
+                "proposal_id": "prop_01JFZ0000000000000000000P1",
+                "reason": "The thread was already answered by the user."
+            }),
+        )
+        .await;
+    let (text, is_err) = result_text(&res);
+    assert!(!is_err, "{text}");
+    assert!(text.starts_with(DoneWords::ProposalWithdrawn.text()));
+    let calls = host.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, McpTool::WithdrawProposal);
+    assert_eq!(calls[0].1["proposal_id"], "prop_01JFZ0000000000000000000P1");
+
+    // Repeating the same withdrawal is idempotent (1 effect).
+    let res2 = c
+        .call(
+            2,
+            "withdraw_proposal",
+            json!({
+                "proposal_id": "prop_01JFZ0000000000000000000P1",
+                "reason": "The thread was already answered by the user."
+            }),
+        )
+        .await;
+    assert!(!result_text(&res2).1);
+    assert_eq!(host.effects(McpTool::WithdrawProposal), 1);
+
+    // Roles without WithdrawProposal cannot call it through MCP server or hook.
+    host.set_role(Role::Drafter);
+    let denied = c
+        .call(
+            3,
+            "withdraw_proposal",
+            json!({
+                "proposal_id": "prop_01JFZ0000000000000000000P1",
+                "reason": "stale"
+            }),
+        )
+        .await;
+    assert_eq!(error_code(&denied), -32602);
+    c.close().await.unwrap();
+
+    let wire = json!({
+        "tool_name": "mcp__armageddon__withdraw_proposal",
+        "tool_input": {
+            "proposal_id": "prop_01JFZ0000000000000000000P1",
+            "reason": "stale"
+        }
+    })
+    .to_string()
+    .into_bytes();
+    assert_eq!(
+        judge(
+            &Fence {
+                role: Role::Assistant,
+                worktree: None,
+                api_socket: None
+            },
+            &wire
+        ),
+        Verdict::Pass
+    );
+    assert!(matches!(
+        judge(
+            &Fence {
+                role: Role::Drafter,
+                worktree: None,
+                api_socket: None
+            },
+            &wire
+        ),
+        Verdict::Deny(_)
+    ));
 }

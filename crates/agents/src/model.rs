@@ -150,11 +150,12 @@ pub enum McpTool {
     BridgeRequest,
     PinSet,
     ProposeAction,
+    WithdrawProposal,
     AskUser,
 }
 
 impl McpTool {
-    pub const ALL: [McpTool; 8] = [
+    pub const ALL: [McpTool; 9] = [
         McpTool::EventsSearch,
         McpTool::EventsGet,
         McpTool::WorkstreamGet,
@@ -162,6 +163,7 @@ impl McpTool {
         McpTool::BridgeRequest,
         McpTool::PinSet,
         McpTool::ProposeAction,
+        McpTool::WithdrawProposal,
         McpTool::AskUser,
     ];
 
@@ -175,6 +177,7 @@ impl McpTool {
             McpTool::BridgeRequest => "bridge_request",
             McpTool::PinSet => "pin_set",
             McpTool::ProposeAction => "propose_action",
+            McpTool::WithdrawProposal => "withdraw_proposal",
             McpTool::AskUser => "ask_user",
         }
     }

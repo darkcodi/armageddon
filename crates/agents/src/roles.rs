@@ -97,6 +97,7 @@ pub const ASSISTANT: RoleSpec = RoleSpec {
         READ[2],
         McpTool::WorkstreamNote,
         McpTool::ProposeAction,
+        McpTool::WithdrawProposal,
         McpTool::AskUser,
     ],
     mcp_asks: &[],

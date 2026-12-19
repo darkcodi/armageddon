@@ -1264,3 +1264,213 @@ async fn skipped_only_and_rule_only_drains_do_not_set_cooldown() {
     );
     assert_eq!(x.inference.requests().len(), 1);
 }
+
+// ---------------------------------------------------------------- structured audit decisions
+
+#[tokio::test(start_paused = true)]
+async fn audit_decisions_record_skipped_events_with_revisions() {
+    let x = world(MemoryStore::default(), vec![], vec![]).await;
+
+    let mut hist = ambient(1, "old message");
+    hist.history = true;
+    hist.revision = 1;
+    let hist_id = hist.event.id.clone();
+
+    let mut own = mine(2);
+    own.revision = 1;
+    let own_id = own.event.id.clone();
+
+    let mut gone = ambient(3, "deleted");
+    gone.event.deleted = true;
+    gone.event.text = None;
+    gone.revision = 2;
+    gone.workstream = None;
+    let gone_id = gone.event.id.clone();
+
+    x.add(hist);
+    x.add(own);
+    x.add(gone);
+    x.until("skipped batch recorded", |x| x.store.cursor() == Some(3))
+        .await;
+
+    let writes = x.store.triages();
+    assert_eq!(writes.len(), 1);
+    let decisions = &writes[0].decisions;
+    assert_eq!(decisions.len(), 3);
+
+    for d in decisions {
+        assert!(
+            matches!(d.outcome, TriageOutcome::Skipped { ref reason } if !reason.is_empty()),
+            "expected Skipped outcome, got {d:?}"
+        );
+        assert!(!d.needs_you);
+        assert_eq!(d.playbook, None);
+        assert!(d.runs.is_empty());
+        assert!(!d.reason.is_empty());
+        assert_eq!(d.bridge, slack());
+    }
+
+    assert_eq!(decisions[0].event_id, hist_id);
+    assert_eq!(decisions[0].event_revision, 1);
+    assert_eq!(
+        decisions[0].workstream,
+        WorkstreamDecision::Linked { workstream: ws() }
+    );
+
+    assert_eq!(decisions[1].event_id, own_id);
+    assert_eq!(decisions[1].event_revision, 1);
+
+    assert_eq!(decisions[2].event_id, gone_id);
+    assert_eq!(decisions[2].event_revision, 2);
+    assert_eq!(decisions[2].workstream, WorkstreamDecision::None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn audit_decisions_record_needs_you_without_playbook_and_fallbacks() {
+    // Only returns a verdict for e1; e2 is omitted by the model so it hits Fallback::Missing.
+    let answer = json!({
+        "verdicts": [{
+            "event": "e1",
+            "kind": "update",
+            "needs_you": true,
+            "playbook": "none",
+            "why_now": "Needs your sign-off before freeze"
+        }]
+    });
+    let x = world(MemoryStore::default(), vec![], vec![answer]).await;
+
+    let mut first = ambient(10, "can you sign off before freeze?");
+    first.revision = 3;
+    let first_id = first.event.id.clone();
+
+    let mut second = ambient(11, "unclassified fallback event");
+    second.workstream = None;
+    second.revision = 1;
+    let second_id = second.event.id.clone();
+
+    let mut resolved = message(12, THREAD_A, "alert.resolved", "all clear");
+    resolved.mentions_me = false;
+    let resolved_id = resolved.id.clone();
+
+    x.add(first);
+    x.add(second);
+    x.add(stored(resolved));
+    x.until("burst recorded", |x| x.store.cursor() == Some(3))
+        .await;
+
+    let writes = x.store.triages();
+    assert_eq!(writes.len(), 1);
+    let decisions = &writes[0].decisions;
+    assert_eq!(decisions.len(), 3);
+
+    // e1: model verdict with needs_you=true, playbook=None.
+    let d1 = &decisions[0];
+    assert_eq!(d1.event_id, first_id);
+    assert_eq!(d1.event_revision, 3);
+    assert_eq!(d1.outcome, TriageOutcome::Decided);
+    assert!(d1.needs_you);
+    assert_eq!(d1.playbook, None);
+    assert_eq!(d1.reason, "Needs your sign-off before freeze");
+    assert_eq!(
+        d1.workstream,
+        WorkstreamDecision::Linked { workstream: ws() }
+    );
+    assert!(d1.runs.is_empty());
+
+    // e2: missing verdict -> Fallback with needs_you=true, playbook=None, non-empty reason.
+    let d2 = &decisions[1];
+    assert_eq!(d2.event_id, second_id);
+    assert_eq!(d2.event_revision, 1);
+    assert!(
+        matches!(d2.outcome, TriageOutcome::Fallback { ref reason } if !reason.is_empty()),
+        "expected Fallback outcome, got {d2:?}"
+    );
+    assert!(d2.needs_you);
+    assert_eq!(d2.playbook, None);
+    assert!(!d2.reason.is_empty());
+    assert_eq!(d2.workstream, WorkstreamDecision::None);
+    assert!(d2.runs.is_empty());
+
+    // alert.resolved: rule-decided with needs_you=false.
+    let d3 = &decisions[2];
+    assert_eq!(d3.event_id, resolved_id);
+    assert_eq!(d3.outcome, TriageOutcome::Decided);
+    assert!(!d3.needs_you);
+    assert_eq!(d3.playbook, None);
+    assert!(!d3.reason.is_empty());
+    assert!(d3.runs.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn audit_decisions_record_started_and_updated_drafter_session_ids() {
+    let (ga, gb) = (Gate::new(), Gate::new());
+    let x = world(
+        MemoryStore::default(),
+        vec![drafter(&ga), drafter(&gb)],
+        vec![asks(3), asks(1)],
+    )
+    .await;
+
+    let a1 = ask(10, THREAD_A);
+    let a2 = ask(12, THREAD_A);
+    let b1 = ask(14, THREAD_B);
+    let (a1_id, a2_id, b1_id) = (
+        a1.event.id.clone(),
+        a2.event.id.clone(),
+        b1.event.id.clone(),
+    );
+
+    x.add(a1);
+    x.add(a2);
+    x.add(b1);
+    x.until("first burst recorded", |x| x.store.cursor() == Some(3))
+        .await;
+
+    let mut drafters = x.drafters();
+    drafters.sort_by_key(|r| r.given_through);
+    assert_eq!(drafters.len(), 2);
+    let drafter_a = drafters[0].id.clone();
+    let drafter_b = drafters[1].id.clone();
+
+    let first_write = &x.store.triages()[0];
+    assert_eq!(first_write.decisions.len(), 3);
+    for (d, expected_id, expected_run) in [
+        (&first_write.decisions[0], &a1_id, &drafter_a),
+        (&first_write.decisions[1], &a2_id, &drafter_a),
+        (&first_write.decisions[2], &b1_id, &drafter_b),
+    ] {
+        assert_eq!(&d.event_id, expected_id);
+        assert_eq!(d.outcome, TriageOutcome::Decided);
+        assert!(d.needs_you);
+        assert_eq!(d.playbook.as_deref(), Some("reply"));
+        assert_eq!(
+            d.workstream,
+            WorkstreamDecision::Linked { workstream: ws() }
+        );
+        assert_eq!(d.runs, vec![expected_run.clone()]);
+    }
+
+    // Follow-up ask on THREAD_A routes through `more()` to drafter_a and records its SessionId.
+    let a3 = ask(16, THREAD_A);
+    let a3_id = a3.event.id.clone();
+    x.add(a3);
+    x.until("follow-up given to drafter_a", |x| {
+        x.store
+            .record(&drafter_a)
+            .is_some_and(|r| r.given_through == Some(4))
+    })
+    .await;
+    ga.open();
+    gb.open();
+    x.until("follow-up burst recorded", |x| x.store.cursor() == Some(4))
+        .await;
+
+    let second_write = &x.store.triages()[1];
+    assert_eq!(second_write.decisions.len(), 1);
+    let d4 = &second_write.decisions[0];
+    assert_eq!(d4.event_id, a3_id);
+    assert_eq!(d4.outcome, TriageOutcome::Decided);
+    assert!(d4.needs_you);
+    assert_eq!(d4.playbook.as_deref(), Some("reply"));
+    assert_eq!(d4.runs, vec![drafter_a]);
+}

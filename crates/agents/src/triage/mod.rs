@@ -114,6 +114,17 @@ pub enum Playbook {
     Fix,
 }
 
+impl Playbook {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reply => "reply",
+            Self::Review => "review",
+            Self::Investigate => "investigate",
+            Self::Fix => "fix",
+        }
+    }
+}
+
 /// What triage made of an event.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Verdict {

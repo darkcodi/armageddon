@@ -60,6 +60,7 @@ impl Case {
                     per_day_micros: None,
                 },
                 investigator_ask: vec!["splunk".try_into().unwrap()],
+                triage_timing: Default::default(),
             },
         }
     }

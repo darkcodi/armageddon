@@ -46,8 +46,8 @@ pub use pins::{PinTold, words as press_words};
 pub use restart::{Reasked, Requests};
 pub use store::{
     ANSWER_LOST, BridgeWait, DrafterGuidance, Ends, EventWorkstream, GO_ON, HostSessionId,
-    HostStore, IntakeStore, MAX_EVENTS_AFTER, OpenTool, RESTARTED, SessionRecord, SessionSetup,
-    StoreError, StoredEvent, TRY_AGAIN, ThreadKey, TriageWrite, Turn, TurnKind,
+    HostStore, IntakeStore, MAX_EVENTS_AFTER, OpenTool, RESTARTED, RecordedDecision, SessionRecord,
+    SessionSetup, StoreError, StoredEvent, TRY_AGAIN, ThreadKey, TriageWrite, Turn, TurnKind,
 };
 pub use store::{
     ANSWER_TOO_LARGE, ANSWERS_WITHDRAWN, AskChanges, AskSaved, BRIDGE_ANSWERED, Interrupted,

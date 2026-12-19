@@ -163,6 +163,7 @@ impl Writer {
                 } else {
                     vec![]
                 },
+                triage_timing: Default::default(),
             },
             search: c.mapping_revision.map(|revision| job::Search {
                 revision,

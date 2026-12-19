@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use armageddon_proto::Event;
 use armageddon_proto::hello::Account;
-use armageddon_proto::ids::{BridgeId, Ref};
+use armageddon_proto::ids::{BridgeId, EventId, Ref};
 use armageddon_proto::local_api::agents::SessionState;
 use armageddon_proto::local_api::agents::asks::{
     Answer, AskBrief, AskRow, AskState, AskWhat, Question,
@@ -18,6 +18,7 @@ use armageddon_proto::local_api::agents::asks::{
 use armageddon_proto::local_api::agents::transcript::{EntryWhat, ToolCall};
 use armageddon_proto::local_api::ids::{AskId, RuleId, WorkstreamId};
 use armageddon_proto::local_api::proposals::AgentRole;
+use armageddon_proto::local_api::triage::{TriageOutcome, WorkstreamDecision};
 use armageddon_proto::time::Timestamp;
 
 use serde::{Deserialize, Serialize};
@@ -701,6 +702,8 @@ pub trait HostStore: Send + Sync {
 pub struct StoredEvent {
     pub bridge: BridgeId,
     pub event: Event,
+    /// The event's revision in the store (1-based).
+    pub revision: u32,
     /// The workstream it was matched to.
     pub workstream: Option<EventWorkstream>,
     /// You replied in its subject after it (SPEC §10.1).
@@ -716,6 +719,20 @@ pub struct EventWorkstream {
     pub title: String,
 }
 
+/// One per-event triage decision persisted alongside a [`TriageWrite`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedDecision {
+    pub bridge: BridgeId,
+    pub event_id: EventId,
+    pub event_revision: u32,
+    pub outcome: TriageOutcome,
+    pub playbook: Option<String>,
+    pub workstream: WorkstreamDecision,
+    pub needs_you: bool,
+    pub reason: String,
+    pub runs: Vec<HostSessionId>,
+}
+
 /// One burst's triage, kept with the cursor in one transaction.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TriageWrite {
@@ -727,6 +744,8 @@ pub struct TriageWrite {
     pub events: Vec<i64>,
     /// The [`crate::triage::TriageRecord`] as JSON, which the store keeps and never reads.
     pub record: String,
+    /// Structured per-event decisions (both skipped and triaged) for the audit log.
+    pub decisions: Vec<RecordedDecision>,
 }
 
 /// The most events [`IntakeStore::events_after`] answers.

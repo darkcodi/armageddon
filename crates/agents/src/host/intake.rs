@@ -29,13 +29,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::triage::{EventKey, Skip};
+use armageddon_proto::ids::{BridgeId, EventId};
+use armageddon_proto::local_api::ids::WorkstreamId;
+use armageddon_proto::local_api::triage::{TriageOutcome, WorkstreamDecision};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::store::{
-    Ends, HostSessionId, HostStore, IntakeStore, SessionSetup, StoreError, StoredEvent, ThreadKey,
-    TriageWrite, Turn, TurnKind,
+    Ends, HostSessionId, HostStore, IntakeStore, RecordedDecision, SessionSetup, StoreError,
+    StoredEvent, ThreadKey, TriageWrite, Turn, TurnKind,
 };
 use super::{Host, HostError};
 use crate::governor::Wall;
@@ -44,8 +46,8 @@ use crate::prompt::{Nonce, PromptError};
 use crate::runtime::Inference;
 use crate::triage::collector::MAX_EVENTS;
 use crate::triage::{
-    Collector, CollectorTiming, RecordEvent, Ruled, TriageConfig, TriageEvent, rule,
-    triage_with_settings,
+    Collector, CollectorTiming, EventKey, Failure, Fallback, Floor, RecordEvent, Rule, Ruled, Skip,
+    TriageConfig, TriageEvent, Triaged, Verdict, Why, rule, triage_with_settings,
 };
 
 /// How long the intake waits before reading again after it failed, doubling each time it
@@ -152,15 +154,22 @@ impl From<HostError> for Stop {
 }
 
 /// Whether a drafter took the asks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Given {
-    Given,
+    Given(Option<HostSessionId>),
     /// It has failed or been stopped.
     Ended,
 }
 
 fn fresh() -> Result<Nonce, Stop> {
     Nonce::fresh().map_err(|e| Stop::Failed(format!("no nonce: {e}")))
+}
+
+/// A skipped event alongside its store revision and matched workstream.
+struct SkippedEvent {
+    record: RecordEvent,
+    revision: u32,
+    workstream: Option<WorkstreamId>,
 }
 
 /// The events read since the cursor: what the next record holds.
@@ -174,8 +183,10 @@ struct Read {
     seqs: Vec<i64>,
     /// Each waiting event's latest seq and what the store said of it.
     stored: HashMap<EventKey, (i64, StoredEvent)>,
-    /// What the rules skipped, for the record.
-    skipped: Vec<RecordEvent>,
+    /// Revision and workstream for every event read in the current batch, including skips.
+    meta: HashMap<EventKey, (u32, Option<WorkstreamId>)>,
+    /// What the rules skipped, for the record and audit log.
+    skipped: Vec<SkippedEvent>,
 }
 
 struct Task {
@@ -255,17 +266,26 @@ impl Task {
                         answered: stored.answered,
                         history: stored.history,
                     };
+                    let key = te.key();
+                    let revision = stored.revision;
+                    let workstream = stored.workstream.as_ref().map(|w| w.id.clone());
+                    read.meta
+                        .insert(key.clone(), (revision, workstream.clone()));
                     if let Ruled::Skip(s) = rule(&te) {
                         collector.remove(&te);
-                        read.stored.remove(&te.key());
-                        read.skipped.push(RecordEvent {
-                            id: te.key(),
-                            ruled: Ruled::Skip(s),
+                        read.stored.remove(&key);
+                        read.skipped.push(SkippedEvent {
+                            record: RecordEvent {
+                                id: key,
+                                ruled: Ruled::Skip(s),
+                            },
+                            revision,
+                            workstream,
                         });
                         continue;
                     }
                     read.seqs.push(seq);
-                    read.stored.insert(te.key(), (seq, stored));
+                    read.stored.insert(key, (seq, stored));
                     collector.insert(te, now());
                 }
                 if should_flush(&collector, &read, now()) {
@@ -280,7 +300,9 @@ impl Task {
                     // The rules settled the whole batch: recorded now, never read again.
                     // Skipped-only drains never set `last_run`.
                     let marks = std::mem::take(&mut read.seqs);
-                    cursor = self.record(marks, &mut read, cursor, None).await?;
+                    cursor = self
+                        .record(marks, &mut read, cursor, None, HashMap::new())
+                        .await?;
                 }
             }
             if should_flush(&collector, &read, now()) {
@@ -348,9 +370,19 @@ impl Task {
                 event.history = facts.history;
                 true
             } else {
-                read.skipped.push(RecordEvent {
-                    id: key,
-                    ruled: Ruled::Skip(Skip::Superseded),
+                let (revision, workstream) = read
+                    .stored
+                    .get(&key)
+                    .map(|(_, s)| (s.revision, s.workstream.as_ref().map(|w| w.id.clone())))
+                    .or_else(|| read.meta.get(&key).cloned())
+                    .unwrap_or((1, None));
+                read.skipped.push(SkippedEvent {
+                    record: RecordEvent {
+                        id: key,
+                        ruled: Ruled::Skip(Skip::Superseded),
+                    },
+                    revision,
+                    workstream,
                 });
                 false
             }
@@ -376,6 +408,7 @@ impl Task {
                 })
             })
             .collect();
+        let mut started_runs: HashMap<EventKey, Vec<HostSessionId>> = HashMap::new();
         for mut group in reply::group(asking) {
             // A long model call may span another push. A later revision
             // gets its own turn at its new seq, never the obsolete turn.
@@ -399,12 +432,27 @@ impl Task {
             let Some(answer) = group.asking.last().cloned() else {
                 continue;
             };
+            let keys: Vec<EventKey> = group
+                .asking
+                .iter()
+                .map(|e| EventKey::Stored {
+                    bridge: group.bridge.clone(),
+                    id: e.id.clone(),
+                })
+                .collect();
             group.answer = answer;
-            self.draft(group, read).await?;
+            if let Some(session) = self.draft(group, read).await? {
+                for key in keys {
+                    let runs = started_runs.entry(key).or_default();
+                    if !runs.contains(&session) {
+                        runs.push(session.clone());
+                    }
+                }
+            }
         }
         let seqs = std::mem::take(&mut read.seqs);
         let next_cursor = self
-            .record(seqs, read, cursor, Some(triaged.record))
+            .record(seqs, read, cursor, Some(triaged), started_runs)
             .await?;
         Ok((next_cursor, ran_model))
     }
@@ -414,21 +462,83 @@ impl Task {
         events: Vec<i64>,
         read: &mut Read,
         cursor: i64,
-        triaged: Option<crate::triage::TriageRecord>,
+        triaged: Option<Triaged>,
+        mut started_runs: HashMap<EventKey, Vec<HostSessionId>>,
     ) -> Result<i64, Stop> {
-        let at = self.parts.wall.now().into();
-        let mut record = triaged.unwrap_or(crate::triage::TriageRecord {
-            at,
-            events: Vec::new(),
-            too_large: Vec::new(),
-            calls: Vec::new(),
-        });
-        let skipped = std::mem::take(&mut read.skipped);
-        record.events.splice(0..0, skipped);
-        let record = serde_json::to_string(&record).map_err(|e| Stop::Failed(e.to_string()))?;
         if read.through <= cursor {
             return Ok(cursor);
         }
+        let at = self.parts.wall.now().into();
+        let skipped = std::mem::take(&mut read.skipped);
+        let mut decisions = Vec::with_capacity(
+            skipped.len() + triaged.as_ref().map_or(0, |t| t.record.events.len()),
+        );
+        for s in &skipped {
+            if let (EventKey::Stored { bridge, id }, Ruled::Skip(skip)) =
+                (&s.record.id, &s.record.ruled)
+            {
+                decisions.push(skipped_decision(
+                    bridge.clone(),
+                    id.clone(),
+                    s.revision,
+                    workstream_decision(s.workstream.clone()),
+                    *skip,
+                ));
+            }
+        }
+        let mut record = match triaged {
+            Some(triaged) => {
+                let mut verdicts: HashMap<EventKey, Verdict> =
+                    triaged.verdicts.into_iter().collect();
+                for ev in &triaged.record.events {
+                    let EventKey::Stored { bridge, id } = &ev.id else {
+                        continue;
+                    };
+                    let (revision, ws) = read
+                        .stored
+                        .get(&ev.id)
+                        .map(|(_, s)| (s.revision, s.workstream.as_ref().map(|w| w.id.clone())))
+                        .or_else(|| read.meta.get(&ev.id).cloned())
+                        .unwrap_or((1, None));
+                    let workstream = workstream_decision(ws);
+                    match &ev.ruled {
+                        Ruled::Skip(skip) => {
+                            decisions.push(skipped_decision(
+                                bridge.clone(),
+                                id.clone(),
+                                revision,
+                                workstream,
+                                *skip,
+                            ));
+                        }
+                        Ruled::Decided(_) | Ruled::Ask(_) => {
+                            if let Some(verdict) = verdicts.remove(&ev.id) {
+                                let runs = started_runs.remove(&ev.id).unwrap_or_default();
+                                decisions.push(verdict_decision(
+                                    bridge.clone(),
+                                    id.clone(),
+                                    revision,
+                                    workstream,
+                                    verdict,
+                                    runs,
+                                ));
+                            }
+                        }
+                    }
+                }
+                triaged.record
+            }
+            None => crate::triage::TriageRecord {
+                at,
+                events: Vec::new(),
+                too_large: Vec::new(),
+                calls: Vec::new(),
+            },
+        };
+        record
+            .events
+            .splice(0..0, skipped.into_iter().map(|s| s.record));
+        let record = serde_json::to_string(&record).map_err(|e| Stop::Failed(e.to_string()))?;
         self.parts
             .store
             .record_triage(TriageWrite {
@@ -436,6 +546,7 @@ impl Task {
                 through: read.through,
                 events,
                 record,
+                decisions,
             })
             .await?;
         if self.failing.take().is_some() {
@@ -443,11 +554,17 @@ impl Task {
         }
         read.marks = 0;
         read.stored.clear();
+        read.meta.clear();
         Ok(read.through)
     }
 
-    /// A thread's asks: to its drafter, or to a new one.
-    async fn draft(&mut self, group: ReplyGroup, read: &Read) -> Result<(), Stop> {
+    /// A thread's asks: to its drafter, or to a new one. Returns the drafter session id when
+    /// one was started or updated for the reply group.
+    async fn draft(
+        &mut self,
+        group: ReplyGroup,
+        read: &Read,
+    ) -> Result<Option<HostSessionId>, Stop> {
         let seq_of = |e: &armageddon_proto::Event| {
             read.stored
                 .get(&EventKey::Stored {
@@ -457,24 +574,24 @@ impl Task {
                 .map(|(s, _)| *s)
         };
         let Some(through) = group.asking.iter().filter_map(seq_of).max() else {
-            return Ok(());
+            return Ok(None);
         };
         let thread = ThreadKey {
             bridge: group.bridge.clone(),
             subject: group.subject.clone(),
         };
         if let Some(current) = self.host_store().drafter_of(thread.clone()).await? {
-            match self.more(current, group.clone(), read, through).await? {
-                Given::Given => return Ok(()),
+            match self.try_more(current, group.clone(), read, through).await? {
+                Given::Given(session) => return Ok(session),
                 // Stopped or failed since the store answered: the asks are for a new one.
                 Given::Ended => {}
             }
         }
         match self.start(group.clone(), thread, read, through).await {
-            Ok(()) => Ok(()),
+            Ok(session) => Ok(session),
             // A drafter became current meanwhile (a person's Retry): the asks go to it. One
             // that ends meanwhile too leaves them in the Inbox, triaged.
-            Err(Stop::Busy(current)) => self.more(current, group, read, through).await.map(|_| ()),
+            Err(Stop::Busy(current)) => self.more(current, group, read, through).await,
             Err(e) => Err(e),
         }
     }
@@ -486,7 +603,7 @@ impl Task {
         thread: ThreadKey,
         read: &Read,
         through: i64,
-    ) -> Result<(), Stop> {
+    ) -> Result<Option<HostSessionId>, Stop> {
         let workstream = read
             .stored
             .get(&EventKey::Stored {
@@ -518,7 +635,7 @@ impl Task {
             nonce,
         ) else {
             // No prompt could be made of it: the ask stays in the Inbox, triaged.
-            return Ok(());
+            return Ok(None);
         };
         let d = &self.parts.drafter;
         let setup = SessionSetup {
@@ -542,14 +659,29 @@ impl Task {
             .start_given_with_guides(setup, Some(through), drafter_guidance.guide_ids)
             .await
         {
-            Ok(_) => Ok(()),
+            Ok(id) => Ok(Some(id)),
             Err(HostError::DrafterBusy { current }) => Err(Stop::Busy(current)),
             Err(e) => Err(e.into()),
         }
     }
 
-    /// The thread's new asks for its drafter `current`: only what it wasn't given.
+    /// Sends the thread's new asks to its drafter `current`, returning `Some(current)` if
+    /// updated or already given.
     async fn more(
+        &mut self,
+        current: HostSessionId,
+        group: ReplyGroup,
+        read: &Read,
+        through: i64,
+    ) -> Result<Option<HostSessionId>, Stop> {
+        match self.try_more(current, group, read, through).await? {
+            Given::Given(session) => Ok(session),
+            Given::Ended => Ok(None),
+        }
+    }
+
+    /// The thread's new asks for its drafter `current`: only what it wasn't given.
+    async fn try_more(
         &mut self,
         current: HostSessionId,
         mut group: ReplyGroup,
@@ -570,7 +702,7 @@ impl Task {
         });
         let Some(answer) = group.asking.last().cloned() else {
             // Given already: a re-triage after a restart gives nothing again.
-            return Ok(Given::Given);
+            return Ok(Given::Given(Some(current)));
         };
         group.answer = answer;
         let events = self
@@ -602,20 +734,20 @@ impl Task {
                     now,
                     fresh()?,
                 ) else {
-                    return Ok(Given::Given);
+                    return Ok(Given::Given(None));
                 };
                 text
             }
-            Err(_) => return Ok(Given::Given),
+            Err(_) => return Ok(Given::Given(None)),
         };
         match self.host.more(&current, Turn::more(text), through).await {
-            Ok(()) => Ok(Given::Given),
+            Ok(()) => Ok(Given::Given(Some(current))),
             Err(HostError::Ended) => Ok(Given::Ended),
             // It waits for your answer and holds all it can: not taken, its `given_through`
             // unmoved, so the thread's next events bring these again.
             Err(HostError::Full) => {
                 tracing::warn!(session = %current, "a drafter waiting for you holds all it can: new events wait for the thread's next");
-                Ok(Given::Given)
+                Ok(Given::Given(None))
             }
             Err(e) => Err(e.into()),
         }
@@ -623,6 +755,153 @@ impl Task {
 
     fn host_store(&self) -> Arc<dyn HostStore> {
         Arc::clone(&self.host.0.parts.store)
+    }
+}
+
+fn workstream_decision(ws: Option<WorkstreamId>) -> WorkstreamDecision {
+    match ws {
+        Some(workstream) => WorkstreamDecision::Linked { workstream },
+        None => WorkstreamDecision::None,
+    }
+}
+
+fn skipped_decision(
+    bridge: BridgeId,
+    event_id: EventId,
+    event_revision: u32,
+    workstream: WorkstreamDecision,
+    skip: Skip,
+) -> RecordedDecision {
+    let (short, reason) = match skip {
+        Skip::History => (
+            "historical backfill",
+            "Skipped: occurred before scope tracking began.",
+        ),
+        Skip::Tombstone => (
+            "deleted at source",
+            "Skipped: event was deleted at the source.",
+        ),
+        Skip::Mine => ("own message", "Skipped: your own message or action."),
+        Skip::Superseded => (
+            "superseded by newer revision",
+            "Skipped: superseded by a newer revision.",
+        ),
+    };
+    RecordedDecision {
+        bridge,
+        event_id,
+        event_revision,
+        outcome: TriageOutcome::Skipped {
+            reason: short.to_owned(),
+        },
+        playbook: None,
+        workstream,
+        needs_you: false,
+        reason: reason.to_owned(),
+        runs: Vec::new(),
+    }
+}
+
+fn verdict_decision(
+    bridge: BridgeId,
+    event_id: EventId,
+    event_revision: u32,
+    workstream: WorkstreamDecision,
+    verdict: Verdict,
+    runs: Vec<HostSessionId>,
+) -> RecordedDecision {
+    let playbook = verdict.playbook.map(|p| p.as_str().to_owned());
+    let (outcome, reason) = match verdict.why {
+        Why::Rule { rule } => (TriageOutcome::Decided, rule_reason(rule).to_owned()),
+        Why::Model { why_now, raised } => {
+            let trimmed = why_now.trim();
+            let reason = if !trimmed.is_empty() {
+                trimmed.to_owned()
+            } else {
+                match raised {
+                    Some(Floor::DirectMessage) => "Kept visible: direct message.".to_owned(),
+                    Some(Floor::Mention) => "Kept visible: mentioned you.".to_owned(),
+                    Some(Floor::Assigned) => "Kept visible: assigned to you.".to_owned(),
+                    None => "Triaged by model.".to_owned(),
+                }
+            };
+            (TriageOutcome::Decided, reason)
+        }
+        Why::Fallback { fallback } => {
+            let (short, reason) = fallback_reason(fallback);
+            (
+                TriageOutcome::Fallback {
+                    reason: short.to_owned(),
+                },
+                reason.to_owned(),
+            )
+        }
+    };
+    RecordedDecision {
+        bridge,
+        event_id,
+        event_revision,
+        outcome,
+        playbook,
+        workstream,
+        needs_you: verdict.needs_you,
+        reason,
+        runs,
+    }
+}
+
+fn rule_reason(rule: Rule) -> &'static str {
+    match rule {
+        Rule::Answered => "Answered by your reply in the thread.",
+        Rule::ReviewRequested => "Review requested directly.",
+        Rule::Alert => "Serious alert triggered investigation.",
+        Rule::AlertResolved => "Alert resolved.",
+    }
+}
+
+fn fallback_reason(fallback: Fallback) -> (&'static str, &'static str) {
+    match fallback {
+        Fallback::TooLarge => (
+            "event too large",
+            "Fallback: event exceeded the triage call size limit.",
+        ),
+        Fallback::Missing => (
+            "missing verdict",
+            "Fallback: model response omitted a verdict for this event.",
+        ),
+        Fallback::Duplicated => (
+            "duplicate verdict",
+            "Fallback: model response returned duplicate verdicts for this event.",
+        ),
+        Fallback::CallFailed { failure } => match failure {
+            Failure::Prompt => (
+                "prompt build failed",
+                "Fallback: could not build a triage prompt.",
+            ),
+            Failure::Request => ("invalid request", "Fallback: triage request was rejected."),
+            Failure::Spawn => (
+                "runtime failed to start",
+                "Fallback: triage runtime failed to start.",
+            ),
+            Failure::Exit => (
+                "runtime exited unexpectedly",
+                "Fallback: triage runtime exited without a result.",
+            ),
+            Failure::Failed => ("model call failed", "Fallback: triage model call failed."),
+            Failure::NoOutput => (
+                "empty model output",
+                "Fallback: triage model returned no output.",
+            ),
+            Failure::Output => (
+                "unreadable model output",
+                "Fallback: triage model output could not be parsed.",
+            ),
+            Failure::Timeout => ("model timeout", "Fallback: triage model call timed out."),
+            Failure::Refused => (
+                "blocked by governor",
+                "Fallback: triage call was refused by budget or role limits.",
+            ),
+        },
     }
 }
 

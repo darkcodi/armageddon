@@ -20,7 +20,7 @@ pub use armageddon_agents::host::memory::{FakeLauncher, FakeRequests, FakeTools,
 pub use armageddon_agents::host::{Backoff, PermissionParts, SettingsSource};
 pub use armageddon_agents::host::{
     DrafterConfig, EventWorkstream, Host, HostError, HostSessionId, Intake, IntakeParts, Parts,
-    Reasked, SessionRecord, StoredEvent, ThreadKey, Turn,
+    Reasked, RecordedDecision, SessionRecord, StoredEvent, ThreadKey, Turn,
 };
 pub use armageddon_agents::mcp::catalogue::ProposeAction;
 pub use armageddon_agents::mcp::{CallKey, DoneWords, Proposes, RunRef, ToolHost};
@@ -32,6 +32,7 @@ pub use armageddon_proto::Event;
 pub use armageddon_proto::ids::{BridgeId, Ref};
 pub use armageddon_proto::local_api::agents::SessionState;
 pub use armageddon_proto::local_api::ids::WorkstreamId;
+pub use armageddon_proto::local_api::triage::{TriageOutcome, WorkstreamDecision};
 pub use jiff::tz::TimeZone;
 pub use serde_json::{Value, json};
 
@@ -283,6 +284,7 @@ pub fn stored(event: Event) -> StoredEvent {
     StoredEvent {
         bridge: slack(),
         event,
+        revision: 1,
         workstream: Some(EventWorkstream {
             id: ws(),
             title: "Release 2.31".into(),

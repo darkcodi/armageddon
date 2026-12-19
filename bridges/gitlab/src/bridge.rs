@@ -177,14 +177,40 @@ impl Bridge for GitLabBridge {
             .precondition_decl(
                 "gitlab.exists",
                 ["change.comment", "change.approve"],
-                Some(json!({"change": "<mr ref>", "exists": true})),
+                Some(json!({
+                    "type": "object",
+                    "required": ["change", "exists"],
+                    "properties": {
+                        "change": {
+                            "type": "string",
+                            "description": "GitLab MR ref"
+                        },
+                        "exists": {
+                            "type": "boolean",
+                            "description": "Whether the merge request must exist"
+                        }
+                    }
+                })),
                 "The merge request still exists",
                 true,
             )
             .precondition_decl(
                 "gitlab.head_sha",
                 ["change.comment", "change.approve"],
-                Some(json!({"change": "<mr ref>", "sha": "<40 hex>"})),
+                Some(json!({
+                    "type": "object",
+                    "required": ["change", "sha"],
+                    "properties": {
+                        "change": {
+                            "type": "string",
+                            "description": "GitLab MR ref"
+                        },
+                        "sha": {
+                            "type": "string",
+                            "description": "Expected 40-char commit SHA"
+                        }
+                    }
+                })),
                 "The MR head is still this commit",
                 true,
             )

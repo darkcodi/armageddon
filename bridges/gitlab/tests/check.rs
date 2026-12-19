@@ -98,7 +98,20 @@ async fn hello_declares_descriptions_and_gitlab_preconditions() {
     );
     assert_eq!(
         exists.params,
-        Some(json!({"change": "<mr ref>", "exists": true}))
+        Some(json!({
+            "type": "object",
+            "required": ["change", "exists"],
+            "properties": {
+                "change": {
+                    "type": "string",
+                    "description": "GitLab MR ref"
+                },
+                "exists": {
+                    "type": "boolean",
+                    "description": "Whether the merge request must exist"
+                }
+            }
+        }))
     );
     assert_eq!(exists.about, "The merge request still exists");
     assert!(exists.default);
@@ -117,7 +130,20 @@ async fn hello_declares_descriptions_and_gitlab_preconditions() {
     );
     assert_eq!(
         head.params,
-        Some(json!({"change": "<mr ref>", "sha": "<40 hex>"}))
+        Some(json!({
+            "type": "object",
+            "required": ["change", "sha"],
+            "properties": {
+                "change": {
+                    "type": "string",
+                    "description": "GitLab MR ref"
+                },
+                "sha": {
+                    "type": "string",
+                    "description": "Expected 40-char commit SHA"
+                }
+            }
+        }))
     );
     assert_eq!(head.about, "The MR head is still this commit");
     assert!(head.default);

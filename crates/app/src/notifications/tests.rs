@@ -69,15 +69,62 @@ fn words_leave_inputs_and_secrets_out_of_both_surfaces() {
         (command, "Permission needed"),
         (reply, "Reply posted"),
     ] {
-        let words = words::words(&serde_json::from_value(payload).unwrap());
+        let words = words::words(&serde_json::from_value(payload).unwrap(), &[]);
         assert_eq!(words.title, title);
         assert_eq!(words.line, title);
         assert!(!words.body.contains("private"));
     }
-    let words = words::words(&notice(3));
+    let words = words::words(&notice(3), &[]);
     assert_eq!(words.line, "Reply posted in #team-payments");
     assert_eq!(words.title, "Reply posted");
     assert!(!words.body.contains("#team-payments"));
+}
+
+#[test]
+fn unknown_third_party_bridge_uses_hello_display_name_in_notifications() {
+    let linear: armageddon_proto::local_api::Bridge = serde_json::from_value(json!({
+        "id": "linear-work",
+        "name": "linear-work",
+        "mode": { "mode": "url", "base_url": "http://127.0.0.1:9999" },
+        "enabled": true,
+        "registered_at": "2026-12-15T09:00:00Z",
+        "status": { "state": "ok", "since": "2026-12-15T09:00:00Z" },
+        "coverage": { "fresh": 0, "stale": 0, "broken": 0, "archived": 0 },
+        "hello": {
+            "at": "2026-12-15T09:00:00Z",
+            "protocol": "1.0",
+            "name": "linear-bridge",
+            "version": "1.0.0",
+            "display_name": "Linear",
+            "icon": "layers",
+            "system": "linear",
+            "scopes": [],
+            "event_kinds": [],
+            "action_kinds": [],
+            "request_kinds": [],
+            "has_settings": false
+        }
+    }))
+    .unwrap();
+    let bridges = [linear];
+
+    // Bridge permission ask uses hello.display_name and kind generically.
+    let mut asked = data(0);
+    asked["ask"]["what"]["call"]["bridge"] = json!("linear-work");
+    asked["ask"]["what"]["call"]["kind"] = json!("query");
+    let w = words::words(&serde_json::from_value(asked).unwrap(), &bridges);
+    assert_eq!(w.title, "Allow a Linear query?");
+
+    // Health notices (behind and recovered) use hello.display_name generically.
+    let mut behind = data(4);
+    behind["bridge"] = json!("linear-work");
+    behind["what"] = json!("behind");
+    let w = words::words(&serde_json::from_value(behind.clone()).unwrap(), &bridges);
+    assert_eq!(w.title, "Linear is behind");
+
+    behind["what"] = json!("recovered");
+    let w = words::words(&serde_json::from_value(behind).unwrap(), &bridges);
+    assert_eq!(w.title, "Linear caught up");
 }
 
 struct Rig {
@@ -908,7 +955,7 @@ fn a_push_is_pushed_or_asks_did_it_push() {
         let mut n = data(3);
         n["what"] = json!(what);
         n["proposal"] = json!(push);
-        let words = words::words(&serde_json::from_value(n).unwrap());
+        let words = words::words(&serde_json::from_value(n).unwrap(), &[]);
         assert_eq!(words.title, want);
         assert!(!words.body.contains("armageddon/"));
     }

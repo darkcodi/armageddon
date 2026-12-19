@@ -305,7 +305,6 @@ impl Palette {
                                 .as_ref()
                                 .is_some_and(|h| h.system.as_str() == hit.r#ref.system())
                     })
-                    && matches!(hit.r#ref.ref_type(), "issue" | "ticket")
                 {
                     let mut cmd = Item::new(
                         Target::Watch(Box::new(hit.clone())),

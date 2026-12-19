@@ -52,12 +52,26 @@ pub fn permission_title(call: &Call) -> String {
 }
 
 pub fn permission(call: &Call) -> String {
+    permission_for(call, &[])
+}
+
+pub fn permission_for(call: &Call, bridges: &[armageddon_proto::local_api::Bridge]) -> String {
     match call {
-        Call::Bridge { bridge, kind, .. } => format!(
-            "run a {} {}",
-            crate::identity::source_display_name(bridge.as_str()),
-            kind.as_str()
-        ),
+        Call::Bridge { bridge, kind, .. } => {
+            let display = crate::identity::display_name_for(bridge, bridges);
+            let label = bridges
+                .iter()
+                .find(|b| &b.id == bridge)
+                .and_then(|b| b.hello.as_ref())
+                .and_then(|h| h.request_kinds.iter().find(|k| k.kind == kind.as_str()))
+                .and_then(|k| k.label.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match label {
+                Some(label) => format!("{display}: {}", visible(label)),
+                None => format!("run a {display} {}", kind.as_str()),
+            }
+        }
         Call::Bash { .. } => "run a command".into(),
         Call::File {
             old_chars: Some(_), ..

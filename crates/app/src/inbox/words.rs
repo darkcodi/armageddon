@@ -149,10 +149,7 @@ fn number(n: usize) -> String {
 
 /// A bridge's name, as the list and the sidebar's foot say it.
 pub fn name(id: &armageddon_proto::BridgeId, bridges: &[Bridge]) -> String {
-    bridges.iter().find(|b| &b.id == id).map_or_else(
-        || identity::source_display_name(id.as_str()),
-        |b| identity::source_display_name(&b.name),
-    )
+    identity::display_name_for(id, bridges)
 }
 
 /// The sources behind, from the summary's `behind` (DESIGN, Source health): a source is a

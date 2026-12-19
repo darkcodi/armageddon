@@ -619,11 +619,10 @@ fn is_test(kind: &str) -> bool {
 }
 
 /// What a bridge reports, from its event kinds in its hello's order, in SPEC §15.1's words:
-/// each said once, mentions of the person last ("Merge requests, pipelines, comments, mentions
-/// of @zzz"). `system` names changes (GitLab's merge requests, GitHub's pull requests).
+/// each said once, mentions of the person last ("Changes, pipelines, comments, mentions of @zzz").
 pub fn reports<'a>(
     kinds: impl IntoIterator<Item = &'a str>,
-    system: &str,
+    _system: &str,
     handle: Option<&str>,
 ) -> Option<String> {
     let mut words: Vec<String> = Vec::new();
@@ -641,10 +640,6 @@ pub fn reports<'a>(
             ("message", "thread_reply") => "Thread replies",
             ("ticket", "created" | "assigned" | "transitioned" | "updated") => "Tickets",
             ("ticket" | "change", "commented") => "Comments",
-            ("change", _) if system == "gitlab" || system.starts_with("gitlab-") => {
-                "Merge requests"
-            }
-            ("change", _) if system == "github" || system.starts_with("github-") => "Pull requests",
             ("change", _) => "Changes",
             ("pipeline", _) => "Pipelines",
             ("deploy", _) => "Deploys",
@@ -1995,11 +1990,11 @@ mod tests {
                 "gitlab"
             )
             .as_deref(),
-            Some("Merge requests, pipelines, comments, mentions of @zzz")
+            Some("Changes, pipelines, comments, mentions of @zzz")
         );
         assert_eq!(
             say(&["change.opened"], "github").as_deref(),
-            Some("Pull requests")
+            Some("Changes")
         );
         assert_eq!(
             say(&["change.opened"], "gerrit").as_deref(),

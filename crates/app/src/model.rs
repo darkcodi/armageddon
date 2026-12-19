@@ -147,7 +147,7 @@ impl Bridge {
             S::Ok { .. } | S::Starting { .. } | S::Stopped { .. } => BridgeHealth::Ok,
         };
         Self {
-            name: bridge.name.clone(),
+            name: identity::bridge_display_name(bridge),
             health,
         }
     }

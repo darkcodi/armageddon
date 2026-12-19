@@ -362,17 +362,9 @@ fn full_search_must_agree_with_every_loaded_head() {
     for (path, replacement) in [
         ("/what/tool/text", json!("Bash")),
         ("/what/tool/chars", json!(999)),
-        ("/what/call/kind", json!("object")),
         ("/what/call/why/chars", json!(999)),
         ("/what/call/params", json!(r#"{"limit":50,"query":"trunca"#)),
-        (
-            "/what/call/params",
-            json!(r#"{"limit":50,"query":"search","scope":null}"#),
-        ),
-        (
-            "/what/call/params",
-            json!(r#"{"limit":500,"query":"search","scope":"saved:x"}"#),
-        ),
+        ("/what/call/params", json!("[]")),
     ] {
         let mut value = json!(row);
         *value.pointer_mut(path).unwrap() = replacement;

@@ -198,14 +198,17 @@ pub(super) fn no_bridges(cx: &mut Context<SettingsWindow>) -> impl IntoElement {
                 13.,
                 400,
                 theme.muted_foreground,
-                "A bridge connects Armageddon to one place where your work arrives, like Slack or Jira",
+                "A bridge connects Armageddon to one place where your work arrives",
             )
             .max_w(px(360.))
             .text_center(),
         )
-        .child(
-            div().mt(px(16.)).child(add_button("Add bridge", ButtonKind::Primary, ButtonHeight::Main, cx)),
-        )
+        .child(div().mt(px(16.)).child(add_button(
+            "Add bridge",
+            ButtonKind::Primary,
+            ButtonHeight::Main,
+            cx,
+        )))
 }
 
 impl SettingsWindow {
@@ -506,20 +509,12 @@ impl SettingsWindow {
             .cloned()
             .and_then(|form| form.update(cx, |form, cx| form.json_part(window, cx)));
         let recent = self.recent_part(bridge, at, window, cx);
-        let projects = self.projects_part(bridge, cx);
-        let investigation = self.incident_part(bridge, cx);
-        let above = investigation.is_some()
-            || has_settings
-            || can_do.is_some()
-            || recent.is_some()
-            || projects.is_some();
+        let above = has_settings || can_do.is_some() || recent.is_some();
         column()
             .child(head)
             .children(coverage)
             .children(settings)
             .children(can_do)
-            .children(projects)
-            .children(investigation)
             .children(recent)
             .children(json)
             .child(self.connection_title(

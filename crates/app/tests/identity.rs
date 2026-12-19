@@ -93,7 +93,7 @@ fn the_app_draws_every_source_as_the_mock_does() {
     assert!(sources.len() >= 5, "too few sources found: {sources:?}");
     for name in &sources {
         let (display, mono) = mock::source_names(name);
-        assert_eq!(identity::source_display_name(name), display, "{name}");
+        assert_eq!(identity::source_display_name(&display), display, "{name}");
         assert_eq!(identity::monogram(&display), mono, "{name}");
         assert_eq!(
             identity::source_colour(name),

@@ -324,25 +324,25 @@ fn each_outcome_says_what_happened_to_the_push() {
         ),
         (
             with(json!({"state":"unknown","approval":approval,"since":"2026-12-15T11:31:03Z"})),
-            Some("Did it push? The branch couldn't be read back · Check in GitLab [No Yes]"),
+            Some("Did it push? The branch couldn't be read back · Check in Gitlab [No Yes]"),
         ),
         (
             with(
                 json!({"state":"unknown","approval":approval,"since":"2026-12-15T11:31:03Z","reason":"   "}),
             ),
-            Some("Did it push? The branch couldn't be read back · Check in GitLab [No Yes]"),
+            Some("Did it push? The branch couldn't be read back · Check in Gitlab [No Yes]"),
         ),
         (
             with(
                 json!({"state":"unknown","approval":approval,"since":"2026-12-15T11:31:03Z","reason":"Permission denied (publickey)"}),
             ),
-            Some("Did it push? Permission denied (publickey) · Check in GitLab [No Yes]"),
+            Some("Did it push? Permission denied (publickey) · Check in Gitlab [No Yes]"),
         ),
         (
             with(
                 json!({"state":"unknown","approval":approval,"since":"2026-12-15T11:31:03Z","reason":"fatal: bad\u{202e}ref"}),
             ),
-            Some("Did it push? fatal: bad\\u{202e}ref · Check in GitLab [No Yes]"),
+            Some("Did it push? fatal: bad\\u{202e}ref · Check in Gitlab [No Yes]"),
         ),
     ];
     for (p, want) in cases {

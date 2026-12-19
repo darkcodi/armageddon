@@ -168,7 +168,7 @@ impl Setup {
             Step::Checking => ("Checking setup…", "", None),
             Step::Welcome => (
                 "Welcome to Armageddon",
-                "Connect Slack, Jira, GitLab and more. By default, Armageddon asks before sending anything.",
+                "Connect your bridges. By default, Armageddon asks before sending anything.",
                 Some("app-mark"),
             ),
             Step::Bridges if self.returning => (

@@ -28,38 +28,20 @@ enum Access {
     Unavailable,
 }
 
-/// The worker only offers a single bridge search. A brief may have cut
-/// the JSON at 200 characters. Always validate and display the full row.
+/// Validates an automatic investigator's single bridge request ask against the
+/// full row (a brief may have cut JSON at 200 characters).
 pub(super) fn exact_search<'a>(
     row: &AskRow,
     heads: impl Iterator<Item = &'a SessionBrief>,
 ) -> bool {
-    use armageddon_proto::{
-        ScopeId,
-        local_api::{
-            agents::{
-                asks::{AskBrief, MAX_CALL_CHARS},
-                incident::{IncidentQuery, SEARCH_LIMIT},
-            },
-            proposals::AgentRole,
-        },
+    use armageddon_proto::local_api::{
+        agents::asks::{AskBrief, MAX_CALL_CHARS},
+        proposals::AgentRole,
     };
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Search {
-        limit: u32,
-        #[serde(rename = "query")]
-        _query: IncidentQuery,
-        #[serde(rename = "scope")]
-        _scope: ScopeId,
-    }
     let AskWhat::Permission(p) = &row.what else {
         return false;
     };
-    let Call::Bridge {
-        kind, params, why, ..
-    } = &p.call
-    else {
+    let Call::Bridge { params, why, .. } = &p.call else {
         return false;
     };
     let Some(stream) = &row.workstream else {
@@ -71,10 +53,9 @@ pub(super) fn exact_search<'a>(
         || p.always_allow.is_some()
         || p.tool.is_cut()
         || p.tool.text != "mcp__armageddon__bridge_request"
-        || kind.as_str() != "search"
         || why.is_cut()
         || params.chars().count() > MAX_CALL_CHARS
-        || !serde_json::from_str::<Search>(params).is_ok_and(|s| s.limit == SEARCH_LIMIT)
+        || serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(params).is_err()
     {
         return false;
     }
@@ -627,9 +608,15 @@ impl Render for AskBar {
         let theme = cx.theme();
         let tokens = States::current(cx);
         let role = words::role(self.row.role);
+        let bridges = Store::global(cx)
+            .map(|s| s.read(cx).bridges().to_vec())
+            .unwrap_or_default();
         let (label, body, send) = match &self.row.what {
             AskWhat::Permission(p) => (
-                format!("{role} wants to {}", words::permission(&p.call)),
+                format!(
+                    "{role} wants to {}",
+                    words::permission_for(&p.call, &bridges)
+                ),
                 self.permission(p, enabled, access == Access::Search, cx),
                 "Deny",
             ),

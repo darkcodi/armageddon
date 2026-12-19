@@ -23,6 +23,7 @@ use gpui_kit_assets::{Assets as KitAssets, icon_assets};
 icon_assets!(
     Lucide,
     [
+        Activity,
         Archive,
         ArrowDown,
         ArrowRight,
@@ -30,6 +31,7 @@ icon_assets!(
         ArrowUpRight,
         Bell,
         BellRing,
+        Bug,
         Cable,
         Check,
         ChevronDown,
@@ -54,12 +56,14 @@ icon_assets!(
         Funnel,
         GitCommitHorizontal,
         GitCompare,
+        GitMerge,
         GitPullRequest,
         Hash,
         Handshake,
         Inbox,
         Info,
         Keyboard,
+        Layers,
         LayoutGrid,
         ListChecks,
         ListFilter,
@@ -88,6 +92,7 @@ icon_assets!(
         SunMoon,
         Terminal,
         ThumbsUp,
+        Ticket,
         TimerOff,
         Trash,
         TriangleAlert,
@@ -113,6 +118,21 @@ pub const SIZES: &[(u32, &str)] = &[
 pub struct Assets;
 
 impl Assets {
+    /// Whether `slug` resolves to an embedded icon asset in this app.
+    pub fn has_icon(slug: &str) -> bool {
+        if slug.is_empty()
+            || !slug
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return false;
+        }
+        Self::load_plain(&format!("icons/{slug}.svg"))
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
     fn load_plain(path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         if let Some((_, bytes)) = CUSTOM.iter().find(|(p, _)| *p == path) {
             return Ok(Some(Cow::Borrowed(*bytes)));

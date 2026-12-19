@@ -127,15 +127,7 @@ impl Workstreams {
                 .gap(px(6.))
                 .bg(States::current(cx).surface.0)
                 .rounded(px(6.))
-                .child(icon(
-                    if l.r#ref.ref_type() == "msg" {
-                        "message-square"
-                    } else {
-                        "file-text"
-                    },
-                    14,
-                    t.muted_foreground,
-                ))
+                .child(icon("file-text", 14, t.muted_foreground))
                 .child(look::cut(12., 400, t.foreground, words::link(l)).min_w_0());
             links = if let Some(url) = url {
                 links.child(

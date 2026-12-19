@@ -1,13 +1,13 @@
 //! Only app-authored phrases reach the desktop. In the window a posted reply
 //! can also name a short channel. Never copy the gist, question or tool input.
 use armageddon_proto::local_api::{
-    HealthKind, Notice, NoticeKind,
+    Bridge, HealthKind, Notice, NoticeKind,
     agents::asks::{AskWhat, Call},
     proposals::What,
 };
 
 pub(super) struct Words {
-    pub title: &'static str,
+    pub title: String,
     pub body: String,
     pub line: String,
     pub success: bool,
@@ -22,7 +22,7 @@ fn channel(label: &str) -> bool {
     })
 }
 
-pub(super) fn words(notice: &Notice) -> Words {
+pub(super) fn words(notice: &Notice, bridges: &[Bridge]) -> Words {
     let mut line = None;
     let (title, body, success) = match notice {
         Notice::About { what, proposal, .. } => match what {
@@ -40,42 +40,47 @@ pub(super) fn words(notice: &Notice) -> Words {
                     What::Action(a) if a.kind.as_str() == "git.push" => "Branch pushed",
                     _ => "Action sent",
                 };
-                (title, "View it in Decided".into(), true)
+                (title.to_owned(), "View it in Decided".into(), true)
             }
-            NoticeKind::Arrived => ("New proposal", "Review it in your Inbox".into(), false),
+            NoticeKind::Arrived => (
+                "New proposal".to_owned(),
+                "Review it in your Inbox".into(),
+                false,
+            ),
             NoticeKind::Failed => (
-                "Action didn’t go through",
+                "Action didn’t go through".to_owned(),
                 "Review it in your Inbox".into(),
                 false,
             ),
             NoticeKind::Unknown if matches!(&proposal.what, What::Action(a) if a.kind.as_str() == "git.push") => {
                 (
-                    "Did it push?",
+                    "Did it push?".to_owned(),
                     "Check the outcome in your Inbox".into(),
                     false,
                 )
             }
             NoticeKind::Unknown => (
-                "Did it post?",
+                "Did it post?".to_owned(),
                 "Check the outcome in your Inbox".into(),
                 false,
             ),
             NoticeKind::CountdownStarted => (
-                "Countdown started",
+                "Countdown started".to_owned(),
                 "Review it in your Inbox before it sends".into(),
                 false,
             ),
         },
         Notice::Asked { ask, .. } => {
             let title = match &ask.what {
-                AskWhat::Permission(p)
-                    if matches!(&p.call, Call::Bridge { bridge, kind, .. }
-                    if bridge.as_str() == "splunk" && kind.as_str() == "search") =>
-                {
-                    "Allow a Splunk search?"
-                }
-                AskWhat::Permission(_) => "Permission needed",
-                AskWhat::Question(_) => "An agent has a question",
+                AskWhat::Permission(p) => match &p.call {
+                    Call::Bridge { bridge, kind, .. } => {
+                        let name = crate::identity::display_name_for(bridge, bridges);
+                        let kind_label = kind.as_str().replace(['.', '_'], " ");
+                        format!("Allow a {name} {kind_label}?")
+                    }
+                    _ => "Permission needed".to_owned(),
+                },
+                AskWhat::Question(_) => "An agent has a question".to_owned(),
             };
             (
                 title,
@@ -88,21 +93,19 @@ pub(super) fn words(notice: &Notice) -> Words {
         }
         Notice::Health { bridge, what, .. } => {
             let good = *what == HealthKind::Recovered;
-            let title = match (bridge.as_str(), good) {
-                ("splunk", false) => "Splunk is behind",
-                ("splunk", true) => "Splunk caught up",
-                ("slack", false) => "Slack is behind",
-                ("slack", true) => "Slack caught up",
-                (_, false) => "A bridge is behind",
-                (_, true) => "A bridge caught up",
+            let name = crate::identity::display_name_for(bridge, bridges);
+            let title = if good {
+                format!("{name} caught up")
+            } else {
+                format!("{name} is behind")
             };
             (title, "View bridge health in Settings".into(), good)
         }
     };
     Words {
+        line: line.unwrap_or_else(|| title.clone()),
         title,
         body,
-        line: line.unwrap_or_else(|| title.into()),
         success,
     }
 }

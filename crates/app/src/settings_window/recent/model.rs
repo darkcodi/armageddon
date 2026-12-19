@@ -76,25 +76,22 @@ fn hint(params: &Value, name: &str) -> Option<String> {
 
 fn request(kind: &str, label: Option<&str>, params: &Value) -> String {
     let label = label.filter(|l| !l.trim().is_empty()).unwrap_or(kind);
-    match kind {
-        "gitlab.file" | "change.diff" if let Some(path) = hint(params, "path") => {
-            if let Some(at) = hint(params, "ref") {
-                format!("Read {path} at {at}")
-            } else {
-                format!("Read {path}")
-            }
-        }
-        "object" if let Some(id) = hint(params, "ref") => {
-            if let Ok(reference) = id.parse::<armageddon_proto::Ref>()
-                && reference.system() == "gitlab"
-                && reference.ref_type() == "pipeline"
-            {
-                return format!("{} for {}", safe(label), reference.key());
-            }
-            format!("{} for {id}", safe(label))
-        }
-        _ => safe(label),
+    if let Some(path) = hint(params, "path") {
+        return if let Some(at) = hint(params, "ref") {
+            format!("Read {path} at {at}")
+        } else {
+            format!("Read {path}")
+        };
     }
+    if kind == "object"
+        && let Some(id) = hint(params, "ref")
+    {
+        if let Ok(reference) = id.parse::<armageddon_proto::Ref>() {
+            return format!("{} for {}", safe(label), reference.key());
+        }
+        return format!("{} for {id}", safe(label));
+    }
+    safe(label)
 }
 
 fn action(kind: &str, label: Option<&str>, place: Option<String>, gist: &Value) -> String {

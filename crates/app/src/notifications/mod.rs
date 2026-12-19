@@ -154,7 +154,7 @@ impl Center {
         if store.read(cx).client().connection() != Some(event.connection) {
             return;
         }
-        let words = words::words(&event.notice);
+        let words = words::words(&event.notice, store.read(cx).bridges());
         let sound = event.notice.show() == Show::BannerAndSound;
         self.clear(cx);
         let center = cx.entity();
@@ -204,7 +204,7 @@ impl Center {
                 .flatten()
         });
         if front.is_none() && event.notice.show() != Show::InApp {
-            self.output.banner(words.title, &words.body, sound);
+            self.output.banner(&words.title, &words.body, sound);
         }
         self.current = front;
     }

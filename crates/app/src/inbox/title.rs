@@ -41,13 +41,7 @@ pub(super) fn channel<'a>(
     if a.kind.as_str() != "message.send" {
         return None;
     }
-    let to = detail.map_or(&a.gist, |d| &d.payload)["to"].as_str()?;
-    let was_channel = brief
-        .place
-        .as_ref()
-        .and_then(|p| p.r#ref.as_ref())
-        .is_some_and(|r| r.system() == "slack" && r.ref_type() == "channel");
-    (was_channel || to.starts_with("slack:channel:")).then_some(to)
+    detail.map_or(&a.gist, |d| &d.payload)["to"].as_str()
 }
 
 pub(super) fn channel_label<'a>(brief: &'a ProposalBrief, to: &str) -> Option<&'a str> {

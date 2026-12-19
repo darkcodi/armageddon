@@ -86,11 +86,30 @@ impl Line {
 
 /// The line for the proposal's state; `None` while it waits for you, when the buttons show.
 pub fn line(f: &Facts) -> Option<Line> {
+    line_named(f, None)
+}
+
+/// Like [`line`], preferring `source_override` (e.g. a card's resolved bridge display name,
+/// preserved even after the bridge is removed).
+pub fn line_named(f: &Facts, source_override: Option<&str>) -> Option<Line> {
     let brief = &f.proposal.brief;
-    let source = identity::source_display_name(match &brief.what {
-        What::Action(a) => a.bridge.as_str(),
-        What::Suggestion(_) => "",
-    });
+    let source = source_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            f.hello
+                .and_then(|h| h.display_name.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| {
+            identity::source_display_name(match &brief.what {
+                What::Action(a) => a.bridge.as_str(),
+                What::Suggestion(_) => "",
+            })
+        });
     let at = |t: &armageddon_proto::Timestamp| hm(t.as_jiff(), f.tz);
     let message = matches!(&brief.what, What::Action(a) if a.kind.as_str().starts_with("message."));
     let push = crate::inbox::push::is_push(f.proposal);
@@ -209,19 +228,11 @@ pub fn line(f: &Facts) -> Option<Line> {
             line.opens_link = target_url(f);
             line.button("No").button("Yes")
         }
-        ProposalState::Stale { changed, .. } => {
-            let what = match changed.ref_type() {
-                "mr" | "pr" | "change" => "The MR",
-                "issue" | "ticket" => "The ticket",
-                "msg" | "thread" => "The thread",
-                _ => "What it rests on",
-            };
-            Line::new(
-                Mark::Icon("circle-dashed", Tone::Degraded),
-                format!("{what} changed"),
-                " since this was prepared",
-            )
-        }
+        ProposalState::Stale { .. } => Line::new(
+            Mark::Icon("circle-dashed", Tone::Degraded),
+            "What it rests on changed",
+            " since this was prepared",
+        ),
         ProposalState::Expired { .. } => Line::new(
             Mark::Icon("timer-off", Tone::Subtle),
             "Expired",
@@ -275,7 +286,7 @@ pub fn line(f: &Facts) -> Option<Line> {
         ProposalState::Withdrawn {
             at: when,
             bridge_change,
-        } => match withdrawn_because(&brief.what, bridge_change.as_ref()) {
+        } => match withdrawn_because(&brief.what, &source, bridge_change.as_ref()) {
             Some(why) => Line::new(
                 Mark::Icon("circle-slash", Tone::Subtle),
                 "Withdrawn",
@@ -297,7 +308,7 @@ pub fn line(f: &Facts) -> Option<Line> {
                 | ProposalState::Hidden { .. }
                 | ProposalState::Deferred { .. }
         )
-        && let Some(why) = withdrawn_because(&brief.what, Some(reason))
+        && let Some(why) = withdrawn_because(&brief.what, &source, Some(reason))
     {
         line.buttons.clear();
         line.link = None;
@@ -317,13 +328,15 @@ fn target_url(f: &Facts) -> Option<String> {
 
 /// Pre-upgrade withdrawals of actions always meant removal. Never guess a
 /// sender from the current bridge, which could be a different registration.
-fn withdrawn_because(what: &What, reason: Option<&BridgeChange>) -> Option<String> {
+fn withdrawn_because(what: &What, source: &str, reason: Option<&BridgeChange>) -> Option<String> {
     let What::Action(a) = what else { return None };
+    let name = if source.is_empty() {
+        identity::source_display_name(a.bridge.as_str())
+    } else {
+        source.to_owned()
+    };
     Some(match reason {
-        None | Some(BridgeChange::Removed) => format!(
-            "{} was removed",
-            identity::source_display_name(a.bridge.as_str())
-        ),
+        None | Some(BridgeChange::Removed) => format!("{name} was removed"),
         Some(BridgeChange::SenderChanged) => "The sending account changed".into(),
         Some(BridgeChange::UpgradeReview) => {
             "The previous sending account couldn’t be verified".into()
@@ -665,7 +678,7 @@ pub(crate) mod tests {
             ("deferred", "Deferred until tomorrow 9:00"),
             ("rejected", "Rejected at 11:24"),
             ("dismissed", "Dismissed at 11:24"),
-            ("stale", "The MR changed since this was prepared"),
+            ("stale", "What it rests on changed since this was prepared"),
             (
                 "hidden",
                 "Hidden by your rule “Naming-only review findings” · Edit rule",
@@ -759,7 +772,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             withdrawn(action, None),
-            "Withdrawn at 23:28 · GitLab was removed"
+            "Withdrawn at 23:28 · Gitlab was removed"
         );
         let file: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(concat!(
@@ -880,7 +893,7 @@ pub(crate) mod tests {
         let mut push = crate::inbox::push::tests::pushes().remove(0);
         push.brief.state = unknown.brief.state.clone();
         let l = unknown_line(&push);
-        assert_eq!(l.link.as_deref(), Some("Check in GitLab"));
+        assert_eq!(l.link.as_deref(), Some("Check in Gitlab"));
         assert_eq!(
             l.opens_link.as_deref(),
             Some("https://gitlab.acme.dev/pay/api/-/merge_requests/120")

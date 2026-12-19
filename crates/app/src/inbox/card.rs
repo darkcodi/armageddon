@@ -222,7 +222,9 @@ impl Card {
             _ => None,
         };
         let source = match &proposal.brief.what {
-            What::Action(a) => a.bridge.as_str().to_owned(),
+            What::Action(a) => bridge
+                .map(identity::bridge_display_name)
+                .unwrap_or_else(|| identity::display_name_for(&a.bridge, bridges)),
             What::Suggestion(_) => String::new(),
         };
         // A draft made on the revision shown is what the card shows, and what Approve sends.
@@ -587,7 +589,8 @@ impl Card {
     /// What the card's state line says, in `tz`: `None` while its buttons show.
     #[cfg(test)]
     pub fn state_words(&self, tz: &TimeZone, cx: &App) -> Option<String> {
-        state_line::line(&self.facts(tz, cx)).map(|l| format!("{}{}", l.bold, l.rest))
+        state_line::line_named(&self.facts(tz, cx), Some(&self.source))
+            .map(|l| format!("{}{}", l.bold, l.rest))
     }
 
     pub(super) fn facts<'a>(&'a self, tz: &'a TimeZone, cx: &App) -> Facts<'a> {
@@ -1230,7 +1233,7 @@ impl Render for Card {
                 .children(evidence)
                 .into_any_element()
         };
-        let line = state_line::line(&f);
+        let line = state_line::line_named(&f, Some(&self.source));
         let id = self.proposal.brief.id.as_str().to_owned();
         let transient = matches!(
             self.proposal.brief.state,

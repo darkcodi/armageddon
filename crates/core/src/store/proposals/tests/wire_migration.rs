@@ -11,12 +11,14 @@ pub(super) fn through_v24(path: &std::path::Path) {
     crate::store::migrate(&mut conn, 24).unwrap();
 }
 
-/// Rolls a V57 schema straight back to V30 by undoing only the staying changes from V31..V56
+/// Rolls a V58 schema straight back to V30 by undoing only the staying changes from V31..V58
 /// (all legacy fixed-playbook tables, triggers, views, and indexes from V31..V50 were already
 /// dropped in V57). This keeps `UNDO_V30`..`UNDO_V16` exact against V29..V15.
 macro_rules! undo_v31 {
     () => {
-        "DROP TABLE event_triage_runs;
+        "DROP TABLE playbook_runs;
+DROP TABLE playbooks;
+DROP TABLE event_triage_runs;
 DROP TABLE event_triage_decisions;
 PRAGMA foreign_keys = OFF;
 CREATE TEMP TABLE bridges_v54_tmp AS
@@ -635,6 +637,52 @@ fn v56_to_v57_drops_legacy_playbook_tables_and_matches_fresh_schema() {
         .unwrap();
         let fresh = Store::open_in_memory().unwrap();
         staying_before = tables(fresh.connection())
+            .into_iter()
+            .filter_map(|name| {
+                let cols = columns(&conn, &name, "main");
+                if cols.is_empty() {
+                    return None;
+                }
+                let data = rows(&conn, &name, &cols);
+                Some((name, cols, data))
+            })
+            .collect();
+    }
+
+    let upgraded = Store::open(&path).unwrap();
+    let fresh = Store::open_in_memory().unwrap();
+    assert_eq!(upgraded.schema_version().unwrap(), Store::known_version());
+    assert_eq!(schema(upgraded.connection()), schema(fresh.connection()));
+    for (name, cols, data) in staying_before {
+        assert_eq!(rows(upgraded.connection(), &name, &cols), data, "{name}");
+    }
+    assert!(
+        !upgraded
+            .connection()
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+}
+
+#[test]
+fn v57_to_v58_adds_playbooks_tables_and_matches_fresh_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v57.db");
+    let staying_before: Vec<(String, Vec<String>, Vec<String>)>;
+    {
+        let mut conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        crate::store::migrate(&mut conn, 57).unwrap();
+        conn.execute_batch(
+            "INSERT INTO bridges (bridge_id, name, created_at, enabled, removing, mode, url, watched_since)
+             VALUES ('b1', 'Bridge 1', 100, 1, 0, 'url', 'http://127.0.0.1:47900', 100);
+             INSERT INTO workstreams (id, title, state, created_at, updated_at)
+             VALUES ('ws_01JFW00000000000000000001', 'Stay', 'doing', 100, 100);",
+        )
+        .unwrap();
+        staying_before = tables(&conn)
             .into_iter()
             .map(|name| {
                 let cols = columns(&conn, &name, "main");

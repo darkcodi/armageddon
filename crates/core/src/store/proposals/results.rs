@@ -78,7 +78,7 @@ const ITEMS_OF: &str = "SELECT v.id FROM actions a
                         WHERE a.idempotency_key = ?1 ORDER BY v.seq";
 
 /// Whether the event `rowid` is an action's result: never new input.
-pub(super) fn is_result(conn: &Connection, rowid: i64) -> Result<bool, StoreError> {
+pub(in crate::store) fn is_result(conn: &Connection, rowid: i64) -> Result<bool, StoreError> {
     Ok(conn
         .prepare_cached("SELECT 1 FROM action_results WHERE event = ?1")?
         .query_row([rowid], |_| Ok(()))

@@ -6,7 +6,7 @@
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
     V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V40,
-    V41, V42, V43, V44, V45, V46, V47, V48, V49, V50, V51, V52, V53, V54, V55, V56, V57,
+    V41, V42, V43, V44, V45, V46, V47, V48, V49, V50, V51, V52, V53, V54, V55, V56, V57, V58,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -3785,4 +3785,31 @@ DROP TABLE coder_invalidations;
 DROP TABLE coder_intake;
 DROP TABLE coder_projects;
 DROP TABLE coder_epoch;
+"#;
+
+/// V58: plain-English playbooks and per-playbook run tracking for rate/open-run budgets.
+const V58: &str = r#"
+CREATE TABLE playbooks (
+  id                    TEXT    PRIMARY KEY,
+  name                  TEXT    NOT NULL UNIQUE,
+  enabled               INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+  when_text             TEXT    NOT NULL,
+  do_instructions       TEXT    NOT NULL DEFAULT '',
+  model                 TEXT    NOT NULL,
+  max_runs_per_hour     INTEGER NOT NULL DEFAULT 3 CHECK (max_runs_per_hour >= 1),
+  max_open_per_subject  INTEGER NOT NULL DEFAULT 1 CHECK (max_open_per_subject >= 1),
+  per_run_micros        INTEGER CHECK (per_run_micros IS NULL OR per_run_micros >= 10000),
+  preset                TEXT,
+  created_at            INTEGER NOT NULL,
+  updated_at            INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE playbook_runs (
+  session_id  TEXT    PRIMARY KEY REFERENCES agent_sessions(id) ON DELETE CASCADE,
+  playbook_id TEXT    NOT NULL REFERENCES playbooks(id) ON DELETE CASCADE,
+  subject_key TEXT    NOT NULL,
+  started_at  INTEGER NOT NULL
+) STRICT;
+CREATE INDEX playbook_runs_by_hour ON playbook_runs (playbook_id, started_at DESC);
+CREATE INDEX playbook_runs_by_subject ON playbook_runs (playbook_id, subject_key);
 "#;

@@ -72,6 +72,7 @@ pub use recheck::{RecheckBasis, RecheckReply};
 pub(in crate::store) use removed::{
     forget as forget_actions, orphans, sender_changed, withdraw_marked,
 };
+pub(in crate::store) use results::is_result as is_action_result;
 pub(super) use stale::head::upgrade_heads;
 pub(super) use stale::upgrade_targets;
 pub(in crate::store) use suggest::needs_settings;

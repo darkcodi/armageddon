@@ -5,7 +5,7 @@
 
 use std::fmt::Display;
 
-use armageddon_proto::local_api::ids::{AskId, DeferralId, SessionId};
+use armageddon_proto::local_api::ids::{AskId, DeferralId, PlaybookId, SessionId};
 use armageddon_proto::local_api::{
     ActivityId, CommitmentId, NoteId, ProposalId, WatchId, WorkstreamId,
 };
@@ -62,6 +62,10 @@ pub fn deferral_id(now: Timestamp) -> Result<DeferralId, RandomError> {
 
 pub fn ask_id(now: Timestamp) -> Result<AskId, RandomError> {
     prefixed("ask_", now)
+}
+
+pub fn playbook_id(now: Timestamp) -> Result<PlaybookId, RandomError> {
+    prefixed("pb_", now)
 }
 
 pub(crate) fn pin_id(now: Timestamp) -> Result<armageddon_proto::local_api::PinId, RandomError> {

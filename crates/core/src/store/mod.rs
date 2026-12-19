@@ -16,7 +16,9 @@ mod bridges;
 mod briefings;
 mod events;
 mod lapses;
+mod open_work;
 mod pins;
+mod playbooks;
 mod proposals;
 mod report;
 mod requests;
@@ -48,10 +50,12 @@ pub use bridges::keyring::{
 pub use bridges::{CommandSpec, EnvValue, EnvVar, Mode, Registration};
 pub use events::{EventsReceipt, Revision, StoredEvent};
 pub use lapses::{BridgeLag, FLAP_NS};
+pub use open_work::{OpenProposalSummary, OpenRunSummary, OpenWorkContext, OpenWorkstreamSummary};
 pub use pins::{
     AGENT_ROOM, BuiltinKind, BuiltinPin, MyMrsSource, OwedPress, PendingPress, PinPress, PinSet,
     PinTold, TodaysPromise,
 };
+pub use playbooks::PlaybookBudgetCheck;
 pub use proposals::{
     AgentProposed, Approved, AskContext, CallError, MAX_ASK_CONTEXT_BYTES, PayloadCheck, PushDraft,
     RecheckBasis, RecheckReply, WATCH_GRACE, WATCH_LIFE,

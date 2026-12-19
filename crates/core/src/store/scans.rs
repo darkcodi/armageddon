@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use armageddon_proto::scans::{LastReport, ScopeCoverage};
 use armageddon_proto::{
     BridgeId, CoverageResponse, ErrorCode, ErrorDetail, Hello, PerItem, PushResponse, Rejection,
-    ScanId, ScanReport, ScanStatus, ScopeId, Timestamp,
+    RequestKind, ScanId, ScanReport, ScanStatus, ScopeId, Timestamp,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -466,6 +466,58 @@ impl Store {
             .exists([bridge.as_str()])?)
     }
 
+    /// Every enabled, non-removing bridge that currently has a stored `Hello`.
+    pub fn live_hellos(&self) -> Result<Vec<(BridgeId, Hello)>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT h.bridge_id, h.hello
+             FROM hellos h
+             JOIN bridges b ON b.bridge_id = h.bridge_id
+             WHERE b.enabled = 1 AND b.removing = 0
+             ORDER BY b.created_at ASC, b.bridge_id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let bridge: String = row.get(0)?;
+            let hello: String = row.get(1)?;
+            out.push((
+                BridgeId::try_from(bridge).map_err(|e| StoreError::decode("hello", e))?,
+                serde_json::from_str(&hello).map_err(|e| StoreError::decode("hello", e))?,
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Whether a request of `kind` on `bridge` is sensitive: either the bridge's current `Hello`
+    /// marks `kind` as `sensitive: true`, or `bridge` is in `agent_investigator_ask`.
+    pub fn is_sensitive_request(
+        &self,
+        bridge: &BridgeId,
+        kind: &RequestKind,
+    ) -> Result<bool, StoreError> {
+        if self
+            .conn
+            .prepare_cached("SELECT 1 FROM agent_investigator_ask WHERE bridge_id = ?1")?
+            .exists([bridge.as_str()])?
+        {
+            return Ok(true);
+        }
+        let hello_json: Option<String> = self
+            .conn
+            .prepare_cached("SELECT hello FROM hellos WHERE bridge_id = ?1")?
+            .query_row([bridge.as_str()], |row| row.get(0))
+            .optional()?;
+        let Some(hello_json) = hello_json else {
+            return Ok(false);
+        };
+        let hello: Hello =
+            serde_json::from_str(&hello_json).map_err(|e| StoreError::decode("hello", e))?;
+        Ok(hello
+            .request_kinds
+            .iter()
+            .any(|decl| decl.kind == *kind && decl.sensitive))
+    }
+
     fn declared_scopes(&self, bridge: &BridgeId) -> Result<Vec<ScopeId>, StoreError> {
         let mut stmt = self
             .conn
@@ -516,4 +568,115 @@ fn check(report: &ScanReport, declared: &BTreeSet<String>) -> Result<[i64; 4], E
         ns(report.started_at, "started_at")?,
         ns(report.finished_at, "finished_at")?,
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use armageddon_proto::local_api::agents::settings::PutAgentSettings;
+    use armageddon_proto::{BridgeId, Hello, LoopbackUrl, RequestKind, Timestamp};
+    use serde_json::json;
+
+    use crate::store::{Mode, Registration, Store};
+
+    fn ts(hm: &str) -> Timestamp {
+        format!("2026-12-15T{hm}:00Z").parse().unwrap()
+    }
+
+    fn reg(store: &mut Store, id: &str, created: &str, enabled: bool, removing: bool) -> BridgeId {
+        let bridge = BridgeId::try_from(id).unwrap();
+        store
+            .insert_bridge(&Registration {
+                id: bridge.clone(),
+                name: id.into(),
+                created_at: ts(created),
+                enabled,
+                removing,
+                mode: Mode::Url(LoopbackUrl::try_from("http://127.0.0.1:19902").unwrap()),
+            })
+            .unwrap();
+        bridge
+    }
+
+    fn hello(system: &str, sensitive_plain: bool) -> Hello {
+        serde_json::from_value(json!({
+            "protocol": "1.0",
+            "bridge": {"name": format!("{system}-bridge"), "version": "1.0.0"},
+            "base_url": "http://127.0.0.1:19902",
+            "system": system,
+            "state": "ok",
+            "account": {"id": "acct-1", "display": "Acct 1"},
+            "scopes": [],
+            "event_kinds": [],
+            "action_kinds": [],
+            "request_kinds": [
+                {
+                    "kind": "query.secret",
+                    "description": "Sensitive lookup",
+                    "sensitive": true,
+                    "payload_schema": {"type": "object"}
+                },
+                {
+                    "kind": "query.plain",
+                    "description": "Plain lookup",
+                    "sensitive": sensitive_plain,
+                    "payload_schema": {"type": "object"}
+                }
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn live_hellos_and_is_sensitive_request() {
+        let mut store = Store::open_in_memory().unwrap();
+        let b_live = reg(&mut store, "alpha", "09:00", true, false);
+        let b_ask = reg(&mut store, "beta", "09:01", true, false);
+        let b_disabled = reg(&mut store, "gamma", "09:02", false, false);
+        let b_removing = reg(&mut store, "delta", "09:03", true, true);
+        let b_no_hello = reg(&mut store, "epsilon", "09:04", true, false);
+
+        store
+            .set_hello(&b_live, &hello("alpha", false), ts("09:10").as_jiff())
+            .unwrap();
+        store
+            .set_hello(&b_ask, &hello("beta", false), ts("09:10").as_jiff())
+            .unwrap();
+        store
+            .set_hello(&b_disabled, &hello("gamma", false), ts("09:10").as_jiff())
+            .unwrap();
+        store
+            .set_hello(&b_removing, &hello("delta", false), ts("09:10").as_jiff())
+            .unwrap();
+
+        // Only enabled, non-removing bridges with a hello are returned, in created_at order.
+        let live: Vec<_> = store
+            .live_hellos()
+            .unwrap()
+            .into_iter()
+            .map(|(b, _)| b)
+            .collect();
+        assert_eq!(live, vec![b_live.clone(), b_ask.clone()]);
+
+        // Add `beta` to `agent_investigator_ask`.
+        let mut settings = store.agent_settings().unwrap();
+        settings.investigator_ask.push(b_ask.clone());
+        store
+            .put_agent_settings(&PutAgentSettings { settings })
+            .unwrap();
+
+        let k_secret: RequestKind = "query.secret".parse().unwrap();
+        let k_plain: RequestKind = "query.plain".parse().unwrap();
+        let k_other: RequestKind = "query.other".parse().unwrap();
+
+        assert!(store.is_sensitive_request(&b_live, &k_secret).unwrap());
+        assert!(!store.is_sensitive_request(&b_live, &k_plain).unwrap());
+        assert!(!store.is_sensitive_request(&b_live, &k_other).unwrap());
+
+        // Listed in agent_investigator_ask => sensitive even for non-sensitive kinds.
+        assert!(store.is_sensitive_request(&b_ask, &k_plain).unwrap());
+        assert!(store.is_sensitive_request(&b_ask, &k_other).unwrap());
+
+        // No hello and not in agent_investigator_ask => false.
+        assert!(!store.is_sensitive_request(&b_no_hello, &k_plain).unwrap());
+    }
 }

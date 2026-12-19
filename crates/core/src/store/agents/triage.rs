@@ -10,12 +10,14 @@
 
 use std::collections::BTreeSet;
 
+use armageddon_proto::local_api::ApiError;
 use armageddon_proto::local_api::bounds::{MAX_GOAL_CHARS, MAX_LABEL_CHARS};
 use armageddon_proto::local_api::events::FoundEvent;
 use armageddon_proto::local_api::ids::{SessionId, WorkstreamId};
 use armageddon_proto::local_api::triage::{
     DismissTriageEvent, EventTriage, EventTriageDetail, GetEventTriage, ListTriageEvents,
-    NeedsYouEvent, TriageEventList, TriageEventRow, TriageOutcome, WorkstreamDecision,
+    MAX_REPLAY_EVENTS, NeedsYouEvent, ReplaySelection, TriageEventList, TriageEventRow,
+    TriageOutcome, WorkstreamDecision,
 };
 use armageddon_proto::local_api::workstreams::WorkstreamTitle;
 use armageddon_proto::text::cleaned;
@@ -25,6 +27,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use super::{AgentsError, conflict, from_col, invalid, ns, sessions};
 
 use crate::store::events::{EVENT_COLUMNS, last_change, read_event};
+use crate::store::proposals::CallError;
 use crate::store::time::from_ns;
 use crate::store::{Store, StoreError, StoredEvent};
 
@@ -118,6 +121,8 @@ pub struct IntakeEvent {
     /// no longer declared). History is never triaged: what came while a bridge was off is
     /// history, but a late event from while the daemon was down (no turn-off) is not.
     pub history: bool,
+    /// This event matches a succeeded Armageddon action's receipt (`action_results`).
+    pub sent_by_armageddon: bool,
 }
 
 pub(super) const OLD: &str = "SELECT seq FROM triage_records WHERE at <= ?1 ORDER BY at LIMIT ?2";
@@ -178,13 +183,14 @@ pub(super) fn after(
     Ok(out)
 }
 
-fn intake(conn: &Connection, row: &rusqlite::Row<'_>) -> Result<IntakeEvent, StoreError> {
-    let event = read_event(row)?;
-    let rowid: i64 = row.get(10)?;
-    let occurred_at: i64 = row.get(11)?;
-    let scope: Option<String> = row.get(12)?;
-    let subject: String = row.get(13)?;
-    let bridge = event.bridge.as_str();
+fn event_flags(
+    conn: &Connection,
+    bridge: &str,
+    rowid: i64,
+    occurred_at: i64,
+    scope: Option<&str>,
+    subject: &str,
+) -> Result<(bool, bool, bool), StoreError> {
     let answered = conn
         .prepare_cached(ANSWERED)?
         .exists(params![subject, bridge, occurred_at])?;
@@ -196,6 +202,25 @@ fn intake(conn: &Connection, row: &rusqlite::Row<'_>) -> Result<IntakeEvent, Sto
             Ok(declared.map_or(turned_on, |at| at.max(turned_on)))
         })
         .optional()?;
+    let history = since.is_some_and(|since| occurred_at < since);
+    let sent_by_armageddon = crate::store::proposals::is_action_result(conn, rowid)?;
+    Ok((answered, history, sent_by_armageddon))
+}
+
+fn intake(conn: &Connection, row: &rusqlite::Row<'_>) -> Result<IntakeEvent, StoreError> {
+    let event = read_event(row)?;
+    let rowid: i64 = row.get(10)?;
+    let occurred_at: i64 = row.get(11)?;
+    let scope: Option<String> = row.get(12)?;
+    let subject: String = row.get(13)?;
+    let (answered, history, sent_by_armageddon) = event_flags(
+        conn,
+        event.bridge.as_str(),
+        rowid,
+        occurred_at,
+        scope.as_deref(),
+        &subject,
+    )?;
     let workstream = conn
         .prepare_cached(LINKED)?
         .query_row([rowid], |r| {
@@ -216,7 +241,8 @@ fn intake(conn: &Connection, row: &rusqlite::Row<'_>) -> Result<IntakeEvent, Sto
         event,
         workstream,
         answered,
-        history: since.is_some_and(|since| occurred_at < since),
+        history,
+        sent_by_armageddon,
     })
 }
 
@@ -495,11 +521,113 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// Loads stored non-deleted events for `triage.replay` along with each event's newest
+    /// recorded triage decision (if any).
+    pub fn events_for_replay(
+        &self,
+        selection: &ReplaySelection,
+    ) -> Result<Vec<(StoredEvent, Option<EventTriage>)>, CallError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut out = Vec::new();
+        match selection {
+            ReplaySelection::Events { events } => {
+                if events.is_empty() || events.len() > MAX_REPLAY_EVENTS as usize {
+                    return Err(CallError::Refused(ApiError::invalid_params(
+                        Some("selection.events".into()),
+                        format!("1 to {MAX_REPLAY_EVENTS} events"),
+                    )));
+                }
+                let mut event_stmt = tx.prepare_cached(&format!(
+                    "SELECT {EVENT_COLUMNS} FROM events e
+                     WHERE e.bridge_id = ?1 AND e.id = ?2 AND e.deleted = 0"
+                ))?;
+                for item in events {
+                    let mut rows =
+                        event_stmt.query(params![item.bridge.as_str(), item.id.as_str()])?;
+                    if let Some(row) = rows.next()? {
+                        let stored = read_event(row)?;
+                        let decision = newest_decision(&tx, &stored.bridge, &stored.event.id)?;
+                        out.push((stored, decision));
+                    }
+                }
+            }
+            ReplaySelection::Range {
+                from,
+                to,
+                bridge,
+                limit: _,
+            } => {
+                if from >= to {
+                    return Err(CallError::Refused(ApiError::invalid_params(
+                        Some("selection.to".into()),
+                        "must be after from",
+                    )));
+                }
+                let from_ns = ns(*from)?;
+                let to_ns = ns(*to)?;
+                let limit = i64::from(selection.limit());
+                let mut stmt = tx.prepare_cached(&format!(
+                    "SELECT {EVENT_COLUMNS} FROM events e
+                     WHERE e.deleted = 0
+                       AND e.occurred_at >= ?1
+                       AND e.occurred_at < ?2
+                       AND (?3 IS NULL OR e.bridge_id = ?3)
+                     ORDER BY e.occurred_at DESC, e.rowid DESC
+                     LIMIT ?4"
+                ))?;
+                let mut rows = stmt.query(params![
+                    from_ns,
+                    to_ns,
+                    bridge.as_ref().map(|b| b.as_str()),
+                    limit
+                ])?;
+                while let Some(row) = rows.next()? {
+                    let stored = read_event(row)?;
+                    let decision = newest_decision(&tx, &stored.bridge, &stored.event.id)?;
+                    out.push((stored, decision));
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
     /// The stored events after `cursor`, by change seq: at most `limit` (within
     /// [`MAX_INTAKE_BATCH`]) and [`MAX_INTAKE_BYTES`], and always the first; each with whether
-    /// it is history, whether you answered it, and its workstream.
+    /// it is history, whether you answered it, whether Armageddon sent it, and its workstream.
     pub fn events_after(&self, cursor: i64, limit: u32) -> Result<Vec<IntakeEvent>, StoreError> {
         after(&self.conn, cursor, limit, MAX_INTAKE_BYTES)
+    }
+
+    /// Re-checks `(change_seq, answered, history, sent_by_armageddon)` for each event currently
+    /// at one of `seqs`, so triage can refresh flags right before calling the model.
+    pub fn event_current_flags(
+        &self,
+        seqs: &[i64],
+    ) -> Result<Vec<(i64, bool, bool, bool)>, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut out = Vec::with_capacity(seqs.len());
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT bridge_id, rowid, occurred_at, scope, subject
+                 FROM events
+                 WHERE change_seq = ?1",
+            )?;
+            for &seq in seqs {
+                let row: Option<(String, i64, i64, Option<String>, String)> = stmt
+                    .query_row([seq], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                    })
+                    .optional()?;
+                if let Some((bridge, rowid, occurred_at, scope, subject)) = row {
+                    let (answered, history, sent_by_armageddon) =
+                        event_flags(&tx, &bridge, rowid, occurred_at, scope.as_deref(), &subject)?;
+                    out.push((seq, answered, history, sent_by_armageddon));
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(out)
     }
 
     /// Triage's records from `from` until `to`, oldest first, at most `limit`: for replay.
@@ -626,6 +754,25 @@ fn event_summary(event: &Event) -> String {
         .as_ref()
         .map(|t| cleaned(t.as_str(), MAX_GOAL_CHARS))
         .unwrap_or_default()
+}
+
+fn newest_decision(
+    conn: &Connection,
+    bridge: &BridgeId,
+    event_id: &EventId,
+) -> Result<Option<EventTriage>, StoreError> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {DECISION_COLUMNS}
+         FROM event_triage_decisions d
+         WHERE d.bridge_id = ?1 AND d.event_id = ?2
+         ORDER BY d.at DESC, d.id DESC
+         LIMIT 1"
+    ))?;
+    let mut rows = stmt.query(params![bridge.as_str(), event_id.as_str()])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(read_decision(conn, row)?)),
+        None => Ok(None),
+    }
 }
 
 fn read_decision_runs(conn: &Connection, decision_id: i64) -> Result<Vec<SessionId>, StoreError> {

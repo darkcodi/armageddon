@@ -1100,3 +1100,319 @@ fn list_triage_events_filters_orders_derives_titles_and_dismisses() {
     assert!(dismissed_row.decision.dismissed);
     assert_eq!(dismissed_row.decision.dismissed_at, Some(t("09:20")));
 }
+
+#[test]
+fn intake_marks_sent_by_armageddon_and_event_current_flags_tracks_updates() {
+    use crate::store::time::to_ns;
+
+    fn reg_bridge(store: &mut Store, id: &BridgeId, created: &str) {
+        store
+            .insert_bridge(&Registration {
+                id: id.clone(),
+                name: id.as_str().into(),
+                created_at: t(created),
+                enabled: true,
+                removing: false,
+                mode: Mode::Url(LoopbackUrl::try_from("http://127.0.0.1:19903").unwrap()),
+            })
+            .unwrap();
+    }
+
+    fn test_event(id: &str, subject: &str, occurred: &str, is_me: bool) -> Event {
+        serde_json::from_value(json!({
+            "id": id,
+            "kind": "message.channel",
+            "occurred_at": format!("2026-12-15T{occurred}:00Z"),
+            "subject": subject,
+            "scope": "main",
+            "actor": {
+                "id": if is_me { "me" } else { "peer" },
+                "name": if is_me { "Me" } else { "Peer" },
+                "is_me": is_me
+            },
+            "text": format!("body {id}")
+        }))
+        .unwrap()
+    }
+
+    let mut store = Store::open_in_memory().unwrap();
+    let alpha: BridgeId = "alpha".parse().unwrap();
+    reg_bridge(&mut store, &alpha, "08:00");
+    let cursor = store.begin_intake().unwrap();
+
+    let e1 = test_event("alpha:msg:1", "alpha:thread:1", "09:00", false);
+    let e2 = test_event("alpha:msg:2", "alpha:thread:2", "09:01", false);
+    let receipt = store
+        .ingest_events_with_changes(
+            &alpha,
+            &[PerItem::Valid(e1), PerItem::Valid(e2)],
+            j("09:01"),
+        )
+        .unwrap();
+    assert!(receipt.through.is_some());
+
+    // Record an action_results row linking e1 as sent by Armageddon.
+    let e1_rowid: i64 = store
+        .connection()
+        .query_row(
+            "SELECT rowid FROM events WHERE bridge_id = 'alpha' AND id = 'alpha:msg:1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    store
+        .connection()
+        .execute("PRAGMA defer_foreign_keys = ON", [])
+        .unwrap();
+    let tx = store.connection().unchecked_transaction().unwrap();
+    tx.execute(
+        "INSERT INTO proposals
+           (id, created_at, bridge_id, kind, revision, state, state_name, state_at, needs_you)
+         VALUES ('prop_01JFT000000000000000000001', ?1, 'alpha', 'message.reply', 1,
+                 '{\"state\":\"sent\"}', 'sent', ?1, 0)",
+        [to_ns(t("09:00")).unwrap()],
+    )
+    .unwrap();
+    tx.execute(
+        "INSERT INTO revisions
+           (proposal_id, n, payload, preconditions, payload_hash, packet, context, author, created_at)
+         VALUES ('prop_01JFT000000000000000000001', 1, '{}', '{}',
+                 'sha256:0000000000000000000000000000000000000000000000000000000000000000',
+                 '{}', '{}', '{\"by\":\"you\"}', ?1)",
+        [to_ns(t("09:00")).unwrap()],
+    )
+    .unwrap();
+    tx.execute(
+        "INSERT INTO approvals (idempotency_key, proposal_id, revision, by, at, deadline)
+         VALUES ('act_01JFT000000000000000000001', 'prop_01JFT000000000000000000001', 1, 'you', ?1, ?2)",
+        params![to_ns(t("09:00")).unwrap(), to_ns(t("09:10")).unwrap()],
+    )
+    .unwrap();
+    tx.execute(
+        "INSERT INTO actions (idempotency_key, proposal_id, revision, bridge_id, body, state, reserved_at)
+         VALUES ('act_01JFT000000000000000000001', 'prop_01JFT000000000000000000001', 1, 'alpha', X'7B7D', 'reserved', ?1)",
+        [to_ns(t("09:00")).unwrap()],
+    )
+    .unwrap();
+    tx.execute(
+        "INSERT INTO action_results (idempotency_key, event)
+         VALUES ('act_01JFT000000000000000000001', ?1)",
+        [e1_rowid],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    let intake = store.events_after(cursor, 10).unwrap();
+    assert_eq!(intake.len(), 2);
+    assert!(intake[0].sent_by_armageddon);
+    assert!(!intake[1].sent_by_armageddon);
+    assert!(!intake[1].answered);
+
+    let seqs = [intake[0].seq, intake[1].seq];
+    assert_eq!(
+        store.event_current_flags(&seqs).unwrap(),
+        vec![
+            (seqs[0], false, false, true),
+            (seqs[1], false, false, false)
+        ]
+    );
+
+    // After the person replies in e2's subject, event_current_flags flips `answered` to true.
+    let reply = test_event("alpha:msg:3", "alpha:thread:2", "09:02", true);
+    store
+        .ingest_events(&alpha, &[PerItem::Valid(reply)], j("09:02"))
+        .unwrap();
+    assert_eq!(
+        store.event_current_flags(&[seqs[1]]).unwrap(),
+        vec![(seqs[1], true, false, false)]
+    );
+}
+
+#[test]
+fn events_for_replay_by_events_and_range() {
+    use armageddon_proto::local_api::ApiErrorCode;
+    use armageddon_proto::local_api::triage::{
+        EventRef, ReplaySelection, TriageOutcome, WorkstreamDecision,
+    };
+
+    use crate::store::{CallError, NewEventDecision};
+
+    fn reg_bridge(store: &mut Store, id: &BridgeId, created: &str) {
+        store
+            .insert_bridge(&Registration {
+                id: id.clone(),
+                name: id.as_str().into(),
+                created_at: t(created),
+                enabled: true,
+                removing: false,
+                mode: Mode::Url(LoopbackUrl::try_from("http://127.0.0.1:19904").unwrap()),
+            })
+            .unwrap();
+    }
+
+    fn test_event(id: &str, subject: &str, occurred: &str) -> Event {
+        serde_json::from_value(json!({
+            "id": id,
+            "kind": "message.channel",
+            "occurred_at": format!("2026-12-15T{occurred}:00Z"),
+            "subject": subject,
+            "scope": "main",
+            "text": format!("body {id}")
+        }))
+        .unwrap()
+    }
+
+    let mut store = Store::open_in_memory().unwrap();
+    let alpha: BridgeId = "alpha".parse().unwrap();
+    let beta: BridgeId = "beta".parse().unwrap();
+    reg_bridge(&mut store, &alpha, "08:00");
+    reg_bridge(&mut store, &beta, "08:00");
+    store.begin_intake().unwrap();
+
+    let a1 = test_event("alpha:msg:1", "alpha:t:1", "09:00");
+    let a2 = test_event("alpha:msg:2", "alpha:t:2", "09:05");
+    let a_del = test_event("alpha:msg:del", "alpha:t:3", "09:06");
+    let b1 = test_event("beta:msg:1", "beta:t:1", "09:10");
+    let r1 = store
+        .ingest_events_with_changes(
+            &alpha,
+            &[
+                PerItem::Valid(a1),
+                PerItem::Valid(a2),
+                PerItem::Valid(a_del),
+            ],
+            j("09:06"),
+        )
+        .unwrap();
+    let r2 = store
+        .ingest_events_with_changes(&beta, &[PerItem::Valid(b1)], j("09:10"))
+        .unwrap();
+
+    // Tombstone alpha:msg:del so replay excludes it.
+    let mut tomb = test_event("alpha:msg:del", "alpha:t:3", "09:06");
+    tomb.deleted = true;
+    store
+        .ingest_events(&alpha, &[PerItem::Valid(tomb)], j("09:07"))
+        .unwrap();
+
+    // Record two triage decisions for alpha:msg:1 (older then newer).
+    store
+        .record_triage(&TriageWrite {
+            at: t("09:11"),
+            through: r1.through.unwrap(),
+            events: vec![],
+            record: "{}".into(),
+            decisions: vec![NewEventDecision {
+                bridge: alpha.clone(),
+                event_id: "alpha:msg:1".parse().unwrap(),
+                event_revision: 1,
+                outcome: TriageOutcome::Skipped {
+                    reason: "old".into(),
+                },
+                playbook: None,
+                workstream: WorkstreamDecision::None,
+                needs_you: false,
+                reason: "first pass".into(),
+                runs: vec![],
+            }],
+        })
+        .unwrap();
+    store
+        .record_triage(&TriageWrite {
+            at: t("09:12"),
+            through: r2.through.unwrap(),
+            events: vec![],
+            record: "{}".into(),
+            decisions: vec![NewEventDecision {
+                bridge: alpha.clone(),
+                event_id: "alpha:msg:1".parse().unwrap(),
+                event_revision: 1,
+                outcome: TriageOutcome::Decided,
+                playbook: Some("reply".into()),
+                workstream: WorkstreamDecision::None,
+                needs_you: true,
+                reason: "second pass".into(),
+                runs: vec![],
+            }],
+        })
+        .unwrap();
+
+    // Selection::Events skips missing & deleted and attaches the newest decision.
+    let by_events = store
+        .events_for_replay(&ReplaySelection::Events {
+            events: vec![
+                EventRef {
+                    bridge: alpha.clone(),
+                    id: "alpha:msg:1".parse().unwrap(),
+                },
+                EventRef {
+                    bridge: alpha.clone(),
+                    id: "alpha:msg:del".parse().unwrap(),
+                },
+                EventRef {
+                    bridge: beta.clone(),
+                    id: "beta:msg:1".parse().unwrap(),
+                },
+                EventRef {
+                    bridge: beta.clone(),
+                    id: "beta:msg:missing".parse().unwrap(),
+                },
+            ],
+        })
+        .unwrap();
+    assert_eq!(by_events.len(), 2);
+    assert_eq!(by_events[0].0.event.id.as_str(), "alpha:msg:1");
+    assert_eq!(
+        by_events[0].1.as_ref().map(|d| d.reason.as_str()),
+        Some("second pass")
+    );
+    assert_eq!(by_events[1].0.event.id.as_str(), "beta:msg:1");
+    assert_eq!(by_events[1].1, None);
+
+    // Selection::Range: half-open [from, to), newest first, bridge filter, limit.
+    let by_range = store
+        .events_for_replay(&ReplaySelection::Range {
+            from: t("09:00"),
+            to: t("09:10"),
+            bridge: None,
+            limit: Some(10),
+        })
+        .unwrap();
+    let range_ids: Vec<_> = by_range.iter().map(|(e, _)| e.event.id.as_str()).collect();
+    // beta:msg:1 is at 09:10 (excluded by < to); alpha:msg:del is deleted.
+    assert_eq!(range_ids, vec!["alpha:msg:2", "alpha:msg:1"]);
+    assert_eq!(
+        by_range[1].1.as_ref().map(|d| d.reason.as_str()),
+        Some("second pass")
+    );
+
+    let beta_only = store
+        .events_for_replay(&ReplaySelection::Range {
+            from: t("09:00"),
+            to: t("09:15"),
+            bridge: Some(beta.clone()),
+            limit: Some(1),
+        })
+        .unwrap();
+    assert_eq!(beta_only.len(), 1);
+    assert_eq!(beta_only[0].0.event.id.as_str(), "beta:msg:1");
+
+    // Validation errors.
+    assert!(matches!(
+        store
+            .events_for_replay(&ReplaySelection::Events { events: vec![] })
+            .unwrap_err(),
+        CallError::Refused(e) if e.code == ApiErrorCode::InvalidParams
+    ));
+    assert!(matches!(
+        store
+            .events_for_replay(&ReplaySelection::Range {
+                from: t("09:10"),
+                to: t("09:10"),
+                bridge: None,
+                limit: None,
+            })
+            .unwrap_err(),
+        CallError::Refused(e) if e.code == ApiErrorCode::InvalidParams
+    ));
+}

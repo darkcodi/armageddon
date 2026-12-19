@@ -377,8 +377,7 @@ fn answer(
 impl Store {
     /// Whether the Push `call` of `key` may start now: asked just before git starts. Only the
     /// open push at that call, before its deadline, of an enabled registration not removed, not
-    /// stale, with its coder project still the one it was drafted under (its id names its
-    /// selection) and clean, and with no enabled `never` rule covering its change or project.
+    /// stale, and with no enabled `never` rule covering its change or project.
     pub fn push_call_current(
         &self,
         key: &IdempotencyKey,
@@ -393,12 +392,11 @@ impl Store {
                  JOIN approvals p USING (idempotency_key)
                  JOIN pushes s ON s.proposal_id=a.proposal_id
                  JOIN bridges b ON b.bridge_id=a.bridge_id
-                 JOIN coder_projects c ON c.bridge_id=s.bridge_id AND c.id=s.coder_id
                  LEFT JOIN proposal_heads h ON h.proposal_id=a.proposal_id AND h.n=a.revision
                  WHERE a.idempotency_key=?1 AND a.orphaned_at IS NULL
                    AND b.removing=0 AND b.enabled=1
                    AND l.calling='push' AND l.n=?2 AND p.deadline>?3
-                   AND s.stale_at IS NULL AND h.stale_at IS NULL AND c.problem IS NULL",
+                   AND s.stale_at IS NULL AND h.stale_at IS NULL",
             )?
             .query_row(
                 params![key.as_str(), call, super::super::ns(Timestamp::from(now))?],

@@ -25,14 +25,6 @@ pub(in crate::store) const FIRST_DECISION: &str = "SELECT cause FROM proposals
        AND cause IS NOT NULL
      ORDER BY seq LIMIT 1";
 
-/// The newest Coder of the workstream still queued or working, and the first failed job of
-/// the pipeline it fixes: [`Line::Fixing`]. Through the failures' own workstream index.
-pub(in crate::store) const FIXING: &str = "SELECT s.role, i.failed FROM coder_intake i
-     JOIN coder_jobs j ON j.generation = i.generation
-     JOIN agent_sessions s ON s.id = j.session_id
-     WHERE i.workstream = ?1 AND j.phase IN ('claimed', 'creating', 'prepared', 'started')
-     ORDER BY j.claimed_at DESC, j.generation DESC LIMIT 1";
-
 /// The oldest live watch: [`Line::WaitingOn`].
 pub(in crate::store) const OLDEST_WATCH: &str = "SELECT watch, created_at FROM watches
      WHERE workstream_id = ?1 AND ended IS NULL ORDER BY created_at, id LIMIT 1";
@@ -67,14 +59,6 @@ pub(in crate::store) fn line(
     if let Some(cause) = one(conn, FIRST_DECISION, id, |r| r.get::<_, String>(0))? {
         return Ok(Some(Line::Decision {
             cause: json::<Cause>("cause", &cause)?,
-        }));
-    }
-    if let Some((role, failed)) = one(conn, FIXING, id, |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-    })? {
-        return Ok(Some(Line::Fixing {
-            role: named("role", &role)?,
-            failed,
         }));
     }
     if let Some((watch, since)) = one(conn, OLDEST_WATCH, id, |r| {

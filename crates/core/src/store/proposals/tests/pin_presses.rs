@@ -1,33 +1,30 @@
 //! V52: `pin_presses` keeps its seqs, so a told one's is never given again.
-use super::workstreams_migration::schema;
 use super::*;
 
 /// A working session `n`.
-fn session(s: &Store, n: u32) {
-    s.connection()
-        .execute(
-            "INSERT INTO agent_sessions (id, role, cwd, claude, model, state, state_name,
-               started_at, ran_ms, host)
-             VALUES (?1, 'coder', '', ?1, '', '{\"state\":\"working\"}', 'working', 0, 0, '{}')",
-            rusqlite::params![format!("ses_{n:026}")],
-        )
-        .unwrap();
+fn session(c: &rusqlite::Connection, n: u32) {
+    c.execute(
+        "INSERT INTO agent_sessions (id, role, cwd, claude, model, state, state_name,
+           started_at, ran_ms, host)
+         VALUES (?1, 'coder', '', ?1, '', '{\"state\":\"working\"}', 'working', 0, 0, '{}')",
+        rusqlite::params![format!("ses_{n:026}")],
+    )
+    .unwrap();
 }
 
 /// Pin `n`, an agent's, of session `n`.
-fn pin(s: &Store, n: u32) {
-    s.connection()
-        .execute(
-            "INSERT INTO pins (id, kind, session, key, by, title, wide, version, updated_at,
-               blocks)
-             VALUES (?1, 'agent', ?2, ?3, NULL, 'Pin', 0, 1, 0, '[]')",
-            rusqlite::params![
-                format!("pin_{n:026}"),
-                format!("ses_{n:026}"),
-                format!("k{n}")
-            ],
-        )
-        .unwrap();
+fn pin(c: &rusqlite::Connection, n: u32) {
+    c.execute(
+        "INSERT INTO pins (id, kind, session, key, by, title, wide, version, updated_at,
+           blocks)
+         VALUES (?1, 'agent', ?2, ?3, NULL, 'Pin', 0, 1, 0, '[]')",
+        rusqlite::params![
+            format!("pin_{n:026}"),
+            format!("ses_{n:026}"),
+            format!("k{n}")
+        ],
+    )
+    .unwrap();
 }
 
 /// A press of pin `n`'s version `v` by `who`, without its seq.
@@ -79,33 +76,37 @@ fn refused(r: rusqlite::Result<usize>, words: &str) {
 }
 
 #[test]
-fn v51_upgrades_and_downgrades_with_the_presses_kept() {
+fn v51_upgrades_with_the_presses_kept() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("presses.db");
-    let mut s = Store::open(&path).unwrap();
-    populate(&mut s);
-    s.connection()
-        .execute_batch(wire_migration::UNDO_V52)
-        .unwrap();
-    assert_eq!(s.schema_version().unwrap(), 51);
-    // Presses as V48 kept them, at seqs of its own choosing.
-    session(&s, 1);
-    session(&s, 2);
-    pin(&s, 1);
-    pin(&s, 2);
-    for (seq, n) in [(3, 1), (7, 2)] {
-        s.connection()
-            .execute(
+    let then: Vec<(i64, String, String, i64, String)>;
+    {
+        let mut c = rusqlite::Connection::open(&path).unwrap();
+        c.pragma_update(None, "foreign_keys", true).unwrap();
+        crate::store::migrate(&mut c, 51).unwrap();
+        // Presses as V48 kept them, at seqs of its own choosing.
+        session(&c, 1);
+        session(&c, 2);
+        pin(&c, 1);
+        pin(&c, 2);
+        for (seq, n) in [(3, 1), (7, 2)] {
+            c.execute(
                 "INSERT INTO pin_presses (seq,pin_id,session,version,pressed)
                  VALUES (?1,?2,?3,1,'{}')",
                 rusqlite::params![seq, format!("pin_{n:026}"), format!("ses_{n:026}")],
             )
             .unwrap();
+        }
+        then = c
+            .prepare("SELECT seq,pin_id,session,version,pressed FROM pin_presses ORDER BY seq")
+            .unwrap()
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
     }
-    let then = presses(&s);
-    let old = (schema(s.connection()), dump(&s));
-    drop(s);
-    // A V51 store, as a person's would be, copied before the upgrade.
     let copy = dir.path().join("copy.db");
     std::fs::copy(&path, &copy).unwrap();
     let s = Store::open(&copy).unwrap();
@@ -165,17 +166,4 @@ fn v51_upgrades_and_downgrades_with_the_presses_kept() {
     };
     assert!(plan.contains("INDEX pin_presses_of (session=?)"), "{plan}");
     assert!(!plan.contains("TEMP B-TREE"), "{plan}");
-    // The presses back as they were, and down again to the same place.
-    c.execute("DELETE FROM pin_presses", []).unwrap();
-    for (seq, n) in [(3, 1), (7, 2)] {
-        c.execute(
-            "INSERT INTO pin_presses (seq,pin_id,session,version,pressed)
-             VALUES (?1,?2,?3,1,'{}')",
-            rusqlite::params![seq, format!("pin_{n:026}"), format!("ses_{n:026}")],
-        )
-        .unwrap();
-    }
-    c.execute_batch(wire_migration::UNDO_V52).unwrap();
-    assert_eq!(presses(&s), then);
-    assert_eq!((schema(s.connection()), dump(&s)), old);
 }

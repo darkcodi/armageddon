@@ -83,18 +83,6 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if crate::store::agents::incident::session::bound(&tx, session)? {
-            return Err(invalid(
-                "session",
-                "automatic investigations cannot propose actions",
-            ));
-        }
-        if crate::store::agents::review::session::bound(&tx, session)? {
-            return Err(invalid(
-                "session",
-                "automatic reviews cannot propose actions",
-            ));
-        }
         // Even a replay key from another session cannot give the panel a proposal.
         if crate::store::agents::assistant::is_panel(&tx, session)? {
             return Err(invalid("session", "the Ask panel cannot propose actions"));

@@ -132,42 +132,6 @@ impl Store {
                 }
             };
             let result = ingest_one(&tx, bridge, event, (now, clock), &mut covered, &mut out)?;
-            if let Ok(outcome) = &result {
-                if let Some(id) = &event.request_id {
-                    super::agents::incident::session::request::receipt::capture(
-                        &tx, bridge, id, &event.id, now,
-                    )?;
-                }
-                if event.subject.system() == "splunk" {
-                    super::agents::incident::ingested(
-                        &tx,
-                        bridge,
-                        event,
-                        clock,
-                        self.incident_intake_enabled && matches!(outcome, Outcome::Accepted),
-                        &mut out,
-                    )?;
-                }
-                super::fixes::intake::ingested(
-                    &tx,
-                    bridge,
-                    event,
-                    self.fix_intake_enabled && matches!(outcome, Outcome::Accepted),
-                )?;
-                super::agents::review::ingested(
-                    &tx,
-                    bridge,
-                    event,
-                    matches!(outcome, Outcome::Accepted),
-                )?;
-                super::agents::coder::intake::ingested(
-                    &tx,
-                    bridge,
-                    event,
-                    now,
-                    self.coder_intake_enabled && matches!(outcome, Outcome::Accepted),
-                )?;
-            }
             match result {
                 Ok(Outcome::Accepted) => response.accepted = response.accepted.saturating_add(1),
                 Ok(Outcome::Duplicate) => {
@@ -181,8 +145,6 @@ impl Store {
                 }),
             }
         }
-        super::proposals::invalidated_fixes(&tx, clock, &mut out)?;
-        super::agents::commitments::marks(&tx, clock, &mut out)?;
         let through = (response.accepted != 0 || response.updated != 0)
             .then(|| last_change(&tx))
             .transpose()?;
@@ -371,7 +333,6 @@ fn ingest_one(
         };
         let rowid = insert(tx, bridge, event, occurred_at, observed_at, now, late)?;
         proposals_ingested(tx, bridge, rowid, event, Arrived::New, clock, out)?;
-        super::agents::commitments::ingested(tx, event)?;
         return Ok(Ok(Outcome::Accepted));
     };
     let known = Known {

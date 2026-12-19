@@ -337,7 +337,6 @@ impl Store {
             super::briefings::close_watches(&tx, id, None, super::now_ns(now)?)?;
             super::lapses::close_bridge(&tx, id, now, &mut out)?;
         }
-        super::agents::commitments::marks(&tx, now, &mut out)?;
         tx.commit()?;
         Ok(Some(out))
     }
@@ -383,14 +382,12 @@ impl Store {
         super::briefings::close_watches(&tx, id, None, super::now_ns(now)?)?;
         forget_what_waits(&tx, id, now, &mut out)?;
         super::pins::rest_bridge(&tx, id, now, &mut out)?;
-        super::pins::rest_oncall_bridge(&tx, id, now, &mut out)?;
         for table in ["bridges", "hellos", "scopes"] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE bridge_id = ?1"),
                 [id.as_str()],
             )?;
         }
-        super::agents::commitments::marks(&tx, now, &mut out)?;
         tx.commit()?;
         Ok(out)
     }

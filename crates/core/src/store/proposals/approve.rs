@@ -17,8 +17,7 @@ use armageddon_proto::{
 use jiff::SignedDuration;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-use super::autonomy::readable_target;
-use super::incident::guard;
+use super::autonomy::{level_of, readable_target};
 use super::{
     APPROVABLE, Approved, CallError, Happened, Kind, PayloadCheck, Row, add_activity, answer,
     approver_str, conflict, invalid, invalid_all, load, load_or_not_found, not_found, ns, revision,
@@ -59,7 +58,6 @@ fn approvable(
     if stored.payload_hash != *hash
         || super::stale::head::stale(conn, row)?.is_some()
         || super::push::cause(conn, &row.id)?.is_some()
-        || (kind.as_str() == "ticket.transition" && super::fixes::retired(conn, &row.id)?)
     {
         return Ok(Err(Refusal::Conflict));
     }
@@ -223,9 +221,6 @@ fn approve_row(
     else {
         return Err(StoreError::decode("proposal", "a suggestion approved").into());
     };
-    if kind.as_str() == "message.send" && guard::changed(conn, &row.id, now)?.is_some() {
-        return Err(conflict(vec![row.conflict()]));
-    }
     // A local kind waits for each approval: never a countdown, whatever its level says.
     if kind.local().is_some() {
         return reserve(conn, row, Approver::You, now, out);
@@ -242,7 +237,7 @@ fn approve_row(
         return reserve(conn, row, Approver::You, now, out);
     }
     let payload = revision(conn, &row.id, *n)?.payload;
-    match guard::level(conn, &row.id, bridge, kind, &payload)? {
+    match level_of(conn, bridge, kind, &payload)?.level {
         Level::Countdown { seconds } => {
             countdown::start(conn, row, Approver::You, seconds, now, out)
         }
@@ -307,7 +302,7 @@ impl Store {
         if local(&row) {
             return Err(invalid_all(vec![alone("id")]));
         }
-        if super::stale::head::stale(&tx, &row)?.is_some() || super::fixes::retired(&tx, &row.id)? {
+        if super::stale::head::stale(&tx, &row)?.is_some() {
             return Err(conflict(vec![row.conflict()]));
         }
         let Kind::Action {
@@ -331,13 +326,6 @@ impl Store {
         let payload =
             jcs::to_string(&params.payload).map_err(|e| invalid("payload", e.to_string()))?;
         readable_target(kind, &params.payload)?;
-        if (kind.as_str() == "ticket.transition"
-            && !super::fixes::keeps_target(&tx, &row.id, &params.payload)?)
-            || (kind.as_str() == "message.send"
-                && !guard::keeps_target(&tx, &row.id, &params.payload)?)
-        {
-            return Err(conflict(vec![row.conflict()]));
-        }
         if crate::basis::target_field(kind).is_some()
             && crate::basis::target(kind, &base.payload)
                 != crate::basis::target(kind, &params.payload)

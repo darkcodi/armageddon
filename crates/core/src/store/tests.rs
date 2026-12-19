@@ -29,11 +29,8 @@ pub(super) fn blank() -> Store {
         LazyLock::new(|| Mutex::new(Store::open_in_memory().unwrap()));
     let conn = copy_database(&EMPTY.lock().unwrap());
     // A new test store has its own revision namespace, just like an independent migration.
-    conn.execute_batch(
-        "UPDATE autonomy_revision SET prefix=randomblob(16);
-         UPDATE coder_epoch SET prefix=randomblob(16);",
-    )
-    .unwrap();
+    conn.execute_batch("UPDATE autonomy_revision SET prefix=randomblob(16);")
+        .unwrap();
     Store::init(conn).unwrap()
 }
 
@@ -419,11 +416,10 @@ mod bridges {
             tx.commit().unwrap();
         }
 
-        let mut store = Store::open(&path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), Store::known_version());
-        let objects_after: BTreeSet<(String, String)> = {
-            let mut stmt = store
-                .connection()
+        let objects_after_v55: BTreeSet<(String, String)> = {
+            let mut conn = rusqlite::Connection::open(&path).unwrap();
+            crate::store::migrate(&mut conn, 55).unwrap();
+            let mut stmt = conn
                 .prepare("SELECT type, name FROM sqlite_master WHERE type IN ('trigger', 'view')")
                 .unwrap();
             stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
@@ -431,7 +427,10 @@ mod bridges {
                 .map(|r| r.unwrap())
                 .collect()
         };
-        assert_eq!(objects_before, objects_after);
+        assert_eq!(objects_before, objects_after_v55);
+
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), Store::known_version());
 
         // Existing rows survive; new builtin rows round-trip and update cleanly.
         let builtin = Registration {

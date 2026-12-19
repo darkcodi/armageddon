@@ -31,9 +31,9 @@ use armageddon_proto::local_api::pins::{
 use armageddon_proto::local_api::proposals::AgentRole;
 use armageddon_proto::local_api::workstreams::{Commitment, WorkstreamTitle};
 use armageddon_proto::local_api::{
-    ApiError, ApiErrorCode, CommitmentId, IncidentMappingId, PinId, SessionId, WorkstreamId,
+    ApiError, ApiErrorCode, CommitmentId, PinId, SessionId, WorkstreamId,
 };
-use armageddon_proto::{BridgeId, Event, Hello, Ref, ScopeId, Timestamp};
+use armageddon_proto::{BridgeId, Event, Hello, Ref, Timestamp};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -116,8 +116,8 @@ pub struct TodaysPromise {
 }
 
 /// What a bridge holds for its built-in My MRs pin ([`Store::my_mrs_source`]): its account
-/// from hello, its live `change.*` events for the current registration, the latest live
-/// `pipeline.*` event referencing each subject, and which subjects have a live Coder job.
+/// from hello, its live `change.*` events for the current registration, and the latest live
+/// `pipeline.*` event referencing each subject.
 #[derive(Clone, Debug)]
 pub struct MyMrsSource {
     pub account: Option<Account>,
@@ -126,9 +126,6 @@ pub struct MyMrsSource {
     pub changes: Vec<Event>,
     /// Latest live `pipeline.*` event referencing each `subject`.
     pub pipelines: BTreeMap<Ref, Event>,
-    /// Subjects with a live, non-stale Coder job (`coder_intake.stale_at IS NULL` and
-    /// `coder_jobs.outcome IS NULL`).
-    pub coder_active: BTreeSet<Ref>,
 }
 
 const MY_MRS_HELLO: &str = "SELECT h.hello
@@ -148,12 +145,6 @@ const MY_MRS_PIPELINE: &str = "SELECT e.event
  CROSS JOIN bridges b ON b.bridge_id = e.bridge_id AND e.link_source = b.link_source
  WHERE r.ref = ?1 AND e.bridge_id = ?2 AND e.deleted = 0 AND e.kind GLOB 'pipeline.*'
  ORDER BY e.occurred_at DESC, e.rowid DESC
- LIMIT 1";
-
-const MY_MRS_CODER: &str = "SELECT 1
- FROM coder_intake i
- JOIN coder_jobs j ON j.generation = i.generation
- WHERE i.bridge_id = ?1 AND i.change = ?2 AND i.stale_at IS NULL AND j.outcome IS NULL
  LIMIT 1";
 
 const ROW: &str = "SELECT p.seq, p.id, p.kind, p.session, p.key, p.by, p.title,
@@ -850,9 +841,7 @@ impl Store {
             changes.push(event);
         }
         let mut pipelines = BTreeMap::new();
-        let mut coder_active = BTreeSet::new();
         let mut pipe_stmt = tx.prepare_cached(MY_MRS_PIPELINE)?;
-        let mut coder_stmt = tx.prepare_cached(MY_MRS_CODER)?;
         for subject in subjects {
             if let Some(raw) = pipe_stmt
                 .query_row(params![subject.as_str(), bridge.as_str()], |r| {
@@ -862,19 +851,15 @@ impl Store {
             {
                 let event: Event = serde_json::from_str(&raw)
                     .map_err(|e| StoreError::decode("pipeline event", e))?;
-                pipelines.insert(subject.clone(), event);
-            }
-            if coder_stmt.exists(params![bridge.as_str(), subject.as_str()])? {
-                coder_active.insert(subject);
+                pipelines.insert(subject, event);
             }
         }
-        drop((pipe_stmt, coder_stmt));
+        drop(pipe_stmt);
         tx.commit()?;
         Ok(Some(MyMrsSource {
             account: hello.account,
             changes,
             pipelines,
-            coder_active,
         }))
     }
 
@@ -942,14 +927,12 @@ impl Store {
             PressError::Invalid(problem) => invalid_all(vec![problem]),
         })?;
         // A tick on Today keeps the promise it names, and an untick owes it again: the item's
-        // id is the commitment's. Its workstream is marked, so the view and the briefing read
-        // again; an item that is no commitment ticks the pin alone.
+        // id is the commitment's. An item that is no commitment ticks the pin alone.
         if row.kind == "today"
             && let Press::Tick { item, done } = &press.press
-            && let Some(workstream) = tx
-                .prepare_cached("SELECT workstream_id FROM commitments WHERE id = ?1")?
-                .query_row([item.as_str()], |r| r.get::<_, String>(0))
-                .optional()?
+            && tx
+                .prepare_cached("SELECT 1 FROM commitments WHERE id = ?1")?
+                .exists([item.as_str()])?
         {
             if *done {
                 tx.prepare_cached("UPDATE commitments SET done_at = ?2 WHERE id = ?1")?
@@ -958,8 +941,6 @@ impl Store {
                 tx.prepare_cached("UPDATE commitments SET done_at = NULL WHERE id = ?1")?
                     .execute(params![item.as_str()])?;
             }
-            tx.prepare_cached("INSERT INTO commitment_marks VALUES (?1) ON CONFLICT DO NOTHING")?
-                .execute(params![workstream])?;
         }
         let mut ticked = row.ticked()?;
         if let Press::Tick { item, done } = &press.press {
@@ -1115,257 +1096,6 @@ pub(in crate::store) fn rest_bridge(
         .prepare_cached(
             "UPDATE pins SET gone = 'expired', gone_at = ?2, blocks = '[]', ticked = '[]'
              WHERE session IS NULL AND bridge_id = ?1 AND gone IS NULL RETURNING id",
-        )?
-        .query_map(params![bridge.as_str(), at], |r| r.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    for id in ids {
-        out.pins.push(PinsChange::Removed {
-            id: PinId::try_from(id.as_str()).map_err(|e| StoreError::decode("pin id", e))?,
-        });
-    }
-    Ok(())
-}
-
-/// Key of the On-call pin for one saved search: `oncall.<mapping_id>`.
-pub(in crate::store) fn oncall_key(mapping: &IncidentMappingId) -> Result<BlockId, StoreError> {
-    BlockId::try_from(format!("oncall.{}", mapping.as_str()))
-        .map_err(|e| StoreError::decode("oncall pin key", e))
-}
-
-/// Sets the Investigator's On-call pin inside an incident settlement transaction, before the
-/// generation's session closes. Rests any earlier generation's shown pin for the same saved
-/// search first; best-effort when the page is full with no resting pin to evict (never fails
-/// the report or proposal).
-pub(in crate::store) fn set_oncall_in(
-    tx: &Connection,
-    session: &SessionId,
-    set: &SetPin,
-    now: jiff::Timestamp,
-    out: &mut Executed,
-) -> Result<(), StoreError> {
-    let at = now_ns(now)?;
-    // Rest any earlier generation's shown pin for this saved search first, freeing its slot.
-    let prior = tx
-        .prepare_cached(
-            "UPDATE pins SET gone = 'expired', gone_at = ?2, blocks = '[]', ticked = '[]'
-             WHERE gone IS NULL AND key = ?1 RETURNING id",
-        )?
-        .query_map(params![set.key.as_str(), at], |r| r.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    for id in prior {
-        out.pins.push(PinsChange::Removed {
-            id: PinId::try_from(id.as_str()).map_err(|e| StoreError::decode("pin id", e))?,
-        });
-    }
-    let owner: Option<(String, bool)> = tx
-        .prepare_cached("SELECT role, ended_at IS NOT NULL FROM agent_sessions WHERE id = ?1")?
-        .query_row([session.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()?;
-    let Some((role, false)) = owner else {
-        return Err(StoreError::decode("oncall pin", "session missing or ended"));
-    };
-    let workstream = set
-        .workstream
-        .as_ref()
-        .map(|id| {
-            tx.prepare_cached("SELECT title FROM workstreams WHERE id = ?1")?
-                .query_row([id.as_str()], |r| r.get::<_, String>(0))
-                .optional()?
-                .map(|title| (id.clone(), title))
-                .ok_or_else(|| StoreError::decode("oncall pin", "workstream missing"))
-        })
-        .transpose()?;
-    let (agents, all): (i64, i64) = tx.query_row(
-        "SELECT count(*) FILTER (WHERE session IS NOT NULL), count(*)
-         FROM pins WHERE gone IS NULL",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    if usize::try_from(agents).unwrap_or(usize::MAX) >= AGENT_ROOM
-        || usize::try_from(all).unwrap_or(usize::MAX) >= MAX_PINS
-    {
-        let resting: Option<String> = tx
-            .prepare_cached(
-                "SELECT p.id FROM pins p JOIN agent_sessions s ON s.id = p.session
-                 WHERE p.gone IS NULL AND s.ended_at IS NOT NULL
-                 ORDER BY p.updated_at, p.seq LIMIT 1",
-            )?
-            .query_row([], |r| r.get(0))
-            .optional()?;
-        let Some(resting) = resting else {
-            return Ok(());
-        };
-        tx.prepare_cached(
-            "UPDATE pins SET gone = 'evicted', gone_at = ?2, blocks = '[]',
-             ticked = '[]' WHERE id = ?1",
-        )?
-        .execute(params![resting, at])?;
-        out.pins.push(PinsChange::Removed {
-            id: PinId::try_from(resting.as_str()).map_err(|e| StoreError::decode("pin id", e))?,
-        });
-    }
-    let id = crate::ids::pin_id(now).map_err(|e| StoreError::decode("oncall pin id", e))?;
-    let mut pin = Pin {
-        id: id.clone(),
-        kind: PinKind::Agent,
-        title: set.title.clone(),
-        by: PinBy::Agent {
-            role: serde_json::from_value(serde_json::Value::String(role))
-                .map_err(|e| StoreError::decode("session role", e))?,
-            session: session.clone(),
-        },
-        bridge: None,
-        workstream: workstream.as_ref().map(|(id, title)| WorkstreamTitle {
-            id: id.clone(),
-            title: title.clone(),
-        }),
-        wide: set.wide,
-        version: 1,
-        updated_at: Timestamp::from(now),
-        until: None,
-        waits_on_you: false,
-        resting: false,
-        blocks: set.blocks.clone(),
-    };
-    pin.waits_on_you = pin.waiting();
-    let mut most = answered(&pin);
-    most.check()
-        .map_err(|_| StoreError::decode("oncall pin", "invalid pin bounds"))?;
-    most.resting = true;
-    most.waits_on_you = most.waiting();
-    most.check()
-        .map_err(|_| StoreError::decode("oncall pin", "invalid pin bounds"))?;
-    let blocks = json(&pin.blocks)?;
-    let (ws_id, ws_title) = workstream
-        .map(|(id, title)| (Some(id.as_str().to_owned()), Some(title)))
-        .unwrap_or_default();
-    tx.prepare_cached(
-        "INSERT INTO pins (id, kind, session, key, title, workstream_id, workstream,
-         wide, version, updated_at, until, blocks)
-         VALUES (?1, 'agent', ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, NULL, ?9)",
-    )?
-    .execute(params![
-        id.as_str(),
-        session.as_str(),
-        set.key.as_str(),
-        set.title,
-        ws_id,
-        ws_title,
-        set.wide,
-        at,
-        blocks
-    ])?;
-    let row = shown(tx, id.as_str())?
-        .ok_or_else(|| StoreError::decode("oncall pin", "inserted pin missing"))?;
-    out.pins.push(PinsChange::Changed {
-        pin: Box::new(row.pin()?),
-    });
-    Ok(())
-}
-
-/// Rests any shown On-call pin for `mapping` (search removed/replaced, or search refused at
-/// `max_alert_at` so a stale refusal never wipes a newer alert's pin).
-pub(in crate::store) fn rest_oncall_key(
-    tx: &Connection,
-    mapping: &IncidentMappingId,
-    max_alert_at: Option<i64>,
-    now: jiff::Timestamp,
-    out: &mut Vec<PinsChange>,
-) -> Result<(), StoreError> {
-    let key = oncall_key(mapping)?;
-    let at = now_ns(now)?;
-    let ids = match max_alert_at {
-        None => tx
-            .prepare_cached(
-                "UPDATE pins SET gone = 'expired', gone_at = ?2, blocks = '[]', ticked = '[]'
-                 WHERE gone IS NULL AND key = ?1 RETURNING id",
-            )?
-            .query_map(params![key.as_str(), at], |r| r.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?,
-        Some(limit) => tx
-            .prepare_cached(
-                "UPDATE pins SET gone = 'expired', gone_at = ?2, blocks = '[]', ticked = '[]'
-                 WHERE gone IS NULL AND key = ?1
-                   AND session IN (
-                     SELECT s.session_id FROM incident_sessions s
-                     JOIN incident_intake i ON i.seq = s.generation
-                     WHERE i.occurred_at <= ?3
-                   )
-                 RETURNING id",
-            )?
-            .query_map(params![key.as_str(), at, limit], |r| r.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?,
-    };
-    for id in ids {
-        out.push(PinsChange::Removed {
-            id: PinId::try_from(id.as_str()).map_err(|e| StoreError::decode("pin id", e))?,
-        });
-    }
-    Ok(())
-}
-
-/// Rests any shown On-call pin whose triggering alert on `(bridge, subject, scope)` was
-/// strictly before a valid `alert.resolved` at `resolved_at`.
-pub(in crate::store) fn rest_oncall_resolved(
-    tx: &Connection,
-    bridge: &BridgeId,
-    subject: &Ref,
-    scope: &ScopeId,
-    resolved_at: i64,
-    now: jiff::Timestamp,
-    out: &mut Executed,
-) -> Result<(), StoreError> {
-    let at = now_ns(now)?;
-    let ids = tx
-        .prepare_cached(
-            "UPDATE pins SET gone = 'expired', gone_at = ?5, blocks = '[]', ticked = '[]'
-             WHERE gone IS NULL AND key LIKE 'oncall.%'
-               AND session IN (
-                 SELECT s.session_id FROM incident_sessions s
-                 JOIN incident_intake i ON i.seq = s.generation
-                 WHERE i.bridge_id = ?1 AND i.subject = ?2 AND i.scope = ?3
-                   AND i.occurred_at < ?4
-               )
-             RETURNING id",
-        )?
-        .query_map(
-            params![
-                bridge.as_str(),
-                subject.as_str(),
-                scope.as_str(),
-                resolved_at,
-                at
-            ],
-            |r| r.get::<_, String>(0),
-        )?
-        .collect::<Result<Vec<_>, _>>()?;
-    for id in ids {
-        out.pins.push(PinsChange::Removed {
-            id: PinId::try_from(id.as_str()).map_err(|e| StoreError::decode("pin id", e))?,
-        });
-    }
-    Ok(())
-}
-
-/// Rests any shown On-call pin belonging to a Splunk bridge that is being removed
-/// (`forget_bridge`).
-pub(in crate::store) fn rest_oncall_bridge(
-    tx: &Connection,
-    bridge: &BridgeId,
-    now: jiff::Timestamp,
-    out: &mut Executed,
-) -> Result<(), StoreError> {
-    let at = now_ns(now)?;
-    let ids = tx
-        .prepare_cached(
-            "UPDATE pins SET gone = 'expired', gone_at = ?2, blocks = '[]', ticked = '[]'
-             WHERE gone IS NULL AND key LIKE 'oncall.%'
-               AND session IN (
-                 SELECT s.session_id FROM incident_sessions s
-                 JOIN incident_intake i ON i.seq = s.generation
-                 WHERE i.bridge_id = ?1
-               )
-             RETURNING id",
         )?
         .query_map(params![bridge.as_str(), at], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;

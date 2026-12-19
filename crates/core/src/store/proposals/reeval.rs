@@ -23,7 +23,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use super::activity::add_rule_activity;
 use super::dispositions::restore_target;
-use super::incident::guard;
 use super::{Kind, Row, StoreError, checked, countdown, load, revision, set_state};
 use crate::effects::Executed;
 use crate::store::rules::{self, RuleHit};
@@ -209,7 +208,7 @@ pub(in crate::store) fn on(
                     continue;
                 };
                 let payload = revision(tx, &id, approval.revision)?.payload;
-                let decided = guard::decided(tx, &id, bridge, kind, &payload)?;
+                let decided = super::autonomy::level_of(tx, bridge, kind, &payload)?;
                 if decided.held.as_ref().is_some_and(|r| r.seq == hit.seq) {
                     countdown::withdraw(tx, &id, &key, &ProposalState::Pending, now, out)?;
                     rules::applied(tx, hit)?;

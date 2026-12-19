@@ -150,46 +150,12 @@ pub(super) fn mark(
     Ok(())
 }
 
-/// A retired incident points at its original search.
-/// A newer pipeline, conflicting workstream or lost permission can
-/// retire a move without changing the ticket. Use the original pipeline
-/// as the stale evidence while the triggering revision is available.
 fn playbook_change(
     conn: &Connection,
     row: &Row,
     now: jiff::Timestamp,
 ) -> Result<Option<ProposalState>, StoreError> {
-    if matches!(&row.what,Kind::Action{kind,..} if kind.as_str()=="message.send") {
-        return Ok(
-            super::incident::guard::changed(conn, &row.id, now)?.map(|changed| {
-                ProposalState::Stale {
-                    since: now.into(),
-                    changed,
-                }
-            }),
-        );
-    }
-    if let Some(state) = super::push::stale(conn, row, now)? {
-        return Ok(Some(state));
-    }
-    if !matches!(&row.what, Kind::Action { kind, .. } if kind.as_str()=="ticket.transition") {
-        return Ok(None);
-    }
-    let evidence: Option<String> = conn
-        .prepare_cached(
-            "SELECT coalesce(e.subject,f.change_ref) FROM fix_intake f
-             LEFT JOIN events e ON e.change_seq=f.seq
-             WHERE f.proposal=?1 AND f.stage<>'proposed'",
-        )?
-        .query_row([row.id.as_str()], |r| r.get(0))
-        .optional()?;
-    let Some(evidence) = evidence else {
-        return Ok(None);
-    };
-    Ok(Some(ProposalState::Stale {
-        since: now.into(),
-        changed: checked("linked fix", evidence)?,
-    }))
+    super::push::stale(conn, row, now)
 }
 
 /// Check the durable decision even if the receipt is in a later batch.
@@ -206,29 +172,4 @@ pub(super) fn mark_playbook(
     };
     mark(conn, row, &state, now, out)?;
     Ok(true)
-}
-
-pub(in crate::store) fn invalidated_fixes(
-    conn: &Connection,
-    now: jiff::Timestamp,
-    out: &mut Executed,
-) -> Result<(), StoreError> {
-    let ids = conn
-        .prepare_cached("SELECT proposal FROM fix_invalidations ORDER BY proposal LIMIT 100")?
-        .query_map([], |r| r.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    for raw in ids {
-        let id: ProposalId = checked("proposal id", raw)?;
-        if let Some(row) = load(conn, &id)?
-            && matches!(
-                row.state,
-                ProposalState::Pending | ProposalState::CountingDown { .. }
-            )
-        {
-            mark_playbook(conn, &row, now, out)?;
-        }
-        conn.prepare_cached("DELETE FROM fix_invalidations WHERE proposal=?1")?
-            .execute([id.as_str()])?;
-    }
-    Ok(())
 }

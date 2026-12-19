@@ -22,9 +22,7 @@ use armageddon_proto::text::cleaned;
 use armageddon_proto::{BridgeId, Event, EventId, Ref, Timestamp};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
-use super::commitments::{self, WorkQueued};
-use super::review::ReviewId;
-use super::{AgentsError, conflict, from_col, invalid, ns, review, sessions};
+use super::{AgentsError, conflict, from_col, invalid, ns, sessions};
 
 use crate::store::events::{EVENT_COLUMNS, last_change, read_event};
 use crate::store::time::from_ns;
@@ -222,59 +220,6 @@ fn intake(conn: &Connection, row: &rusqlite::Row<'_>) -> Result<IntakeEvent, Sto
     })
 }
 
-// Stream the committed range one row at a time. The host can combine
-// several byte-limited pages. A gap in change_seq may just be an edit.
-pub(super) const RANGE: &str =
-    "SELECT {EVENT_COLUMNS},e.change_seq, NULL,e.rowid,e.occurred_at,e.scope,e.subject
- FROM events e WHERE e.change_seq>?1 AND e.change_seq<=?2 ORDER BY e.change_seq LIMIT ?3";
-
-struct IntakeFlags {
-    include_work: bool,
-    fixes: bool,
-    coders: bool,
-}
-
-fn select_work(
-    tx: &Transaction<'_>,
-    after: i64,
-    write: &TriageWrite,
-    select_incident: Option<&dyn Fn(&IntakeEvent) -> bool>,
-    select: &dyn Fn(&IntakeEvent) -> bool,
-    flags: IntakeFlags,
-) -> Result<WorkQueued, AgentsError> {
-    let mut stmt = tx.prepare_cached(&RANGE.replace("{EVENT_COLUMNS}", EVENT_COLUMNS))?;
-    let mut rows = stmt.query(params![after, write.through, MAX_INTAKE_BATCH + 1])?;
-    let mut picks = WorkQueued::default();
-    let mut n = 0;
-    while let Some(row) = rows.next()? {
-        n += 1;
-        if n > MAX_INTAKE_BATCH {
-            return Err(invalid("through", "too many events in the triage range"));
-        }
-        let e = intake(tx, row)?;
-        if select(&e)
-            && let Some(id) = review::select(tx, &e)?
-        {
-            picks.reviews.push(id);
-        }
-        if flags.include_work {
-            if let Some(choose) = select_incident
-                && choose(&e)
-            {
-                picks.incidents |= super::incident::select(tx, &e, write.at, &mut picks.executed)?;
-            }
-            picks.commitments |= commitments::select(tx, e.seq)?;
-            if flags.fixes {
-                picks.fixes |= crate::store::fixes::intake::select(tx, e.seq)?;
-            }
-            if flags.coders {
-                picks.coders |= super::coder::intake::select(tx, e.seq)?;
-            }
-        }
-    }
-    Ok(picks)
-}
-
 impl Store {
     /// The intake's cursor: the seq of the last event it read. `None` until its first start.
     pub fn intake_cursor(&self) -> Result<Option<i64>, StoreError> {
@@ -302,52 +247,6 @@ impl Store {
     /// events yet to come), or with an event outside what the batch read (at or below the
     /// cursor, or above `through`).
     pub fn record_triage(&mut self, w: &TriageWrite) -> Result<(), AgentsError> {
-        self.commit_triage(w, None, false, None).map(|_| ())
-    }
-
-    /// Select only by the deterministic triage rule. The callback receives
-    /// the store's current events in this commit, never a model verdict.
-    pub fn record_triage_with_reviews(
-        &mut self,
-        w: &TriageWrite,
-        select: impl Fn(&IntakeEvent) -> bool,
-    ) -> Result<Vec<ReviewId>, AgentsError> {
-        self.commit_triage(w, Some(&select), false, None)
-            .map(|p| p.reviews)
-    }
-
-    /// Select from the full committed range, including own messages
-    /// dropped by triage. A passing pipeline also needs this store's
-    /// [fix worker](Self::enable_fix_intake). The callback chooses reviews only.
-    pub fn record_triage_with_work(
-        &mut self,
-        w: &TriageWrite,
-        select_review: impl Fn(&IntakeEvent) -> bool,
-    ) -> Result<WorkQueued, AgentsError> {
-        self.commit_triage(w, Some(&select_review), true, None)
-    }
-
-    /// Both callbacks implement deterministic rules on actual committed rows.
-    /// A model verdict cannot substitute for the stamp taken at ingest.
-    pub fn record_triage_with_incidents(
-        &mut self,
-        w: &TriageWrite,
-        select_review: impl Fn(&IntakeEvent) -> bool,
-        select_incident: impl Fn(&IntakeEvent) -> bool,
-    ) -> Result<WorkQueued, AgentsError> {
-        let select = self
-            .incident_intake_enabled
-            .then_some(&select_incident as &dyn Fn(&IntakeEvent) -> bool);
-        self.commit_triage(w, Some(&select_review), true, select)
-    }
-
-    fn commit_triage(
-        &mut self,
-        w: &TriageWrite,
-        select: Option<&dyn Fn(&IntakeEvent) -> bool>,
-        include_work: bool,
-        select_incident: Option<&dyn Fn(&IntakeEvent) -> bool>,
-    ) -> Result<WorkQueued, AgentsError> {
         if w.record.len() > MAX_RECORD_BYTES {
             return Err(invalid(
                 "record",
@@ -373,9 +272,6 @@ impl Store {
                 format!("{} is past the newest event, {newest}", w.through),
             ));
         }
-        if select.is_some() && w.events.len() > MAX_INTAKE_BATCH as usize {
-            return Err(invalid("events", "too many model events"));
-        }
         if let Some(e) = w.events.iter().find(|e| **e <= after || **e > w.through) {
             return Err(invalid(
                 "events",
@@ -385,22 +281,6 @@ impl Store {
         if w.decisions.iter().any(|d| d.event_revision == 0) {
             return Err(invalid("decisions", "event_revision must be at least 1"));
         }
-        let picks = if let Some(select) = select {
-            select_work(
-                &tx,
-                after,
-                w,
-                select_incident,
-                select,
-                IntakeFlags {
-                    include_work,
-                    fixes: self.fix_intake_enabled,
-                    coders: self.coder_intake_enabled,
-                },
-            )?
-        } else {
-            WorkQueued::default()
-        };
         let events = serde_json::to_string(&w.events)
             .map_err(|e| StoreError::decode("a record's events", e))?;
         let at_ns = ns(w.at)?;
@@ -448,7 +328,7 @@ impl Store {
         tx.prepare_cached("UPDATE agent_intake SET cursor = ?1 WHERE only = 1")?
             .execute([w.through])?;
         tx.commit()?;
-        Ok(picks)
+        Ok(())
     }
 
     /// Attaches `session` to the newest triage decision recorded for `(bridge, event_id)`.

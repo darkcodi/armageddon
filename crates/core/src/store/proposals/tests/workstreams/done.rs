@@ -208,19 +208,15 @@ fn v46_counts_what_was_already_done() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.db");
     {
-        let store = Store::open(&path).unwrap();
-        store
-            .connection()
-            .execute_batch(super::super::wire_migration::UNDO_V46)
-            .unwrap();
-        store
-            .connection()
-            .execute(
-                "INSERT INTO workstreams (id, title, state, created_at, updated_at)
-                 VALUES ('ws_old', 'Old', 'done', ?1, ?2), ('ws_was', 'Was', 'archived', ?1, ?2)",
-                params![now_ns(t("08:00")).unwrap(), now_ns(t("10:00")).unwrap()],
-            )
-            .unwrap();
+        let mut conn = rusqlite::Connection::open(&path).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        crate::store::migrate(&mut conn, 45).unwrap();
+        conn.execute(
+            "INSERT INTO workstreams (id, title, state, created_at, updated_at)
+             VALUES ('ws_old', 'Old', 'done', ?1, ?2), ('ws_was', 'Was', 'archived', ?1, ?2)",
+            params![now_ns(t("08:00")).unwrap(), now_ns(t("10:00")).unwrap()],
+        )
+        .unwrap();
     }
     let mut store = Store::open(&path).unwrap();
     store.set_zone(TimeZone::UTC);

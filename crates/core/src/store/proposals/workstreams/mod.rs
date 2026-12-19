@@ -24,7 +24,6 @@ pub(in crate::store) mod done;
 pub(in crate::store) mod line;
 mod moves;
 pub(super) mod read;
-pub(super) mod review;
 pub(super) mod timeline;
 
 use armageddon_proto::local_api::proposals::{Author, Defer, Watch, WatchFor};
@@ -216,7 +215,6 @@ fn link_sources<'a>(
                 .execute(params![r.as_str(), workstream.as_str(), at])?;
         }
     }
-    crate::store::agents::commitments::marks(conn, now, out)?;
     touch(conn, workstream, now)
 }
 
@@ -354,7 +352,6 @@ fn fire(
             }
         }
     }
-    review::arrived(conn, bridge, rowid, event, at, &mut hits)?;
     hits.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
     for live in hits {
         fire_one(conn, live, bridge, rowid, &event.id, now, out)?;

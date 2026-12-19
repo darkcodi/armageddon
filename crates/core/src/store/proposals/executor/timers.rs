@@ -3,7 +3,7 @@
 
 use armageddon_proto::local_api::recent::CheckAction;
 use armageddon_proto::{BridgeId, IdempotencyKey, Timestamp};
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{TransactionBehavior, params};
 
 use super::send::send;
 use super::{ActionState, Calling, WakeFor, Why, ask, finish, keys, load, posts};
@@ -14,11 +14,10 @@ use crate::store::{Store, StoreError};
 pub(super) const CURRENT_CALL: &str = "SELECT 1 FROM actions a
     JOIN bridges b USING (bridge_id) JOIN hellos h USING (bridge_id)
     LEFT JOIN proposal_heads r ON r.proposal_id=a.proposal_id AND r.n=a.revision
-    LEFT JOIN fix_intake f ON f.proposal=a.proposal_id
     WHERE a.idempotency_key = ?1 AND a.bridge_id = ?2 AND a.call = ?3
       AND a.orphaned_at IS NULL AND b.removing = 0 AND b.enabled = 1
       AND ((?4 AND a.calling = 'post' AND a.state = 'sent' AND a.acked_at IS NULL
-            AND r.stale_at IS NULL AND (f.proposal IS NULL OR f.stage='proposed'))
+            AND r.stale_at IS NULL)
         OR (NOT ?4 AND (a.calling = 'check' OR
             (a.calling IN ('get', 'deadline', 'resume') AND a.state IN ('sent', 'accepted')))))";
 
@@ -75,47 +74,13 @@ impl Store {
         {
             return Ok(false);
         }
-        if super::check::before_sending_read_only(&tx, &action, now.map(Timestamp::from))?.is_some()
-        {
-            return Ok(false);
-        }
-        let bound: Option<(String, String)> = tx
-            .prepare_cached(
-                "SELECT p.proposal,a.by FROM approvals a
- JOIN incident_posts p ON p.proposal=a.proposal_id WHERE a.idempotency_key=?1",
-            )?
-            .query_row([key.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
-        let Some((id, by)) = bound else {
-            return Ok(true);
-        };
-        use armageddon_proto::local_api::Approver;
-        let by = match by.as_str() {
-            "you" => Approver::You,
-            "auto" => Approver::Auto,
-            "countdown" => Approver::Countdown,
-            _ => return Ok(false),
-        };
-        super::super::incident::guard::allowed(
-            &tx,
-            &super::super::checked("incident proposal", id)?,
-            by,
-            now,
-        )
+        Ok(super::check::before_sending_read_only(&tx, &action)?.is_none())
     }
 
     /// The earliest wake of any action with no call in flight, a live countdown's end, a
     /// deferral's time, a live watch's expiry, a watched scope's time to go stale or the oldest
     /// triage record's end: when to call [`Store::wake`].
     pub fn next_wake(&self) -> Result<Option<Timestamp>, StoreError> {
-        if self
-            .conn
-            .prepare_cached("SELECT 1 FROM fix_invalidations LIMIT 1")?
-            .exists([])?
-            || crate::store::proposals::push_invalidations(&self.conn)?
-        {
-            return Ok(Some(crate::store::time::from_ns(i64::MIN)));
-        }
         let action: Option<i64> = self.conn.query_row(
             "SELECT min(wake_at) FROM actions WHERE wake_at IS NOT NULL AND calling IS NULL",
             [],
@@ -130,16 +95,6 @@ impl Store {
             crate::store::pins::next(&self.conn)?,
             crate::store::lapses::next(&self.conn)?,
             crate::store::agents::triage::next(&self.conn)?,
-            if self.incident_intake_enabled
-                || self
-                    .conn
-                    .prepare_cached("SELECT 1 FROM incident_posts LIMIT 1")?
-                    .exists([])?
-            {
-                crate::store::agents::incident::next(&self.conn)?
-            } else {
-                None
-            },
         ]
         .into_iter()
         .flatten()
@@ -147,28 +102,19 @@ impl Store {
         Ok(at.map(crate::store::time::from_ns))
     }
 
-    /// Drain retired moves before processing the next batch of timers. Each countdown whose `sends_at` has passed, the earliest
-    /// first: it is reserved under its approval and sent, or `expired` past its deadline. Then
-    /// each deferral whose time has come and each watch past its expiry. A deferral returns
-    /// without sending. Then each scope whose time to go stale has come: its stale
-    /// lapse opens. Then triage's records past their 30 days go, a batch at a time. Then the
-    /// actions with no call in flight: Post again after one that never
-    /// connected, ask again after a Get with no answer, or ask 15 minutes after the deadline.
+    /// Each countdown whose `sends_at` has passed, the earliest first: it is reserved under its
+    /// approval and sent, or `expired` past its deadline. Then each deferral whose time has come
+    /// and each watch past its expiry. A deferral returns without sending. Then each scope whose
+    /// time to go stale has come: its stale lapse opens. Then triage's records past their 30 days
+    /// go, a batch at a time. Then the actions with no call in flight: Post again after one that
+    /// never connected, ask again after a Get with no answer, or ask 15 minutes after the
+    /// deadline.
     pub fn wake(&mut self, now: jiff::Timestamp) -> Result<Executed, CallError> {
         let zone = self.zone();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut out = Executed::default();
-        if self.incident_intake_enabled
-            || tx
-                .prepare_cached("SELECT 1 FROM incident_posts LIMIT 1")?
-                .exists([])?
-        {
-            crate::store::agents::incident::expire(&tx, now)?;
-        }
-        super::super::invalidated_fixes(&tx, now, &mut out)?;
-        super::super::push::invalidated(&tx, now, &mut out)?;
         countdown::due(&tx, now, &mut out)?;
         workstreams::due(&tx, now, &mut out)?;
         workstreams::done::roll(&tx, now, &zone, &mut out)?;

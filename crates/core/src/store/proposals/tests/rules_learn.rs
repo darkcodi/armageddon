@@ -14,7 +14,6 @@ use armageddon_proto::local_api::rules::{
 use armageddon_proto::local_api::{ApiErrorCode, ProposalState, What};
 use jiff::SignedDuration;
 
-use super::workstreams_migration::schema;
 use super::*;
 
 fn comment(key: &str, finding: Option<FindingCategory>) -> DevPropose {
@@ -767,30 +766,28 @@ fn accepting_a_card_whose_rule_is_missing_invalid_or_over_limit_is_refused_at_id
 }
 
 // ---------------------------------------------------------------------------------------------
-// V54 migration: finding_dismissals up/down, CHECKs and FK.
+// V54 migration: finding_dismissals upgrade, CHECKs and FK.
 
 #[test]
-fn v53_upgrades_and_downgrades_with_finding_dismissals() {
+fn v53_upgrades_with_finding_dismissals() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("learn.db");
-    let mut s = Store::open(&path).unwrap();
+    {
+        let mut c = rusqlite::Connection::open(&path).unwrap();
+        c.pragma_update(None, "foreign_keys", true).unwrap();
+        crate::store::migrate(&mut c, 53).unwrap();
+    }
+
+    let copy = dir.path().join("copy.db");
+    std::fs::copy(&path, &copy).unwrap();
+    let mut s = Store::open(&copy).unwrap();
+    assert_eq!(s.schema_version().unwrap(), Store::known_version());
     populate(&mut s);
     let _ = propose_at(
         &mut s,
         &comment("mig-1", Some(FindingCategory::Formatting)),
         t("10:00"),
     );
-    s.connection()
-        .execute_batch(wire_migration::UNDO_V54)
-        .unwrap();
-    assert_eq!(s.schema_version().unwrap(), 53);
-    let old = (schema(s.connection()), dump(&s));
-    drop(s);
-
-    let copy = dir.path().join("copy.db");
-    std::fs::copy(&path, &copy).unwrap();
-    let s = Store::open(&copy).unwrap();
-    assert_eq!(s.schema_version().unwrap(), Store::known_version());
     let c = s.connection();
     let ok: String = c
         .query_row("PRAGMA integrity_check", [], |r| r.get(0))
@@ -827,8 +824,4 @@ fn v53_upgrades_and_downgrades_with_finding_dismissals() {
         .expect_err("unknown proposal")
         .to_string();
     assert!(err.contains("FOREIGN KEY constraint failed"), "{err}");
-
-    // Downgrade via UNDO_V54 matches V53 identically.
-    c.execute_batch(wire_migration::UNDO_V54).unwrap();
-    assert_eq!((schema(s.connection()), dump(&s)), old);
 }

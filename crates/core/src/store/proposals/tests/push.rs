@@ -3,10 +3,6 @@ use super::*;
 use crate::effects::{Effect, NotRun, PushAnswer, RefAnswer};
 use crate::store::PushDraft;
 use armageddon_proto::local_api::ApiErrorCode::Conflict;
-use armageddon_proto::local_api::agents::coder::{
-    ApplyCoderProject, CoderProjectChange, GetCoderProjects,
-};
-use armageddon_proto::local_api::autonomy::{ApplyAutonomy, AutonomyChange, Level};
 use armageddon_proto::local_api::proposals::{AnswerUnknown, ApproveGroup, CheckedBy, ConfirmedBy};
 use armageddon_proto::local_api::recent::CheckAction;
 use armageddon_proto::local_api::{CoderMappingId, SessionId, WorkstreamId};
@@ -43,50 +39,11 @@ fn declare(s: &mut Store, value: Value) {
     s.set_hello(&bridge("gitlab"), &h, t("11:00")).unwrap();
 }
 
-fn enable(s: &mut Store) -> CoderMappingId {
-    let get = GetCoderProjects {
-        bridge: bridge("gitlab"),
-    };
-    let view = s.coder_projects(&get).unwrap();
-    let op = ApplyCoderProject {
-        bridge: bridge("gitlab"),
-        revision: view.revision,
-        change: CoderProjectChange::EnableLocalFixes {
-            project: PROJECT.parse().unwrap(),
-            account: ACCOUNT.parse().unwrap(),
-            directory: "/private/local/api.git".to_owned().try_into().unwrap(),
-        },
-    };
-    let view = s
-        .apply_coder_project(&op, Some([7; 32]), t("11:00"))
-        .unwrap();
-    view.projects[0].id.clone()
-}
-
-fn disable(s: &mut Store) {
-    let view = s
-        .coder_projects(&GetCoderProjects {
-            bridge: bridge("gitlab"),
-        })
-        .unwrap();
-    let p = &view.projects[0];
-    let op = ApplyCoderProject {
-        bridge: bridge("gitlab"),
-        revision: view.revision.clone(),
-        change: CoderProjectChange::DisableLocalFixes {
-            project: p.project.clone(),
-            id: p.id.clone(),
-        },
-    };
-    s.apply_coder_project(&op, None, t("11:19")).unwrap();
-}
-
-/// A coder project and the workstream, with a finished Unverified Coder job (V47) for each of
-/// SESSION and OTHER_SESSION, failures 1 and 2: a push is a finished job's.
+/// A bridge declaration and workstream ready for `git.push` proposals.
 pub(super) fn ready() -> (Store, CoderMappingId) {
     let mut s = world();
     declare(&mut s, declaration());
-    let coder = enable(&mut s);
+    let coder: CoderMappingId = "fix_01JFN00000000000000000000A".parse().unwrap();
     s.connection()
         .execute(
             "INSERT INTO workstreams (id, title, state, created_at, updated_at)
@@ -94,9 +51,6 @@ pub(super) fn ready() -> (Store, CoderMappingId) {
             [WS],
         )
         .unwrap();
-    for (generation, session) in [(1, SESSION), (2, OTHER_SESSION)] {
-        super::coder_jobs::unverified(s.connection(), generation, session, coder.as_str(), WS);
-    }
     (s, coder)
 }
 
@@ -280,17 +234,14 @@ fn assert_not_sent(s: &Store, id: &ProposalId, precondition: &str, found: Option
 }
 
 #[test]
-fn v44_upgrades_and_downgrades_with_its_local_tables() {
+fn v44_upgrades_with_its_local_tables() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("push.db");
-    let mut s = Store::open(&path).unwrap();
-    populate(&mut s);
-    s.connection()
-        .execute_batch(wire_migration::UNDO_V45)
-        .unwrap();
-    assert_eq!(s.schema_version().unwrap(), 44);
-    let old = dump(&s);
-    drop(s);
+    {
+        let mut c = rusqlite::Connection::open(&path).unwrap();
+        c.pragma_update(None, "foreign_keys", true).unwrap();
+        crate::store::migrate(&mut c, 44).unwrap();
+    }
     let s = Store::open(&path).unwrap();
     assert_eq!(s.schema_version().unwrap(), Store::known_version());
     let local: i64 = s
@@ -300,10 +251,6 @@ fn v44_upgrades_and_downgrades_with_its_local_tables() {
         })
         .unwrap();
     assert_eq!(local, 0);
-    s.connection()
-        .execute_batch(wire_migration::UNDO_V45)
-        .unwrap();
-    assert_eq!(dump(&s), old);
 }
 
 #[test]
@@ -332,104 +279,13 @@ fn a_push_is_a_pending_card_of_the_coder_bridge_with_its_whole_commit() {
 }
 
 #[test]
-fn a_push_needs_a_valid_commit_and_the_clean_coder_project_it_was_made_under() {
+fn a_push_needs_a_valid_commit() {
     let (mut s, coder) = ready();
     let mut d = draft(&coder);
     d.push = serde_json::from_value(json!({"files": []})).unwrap();
     assert_invalid_at(s.propose_push(&d, t("11:10")), "push.files");
-    let mut other = payload();
-    other["project"] = json!("gitlab:project:pay/web");
-    other["change"] = json!("gitlab:mr:pay/web!120");
-    assert_invalid_at(
-        s.propose_push(&draft_with(&coder, SESSION, other), t("11:10")),
-        "payload.project",
-    );
-    let stranger = CoderMappingId::try_from("fix_01JFN00000000000000000000Z").unwrap();
-    assert_eq!(
-        refused(s.propose_push(&draft(&stranger), t("11:10"))).code,
-        Conflict
-    );
-    s.connection()
-        .execute("UPDATE coder_projects SET problem='account_changed'", [])
-        .unwrap();
-    assert_eq!(
-        refused(s.propose_push(&draft(&coder), t("11:10"))).code,
-        Conflict
-    );
     assert_eq!(count(&s, "pushes"), 0);
     assert_eq!(count(&s, "proposals WHERE kind='git.push'"), 0);
-}
-
-#[test]
-fn a_push_is_a_finished_unverified_coder_jobs() {
-    let (mut s, coder) = ready();
-    let why = "a push is a finished coder job's";
-    let words = "Only a finished local fix can be pushed.";
-    let stranger = "ses_01JFN00000000000000000000C";
-    let e = s.propose_push(&draft_with(&coder, stranger, payload()), t("11:10"));
-    assert_eq!(refused(e).message, words);
-    // A job that ended otherwise has nothing to push.
-    let c = s.connection();
-    super::coder_jobs::intake(c, 3, coder.as_str(), WS);
-    c.execute_batch(&format!(
-        "INSERT INTO agent_sessions (id, role, cwd, claude, model, state, state_name, started_at,
-           ran_ms, host)
-         VALUES ('{stranger}', 'coder', '', 'native-c', '', '{{\"state\":\"working\"}}',
-           'working', 0, 0, '{{}}');
-         INSERT INTO coder_jobs (generation, session_id, claude, binding, claimed_at, phase,
-           outcome, finished_at)
-         VALUES (3, '{stranger}', 'native-c', '{{}}', 0, 'finished', 'failed', 1);"
-    ))
-    .unwrap();
-    let e = s.propose_push(&draft_with(&coder, stranger, payload()), t("11:10"));
-    assert_eq!(refused(e).message, words);
-    assert_eq!(count(&s, "pushes"), 0);
-    propose(&mut s, &coder);
-    assert_eq!(count(&s, "pushes"), 1);
-    // The trigger holds for a writer that skips propose_push's words.
-    let e = s
-        .connection()
-        .execute_batch(&format!(
-            "INSERT INTO pushes SELECT proposal_id,bridge_id,coder_id,'{stranger}',project,
-               change,pipeline,base,new,branch,remote,evidence_at,created_at,stale_at,stale_why
-             FROM pushes"
-        ))
-        .unwrap_err();
-    assert!(e.to_string().contains(why), "{e}");
-}
-
-#[test]
-fn v46_upgrades_and_downgrades_with_the_coder_jobs_and_keeps_its_pushes() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("coder.db");
-    let (mut s, coder) = ready();
-    propose(&mut s, &coder);
-    s.connection()
-        .execute_batch(&format!("VACUUM INTO '{}'", path.display()))
-        .unwrap();
-    drop(s);
-    let s = Store::open(&path).unwrap();
-    s.connection()
-        .execute_batch(wire_migration::UNDO_V47)
-        .unwrap();
-    assert_eq!(s.schema_version().unwrap(), 46);
-    let old = dump(&s);
-    drop(s);
-    let mut s = Store::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), Store::known_version());
-    // The push made before keeps; a new one needs its job.
-    assert_eq!(count(&s, "pushes"), 1);
-    assert_eq!(count(&s, "coder_jobs"), 0);
-    let mut other = payload();
-    other["new"] = json!(sha('c'));
-    assert!(
-        s.propose_push(&draft_with(&coder, OTHER_SESSION, other), t("11:11"))
-            .is_err()
-    );
-    s.connection()
-        .execute_batch(wire_migration::UNDO_V47)
-        .unwrap();
-    assert_eq!(dump(&s), old);
 }
 
 #[test]
@@ -857,21 +713,6 @@ fn a_failed_push_may_be_approved_again_under_a_new_key() {
 }
 
 #[test]
-fn a_failed_push_is_never_approved_again_once_its_consent_went() {
-    let (mut s, coder) = ready();
-    let id = propose(&mut s, &coder);
-    let (key, call) = approve(&mut s, &id);
-    answered(&mut s, &key, call, PushAnswer::Refused("protected".into()));
-    let params = approve_params(&s, &id);
-    disable(&mut s);
-    // Still the failed card you saw, until the wake: approving it is refused even so.
-    assert!(matches!(state(&s, &id), ProposalState::Failed { .. }));
-    assert_eq!(refused(s.approve(&params, t("11:20"))).code, Conflict);
-    s.wake(t("11:20")).unwrap();
-    assert_eq!(refused(s.approve(&params, t("11:20"))).code, Conflict);
-}
-
-#[test]
 fn a_workstream_approval_never_includes_a_push() {
     let (mut s, coder) = ready();
     let first = propose(&mut s, &coder);
@@ -1055,56 +896,34 @@ fn ingest(s: &mut Store, event: Value) {
     assert!(response.rejected.is_empty(), "{:?}", response.rejected);
 }
 
-/// Causes `case`. A consent that went is queued for the next wake, which is due at once.
+/// Causes `case`.
 fn cause(s: &mut Store, case: &str) {
     match case {
-        "disabled" => disable(s),
-        "problem" => {
-            // A latch that keeps the sender: the failure declaration went.
-            let mut h = declaration();
-            h["event_kinds"] = json!(["change.updated"]);
-            declare(s, h);
-        }
         "checkout" => {
             s.push_checkout_gone(&SessionId::try_from(SESSION).unwrap(), t("11:20"))
                 .unwrap();
         }
-        "reenabled" => {
-            disable(s);
-            enable(s);
-        }
         event => ingest(s, cause_event(event)),
-    }
-    if matches!(case, "disabled" | "problem" | "reenabled") {
-        assert_eq!(
-            s.next_wake().unwrap(),
-            Some(crate::store::time::from_ns(i64::MIN)),
-            "{case}"
-        );
     }
 }
 
 /// The cause a case records.
 fn why(case: &str) -> &str {
     match case {
-        "reenabled" => "disabled",
         "state_closed" => "closed",
         "state_merged" => "merged",
         other => other,
     }
 }
 
-const CAUSES: [&str; 10] = [
+const CAUSES: [&str; 7] = [
     "pipeline",
     "head",
     "closed",
     "merged",
     "state_closed",
     "state_merged",
-    "disabled",
-    "problem",
     "checkout",
-    "reenabled",
 ];
 
 #[test]
@@ -1115,7 +934,6 @@ fn each_cause_stales_a_waiting_push_and_approval_is_refused() {
         let params = approve_params(&s, &id);
         cause(&mut s, case);
         s.wake(t("11:20")).unwrap();
-        assert_eq!(count(&s, "push_invalidations"), 0, "{case}");
         let ProposalState::Stale { changed, .. } = state(&s, &id) else {
             panic!("{case}: {:?}", state(&s, &id))
         };
@@ -1234,8 +1052,6 @@ fn older_or_unrelated_evidence_never_stales_a_push() {
 fn only_the_first_cause_is_kept() {
     let (mut s, coder) = ready();
     let id = propose(&mut s, &coder);
-    // A consent queued behind a cause the store already has changes nothing.
-    cause(&mut s, "disabled");
     cause(&mut s, "closed");
     cause(&mut s, "checkout");
     s.wake(t("11:20")).unwrap();
@@ -1250,61 +1066,6 @@ fn only_the_first_cause_is_kept() {
             .is_err()
     );
     assert!(matches!(state(&s, &id), ProposalState::Stale { .. }));
-}
-
-#[test]
-fn git_push_is_ask_or_never_and_listed_only_with_a_coder_project() {
-    let mut s = world();
-    declare(&mut s, declaration());
-    let listed = |s: &Store| {
-        s.autonomy()
-            .unwrap()
-            .kinds
-            .iter()
-            .any(|k| k.kind.as_str() == "git.push")
-    };
-    assert!(!listed(&s));
-    let before = s.autonomy().unwrap().revision;
-    let coder = enable(&mut s);
-    assert_ne!(s.autonomy().unwrap().revision, before);
-    let autonomy = s.autonomy().unwrap();
-    let push = autonomy
-        .kinds
-        .iter()
-        .find(|k| k.kind.as_str() == "git.push")
-        .unwrap();
-    assert_eq!(push.level, Level::Ask);
-    let set = |s: &Store, level: Level, scope: Option<&str>| ApplyAutonomy {
-        revision: s.autonomy().unwrap().revision.unwrap(),
-        change: AutonomyChange::Set {
-            bridge: bridge("gitlab"),
-            kind: "git.push".try_into().unwrap(),
-            scope: scope.map(|x| x.try_into().unwrap()),
-            level,
-            confirmed: false,
-        },
-    };
-    for level in [Level::Auto, Level::Countdown { seconds: 30 }] {
-        let op = set(&s, level, None);
-        assert_invalid_at(s.apply_autonomy(&op, t("11:01")), "change.level");
-    }
-    let op = set(&s, Level::Ask, Some("project:pay/api"));
-    assert_invalid_at(s.apply_autonomy(&op, t("11:01")), "change.scope");
-    let op = set(&s, Level::Never, None);
-    s.apply_autonomy(&op, t("11:01")).unwrap();
-    s.connection()
-        .execute(
-            "INSERT INTO workstreams (id, title, state, created_at, updated_at)
-             VALUES (?1, 'Fix !120', 'doing', 0, 0)",
-            [WS],
-        )
-        .unwrap();
-    assert_invalid_at(s.propose_push(&draft(&coder), t("11:10")), "kind");
-    assert_eq!(count(&s, "pushes"), 0);
-    let before = s.autonomy().unwrap().revision;
-    disable(&mut s);
-    assert!(!listed(&s));
-    assert_ne!(s.autonomy().unwrap().revision, before);
 }
 
 #[test]

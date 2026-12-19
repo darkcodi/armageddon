@@ -14,16 +14,12 @@ mod agents;
 mod attention;
 mod bridges;
 mod briefings;
-mod coder_projects;
 mod events;
-mod fixes;
-mod incident_settings;
 mod lapses;
 mod pins;
 mod proposals;
 mod report;
 mod requests;
-mod review_projects;
 mod rules;
 mod scans;
 mod schema;
@@ -36,37 +32,14 @@ use std::time::Duration;
 use armageddon_proto::Timestamp;
 use rusqlite::{Connection, TransactionBehavior};
 
-pub use agents::commitments::{
-    CommitmentBatch, CommitmentClaim, CommitmentInput, CommitmentPage, CommitmentPick,
-    MAX_COMMITMENT_BATCH, WorkQueued,
-};
-pub use agents::incident::session::finish::*;
-pub use agents::incident::session::request::resume::{IncidentResume, IncidentResumePlan};
-pub use agents::incident::session::request::{
-    IncidentConsent, IncidentGrant, IncidentReceipt, IncidentResolution,
-};
-pub use agents::incident::session::{
-    IncidentClaim, IncidentClaimed, IncidentClosed, IncidentEnd, IncidentObservation,
-    IncidentPending, IncidentPlan, IncidentStarted,
-};
-pub use agents::incident::{IncidentEvidence, IncidentKey, IncidentPage, IncidentSearch};
-pub use agents::review::session::finish::{ReviewBatch, ReviewCard, ReviewFinished, ReviewResult};
-pub use agents::review::session::{
-    ReviewClaim, ReviewClaimed, ReviewClosed, ReviewEnd, ReviewJob, ReviewKey, ReviewPending,
-    ReviewPhase, ReviewSnapshot,
-};
-pub use agents::review::{ReviewEvidence, ReviewId, ReviewRead, ReviewStep};
 pub use agents::{
-    AcquireId, AgentsError, AskChanges, AskSaved, AssistantFinish, AssistantFinished,
-    AssistantInput, AssistantOutcome, AssistantPending, AssistantPreview, AssistantSubmit,
-    CoderAcquired, CoderClaim, CoderClaimed, CoderConsent, CoderDraft, CoderEditor, CoderFacts,
-    CoderFix, CoderKept, CoderKey, CoderMade, CoderObserved, CoderOutcome, CoderPhase,
-    CoderProposed, CoderPushJob, CoderRead, CoderSettled, CoderSnapshot, CoderStep, FETCH_AGAIN,
-    Fetched, IntakeEvent, Interrupted, LedgerCharge, LedgerEntry, LedgerReservation,
-    MAX_ASK_KEY_BYTES, MAX_ENTRIES, MAX_FETCHED, MAX_FETCHED_BYTES, MAX_HOST_BYTES,
-    MAX_INTAKE_BATCH, MAX_INTAKE_BYTES, MAX_LEDGER_SESSION_BYTES, MAX_REF_BYTES, MAX_RULE_BYTES,
-    MAX_THREAD_BYTES, MayPropose, Missing, NewAsk, NewEventDecision, RunEnded, RunOf, RunOutcome,
-    Saved, SessionRecord, SettleDone, StoredSession, StoredTriage, TRIAGE_KEPT_NS, TriageWrite,
+    AgentsError, AskChanges, AskSaved, AssistantFinish, AssistantFinished, AssistantInput,
+    AssistantOutcome, AssistantPending, AssistantPreview, AssistantSubmit, FETCH_AGAIN, Fetched,
+    IntakeEvent, Interrupted, LedgerCharge, LedgerEntry, LedgerReservation, MAX_ASK_KEY_BYTES,
+    MAX_ENTRIES, MAX_FETCHED, MAX_FETCHED_BYTES, MAX_HOST_BYTES, MAX_INTAKE_BATCH,
+    MAX_INTAKE_BYTES, MAX_LEDGER_SESSION_BYTES, MAX_REF_BYTES, MAX_RULE_BYTES, MAX_THREAD_BYTES,
+    MayPropose, Missing, NewAsk, NewEventDecision, RunEnded, RunOf, RunOutcome, Saved,
+    SessionRecord, StoredSession, StoredTriage, TRIAGE_KEPT_NS, TriageWrite,
 };
 pub use attention::NoticeAttention;
 pub use bridges::keyring::{
@@ -74,7 +47,6 @@ pub use bridges::keyring::{
 };
 pub use bridges::{CommandSpec, EnvValue, EnvVar, Mode, Registration};
 pub use events::{EventsReceipt, Revision, StoredEvent};
-pub use fixes::{FixId, FixLink, FixStep};
 pub use lapses::{BridgeLag, FLAP_NS};
 pub use pins::{
     AGENT_ROOM, BuiltinKind, BuiltinPin, MyMrsSource, OwedPress, PendingPress, PinPress, PinSet,
@@ -133,11 +105,6 @@ impl StoreError {
 
 pub struct Store {
     conn: Connection,
-    fix_intake_enabled: bool,
-    incident_intake_enabled: bool,
-    /// The Coder's intake: a failed pipeline is acquired only while its worker will run.
-    coder_intake_enabled: bool,
-    incident_writer: Option<[u8; 16]>,
     zone: Option<jiff::tz::TimeZone>,
 }
 
@@ -166,14 +133,7 @@ impl Store {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         migrate(&mut conn, Self::known_version())?;
-        Ok(Self {
-            conn,
-            fix_intake_enabled: false,
-            incident_intake_enabled: false,
-            coder_intake_enabled: false,
-            incident_writer: None,
-            zone: None,
-        })
+        Ok(Self { conn, zone: None })
     }
 
     /// The zone the board's week is counted in, Monday 00:00: the machine's, read at each call
@@ -245,8 +205,6 @@ fn run_steps(conn: &mut Connection, check: bool, known: i64) -> Result<(), Store
             proposals::review_legacy_approvals(&tx)?;
         } else if done == 30 {
             proposals::upgrade_heads(&tx)?;
-        } else if done == 35 {
-            proposals::upgrade_review_posts(&tx)?;
         }
         tx.pragma_update(None, "user_version", done)?;
     }

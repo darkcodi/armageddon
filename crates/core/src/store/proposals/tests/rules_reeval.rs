@@ -15,7 +15,6 @@ use armageddon_proto::local_api::{ProposalState, StateName};
 
 use super::agent::session;
 use super::autonomy::{declare_scopes, set, to_exec};
-use super::workstreams_migration::schema;
 use super::*;
 use crate::effects::{Changed, Executed};
 use crate::store::{MayPropose, RunOutcome};
@@ -1238,40 +1237,31 @@ fn sql_refused(r: rusqlite::Result<usize>, words: &str) {
 }
 
 #[test]
-fn v52_upgrades_and_downgrades_with_activity_and_lapses_kept() {
+fn v52_upgrades_with_activity_and_lapses_kept() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("reeval.db");
-    let mut s = Store::open(&path).unwrap();
-    populate(&mut s);
-    // Add a disposition row and a source lapse so `activity` has multiple types and `lapses`
-    // holds a row referencing `activity(id)` across the rebuild.
-    let (dis, _) = propose(&mut s, &comment("mig-1", None));
-    s.dismiss(&DismissProposal { id: dis }, t("10:02")).unwrap();
-    let _ = s
-        .bridge_behind(
-            &bridge("slack"),
-            Some(crate::store::BridgeLag::Degraded),
-            t("10:00"),
-            t("10:05"),
+    let old_rows: Vec<(i64, String, String)>;
+    {
+        let mut c = rusqlite::Connection::open(&path).unwrap();
+        c.pragma_update(None, "foreign_keys", true).unwrap();
+        crate::store::migrate(&mut c, 52).unwrap();
+        c.execute_batch(
+            "INSERT INTO bridges (bridge_id, name, created_at, enabled, removing, mode, url, watched_since)
+             VALUES ('legacy', 'Legacy', 100, 1, 0, 'url', 'http://127.0.0.1:47900', 100);
+             INSERT INTO activity (id, at, type)
+             VALUES ('act_00000000000000000000000001', 100, 'source');
+             INSERT INTO lapses (activity_id, bridge_id, scope, lag, from_at)
+             VALUES ('act_00000000000000000000000001', 'legacy', NULL, 'degraded', 100);",
         )
         .unwrap();
-    assert!(count(&s, "activity") >= 2);
-    assert_eq!(count(&s, "lapses"), 1);
-
-    s.connection()
-        .execute_batch(wire_migration::UNDO_V53)
-        .unwrap();
-    assert_eq!(s.schema_version().unwrap(), 52);
-    let old_rows: Vec<(i64, String, String)> = s
-        .connection()
-        .prepare("SELECT seq, id, type FROM activity ORDER BY seq")
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    let old = (schema(s.connection()), dump(&s));
-    drop(s);
+        old_rows = c
+            .prepare("SELECT seq, id, type FROM activity ORDER BY seq")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+    }
 
     let copy = dir.path().join("copy.db");
     std::fs::copy(&path, &copy).unwrap();
@@ -1302,8 +1292,11 @@ fn v52_upgrades_and_downgrades_with_activity_and_lapses_kept() {
         .map(Result::unwrap)
         .collect();
     assert_eq!(after_rows, old_rows);
+    assert_eq!(count(&s, "lapses"), 1);
 
-    // Add a rule so we can test the new CHECKs and triggers on activity and agent_rule_hides.
+    // Add a rule and a proposal so we can test the new CHECKs and triggers on activity and agent_rule_hides.
+    populate(&mut s);
+    let _ = propose(&mut s, &comment("mig-1", None));
     let (rule, _) = add(
         &mut s,
         "Hide formatting",
@@ -1430,14 +1423,6 @@ fn v52_upgrades_and_downgrades_with_activity_and_lapses_kept() {
         ),
         "CHECK constraint failed",
     );
-    // Restore original pre-rule state and downgrade via UNDO_V53 to match V52 identically.
-    let copy2 = dir.path().join("copy2.db");
-    std::fs::copy(&path, &copy2).unwrap();
-    let s2 = Store::open(&copy2).unwrap();
-    s2.connection()
-        .execute_batch(wire_migration::UNDO_V53)
-        .unwrap();
-    assert_eq!((schema(s2.connection()), dump(&s2)), old);
 }
 
 #[test]

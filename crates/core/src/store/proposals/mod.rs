@@ -45,20 +45,15 @@ mod countdown;
 mod deferrals;
 mod dispositions;
 mod executor;
-mod fixes;
-pub(super) mod incident;
 mod propose;
 mod push;
 pub use push::PushDraft;
-pub(in crate::store) use push::invalidations as push_invalidations;
-pub(in crate::store) use push::{checkout_gone, propose_push_in};
 mod read;
 mod recent;
 mod recheck;
 pub(in crate::store) mod reeval;
 mod removed;
 mod results;
-pub(super) mod review;
 mod stale;
 mod suggest;
 #[cfg(test)]
@@ -78,17 +73,12 @@ pub(in crate::store) use removed::{
     forget as forget_actions, orphans, sender_changed, withdraw_marked,
 };
 pub(super) use stale::head::upgrade_heads;
-pub(super) use stale::invalidated_fixes;
 pub(super) use stale::upgrade_targets;
 pub(in crate::store) use suggest::needs_settings;
 pub(super) use upgrade::review_legacy_approvals;
 pub(in crate::store) use workstreams::Arrived;
-pub(in crate::store) use workstreams::add_note_in;
-pub(super) use workstreams::create::{
-    coder_workstream, incident_workstream, review_workstream, subject as link_subject,
-};
+pub(super) use workstreams::create::subject as link_subject;
 pub(super) use workstreams::read::{found, head as search_head};
-pub(super) use workstreams::review::upgrade_review_posts;
 pub use workstreams::{WATCH_GRACE, WATCH_LIFE};
 
 use armageddon_proto::error::Problem;

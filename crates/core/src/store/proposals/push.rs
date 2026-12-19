@@ -72,9 +72,6 @@ const PENDING: &str = "SELECT 1 FROM pushes s JOIN proposals p ON p.id=s.proposa
           AND NOT EXISTS(SELECT 1 FROM proposal_heads h
             WHERE h.proposal_id=p.id AND h.n=p.revision AND h.stale_at IS NOT NULL))) LIMIT 1";
 
-const CODER: &str = "SELECT project,problem FROM coder_projects
-    WHERE bridge_id=?1 AND id=?2";
-
 /// The first enabled `never` rule covering a `git.push`'s `change` or `project`, with the
 /// payload field it matched.
 pub(super) fn never_rule(
@@ -135,24 +132,11 @@ fn cause_at(
     // The earlier of the two.
     match (why, at, head) {
         (Some(why), Some(at), head) if head.is_none_or(|head| at <= head) => {
-            return Ok(Some((word(&why)?, Some(at))));
+            Ok(Some((word(&why)?, Some(at))))
         }
-        (_, _, Some(head)) => return Ok(Some(("head", Some(head)))),
-        _ => {}
+        (_, _, Some(head)) => Ok(Some(("head", Some(head)))),
+        _ => Ok(None),
     }
-    let coder: Option<Option<String>> = conn
-        .prepare_cached(
-            "SELECT c.problem FROM pushes s JOIN coder_projects c
-               ON c.bridge_id=s.bridge_id AND c.id=s.coder_id
-             WHERE s.proposal_id=?1",
-        )?
-        .query_row([proposal.as_str()], |r| r.get(0))
-        .optional()?;
-    Ok(match coder {
-        None => Some(("disabled", None)),
-        Some(Some(_)) => Some(("problem", None)),
-        Some(None) => None,
-    })
 }
 
 fn word(why: &str) -> Result<&'static str, StoreError> {
@@ -317,41 +301,8 @@ pub(super) fn ingested(
     Ok(())
 }
 
-/// The consent behind some pushes went (V45's triggers): record the cause and stale the cards.
-pub(in crate::store) fn invalidated(
-    conn: &Connection,
-    now: jiff::Timestamp,
-    out: &mut Executed,
-) -> Result<(), StoreError> {
-    let due = conn
-        .prepare_cached("SELECT proposal,why FROM push_invalidations ORDER BY proposal LIMIT 100")?
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
-    for (id, why) in due {
-        mark_all(
-            conn,
-            "SELECT proposal_id FROM pushes WHERE proposal_id=?1",
-            [id.as_str()],
-            word(&why)?,
-            now,
-            out,
-        )?;
-        conn.prepare_cached("DELETE FROM push_invalidations WHERE proposal=?1")?
-            .execute([id.as_str()])?;
-    }
-    Ok(())
-}
-
-/// Whether any card waits on [`invalidated`].
-pub(in crate::store) fn invalidations(conn: &Connection) -> Result<bool, StoreError> {
-    Ok(conn
-        .prepare_cached("SELECT 1 FROM push_invalidations LIMIT 1")?
-        .exists([])?)
-}
-
-/// The Coder checkout of `session` is removed: its push waiting for you, or approved and not
+/// The checkout of `session` is removed: its push waiting for you, or approved and not
 /// yet started, is withdrawn as stale (`checkout`). A Push that started keeps its outcome.
-/// The CoderStore's retire reaches it through [`Store::push_checkout_gone`].
 pub(in crate::store) fn checkout_gone(
     conn: &Connection,
     session: &SessionId,
@@ -446,24 +397,6 @@ pub(in crate::store) fn propose_push_in(
     {
         return Err(not_found(format!("no bridge {bridge}")));
     }
-    let coder: Option<(String, Option<String>)> = tx
-        .prepare_cached(CODER)?
-        .query_row(params![bridge.as_str(), draft.coder.as_str()], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
-        .optional()?;
-    let Some((project, problem)) = coder else {
-        return Err(conflict_message("Local fixes are no longer enabled here."));
-    };
-    if problem.is_some() {
-        return Err(conflict_message("Local fixes here need attention first."));
-    }
-    if draft.payload.project.as_str() != project {
-        return Err(invalid(
-            "payload.project",
-            "Expected the coder project's own project.",
-        ));
-    }
     if tx
         .prepare_cached(PENDING)?
         .exists([draft.session.as_str()])?
@@ -511,14 +444,6 @@ pub(in crate::store) fn propose_push_in(
         cut: false,
     };
     context.check().map_err(invalid_all)?;
-    // Last before any write: V47's pushes_of_coder would abort the insert, and this gives
-    // the person words first. Every other refusal keeps its precedence.
-    if !tx
-        .prepare_cached("SELECT 1 FROM coder_jobs WHERE session_id=?1 AND outcome='unverified'")?
-        .exists([draft.session.as_str()])?
-    {
-        return Err(conflict_message("Only a finished local fix can be pushed."));
-    }
     let made = super::propose::Made::local(
         jcs::to_string(&payload).map_err(|e| invalid("payload", e.to_string()))?,
         jcs::to_string(&Value::Object(pre)).map_err(|e| invalid("payload", e.to_string()))?,

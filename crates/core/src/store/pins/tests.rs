@@ -1604,8 +1604,6 @@ fn a_tick_on_today_keeps_the_promise_it_names_and_an_untick_owes_it_again() {
     );
     assert_eq!(done(&s, &owed), Some(Timestamp::from(t("12:00"))));
     assert_eq!(done(&s, &other), None);
-    // The workstream is marked, so its view and the briefing read again.
-    assert_eq!(one_row(&s, "SELECT count(*) FROM commitment_marks"), 1);
     // The view leaves the kept promise out, and the still-owed one in.
     let view = s.workstream(&GetWorkstream { id: ws.clone() }).unwrap();
     assert!(view.commitments.iter().all(|c| c.id != owed.id));
@@ -1621,7 +1619,6 @@ fn a_tick_on_today_keeps_the_promise_it_names_and_an_untick_owes_it_again() {
         },
     );
     assert_eq!(again.version, next.version + 1);
-    assert_eq!(one_row(&s, "SELECT count(*) FROM commitment_marks"), 1);
     // The untick owes it again.
     pressed(
         &mut s,
@@ -1669,10 +1666,6 @@ fn done(s: &Store, c: &Commitment) -> Option<Timestamp> {
 /// 2026-12-16T10:00:00Z, a tick the day before.
 fn kept_yesterday_at() -> jiff::Timestamp {
     "2026-12-16T10:00:00Z".parse().unwrap()
-}
-
-fn one_row(s: &Store, sql: &str) -> i64 {
-    s.connection().query_row(sql, [], |r| r.get(0)).unwrap()
 }
 
 #[test]
@@ -1723,8 +1716,8 @@ fn todays_promises_are_owed_today_and_kept_today_only() {
 }
 
 /// Every My MRs query uses its index with no full-table SCAN: `events_by_thread` for the
-/// bridge's `change.*` events (with no temp B-tree sort), `event_refs` for its latest
-/// `pipeline.*` event, and `coder_intake_by_change` for a live Coder job.
+/// bridge's `change.*` events (with no temp B-tree sort) and `event_refs` for its latest
+/// `pipeline.*` event.
 #[test]
 fn my_mrs_queries_never_scan_and_use_the_bridge_indexes() {
     let s = store();
@@ -1741,12 +1734,10 @@ fn my_mrs_queries_never_scan_and_use_the_bridge_indexes() {
     let hello = explain(MY_MRS_HELLO, &["gitlab"]);
     let changes = explain(MY_MRS_CHANGES, &["gitlab"]);
     let pipeline = explain(MY_MRS_PIPELINE, &["gitlab:mr:pay/api!123", "gitlab"]);
-    let coder = explain(MY_MRS_CODER, &["gitlab", "gitlab:mr:pay/api!123"]);
     for (name, plan) in [
         ("hello", &hello),
         ("changes", &changes),
         ("pipeline", &pipeline),
-        ("coder", &coder),
     ] {
         assert!(!plan.is_empty(), "{name}");
         for step in plan {
@@ -1766,10 +1757,6 @@ fn my_mrs_queries_never_scan_and_use_the_bridge_indexes() {
             .first()
             .is_some_and(|s| s.contains("SEARCH r USING PRIMARY KEY (ref=?)")),
         "{pipeline:?}"
-    );
-    assert!(
-        coder.iter().any(|s| s.contains("coder_intake_by_change")),
-        "{coder:?}"
     );
 }
 
@@ -1867,7 +1854,6 @@ fn my_mrs_source_scopes_to_change_bridges_and_current_registration() {
         "gitlab:pipeline:pay/api#2",
         "latest pipeline wins"
     );
-    assert!(src.coder_active.is_empty());
 
     // Changing the bridge's account rotates `link_source`, hiding the previous account's events.
     s.set_hello(&gl, &gl_hello("U0OTHER"), t("08:20")).unwrap();

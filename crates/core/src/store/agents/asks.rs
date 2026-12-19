@@ -33,7 +33,6 @@ use armageddon_proto::local_api::proposals::AgentRole;
 use armageddon_proto::local_api::workstreams::WorkstreamTitle;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
-use super::incident::session::{self as incident, permission};
 use super::runs::OPEN_RUN;
 use super::sessions::{SessionRecord, read, role_name, role_of, save_in};
 use super::{AgentsError, conflict, invalid, ns};
@@ -507,25 +506,6 @@ impl Store {
         a: &NewAsk,
         session: Option<&SessionRecord>,
     ) -> Result<AskSaved, AgentsError> {
-        self.create_ask(a, session, None)
-    }
-
-    /// Only the one permission frozen at begin. No rules or replay.
-    pub fn ask_incident(
-        &mut self,
-        a: &NewAsk,
-        session: &SessionRecord,
-        now: Timestamp,
-    ) -> Result<AskSaved, AgentsError> {
-        self.create_ask(a, Some(session), Some(now))
-    }
-
-    fn create_ask(
-        &mut self,
-        a: &NewAsk,
-        session: Option<&SessionRecord>,
-        incident_at: Option<Timestamp>,
-    ) -> Result<AskSaved, AgentsError> {
         check(a)?;
         if let Some(record) = session {
             same_session(&a.session, record)?;
@@ -537,24 +517,14 @@ impl Store {
             return Err(AgentsError::NotFound("session"));
         };
         let session_seq = super::known_session(&tx, &a.session)?;
-        if let Some(now) = incident_at {
-            permission::check(
-                &tx,
-                session.ok_or_else(|| conflict("incident record required"))?,
-                now,
-                Some(a),
-                None,
-            )?;
-        } else {
-            super::assistant::ordinary(&tx, session_seq)?;
-        }
+        super::assistant::ordinary(&tx, session_seq)?;
         let what = encode(&a.what, "what an ask asks")?;
         let repeat: Option<(i64, String)> = tx
             .prepare_cached(BY_KEY)?
             .query_row(params![session_seq, a.key], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
         if let Some((seq, was)) = repeat {
-            if incident_at.is_some() || was != what {
+            if was != what {
                 return Err(conflict("that key asked something else"));
             }
             return Ok(AskSaved {
@@ -608,12 +578,6 @@ impl Store {
             ended,
         ])?;
         let seq = tx.last_insert_rowid();
-        if incident_at.is_some() {
-            tx.execute(
-                "UPDATE incident_sessions SET ask=?2 WHERE session_id=?1",
-                params![a.session.as_str(), a.id.as_str()],
-            )?;
-        }
         let mut changes = AskChanges::default();
         let mut pins = Vec::new();
         let brief = match session {
@@ -653,61 +617,10 @@ impl Store {
         at: Timestamp,
         session: &SessionRecord,
     ) -> Result<AskSaved, AgentsError> {
-        self.answer_owned(id, answer, at, session, None)
-    }
-
-    /// For an incident answer processed at the command time.
-    pub fn answer_incident(
-        &mut self,
-        id: &AskId,
-        answer: &Answer,
-        at: Timestamp,
-        session: &SessionRecord,
-    ) -> Result<AskSaved, AgentsError> {
-        self.answer_incident_at(id, answer, at, session, at)
-    }
-
-    /// Record the command's original time only if the permission is still
-    /// valid when the writer handles the command at `now`.
-    pub fn answer_incident_at(
-        &mut self,
-        id: &AskId,
-        answer: &Answer,
-        at: Timestamp,
-        session: &SessionRecord,
-        now: Timestamp,
-    ) -> Result<AskSaved, AgentsError> {
-        self.answer_owned(id, answer, at, session, Some(now))
-    }
-
-    fn answer_owned(
-        &mut self,
-        id: &AskId,
-        answer: &Answer,
-        at: Timestamp,
-        session: &SessionRecord,
-        incident_now: Option<Timestamp>,
-    ) -> Result<AskSaved, AgentsError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ask = held(&tx, id)?.ok_or(AgentsError::NotFound("ask"))?;
-        if let Some(now) = incident_now {
-            if !matches!(
-                answer,
-                Answer::Permission(
-                    PermissionChoice::AllowOnce
-                        | PermissionChoice::Deny
-                        | PermissionChoice::DenyAndExplain { .. }
-                )
-            ) {
-                return Err(conflict("an incident permits a single decision"));
-            }
-            permission::check(&tx, session, at, None, Some(id))?;
-            permission::answerable(&tx, &session.id, at, now)?;
-        } else {
-            incident::ordinary(&tx, ask.session_seq)?;
-        }
         if !ask.row.state.needs_you() {
             return Err(AgentsError::AskEnded {
                 state: ask.row.state,
@@ -760,7 +673,7 @@ impl Store {
         at: Timestamp,
         session: Option<&SessionRecord>,
     ) -> Result<AskSaved, AgentsError> {
-        self.end_ask(id, &End::Withdrawn, at, session, false)
+        self.end_ask(id, &End::Withdrawn, at, session)
     }
 
     /// The host's driver found no answer for the permission request `id` within its bound, at
@@ -773,16 +686,7 @@ impl Store {
         at: Timestamp,
         session: Option<&SessionRecord>,
     ) -> Result<AskSaved, AgentsError> {
-        self.end_ask(id, &End::Expired, at, session, false)
-    }
-
-    pub fn expire_incident(
-        &mut self,
-        id: &AskId,
-        at: Timestamp,
-        session: &SessionRecord,
-    ) -> Result<AskSaved, AgentsError> {
-        self.end_ask(id, &End::Expired, at, Some(session), true)
+        self.end_ask(id, &End::Expired, at, session)
     }
 
     fn end_ask(
@@ -791,23 +695,11 @@ impl Store {
         how: &End,
         at: Timestamp,
         session: Option<&SessionRecord>,
-        incident: bool,
     ) -> Result<AskSaved, AgentsError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ask = held(&tx, id)?.ok_or(AgentsError::NotFound("ask"))?;
-        if incident {
-            permission::check(
-                &tx,
-                session.ok_or_else(|| conflict("incident record required"))?,
-                at,
-                None,
-                Some(id),
-            )?;
-        } else {
-            incident::ordinary(&tx, ask.session_seq)?;
-        }
         if matches!(how, End::Expired) && ask.kind != "permission" {
             return Err(conflict("a question doesn't expire"));
         }

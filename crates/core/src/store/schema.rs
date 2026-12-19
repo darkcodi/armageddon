@@ -6,7 +6,7 @@
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
     V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V40,
-    V41, V42, V43, V44, V45, V46, V47, V48, V49, V50, V51, V52, V53, V54, V55, V56,
+    V41, V42, V43, V44, V45, V46, V47, V48, V49, V50, V51, V52, V53, V54, V55, V56, V57,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -3650,4 +3650,139 @@ CREATE TABLE event_triage_runs (
   session_id  TEXT    NOT NULL,
   PRIMARY KEY (decision_id, session_id)
 ) STRICT;
+"#;
+
+/// V57: retire fixed-system playbook tables, views, triggers, and indexes (fixes, incidents,
+/// commitments extractor, review projects, and coder projects). Workstreams' own `commitments`
+/// table and generic `pushes`/`local_calls` stay intact.
+const V57: &str = r#"
+-- Triggers on staying tables and cross-table playbook triggers.
+DROP TRIGGER review_sender_changed;
+DROP TRIGGER review_off;
+DROP TRIGGER review_settlement;
+DROP TRIGGER review_no_hello;
+DROP TRIGGER review_no_scope;
+DROP TRIGGER review_edited;
+DROP TRIGGER review_native_reserved;
+DROP TRIGGER review_unmapped;
+
+DROP TRIGGER commitment_link;
+DROP TRIGGER commitment_competitor;
+DROP TRIGGER commitment_switch;
+DROP TRIGGER commitment_abandoned;
+DROP TRIGGER commitment_target_changed;
+DROP TRIGGER commitment_cursor;
+DROP TRIGGER commitment_off;
+DROP TRIGGER commitment_undeclared;
+DROP TRIGGER commitment_kinds;
+DROP TRIGGER commitment_unwatched;
+DROP TRIGGER commitment_closed;
+DROP TRIGGER commitment_overlap;
+DROP TRIGGER commitment_edit;
+DROP TRIGGER commitment_lost_owner;
+
+DROP TRIGGER fix_settlement;
+DROP TRIGGER fix_cursor;
+DROP TRIGGER fix_off;
+DROP TRIGGER fix_ask;
+DROP TRIGGER fix_no_hello;
+DROP TRIGGER fix_scope;
+DROP TRIGGER fix_declaration;
+DROP TRIGGER fix_refresh;
+DROP TRIGGER fix_pair_link;
+DROP TRIGGER fix_pair_state;
+
+DROP TRIGGER incident_registration;
+DROP TRIGGER incident_removed;
+DROP TRIGGER incident_undeclared;
+DROP TRIGGER incident_unwatched;
+DROP TRIGGER incident_channel_kind;
+DROP TRIGGER incident_declaration;
+DROP TRIGGER incident_watch;
+DROP TRIGGER incident_drop;
+DROP TRIGGER incident_reset;
+DROP TRIGGER incident_sender;
+DROP TRIGGER incident_sender_insert;
+DROP TRIGGER incident_no_hello;
+DROP TRIGGER incident_unavailable;
+DROP TRIGGER incident_policy;
+DROP TRIGGER incident_closed;
+DROP TRIGGER incident_linked;
+DROP TRIGGER incident_edited;
+DROP TRIGGER incident_cursor;
+DROP TRIGGER incident_scan;
+DROP TRIGGER incident_native_reserved;
+DROP TRIGGER incident_corrected;
+DROP TRIGGER incident_post_ended;
+DROP TRIGGER incident_configured;
+DROP TRIGGER incident_disconnected;
+DROP TRIGGER incident_invalid;
+DROP TRIGGER incident_read_closed;
+
+DROP TRIGGER coder_events;
+DROP TRIGGER coder_declared;
+DROP TRIGGER coder_redeclared;
+DROP TRIGGER coder_unwatched;
+DROP TRIGGER coder_native_reserved;
+DROP TRIGGER pushes_of_coder;
+DROP TRIGGER coder_acquire_settlement;
+DROP TRIGGER push_disabled;
+DROP TRIGGER push_problem;
+DROP TRIGGER autonomy_coder_added;
+DROP TRIGGER autonomy_coder_removed;
+DROP TRIGGER coder_intake_disabled;
+DROP TRIGGER coder_intake_problem;
+DROP TRIGGER coder_acquire_disabled;
+DROP TRIGGER coder_acquire_problem;
+
+-- Views.
+DROP VIEW commitment_owners;
+
+-- Playbook-only indexes on staying tables.
+DROP INDEX review_answers;
+DROP INDEX review_capacity;
+DROP INDEX review_closed;
+DROP INDEX review_watching;
+DROP INDEX commitment_system;
+DROP INDEX fix_openings;
+DROP INDEX fix_tickets;
+DROP INDEX incident_transitions;
+DROP INDEX incident_latest;
+DROP INDEX incident_reports;
+DROP INDEX incident_ledger;
+DROP INDEX pushes_by_coder;
+
+-- Playbook tables, in child-before-parent foreign-key order.
+DROP TABLE incident_posts;
+DROP TABLE incident_hits;
+DROP TABLE incident_reads;
+DROP TABLE incident_sessions;
+DROP TABLE incident_intake;
+DROP TABLE incident_watches;
+DROP TABLE incident_searches;
+DROP TABLE incident_epoch;
+
+DROP TABLE fix_invalidations;
+DROP TABLE fix_intake;
+DROP TABLE fix_pipelines;
+
+DROP TABLE commitment_marks;
+DROP TABLE commitment_intake;
+DROP TABLE commitment_runs;
+DROP TABLE commitment_legacy;
+DROP TABLE commitment_alias;
+
+DROP TABLE review_posts;
+DROP TABLE review_completions;
+DROP TABLE review_sessions;
+DROP TABLE review_intake;
+DROP TABLE review_projects;
+
+DROP TABLE push_invalidations;
+DROP TABLE coder_acquire;
+DROP TABLE coder_jobs;
+DROP TABLE coder_invalidations;
+DROP TABLE coder_intake;
+DROP TABLE coder_projects;
+DROP TABLE coder_epoch;
 "#;

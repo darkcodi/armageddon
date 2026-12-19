@@ -13,7 +13,6 @@ use armageddon_proto::vocab::RULE;
 use armageddon_proto::{ActionKind, BridgeId, FieldValue, Precondition, Ref, Timestamp};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::super::incident::guard;
 use super::{Action, Finding, checked};
 use crate::basis;
 use crate::store::StoreError;
@@ -24,25 +23,23 @@ use crate::store::time::from_ns;
 pub(super) fn before_sending(
     conn: &Connection,
     a: &Action,
-    now: Timestamp,
+    _now: Timestamp,
 ) -> Result<Option<Finding>, StoreError> {
-    before_sending_in(conn, a, Some(now), true)
+    before_sending_in(conn, a, true)
 }
 
 /// Read-only form of [`before_sending`] for [`Store::action_call_current_at`]: checks every
-/// guard, rule, and precondition without incrementing `rules.applied`.
+/// rule and precondition without incrementing `rules.applied`.
 pub(super) fn before_sending_read_only(
     conn: &Connection,
     a: &Action,
-    now: Option<Timestamp>,
 ) -> Result<Option<Finding>, StoreError> {
-    before_sending_in(conn, a, now, false)
+    before_sending_in(conn, a, false)
 }
 
 fn before_sending_in(
     conn: &Connection,
     a: &Action,
-    now: Option<Timestamp>,
     record: bool,
 ) -> Result<Option<Finding>, StoreError> {
     let kind: String = conn
@@ -50,33 +47,6 @@ fn before_sending_in(
         .query_row([a.proposal.as_str()], |row| row.get(0))?;
     let kind: ActionKind = checked("action kind", &kind)?;
     let revision = super::super::revision(conn, &a.proposal, a.revision)?;
-    if kind.as_str() == "message.send"
-        && !super::super::incident::guard::allowed(
-            conn,
-            &a.proposal,
-            a.approval.by,
-            now.as_ref().map(Timestamp::as_jiff),
-        )?
-    {
-        return Ok(Some(Finding {
-            precondition: "the incident"
-                .try_into()
-                .map_err(|_| StoreError::decode("incident", "invalid guard"))?,
-            found: None,
-            changed_at: None,
-        }));
-    }
-    if kind.as_str() == "ticket.transition" && super::super::fixes::retired(conn, &a.proposal)? {
-        // A local playbook guard. The two bridge preconditions and the
-        // approved bytes remain unchanged.
-        return Ok(Some(Finding {
-            precondition: "the linked fix"
-                .try_into()
-                .map_err(|_| StoreError::decode("move", "invalid guard"))?,
-            found: None,
-            changed_at: None,
-        }));
-    }
     if let Some(finding) = ruled(conn, a, &kind, &revision.payload, record)? {
         return Ok(Some(finding));
     }
@@ -139,7 +109,7 @@ fn ruled(
     let rule = match never {
         Some(rule) => rule,
         None if a.approval.by != Approver::You => {
-            let decided = guard::decided(conn, &a.proposal, &a.bridge, kind, payload)?;
+            let decided = super::super::autonomy::level_of(conn, &a.bridge, kind, payload)?;
             let Some(rule) = decided.held else {
                 return Ok(None);
             };

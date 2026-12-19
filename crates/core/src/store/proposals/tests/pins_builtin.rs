@@ -1,5 +1,5 @@
 //! V51: the built-in pins, one row each, and a promise kept.
-use super::workstreams_migration::{columns, schema};
+use super::workstreams_migration::columns;
 use super::*;
 
 const WHO: &str = "a built-in pin is Today by you or My MRs by its bridge";
@@ -26,19 +26,15 @@ fn refused(r: rusqlite::Result<usize>, words: &str) {
 }
 
 #[test]
-fn v50_upgrades_and_downgrades_with_the_built_in_pins() {
+fn v50_upgrades_with_the_built_in_pins() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("builtin.db");
-    let mut s = Store::open(&path).unwrap();
-    populate(&mut s);
-    s.connection()
-        .execute_batch(wire_migration::UNDO_V51)
-        .unwrap();
-    assert_eq!(s.schema_version().unwrap(), 50);
-    assert!(!columns(s.connection(), "commitments", "main").contains(&"done_at".to_owned()));
-    let old = (schema(s.connection()), dump(&s));
-    drop(s);
-    // A V50 store, as a person's would be, with no built-in pin yet, copied before the upgrade.
+    {
+        let mut c = rusqlite::Connection::open(&path).unwrap();
+        c.pragma_update(None, "foreign_keys", true).unwrap();
+        crate::store::migrate(&mut c, 50).unwrap();
+        assert!(!columns(&c, "commitments", "main").contains(&"done_at".to_owned()));
+    }
     let copy = dir.path().join("copy.db");
     std::fs::copy(&path, &copy).unwrap();
     let s = Store::open(&copy).unwrap();
@@ -64,8 +60,6 @@ fn v50_upgrades_and_downgrades_with_the_built_in_pins() {
         })
         .unwrap();
     assert_eq!(broken, 0);
-    c.execute_batch(wire_migration::UNDO_V51).unwrap();
-    assert_eq!((schema(s.connection()), dump(&s)), old);
 }
 
 #[test]

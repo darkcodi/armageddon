@@ -75,7 +75,6 @@ pub(super) fn send(
     a.wake = None;
     a.state = ActionState::Sent;
     log_call(conn, a, "post", why, now)?;
-    super::super::workstreams::review::posting(conn, &a.key, a.call, now)?;
     let body: Vec<u8> = conn
         .prepare_cached("SELECT body FROM actions WHERE idempotency_key = ?1")?
         .query_row([a.key.as_str()], |row| row.get(0))?;

@@ -24,7 +24,6 @@ use jiff::SignedDuration;
 use rusqlite::{Connection, TransactionBehavior, params};
 
 use super::approve::{DEADLINE, send_approved};
-use super::incident::guard;
 use super::{
     CallError, Kind, Row, answer, approver_str, checked, conflict, load, load_or_not_found, ns,
     revision, set_state,
@@ -183,10 +182,10 @@ fn recheck_policy(
         };
         let payload = revision(conn, &id, approval.revision)?.payload;
         let level = if now.is_none() {
-            // V20 repairs historical policy approvals before incidents and rules exist.
+            // V20 repairs historical policy approvals before rules exist.
             super::autonomy::policy_level(conn, bridge, kind, &payload)?.level
         } else {
-            guard::level(conn, &id, bridge, kind, &payload)?
+            super::autonomy::level_of(conn, bridge, kind, &payload)?.level
         };
         if !matches!(level, Level::Countdown { .. }) {
             withdraw(
@@ -256,7 +255,7 @@ pub(super) fn due(
         }
         if approval.by == Approver::Countdown {
             // Your `ask` rule holds it for you: it counts as applied.
-            let decided = guard::decided(conn, &id, bridge, kind, &approved.payload)?;
+            let decided = super::autonomy::level_of(conn, bridge, kind, &approved.payload)?;
             if !matches!(decided.level, Level::Countdown { .. }) {
                 if let Some(rule) = &decided.held {
                     crate::store::rules::applied(conn, rule)?;

@@ -289,8 +289,8 @@ fn brief(conn: &Connection, r: &SessionRecord) -> Result<SessionBrief, StoreErro
     Ok(SessionBrief {
         id: r.id.clone(),
         role: r.role,
-        automatic_review: super::review::session::bound(conn, &r.id)?,
-        automatic_incident: super::incident::session::bound(conn, &r.id)?,
+        automatic_review: false,
+        automatic_incident: false,
         workstream: workstream_title(conn, r.workstream.as_ref())?,
         model: r.model.clone(),
         state: r.state.clone(),
@@ -519,12 +519,6 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if super::incident::session::bound(&tx, &r.id)? {
-            return Err(conflict("reserved incident session"));
-        }
-        if super::review::session::bound(&tx, &r.id)? {
-            return Err(conflict("reserved review session"));
-        }
         super::assistant::check_save(&tx, r)?;
         let mut saved = save_in(&tx, r, at)?;
         crate::store::rules::applied_by_ids(&tx, guides)?;
@@ -548,15 +542,12 @@ impl Store {
         read(&self.conn, id)
     }
 
-    /// Open sessions for generic restart, excluding the Ask panel and automatic reviews and investigations.
+    /// Open sessions for generic restart, excluding the Ask panel.
     /// Sessions needing you come first, then working, then the rest, each newest first.
     pub fn open_agent_sessions(&self) -> Result<Vec<StoredSession>, StoreError> {
         let restart = sql(
             "SELECT {COLUMNS} FROM agent_sessions s INDEXED BY agent_sessions_current
              WHERE s.ended_at IS NULL AND s.seq NOT IN (SELECT session_seq FROM assistant_panel)
-             AND NOT EXISTS(SELECT 1 FROM review_sessions j WHERE j.session_id=s.id)
-             AND NOT EXISTS(SELECT 1 FROM incident_sessions i WHERE i.session_id=s.id)
-             AND NOT EXISTS(SELECT 1 FROM coder_jobs c WHERE c.session_id=s.id)
              ORDER BY s.rank, s.started_at DESC, s.seq DESC",
         );
         let mut stmt = self.conn.prepare_cached(&restart)?;
@@ -597,8 +588,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        super::review::session::ordinary(&tx, known_session(&tx, id)?)?;
-        super::incident::session::ordinary(&tx, known_session(&tx, id)?)?;
+        known_session(&tx, id)?;
         let changed = tx
             .prepare_cached(
                 "UPDATE agent_sessions SET live_pid = ?3

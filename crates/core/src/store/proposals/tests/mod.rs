@@ -14,11 +14,6 @@ mod autonomy_store;
 mod briefings;
 mod briefings_migration;
 mod bytes;
-mod coder_acquire;
-mod coder_jobs;
-mod coder_projects;
-mod coder_store;
-mod commitments;
 mod countdowns;
 mod db;
 mod deferrals;
@@ -26,7 +21,6 @@ mod edits;
 mod groups;
 mod head;
 mod inbox;
-mod incident_settings;
 mod invariants;
 mod lapse_watch;
 mod lapses;
@@ -43,7 +37,6 @@ mod recheck;
 mod removal_migration;
 mod removed;
 mod results;
-mod review_projects;
 mod rules_apply;
 mod rules_learn;
 mod rules_migration;
@@ -207,15 +200,6 @@ fn blank_copies_match_a_new_store_and_own_their_writes() {
                 a.autonomy().unwrap().revision,
                 fresh.autonomy().unwrap().revision
             );
-            cols.retain(|name| name != "prefix");
-        }
-        if table == "coder_epoch" {
-            let prefix = |c: &rusqlite::Connection| -> Vec<u8> {
-                c.query_row("SELECT prefix FROM coder_epoch", [], |r| r.get(0))
-                    .unwrap()
-            };
-            assert_ne!(prefix(copy), prefix(b.connection()));
-            assert_ne!(prefix(copy), prefix(original));
             cols.retain(|name| name != "prefix");
         }
         assert_eq!(

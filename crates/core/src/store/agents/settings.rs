@@ -67,36 +67,6 @@ fn limits(conn: &Connection) -> Result<(u32, Limits), StoreError> {
     Ok((revision, limits))
 }
 
-pub(super) fn reviewing(conn: &Connection) -> Result<bool, StoreError> {
-    Ok(reviewer(conn)?.is_some())
-}
-
-pub(super) fn reviewer(conn: &Connection) -> Result<Option<RoleSettings>, StoreError> {
-    Ok(limits(conn)?
-        .1
-        .roles
-        .into_iter()
-        .find(|r| r.role == AgentRole::Reviewer && r.at_once > 0))
-}
-
-/// The Coder's settings and the revision they are at, while it may run (at once > 0).
-pub(super) fn coder(conn: &Connection) -> Result<Option<(u32, RoleSettings)>, StoreError> {
-    let (revision, limits) = limits(conn)?;
-    Ok(limits
-        .roles
-        .into_iter()
-        .find(|r| r.role == AgentRole::Coder && r.at_once > 0)
-        .map(|r| (revision, r)))
-}
-
-pub(super) fn summarizer(conn: &Connection) -> Result<Option<RoleSettings>, StoreError> {
-    let (_, limits) = limits(conn)?;
-    Ok(limits
-        .roles
-        .into_iter()
-        .find(|r| r.role == AgentRole::Summarize && r.at_once > 0 && limits.total.at_once > 0))
-}
-
 pub(super) fn read(conn: &Connection) -> Result<AgentSettings, StoreError> {
     let (revision, limits) = limits(conn)?;
     let investigator_ask = conn
@@ -162,12 +132,6 @@ impl Store {
             return Err(conflict(
                 "agent settings changed or their revision is exhausted",
             ));
-        }
-        if summarizer(&tx)?.is_none() {
-            tx.execute("DELETE FROM commitment_intake WHERE stage<>'published'", [])?;
-        }
-        if !reviewing(&tx)? {
-            tx.execute("UPDATE review_intake SET stage='stale',waiting=NULL WHERE stage IN ('intake','work','waiting','ready')",[])?;
         }
         tx.execute("DELETE FROM agent_investigator_ask", [])?;
         for bridge in &s.investigator_ask {

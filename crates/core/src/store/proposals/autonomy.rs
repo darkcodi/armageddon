@@ -46,7 +46,7 @@ use armageddon_proto::local_api::autonomy::{
     KindLevel, Level, Override, RemoveOverride, SetAutonomy,
 };
 use armageddon_proto::local_api::{ApiError, ApiErrorCode};
-use armageddon_proto::{ActionKind, BridgeId, Hello, LocalActionKind, ScopeId, StandardActionKind};
+use armageddon_proto::{ActionKind, BridgeId, Hello, ScopeId, StandardActionKind};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
 
@@ -424,17 +424,10 @@ fn listed(hello: &Hello) -> impl Iterator<Item = &ActionKind> {
         .filter(|k| k.standard() != Some(StandardActionKind::TestEcho))
 }
 
-/// The daemon's own kinds `bridge` has a level for: `git.push` while it has a coder project.
+/// The daemon's own kinds `bridge` has a level for.
 /// No hello declares them (SPEC §15.2).
-fn local_kinds(conn: &Connection, bridge: &BridgeId) -> Result<Vec<ActionKind>, StoreError> {
-    let coder = conn
-        .prepare_cached("SELECT 1 FROM coder_projects WHERE bridge_id = ?1 LIMIT 1")?
-        .exists([bridge.as_str()])?;
-    Ok(if coder {
-        vec![LocalActionKind::GitPush.into()]
-    } else {
-        Vec::new()
-    })
+fn local_kinds(_conn: &Connection, _bridge: &BridgeId) -> Result<Vec<ActionKind>, StoreError> {
+    Ok(Vec::new())
 }
 
 pub(super) const REVISION: &str =

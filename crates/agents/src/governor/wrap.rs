@@ -136,6 +136,12 @@ pub trait Admit: Send + Sync {
         Ok(crate::fdtree::Progress::Done)
     }
 
+    /// Checks whether starting a run of `role` with `most_micros` is currently blocked by a
+    /// global daily budget or role limit.
+    fn budget_block(&self, _role: Role, _most_micros: Option<Micros>) -> Option<String> {
+        None
+    }
+
     /// Waits for the session's permit. Dropping the future at any point leaves nothing
     /// reserved and nothing charged.
     fn admit(&self, ticket: Ticket) -> BoxFuture<'_, Result<Admitted, RuntimeError>>;
@@ -280,6 +286,10 @@ impl<R: AgentRuntime + 'static> Admit for GovernedRuntime<R> {
         step: crate::fdtree::Step,
     ) -> Result<crate::fdtree::Progress, crate::claude::leftovers::Error> {
         self.inner.forget(run, step)
+    }
+
+    fn budget_block(&self, role: Role, most_micros: Option<Micros>) -> Option<String> {
+        self.governor.budget_block(role, most_micros)
     }
 
     fn admit(&self, ticket: Ticket) -> BoxFuture<'_, Result<Admitted, RuntimeError>> {

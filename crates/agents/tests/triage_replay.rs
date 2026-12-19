@@ -1,5 +1,6 @@
-//! A triage record replayed: the live call's own record (`tests/fixtures/triage/live.json`,
-//! from `live_triage_of_the_story`) against its own answer, an edited one and an error.
+//! Triage replay tests: replaying a recorded triage burst against identical, edited, and failing
+//! answers, plus `replay_events` (Phase 5 Replay API) and backwards-compatible deserialization
+//! of legacy 30-day `triage_records` (`tests/fixtures/triage/live.json`).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -8,20 +9,88 @@ use std::path::{Path, PathBuf};
 use armageddon_agents::claude::ClaudeInference;
 use armageddon_agents::fake::FakeInference;
 use armageddon_agents::triage::{
-    Floor, Kind, Playbook, Ruled, Skip, TriageConfig, TriageEvent, TriageRecord, replay, triage,
+    OpenWork, OpenWorkstream, Ruled, Skip, TriageConfig, TriageEvent, TriagePlaybook, TriageRecord,
+    WorkstreamOp, replay, replay_events, triage_with_playbooks,
 };
 use armageddon_agents::{Generated, InferenceError};
 use armageddon_proto::Timestamp;
+use armageddon_proto::local_api::ids::{PlaybookId, WorkstreamId};
 use serde_json::{Value, json};
 
 const LIVE: &str = "tests/fixtures/triage/live.json";
-
-fn live() -> TriageRecord {
-    serde_json::from_str(&std::fs::read_to_string(LIVE).unwrap()).unwrap()
-}
+const PB_REPLY: &str = "pb_01JFQ000000000000000000001";
+const PB_REVIEW: &str = "pb_01JFQ000000000000000000002";
+const WS_1: &str = "ws_01JFZ0000000000000000000WS";
 
 fn cfg() -> TriageConfig {
     TriageConfig::new(std::env::temp_dir())
+}
+
+fn at() -> Timestamp {
+    "2026-12-15T11:10:00Z".parse().unwrap()
+}
+
+fn playbooks() -> Vec<TriagePlaybook> {
+    vec![
+        TriagePlaybook {
+            id: PlaybookId::try_from(PB_REPLY).unwrap(),
+            name: "Reply".into(),
+            when: "Someone asks you a direct question that needs a reply.".into(),
+        },
+        TriagePlaybook {
+            id: PlaybookId::try_from(PB_REVIEW).unwrap(),
+            name: "Review".into(),
+            when: "Someone requests your review on a code change.".into(),
+        },
+    ]
+}
+
+async fn recorded_story() -> TriageRecord {
+    let verdicts = json!({
+        "verdicts": [
+            {
+                "event": "e1",
+                "playbook": null,
+                "workstream_action": "none",
+                "workstream_id": null,
+                "workstream_title": null,
+                "workstream_state": null,
+                "needs_you": false,
+                "why": "General release check-in."
+            },
+            {
+                "event": "e2",
+                "playbook": PB_REPLY,
+                "workstream_action": "link",
+                "workstream_id": WS_1,
+                "workstream_title": null,
+                "workstream_state": null,
+                "needs_you": true,
+                "why": "Dana asked you to look at PAY-42."
+            },
+            {
+                "event": "e3",
+                "playbook": PB_REVIEW,
+                "workstream_action": "create",
+                "workstream_id": null,
+                "workstream_title": "Review retry budget",
+                "workstream_state": "todo",
+                "needs_you": true,
+                "why": "Sam requested your review."
+            }
+        ]
+    });
+    let fake = FakeInference::new([Ok(Generated {
+        value: verdicts,
+        cost_usd: Some(0.002),
+        usage: Default::default(),
+        model: Some("haiku".into()),
+        version: Some("fake".into()),
+    })]);
+    let events = vec![story()[0].clone(), story()[1].clone(), story()[2].clone()];
+    triage_with_playbooks(&fake, &cfg(), events, &playbooks(), at())
+        .await
+        .record
 }
 
 /// A fake that answers each call of `record` with `output(i, recorded)`.
@@ -38,8 +107,8 @@ fn answering(record: &TriageRecord, output: impl Fn(usize, &Value) -> Value) -> 
 }
 
 #[tokio::test]
-async fn the_live_record_replayed_with_its_own_answer_has_no_differences() {
-    let rec = live();
+async fn a_record_replayed_with_its_own_answer_has_no_differences() {
+    let rec = recorded_story().await;
     assert!(!rec.calls.is_empty());
     let fake = answering(&rec, |_, v| v.clone());
     let r = replay(&rec, &fake, &cfg()).await;
@@ -55,106 +124,66 @@ async fn the_live_record_replayed_with_its_own_answer_has_no_differences() {
     }
 }
 
-/// `why_now` is never a difference; kind, needs_you and playbook each are.
+/// `why` is never a difference; playbook, needs_you, and workstream_action each are.
 #[tokio::test]
 async fn an_edited_answer_is_reported_field_by_field() {
-    let rec = live();
-    let out = rec.calls[0].output.clone().unwrap();
-    let verdicts = out["verdicts"].as_array().unwrap();
-    // A verdict the floor and the noise rule leave as the model gave it.
-    let k = verdicts
-        .iter()
-        .position(|v| v["kind"] != "noise" && v["kind"] != "incident")
-        .expect("a verdict that is neither noise nor incident");
-    let id = rec.calls[0]
-        .refs
-        .iter()
-        .find(|r| r.r#ref == verdicts[k]["event"])
-        .unwrap()
-        .event
-        .clone();
-    let edits: [(&str, Value); 4] = [
-        ("kind", json!("incident")),
-        (
-            "needs_you",
-            json!(!verdicts[k]["needs_you"].as_bool().unwrap()),
-        ),
-        (
-            "playbook",
-            json!(if verdicts[k]["playbook"] == "fix" {
-                "review"
-            } else {
-                "fix"
-            }),
-        ),
-        ("why_now", json!("something else entirely")),
-    ];
-    for (field, value) in edits {
-        let fake = answering(&rec, |i, v| {
-            let mut v = v.clone();
-            if i == 0 {
-                v["verdicts"][k][field] = value.clone();
-            }
-            v
-        });
-        let r = replay(&rec, &fake, &cfg()).await;
-        if field == "why_now" {
-            assert_eq!(r.differences, [], "{field}");
-            continue;
-        }
-        assert_eq!(r.differences.len(), 1, "{field}: {:?}", r.differences);
-        let d = &r.differences[0];
-        assert_eq!(d.event, id);
-        let (was, is) = (d.recorded, d.replayed);
-        match field {
-            "kind" => {
-                assert_eq!(is.kind, Kind::Incident);
-                assert_eq!((was.needs_you, was.playbook), (is.needs_you, is.playbook));
-            }
-            "needs_you" => {
-                assert_ne!(was.needs_you, is.needs_you);
-                assert_eq!((was.kind, was.playbook), (is.kind, is.playbook));
-            }
-            _ => {
-                assert_ne!(was.playbook, is.playbook);
-                assert!(matches!(
-                    is.playbook,
-                    Some(Playbook::Fix | Playbook::Review)
-                ));
-                assert_eq!((was.kind, was.needs_you), (is.kind, is.needs_you));
-            }
-        }
-    }
-}
+    let rec = recorded_story().await;
+    let id = rec.calls[0].refs[1].event.clone();
+    let pb_review = PlaybookId::try_from(PB_REVIEW).unwrap();
 
-/// A replayed noise verdict on an event addressed to you is raised, as it was in triage.
-#[tokio::test]
-async fn a_replay_keeps_the_floors() {
-    let rec = live();
-    let c = &rec.calls[0];
-    let dana = c
-        .refs
-        .iter()
-        .position(|r| r.event.id().as_str() == "slack:msg:C0123:1734200001.000100")
-        .unwrap();
-    assert_eq!(rec.events[1].ruled, Ruled::Ask(Some(Floor::Mention)));
-    let fake = answering(&rec, |_, v| {
+    // 1) Changing `why` produces no difference.
+    let fake_why = answering(&rec, |_, v| {
         let mut v = v.clone();
-        v["verdicts"][dana]["kind"] = json!("noise");
+        v["verdicts"][1]["why"] = json!("completely different wording");
         v
     });
-    let r = replay(&rec, &fake, &cfg()).await;
-    assert_eq!(r.differences.len(), 1, "{:?}", r.differences);
-    let is = r.differences[0].replayed;
+    assert_eq!(replay(&rec, &fake_why, &cfg()).await.differences, []);
+
+    // 2) Changing `playbook` reports a single difference on playbook.
+    let fake_pb = answering(&rec, |_, v| {
+        let mut v = v.clone();
+        v["verdicts"][1]["playbook"] = json!(PB_REVIEW);
+        v
+    });
+    let r = replay(&rec, &fake_pb, &cfg()).await;
+    assert_eq!(r.differences.len(), 1);
+    assert_eq!(r.differences[0].event, id);
+    assert_eq!(r.differences[0].replayed.playbook, Some(pb_review));
     assert_eq!(
-        (is.kind, is.needs_you, is.playbook),
-        (Kind::Update, false, None)
+        r.differences[0].recorded.needs_you,
+        r.differences[0].replayed.needs_you
     );
+
+    // 3) Changing `needs_you` reports a single difference on needs_you.
+    let fake_ny = answering(&rec, |_, v| {
+        let mut v = v.clone();
+        v["verdicts"][1]["needs_you"] = json!(false);
+        v
+    });
+    let r = replay(&rec, &fake_ny, &cfg()).await;
+    assert_eq!(r.differences.len(), 1);
+    assert_ne!(
+        r.differences[0].recorded.needs_you,
+        r.differences[0].replayed.needs_you
+    );
+
+    // 4) Changing `workstream_action` to hide reports a difference and drops playbook/needs_you.
+    let fake_ws = answering(&rec, |_, v| {
+        let mut v = v.clone();
+        v["verdicts"][1]["workstream_action"] = json!("hide");
+        v["verdicts"][1]["workstream_id"] = Value::Null;
+        v
+    });
+    let r = replay(&rec, &fake_ws, &cfg()).await;
+    assert_eq!(r.differences.len(), 1);
+    assert_eq!(r.differences[0].replayed.workstream_op, WorkstreamOp::Hide);
+    assert_eq!(r.differences[0].replayed.playbook, None);
+    assert!(!r.differences[0].replayed.needs_you);
 }
 
 #[tokio::test]
 async fn a_call_that_fails_on_replay_is_reported() {
-    let rec = live();
+    let rec = recorded_story().await;
     let fake = FakeInference::new(rec.calls.iter().map(|_| {
         Err(InferenceError::Failed {
             subtype: "error_max_budget_usd".into(),
@@ -174,34 +203,69 @@ async fn a_call_that_fails_on_replay_is_reported() {
     assert_eq!(r.cost_usd, 0.0);
 }
 
+#[tokio::test]
+async fn replay_events_runs_stage1_with_playbooks_and_reports_cost_micros() {
+    let pbs = playbooks();
+    let mut e = story()[1].clone();
+    e.open_work = OpenWork {
+        workstreams: vec![OpenWorkstream {
+            id: WorkstreamId::try_from(WS_1).unwrap(),
+            title: "PAY-42 Refund rounding".into(),
+            state: "doing".into(),
+            goal: "Ship rounding fix".into(),
+            latest_note: Some("Waiting on review".into()),
+        }],
+        runs: Vec::new(),
+        proposals: Vec::new(),
+    };
+    let fake = FakeInference::new([Ok(Generated {
+        value: json!({
+            "verdicts": [{
+                "event": "e1",
+                "playbook": PB_REPLY,
+                "workstream_action": "link",
+                "workstream_id": WS_1,
+                "workstream_title": null,
+                "workstream_state": null,
+                "needs_you": true,
+                "why": "Needs your reply on PAY-42."
+            }]
+        }),
+        cost_usd: Some(0.0025),
+        usage: Default::default(),
+        model: Some("haiku".into()),
+        version: Some("fake".into()),
+    })]);
+    let out = replay_events(vec![e], &pbs, &fake, &cfg()).await;
+    assert_eq!(out.cost_micros, 2_500);
+    assert_eq!(out.triaged.verdicts.len(), 1);
+    let (_, verdict) = &out.triaged.verdicts[0];
+    assert_eq!(
+        verdict.playbook,
+        Some(PlaybookId::try_from(PB_REPLY).unwrap())
+    );
+    assert_eq!(verdict.playbook_name.as_deref(), Some("Reply"));
+    assert_eq!(
+        verdict.workstream_op,
+        WorkstreamOp::Link {
+            workstream: WorkstreamId::try_from(WS_1).unwrap()
+        }
+    );
+    assert!(verdict.needs_you);
+    let (req, _) = &fake.requests()[0];
+    assert!(req.prompt.contains("Ship rounding fix"));
+    assert!(req.prompt.contains(PB_REPLY));
+}
+
 #[test]
-fn the_live_record_is_the_story() {
-    let rec = live();
+fn legacy_live_record_still_deserializes_cleanly() {
+    let rec: TriageRecord = serde_json::from_str(&std::fs::read_to_string(LIVE).unwrap()).unwrap();
     assert_eq!(rec.events.len(), 10);
-    let by_rule = |i: usize| &rec.events[i].ruled;
-    assert!(matches!(by_rule(2), Ruled::Decided(v) if v.kind == Kind::Review));
-    assert!(matches!(by_rule(3), Ruled::Decided(v) if v.kind == Kind::Incident));
-    assert_eq!(by_rule(9), &Ruled::Skip(Skip::Mine));
-    let c = &rec.calls[0];
-    assert_eq!(c.refs.len(), 7);
-    assert!(c.error.is_none());
-    assert!(
-        c.model.as_deref().is_some_and(|m| m.contains("haiku")),
-        "{:?}",
-        c.model
-    );
-    assert!(
-        c.version
-            .as_deref()
-            .is_some_and(|v| v.contains("Claude Code")),
-        "{:?}",
-        c.version
-    );
-    assert!(
-        c.cost_usd.is_some_and(|x| x > 0.0 && x < 0.05),
-        "{:?}",
-        c.cost_usd
-    );
+    assert!(matches!(rec.events[2].ruled, Ruled::Decided(_)));
+    assert!(matches!(rec.events[3].ruled, Ruled::Decided(_)));
+    assert_eq!(rec.events[9].ruled, Ruled::Skip(Skip::Mine));
+    assert_eq!(rec.calls.len(), 1);
+    assert_eq!(rec.calls[0].refs.len(), 7);
 }
 
 // ---- the live call -------------------------------------------------------------------------
@@ -320,8 +384,7 @@ async fn live_triage_of_the_story() {
     let inf = ClaudeInference::new(on_path("claude"), std::env::vars_os());
     let mut c = TriageConfig::new(work);
     c.model = Some("haiku".into());
-    let at: Timestamp = "2026-12-15T11:10:00Z".parse().unwrap();
-    let t = triage(&inf, &c, story(), at).await;
+    let t = triage_with_playbooks(&inf, &c, story(), &playbooks(), at()).await;
     let out = Path::new(&dir).join("live.json");
     std::fs::write(
         &out,

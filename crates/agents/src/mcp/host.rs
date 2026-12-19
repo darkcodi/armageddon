@@ -126,13 +126,14 @@ pub struct CallKey(String);
 impl CallKey {
     /// `None` when the arguments have no canonical form (a number JCS can't write).
     pub fn of(run: &RunRef, tool: McpTool, arguments: &Value) -> Option<Self> {
+        Self::of_named(run, tool.name(), arguments)
+    }
+
+    /// Key for any MCP tool by its wire name (core or dynamic).
+    pub fn of_named(run: &RunRef, tool_name: &str, arguments: &Value) -> Option<Self> {
         let canonical = armageddon_proto::jcs::to_string(arguments).ok()?;
         let mut h = Sha256::new();
-        for part in [
-            run.0.as_bytes(),
-            tool.name().as_bytes(),
-            canonical.as_bytes(),
-        ] {
+        for part in [run.0.as_bytes(), tool_name.as_bytes(), canonical.as_bytes()] {
             h.update((part.len() as u64).to_be_bytes());
             h.update(part);
         }
@@ -294,4 +295,9 @@ pub trait ToolHost: Send + Sync {
     /// A call that was stopped (its time bound) or cancelled by the client, and so may not
     /// have finished.
     fn dropped(&self, run: &RunRef, tool: McpTool, key: Option<CallKey>);
+
+    /// Dynamic bridge tools synthesized from connected bridges' `Hello` declarations.
+    fn dynamic_tools(&self) -> Vec<super::dynamic::DynamicToolSpec> {
+        Vec::new()
+    }
 }

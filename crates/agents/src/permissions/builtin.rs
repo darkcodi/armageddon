@@ -1,16 +1,17 @@
 //! What the daemon answers itself, before the person's rules and before the person, and the
 //! hook's judge that every allow passes through.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use armageddon_proto::ids::BridgeId;
 use armageddon_proto::vocab::RequestKind;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::RunFacts;
 use super::facts::{Cut, Facts, SHORT};
 use super::rule::bridge_request;
-use crate::mcp::hook::{self, Fence, Verdict};
+use crate::mcp::dynamic::{DynamicToolKind, DynamicToolSpec};
+use crate::mcp::hook::{self, Class, Fence, Verdict};
 use crate::model::{McpTool, PermissionAnswer, PermissionRequest, Role};
 use crate::roles::CODER;
 
@@ -25,6 +26,8 @@ pub struct PreAllowed {
     except: Option<BTreeSet<BridgeId>>,
     everywhere: BTreeSet<RequestKind>,
     on: BTreeSet<(BridgeId, RequestKind)>,
+    sensitive: BTreeSet<(BridgeId, RequestKind)>,
+    dynamic_reads: BTreeMap<String, (BridgeId, RequestKind, bool)>,
 }
 
 impl PreAllowed {
@@ -39,12 +42,37 @@ impl PreAllowed {
             except: None,
             everywhere: kinds.into_iter().collect(),
             on: BTreeSet::new(),
+            sensitive: BTreeSet::new(),
+            dynamic_reads: BTreeMap::new(),
         }
     }
 
     /// Also this kind, on this bridge.
     pub fn with(mut self, bridge: BridgeId, kind: RequestKind) -> Self {
         self.on.insert((bridge, kind));
+        self
+    }
+
+    /// Marks `(bridge, kind)` as sensitive (from `Hello`): always asks the person.
+    pub fn with_sensitive(mut self, bridge: BridgeId, kind: RequestKind) -> Self {
+        self.sensitive.insert((bridge, kind));
+        self
+    }
+
+    /// Registers dynamic read tools from bridges' `Hello` payloads so permission checks know
+    /// their bridge, request kind, and sensitivity.
+    pub fn with_dynamic_tools(mut self, tools: &[DynamicToolSpec]) -> Self {
+        for spec in tools {
+            if let DynamicToolKind::Read(kind) = &spec.kind {
+                self.dynamic_reads.insert(
+                    spec.rule(),
+                    (spec.bridge.clone(), kind.clone(), spec.sensitive),
+                );
+                if spec.sensitive {
+                    self.sensitive.insert((spec.bridge.clone(), kind.clone()));
+                }
+            }
+        }
         self
     }
 
@@ -57,19 +85,53 @@ impl PreAllowed {
         }
     }
 
+    pub fn is_sensitive(&self, bridge: &BridgeId, kind: &RequestKind) -> bool {
+        self.sensitive.contains(&(bridge.clone(), kind.clone()))
+    }
+
     pub fn allows(&self, bridge: &BridgeId, kind: &RequestKind) -> bool {
+        if self.is_sensitive(bridge, kind) {
+            return false;
+        }
         self.except
             .as_ref()
             .is_some_and(|ask| !ask.contains(bridge))
             || self.everywhere.contains(kind)
             || self.on.contains(&(bridge.clone(), kind.clone()))
     }
+
+    /// Whether a dynamic read tool (`mcp__armageddon__bridge_read__*`) may run without asking.
+    /// Returns `false` if marked sensitive, not pre-allowed for its bridge/kind, or unknown.
+    pub fn allows_dynamic_read(&self, tool_rule: &str) -> bool {
+        match self.dynamic_reads.get(tool_rule) {
+            Some((_, _, true)) => false,
+            Some((bridge, kind, false)) => self.allows(bridge, kind),
+            None => false,
+        }
+    }
+}
+
+fn valid_dynamic_read_input(input: &Value) -> bool {
+    let Some(obj) = input.as_object() else {
+        return false;
+    };
+    let why_ok = obj
+        .get("why")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    let params_ok = match obj.get("params") {
+        None => true,
+        Some(v) => v.is_object(),
+    };
+    why_ok && params_ok
 }
 
 /// The daemon's own answer, when it has one:
 /// - a tool outside the role is denied: the person is never asked for it;
-/// - a `bridge_request` whose input doesn't read as one is denied;
-/// - a pre-allowed `bridge_request` is allowed;
+/// - a `bridge_request` or dynamic bridge read whose input doesn't read as one is denied;
+/// - a pre-allowed, non-sensitive `bridge_request` or dynamic bridge read is allowed;
+/// - a sensitive bridge read asks the person;
+/// - a dynamic bridge proposal tool is allowed (it only creates a proposal for approval);
 /// - a call too long to show the person whole is denied ([`Facts::too_long`]).
 pub fn answer(
     run: &RunFacts,
@@ -77,7 +139,8 @@ pub fn answer(
     pre: &PreAllowed,
 ) -> Option<PermissionAnswer> {
     let tool = req.tool_name.as_str();
-    if !hook::in_role(run.role, tool, hook::class(tool)) {
+    let class = hook::class(tool);
+    if !hook::in_role(run.role, tool, class) {
         return Some(PermissionAnswer::Deny {
             message: format!("This role has no tool {}.", Cut::new(tool, SHORT).text),
         });
@@ -93,9 +156,23 @@ pub fn answer(
             Some(_) => {}
         }
     }
-    Facts::of(req)
-        .too_long()
-        .map(|message| PermissionAnswer::Deny { message })
+    if class == Class::DynamicRead {
+        if !valid_dynamic_read_input(&req.input) {
+            return Some(PermissionAnswer::Deny {
+                message: UNREADABLE_BRIDGE.into(),
+            });
+        }
+        if pre.allows_dynamic_read(tool) {
+            return Some(PermissionAnswer::AllowOnce);
+        }
+    }
+    if let Some(message) = Facts::of(req).too_long() {
+        return Some(PermissionAnswer::Deny { message });
+    }
+    if class == Class::DynamicPropose {
+        return Some(PermissionAnswer::AllowOnce);
+    }
+    None
 }
 
 /// The Coder's answer, with nobody to ask: its turn is unattended, and

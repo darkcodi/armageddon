@@ -131,6 +131,10 @@ pub enum Class {
     Writes(&'static str),
     Shell,
     Mcp(McpTool),
+    /// Dynamic bridge read tool (`mcp__armageddon__bridge_read__*`).
+    DynamicRead,
+    /// Dynamic bridge proposal tool (`mcp__armageddon__bridge_propose__*`).
+    DynamicPropose,
     /// Not one the hook knows: denied.
     Unknown,
 }
@@ -151,12 +155,24 @@ pub fn class(tool: &str) -> Class {
         "Edit" | "Write" | "MultiEdit" => Class::Writes("file_path"),
         "NotebookEdit" => Class::Writes("notebook_path"),
         "Bash" => Class::Shell,
-        _ => tool
+        _ => match tool
             .strip_prefix("mcp__")
             .and_then(|r| r.strip_prefix(MCP_SERVER))
             .and_then(|r| r.strip_prefix("__"))
-            .and_then(by_name)
-            .map_or(Class::Unknown, Class::Mcp),
+        {
+            Some(name) => {
+                if let Some(m) = by_name(name) {
+                    Class::Mcp(m)
+                } else if super::dynamic::is_dynamic_read(name) {
+                    Class::DynamicRead
+                } else if super::dynamic::is_dynamic_propose(name) {
+                    Class::DynamicPropose
+                } else {
+                    Class::Unknown
+                }
+            }
+            None => Class::Unknown,
+        },
     }
 }
 
@@ -183,6 +199,10 @@ pub(crate) fn in_role(role: Role, tool: &str, class: Class) -> bool {
     let spec = RoleSpec::of(role);
     match class {
         Class::Mcp(t) => spec.mcp_tools().any(|m| m == t),
+        Class::DynamicRead => {
+            spec.mcp_tools().any(|m| m == McpTool::BridgeRequest) || role == Role::Assistant
+        }
+        Class::DynamicPropose => spec.mcp_tools().any(|m| m == McpTool::ProposeAction),
         _ => spec.tools.iter().any(|b| b.name() == tool),
     }
 }
@@ -204,7 +224,9 @@ pub fn judge(fence: &Fence, input: &[u8]) -> Verdict {
     }
     let input = call.get("tool_input").unwrap_or(&Value::Null);
     match class {
-        Class::ReadOnly | Class::Mcp(_) => Verdict::Pass,
+        Class::ReadOnly | Class::Mcp(_) | Class::DynamicRead | Class::DynamicPropose => {
+            Verdict::Pass
+        }
         Class::Unknown => Verdict::Deny(format!(
             "Armageddon's hook doesn't know {}, so it is refused.",
             shown(tool)

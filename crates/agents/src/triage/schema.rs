@@ -1,13 +1,13 @@
-//! What a triage call answers in: one schemars type, never hand-written JSON. Its schema is
-//! pinned by `tests/golden/triage-schema.json`.
+//! What a Stage-1 triage call answers in: one schemars type, never hand-written JSON. Its
+//! schema is pinned by `tests/golden/triage-schema.json`.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{Kind, Playbook};
-
-/// The most characters of a `why_now` kept.
-pub const WHY_NOW_MAX: usize = 200;
+/// The most characters of a `why` sentence kept.
+pub const WHY_MAX: usize = 200;
+/// Alias kept for compatibility with earlier tests.
+pub const WHY_NOW_MAX: usize = WHY_MAX;
 
 /// A triage call's answer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -17,6 +17,16 @@ pub struct TriageAnswer {
     pub verdicts: Vec<ModelVerdict>,
 }
 
+/// The cheap Stage-1 workstream operation to apply for an event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelWorkstreamAction {
+    None,
+    Link,
+    Create,
+    Hide,
+}
+
 /// The model's verdict on one event.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -24,55 +34,20 @@ pub struct ModelVerdict {
     /// The event's ref: e1, e2…
     #[schemars(regex(pattern = r"^e[0-9]{1,3}$"))]
     pub event: String,
-    pub kind: ModelKind,
-    /// The person must act or answer.
+    /// Exact `id` of one enabled playbook from the `playbooks` list, or `null` if none applies.
+    pub playbook: Option<String>,
+    /// Whether to link to an existing workstream, create one, hide the event as noise, or do
+    /// nothing.
+    pub workstream_action: ModelWorkstreamAction,
+    /// Existing workstream id when `workstream_action` is `"link"`.
+    pub workstream_id: Option<String>,
+    /// Short title when `workstream_action` is `"create"`.
+    pub workstream_title: Option<String>,
+    /// Initial state (`"todo"` or `"doing"`) when `workstream_action` is `"create"`.
+    pub workstream_state: Option<String>,
+    /// True only when the person must act or answer.
     pub needs_you: bool,
-    pub playbook: ModelPlaybook,
-    /// One short sentence: why it matters now.
+    /// One short sentence in plain words explaining this triage decision.
     #[schemars(length(max = 200))]
-    pub why_now: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ModelKind {
-    Ask,
-    Review,
-    Incident,
-    Update,
-    Noise,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ModelPlaybook {
-    None,
-    Reply,
-    Review,
-    Investigate,
-    Fix,
-}
-
-impl From<ModelKind> for Kind {
-    fn from(k: ModelKind) -> Self {
-        match k {
-            ModelKind::Ask => Self::Ask,
-            ModelKind::Review => Self::Review,
-            ModelKind::Incident => Self::Incident,
-            ModelKind::Update => Self::Update,
-            ModelKind::Noise => Self::Noise,
-        }
-    }
-}
-
-impl ModelPlaybook {
-    pub fn playbook(self) -> Option<Playbook> {
-        match self {
-            Self::None => None,
-            Self::Reply => Some(Playbook::Reply),
-            Self::Review => Some(Playbook::Review),
-            Self::Investigate => Some(Playbook::Investigate),
-            Self::Fix => Some(Playbook::Fix),
-        }
-    }
+    pub why: String,
 }

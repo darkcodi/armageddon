@@ -16,7 +16,8 @@ use armageddon_proto::local_api::agents::asks::{
     Answer, AskBrief, AskRow, AskState, AskWhat, Question,
 };
 use armageddon_proto::local_api::agents::transcript::{EntryWhat, ToolCall};
-use armageddon_proto::local_api::ids::{AskId, RuleId, WorkstreamId};
+use armageddon_proto::local_api::ids::{AskId, PlaybookId, RuleId, WorkstreamId};
+use armageddon_proto::local_api::playbooks::Playbook;
 use armageddon_proto::local_api::proposals::AgentRole;
 use armageddon_proto::local_api::triage::{TriageOutcome, WorkstreamDecision};
 use armageddon_proto::time::Timestamp;
@@ -702,6 +703,15 @@ pub struct StoredEvent {
     /// It occurred before its scope was first declared (or, with no scope, before its
     /// bridge was added): never triaged.
     pub history: bool,
+    /// Echo of an action Armageddon itself sent: skipped to prevent feedback loops.
+    pub sent_by_armageddon: bool,
+}
+
+/// Whether a playbook is permitted to start another Stage-2 run right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BudgetVerdict {
+    Allowed,
+    Blocked { reason: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -747,6 +757,7 @@ pub struct Current {
     pub seq: i64,
     pub answered: bool,
     pub history: bool,
+    pub sent_by_armageddon: bool,
 }
 
 /// Enabled `guide` rules and non-removed memories for a new draft run.
@@ -794,4 +805,63 @@ pub trait IntakeStore: Send + Sync {
         &self,
         bridge: BridgeId,
     ) -> BoxFuture<'_, Result<DrafterGuidance, StoreError>>;
+
+    /// Enabled plain-English playbooks for Stage-1 triage and Stage-2 runs.
+    fn enabled_playbooks(&self) -> BoxFuture<'_, Result<Vec<Playbook>, StoreError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Open workstreams, in-flight runs, and pending proposals related to an event (§6).
+    fn open_work(
+        &self,
+        _bridge: BridgeId,
+        _subject: Ref,
+        _refs: Vec<Ref>,
+    ) -> BoxFuture<'_, Result<crate::triage::OpenWork, StoreError>> {
+        Box::pin(async { Ok(crate::triage::OpenWork::default()) })
+    }
+
+    /// Applies Stage-1's cheap workstream operation and returns the resulting audit decision.
+    fn apply_workstream_op(
+        &self,
+        _bridge: BridgeId,
+        _event_id: EventId,
+        _subject: Ref,
+        _refs: Vec<Ref>,
+        _op: crate::triage::WorkstreamOp,
+    ) -> BoxFuture<'_, Result<WorkstreamDecision, StoreError>> {
+        Box::pin(async { Ok(WorkstreamDecision::None) })
+    }
+
+    /// Checks per-playbook rate and open-per-subject limits before starting a Stage-2 run.
+    fn check_playbook_budget(
+        &self,
+        _playbook_id: PlaybookId,
+        _subject_key: String,
+        _now: Timestamp,
+    ) -> BoxFuture<'_, Result<BudgetVerdict, StoreError>> {
+        Box::pin(async { Ok(BudgetVerdict::Allowed) })
+    }
+
+    /// Records that a Stage-2 playbook run was started for budget accounting.
+    fn record_playbook_run(
+        &self,
+        _session_id: HostSessionId,
+        _playbook_id: PlaybookId,
+        _subject_key: String,
+        _now: Timestamp,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Notifies the store when an Armageddon-sent action echo arrives so it can update or
+    /// close its workstream without starting a new run.
+    fn on_armageddon_sent(
+        &self,
+        _bridge: BridgeId,
+        _event_id: EventId,
+        _subject: Ref,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        Box::pin(async { Ok(()) })
+    }
 }

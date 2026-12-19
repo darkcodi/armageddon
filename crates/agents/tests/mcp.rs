@@ -1417,3 +1417,216 @@ fn proposal_objects_are_distinct_bounded_refs_and_question_choices_have_details(
         assert!(catalogue::parse::<catalogue::AskUser>(&arg).is_err());
     }
 }
+
+// --- Dynamic bridge tools from Hello + hook enforcement ---
+
+fn sample_bridge_hello() -> armageddon_proto::hello::Hello {
+    armageddon_proto::error::from_value(json!({
+        "protocol": "1.0",
+        "bridge": {"name": "TeamChat", "display_name": "Team Chat", "version": "1.0.0"},
+        "base_url": "http://127.0.0.1:47910",
+        "system": "chat",
+        "state": "ok",
+        "scopes": [],
+        "event_kinds": ["message.dm"],
+        "action_kinds": [
+            {"kind": "test.echo", "label": "Echo"},
+            {
+                "kind": "message.reply",
+                "label": "Reply",
+                "description": "Reply in thread",
+                "payload_schema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}
+            }
+        ],
+        "request_kinds": [
+            {"kind": "test.ping"},
+            {"kind": "scan"},
+            {"kind": "search", "label": "Search", "description": "Search messages"},
+            {"kind": "x.archive.export", "description": "Export archive", "sensitive": true}
+        ]
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn dynamic_tools_from_hello_are_listed_and_dispatched_through_bridge_request_and_propose_action()
+ {
+    use armageddon_agents::mcp::DoneWords;
+    use armageddon_agents::mcp::dynamic::tools_from_hellos;
+    use armageddon_proto::ids::BridgeId;
+
+    let bridge: BridgeId = "chat-main".parse().unwrap();
+    let specs = tools_from_hellos(&[(bridge.clone(), sample_bridge_hello())]);
+    assert_eq!(specs.len(), 3);
+
+    // Assistant gets both dynamic read and dynamic propose tools.
+    let host = FakeHost::new(Role::Assistant);
+    host.set_dynamic_tools(specs.clone());
+    let mut c = Client::start(&host, Bounds::default());
+    c.init().await;
+
+    let listed = c.ask(1, "tools/list", json!({})).await;
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        names.contains(&"bridge_read__chat_main__search"),
+        "{names:?}"
+    );
+    assert!(
+        names.contains(&"bridge_read__chat_main__x_archive_export"),
+        "{names:?}"
+    );
+    assert!(
+        names.contains(&"bridge_propose__chat_main__message_reply"),
+        "{names:?}"
+    );
+
+    // Calling a dynamic read dispatches to ToolHost::bridge_request with bridge + kind filled in.
+    let read_res = c
+        .call(
+            2,
+            "bridge_read__chat_main__search",
+            json!({"params": {"query": "deploy"}, "why": "check recent deploy"}),
+        )
+        .await;
+    let (read_text, read_err) = result_text(&read_res);
+    assert!(!read_err, "{read_text}");
+    assert!(read_text.starts_with(DoneWords::RequestSent.text()));
+
+    // Calling a dynamic write ALWAYS dispatches to ToolHost::propose_action (never executes).
+    let prop_res = c
+        .call(
+            3,
+            "bridge_propose__chat_main__message_reply",
+            json!({
+                "payload": {"text": "On it!"},
+                "why_now": "Answer the teammate's question.",
+                "summary": "Reply in thread"
+            }),
+        )
+        .await;
+    let (prop_text, prop_err) = result_text(&prop_res);
+    assert!(!prop_err, "{prop_text}");
+    assert!(prop_text.starts_with(DoneWords::ProposalSaved.text()));
+
+    let calls = host.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].0, McpTool::BridgeRequest);
+    assert_eq!(calls[0].1["bridge"], "chat-main");
+    assert_eq!(calls[0].1["kind"], "search");
+    assert_eq!(calls[0].1["params"]["query"], "deploy");
+    assert_eq!(calls[1].0, McpTool::ProposeAction);
+    assert_eq!(calls[1].1["bridge"], "chat-main");
+    assert_eq!(calls[1].1["kind"], "message.reply");
+    assert_eq!(calls[1].1["payload"]["text"], "On it!");
+
+    // Drafter cannot call dynamic read tools (only roles with BridgeRequest or Assistant).
+    host.set_role(Role::Drafter);
+    let denied = c
+        .call(
+            4,
+            "bridge_read__chat_main__search",
+            json!({"params": {"query": "x"}, "why": "test"}),
+        )
+        .await;
+    assert_eq!(error_code(&denied), -32602);
+    c.close().await.unwrap();
+}
+
+#[test]
+fn hook_allows_dynamic_bridge_tools_for_permitted_roles_and_still_fails_closed() {
+    use armageddon_agents::mcp::hook::{Fence, Verdict, judge};
+
+    let assistant = Fence {
+        role: Role::Assistant,
+        worktree: None,
+        api_socket: None,
+    };
+    let drafter = Fence {
+        role: Role::Drafter,
+        worktree: None,
+        api_socket: None,
+    };
+    let coder = Fence {
+        role: Role::Coder,
+        worktree: None,
+        api_socket: None,
+    };
+    let triage_role = Fence {
+        role: Role::Triage,
+        worktree: None,
+        api_socket: None,
+    };
+
+    let call = |name: &str| {
+        json!({"tool_name": name, "tool_input": {}})
+            .to_string()
+            .into_bytes()
+    };
+
+    // Assistant may call dynamic read and dynamic propose tools.
+    assert_eq!(
+        judge(
+            &assistant,
+            &call("mcp__armageddon__bridge_read__chat__search")
+        ),
+        Verdict::Pass
+    );
+    assert_eq!(
+        judge(
+            &assistant,
+            &call("mcp__armageddon__bridge_propose__chat__message_reply")
+        ),
+        Verdict::Pass
+    );
+
+    // Drafter and Coder have ProposeAction, not BridgeRequest.
+    for fence in [&drafter, &coder] {
+        assert_eq!(
+            judge(
+                fence,
+                &call("mcp__armageddon__bridge_propose__chat__message_reply")
+            ),
+            Verdict::Pass
+        );
+        assert!(matches!(
+            judge(fence, &call("mcp__armageddon__bridge_read__chat__search")),
+            Verdict::Deny(_)
+        ));
+    }
+
+    // Triage has neither BridgeRequest nor ProposeAction.
+    assert!(matches!(
+        judge(
+            &triage_role,
+            &call("mcp__armageddon__bridge_read__chat__search")
+        ),
+        Verdict::Deny(_)
+    ));
+    assert!(matches!(
+        judge(
+            &triage_role,
+            &call("mcp__armageddon__bridge_propose__chat__message_reply")
+        ),
+        Verdict::Deny(_)
+    ));
+
+    // Unknown / arbitrary / non-armageddon tools remain strictly denied.
+    for bad in [
+        "mcp__armageddon__bridge_exec__chat__rm",
+        "mcp__armageddon__bridge_read__",
+        "mcp__armageddon__bridge_read__UPPER",
+        "mcp__other__bridge_read__chat__search",
+        "WebFetch",
+        "Bash",
+    ] {
+        assert!(
+            matches!(judge(&assistant, &call(bad)), Verdict::Deny(_)),
+            "expected deny for {bad}"
+        );
+    }
+}

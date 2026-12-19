@@ -1,11 +1,10 @@
-//! What the model sees of an event: everything a person would read to triage it, and
-//! nothing the source keeps for itself.
+//! What the model sees of an event, its enabled playbooks, and its related open work (§6).
 //!
-//! Left out: whether you answered it (rule 3 settles every event you answered, so none in
-//! a call is), ids, links, the scope, refs, scan and request ids, and `raw`, which SPEC §10.1
-//! says is "never interpreted" (sending it to a model would interpret it, at up to 256 KiB a
-//! call). Of the context, only the last [`CONTEXT_KEPT`] items.
+//! Left out: raw bridge metadata (`raw`), links, internal scan/request ids, and any `armb_*`
+//! bridge tokens (masked everywhere). Of the context, only the last [`CONTEXT_KEPT`] items.
 
+use armageddon_proto::ids::BridgeId;
+use armageddon_proto::local_api::ids::{PlaybookId, ProposalId, SessionId, WorkstreamId};
 use armageddon_proto::{Fields, TextFormat, Timestamp};
 use serde::{Deserialize, Serialize};
 
@@ -15,10 +14,77 @@ use crate::prompt::{mask_fields, mask_tokens};
 /// How many context items, the latest, the model sees.
 pub const CONTEXT_KEPT: usize = 5;
 
+/// One enabled plain-English playbook shown to Stage-1 triage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TriagePlaybook {
+    pub id: PlaybookId,
+    pub name: String,
+    pub when: String,
+}
+
+/// An open workstream related to an event, shown to triage and Stage-2 runs (§6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenWorkstream {
+    pub id: WorkstreamId,
+    pub title: String,
+    pub state: String,
+    pub goal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_note: Option<String>,
+}
+
+/// An in-progress or recently open agent run related to an event (§6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenRun {
+    pub id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playbook: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workstream: Option<WorkstreamId>,
+    pub state: String,
+    pub started_at: Timestamp,
+}
+
+/// A pending proposal related to an event (§6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenProposal {
+    pub id: ProposalId,
+    pub bridge: BridgeId,
+    pub kind: String,
+    pub state: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workstream: Option<WorkstreamId>,
+}
+
+/// Open workstreams, runs, and proposals visible to triage and Stage-2 runs (§6).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenWork {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workstreams: Vec<OpenWorkstream>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<OpenRun>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proposals: Vec<OpenProposal>,
+}
+
+impl OpenWork {
+    pub fn is_empty(&self) -> bool {
+        self.workstreams.is_empty() && self.runs.is_empty() && self.proposals.is_empty()
+    }
+}
+
 /// The data block of a triage call.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TriageData {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub playbooks: Vec<TriagePlaybook>,
     pub events: Vec<TriageItem>,
 }
 
@@ -61,6 +127,9 @@ pub struct TriageItem {
     /// The title of the workstream it was matched to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workstream: Option<String>,
+    /// Related open workstreams, in-flight runs, and pending proposals.
+    #[serde(default, skip_serializing_if = "OpenWork::is_empty")]
+    pub open_work: OpenWork,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -71,6 +140,8 @@ pub struct ItemActor {
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_bot: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_me: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -91,6 +162,54 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
+pub(crate) fn mask_playbook(pb: &TriagePlaybook) -> TriagePlaybook {
+    TriagePlaybook {
+        id: pb.id.clone(),
+        name: mask_tokens(&pb.name).into_owned(),
+        when: mask_tokens(&pb.when).into_owned(),
+    }
+}
+
+pub(crate) fn mask_open_work(ow: &OpenWork) -> OpenWork {
+    let mask = |s: &str| mask_tokens(s).into_owned();
+    OpenWork {
+        workstreams: ow
+            .workstreams
+            .iter()
+            .map(|w| OpenWorkstream {
+                id: w.id.clone(),
+                title: mask(&w.title),
+                state: mask(&w.state),
+                goal: mask(&w.goal),
+                latest_note: w.latest_note.as_deref().map(mask),
+            })
+            .collect(),
+        runs: ow
+            .runs
+            .iter()
+            .map(|r| OpenRun {
+                id: r.id.clone(),
+                playbook: r.playbook.as_deref().map(mask),
+                workstream: r.workstream.clone(),
+                state: mask(&r.state),
+                started_at: r.started_at,
+            })
+            .collect(),
+        proposals: ow
+            .proposals
+            .iter()
+            .map(|p| OpenProposal {
+                id: p.id.clone(),
+                bridge: p.bridge.clone(),
+                kind: mask(&p.kind),
+                state: mask(&p.state),
+                summary: mask(&p.summary),
+                workstream: p.workstream.clone(),
+            })
+            .collect(),
+    }
+}
+
 /// `te` as the model sees it, under `r#ref`, with every `armb_*` bridge token masked.
 pub fn view(te: &TriageEvent, r#ref: &str) -> TriageItem {
     let e = &te.event;
@@ -104,6 +223,7 @@ pub fn view(te: &TriageEvent, r#ref: &str) -> TriageItem {
             name: mask(&a.name),
             display_name: a.display_name.as_deref().map(mask),
             is_bot: a.is_bot,
+            is_me: a.is_me,
         }),
         mentions_me: e.mentions_me,
         location: e.location.as_ref().map(|l| mask(&l.label)),
@@ -125,5 +245,6 @@ pub fn view(te: &TriageEvent, r#ref: &str) -> TriageItem {
         fields: mask_fields(&e.fields),
         attachments: e.attachments.iter().map(|a| mask(&a.name)).collect(),
         workstream: te.workstream.as_deref().map(mask),
+        open_work: mask_open_work(&te.open_work),
     }
 }

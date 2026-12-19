@@ -12,23 +12,22 @@ mod watched;
 pub use asks::{RuleRow, RunRow};
 pub use watched::{Base, Watched};
 
-use super::store::Current;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use armageddon_proto::Event;
 use armageddon_proto::hello::Account;
-use armageddon_proto::ids::{BridgeId, Ref};
+use armageddon_proto::ids::{BridgeId, EventId, Ref};
 use armageddon_proto::time::Timestamp;
 use serde_json::{Map, Value, json};
 
 use super::launch::{Launch, LaunchFor, Launcher};
 use super::restart::{Reasked, Requests};
 use super::store::{
-    AskChanges, AskSaved, BridgeWait, DrafterGuidance, HostSessionId, HostStore, IntakeStore,
-    Interrupted, MAX_EVENTS_AFTER, NewAsk, RunOutcome, SessionRecord, StoreError, StoredEvent,
-    ThreadKey, TriageWrite,
+    AskChanges, AskSaved, BridgeWait, BudgetVerdict, Current, DrafterGuidance, HostSessionId,
+    HostStore, IntakeStore, Interrupted, MAX_EVENTS_AFTER, NewAsk, RunOutcome, SessionRecord,
+    StoreError, StoredEvent, ThreadKey, TriageWrite,
 };
 use super::tools::{DaemonTools, HostRun};
 use crate::mcp::RunRef;
@@ -46,7 +45,9 @@ use crate::spec::{HookCommand, McpConfigFile, McpServer};
 use armageddon_proto::local_api::agents::SessionState;
 use armageddon_proto::local_api::agents::asks::{Answer, AskRow};
 use armageddon_proto::local_api::agents::transcript::{Entry, EntryWhat};
-use armageddon_proto::local_api::ids::{AskId, RuleId, WorkstreamId};
+use armageddon_proto::local_api::ids::{AskId, PlaybookId, RuleId, WorkstreamId};
+use armageddon_proto::local_api::playbooks::Playbook;
+use armageddon_proto::local_api::triage::WorkstreamDecision;
 
 /// A write the store took, in order.
 #[derive(Debug, Clone, PartialEq)]
@@ -101,6 +102,20 @@ struct Inner {
     memories: Vec<String>,
     /// How many times each `guide` rule was counted as applied.
     guide_applied: BTreeMap<RuleId, u32>,
+    /// Enabled plain-English playbooks for two-stage intake tests.
+    playbooks: Vec<Playbook>,
+    /// Open work returned by `open_work` in tests.
+    open_work: crate::triage::OpenWork,
+    /// Counter for synthetic workstreams created by `apply_workstream_op`.
+    next_workstream: u64,
+    /// Recorded `apply_workstream_op` calls.
+    workstream_ops: Vec<(BridgeId, EventId, crate::triage::WorkstreamOp)>,
+    /// Per-playbook budget blocks configured by tests.
+    playbook_budget_blocks: BTreeMap<PlaybookId, String>,
+    /// Recorded `record_playbook_run` calls.
+    playbook_runs: Vec<(HostSessionId, PlaybookId, String)>,
+    /// Recorded `on_armageddon_sent` calls.
+    armageddon_sent_calls: Vec<(BridgeId, EventId, Ref)>,
 }
 
 /// A call held for a test: (`reached`, `go`).
@@ -363,6 +378,30 @@ impl MemoryStore {
     /// How many times `guide` rule `id` was counted as applied.
     pub fn guide_applied(&self, id: &RuleId) -> u32 {
         self.lock().guide_applied.get(id).copied().unwrap_or(0)
+    }
+
+    pub fn add_playbook(&self, playbook: Playbook) {
+        self.lock().playbooks.push(playbook);
+    }
+
+    pub fn set_open_work(&self, open_work: crate::triage::OpenWork) {
+        self.lock().open_work = open_work;
+    }
+
+    pub fn block_playbook_budget(&self, id: PlaybookId, reason: impl Into<String>) {
+        self.lock().playbook_budget_blocks.insert(id, reason.into());
+    }
+
+    pub fn workstream_ops(&self) -> Vec<(BridgeId, EventId, crate::triage::WorkstreamOp)> {
+        self.lock().workstream_ops.clone()
+    }
+
+    pub fn playbook_runs(&self) -> Vec<(HostSessionId, PlaybookId, String)> {
+        self.lock().playbook_runs.clone()
+    }
+
+    pub fn armageddon_sent_calls(&self) -> Vec<(BridgeId, EventId, Ref)> {
+        self.lock().armageddon_sent_calls.clone()
     }
 }
 
@@ -678,6 +717,7 @@ impl IntakeStore for MemoryStore {
                     seq,
                     answered,
                     history: e.history,
+                    sent_by_armageddon: e.sent_by_armageddon,
                 })
             })
             .collect();
@@ -751,6 +791,99 @@ impl IntakeStore for MemoryStore {
             },
         };
         Box::pin(async move { Ok(out) })
+    }
+
+    fn enabled_playbooks(&self) -> BoxFuture<'_, Result<Vec<Playbook>, StoreError>> {
+        let out = self
+            .lock()
+            .playbooks
+            .iter()
+            .filter(|p| p.enabled)
+            .cloned()
+            .collect();
+        Box::pin(async move { Ok(out) })
+    }
+
+    fn open_work(
+        &self,
+        _bridge: BridgeId,
+        _subject: Ref,
+        _refs: Vec<Ref>,
+    ) -> BoxFuture<'_, Result<crate::triage::OpenWork, StoreError>> {
+        let out = self.lock().open_work.clone();
+        Box::pin(async move { Ok(out) })
+    }
+
+    fn apply_workstream_op(
+        &self,
+        bridge: BridgeId,
+        event_id: EventId,
+        _subject: Ref,
+        _refs: Vec<Ref>,
+        op: crate::triage::WorkstreamOp,
+    ) -> BoxFuture<'_, Result<WorkstreamDecision, StoreError>> {
+        let decision = {
+            let mut g = self.lock();
+            g.workstream_ops.push((bridge, event_id, op.clone()));
+            match op {
+                crate::triage::WorkstreamOp::None | crate::triage::WorkstreamOp::Hide => {
+                    Ok(WorkstreamDecision::None)
+                }
+                crate::triage::WorkstreamOp::Link { workstream } => {
+                    Ok(WorkstreamDecision::Linked { workstream })
+                }
+                crate::triage::WorkstreamOp::Create { .. } => {
+                    g.next_workstream += 1;
+                    WorkstreamId::try_from(format!("ws_{:026}", g.next_workstream))
+                        .map(|workstream| WorkstreamDecision::Created { workstream })
+                        .map_err(|e| StoreError::Failed(e.to_string()))
+                }
+            }
+        };
+        Box::pin(async move { decision })
+    }
+
+    fn check_playbook_budget(
+        &self,
+        playbook_id: PlaybookId,
+        _subject_key: String,
+        _now: Timestamp,
+    ) -> BoxFuture<'_, Result<BudgetVerdict, StoreError>> {
+        let verdict = match self
+            .lock()
+            .playbook_budget_blocks
+            .get(&playbook_id)
+            .cloned()
+        {
+            Some(reason) => BudgetVerdict::Blocked { reason },
+            None => BudgetVerdict::Allowed,
+        };
+        Box::pin(async move { Ok(verdict) })
+    }
+
+    fn record_playbook_run(
+        &self,
+        session_id: HostSessionId,
+        playbook_id: PlaybookId,
+        subject_key: String,
+        _now: Timestamp,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        self.lock()
+            .playbook_runs
+            .push((session_id, playbook_id, subject_key));
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn on_armageddon_sent(
+        &self,
+        bridge: BridgeId,
+        event_id: EventId,
+        subject: Ref,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        self.lock()
+            .armageddon_sent_calls
+            .push((bridge, event_id, subject));
+        Box::pin(async move { Ok(()) })
     }
 }
 

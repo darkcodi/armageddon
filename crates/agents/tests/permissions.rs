@@ -913,3 +913,168 @@ fn the_coder_answers_alone_within_its_six_tools_and_its_worktree() {
         PermissionAnswer::Deny { .. }
     ));
 }
+
+#[test]
+fn dynamic_bridge_tools_respect_sensitive_flag_and_pre_allowed() {
+    use armageddon_agents::mcp::dynamic::tools_from_hellos;
+    use armageddon_proto::ids::BridgeId;
+
+    let bridge_id: BridgeId = "chat-main".parse().unwrap();
+    let hello: armageddon_proto::hello::Hello = armageddon_proto::error::from_value(json!({
+        "protocol": "1.0",
+        "bridge": {"name": "Chat", "version": "1.0.0"},
+        "base_url": "http://127.0.0.1:47920",
+        "system": "chat",
+        "state": "ok",
+        "scopes": [],
+        "event_kinds": ["message.dm"],
+        "action_kinds": [{"kind": "message.reply", "label": "Reply"}],
+        "request_kinds": [
+            {"kind": "search", "description": "Search messages"},
+            {"kind": "x.archive.export", "description": "Export full archive", "sensitive": true}
+        ]
+    }))
+    .unwrap();
+    let specs = tools_from_hellos(&[(bridge_id.clone(), hello)]);
+    let pre = PreAllowed::except(vec![]).with_dynamic_tools(&specs);
+    let assistant = run(Role::Assistant, WS_A, None);
+
+    // Non-sensitive dynamic read on a non-asked bridge is auto-allowed.
+    let normal_read = req(
+        "mcp__armageddon__bridge_read__chat_main__search",
+        json!({"params": {"query": "hello"}, "why": "look up thread"}),
+    );
+    assert_eq!(
+        builtin::answer(&assistant, &normal_read, &pre),
+        Some(PermissionAnswer::AllowOnce)
+    );
+
+    // Sensitive dynamic read returns None so Permissions asks the person (AskRow).
+    let sensitive_read = req(
+        "mcp__armageddon__bridge_read__chat_main__x_archive_export",
+        json!({"params": {}, "why": "export full archive"}),
+    );
+    assert_eq!(builtin::answer(&assistant, &sensitive_read, &pre), None);
+
+    // Sensitive request through core `bridge_request` also returns None (asks the person).
+    let inv = run(Role::Investigator, WS_A, None);
+    let core_sensitive = bridge("chat-main", "x.archive.export");
+    assert_eq!(builtin::answer(&inv, &core_sensitive, &pre), None);
+
+    // Bridge explicitly placed in `except(ask)` asks even for non-sensitive dynamic reads.
+    let pre_ask_bridge = PreAllowed::except(vec![bridge_id]).with_dynamic_tools(&specs);
+    assert_eq!(
+        builtin::answer(&assistant, &normal_read, &pre_ask_bridge),
+        None
+    );
+
+    // Dynamic propose tool is auto-allowed for Assistant (only creates a proposal for approval).
+    let dynamic_propose = req(
+        "mcp__armageddon__bridge_propose__chat_main__message_reply",
+        json!({"payload": {"text": "Hi"}, "why_now": "reply"}),
+    );
+    assert_eq!(
+        builtin::answer(&assistant, &dynamic_propose, &pre),
+        Some(PermissionAnswer::AllowOnce)
+    );
+}
+
+#[tokio::test]
+async fn sensitive_dynamic_read_triggers_permission_ask_and_allows_when_person_approves() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use armageddon_agents::fake::{FakeRuntime, HostAction, Script, Step};
+    use armageddon_agents::mcp::dynamic::tools_from_hellos;
+    use armageddon_agents::permissions::{
+        Choice, HostEvent, PermissionConfig, Permissions, ScriptedHost,
+    };
+    use armageddon_agents::{AgentRuntime, SessionSpec};
+    use armageddon_proto::ids::BridgeId;
+
+    let bridge: BridgeId = "chat-main".parse().unwrap();
+    let hello: armageddon_proto::hello::Hello = armageddon_proto::error::from_value(json!({
+        "protocol": "1.0",
+        "bridge": {"name": "Chat", "version": "1.0.0"},
+        "base_url": "http://127.0.0.1:47921",
+        "system": "chat",
+        "state": "ok",
+        "scopes": [],
+        "event_kinds": ["message.dm"],
+        "action_kinds": [],
+        "request_kinds": [
+            {"kind": "x.archive.export", "description": "Export archive", "sensitive": true}
+        ]
+    }))
+    .unwrap();
+    let specs = tools_from_hellos(&[(bridge, hello)]);
+    let host = Arc::new(ScriptedHost::new(
+        PreAllowed::except(vec![]).with_dynamic_tools(&specs),
+    ));
+    let perms = Permissions::new(host.clone(), PermissionConfig::new(Duration::from_secs(60)));
+    let facts = run(Role::Assistant, WS_A, None);
+    let script = Script {
+        on_start: vec![],
+        turns: vec![vec![Step::Ask {
+            tool_name: "mcp__armageddon__bridge_read__chat_main__x_archive_export".into(),
+            input: json!({"params": {"days": 30}, "why": "check archive"}),
+        }]],
+    };
+    let rt = FakeRuntime::new([script]);
+    let rec = rt.record();
+    let handle = perms.wrap(
+        rt.start(SessionSpec {
+            role: Role::Assistant,
+            id: facts.session.clone(),
+            cwd: PathBuf::from("/tmp"),
+            model: None,
+            prompt: Some("sys".into()),
+            budget: None,
+            mcp_config: PathBuf::from("/tmp/mcp.json"),
+            hook: Some(armageddon_agents::mcp::hook::command(
+                "armctl",
+                Role::Assistant,
+                None,
+                None,
+            )),
+        })
+        .await
+        .unwrap(),
+        facts,
+    );
+    handle.send("go").await.unwrap();
+    // Wait for PermissionHost::show to receive the sensitive read prompt.
+    let prompt = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(p) = host.events().into_iter().find_map(|e| match e {
+                HostEvent::Shown(p) => Some(p),
+                _ => None,
+            }) {
+                return p;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("sensitive dynamic read should trigger a permission prompt");
+    assert_eq!(
+        prompt.tool.text,
+        "mcp__armageddon__bridge_read__chat_main__x_archive_export"
+    );
+    perms.decide(&prompt.id, Choice::AllowOnce).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if rec
+                .actions()
+                .iter()
+                .any(|a| matches!(a, HostAction::Answered(_, PermissionAnswer::AllowOnce)))
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("approved sensitive dynamic read should be answered AllowOnce");
+    handle.stop().await.unwrap();
+}

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use armageddon_proto::Timestamp;
 use armageddon_proto::hello::Account;
 use armageddon_proto::ids::BridgeId;
+use armageddon_proto::local_api::ids::PlaybookId;
 use armageddon_proto::local_api::proposals::MAX_WHY_NOW_CHARS;
 use serde_json::{Value, json};
 
@@ -28,7 +29,7 @@ use crate::playbook::reply::{Asking, ReplyRun, group};
 use crate::probe::Ctx;
 use crate::prompt::Nonce;
 use crate::runtime::BoxFuture;
-use crate::triage::{Kind, Playbook, Verdict as Triaged, Why};
+use crate::triage::{Verdict as Triaged, Why, WorkstreamOp};
 
 pub(super) const SAM: &str = "slack:msg:C0123:1734259000.000050";
 pub(super) const DANA: &str = "slack:msg:C0123:1734259200.000100";
@@ -290,6 +291,7 @@ pub(super) async fn drafter(ctx: &Ctx) -> Result<(), String> {
     let now = jiff::Timestamp::now();
     let events = events(now)?;
     // The playbook's part: triage's verdict on Dana's mention, the group, the run.
+    let pb_id: PlaybookId = "pb_01JFW000000000000000REPLY1".parse().map_err(s)?;
     let asking: Vec<Asking> = events
         .iter()
         .filter(|(_, e)| e.id.as_str() == DANA)
@@ -297,11 +299,12 @@ pub(super) async fn drafter(ctx: &Ctx) -> Result<(), String> {
             bridge: b.clone(),
             event: e.clone(),
             verdict: Triaged {
-                kind: Kind::Ask,
+                playbook: Some(pb_id.clone()),
+                playbook_name: Some("Reply drafting".into()),
+                workstream_op: WorkstreamOp::None,
                 needs_you: true,
-                playbook: Some(Playbook::Reply),
                 why: Why::Model {
-                    why_now: "Dana asks before the release.".into(),
+                    why: "Dana asks before the release.".into(),
                     raised: None,
                 },
             },

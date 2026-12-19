@@ -19,25 +19,28 @@ pub use armageddon_agents::governor::{GovernedRuntime, Governor, Limit, Limits, 
 pub use armageddon_agents::host::memory::{FakeLauncher, FakeRequests, FakeTools, MemoryStore};
 pub use armageddon_agents::host::{Backoff, PermissionParts, SettingsSource};
 pub use armageddon_agents::host::{
-    DrafterConfig, EventWorkstream, Host, HostError, HostSessionId, Intake, IntakeParts, Parts,
-    Reasked, RecordedDecision, SessionRecord, StoredEvent, ThreadKey, Turn,
+    BudgetVerdict, DrafterConfig, EventWorkstream, Host, HostError, HostSessionId, Intake,
+    IntakeParts, Parts, Reasked, RecordedDecision, SessionRecord, StoredEvent, ThreadKey, Turn,
 };
 pub use armageddon_agents::mcp::catalogue::ProposeAction;
 pub use armageddon_agents::mcp::{CallKey, DoneWords, Proposes, RunRef, ToolHost};
 pub use armageddon_agents::model::McpTool;
 pub use armageddon_agents::permissions::{PermissionConfig, PreAllowed};
-pub use armageddon_agents::triage::{CollectorTiming, TriageConfig};
+pub use armageddon_agents::triage::{CollectorTiming, OpenWork, OpenWorkstream, TriageConfig};
 pub use armageddon_agents::{AgentEvent, Role, RunResult};
 pub use armageddon_proto::Event;
 pub use armageddon_proto::ids::{BridgeId, Ref};
 pub use armageddon_proto::local_api::agents::SessionState;
-pub use armageddon_proto::local_api::ids::WorkstreamId;
+pub use armageddon_proto::local_api::ids::{ModelName, PlaybookId, WorkstreamId};
+pub use armageddon_proto::local_api::playbooks::{Playbook, PlaybookBudget};
 pub use armageddon_proto::local_api::triage::{TriageOutcome, WorkstreamDecision};
 pub use jiff::tz::TimeZone;
 pub use serde_json::{Value, json};
 
 pub const PAUSED_BOUND: Duration = Duration::from_secs(600);
 pub const WS: &str = "ws_01JFZ0000000000000000000WS";
+pub const PB_REPLY: &str = "pb_01JFQ000000000000000000001";
+pub const PB_TRIAGE_ONLY: &str = "pb_01JFQ000000000000000000002";
 pub const THREAD_A: &str = "slack:thread:C0123:1734259000.000050";
 pub const THREAD_B: &str = "slack:thread:C0123:1734260000.000050";
 
@@ -109,9 +112,48 @@ pub async fn configured_with_timing(
     max_events: usize,
     timing: Option<tokio::sync::watch::Receiver<CollectorTiming>>,
 ) -> World {
+    configured_full(
+        store,
+        scripts,
+        answers,
+        settings,
+        max_events,
+        timing,
+        roomy(),
+    )
+    .await
+}
+
+pub async fn world_with_limits(
+    store: MemoryStore,
+    scripts: Vec<Script>,
+    answers: Vec<Value>,
+    limits: Limits,
+) -> World {
+    configured_full(
+        store,
+        scripts,
+        answers,
+        None,
+        armageddon_agents::triage::MAX_EVENTS,
+        None,
+        limits,
+    )
+    .await
+}
+
+pub async fn configured_full(
+    store: MemoryStore,
+    scripts: Vec<Script>,
+    answers: Vec<Value>,
+    settings: Option<SettingsSource>,
+    max_events: usize,
+    timing: Option<tokio::sync::watch::Receiver<CollectorTiming>>,
+    limits: Limits,
+) -> World {
     let wall = ManualWall::new("2026-12-15T09:30:00Z".parse().unwrap(), TimeZone::UTC);
     let ledger = MemoryLedger::default();
-    let gov = Governor::open(roomy(), Arc::new(ledger.clone()), Arc::new(wall.clone()))
+    let gov = Governor::open(limits, Arc::new(ledger.clone()), Arc::new(wall.clone()))
         .await
         .unwrap();
     let fake = FakeRuntime::new(scripts);
@@ -291,7 +333,48 @@ pub fn stored(event: Event) -> StoredEvent {
         }),
         answered: false,
         history: false,
+        sent_by_armageddon: false,
     }
+}
+
+pub fn reply_playbook() -> Playbook {
+    Playbook {
+        id: PlaybookId::try_from(PB_REPLY).unwrap(),
+        name: "Reply".into(),
+        enabled: true,
+        when: "Someone asks you a question that needs a reply.".into(),
+        do_instructions: "Draft a concise reply and propose it using a write tool.".into(),
+        model: ModelName::try_from("sonnet").unwrap(),
+        budget: PlaybookBudget {
+            per_run_micros: Some(500_000),
+            max_runs_per_hour: 10,
+            max_open_per_subject: 1,
+        },
+        preset: None,
+        created_at: "2026-12-15T00:00:00Z".parse().unwrap(),
+        updated_at: "2026-12-15T00:00:00Z".parse().unwrap(),
+    }
+}
+
+pub fn triage_only_playbook() -> Playbook {
+    Playbook {
+        id: PlaybookId::try_from(PB_TRIAGE_ONLY).unwrap(),
+        name: "Track only".into(),
+        enabled: true,
+        when: "Worth tracking as a workstream without starting an agent run.".into(),
+        do_instructions: String::new(),
+        model: ModelName::try_from("haiku").unwrap(),
+        budget: PlaybookBudget::default(),
+        preset: None,
+        created_at: "2026-12-15T00:00:00Z".parse().unwrap(),
+        updated_at: "2026-12-15T00:00:00Z".parse().unwrap(),
+    }
+}
+
+pub fn store_with_reply_playbook() -> MemoryStore {
+    let store = MemoryStore::default();
+    store.add_playbook(reply_playbook());
+    store
 }
 
 pub fn ask(n: u32, thread: &str) -> StoredEvent {
@@ -303,12 +386,20 @@ pub fn ask(n: u32, thread: &str) -> StoredEvent {
     ))
 }
 
-/// Triage's answer: every ref asks, with the reply playbook.
+/// Triage's answer: every ref selects the Reply playbook (`PB_REPLY`) with `needs_you: true`.
 pub fn asks(refs: usize) -> Value {
     let verdicts: Vec<Value> = (1..=refs)
         .map(|i| {
-            json!({"event": format!("e{i}"), "kind": "ask", "needs_you": true,
-                "playbook": "reply", "why_now": "asked"})
+            json!({
+                "event": format!("e{i}"),
+                "playbook": PB_REPLY,
+                "workstream_action": "none",
+                "workstream_id": null,
+                "workstream_title": null,
+                "workstream_state": null,
+                "needs_you": true,
+                "why": "asked"
+            })
         })
         .collect();
     json!({ "verdicts": verdicts })

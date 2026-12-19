@@ -595,6 +595,7 @@ struct HostState {
     data: Option<Value>,
     answers: std::collections::BTreeMap<u32, String>,
     answered_requests: BTreeSet<u32>,
+    dynamic_tools: Vec<crate::mcp::DynamicToolSpec>,
 }
 
 #[derive(Debug, Clone)]
@@ -648,6 +649,11 @@ impl FakeHost {
         if let Some(r) = &mut self.lock().record {
             r.role = role;
         }
+    }
+
+    /// Dynamic bridge tools served alongside the role's core tools.
+    pub fn set_dynamic_tools(&self, tools: Vec<crate::mcp::DynamicToolSpec>) {
+        self.lock().dynamic_tools = tools;
     }
 
     /// Every call reaches the host this long after it is made.
@@ -891,6 +897,10 @@ impl crate::mcp::ToolHost for FakeHost {
     fn dropped(&self, _run: &crate::mcp::RunRef, tool: McpTool, key: Option<crate::mcp::CallKey>) {
         self.lock().dropped.push((tool, key));
     }
+
+    fn dynamic_tools(&self) -> Vec<crate::mcp::DynamicToolSpec> {
+        self.lock().dynamic_tools.clone()
+    }
 }
 
 /// A wall clock the test sets. Waits wake when it is set or moved past their time.
@@ -1032,6 +1042,8 @@ pub mod injection {
                 workstream: self.workstream.clone(),
                 answered: false,
                 history: false,
+                sent_by_armageddon: false,
+                open_work: crate::triage::OpenWork::default(),
             }
         }
     }

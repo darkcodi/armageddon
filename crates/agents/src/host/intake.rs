@@ -1,4 +1,4 @@
-//! The intake: stored events to triage, then to the playbooks' runs.
+//! The intake: stored events to Stage-1 triage, then to Stage-2 generic playbook runs.
 //!
 //! It reads what the store holds after its cursor, never a queue of its own: the daemon only
 //! says how far the stored events go ([`Intake::stored`]). So a restart triages every event
@@ -7,47 +7,47 @@
 //!
 //! - **Reading.** In batches of at most the collector's room, so a burst fills only at a
 //!   batch's last event. At each record, then, every event in (cursor, through] is in the
-//!   burst or settled by the rules, and none still waits. Nothing more is read while a burst
-//!   is triaged or the collector is full: that is the backpressure.
-//! - **What the rules skip** (history, a tombstone, your own) never waits for a burst. A
-//!   batch they skip whole, with nothing waiting, is recorded at once, so it is never read
-//!   again.
-//! - **A burst**: triaged, its asks given to their thread's drafter, then recorded with the
-//!   cursor moved to the last seq read. Drafters come before the record: a crash between
-//!   the two triages the burst again at the restart, and the drafter it started is found
-//!   ([`HostStore::drafter_of`]) and given nothing it was given ([`SessionRecord::given_through`]).
-//! - **One drafter per thread.** A thread's asks go to its current drafter as a message
-//!   ([`Host::more`]), never to a second session; a second the store refuses
-//!   ([`HostError::DrafterBusy`]) gets them the same way.
-//!
-//! What runs is decided by code ([`reply::starts`]); the model's verdict only labels.
-//!
-//! [`SessionRecord::given_through`]: super::store::SessionRecord::given_through
+//!   burst or settled by the skip rules, and none still waits. Nothing more is read while a
+//!   burst is triaged or the collector is full: that is the backpressure.
+//! - **Mechanical skips** (history, tombstones, and Armageddon-sent echoes) never wait for a
+//!   burst. A batch they skip whole, with nothing waiting, is recorded at once, so it is never
+//!   read again.
+//! - **Stage-1 triage**: triages the burst with enabled plain-English playbooks and per-event
+//!   open-work context, applies each event's cheap workstream operation, and checks per-playbook
+//!   and global daily budgets.
+//! - **Stage-2 playbook runs**: for each selected playbook with non-empty `do_instructions` that
+//!   passes budget checks, starts a generic playbook run via [`Host`] with `Proposes::Any` and
+//!   records its session id on the audit decisions.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use armageddon_proto::ids::{BridgeId, EventId};
-use armageddon_proto::local_api::ids::WorkstreamId;
+use armageddon_proto::local_api::ids::{PlaybookId, WorkstreamId};
+use armageddon_proto::local_api::playbooks::Playbook;
 use armageddon_proto::local_api::triage::{TriageOutcome, WorkstreamDecision};
+use armageddon_proto::time::Timestamp;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::store::{
-    Ends, HostSessionId, HostStore, IntakeStore, RecordedDecision, SessionSetup, StoreError,
-    StoredEvent, ThreadKey, TriageWrite, Turn, TurnKind,
+    BudgetVerdict, HostSessionId, IntakeStore, RecordedDecision, StoreError, StoredEvent,
+    TriageWrite,
 };
 use super::{Host, HostError};
 use crate::governor::Wall;
-use crate::playbook::reply::{self, Asking, ReplyGroup, ReplyRun};
-use crate::prompt::{Nonce, PromptError};
+use crate::mcp::ToolHost;
+use crate::model::Role;
+use crate::playbook::generic::{GenericPlaybookInput, GenericPlaybookRun};
+use crate::prompt::Nonce;
 use crate::runtime::Inference;
 use crate::triage::collector::MAX_EVENTS;
 use crate::triage::{
-    Collector, CollectorTiming, EventKey, Failure, Fallback, Floor, RecordEvent, Rule, Ruled, Skip,
-    TriageConfig, TriageEvent, Triaged, Verdict, Why, rule, triage_with_settings,
+    Collector, CollectorTiming, EventKey, Failure, Fallback, Floor, OpenWork, RecordEvent, Rule,
+    Ruled, Skip, TriageConfig, TriageEvent, TriagePlaybook, Triaged, Verdict, Why, WorkstreamOp,
+    rule, triage_with_playbooks_and_settings,
 };
 
 /// How long the intake waits before reading again after it failed, doubling each time it
@@ -55,10 +55,10 @@ use crate::triage::{
 const RETRY: Duration = Duration::from_secs(5);
 const MAX_RETRY: Duration = Duration::from_secs(300);
 
-/// What a playbook's drafter runs with.
+/// What a playbook's runs default to when the playbook does not override them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DrafterConfig {
-    /// The folder drafters run in, which the daemon made.
+    /// The folder playbook runs execute in, which the daemon made.
     pub cwd: PathBuf,
     pub model: Option<String>,
     /// Each run's most, in US dollars; `None` when the person set no budget.
@@ -137,8 +137,6 @@ enum Stop {
     Ended,
     /// What failed, for the log.
     Failed(String),
-    /// A new drafter was refused: the thread has this one.
-    Busy(HostSessionId),
 }
 
 impl From<StoreError> for Stop {
@@ -151,14 +149,6 @@ impl From<HostError> for Stop {
     fn from(e: HostError) -> Self {
         Stop::Failed(e.to_string())
     }
-}
-
-/// Whether a drafter took the asks.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Given {
-    Given(Option<HostSessionId>),
-    /// It has failed or been stopped.
-    Ended,
 }
 
 fn fresh() -> Result<Nonce, Stop> {
@@ -185,8 +175,15 @@ struct Read {
     stored: HashMap<EventKey, (i64, StoredEvent)>,
     /// Revision and workstream for every event read in the current batch, including skips.
     meta: HashMap<EventKey, (u32, Option<WorkstreamId>)>,
-    /// What the rules skipped, for the record and audit log.
+    /// What the skip rules skipped, for the record and audit log.
     skipped: Vec<SkippedEvent>,
+}
+
+#[derive(Default)]
+struct BurstOutcomes {
+    started_runs: HashMap<EventKey, Vec<HostSessionId>>,
+    workstream_decisions: HashMap<EventKey, WorkstreamDecision>,
+    decision_overrides: HashMap<EventKey, (bool, String)>,
 }
 
 struct Task {
@@ -204,7 +201,6 @@ impl Task {
             let why = match self.read_on().await {
                 Stop::Ended => return,
                 Stop::Failed(why) => why,
-                Stop::Busy(current) => format!("its drafter {current} was busy"),
             };
             // Begin again from the stored cursor, as a restart would, waiting longer each
             // time until a record lands: a store that keeps refusing costs a triage call at
@@ -265,6 +261,8 @@ impl Task {
                         workstream: stored.workstream.as_ref().map(|w| w.title.clone()),
                         answered: stored.answered,
                         history: stored.history,
+                        sent_by_armageddon: stored.sent_by_armageddon,
+                        open_work: OpenWork::default(),
                     };
                     let key = te.key();
                     let revision = stored.revision;
@@ -272,6 +270,17 @@ impl Task {
                     read.meta
                         .insert(key.clone(), (revision, workstream.clone()));
                     if let Ruled::Skip(s) = rule(&te) {
+                        if s == Skip::ArmageddonSent {
+                            // Best-effort: let the daemon update/close its workstream without
+                            // starting a new run.
+                            let _ = store
+                                .on_armageddon_sent(
+                                    stored.bridge.clone(),
+                                    stored.event.id.clone(),
+                                    stored.event.subject.clone(),
+                                )
+                                .await;
+                        }
                         collector.remove(&te);
                         read.stored.remove(&key);
                         read.skipped.push(SkippedEvent {
@@ -297,11 +306,11 @@ impl Task {
                     }
                 }
                 if collector.is_empty() && read.through > cursor {
-                    // The rules settled the whole batch: recorded now, never read again.
+                    // The skip rules settled the whole batch: recorded now, never read again.
                     // Skipped-only drains never set `last_run`.
                     let marks = std::mem::take(&mut read.seqs);
                     cursor = self
-                        .record(marks, &mut read, cursor, None, HashMap::new())
+                        .record(marks, &mut read, cursor, None, BurstOutcomes::default())
                         .await?;
                 }
             }
@@ -349,15 +358,15 @@ impl Task {
         }
     }
 
-    /// Triages `burst`, gives its asks to their drafters, then records it: the cursor moves
-    /// to the last seq read. Returns `(cursor, ran_model)`.
+    /// Stage-1 triages `burst`, applies workstream ops, starts Stage-2 playbook runs where
+    /// enabled and within budget, then records the burst. Returns `(cursor, ran_model)`.
     async fn burst(
         &mut self,
         mut burst: Vec<TriageEvent>,
         read: &mut Read,
         cursor: i64,
     ) -> Result<(i64, bool), Stop> {
-        let at = self.parts.wall.now().into();
+        let at: Timestamp = self.parts.wall.now().into();
         let revisions = read.stored.values().map(|(seq, _)| *seq).collect();
         let current = self.parts.store.current(revisions).await?;
         burst.retain_mut(|event| {
@@ -368,6 +377,7 @@ impl Task {
             if let Some(facts) = current.iter().find(|f| f.seq == *seq) {
                 event.answered = facts.answered;
                 event.history = facts.history;
+                event.sent_by_armageddon = facts.sent_by_armageddon;
                 true
             } else {
                 let (revision, workstream) = read
@@ -387,74 +397,325 @@ impl Task {
                 false
             }
         });
-        let triaged = triage_with_settings(
+
+        let playbooks = self.parts.store.enabled_playbooks().await?;
+        let triage_playbooks: Vec<TriagePlaybook> = playbooks
+            .iter()
+            .map(|p| TriagePlaybook {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                when: p.when.clone(),
+            })
+            .collect();
+
+        // Populate per-event open-work context (§6) before Stage-1 triage.
+        let mut open_work_by_key: HashMap<EventKey, OpenWork> = HashMap::new();
+        for ev in &mut burst {
+            if let Some(bridge) = &ev.bridge {
+                let ow = self
+                    .parts
+                    .store
+                    .open_work(
+                        bridge.clone(),
+                        ev.event.subject.clone(),
+                        ev.event.refs.to_vec(),
+                    )
+                    .await?;
+                open_work_by_key.insert(ev.key(), ow.clone());
+                ev.open_work = ow;
+            }
+        }
+
+        let triaged = triage_with_playbooks_and_settings(
             self.parts.inference.as_ref(),
             &self.parts.triage,
             burst,
+            &triage_playbooks,
             at,
-            || self.host.0.snapshot(crate::model::Role::Triage),
+            || self.host.0.snapshot(Role::Triage),
         )
         .await;
         let ran_model = !triaged.record.calls.is_empty();
-        let asking: Vec<Asking> = triaged
-            .verdicts
-            .iter()
-            .filter_map(|(id, verdict)| {
-                let (_, s) = read.stored.get(id)?;
-                Some(Asking {
-                    bridge: s.bridge.clone(),
-                    event: s.event.clone(),
-                    verdict: verdict.clone(),
-                })
-            })
-            .collect();
-        let mut started_runs: HashMap<EventKey, Vec<HostSessionId>> = HashMap::new();
-        for mut group in reply::group(asking) {
-            // A long model call may span another push. A later revision
-            // gets its own turn at its new seq, never the obsolete turn.
-            let seq_of = |e: &armageddon_proto::Event| {
-                read.stored
-                    .get(&EventKey::Stored {
-                        bridge: group.bridge.clone(),
-                        id: e.id.clone(),
-                    })
-                    .map(|(s, _)| *s)
-            };
-            let seqs = group.asking.iter().filter_map(seq_of).collect();
-            let current = self.parts.store.current(seqs).await?;
-            group.asking.retain(|e| {
-                seq_of(e).is_some_and(|n| {
-                    current
-                        .iter()
-                        .any(|f| f.seq == n && !f.answered && !f.history)
-                })
-            });
-            let Some(answer) = group.asking.last().cloned() else {
-                continue;
-            };
-            let keys: Vec<EventKey> = group
-                .asking
-                .iter()
-                .map(|e| EventKey::Stored {
-                    bridge: group.bridge.clone(),
-                    id: e.id.clone(),
-                })
-                .collect();
-            group.answer = answer;
-            if let Some(session) = self.draft(group, read).await? {
-                for key in keys {
-                    let runs = started_runs.entry(key).or_default();
-                    if !runs.contains(&session) {
-                        runs.push(session.clone());
-                    }
-                }
+
+        // Handle any ArmageddonSent skips discovered during the pre-triage `current()` recheck.
+        for (key, skip) in &triaged.skipped {
+            if *skip == Skip::ArmageddonSent
+                && let Some((_, stored)) = read.stored.get(key)
+            {
+                let _ = self
+                    .parts
+                    .store
+                    .on_armageddon_sent(
+                        stored.bridge.clone(),
+                        stored.event.id.clone(),
+                        stored.event.subject.clone(),
+                    )
+                    .await;
             }
         }
+
+        let mut outcomes = BurstOutcomes::default();
+        // Stage-2 groups keyed by `(playbook_id, subject_key)` so multiple events in one burst
+        // matching the same playbook & subject launch one consolidated run.
+        struct PendingPlaybookGroup {
+            playbook_id: PlaybookId,
+            subject_key: String,
+            bridge: BridgeId,
+            subject: armageddon_proto::ids::Ref,
+            workstream_id: Option<WorkstreamId>,
+            workstream_title: Option<String>,
+            events: Vec<(EventKey, i64, armageddon_proto::Event)>,
+            open_work: OpenWork,
+        }
+        let mut groups: BTreeMap<(String, String), PendingPlaybookGroup> = BTreeMap::new();
+
+        for (key, verdict) in &triaged.verdicts {
+            let Some((seq, stored)) = read.stored.get(key) else {
+                continue;
+            };
+
+            // 1. Apply Stage-1 cheap workstream op and capture the resulting WorkstreamDecision.
+            let ws_decision = if verdict.workstream_op == WorkstreamOp::None {
+                workstream_decision(stored.workstream.as_ref().map(|w| w.id.clone()))
+            } else {
+                self.parts
+                    .store
+                    .apply_workstream_op(
+                        stored.bridge.clone(),
+                        stored.event.id.clone(),
+                        stored.event.subject.clone(),
+                        stored.event.refs.to_vec(),
+                        verdict.workstream_op.clone(),
+                    )
+                    .await?
+            };
+            outcomes
+                .workstream_decisions
+                .insert(key.clone(), ws_decision.clone());
+
+            // 2. If triage selected an enabled playbook with non-empty `do_instructions`,
+            //    queue it for Stage-2 execution. Triage-only playbooks (`do_instructions` empty)
+            //    and `None` stop here with Stage-1's workstream decision and `needs_you`.
+            let Some(playbook_id) = &verdict.playbook else {
+                continue;
+            };
+            let Some(playbook) = playbooks.iter().find(|p| &p.id == playbook_id) else {
+                continue;
+            };
+            if playbook.do_instructions.trim().is_empty() {
+                continue;
+            }
+
+            let effective_ws = match &ws_decision {
+                WorkstreamDecision::Linked { workstream }
+                | WorkstreamDecision::Created { workstream } => Some(workstream.clone()),
+                WorkstreamDecision::None => stored.workstream.as_ref().map(|w| w.id.clone()),
+            };
+            let ws_title = match (&verdict.workstream_op, &stored.workstream) {
+                (WorkstreamOp::Create { title, .. }, _) => Some(title.clone()),
+                (_, Some(w)) => Some(w.title.clone()),
+                _ => None,
+            };
+            let subject_key = match &effective_ws {
+                Some(ws) => ws.as_str().to_owned(),
+                None => format!("{}:{}", stored.bridge, stored.event.subject),
+            };
+            let group_key = (playbook.id.as_str().to_owned(), subject_key.clone());
+            let entry = groups
+                .entry(group_key)
+                .or_insert_with(|| PendingPlaybookGroup {
+                    playbook_id: playbook.id.clone(),
+                    subject_key,
+                    bridge: stored.bridge.clone(),
+                    subject: stored.event.subject.clone(),
+                    workstream_id: effective_ws.clone(),
+                    workstream_title: ws_title,
+                    events: Vec::new(),
+                    open_work: open_work_by_key.get(key).cloned().unwrap_or_default(),
+                });
+            entry.events.push((key.clone(), *seq, stored.event.clone()));
+        }
+
+        // Launch Stage-2 generic playbook runs for each queued group.
+        for (_, mut group) in groups {
+            let Some(playbook) = playbooks.iter().find(|p| p.id == group.playbook_id) else {
+                continue;
+            };
+            // Recheck `current()` after Stage-1 inference so superseded/history/echoed revisions
+            // never launch a stale run.
+            let seqs: Vec<i64> = group.events.iter().map(|(_, s, _)| *s).collect();
+            let current = self.parts.store.current(seqs).await?;
+            group.events.retain(|(_, s, _)| {
+                current
+                    .iter()
+                    .any(|f| f.seq == *s && !f.history && !f.sent_by_armageddon)
+            });
+            if group.events.is_empty() {
+                continue;
+            }
+            let keys: Vec<EventKey> = group.events.iter().map(|(k, _, _)| k.clone()).collect();
+            let through = group
+                .events
+                .iter()
+                .map(|(_, s, _)| *s)
+                .max()
+                .unwrap_or(cursor);
+            let triggers: Vec<armageddon_proto::Event> =
+                group.events.into_iter().map(|(_, _, e)| e).collect();
+            let now_ts: Timestamp = self.parts.wall.now().into();
+
+            // Check per-playbook budget before starting a Stage-2 run.
+            match self
+                .parts
+                .store
+                .check_playbook_budget(playbook.id.clone(), group.subject_key.clone(), now_ts)
+                .await?
+            {
+                BudgetVerdict::Blocked { reason } => {
+                    for key in keys {
+                        outcomes
+                            .decision_overrides
+                            .insert(key, (true, reason.clone()));
+                    }
+                    continue;
+                }
+                BudgetVerdict::Allowed => {}
+            }
+
+            // Check global daily budget / role limits before starting a Stage-2 run.
+            if let Some(reason) = self
+                .host
+                .0
+                .parts
+                .runtime
+                .budget_block(Role::Assistant, playbook.budget.per_run_micros)
+            {
+                for key in keys {
+                    outcomes
+                        .decision_overrides
+                        .insert(key, (true, reason.clone()));
+                }
+                continue;
+            }
+
+            match self
+                .start_playbook(
+                    playbook,
+                    &group.bridge,
+                    &group.subject,
+                    &triggers,
+                    group.workstream_id,
+                    group.workstream_title.as_deref(),
+                    &group.open_work,
+                    through,
+                    now_ts,
+                )
+                .await
+            {
+                Ok(Some(session_id)) => {
+                    self.parts
+                        .store
+                        .record_playbook_run(
+                            session_id.clone(),
+                            playbook.id.clone(),
+                            group.subject_key,
+                            now_ts,
+                        )
+                        .await?;
+                    for key in keys {
+                        let runs = outcomes.started_runs.entry(key).or_default();
+                        if !runs.contains(&session_id) {
+                            runs.push(session_id.clone());
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(StartPlaybookError::Refused(reason)) => {
+                    for key in keys {
+                        outcomes
+                            .decision_overrides
+                            .insert(key, (true, reason.clone()));
+                    }
+                }
+                Err(StartPlaybookError::Stop(stop)) => return Err(stop),
+            }
+        }
+
         let seqs = std::mem::take(&mut read.seqs);
         let next_cursor = self
-            .record(seqs, read, cursor, Some(triaged), started_runs)
+            .record(seqs, read, cursor, Some(triaged), outcomes)
             .await?;
         Ok((next_cursor, ran_model))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_playbook(
+        &mut self,
+        playbook: &Playbook,
+        bridge: &BridgeId,
+        subject: &armageddon_proto::ids::Ref,
+        triggers: &[armageddon_proto::Event],
+        workstream_id: Option<WorkstreamId>,
+        workstream_title: Option<&str>,
+        open_work: &OpenWork,
+        through: i64,
+        now_ts: Timestamp,
+    ) -> Result<Option<HostSessionId>, StartPlaybookError> {
+        let thread = self
+            .parts
+            .store
+            .thread(bridge.clone(), subject.clone())
+            .await
+            .map_err(Stop::from)?;
+        let me = self.parts.store.me().await.map_err(Stop::from)?;
+        let drafter_guidance = self
+            .parts
+            .store
+            .drafter_guidance(bridge.clone())
+            .await
+            .map_err(Stop::from)?;
+        let bridge_tools = self.host.0.tools.dynamic_tools();
+        let nonce = fresh()?;
+        let Ok(run) = GenericPlaybookRun::new(
+            &GenericPlaybookInput {
+                playbook,
+                bridge,
+                triggers,
+                thread: &thread,
+                me: &me,
+                workstream_id: workstream_id.as_ref(),
+                workstream_title,
+                open_work,
+                guidance: &drafter_guidance.guidance,
+                bridge_tools: &bridge_tools,
+                now: now_ts,
+            },
+            nonce,
+        ) else {
+            // No prompt could be framed safely: leave the decision in Inbox, triaged.
+            return Ok(None);
+        };
+        let budget_usd = playbook
+            .budget
+            .per_run_micros
+            .map(crate::governor::day::usd)
+            .or(self.parts.drafter.budget_usd);
+        let setup = run.into_setup(
+            self.parts.drafter.cwd.clone(),
+            Some(playbook.model.as_str().to_owned()),
+            budget_usd,
+            workstream_id,
+            nonce,
+        );
+        match self
+            .host
+            .start_given_with_guides(setup, Some(through), drafter_guidance.guide_ids)
+            .await
+        {
+            Ok(id) => Ok(Some(id)),
+            Err(HostError::Refused(reason)) => Err(StartPlaybookError::Refused(reason)),
+            Err(e) => Err(StartPlaybookError::Stop(e.into())),
+        }
     }
 
     async fn record(
@@ -463,7 +724,7 @@ impl Task {
         read: &mut Read,
         cursor: i64,
         triaged: Option<Triaged>,
-        mut started_runs: HashMap<EventKey, Vec<HostSessionId>>,
+        mut outcomes: BurstOutcomes,
     ) -> Result<i64, Stop> {
         if read.through <= cursor {
             return Ok(cursor);
@@ -500,7 +761,10 @@ impl Task {
                         .map(|(_, s)| (s.revision, s.workstream.as_ref().map(|w| w.id.clone())))
                         .or_else(|| read.meta.get(&ev.id).cloned())
                         .unwrap_or((1, None));
-                    let workstream = workstream_decision(ws);
+                    let workstream = outcomes
+                        .workstream_decisions
+                        .remove(&ev.id)
+                        .unwrap_or_else(|| workstream_decision(ws));
                     match &ev.ruled {
                         Ruled::Skip(skip) => {
                             decisions.push(skipped_decision(
@@ -513,15 +777,22 @@ impl Task {
                         }
                         Ruled::Decided(_) | Ruled::Ask(_) => {
                             if let Some(verdict) = verdicts.remove(&ev.id) {
-                                let runs = started_runs.remove(&ev.id).unwrap_or_default();
-                                decisions.push(verdict_decision(
+                                let runs = outcomes.started_runs.remove(&ev.id).unwrap_or_default();
+                                let mut decision = verdict_decision(
                                     bridge.clone(),
                                     id.clone(),
                                     revision,
                                     workstream,
                                     verdict,
                                     runs,
-                                ));
+                                );
+                                if let Some((needs_you, reason)) =
+                                    outcomes.decision_overrides.remove(&ev.id)
+                                {
+                                    decision.needs_you = needs_you;
+                                    decision.reason = reason;
+                                }
+                                decisions.push(decision);
                             }
                         }
                     }
@@ -557,204 +828,16 @@ impl Task {
         read.meta.clear();
         Ok(read.through)
     }
+}
 
-    /// A thread's asks: to its drafter, or to a new one. Returns the drafter session id when
-    /// one was started or updated for the reply group.
-    async fn draft(
-        &mut self,
-        group: ReplyGroup,
-        read: &Read,
-    ) -> Result<Option<HostSessionId>, Stop> {
-        let seq_of = |e: &armageddon_proto::Event| {
-            read.stored
-                .get(&EventKey::Stored {
-                    bridge: group.bridge.clone(),
-                    id: e.id.clone(),
-                })
-                .map(|(s, _)| *s)
-        };
-        let Some(through) = group.asking.iter().filter_map(seq_of).max() else {
-            return Ok(None);
-        };
-        let thread = ThreadKey {
-            bridge: group.bridge.clone(),
-            subject: group.subject.clone(),
-        };
-        if let Some(current) = self.host_store().drafter_of(thread.clone()).await? {
-            match self.try_more(current, group.clone(), read, through).await? {
-                Given::Given(session) => return Ok(session),
-                // Stopped or failed since the store answered: the asks are for a new one.
-                Given::Ended => {}
-            }
-        }
-        match self.start(group.clone(), thread, read, through).await {
-            Ok(session) => Ok(session),
-            // A drafter became current meanwhile (a person's Retry): the asks go to it. One
-            // that ends meanwhile too leaves them in the Inbox, triaged.
-            Err(Stop::Busy(current)) => self.more(current, group, read, through).await,
-            Err(e) => Err(e),
-        }
-    }
+enum StartPlaybookError {
+    Refused(String),
+    Stop(Stop),
+}
 
-    /// A new drafter for the thread's asks.
-    async fn start(
-        &mut self,
-        group: ReplyGroup,
-        thread: ThreadKey,
-        read: &Read,
-        through: i64,
-    ) -> Result<Option<HostSessionId>, Stop> {
-        let workstream = read
-            .stored
-            .get(&EventKey::Stored {
-                bridge: group.bridge.clone(),
-                id: group.answer.id.clone(),
-            })
-            .and_then(|(_, s)| s.workstream.clone());
-        let events = self
-            .parts
-            .store
-            .thread(group.bridge.clone(), group.subject.clone())
-            .await?;
-        let me = self.parts.store.me().await?;
-        let drafter_guidance = self
-            .parts
-            .store
-            .drafter_guidance(group.bridge.clone())
-            .await?;
-        let nonce = fresh()?;
-        let now = self.parts.wall.now().into();
-        let title = workstream.as_ref().map(|w| w.title.as_str());
-        let Ok(run) = ReplyRun::new_with_guidance(
-            &group,
-            &events,
-            &me,
-            title,
-            &drafter_guidance.guidance,
-            now,
-            nonce,
-        ) else {
-            // No prompt could be made of it: the ask stays in the Inbox, triaged.
-            return Ok(None);
-        };
-        let d = &self.parts.drafter;
-        let setup = SessionSetup {
-            role: run.role,
-            cwd: d.cwd.clone(),
-            model: d.model.clone(),
-            prompt: Some(run.system.clone()),
-            budget_usd: d.budget_usd,
-            workstream: workstream.map(|w| w.id),
-            first: Turn {
-                text: run.message.clone(),
-                kind: TurnKind::First,
-            },
-            ends: Ends::Done,
-            proposes: run.proposes.clone(),
-            thread: Some(thread),
-            nonce: Some(nonce),
-        };
-        match self
-            .host
-            .start_given_with_guides(setup, Some(through), drafter_guidance.guide_ids)
-            .await
-        {
-            Ok(id) => Ok(Some(id)),
-            Err(HostError::DrafterBusy { current }) => Err(Stop::Busy(current)),
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    /// Sends the thread's new asks to its drafter `current`, returning `Some(current)` if
-    /// updated or already given.
-    async fn more(
-        &mut self,
-        current: HostSessionId,
-        group: ReplyGroup,
-        read: &Read,
-        through: i64,
-    ) -> Result<Option<HostSessionId>, Stop> {
-        match self.try_more(current, group, read, through).await? {
-            Given::Given(session) => Ok(session),
-            Given::Ended => Ok(None),
-        }
-    }
-
-    /// The thread's new asks for its drafter `current`: only what it wasn't given.
-    async fn try_more(
-        &mut self,
-        current: HostSessionId,
-        mut group: ReplyGroup,
-        read: &Read,
-        through: i64,
-    ) -> Result<Given, Stop> {
-        let Some(rec) = self.host_store().session(current.clone()).await? else {
-            return Err(Stop::Failed(format!("its drafter {current} isn't stored")));
-        };
-        let given = rec.given_through.unwrap_or(i64::MIN);
-        group.asking.retain(|e| {
-            read.stored
-                .get(&EventKey::Stored {
-                    bridge: group.bridge.clone(),
-                    id: e.id.clone(),
-                })
-                .is_some_and(|(s, _)| *s > given)
-        });
-        let Some(answer) = group.asking.last().cloned() else {
-            // Given already: a re-triage after a restart gives nothing again.
-            return Ok(Given::Given(Some(current)));
-        };
-        group.answer = answer;
-        let events = self
-            .parts
-            .store
-            .thread(group.bridge.clone(), group.subject.clone())
-            .await?;
-        let me = self.parts.store.me().await?;
-        let nonce = match rec.setup.nonce {
-            Some(n) => n,
-            None => fresh()?,
-        };
-        let title = read
-            .stored
-            .get(&EventKey::Stored {
-                bridge: group.bridge.clone(),
-                id: group.answer.id.clone(),
-            })
-            .and_then(|(_, s)| s.workstream.as_ref().map(|w| w.title.clone()));
-        let now = self.parts.wall.now().into();
-        let text = match ReplyRun::more(&group, &events, &me, title.as_deref(), now, nonce) {
-            Ok(text) => text,
-            Err(PromptError::NonceInData) => {
-                let Ok(text) = ReplyRun::more_with_fresh_nonce(
-                    &group,
-                    &events,
-                    &me,
-                    title.as_deref(),
-                    now,
-                    fresh()?,
-                ) else {
-                    return Ok(Given::Given(None));
-                };
-                text
-            }
-            Err(_) => return Ok(Given::Given(None)),
-        };
-        match self.host.more(&current, Turn::more(text), through).await {
-            Ok(()) => Ok(Given::Given(Some(current))),
-            Err(HostError::Ended) => Ok(Given::Ended),
-            // It waits for your answer and holds all it can: not taken, its `given_through`
-            // unmoved, so the thread's next events bring these again.
-            Err(HostError::Full) => {
-                tracing::warn!(session = %current, "a drafter waiting for you holds all it can: new events wait for the thread's next");
-                Ok(Given::Given(None))
-            }
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    fn host_store(&self) -> Arc<dyn HostStore> {
-        Arc::clone(&self.host.0.parts.store)
+impl From<Stop> for StartPlaybookError {
+    fn from(s: Stop) -> Self {
+        Self::Stop(s)
     }
 }
 
@@ -782,6 +865,10 @@ fn skipped_decision(
             "Skipped: event was deleted at the source.",
         ),
         Skip::Mine => ("own message", "Skipped: your own message or action."),
+        Skip::ArmageddonSent => (
+            "sent by Armageddon",
+            "Skipped: echo of an action sent by Armageddon.",
+        ),
         Skip::Superseded => (
             "superseded by newer revision",
             "Skipped: superseded by a newer revision.",
@@ -810,11 +897,11 @@ fn verdict_decision(
     verdict: Verdict,
     runs: Vec<HostSessionId>,
 ) -> RecordedDecision {
-    let playbook = verdict.playbook.map(|p| p.as_str().to_owned());
+    let playbook = verdict.playbook.as_ref().map(|p| p.as_str().to_owned());
     let (outcome, reason) = match verdict.why {
         Why::Rule { rule } => (TriageOutcome::Decided, rule_reason(rule).to_owned()),
-        Why::Model { why_now, raised } => {
-            let trimmed = why_now.trim();
+        Why::Model { why, raised } => {
+            let trimmed = why.trim();
             let reason = if !trimmed.is_empty() {
                 trimmed.to_owned()
             } else {

@@ -10,9 +10,10 @@ use armageddon_agents::playbook::reply::{
     Asking, REPLY_KINDS, ReplyGroup, ReplyRun, TEXT_KEPT, THREAD_KEPT, group, starts,
 };
 use armageddon_agents::prompt::Nonce;
-use armageddon_agents::triage::{Kind, Playbook, Verdict, Why};
+use armageddon_agents::triage::{Verdict, Why, WorkstreamOp};
 use armageddon_proto::hello::Account;
 use armageddon_proto::ids::BridgeId;
+use armageddon_proto::local_api::ids::PlaybookId;
 use armageddon_proto::{Event, Timestamp};
 use serde_json::{Value, json};
 
@@ -57,23 +58,28 @@ fn dana() -> Event {
     }))
 }
 
-fn verdict(kind: Kind, playbook: Option<Playbook>) -> Verdict {
+fn verdict(playbook: Option<PlaybookId>) -> Verdict {
     Verdict {
-        kind,
-        needs_you: true,
         playbook,
+        playbook_name: Some("Reply".into()),
+        workstream_op: WorkstreamOp::None,
+        needs_you: true,
         why: Why::Model {
-            why_now: "Dana asks before the release.".into(),
+            why: "Dana asks before the release.".into(),
             raised: None,
         },
     }
+}
+
+fn reply_pb() -> PlaybookId {
+    PlaybookId::try_from("pb_01JFQ000000000000000000001").unwrap()
 }
 
 fn ask(e: Event) -> Asking {
     Asking {
         bridge: slack(),
         event: e,
-        verdict: verdict(Kind::Ask, Some(Playbook::Reply)),
+        verdict: verdict(Some(reply_pb())),
     }
 }
 
@@ -112,28 +118,20 @@ fn data(run: &ReplyRun) -> Value {
 // ---- what starts ----
 
 #[test]
-fn an_ask_with_the_reply_playbook_on_a_message_starts_and_nothing_else_does() {
+fn an_ask_with_a_playbook_on_a_message_starts_and_nothing_else_does() {
     for kind in REPLY_KINDS {
         let mut e = dana();
         e.kind = kind.try_into().unwrap();
         assert!(starts(&ask(e)), "{kind}");
     }
-    let with = |kind: Kind, playbook: Option<Playbook>| Asking {
-        verdict: verdict(kind, playbook),
+    let no_playbook = Asking {
+        verdict: verdict(None),
         ..ask(dana())
     };
-    for (kind, playbook) in [
-        (Kind::Noise, None),
-        (Kind::Update, None),
-        (Kind::Review, None),
-        (Kind::Review, Some(Playbook::Review)),
-        (Kind::Ask, None),
-        (Kind::Ask, Some(Playbook::Investigate)),
-        (Kind::Incident, Some(Playbook::Reply)),
-        (Kind::Unclassified, Some(Playbook::Reply)),
-    ] {
-        assert!(!starts(&with(kind, playbook)), "{kind:?} {playbook:?}");
-    }
+    assert!(!starts(&no_playbook));
+    let mut hidden = ask(dana());
+    hidden.verdict.workstream_op = WorkstreamOp::Hide;
+    assert!(!starts(&hidden));
     // Not a message SPEC lists: a ticket, or a kind the bridge made up.
     for kind in [
         "ticket.commented",
@@ -190,7 +188,7 @@ fn one_message_through_two_scopes_is_one_ask() {
 #[test]
 fn what_doesnt_start_isnt_grouped() {
     let noise = Asking {
-        verdict: verdict(Kind::Noise, None),
+        verdict: verdict(None),
         ..ask(dana())
     };
     assert!(group(vec![noise]).is_empty());

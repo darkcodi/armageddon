@@ -23,8 +23,8 @@ use crate::model::Role;
 use crate::prompt::{
     Built, Guidance, Nonce, Param, PromptBuilder, PromptError, mask_fields, mask_tokens,
 };
+use crate::triage::Verdict;
 use crate::triage::view::ItemContext;
-use crate::triage::{Kind, Playbook, Verdict};
 
 /// The message kinds a reply answers (SPEC §11). A kind a bridge makes up isn't one.
 pub const REPLY_KINDS: [&str; 4] = [
@@ -52,10 +52,11 @@ pub struct Asking {
     pub verdict: Verdict,
 }
 
-/// Whether the reply playbook runs for it: an ask, with the reply playbook, of a message.
+/// Whether the reply playbook runs for it: a message with a selected playbook that needs you.
 pub fn starts(a: &Asking) -> bool {
-    a.verdict.kind == Kind::Ask
-        && a.verdict.playbook == Some(Playbook::Reply)
+    a.verdict.playbook.is_some()
+        && a.verdict.needs_you
+        && a.verdict.workstream_op != crate::triage::WorkstreamOp::Hide
         && REPLY_KINDS.contains(&a.event.kind.as_str())
         && !a.event.deleted
 }

@@ -26,50 +26,65 @@
           "description": "The event's ref: e1, e2…",
           "pattern": "^e[0-9]{1,3}$"
         },
-        "kind": {
-          "$ref": "#/$defs/ModelKind"
+        "playbook": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Exact `id` of one enabled playbook from the `playbooks` list, or `null` if none applies."
+        },
+        "workstream_action": {
+          "$ref": "#/$defs/ModelWorkstreamAction",
+          "description": "Whether to link to an existing workstream, create one, hide the event as noise, or do\nnothing."
+        },
+        "workstream_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Existing workstream id when `workstream_action` is `\"link\"`."
+        },
+        "workstream_title": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Short title when `workstream_action` is `\"create\"`."
+        },
+        "workstream_state": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Initial state (`\"todo\"` or `\"doing\"`) when `workstream_action` is `\"create\"`."
         },
         "needs_you": {
           "type": "boolean",
-          "description": "The person must act or answer."
+          "description": "True only when the person must act or answer."
         },
-        "playbook": {
-          "$ref": "#/$defs/ModelPlaybook"
-        },
-        "why_now": {
+        "why": {
           "type": "string",
-          "description": "One short sentence: why it matters now.",
+          "description": "One short sentence in plain words explaining this triage decision.",
           "maxLength": 200
         }
       },
       "required": [
         "event",
-        "kind",
+        "workstream_action",
         "needs_you",
-        "playbook",
-        "why_now"
+        "why"
       ],
       "description": "The model's verdict on one event."
     },
-    "ModelKind": {
-      "type": "string",
-      "enum": [
-        "ask",
-        "review",
-        "incident",
-        "update",
-        "noise"
-      ]
-    },
-    "ModelPlaybook": {
+    "ModelWorkstreamAction": {
       "type": "string",
       "enum": [
         "none",
-        "reply",
-        "review",
-        "investigate",
-        "fix"
-      ]
+        "link",
+        "create",
+        "hide"
+      ],
+      "description": "The cheap Stage-1 workstream operation to apply for an event."
     }
   }
 }

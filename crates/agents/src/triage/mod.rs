@@ -1,16 +1,14 @@
-//! Triage (plan §3.4): rules first, then one batched call per burst of events.
+//! Stage-1 triage (Proposal §2, §3, §5, §6): three mechanical skip rules first, then one
+//! batched model call per burst with enabled plain-English playbooks and open-work context.
 //!
-//! [`triage`] takes a burst (the daemon forms it; [`collector`] is how), settles what the
-//! rules can, and asks the model about the rest in calls of at most `max_events` events and
-//! `max_bytes` of data each, one after another. Every event comes back with a verdict or a
-//! reason to skip it: a call that fails, or leaves an event out, gives that event
-//! [`Kind::Unclassified`], which is shown as needing you.
-//!
-//! What the model says can only sort and label. On its word alone a hidden event starts
-//! nothing: a noise verdict loses its playbook before any floor raises the event.
+//! [`triage_with_playbooks`] takes a burst (the daemon forms it; [`collector`] is how), skips
+//! only `History`, `Tombstone`, and `ArmageddonSent`, and asks the model about the rest in calls
+//! of at most `max_events` events and `max_bytes` of data each, one after another. Every event
+//! comes back with a verdict or a reason to skip it: a call that fails, or leaves an event out,
+//! gives that event a fallback verdict with `needs_you: true`.
 //!
 //! The [`TriageRecord`] keeps what each call was sent and what came back, as it came, so a
-//! call can be replayed ([`replay`]) against another model or version.
+//! call can be replayed ([`replay`]) or re-evaluated from stored events ([`replay_events`]).
 
 pub mod collector;
 pub mod prompt;
@@ -22,10 +20,13 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use armageddon_proto::local_api::bounds::MAX_LABEL_CHARS;
+use armageddon_proto::local_api::ids::{PlaybookId, WorkstreamId};
 use armageddon_proto::{BridgeId, Event, EventId, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::governor::day::micros;
 use crate::model::Role;
 use crate::prompt::{Nonce, data_json, mask_tokens, without_escaped};
 use crate::runtime::{Inference, InferenceError, schema_for};
@@ -33,8 +34,9 @@ use crate::spec::{Budget, InferenceRequest};
 
 pub use collector::{Collector, CollectorTiming};
 pub use rules::{Ruled, rule};
-use schema::{ModelKind, TriageAnswer, WHY_NOW_MAX};
-use view::{TriageData, view};
+use schema::{ModelWorkstreamAction, TriageAnswer, WHY_MAX};
+pub use view::{OpenProposal, OpenRun, OpenWork, OpenWorkstream, TriagePlaybook};
+use view::{TriageData, mask_playbook, view};
 
 /// SPEC §6: an event id is unique within one bridge. Standalone
 /// triage fixtures and earlier replay records have no bridge.
@@ -63,8 +65,12 @@ pub struct TriageEvent {
     /// You replied in its subject after it (SPEC §10.1).
     pub answered: bool,
     /// It occurred before its scope was first declared, or, with no scope, before its
-    /// bridge was added: history, never triaged ([`rules`], rule 0).
+    /// bridge was added: history, never triaged ([`rules`]).
     pub history: bool,
+    /// Echo of an action Armageddon itself sent: skipped to prevent feedback loops.
+    pub sent_by_armageddon: bool,
+    /// Related open workstreams, in-flight runs, and pending proposals (§6).
+    pub open_work: OpenWork,
 }
 
 impl TriageEvent {
@@ -86,60 +92,64 @@ impl TriageEvent {
             workstream: None,
             answered: false,
             history: false,
+            sent_by_armageddon: false,
+            open_work: OpenWork::default(),
         }
     }
 }
 
-/// What an event is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Kind {
-    Ask,
-    Review,
-    Incident,
-    Update,
-    /// Hidden.
-    Noise,
-    /// Triage couldn't say; shown as needing you.
-    Unclassified,
+/// Cheap Stage-1 workstream operation selected by triage.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum WorkstreamOp {
+    #[default]
+    None,
+    Link {
+        workstream: WorkstreamId,
+    },
+    Create {
+        title: String,
+        #[serde(default)]
+        doing: bool,
+    },
+    Hide,
 }
 
-/// What may run for it, once the person allows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Playbook {
-    Reply,
-    Review,
-    Investigate,
-    Fix,
-}
-
-impl Playbook {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Reply => "reply",
-            Self::Review => "review",
-            Self::Investigate => "investigate",
-            Self::Fix => "fix",
-        }
-    }
+fn de_opt_playbook_id<'de, D>(deserializer: D) -> Result<Option<PlaybookId>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<String> = Option::deserialize(deserializer)?;
+    Ok(raw.and_then(|s| PlaybookId::try_from(s).ok()))
 }
 
 /// What triage made of an event.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Verdict {
-    pub kind: Kind,
+    /// Selected enabled playbook id, validated against the enabled playbooks list.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_playbook_id"
+    )]
+    pub playbook: Option<PlaybookId>,
+    /// Resolved human-readable name of `playbook`, when selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playbook_name: Option<String>,
+    /// Stage-1 workstream action (none, link, create, or hide).
+    #[serde(default)]
+    pub workstream_op: WorkstreamOp,
     pub needs_you: bool,
-    pub playbook: Option<Playbook>,
     pub why: Why,
 }
 
 impl Verdict {
     fn fallback(fallback: Fallback) -> Self {
         Self {
-            kind: Kind::Unclassified,
-            needs_you: true,
             playbook: None,
+            playbook_name: None,
+            workstream_op: WorkstreamOp::None,
+            needs_you: true,
             why: Why::Fallback { fallback },
         }
     }
@@ -147,9 +157,9 @@ impl Verdict {
     /// The part a replay compares.
     pub fn settled(&self) -> Settled {
         Settled {
-            kind: self.kind,
+            playbook: self.playbook.clone(),
+            workstream_op: self.workstream_op.clone(),
             needs_you: self.needs_you,
-            playbook: self.playbook,
         }
     }
 }
@@ -158,13 +168,13 @@ impl Verdict {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "by", rename_all = "snake_case")]
 pub enum Why {
-    Rule {
-        rule: Rule,
-    },
+    /// Legacy: kept for deserializing older 30-day `triage_records`.
+    Rule { rule: Rule },
     Model {
-        /// Cleaned: nothing invisible or reordering, at most [`WHY_NOW_MAX`] characters.
-        why_now: String,
-        /// The floor that kept a noise verdict visible.
+        /// Cleaned: nothing invisible or reordering, at most [`WHY_MAX`] characters.
+        #[serde(alias = "why_now")]
+        why: String,
+        /// Legacy: kept for deserializing older records.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         raised: Option<Floor>,
     },
@@ -174,7 +184,7 @@ pub enum Why {
     },
 }
 
-/// The rule that settled an event.
+/// Legacy: the rule that settled an event in older records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Rule {
@@ -184,7 +194,7 @@ pub enum Rule {
     AlertResolved,
 }
 
-/// Why the model may not hide an event: it is addressed to you.
+/// Legacy: floor metadata kept for deserializing older records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Floor {
@@ -201,8 +211,10 @@ pub enum Skip {
     Superseded,
     /// Deleted at the source (SPEC §10.3).
     Tombstone,
-    /// Your own (SPEC §10.1): it closes loops.
+    /// Legacy: kept for deserializing older 30-day `triage_records`.
     Mine,
+    /// Echo of an action Armageddon itself sent.
+    ArmageddonSent,
     /// It occurred before its scope was first declared: a bridge's backfill.
     History,
 }
@@ -261,12 +273,12 @@ impl Failure {
     }
 }
 
-/// Kind, needs_you and playbook.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Playbook, workstream operation, and needs_you — the part replay compares.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settled {
-    pub kind: Kind,
+    pub playbook: Option<PlaybookId>,
+    pub workstream_op: WorkstreamOp,
     pub needs_you: bool,
-    pub playbook: Option<Playbook>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -303,13 +315,20 @@ impl TriageConfig {
     }
 }
 
-/// What [`triage`] made of a burst.
+/// What [`triage_with_playbooks`] made of a burst.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Triaged {
     /// In the burst's order.
     pub verdicts: Vec<(EventKey, Verdict)>,
     pub skipped: Vec<(EventKey, Skip)>,
     pub record: TriageRecord,
+}
+
+/// What [`replay_events`] produced for Phase 5 Replay.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplayEventsOutcome {
+    pub triaged: Triaged,
+    pub cost_micros: u64,
 }
 
 /// A burst's triage, kept for replay: ids and outcomes, never the events themselves. What
@@ -339,6 +358,9 @@ pub struct RecordEvent {
 pub struct CallRecord {
     /// The data block's refs, and the events they stand for.
     pub refs: Vec<CallRef>,
+    /// The enabled playbooks sent in this call, for replay validation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub playbooks: Vec<TriagePlaybook>,
     /// The model asked for (`haiku`); the role's default when `None`.
     pub model_asked: Option<String>,
     pub system_prompt: String,
@@ -374,34 +396,81 @@ pub struct CallRef {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "note", rename_all = "snake_case")]
 pub enum Note {
-    /// A noise verdict came with a playbook, which was dropped.
-    NoisePlaybookDropped { event: String, playbook: Playbook },
-    /// A noise verdict said it needs you; hidden, it can't.
+    /// A hidden (`hide`) verdict came with a playbook, which was dropped.
+    NoisePlaybookDropped { event: String, playbook: String },
+    /// A hidden (`hide`) verdict said it needs you; hidden, it can't.
     NoiseNeedsYouDropped { event: String },
+    /// A verdict named a playbook id not in the enabled playbooks list; normalized to `None`.
+    UnknownPlaybook { event: String, playbook: String },
     /// A verdict for a ref the call didn't have, ignored. The ref is cleaned and cut.
     UnknownRef { event: String },
 }
 
-/// Triage's answer for the burst `events`, at `at`.
+/// Triage's answer for the burst `events`, at `at`, with no enabled playbooks.
 pub async fn triage(
     inference: &dyn Inference,
     cfg: &TriageConfig,
     events: Vec<TriageEvent>,
     at: Timestamp,
 ) -> Triaged {
-    triage_with_settings(inference, cfg, events, at, || None).await
+    triage_with_playbooks(inference, cfg, events, &[], at).await
 }
 
-/// A burst may be split into several model calls. Refresh between calls,
+/// Stage-1 triage over `events` against the enabled `playbooks`, at `at`.
+pub async fn triage_with_playbooks(
+    inference: &dyn Inference,
+    cfg: &TriageConfig,
+    events: Vec<TriageEvent>,
+    playbooks: &[TriagePlaybook],
+    at: Timestamp,
+) -> Triaged {
+    triage_with_playbooks_and_settings(inference, cfg, events, playbooks, at, || None).await
+}
+
+/// Re-evaluates stored `events` against `playbooks` for `triage.replay`, returning the
+/// triaged outcomes and total cost in micro-dollars.
+pub async fn replay_events(
+    events: Vec<TriageEvent>,
+    playbooks: &[TriagePlaybook],
+    inference: &dyn Inference,
+    cfg: &TriageConfig,
+) -> ReplayEventsOutcome {
+    let at = Timestamp::from(jiff::Timestamp::now());
+    let triaged = triage_with_playbooks(inference, cfg, events, playbooks, at).await;
+    let cost_micros = triaged
+        .record
+        .calls
+        .iter()
+        .filter_map(|c| c.cost_usd.and_then(micros))
+        .fold(0u64, u64::saturating_add);
+    ReplayEventsOutcome {
+        triaged,
+        cost_micros,
+    }
+}
+
+/// A burst may be split into several model calls. Refresh settings between calls,
 /// keeping the requested model in the record used for replay.
-pub(crate) async fn triage_with_settings(
+pub async fn triage_with_settings(
     inference: &dyn Inference,
     cfg: &TriageConfig,
     events: Vec<TriageEvent>,
     at: Timestamp,
     snapshot: impl Fn() -> Option<(String, Option<f64>)>,
 ) -> Triaged {
+    triage_with_playbooks_and_settings(inference, cfg, events, &[], at, snapshot).await
+}
+
+pub(crate) async fn triage_with_playbooks_and_settings(
+    inference: &dyn Inference,
+    cfg: &TriageConfig,
+    events: Vec<TriageEvent>,
+    playbooks: &[TriagePlaybook],
+    at: Timestamp,
+    snapshot: impl Fn() -> Option<(String, Option<f64>)>,
+) -> Triaged {
     let events = dedup(events);
+    let masked_playbooks: Vec<TriagePlaybook> = playbooks.iter().map(mask_playbook).collect();
     let mut verdicts: HashMap<EventKey, Verdict> = HashMap::new();
     let mut skipped = Vec::new();
     let mut record = TriageRecord {
@@ -418,20 +487,20 @@ pub(crate) async fn triage_with_settings(
             Ruled::Decided(v) => {
                 verdicts.insert(te.key(), v.clone());
             }
-            Ruled::Ask(floor) => asked.push((te, *floor)),
+            Ruled::Ask(_) => asked.push(te),
         }
         record.events.push(RecordEvent {
             id: te.key(),
             ruled,
         });
     }
-    let (parts, too_large) = split(&asked, cfg);
+    let (parts, too_large) = split(&asked, &masked_playbooks, cfg);
     for id in too_large {
         verdicts.insert(id.clone(), Verdict::fallback(Fallback::TooLarge));
         record.too_large.push(id);
     }
     for part in parts {
-        let (call, got) = call(inference, cfg, &part, snapshot()).await;
+        let (call, got) = call(inference, cfg, &part, &masked_playbooks, snapshot()).await;
         verdicts.extend(got);
         record.calls.push(call);
     }
@@ -464,11 +533,10 @@ fn dedup(events: Vec<TriageEvent>) -> Vec<TriageEvent> {
     out
 }
 
-/// A call's events, with their refs and floors.
+/// A call's events, with their refs.
 struct Part {
     items: Vec<view::TriageItem>,
     refs: Vec<CallRef>,
-    floors: HashMap<String, Floor>,
 }
 
 /// `{"events":[` and `]}`.
@@ -478,17 +546,30 @@ fn item_bytes(item: &view::TriageItem) -> usize {
     data_json(item).map_or(usize::MAX, |s| s.len())
 }
 
+fn wrapper_bytes(playbooks: &[TriagePlaybook]) -> usize {
+    if playbooks.is_empty() {
+        return WRAPPER_BYTES;
+    }
+    let empty = TriageData {
+        playbooks: playbooks.to_vec(),
+        events: Vec::new(),
+    };
+    data_json(&empty).map_or(WRAPPER_BYTES, |s| s.len())
+}
+
 /// The asked events in calls of at most `max_events` and `max_bytes` of data, in the
 /// burst's order; and those too large for any call.
 fn split(
-    asked: &[(&TriageEvent, Option<Floor>)],
+    asked: &[&TriageEvent],
+    playbooks: &[TriagePlaybook],
     cfg: &TriageConfig,
 ) -> (Vec<Part>, Vec<EventKey>) {
     let max_events = cfg.max_events.max(1);
+    let base_bytes = wrapper_bytes(playbooks);
     let mut parts: Vec<Part> = Vec::new();
     let mut too_large = Vec::new();
     let mut cur: Option<(Part, usize)> = None;
-    for &(te, floor) in asked {
+    for &te in asked {
         let mut placed = false;
         if let Some((part, bytes)) = cur.as_mut() {
             let r = format!("e{}", part.items.len() + 1);
@@ -498,7 +579,7 @@ fn split(
                 && bytes.saturating_add(1).saturating_add(n) <= cfg.max_bytes
             {
                 *bytes += 1 + n;
-                push(part, item, te, floor);
+                push(part, item, te);
                 placed = true;
             }
         }
@@ -507,7 +588,7 @@ fn split(
         }
         let item = view(te, "e1");
         let n = item_bytes(&item);
-        if WRAPPER_BYTES.saturating_add(n) > cfg.max_bytes {
+        if base_bytes.saturating_add(n) > cfg.max_bytes {
             too_large.push(te.key());
             continue;
         }
@@ -517,10 +598,9 @@ fn split(
         let mut part = Part {
             items: Vec::new(),
             refs: Vec::new(),
-            floors: HashMap::new(),
         };
-        push(&mut part, item, te, floor);
-        cur = Some((part, WRAPPER_BYTES + n));
+        push(&mut part, item, te);
+        cur = Some((part, base_bytes + n));
     }
     if let Some((done, _)) = cur {
         parts.push(done);
@@ -528,10 +608,7 @@ fn split(
     (parts, too_large)
 }
 
-fn push(part: &mut Part, item: view::TriageItem, te: &TriageEvent, floor: Option<Floor>) {
-    if let Some(f) = floor {
-        part.floors.insert(item.r#ref.clone(), f);
-    }
+fn push(part: &mut Part, item: view::TriageItem, te: &TriageEvent) {
     part.refs.push(CallRef {
         r#ref: item.r#ref.clone(),
         event: te.key(),
@@ -543,6 +620,7 @@ async fn call(
     inference: &dyn Inference,
     cfg: &TriageConfig,
     part: &Part,
+    playbooks: &[TriagePlaybook],
     snapshot: Option<(String, Option<f64>)>,
 ) -> (CallRecord, Vec<(EventKey, Verdict)>) {
     let schema = schema_for::<TriageAnswer>();
@@ -552,6 +630,7 @@ async fn call(
     };
     let mut rec = CallRecord {
         refs: part.refs.clone(),
+        playbooks: playbooks.to_vec(),
         model_asked: model.clone(),
         system_prompt: String::new(),
         prompt: String::new(),
@@ -566,6 +645,7 @@ async fn call(
         duration_ms: 0,
     };
     let data = TriageData {
+        playbooks: playbooks.to_vec(),
         events: part.items.clone(),
     };
     let built = match Nonce::fresh().and_then(|n| prompt::build_prompt(n, &data)) {
@@ -573,7 +653,7 @@ async fn call(
         Err(e) => {
             rec.error = Some(e.to_string());
             rec.failure = Some(Failure::Prompt);
-            let (got, _) = settle(Err(Failure::Prompt), &part.refs, &part.floors);
+            let (got, _) = settle(Err(Failure::Prompt), &part.refs, playbooks);
             return (rec, got);
         }
     };
@@ -590,7 +670,7 @@ async fn call(
             Err(e) => {
                 rec.error = Some(e.to_string());
                 rec.failure = Some(Failure::Request);
-                let (got, _) = settle(Err(Failure::Request), &part.refs, &part.floors);
+                let (got, _) = settle(Err(Failure::Request), &part.refs, playbooks);
                 return (rec, got);
             }
         },
@@ -617,7 +697,7 @@ async fn call(
         }
     };
     rec.failure = read.as_ref().err().copied();
-    let (got, notes) = settle(read, &part.refs, &part.floors);
+    let (got, notes) = settle(read, &part.refs, playbooks);
     rec.notes = notes;
     (rec, got)
 }
@@ -632,7 +712,7 @@ fn read_answer(output: &Value) -> Result<TriageAnswer, String> {
 fn settle(
     answer: Result<TriageAnswer, Failure>,
     refs: &[CallRef],
-    floors: &HashMap<String, Floor>,
+    playbooks: &[TriagePlaybook],
 ) -> (Vec<(EventKey, Verdict)>, Vec<Note>) {
     let answer = match answer {
         Ok(a) => a,
@@ -662,7 +742,7 @@ fn settle(
     for r in refs {
         let v = match by_ref.get(r.r#ref.as_str()).map(Vec::as_slice) {
             None | Some([]) => Verdict::fallback(Fallback::Missing),
-            Some([one]) => from_model(one, floors.get(&r.r#ref).copied(), &mut notes),
+            Some([one]) => from_model(one, playbooks, &mut notes),
             Some(_) => Verdict::fallback(Fallback::Duplicated),
         };
         got.push((r.event.clone(), v));
@@ -670,18 +750,74 @@ fn settle(
     (got, notes)
 }
 
-fn from_model(v: &schema::ModelVerdict, floor: Option<Floor>, notes: &mut Vec<Note>) -> Verdict {
-    let mut kind = v.kind.into();
+fn resolve_playbook(
+    raw: Option<&str>,
+    event: &str,
+    playbooks: &[TriagePlaybook],
+    notes: &mut Vec<Note>,
+) -> (Option<PlaybookId>, Option<String>) {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, None);
+    };
+    if raw.eq_ignore_ascii_case("none") || raw.eq_ignore_ascii_case("null") {
+        return (None, None);
+    }
+    if let Ok(id) = raw.parse::<PlaybookId>()
+        && let Some(pb) = playbooks.iter().find(|p| p.id == id)
+    {
+        return (Some(pb.id.clone()), Some(pb.name.clone()));
+    }
+    notes.push(Note::UnknownPlaybook {
+        event: event.to_owned(),
+        playbook: clean(raw, 64),
+    });
+    (None, None)
+}
+
+fn from_model(
+    v: &schema::ModelVerdict,
+    playbooks: &[TriagePlaybook],
+    notes: &mut Vec<Note>,
+) -> Verdict {
     let mut needs_you = v.needs_you;
-    let mut playbook = v.playbook.playbook();
-    let mut raised = None;
-    if v.kind == ModelKind::Noise {
-        // First the playbook goes, then the floor: on the model's word alone, a hidden
-        // event starts nothing, and nor does one a floor raised.
+    let workstream_op = match v.workstream_action {
+        ModelWorkstreamAction::None => WorkstreamOp::None,
+        ModelWorkstreamAction::Hide => WorkstreamOp::Hide,
+        ModelWorkstreamAction::Link => v
+            .workstream_id
+            .as_deref()
+            .map(str::trim)
+            .and_then(|s| s.parse::<WorkstreamId>().ok())
+            .map_or(WorkstreamOp::None, |workstream| WorkstreamOp::Link {
+                workstream,
+            }),
+        ModelWorkstreamAction::Create => {
+            let title = v
+                .workstream_title
+                .as_deref()
+                .map(|t| clean(t, MAX_LABEL_CHARS))
+                .unwrap_or_default();
+            if title.is_empty() {
+                WorkstreamOp::None
+            } else {
+                let doing = v
+                    .workstream_state
+                    .as_deref()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("doing"));
+                WorkstreamOp::Create { title, doing }
+            }
+        }
+    };
+
+    let (mut playbook, mut playbook_name) =
+        resolve_playbook(v.playbook.as_deref(), &v.event, playbooks, notes);
+
+    if workstream_op == WorkstreamOp::Hide {
         if let Some(p) = playbook.take() {
+            playbook_name = None;
             notes.push(Note::NoisePlaybookDropped {
                 event: v.event.clone(),
-                playbook: p,
+                playbook: p.as_str().to_owned(),
             });
         }
         if needs_you {
@@ -690,18 +826,16 @@ fn from_model(v: &schema::ModelVerdict, floor: Option<Floor>, notes: &mut Vec<No
                 event: v.event.clone(),
             });
         }
-        if let Some(f) = floor {
-            kind = Kind::Update;
-            raised = Some(f);
-        }
     }
+
     Verdict {
-        kind,
-        needs_you,
         playbook,
+        playbook_name,
+        workstream_op,
+        needs_you,
         why: Why::Model {
-            why_now: clean(&v.why_now, WHY_NOW_MAX),
-            raised,
+            why: clean(&v.why, WHY_MAX),
+            raised: None,
         },
     }
 }
@@ -722,7 +856,7 @@ pub struct ReplayReport {
     pub cost_usd: f64,
 }
 
-/// An event whose kind, needs_you or playbook came out otherwise.
+/// An event whose playbook, workstream operation, or needs_you came out otherwise.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Difference {
     pub event: EventKey,
@@ -730,7 +864,7 @@ pub struct Difference {
     pub replayed: Settled,
 }
 
-/// Sends each call of `record` again, as it was sent, and compares the verdicts. `why_now`
+/// Sends each call of `record` again, as it was sent, and compares the verdicts. `why`
 /// is never a difference. `cfg` gives the folder, budget and timeout; each call asks for
 /// the model it asked for then.
 pub async fn replay(
@@ -738,26 +872,13 @@ pub async fn replay(
     inference: &dyn Inference,
     cfg: &TriageConfig,
 ) -> ReplayReport {
-    let floors: HashMap<&EventKey, Floor> = record
-        .events
-        .iter()
-        .filter_map(|e| match e.ruled {
-            Ruled::Ask(Some(f)) => Some((&e.id, f)),
-            _ => None,
-        })
-        .collect();
     let mut report = ReplayReport::default();
     for (i, c) in record.calls.iter().enumerate() {
-        let call_floors: HashMap<String, Floor> = c
-            .refs
-            .iter()
-            .filter_map(|r| floors.get(&r.event).map(|f| (r.r#ref.clone(), *f)))
-            .collect();
         let was = match &c.output {
             Some(v) => read_answer(v).map_err(|_| Failure::Output),
             None => Err(c.failure.unwrap_or(Failure::NoOutput)),
         };
-        let recorded = settle(was, &c.refs, &call_floors).0;
+        let recorded = settle(was, &c.refs, &c.playbooks).0;
         let req = InferenceRequest {
             role: Role::Triage,
             cwd: cfg.cwd.clone(),
@@ -771,7 +892,7 @@ pub async fn replay(
             Ok(g) => {
                 report.cost_usd += g.cost_usd.unwrap_or(0.0);
                 let is = read_answer(&g.value).map_err(|_| Failure::Output);
-                settle(is, &c.refs, &call_floors).0
+                settle(is, &c.refs, &c.playbooks).0
             }
             Err(e) => {
                 report.errors.push((i, e.to_string()));

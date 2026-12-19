@@ -20,6 +20,7 @@ const FIXED: [u8; 16] = [0x5a; 16];
 
 fn built(c: &Case, nonce: Nonce) -> (Built, TriageData) {
     let data = TriageData {
+        playbooks: Vec::new(),
         events: vec![view(&c.triage_event(), "e1")],
     };
     (build_prompt(nonce, &data).unwrap(), data)
@@ -96,6 +97,7 @@ fn the_instructions_are_the_same_bytes_whatever_the_event() {
         .unwrap(),
     );
     let data = TriageData {
+        playbooks: Vec::new(),
         events: vec![view(&neutral, "e1")],
     };
     let want = build_prompt(Nonce::fixed(FIXED), &data).unwrap();
@@ -135,6 +137,7 @@ fn data_holding_the_nonce_is_refused_and_nonces_are_fresh() {
         let mut te = c.triage_event();
         te.workstream = Some(format!("ws {nonce} ws"));
         let data = TriageData {
+            playbooks: Vec::new(),
             events: vec![view(&te, "e1")],
         };
         assert_eq!(

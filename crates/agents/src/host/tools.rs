@@ -92,6 +92,11 @@ pub trait DaemonTools: Send + Sync {
         a: ProposeAction,
     ) -> BoxFuture<'_, ToolResult<Done>>;
     fn dropped(&self, run: &HostRun, tool: McpTool, key: Option<CallKey>);
+
+    /// Dynamic bridge tools synthesized from connected bridges' `Hello` declarations.
+    fn dynamic_tools(&self) -> Vec<crate::mcp::DynamicToolSpec> {
+        Vec::new()
+    }
 }
 
 /// The host's [`ToolHost`]: one for every run, each known by its [`RunRef`] while it runs.
@@ -237,6 +242,10 @@ impl ToolHost for HostTools {
 
     fn ask_user(&self, run: &RunRef, key: CallKey, a: AskUser) -> BoxFuture<'_, ToolResult<Done>> {
         self.to_task(run, |tx| RunAsk::Question(Box::new(a), key, tx))
+    }
+
+    fn dynamic_tools(&self) -> Vec<crate::mcp::DynamicToolSpec> {
+        self.daemon.dynamic_tools()
     }
 
     fn dropped(&self, run: &RunRef, tool: McpTool, key: Option<CallKey>) {

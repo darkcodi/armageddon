@@ -42,9 +42,10 @@ pub use launch::{Launch, LaunchFor, Launcher};
 pub use pins::{PinTold, words as press_words};
 pub use restart::{Reasked, Requests};
 pub use store::{
-    ANSWER_LOST, BridgeWait, DrafterGuidance, Ends, EventWorkstream, GO_ON, HostSessionId,
-    HostStore, IntakeStore, MAX_EVENTS_AFTER, OpenTool, RESTARTED, RecordedDecision, SessionRecord,
-    SessionSetup, StoreError, StoredEvent, TRY_AGAIN, ThreadKey, TriageWrite, Turn, TurnKind,
+    ANSWER_LOST, BridgeWait, BudgetVerdict, DrafterGuidance, Ends, EventWorkstream, GO_ON,
+    HostSessionId, HostStore, IntakeStore, MAX_EVENTS_AFTER, OpenTool, RESTARTED, RecordedDecision,
+    SessionRecord, SessionSetup, StoreError, StoredEvent, TRY_AGAIN, ThreadKey, TriageWrite, Turn,
+    TurnKind,
 };
 pub use store::{
     ANSWER_TOO_LARGE, ANSWERS_WITHDRAWN, AskChanges, AskSaved, BRIDGE_ANSWERED, Interrupted,
@@ -117,6 +118,9 @@ pub enum HostError {
     /// The ask no longer waits: `state` says how it ended, and when.
     #[error("the ask no longer waits")]
     AskEnded { state: AskState },
+    /// The run was refused by the governor's daily budget or role limits.
+    #[error("{0}")]
+    Refused(String),
     /// The session's held turn is full while it waits for you: what would join it isn't
     /// taken.
     #[error("the session holds as much as it can until you answer")]

@@ -393,6 +393,23 @@ async fn queue(
 }
 
 impl Governor {
+    /// Checks whether a run of `role` with `most_micros` is currently blocked by a role-off
+    /// setting or global daily budget cap. Returns `None` when allowed (including when only
+    /// waiting on a concurrency slot), or `Some(reason)` when blocked by budget/role limits.
+    pub fn budget_block(&self, role: Role, most_micros: Option<Micros>) -> Option<String> {
+        let s = self.shared.today();
+        if let Some(refused) = s.never(role, most_micros) {
+            return Some(format!(
+                "Blocked by global daily budget or role limit: {refused}."
+            ));
+        }
+        let (_, role_money, total_money) = s.fits(role, most_micros);
+        if !role_money || !total_money {
+            return Some("Blocked by global daily budget limit.".to_owned());
+        }
+        None
+    }
+
     /// Why `session` waits for a permit, while it does.
     pub fn waiting(&self, session: &str) -> Option<Waiting> {
         self.status()

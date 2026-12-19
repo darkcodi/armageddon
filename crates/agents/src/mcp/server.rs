@@ -4,16 +4,22 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use armageddon_proto::Timestamp;
+use armageddon_proto::local_api::proposals::{
+    MAX_PACKET_TEXT_CHARS, MAX_SOURCES, MAX_WHY_NOW_CHARS, Provenance,
+};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 
-use super::catalogue::{self, Check, by_name, parse, tools_for};
+use super::catalogue::{self, Check, EventRef, MAX_OBJECT_BYTES, by_name, parse, tools_for};
+use super::dynamic::{DynamicToolKind, DynamicToolSpec};
 use super::host::{CallKey, Data, Done, RunRecord, RunRef, ToolError, ToolHost, ToolResult};
 use super::result::{DATA_NOTE, PERSON_NOTE, call_result, text};
 use super::rpc::{self, Line, id_key};
-use crate::model::McpTool;
+use crate::model::{McpTool, Role};
 
 /// The protocol versions served, newest first. 2.1.348 asks for 2025-11-25 (measured).
 pub const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -217,7 +223,15 @@ impl<H: ToolHost + ?Sized + 'static> Server<H> {
             }
             "tools/list" => Some(match self.record().await {
                 None => rpc::error(id, rpc::RUN_ENDED, "this run has ended"),
-                Some(r) => rpc::result(id, json!({"tools": catalogue::list(r.role)})),
+                Some(r) => {
+                    let mut tools = catalogue::list(r.role);
+                    tools.extend(
+                        role_dynamic_tools(self.host.as_ref(), r.role)
+                            .into_iter()
+                            .map(|spec| spec.to_mcp_tool()),
+                    );
+                    rpc::result(id, json!({"tools": tools}))
+                }
             }),
             "tools/call" => self.call(id, &params, tx, calls).await,
             _ => Some(rpc::error(id, rpc::METHOD_NOT_FOUND, "no such method")),
@@ -263,16 +277,25 @@ impl<H: ToolHost + ?Sized + 'static> Server<H> {
             return Some(rpc::error(id, rpc::RUN_ENDED, "this run has ended"));
         };
         // The role's list, from the daemon's record: whatever tools/list showed.
-        let Some(tool) = by_name(name).filter(|t| tools_for(record.role).contains(t)) else {
-            let shown: String = name.chars().take(64).collect();
-            return Some(rpc::error(
-                id,
-                rpc::INVALID_PARAMS,
-                &format!("no tool {shown:?} for this role"),
-            ));
-        };
+        let resolved =
+            if let Some(tool) = by_name(name).filter(|t| tools_for(record.role).contains(t)) {
+                ResolvedTool::Core(tool)
+            } else if let Some(spec) = role_dynamic_tools(self.host.as_ref(), record.role)
+                .into_iter()
+                .find(|spec| spec.mcp_name == name)
+            {
+                ResolvedTool::Dynamic(spec)
+            } else {
+                let shown: String = name.chars().take(64).collect();
+                return Some(rpc::error(
+                    id,
+                    rpc::INVALID_PARAMS,
+                    &format!("no tool {shown:?} for this role"),
+                ));
+            };
         let idk = id_key(&id);
-        let key = CallKey::of(&self.run, tool, &args);
+        let key = CallKey::of_named(&self.run, resolved.name(), &args);
+        let backing_tool = resolved.backing_tool();
         let (start, started) = oneshot::channel::<()>();
         {
             let mut c = lock(calls);
@@ -292,11 +315,11 @@ impl<H: ToolHost + ?Sized + 'static> Server<H> {
                 }
                 let answer = tokio::time::timeout(
                     bounds.call_time,
-                    dispatch(
+                    dispatch_resolved(
                         &*host,
                         &run,
                         &record,
-                        tool,
+                        &resolved,
                         &args,
                         key2.clone(),
                         bounds.result,
@@ -310,7 +333,7 @@ impl<H: ToolHost + ?Sized + 'static> Server<H> {
                 let reply = match answer {
                     Ok(r) => r,
                     Err(_) => {
-                        host.dropped(&run, tool, key2);
+                        host.dropped(&run, backing_tool, key2);
                         call_result(TIMED_OUT.to_owned(), true)
                     }
                 };
@@ -319,7 +342,7 @@ impl<H: ToolHost + ?Sized + 'static> Server<H> {
             c.insert(
                 idk,
                 InFlight {
-                    tool,
+                    tool: backing_tool,
                     key,
                     abort: task.abort_handle(),
                 },
@@ -387,6 +410,208 @@ fn bad(problem: String, max: usize) -> Value {
         true,
         max,
     )
+}
+
+enum ResolvedTool {
+    Core(McpTool),
+    Dynamic(DynamicToolSpec),
+}
+
+impl ResolvedTool {
+    fn backing_tool(&self) -> McpTool {
+        match self {
+            Self::Core(t) => *t,
+            Self::Dynamic(spec) => match spec.kind {
+                DynamicToolKind::Read(_) => McpTool::BridgeRequest,
+                DynamicToolKind::Write(_) => McpTool::ProposeAction,
+            },
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Self::Core(t) => t.name(),
+            Self::Dynamic(spec) => &spec.mcp_name,
+        }
+    }
+}
+
+fn allows_dynamic_read(role: Role) -> bool {
+    tools_for(role).contains(&McpTool::BridgeRequest) || role == Role::Assistant
+}
+
+fn allows_dynamic_propose(role: Role) -> bool {
+    tools_for(role).contains(&McpTool::ProposeAction)
+}
+
+fn role_dynamic_tools<H: ToolHost + ?Sized>(host: &H, role: Role) -> Vec<DynamicToolSpec> {
+    host.dynamic_tools()
+        .into_iter()
+        .filter(|spec| match spec.kind {
+            DynamicToolKind::Read(_) => allows_dynamic_read(role),
+            DynamicToolKind::Write(_) => allows_dynamic_propose(role),
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DynamicReadArgs {
+    #[serde(default)]
+    params: Map<String, Value>,
+    why: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DynamicProposeArgs {
+    payload: Map<String, Value>,
+    why_now: String,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    sources: Vec<EventRef>,
+}
+
+async fn dispatch_resolved<H: ToolHost + ?Sized>(
+    host: &H,
+    run: &RunRef,
+    record: &RunRecord,
+    resolved: &ResolvedTool,
+    args: &Value,
+    key: Option<CallKey>,
+    max: usize,
+) -> Value {
+    match resolved {
+        ResolvedTool::Core(tool) => dispatch(host, run, record, *tool, args, key, max).await,
+        ResolvedTool::Dynamic(spec) => {
+            dispatch_dynamic(host, run, record, spec, args, key, max).await
+        }
+    }
+}
+
+async fn dispatch_dynamic<H: ToolHost + ?Sized>(
+    host: &H,
+    run: &RunRef,
+    record: &RunRecord,
+    spec: &DynamicToolSpec,
+    args: &Value,
+    key: Option<CallKey>,
+    max: usize,
+) -> Value {
+    match &spec.kind {
+        DynamicToolKind::Read(kind) => {
+            let parsed: DynamicReadArgs = match serde_json::from_value(args.clone()) {
+                Ok(a) => a,
+                Err(e) => return bad(e.to_string(), max),
+            };
+            let req = catalogue::BridgeRequest {
+                bridge: spec.bridge.clone(),
+                kind: kind.clone(),
+                params: parsed.params,
+                why: parsed.why,
+            };
+            if let Err(e) = req.check() {
+                return bad(e, max);
+            }
+            match key {
+                None => bad("the arguments have no canonical form".into(), max),
+                Some(k) => wrote(host.bridge_request(run, k, req).await, max),
+            }
+        }
+        DynamicToolKind::Write(kind) => {
+            let parsed: DynamicProposeArgs = match serde_json::from_value(args.clone()) {
+                Ok(a) => a,
+                Err(e) => return bad(e.to_string(), max),
+            };
+            let payload_bytes = serde_json::to_vec(&parsed.payload).map_or(usize::MAX, |v| v.len());
+            if payload_bytes > MAX_OBJECT_BYTES {
+                return bad(
+                    format!("payload: larger than {MAX_OBJECT_BYTES} bytes"),
+                    max,
+                );
+            }
+            if parsed.sources.len() > MAX_SOURCES {
+                return bad(
+                    format!(
+                        "sources: must have at most {MAX_SOURCES} items, not {}",
+                        parsed.sources.len()
+                    ),
+                    max,
+                );
+            }
+            let why_len = parsed.why_now.chars().count();
+            if why_len == 0 || why_len > MAX_WHY_NOW_CHARS {
+                return bad(
+                    format!("why_now: must be 1 to {MAX_WHY_NOW_CHARS} characters, not {why_len}"),
+                    max,
+                );
+            }
+            if let Some(target) = &parsed.target {
+                let target_len = target.chars().count();
+                if target_len > 500 {
+                    return bad(
+                        format!("target: must be at most 500 characters, not {target_len}"),
+                        max,
+                    );
+                }
+            }
+            let summary = match (parsed.summary, parsed.target) {
+                (Some(s), _) => {
+                    let n = s.chars().count();
+                    if n == 0 || n > MAX_PACKET_TEXT_CHARS {
+                        return bad(
+                            format!(
+                                "summary: must be 1 to {MAX_PACKET_TEXT_CHARS} characters, not {n}"
+                            ),
+                            max,
+                        );
+                    }
+                    Some(s)
+                }
+                (None, Some(t)) if !t.trim().is_empty() => {
+                    let s: String = t.trim().chars().take(MAX_PACKET_TEXT_CHARS).collect();
+                    Some(s)
+                }
+                (None, _) => None,
+            };
+            let action = catalogue::ProposeAction {
+                bridge: spec.bridge.clone(),
+                kind: kind.clone(),
+                payload: parsed.payload,
+                why_now: parsed.why_now,
+                sources: parsed.sources,
+                objects: Vec::new(),
+                summary,
+                checked: Vec::new(),
+                risk: None,
+                alternatives: Vec::new(),
+                workstream: record.workstream.as_ref().map(|w| w.as_str().to_owned()),
+            };
+            let packet = action.packet(
+                Provenance::Dev,
+                Timestamp::from(jiff::Timestamp::UNIX_EPOCH),
+            );
+            if let Err(problems) = packet.check() {
+                let msg = problems
+                    .iter()
+                    .map(|p| {
+                        let path = p.path.strip_prefix("packet.").unwrap_or(&p.path);
+                        format!("{path}: {}", p.message)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return bad(msg, max);
+            }
+            match (record.proposes.allows(record.role, &action), key) {
+                (Err(words), _) => shown(words, None, true, max),
+                (Ok(()), None) => bad("the arguments have no canonical form".into(), max),
+                (Ok(()), Some(k)) => wrote(host.propose_action(run, k, action).await, max),
+            }
+        }
+    }
 }
 
 /// Reads the arguments as the tool's type, then calls the host. A proposal the run's record

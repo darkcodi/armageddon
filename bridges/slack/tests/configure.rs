@@ -22,6 +22,13 @@ const CHANNEL: &str = "C06NKSERR6V";
 const SCRIPT: &str = r#"#!/bin/sh
 dir=$(dirname "$0")
 prompt=$(cat)
+if [ -f "$dir/check_out" ]; then
+  case "$prompt" in *slack_read_thread*|*slack_read_channel*|*slack_read_user_profile*)
+    printf '%s\n' "$prompt" >> "$dir/check_prompts"
+    cat "$dir/check_out"
+    exit 0
+  ;; esac
+fi
 case "$prompt" in *slack_read_user_profile*) ;; *) exit 1 ;; esac
 printf '%s\0' "$@" > "$dir/args"
 pwd > "$dir/cwd"
@@ -545,4 +552,213 @@ async fn a_lost_call_is_an_error_and_not_a_guess() {
             "Can't read channel C06NKSERR6V: the call failed: Error: socket hang up. Trying again in a minute"
         )
     );
+}
+
+#[tokio::test]
+async fn hello_declares_descriptions_and_open_preconditions() {
+    let w = world().await;
+    let hello = hellos(&w.daemon).pop().unwrap();
+    assert!(hello.check().is_empty(), "{:?}", hello.check());
+
+    // Action kinds have descriptions and accept both standard and slack.-prefixed preconditions.
+    let reply = hello
+        .action_kinds
+        .iter()
+        .find(|a| a.kind.as_str() == "message.reply")
+        .unwrap();
+    assert!(reply.description.as_deref().is_some_and(|d| !d.is_empty()));
+    let reply_pre: Vec<&str> = reply.preconditions.iter().map(|p| p.as_str()).collect();
+    for expected in [
+        "exists",
+        "not_replied_since",
+        "slack.exists",
+        "slack.not_replied_since",
+        "slack.thread_quiet_since",
+    ] {
+        assert!(reply_pre.contains(&expected), "{reply_pre:?}");
+    }
+
+    for kind in ["message.send", "message.react"] {
+        let decl = hello
+            .action_kinds
+            .iter()
+            .find(|a| a.kind.as_str() == kind)
+            .unwrap();
+        assert!(decl.description.as_deref().is_some_and(|d| !d.is_empty()));
+        let pre: Vec<&str> = decl.preconditions.iter().map(|p| p.as_str()).collect();
+        assert!(pre.contains(&"exists"), "{kind}: {pre:?}");
+        assert!(pre.contains(&"slack.exists"), "{kind}: {pre:?}");
+        assert!(pre.contains(&"slack.thread_quiet_since"), "{kind}: {pre:?}");
+    }
+
+    // Request kinds carry concise descriptions.
+    for kind in ["thread", "search"] {
+        let decl = hello
+            .request_kinds
+            .iter()
+            .find(|r| r.kind.as_str() == kind)
+            .unwrap();
+        assert!(decl.description.as_deref().is_some_and(|d| !d.is_empty()));
+    }
+
+    // hello.preconditions declares the three open slack.* preconditions.
+    let names: Vec<&str> = hello
+        .preconditions
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "slack.exists",
+            "slack.not_replied_since",
+            "slack.thread_quiet_since"
+        ]
+    );
+
+    let exists = &hello.preconditions[0];
+    let exists_for: Vec<&str> = exists.for_actions.iter().map(|a| a.as_str()).collect();
+    assert_eq!(
+        exists_for,
+        ["message.reply", "message.send", "message.react"]
+    );
+    assert_eq!(exists.about, "The Slack channel or message still exists");
+    assert!(exists.default);
+    assert!(exists.params.is_some());
+
+    let not_replied = &hello.preconditions[1];
+    let not_replied_for: Vec<&str> = not_replied.for_actions.iter().map(|a| a.as_str()).collect();
+    assert_eq!(not_replied_for, ["message.reply"]);
+    assert_eq!(
+        not_replied.about,
+        "You have not replied in this thread since this time"
+    );
+    assert!(not_replied.default);
+    assert!(not_replied.params.is_some());
+
+    let quiet = &hello.preconditions[2];
+    assert!(quiet.for_actions.is_empty());
+    assert_eq!(
+        quiet.about,
+        "No one else has posted in the thread since this time"
+    );
+    assert!(!quiet.default);
+    assert!(quiet.params.is_some());
+}
+
+#[tokio::test]
+async fn post_check_evaluates_thread_quiet_since_over_http_without_writing() {
+    let w = world().await;
+    let url = w.running.base_url().endpoint("/v1/check");
+
+    // Empty preconditions -> 200 ok even before configure.
+    let (status, body) = call(
+        reqwest::Method::POST,
+        url.clone(),
+        Some(json!({"preconditions": {}})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"], "ok");
+
+    // Unknown precondition -> 200 unsupported even before configure.
+    let (status, body) = call(
+        reqwest::Method::POST,
+        url.clone(),
+        Some(json!({"preconditions": {"gitlab.head_sha": "deadbeef"}})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"], "unsupported");
+    assert_eq!(body["precondition"], "gitlab.head_sha");
+
+    // Configure the bridge.
+    w.fake.answer(&good_run(pay_team(), false));
+    let (status, _) = put_settings(&w.running, w.settings()).await;
+    assert_eq!(status, 200);
+    wait_for_hello(&w.daemon, |h| h.state == BridgeState::Ok).await;
+
+    // Prepare a thread with a root at 07:33:20 and one newer reply at 07:40:00 (from Armageddon).
+    let root_ts = "1797320000.000200";
+    let reply_ts = "1797320400.000600";
+    let thread_ref = format!("slack:msg:{CHANNEL}:{root_ts}");
+    let reply_ref = format!("slack:msg:{CHANNEL}:{reply_ts}");
+    let thread_body = json!({
+        "messages": format!(
+            "Channel: #pay-team ({CHANNEL})\n\n\
+             === THREAD PARENT MESSAGE ===\n\
+             From: sam <sam@example.com> (U0SAM00001)\n\
+             Time: 2026-12-14 23:33:20 PST\n\
+             Message TS: {root_ts}\n\
+             > Who takes the release?\n\n\
+             === THREAD REPLIES (1 of 1 replies) ===\n\n\
+             --- Reply 1 of 1 ---\n\
+             From: zzz <zed@example.com> (U07ZZZ0WARD)\n\
+             Time: 2026-12-14 23:40:00 PST\n\
+             Message TS: {reply_ts}\n\
+             > Armageddon posted reply\n"
+        ),
+        "pagination_info": "There are no more messages in this thread.\n"
+    });
+    let search_body = json!({
+        "results": format!(
+            "# Search Results for: \n\n## Messages (1 results)\n\
+             ### Result 1 of 1\n\
+             Channel: #pay-team (ID: {CHANNEL})\n\
+             From: Sam <sam@example.com> (ID: U0SAM00001)\n\
+             Time: 2026-12-14 23:33:20 PST\n\
+             Message_ts: {root_ts}\n\
+             Permalink: [link](https://acme.slack.com/archives/{CHANNEL}/p1797320000000200)\n\
+             Text: \n> Who takes the release?\n---\n\n"
+        ),
+        "pagination_info": "End of results - No more pages available.\n"
+    });
+    let check_report = report(json!({"results": [
+        result(&thread_body, false),
+        result(&search_body, false),
+    ]}));
+    std::fs::write(w.fake.file("check_out"), format!("{check_report}\n")).unwrap();
+
+    // Without ignore_receipts: fails because reply_ts (07:40:00) > since (07:35:00).
+    let (status, body) = call(
+        reqwest::Method::POST,
+        url.clone(),
+        Some(json!({
+            "preconditions": {
+                "slack.thread_quiet_since": {
+                    "thread": thread_ref,
+                    "since": "2026-12-15T07:35:00Z"
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"], "failed");
+    assert_eq!(body["precondition"], "slack.thread_quiet_since");
+    assert_eq!(body["found"], "2026-12-15T07:40:00.0006Z");
+
+    // With reply_ref in ignore_receipts: passes!
+    let (status, body) = call(
+        reqwest::Method::POST,
+        url.clone(),
+        Some(json!({
+            "preconditions": {
+                "slack.thread_quiet_since": {
+                    "thread": thread_ref,
+                    "since": "2026-12-15T07:35:00Z"
+                }
+            },
+            "ignore_receipts": [reply_ref]
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"], "ok");
+
+    // Zero writes were performed.
+    let prompts = w.fake.read("check_prompts");
+    assert!(!prompts.is_empty());
+    assert!(!prompts.contains("slack_send_message"), "{prompts}");
+    assert!(!prompts.contains("slack_add_reaction"), "{prompts}");
 }

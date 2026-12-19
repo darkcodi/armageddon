@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use armageddon_bridge::sdk::{
-    Acted, Answered, Bridge, Configured, Ctx, Describe, Level, Scanned, Settings,
+    Acted, Answered, Bridge, CheckOutcome, Configured, Ctx, Describe, Level, Scanned, Settings,
 };
 use armageddon_proto::actions::ActionRequest;
+use armageddon_proto::check::CheckRequest;
 use armageddon_proto::error::Problem;
 use armageddon_proto::hello::{Account, Scope};
 use armageddon_proto::requests::RequestCall;
@@ -195,15 +196,93 @@ impl Bridge for SlackBridge {
             .icon("message-square")
             .settings_schema(settings::schema())
             .event_kinds(EVENT_KINDS)
-            .action(
+            .action_described(
                 actions::REPLY,
                 "Reply in a thread",
-                ["exists", "not_replied_since"],
+                "Post a reply in an existing Slack thread",
+                [
+                    actions::EXISTS,
+                    actions::NOT_REPLIED_SINCE,
+                    actions::SLACK_EXISTS,
+                    actions::SLACK_NOT_REPLIED_SINCE,
+                    actions::SLACK_THREAD_QUIET_SINCE,
+                ],
             )
-            .action(actions::SEND, "Post in a channel", ["exists"])
-            .action(actions::REACT, "React to a message", ["exists"])
-            .request_labelled("thread", "Read a thread")
-            .request_labelled("search", "Search messages")
+            .action_described(
+                actions::SEND,
+                "Post in a channel",
+                "Post a new message to a Slack channel, DM, or user",
+                [
+                    actions::EXISTS,
+                    actions::SLACK_EXISTS,
+                    actions::SLACK_THREAD_QUIET_SINCE,
+                ],
+            )
+            .action_described(
+                actions::REACT,
+                "React to a message",
+                "Add an emoji reaction to a Slack message",
+                [
+                    actions::EXISTS,
+                    actions::SLACK_EXISTS,
+                    actions::SLACK_THREAD_QUIET_SINCE,
+                ],
+            )
+            .request_described(
+                "thread",
+                "Read a thread",
+                "Read all messages in a Slack thread by message ref",
+                false,
+                None,
+            )
+            .request_described(
+                "search",
+                "Search messages",
+                "Search Slack messages across channels, DMs, or mentions",
+                false,
+                None,
+            )
+            .precondition_decl(
+                actions::SLACK_EXISTS,
+                [actions::REPLY, actions::SEND, actions::REACT],
+                Some(json!({
+                    "type": "object",
+                    "properties": {
+                        "target": {"type": "string", "description": "Slack message, channel, or user ref"},
+                        "exists": {"type": "boolean", "default": true}
+                    }
+                })),
+                "The Slack channel or message still exists",
+                true,
+            )
+            .precondition_decl(
+                actions::SLACK_NOT_REPLIED_SINCE,
+                [actions::REPLY],
+                Some(json!({
+                    "type": "object",
+                    "required": ["thread", "since"],
+                    "properties": {
+                        "thread": {"type": "string", "description": "Slack thread message ref"},
+                        "since": {"type": "string", "format": "date-time", "description": "RFC 3339 timestamp"}
+                    }
+                })),
+                "You have not replied in this thread since this time",
+                true,
+            )
+            .precondition_decl(
+                actions::SLACK_THREAD_QUIET_SINCE,
+                std::iter::empty::<&str>(),
+                Some(json!({
+                    "type": "object",
+                    "required": ["thread", "since"],
+                    "properties": {
+                        "thread": {"type": "string", "description": "Slack thread message ref"},
+                        "since": {"type": "string", "format": "date-time", "description": "RFC 3339 timestamp"}
+                    }
+                })),
+                "No one else has posted in the thread since this time",
+                false,
+            )
     }
 
     fn validate(&self, settings: &Settings) -> Vec<Problem> {
@@ -324,6 +403,18 @@ impl Bridge for SlackBridge {
             ctx.reconfigure();
         }
         reading.into_answered()
+    }
+
+    async fn check_preconditions(&self, req: &CheckRequest, ctx: &Ctx) -> CheckOutcome {
+        let session = self.session();
+        let checking = actions::check_preconditions(session.as_deref(), req).await;
+        if let (Some(session), Some(url)) = (session.as_deref(), checking.workspace.as_deref()) {
+            session.learn_workspace(url);
+        }
+        if checking.needs_setup {
+            ctx.reconfigure();
+        }
+        checking.outcome
     }
 }
 

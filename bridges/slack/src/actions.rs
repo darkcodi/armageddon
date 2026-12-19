@@ -3,32 +3,39 @@
 //! The reads that check the preconditions run first. Then the write runs alone: the
 //! bridge's mod gives its input to Slack as it is, with no model between them.
 
+use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io;
 use std::path::Path;
 
-use armageddon_bridge::sdk::Acted;
-use armageddon_proto::ErrorCode;
+use armageddon_bridge::sdk::{Acted, CheckOutcome};
 use armageddon_proto::actions::{ActionRequest, Receipt};
+use armageddon_proto::check::CheckRequest;
 use armageddon_proto::error::{ErrorDetail, Problem};
 use armageddon_proto::payloads::{MessageReact, MessageReply, MessageSend, StandardPayload};
-use serde_json::json;
+use armageddon_proto::{ErrorCode, PreconditionName, Timestamp};
+use serde_json::{Value, json};
 
 use crate::bridge::Session;
 use crate::claude::{self, Call, Reply, one_line};
 use crate::events::ts_time;
-use crate::requests::{Reader, message_ref, read_thread, refused};
+use crate::messages::Message;
+use crate::requests::{Located, Reader, message_ref, read_thread, refused};
 use crate::slack::{self, is_conversation_id, is_user_id};
 
 pub const REPLY: &str = "message.reply";
 pub const SEND: &str = "message.send";
 pub const REACT: &str = "message.react";
 
+pub const EXISTS: &str = "exists";
+pub const NOT_REPLIED_SINCE: &str = "not_replied_since";
+pub const SLACK_EXISTS: &str = "slack.exists";
+pub const SLACK_NOT_REPLIED_SINCE: &str = "slack.not_replied_since";
+pub const SLACK_THREAD_QUIET_SINCE: &str = "slack.thread_quiet_since";
+
 /// The connector's limit for one message.
 const MAX_TEXT_CHARS: usize = 5000;
 const MAX_EMOJI_CHARS: usize = 100;
-const EXISTS: &str = "exists";
-const NOT_REPLIED_SINCE: &str = "not_replied_since";
 
 /// What an action did, before it is an answer: the bridge logs the rest.
 #[derive(Debug)]
@@ -262,6 +269,470 @@ fn message_link(url: &str) -> Option<(String, String, String)> {
     crate::messages::is_ts(&ts).then(|| (url.to_owned(), channel.to_owned(), ts))
 }
 
+/// What `POST /v1/check` found, before it becomes a bridge answer.
+#[derive(Debug)]
+pub struct Checking {
+    pub outcome: CheckOutcome,
+    /// Claude Code failed in a way that needs the bridge to configure again.
+    pub needs_setup: bool,
+    /// The workspace's base URL, if a search permalink revealed it.
+    pub workspace: Option<String>,
+}
+
+impl Checking {
+    fn plain(outcome: CheckOutcome) -> Self {
+        Self {
+            outcome,
+            needs_setup: false,
+            workspace: None,
+        }
+    }
+}
+
+enum ParsedCheck {
+    Exists {
+        precondition: PreconditionName,
+        target: String,
+        wanted: bool,
+    },
+    NotRepliedSince {
+        precondition: PreconditionName,
+        thread: String,
+        since: Timestamp,
+    },
+    ThreadQuietSince {
+        precondition: PreconditionName,
+        thread: String,
+        since: Timestamp,
+    },
+}
+
+/// Evaluates named preconditions without performing any write (`POST /v1/check`, SPEC §9.7).
+pub async fn check_preconditions(session: Option<&Session>, req: &CheckRequest) -> Checking {
+    if req.preconditions.is_empty() {
+        return Checking::plain(CheckOutcome::ok());
+    }
+    let mut parsed = Vec::with_capacity(req.preconditions.as_map().len());
+    for (name, value) in req.preconditions.as_map() {
+        let Ok(precondition) = PreconditionName::try_from(name.as_str()) else {
+            return Checking::plain(CheckOutcome::error(
+                ErrorCode::InvalidPayload,
+                format!("invalid precondition name {name}"),
+                None,
+            ));
+        };
+        let check = match name.as_str() {
+            SLACK_EXISTS => match parse_slack_exists_value(value, None) {
+                Ok((target, wanted)) => ParsedCheck::Exists {
+                    precondition,
+                    target,
+                    wanted,
+                },
+                Err(why) => {
+                    return Checking::plain(CheckOutcome::error(
+                        ErrorCode::InvalidPayload,
+                        format!("preconditions.{name}: {why}"),
+                        None,
+                    ));
+                }
+            },
+            SLACK_NOT_REPLIED_SINCE => match parse_thread_since_value(value, None, false) {
+                Ok((thread, since)) => ParsedCheck::NotRepliedSince {
+                    precondition,
+                    thread,
+                    since,
+                },
+                Err(why) => {
+                    return Checking::plain(CheckOutcome::error(
+                        ErrorCode::InvalidPayload,
+                        format!("preconditions.{name}: {why}"),
+                        None,
+                    ));
+                }
+            },
+            SLACK_THREAD_QUIET_SINCE => match parse_thread_since_value(value, None, false) {
+                Ok((thread, since)) => ParsedCheck::ThreadQuietSince {
+                    precondition,
+                    thread,
+                    since,
+                },
+                Err(why) => {
+                    return Checking::plain(CheckOutcome::error(
+                        ErrorCode::InvalidPayload,
+                        format!("preconditions.{name}: {why}"),
+                        None,
+                    ));
+                }
+            },
+            _ => {
+                return Checking::plain(CheckOutcome::unsupported(
+                    precondition,
+                    format!("Slack bridge does not evaluate precondition {name}"),
+                ));
+            }
+        };
+        parsed.push(check);
+    }
+
+    let Some(session) = session else {
+        return Checking::plain(CheckOutcome::error(
+            ErrorCode::Unavailable,
+            "the bridge is not configured",
+            None,
+        ));
+    };
+
+    let ignore: HashSet<&str> = req.ignore_receipts.iter().map(|r| r.as_str()).collect();
+    let mut reader = Reader::new(session);
+    for check in parsed {
+        let outcome = match check {
+            ParsedCheck::Exists {
+                precondition,
+                target,
+                wanted,
+            } => match target_exists(&mut reader, &target).await {
+                Ok(Ok(true)) if wanted => None,
+                Ok(Ok(true)) => Some(CheckOutcome::failed(
+                    precondition,
+                    "true",
+                    Some(format!("{target} still exists")),
+                )),
+                Ok(Ok(false)) if !wanted => None,
+                Ok(Ok(false)) => Some(CheckOutcome::failed(
+                    precondition,
+                    "absent",
+                    Some(format!("{target} does not exist")),
+                )),
+                Ok(Err((code, why))) => Some(CheckOutcome::error(code, why, None)),
+                Err(error) => {
+                    return Checking {
+                        outcome: CheckOutcome::error(code_of(&error), error.to_string(), None),
+                        needs_setup: error.needs_setup(),
+                        workspace: reader.workspace,
+                    };
+                }
+            },
+            ParsedCheck::NotRepliedSince {
+                precondition,
+                thread,
+                since,
+            } => {
+                let Some((channel, ts)) = message_ref(&thread) else {
+                    return Checking {
+                        outcome: CheckOutcome::error(
+                            ErrorCode::InvalidPayload,
+                            format!("preconditions.{precondition}: not a Slack message ref"),
+                            None,
+                        ),
+                        needs_setup: false,
+                        workspace: reader.workspace,
+                    };
+                };
+                match reader.locate(channel, ts).await {
+                    Ok(Ok(located)) => {
+                        if !located.complete {
+                            Some(CheckOutcome::error(
+                                ErrorCode::UpstreamError,
+                                "the thread is too long to check that you did not reply",
+                                None,
+                            ))
+                        } else {
+                            latest_my_reply(&located, channel, &session.me.id, since, &ignore).map(
+                                |at| {
+                                    CheckOutcome::failed(
+                                        precondition,
+                                        at.to_string(),
+                                        Some(format!("you replied in thread at {at}")),
+                                    )
+                                },
+                            )
+                        }
+                    }
+                    Ok(Err((ErrorCode::NotFound, _))) => Some(CheckOutcome::failed(
+                        precondition,
+                        "absent",
+                        Some(format!("thread {thread} does not exist")),
+                    )),
+                    Ok(Err((code, why))) => Some(CheckOutcome::error(code, why, None)),
+                    Err(error) => {
+                        return Checking {
+                            outcome: CheckOutcome::error(code_of(&error), error.to_string(), None),
+                            needs_setup: error.needs_setup(),
+                            workspace: reader.workspace,
+                        };
+                    }
+                }
+            }
+            ParsedCheck::ThreadQuietSince {
+                precondition,
+                thread,
+                since,
+            } => {
+                let Some((channel, ts)) = message_ref(&thread) else {
+                    return Checking {
+                        outcome: CheckOutcome::error(
+                            ErrorCode::InvalidPayload,
+                            format!("preconditions.{precondition}: not a Slack message ref"),
+                            None,
+                        ),
+                        needs_setup: false,
+                        workspace: reader.workspace,
+                    };
+                };
+                match reader.locate(channel, ts).await {
+                    Ok(Ok(located)) => {
+                        if !located.complete {
+                            Some(CheckOutcome::error(
+                                ErrorCode::UpstreamError,
+                                "the thread is too long to check that it stayed quiet",
+                                None,
+                            ))
+                        } else {
+                            latest_activity(&located, channel, since, &ignore).map(|(at, msg)| {
+                                CheckOutcome::failed(
+                                    precondition,
+                                    at.to_string(),
+                                    Some(quiet_message(msg, at)),
+                                )
+                            })
+                        }
+                    }
+                    Ok(Err((ErrorCode::NotFound, _))) => Some(CheckOutcome::failed(
+                        precondition,
+                        "absent",
+                        Some(format!("thread {thread} does not exist")),
+                    )),
+                    Ok(Err((code, why))) => Some(CheckOutcome::error(code, why, None)),
+                    Err(error) => {
+                        return Checking {
+                            outcome: CheckOutcome::error(code_of(&error), error.to_string(), None),
+                            needs_setup: error.needs_setup(),
+                            workspace: reader.workspace,
+                        };
+                    }
+                }
+            }
+        };
+        if let Some(outcome) = outcome {
+            return Checking {
+                outcome,
+                needs_setup: false,
+                workspace: reader.workspace,
+            };
+        }
+    }
+
+    Checking {
+        outcome: CheckOutcome::ok(),
+        needs_setup: false,
+        workspace: reader.workspace,
+    }
+}
+
+enum SlackTarget<'a> {
+    Message(&'a str, &'a str),
+    ChannelOrUser(&'a str),
+}
+
+fn parse_target_ref(text: &str) -> Option<SlackTarget<'_>> {
+    if let Some((channel, ts)) = message_ref(text) {
+        Some(SlackTarget::Message(channel, ts))
+    } else {
+        target(text).map(SlackTarget::ChannelOrUser)
+    }
+}
+
+/// Strictly read-only existence check for a Slack message, channel/DM, or user ref.
+async fn target_exists(
+    reader: &mut Reader<'_>,
+    target_ref: &str,
+) -> Result<Result<bool, (ErrorCode, String)>, claude::Error> {
+    let Some(kind) = parse_target_ref(target_ref) else {
+        return Ok(Err((
+            ErrorCode::InvalidPayload,
+            "not a Slack message, channel, or user ref".to_owned(),
+        )));
+    };
+    match kind {
+        SlackTarget::Message(channel, ts) => {
+            let answer = reader.read_one(read_thread(channel, ts)).await?;
+            let found = match answer {
+                Ok(text) => crate::messages::parse_thread(&text, channel, ts),
+                Err(why) => Err(why),
+            };
+            match found {
+                Ok(_) => Ok(Ok(true)),
+                Err(why) => {
+                    let (code, why) = refused(&why);
+                    if code == ErrorCode::NotFound {
+                        Ok(Ok(false))
+                    } else {
+                        Ok(Err((code, why)))
+                    }
+                }
+            }
+        }
+        SlackTarget::ChannelOrUser(to) => {
+            let read = if is_user_id(to) {
+                Call::new(
+                    slack::READ_USER_PROFILE,
+                    json!({"user_id": to, "response_format": "concise"}),
+                )
+            } else {
+                Call::new(slack::READ_CHANNEL, json!({"channel_id": to, "limit": 1}))
+            };
+            match reader.read_one(read).await? {
+                Ok(_) => Ok(Ok(true)),
+                Err(why) => {
+                    let (code, why) = refused(&why);
+                    if code == ErrorCode::NotFound {
+                        Ok(Ok(false))
+                    } else {
+                        Ok(Err((code, why)))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_ignored(channel: &str, ts: &str, ignore: &HashSet<&str>) -> bool {
+    if ignore.is_empty() {
+        return false;
+    }
+    let msg_ref = format!("slack:msg:{channel}:{ts}");
+    ignore.contains(msg_ref.as_str())
+}
+
+fn latest_my_reply(
+    located: &Located,
+    channel: &str,
+    me: &str,
+    since: Timestamp,
+    ignore: &HashSet<&str>,
+) -> Option<Timestamp> {
+    located
+        .messages
+        .iter()
+        .filter(|m| m.user.as_deref() == Some(me))
+        .filter(|m| !is_ignored(channel, &m.ts, ignore))
+        .filter_map(|m| ts_time(&m.ts))
+        .filter(|at| *at > since)
+        .max()
+}
+
+fn latest_activity<'a>(
+    located: &'a Located,
+    channel: &str,
+    since: Timestamp,
+    ignore: &HashSet<&str>,
+) -> Option<(Timestamp, &'a Message)> {
+    located
+        .messages
+        .iter()
+        .filter(|m| !is_ignored(channel, &m.ts, ignore))
+        .filter_map(|m| ts_time(&m.ts).map(|at| (at, m)))
+        .filter(|(at, _)| *at > since)
+        .max_by_key(|(at, _)| *at)
+}
+
+fn quiet_message(msg: &Message, at: Timestamp) -> String {
+    let who = msg
+        .user_name
+        .as_deref()
+        .or(msg.user.as_deref())
+        .unwrap_or("someone");
+    let snippet = one_line(&msg.raw);
+    if snippet.is_empty() {
+        format!("New message from {who} at {at}")
+    } else {
+        format!("New message from {who} at {at}: {snippet}")
+    }
+}
+
+fn parse_slack_exists_value(
+    value: &Value,
+    default_target: Option<&str>,
+) -> Result<(String, bool), String> {
+    match value {
+        Value::Bool(wanted) => {
+            let target = default_target.ok_or_else(|| "target is required".to_owned())?;
+            Ok((target.to_owned(), *wanted))
+        }
+        Value::String(s) => {
+            if parse_target_ref(s).is_none() {
+                return Err("not a Slack message, channel, or user ref".to_owned());
+            }
+            Ok((s.clone(), true))
+        }
+        Value::Object(obj) => {
+            let wanted = match obj.get("exists") {
+                None => true,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err("exists must be a boolean".to_owned()),
+            };
+            let target = match obj.get("target").or_else(|| obj.get("ref")) {
+                Some(Value::String(s)) => s.as_str(),
+                Some(_) => return Err("target must be a string".to_owned()),
+                None => default_target.ok_or_else(|| "target is required".to_owned())?,
+            };
+            if parse_target_ref(target).is_none() {
+                return Err("not a Slack message, channel, or user ref".to_owned());
+            }
+            Ok((target.to_owned(), wanted))
+        }
+        _ => Err("expected a boolean, ref string, or object".to_owned()),
+    }
+}
+
+fn parse_thread_since_value(
+    value: &Value,
+    default_thread: Option<&str>,
+    allow_bare_timestamp: bool,
+) -> Result<(String, Timestamp), String> {
+    if allow_bare_timestamp && let Some(s) = value.as_str() {
+        let since = Timestamp::parse(s).map_err(|e| format!("since: {e}"))?;
+        let thread = default_thread.ok_or_else(|| "thread is required".to_owned())?;
+        if message_ref(thread).is_none() {
+            return Err("not a Slack message ref".to_owned());
+        }
+        return Ok((thread.to_owned(), since));
+    }
+    let Some(obj) = value.as_object() else {
+        return Err("expected an object with thread and since".to_owned());
+    };
+    let since_str = obj
+        .get("since")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "since must be an RFC 3339 timestamp string".to_owned())?;
+    let since = Timestamp::parse(since_str).map_err(|e| format!("since: {e}"))?;
+    let thread = match obj
+        .get("thread")
+        .or_else(|| obj.get("ref"))
+        .or_else(|| obj.get("in"))
+    {
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => return Err("thread must be a string".to_owned()),
+        None => default_thread.ok_or_else(|| "thread is required".to_owned())?,
+    };
+    if message_ref(thread).is_none() {
+        return Err("thread is not a Slack message ref".to_owned());
+    }
+    Ok((thread.to_owned(), since))
+}
+
+struct ExistsCheck {
+    name: &'static str,
+    target: String,
+    wanted: bool,
+}
+
+struct ThreadSinceCheck {
+    name: &'static str,
+    thread: String,
+    since: Timestamp,
+}
+
 struct Actor<'a> {
     reader: Reader<'a>,
     session: &'a Session,
@@ -286,67 +757,221 @@ impl Actor<'_> {
         Acted::failed(code_of(error), why)
     }
 
-    /// What the action asks about its target's existence, or an error if not a bool.
-    fn exists(&self) -> Result<Option<bool>, Box<Acted>> {
-        match self.action.preconditions.exists() {
-            None => Ok(None),
-            Some(Ok(wanted)) => Ok(Some(wanted)),
-            Some(Err(e)) => Err(Box::new(invalid_precondition(EXISTS, &e.to_string()))),
+    /// Parses `exists` and `slack.exists` preconditions for an action whose own target is `own`.
+    fn exists_checks(&self, own: &str) -> Result<Vec<ExistsCheck>, Box<Acted>> {
+        let mut checks = Vec::new();
+        if let Some(res) = self.action.preconditions.exists() {
+            let wanted = res.map_err(|e| Box::new(invalid_precondition(EXISTS, &e.to_string())))?;
+            checks.push(ExistsCheck {
+                name: EXISTS,
+                target: own.to_owned(),
+                wanted,
+            });
         }
+        if let Some(value) = self.action.preconditions.as_map().get(SLACK_EXISTS) {
+            let (target, wanted) = parse_slack_exists_value(value, Some(own))
+                .map_err(|why| Box::new(invalid_precondition(SLACK_EXISTS, &why)))?;
+            checks.push(ExistsCheck {
+                name: SLACK_EXISTS,
+                target,
+                wanted,
+            });
+        }
+        Ok(checks)
     }
 
-    /// A read that failed: a gone target fails `exists`, if the action asks that it exists.
-    fn gone_or_failed(&self, why: &str, wanted_exists: Option<bool>) -> Acted {
-        let (code, why) = refused(why);
-        if code == ErrorCode::NotFound && wanted_exists == Some(true) {
-            Acted::precondition_failed_finding_nothing(EXISTS)
-        } else {
-            Acted::failed(code, why)
+    /// Parses `not_replied_since` and `slack.not_replied_since` preconditions.
+    fn not_replied_checks(&self, own_thread: &str) -> Result<Vec<ThreadSinceCheck>, Box<Acted>> {
+        let mut checks = Vec::new();
+        if let Some(res) = self.action.preconditions.not_replied_since() {
+            let since =
+                res.map_err(|e| Box::new(invalid_precondition(NOT_REPLIED_SINCE, &e.to_string())))?;
+            checks.push(ThreadSinceCheck {
+                name: NOT_REPLIED_SINCE,
+                thread: own_thread.to_owned(),
+                since,
+            });
         }
+        if let Some(value) = self
+            .action
+            .preconditions
+            .as_map()
+            .get(SLACK_NOT_REPLIED_SINCE)
+        {
+            let (thread, since) = parse_thread_since_value(value, Some(own_thread), true)
+                .map_err(|why| Box::new(invalid_precondition(SLACK_NOT_REPLIED_SINCE, &why)))?;
+            checks.push(ThreadSinceCheck {
+                name: SLACK_NOT_REPLIED_SINCE,
+                thread,
+                since,
+            });
+        }
+        Ok(checks)
+    }
+
+    /// Parses `slack.thread_quiet_since` if attached to an action.
+    fn thread_quiet_check(
+        &self,
+        default_thread: Option<&str>,
+    ) -> Result<Option<ThreadSinceCheck>, Box<Acted>> {
+        let Some(value) = self
+            .action
+            .preconditions
+            .as_map()
+            .get(SLACK_THREAD_QUIET_SINCE)
+        else {
+            return Ok(None);
+        };
+        let (thread, since) = parse_thread_since_value(value, default_thread, false)
+            .map_err(|why| Box::new(invalid_precondition(SLACK_THREAD_QUIET_SINCE, &why)))?;
+        Ok(Some(ThreadSinceCheck {
+            name: SLACK_THREAD_QUIET_SINCE,
+            thread,
+            since,
+        }))
+    }
+
+    /// Evaluates existence checks for targets other than the action's already-checked own target.
+    async fn check_other_exists(
+        &mut self,
+        checks: &[ExistsCheck],
+        already_checked: Option<&str>,
+    ) -> Result<(), Box<Acted>> {
+        for check in checks {
+            if already_checked == Some(check.target.as_str()) {
+                continue;
+            }
+            match target_exists(&mut self.reader, &check.target).await {
+                Ok(Ok(true)) if !check.wanted => {
+                    return Err(Box::new(Acted::precondition_failed(
+                        check.name,
+                        json!(true),
+                    )));
+                }
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) if check.wanted => {
+                    return Err(Box::new(Acted::precondition_failed_finding_nothing(
+                        check.name,
+                    )));
+                }
+                Ok(Ok(false)) => {}
+                Ok(Err((code, why))) => return Err(Box::new(Acted::failed(code, why))),
+                Err(error) => return Err(Box::new(self.stopped(&error))),
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluates `slack.thread_quiet_since`, reusing `cached` if it matches the requested thread.
+    async fn check_thread_quiet(
+        &mut self,
+        check: &ThreadSinceCheck,
+        cached: Option<(&str, &Located)>,
+    ) -> Result<(), Box<Acted>> {
+        let Some((channel, ts)) = message_ref(&check.thread) else {
+            return Err(Box::new(invalid_precondition(
+                check.name,
+                "not a Slack message ref",
+            )));
+        };
+        let owned;
+        let located = match cached {
+            Some((ref_str, located)) if ref_str == check.thread => located,
+            _ => {
+                owned = match self.reader.locate(channel, ts).await {
+                    Ok(Ok(located)) => located,
+                    Ok(Err((ErrorCode::NotFound, _))) => {
+                        return Err(Box::new(Acted::precondition_failed_finding_nothing(
+                            check.name,
+                        )));
+                    }
+                    Ok(Err((code, why))) => return Err(Box::new(Acted::failed(code, why))),
+                    Err(error) => return Err(Box::new(self.stopped(&error))),
+                };
+                &owned
+            }
+        };
+        if !located.complete {
+            let why = "the thread is too long to check that it stayed quiet";
+            return Err(Box::new(Acted::failed(ErrorCode::UpstreamError, why)));
+        }
+        let ignore = HashSet::new();
+        if let Some((at, _)) = latest_activity(located, channel, check.since, &ignore) {
+            return Err(Box::new(Acted::precondition_failed(check.name, at)));
+        }
+        Ok(())
     }
 
     async fn reply(&mut self, reply: &MessageReply) -> Prepared {
         let Some((channel, ts)) = message_ref(reply.r#in.as_str()) else {
             return Err(Box::new(invalid("in", "not a Slack message ref")));
         };
-        let exists = self.exists()?;
+        let own = reply.r#in.as_str();
+        let exists_checks = self.exists_checks(own)?;
+        let quiet_check = self.thread_quiet_check(Some(own))?;
         // The reply goes to the root: Slack does not take a reply's ts as a thread.
         let located = match self.reader.locate(channel, ts).await {
             Ok(Ok(located)) => located,
             Ok(Err((ErrorCode::NotFound, why))) => {
-                return Err(Box::new(self.gone_or_failed(&why, exists)));
+                if let Some(wanted) = exists_checks.iter().find(|c| c.target == own && c.wanted) {
+                    return Err(Box::new(Acted::precondition_failed_finding_nothing(
+                        wanted.name,
+                    )));
+                }
+                return Err(Box::new(Acted::failed(ErrorCode::NotFound, why)));
             }
             Ok(Err((code, why))) => return Err(Box::new(Acted::failed(code, why))),
             Err(error) => return Err(Box::new(self.stopped(&error))),
         };
-        if exists == Some(false) {
-            return Err(Box::new(Acted::precondition_failed(EXISTS, json!(true))));
+        if let Some(unwanted) = exists_checks.iter().find(|c| c.target == own && !c.wanted) {
+            return Err(Box::new(Acted::precondition_failed(
+                unwanted.name,
+                json!(true),
+            )));
         }
-        if let Some(since) = self.action.preconditions.not_replied_since() {
-            let since = match since {
-                Ok(since) => since,
-                Err(e) => {
-                    return Err(Box::new(invalid_precondition(
-                        NOT_REPLIED_SINCE,
-                        &e.to_string(),
-                    )));
-                }
+        self.check_other_exists(&exists_checks, Some(own)).await?;
+        let not_replied = self.not_replied_checks(own)?;
+        let ignore = HashSet::new();
+        for check in &not_replied {
+            let Some((thread_channel, thread_ts)) = message_ref(&check.thread) else {
+                return Err(Box::new(invalid_precondition(
+                    check.name,
+                    "not a Slack message ref",
+                )));
             };
-            if !located.complete {
+            let owned;
+            let thread = if check.thread == own {
+                &located
+            } else {
+                owned = match self.reader.locate(thread_channel, thread_ts).await {
+                    Ok(Ok(found)) => found,
+                    Ok(Err((ErrorCode::NotFound, _))) => {
+                        return Err(Box::new(Acted::precondition_failed_finding_nothing(
+                            check.name,
+                        )));
+                    }
+                    Ok(Err((code, why))) => return Err(Box::new(Acted::failed(code, why))),
+                    Err(error) => return Err(Box::new(self.stopped(&error))),
+                };
+                &owned
+            };
+            if !thread.complete {
                 let why = "the thread is too long to check that you did not reply";
                 return Err(Box::new(Acted::failed(ErrorCode::UpstreamError, why)));
             }
-            let me = &self.session.me.id;
-            let mine = located
-                .messages
-                .iter()
-                .filter(|m| m.user.as_deref() == Some(me.as_str()))
-                .filter_map(|m| ts_time(&m.ts))
-                .filter(|at| *at > since)
-                .max();
-            if let Some(at) = mine {
-                return Err(Box::new(Acted::precondition_failed(NOT_REPLIED_SINCE, at)));
+            if let Some(at) = latest_my_reply(
+                thread,
+                thread_channel,
+                &self.session.me.id,
+                check.since,
+                &ignore,
+            ) {
+                return Err(Box::new(Acted::precondition_failed(check.name, at)));
             }
+        }
+        if let Some(quiet) = &quiet_check {
+            self.check_thread_quiet(quiet, Some((own, &located)))
+                .await?;
         }
         let mut input = json!({
             "channel_id": channel,
@@ -366,24 +991,40 @@ impl Actor<'_> {
         let Some(to) = target(send.to.as_str()) else {
             return Err(Box::new(invalid("to", "not a Slack channel or user ref")));
         };
-        let exists = self.exists()?;
-        if let Some(wanted) = exists {
-            let read = if is_user_id(to) {
-                Call::new(
-                    slack::READ_USER_PROFILE,
-                    json!({"user_id": to, "response_format": "concise"}),
-                )
-            } else {
-                Call::new(slack::READ_CHANNEL, json!({"channel_id": to, "limit": 1}))
-            };
-            match self.reader.read_one(read).await {
-                Ok(Ok(_)) if !wanted => {
-                    return Err(Box::new(Acted::precondition_failed(EXISTS, json!(true))));
+        let own = send.to.as_str();
+        let exists_checks = self.exists_checks(own)?;
+        let quiet_check = self.thread_quiet_check(None)?;
+        if exists_checks.iter().any(|c| c.target == own) {
+            match target_exists(&mut self.reader, own).await {
+                Ok(Ok(true)) => {
+                    if let Some(unwanted) =
+                        exists_checks.iter().find(|c| c.target == own && !c.wanted)
+                    {
+                        return Err(Box::new(Acted::precondition_failed(
+                            unwanted.name,
+                            json!(true),
+                        )));
+                    }
                 }
-                Ok(Ok(_)) => {}
-                Ok(Err(why)) => return Err(Box::new(self.gone_or_failed(&why, exists))),
+                Ok(Ok(false)) => {
+                    if let Some(wanted) = exists_checks.iter().find(|c| c.target == own && c.wanted)
+                    {
+                        return Err(Box::new(Acted::precondition_failed_finding_nothing(
+                            wanted.name,
+                        )));
+                    }
+                    return Err(Box::new(Acted::failed(
+                        ErrorCode::NotFound,
+                        format!("{own} does not exist"),
+                    )));
+                }
+                Ok(Err((code, why))) => return Err(Box::new(Acted::failed(code, why))),
                 Err(error) => return Err(Box::new(self.stopped(&error))),
             }
+        }
+        self.check_other_exists(&exists_checks, Some(own)).await?;
+        if let Some(quiet) = &quiet_check {
+            self.check_thread_quiet(quiet, None).await?;
         }
         Ok(Write {
             call: Call::new(
@@ -398,21 +1039,40 @@ impl Actor<'_> {
         let Some((channel, ts)) = message_ref(react.on.as_str()) else {
             return Err(Box::new(invalid("on", "not a Slack message ref")));
         };
-        let exists = self.exists()?;
-        if let Some(wanted) = exists {
-            let answer = self.reader.read_one(read_thread(channel, ts)).await;
-            let found = match answer {
-                Ok(Ok(text)) => crate::messages::parse_thread(&text, channel, ts),
-                Ok(Err(why)) => Err(why),
-                Err(error) => return Err(Box::new(self.stopped(&error))),
-            };
-            match found {
-                Ok(_) if !wanted => {
-                    return Err(Box::new(Acted::precondition_failed(EXISTS, json!(true))));
+        let own = react.on.as_str();
+        let exists_checks = self.exists_checks(own)?;
+        let quiet_check = self.thread_quiet_check(Some(own))?;
+        if exists_checks.iter().any(|c| c.target == own) {
+            match target_exists(&mut self.reader, own).await {
+                Ok(Ok(true)) => {
+                    if let Some(unwanted) =
+                        exists_checks.iter().find(|c| c.target == own && !c.wanted)
+                    {
+                        return Err(Box::new(Acted::precondition_failed(
+                            unwanted.name,
+                            json!(true),
+                        )));
+                    }
                 }
-                Ok(_) => {}
-                Err(why) => return Err(Box::new(self.gone_or_failed(&why, exists))),
+                Ok(Ok(false)) => {
+                    if let Some(wanted) = exists_checks.iter().find(|c| c.target == own && c.wanted)
+                    {
+                        return Err(Box::new(Acted::precondition_failed_finding_nothing(
+                            wanted.name,
+                        )));
+                    }
+                    return Err(Box::new(Acted::failed(
+                        ErrorCode::NotFound,
+                        format!("{own} does not exist"),
+                    )));
+                }
+                Ok(Err((code, why))) => return Err(Box::new(Acted::failed(code, why))),
+                Err(error) => return Err(Box::new(self.stopped(&error))),
             }
+        }
+        self.check_other_exists(&exists_checks, Some(own)).await?;
+        if let Some(quiet) = &quiet_check {
+            self.check_thread_quiet(quiet, None).await?;
         }
         Ok(Write {
             call: Call::new(
@@ -488,6 +1148,47 @@ mod tests {
         assert_eq!(
             serde_json::to_value(write.receipt(evil)).unwrap(),
             json!({})
+        );
+    }
+
+    #[test]
+    fn slack_precondition_param_parsers_validate_shapes() {
+        let msg = "slack:msg:C0PAY00001:1797328800.000100";
+        assert_eq!(
+            parse_slack_exists_value(&json!({"target": msg, "exists": true}), None),
+            Ok((msg.to_owned(), true))
+        );
+        assert_eq!(
+            parse_slack_exists_value(&json!({"target": msg}), None),
+            Ok((msg.to_owned(), true))
+        );
+        assert_eq!(
+            parse_slack_exists_value(&json!({"target": msg, "exists": false}), None),
+            Ok((msg.to_owned(), false))
+        );
+        assert_eq!(
+            parse_slack_exists_value(&json!(true), Some(msg)),
+            Ok((msg.to_owned(), true))
+        );
+        assert!(parse_slack_exists_value(&json!(true), None).is_err());
+        assert!(parse_slack_exists_value(&json!({"target": msg, "exists": "yes"}), None).is_err());
+        assert!(parse_slack_exists_value(&json!({"target": "jira:issue:PAY-1"}), None).is_err());
+
+        let since = "2026-12-15T07:45:00Z";
+        let expected_ts = Timestamp::parse(since).unwrap();
+        assert_eq!(
+            parse_thread_since_value(&json!({"thread": msg, "since": since}), None, false),
+            Ok((msg.to_owned(), expected_ts))
+        );
+        assert_eq!(
+            parse_thread_since_value(&json!(since), Some(msg), true),
+            Ok((msg.to_owned(), expected_ts))
+        );
+        assert!(parse_thread_since_value(&json!(since), Some(msg), false).is_err());
+        assert!(parse_thread_since_value(&json!({"since": since}), None, false).is_err());
+        assert!(
+            parse_thread_since_value(&json!({"thread": msg, "since": "nope"}), None, false)
+                .is_err()
         );
     }
 }

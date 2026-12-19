@@ -4,11 +4,12 @@
 
 mod common;
 
-use armageddon_bridge::sdk::Acted;
-use armageddon_proto::ErrorCode;
+use armageddon_bridge::sdk::{Acted, CheckOutcome};
+use armageddon_proto::check::{CheckRequest, CheckResponse};
 use armageddon_proto::error::ErrorDetail;
+use armageddon_proto::{ErrorCode, Preconditions};
 use common::*;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use slack_bridge::actions::{self, Acting};
 
 const POSTED: &str = "1797328900.000100";
@@ -392,4 +393,253 @@ fn payloads_slack_cannot_take_are_problems() {
     );
     let fine = json!({"in": format!("slack:msg:{CHANNEL}:{DANA}"), "text": "ok"});
     assert!(problems(actions::REPLY, fine).is_empty());
+}
+
+fn check_req(preconditions: Value, ignore_receipts: &[&str]) -> CheckRequest {
+    let map: Map<String, Value> = serde_json::from_value(preconditions).unwrap();
+    CheckRequest {
+        preconditions: Preconditions::try_from(map).unwrap(),
+        ignore_receipts: ignore_receipts.iter().map(|r| r.parse().unwrap()).collect(),
+    }
+}
+
+fn assert_no_writes(fake: &Fake) {
+    for run in 1..=fake.runs() {
+        for (tool, _) in fake.calls(run) {
+            assert!(
+                tool != "slack_send_message" && tool != "slack_add_reaction",
+                "unexpected write tool {tool} in run {run}"
+            );
+        }
+    }
+}
+
+/// Thread with root (07:33:20) and only Armageddon's own reply (`MINE` at 07:40:00).
+fn thread_with_only_my_reply() -> Value {
+    json!({"messages": format!(
+        "Channel: #pay-team ({CHANNEL})\n\n\
+         === THREAD PARENT MESSAGE ===\n\
+         From: sam <sam@example.com> (U0SAM00001)\n\
+         Time: 2026-12-14 23:33:20 PST\n\
+         Message TS: {ROOT}\n\
+         > Who takes the release?\n\n\
+         === THREAD REPLIES (1 of 1 replies) ===\n\n\
+         --- Reply 1 of 1 ---\n\
+         From: zzz <zed@example.com> ({ME})\n\
+         Time: 2026-12-14 23:40:00 PST\n\
+         Message TS: {MINE}\n\
+         > I can, after lunch\n"),
+        "pagination_info": "There are no more messages in this thread.\n"})
+}
+
+#[tokio::test]
+async fn act_accepts_slack_prefixed_preconditions() {
+    let thread_ref = format!("slack:msg:{CHANNEL}:{ROOT}");
+
+    // slack.not_replied_since rejects when I replied after since.
+    let fake = Fake::new();
+    fake.answer(1, 1, &thread());
+    let found = hit(CHANNEL, dana(), ROOT, Some(ROOT), "Who takes the release?");
+    fake.answer(1, 2, &search(std::slice::from_ref(&found), None));
+    let req = action(
+        actions::REPLY,
+        json!({"in": thread_ref, "text": "on it"}),
+        json!({
+            "slack.exists": {"target": thread_ref, "exists": true},
+            "slack.not_replied_since": {"thread": thread_ref, "since": "2026-12-15T07:35:00Z"}
+        }),
+    );
+    let acting = fake.act(&req).await;
+    let detail = rejected(&acting);
+    assert_eq!(detail.code, ErrorCode::PreconditionFailed);
+    assert_eq!(
+        detail.field.as_deref(),
+        Some("preconditions.slack.not_replied_since")
+    );
+    assert_no_writes(&fake);
+
+    // slack.thread_quiet_since rejects when Dana posted after since.
+    let fake = Fake::new();
+    fake.answer(1, 1, &thread());
+    fake.answer(1, 2, &search(&[found], None));
+    let req = action(
+        actions::REPLY,
+        json!({"in": thread_ref, "text": "on it"}),
+        json!({
+            "slack.thread_quiet_since": {"thread": thread_ref, "since": "2026-12-15T08:00:00Z"}
+        }),
+    );
+    let acting = fake.act(&req).await;
+    let detail = rejected(&acting);
+    assert_eq!(detail.code, ErrorCode::PreconditionFailed);
+    assert_eq!(
+        detail.field.as_deref(),
+        Some("preconditions.slack.thread_quiet_since")
+    );
+    assert_no_writes(&fake);
+
+    // slack.exists: true succeeds and writes when channel exists.
+    let fake = Fake::new();
+    fake.answer(1, 1, &history(""));
+    fake.answer(2, 1, &json!({"ok": true}));
+    let req = action(
+        actions::SEND,
+        json!({"to": format!("slack:channel:{CHANNEL}"), "text": "shipped"}),
+        json!({"slack.exists": true}),
+    );
+    let acting = fake.act(&req).await;
+    assert!(matches!(acting.acted, Acted::Succeeded(_)), "{acting:?}");
+    assert_eq!(fake.runs(), 2);
+}
+
+#[tokio::test]
+async fn check_preconditions_thread_quiet_since_and_ignore_receipts() {
+    let thread_ref = format!("slack:msg:{CHANNEL}:{ROOT}");
+    let my_ref = format!("slack:msg:{CHANNEL}:{MINE}");
+    let found = hit(CHANNEL, dana(), ROOT, Some(ROOT), "Who takes the release?");
+
+    // 1. Passes when thread has no newer messages (since is after Dana's reply at 09:59:10).
+    let fake = Fake::new();
+    fake.answer(1, 1, &thread());
+    fake.answer(1, 2, &search(std::slice::from_ref(&found), None));
+    let req = check_req(
+        json!({
+            "slack.thread_quiet_since": {
+                "thread": thread_ref,
+                "since": "2026-12-15T10:00:00Z"
+            }
+        }),
+        &[],
+    );
+    let checking = actions::check_preconditions(Some(&fake.session()), &req).await;
+    assert_eq!(checking.outcome, CheckOutcome::ok());
+    assert_no_writes(&fake);
+
+    // 2. Passes when the ONLY newer message's ref IS in ignore_receipts (Armageddon's own post).
+    let fake = Fake::new();
+    fake.answer(1, 1, &thread_with_only_my_reply());
+    fake.answer(1, 2, &search(std::slice::from_ref(&found), None));
+    let req = check_req(
+        json!({
+            "slack.thread_quiet_since": {
+                "thread": thread_ref,
+                "since": "2026-12-15T07:35:00Z"
+            }
+        }),
+        &[&my_ref],
+    );
+    let checking = actions::check_preconditions(Some(&fake.session()), &req).await;
+    assert_eq!(checking.outcome, CheckOutcome::ok());
+    assert_no_writes(&fake);
+
+    // 3. Fails when another person (Dana) posts after since, even if my own post is ignored.
+    let fake = Fake::new();
+    fake.answer(1, 1, &thread());
+    fake.answer(1, 2, &search(&[found], None));
+    let req = check_req(
+        json!({
+            "slack.thread_quiet_since": {
+                "thread": thread_ref,
+                "since": "2026-12-15T07:35:00Z"
+            }
+        }),
+        &[&my_ref],
+    );
+    let checking = actions::check_preconditions(Some(&fake.session()), &req).await;
+    match checking.outcome {
+        CheckOutcome::Reply(CheckResponse::Failed {
+            precondition,
+            found,
+            message,
+        }) => {
+            assert_eq!(precondition.as_str(), "slack.thread_quiet_since");
+            assert_eq!(found, "2026-12-15T09:59:10.0003Z");
+            assert!(
+                message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("dana") && m.contains("PAY-42")),
+                "{message:?}"
+            );
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    assert_no_writes(&fake);
+}
+
+#[tokio::test]
+async fn check_preconditions_exists_not_replied_and_unsupported() {
+    let thread_ref = format!("slack:msg:{CHANNEL}:{ROOT}");
+    let my_ref = format!("slack:msg:{CHANNEL}:{MINE}");
+    let channel_ref = format!("slack:channel:{CHANNEL}");
+    let found = hit(CHANNEL, dana(), ROOT, Some(ROOT), "Who takes the release?");
+
+    // slack.exists: existing channel -> ok; missing channel -> failed (absent).
+    let fake = Fake::new();
+    fake.answer(1, 1, &history(""));
+    let req = check_req(
+        json!({"slack.exists": {"target": channel_ref, "exists": true}}),
+        &[],
+    );
+    let checking = actions::check_preconditions(Some(&fake.session()), &req).await;
+    assert_eq!(checking.outcome, CheckOutcome::ok());
+    assert_no_writes(&fake);
+
+    let fake = Fake::new();
+    fake.fail(1, 1, "channel_not_found");
+    let checking = actions::check_preconditions(Some(&fake.session()), &req).await;
+    assert!(matches!(
+        checking.outcome,
+        CheckOutcome::Reply(CheckResponse::Failed { precondition, found, .. })
+            if precondition.as_str() == "slack.exists" && found == "absent"
+    ));
+    assert_no_writes(&fake);
+
+    // slack.not_replied_since: fails without ignore_receipts, passes when my post is ignored.
+    let fake = Fake::new();
+    fake.answer(1, 1, &thread());
+    fake.answer(1, 2, &search(std::slice::from_ref(&found), None));
+    let req = check_req(
+        json!({
+            "slack.not_replied_since": {
+                "thread": thread_ref,
+                "since": "2026-12-15T07:35:00Z"
+            }
+        }),
+        &[],
+    );
+    let checking = actions::check_preconditions(Some(&fake.session()), &req).await;
+    assert!(matches!(
+        checking.outcome,
+        CheckOutcome::Reply(CheckResponse::Failed { precondition, found, .. })
+            if precondition.as_str() == "slack.not_replied_since"
+                && found == "2026-12-15T07:40:00.0006Z"
+    ));
+    assert_no_writes(&fake);
+
+    let fake = Fake::new();
+    fake.answer(1, 1, &thread());
+    fake.answer(1, 2, &search(&[found], None));
+    let req = check_req(
+        json!({
+            "slack.not_replied_since": {
+                "thread": thread_ref,
+                "since": "2026-12-15T07:35:00Z"
+            }
+        }),
+        &[&my_ref],
+    );
+    let checking = actions::check_preconditions(Some(&fake.session()), &req).await;
+    assert_eq!(checking.outcome, CheckOutcome::ok());
+    assert_no_writes(&fake);
+
+    // Unknown precondition -> Unsupported (even when unconfigured, zero runs!).
+    let fake = Fake::new();
+    let req = check_req(json!({"gitlab.head_sha": "deadbeef"}), &[]);
+    let checking = actions::check_preconditions(None, &req).await;
+    assert!(matches!(
+        checking.outcome,
+        CheckOutcome::Reply(CheckResponse::Unsupported { precondition, .. })
+            if precondition.as_str() == "gitlab.head_sha"
+    ));
+    assert_eq!(fake.runs(), 0);
 }

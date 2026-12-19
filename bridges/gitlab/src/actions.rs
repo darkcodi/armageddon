@@ -156,13 +156,21 @@ async fn checked_mr(
     iid: u64,
 ) -> Result<MergeRequest, Stop> {
     let preconditions = &action.preconditions;
+    let exists = match preconditions.exists() {
+        Some(Ok(v)) => Some(v),
+        Some(Err(e)) => return Err(stop(rejected(ErrorCode::InvalidPayload, e.to_string()))),
+        None => None,
+    };
     let mr = match session.gitlab.merge_request(Project::Path(path), iid).await {
         Ok(mr) => mr,
-        Err(client::Error::Status { status: 404, .. }) if preconditions.exists().is_some() => {
+        Err(client::Error::Status { status: 404, .. }) if exists == Some(true) => {
             return Err(stop(Acted::precondition_failed_finding_nothing(EXISTS)));
         }
         Err(e) => return Err(read_failed(e)),
     };
+    if exists == Some(false) {
+        return Err(stop(Acted::precondition_failed(EXISTS, json!(true))));
+    }
     if let Some(wanted) = preconditions.change_head_sha() {
         let wanted =
             wanted.map_err(|e| stop(rejected(ErrorCode::InvalidPayload, e.to_string())))?;

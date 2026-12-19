@@ -4,6 +4,7 @@
 
 mod common;
 
+use armageddon_bridge::sdk::Level;
 use common::*;
 use serde_json::{Value, json};
 
@@ -303,4 +304,49 @@ async fn gitlab_errors_fail_the_request() {
     let limited = outcome(&started, 2).await;
     assert_eq!(limited["status"], "failed");
     assert_eq!(limited["error"]["code"], "rate_limited");
+}
+
+#[tokio::test]
+async fn truncated_versions_in_thread_emit_no_push_events_and_log_problem() {
+    let started = start().await;
+    started.world.lock().unwrap().truncate_versions = true;
+
+    let outcome = completed(
+        &started,
+        1,
+        "thread",
+        json!({"ref": "gitlab:mr:pay/api!118"}),
+    )
+    .await;
+    let events = answered(&started, 1);
+    assert_eq!(outcome["events"], events.len());
+    assert!(
+        events.iter().all(|e| e["kind"] != "change.updated"),
+        "truncated versions must not emit change.updated push events: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .all(|e| !e["id"].as_str().unwrap().starts_with("gitlab:version:")),
+        "truncated versions must not emit version events: {events:?}"
+    );
+    // MR and discussion events are still returned.
+    assert!(
+        events.iter().any(|e| e["id"] == "gitlab:mr:pay/api!118"),
+        "{events:?}"
+    );
+
+    let warnings = started.lines.at(Level::Warn);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("gitlab:mr:pay/api!118 has more pushes than one answer holds")),
+        "expected versions truncation warning, got: {warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .all(|w| !w.contains("has more threads than one answer holds")),
+        "unexpected discussions truncation warning: {warnings:?}"
+    );
 }

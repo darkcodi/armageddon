@@ -236,3 +236,61 @@ async fn an_outage_is_an_error_and_configure_tries_again_a_minute_later() {
     assert_eq!(hello.account.unwrap().name.as_deref(), Some("zzz"));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn updating_settings_cancels_pending_configure_retry() {
+    let (gitlab, calls) = fake_gitlab(1).await;
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::manual();
+    let running = start(&daemon, dir.path(), clock.clone()).await;
+    wait_for_hello(&daemon, |_| true).await;
+
+    let (status, _) = put_settings(
+        &running,
+        json!({"base_url": gitlab}),
+        json!({"token": GITLAB_TOKEN}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    wait_for_hello(&daemon, |h| h.state == BridgeState::Error).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Wait until the spawned retry timer has registered its 60s sleep on the fake clock.
+    let start_wait = std::time::Instant::now();
+    while !clock.sleeps().contains(&Duration::from_secs(60)) {
+        assert!(
+            start_wait.elapsed() < WAIT,
+            "retry timer did not sleep for 60s: {:?}",
+            clock.sleeps()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    clock.advance(Duration::from_secs(5));
+    let (status, reply) = put_settings(
+        &running,
+        json!({"base_url": gitlab, "projects": ["pay/api"]}),
+        json!({"token": GITLAB_TOKEN}),
+    )
+    .await;
+    assert_eq!(status, 200, "{reply}");
+    wait_for_hello(&daemon, |h| h.state == BridgeState::Ok).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let hellos_after_ok = hellos(&daemon).len();
+
+    // Advance past the original 60s timer: no spurious reconfigure or hello should fire.
+    clock.advance(Duration::from_secs(60));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(hellos(&daemon).len(), hellos_after_ok);
+
+    let (health_status, health) = call(
+        reqwest::Method::GET,
+        running.base_url().endpoint("/v1/health"),
+        None,
+    )
+    .await;
+    assert_eq!(health_status, 200, "{health}");
+    assert_eq!(health["state"], "ok", "{health}");
+}

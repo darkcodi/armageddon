@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use armageddon_bridge::sdk::{Scanned, Sdk};
 use armageddon_bridge::testing::{self, FakeClock, FakeDaemon, Lines};
-use armageddon_proto::{ErrorCode, Timestamp};
+use armageddon_proto::{BridgeState, ErrorCode, StatusPush, Timestamp};
 use common::*;
 use gitlab_bridge::GitLabBridge;
 use gitlab_bridge::scan::scan;
@@ -281,4 +281,76 @@ async fn the_sdk_pushes_each_scope_events_before_its_report() {
             ),
         ]
     );
+}
+
+#[tokio::test]
+async fn a_rate_limited_scan_sets_degraded_until_and_clears_on_recovery() {
+    let world = Shared::default();
+    {
+        let mut w = world.lock().unwrap();
+        w.fail = Some(("/merge_requests", 429));
+        w.retry_after = Some(120);
+    }
+    let gitlab = fake_gitlab(world.clone()).await;
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let start_at = Timestamp::parse("2026-12-15T10:00:00Z").unwrap();
+    let expected_until = Timestamp::parse("2026-12-15T10:02:00Z").unwrap();
+    let clock = FakeClock::manual_at(start_at);
+    let running = Sdk::new(GitLabBridge::new(), testing::env(&daemon.url, dir.path()))
+        .clock(clock.clone())
+        .log(Lines::default().log())
+        .start()
+        .await
+        .unwrap();
+    let base = running.base_url().endpoint("");
+    let base = base.trim_end_matches('/');
+    let values = json!({"base_url": gitlab});
+    let status = put_settings(base, values, json!({"token": "test-gitlab-token"})).await;
+    assert_eq!(status, 200);
+
+    let statuses = |seen: &[armageddon_bridge::testing::Seen]| -> Vec<StatusPush> {
+        seen.iter()
+            .filter(|s| s.path == "/v1/status")
+            .filter_map(|s| serde_json::from_value::<StatusPush>(s.body.clone()).ok())
+            .collect()
+    };
+
+    let seen = daemon
+        .wait_for(Duration::from_secs(10), |seen| {
+            statuses(seen)
+                .iter()
+                .any(|s| s.state == BridgeState::Degraded)
+        })
+        .await;
+    let degraded = statuses(&seen)
+        .into_iter()
+        .find(|s| s.state == BridgeState::Degraded)
+        .unwrap();
+    assert_eq!(degraded.until, Some(expected_until));
+    assert_eq!(degraded.message.as_deref(), Some("Rate-limited by GitLab"));
+
+    // Wait for the initial failing scans to settle before recovering.
+    daemon
+        .wait_for(Duration::from_secs(10), |seen| reports(seen).len() >= 2)
+        .await;
+
+    {
+        let mut w = world.lock().unwrap();
+        w.fail = None;
+        w.retry_after = None;
+    }
+    clock.advance(Duration::from_secs(120));
+
+    let seen = daemon
+        .wait_for(Duration::from_secs(10), |seen| {
+            statuses(seen).iter().any(|s| s.state == BridgeState::Ok)
+        })
+        .await;
+    let recovered = statuses(&seen)
+        .into_iter()
+        .rfind(|s| s.state == BridgeState::Ok)
+        .unwrap();
+    assert_eq!(recovered.until, None);
+    assert_eq!(recovered.message, None);
 }

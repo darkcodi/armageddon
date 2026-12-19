@@ -199,6 +199,38 @@ async fn a_failed_precondition_writes_nothing() {
 }
 
 #[tokio::test]
+async fn exists_precondition_rejects_false_on_existing_mr_and_invalid_values() {
+    let started = start().await;
+    let payload = json!({"change": "gitlab:mr:pay/api!118", "text": "LGTM"});
+
+    let exists_false = act(
+        &started,
+        1,
+        "change.comment",
+        payload.clone(),
+        json!({"exists": false}),
+    )
+    .await;
+    assert_eq!(exists_false["status"], "rejected", "{exists_false}");
+    assert_eq!(exists_false["error"]["code"], "precondition_failed");
+    assert_eq!(exists_false["error"]["field"], "preconditions.exists");
+    assert_eq!(exists_false["error"]["found"], "true");
+
+    let exists_invalid = act(
+        &started,
+        2,
+        "change.comment",
+        payload,
+        json!({"exists": "yes"}),
+    )
+    .await;
+    assert_eq!(exists_invalid["status"], "rejected", "{exists_invalid}");
+    assert_eq!(exists_invalid["error"]["code"], "invalid_payload");
+
+    assert!(posts(&started).is_empty());
+}
+
+#[tokio::test]
 async fn an_approval_names_the_head_it_was_checked_at() {
     let started = start().await;
     let approved = act(

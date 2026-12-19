@@ -25,6 +25,10 @@ pub struct World {
     pub posts: Vec<(String, Value)>,
     /// Answers every call whose path holds the text with this status.
     pub fail: Option<(&'static str, u16)>,
+    /// Optional `Retry-After` header (in seconds) returned alongside `fail`.
+    pub retry_after: Option<u64>,
+    /// When true, `/118/versions` paginates forever so the client truncates it.
+    pub truncate_versions: bool,
 }
 
 pub type Shared = Arc<Mutex<World>>;
@@ -229,20 +233,45 @@ pub async fn serve(
 ) -> (StatusCode, HeaderMap, String) {
     let path = uri.path().to_owned();
     let query = uri.query().unwrap_or_default().to_owned();
-    let fail = {
+    let (fail, retry_after, truncate_versions) = {
         let mut world = world.lock().unwrap();
         world.calls.push(format!("{method} {path}?{query}"));
         if method == Method::POST {
             let body = serde_json::from_str(&body).unwrap_or(Value::Null);
             world.posts.push((path.clone(), body));
         }
-        world.fail
+        (world.fail, world.retry_after, world.truncate_versions)
     };
     let mut headers = HeaderMap::new();
     if let Some((part, status)) = fail
         && path.contains(part)
     {
+        if let Some(secs) = retry_after {
+            headers.insert(
+                "retry-after",
+                HeaderValue::from_str(&secs.to_string()).unwrap(),
+            );
+        }
         return (StatusCode::from_u16(status).unwrap(), headers, "{}".into());
+    }
+    if method == Method::GET
+        && truncate_versions
+        && path == "/api/v4/projects/3/merge_requests/118/versions"
+    {
+        let page: u32 = query
+            .split('&')
+            .find_map(|p| p.strip_prefix("page="))
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(1);
+        let id = 1000_u64.saturating_sub(u64::from(page));
+        let body = json!([{
+            "id": id,
+            "head_commit_sha": "a41c9e2f0b6d4c1e9a7f3b5d2c8e6a4f1b0d9c7e",
+            "created_at": "2026-12-15T09:53:00.000Z"
+        }]);
+        let next = (page + 1).to_string();
+        headers.insert("x-next-page", HeaderValue::from_str(&next).unwrap());
+        return (StatusCode::OK, headers, body.to_string());
     }
     if method == Method::POST {
         let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
@@ -381,6 +410,7 @@ pub struct Started {
     pub world: Shared,
     pub daemon: FakeDaemon,
     pub base: String,
+    pub lines: Lines,
     _running: Running,
     _dir: TempDir,
 }
@@ -391,9 +421,10 @@ pub async fn start() -> Started {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
     let clock = FakeClock::manual_at(Timestamp::parse("2026-12-15T10:00:00Z").unwrap());
+    let lines = Lines::default();
     let running = Sdk::new(GitLabBridge::new(), testing::env(&daemon.url, dir.path()))
         .clock(clock)
-        .log(Lines::default().log())
+        .log(lines.log())
         .start()
         .await
         .unwrap();
@@ -402,7 +433,11 @@ pub async fn start() -> Started {
         .endpoint("")
         .trim_end_matches('/')
         .to_owned();
-    let values = json!({"base_url": gitlab, "projects": ["pay/api"]});
+    let values = json!({
+        "base_url": gitlab,
+        "projects": ["pay/api"],
+        "request_budget_per_min": 600
+    });
     let status = put_settings(&base, values, json!({"token": "test-gitlab-token"})).await;
     assert_eq!(status, 200);
     daemon
@@ -412,6 +447,7 @@ pub async fn start() -> Started {
         world,
         daemon,
         base,
+        lines,
         _running: running,
         _dir: dir,
     }

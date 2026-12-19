@@ -210,7 +210,11 @@ fn failed(error: &client::Error) -> Answered {
         _ => ErrorCode::UpstreamError,
     };
     let message = error.to_string();
-    Answered::failed(code, events::cut(&message, MAX_MESSAGE_CHARS))
+    Answered::failed(code, cut_chars(&message, MAX_MESSAGE_CHARS))
+}
+
+fn cut_chars(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
 }
 
 async fn object(
@@ -336,7 +340,7 @@ fn checked<T: DeserializeOwned>(value: Value) -> Result<T, Answered> {
         let message = format!("GitLab gave a value the protocol does not allow: {e}");
         Answered::failed(
             ErrorCode::UpstreamError,
-            events::cut(&message, MAX_MESSAGE_CHARS),
+            cut_chars(&message, MAX_MESSAGE_CHARS),
         )
     })
 }
@@ -414,10 +418,19 @@ async fn thread(
     let mut found = Found::default();
     events::mr_events(&view, window, &mut found);
     events::discussion_events(&view, &discussions.items, window, &mut found);
-    events::version_events(&view, &versions.items, window, &mut found);
-    if !discussions.complete || !versions.complete {
-        let missed = format!("{} has more threads than one answer holds", view.mr_ref());
-        found.problems.push(missed);
+    if !discussions.complete {
+        found.problems.push(format!(
+            "{} has more threads than one answer holds",
+            view.mr_ref()
+        ));
+    }
+    if versions.complete {
+        events::version_events(&view, &versions.items, window, &mut found);
+    } else {
+        found.problems.push(format!(
+            "{} has more pushes than one answer holds",
+            view.mr_ref()
+        ));
     }
     Ok(events_answer(found, "thread", ctx))
 }
@@ -507,6 +520,36 @@ mod tests {
             "jira:issue:PAY-1",
         ] {
             assert_eq!(Target::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn failed_truncates_multibyte_messages_by_character_count() {
+        // "GitLab can't be reached: " is 25 ASCII chars; add 225 'é' (2 bytes each)
+        // for 250 chars total (475 bytes > 300 bytes, < 300 chars).
+        let short_err = client::Error::Network("é".repeat(225));
+        let expected_short = short_err.to_string();
+        assert_eq!(expected_short.chars().count(), 250);
+        assert!(expected_short.len() > MAX_MESSAGE_CHARS);
+        match failed(&short_err) {
+            Answered::Failed(detail) => {
+                assert_eq!(detail.message, expected_short);
+                assert_eq!(detail.message.chars().count(), 250);
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+
+        // 25 ASCII chars + 325 'é' = 350 chars (675 bytes) -> truncated to 300 chars.
+        let long_err = client::Error::Network("é".repeat(325));
+        let full_long = long_err.to_string();
+        assert_eq!(full_long.chars().count(), 350);
+        match failed(&long_err) {
+            Answered::Failed(detail) => {
+                assert_eq!(detail.message.chars().count(), MAX_MESSAGE_CHARS);
+                let expected: String = full_long.chars().take(MAX_MESSAGE_CHARS).collect();
+                assert_eq!(detail.message, expected);
+            }
+            other => panic!("expected Failed, got {other:?}"),
         }
     }
 }

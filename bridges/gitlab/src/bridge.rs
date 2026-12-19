@@ -1,6 +1,6 @@
 //! The bridge, as the SDK runs it.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -11,7 +11,8 @@ use armageddon_proto::actions::ActionRequest;
 use armageddon_proto::error::Problem;
 use armageddon_proto::hello::{Account, Scope};
 use armageddon_proto::requests::RequestCall;
-use armageddon_proto::{BridgeState, ErrorCode, OpaqueId, ScopeId, Window};
+use armageddon_proto::{BridgeState, ErrorCode, OpaqueId, ScopeId, Timestamp, Window};
+use tokio::task::JoinHandle;
 
 use crate::client::{self, GitLab, User};
 use crate::events::EVENT_KINDS;
@@ -25,6 +26,7 @@ pub const REVIEWS: &str = "reviews";
 pub const PROJECT_PREFIX: &str = "project:";
 
 const RETRY_CONFIGURE: Duration = Duration::from_secs(60);
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
 
 /// A configured bridge: the client, and who it acts as.
 pub struct Session {
@@ -36,9 +38,16 @@ pub struct Session {
 #[derive(Default)]
 pub struct GitLabBridge {
     session: Mutex<Option<Arc<Session>>>,
-    retrying: Arc<AtomicBool>,
+    retry_gen: Arc<AtomicU64>,
+    retry_task: Mutex<Option<JoinHandle<()>>>,
     /// A scan was rate-limited, and the state says so until a scan goes through.
     limited: AtomicBool,
+}
+
+impl Drop for GitLabBridge {
+    fn drop(&mut self) {
+        self.cancel_retry();
+    }
 }
 
 impl GitLabBridge {
@@ -57,18 +66,37 @@ impl GitLabBridge {
         *self.session.lock().unwrap_or_else(PoisonError::into_inner) = session;
     }
 
+    /// Cancels any pending retry timer and invalidates its generation.
+    fn cancel_retry(&self) {
+        self.retry_gen.fetch_add(1, Ordering::SeqCst);
+        if let Some(handle) = self
+            .retry_task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            handle.abort();
+        }
+    }
+
     /// The SDK runs configure again only when asked, so an outage needs a timer.
     fn retry_later(&self, ctx: &Ctx) {
-        if self.retrying.swap(true, Ordering::SeqCst) {
-            return;
+        let mut slot = self
+            .retry_task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(old) = slot.take() {
+            old.abort();
         }
-        let retrying = self.retrying.clone();
+        let expected = self.retry_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let retry_gen = self.retry_gen.clone();
         let ctx = ctx.clone();
-        tokio::spawn(async move {
+        *slot = Some(tokio::spawn(async move {
             ctx.sleep(RETRY_CONFIGURE).await;
-            retrying.store(false, Ordering::SeqCst);
-            ctx.reconfigure();
-        });
+            if retry_gen.load(Ordering::SeqCst) == expected {
+                ctx.reconfigure();
+            }
+        }));
     }
 
     fn not_configured(&self, error: client::Error, ctx: &Ctx) -> Configured {
@@ -117,6 +145,7 @@ impl Bridge for GitLabBridge {
     }
 
     async fn configure(&self, settings: &Settings, ctx: &Ctx) -> Configured {
+        self.cancel_retry();
         self.set_session(None);
         let config = match Config::read(settings) {
             Read::Ready(config) => config,
@@ -157,10 +186,17 @@ impl Bridge for GitLabBridge {
         }
         match &result.stopped {
             Some(client::Error::Unauthorized) => ctx.reconfigure(),
-            Some(client::Error::RateLimited { .. }) => {
+            Some(client::Error::RateLimited { retry_after }) => {
                 self.limited.store(true, Ordering::SeqCst);
                 let message = "Rate-limited by GitLab".to_owned();
-                ctx.set_status(BridgeState::Degraded, Some(message), None);
+                let until = retry_after.and_then(|d| {
+                    ctx.now()
+                        .as_jiff()
+                        .checked_add(d.min(MAX_RETRY_AFTER))
+                        .ok()
+                        .map(Timestamp::from)
+                });
+                ctx.set_status(BridgeState::Degraded, Some(message), until);
             }
             Some(_) => {}
             None => {

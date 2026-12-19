@@ -243,6 +243,43 @@ async fn a_failed_precondition_writes_nothing() {
 }
 
 #[tokio::test]
+async fn exists_false_and_non_bool_exists_are_rejected_without_writing() {
+    let started = start().await;
+    let payload = json!({"ticket": "sentry:issue:4002", "text": "Should not be written."});
+
+    let existing = act(
+        &started,
+        1,
+        "ticket.comment",
+        payload.clone(),
+        json!({"exists": false}),
+    )
+    .await;
+    assert_eq!(existing["status"], "rejected", "{existing}");
+    assert_eq!(
+        existing["error"]["code"], "precondition_failed",
+        "{existing}"
+    );
+    assert_eq!(
+        existing["error"]["field"], "preconditions.exists",
+        "{existing}"
+    );
+    assert_eq!(existing["error"]["found"], "true", "{existing}");
+
+    let invalid = act(
+        &started,
+        2,
+        "ticket.comment",
+        payload,
+        json!({"exists": "yes"}),
+    )
+    .await;
+    assert_eq!(invalid["status"], "rejected", "{invalid}");
+    assert_eq!(invalid["error"]["code"], "invalid_payload", "{invalid}");
+    assert!(writes(&started).is_empty());
+}
+
+#[tokio::test]
 async fn a_refused_write_fails_and_a_lost_answer_is_unknown() {
     let started = start().await;
     let payload = json!({"ticket": "sentry:issue:4002", "text": "LGTM"});

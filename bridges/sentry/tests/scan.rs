@@ -4,8 +4,10 @@
 
 mod common;
 
+use std::time::Duration;
+
 use armageddon_bridge::sdk::Scanned;
-use armageddon_proto::ErrorCode;
+use armageddon_proto::{BridgeState, ErrorCode, StatusPush, Timestamp};
 use common::*;
 use sentry_bridge::scan::scan;
 use serde_json::{Value, json};
@@ -323,4 +325,64 @@ async fn the_sdk_pushes_each_scope_events_before_its_report() {
             ),
         ]
     );
+}
+
+#[tokio::test]
+async fn a_rate_limited_scan_surfaces_retry_after_until_and_recovers_on_success() {
+    let started = start().await;
+    {
+        let mut world = started.world.lock().unwrap();
+        world.fail = Some(("/issues/", 429));
+        world.retry_after = Some("120");
+    }
+
+    // Trigger the next scheduled scan pass at 2026-12-15T10:05:00Z.
+    started.clock.advance(Duration::from_secs(300));
+    started
+        .daemon
+        .wait_for(WITHIN, |seen| {
+            reports(seen).len() >= 4
+                && seen
+                    .iter()
+                    .any(|s| s.path == "/v1/status" && s.body["state"] == "degraded")
+        })
+        .await;
+
+    let degraded: StatusPush = started
+        .daemon
+        .of("/v1/status")
+        .into_iter()
+        .map(|s| serde_json::from_value::<StatusPush>(s.body).unwrap())
+        .rfind(|s| s.state == BridgeState::Degraded)
+        .unwrap();
+    assert_eq!(degraded.message.as_deref(), Some("Rate-limited by Sentry"));
+    assert_eq!(
+        degraded.until,
+        Some(Timestamp::parse("2026-12-15T10:07:00Z").unwrap())
+    );
+
+    {
+        let mut world = started.world.lock().unwrap();
+        world.fail = None;
+        world.retry_after = None;
+    }
+
+    // The next scan succeeds and clears the rate-limited status.
+    started.clock.advance(Duration::from_secs(300));
+    started
+        .daemon
+        .wait_for(WITHIN, |seen| {
+            seen.iter()
+                .any(|s| s.path == "/v1/status" && s.body["state"] == "ok")
+        })
+        .await;
+
+    let recovered: StatusPush = started
+        .daemon
+        .of("/v1/status")
+        .into_iter()
+        .map(|s| serde_json::from_value::<StatusPush>(s.body).unwrap())
+        .rfind(|s| s.state == BridgeState::Ok)
+        .unwrap();
+    assert_eq!(recovered.until, None);
 }

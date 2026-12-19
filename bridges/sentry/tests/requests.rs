@@ -253,3 +253,15 @@ async fn sentry_errors_fail_the_request() {
     assert_eq!(limited["status"], "failed");
     assert_eq!(limited["error"]["code"], "rate_limited");
 }
+
+#[tokio::test]
+async fn a_server_error_on_latest_event_fails_the_object_request() {
+    let started = start().await;
+    started.world.lock().unwrap().fail = Some(("/events/latest/", 500));
+
+    let (status, _) = ask(&started, 1, "object", json!({"ref": "sentry:issue:4002"})).await;
+    assert_eq!(status, 202);
+    let failed = outcome(&started, 1).await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+    assert_eq!(failed["error"]["code"], "upstream_error", "{failed}");
+}

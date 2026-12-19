@@ -376,3 +376,49 @@ async fn an_outage_is_an_error_and_configure_tries_again_a_minute_later() {
         ]
     );
 }
+
+#[tokio::test]
+async fn a_successful_reconfigure_cancels_any_pending_retry_timer() {
+    let (sentry, seen) = fake_sentry(1).await;
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::manual();
+    let running = start(&daemon, dir.path(), clock.clone()).await;
+    wait_for_hello(&daemon, |_| true).await;
+
+    let (status, _) = put_settings(
+        &running,
+        settings(&sentry, "acme", &[]),
+        json!({"token": SENTRY_TOKEN}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    wait_for_hello(&daemon, |h| h.state == BridgeState::Error).await;
+
+    // 5s later, update settings so configure succeeds before the 60s retry timer fires.
+    clock.advance(Duration::from_secs(5));
+    let (status, _) = put_settings(
+        &running,
+        settings(&sentry, "acme", &["payments-api"]),
+        json!({"token": SENTRY_TOKEN}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    wait_for_hello(&daemon, |h| h.state == BridgeState::Ok).await;
+
+    let expected_calls = vec![
+        "/api/0/users/me/".to_owned(),
+        "/api/0/users/me/".to_owned(),
+        "/api/0/organizations/acme/".to_owned(),
+        "/api/0/projects/acme/payments-api/".to_owned(),
+    ];
+    assert_eq!(calls(&seen), expected_calls);
+    let hellos_before = hellos(&daemon).len();
+
+    // Advance past the original 60s retry window; the cancelled timer must not fire.
+    clock.advance(Duration::from_secs(60));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    assert_eq!(calls(&seen), expected_calls);
+    assert_eq!(hellos(&daemon).len(), hellos_before);
+}

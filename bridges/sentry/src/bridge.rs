@@ -11,8 +11,9 @@ use armageddon_proto::actions::ActionRequest;
 use armageddon_proto::error::Problem;
 use armageddon_proto::hello::{Account, Scope};
 use armageddon_proto::requests::RequestCall;
-use armageddon_proto::{BridgeState, ErrorCode, OpaqueId, ScopeId, Window};
+use armageddon_proto::{BridgeState, ErrorCode, OpaqueId, ScopeId, Timestamp, Window};
 use reqwest::Url;
+use tokio::task::JoinHandle;
 
 use crate::client::{self, Organization, Project, Sentry, User};
 use crate::events::EVENT_KINDS;
@@ -24,6 +25,7 @@ pub const ASSIGNED: &str = "assigned";
 pub const PROJECT_PREFIX: &str = "project:";
 
 const RETRY_CONFIGURE: Duration = Duration::from_secs(60);
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
 const MAX_ACCOUNT_NAME: usize = 100;
 
 /// A configured bridge: the client, who it acts as, and the projects it watches.
@@ -36,11 +38,23 @@ pub struct Session {
 }
 
 #[derive(Default)]
+struct RetryState {
+    generation: u64,
+    task: Option<JoinHandle<()>>,
+}
+
+#[derive(Default)]
 pub struct SentryBridge {
     session: Mutex<Option<Arc<Session>>>,
-    retrying: Arc<AtomicBool>,
+    retry: Arc<Mutex<RetryState>>,
     /// A scan was rate-limited, and the state says so until a scan goes through.
     limited: AtomicBool,
+}
+
+impl Drop for SentryBridge {
+    fn drop(&mut self) {
+        self.cancel_retry();
+    }
 }
 
 /// What configure was reading when Sentry refused it.
@@ -117,18 +131,38 @@ impl SentryBridge {
         *self.session.lock().unwrap_or_else(PoisonError::into_inner) = session;
     }
 
+    fn cancel_retry(&self) {
+        let mut state = self.retry.lock().unwrap_or_else(PoisonError::into_inner);
+        state.generation = state.generation.wrapping_add(1);
+        if let Some(task) = state.task.take() {
+            task.abort();
+        }
+    }
+
     /// The SDK runs configure again only when asked, so an outage needs a timer.
     fn retry_later(&self, ctx: &Ctx) {
-        if self.retrying.swap(true, Ordering::SeqCst) {
-            return;
+        let mut state = self.retry.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(task) = state.task.take() {
+            task.abort();
         }
-        let retrying = self.retrying.clone();
+        let generation = state.generation;
+        let retry = self.retry.clone();
         let ctx = ctx.clone();
-        tokio::spawn(async move {
+        state.task = Some(tokio::spawn(async move {
             ctx.sleep(RETRY_CONFIGURE).await;
-            retrying.store(false, Ordering::SeqCst);
-            ctx.reconfigure();
-        });
+            let should_reconfigure = {
+                let mut state = retry.lock().unwrap_or_else(PoisonError::into_inner);
+                if state.generation == generation {
+                    state.task = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_reconfigure {
+                ctx.reconfigure();
+            }
+        }));
     }
 
     fn not_configured(&self, error: client::Error, reading: Reading<'_>, ctx: &Ctx) -> Configured {
@@ -204,6 +238,7 @@ impl Bridge for SentryBridge {
     }
 
     async fn configure(&self, settings: &Settings, ctx: &Ctx) -> Configured {
+        self.cancel_retry();
         self.set_session(None);
         let config = match Config::read(settings) {
             Read::Ready(config) => config,
@@ -241,10 +276,11 @@ impl Bridge for SentryBridge {
         }
         match &result.stopped {
             Some(client::Error::Unauthorized) => ctx.reconfigure(),
-            Some(client::Error::RateLimited { .. }) => {
+            Some(client::Error::RateLimited { retry_after }) => {
                 self.limited.store(true, Ordering::SeqCst);
                 let message = "Rate-limited by Sentry".to_owned();
-                ctx.set_status(BridgeState::Degraded, Some(message), None);
+                let until = retry_after.and_then(|wait| rate_limit_until(ctx.now(), wait));
+                ctx.set_status(BridgeState::Degraded, Some(message), until);
             }
             Some(_) => {}
             None => {
@@ -313,6 +349,11 @@ fn account_name(me: &User) -> Option<String> {
     Some(name.chars().take(MAX_ACCOUNT_NAME).collect())
 }
 
+fn rate_limit_until(now: Timestamp, retry_after: Duration) -> Option<Timestamp> {
+    let wait = retry_after.min(MAX_RETRY_AFTER);
+    now.as_jiff().checked_add(wait).ok().map(Timestamp::from)
+}
+
 fn scope(id: &str, label: &str, kind: &str, interval: Option<u32>) -> Result<Scope, String> {
     Ok(Scope {
         id: ScopeId::try_from(id).map_err(|e| format!("scope {id}: {e}"))?,
@@ -354,5 +395,18 @@ mod tests {
         assert_eq!(name("", "zward").as_deref(), Some("zward"));
         assert_eq!(name("zed@example.com", "zed@example.com"), None);
         assert_eq!(name(" ", ""), None);
+    }
+
+    #[test]
+    fn rate_limit_until_adds_and_caps_retry_after() {
+        let now = Timestamp::parse("2026-12-15T10:00:00Z").unwrap();
+        assert_eq!(
+            rate_limit_until(now, Duration::from_secs(120)),
+            Some(Timestamp::parse("2026-12-15T10:02:00Z").unwrap())
+        );
+        assert_eq!(
+            rate_limit_until(now, Duration::from_secs(7200)),
+            Some(Timestamp::parse("2026-12-15T11:00:00Z").unwrap())
+        );
     }
 }

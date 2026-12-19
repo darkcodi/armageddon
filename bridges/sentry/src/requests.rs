@@ -182,6 +182,10 @@ pub async fn answer(session: &Session, call: &RequestCall, ctx: &Ctx) -> Answere
     })
 }
 
+fn cut_chars(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
 fn failed(error: &client::Error) -> Answered {
     let code = match error {
         client::Error::Unauthorized => ErrorCode::Unauthorized,
@@ -190,7 +194,7 @@ fn failed(error: &client::Error) -> Answered {
         _ => ErrorCode::UpstreamError,
     };
     let message = error.to_string();
-    Answered::failed(code, events::cut(&message, MAX_MESSAGE_CHARS))
+    Answered::failed(code, cut_chars(&message, MAX_MESSAGE_CHARS))
 }
 
 async fn object(
@@ -217,7 +221,7 @@ async fn object(
     // An issue whose events are gone is still worth reading.
     let event = match sentry.latest_event(org, &issue.id).await {
         Ok(event) => Some(event),
-        Err(client::Error::Status { .. } | client::Error::Decode { .. }) => None,
+        Err(client::Error::Status { status: 404, .. } | client::Error::Decode { .. }) => None,
         Err(e) => return Err(e),
     };
     let text = event.as_ref().and_then(trace::render);
@@ -261,7 +265,7 @@ fn object_result(value: Value) -> Answered {
             let message = format!("Sentry gave a value the protocol does not allow: {e}");
             Answered::failed(
                 ErrorCode::UpstreamError,
-                events::cut(&message, MAX_MESSAGE_CHARS),
+                cut_chars(&message, MAX_MESSAGE_CHARS),
             )
         }
     }
@@ -384,5 +388,34 @@ mod tests {
         ] {
             assert_eq!(Target::parse(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn failed_messages_truncate_by_char_count() {
+        let prefix_chars = "Sentry can't be reached: ".chars().count();
+        let short_error = client::Error::Network("é".repeat(250 - prefix_chars));
+        let expected_short = short_error.to_string();
+        assert_eq!(expected_short.chars().count(), 250);
+        assert!(expected_short.len() > MAX_MESSAGE_CHARS);
+        let Answered::Failed(short_detail) = failed(&short_error) else {
+            panic!("expected Answered::Failed");
+        };
+        assert_eq!(short_detail.message, expected_short);
+
+        let long_error = client::Error::Network("é".repeat(350 - prefix_chars));
+        let full_long = long_error.to_string();
+        assert_eq!(full_long.chars().count(), 350);
+        let Answered::Failed(long_detail) = failed(&long_error) else {
+            panic!("expected Answered::Failed");
+        };
+        assert!(long_detail.message.chars().count() <= MAX_MESSAGE_CHARS);
+        assert_eq!(long_detail.message.chars().count(), MAX_MESSAGE_CHARS);
+        assert_eq!(
+            long_detail.message,
+            full_long
+                .chars()
+                .take(MAX_MESSAGE_CHARS)
+                .collect::<String>()
+        );
     }
 }

@@ -248,10 +248,20 @@ async fn checked_issue(
         )));
     };
     let preconditions = &action.preconditions;
+    let exists = match preconditions.exists() {
+        Some(Ok(v)) => Some(v),
+        Some(Err(e)) => return Err(stop(rejected(ErrorCode::InvalidPayload, e.to_string()))),
+        None => None,
+    };
     let org = session.organization.slug.as_str();
     let issue = match session.sentry.issue(org, id).await {
-        Ok(issue) => issue,
-        Err(client::Error::Status { status: 404, .. }) if preconditions.exists().is_some() => {
+        Ok(issue) => {
+            if exists == Some(false) {
+                return Err(stop(Acted::precondition_failed(EXISTS, json!(true))));
+            }
+            issue
+        }
+        Err(client::Error::Status { status: 404, .. }) if exists == Some(true) => {
             return Err(stop(Acted::precondition_failed_finding_nothing(EXISTS)));
         }
         Err(e) => return Err(read_failed(e)),

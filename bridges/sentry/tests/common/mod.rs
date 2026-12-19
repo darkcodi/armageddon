@@ -29,6 +29,8 @@ pub struct World {
     pub calls: Vec<String>,
     /// Answers every call whose path holds the text with this status.
     pub fail: Option<(&'static str, u16)>,
+    /// Optional `Retry-After` header returned alongside `fail`.
+    pub retry_after: Option<&'static str>,
     /// More open issues are assigned to the person than one page holds.
     pub more_assigned: bool,
     /// Each write: its method, path and body.
@@ -290,17 +292,20 @@ pub async fn serve(
     let path = uri.path().to_owned();
     let query = pairs(uri.query().unwrap_or_default());
     let shown: Vec<String> = query.iter().map(|(k, v)| format!("{k}={v}")).collect();
-    let (fail, more_assigned) = {
+    let (fail, retry_after, more_assigned) = {
         let mut world = world.lock().unwrap();
         world
             .calls
             .push(format!("{method} {path}?{}", shown.join("&")));
-        (world.fail, world.more_assigned)
+        (world.fail, world.retry_after, world.more_assigned)
     };
     let mut out = HeaderMap::new();
     if let Some((part, status)) = fail
         && path.contains(part)
     {
+        if let Some(retry_after) = retry_after {
+            out.insert(header::RETRY_AFTER, HeaderValue::from_static(retry_after));
+        }
         return (StatusCode::from_u16(status).unwrap(), out, "{}".into());
     }
     let auth = headers
@@ -444,6 +449,7 @@ pub fn reports(seen: &[Seen]) -> Vec<(usize, Value)> {
 pub struct Started {
     pub world: Shared,
     pub daemon: FakeDaemon,
+    pub clock: FakeClock,
     pub base: String,
     _running: Running,
     _dir: TempDir,
@@ -456,7 +462,7 @@ pub async fn start() -> Started {
     let dir = tempfile::tempdir().unwrap();
     let clock = FakeClock::manual_at(Timestamp::parse("2026-12-15T10:00:00Z").unwrap());
     let running = Sdk::new(SentryBridge::new(), testing::env(&daemon.url, dir.path()))
-        .clock(clock)
+        .clock(clock.clone())
         .log(Lines::default().log())
         .start()
         .await
@@ -478,6 +484,7 @@ pub async fn start() -> Started {
     Started {
         world,
         daemon,
+        clock,
         base,
         _running: running,
         _dir: dir,

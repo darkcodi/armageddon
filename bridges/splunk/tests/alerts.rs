@@ -34,7 +34,7 @@ fn fired_calls(world: &Shared) -> Vec<String> {
 async fn an_owners_scan_reports_the_alerts_it_owns_that_fired_in_the_window() {
     let world = Shared::default();
     let session = session(&world).await;
-    let events = complete(scan(&session, SCOPE, window()).await.into_scanned());
+    let events = complete(scan(&session, SCOPE, window(), now()).await.into_scanned());
 
     let silence = fired_id("2026-12-15T09:55:30Z", "custody%20gw%20silence");
     let errors = fired_id("2026-12-15T09:59:10Z", "custody-gw-errors");
@@ -78,7 +78,8 @@ async fn more_fired_alerts_than_five_pages_is_partial() {
     let world = Shared::default();
     world.lock().unwrap().fired_many = Some(600);
     let session = session(&world).await;
-    let (events, code, message) = partial(scan(&session, SCOPE, window()).await.into_scanned());
+    let (events, code, message) =
+        partial(scan(&session, SCOPE, window(), now()).await.into_scanned());
     assert_eq!(events.len(), 500);
     assert_eq!(code, ErrorCode::UpstreamError);
     assert_eq!(message, "more than 500 fired alerts since the window");
@@ -91,7 +92,7 @@ async fn a_window_older_than_splunk_keeps_alerts_is_partial() {
     let session = session(&world).await;
     let at = |s: &str| Timestamp::parse(s).unwrap();
     let old = Window::new(at("2026-12-13T10:00:00Z"), at("2026-12-15T10:00:00Z")).unwrap();
-    let (events, _, message) = partial(scan(&session, SCOPE, old).await.into_scanned());
+    let (events, _, message) = partial(scan(&session, SCOPE, old, now()).await.into_scanned());
     assert_eq!(events.len(), 3);
     assert_eq!(
         message,
@@ -100,11 +101,37 @@ async fn a_window_older_than_splunk_keeps_alerts_is_partial() {
 }
 
 #[tokio::test]
+async fn a_short_backfill_window_from_three_days_ago_is_partial() {
+    let world = Shared::default();
+    let session = session(&world).await;
+    let at = |s: &str| Timestamp::parse(s).unwrap();
+    let backfill = Window::new(at("2026-12-12T08:00:00Z"), at("2026-12-12T10:00:00Z")).unwrap();
+    let (events, code, message) =
+        partial(scan(&session, SCOPE, backfill, now()).await.into_scanned());
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(code, ErrorCode::UpstreamError);
+    assert_eq!(
+        message,
+        "the window starts before the oldest fired alert Splunk keeps"
+    );
+}
+
+#[tokio::test]
+async fn a_recent_two_hour_window_ending_at_now_is_complete() {
+    let world = Shared::default();
+    let session = session(&world).await;
+    let at = |s: &str| Timestamp::parse(s).unwrap();
+    let recent = Window::new(at("2026-12-15T08:00:00Z"), now()).unwrap();
+    let events = complete(scan(&session, SCOPE, recent, now()).await.into_scanned());
+    assert_eq!(events.len(), 3);
+}
+
+#[tokio::test]
 async fn a_refused_token_fails_the_alerts_scan() {
     let world = Shared::default();
     world.lock().unwrap().fail = Some(("/fired_alerts/", 401));
     let session = session(&world).await;
-    match scan(&session, SCOPE, window()).await.into_scanned() {
+    match scan(&session, SCOPE, window(), now()).await.into_scanned() {
         Scanned::Failed(error) => assert_eq!(error.code, ErrorCode::Unauthorized),
         other => panic!("not failed: {other:?}"),
     }

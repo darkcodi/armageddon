@@ -36,6 +36,8 @@ pub struct World {
     pub searches: Vec<Vec<(String, String)>>,
     /// Answers every call whose path holds the text with this status.
     pub fail: Option<(&'static str, u16)>,
+    /// Optional `Retry-After` header sent with `fail`.
+    pub retry_after: Option<&'static str>,
     /// A warning Splunk adds to each search's answer.
     pub warning: Option<&'static str>,
     /// Lists this many fired alerts of custody, one a second back from 09:59:59, instead of
@@ -386,23 +388,36 @@ pub async fn serve(
     uri: Uri,
     headers: HeaderMap,
     body: String,
-) -> (StatusCode, String) {
+) -> (StatusCode, HeaderMap, String) {
     let path = uri.path().to_owned();
     let form = form(&body);
-    let (fail, warning, many) = {
+    let (fail, retry_after, warning, many) = {
         let mut world = world.lock().unwrap();
         let query = uri.query().unwrap_or_default();
         world.calls.push(format!("{method} {path}?{query}"));
         if method == Method::POST {
             world.searches.push(form.clone());
         }
-        (world.fail, world.warning, world.fired_many)
+        (
+            world.fail,
+            world.retry_after,
+            world.warning,
+            world.fired_many,
+        )
     };
     let query = self::form(uri.query().unwrap_or_default());
     if let Some((part, status)) = fail
         && path.contains(part)
     {
-        return (StatusCode::from_u16(status).unwrap(), "{}".into());
+        let mut reply_headers = HeaderMap::new();
+        if let Some(value) = retry_after {
+            reply_headers.insert(header::RETRY_AFTER, value.parse().unwrap());
+        }
+        return (
+            StatusCode::from_u16(status).unwrap(),
+            reply_headers,
+            "{}".into(),
+        );
     }
     let auth = headers
         .get(header::AUTHORIZATION)
@@ -410,31 +425,35 @@ pub async fn serve(
     if auth != Some(&format!("Bearer {SPLUNK_TOKEN}")) {
         let body =
             json!({"messages": [{"type": "WARN", "text": "call not properly authenticated"}]});
-        return (StatusCode::UNAUTHORIZED, body.to_string());
+        return (StatusCode::UNAUTHORIZED, HeaderMap::new(), body.to_string());
     }
     if value(&query, "output_mode") != Some("json") {
-        return (StatusCode::OK, "<feed/>".into());
+        return (StatusCode::OK, HeaderMap::new(), "<feed/>".into());
     }
     match (method, path.as_str()) {
         (Method::GET, "/services/authentication/current-context") => {
             let body = json!({"entry": [{"name": "context", "content": {
                 "username": "svc-zzz", "realname": "Zed Ward", "roles": ["user"]
             }}]});
-            (StatusCode::OK, body.to_string())
+            (StatusCode::OK, HeaderMap::new(), body.to_string())
         }
         (Method::POST, "/services/search/jobs") => {
             let (status, body) = search(&form, warning);
-            (status, body.to_string())
+            (status, HeaderMap::new(), body.to_string())
         }
         (Method::GET, "/servicesNS/-/-/alerts/fired_alerts/-") => {
             let sorted = value(&query, "sort_key") == Some("trigger_time")
                 && value(&query, "sort_dir") == Some("desc");
             if !sorted {
-                return (StatusCode::BAD_REQUEST, "{}".into());
+                return (StatusCode::BAD_REQUEST, HeaderMap::new(), "{}".into());
             }
-            (StatusCode::OK, fired_page(&query, many).to_string())
+            (
+                StatusCode::OK,
+                HeaderMap::new(),
+                fired_page(&query, many).to_string(),
+            )
         }
-        _ => (StatusCode::NOT_FOUND, "{}".into()),
+        _ => (StatusCode::NOT_FOUND, HeaderMap::new(), "{}".into()),
     }
 }
 
@@ -502,6 +521,10 @@ pub fn calls(world: &Shared) -> Vec<String> {
     world.lock().unwrap().calls.clone()
 }
 
+pub fn now() -> Timestamp {
+    Timestamp::parse("2026-12-15T10:00:00Z").unwrap()
+}
+
 pub fn window() -> Window {
     let at = |s: &str| Timestamp::parse(s).unwrap();
     Window::new(at("2026-12-15T09:50:00Z"), at("2026-12-15T10:00:00Z")).unwrap()
@@ -559,6 +582,7 @@ pub struct Started {
     pub world: Shared,
     pub daemon: FakeDaemon,
     pub base: String,
+    pub clock: FakeClock,
     _running: Running,
     _dir: TempDir,
 }
@@ -600,9 +624,9 @@ pub async fn start_with(mut values: Value) -> Started {
     let splunk = fake_splunk(world.clone()).await;
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
-    let clock = FakeClock::manual_at(Timestamp::parse("2026-12-15T10:00:00Z").unwrap());
+    let clock = FakeClock::manual_at(now());
     let running = Sdk::new(SplunkBridge::new(), testing::env(&daemon.url, dir.path()))
-        .clock(clock)
+        .clock(clock.clone())
         .log(Lines::default().log())
         .start()
         .await
@@ -622,6 +646,7 @@ pub async fn start_with(mut values: Value) -> Started {
         world,
         daemon,
         base,
+        clock,
         _running: running,
         _dir: dir,
     }

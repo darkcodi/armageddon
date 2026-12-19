@@ -5,7 +5,7 @@
 //! line a little late: the SDK starts each window a while before the last one ended, for that.
 
 use armageddon_bridge::sdk::Scanned;
-use armageddon_proto::{ErrorCode, Window};
+use armageddon_proto::{ErrorCode, Timestamp, Window};
 
 use crate::bridge::{OWNER_PREFIX, QUERY_PREFIX, Session};
 use crate::client::{self, LINE_FIELDS, Search};
@@ -58,13 +58,13 @@ impl ScanResult {
     }
 }
 
-pub async fn scan(session: &Session, scope: &str, window: Window) -> ScanResult {
+pub async fn scan(session: &Session, scope: &str, window: Window, now: Timestamp) -> ScanResult {
     let config = &session.config;
     if let Some(owner) = scope
         .strip_prefix(OWNER_PREFIX)
         .and_then(|name| config.owners.iter().find(|o| *o == name))
     {
-        return alerts::scan(session, scope, owner, window).await;
+        return alerts::scan(session, scope, owner, window, now).await;
     }
     let query = scope
         .strip_prefix(QUERY_PREFIX)

@@ -27,7 +27,11 @@ fn pairs(form: &[(String, String)]) -> Vec<(&str, &str)> {
 async fn a_bucket_with_fewer_lines_than_the_min_is_a_breach() {
     let world = Shared::default();
     let session = session(&world).await;
-    let events = complete(scan(&session, "query:quiet", window()).await.into_scanned());
+    let events = complete(
+        scan(&session, "query:quiet", window(), now())
+            .await
+            .into_scanned(),
+    );
 
     assert_eq!(ids(&events), [QUIET]);
     let breach = find(&events, QUIET);
@@ -78,7 +82,11 @@ async fn a_bucket_with_fewer_lines_than_the_min_is_a_breach() {
 async fn a_bucket_with_more_lines_than_the_max_is_a_breach() {
     let world = Shared::default();
     let session = session(&world).await;
-    let events = complete(scan(&session, "query:noisy", window()).await.into_scanned());
+    let events = complete(
+        scan(&session, "query:noisy", window(), now())
+            .await
+            .into_scanned(),
+    );
 
     assert_eq!(ids(&events), [NOISY]);
     let breach = find(&events, NOISY);
@@ -96,7 +104,11 @@ async fn a_run_of_breached_buckets_is_one_event() {
     let world = Shared::default();
     let session = session(&world).await;
     let run = window_at("2026-12-15T09:56:00Z", "2026-12-15T10:06:00Z");
-    let events = complete(scan(&session, "query:noisy", run).await.into_scanned());
+    let events = complete(
+        scan(&session, "query:noisy", run, now())
+            .await
+            .into_scanned(),
+    );
     assert_eq!(ids(&events), [NOISY]);
 }
 
@@ -105,7 +117,11 @@ async fn a_run_from_an_earlier_window_gives_no_event() {
     let world = Shared::default();
     let session = session(&world).await;
     let later = window_at("2026-12-15T10:01:00Z", "2026-12-15T10:11:00Z");
-    let events = complete(scan(&session, "query:noisy", later).await.into_scanned());
+    let events = complete(
+        scan(&session, "query:noisy", later, now())
+            .await
+            .into_scanned(),
+    );
     assert!(events.is_empty(), "{events:?}");
 }
 
@@ -114,7 +130,11 @@ async fn a_breach_after_a_good_bucket_starts_a_new_run() {
     let world = Shared::default();
     let session = session(&world).await;
     let later = window_at("2026-12-15T10:06:00Z", "2026-12-15T10:16:00Z");
-    let events = complete(scan(&session, "query:quiet", later).await.into_scanned());
+    let events = complete(
+        scan(&session, "query:quiet", later, now())
+            .await
+            .into_scanned(),
+    );
     assert_eq!(ids(&events), [QUIET_AGAIN]);
 }
 
@@ -122,8 +142,16 @@ async fn a_breach_after_a_good_bucket_starts_a_new_run() {
 async fn the_same_window_gives_the_same_breach() {
     let world = Shared::default();
     let session = session(&world).await;
-    let first = complete(scan(&session, "query:quiet", window()).await.into_scanned());
-    let again = complete(scan(&session, "query:quiet", window()).await.into_scanned());
+    let first = complete(
+        scan(&session, "query:quiet", window(), now())
+            .await
+            .into_scanned(),
+    );
+    let again = complete(
+        scan(&session, "query:quiet", window(), now())
+            .await
+            .into_scanned(),
+    );
     assert_eq!(first, again);
 }
 
@@ -133,7 +161,11 @@ async fn a_window_with_no_settled_bucket_searches_nothing() {
     let session = session(&world).await;
     let at = |s: &str| Timestamp::parse(s).unwrap();
     let short = Window::new(at("2026-12-15T09:56:30Z"), at("2026-12-15T09:58:00Z")).unwrap();
-    let events = complete(scan(&session, "query:noisy", short).await.into_scanned());
+    let events = complete(
+        scan(&session, "query:noisy", short, now())
+            .await
+            .into_scanned(),
+    );
     assert!(events.is_empty());
     assert!(searches(&world).is_empty());
 }
@@ -142,7 +174,7 @@ async fn a_window_with_no_settled_bucket_searches_nothing() {
 async fn a_count_query_that_makes_a_table_is_partial() {
     let world = Shared::default();
     let session = session(&world).await;
-    let scanned = scan(&session, "query:table-count", window()).await;
+    let scanned = scan(&session, "query:table-count", window(), now()).await;
     match scanned.into_scanned() {
         Scanned::Partial(events, error) => {
             assert!(events.is_empty());
@@ -157,7 +189,10 @@ async fn a_splunk_warning_makes_a_count_partial() {
     let world = Shared::default();
     world.lock().unwrap().warning = Some("Search auto-finalized after time limit");
     let session = session(&world).await;
-    match scan(&session, "query:quiet", window()).await.into_scanned() {
+    match scan(&session, "query:quiet", window(), now())
+        .await
+        .into_scanned()
+    {
         Scanned::Partial(events, error) => {
             assert_eq!(ids(&events), [QUIET]);
             assert!(

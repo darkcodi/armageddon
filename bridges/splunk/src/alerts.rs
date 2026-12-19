@@ -18,7 +18,13 @@ const MAX_PAGES: usize = 5;
 /// How long Splunk keeps a fired alert unless the alert says otherwise (`alert.expires`).
 const KEPT_MILLIS: i64 = 24 * 60 * 60 * 1000;
 
-pub async fn scan(session: &Session, scope: &str, owner: &str, window: Window) -> ScanResult {
+pub async fn scan(
+    session: &Session,
+    scope: &str,
+    owner: &str,
+    window: Window,
+    now: Timestamp,
+) -> ScanResult {
     let mut result = ScanResult::default();
     let (from, to) = (millis(window.from()), millis(window.to()));
     let web = events::web_base(&session.config.base_url);
@@ -64,7 +70,7 @@ pub async fn scan(session: &Session, scope: &str, owner: &str, window: Window) -
         );
         result.missed.push(missed);
     }
-    if ended && from < to - KEPT_MILLIS {
+    if ended && from < millis(now).saturating_sub(KEPT_MILLIS) {
         let missed = "the window starts before the oldest fired alert Splunk keeps";
         result.missed.push(missed.to_owned());
     }

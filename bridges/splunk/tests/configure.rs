@@ -315,3 +315,46 @@ async fn an_outage_is_an_error_and_configure_tries_again_a_minute_later() {
     assert_eq!(hello.account.unwrap().name.as_deref(), Some("svc-zzz"));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn a_successful_reconfigure_cancels_the_pending_retry_timer() {
+    let (splunk, calls) = fake_splunk(1).await;
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::manual();
+    let running = start(&daemon, dir.path(), clock.clone()).await;
+    wait_for_hello(&daemon, |_| true).await;
+
+    let (status, _) = put_settings(
+        &running,
+        json!({"base_url": splunk}),
+        json!({"token": SPLUNK_TOKEN}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    wait_for_hello(&daemon, |h| h.state == BridgeState::Error).await;
+    // Wait until the spawned retry task has started sleeping on the clock.
+    let started = std::time::Instant::now();
+    while !clock.sleeps().contains(&Duration::from_secs(60)) {
+        assert!(started.elapsed() < WAIT, "retry timer never started");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    clock.advance(Duration::from_secs(5));
+    let (status, _) = put_settings(
+        &running,
+        json!({"base_url": splunk}),
+        json!({"token": SPLUNK_TOKEN}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    wait_for_hello(&daemon, |h| h.state == BridgeState::Ok).await;
+    let hellos_after_ok = hellos(&daemon).len();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // Advance past the original 60s retry deadline and verify no stale reconfigure fires.
+    clock.advance(Duration::from_secs(60));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(hellos(&daemon).len(), hellos_after_ok);
+}

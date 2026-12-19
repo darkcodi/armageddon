@@ -10,7 +10,8 @@ use armageddon_bridge::sdk::{
 use armageddon_proto::error::Problem;
 use armageddon_proto::hello::{Account, Scope};
 use armageddon_proto::requests::RequestCall;
-use armageddon_proto::{BridgeState, ErrorCode, OpaqueId, ScopeId, Window};
+use armageddon_proto::{BridgeState, ErrorCode, OpaqueId, ScopeId, Timestamp, Window};
+use tokio::task::JoinHandle;
 
 use crate::client::{self, Splunk, User};
 use crate::events::EVENT_KINDS;
@@ -24,6 +25,7 @@ pub const QUERY_PREFIX: &str = "query:";
 pub const OWNER_PREFIX: &str = "owner:";
 
 const RETRY_CONFIGURE: Duration = Duration::from_secs(60);
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
 const MAX_ACCOUNT_NAME: usize = 100;
 
 /// A configured bridge: the client, and who it reads as.
@@ -34,11 +36,23 @@ pub struct Session {
 }
 
 #[derive(Default)]
+struct RetryTimer {
+    generation: u64,
+    task: Option<JoinHandle<()>>,
+}
+
+#[derive(Default)]
 pub struct SplunkBridge {
     session: Mutex<Option<Arc<Session>>>,
-    retrying: Arc<AtomicBool>,
+    retry: Arc<Mutex<RetryTimer>>,
     /// A scan was rate-limited, and the state says so until a scan goes through.
     limited: AtomicBool,
+}
+
+impl Drop for SplunkBridge {
+    fn drop(&mut self) {
+        self.cancel_retry();
+    }
 }
 
 impl SplunkBridge {
@@ -57,21 +71,41 @@ impl SplunkBridge {
         *self.session.lock().unwrap_or_else(PoisonError::into_inner) = session;
     }
 
-    /// The SDK runs configure again only when asked, so an outage needs a timer.
-    fn retry_later(&self, ctx: &Ctx) {
-        if self.retrying.swap(true, Ordering::SeqCst) {
-            return;
+    fn cancel_retry(&self) -> u64 {
+        let mut retry = self.retry.lock().unwrap_or_else(PoisonError::into_inner);
+        retry.generation = retry.generation.wrapping_add(1);
+        if let Some(task) = retry.task.take() {
+            task.abort();
         }
-        let retrying = self.retrying.clone();
-        let ctx = ctx.clone();
-        tokio::spawn(async move {
-            ctx.sleep(RETRY_CONFIGURE).await;
-            retrying.store(false, Ordering::SeqCst);
-            ctx.reconfigure();
-        });
+        retry.generation
     }
 
-    fn not_configured(&self, error: client::Error, ctx: &Ctx) -> Configured {
+    /// The SDK runs configure again only when asked, so an outage needs a timer.
+    fn retry_later(&self, ctx: &Ctx, generation: u64) {
+        let mut retry = self.retry.lock().unwrap_or_else(PoisonError::into_inner);
+        if retry.generation != generation || retry.task.is_some() {
+            return;
+        }
+        let state = self.retry.clone();
+        let ctx = ctx.clone();
+        retry.task = Some(tokio::spawn(async move {
+            ctx.sleep(RETRY_CONFIGURE).await;
+            let fire = {
+                let mut retry = state.lock().unwrap_or_else(PoisonError::into_inner);
+                if retry.generation == generation {
+                    retry.task = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if fire {
+                ctx.reconfigure();
+            }
+        }));
+    }
+
+    fn not_configured(&self, error: client::Error, ctx: &Ctx, generation: u64) -> Configured {
         match error {
             client::Error::Unauthorized => {
                 Configured::needs_settings("Splunk refused the token: set a new one")
@@ -91,7 +125,7 @@ impl SplunkBridge {
             }
             other => {
                 ctx.log(Level::Warn, format!("configure: {other}"));
-                self.retry_later(ctx);
+                self.retry_later(ctx, generation);
                 Configured::error(format!("{other}. Trying again in a minute"))
             }
         }
@@ -119,6 +153,7 @@ impl Bridge for SplunkBridge {
     }
 
     async fn configure(&self, settings: &Settings, ctx: &Ctx) -> Configured {
+        let generation = self.cancel_retry();
         self.set_session(None);
         let config = match Config::read(settings) {
             Read::Ready(config) => config,
@@ -134,7 +169,7 @@ impl Bridge for SplunkBridge {
         };
         let me = match splunk.current_user().await {
             Ok(me) => me,
-            Err(e) => return self.not_configured(e, ctx),
+            Err(e) => return self.not_configured(e, ctx, generation),
         };
         let configured = match configured(&config, &me) {
             Ok(configured) => configured,
@@ -154,16 +189,17 @@ impl Bridge for SplunkBridge {
         let Some(session) = self.session() else {
             return Scanned::failed(ErrorCode::Unavailable, "the bridge is not configured");
         };
-        let result = scan::scan(&session, scope.id.as_str(), window).await;
+        let result = scan::scan(&session, scope.id.as_str(), window, ctx.now()).await;
         for missed in &result.missed {
             ctx.log(Level::Warn, format!("scan {}: {missed}", scope.id));
         }
         match &result.stopped {
             Some(client::Error::Unauthorized) => ctx.reconfigure(),
-            Some(client::Error::RateLimited { .. }) => {
+            Some(client::Error::RateLimited { retry_after }) => {
                 self.limited.store(true, Ordering::SeqCst);
                 let message = "Rate-limited by Splunk".to_owned();
-                ctx.set_status(BridgeState::Degraded, Some(message), None);
+                let until = retry_after.and_then(|after| rate_limit_until(ctx.now(), after));
+                ctx.set_status(BridgeState::Degraded, Some(message), until);
             }
             Some(_) => {}
             None => {
@@ -217,6 +253,16 @@ fn account_name(name: &str) -> Option<String> {
     Some(name.chars().take(MAX_ACCOUNT_NAME).collect())
 }
 
+fn rate_limit_until(now: Timestamp, retry_after: Duration) -> Option<Timestamp> {
+    if retry_after.is_zero() {
+        return None;
+    }
+    now.as_jiff()
+        .checked_add(retry_after.min(MAX_RETRY_AFTER))
+        .ok()
+        .map(Timestamp::from)
+}
+
 fn scope(id: &str, label: &str, kind: &str, interval: Option<u32>) -> Result<Scope, String> {
     Ok(Scope {
         id: ScopeId::try_from(id).map_err(|e| format!("scope {id}: {e}"))?,
@@ -238,5 +284,19 @@ mod tests {
         assert_eq!(account_name("  "), None);
         let long = "z".repeat(MAX_ACCOUNT_NAME + 10);
         assert_eq!(account_name(&long).unwrap().len(), MAX_ACCOUNT_NAME);
+    }
+
+    #[test]
+    fn rate_limit_until_adds_and_caps_retry_after() {
+        let now = Timestamp::parse("2026-12-15T10:00:00Z").unwrap();
+        assert_eq!(rate_limit_until(now, Duration::ZERO), None);
+        assert_eq!(
+            rate_limit_until(now, Duration::from_secs(120)),
+            Some(Timestamp::parse("2026-12-15T10:02:00Z").unwrap())
+        );
+        assert_eq!(
+            rate_limit_until(now, Duration::from_secs(86_400)),
+            Some(Timestamp::parse("2026-12-15T11:00:00Z").unwrap())
+        );
     }
 }

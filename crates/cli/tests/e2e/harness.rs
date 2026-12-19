@@ -515,12 +515,14 @@ impl UrlMock {
 pub use crate::port::free_port;
 
 /// How often [`run_copy`] tries a copy that is still busy, 20 ms apart.
+#[cfg(target_os = "linux")]
 const BUSY_TRIES: u32 = 100;
 
 /// Runs `command`, a copy of this test binary, to completion. A sibling test
 /// that forks while the copy is being written holds its write descriptor until
 /// that child execs, and Linux refuses to exec a file open for writing
 /// (ETXTBSY). Renaming keeps the inode, so wait briefly for it to close.
+#[cfg(target_os = "linux")]
 pub async fn run_copy(command: &mut tokio::process::Command) -> std::process::Output {
     for _ in 0..BUSY_TRIES {
         match command.output().await {

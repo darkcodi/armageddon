@@ -203,8 +203,18 @@ impl Bridge for JiraBridge {
                 "jira.exists",
                 JIRA_ACTIONS,
                 Some(json!({
-                    "ticket": "<issue ref>",
-                    "exists": true
+                    "type": "object",
+                    "required": ["ticket"],
+                    "properties": {
+                        "ticket": {
+                            "type": "string",
+                            "description": "Jira issue ref"
+                        },
+                        "exists": {
+                            "type": "boolean",
+                            "description": "Whether the Jira issue must exist (defaults to true)"
+                        }
+                    }
                 })),
                 "The Jira issue still exists",
                 true,
@@ -213,8 +223,18 @@ impl Bridge for JiraBridge {
                 "jira.ticket_status",
                 JIRA_ACTIONS,
                 Some(json!({
-                    "ticket": "<issue ref>",
-                    "status": "<status name>"
+                    "type": "object",
+                    "required": ["ticket", "status"],
+                    "properties": {
+                        "ticket": {
+                            "type": "string",
+                            "description": "Jira issue ref"
+                        },
+                        "status": {
+                            "type": "string",
+                            "description": "Expected Jira issue status"
+                        }
+                    }
                 })),
                 "The Jira issue is still in this status",
                 true,

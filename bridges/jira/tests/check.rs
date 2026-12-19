@@ -98,7 +98,20 @@ async fn hello_declares_descriptions_and_jira_preconditions() {
     );
     assert_eq!(
         exists.params,
-        Some(json!({"ticket": "<issue ref>", "exists": true}))
+        Some(json!({
+            "type": "object",
+            "required": ["ticket"],
+            "properties": {
+                "ticket": {
+                    "type": "string",
+                    "description": "Jira issue ref"
+                },
+                "exists": {
+                    "type": "boolean",
+                    "description": "Whether the Jira issue must exist (defaults to true)"
+                }
+            }
+        }))
     );
     assert_eq!(exists.about, "The Jira issue still exists");
     assert!(exists.default);
@@ -115,7 +128,20 @@ async fn hello_declares_descriptions_and_jira_preconditions() {
     );
     assert_eq!(
         status.params,
-        Some(json!({"ticket": "<issue ref>", "status": "<status name>"}))
+        Some(json!({
+            "type": "object",
+            "required": ["ticket", "status"],
+            "properties": {
+                "ticket": {
+                    "type": "string",
+                    "description": "Jira issue ref"
+                },
+                "status": {
+                    "type": "string",
+                    "description": "Expected Jira issue status"
+                }
+            }
+        }))
     );
     assert_eq!(status.about, "The Jira issue is still in this status");
     assert!(status.default);

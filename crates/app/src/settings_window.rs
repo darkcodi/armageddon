@@ -755,7 +755,11 @@ impl SettingsWindow {
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.show(Page::Bridges, window, cx)),
                 )
-                .child(icon("cable", 16, muted))
+                .child(
+                    div()
+                        .debug_selector(move || format!("settings-row-icon-{ix}"))
+                        .child(icon("cable", 16, muted)),
+                )
                 .child(label("Bridges".into()))
                 .into_any_element(),
             Page::Bridge(id) => {
@@ -764,11 +768,22 @@ impl SettingsWindow {
                 };
                 let glyph = bridge_pages::nav_mark(ix, bridge, cx);
                 let name: SharedString = bridge.name.clone().into();
+                let off = !self.enabled(bridge)
+                    && !matches!(
+                        bridge.status,
+                        armageddon_proto::local_api::BridgeStatus::Removing { .. }
+                    );
+                let dim = if off { 0.55 } else { 1. };
                 row.on_click(
                     cx.listener(move |this, _, window, cx| this.show(page.clone(), window, cx)),
                 )
-                .pl(px(32.))
-                .child(label(name))
+                .pl(px(24.))
+                .child(
+                    div()
+                        .debug_selector(move || format!("settings-row-icon-{ix}"))
+                        .child(ui::bridge_badge(bridge, 16., cx).opacity(dim)),
+                )
+                .child(label(name).opacity(dim))
                 .when_some(glyph, |s, g| s.child(g))
                 .into_any_element()
             }
@@ -1134,6 +1149,16 @@ mod tests {
                 "Appearance",
                 "General"
             ]
+        );
+        // The bridges row has an icon, and each bridge sub-row renders its own icon indented
+        // under Bridges rather than flush with it.
+        let bridges_icon = cx.debug_bounds("settings-row-icon-0").unwrap();
+        let first_bridge_icon = cx.debug_bounds("settings-row-icon-1").unwrap();
+        assert!(
+            first_bridge_icon.left() > bridges_icon.left(),
+            "bridge sub-row icon ({:?}) must be indented right of Bridges ({:?})",
+            first_bridge_icon.left(),
+            bridges_icon.left()
         );
     }
 

@@ -485,19 +485,6 @@ impl AddDialog {
         }
     }
 
-    fn select_builtin(
-        &mut self,
-        builtin: BuiltinBridge,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(next_name) = self.add.set_builtin(builtin) {
-            self.name
-                .update(cx, |input, cx| input.set_value(next_name, window, cx));
-        }
-        cx.notify();
-    }
-
     /// Cancel: the dialog closes at once, and a bridge it registered is removed.
     pub fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.edit.is_some() {
@@ -894,19 +881,17 @@ impl AddDialog {
         let kind = self.add.fields().kind;
         let this = cx.weak_entity();
         let mode_ix = match kind {
-            Kind::Builtin => 0,
-            Kind::Command => 1,
-            Kind::Url => 2,
+            Kind::Url => 1,
+            Kind::Command | Kind::Builtin => 0,
         };
         let mode = ui::segmented(
             "add-mode",
-            &["Native", "Command", "URL"],
+            &["Command", "URL"],
             mode_ix,
             &self.mode_focus,
             move |ix, _, cx| {
                 let kind = match ix {
-                    0 => Kind::Builtin,
-                    1 => Kind::Command,
+                    0 => Kind::Command,
                     _ => Kind::Url,
                 };
                 this.update(cx, |this, cx| this.set_kind(kind, cx)).ok();
@@ -1035,71 +1020,19 @@ impl AddDialog {
         })
     }
 
-    /// The mock's `.argv`: a chip per argument, with its ×, then `+` (or the field for one more).
+    /// Read-only native bridge identity row shown in Edit connection.
     fn builtin_picker(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let theme = cx.theme();
-        let (fg, muted, border, primary) = (
-            theme.foreground,
-            theme.muted_foreground,
-            theme.border,
-            theme.primary,
-        );
+        let fg = cx.theme().foreground;
         let selected = self.add.fields().builtin;
-        if self.edit.is_some() {
-            let label = selected.map_or("Native", BuiltinBridge::label);
-            return h_flex()
-                .h(px(32.))
-                .items_center()
-                .child(text(13., 400, fg, label));
-        }
-        let surface = States::current(cx).surface.0;
-        let hover = theme.list_hover;
-        let rows = BuiltinBridge::ALL
-            .into_iter()
-            .enumerate()
-            .map(|(ix, builtin)| {
-                let picked = selected == Some(builtin);
-                let slug = builtin.as_str();
-                h_flex()
-                    .id(("add-builtin", ix))
-                    .debug_selector(move || format!("add-builtin-{slug}"))
-                    .relative()
-                    .min_h(px(46.))
-                    .px(px(12.))
-                    .py(px(8.))
-                    .gap(px(10.))
-                    .items_center()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_builtin(builtin, window, cx);
-                    }))
-                    .when(ix > 0, |s| {
-                        s.child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left(px(12.))
-                                .right_0()
-                                .h(px(1.))
-                                .bg(border),
-                        )
-                    })
-                    .child(ui::builtin_logo(builtin, 28., cx))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(text(13., 500, fg, builtin.label()).truncate())
-                            .child(text(12., 400, muted, builtin.description()).truncate()),
-                    )
-                    .when(picked, |s| s.child(icon("check", 16, primary).flex_none()))
-            });
-        v_flex()
-            .bg(surface)
-            .rounded(px(10.))
-            .overflow_hidden()
-            .children(rows)
+        let label = selected.map_or("Native", BuiltinBridge::label);
+        h_flex()
+            .h(px(32.))
+            .gap(px(8.))
+            .items_center()
+            .when_some(selected, |s, builtin| {
+                s.child(ui::builtin_logo(builtin, 20., cx))
+            })
+            .child(text(13., 400, fg, label))
     }
 
     fn arguments(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
@@ -1777,10 +1710,11 @@ impl Render for AddDialog {
 }
 
 impl SettingsWindow {
-    /// Add bridge…: the dialog over the Bridges page.
+    /// Add bridge…: opens for custom Command or URL bridges (the five native bridges are always
+    /// shown directly on the Bridges page).
     pub fn open_add(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<AddDialog> {
         let settings = cx.weak_entity();
-        let view = cx.new(|cx| AddDialog::new(Kind::Builtin, settings, window, cx));
+        let view = cx.new(|cx| AddDialog::new(Kind::Command, settings, window, cx));
         open(view.clone(), window, cx);
         view
     }
@@ -1832,9 +1766,9 @@ pub enum AddFrame {
 }
 
 impl AddFrame {
-    pub const WORDS: &str = "1, 1-builtin, 1-url, 2, 3, 3-builtin, 3-url, 3-waiting, \
-        3-waiting-builtin, 3-waiting-url, 3-error, 1-keyring-absent, 1-keyring-no_answer, \
-        1-keyring-refused, 1-keyring-unreadable, 1-keyring-failed or 1-long-arg";
+    pub const WORDS: &str = "1, 1-url, 2, 3, 3-url, 3-waiting, 3-waiting-url, 3-error, \
+        1-keyring-absent, 1-keyring-no_answer, 1-keyring-refused, 1-keyring-unreadable, \
+        1-keyring-failed or 1-long-arg";
 
     pub fn from_words(words: &str) -> Option<Self> {
         if let Some(value) = words.strip_prefix("1-keyring-") {
@@ -1846,14 +1780,11 @@ impl AddFrame {
         Some(match words {
             "1-long-arg" => AddFrame::LongArgument,
             "1" => AddFrame::Form(Kind::Command),
-            "1-builtin" => AddFrame::Form(Kind::Builtin),
             "1-url" => AddFrame::Form(Kind::Url),
             "2" => AddFrame::Token,
             "3" => AddFrame::Connected(Kind::Command),
-            "3-builtin" => AddFrame::Connected(Kind::Builtin),
             "3-url" => AddFrame::Connected(Kind::Url),
             "3-waiting" => AddFrame::Waiting(Kind::Command),
-            "3-waiting-builtin" => AddFrame::Waiting(Kind::Builtin),
             "3-waiting-url" => AddFrame::Waiting(Kind::Url),
             "3-error" => AddFrame::Failed,
             _ => return None,
@@ -3400,14 +3331,11 @@ pub(crate) mod tests {
     fn every_frame_reads_back_and_draws_its_own_bridge() {
         for words in [
             "1",
-            "1-builtin",
             "1-url",
             "2",
             "3",
-            "3-builtin",
             "3-url",
             "3-waiting",
-            "3-waiting-builtin",
             "3-waiting-url",
             "3-error",
             "1-keyring-absent",
@@ -3429,35 +3357,25 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    async fn picking_a_builtin_bridge_fills_name_and_registers_it(cx: &mut TestAppContext) {
-        let (a, cx) = adding(Kind::Builtin, cx).await;
-        assert!(!flow(&a.dialog, cx, |d, _| d.add.filled()));
+    async fn add_bridge_opens_for_custom_bridges_and_hides_native_bridges(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let _daemon = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+        let store = live(dir.path(), cx);
+        until(&store, cx, |s| s.client().live() && !s.bridges().is_empty()).await;
 
-        click(cx, "add-builtin-gitlab");
-        assert_eq!(
-            flow(&a.dialog, cx, |d, _| (
-                d.add.fields().builtin,
-                d.add.fields().name.clone()
-            )),
-            (Some(BuiltinBridge::Gitlab), "GitLab".into())
-        );
+        let (view, cx) = rooted(Page::Bridges, cx);
+        let dialog = cx.update(|window, cx| view.update(cx, |v, cx| v.open_add(window, cx)));
+        cx.run_until_parked();
 
-        click(cx, "add-builtin-sentry");
-        assert_eq!(
-            flow(&a.dialog, cx, |d, _| (
-                d.add.fields().builtin,
-                d.add.fields().name.clone()
-            )),
-            (Some(BuiltinBridge::Sentry), "Sentry".into())
-        );
-
-        click(cx, "add-continue");
-        until(&a.dialog, cx, |d| d.add.step == Step::Connect).await;
-        let sent = sent(&a.daemon, "bridges.register");
-        assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0]["id"], "sentry");
-        assert_eq!(sent[0]["name"], "Sentry");
-        assert_eq!(sent[0]["mode"]["mode"], "builtin");
-        assert_eq!(sent[0]["mode"]["builtin"], "sentry");
+        assert_eq!(flow(&dialog, cx, |d, _| d.add.fields().kind), Kind::Command);
+        assert!(cx.debug_bounds("add-program").is_some());
+        for builtin in BuiltinBridge::ALL {
+            let selector: &'static str = format!("add-builtin-{}", builtin.as_str()).leak();
+            assert!(
+                cx.debug_bounds(selector).is_none(),
+                "native bridge {} must not be listed in Add bridge",
+                builtin.as_str()
+            );
+        }
     }
 }

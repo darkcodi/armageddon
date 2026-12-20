@@ -328,7 +328,7 @@ async fn keyboard_opens_compact_settings_edits_and_saves(cx: &mut TestAppContext
     ];
     for (index, panel) in selectors {
         o.navigate(Page::Attention, cx);
-        for _ in 0..4 + index {
+        for _ in 0..5 + index {
             cx.simulate_keystrokes("tab");
         }
         press(cx, "enter");
@@ -337,7 +337,7 @@ async fn keyboard_opens_compact_settings_edits_and_saves(cx: &mut TestAppContext
         assert!(o.form.read_with(cx, |f, _| f.panel.is_none()));
     }
     o.navigate(Page::Attention, cx);
-    cx.simulate_keystrokes("tab tab tab tab");
+    cx.simulate_keystrokes("tab tab tab tab tab");
     press(cx, "enter");
     cx.simulate_keystrokes("tab");
     press(cx, "space");
@@ -355,7 +355,7 @@ async fn keyboard_reveals_the_briefing_times_in_a_short_window(cx: &mut TestAppC
     let (o, cx) = open(cx, accept).await;
     cx.simulate_resize(size(px(800.), px(680.)));
     o.navigate(Page::Attention, cx);
-    for _ in 0..18 {
+    for _ in 0..19 {
         cx.simulate_keystrokes("tab");
     }
     press(cx, "enter");

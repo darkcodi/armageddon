@@ -475,7 +475,7 @@ async fn keyboard_selects_and_saves_at_minimum_width(cx: &mut TestAppContext) {
     let (o, cx) = open(cx, data(), |_| {}).await;
     cx.simulate_resize(size(px(720.), px(600.)));
     o.nav(Nav::Autonomy, cx);
-    cx.simulate_keystrokes("tab tab tab tab tab tab");
+    cx.simulate_keystrokes("tab tab tab tab tab tab tab");
     key(cx, "enter", false);
     cx.simulate_keystrokes("tab tab tab tab");
     key(cx, "space", false);

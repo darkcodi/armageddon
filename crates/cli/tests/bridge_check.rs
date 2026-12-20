@@ -155,9 +155,9 @@ fn every_clean_scenario_runs_and_passes_all_fourteen() {
             .collect(),
     );
     for ((name, ran), dir) in SCENARIOS.iter().zip(&ran).zip(&dirs) {
-        assert_eq!(ran.of("pass").len(), 14, "{name}: {}", ran.stdout);
+        assert_eq!(ran.of("pass").len(), 15, "{name}: {}", ran.stdout);
         assert!(
-            ran.stdout.ends_with("14 passed\n"),
+            ran.stdout.ends_with("15 passed\n"),
             "{name}: {}",
             ran.stdout
         );
@@ -197,9 +197,9 @@ fn fault(dir: &Path, name: &str, fault: &str, number: u8) -> Ran {
     use std::os::unix::fs::PermissionsExt as _;
     let ran = scenario(dir, name, Some(fault));
     assert_eq!(ran.failed(), [number], "{name} {fault}: {}", ran.stdout);
-    assert_eq!(ran.of("pass").len(), 13, "{name} {fault}: {}", ran.stdout);
+    assert_eq!(ran.of("pass").len(), 14, "{name} {fault}: {}", ran.stdout);
     assert!(
-        ran.stdout.contains("\n13 passed, 1 failed\n"),
+        ran.stdout.contains("\n14 passed, 1 failed\n"),
         "{name} {fault}: {}",
         ran.stdout
     );
@@ -378,9 +378,9 @@ fn a_bridge_that_ends_before_its_hello_fails_check_1_at_once_with_its_logs_last_
          ends: the bridge describes itself wrongly: request_kinds[0].label: 101 characters; at \
          most 100 (SPEC §8.1)"
     );
-    assert_eq!(ran.of("not run").len(), 13, "{}", ran.stdout);
+    assert_eq!(ran.of("not run").len(), 14, "{}", ran.stdout);
     assert!(
-        ran.stdout.contains("\n1 failed, 13 not run\n"),
+        ran.stdout.contains("\n1 failed, 14 not run\n"),
         "{}",
         ran.stdout
     );
@@ -475,7 +475,7 @@ fn a_check_with_nothing_to_test_is_not_run() {
          overlap; scan a scope that has events twice"
     );
     assert!(
-        ran.stdout.ends_with("\n12 passed, 2 not run\n"),
+        ran.stdout.ends_with("\n13 passed, 2 not run\n"),
         "{}",
         ran.stdout
     );
@@ -596,7 +596,7 @@ fn a_bridge_started_by_the_url_modes_line_alone_passes() {
     let _ = mock.kill();
     let _ = mock.wait();
     assert!(still, "the mock ended with the checker");
-    assert!(rest.contains("\n14 passed\n"), "{rest}");
+    assert!(rest.contains("\n15 passed\n"), "{rest}");
     assert_eq!(
         rest.lines().last().unwrap(),
         format!(
@@ -617,7 +617,7 @@ fn a_bridge_that_needs_settings_is_scanned_only_when_given_them() {
         "{}",
         ran.stdout
     );
-    assert_eq!(ran.of("pass").len(), 12, "{}", ran.stdout);
+    assert_eq!(ran.of("pass").len(), 13, "{}", ran.stdout);
     assert_eq!(ran.code, Some(0));
 
     let settings = dir.path().join("settings.json");
@@ -632,7 +632,7 @@ fn a_bridge_that_needs_settings_is_scanned_only_when_given_them() {
         "--scenario confluence",
         &["--settings", settings.to_str().unwrap()],
     );
-    assert_eq!(ran.of("pass").len(), 14, "{}", ran.stdout);
+    assert_eq!(ran.of("pass").len(), 15, "{}", ran.stdout);
     assert_eq!(ran.code, Some(0));
 }
 

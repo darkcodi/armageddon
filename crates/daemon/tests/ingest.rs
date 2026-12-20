@@ -318,13 +318,11 @@ async fn each_thing_section_8_1_lists_is_a_problem_of_its_own() {
             }),
         ),
         (
-            "action_kinds[1].preconditions[0]",
+            "preconditions[0].name",
             Box::new(|h| {
-                push(
-                    h,
-                    "action_kinds",
-                    json!({"kind": "message.reply", "label": "Reply", "preconditions": ["no_such_check"]}),
-                );
+                h["preconditions"] = json!([
+                    {"name": "no_prefix", "about": "Missing system prefix"}
+                ]);
             }),
         ),
         (

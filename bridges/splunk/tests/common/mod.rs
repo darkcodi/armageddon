@@ -26,6 +26,7 @@ pub const COUNTS: &str = "index=app | stats count by host";
 pub const BROKEN: &str = "index=app | rex field=_raw \"(?<x\"";
 pub const LATER: &str = "2026-12-15T10:15:00Z";
 pub const CUSTODY: &str = "tf-api-custody-alerting";
+pub const SPOT: &str = "tf-api-spot-inf-trading-alerting";
 const COUNT_TAIL: &str = " | eval bucket_start=if(isnull(_raw), -1, floor(_time/";
 
 #[derive(Default)]
@@ -43,6 +44,8 @@ pub struct World {
     /// Lists this many fired alerts of custody, one a second back from 09:59:59, instead of
     /// the few in `fired()`.
     pub fired_many: Option<usize>,
+    /// Artificial delay before answering `/fired_alerts/` (for testing singleflight coalescing).
+    pub fired_delay: Option<Duration>,
 }
 
 pub type Shared = Arc<Mutex<World>>;
@@ -391,7 +394,7 @@ pub async fn serve(
 ) -> (StatusCode, HeaderMap, String) {
     let path = uri.path().to_owned();
     let form = form(&body);
-    let (fail, retry_after, warning, many) = {
+    let (fail, retry_after, warning, many, fired_delay) = {
         let mut world = world.lock().unwrap();
         let query = uri.query().unwrap_or_default();
         world.calls.push(format!("{method} {path}?{query}"));
@@ -403,6 +406,7 @@ pub async fn serve(
             world.retry_after,
             world.warning,
             world.fired_many,
+            world.fired_delay,
         )
     };
     let query = self::form(uri.query().unwrap_or_default());
@@ -446,6 +450,9 @@ pub async fn serve(
                 && value(&query, "sort_dir") == Some("desc");
             if !sorted {
                 return (StatusCode::BAD_REQUEST, HeaderMap::new(), "{}".into());
+            }
+            if let Some(delay) = fired_delay {
+                tokio::time::sleep(delay).await;
             }
             (
                 StatusCode::OK,
@@ -532,10 +539,11 @@ pub async fn session(world: &Shared) -> Session {
                 counted_query("noisy", GW_ERRORS, None, Some(0)),
                 counted_query("table-count", COUNTS, None, Some(5)),
             ],
-            owners: vec![CUSTODY.to_owned()],
+            owners: vec![CUSTODY.to_owned(), SPOT.to_owned()],
             interval_minutes: 2,
             budget_per_min: 600,
         },
+        fired_alerts: splunk_bridge::alerts::FiredCache::default(),
     }
 }
 

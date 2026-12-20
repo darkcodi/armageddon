@@ -4,9 +4,12 @@
 //! for a day by default. A scan reads pages until it is past the window, and keeps the alerts
 //! the owner owns.
 
+use std::collections::HashSet;
+
 use armageddon_proto::{Event, Timestamp, Window};
 use reqwest::Url;
 use serde_json::{Map, Value, json};
+use tokio::sync::Mutex;
 
 use crate::bridge::Session;
 use crate::client::Fired;
@@ -17,6 +20,52 @@ const PAGE: usize = 100;
 const MAX_PAGES: usize = 5;
 /// How long Splunk keeps a fired alert unless the alert says otherwise (`alert.expires`).
 const KEPT_MILLIS: i64 = 24 * 60 * 60 * 1000;
+/// Short TTL for sharing the global `fired_alerts` feed across owner scopes in one scan cycle.
+const CACHE_TTL_MILLIS: i64 = 25_000;
+
+/// Shared short-TTL cache of the global `fired_alerts` feed across `owner:*` scopes.
+///
+/// Guarded by an async mutex so concurrent owner scans coalesce into a single upstream fetch,
+/// and a deeper window extends the cached prefix from `pages_fetched` instead of refetching page 0.
+#[derive(Default)]
+pub struct FiredCache {
+    inner: Mutex<Option<CachedFeed>>,
+}
+
+struct CachedFeed {
+    fetched_at: i64,
+    alerts: Vec<Fired>,
+    seen_names: HashSet<String>,
+    pages_fetched: usize,
+    reached_end: bool,
+    oldest_seen: Option<i64>,
+}
+
+impl CachedFeed {
+    fn new(fetched_at: i64) -> Self {
+        Self {
+            fetched_at,
+            alerts: Vec::new(),
+            seen_names: HashSet::new(),
+            pages_fetched: 0,
+            reached_end: false,
+            oldest_seen: None,
+        }
+    }
+
+    fn extend(&mut self, entries: Vec<Fired>) {
+        for alert in entries {
+            if !alert.name.is_empty() && !self.seen_names.insert(alert.name.clone()) {
+                continue;
+            }
+            if let Some(at) = trigger_time(&alert) {
+                let at_ms = millis(at);
+                self.oldest_seen = Some(self.oldest_seen.map_or(at_ms, |prev| prev.min(at_ms)));
+            }
+            self.alerts.push(alert);
+        }
+    }
+}
 
 pub async fn scan(
     session: &Session,
@@ -26,51 +75,79 @@ pub async fn scan(
     now: Timestamp,
 ) -> ScanResult {
     let mut result = ScanResult::default();
-    let (from, to) = (millis(window.from()), millis(window.to()));
+    let (from, to, now_ms) = (millis(window.from()), millis(window.to()), millis(now));
     let web = events::web_base(&session.config.base_url);
-    let (mut past, mut ended) = (false, false);
-    for page in 0..MAX_PAGES {
-        let fired = match session.splunk.fired_alerts(page * PAGE, PAGE).await {
-            Ok(fired) => fired,
+
+    let mut guard = session.fired_alerts.inner.lock().await;
+    let fresh = guard
+        .as_ref()
+        .is_some_and(|c| now_ms >= c.fetched_at && now_ms - c.fetched_at < CACHE_TTL_MILLIS);
+    if !fresh {
+        *guard = Some(CachedFeed::new(now_ms));
+    }
+    let Some(cached) = guard.as_mut() else {
+        return result;
+    };
+
+    while !cached.reached_end
+        && cached.pages_fetched < MAX_PAGES
+        && !cached.oldest_seen.is_some_and(|t| t < from)
+    {
+        let page = cached.pages_fetched;
+        match session.splunk.fired_alerts(page * PAGE, PAGE).await {
+            Ok(fired) => {
+                let count = fired.entry.len();
+                cached.extend(fired.entry);
+                cached.pages_fetched += 1;
+                if count < PAGE {
+                    cached.reached_end = true;
+                }
+            }
             Err(e) => {
                 result.stopped = Some(e);
-                return result;
-            }
-        };
-        for alert in &fired.entry {
-            let Some(at) = trigger_time(alert) else {
-                let missed = format!("fired alert {} has no trigger time", alert.name);
-                result.missed.push(missed);
-                continue;
-            };
-            if millis(at) < from {
-                past = true;
                 break;
             }
-            if millis(at) >= to || !alert.acl.owner.eq_ignore_ascii_case(owner) {
-                continue;
-            }
-            match fired_event(alert, at, scope, &web) {
-                Ok(event) => result.found.events.push(event),
-                Err(why) => result.found.problems.push(why),
-            }
-        }
-        if past {
-            break;
-        }
-        if fired.entry.len() < PAGE {
-            ended = true;
-            break;
         }
     }
-    if !past && !ended {
+
+    let reached_end = cached.reached_end;
+    let pages_fetched = cached.pages_fetched;
+    let mut past = false;
+    for alert in &cached.alerts {
+        let Some(at) = trigger_time(alert) else {
+            let missed = format!("fired alert {} has no trigger time", alert.name);
+            result.missed.push(missed);
+            continue;
+        };
+        if millis(at) < from {
+            past = true;
+            break;
+        }
+        if millis(at) >= to || !alert.acl.owner.eq_ignore_ascii_case(owner) {
+            continue;
+        }
+        match fired_event(alert, at, scope, &web) {
+            Ok(event) => result.found.events.push(event),
+            Err(why) => result.found.problems.push(why),
+        }
+    }
+
+    if pages_fetched == 0 {
+        *guard = None;
+    }
+    drop(guard);
+
+    if result.stopped.is_some() {
+        return result;
+    }
+    if !past && !reached_end {
         let missed = format!(
             "more than {} fired alerts since the window",
             PAGE * MAX_PAGES
         );
         result.missed.push(missed);
     }
-    if ended && from < millis(now).saturating_sub(KEPT_MILLIS) {
+    if reached_end && from < now_ms.saturating_sub(KEPT_MILLIS) {
         let missed = "the window starts before the oldest fired alert Splunk keeps";
         result.missed.push(missed.to_owned());
     }
@@ -188,7 +265,9 @@ pub fn fired_event(alert: &Fired, at: Timestamp, scope: &str, web: &Url) -> Resu
             alert.name
         ));
     }
-    let alert_ref = format!("splunk:search:{}/{}", key(app), key(name));
+    let app_key = key(app);
+    let name_key = key(name);
+    let alert_ref = format!("splunk:search:{app_key}/{name_key}");
     let mut fields = Map::new();
     if let Some(severity) = severity(content.severity.as_ref()) {
         fields.insert("severity".into(), json!(severity));
@@ -198,7 +277,7 @@ pub fn fired_event(alert: &Fired, at: Timestamp, scope: &str, web: &Url) -> Resu
     fields.insert("owner".into(), json!(alert.acl.owner));
     fields.insert("sid".into(), json!(sid));
     let value = json!({
-        "id": format!("splunk:fired:{}/{}:{}", key(app), key(name), key(sid)),
+        "id": format!("splunk:fired:{app_key}/{name_key}:{}", key(sid)),
         "kind": "alert.fired",
         "occurred_at": at,
         "scope": scope,

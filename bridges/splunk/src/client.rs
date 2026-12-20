@@ -389,38 +389,39 @@ fn push_encoded(out: &mut String, text: &str) {
     }
 }
 
-/// A token bucket: `per_min` requests a minute, with bursts of up to 10 seconds' worth.
+/// A reservation-based token bucket (GCRA): `per_min` requests a minute, with bursts of up to
+/// 10 seconds' worth. Each caller atomically reserves its own staggered slot without re-locking.
 struct Budget {
-    per_min: f64,
-    capacity: f64,
-    state: Mutex<(f64, Instant)>,
+    epoch: Instant,
+    interval: Duration,
+    burst_allowance: Duration,
+    next: Mutex<Duration>,
 }
 
 impl Budget {
     fn new(per_min: u32) -> Self {
         let per_min = f64::from(per_min.max(1));
         let capacity = (per_min / 6.0).max(1.0);
+        let interval = Duration::from_secs_f64(60.0 / per_min);
+        let burst_allowance = interval.mul_f64((capacity - 1.0).max(0.0));
         Self {
-            per_min,
-            capacity,
-            state: Mutex::new((capacity, Instant::now())),
+            epoch: Instant::now(),
+            interval,
+            burst_allowance,
+            next: Mutex::new(Duration::ZERO),
         }
     }
 
+    fn reserve_at(&self, elapsed: Duration) -> Duration {
+        let mut next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
+        let slot = (*next).max(elapsed);
+        *next = slot.saturating_add(self.interval);
+        slot.saturating_sub(elapsed.saturating_add(self.burst_allowance))
+    }
+
     async fn take(&self) {
-        loop {
-            let wait = {
-                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                let now = Instant::now();
-                let refill = now.duration_since(state.1).as_secs_f64() * self.per_min / 60.0;
-                state.0 = (state.0 + refill).min(self.capacity);
-                state.1 = now;
-                if state.0 >= 1.0 {
-                    state.0 -= 1.0;
-                    return;
-                }
-                Duration::from_secs_f64((1.0 - state.0) * 60.0 / self.per_min)
-            };
+        let wait = self.reserve_at(Instant::now().saturating_duration_since(self.epoch));
+        if !wait.is_zero() {
             tokio::time::sleep(wait).await;
         }
     }
@@ -482,5 +483,68 @@ mod tests {
             "search=search+index%3Dapp+%7C+stats+count+by+host&f=_raw"
         );
         assert_eq!(encode(&[("q", "é\"&".to_owned())]), "q=%C3%A9%22%26");
+    }
+
+    #[test]
+    fn budget_allows_burst_and_staggers_reservations() {
+        // 120 req/min -> 0.5s interval, 20-request burst (10s worth).
+        let budget = Budget::new(120);
+        for _ in 0..20 {
+            assert_eq!(budget.reserve_at(Duration::ZERO), Duration::ZERO);
+        }
+        assert_eq!(
+            budget.reserve_at(Duration::ZERO),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            budget.reserve_at(Duration::ZERO),
+            Duration::from_millis(1000)
+        );
+        assert_eq!(
+            budget.reserve_at(Duration::ZERO),
+            Duration::from_millis(1500)
+        );
+
+        // After idle time exceeding burst window, full burst recovers.
+        let later = Duration::from_secs(30);
+        for _ in 0..20 {
+            assert_eq!(budget.reserve_at(later), Duration::ZERO);
+        }
+        assert_eq!(budget.reserve_at(later), Duration::from_millis(500));
+
+        // 1 req/min -> 1-request burst, then 60s spacing.
+        let slow = Budget::new(1);
+        assert_eq!(slow.reserve_at(Duration::ZERO), Duration::ZERO);
+        assert_eq!(slow.reserve_at(Duration::ZERO), Duration::from_secs(60));
+        assert_eq!(slow.reserve_at(Duration::ZERO), Duration::from_secs(120));
+    }
+
+    #[tokio::test]
+    async fn budget_take_staggers_concurrent_callers_without_thundering_herd() {
+        let budget = std::sync::Arc::new(Budget {
+            epoch: Instant::now(),
+            interval: Duration::from_millis(15),
+            burst_allowance: Duration::from_millis(15), // 2 immediate slots
+            next: Mutex::new(Duration::ZERO),
+        });
+        let start = Instant::now();
+        let mut handles = Vec::new();
+        for _ in 0..5 {
+            let b = budget.clone();
+            handles.push(tokio::spawn(async move {
+                b.take().await;
+                start.elapsed()
+            }));
+        }
+        let mut completed = Vec::new();
+        for handle in handles {
+            completed.push(handle.await.unwrap());
+        }
+        completed.sort();
+        // 2 burst + 3 staggered slots at ~15ms, ~30ms, ~45ms -> last finishes at >= 40ms.
+        assert!(
+            completed[4] >= Duration::from_millis(40),
+            "expected staggered completion >= 40ms, got {completed:?}"
+        );
     }
 }

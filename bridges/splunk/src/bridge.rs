@@ -15,6 +15,7 @@ use armageddon_proto::{BridgeState, ErrorCode, OpaqueId, ScopeId, Timestamp, Win
 use serde_json::json;
 use tokio::task::JoinHandle;
 
+use crate::alerts;
 use crate::check;
 use crate::client::{self, Splunk, User};
 use crate::events::EVENT_KINDS;
@@ -38,6 +39,7 @@ pub struct Session {
     pub splunk: Splunk,
     pub me: User,
     pub config: Config,
+    pub fired_alerts: alerts::FiredCache,
 }
 
 #[derive(Default)]
@@ -224,7 +226,12 @@ impl Bridge for SplunkBridge {
             format!("configured as {who} on {}", config.base_url),
         );
         self.limited.store(false, Ordering::SeqCst);
-        self.set_session(Some(Arc::new(Session { splunk, me, config })));
+        self.set_session(Some(Arc::new(Session {
+            splunk,
+            me,
+            config,
+            fired_alerts: alerts::FiredCache::default(),
+        })));
         configured
     }
 

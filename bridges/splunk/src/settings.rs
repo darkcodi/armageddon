@@ -25,9 +25,9 @@ const QUERY_MIN_COUNT: &str = "min_count";
 const QUERY_MAX_COUNT: &str = "max_count";
 const QUERY_BUCKET: &str = "bucket_minutes";
 const DEFAULT_INTERVAL: u32 = 2;
-const DEFAULT_BUDGET: u32 = 60;
+const DEFAULT_BUDGET: u32 = 120;
 const INTERVALS: RangeInclusive<u32> = 1..=60;
-const BUDGETS: RangeInclusive<u32> = 1..=600;
+const BUDGETS: RangeInclusive<u32> = 1..=1200;
 /// Each query is one Splunk search on every scan.
 pub const MAX_QUERIES: usize = 10;
 const MAX_QUERY_NAME: usize = 64;
@@ -607,7 +607,8 @@ mod tests {
         let checked = check(&values(json!({})));
         assert!(checked.queries.is_empty());
         assert_eq!(checked.interval_minutes, DEFAULT_INTERVAL);
-        assert_eq!(checked.budget_per_min, DEFAULT_BUDGET);
+        assert_eq!(checked.budget_per_min, 120);
+        assert!(paths(json!({"request_budget_per_min": 1200})).is_empty());
     }
 
     #[test]
@@ -662,7 +663,7 @@ mod tests {
     #[test]
     fn numbers_out_of_range_are_problems() {
         assert_eq!(
-            paths(json!({"interval_minutes": 0, "request_budget_per_min": 601})),
+            paths(json!({"interval_minutes": 0, "request_budget_per_min": 1201})),
             ["interval_minutes", "request_budget_per_min"]
         );
     }

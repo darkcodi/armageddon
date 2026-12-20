@@ -422,7 +422,7 @@ impl SettingsWindow {
     }
 
     /// Whether the bridge is on, or is being turned on.
-    fn enabled(&self, bridge: &Bridge) -> bool {
+    pub(super) fn enabled(&self, bridge: &Bridge) -> bool {
         self.enabling
             .get(&bridge.id)
             .copied()

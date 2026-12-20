@@ -2357,7 +2357,11 @@ mod tests {
                 (
                     Response {
                         id: req.id,
-                        outcome: Ok(serde_json::json!({ "seq": 1, "snapshot": [] })),
+                        outcome: Ok(serde_json::json!({
+                            "topic": "bridges",
+                            "seq": 1,
+                            "snapshot": [],
+                        })),
                     },
                     vec![],
                 )
@@ -2377,8 +2381,10 @@ mod tests {
             let mut notice = serde_json::to_vec(&serde_json::json!({
                 "topic": "bridges",
                 "seq": 2,
-                "kind": "snapshot",
-                "snapshot": [registered_for_notice],
+                "data": {
+                    "change": "changed",
+                    "bridge": registered_for_notice,
+                },
             }))
             .unwrap();
             notice.push(b'\n');
@@ -2418,7 +2424,8 @@ mod tests {
             .collect();
         assert_eq!(sent[0]["id"], "gitlab");
         assert_eq!(sent[0]["name"], "GitLab");
-        assert_eq!(sent[0]["enabled"], true);
+        // `enabled: true` is the wire default and omitted by `skip_serializing_if = "is_true"`.
+        assert!(sent[0].get("enabled").is_none());
         assert_eq!(sent[0]["mode"]["mode"], "builtin");
         assert_eq!(sent[0]["mode"]["builtin"], "gitlab");
 
@@ -2456,7 +2463,11 @@ mod tests {
                 (
                     Response {
                         id: req.id,
-                        outcome: Ok(serde_json::json!({ "seq": 1, "snapshot": [custom_gitlab] })),
+                        outcome: Ok(serde_json::json!({
+                            "topic": "bridges",
+                            "seq": 1,
+                            "snapshot": [custom_gitlab],
+                        })),
                     },
                     vec![],
                 )

@@ -124,7 +124,8 @@ async fn it_relays_a_whole_session_and_exits_when_claude_closes() {
         .await;
     let v = r.ask(1, "tools/list", json!({})).await;
     let tools = v["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7);
+    assert!(tools.iter().any(|t| t["name"] == "withdraw_proposal"));
     assert!(tools.iter().all(|t| t["name"] != "pin_set"));
     let v = r
         .ask(

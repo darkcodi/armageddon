@@ -644,7 +644,7 @@ async fn run<B: Bridge>(shared: Arc<Shared>, bridge: Arc<B>, id: RequestId) {
     let answered = match call.kind.standard() {
         Some(StandardRequestKind::TestPing) => Answered::serialized(&PingResult { pong: true }),
         Some(StandardRequestKind::Scan) => {
-            let scanned = scans::requested(&shared, bridge.as_ref(), &call).await;
+            let scanned = scans::requested(&shared, &bridge, &call).await;
             let outcome = if scanned.cut {
                 RequestOutcome {
                     events: scanned.pushed,

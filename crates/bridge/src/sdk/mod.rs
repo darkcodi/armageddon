@@ -343,8 +343,9 @@ impl<B: Bridge> Sdk<B> {
             let log = log.clone();
             let outbox = outbox.clone();
             let now = clock.now();
+            let max_concurrent_scans = options.max_concurrent_scans;
             move || {
-                let scans = Scans::open(&dir, &log);
+                let scans = Scans::open(&dir, &log, max_concurrent_scans);
                 RequestStore::open(&dir.join("requests"), log, outbox, asked, now)
                     .map(|requests| (requests, scans))
             }

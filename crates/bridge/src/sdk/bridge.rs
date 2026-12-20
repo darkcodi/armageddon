@@ -133,10 +133,11 @@ pub trait Bridge: Send + Sync + 'static {
     /// The SDK picks the windows: from where the scope's last complete window ended, less
     /// [`Options::scan_overlap`], to now, at most [`Options::scan_step`] long, so a bridge
     /// that slept catches up in steps (SPEC §21.6). Each scope with an interval is scanned on
-    /// it while the bridge is `ok` or `degraded`; a `scan` request scans now. One scan runs at
-    /// a time, for at most [`Options::scan_timeout`], and within a `scan` request's deadline.
-    /// The events are pushed before the report, and a window comes again until it is complete.
-    /// Only scopes with an interval are scanned, and `scan` is declared once one has.
+    /// it while the bridge is `ok` or `degraded`; a `scan` request scans now. Up to
+    /// [`Options::max_concurrent_scans`] distinct scopes run at once (never the same scope with
+    /// itself), each for at most [`Options::scan_timeout`], and within a `scan` request's
+    /// deadline. The events are pushed before the report, and a window comes again until it is
+    /// complete. Only scopes with an interval are scanned, and `scan` is declared once one has.
     fn scan(
         &self,
         scope: &Scope,
@@ -198,6 +199,9 @@ pub trait Bridge: Send + Sync + 'static {
     }
 }
 
+/// The upper bound on [`Options::max_concurrent_scans`].
+const MAX_CONCURRENT_SCANS: usize = 16;
+
 /// How the SDK runs a bridge.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
@@ -213,6 +217,9 @@ pub struct Options {
     /// How long one scan may run: past it, the scan is cut off, reported `failed`, and its
     /// window comes again.
     pub scan_timeout: Duration,
+    /// How many distinct scopes may be scanned at once (1..=16, default 1). The same scope
+    /// is never scanned concurrently with itself.
+    pub max_concurrent_scans: usize,
 }
 
 impl Default for Options {
@@ -223,6 +230,7 @@ impl Default for Options {
             scan_overlap: Duration::from_secs(5 * 60),
             scan_step: Duration::from_secs(60 * 60),
             scan_timeout: Duration::from_secs(10 * 60),
+            max_concurrent_scans: 1,
         }
     }
 }
@@ -651,6 +659,13 @@ impl Describe {
                 "longer than options.scan_overlap, or scans never catch up",
             ));
         }
+        if options.max_concurrent_scans == 0 || options.max_concurrent_scans > MAX_CONCURRENT_SCANS
+        {
+            problems.push(Problem::new(
+                "options.max_concurrent_scans",
+                format!("between 1 and {MAX_CONCURRENT_SCANS}"),
+            ));
+        }
         problems.extend(self.precondition_problems);
         if self.preconditions.len() > MAX_KINDS {
             problems.push(Problem::new(
@@ -688,6 +703,7 @@ impl Describe {
             scan_overlap: options.scan_overlap,
             scan_step: options.scan_step,
             scan_timeout: options.scan_timeout,
+            max_concurrent_scans: options.max_concurrent_scans,
         })
     }
 }
@@ -994,5 +1010,28 @@ mod tests {
             object.params_schema,
             Some(serde_json::json!({"type": "object"}))
         );
+    }
+
+    #[test]
+    fn max_concurrent_scans_must_be_in_range() {
+        for bad in [0, MAX_CONCURRENT_SCANS + 1] {
+            let problems = Describe::new("Echoes", "0.1.0", "echo")
+                .check(&Options {
+                    max_concurrent_scans: bad,
+                    ..Options::default()
+                })
+                .unwrap_err();
+            let paths: Vec<&str> = problems.iter().map(|p| p.path.as_str()).collect();
+            assert_eq!(paths, ["options.max_concurrent_scans"], "value {bad}");
+        }
+        for good in [1, 4, MAX_CONCURRENT_SCANS] {
+            let described = Describe::new("Echoes", "0.1.0", "echo")
+                .check(&Options {
+                    max_concurrent_scans: good,
+                    ..Options::default()
+                })
+                .unwrap();
+            assert_eq!(described.max_concurrent_scans, good);
+        }
     }
 }

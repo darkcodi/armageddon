@@ -13,9 +13,11 @@
 //! (the file lost, or a scope new to this bridge) is looked up in `GET /v1/coverage`'s
 //! `complete_until` (SPEC §8.6, §11.4) before it is scanned.
 //!
-//! One scan runs at a time, scheduled or asked for (a `scan` request, SPEC §13.4).
+//! Up to [`Options::max_concurrent_scans`](super::Options::max_concurrent_scans) distinct scopes
+//! may scan at once (default 1), scheduled or asked for (a `scan` request, SPEC §13.4); the same
+//! scope is never scanned concurrently with itself.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,6 +33,8 @@ use armageddon_proto::{
     Window,
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::{Notify, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinSet;
 
 use super::bridge::{Bridge, Ctx};
 use super::daemon::Answer;
@@ -99,6 +103,33 @@ impl State {
     }
 }
 
+/// Holds one scope's FIFO exclusion lock, notifying the scheduler after it is released.
+struct ScopeGuard {
+    guard: Option<OwnedMutexGuard<()>>,
+    shared: Arc<Shared>,
+}
+
+impl Drop for ScopeGuard {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        self.shared.scans.freed.notify_waiters();
+    }
+}
+
+/// Holds both a global scan concurrency slot and one scope's exclusion lock.
+struct ScanPermit {
+    slot: Option<OwnedSemaphorePermit>,
+    scope: Option<ScopeGuard>,
+}
+
+impl Drop for ScanPermit {
+    fn drop(&mut self) {
+        // Release the global slot before the scope lock, whose drop notifies waiters.
+        drop(self.slot.take());
+        drop(self.scope.take());
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Scans {
     path: PathBuf,
@@ -107,12 +138,20 @@ pub(crate) struct Scans {
     /// and those a bridge pushes itself, alike. A std mutex, never held across an `.await`, so
     /// a `push_scan` from inside `scan` can't wait on the scan that holds `state`.
     queued: std::sync::Mutex<HashMap<ScopeId, Timestamp>>,
+    /// Global concurrency cap (`Options::max_concurrent_scans`), shared across scheduled and
+    /// requested scans.
+    slots: Arc<Semaphore>,
+    /// Per-scope FIFO lock: guarantees the same scope is never scanned concurrently with itself,
+    /// and gives waiting `scan` requests FIFO turns ahead of scheduler retries.
+    scopes: std::sync::Mutex<HashMap<ScopeId, Arc<tokio::sync::Mutex<()>>>>,
+    /// Notified after a global slot or scope lock is released.
+    freed: Notify,
 }
 
 impl Scans {
     /// Reads `scans.json` in `dir`. Missing or unreadable, every scope is looked up in the
     /// daemon's coverage instead. Blocks on the disk.
-    pub(crate) fn open(dir: &Path, log: &Log) -> Self {
+    pub(crate) fn open(dir: &Path, log: &Log, max_concurrent_scans: usize) -> Self {
         let path = dir.join(FILE);
         let mut state = State::default();
         match std::fs::read(&path) {
@@ -137,7 +176,117 @@ impl Scans {
             path,
             state: tokio::sync::Mutex::new(state),
             queued: std::sync::Mutex::default(),
+            slots: Arc::new(Semaphore::new(max_concurrent_scans.max(1))),
+            scopes: std::sync::Mutex::default(),
+            freed: Notify::new(),
         }
+    }
+
+    fn scope_lock(&self, scope: &ScopeId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut scopes = self.scopes.lock().unwrap_or_else(PoisonError::into_inner);
+        if scopes.len() > 64 {
+            scopes.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        scopes
+            .entry(scope.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Tries to claim a global scan slot and `scope`'s lock without waiting.
+    fn try_acquire(&self, shared: &Arc<Shared>, scope: &ScopeId) -> Option<ScanPermit> {
+        let slot = self.slots.clone().try_acquire_owned().ok()?;
+        let lock = self.scope_lock(scope);
+        let scope_guard = lock.try_lock_owned().ok()?;
+        Some(ScanPermit {
+            slot: Some(slot),
+            scope: Some(ScopeGuard {
+                guard: Some(scope_guard),
+                shared: shared.clone(),
+            }),
+        })
+    }
+
+    /// Claims `scope`'s FIFO lock and then a global scan slot, returning `None` if `deadline`
+    /// passes first. Never holds a global slot while waiting on another scan of `scope`, and
+    /// avoids touching the clock's sleep queue on the uncontended fast path.
+    async fn acquire_before(
+        &self,
+        shared: &Arc<Shared>,
+        scope: &ScopeId,
+        deadline: Timestamp,
+    ) -> Option<ScanPermit> {
+        if shared.clock.now() >= deadline {
+            return None;
+        }
+        let lock = self.scope_lock(scope);
+        if let Ok(scope_guard) = lock.clone().try_lock_owned() {
+            let scope = ScopeGuard {
+                guard: Some(scope_guard),
+                shared: shared.clone(),
+            };
+            if let Ok(slot) = self.slots.clone().try_acquire_owned() {
+                return Some(ScanPermit {
+                    slot: Some(slot),
+                    scope: Some(scope),
+                });
+            }
+            let now = shared.clock.now();
+            if now >= deadline {
+                return None;
+            }
+            let sleep = shared.clock.sleep(elapsed(now, deadline));
+            tokio::pin!(sleep);
+            let slot = tokio::select! {
+                biased;
+                permit = self.slots.clone().acquire_owned() => permit.ok()?,
+                () = &mut sleep => return None,
+            };
+            if shared.clock.now() >= deadline {
+                return None;
+            }
+            return Some(ScanPermit {
+                slot: Some(slot),
+                scope: Some(scope),
+            });
+        }
+
+        let now = shared.clock.now();
+        if now >= deadline {
+            return None;
+        }
+        let sleep = shared.clock.sleep(elapsed(now, deadline));
+        tokio::pin!(sleep);
+        let scope_guard = tokio::select! {
+            biased;
+            guard = lock.lock_owned() => guard,
+            () = &mut sleep => return None,
+        };
+        let scope = ScopeGuard {
+            guard: Some(scope_guard),
+            shared: shared.clone(),
+        };
+        if let Ok(slot) = self.slots.clone().try_acquire_owned() {
+            if shared.clock.now() >= deadline {
+                return None;
+            }
+            return Some(ScanPermit {
+                slot: Some(slot),
+                scope: Some(scope),
+            });
+        }
+        let slot = tokio::select! {
+            biased;
+            permit = self.slots.clone().acquire_owned() => permit.ok()?,
+            () = &mut sleep => return None,
+        };
+        if shared.clock.now() >= deadline {
+            return None;
+        }
+        Some(ScanPermit {
+            slot: Some(slot),
+            scope: Some(scope),
+        })
     }
 
     /// A `complete` report of `scope` up to `to` is in the outbox: its point moves there, by
@@ -188,42 +337,81 @@ impl Scans {
 }
 
 /// Scans each scope with an interval on it, while hello stands and the bridge is `ok` or
-/// `degraded`. Once the bridge stops, no new scan begins; the one running finishes.
+/// `degraded`, up to `Options::max_concurrent_scans` distinct scopes at once. Once the bridge
+/// stops, no new scan begins; those running finish.
 pub(crate) async fn scheduler<B: Bridge>(shared: Arc<Shared>, bridge: Arc<B>) {
     let mut stopping = shared.stopping.subscribe();
     let mut changed = shared.status_changed.subscribe();
     let mut gate = shared.gate.subscribe();
+    let limit = shared.described.max_concurrent_scans;
     let mut next: HashMap<ScopeId, Timestamp> = HashMap::new();
+    let mut in_flight: HashSet<ScopeId> = HashSet::new();
+    let mut running: JoinSet<(ScopeId, Timestamp, Duration, bool)> = JoinSet::new();
     loop {
         if *stopping.borrow() {
-            return;
+            break;
         }
         changed.borrow_and_update();
         let open = *gate.borrow_and_update();
+
+        // Register before checking active scopes/slots so no release between check and select is
+        // missed.
+        let freed = shared.scans.freed.notified();
+        tokio::pin!(freed);
+        freed.as_mut().enable();
+
         let now = shared.clock.now();
         let scopes: Vec<Scope> = if open && shared.scans_now() {
             shared.scanned_scopes()
         } else {
             Vec::new()
         };
-        let due = scopes
-            .iter()
-            .map(|s| (next.get(&s.id).copied().unwrap_or(now), s))
-            .min_by_key(|(at, _)| *at);
-        let wait = match due {
-            Some((at, scope)) if at <= now => {
-                // The next is due an interval after this one began, or at once while catching up.
-                let more = scheduled(&shared, bridge.as_ref(), scope).await;
-                let interval =
-                    Duration::from_secs(u64::from(scope.interval_seconds.unwrap_or(1).max(1)));
-                next.insert(
-                    scope.id.clone(),
-                    if more { now } else { later(now, interval) },
-                );
-                continue;
+
+        let mut blocked_on_active = false;
+        let mut next_due: Option<Timestamp> = None;
+        if !scopes.is_empty() {
+            let mut candidates: Vec<(Timestamp, &Scope)> = scopes
+                .iter()
+                .filter(|s| !in_flight.contains(&s.id))
+                .map(|s| (next.get(&s.id).copied().unwrap_or(now), s))
+                .collect();
+            candidates.sort_by_key(|(at, _)| *at);
+
+            for (at, scope) in candidates {
+                if at > now {
+                    next_due = Some(at);
+                    break;
+                }
+                if running.len() >= limit {
+                    break;
+                }
+                match shared.scans.try_acquire(&shared, &scope.id) {
+                    Some(permit) => {
+                        let scope = scope.clone();
+                        let shared = shared.clone();
+                        let bridge = bridge.clone();
+                        let interval = Duration::from_secs(u64::from(
+                            scope.interval_seconds.unwrap_or(1).max(1),
+                        ));
+                        in_flight.insert(scope.id.clone());
+                        running.spawn(async move {
+                            let more = scheduled(&shared, bridge.as_ref(), &scope, permit).await;
+                            (scope.id, now, interval, more)
+                        });
+                    }
+                    None => {
+                        blocked_on_active = true;
+                    }
+                }
             }
-            Some((at, _)) => Some(elapsed(now, at)),
-            None => None,
+        }
+
+        let slots_full = running.len() < limit && shared.scans.slots.available_permits() == 0;
+        let wait_for_freed = blocked_on_active || slots_full;
+        let wait = if running.len() >= limit || slots_full {
+            None
+        } else {
+            next_due.map(|at| elapsed(now, at))
         };
         let sleep = async {
             match wait {
@@ -233,29 +421,65 @@ pub(crate) async fn scheduler<B: Bridge>(shared: Arc<Shared>, bridge: Arc<B>) {
         };
         tokio::select! {
             biased;
-            _ = stopping.wait_for(|stopping| *stopping) => return,
-            changed = changed.changed() => if changed.is_err() { return },
-            opened = gate.changed() => if opened.is_err() { return },
+            _ = stopping.wait_for(|stopping| *stopping) => break,
+            Some(done) = running.join_next(), if !running.is_empty() => {
+                match done {
+                    Ok((scope_id, started_now, interval, more)) => {
+                        in_flight.remove(&scope_id);
+                        // The next is due an interval after this one began, or at once while
+                        // catching up.
+                        next.insert(
+                            scope_id,
+                            if more {
+                                started_now
+                            } else {
+                                later(started_now, interval)
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        shared
+                            .log
+                            .error(format!("scans: scheduled scan task failed: {e}"));
+                    }
+                }
+            }
+            () = &mut freed, if wait_for_freed => {}
+            changed = changed.changed() => if changed.is_err() { break },
+            opened = gate.changed() => if opened.is_err() { break },
             () = sleep => {}
         }
     }
+    while running.join_next().await.is_some() {}
 }
 
 /// One scheduled step of `scope`. Whether the next step is due at once: the window was
-/// complete and ended before now.
-async fn scheduled<B: Bridge>(shared: &Arc<Shared>, bridge: &B, scope: &Scope) -> bool {
-    let mut state = shared.scans.state.lock().await;
-    shared.scans.take_queued(&mut state, &shared.log).await;
-    let now = shared.clock.now();
-    if !state.knows(&scope.id) && !seed(shared, &mut state, now).await {
-        return false;
-    }
-    let resume = state.resume.get(&scope.id).copied();
-    let Some(window) = window(shared, resume, scope, now).filter(|w| w.to() > w.from()) else {
-        return false;
+/// complete and ended before now. `_permit` is held through `take_queued` so the next scan of
+/// `scope` sees the updated resume point.
+async fn scheduled<B: Bridge>(
+    shared: &Arc<Shared>,
+    bridge: &B,
+    scope: &Scope,
+    _permit: ScanPermit,
+) -> bool {
+    let (now, window) = {
+        let mut state = shared.scans.state.lock().await;
+        shared.scans.take_queued(&mut state, &shared.log).await;
+        let now = shared.clock.now();
+        if !state.knows(&scope.id) && !seed(shared, &mut state, now).await {
+            return false;
+        }
+        let resume = state.resume.get(&scope.id).copied();
+        let Some(window) = window(shared, resume, scope, now).filter(|w| w.to() > w.from()) else {
+            return false;
+        };
+        (now, window)
     };
     let stepped = step(shared, bridge, scope, window, None, None).await;
-    shared.scans.take_queued(&mut state, &shared.log).await;
+    {
+        let mut state = shared.scans.state.lock().await;
+        shared.scans.take_queued(&mut state, &shared.log).await;
+    }
     stepped.complete && window.to() < now
 }
 
@@ -268,11 +492,12 @@ pub(crate) struct Requested {
 }
 
 /// A `scan` request (SPEC §13.4): the next step of each scope asked for (every scope scanned
-/// when none is), now, with the request's id on each event and report. No step runs past the
-/// request's deadline.
+/// when none is), now, with the request's id on each event and report. Runs up to
+/// `Options::max_concurrent_scans` distinct scopes at once; no step runs past the request's
+/// deadline.
 pub(crate) async fn requested<B: Bridge>(
     shared: &Arc<Shared>,
-    bridge: &B,
+    bridge: &Arc<B>,
     call: &RequestCall,
 ) -> Requested {
     let params = match call.standard_params() {
@@ -290,44 +515,153 @@ pub(crate) async fn requested<B: Bridge>(
             .collect()
     };
     let run = OpaqueId::try_from(new_id("run")).ok();
-    let request = Some(&call.request_id);
+    let limit = shared.described.max_concurrent_scans;
     let mut done = Requested {
         pushed: 0,
         cut: false,
     };
-    let mut state = shared.scans.state.lock().await;
-    shared.scans.take_queued(&mut state, &shared.log).await;
-    for scope in &scopes {
-        let now = shared.clock.now();
-        if now >= call.deadline {
-            done.cut = true;
-            break;
-        }
-        if !state.knows(&scope.id) && !seed(shared, &mut state, now).await {
-            let Some(window) = window(shared, None, scope, now) else {
-                continue;
+    let mut pending = scopes.into_iter();
+    let mut running: JoinSet<Stepped> = JoinSet::new();
+
+    loop {
+        while !done.cut && running.len() < limit {
+            let Some(scope) = pending.next() else {
+                break;
             };
+            if shared.clock.now() >= call.deadline {
+                done.cut = true;
+                break;
+            }
+            running.spawn(requested_scope(
+                shared.clone(),
+                bridge.clone(),
+                scope,
+                call.request_id.clone(),
+                call.deadline,
+                run.clone(),
+            ));
+        }
+        let Some(finished) = running.join_next().await else {
+            break;
+        };
+        match finished {
+            Ok(stepped) => {
+                done.pushed = done.pushed.saturating_add(stepped.pushed);
+                if stepped.cut {
+                    done.cut = true;
+                }
+            }
+            Err(e) => {
+                shared
+                    .log
+                    .error(format!("scans: requested scan task failed: {e}"));
+            }
+        }
+    }
+    done
+}
+
+/// One requested scope scan: waits for its scope lock and a global slot (until `deadline`),
+/// computes its window under `state`, runs `step` without holding `state`, and advances `state`
+/// before releasing its permit.
+async fn requested_scope<B: Bridge>(
+    shared: Arc<Shared>,
+    bridge: Arc<B>,
+    scope: Scope,
+    request_id: RequestId,
+    deadline: Timestamp,
+    run: Option<OpaqueId>,
+) -> Stepped {
+    let Some(_permit) = shared
+        .scans
+        .acquire_before(&shared, &scope.id, deadline)
+        .await
+    else {
+        return Stepped {
+            pushed: 0,
+            complete: false,
+            cut: true,
+        };
+    };
+    enum Plan {
+        Scan(Window),
+        SeedFailed(Timestamp, Window),
+        Skip,
+        Cut,
+    }
+    let plan = {
+        let mut state = shared.scans.state.lock().await;
+        shared.scans.take_queued(&mut state, &shared.log).await;
+        let now = shared.clock.now();
+        if now >= deadline {
+            Plan::Cut
+        } else if !state.knows(&scope.id) && !seed(&shared, &mut state, now).await {
+            match window(&shared, None, &scope, now) {
+                Some(w) => Plan::SeedFailed(now, w),
+                None => Plan::Skip,
+            }
+        } else {
+            let resume = state.resume.get(&scope.id).copied();
+            match window(&shared, resume, &scope, now) {
+                Some(w) => Plan::Scan(w),
+                None => Plan::Skip,
+            }
+        }
+    };
+    let stepped = match plan {
+        Plan::Cut => {
+            return Stepped {
+                pushed: 0,
+                complete: false,
+                cut: true,
+            };
+        }
+        Plan::Skip => {
+            return Stepped {
+                pushed: 0,
+                complete: false,
+                cut: false,
+            };
+        }
+        Plan::SeedFailed(now, window) => {
             let unknown = Scanned::failed(
                 ErrorCode::Unavailable,
                 "where to resume is unknown: the daemon's coverage can't be read",
             );
-            report(shared, scope, window, unknown, now, request, run.as_ref()).await;
-            continue;
+            report(
+                &shared,
+                &scope,
+                window,
+                unknown,
+                now,
+                Some(&request_id),
+                run.as_ref(),
+            )
+            .await;
+            return Stepped {
+                pushed: 0,
+                complete: false,
+                cut: false,
+            };
         }
-        let resume = state.resume.get(&scope.id).copied();
-        let Some(window) = window(shared, resume, scope, now) else {
-            continue;
-        };
-        let asked = Some((&call.request_id, call.deadline));
-        let stepped = step(shared, bridge, scope, window, asked, run.as_ref()).await;
-        done.pushed = done.pushed.saturating_add(stepped.pushed);
+        Plan::Scan(window) => {
+            let asked = Some((&request_id, deadline));
+            step(
+                &shared,
+                bridge.as_ref(),
+                &scope,
+                window,
+                asked,
+                run.as_ref(),
+            )
+            .await
+        }
+    };
+    {
+        let mut state = shared.scans.state.lock().await;
         shared.scans.take_queued(&mut state, &shared.log).await;
-        if stepped.cut {
-            done.cut = true;
-            break;
-        }
     }
-    done
+    stepped
 }
 
 /// Looks every scope up in the daemon's coverage: one with a `complete_until` resumes there,

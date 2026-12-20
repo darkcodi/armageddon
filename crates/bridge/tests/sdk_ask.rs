@@ -8,13 +8,13 @@
 
 mod support;
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use armageddon_bridge::sdk::{
-    Answered, Bridge, Configured, Ctx, Describe, Level, Options, Scanned, Settings,
+    Answered, Bridge, Configured, Ctx, Describe, Level, Options, Scanned, Sdk, Settings, StartError,
 };
 use armageddon_proto::error::Problem;
 use armageddon_proto::hello::Scope;
@@ -22,7 +22,7 @@ use armageddon_proto::requests::{ObjectResult, RequestCall};
 use armageddon_proto::{BridgeState, ErrorCode, Event, Window};
 use serde_json::{Value, json};
 use support::*;
-use tokio::sync::Notify;
+use tokio::sync::{Barrier, Notify};
 
 const WITHIN: Duration = Duration::from_secs(30);
 const LATER: &str = "2026-12-15T10:15:00Z";
@@ -1371,4 +1371,471 @@ async fn ctx_sleep_waits_on_the_sdks_clock() {
     assert!(!slept.is_finished());
     clock.advance(Duration::from_secs(30));
     tokio::time::timeout(WITHIN, slept).await.unwrap().unwrap();
+}
+
+/// Drop guard tracking global and per-scope in-flight scan concurrency (even on cancellation).
+struct InFlightGuard {
+    scope: String,
+    in_flight: Arc<AtomicUsize>,
+    per_scope: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+impl InFlightGuard {
+    fn enter(
+        scope: &str,
+        in_flight: &Arc<AtomicUsize>,
+        peak: &Arc<AtomicUsize>,
+        per_scope: &Arc<Mutex<HashMap<String, usize>>>,
+        per_scope_peak: &Arc<Mutex<HashMap<String, usize>>>,
+    ) -> Self {
+        let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        peak.fetch_max(now, Ordering::SeqCst);
+        {
+            let mut active = per_scope.lock().unwrap();
+            let count = active.entry(scope.to_owned()).or_default();
+            *count += 1;
+            let mut peaks = per_scope_peak.lock().unwrap();
+            let p = peaks.entry(scope.to_owned()).or_default();
+            *p = (*p).max(*count);
+        }
+        Self {
+            scope: scope.to_owned(),
+            in_flight: in_flight.clone(),
+            per_scope: per_scope.clone(),
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        let mut active = self.per_scope.lock().unwrap();
+        if let Some(count) = active.get_mut(&self.scope) {
+            *count = count.saturating_sub(1);
+        }
+    }
+}
+
+#[derive(Clone)]
+enum ScopePlan {
+    Fast,
+    BarrierAndSleep(Arc<Barrier>, Duration),
+    Sleep(Duration),
+    Hold(Arc<Notify>),
+    Hang,
+}
+
+#[derive(Clone)]
+struct ConcurrentWatcher {
+    scopes: Vec<(&'static str, u32)>,
+    options: Options,
+    in_flight: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
+    per_scope_in_flight: Arc<Mutex<HashMap<String, usize>>>,
+    per_scope_peak: Arc<Mutex<HashMap<String, usize>>>,
+    started: Arc<Mutex<Vec<String>>>,
+    plans: Arc<Mutex<HashMap<String, VecDeque<ScopePlan>>>>,
+    default_plan: Arc<Mutex<ScopePlan>>,
+}
+
+impl ConcurrentWatcher {
+    fn new(scopes: &[(&'static str, u32)], max_concurrent_scans: usize) -> Self {
+        Self {
+            scopes: scopes.to_vec(),
+            options: Options {
+                scan_timeout: SCAN_TIMEOUT,
+                max_concurrent_scans,
+                ..Options::default()
+            },
+            in_flight: Arc::default(),
+            peak: Arc::default(),
+            per_scope_in_flight: Arc::default(),
+            per_scope_peak: Arc::default(),
+            started: Arc::default(),
+            plans: Arc::default(),
+            default_plan: Arc::new(Mutex::new(ScopePlan::Fast)),
+        }
+    }
+
+    fn plan(&self, scope: &str, plans: Vec<ScopePlan>) {
+        self.plans
+            .lock()
+            .unwrap()
+            .insert(scope.to_owned(), plans.into());
+    }
+
+    fn set_default_plan(&self, plan: ScopePlan) {
+        *self.default_plan.lock().unwrap() = plan;
+    }
+
+    fn reset_peaks(&self) {
+        self.peak.store(0, Ordering::SeqCst);
+        self.per_scope_peak.lock().unwrap().clear();
+    }
+
+    fn started_count(&self) -> usize {
+        self.started.lock().unwrap().len()
+    }
+
+    fn started_of(&self, scope: &str) -> usize {
+        self.started
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.as_str() == scope)
+            .count()
+    }
+}
+
+impl Bridge for ConcurrentWatcher {
+    fn describe(&self) -> Describe {
+        Describe::new("ConcurrentWatcher", "1.0.0", "echo").event_kinds(["message.channel"])
+    }
+
+    async fn configure(&self, _settings: &Settings, _ctx: &Ctx) -> Configured {
+        let mut configured = Configured::ok();
+        for (name, interval) in &self.scopes {
+            configured = configured.scope(Scope {
+                id: format!("room:{name}").parse().unwrap(),
+                label: format!("#{name}"),
+                kind: "room".into(),
+                interval_seconds: Some(*interval),
+            });
+        }
+        configured
+    }
+
+    async fn scan(&self, scope: &Scope, window: Window, _ctx: &Ctx) -> Scanned {
+        let name = scope.id.as_str().to_owned();
+        let _guard = InFlightGuard::enter(
+            &name,
+            &self.in_flight,
+            &self.peak,
+            &self.per_scope_in_flight,
+            &self.per_scope_peak,
+        );
+        self.started.lock().unwrap().push(name.clone());
+        let plan = self
+            .plans
+            .lock()
+            .unwrap()
+            .get_mut(&name)
+            .and_then(VecDeque::pop_front)
+            .unwrap_or_else(|| self.default_plan.lock().unwrap().clone());
+        match plan {
+            ScopePlan::Fast => {}
+            ScopePlan::BarrierAndSleep(barrier, delay) => {
+                barrier.wait().await;
+                tokio::time::sleep(delay).await;
+            }
+            ScopePlan::Sleep(delay) => {
+                tokio::time::sleep(delay).await;
+            }
+            ScopePlan::Hold(notify) => {
+                notify.notified().await;
+            }
+            ScopePlan::Hang => {
+                std::future::pending::<()>().await;
+            }
+        }
+        Scanned::complete(vec![found(scope, window)])
+    }
+
+    fn options(&self) -> Options {
+        self.options.clone()
+    }
+}
+
+/// `Sdk::start` rejects `max_concurrent_scans = 0` and `> 16` with `StartError::Describe`.
+#[tokio::test]
+async fn sdk_start_rejects_out_of_range_max_concurrent_scans() {
+    let daemon = FakeDaemon::accepting().await;
+    for bad in [0, 17] {
+        let dir = tempfile::tempdir().unwrap();
+        let watcher = ConcurrentWatcher::new(&[("a", 300)], bad);
+        let err = Sdk::new(watcher, env(&daemon.url, dir.path()))
+            .clock(FakeClock::manual())
+            .start()
+            .await
+            .unwrap_err();
+        match err {
+            StartError::Describe(problems) => {
+                let paths: Vec<&str> = problems.iter().map(|p| p.path.as_str()).collect();
+                assert_eq!(paths, ["options.max_concurrent_scans"], "bad={bad}");
+            }
+            other => panic!("expected Describe error for {bad}, got {other:?}"),
+        }
+    }
+}
+
+/// With `max_concurrent_scans = 4`, a `scan` request across 4 slow scopes runs all 4
+/// concurrently (barrier + atomic peak == 4 + wall time below serial sum) and caps 6 scopes at 4.
+#[tokio::test]
+async fn concurrent_scan_request_runs_distinct_scopes_in_parallel_up_to_cap() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::manual();
+    let watcher = ConcurrentWatcher::new(&[("a", 300), ("b", 300), ("c", 300), ("d", 300)], 4);
+    let started = start_with(watcher.clone(), &daemon, dir.path(), clock.clone(), |_| {}).await;
+    // Wait for initial scheduled scans to finish so the scheduler is idle on its 300s sleep.
+    until("initial 4 scans", || {
+        watcher.started_count() == 4 && reports(&daemon).len() == 4
+    })
+    .await;
+    watcher.reset_peaks();
+
+    let barrier = Arc::new(Barrier::new(4));
+    let delay = Duration::from_millis(150);
+    watcher.set_default_plan(ScopePlan::BarrierAndSleep(barrier, delay));
+
+    let begin = Instant::now();
+    assert_eq!(ask(&started, &call(1, "scan", json!({}))).await.0, 202);
+    let done = outcome(&daemon, 1).await;
+    let took = begin.elapsed();
+
+    assert_eq!(done["status"], "completed");
+    assert_eq!(done["events"], 4);
+    assert_eq!(watcher.peak.load(Ordering::SeqCst), 4);
+    assert!(
+        took < delay * 3,
+        "4 concurrent 150ms scans took {took:?}, expected well below 600ms serial sum"
+    );
+    let req_reports: Vec<Value> = reports(&daemon)
+        .into_iter()
+        .filter(|r| r["request_id"] == id(1).as_str())
+        .collect();
+    assert_eq!(req_reports.len(), 4);
+    let run_id = &req_reports[0]["run_id"];
+    assert!(run_id.is_string());
+    assert!(
+        req_reports
+            .iter()
+            .all(|r| r["status"] == "complete" && &r["run_id"] == run_id)
+    );
+    started.running.stop(Duration::from_secs(2)).await;
+
+    // Now verify 6 scopes with max_concurrent_scans = 4 reaches 4 and never exceeds 4.
+    let dir2 = tempfile::tempdir().unwrap();
+    let daemon2 = FakeDaemon::accepting().await;
+    let clock2 = FakeClock::manual();
+    let six = ConcurrentWatcher::new(
+        &[
+            ("s1", 300),
+            ("s2", 300),
+            ("s3", 300),
+            ("s4", 300),
+            ("s5", 300),
+            ("s6", 300),
+        ],
+        4,
+    );
+    let started2 = start_with(six.clone(), &daemon2, dir2.path(), clock2.clone(), |_| {}).await;
+    until("initial 6 scans", || {
+        six.started_count() == 6 && reports(&daemon2).len() == 6
+    })
+    .await;
+    six.reset_peaks();
+    let barrier4 = Arc::new(Barrier::new(4));
+    for name in ["room:s1", "room:s2", "room:s3", "room:s4"] {
+        six.plan(
+            name,
+            vec![ScopePlan::BarrierAndSleep(
+                barrier4.clone(),
+                Duration::from_millis(40),
+            )],
+        );
+    }
+    for name in ["room:s5", "room:s6"] {
+        six.plan(name, vec![ScopePlan::Sleep(Duration::from_millis(40))]);
+    }
+    assert_eq!(ask(&started2, &call(2, "scan", json!({}))).await.0, 202);
+    let done2 = outcome(&daemon2, 2).await;
+    assert_eq!(done2["status"], "completed");
+    assert_eq!(done2["events"], 6);
+    assert_eq!(six.peak.load(Ordering::SeqCst), 4);
+    started2.running.stop(Duration::from_secs(2)).await;
+}
+
+/// The scheduler runs up to `max_concurrent_scans` due scopes concurrently, and stopping
+/// drains in-flight scans without starting new ones.
+#[tokio::test]
+async fn concurrent_scheduler_runs_due_scopes_in_parallel_and_drains_on_stop() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::manual();
+    let watcher = ConcurrentWatcher::new(&[("a", 300), ("b", 300), ("c", 300), ("d", 300)], 4);
+    let release = Arc::new(Notify::new());
+    watcher.set_default_plan(ScopePlan::Hold(release.clone()));
+
+    let started = start_with(watcher.clone(), &daemon, dir.path(), clock.clone(), |_| {}).await;
+    until("all 4 scheduled scans in flight", || {
+        watcher.in_flight.load(Ordering::SeqCst) == 4
+    })
+    .await;
+    assert_eq!(watcher.peak.load(Ordering::SeqCst), 4);
+
+    // Advance clock past the next interval before stopping, then stop while held:
+    // in-flight scans finish, and no new scans start after stopping begins.
+    clock.advance(Duration::from_secs(600));
+    let stop_task = tokio::spawn(started.running.stop(Duration::from_secs(5)));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(!stop_task.is_finished(), "stop waits for in-flight scans");
+
+    release.notify_waiters();
+    tokio::time::timeout(WITHIN, stop_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(watcher.in_flight.load(Ordering::SeqCst), 0);
+    assert_eq!(watcher.started_count(), 4, "no new scans began after stop");
+}
+
+/// Overlapping `scheduler` and `requested` scans never scan the same scope concurrently, while
+/// distinct scopes in the same `scan` request still proceed in parallel.
+#[tokio::test]
+async fn same_scope_never_scans_concurrently_across_scheduler_and_requested() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::manual();
+    let watcher =
+        ConcurrentWatcher::new(&[("ops", 300), ("dev", 300), ("qa", 300), ("prod", 300)], 4);
+    let release_ops = Arc::new(Notify::new());
+    // Scheduler holds on `room:ops`; other 3 scopes finish their initial scheduled scan fast.
+    watcher.plan("room:ops", vec![ScopePlan::Hold(release_ops.clone())]);
+
+    let started = start_with(watcher.clone(), &daemon, dir.path(), clock.clone(), |_| {}).await;
+    until("ops held and others finished", || {
+        watcher.started_of("room:ops") == 1
+            && watcher.in_flight.load(Ordering::SeqCst) == 1
+            && reports(&daemon).len() == 3
+    })
+    .await;
+
+    // Ask for all 4 scopes now: dev, qa, prod must run concurrently with scheduler's held ops,
+    // while ops waits for scheduler's ops to finish.
+    let barrier3 = Arc::new(Barrier::new(3));
+    for name in ["room:dev", "room:qa", "room:prod"] {
+        watcher.plan(
+            name,
+            vec![ScopePlan::BarrierAndSleep(
+                barrier3.clone(),
+                Duration::from_millis(20),
+            )],
+        );
+    }
+    assert_eq!(ask(&started, &call(1, "scan", json!({}))).await.0, 202);
+    until("dev, qa, prod finished requested scan", || {
+        reports(&daemon)
+            .iter()
+            .filter(|r| r["request_id"] == id(1).as_str())
+            .count()
+            == 3
+    })
+    .await;
+    // `room:ops` is still held by scheduler and has NOT started a second scan yet.
+    assert_eq!(watcher.started_of("room:ops"), 1);
+    assert_eq!(
+        *watcher
+            .per_scope_peak
+            .lock()
+            .unwrap()
+            .get("room:ops")
+            .unwrap(),
+        1
+    );
+
+    // Release scheduler's `room:ops`; requested's `room:ops` runs next and completes the request.
+    release_ops.notify_one();
+    let done = outcome(&daemon, 1).await;
+    assert_eq!(done["status"], "completed");
+    assert_eq!(done["events"], 4);
+    assert_eq!(watcher.started_of("room:ops"), 2);
+    for (scope, peak) in watcher.per_scope_peak.lock().unwrap().iter() {
+        assert_eq!(
+            *peak, 1,
+            "scope {scope} ran concurrently with itself (peak {peak})"
+        );
+    }
+    started.running.stop(Duration::from_secs(2)).await;
+}
+
+/// With `max_concurrent_scans = 4`, `call.deadline` cuts off all in-flight concurrent scopes
+/// cleanly, keeps events pushed by completed scopes, reports `expired` for cut scopes, and
+/// never starts scopes still queued past the deadline.
+#[tokio::test]
+async fn concurrent_scan_request_cuts_off_at_deadline() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::manual();
+    let watcher = ConcurrentWatcher::new(
+        &[
+            ("s1", 300),
+            ("s2", 300),
+            ("s3", 300),
+            ("s4", 300),
+            ("s5", 300),
+            ("s6", 300),
+            ("s7", 300),
+        ],
+        4,
+    );
+    let started = start_with(watcher.clone(), &daemon, dir.path(), clock.clone(), |_| {}).await;
+    until("initial 7 scans", || {
+        watcher.started_count() == 7 && reports(&daemon).len() == 7
+    })
+    .await;
+
+    // s1, s2 finish fast; s3..s6 hang concurrently (filling all 4 slots); s7 stays queued.
+    for name in ["room:s3", "room:s4", "room:s5", "room:s6"] {
+        watcher.plan(name, vec![ScopePlan::Hang]);
+    }
+    let mut scan = call(1, "scan", json!({}));
+    scan["deadline"] = json!("2026-12-15T10:05:00Z");
+    assert_eq!(ask(&started, &scan).await.0, 202);
+
+    // Wait until s1 and s2 finished pushing and s3..s6 are all hanging in flight.
+    until("2 fast done and 4 hanging in flight", || {
+        watcher.in_flight.load(Ordering::SeqCst) == 4
+            && reports(&daemon)
+                .iter()
+                .filter(|r| r["request_id"] == id(1).as_str())
+                .count()
+                == 2
+    })
+    .await;
+    assert_eq!(watcher.started_of("room:s7"), 1, "s7 not started yet");
+
+    // Advance to the request's deadline.
+    clock.advance(Duration::from_secs(300));
+    let cut = outcome(&daemon, 1).await;
+    assert_eq!(cut["status"], "failed");
+    assert_eq!(cut["error"]["code"], "expired");
+    assert_eq!(cut["events"], 2, "s1 and s2 events counted");
+
+    let req_reports: Vec<Value> = reports(&daemon)
+        .into_iter()
+        .filter(|r| r["request_id"] == id(1).as_str())
+        .collect();
+    assert_eq!(req_reports.len(), 6);
+    let by_scope: HashMap<&str, &Value> = req_reports
+        .iter()
+        .map(|r| (r["scope"].as_str().unwrap(), r))
+        .collect();
+    let expected_complete: HashSet<&str> = ["room:s1", "room:s2"].into_iter().collect();
+    let expected_expired: HashSet<&str> = ["room:s3", "room:s4", "room:s5", "room:s6"]
+        .into_iter()
+        .collect();
+    for scope in &expected_complete {
+        assert_eq!(by_scope[scope]["status"], "complete", "{scope}");
+    }
+    for scope in &expected_expired {
+        assert_eq!(by_scope[scope]["status"], "failed", "{scope}");
+        assert_eq!(by_scope[scope]["error"]["code"], "expired", "{scope}");
+    }
+    assert!(
+        !by_scope.contains_key("room:s7"),
+        "s7 must not be scanned past deadline"
+    );
+    assert_eq!(watcher.in_flight.load(Ordering::SeqCst), 0);
+    started.running.stop(Duration::from_secs(2)).await;
 }

@@ -52,6 +52,7 @@ pub(crate) struct Described {
     pub(crate) scan_overlap: std::time::Duration,
     pub(crate) scan_step: std::time::Duration,
     pub(crate) scan_timeout: std::time::Duration,
+    pub(crate) max_concurrent_scans: usize,
 }
 
 /// The bridge's own state, as health, hello and status show it.

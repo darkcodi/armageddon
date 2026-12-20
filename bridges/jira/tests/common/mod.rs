@@ -490,17 +490,17 @@ pub async fn fake_jira(world: Shared) -> String {
 }
 
 /// A session on the fake Jira, whose links name the site `SITE`.
-pub async fn session(world: &Shared) -> Session {
+pub async fn session(world: &Shared) -> Arc<Session> {
     let fake = Url::parse(&fake_jira(world.clone()).await).unwrap();
     let token = Secret::new(API_TOKEN);
     let (jira, me) = Jira::connect(&fake, &fake, EMAIL, token.clone(), 600)
         .await
         .unwrap();
     world.lock().unwrap().calls.clear();
-    Session {
+    Arc::new(Session::new(
         jira,
         me,
-        config: Config {
+        Config {
             site: Url::parse(SITE).unwrap(),
             email: EMAIL.into(),
             token,
@@ -508,7 +508,7 @@ pub async fn session(world: &Shared) -> Session {
             interval_minutes: 5,
             budget_per_min: 600,
         },
-    }
+    ))
 }
 
 pub fn at(text: &str) -> Timestamp {

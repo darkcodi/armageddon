@@ -44,6 +44,18 @@ pub struct Session {
     pub jira: Jira,
     pub me: User,
     pub config: Config,
+    pub cache: scan::ScanCache,
+}
+
+impl Session {
+    pub fn new(jira: Jira, me: User, config: Config) -> Self {
+        Self {
+            jira,
+            me,
+            config,
+            cache: scan::ScanCache::new(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -281,7 +293,7 @@ impl Bridge for JiraBridge {
             format!("configured on {}, {route}", config.site),
         );
         self.limited.store(false, Ordering::SeqCst);
-        self.set_session(Some(Arc::new(Session { jira, me, config })));
+        self.set_session(Some(Arc::new(Session::new(jira, me, config))));
         configured
     }
 

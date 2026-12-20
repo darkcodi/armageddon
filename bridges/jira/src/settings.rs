@@ -17,9 +17,9 @@ pub const INTERVAL: &str = "interval_minutes";
 pub const BUDGET: &str = "request_budget_per_min";
 
 const DEFAULT_INTERVAL: u32 = 5;
-const DEFAULT_BUDGET: u32 = 120;
+const DEFAULT_BUDGET: u32 = 240;
 const INTERVALS: RangeInclusive<u32> = 1..=60;
-const BUDGETS: RangeInclusive<u32> = 1..=600;
+const BUDGETS: RangeInclusive<u32> = 1..=1200;
 const MAX_PROJECT_KEY: usize = 32;
 const MAX_EMAIL: usize = 254;
 const CLOUD_DOMAIN: &str = ".atlassian.net";
@@ -404,8 +404,10 @@ mod tests {
 
     #[test]
     fn numbers_out_of_range_are_problems() {
+        assert_eq!(check(&values(json!({}))).budget_per_min, 240);
+        assert!(paths(json!({"request_budget_per_min": 1200})).is_empty());
         assert_eq!(
-            paths(json!({"interval_minutes": 0, "request_budget_per_min": 601})),
+            paths(json!({"interval_minutes": 0, "request_budget_per_min": 1201})),
             ["interval_minutes", "request_budget_per_min"]
         );
     }

@@ -431,3 +431,389 @@ async fn rate_limit_surfaces_retry_after_until_and_clears_on_recovery() {
         .unwrap();
     assert!(recovered.body.get("until").is_none(), "{}", recovered.body);
 }
+
+async fn custom_session(app: axum::Router) -> std::sync::Arc<jira_bridge::bridge::Session> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = reqwest::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let token = armageddon_proto::Secret::new(API_TOKEN);
+    let (jira, me) = jira_bridge::client::Jira::connect(&url, &url, EMAIL, token.clone(), 1200)
+        .await
+        .unwrap();
+    std::sync::Arc::new(jira_bridge::bridge::Session::new(
+        jira,
+        me,
+        jira_bridge::settings::Config {
+            site: reqwest::Url::parse(SITE).unwrap(),
+            email: EMAIL.into(),
+            token,
+            projects: vec!["PAY".into()],
+            interval_minutes: 5,
+            budget_per_min: 1200,
+        },
+    ))
+}
+
+fn synthetic_issue(n: usize, updated: &str) -> Value {
+    json!({
+        "id": format!("{}", 10_000 + n),
+        "key": format!("PAY-{n}"),
+        "fields": {
+            "summary": format!("Issue {n}"),
+            "status": {"name": "In Progress"},
+            "assignee": zed(),
+            "reporter": dana(),
+            "creator": dana(),
+            "project": {"key": "PAY"},
+            "labels": [],
+            "created": "2026-12-10T08:00:00.000+0000",
+            "updated": updated,
+        }
+    })
+}
+
+fn synthetic_changelog(n: usize) -> Value {
+    json!({
+        "startAt": 0,
+        "maxResults": 100,
+        "total": 1,
+        "isLast": true,
+        "values": [{
+            "id": format!("{}", 50_000 + n),
+            "author": dana(),
+            "created": "2026-12-15T09:55:00.000+0000",
+            "items": [{
+                "field": "priority",
+                "fieldtype": "jira",
+                "fieldId": "priority",
+                "from": "3",
+                "fromString": "Medium",
+                "to": "2",
+                "toString": "High"
+            }]
+        }]
+    })
+}
+
+fn synthetic_comments(n: usize, at: &str) -> Value {
+    json!({
+        "startAt": 0,
+        "maxResults": 100,
+        "total": 1,
+        "isLast": true,
+        "comments": [{
+            "id": format!("{}", 60_000 + n),
+            "author": dana(),
+            "created": at,
+            "updated": at,
+            "body": doc(vec![json!([text(&format!("Comment on PAY-{n}"))])])
+        }]
+    })
+}
+
+#[tokio::test]
+async fn scan_fetches_issues_and_endpoints_concurrently_in_deterministic_order() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use axum::Router;
+    use axum::extract::State;
+    use axum::http::{StatusCode, Uri};
+
+    #[derive(Default)]
+    struct Metrics {
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+    }
+
+    async fn handler(State(metrics): State<Arc<Metrics>>, uri: Uri) -> (StatusCode, String) {
+        let path = uri.path();
+        if path == "/rest/api/3/myself" {
+            return (StatusCode::OK, zed().to_string());
+        }
+        if path == "/rest/api/3/search/jql" {
+            let issues: Vec<Value> = (1..=6)
+                .map(|n| synthetic_issue(n, "2026-12-15T09:56:00.000+0000"))
+                .collect();
+            return (
+                StatusCode::OK,
+                json!({"issues": issues, "isLast": true}).to_string(),
+            );
+        }
+        let rest = path.strip_prefix("/rest/api/3/issue/PAY-").unwrap();
+        let (num, what) = rest.split_once('/').unwrap();
+        let n: usize = num.parse().unwrap();
+
+        let current = metrics.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        metrics.max_in_flight.fetch_max(current, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        metrics.in_flight.fetch_sub(1, Ordering::SeqCst);
+
+        let body = match what {
+            "changelog" => synthetic_changelog(n),
+            "comment" => synthetic_comments(n, "2026-12-15T09:56:00.000+0000"),
+            _ => return (StatusCode::NOT_FOUND, "{}".into()),
+        };
+        (StatusCode::OK, body.to_string())
+    }
+
+    let metrics = Arc::new(Metrics::default());
+    let app = Router::new().fallback(handler).with_state(metrics.clone());
+    let session = custom_session(app).await;
+
+    let events = complete(
+        scan(&session, "assigned", window(), now())
+            .await
+            .into_scanned(),
+    );
+
+    let peak = metrics.max_in_flight.load(Ordering::SeqCst);
+    assert!(
+        peak >= 4,
+        "expected concurrent issue & changelog/comment requests, peak in-flight was {peak}"
+    );
+    assert!(peak <= 16, "expected bounded concurrency, peak was {peak}");
+
+    let expected: Vec<(String, String)> = (1..=6)
+        .flat_map(|n| {
+            [
+                (
+                    "ticket.updated".to_owned(),
+                    format!("jira:changelog:PAY-{n}:{}", 50_000 + n),
+                ),
+                (
+                    "ticket.commented".to_owned(),
+                    format!("jira:comment:PAY-{n}:{}", 60_000 + n),
+                ),
+            ]
+        })
+        .collect();
+    assert_eq!(ids(&events), expected);
+}
+
+#[tokio::test]
+async fn scan_cache_hits_invalidates_on_update_and_bypasses_earlier_or_fresh_windows() {
+    use std::sync::{Arc, Mutex};
+
+    use axum::Router;
+    use axum::extract::State;
+    use axum::http::{StatusCode, Uri};
+
+    struct MockState {
+        updated: String,
+        comments: Vec<Value>,
+        detail_calls: Vec<String>,
+    }
+
+    async fn handler(State(state): State<Arc<Mutex<MockState>>>, uri: Uri) -> (StatusCode, String) {
+        let path = uri.path();
+        if path == "/rest/api/3/myself" {
+            return (StatusCode::OK, zed().to_string());
+        }
+        let mut s = state.lock().unwrap();
+        if path == "/rest/api/3/search/jql" {
+            let issue = synthetic_issue(42, &s.updated);
+            return (
+                StatusCode::OK,
+                json!({"issues": [issue], "isLast": true}).to_string(),
+            );
+        }
+        s.detail_calls.push(path.to_owned());
+        match path {
+            "/rest/api/3/issue/PAY-42/changelog" => (
+                StatusCode::OK,
+                json!({"startAt": 0, "maxResults": 100, "total": 0, "isLast": true, "values": []})
+                    .to_string(),
+            ),
+            "/rest/api/3/issue/PAY-42/comment" => (
+                StatusCode::OK,
+                json!({
+                    "startAt": 0,
+                    "maxResults": 100,
+                    "total": s.comments.len(),
+                    "isLast": true,
+                    "comments": s.comments,
+                })
+                .to_string(),
+            ),
+            _ => (StatusCode::NOT_FOUND, "{}".into()),
+        }
+    }
+
+    let make_comment = |id: &str, created: &str, body_text: &str| {
+        json!({
+            "id": id,
+            "author": dana(),
+            "created": created,
+            "updated": created,
+            "body": doc(vec![json!([text(body_text)])])
+        })
+    };
+
+    let state = Arc::new(Mutex::new(MockState {
+        updated: "2026-12-15T09:57:00.000+0000".to_owned(),
+        comments: vec![
+            make_comment("20002", "2026-12-15T09:57:00.000+0000", "Recent comment"),
+            make_comment("20001", "2026-12-15T09:35:00.000+0000", "Older comment"),
+        ],
+        detail_calls: Vec::new(),
+    }));
+    let app = Router::new().fallback(handler).with_state(state.clone());
+    let session = custom_session(app).await;
+
+    // 1. Initial scan over [09:50, 10:00] misses cache and fetches changelog + comments.
+    let w1 = armageddon_proto::Window::new(at("2026-12-15T09:50:00Z"), now()).unwrap();
+    let e1 = complete(scan(&session, "assigned", w1, now()).await.into_scanned());
+    assert_eq!(
+        ids(&e1),
+        pairs(&[("ticket.commented", "jira:comment:PAY-42:20002")])
+    );
+    assert_eq!(state.lock().unwrap().detail_calls.len(), 2);
+
+    // 2. Overlapping scope scan over [09:55, 10:00] (window.from >= cached_since) hits cache.
+    state.lock().unwrap().detail_calls.clear();
+    let w2 = armageddon_proto::Window::new(at("2026-12-15T09:55:00Z"), now()).unwrap();
+    let e2 = complete(scan(&session, "watching", w2, now()).await.into_scanned());
+    assert_eq!(
+        ids(&e2),
+        pairs(&[("ticket.commented", "jira:comment:PAY-42:20002")])
+    );
+    assert_eq!(e2[0].scope.as_ref().unwrap().as_str(), "watching");
+    assert!(
+        state.lock().unwrap().detail_calls.is_empty(),
+        "expected cache hit with zero detail fetches"
+    );
+
+    // 3. Earlier catch-up window [09:30, 10:00] (window.from < cached_since) bypasses cache.
+    let w_early = armageddon_proto::Window::new(at("2026-12-15T09:30:00Z"), now()).unwrap();
+    let e3 = complete(
+        scan(&session, "assigned", w_early, now())
+            .await
+            .into_scanned(),
+    );
+    assert_eq!(
+        ids(&e3),
+        pairs(&[
+            ("ticket.commented", "jira:comment:PAY-42:20001"),
+            ("ticket.commented", "jira:comment:PAY-42:20002"),
+        ])
+    );
+    assert_eq!(state.lock().unwrap().detail_calls.len(), 2);
+
+    // 4. Changing issue `updated` invalidates the cache and picks up the new comment.
+    {
+        let mut s = state.lock().unwrap();
+        s.detail_calls.clear();
+        s.updated = "2026-12-15T09:58:00.000+0000".to_owned();
+        s.comments.insert(
+            0,
+            make_comment("20003", "2026-12-15T09:58:00.000+0000", "Brand new"),
+        );
+    }
+    let e4 = complete(scan(&session, "assigned", w2, now()).await.into_scanned());
+    assert_eq!(
+        ids(&e4),
+        pairs(&[
+            ("ticket.commented", "jira:comment:PAY-42:20002"),
+            ("ticket.commented", "jira:comment:PAY-42:20003"),
+        ])
+    );
+    assert_eq!(state.lock().unwrap().detail_calls.len(), 2);
+
+    // 5. Issue updated within 2s of window.to() is never cached (avoids same-second writes).
+    {
+        let mut s = state.lock().unwrap();
+        s.detail_calls.clear();
+        s.updated = "2026-12-15T09:59:59.000+0000".to_owned();
+    }
+    let _ = complete(scan(&session, "assigned", w2, now()).await.into_scanned());
+    let _ = complete(scan(&session, "assigned", w2, now()).await.into_scanned());
+    assert_eq!(
+        state.lock().unwrap().detail_calls.len(),
+        4,
+        "expected both scans to bypass cache when updated is within 2s of window.to()"
+    );
+}
+
+#[tokio::test]
+async fn scan_fails_fast_on_fatal_error_while_keeping_collected_events() {
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use axum::Router;
+    use axum::extract::State;
+    use axum::http::{StatusCode, Uri};
+
+    async fn handler(
+        State(touched): State<Arc<Mutex<HashSet<usize>>>>,
+        uri: Uri,
+    ) -> (StatusCode, String) {
+        let path = uri.path();
+        if path == "/rest/api/3/myself" {
+            return (StatusCode::OK, zed().to_string());
+        }
+        if path == "/rest/api/3/search/jql" {
+            let issues: Vec<Value> = (1..=20)
+                .map(|n| synthetic_issue(n, "2026-12-15T09:55:00.000+0000"))
+                .collect();
+            return (
+                StatusCode::OK,
+                json!({"issues": issues, "isLast": true}).to_string(),
+            );
+        }
+        let rest = path.strip_prefix("/rest/api/3/issue/PAY-").unwrap();
+        let (num, what) = rest.split_once('/').unwrap();
+        let n: usize = num.parse().unwrap();
+        touched.lock().unwrap().insert(n);
+
+        if n == 1 {
+            let body = match what {
+                "changelog" => synthetic_changelog(n),
+                "comment" => synthetic_comments(n, "2026-12-15T09:56:00.000+0000"),
+                _ => return (StatusCode::NOT_FOUND, "{}".into()),
+            };
+            return (StatusCode::OK, body.to_string());
+        }
+        if n == 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            return (StatusCode::TOO_MANY_REQUESTS, "{}".into());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let body = match what {
+            "changelog" => synthetic_changelog(n),
+            "comment" => synthetic_comments(n, "2026-12-15T09:56:00.000+0000"),
+            _ => return (StatusCode::NOT_FOUND, "{}".into()),
+        };
+        (StatusCode::OK, body.to_string())
+    }
+
+    let touched = Arc::new(Mutex::new(HashSet::new()));
+    let app = Router::new().fallback(handler).with_state(touched.clone());
+    let session = custom_session(app).await;
+
+    match scan(&session, "assigned", window(), now())
+        .await
+        .into_scanned()
+    {
+        Scanned::Partial(events, error) => {
+            assert_eq!(error.code, ErrorCode::RateLimited);
+            assert!(
+                ids(&events).contains(&(
+                    "ticket.commented".to_owned(),
+                    "jira:comment:PAY-1:60001".to_owned()
+                )),
+                "expected collected PAY-1 events to be preserved: {:?}",
+                ids(&events)
+            );
+        }
+        other => panic!("expected partial on mid-scan 429, got {other:?}"),
+    }
+
+    let count = touched.lock().unwrap().len();
+    assert!(
+        count < 20,
+        "expected fail-fast to stop spawning remaining issues, touched {count} of 20"
+    );
+}

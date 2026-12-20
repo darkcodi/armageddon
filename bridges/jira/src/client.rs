@@ -21,7 +21,7 @@ use crate::model::{
 /// Atlassian's gateway for API tokens with scopes.
 pub const GATEWAY: &str = "https://api.atlassian.com/";
 
-const TIMEOUT: Duration = Duration::from_secs(30);
+const TIMEOUT: Duration = Duration::from_secs(45);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const USER_AGENT: &str = concat!("armageddon-jira-bridge/", env!("CARGO_PKG_VERSION"));
 const MAX_CLOUD_ID: usize = 64;
@@ -481,6 +481,7 @@ fn why(body: &[u8]) -> String {
 }
 
 /// A token bucket: `per_min` requests a minute, with bursts of up to 10 seconds' worth.
+/// Uses single-lock reservation so concurrent callers get staggered slots without a retry herd.
 struct Budget {
     per_min: f64,
     capacity: f64,
@@ -489,29 +490,35 @@ struct Budget {
 
 impl Budget {
     fn new(per_min: u32) -> Self {
+        Self::at(per_min, Instant::now())
+    }
+
+    fn at(per_min: u32, now: Instant) -> Self {
         let per_min = f64::from(per_min.max(1));
         let capacity = (per_min / 6.0).max(1.0);
         Self {
             per_min,
             capacity,
-            state: Mutex::new((capacity, Instant::now())),
+            state: Mutex::new((capacity, now)),
+        }
+    }
+
+    fn reserve(&self, now: Instant) -> Duration {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let refill = now.saturating_duration_since(state.1).as_secs_f64() * self.per_min / 60.0;
+        state.0 = (state.0 + refill).min(self.capacity);
+        state.1 = now;
+        state.0 -= 1.0;
+        if state.0 >= 0.0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs_f64(-state.0 * 60.0 / self.per_min)
         }
     }
 
     async fn take(&self) {
-        loop {
-            let wait = {
-                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                let now = Instant::now();
-                let refill = now.duration_since(state.1).as_secs_f64() * self.per_min / 60.0;
-                state.0 = (state.0 + refill).min(self.capacity);
-                state.1 = now;
-                if state.0 >= 1.0 {
-                    state.0 -= 1.0;
-                    return;
-                }
-                Duration::from_secs_f64((1.0 - state.0) * 60.0 / self.per_min)
-            };
+        let wait = self.reserve(Instant::now());
+        if !wait.is_zero() {
             tokio::time::sleep(wait).await;
         }
     }
@@ -538,4 +545,34 @@ fn chain(error: &dyn std::error::Error) -> String {
         source = cause.source();
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_reserves_burst_then_staggered_slots_without_herd() {
+        let start = Instant::now();
+        // 60 req/min => 1 req/s, capacity = 10 tokens (10s burst).
+        let budget = Budget::at(60, start);
+        for _ in 0..10 {
+            assert_eq!(budget.reserve(start), Duration::ZERO);
+        }
+        // Concurrent callers past the burst get strictly staggered 1s, 2s, 3s waits.
+        assert_eq!(budget.reserve(start), Duration::from_secs(1));
+        assert_eq!(budget.reserve(start), Duration::from_secs(2));
+        assert_eq!(budget.reserve(start), Duration::from_secs(3));
+
+        // 1.5s later, 1.5 tokens refilled (-3 + 1.5 = -1.5), next caller reserves -2.5 => 2.5s.
+        let later = start + Duration::from_millis(1500);
+        assert_eq!(budget.reserve(later), Duration::from_millis(2500));
+
+        // Long idle refills up to capacity (10), never beyond.
+        let idle = later + Duration::from_secs(60);
+        for _ in 0..10 {
+            assert_eq!(budget.reserve(idle), Duration::ZERO);
+        }
+        assert_eq!(budget.reserve(idle), Duration::from_secs(1));
+    }
 }

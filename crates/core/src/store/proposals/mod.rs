@@ -62,17 +62,19 @@ mod upgrade;
 mod workstreams;
 
 pub(in crate::store) use activity::flush_run_hides;
-pub use agent::AgentProposed;
 pub(crate) use agent::OPEN;
+pub use agent::{AgentProposed, StaleForRecheck};
 pub use ask::{AskContext, MAX_ASK_CONTEXT_BYTES};
 pub(super) use autonomy::revision as autonomy_revision;
 pub(super) use countdown::upgrade_countdowns;
+pub use propose::{NewProposalPrecondition, ProposalExtras};
 pub(super) use read::IN_INBOX;
 pub use recheck::{RecheckBasis, RecheckReply};
 pub(in crate::store) use removed::{
     forget as forget_actions, orphans, sender_changed, withdraw_marked,
 };
 pub(in crate::store) use results::is_result as is_action_result;
+pub(in crate::store) use stale::action_kinds_removed;
 pub(super) use stale::head::upgrade_heads;
 pub(super) use stale::upgrade_targets;
 pub(in crate::store) use suggest::needs_settings;
@@ -315,6 +317,12 @@ fn read_row(row: &rusqlite::Row<'_>) -> Result<Row, StoreError> {
     })
 }
 
+pub(super) fn recheck_state(conn: &Connection, id: &ProposalId) -> Result<(u32, bool), StoreError> {
+    Ok(conn
+        .prepare_cached("SELECT recheck_count, recheck_requires_ask FROM proposals WHERE id = ?1")?
+        .query_row([id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))?)
+}
+
 fn load(conn: &Connection, id: &ProposalId) -> Result<Option<Row>, StoreError> {
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT {ROW_COLUMNS} FROM proposals WHERE id = ?1"
@@ -418,6 +426,7 @@ fn brief(conn: &Connection, row: &Row) -> Result<ProposalBrief, StoreError> {
         }
         Kind::Suggestion(suggestion) => What::Suggestion((**suggestion).clone()),
     };
+    let (recheck_count, _) = recheck_state(conn, &row.id)?;
     Ok(ProposalBrief {
         id: row.id.clone(),
         workstream: workstream_title(conn, row.workstream.as_ref())?,
@@ -431,6 +440,7 @@ fn brief(conn: &Connection, row: &Row) -> Result<ProposalBrief, StoreError> {
         state: row.state.clone(),
         // The Inbox adds the reason using its clock and time zone.
         breaks_through: None,
+        recheck_count,
     })
 }
 
@@ -462,7 +472,7 @@ pub(in crate::store) fn ingested(
     results::ingested(conn, bridge, rowid, event, arrived, out)?;
     workstreams::ingested(conn, bridge, rowid, event, arrived, now, out)?;
     suggest::ingested(conn, bridge, event, arrived, now, out)?;
-    stale::ingested(conn, bridge, event, arrived, now, out)
+    stale::ingested(conn, bridge, rowid, event, arrived, now, out)
 }
 
 /// Moves `id` to `state` at `now`: the state, its name for the indexes, whether it needs you, and
@@ -492,8 +502,12 @@ fn set_state(
         state_str(state.name()),
         state.needs_you(),
         now_ns(now)?,
-        deferred_until
+        deferred_until,
     ])?;
+    if matches!(state, ProposalState::NotSent { .. }) {
+        conn.prepare_cached("UPDATE proposals SET recheck_requires_ask = 1 WHERE id = ?1")?
+            .execute([id.as_str()])?;
+    }
     workstreams::withdraw_watch(conn, id, now)?;
     Ok(())
 }

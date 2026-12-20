@@ -381,10 +381,11 @@ fn an_old_packet_cannot_pass_for_a_fresh_review_after_the_head_returns() {
     p.context.objects[0].fetched_at = t("11:23").into();
     p.context.diff.as_mut().unwrap().fetched_at = t("11:23").into();
     let (_, out) = s.propose_as_agent(&r.id, &p, &Accept, t("11:24")).unwrap();
-    assert!(matches!(
-        out.effects.as_slice(),
-        [crate::effects::Effect::Post { .. }]
-    ));
+    // Fresh review clears staleness, and Proposal §14 keeps a re-checked proposal at Pending
+    // (never auto-sending even under Level::Auto).
+    assert!(out.effects.is_empty());
+    assert_eq!(get(&s, &id).brief.state, ProposalState::Pending);
+    assert!(get(&s, &id).action.unwrap().recheck_requires_ask);
 }
 
 #[test]

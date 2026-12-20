@@ -10,10 +10,12 @@ use armageddon_proto::local_api::dev::{DevContext, DevPropose, Target};
 use armageddon_proto::local_api::events::FoundEvent;
 use armageddon_proto::local_api::ids::{RuleId, SessionId};
 use armageddon_proto::local_api::proposals::{
-    AgentRole, Author, MAX_SOURCES, Packet, Provenance, Source,
+    AgentRole, Author, MAX_PROPOSAL_RECHECKS, MAX_SOURCES, Packet, Provenance, Source,
 };
 use armageddon_proto::local_api::workstreams::WorkstreamTitle;
-use armageddon_proto::local_api::{Context, ProposalBrief, ProposalId, ProposalState};
+use armageddon_proto::local_api::{
+    ApiError, ApiErrorCode, Context, ProposalBrief, ProposalId, ProposalState,
+};
 use armageddon_proto::{BridgeId, EventId, Hello, Ref};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde_json::Value;
@@ -200,6 +202,13 @@ impl Store {
         if row.orphaned || kind.as_str() != "message.reply" {
             return Err(refused(row));
         }
+        let (recheck_count, _) = super::recheck_state(&self.conn, &row.id)?;
+        if recheck_count >= MAX_PROPOSAL_RECHECKS {
+            return Err(CallError::Refused(ApiError::new(
+                ApiErrorCode::Conflict,
+                format!("maximum {MAX_PROPOSAL_RECHECKS} re-checks reached"),
+            )));
+        }
         let conn = &self.conn;
         let mut task = conn.prepare_cached(TASK)?;
         let mut rows = task.query(params![row.id.as_str(), changed.as_str()])?;
@@ -294,7 +303,10 @@ impl Store {
         };
         add_revision(&tx, id, next, &made, &params.packet, &author, None, at)?;
         tx.prepare_cached(
-            "UPDATE proposals SET revision=?2, about=?3, place=?4, why_now=?5 WHERE id=?1",
+            "UPDATE proposals
+             SET revision=?2, about=?3, place=?4, why_now=?5,
+                 recheck_count=recheck_count+1, recheck_requires_ask=1
+             WHERE id=?1",
         )?
         .execute(params![
             id.as_str(),

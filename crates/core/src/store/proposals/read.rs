@@ -5,14 +5,14 @@ use crate::store::proposals::names_an_item;
 use armageddon_proto::local_api::activity::Lag;
 use armageddon_proto::local_api::inbox::{Counts, MAX_INBOX_ROWS, Watching};
 use armageddon_proto::local_api::proposals::{
-    ActionDetail, Draft, GetProposal, ListProposals, MAX_REVISIONS_SHOWN, Packet, ProposalFilter,
-    ProposalPage, RevisionEntry, page_limit,
+    ActionDetail, Draft, GetProposal, ListProposals, MAX_REVISIONS_SHOWN, Packet,
+    PreconditionDisplay, ProposalFilter, ProposalPage, RevisionEntry, page_limit,
 };
 use armageddon_proto::local_api::triage::MAX_INBOX_EVENTS;
 use armageddon_proto::local_api::{
     Behind, Context, Cursor, Inbox, Proposal, ProposalBrief, Summary,
 };
-use armageddon_proto::{BridgeId, Timestamp};
+use armageddon_proto::{BridgeId, PreconditionName, Ref, Timestamp};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
@@ -417,10 +417,42 @@ fn detail(conn: &Connection, row: &super::Row, n: u32) -> Result<ActionDetail, S
         });
     }
     let shown = u32::try_from(revisions.len()).unwrap_or(u32::MAX);
+    let (recheck_count, recheck_requires_ask) = super::recheck_state(conn, id)?;
+    let mut precondition_displays = read_precondition_displays(conn, id, n)?;
+    if precondition_displays.is_empty()
+        && let Kind::Action { bridge, .. } = &row.what
+    {
+        for (name_str, val) in current.preconditions.as_map() {
+            if let Ok(name) = PreconditionName::try_from(name_str.as_str()) {
+                precondition_displays.push(PreconditionDisplay {
+                    bridge: bridge.clone(),
+                    about: name.as_str().replace(['.', '_'], " "),
+                    name,
+                    value: val.clone(),
+                    is_default: false,
+                });
+            }
+        }
+    }
+    let mut depends_on = read_dependent_refs(conn, id)?;
+    if depends_on.is_empty() {
+        let target: Option<String> = conn
+            .prepare_cached("SELECT target FROM proposals WHERE id = ?1")?
+            .query_row([id.as_str()], |r| r.get(0))?;
+        if let Some(t) = target
+            && let Ok(r) = Ref::try_from(t.as_str())
+        {
+            depends_on.push(r);
+        }
+    }
     Ok(ActionDetail {
         bridge_change,
         payload: current.payload,
         preconditions: current.preconditions,
+        precondition_displays,
+        depends_on,
+        recheck_count,
+        recheck_requires_ask,
         payload_hash: current.payload_hash,
         draft,
         packet,
@@ -428,6 +460,57 @@ fn detail(conn: &Connection, row: &super::Row, n: u32) -> Result<ActionDetail, S
         revisions,
         revisions_more: n.saturating_sub(shown),
     })
+}
+
+pub(super) fn read_precondition_displays(
+    conn: &Connection,
+    id: &armageddon_proto::local_api::ProposalId,
+    revision: u32,
+) -> Result<Vec<PreconditionDisplay>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT bridge_id, name, about, value, is_default
+         FROM proposal_preconditions
+         WHERE proposal_id = ?1 AND revision = ?2
+         ORDER BY is_default DESC, bridge_id ASC, name ASC",
+    )?;
+    let mut rows = stmt.query(params![id.as_str(), revision])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let bridge = BridgeId::try_from(row.get::<_, String>(0)?)
+            .map_err(|e| StoreError::decode("bridge id", e))?;
+        let name = PreconditionName::try_from(row.get::<_, String>(1)?)
+            .map_err(|e| StoreError::decode("precondition name", e))?;
+        let about: String = row.get(2)?;
+        let value_json: String = row.get(3)?;
+        let value = serde_json::from_str(&value_json)
+            .map_err(|e| StoreError::decode("precondition value", e))?;
+        let is_default: bool = row.get(4)?;
+        out.push(PreconditionDisplay {
+            bridge,
+            name,
+            about,
+            value,
+            is_default,
+        });
+    }
+    Ok(out)
+}
+
+pub(super) fn read_dependent_refs(
+    conn: &Connection,
+    id: &armageddon_proto::local_api::ProposalId,
+) -> Result<Vec<Ref>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT ref FROM proposal_dependent_refs WHERE proposal_id = ?1 ORDER BY ref ASC",
+    )?;
+    let mut rows = stmt.query([id.as_str()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let r = Ref::try_from(row.get::<_, String>(0)?)
+            .map_err(|e| StoreError::decode("dependent ref", e))?;
+        out.push(r);
+    }
+    Ok(out)
 }
 
 #[test]

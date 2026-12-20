@@ -19,6 +19,8 @@
 //!
 //! Pure: no store, no clock.
 
+use std::collections::BTreeSet;
+
 use armageddon_proto::error::Problem;
 use armageddon_proto::local_api::Context;
 use armageddon_proto::local_api::events::FoundEvent;
@@ -27,7 +29,7 @@ use armageddon_proto::{
     ActionKind, BridgeId, FieldValue, Location, Precondition, PreconditionName, Preconditions, Ref,
     StandardActionKind,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// The payload field that names what a kind acts on: `in`, `to`, `on`, `ticket`, `change` or
 /// `project`. `None` for `test.echo` and a vendor kind, which act on nothing core knows.
@@ -183,6 +185,79 @@ pub fn author(bridge: &BridgeId, target: &Ref, context: &Context) -> Option<Stri
     match object(context, bridge, target)?.fields.get("author")? {
         FieldValue::String(name) => Some(name.as_str().to_owned()),
         _ => None,
+    }
+}
+
+/// Extracts every ref-shaped string (`system:type:key`) nested anywhere inside a JSON value.
+pub fn extract_refs(value: &Value, out: &mut BTreeSet<Ref>) {
+    match value {
+        Value::String(s) => {
+            if let Ok(r) = Ref::try_from(s.as_str()) {
+                out.insert(r);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                extract_refs(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values() {
+                extract_refs(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Computes the default value for an open bridge precondition when the agent did not explicitly
+/// supply one: prefers an already-derived basis value, then standard suffix derivation, then
+/// `{"exists": true}` for `*.exists` (or `{"ref": target}` when a target is known).
+pub fn default_precondition_value(
+    name: &PreconditionName,
+    bridge: &BridgeId,
+    kind: &ActionKind,
+    payload: &Value,
+    context: &Context,
+    basis_map: &Preconditions,
+) -> Value {
+    if let Some(existing) = basis_map.as_map().get(name.as_str()) {
+        return existing.clone();
+    }
+    let raw = name.as_str();
+    if raw == "exists" {
+        return Value::Bool(true);
+    }
+    if raw.ends_with(".exists") {
+        return json!({"exists": true});
+    }
+    let target = target(kind, payload);
+    if raw.ends_with(".head_sha") || raw.ends_with(".change_head_sha") {
+        if let Ok(v) = basis(
+            Precondition::ChangeHeadSha,
+            target.as_ref(),
+            bridge,
+            context,
+        ) {
+            return v;
+        }
+    } else if raw.ends_with(".ticket_status") || raw.ends_with(".status") {
+        if let Ok(v) = basis(Precondition::TicketStatus, target.as_ref(), bridge, context) {
+            return v;
+        }
+    } else if (raw.ends_with(".not_replied_since") || raw.ends_with(".thread_quiet_since"))
+        && let Ok(v) = basis(
+            Precondition::NotRepliedSince,
+            target.as_ref(),
+            bridge,
+            context,
+        )
+    {
+        return v;
+    }
+    match target {
+        Some(t) => json!({"ref": t.as_str()}),
+        None => json!({"exists": true}),
     }
 }
 

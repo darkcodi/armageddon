@@ -1416,3 +1416,70 @@ fn events_for_replay_by_events_and_range() {
         CallError::Refused(e) if e.code == ApiErrorCode::InvalidParams
     ));
 }
+
+#[test]
+fn record_replay_decisions_writes_null_record_seq_and_leaves_cursor_unchanged() {
+    use armageddon_proto::local_api::triage::{GetEventTriage, TriageOutcome, WorkstreamDecision};
+
+    use crate::store::NewEventDecision;
+
+    let mut store = Store::open_in_memory().unwrap();
+    let alpha: BridgeId = "alpha".parse().unwrap();
+    store
+        .insert_bridge(&Registration {
+            id: alpha.clone(),
+            name: "Alpha".into(),
+            created_at: t("08:00"),
+            enabled: true,
+            removing: false,
+            mode: Mode::Url(LoopbackUrl::try_from("http://127.0.0.1:19955").unwrap()),
+        })
+        .unwrap();
+    let cursor_before = store.begin_intake().unwrap();
+    let ev: Event = serde_json::from_value(json!({
+        "id": "alpha:msg:replay1",
+        "kind": "message.channel",
+        "occurred_at": "2026-12-15T09:00:00Z",
+        "subject": "alpha:msg:replay1",
+        "scope": "main",
+        "text": "hello replay"
+    }))
+    .unwrap();
+    store
+        .ingest_events(&alpha, &[PerItem::Valid(ev)], j("09:00"))
+        .unwrap();
+
+    let run_id = sid(7);
+    store
+        .record_replay_decisions(
+            t("09:30"),
+            &[NewEventDecision {
+                bridge: alpha.clone(),
+                event_id: "alpha:msg:replay1".parse().unwrap(),
+                event_revision: 1,
+                outcome: TriageOutcome::Decided,
+                playbook: Some("reply".into()),
+                workstream: WorkstreamDecision::None,
+                needs_you: true,
+                reason: "replayed decision".into(),
+                runs: vec![run_id.clone()],
+            }],
+        )
+        .unwrap();
+
+    // Intake cursor and triage_records are untouched.
+    assert_eq!(store.intake_cursor().unwrap(), Some(cursor_before));
+    assert_eq!(records(&store), 0);
+
+    // Decision and run link are persisted with record_seq = None.
+    let detail = store
+        .event_triage(&GetEventTriage {
+            bridge: alpha,
+            id: "alpha:msg:replay1".parse().unwrap(),
+        })
+        .unwrap();
+    assert_eq!(detail.decisions.len(), 1);
+    assert_eq!(detail.decisions[0].record_seq, None);
+    assert_eq!(detail.decisions[0].reason, "replayed decision");
+    assert_eq!(detail.decisions[0].runs, vec![run_id]);
+}

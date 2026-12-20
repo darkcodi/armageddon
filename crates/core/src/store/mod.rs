@@ -57,8 +57,9 @@ pub use pins::{
 };
 pub use playbooks::PlaybookBudgetCheck;
 pub use proposals::{
-    AgentProposed, Approved, AskContext, CallError, MAX_ASK_CONTEXT_BYTES, PayloadCheck, PushDraft,
-    RecheckBasis, RecheckReply, WATCH_GRACE, WATCH_LIFE,
+    AgentProposed, Approved, AskContext, CallError, MAX_ASK_CONTEXT_BYTES, NewProposalPrecondition,
+    PayloadCheck, ProposalExtras, PushDraft, RecheckBasis, RecheckReply, StaleForRecheck,
+    WATCH_GRACE, WATCH_LIFE,
 };
 pub use report::ScopeNow;
 pub use requests::{

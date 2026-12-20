@@ -814,14 +814,15 @@ fn a_stale_card_revised_goes_at_its_level() {
     .unwrap();
     let (revised, _) = propose(&mut store, &s.id, "k2", "On it, now.", "11:24");
     assert_eq!(revised.revision, 2);
-    let ProposalState::CountingDown { approval, sends_at } =
-        get(&store, &card.proposal).brief.state
-    else {
-        panic!("not counting down")
-    };
-    assert_eq!((approval.by, approval.revision), (Approver::Countdown, 2));
-    assert_eq!(sends_at, t("11:26").into());
-    assert_eq!(count(&store, "countdowns"), 1);
+    // Proposal §14: once a proposal goes stale and is re-checked, it must wait for explicit
+    // human approval (`Pending`), never auto-send or start a countdown.
+    let after = get(&store, &card.proposal);
+    assert_eq!(after.brief.state, ProposalState::Pending);
+    assert_eq!(after.brief.recheck_count, 1);
+    let action = after.action.unwrap();
+    assert_eq!(action.recheck_count, 1);
+    assert!(action.recheck_requires_ask);
+    assert_eq!(count(&store, "countdowns"), 0);
 }
 
 #[test]

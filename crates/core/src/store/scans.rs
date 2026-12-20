@@ -170,6 +170,19 @@ impl Store {
         .execute(params![bridge.as_str(), json, now])?;
         tx.prepare_cached("DELETE FROM awaiting_hello WHERE bridge_id = ?1")?
             .execute([bridge.as_str()])?;
+        let declared_action_kinds: BTreeSet<&str> = hello
+            .action_kinds
+            .iter()
+            .map(|decl| decl.kind.as_str())
+            .collect();
+        super::proposals::action_kinds_removed(
+            &tx,
+            bridge,
+            &hello.system,
+            &declared_action_kinds,
+            at,
+            &mut out,
+        )?;
         let mut declared = BTreeSet::new();
         for scope in hello.scopes.iter() {
             declared.insert(scope.id.as_str());

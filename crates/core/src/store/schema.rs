@@ -6,7 +6,7 @@
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
     V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V40,
-    V41, V42, V43, V44, V45, V46, V47, V48, V49, V50, V51, V52, V53, V54, V55, V56, V57, V58,
+    V41, V42, V43, V44, V45, V46, V47, V48, V49, V50, V51, V52, V53, V54, V55, V56, V57, V58, V59,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -3812,4 +3812,30 @@ CREATE TABLE playbook_runs (
 ) STRICT;
 CREATE INDEX playbook_runs_by_hour ON playbook_runs (playbook_id, started_at DESC);
 CREATE INDEX playbook_runs_by_subject ON playbook_runs (playbook_id, subject_key);
+"#;
+
+/// V59: open proposal preconditions, dependent refs for event-stream staleness, and stale
+/// proposal re-check guardrails.
+const V59: &str = r#"
+ALTER TABLE proposals ADD COLUMN recheck_count INTEGER NOT NULL DEFAULT 0 CHECK (recheck_count >= 0);
+ALTER TABLE proposals ADD COLUMN recheck_requires_ask INTEGER NOT NULL DEFAULT 0 CHECK (recheck_requires_ask IN (0, 1));
+
+CREATE TABLE proposal_dependent_refs (
+  proposal_id TEXT NOT NULL REFERENCES proposals(id) ON DELETE CASCADE,
+  ref         TEXT NOT NULL,
+  PRIMARY KEY (proposal_id, ref)
+) STRICT;
+CREATE INDEX proposal_dependent_refs_by_ref ON proposal_dependent_refs (ref);
+
+CREATE TABLE proposal_preconditions (
+  proposal_id TEXT    NOT NULL,
+  revision    INTEGER NOT NULL,
+  bridge_id   TEXT    NOT NULL,
+  name        TEXT    NOT NULL,
+  about       TEXT    NOT NULL,
+  value       TEXT    NOT NULL,
+  is_default  INTEGER NOT NULL DEFAULT 0 CHECK (is_default IN (0, 1)),
+  FOREIGN KEY (proposal_id, revision) REFERENCES revisions(proposal_id, n) ON DELETE CASCADE,
+  PRIMARY KEY (proposal_id, revision, bridge_id, name)
+) STRICT;
 "#;

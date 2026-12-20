@@ -1,16 +1,23 @@
 //! `dev.propose`'s core half, and later the agents' `propose_action`'s: a proposal at revision
 //! 1, its preconditions fixed from what it rests on, at the level its kind and scope have.
 
+use std::collections::{BTreeMap, BTreeSet};
+
+use armageddon_proto::hello::PreconditionDecl;
 use armageddon_proto::local_api::autonomy::Level;
 use armageddon_proto::local_api::dev::{DevPropose, Proposed, Target};
 use armageddon_proto::local_api::events::FoundEvent;
-use armageddon_proto::local_api::proposals::{Author, Packet, check_preview_fields};
+use armageddon_proto::local_api::proposals::{
+    Author, Packet, PreconditionDisplay, check_preview_fields,
+};
 use armageddon_proto::local_api::{Approver, Context, ProposalId, ProposalState, WorkstreamId};
+use armageddon_proto::text::cleaned;
 use armageddon_proto::{
-    ActionKind, Actor, BridgeId, Event, Hello, Location, PayloadHash, Ref, Timestamp, jcs,
+    ActionKind, Actor, BridgeId, Event, Hello, Location, PayloadHash, PreconditionName,
+    Preconditions, Ref, Timestamp, jcs,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::approve::reserve;
 use super::autonomy::{never, readable_target, scoped_level};
@@ -23,6 +30,21 @@ use crate::effects::Executed;
 use crate::store::events::{EVENT_COLUMNS, read_event};
 use crate::store::rules::{self, RuleHit};
 use crate::store::{Store, StoreError, StoredEvent};
+
+/// An extra precondition attached to a proposal revision (same-bridge or cross-bridge).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewProposalPrecondition {
+    pub bridge: BridgeId,
+    pub name: PreconditionName,
+    pub value: Value,
+}
+
+/// Optional open preconditions and dependent refs passed alongside a proposal.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProposalExtras {
+    pub preconditions: Vec<NewProposalPrecondition>,
+    pub depends_on: Vec<Ref>,
+}
 
 impl Store {
     /// Makes a proposal from `params`, by `author`, at revision 1, and does what its level says
@@ -46,6 +68,19 @@ impl Store {
         &mut self,
         params: &DevPropose,
         author: &Author,
+        check: &dyn PayloadCheck,
+        now: jiff::Timestamp,
+    ) -> Result<(Proposed, Executed), CallError> {
+        self.propose_with_extras(params, author, &ProposalExtras::default(), check, now)
+    }
+
+    /// As [`Store::propose`], also attaching extra same-bridge or cross-bridge preconditions and
+    /// explicit dependent refs.
+    pub fn propose_with_extras(
+        &mut self,
+        params: &DevPropose,
+        author: &Author,
+        extras: &ProposalExtras,
         check: &dyn PayloadCheck,
         now: jiff::Timestamp,
     ) -> Result<(Proposed, Executed), CallError> {
@@ -81,7 +116,7 @@ impl Store {
             Target::None => None,
         };
 
-        let made = match make(&tx, params, check) {
+        let made = match make_with_extras(&tx, params, extras, check) {
             Ok(made) => made,
             Err(e) => {
                 // Nothing is written before it but a rule's count of what it stopped.
@@ -151,6 +186,8 @@ impl Store {
 pub(super) struct Made {
     pub payload: String,
     pub preconditions: String,
+    pub precondition_displays: Vec<PreconditionDisplay>,
+    pub depends_on: Vec<Ref>,
     pub hash: PayloadHash,
     pub context: Context,
     pub about: Option<Actor>,
@@ -176,6 +213,8 @@ impl Made {
         Self {
             payload,
             preconditions,
+            precondition_displays: Vec::new(),
+            depends_on: Vec::new(),
             hash,
             context,
             about: None,
@@ -205,11 +244,20 @@ pub(super) fn make(
     params: &DevPropose,
     check: &dyn PayloadCheck,
 ) -> Result<Made, CallError> {
-    make_in_scope(tx, params, check, None)
+    make_in_scope_with_extras(tx, params, &ProposalExtras::default(), check, None)
 }
-pub(super) fn make_in_scope(
+pub(super) fn make_with_extras(
     tx: &Connection,
     params: &DevPropose,
+    extras: &ProposalExtras,
+    check: &dyn PayloadCheck,
+) -> Result<Made, CallError> {
+    make_in_scope_with_extras(tx, params, extras, check, None)
+}
+pub(super) fn make_in_scope_with_extras(
+    tx: &Connection,
+    params: &DevPropose,
+    extras: &ProposalExtras,
     check: &dyn PayloadCheck,
     exact: Option<&armageddon_proto::ScopeId>,
 ) -> Result<Made, CallError> {
@@ -219,7 +267,7 @@ pub(super) fn make_in_scope(
     if !registered {
         return Err(not_found(format!("no bridge {}", params.bridge)));
     }
-    let declared = declared(tx, &params.bridge, &params.kind)?.ok_or_else(|| {
+    let hello = hello_of(tx, &params.bridge)?.ok_or_else(|| {
         invalid(
             "kind",
             format!(
@@ -228,6 +276,20 @@ pub(super) fn make_in_scope(
             ),
         )
     })?;
+    let declared: Vec<PreconditionName> = hello
+        .action_kinds
+        .iter()
+        .find(|d| d.kind.as_str() == params.kind.as_str())
+        .map(|d| d.preconditions.iter().cloned().collect())
+        .ok_or_else(|| {
+            invalid(
+                "kind",
+                format!(
+                    "{} doesn't declare {} in its hello",
+                    params.bridge, params.kind
+                ),
+            )
+        })?;
 
     let mut events = Vec::with_capacity(params.context.events.len());
     for (i, id) in params.context.events.iter().enumerate() {
@@ -248,7 +310,7 @@ pub(super) fn make_in_scope(
         cut: false,
     };
     context.check().map_err(invalid_all)?;
-    let preconditions = basis::preconditions(
+    let fixed = basis::preconditions(
         &params.bridge,
         &params.kind,
         &params.payload,
@@ -256,6 +318,18 @@ pub(super) fn make_in_scope(
         &context,
     )
     .map_err(invalid_all)?;
+
+    let (preconditions, precondition_displays) = resolve_preconditions(
+        tx,
+        &params.bridge,
+        &params.kind,
+        &params.payload,
+        &context,
+        &hello,
+        &fixed,
+        extras,
+    )?;
+
     let hash = PayloadHash::of(
         params.kind.as_str(),
         &params.payload,
@@ -264,7 +338,7 @@ pub(super) fn make_in_scope(
     .map_err(|e| invalid("payload", e.to_string()))?;
     let payload = jcs::to_string(&params.payload).map_err(|e| invalid("payload", e.to_string()))?;
     let tracks_head = preconditions.change_head_sha().is_some();
-    let preconditions = jcs::to_string(&Value::Object(preconditions.as_map().clone()))
+    let preconditions_text = jcs::to_string(&Value::Object(preconditions.as_map().clone()))
         .map_err(|e| invalid("context", e.to_string()))?;
     let (about, place) = party(tx, &params.bridge, &params.kind, &params.payload, &context)?;
     let decided = scoped_level(tx, &params.bridge, &params.kind, &params.payload, exact)?;
@@ -287,9 +361,26 @@ pub(super) fn make_in_scope(
         None => None,
     };
 
+    let mut dep_refs = BTreeSet::new();
+    if let Some(t) = &target {
+        dep_refs.insert(t.clone());
+    }
+    for v in preconditions.as_map().values() {
+        basis::extract_refs(v, &mut dep_refs);
+    }
+    for display in &precondition_displays {
+        basis::extract_refs(&display.value, &mut dep_refs);
+    }
+    for r in &extras.depends_on {
+        dep_refs.insert(r.clone());
+    }
+    let depends_on: Vec<Ref> = dep_refs.into_iter().collect();
+
     Ok(Made {
         payload,
-        preconditions,
+        preconditions: preconditions_text,
+        precondition_displays,
+        depends_on,
         hash,
         context,
         about,
@@ -336,13 +427,41 @@ pub(super) fn add_revision(
     if made.tracks_head {
         super::stale::head::bind(tx, id, n)?;
     }
+    for display in &made.precondition_displays {
+        let value_json = serde_json::to_string(&display.value)
+            .map_err(|e| StoreError::decode("precondition value", e))?;
+        tx.prepare_cached(
+            "INSERT OR REPLACE INTO proposal_preconditions
+               (proposal_id, revision, bridge_id, name, about, value, is_default)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?
+        .execute(params![
+            id.as_str(),
+            n,
+            display.bridge.as_str(),
+            display.name.as_str(),
+            display.about,
+            value_json,
+            display.is_default,
+        ])?;
+    }
+    tx.prepare_cached("DELETE FROM proposal_dependent_refs WHERE proposal_id = ?1")?
+        .execute([id.as_str()])?;
+    for dep in &made.depends_on {
+        tx.prepare_cached(
+            "INSERT OR IGNORE INTO proposal_dependent_refs (proposal_id, ref)
+             VALUES (?1, ?2)",
+        )?
+        .execute(params![id.as_str(), dep.as_str()])?;
+    }
     crate::store::attention::sources(tx, id, &made.context)
 }
 
 /// Does what `level` says with the pending proposal `id`: at *Ask* nothing; at *Countdown* it
 /// is approved `by: countdown` and counts down; at *Auto* it is approved `by: auto` and sent.
 /// First your rules: one that hides it makes it `hidden` by that rule, and nothing else; one
-/// that holds it at *Ask* counts as applied.
+/// that holds it at *Ask* counts as applied. Once `recheck_requires_ask` is set on `id`, it
+/// never auto-sends or starts a countdown.
 pub(super) fn go(
     tx: &Connection,
     id: &ProposalId,
@@ -363,6 +482,12 @@ pub(super) fn go(
         rules::applied(tx, rule)?;
     }
     if made.tracks_head && super::stale::head::mark_if_needed(tx, id, now, out)? {
+        return Ok(());
+    }
+    let requires_ask: bool = tx
+        .prepare_cached("SELECT recheck_requires_ask FROM proposals WHERE id = ?1")?
+        .query_row([id.as_str()], |row| row.get(0))?;
+    if requires_ask {
         return Ok(());
     }
     match made.level {
@@ -392,6 +517,159 @@ pub(super) fn json<T: serde::Serialize + ?Sized>(
         .transpose()
 }
 
+fn hello_of(conn: &Connection, bridge: &BridgeId) -> Result<Option<Hello>, StoreError> {
+    let hello: Option<String> = conn
+        .prepare_cached("SELECT hello FROM hellos WHERE bridge_id = ?1")?
+        .query_row([bridge.as_str()], |row| row.get(0))
+        .optional()?;
+    hello
+        .map(|raw| serde_json::from_str(&raw).map_err(|e| StoreError::decode("hello", e)))
+        .transpose()
+}
+
+fn precondition_about(decl: Option<&PreconditionDecl>, name: &PreconditionName) -> String {
+    if let Some(d) = decl {
+        let trimmed = cleaned(&d.about, 300);
+        if !trimmed.is_empty() {
+            return trimmed;
+        }
+    }
+    name.as_str().replace(['.', '_'], " ")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_preconditions(
+    tx: &Connection,
+    action_bridge: &BridgeId,
+    kind: &ActionKind,
+    payload: &Value,
+    context: &Context,
+    action_hello: &Hello,
+    fixed: &Preconditions,
+    extras: &ProposalExtras,
+) -> Result<(Preconditions, Vec<PreconditionDisplay>), CallError> {
+    let mut same_bridge_map: Map<String, Value> = fixed.as_map().clone();
+    let mut displays: BTreeMap<(String, String), PreconditionDisplay> = BTreeMap::new();
+
+    // 1. Seed from standard basis preconditions.
+    for (name_str, val) in fixed.as_map() {
+        let name = PreconditionName::try_from(name_str.as_str())
+            .map_err(|e| invalid("preconditions", e.to_string()))?;
+        let decl = action_hello.preconditions.iter().find(|d| d.name == name);
+        let key = (action_bridge.as_str().to_owned(), name_str.clone());
+        displays.insert(
+            key,
+            PreconditionDisplay {
+                bridge: action_bridge.clone(),
+                about: precondition_about(decl, &name),
+                name,
+                value: val.clone(),
+                is_default: decl.is_some_and(|d| d.default),
+            },
+        );
+    }
+
+    // 2. Enforce every default precondition declared by the action bridge for `kind`.
+    for decl in action_hello.preconditions.iter() {
+        if !decl.default || !decl.for_actions.iter().any(|k| k == kind) {
+            continue;
+        }
+        let agent_val = extras
+            .preconditions
+            .iter()
+            .find(|e| e.bridge == *action_bridge && e.name == decl.name && !e.value.is_null())
+            .map(|e| &e.value);
+        let value = match agent_val {
+            Some(v) => v.clone(),
+            None => basis::default_precondition_value(
+                &decl.name,
+                action_bridge,
+                kind,
+                payload,
+                context,
+                fixed,
+            ),
+        };
+        same_bridge_map.insert(decl.name.as_str().to_owned(), value.clone());
+        let key = (
+            action_bridge.as_str().to_owned(),
+            decl.name.as_str().to_owned(),
+        );
+        displays.insert(
+            key,
+            PreconditionDisplay {
+                bridge: action_bridge.clone(),
+                name: decl.name.clone(),
+                about: precondition_about(Some(decl), &decl.name),
+                value,
+                is_default: true,
+            },
+        );
+    }
+
+    // 3. Attach extra same-bridge or cross-bridge preconditions (never removing a default).
+    let mut other_hellos: BTreeMap<String, Option<Hello>> = BTreeMap::new();
+    for extra in &extras.preconditions {
+        let decl = if extra.bridge == *action_bridge {
+            action_hello
+                .preconditions
+                .iter()
+                .find(|d| d.name == extra.name)
+                .cloned()
+        } else {
+            let registered = tx
+                .prepare_cached("SELECT 1 FROM bridges WHERE bridge_id = ?1 AND removing = 0")?
+                .exists([extra.bridge.as_str()])?;
+            if !registered {
+                return Err(not_found(format!("no bridge {}", extra.bridge)));
+            }
+            let bridge_key = extra.bridge.as_str().to_owned();
+            if !other_hellos.contains_key(&bridge_key) {
+                other_hellos.insert(bridge_key.clone(), hello_of(tx, &extra.bridge)?);
+            }
+            other_hellos.get(&bridge_key).and_then(|h| {
+                h.as_ref().and_then(|h| {
+                    h.preconditions
+                        .iter()
+                        .find(|d| d.name == extra.name)
+                        .cloned()
+                })
+            })
+        };
+
+        let key = (
+            extra.bridge.as_str().to_owned(),
+            extra.name.as_str().to_owned(),
+        );
+        let already_default = displays.get(&key).is_some_and(|d| d.is_default);
+        let is_default = already_default || decl.as_ref().is_some_and(|d| d.default);
+        if extra.bridge == *action_bridge {
+            same_bridge_map.insert(extra.name.as_str().to_owned(), extra.value.clone());
+        }
+        displays.insert(
+            key,
+            PreconditionDisplay {
+                bridge: extra.bridge.clone(),
+                name: extra.name.clone(),
+                about: precondition_about(decl.as_ref(), &extra.name),
+                value: extra.value.clone(),
+                is_default,
+            },
+        );
+    }
+
+    let preconditions = Preconditions::try_from(same_bridge_map)
+        .map_err(|e| invalid("preconditions", e.to_string()))?;
+    let mut list: Vec<PreconditionDisplay> = displays.into_values().collect();
+    list.sort_by(|a, b| {
+        b.is_default
+            .cmp(&a.is_default)
+            .then_with(|| a.bridge.as_str().cmp(b.bridge.as_str()))
+            .then_with(|| a.name.as_str().cmp(b.name.as_str()))
+    });
+    Ok((preconditions, list))
+}
+
 /// The preconditions `bridge`'s stored hello declares for `kind`; `None` when it doesn't
 /// declare the kind, or has no hello.
 pub(super) fn declared(
@@ -399,12 +677,9 @@ pub(super) fn declared(
     bridge: &BridgeId,
     kind: &ActionKind,
 ) -> Result<Option<Vec<armageddon_proto::PreconditionName>>, StoreError> {
-    let hello: Option<String> = conn
-        .prepare_cached("SELECT hello FROM hellos WHERE bridge_id = ?1")?
-        .query_row([bridge.as_str()], |row| row.get(0))
-        .optional()?;
-    let Some(hello) = hello else { return Ok(None) };
-    let hello: Hello = serde_json::from_str(&hello).map_err(|e| StoreError::decode("hello", e))?;
+    let Some(hello) = hello_of(conn, bridge)? else {
+        return Ok(None);
+    };
     Ok(hello
         .action_kinds
         .into_iter()

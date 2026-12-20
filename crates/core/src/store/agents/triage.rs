@@ -316,43 +316,28 @@ impl Store {
         )?
         .execute(params![at_ns, after, w.through, events, w.record])?;
         let record_seq = tx.last_insert_rowid();
-        if !w.decisions.is_empty() {
-            let mut insert_decision = tx.prepare_cached(
-                "INSERT INTO event_triage_decisions
-                   (record_seq, at, bridge_id, event_id, event_revision,
-                    outcome_kind, outcome_reason, playbook,
-                    workstream_kind, workstream_id, needs_you, reason)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            )?;
-            let mut insert_run = tx.prepare_cached(
-                "INSERT OR IGNORE INTO event_triage_runs (decision_id, session_id)
-                 VALUES (?1, ?2)",
-            )?;
-            for d in &w.decisions {
-                let (outcome_kind, outcome_reason) = encode_outcome(&d.outcome);
-                let (workstream_kind, workstream_id) = encode_workstream(&d.workstream);
-                insert_decision.execute(params![
-                    record_seq,
-                    at_ns,
-                    d.bridge.as_str(),
-                    d.event_id.as_str(),
-                    i64::from(d.event_revision),
-                    outcome_kind,
-                    outcome_reason,
-                    d.playbook.as_deref(),
-                    workstream_kind,
-                    workstream_id,
-                    d.needs_you,
-                    d.reason.as_str(),
-                ])?;
-                let decision_id = tx.last_insert_rowid();
-                for session_id in &d.runs {
-                    insert_run.execute(params![decision_id, session_id.as_str()])?;
-                }
-            }
-        }
+        insert_decisions(&tx, Some(record_seq), at_ns, &w.decisions)?;
         tx.prepare_cached("UPDATE agent_intake SET cursor = ?1 WHERE only = 1")?
             .execute([w.through])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Persists replay triage decisions with `record_seq = NULL` and their run links without
+    /// modifying `agent_intake.cursor` or `triage_records`.
+    pub fn record_replay_decisions(
+        &mut self,
+        at: Timestamp,
+        decisions: &[NewEventDecision],
+    ) -> Result<(), StoreError> {
+        if decisions.is_empty() {
+            return Ok(());
+        }
+        let at_ns = ns(at)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        insert_decisions(&tx, None, at_ns, decisions)?;
         tx.commit()?;
         Ok(())
     }
@@ -773,6 +758,51 @@ fn newest_decision(
         Some(row) => Ok(Some(read_decision(conn, row)?)),
         None => Ok(None),
     }
+}
+
+fn insert_decisions(
+    tx: &Transaction<'_>,
+    record_seq: Option<i64>,
+    at_ns: i64,
+    decisions: &[NewEventDecision],
+) -> Result<(), StoreError> {
+    if decisions.is_empty() {
+        return Ok(());
+    }
+    let mut insert_decision = tx.prepare_cached(
+        "INSERT INTO event_triage_decisions
+           (record_seq, at, bridge_id, event_id, event_revision,
+            outcome_kind, outcome_reason, playbook,
+            workstream_kind, workstream_id, needs_you, reason)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+    )?;
+    let mut insert_run = tx.prepare_cached(
+        "INSERT OR IGNORE INTO event_triage_runs (decision_id, session_id)
+         VALUES (?1, ?2)",
+    )?;
+    for d in decisions {
+        let (outcome_kind, outcome_reason) = encode_outcome(&d.outcome);
+        let (workstream_kind, workstream_id) = encode_workstream(&d.workstream);
+        insert_decision.execute(params![
+            record_seq,
+            at_ns,
+            d.bridge.as_str(),
+            d.event_id.as_str(),
+            i64::from(d.event_revision),
+            outcome_kind,
+            outcome_reason,
+            d.playbook.as_deref(),
+            workstream_kind,
+            workstream_id,
+            d.needs_you,
+            d.reason.as_str(),
+        ])?;
+        let decision_id = tx.last_insert_rowid();
+        for session_id in &d.runs {
+            insert_run.execute(params![decision_id, session_id.as_str()])?;
+        }
+    }
+    Ok(())
 }
 
 fn read_decision_runs(conn: &Connection, decision_id: i64) -> Result<Vec<SessionId>, StoreError> {

@@ -354,6 +354,14 @@ impl Store {
             author,
             ns(Timestamp::from(now))?
         ])?;
+        tx.prepare_cached(
+            "INSERT OR IGNORE INTO proposal_preconditions
+               (proposal_id, revision, bridge_id, name, about, value, is_default)
+             SELECT proposal_id, ?2, bridge_id, name, about, value, is_default
+             FROM proposal_preconditions
+             WHERE proposal_id = ?1 AND revision = ?3",
+        )?
+        .execute(params![row.id.as_str(), next, *n])?;
         if let ProposalState::CountingDown { approval, .. } = &row.state {
             // The countdown covered the revision it was started for, never this one.
             countdown::withdraw(

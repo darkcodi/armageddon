@@ -826,6 +826,30 @@ impl Store {
         tx.commit()?;
         Ok(commitment)
     }
+
+    /// Inserts `refs` into `workstream_links` for an existing workstream without requiring a
+    /// Search-issued `LinkRevision`, linking any already-stored matching events as well. Returns
+    /// `Ok(false)` if `workstream` does not exist.
+    pub fn link_workstream_refs(
+        &mut self,
+        workstream: &WorkstreamId,
+        refs: &[Ref],
+        now: Timestamp,
+    ) -> Result<bool, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !exists(&tx, workstream)? {
+            return Ok(false);
+        }
+        let mut out = Executed::default();
+        link(&tx, workstream, refs, now.as_jiff(), &mut out)?;
+        if !refs.is_empty() {
+            touch(&tx, workstream, now.as_jiff())?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
 }
 
 /// A stored time, read back.

@@ -28,6 +28,7 @@ mod migration;
 mod pin_presses;
 mod pins_builtin;
 mod pins_migration;
+mod preconditions_stale;
 mod preview;
 mod propose;
 mod propose_migration;

@@ -20,10 +20,10 @@ pub fn err<T>(msg: impl Into<String>) -> Res<T> {
     Err(msg.into().into())
 }
 
-/// Variables a child must not inherit: ours (we are a Claude Code agent under
-/// Armada, and both leak session state into children) and credential-like ones.
+/// Variables a child must not inherit: ours (which leak parent session state into
+/// children) and credential-like ones.
 pub fn is_stripped(name: &str) -> bool {
-    const PREFIXES: [&str; 4] = ["CLAUDE", "OLO_ARMADA_", "ANTHROPIC_", "AWS_"];
+    const PREFIXES: [&str; 3] = ["CLAUDE", "ANTHROPIC_", "AWS_"];
     const NAMES: [&str; 5] = [
         "GITHUB_TOKEN",
         "GH_TOKEN",

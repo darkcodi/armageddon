@@ -25,7 +25,7 @@ Each run goes to `$TMPDIR/s3/<run>/<check>/`. `work/` is claude's cwd. `stdin.js
 `debug.log`, the MCP server's logs, PTY screens and `report.txt`.
 
 Every child gets the cleaned environment: every `CLAUDE*` (except `CLAUDE_CONFIG_DIR`),
-`ANTHROPIC_*`, `OLO_ARMADA_*` and credential-like variable removed, plus
+`ANTHROPIC_*` and credential-like variable removed, plus
 `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`. It runs with
 `--model haiku`. A full run costs about $0.03.
 

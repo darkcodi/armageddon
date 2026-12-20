@@ -3,7 +3,7 @@
 //! Alacritty's PTY hands the child its own process's whole environment and adds to it, so the
 //! program runs through `/usr/bin/env -i` with exactly this list: a short set kept from the
 //! app's environment, [`SET`], then the caller's own. Nothing of the app's run (`CLAUDE*`,
-//! `ARMAGEDDON_*`, `ANTHROPIC_*`, `OLO_ARMADA_*`) reaches the session. `XDG_RUNTIME_DIR`
+//! `ARMAGEDDON_*`, `ANTHROPIC_*`) reaches the session. `XDG_RUNTIME_DIR`
 //! isn't set, so a program that finds the daemon's socket by it won't find it. The folder
 //! itself isn't secret: an absolute `WAYLAND_DISPLAY`, or an `XAUTHORITY` that lives there,
 //! names it. What guards the socket is the daemon's `decide` and the fence (the plan's risks
@@ -115,7 +115,7 @@ mod tests {
             .and_then(|(_, v)| v.to_str())
     }
 
-    const PARENT: [(&str, &str); 26] = [
+    const PARENT: [(&str, &str); 25] = [
         ("PATH", "/usr/bin:/bin"),
         ("HOME", "/home/u"),
         ("USER", "u"),
@@ -137,7 +137,6 @@ mod tests {
         ("CLAUDECODE", "1"),
         ("ARMAGEDDON_X", "1"),
         ("ANTHROPIC_X", "1"),
-        ("OLO_ARMADA_X", "1"),
         ("TERM", "dumb"),
         ("COLORTERM", "no"),
         ("LCX", "1"),

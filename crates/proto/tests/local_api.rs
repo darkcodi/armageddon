@@ -2813,7 +2813,6 @@ fn the_m6_fixtures_tell_the_frames_story() {
         .any(|s| upper.ends_with(s))
             || [
                 "ANTHROPIC_",
-                "OLO_ARMADA_",
                 "ARMAGEDDON_",
                 "AWS_",
                 "AZURE_",

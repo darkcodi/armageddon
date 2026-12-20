@@ -7,7 +7,6 @@ Implementation is in progress. The [milestone table](#4-milestones) tracks what 
 | Everything between the daemon and bridges | [`protocol/v1/SPEC.md`](../protocol/v1/SPEC.md) |
 | Everything the user sees | [`design/DESIGN.md`](design/DESIGN.md), its frames in [`design/mock/png/`](design/mock/png/) and the tokens in [`design/tokens/`](design/tokens/). [`design/BRIEF.md`](design/BRIEF.md) is the request it answered; where they differ, DESIGN wins |
 | Architecture and principles | [`vision.md`](vision.md). Its UI section predates DESIGN v2, which replaces it |
-| Background | [`jarvis.md`](jarvis.md), [`armada.md`](armada.md) |
 
 Contents: [Constraints](#1-constraints-and-invariants) · [Fixes before code](#2-fixes-before-code) ·
 [Architecture](#3-architecture) · [Milestones](#4-milestones) ·
@@ -283,8 +282,8 @@ claude -p --verbose --input-format stream-json --output-format stream-json
   [--max-budget-usd <the run's budget>, only when one is set] --include-partial-messages
 env: CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1,
      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1; CLAUDE_CONFIG_DIR kept if set (it says where
-     the sign-in lives); every other CLAUDE*, every ANTHROPIC_*, ARMAGEDDON_* and
-     OLO_ARMADA_*, SSH_AUTH_SOCK, and every credential-like variable, removed
+     the sign-in lives); every other CLAUDE*, every ANTHROPIC_* and ARMAGEDDON_*,
+     SSH_AUTH_SOCK, and every credential-like variable, removed
 ```
 
 Triage, summarize and the drafter's reply recheck use the same invocation.
@@ -487,12 +486,11 @@ when it is done.
 **Depends on** nothing.
 
 - The workspace of §3.1, with empty crates; a pinned toolchain; workspace lints that deny
-  `unwrap`, `expect`, `panic` and string slicing outside tests (as Jarvis does); `cargo deny`.
+  `unwrap`, `expect`, `panic` and string slicing outside tests; `cargo deny`.
 - CI on GitHub Actions, Linux and macOS. Each job runs `cargo xtask ci`: fmt, clippy with
   warnings as errors, tests, deny, and, off macOS, clippy for aarch64-apple-darwin over every
   crate but the app (GitHub's Linux job turns that off: its macOS job checks macOS itself).
 - Fixes F1–F7.
-- One reading pass over `../jarvis` for the pieces D1 names, noting what to lift.
 - Four spikes, as throwaway code under `spikes/`. Each ends with its answer written into this plan.
 
 | Spike | Question | Answered when |
@@ -1145,7 +1143,7 @@ rule from BRIEF §10, which then hides the next one.
 - The tray or menu-bar icon.
 - Signing and notarising for macOS (D4).
 - Bridges beyond loopback, a protocol v2 question.
-- Jarvis's Observer.
+- Self-modifying observer loop.
 
 ## 5. Order and parallel tracks
 
@@ -1204,13 +1202,13 @@ comment you approve.
 | Bridges report `complete` too eagerly | Late events are counted and shown per scope; checks 12 and 13 catch it |
 | Model cost | Batched triage; cost shown per agent. Budgets per run and per day exist but are off, the person's choice |
 | macOS notifications and the Keychain behave differently outside an app bundle | `Armageddon.app` is built from M3, not at the end |
-| Scope: Jarvis is about 60k lines, Armada about 225k | P0 first; every milestone ends usable; §9 says what we don't build |
+| Scope creep across daemon, app, bridges and agents | P0 first; every milestone ends usable; §9 says what we don't build |
 
 ## 8. Decisions for you
 
 | # | Question | Recommendation |
 | --- | --- | --- |
-| D1 | Port Jarvis's code or rewrite it? (vision's open question) | Rewrite, reading Jarvis for four pieces: payload canonicalisation, the executor's states, the doctor checks and the redaction patterns. Jarvis runs its engine on threads inside an egui app (or in `jarvisctl daemon` behind a database lease) and was built Windows-first, so its boundaries differ from ours |
+| D1 | Build greenfield or port an earlier prototype? | Build greenfield in Rust with clear crate boundaries: payload canonicalisation, deterministic executor states, doctor checks and redaction patterns designed cleanly around a background daemon and thin native app |
 | D2 | Where do bridges live? | Five built-in bridges (`gitlab`, `jira`, `sentry`, `slack`, `splunk`) live in `bridges/` and run via `armctl bridge run <kind>` under `Mode::Builtin` (decided 19 Dec). Third-party bridges remain separate projects against SPEC v1, using the SDK, mock and checker shipped here |
 | D3 | Bridges beyond loopback? | Not in v1. Fix the two frames (F2) |
 | D4 | How is the macOS app distributed? | A locally built, unsigned `Armageddon.app` for now. Sign and notarise only if it is ever shared |
@@ -1226,4 +1224,4 @@ From vision's cut list and BRIEF §12:
 - reading other harnesses' screens, or the fleet picture;
 - mobile or web versions;
 - any JavaScript runtime, gpui-kit's included;
-- Jarvis's self-modifying Observer.
+- a self-modifying observer loop.

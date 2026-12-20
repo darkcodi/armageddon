@@ -143,9 +143,9 @@ These are the words used in the UI.
 
 ## 5. Look and feel
 
-- **A calm, dense, professional tool.** Think Linear, Zed or Superhuman. Our sibling app
-  *Armada* is in the references: we like its consistency, its amber "needs you" accents, the
-  answer bar under an agent, its board with Decisions as the first column, and its pins.
+- **A calm, dense, professional tool.** Think Linear, Zed or Superhuman — consistent
+  surfaces, amber "needs you" accents, an inline answer bar under an agent, a board with
+  Decisions as the first column, and native pins.
 - **Amber means "needs you", and only that.** It is used consistently: sidebar counts, card
   accents, the title-bar counter, permission bars. Nothing decorative is amber.
 - **Trust through precision.** Exact payloads use the monospace font where it is code, and
@@ -388,8 +388,6 @@ Title, goal, links (paste a URL or "PAY-42"), priority.
   ▲ Investigator wants to run:  splunk search 'index=checkout earliest=-1h | stats p95(duration) by endpoint'
     [Allow once]  [Always allow in this workstream]  [Deny]  [Deny and explain…]
   ```
-
-  See `reference/armada-agent-inline-question.webp`.
 - **Question bar**: the agent asks something. Its choices are buttons, plus *Write…* and
   *Later*.
 - **Message bar**: send the agent a note, or attach a file.
@@ -434,8 +432,6 @@ Title, goal, links (paste a URL or "PAY-42"), priority.
 - a **decision pin**: two questions with choice buttons
 - a **plan pin**: steps, with *Approve* or *Ask for changes*
 
-See `reference/armada-pins.png`.
-
 ---
 
 ### 7.6 Activity (P1)
@@ -449,8 +445,6 @@ See `reference/armada-pins.png`.
   the source, when, and its **current state** ("sent", "answered by Dana").
 - **Marks**: new, seen, archived. Filter by kind. Grouped by day. A preview pane for the
   selected item.
-
-See `reference/armada-activity.webp`.
 
 ---
 
@@ -681,8 +675,8 @@ pipeline failed", "Splunk is stale", "You dismissed 'Rename `amt` to `amount`'",
 
 ## 12. Out of scope
 
-Mobile or web versions, several users, remote servers, a tutorial beyond the three-step first
-run, and Armada's "fleet of ships" picture (it's in the references for flavor only).
+Mobile or web versions, several users, remote servers, and a tutorial beyond the three-step first
+run.
 
 ---
 
@@ -697,22 +691,3 @@ run, and Armada's "fleet of ships" picture (it's in the references for flavor on
    cards.
 5. **Generic source badges** for systems the app has never heard of.
 6. **Where the Ask panel goes** in narrow windows.
-
----
-
-## 14. References
-
-These are in `reference/`, next to this file.
-
-| File | What it shows | Why it's here |
-| --- | --- | --- |
-| `armada-agent-inline-question.webp` | A question shown as buttons under an agent's terminal | The pattern for our permission and question bars |
-| `armada-board.png` | A board whose first column is Decisions, with an amber "1 decision for you" | Decisions-first; amber as the attention color |
-| `armada-pins.png` | Agent-built panels: stats, progress, lists, a burndown chart, a note field with buttons | The pin concept and blocks |
-| `armada-activity.webp` | An activity feed with a preview pane | Feed layout |
-| `armada-fleet.png` | Agents drawn as ships | Flavor only; not in scope |
-| `jarvis-decisions.png` | An earlier prototype's decision card: exact action, why now, evidence | **The content is right; the visuals are what we want improved** |
-| `jarvis-chat.png` | The same prototype's chat with inline cards | Shows a mistake to avoid: raw JSON in the UI |
-
-The Armada images are screenshots of the open-source Olo project (MIT licence), included for
-reference only. The Jarvis images are from our own earlier prototype.

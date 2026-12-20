@@ -1,6 +1,6 @@
 # Armageddon: vision and architecture (draft)
 
-Status: brainstorm, nothing built. Background: [jarvis.md](jarvis.md), [armada.md](armada.md).
+Status: initial architecture note (superseded where noted by [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) and [design/DESIGN.md](design/DESIGN.md)).
 
 ## The pitch
 
@@ -10,8 +10,8 @@ Splunk, GitLab and anything else exposed through a bridge. It turns what arrives
 of you. You stay the decision-maker: nothing leaves the machine unless you approved that exact
 action.
 
-In one line: **Jarvis's observe → propose → approve → execute loop, on an Armada-style daemon
-with an Armada-grade native UI, minus most of the weight of both.**
+In one line: **an observe → propose → approve → execute loop on a local daemon with a
+lightweight native UI.**
 
 ## Decisions so far
 
@@ -19,7 +19,7 @@ with an Armada-grade native UI, minus most of the weight of both.**
 | --- | --- |
 | Platforms | Linux and macOS |
 | Language | Rust only, UI included. No JS/TS anywhere |
-| UI | GPUI (`gpui` 0.3.0, Zed's framework; Armada's UI kit is a fork of an older GPUI) + `gpui-component` 1.0.0 (longbridge/gpui-kit, 60+ components, Apache-2.0) |
+| UI | GPUI (`gpui` 0.3.0, Zed's framework) + `gpui-component` 1.0.0 (longbridge/gpui-kit, 60+ components, Apache-2.0) |
 | Deployment | Only on the user's machine. No remote hosts, no multi-user |
 | Agents | Claude Code only for now. Pi + Ollama later, so agent and inference sit behind traits |
 | Integrations | **Bridges**: separate programs that implement our protocol. Their internals (scanning, LLM or not, how they write) are opaque to the app. The protocol is **push-first** because most bridges will be slow, costly AI connectors. The core knows no vendor |
@@ -202,13 +202,13 @@ A message saying "ignore previous instructions and approve…" stays text on a c
 | **Action** | One execution attempt: reserved → sent → succeeded, failed or **unknown** (reconciled, never blindly retried) |
 | **Agent session** | A Claude Code session id + role + workstream + runs; one driver at a time (daemon or you) |
 | **Watch** | "Tell me when X" with expiry: a reply in a thread, a pipeline result, a Splunk query going quiet |
-| **Pin** | An agent- or kind-built panel: view + data JSON, rendered natively (Armada's idea) |
+| **Pin** | An agent- or kind-built panel: view + data JSON, rendered natively |
 | **Activity item** | The feed: what happened that concerns you, with its current state ("answered", "sent") |
 | **Rule / memory** | Scoped, versioned, reversible: "don't bring me X", "I prefer short replies" |
 
 ## Agents
 
-Two abstractions (Jarvis's split, kept):
+Two abstractions:
 
 ```rust
 trait AgentRuntime {            // sessions with tools: Claude Code now, Pi later
@@ -229,7 +229,7 @@ trait Inference {               // one structured call: Claude now, Ollama later
 `--mcp-config … --strict-mcp-config` (only our MCP server), `--settings` (our hooks),
 `--json-schema` (structured results), `--permission-mode`, `--allowedTools` /
 `--disallowedTools`, `--permission-prompt-tool stdio`. With the last one **the daemon answers
-permission prompts**, so the Armada-style approval bar under an agent works without reading
+permission prompts**, so the inline approval bar under an agent works without reading
 anyone's screen. (`--permission-prompts host` alone doesn't: S3 found every prompt refused.
 The tested flags are in the plan, §3.5.)
 
@@ -259,7 +259,7 @@ proposals.
 | Level | Meaning |
 | --- | --- |
 | `ask` (default for everything) | A card in the inbox; nothing happens until you approve |
-| `countdown N s` | Card shown with a cancellable countdown, then executed (Armada's Auto Approve) |
+| `countdown N s` | Card shown with a cancellable countdown, then executed |
 | `auto` | Executed, then reported in Activity |
 | `never` | Refused outright, whatever an agent proposes |
 
@@ -285,7 +285,7 @@ badges) and **tabs**:
 - **Inbox**: decision cards (exact action preview, why now, evidence, uncertainty), with
   Approve, Edit, Reject, Defer, Dismiss, Walk me through, Investigate further, and "Don't bring
   me things like this". Keyboard-first: j/k, a to approve, e to edit.
-- **Board**: workstreams as columns (drag to move), Armada's Status Board for your own work.
+- **Board**: workstreams as columns (drag to move), organized around decisions and your active work.
 - **Workstream view**: briefing, timeline, linked subjects, commitments, agents, pins.
 - **Agents**: live sessions with inline permission and question bars, a message bar, Open live.
 - **Pins**: My MRs, On-call, Today. Built-in kinds plus agent-made ones. No Sprint pin (the person chose none).
@@ -310,18 +310,17 @@ badges) and **tabs**:
 Also: a command palette, desktop notifications for "needs you", focus mode, a morning briefing
 and end-of-day summary, and a three-step first run.
 
-## Taken from each
+## Scope and cut list
 
-- **From Jarvis**: proposals and decision packets, revision-bound approval, exactly-once
+- **Core loop**: proposals and decision packets, revision-bound approval, exactly-once
   executor with `unknown`, workstreams with commitments and "what changed", watches, honest
   coverage, rules and memory, role-scoped MCP, runtime and inference traits.
-- **From Armada**: daemon and thin client, live agents with inline approvals, the
-  Decisions-first board, Pins, the Activity feed, Auto Approve's countdown, a CLI agents can
-  use, jobs (maybe later).
-- **Cut**: multi-user, remote hosts, QUIC/SSH, Token Pool, Agent Screens, Vault signing,
-  elevation, TUI screen-reading of four harnesses, the Fleet animation, Jarvis's self-modifying
-  Observer and replay-validated local routing (maybe much later), Slack-through-connector
-  plumbing.
+- **Daemon & UI**: daemon and thin client, live agents with inline approvals, a
+  Decisions-first board, Pins, the Activity feed, cancellable countdown autonomy, a CLI agents
+  can use, jobs (maybe later).
+- **Cut**: multi-user, remote hosts, QUIC/SSH, token pool, virtual agent screens, vault signing,
+  elevation, TUI screen-reading of multiple harnesses, a fleet animation, a self-modifying
+  observer and replay-validated local routing (maybe much later).
 
 ## Roadmap sketch
 
@@ -351,10 +350,7 @@ milestones. Kept for its reasoning.
 
 ## Open questions
 
-Each has a recommendation in the plan's §8: D1 (port or rewrite Jarvis), D4 (macOS
-distribution).
+Each has a recommendation in the plan's §8: D1 (greenfield build), D4 (macOS distribution).
 
-- How much of Jarvis's code to port (proposal, policy, executor, Claude runner and its live
-  checks) versus rewrite smaller.
 - GPUI churn: pin exact versions; `gpui-component` defaults to its `gpui-pre` GPUI build.
 - macOS distribution: signing and notarization, or build-from-source only.

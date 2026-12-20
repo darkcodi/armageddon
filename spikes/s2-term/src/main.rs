@@ -7,7 +7,7 @@
 //!
 //! The program gets only PATH, HOME, USER, LANG, the LC_ variables, TMPDIR,
 //! CLAUDE_CONFIG_DIR and the display's variables from our environment, with TERM=xterm-256color and COLORTERM=truecolor:
-//! nothing of the run that started us (CLAUDE*, OLO_ARMADA_*, ARMAGEDDON_*, ANTHROPIC_*).
+//! nothing of the run that started us (CLAUDE*, ARMAGEDDON_*, ANTHROPIC_*).
 
 mod view;
 
@@ -211,7 +211,6 @@ mod tests {
             ("CLAUDE_CONFIG_DIR", "/c"),
             ("CLAUDECODE", "1"),
             ("CLAUDE_CODE_ENTRYPOINT", "cli"),
-            ("OLO_ARMADA_TREE", "t"),
             ("ARMAGEDDON_DATA", "d"),
             ("ANTHROPIC_API_KEY", "k"),
             ("TERM", "dumb"),

@@ -52,7 +52,6 @@ impl Dirs {
             ("CLAUDECODE", SECRET.into()),
             ("CLAUDE_CODE_ENTRYPOINT", SECRET.into()),
             ("ANTHROPIC_API_KEY", SECRET.into()),
-            ("OLO_ARMADA_TREE", SECRET.into()),
             ("ARMAGEDDON_TOKEN", SECRET.into()),
             ("ARMAGEDDON_URL", SECRET.into()),
             ("SSH_AUTH_SOCK", SECRET.into()),

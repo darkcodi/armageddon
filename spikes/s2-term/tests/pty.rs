@@ -181,7 +181,6 @@ fn the_program_gets_only_the_environment_given() {
     assert!(all.contains("TERM=xterm-256color"), "{all}");
     for leaked in [
         "CLAUDE",
-        "OLO_ARMADA",
         "ALACRITTY",
         "WINDOWID",
         "HOME=",

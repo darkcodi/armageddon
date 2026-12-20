@@ -13,10 +13,9 @@ pub const ADDED: [(&str, &str); 3] = [
 pub const KEPT: &str = "CLAUDE_CONFIG_DIR";
 
 /// Prefixes of the variables removed.
-const STRIPPED_PREFIXES: [&str; 8] = [
+const STRIPPED_PREFIXES: [&str; 7] = [
     "CLAUDE",
     "ANTHROPIC_",
-    "OLO_ARMADA_",
     // The daemon's own: an agent's tools have no business with them.
     "ARMAGEDDON_",
     "AWS_",
@@ -133,7 +132,6 @@ mod tests {
             "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
             "ANTHROPIC_API_KEY",
             "ANTHROPIC_BASE_URL",
-            "OLO_ARMADA_TREE",
             "ARMAGEDDON_TOKEN",
             "SSH_AUTH_SOCK",
             "GITHUB_TOKEN",

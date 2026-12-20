@@ -110,7 +110,7 @@ All runs:
    - `TERM=xterm-256color` and `COLORTERM=truecolor` added.
 
    A PTY test checks that nothing else arrives. Open live must do the same, so a `CLAUDE*`,
-   `OLO_ARMADA_*`, `ARMAGEDDON_*` or `ANTHROPIC_*` variable never reaches the resumed session.
+   `ARMAGEDDON_*` or `ANTHROPIC_*` variable never reaches the resumed session.
 2. **Text that comes as text needs an input handler.** Without an `EntityInputHandler`, GPUI drops
    committed text: here, `é` typed by the screen. That is also the path for an IME, compose and
    dead keys.

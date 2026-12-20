@@ -326,7 +326,6 @@ fn the_program_gets_only_the_kept_environment_set_and_the_callers() {
         ("CLAUDECODE", "1"),
         ("ARMAGEDDON_X", "1"),
         ("ANTHROPIC_X", "1"),
-        ("OLO_ARMADA_X", "1"),
         ("XDG_RUNTIME_DIR", "/run/user/1"),
         ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1/bus"),
         ("SSH_AUTH_SOCK", "/run/user/1/ssh"),

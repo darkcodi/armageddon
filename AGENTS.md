@@ -1,8 +1,8 @@
 # Armageddon: rules for agents
 
-Armageddon is built by agents in Olo Agent Armada, in the project `armageddon`. The lead,
+Armageddon is built by agents orchestrated in the project `armageddon`. The lead,
 `armageddon/lead`, works with the person and starts the builders and the QA agent. Without
-Armada (no `oa` on your PATH), skip the `oa` steps and use plain `cargo` and `git`.
+`oa` on your PATH, skip the `oa` steps and use plain `cargo` and `git`.
 
 These rules live in this file alone. By default Claude Code reads it only while the repository
 has no `CLAUDE.md`, so don't add one.
@@ -79,7 +79,7 @@ macOS Clippy check for every crate except the app. A changed candidate needs a f
 ## Builders
 
 - Only the lead lands on `main`, pushes (only when the person asks), and starts, stops or
-  messages agents. Builders start no Armada agents and write only to the lead.
+  messages agents. Builders start no sibling agents and write only to the lead.
 - Ask the lead before deleting what can't be restored, making anything public, or using `sudo`.
 - Leave the person's own Armageddon alone: its daemon, socket, data and keyring entries. Tests use
   a data folder, socket, port and keyring service of their own.

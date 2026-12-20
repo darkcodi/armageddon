@@ -60,7 +60,7 @@ pub struct OpenLive {
 ///
 /// **The environment** is exactly what the session's headless runs get, by the agents' env
 /// rule: the daemon's own, less every `CLAUDE*` but `CLAUDE_CONFIG_DIR`, less the daemon's
-/// and Armada's own, less whatever is credential-like (`*_TOKEN`, `*_SECRET`, `*_PASSWORD`,
+/// own, less whatever is credential-like (`*_TOKEN`, `*_SECRET`, `*_PASSWORD`,
 /// `*_API_KEY`, `SSH_AUTH_SOCK`, …), plus the `CLAUDE_CODE_DISABLE_*` it sets. So a session
 /// runs live as it runs headless: the same `LANG`, `USER`, `TMPDIR`, `CARGO_HOME`. The app
 /// adds only its terminal's `TERM` and `COLORTERM`.

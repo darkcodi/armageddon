@@ -509,7 +509,6 @@ async fn the_child_gets_the_clean_env_the_cwd_and_the_args() {
         "CLAUDECODE",
         "CLAUDE_CODE_ENTRYPOINT",
         "ANTHROPIC_API_KEY",
-        "OLO_ARMADA_TREE",
         "ARMAGEDDON_TOKEN",
         "ARMAGEDDON_URL",
         "SSH_AUTH_SOCK",

@@ -346,7 +346,6 @@ fn parent_env() -> Vec<(OsString, OsString)> {
         ("ANTHROPIC_API_KEY", SECRET),
         ("CLAUDE_CODE_OAUTH_TOKEN", SECRET),
         ("GITLAB_TOKEN", SECRET),
-        ("OLO_ARMADA_TREE", SECRET),
     ]
     .into_iter()
     .map(|(k, v)| (k.into(), v.into()))

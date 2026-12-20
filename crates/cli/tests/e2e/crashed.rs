@@ -500,7 +500,6 @@ async fn killed_after_the_answer_of_a_post_whose_outcome_is_unknown() {
 
 #[test]
 fn every_pause_point_has_its_test() {
-    // A point added to the daemon is a crash test to add here: the executor's here, the
-    // Coder's in coder/intake.rs, which restarts between its two reads.
-    assert_eq!(PausePoint::ALL.len(), 5);
+    // A point added to the daemon is a crash test to add here.
+    assert_eq!(PausePoint::ALL.len(), 4);
 }

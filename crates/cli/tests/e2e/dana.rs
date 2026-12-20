@@ -80,7 +80,7 @@ async fn dana_scripted() {
     let script_json = json!({
         "inference":[{"emit":{"type":"result","subtype":"success","is_error":false,
             "total_cost_usd":0.001,"structured_output":{"verdicts":[
-                {"event":"e1","kind":"ask","needs_you":true,"playbook":"reply","why_now":"Dana asked."}
+                {"event":"e1","playbook":"$PLAYBOOK_ID","workstream_action":"none","needs_you":true,"why":"Dana asked."}
             ]}}}],
         "on_start":[{"emit":{"type":"system","subtype":"init","session_id":"$SESSION",
             "tools":["mcp__armageddon__propose_action"],"model":"claude-haiku",
@@ -315,6 +315,10 @@ async fn check(
     env: Env,
     timeout: Duration,
 ) -> Value {
+    let script_path = env
+        .iter()
+        .find(|(k, _)| k == "FAKE_CLAUDE_SCRIPT")
+        .map(|(_, v)| PathBuf::from(v));
     boot(e, program, env).await;
     let mut api = e.api().await;
     api.ok(
@@ -336,6 +340,35 @@ async fn check(
         api.ok("autonomy.get", json!({})).await["kinds"],
         json!([{"bridge":"slack","kind":"message.reply","level":"ask"}])
     );
+    let mut settings = api.ok("agents.settings_get", json!({})).await;
+    settings["triage_timing"] = json!({
+        "debounce_seconds": 1,
+        "cooldown_seconds": 0,
+        "fast_lane_cooldown_seconds": 0
+    });
+    api.ok("agents.settings_put", json!({"settings": settings}))
+        .await;
+    let pb = api
+        .ok(
+            "playbooks.create",
+            json!({
+                "name": "Reply to questions",
+                "enabled": true,
+                "when": "Someone mentions me directly with a question.",
+                "do_instructions": "Draft a concise reply proposal.",
+                "model": "sonnet",
+                "budget": {
+                    "max_runs_per_hour": 3,
+                    "max_open_per_subject": 1
+                }
+            }),
+        )
+        .await;
+    let pb_id = pb["id"].as_str().unwrap();
+    if let Some(script_path) = script_path {
+        let body = fs::read_to_string(&script_path).unwrap();
+        fs::write(&script_path, body.replace("$PLAYBOOK_ID", pb_id)).unwrap();
+    }
     let mut inbox = e.api().await;
     inbox.ok("subscribe", json!({"topic":"inbox"})).await;
     let (status, body) = e

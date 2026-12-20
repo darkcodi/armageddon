@@ -19,7 +19,7 @@ Contents: [Constraints](#1-constraints-and-invariants) · [Fixes before code](#2
 
 - **Rust only**, UI included. No JavaScript or TypeScript anywhere, build and CI included: CI runs
   `cargo xtask`. gpui-kit's JavaScript extension runtime (`gpui-shell`) is never enabled. One
-  scoped exception (decided 19 Dec): the built-in Slack bridge embeds an 84-line Claude Code
+  scoped exception (decided 19 Dec): the built-in Slack bridge embeds a 100-line Claude Code
   plugin hook (`bridges/slack/mod/hooks/register.js`) to invoke Claude Code's `claude.ai Slack`
   MCP connector with zero model turns.
 - **Linux** (Fedora, Wayland and X11) **and macOS**, both checked in every milestone.

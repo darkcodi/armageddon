@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use armageddon_bridge::sdk::{
-    Answered, Bridge, CheckOutcome, Configured, Ctx, Describe, Level, Scanned, Settings,
+    Answered, Bridge, CheckOutcome, Configured, Ctx, Describe, Level, Options, Scanned, Settings,
 };
 use armageddon_proto::check::CheckRequest;
 use armageddon_proto::error::Problem;
@@ -140,6 +140,13 @@ impl SplunkBridge {
 }
 
 impl Bridge for SplunkBridge {
+    fn options(&self) -> Options {
+        Options {
+            max_concurrent_scans: 4,
+            ..Options::default()
+        }
+    }
+
     fn describe(&self) -> Describe {
         Describe::new("Splunk", env!("CARGO_PKG_VERSION"), "splunk")
             .display_name("Splunk")

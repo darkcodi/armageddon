@@ -33,7 +33,7 @@ Armageddon ships five built-in bridges dispatched by `armctl bridge run <kind>` 
 | **Slack** (`slack`) | Threads, search; `slack.exists`, `slack.not_replied_since`, `slack.thread_quiet_since` | `message.reply`, `message.send`, `message.react` | Claude Code `claude.ai Slack` connector (zero model turns)* |
 | **Splunk** (`splunk`) | SPL search, table queries, surrounding logs, objects; `splunk.exists` | Read-only (monitoring & investigation) | Splunk token (OS keyring) |
 
-\* The built-in Slack bridge requires no separate Slack API token; it embeds a small 84-line Claude Code plugin hook (`bridges/slack/mod/hooks/register.js`) to invoke six allowlisted `claude.ai Slack` MCP tools directly with zero model turns. Everything else in the repository is pure Rust.
+\* The built-in Slack bridge requires no separate Slack API token; it embeds a small 100-line Claude Code plugin hook (`bridges/slack/mod/hooks/register.js`) to invoke six allowlisted `claude.ai Slack` MCP tools directly with zero model turns. Everything else in the repository is pure Rust.
 
 ## Tour
 

@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use armageddon_bridge::sdk::{
-    Acted, Answered, Bridge, CheckOutcome, Configured, Ctx, Describe, Level, Scanned, Settings,
+    Acted, Answered, Bridge, CheckOutcome, Configured, Ctx, Describe, Level, Options, Scanned,
+    Settings,
 };
 use armageddon_proto::actions::ActionRequest;
 use armageddon_proto::check::CheckRequest;
@@ -131,6 +132,13 @@ impl GitLabBridge {
 }
 
 impl Bridge for GitLabBridge {
+    fn options(&self) -> Options {
+        Options {
+            max_concurrent_scans: 3,
+            ..Options::default()
+        }
+    }
+
     fn describe(&self) -> Describe {
         Describe::new("GitLab", env!("CARGO_PKG_VERSION"), "gitlab")
             .display_name("GitLab")

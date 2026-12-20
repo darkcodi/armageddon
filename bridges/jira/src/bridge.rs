@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use armageddon_bridge::sdk::{
-    Acted, Answered, Bridge, CheckOutcome, Configured, Ctx, Describe, Level, Scanned, Settings,
+    Acted, Answered, Bridge, CheckOutcome, Configured, Ctx, Describe, Level, Options, Scanned,
+    Settings,
 };
 use armageddon_proto::actions::ActionRequest;
 use armageddon_proto::check::CheckRequest;
@@ -166,6 +167,13 @@ impl JiraBridge {
 }
 
 impl Bridge for JiraBridge {
+    fn options(&self) -> Options {
+        Options {
+            max_concurrent_scans: 3,
+            ..Options::default()
+        }
+    }
+
     fn describe(&self) -> Describe {
         Describe::new("Jira", env!("CARGO_PKG_VERSION"), "jira")
             .display_name("Jira")

@@ -59,7 +59,7 @@ impl Palette {
         let selected = self.selected == Some(index) && self.control.is_none();
         let glyph = match &item.glyph {
             Glyph::Icon(name) => icon(name, 16, t.muted_foreground).into_any_element(),
-            Glyph::Source(name) => ui::monogram(name, 16., cx).into_any_element(),
+            Glyph::Source(name) => ui::source_badge(name, 16., cx).into_any_element(),
             Glyph::Stream(state) => state_glyph(*state, cx).into_any_element(),
         };
         let mut block = v_flex().flex_none();

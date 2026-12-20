@@ -105,6 +105,27 @@ icon_assets!(
 /// Ours: `("icons/<name>.svg", bytes)`, from docs/design/mock/src/icons.
 const CUSTOM: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/custom_icons.rs"));
 
+/// Full-color SVG logos for the five native bridges, rendered via `gpui::img`.
+const LOGOS: &[(&str, &[u8])] = &[
+    (
+        "logos/gitlab.svg",
+        include_bytes!("../assets/logos/gitlab.svg"),
+    ),
+    ("logos/jira.svg", include_bytes!("../assets/logos/jira.svg")),
+    (
+        "logos/sentry.svg",
+        include_bytes!("../assets/logos/sentry.svg"),
+    ),
+    (
+        "logos/slack.svg",
+        include_bytes!("../assets/logos/slack.svg"),
+    ),
+    (
+        "logos/splunk.svg",
+        include_bytes!("../assets/logos/splunk.svg"),
+    ),
+];
+
 /// The icon sizes DESIGN names, with the stroke each one draws at.
 pub const SIZES: &[(u32, &str)] = &[
     (12, "2.5"),
@@ -137,6 +158,9 @@ impl Assets {
         if let Some((_, bytes)) = CUSTOM.iter().find(|(p, _)| *p == path) {
             return Ok(Some(Cow::Borrowed(*bytes)));
         }
+        if let Some((_, bytes)) = LOGOS.iter().find(|(p, _)| *p == path) {
+            return Ok(Some(Cow::Borrowed(*bytes)));
+        }
         if let Some(bytes) = Lucide.load(path)? {
             return Ok(Some(bytes));
         }
@@ -158,6 +182,7 @@ impl AssetSource for Assets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut all: Vec<SharedString> = CUSTOM
             .iter()
+            .chain(LOGOS.iter())
             .map(|(p, _)| *p)
             .filter(|p| p.starts_with(path))
             .map(SharedString::from)
@@ -192,6 +217,24 @@ fn restroke(svg: &[u8], stroke: &str) -> Cow<'static, [u8]> {
 /// The path of icon `name` (a Lucide or custom file name) drawn at `size`.
 pub fn icon_path(name: &str, size: u32) -> SharedString {
     format!("icons/{size}/{name}.svg").into()
+}
+
+/// Maps a bridge slug, system name, or display name to its embedded native logo slug, if one
+/// exists.
+pub fn logo_slug(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "gitlab" => Some("gitlab"),
+        "jira" => Some("jira"),
+        "sentry" => Some("sentry"),
+        "slack" => Some("slack"),
+        "splunk" => Some("splunk"),
+        _ => None,
+    }
+}
+
+/// The embedded asset path for a native bridge logo (`"logos/<slug>.svg"`).
+pub fn logo_path(slug: &str) -> SharedString {
+    format!("logos/{slug}.svg").into()
 }
 
 /// Inter for text up to 15 px, Inter Display from 20 px (DESIGN §Type). Static faces: GPUI can't
@@ -321,6 +364,21 @@ mod tests {
     fn unknown_sizes_and_names_are_not_found() {
         assert!(Assets.load("icons/16/not-an-icon.svg").unwrap().is_none());
         assert!(Assets.load("icons/15/inbox.svg").unwrap().is_none());
+    }
+
+    #[test]
+    fn every_native_bridge_has_an_embedded_logo() {
+        use armageddon_proto::local_api::BuiltinBridge;
+        for builtin in BuiltinBridge::ALL {
+            let slug = builtin.as_str();
+            assert_eq!(logo_slug(slug), Some(slug));
+            assert_eq!(logo_slug(builtin.label()), Some(slug));
+            let path = logo_path(slug);
+            let svg = load(path.as_ref());
+            assert!(svg.contains("<svg"), "{path}");
+        }
+        assert_eq!(logo_slug("confluence"), None);
+        assert_eq!(logo_slug(""), None);
     }
 
     #[test]

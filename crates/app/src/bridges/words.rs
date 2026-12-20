@@ -1023,7 +1023,7 @@ pub fn remove_confirm(bridge: &Bridge) -> (String, String) {
         .iter()
         .flat_map(|h| h.scopes.iter().map(|s| s.label.clone()))
         .collect();
-    let body = if scopes.is_empty() {
+    let mut body = if scopes.is_empty() {
         format!("Armageddon stops {name} and deletes its settings, state and token.")
     } else {
         format!(
@@ -1031,6 +1031,9 @@ pub fn remove_confirm(bridge: &Bridge) -> (String, String) {
             listed(&scopes)
         )
     };
+    if matches!(bridge.mode, Mode::Builtin { .. }) {
+        body.push_str(" You can turn it on again any time.");
+    }
     (format!("Remove {name}?"), body)
 }
 
@@ -1049,11 +1052,11 @@ pub fn regenerate_confirm(bridge: &Bridge) -> (String, String) {
     (format!("Regenerate the {name} token?"), body)
 }
 
-/// The bridge's mode for its row, "Built-in", "Command" or "URL", and its version once it has
-/// said hello: drawn "Built-in · 0.1.0". The version is the bridge's own text, of any length.
+/// The bridge's mode for its row, "Native", "Command" or "URL", and its version once it has
+/// said hello: drawn "Native · 0.1.0". The version is the bridge's own text, of any length.
 pub fn mode_and_version(bridge: &Bridge) -> (&'static str, Option<&str>) {
     let mode = match bridge.mode {
-        Mode::Builtin { .. } => "Built-in",
+        Mode::Builtin { .. } => "Native",
         Mode::Command(_) => "Command",
         Mode::Url { .. } => "URL",
     };

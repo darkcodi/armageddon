@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt as _, App, BoxShadow, FontFeatures, FontWeight, Hsla, IntoElement,
-    ParentElement as _, SharedString, Styled, Transformation, div, percentage, point, px, svg,
+    ObjectFit, ParentElement as _, SharedString, Styled, StyledImage as _, Transformation, div,
+    img, percentage, point, px, svg,
 };
 use gpui_component::Disableable as _;
 use gpui_component::button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants as _};
@@ -228,6 +229,92 @@ pub fn monogram(name: &str, side: f32, cx: &App) -> gpui::Div {
         _ => (10., 15.),
     };
     badge(identity::monogram(&display), colour, side, radius, font)
+}
+
+/// The embedded logo for a native bridge (`gitlab`, `jira`, `sentry`, `slack`, `splunk`),
+/// drawn inside a `side` px rounded tile matching [`monogram`]'s geometry.
+pub fn builtin_logo(
+    builtin: armageddon_proto::local_api::BuiltinBridge,
+    side: f32,
+    cx: &App,
+) -> gpui::Div {
+    logo_badge(builtin.as_str(), side, cx)
+}
+
+/// Resolves the logo slug for a registered [`armageddon_proto::local_api::Bridge`], if it is a
+/// native bridge or represents one of the five native systems.
+pub fn bridge_logo_slug(bridge: &armageddon_proto::local_api::Bridge) -> Option<&'static str> {
+    use armageddon_proto::local_api::Mode;
+    if let Mode::Builtin { builtin } = bridge.mode {
+        return Some(builtin.as_str());
+    }
+    bridge
+        .hello
+        .as_ref()
+        .and_then(|h| crate::assets::logo_slug(h.system.as_str()))
+        .or_else(|| crate::assets::logo_slug(bridge.id.as_str()))
+        .or_else(|| crate::assets::logo_slug(&bridge.name))
+}
+
+/// A bridge's logo badge when one is bundled for it, otherwise its [`monogram`].
+pub fn bridge_badge(
+    bridge: &armageddon_proto::local_api::Bridge,
+    side: f32,
+    cx: &App,
+) -> gpui::Div {
+    match bridge_logo_slug(bridge) {
+        Some(slug) => logo_badge(slug, side, cx),
+        None => monogram(bridge.id.as_str(), side, cx),
+    }
+}
+
+/// A source's logo badge when `name` matches one of the bundled native logos, otherwise its
+/// [`monogram`].
+pub fn source_badge(name: &str, side: f32, cx: &App) -> gpui::Div {
+    match crate::assets::logo_slug(name) {
+        Some(slug) => logo_badge(slug, side, cx),
+        None => monogram(name, side, cx),
+    }
+}
+
+fn logo_badge(slug: &str, side: f32, cx: &App) -> gpui::Div {
+    let radius = match side as u32 {
+        ..=16 => 4.,
+        17..=20 => 5.,
+        21..=32 => 8.,
+        _ => 10.,
+    };
+    let inner = (side * 0.72).round().max(10.);
+    let dark = cx.theme().mode.is_dark();
+    let (tile_bg, border) = if slug == "sentry" {
+        (
+            gpui::rgb(0x362d59).into(),
+            if dark {
+                gpui::rgba(0xffffff22).into()
+            } else {
+                gpui::rgba(0x362d5920).into()
+            },
+        )
+    } else if dark {
+        (gpui::rgb(0x23232a).into(), cx.theme().border)
+    } else {
+        (gpui::white(), cx.theme().border)
+    };
+    div()
+        .size(px(side))
+        .flex_none()
+        .rounded(px(radius))
+        .bg(tile_bg)
+        .border_1()
+        .border_color(border)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            img(crate::assets::logo_path(slug))
+                .size(px(inner))
+                .object_fit(ObjectFit::Contain),
+        )
 }
 
 /// A person's initials on their identity colour, round, `side` px: 20, 24, 28 or 36, as the
@@ -2158,5 +2245,63 @@ pub(crate) mod tests {
         cx.run_until_parked();
         assert!(cx.update(|window, _| agents.is_focused(window)));
         assert_eq!(outline(cx, "agents", 4.), None);
+    }
+
+    #[test]
+    fn bridge_logo_slug_resolves_native_and_named_bridges() {
+        use armageddon_proto::local_api::{Bridge, BuiltinBridge};
+        let make =
+            |id: &str, name: &str, mode: serde_json::Value, system: Option<&str>| -> Bridge {
+                let mut value = serde_json::json!({
+                    "id": id,
+                    "name": name,
+                    "mode": mode,
+                    "enabled": true,
+                    "registered_at": "2026-12-15T09:00:00Z",
+                    "status": { "state": "ok", "since": "2026-12-15T09:00:00Z" },
+                    "coverage": { "fresh": 0, "stale": 0, "broken": 0, "archived": 0 },
+                });
+                if let Some(sys) = system {
+                    value["hello"] = serde_json::json!({
+                        "at": "2026-12-15T09:00:00Z",
+                        "protocol": "1.0",
+                        "name": format!("{sys}-bridge"),
+                        "version": "1.0.0",
+                        "system": sys,
+                        "scopes": [],
+                        "event_kinds": [],
+                        "action_kinds": [],
+                        "request_kinds": [],
+                        "has_settings": false,
+                    });
+                }
+                serde_json::from_value(value).unwrap()
+            };
+
+        for builtin in BuiltinBridge::ALL {
+            let renamed = make(
+                "work-instance",
+                "Work Instance",
+                serde_json::json!({ "mode": "builtin", "builtin": builtin.as_str() }),
+                None,
+            );
+            assert_eq!(bridge_logo_slug(&renamed), Some(builtin.as_str()));
+        }
+
+        let by_system = make(
+            "ops-logs",
+            "Ops Logs",
+            serde_json::json!({ "mode": "url", "base_url": "http://127.0.0.1:9999" }),
+            Some("splunk"),
+        );
+        assert_eq!(bridge_logo_slug(&by_system), Some("splunk"));
+
+        let custom = make(
+            "linear",
+            "Linear",
+            serde_json::json!({ "mode": "url", "base_url": "http://127.0.0.1:9999" }),
+            Some("linear"),
+        );
+        assert_eq!(bridge_logo_slug(&custom), None);
     }
 }

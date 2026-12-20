@@ -3,9 +3,10 @@
 
 use armageddon_proto::BridgeId;
 use armageddon_proto::local_api::bridges::{
-    RegenerateToken, RemoveBridge, RestartBridge, RevealToken, ScanNow, SetBridgeEnabled,
-    TestBridge,
+    BuiltinBridge, NewMode, RegenerateToken, RegisterBridge, RemoveBridge, RestartBridge,
+    RevealToken, ScanNow, SetBridgeEnabled, TestBridge,
 };
+use std::collections::HashSet;
 use std::time::Duration;
 
 use armageddon_proto::local_api::coverage::{CoverageReport, ScopeHealth};
@@ -184,46 +185,56 @@ fn add_button(
         .into_any_element()
 }
 
-/// Bridges with none yet (frame `bridges-empty`).
-pub(super) fn no_bridges(cx: &mut Context<SettingsWindow>) -> impl IntoElement {
-    let theme = cx.theme();
-    let subtle = States::current(cx).foreground_subtle.0;
-    v_flex()
-        .items_center()
-        .gap(px(4.))
-        .child(icon("cable", 28, subtle).mb(px(12.)))
-        .child(text(15., 600, theme.foreground, "No bridges yet"))
-        .child(
-            text(
-                13.,
-                400,
-                theme.muted_foreground,
-                "A bridge connects Armageddon to one place where your work arrives",
-            )
-            .max_w(px(360.))
-            .text_center(),
-        )
-        .child(div().mt(px(16.)).child(add_button(
-            "Add bridge",
-            ButtonKind::Primary,
-            ButtonHeight::Main,
-            cx,
-        )))
+/// Finds the primary registered bridge occupying `builtin`'s native slot (preferring the
+/// canonical id `builtin.as_str()`, else the first matching `Mode::Builtin`).
+pub(super) fn primary_native_bridge(
+    bridges: &[Bridge],
+    builtin: BuiltinBridge,
+) -> Option<(usize, &Bridge)> {
+    bridges
+        .iter()
+        .enumerate()
+        .find(|(_, b)| b.mode == Mode::Builtin { builtin } && b.id.as_str() == builtin.as_str())
+        .or_else(|| {
+            bridges
+                .iter()
+                .enumerate()
+                .find(|(_, b)| b.mode == Mode::Builtin { builtin })
+        })
 }
 
 impl SettingsWindow {
-    /// Settings › Bridges (frame `bridges`): a row per bridge, then Add bridge….
+    /// Settings › Bridges (frame `bridges`): the five native bridges (always shown, disabled by
+    /// default), followed by any custom bridges, then Add bridge….
     pub(super) fn list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (now, tz) = now(cx);
         let at = At { now, tz: &tz };
         let bridges = self.bridges.clone();
-        let rows: Vec<AnyElement> = bridges
+        let mut claimed = HashSet::new();
+        let mut native_rows = Vec::with_capacity(BuiltinBridge::ALL.len());
+        for (slot_ix, builtin) in BuiltinBridge::ALL.into_iter().enumerate() {
+            let first = slot_ix == 0;
+            if let Some((ix, bridge)) = primary_native_bridge(&bridges, builtin) {
+                claimed.insert(ix);
+                native_rows.push(self.list_row(ix, bridge, first, at, window, cx));
+            } else {
+                native_rows.push(self.native_list_row(builtin, first, window, cx));
+            }
+        }
+        let custom_rows: Vec<AnyElement> = bridges
             .iter()
             .enumerate()
-            .map(|(ix, bridge)| self.list_row(ix, bridge, at, window, cx))
+            .filter(|(ix, _)| !claimed.contains(ix))
+            .enumerate()
+            .map(|(pos, (ix, bridge))| self.list_row(ix, bridge, pos == 0, at, window, cx))
             .collect();
         column()
-            .child(group(cx).children(rows))
+            .child(group_label_at("Native", 0.))
+            .child(group(cx).children(native_rows))
+            .when(!custom_rows.is_empty(), |s| {
+                s.child(group_label_at("Custom", 24.))
+                    .child(group(cx).children(custom_rows))
+            })
             .child(h_flex().mt(px(12.)).justify_end().child(add_button(
                 "Add bridge…",
                 ButtonKind::Secondary,
@@ -232,10 +243,93 @@ impl SettingsWindow {
             )))
     }
 
+    fn native_list_row(
+        &mut self,
+        builtin: BuiltinBridge,
+        first: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let (fg, muted) = (theme.foreground, theme.muted_foreground);
+        let subtle = States::current(cx).foreground_subtle.0;
+        let slug = builtin.as_str();
+        let on = self.enabling_native.contains(&builtin);
+        let dim = if on { 1. } else { 0.55 };
+        let note = self
+            .native_note
+            .as_ref()
+            .filter(|(kind, _)| *kind == builtin)
+            .map(|(_, line)| line.clone());
+        let (mark, colour, words) = if let Some(note) = note {
+            let colour = words_colour(note.glyph, cx);
+            let mark = glyph(
+                note.glyph,
+                format!("native-list-glyph-{slug}").into(),
+                7.,
+                cx,
+            );
+            (mark, colour, note.words)
+        } else if on {
+            let mark = glyph(
+                Glyph::Working,
+                format!("native-list-glyph-{slug}").into(),
+                7.,
+                cx,
+            );
+            (mark, muted, "Starting".to_owned())
+        } else {
+            (None, muted, format!("Off · {}", builtin.description()))
+        };
+        let switch = self.native_switch(builtin, false, window, cx);
+        group_row(first, cx)
+            .id(SharedString::from(format!("native-bridge-row-{slug}")))
+            .debug_selector(move || format!("native-bridge-row-{slug}"))
+            .min_h(px(64.))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.show(Page::NativeBridge(builtin), window, cx)
+            }))
+            .child(ui::builtin_logo(builtin, 32., cx).opacity(dim))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        text(13., 500, fg, builtin.label())
+                            .debug_selector(move || format!("native-bridge-name-{slug}"))
+                            .truncate()
+                            .opacity(dim),
+                    )
+                    .child(
+                        h_flex()
+                            .mt(px(2.))
+                            .gap(px(6.))
+                            .min_w_0()
+                            .children(mark)
+                            .child(
+                                text(12., 400, colour, words)
+                                    .debug_selector(move || format!("native-bridge-line-{slug}"))
+                                    .min_w_0()
+                                    .truncate(),
+                            ),
+                    ),
+            )
+            .child(
+                text(12., 400, subtle, "Native")
+                    .debug_selector(move || format!("native-bridge-mode-{slug}"))
+                    .whitespace_nowrap()
+                    .flex_none(),
+            )
+            .child(switch)
+            .into_any_element()
+    }
+
     fn list_row(
         &mut self,
         ix: usize,
         bridge: &Bridge,
+        first: bool,
         at: At,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -244,7 +338,7 @@ impl SettingsWindow {
         let subtle = States::current(cx).foreground_subtle.0;
         let line = words::list_line(bridge, at);
         let off = !self.enabled(bridge) && !matches!(bridge.status, BridgeStatus::Removing { .. });
-        // Off, the name and the monogram are dimmed, as the mock's `.br-row.off`.
+        // Off, the name and the badge are dimmed, as the mock's `.br-row.off`.
         let dim = if off { 0.55 } else { 1. };
         let colour = words_colour(line.glyph, cx);
         // The list leaves well alone: no glyph for a good line.
@@ -254,13 +348,13 @@ impl SettingsWindow {
         };
         let page = Page::Bridge(bridge.id.clone());
         let switch = self.switch(bridge, false, window, cx);
-        group_row(ix == 0, cx)
+        group_row(first, cx)
             .id(("bridge-row", ix))
             .debug_selector(move || format!("bridge-row-{ix}"))
             .min_h(px(64.))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, window, cx| this.show(page.clone(), window, cx)))
-            .child(ui::monogram(bridge.id.as_str(), 32., cx).opacity(dim))
+            .child(ui::bridge_badge(bridge, 32., cx).opacity(dim))
             .child(
                 v_flex()
                     .flex_1()
@@ -390,6 +484,185 @@ impl SettingsWindow {
                 cx,
             ))
             .into_any_element()
+    }
+
+    /// An unregistered native bridge's toggle switch, in the list (`on_page` false) or on its
+    /// page. Turning it on registers and starts the native bridge.
+    fn native_switch(
+        &mut self,
+        builtin: BuiltinBridge,
+        on_page: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let focus = self
+            .native_switch_focus
+            .entry((builtin, on_page))
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone();
+        let on = self.enabling_native.contains(&builtin);
+        let ready = store::acting("add-bridge", cx) == ButtonState::Ready
+            && !self.busy_native.contains(&builtin);
+        let choice = if ready {
+            Choice::Ready
+        } else {
+            Choice::Disabled
+        };
+        let surface = if on_page {
+            cx.theme().background
+        } else {
+            States::current(cx).surface.0
+        };
+        let this = cx.entity();
+        let toggle: ui::OnChoice = Box::new(move |_, cx| {
+            this.update(cx, |this, cx| {
+                if !on {
+                    this.enable_native(builtin, cx);
+                }
+            });
+        });
+        let selector = if on_page {
+            "page-switch-native"
+        } else {
+            "list-switch-native"
+        };
+        let slug = builtin.as_str();
+        div()
+            .flex_none()
+            .debug_selector(move || format!("{selector}-{slug}"))
+            .child(ui::switch(
+                SharedString::from(format!("{selector}-{slug}")),
+                ui::ChoiceAt {
+                    on,
+                    choice,
+                    focus: &focus,
+                    surface,
+                },
+                toggle,
+                window,
+                cx,
+            ))
+            .into_any_element()
+    }
+
+    /// The detail page for an unregistered native bridge: logo, title, switch to turn it on,
+    /// short description, and its Native connection facts.
+    pub(super) fn native_bridge_page(
+        &mut self,
+        builtin: BuiltinBridge,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let (fg, muted) = (theme.foreground, theme.muted_foreground);
+        let on = self.enabling_native.contains(&builtin);
+        let line = if let Some((_, note)) = self
+            .native_note
+            .as_ref()
+            .filter(|(kind, _)| *kind == builtin)
+        {
+            note.clone()
+        } else if on {
+            Line {
+                glyph: Glyph::Working,
+                words: "Starting".into(),
+                ..Line::default()
+            }
+        } else {
+            Line {
+                glyph: Glyph::None,
+                words: "Off".into(),
+                ..Line::default()
+            }
+        };
+        let colour = match line.glyph {
+            Glyph::Good => muted,
+            g => words_colour(g, cx),
+        };
+        let mark = glyph(line.glyph, "native-head-glyph".into(), 8., cx);
+        let switch = self.native_switch(builtin, true, window, cx);
+        let head = h_flex()
+            .mt(px(16.))
+            .mb(px(32.))
+            .gap(px(16.))
+            .child(ui::builtin_logo(builtin, 44., cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        text(22., 600, fg, builtin.label())
+                            .line_height(px(28.))
+                            .truncate(),
+                    )
+                    .child(
+                        h_flex()
+                            .debug_selector(|| "head-line".into())
+                            .mt(px(2.))
+                            .gap(px(6.))
+                            .min_w_0()
+                            .children(mark)
+                            .child(
+                                text(13., 400, colour, line.words)
+                                    .debug_selector(|| "head-words".into())
+                                    .min_w_0()
+                                    .whitespace_normal(),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "head-switch".into())
+                    .flex_none()
+                    .child(switch),
+            );
+        let intro = group(cx).child(
+            group_row(true, cx).child(
+                v_flex()
+                    .gap(px(4.))
+                    .flex_1()
+                    .min_w_0()
+                    .child(text(13., 500, fg, builtin.description()).whitespace_normal())
+                    .child(
+                        text(
+                            13.,
+                            400,
+                            muted,
+                            format!(
+                                "Turn on {} to start it and configure its settings.",
+                                builtin.label()
+                            ),
+                        )
+                        .whitespace_normal(),
+                    ),
+            ),
+        );
+        let connection_group = group(cx)
+            .child(
+                group_row(true, cx)
+                    .child(text(13., 400, fg, "Mode").flex_none())
+                    .child(
+                        text(13., 400, muted, "Native")
+                            .flex_1()
+                            .min_w_0()
+                            .text_right(),
+                    ),
+            )
+            .child(
+                group_row(false, cx)
+                    .child(text(13., 400, fg, "Bridge").flex_none())
+                    .child(
+                        text(13., 400, muted, builtin.label())
+                            .flex_1()
+                            .min_w_0()
+                            .text_right(),
+                    ),
+            );
+        column()
+            .child(head)
+            .child(intro)
+            .child(group_label_at("Connection", 24.))
+            .child(connection_group)
     }
 
     /// Fetches the page's coverage when it is due (see [`coverage_due`]).
@@ -565,7 +838,7 @@ impl SettingsWindow {
             .mt(px(16.))
             .mb(px(32.))
             .gap(px(16.))
-            .child(ui::monogram(bridge.id.as_str(), 44., cx))
+            .child(ui::bridge_badge(bridge, 44., cx))
             .child(
                 v_flex()
                     .flex_1()
@@ -1195,6 +1468,86 @@ impl SettingsWindow {
         });
     }
 
+    fn enable_native(&mut self, builtin: BuiltinBridge, cx: &mut Context<Self>) {
+        if let Some((_, existing)) = primary_native_bridge(&self.bridges, builtin) {
+            let id = existing.id.clone();
+            self.set_enabled(id, true, cx);
+            return;
+        }
+        let Some(store) = Store::global(cx) else {
+            self.show_native_note(builtin, Line::failed("Armageddon isn't running"), cx);
+            return;
+        };
+        if !self.busy_native.insert(builtin) {
+            return;
+        }
+        self.enabling_native.insert(builtin);
+        if self
+            .native_note
+            .as_ref()
+            .is_some_and(|(kind, _)| *kind == builtin)
+        {
+            self.native_note = None;
+        }
+        let id_taken = self
+            .bridges
+            .iter()
+            .any(|b| b.id.as_str() == builtin.as_str());
+        let params = RegisterBridge {
+            id: (!id_taken)
+                .then(|| BridgeId::try_from(builtin.as_str()).ok())
+                .flatten(),
+            name: builtin.label().to_owned(),
+            mode: NewMode::Builtin { builtin },
+            enabled: true,
+        };
+        let answer = store.update(cx, |store, _| store.call(&params));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = answer.await;
+            this.update(cx, |this, cx| {
+                this.busy_native.remove(&builtin);
+                match result {
+                    Ok(registered) => {
+                        if this.page == Page::NativeBridge(builtin)
+                            && this.bridges.iter().any(|b| b.id == registered.id)
+                        {
+                            this.page = Page::Bridge(registered.id);
+                            this.want_coverage(cx);
+                            this.sync_recent(false, cx);
+                        }
+                    }
+                    Err(e) => {
+                        this.enabling_native.remove(&builtin);
+                        this.show_native_note(builtin, Line::failed(call_error(&e)), cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn show_native_note(&mut self, builtin: BuiltinBridge, line: Line, cx: &mut Context<Self>) {
+        self.native_note = Some((builtin, line));
+        self._native_note_ends = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTE_SHOWN).await;
+            this.update(cx, |this, cx| {
+                if this
+                    .native_note
+                    .as_ref()
+                    .is_some_and(|(kind, _)| *kind == builtin)
+                {
+                    this.native_note = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
     fn test(&mut self, id: BridgeId, cx: &mut Context<Self>) {
         let params = TestBridge { id: id.clone() };
         self.call(id, "bridge-test", params, cx, |this, id, result, cx| {
@@ -1801,7 +2154,7 @@ fn connection(bridge: &Bridge, at: At, token: Option<AnyElement>, cx: &App) -> i
     let mut rows: Vec<(&'static str, String, bool)> = Vec::new();
     match &bridge.mode {
         Mode::Builtin { builtin } => {
-            rows.push(("Mode", "Built-in".into(), false));
+            rows.push(("Mode", "Native".into(), false));
             rows.push(("Bridge", builtin.label().into(), false));
         }
         Mode::Command(command) => {

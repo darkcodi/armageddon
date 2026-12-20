@@ -900,7 +900,7 @@ impl AddDialog {
         };
         let mode = ui::segmented(
             "add-mode",
-            &["Built-in", "Command", "URL"],
+            &["Native", "Command", "URL"],
             mode_ix,
             &self.mode_focus,
             move |ix, _, cx| {
@@ -1046,7 +1046,7 @@ impl AddDialog {
         );
         let selected = self.add.fields().builtin;
         if self.edit.is_some() {
-            let label = selected.map_or("Built-in", BuiltinBridge::label);
+            let label = selected.map_or("Native", BuiltinBridge::label);
             return h_flex()
                 .h(px(32.))
                 .items_center()
@@ -1085,7 +1085,7 @@ impl AddDialog {
                                 .bg(border),
                         )
                     })
-                    .child(ui::monogram(slug, 28., cx))
+                    .child(ui::builtin_logo(builtin, 28., cx))
                     .child(
                         v_flex()
                             .flex_1()

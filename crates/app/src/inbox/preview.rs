@@ -23,7 +23,7 @@ use crate::inbox::markdown::{self, Block};
 use crate::inbox::reactions;
 use crate::inbox::title;
 use crate::theme::States;
-use crate::ui::{self, StyledExt as _, icon, monogram, text};
+use crate::ui::{self, StyledExt as _, icon, source_badge, text};
 
 /// What a preview reads: the proposal, its bridge's hello and the time.
 pub struct Facts<'a> {
@@ -591,7 +591,7 @@ fn ticket_head(f: &Facts, ticket: &Ref, status: bool, rule: bool, cx: &App) -> A
     let head = h_flex()
         .w_full()
         .gap(px(8.))
-        .child(monogram(ticket.system(), 20., cx))
+        .child(source_badge(ticket.system(), 20., cx))
         .child(text(13., 600, theme.foreground, ticket.key().to_owned()).flex_none())
         .child(
             cut(
@@ -739,7 +739,7 @@ fn approve(f: &Facts, change: &Ref, cx: &App) -> AnyElement {
                 .child(
                     h_flex()
                         .gap(px(8.))
-                        .child(monogram(change.system(), 20., cx))
+                        .child(source_badge(change.system(), 20., cx))
                         .child(text(13., 500, theme.foreground, label).flex_none())
                         .child(cut(
                             13.,

@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 24 24" fill="none">
+  <defs>
+    <linearGradient id="splunk-g" x1="4" y1="4" x2="20" y2="20" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FF5C35"/>
+      <stop offset="0.55" stop-color="#E20082"/>
+      <stop offset="1" stop-color="#65A637"/>
+    </linearGradient>
+  </defs>
+  <path d="M5.2 4.5L19.5 10.6v2.8L5.2 19.5v-3.25l10.25-4.25L5.2 7.75V4.5z" fill="url(#splunk-g)"/>
+</svg>

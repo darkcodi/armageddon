@@ -271,7 +271,7 @@ impl Setup {
                     muted
                 };
                 row(i, cx)
-                    .child(ui::monogram(&name, 32., cx))
+                    .child(ui::bridge_badge(b, 32., cx))
                     .child(
                         v_flex()
                             .min_w_0()

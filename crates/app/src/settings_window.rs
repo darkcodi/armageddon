@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use armageddon_proto::BridgeId;
-use armageddon_proto::local_api::{Bridge, ScopeSummary};
+use armageddon_proto::local_api::{Bridge, BuiltinBridge, ScopeSummary};
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
@@ -46,6 +46,8 @@ pub enum Page {
     Bridges,
     /// One bridge, by its id: it keeps its page while others come and go.
     Bridge(BridgeId),
+    /// A native bridge that is not yet registered in the daemon (off by default).
+    NativeBridge(BuiltinBridge),
     Autonomy,
     Rules,
     Attention,
@@ -74,6 +76,7 @@ impl Page {
         match self {
             Page::Bridges => "bridges".into(),
             Page::Bridge(id) => format!("bridge:{id}"),
+            Page::NativeBridge(builtin) => format!("native:{}", builtin.as_str()),
             Page::Autonomy => "autonomy".into(),
             Page::Rules => "rules".into(),
             Page::Attention => "attention".into(),
@@ -88,6 +91,9 @@ impl Page {
     pub fn from_words(words: &str) -> Option<Page> {
         if let Some(id) = words.strip_prefix("bridge:") {
             return BridgeId::try_from(id).ok().map(Page::Bridge);
+        }
+        if let Some(kind) = words.strip_prefix("native:") {
+            return kind.parse::<BuiltinBridge>().ok().map(Page::NativeBridge);
         }
         [Page::Bridges]
             .into_iter()
@@ -104,6 +110,7 @@ impl Page {
                 .map(crate::identity::bridge_display_name)
                 .unwrap_or_default()
                 .into(),
+            Page::NativeBridge(builtin) => builtin.label().into(),
             other => Page::REST
                 .iter()
                 .find(|(p, ..)| p == other)
@@ -149,13 +156,22 @@ pub struct SettingsWindow {
     revealed: Option<usize>,
     /// Each bridge's switch, in the list and on its page.
     switch_focus: HashMap<(BridgeId, bool), FocusHandle>,
+    /// Each unregistered native bridge's switch, in the list and on its page.
+    native_switch_focus: HashMap<(BuiltinBridge, bool), FocusHandle>,
     /// Buttons waiting for the daemon's answer, by bridge and button id.
     busy: HashSet<(BridgeId, &'static str)>,
+    /// Unregistered native bridges currently being registered.
+    busy_native: HashSet<BuiltinBridge>,
     /// A switch's new position, until the daemon answers.
     enabling: HashMap<BridgeId, bool>,
+    /// Unregistered native bridges optimistically toggled on until the daemon publishes them.
+    enabling_native: HashSet<BuiltinBridge>,
     /// Test's result, or why an action failed, on that bridge's head line for [`NOTE_SHOWN`].
     note: Option<(BridgeId, Line)>,
     _note_ends: Option<Task<()>>,
+    /// Why enabling an unregistered native bridge failed, shown for [`NOTE_SHOWN`].
+    native_note: Option<(BuiltinBridge, Line)>,
+    _native_note_ends: Option<Task<()>>,
     restart: Option<bridge_pages::Restart>,
     /// The bridge whose coverage was last fetched, the summaries it had then, and when.
     coverage_for: Option<BridgeId>,
@@ -322,10 +338,15 @@ impl SettingsWindow {
             page_scroll: ScrollHandle::new(),
             revealed: None,
             switch_focus: HashMap::new(),
+            native_switch_focus: HashMap::new(),
             busy: HashSet::new(),
+            busy_native: HashSet::new(),
             enabling: HashMap::new(),
+            enabling_native: HashSet::new(),
             note: None,
             _note_ends: None,
+            native_note: None,
+            _native_note_ends: None,
             restart: None,
             coverage_for: None,
             coverage_seen: Vec::new(),
@@ -387,9 +408,23 @@ impl SettingsWindow {
         {
             self.row_focus[0].focus(window, cx);
         }
-        if !pages.contains(&self.page) {
+        if let Page::NativeBridge(builtin) = self.page {
+            if let Some((_, bridge)) = bridge_pages::primary_native_bridge(&self.bridges, builtin) {
+                self.page = Page::Bridge(bridge.id.clone());
+                if self
+                    .native_note
+                    .as_ref()
+                    .is_some_and(|(kind, _)| *kind == builtin)
+                {
+                    self.native_note = None;
+                }
+            }
+        } else if !pages.contains(&self.page) {
             self.page = Page::Bridges;
         }
+        self.enabling_native.retain(|builtin| {
+            bridge_pages::primary_native_bridge(&self.bridges, *builtin).is_none()
+        });
         self.keep_token_on_its_page();
         self.follow_restart(cx);
         let ids: HashSet<&BridgeId> = self.bridges.iter().map(|b| &b.id).collect();
@@ -701,7 +736,8 @@ impl SettingsWindow {
     fn row(&self, ix: usize, page: Page, window: &Window, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
-        let selected = page == self.page;
+        let selected = page == self.page
+            || (page == Page::Bridges && matches!(self.page, Page::NativeBridge(_)));
         let focus = self.row_focus[ix]
             .clone()
             .tab_index(ix as isize)
@@ -804,15 +840,24 @@ impl SettingsWindow {
                     .get_or_insert_with(|| cx.new(|cx| general::Page::new(window, cx)));
                 Some(page.clone().into_any_element())
             }
-            // An empty list means none only once the bridges are known.
             Page::Bridges
-                if self.bridges.is_empty()
-                    && Store::global(cx).is_none_or(|store| store.read(cx).knows_bridges()) =>
+                if !self.bridges.is_empty()
+                    || Store::global(cx).is_none_or(|store| store.read(cx).knows_bridges()) =>
             {
-                Some(bridge_pages::no_bridges(cx).into_any_element())
-            }
-            Page::Bridges if !self.bridges.is_empty() => {
                 Some(self.list(window, cx).into_any_element())
+            }
+            Page::NativeBridge(builtin) => {
+                if let Some((_, bridge)) =
+                    bridge_pages::primary_native_bridge(&self.bridges, builtin)
+                {
+                    let bridge = bridge.clone();
+                    Some(self.bridge_page(&bridge, window, cx).into_any_element())
+                } else {
+                    Some(
+                        self.native_bridge_page(builtin, window, cx)
+                            .into_any_element(),
+                    )
+                }
             }
             Page::Bridge(id) => self
                 .bridges
@@ -822,8 +867,7 @@ impl SettingsWindow {
                 .map(|bridge| self.bridge_page(&bridge, window, cx).into_any_element()),
             _ => None,
         };
-        let centred = matches!(self.page, Page::Bridges) && self.bridges.is_empty();
-        let scrolled = !centred && self.page_scroll.offset().y < px(0.);
+        let scrolled = self.page_scroll.offset().y < px(0.);
         let theme = cx.theme();
         let border = theme.border;
         v_flex()
@@ -860,16 +904,6 @@ impl SettingsWindow {
                         .flex()
                         .flex_1()
                         .min_h_0()
-                        .children(body)
-                        .into_any_element()
-                } else if centred {
-                    div()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        // The empty state sits a bar's height above the middle, as in the mock.
-                        .pb(px(BAR_HEIGHT))
                         .children(body)
                         .into_any_element()
                 } else {
@@ -2279,5 +2313,192 @@ mod tests {
         assert_eq!(column_left_at(1440.), 260.);
         assert_eq!(column_left_at(1024.), 52.);
         assert_eq!(column_left_at(900.), 20.);
+    }
+
+    #[gpui::test]
+    fn empty_bridges_always_display_all_five_native_bridges_disabled(cx: &mut TestAppContext) {
+        let (view, cx) = states("bridges-empty.json", Page::Bridges, cx);
+        assert!(cx.update(|_, cx| view.read(cx).bridges.is_empty()));
+        assert!(cx.debug_bounds("add-bridge").is_some());
+        for builtin in BuiltinBridge::ALL {
+            let slug = builtin.as_str();
+            assert!(
+                cx.debug_bounds(format!("native-bridge-row-{slug}").leak())
+                    .is_some(),
+                "missing native row for {slug}"
+            );
+            assert!(
+                cx.debug_bounds(format!("list-switch-native-{slug}").leak())
+                    .is_some(),
+                "missing native switch for {slug}"
+            );
+        }
+
+        // Clicking an unregistered native bridge opens its native detail page.
+        let row = cx.debug_bounds("native-bridge-row-sentry").unwrap();
+        cx.simulate_click(row.center(), gpui::Modifiers::default());
+        assert_eq!(
+            cx.update(|_, cx| view.read(cx).page().clone()),
+            Page::NativeBridge(BuiltinBridge::Sentry)
+        );
+        assert!(cx.debug_bounds("page-switch-native-sentry").is_some());
+    }
+
+    #[gpui::test]
+    async fn enabling_an_unregistered_native_bridge_registers_and_promotes_its_page(
+        cx: &mut TestAppContext,
+    ) {
+        use armageddon_proto::local_api::wire::Response;
+
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = crate::api::fake::FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+        daemon.handle("subscribe", |req| {
+            (req.params["topic"] == "bridges").then(|| {
+                (
+                    Response {
+                        id: req.id,
+                        outcome: Ok(serde_json::json!({ "seq": 1, "snapshot": [] })),
+                    },
+                    vec![],
+                )
+            })
+        });
+        let registered = serde_json::json!({
+            "id": "gitlab",
+            "name": "GitLab",
+            "mode": { "mode": "builtin", "builtin": "gitlab" },
+            "enabled": true,
+            "registered_at": "2026-12-20T09:00:00Z",
+            "status": { "state": "needs_settings", "since": "2026-12-20T09:00:00Z" },
+            "coverage": { "fresh": 0, "stale": 0, "broken": 0, "archived": 0 },
+        });
+        let registered_for_notice = registered.clone();
+        daemon.handle("bridges.register", move |req| {
+            let mut notice = serde_json::to_vec(&serde_json::json!({
+                "topic": "bridges",
+                "seq": 2,
+                "kind": "snapshot",
+                "snapshot": [registered_for_notice],
+            }))
+            .unwrap();
+            notice.push(b'\n');
+            Some((
+                Response {
+                    id: req.id,
+                    outcome: Ok(serde_json::json!({
+                        "bridge": registered,
+                        "token": null,
+                    })),
+                },
+                vec![notice],
+            ))
+        });
+        let store = live(dir.path(), cx);
+        until(&store, cx, |s| {
+            s.client().live() && s.has_bridges_snapshot()
+        })
+        .await;
+
+        let (view, cx) = rooted(Page::Bridges, cx);
+        // Open GitLab's native detail page and toggle it on.
+        let row = cx.debug_bounds("native-bridge-row-gitlab").unwrap();
+        cx.simulate_click(row.center(), gpui::Modifiers::default());
+        assert_eq!(
+            cx.update(|_, cx| view.read(cx).page().clone()),
+            Page::NativeBridge(BuiltinBridge::Gitlab)
+        );
+
+        click(cx, "page-switch-native-gitlab");
+        assert!(daemon.wait_for("bridges.register", 1));
+        let sent: Vec<_> = daemon
+            .received()
+            .into_iter()
+            .filter(|r| r.method == "bridges.register")
+            .map(|r| r.params)
+            .collect();
+        assert_eq!(sent[0]["id"], "gitlab");
+        assert_eq!(sent[0]["name"], "GitLab");
+        assert_eq!(sent[0]["enabled"], true);
+        assert_eq!(sent[0]["mode"]["mode"], "builtin");
+        assert_eq!(sent[0]["mode"]["builtin"], "gitlab");
+
+        // Once the daemon publishes the bridge, the native page promotes to its live Bridge page.
+        until(&view, cx, |v| v.page() == &Page::Bridge(id("gitlab"))).await;
+
+        // Going back to Bridges shows the registered row in GitLab's native slot (no duplicate).
+        cx.update(|window, cx| view.update(cx, |v, cx| v.show(Page::Bridges, window, cx)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("native-bridge-row-gitlab").is_none());
+        assert!(cx.debug_bounds("bridge-row-0").is_some());
+        assert!(cx.debug_bounds("native-bridge-row-jira").is_some());
+    }
+
+    #[gpui::test]
+    async fn enabling_native_bridge_omits_id_when_slug_is_taken_by_custom_bridge(
+        cx: &mut TestAppContext,
+    ) {
+        use armageddon_proto::local_api::wire::Response;
+
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = crate::api::fake::FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+        // Existing custom command bridge already uses id "gitlab".
+        let custom_gitlab = serde_json::json!({
+            "id": "gitlab",
+            "name": "Custom GitLab",
+            "mode": { "mode": "command", "program": "custom-gitlab" },
+            "enabled": true,
+            "registered_at": "2026-12-20T09:00:00Z",
+            "status": { "state": "ok", "since": "2026-12-20T09:00:00Z" },
+            "coverage": { "fresh": 1, "stale": 0, "broken": 0, "archived": 0 },
+        });
+        daemon.handle("subscribe", move |req| {
+            (req.params["topic"] == "bridges").then(|| {
+                (
+                    Response {
+                        id: req.id,
+                        outcome: Ok(serde_json::json!({ "seq": 1, "snapshot": [custom_gitlab] })),
+                    },
+                    vec![],
+                )
+            })
+        });
+        let native_gitlab = serde_json::json!({
+            "id": "gitlab-2",
+            "name": "GitLab",
+            "mode": { "mode": "builtin", "builtin": "gitlab" },
+            "enabled": true,
+            "registered_at": "2026-12-20T09:00:00Z",
+            "status": { "state": "starting", "since": "2026-12-20T09:00:00Z" },
+            "coverage": { "fresh": 0, "stale": 0, "broken": 0, "archived": 0 },
+        });
+        daemon.answer_with(
+            "bridges.register",
+            Response {
+                id: 0,
+                outcome: Ok(serde_json::json!({
+                    "bridge": native_gitlab,
+                    "token": null,
+                })),
+            },
+        );
+        let store = live(dir.path(), cx);
+        until(&store, cx, |s| s.client().live() && !s.bridges().is_empty()).await;
+
+        let (_view, cx) = rooted(Page::Bridges, cx);
+        click(cx, "list-switch-native-gitlab");
+        assert!(daemon.wait_for("bridges.register", 1));
+        let sent: Vec<_> = daemon
+            .received()
+            .into_iter()
+            .filter(|r| r.method == "bridges.register")
+            .map(|r| r.params)
+            .collect();
+        assert!(
+            sent[0].get("id").is_none(),
+            "should let daemon choose free id: {:?}",
+            sent[0]
+        );
+        assert_eq!(sent[0]["mode"]["mode"], "builtin");
+        assert_eq!(sent[0]["mode"]["builtin"], "gitlab");
     }
 }

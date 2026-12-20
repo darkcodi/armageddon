@@ -1087,7 +1087,11 @@ impl Card {
                     .gap(px(12.))
                     .rounded(px(8.))
                     .hover(|st| st.bg(theme.list_hover))
-                    .children(s.bridge.as_ref().map(|b| ui::monogram(b.as_str(), 20., cx)))
+                    .children(
+                        s.bridge
+                            .as_ref()
+                            .map(|b| ui::source_badge(b.as_str(), 20., cx)),
+                    )
                     .child(div().flex_1().min_w_0().child(crate::inbox::look::cut(
                         13.,
                         400,
@@ -1774,7 +1778,7 @@ fn suggestion(
                                 "Links",
                                 h_flex()
                                     .gap(px(8.))
-                                    .child(ui::monogram(l.system(), 16., cx))
+                                    .child(ui::source_badge(l.system(), 16., cx))
                                     .child(text(13., 400, theme.foreground, l.key().to_owned()))
                                     .children(
                                         cause

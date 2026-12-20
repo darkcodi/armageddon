@@ -627,13 +627,13 @@ impl AddDialog {
         let [cancel, save] = self.buttons.clone();
         let (id, warning, changed) = if let Some(e) = &self.edit {
             let mode = match e.original.mode {
-                Mode::Builtin { .. } => "Built-in",
+                Mode::Builtin { .. } => "Native",
                 Mode::Command(_) => "Command",
                 Mode::Url { .. } => "URL",
             };
             let warning = match e.original.mode {
                 Mode::Builtin { .. } if e.original.enabled => {
-                    "Renaming a running built-in bridge restarts it."
+                    "Renaming a running native bridge restarts it."
                 }
                 Mode::Builtin { .. } => "Its settings and credentials stay the same.",
                 Mode::Url { .. } => {

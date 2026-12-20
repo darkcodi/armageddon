@@ -6,17 +6,22 @@
 //! `assigned` scope reads the activity of each issue assigned to the person.
 
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use armageddon_bridge::sdk::Scanned;
 use armageddon_proto::{ErrorCode, Window};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 use crate::bridge::{ASSIGNED, PROJECT_PREFIX, Session};
 use crate::client::{self, ACTIVITY_LIMIT, IssueSearch, Project};
 use crate::events::{self, Found, IssueView, Origin};
-use crate::model::Issue;
+use crate::model::{Activity, Issue};
 
 const MAX_MESSAGE: usize = 200;
 const PROJECT_PAGES: u32 = 5;
+const CONCURRENCY: usize = 8;
 /// The open issues assigned to the person whose activity a scan reads, the latest seen first.
 pub const ASSIGNED_OPEN: usize = 50;
 /// The resolved ones, so a resolution in the window is seen.
@@ -139,85 +144,183 @@ impl Run<'_> {
                 project.slug
             ));
         }
-        for issue in &seen.items {
-            self.issue(issue, needs_activity(issue)).await?;
+        let mut issues = Vec::new();
+        for issue in seen.items {
+            if self.read.insert(issue.id.clone()) {
+                let with_activity = needs_activity(&issue);
+                issues.push((issue, with_activity));
+            }
         }
-        Ok(())
+        self.process_issues(&issues).await
     }
 
     async fn assigned(&mut self) -> Result<(), client::Error> {
         let session = self.session;
-        let lists = [
-            ("is:unresolved", RETENTION, ASSIGNED_OPEN, "open"),
-            (
-                "is:resolved",
-                RESOLVED_PERIOD,
-                ASSIGNED_RESOLVED,
-                "resolved",
-            ),
-        ];
-        for (status, period, limit, what) in lists {
-            let search = IssueSearch {
-                query: format!("{ASSIGNED_QUERY} {status}"),
-                sort: "date",
-                stats_period: period,
-                projects: OWN_PROJECTS,
-                environments: &[],
-                per_page: limit,
-                max_pages: 1,
-            };
-            let issues = session.sentry.issues(self.org(), &search).await?;
-            if !issues.complete {
-                self.missed.push(format!(
-                    "more than {limit} {what} issues are assigned to you: read the {limit} seen last"
-                ));
-            }
-            for issue in &issues.items {
-                self.issue(issue, true).await?;
-            }
-        }
-        Ok(())
-    }
-
-    async fn issue(&mut self, issue: &Issue, with_activity: bool) -> Result<(), client::Error> {
-        if !self.read.insert(issue.id.clone()) {
-            return Ok(());
-        }
-        let session = self.session;
-        let view = IssueView::new(issue, &session.me, Origin::Scope(self.scope));
-        events::first_seen_event(&view, Some(self.window), &mut self.found);
-        if !with_activity {
-            return Ok(());
-        }
-        let activities = match session.sentry.activities(self.org(), &issue.id).await {
-            Ok(activities) => activities,
-            Err(e) => return self.soft(e, &issue.short_id),
+        let open_search = IssueSearch {
+            query: format!("{ASSIGNED_QUERY} is:unresolved"),
+            sort: "date",
+            stats_period: RETENTION,
+            projects: OWN_PROJECTS,
+            environments: &[],
+            per_page: ASSIGNED_OPEN,
+            max_pages: 1,
         };
-        // Sentry gives only the newest ones: an oldest one in the window may hide older ones.
-        let oldest = activities
-            .last()
-            .and_then(|a| events::time(&a.date_created));
-        if activities.len() >= ACTIVITY_LIMIT && oldest.is_some_and(|t| t >= self.window.from()) {
+        let resolved_search = IssueSearch {
+            query: format!("{ASSIGNED_QUERY} is:resolved"),
+            sort: "date",
+            stats_period: RESOLVED_PERIOD,
+            projects: OWN_PROJECTS,
+            environments: &[],
+            per_page: ASSIGNED_RESOLVED,
+            max_pages: 1,
+        };
+        let (open, resolved) = tokio::join!(
+            session.sentry.issues(self.org(), &open_search),
+            session.sentry.issues(self.org(), &resolved_search),
+        );
+        let (open, resolved) = match (open, resolved) {
+            (Ok(open), Ok(resolved)) => (open, resolved),
+            (Err(e), Ok(_)) | (Ok(_), Err(e)) => return Err(e),
+            (Err(e1), Err(e2)) => {
+                return Err(if is_soft(&e1) && !is_soft(&e2) {
+                    e2
+                } else {
+                    e1
+                });
+            }
+        };
+        if !open.complete {
             self.missed.push(format!(
-                "{} has more activity in the window than Sentry gives",
-                issue.short_id
+                "more than {ASSIGNED_OPEN} open issues are assigned to you: read the {ASSIGNED_OPEN} seen last"
             ));
         }
-        events::activity_events(&view, &activities, self.window, &mut self.found);
-        Ok(())
+        if !resolved.complete {
+            self.missed.push(format!(
+                "more than {ASSIGNED_RESOLVED} resolved issues are assigned to you: read the {ASSIGNED_RESOLVED} seen last"
+            ));
+        }
+        let mut issues = Vec::new();
+        for issue in open.items.into_iter().chain(resolved.items) {
+            if self.read.insert(issue.id.clone()) {
+                issues.push((issue, true));
+            }
+        }
+        self.process_issues(&issues).await
     }
 
-    /// An error on one issue leaves the rest of the scan to do. One that every call would get
-    /// stops it.
-    fn soft(&mut self, error: client::Error, what: &str) -> Result<(), client::Error> {
-        match error {
-            client::Error::Status { .. } | client::Error::Decode { .. } => {
-                self.missed.push(format!("{what}: {error}"));
-                Ok(())
+    async fn process_issues(&mut self, issues: &[(Issue, bool)]) -> Result<(), client::Error> {
+        let mut fetched: Vec<Option<Result<Vec<Activity>, client::Error>>> =
+            (0..issues.len()).map(|_| None).collect();
+        let sem = Arc::new(Semaphore::new(CONCURRENCY));
+        let stop = Arc::new(AtomicBool::new(false));
+        let org: Arc<str> = Arc::from(self.org());
+        let mut join_set = JoinSet::new();
+
+        for (idx, (issue, with_activity)) in issues.iter().enumerate() {
+            if !*with_activity {
+                continue;
             }
-            other => Err(other),
+            let sem = sem.clone();
+            let stop = stop.clone();
+            let sentry = self.session.sentry.clone();
+            let org = org.clone();
+            let issue_id = issue.id.clone();
+            join_set.spawn(async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return None;
+                };
+                if stop.load(Ordering::Acquire) {
+                    return None;
+                }
+                let result = sentry.activities(&org, &issue_id).await;
+                Some((idx, result))
+            });
+        }
+
+        let mut fatal: Option<client::Error> = None;
+        while let Some(joined) = join_set.join_next().await {
+            let outcome = match joined {
+                Ok(Some(outcome)) => outcome,
+                Ok(None) => continue,
+                Err(e) if e.is_cancelled() => continue,
+                Err(e) => {
+                    stop.store(true, Ordering::Release);
+                    join_set.abort_all();
+                    fatal = Some(client::Error::Network(format!(
+                        "activity fetch failed: {e}"
+                    )));
+                    break;
+                }
+            };
+            let (idx, result) = outcome;
+            match result {
+                Ok(activities) => {
+                    if let Some(slot) = fetched.get_mut(idx) {
+                        *slot = Some(Ok(activities));
+                    }
+                }
+                Err(e) if is_soft(&e) => {
+                    if let Some(slot) = fetched.get_mut(idx) {
+                        *slot = Some(Err(e));
+                    }
+                }
+                Err(e) => {
+                    stop.store(true, Ordering::Release);
+                    join_set.abort_all();
+                    fatal = Some(e);
+                    break;
+                }
+            }
+        }
+
+        // Emit events in deterministic issue order, preserving anything already collected before a
+        // fatal error.
+        for ((issue, with_activity), result) in issues.iter().zip(fetched) {
+            let view = IssueView::new(issue, &self.session.me, Origin::Scope(self.scope));
+            if !*with_activity {
+                events::first_seen_event(&view, Some(self.window), &mut self.found);
+                continue;
+            }
+            match result {
+                Some(Ok(activities)) => {
+                    events::first_seen_event(&view, Some(self.window), &mut self.found);
+                    // Sentry gives only the newest ones: an oldest one in the window may hide
+                    // older ones.
+                    let oldest = activities
+                        .last()
+                        .and_then(|a| events::time(&a.date_created));
+                    if activities.len() >= ACTIVITY_LIMIT
+                        && oldest.is_some_and(|t| t >= self.window.from())
+                    {
+                        self.missed.push(format!(
+                            "{} has more activity in the window than Sentry gives",
+                            issue.short_id
+                        ));
+                    }
+                    events::activity_events(&view, &activities, self.window, &mut self.found);
+                }
+                Some(Err(e)) => {
+                    events::first_seen_event(&view, Some(self.window), &mut self.found);
+                    self.missed.push(format!("{}: {e}", issue.short_id));
+                }
+                None => {}
+            }
+        }
+
+        match fatal {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
     }
+}
+
+/// An error on one issue leaves the rest of the scan to do. One that every call would get
+/// stops it.
+fn is_soft(error: &client::Error) -> bool {
+    matches!(
+        error,
+        client::Error::Status { .. } | client::Error::Decode { .. }
+    )
 }
 
 /// Whether a project issue with events in the window may hold an activity that is an event.

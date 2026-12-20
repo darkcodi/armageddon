@@ -1,6 +1,6 @@
 //! The Sentry web API (`/api/0/`), as far as the bridge uses it.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use armageddon_proto::Secret;
@@ -89,11 +89,12 @@ pub struct Project {
     pub name: String,
 }
 
+#[derive(Clone)]
 pub struct Sentry {
     http: reqwest::Client,
     api: Url,
     token: Secret,
-    budget: Budget,
+    budget: Arc<Budget>,
 }
 
 impl Sentry {
@@ -113,7 +114,7 @@ impl Sentry {
             http,
             api,
             token,
-            budget: Budget::new(budget_per_min),
+            budget: Arc::new(Budget::new(budget_per_min)),
         })
     }
 
@@ -358,7 +359,9 @@ fn next_cursor(headers: &HeaderMap) -> Option<String> {
     })
 }
 
-/// A token bucket: `per_min` requests a minute, with bursts of up to 10 seconds' worth.
+/// A reservation-based token bucket: `per_min` requests a minute, with bursts of up to 10
+/// seconds' worth. Each caller locks once to reserve its slot (allowing negative token debt)
+/// and sleeps once if needed, avoiding thundering-herd wakeups under concurrency.
 struct Budget {
     per_min: f64,
     capacity: f64,
@@ -367,29 +370,36 @@ struct Budget {
 
 impl Budget {
     fn new(per_min: u32) -> Self {
+        Self::new_at(per_min, Instant::now())
+    }
+
+    fn new_at(per_min: u32, now: Instant) -> Self {
         let per_min = f64::from(per_min.max(1));
         let capacity = (per_min / 6.0).max(1.0);
         Self {
             per_min,
             capacity,
-            state: Mutex::new((capacity, Instant::now())),
+            state: Mutex::new((capacity, now)),
+        }
+    }
+
+    fn reserve(&self, now: Instant) -> Duration {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let elapsed = now.saturating_duration_since(state.1);
+        let refill = elapsed.as_secs_f64() * self.per_min / 60.0;
+        state.0 = (state.0 + refill).min(self.capacity);
+        state.1 = now;
+        state.0 -= 1.0;
+        if state.0 >= 0.0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs_f64((-state.0) * 60.0 / self.per_min)
         }
     }
 
     async fn take(&self) {
-        loop {
-            let wait = {
-                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                let now = Instant::now();
-                let refill = now.duration_since(state.1).as_secs_f64() * self.per_min / 60.0;
-                state.0 = (state.0 + refill).min(self.capacity);
-                state.1 = now;
-                if state.0 >= 1.0 {
-                    state.0 -= 1.0;
-                    return;
-                }
-                Duration::from_secs_f64((1.0 - state.0) * 60.0 / self.per_min)
-            };
+        let wait = self.reserve(Instant::now());
+        if !wait.is_zero() {
             tokio::time::sleep(wait).await;
         }
     }
@@ -464,5 +474,60 @@ mod tests {
         for bad in ["", "45a", "../x", "PAY-1"] {
             assert!(issue_id(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn budget_reserves_burst_then_spaces_slots_without_thundering_herd() {
+        let start = Instant::now();
+        // 240 req/min = 4 req/s (250 ms/req), 10 s burst capacity = 40.
+        let budget = Budget::new_at(240, start);
+        for i in 0..40 {
+            assert_eq!(budget.reserve(start), Duration::ZERO, "burst {i}");
+        }
+        // Concurrent callers past burst each get a distinct future slot (no thundering herd).
+        let waits: Vec<u128> = (0..4).map(|_| budget.reserve(start).as_millis()).collect();
+        assert_eq!(waits, [250, 500, 750, 1000]);
+
+        // 500 ms later, 2 tokens refilled (-4 -> -2), so the next caller reserves -3 (750 ms).
+        let later = start + Duration::from_millis(500);
+        assert_eq!(budget.reserve(later).as_millis(), 750);
+
+        // After a long idle period, tokens refill and clamp at capacity (40).
+        let after_idle = later + Duration::from_secs(60);
+        for i in 0..40 {
+            assert_eq!(
+                budget.reserve(after_idle),
+                Duration::ZERO,
+                "refilled burst {i}"
+            );
+        }
+        assert_eq!(budget.reserve(after_idle).as_millis(), 250);
+    }
+
+    #[tokio::test]
+    async fn budget_concurrent_take_throttles_smoothly() {
+        // 1200 req/min = 20 req/s (50 ms/req), burst capacity = 200.
+        // 204 concurrent callers: 200 pass immediately, 4 space out over 50..200 ms.
+        let budget = Arc::new(Budget::new(1200));
+        let started = Instant::now();
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..204 {
+            let budget = budget.clone();
+            tasks.spawn(async move {
+                budget.take().await;
+            });
+        }
+        while let Some(res) = tasks.join_next().await {
+            res.unwrap();
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(150),
+            "expected post-burst spacing, finished in {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected smooth throughput without stalls, took {elapsed:?}"
+        );
     }
 }

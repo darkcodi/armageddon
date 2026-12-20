@@ -20,9 +20,9 @@ pub const BUDGET: &str = "request_budget_per_min";
 /// Sentry's region hosts, such as us.sentry.io, serve no user endpoints.
 const DEFAULT_BASE_URL: &str = "https://sentry.io";
 const DEFAULT_INTERVAL: u32 = 5;
-const DEFAULT_BUDGET: u32 = 60;
+const DEFAULT_BUDGET: u32 = 240;
 const INTERVALS: RangeInclusive<u32> = 1..=60;
-const BUDGETS: RangeInclusive<u32> = 1..=600;
+const BUDGETS: RangeInclusive<u32> = 1..=1200;
 // Sentry's own limits on slugs and environment names.
 const MAX_ORGANIZATION_SLUG: usize = 50;
 const MAX_PROJECT_SLUG: usize = 100;
@@ -369,7 +369,7 @@ mod tests {
     fn numbers_have_defaults() {
         let checked = check(&values(json!({})));
         assert_eq!(checked.interval_minutes, 5);
-        assert_eq!(checked.budget_per_min, 60);
+        assert_eq!(checked.budget_per_min, 240);
     }
 
     #[test]
@@ -441,8 +441,9 @@ mod tests {
 
     #[test]
     fn numbers_out_of_range_are_problems() {
+        assert!(paths(json!({"request_budget_per_min": 1200})).is_empty());
         assert_eq!(
-            paths(json!({"interval_minutes": 0, "request_budget_per_min": 601})),
+            paths(json!({"interval_minutes": 0, "request_budget_per_min": 1201})),
             ["interval_minutes", "request_budget_per_min"]
         );
     }

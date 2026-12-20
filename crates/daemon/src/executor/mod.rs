@@ -49,7 +49,7 @@ mod pins;
 mod rules;
 mod wire;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
@@ -71,12 +71,14 @@ use armageddon_proto::local_api::proposals::{
 use armageddon_proto::local_api::proposals::{
     AnswerUnknown, Approve, ApproveGroup, ApproveWorkstream, EditAndApprove, GroupApproved,
 };
-use armageddon_proto::local_api::recent::{CheckAction, RecentItem};
+use armageddon_proto::local_api::recent::{CheckAction, RecentCall, RecentItem};
 use armageddon_proto::local_api::workstreams::{AddWatch, CreateWorkstream, WorkstreamHead};
 use armageddon_proto::local_api::{
     ApiError, ApiErrorCode, HelloFacts, NoticeKind, ProposalBrief, ProposalId, StateName, What,
 };
-use armageddon_proto::{ActionOutcome, BridgeId, IdempotencyKey};
+use armageddon_proto::{
+    ActionOutcome, BridgeId, CheckRequest, CheckResponse, IdempotencyKey, Preconditions, Ref,
+};
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
@@ -669,6 +671,9 @@ impl Executor {
         for item in activity {
             self.changes.activity(item);
         }
+        for proposal in &stale {
+            self.changes.trigger_recheck(proposal.clone());
+        }
         // The topics read the store again: marked first, in the store's own job. A suggestion
         // is in no workstream: made or withdrawn, it changes the Inbox alone.
         if !changed.is_empty()
@@ -972,6 +977,7 @@ impl Executor {
             guard,
             caller,
             links: self.links.clone(),
+            changes: self.changes.clone(),
             permit_wait: self.config.permit_wait,
             unreached: self.unreached.clone(),
         };
@@ -1007,8 +1013,14 @@ struct CallTask {
     guard: Answer,
     caller: Result<ActionCaller, ApiError>,
     links: Arc<Links>,
+    changes: Arc<Changes>,
     permit_wait: Duration,
     unreached: Arc<Unreached>,
+}
+
+struct PostCrossChecks {
+    proposal_id: ProposalId,
+    checks: Vec<(BridgeId, CheckRequest)>,
 }
 
 impl CallTask {
@@ -1021,6 +1033,7 @@ impl CallTask {
             mut guard,
             caller,
             links,
+            changes,
             permit_wait,
             unreached,
         } = self;
@@ -1061,17 +1074,128 @@ impl CallTask {
         let recorded = key.clone();
         let call = guard.call;
         let post = prepared.is_some();
+        let timer_for_check = timer.clone();
         let current = tokio::select! {
             () = caller.sender.retired() => return guard.unreached(changed.into()),
             // Capacity and the writer queue can both outlast the incident.
             // Sample the daemon clock only once this job owns the store.
             result = store.call(move |s| {
-                s.action_call_current_at(&target, &recorded, call, post, timer.now())
+                let ok = s.action_call_current_at(&target, &recorded, call, post, timer_for_check.now())?;
+                if !ok || !post {
+                    return Ok((ok, None));
+                }
+                let cross = load_cross_bridge_checks(s, &target, &recorded)?;
+                Ok((true, cross))
             }) => result,
         };
-        if !matches!(current, Ok(true)) {
-            return guard.unreached("the action call could not be confirmed".into());
+        let cross_checks = match current {
+            Ok((true, cross)) => cross,
+            _ => return guard.unreached("the action call could not be confirmed".into()),
+        };
+
+        // Evaluate cross-bridge preconditions LAST, right before acting (Proposal §12).
+        if let Some(PostCrossChecks {
+            proposal_id,
+            checks,
+        }) = cross_checks
+        {
+            for (other_bridge, req) in checks {
+                let other_caller = match links.action_caller(&other_bridge) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        return guard.unreached(format!(
+                            "cross-bridge check on {other_bridge} unavailable: {}",
+                            err.message
+                        ));
+                    }
+                };
+                match other_caller.client.check_preconditions(&req).await {
+                    Ok(CheckResponse::Ok) => {}
+                    Ok(CheckResponse::Failed {
+                        precondition,
+                        found,
+                        message,
+                    }) => {
+                        let found_text = match (found.trim(), message.as_deref().map(str::trim)) {
+                            ("", Some(m)) if !m.is_empty() => m.to_owned(),
+                            (f, Some(m)) if !m.is_empty() && f != m => format!("{f} ({m})"),
+                            (f, _) => f.to_owned(),
+                        };
+                        let pid = proposal_id.clone();
+                        let ch = changes.clone();
+                        let now_ts = timer.now().into();
+                        let marked = store
+                            .call(move |s| {
+                                let res = s.mark_proposal_not_sent_from_check(
+                                    &pid,
+                                    &precondition,
+                                    &found_text,
+                                    now_ts,
+                                );
+                                if res.is_ok() {
+                                    ch.proposals();
+                                    ch.workstreams();
+                                    ch.activity_of(pid.clone());
+                                    ch.trigger_recheck(pid);
+                                }
+                                Ok(res)
+                            })
+                            .await;
+                        drop(permit);
+                        if matches!(marked, Ok(Ok(()))) {
+                            guard.disarm();
+                            return;
+                        }
+                        return guard.unreached(format!(
+                            "cross-bridge precondition check failed on {other_bridge}"
+                        ));
+                    }
+                    Ok(CheckResponse::Unsupported {
+                        precondition,
+                        message,
+                    }) => {
+                        let reason = if message.trim().is_empty() {
+                            "unsupported by bridge".to_owned()
+                        } else {
+                            format!("unsupported by bridge: {}", message.trim())
+                        };
+                        let pid = proposal_id.clone();
+                        let ch = changes.clone();
+                        let now_ts = timer.now().into();
+                        let marked = store
+                            .call(move |s| {
+                                let res = s.mark_proposal_not_sent_from_check(
+                                    &pid,
+                                    &precondition,
+                                    &reason,
+                                    now_ts,
+                                );
+                                if res.is_ok() {
+                                    ch.proposals();
+                                    ch.workstreams();
+                                    ch.activity_of(pid);
+                                }
+                                Ok(res)
+                            })
+                            .await;
+                        drop(permit);
+                        if matches!(marked, Ok(Ok(()))) {
+                            guard.disarm();
+                            return;
+                        }
+                        return guard.unreached(format!(
+                            "cross-bridge precondition unsupported on {other_bridge}"
+                        ));
+                    }
+                    Err(err) => {
+                        return guard.unreached(format!(
+                            "cross-bridge check on {other_bridge} failed: {err}"
+                        ));
+                    }
+                }
+            }
         }
+
         // The bridge could have gone before our first poll or during the wait. Even
         // the same URL can now be a different process. Only begin a request with
         // the very client the store job saw, still current after taking the permit.
@@ -1109,6 +1233,54 @@ impl CallTask {
         );
         guard.answer(reply);
     }
+}
+
+fn load_cross_bridge_checks(
+    s: &Store,
+    action_bridge: &BridgeId,
+    key: &IdempotencyKey,
+) -> Result<Option<PostCrossChecks>, StoreError> {
+    let recent = match s.recent_action(action_bridge, key) {
+        Ok(Some(item)) => item,
+        Ok(None) | Err(CallError::Refused(_) | CallError::Random(_)) => return Ok(None),
+        Err(CallError::Store(e)) => return Err(e),
+    };
+    let RecentCall::Action { proposal, .. } = recent.call else {
+        return Ok(None);
+    };
+    let displays = s.proposal_preconditions_for_check(&proposal)?;
+    let mut grouped: BTreeMap<BridgeId, serde_json::Map<String, serde_json::Value>> =
+        BTreeMap::new();
+    for pre in displays {
+        if &pre.bridge != action_bridge {
+            grouped
+                .entry(pre.bridge)
+                .or_default()
+                .insert(pre.name.as_str().to_owned(), pre.value);
+        }
+    }
+    if grouped.is_empty() {
+        return Ok(None);
+    }
+    let mut checks = Vec::with_capacity(grouped.len());
+    for (other_bridge, map) in grouped {
+        let preconditions = Preconditions::try_from(map).map_err(|e| StoreError::Decode {
+            what: "cross-bridge preconditions",
+            message: e.to_string(),
+        })?;
+        let ignore_receipts: Vec<Ref> = s.recent_action_receipts_for_bridge(&other_bridge, 50)?;
+        checks.push((
+            other_bridge,
+            CheckRequest {
+                preconditions,
+                ignore_receipts,
+            },
+        ));
+    }
+    Ok(Some(PostCrossChecks {
+        proposal_id: proposal,
+        checks,
+    }))
 }
 
 /// The bridges whose actions' calls couldn't be made: no caller (removed, stopped, blocked,
@@ -1213,6 +1385,14 @@ impl Answer {
 
     fn answer(mut self, reply: Reply) {
         self.give(reply);
+    }
+
+    /// Disarms the guard after the store has already settled the action directly
+    /// (for example when a cross-bridge `POST /v1/check` moved the proposal to `NotSent`).
+    fn disarm(mut self) {
+        if let Some((_, open)) = self.to.take() {
+            open.send_modify(|n| *n = n.saturating_sub(1));
+        }
     }
 
     /// No call was made: nothing reached the bridge.

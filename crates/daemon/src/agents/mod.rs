@@ -72,6 +72,7 @@ pub(crate) struct Agents {
     pub commands: Commands,
     answers: tokio::task::JoinHandle<()>,
     presses: tokio::task::JoinHandle<()>,
+    recheck_worker: tokio::task::JoinHandle<()>,
     intake: Arc<Intake>,
 }
 
@@ -148,15 +149,23 @@ impl Agents {
             .answers
             .set(tx)
             .map_err(|_| "Agents already started")?;
+        let (recheck_tx, recheck_rx) = tokio::sync::mpsc::unbounded_channel();
+        links
+            .changes()
+            .rechecks
+            .set(recheck_tx)
+            .map_err(|_| "Agents already started")?;
         let delivery = store.clone();
         let permissions = store.clone();
         let pre_links = links.clone();
         let handovers = handovers::Handovers::recover(&store).await?;
+        let provenance = tools::ProvenanceStore::default();
         let tools = Arc::new(tools::Tools {
             store,
             links: links.clone(),
             executor,
             clock: timer,
+            provenance: provenance.clone(),
         });
         let parts = Parts {
             store: core.clone(),
@@ -216,17 +225,24 @@ impl Agents {
             Some(running.timing()),
         ));
         let _ = links.changes().intake.set(Arc::downgrade(&intake));
+        let rechecks = Arc::new(recheck::Rechecks::new(drivers.inference.clone()));
         let presses = tokio::spawn(presses::deliver(
             host.clone(),
             delivery.clone(),
             links.changes().clone(),
         ));
-        let answers = tokio::spawn(answers::deliver(host.clone(), delivery, rx));
+        let recheck_worker = tokio::spawn(recheck::deliver(
+            rechecks.clone(),
+            host.clone(),
+            delivery.clone(),
+            recheck_rx,
+        ));
+        let answers = tokio::spawn(answers::deliver(host.clone(), delivery, provenance, rx));
         Ok(Some(Self {
             commands: Commands {
                 host,
                 handovers,
-                rechecks: Arc::new(recheck::Rechecks::new(drivers.inference.clone())),
+                rechecks,
                 cwd,
                 settings: running,
                 inference: drivers.inference,
@@ -236,6 +252,7 @@ impl Agents {
             intake,
             answers,
             presses,
+            recheck_worker,
         }))
     }
 
@@ -244,6 +261,9 @@ impl Agents {
     }
 
     pub(crate) async fn close(self) {
+        self.commands.rechecks.stop();
+        self.recheck_worker.abort();
+        let _ = self.recheck_worker.await;
         self.answers.abort();
         let _ = self.answers.await;
         self.presses.abort();

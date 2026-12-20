@@ -78,6 +78,10 @@ pub struct Inner {
     pub post_answers: Mutex<VecDeque<ActionAnswer>>,
     /// The next GETs' answers, in order; then `404 not_found`.
     pub get_answers: Mutex<VecDeque<ActionAnswer>>,
+    /// Every `POST /v1/check` JSON body, as it came.
+    pub check_requests: Mutex<Vec<Value>>,
+    /// The next `POST /v1/check` answers, in order; then `200 {"status":"ok"}`.
+    pub check_answers: Mutex<VecDeque<ActionAnswer>>,
     /// Calls held by `ActionAnswer::Held` wait while this is false.
     released: watch::Sender<bool>,
     /// How many action calls have come.
@@ -123,6 +127,8 @@ impl Fake {
             action_bodies: Mutex::new(Vec::new()),
             post_answers: Mutex::new(VecDeque::new()),
             get_answers: Mutex::new(VecDeque::new()),
+            check_requests: Mutex::new(Vec::new()),
+            check_answers: Mutex::new(VecDeque::new()),
             released: watch::channel(false).0,
             action_count: watch::channel(0).0,
             hold: watch::channel(false).0,
@@ -133,6 +139,7 @@ impl Fake {
             .route("/v1/requests", post(requests))
             .route("/v1/actions", post(post_action))
             .route("/v1/actions/{key}", get(get_action))
+            .route("/v1/check", post(check_preconditions))
             .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind(address).await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -187,6 +194,15 @@ impl Fake {
     /// The next GET answers so.
     pub fn answer_get(&self, answer: ActionAnswer) {
         self.state.get_answers.lock().unwrap().push_back(answer);
+    }
+
+    /// The next `POST /v1/check` answers so.
+    pub fn answer_check(&self, answer: ActionAnswer) {
+        self.state.check_answers.lock().unwrap().push_back(answer);
+    }
+
+    pub fn check_requests(&self) -> Vec<Value> {
+        self.state.check_requests.lock().unwrap().clone()
     }
 
     /// Lets every held action call answer.
@@ -400,6 +416,19 @@ async fn get_action(
         )
     });
     s.action(answer, &key).await
+}
+
+async fn check_preconditions(
+    State(s): State<Arc<Inner>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    s.saw(&headers);
+    let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    s.check_requests.lock().unwrap().push(parsed);
+    let answer = s.check_answers.lock().unwrap().pop_front();
+    let answer = answer.unwrap_or_else(|| ActionAnswer::Json(200, json!({"status": "ok"})));
+    s.action(answer, "check").await
 }
 
 impl Inner {

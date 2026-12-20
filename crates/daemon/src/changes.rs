@@ -180,6 +180,7 @@ pub struct Changes {
     pub(crate) answers:
         std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<crate::agents::Pending>>,
     pub(crate) intake: std::sync::OnceLock<std::sync::Weak<armageddon_agents::host::Intake>>,
+    pub(crate) rechecks: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<ProposalId>>,
     agents: Mutex<agents::Feed>,
     dirty: Mutex<Dirty>,
     touched: Mutex<HashSet<WorkstreamId>>,
@@ -197,6 +198,13 @@ impl Changes {
             for a in receipt.answers {
                 let _ = tx.send(crate::agents::Pending::from(a));
             }
+        }
+    }
+
+    /// Queues an eligible stale/not-sent proposal for non-blocking agent re-check.
+    pub(crate) fn trigger_recheck(&self, id: ProposalId) {
+        if let Some(tx) = self.rechecks.get() {
+            let _ = tx.send(id);
         }
     }
 

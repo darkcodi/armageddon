@@ -2,30 +2,36 @@
 //! after EOF. Its last writer job takes the guard so an abandoned reply can
 //! never open a second run while the first revision is waiting to commit.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use armageddon_agents::Inference;
-use armageddon_agents::mcp::Proposes;
+use armageddon_agents::host::{Host, HostError};
+use armageddon_agents::mcp::{AgentPrecondition, Proposes};
+use armageddon_agents::playbook::recheck::{StaleProposalContext, build_prompt};
 use armageddon_agents::playbook::reply::{
     Basis, Config, PreflightError, RedraftError, redraft_with_guidance,
 };
-use armageddon_agents::prompt::Guidance;
+use armageddon_agents::prompt::{Guidance, Nonce};
 use armageddon_core::store::{
     CallError, DrafterGuidance, MayPropose, PayloadCheck, RecheckBasis, RecheckReply, Store,
 };
 use armageddon_core::token::mask_all;
+use armageddon_proto::local_api::agents::SessionState;
 use armageddon_proto::local_api::agents::settings::{MAX_ROLE_AT_ONCE, RoleSettings};
-use armageddon_proto::local_api::proposals::AgentRole;
+use armageddon_proto::local_api::ids::SessionId;
+use armageddon_proto::local_api::proposals::{AgentRole, GetProposal, MAX_PROPOSAL_RECHECKS};
 use armageddon_proto::local_api::{
-    ApiError, ApiErrorCode as Code, ProposalBrief, ProposalId, RuleId,
+    ApiError, ApiErrorCode as Code, ProposalBrief, ProposalId, ProposalState, RuleId, What,
 };
-use armageddon_proto::{ActionKind, StandardActionKind};
+use armageddon_proto::{ActionKind, BridgeId, Event, EventId, Ref, StandardActionKind};
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use super::Commands;
 use crate::api::{Ctx, proposals::call_error};
 use crate::store::StoreHandle;
 
@@ -74,6 +80,40 @@ fn expired() -> ApiError {
     unavailable("rechecking the reply timed out")
 }
 
+pub(crate) enum Outcome {
+    /// Legacy reply drafter fast path: caller finishes under the writer lock.
+    Draft(Prepared),
+    /// Generic agent re-check prompt sent to the owning session.
+    Sent(Box<ProposalBrief>),
+}
+
+enum Route {
+    LegacyDraft,
+    GenericAgent,
+}
+
+fn max_rechecks_error() -> ApiError {
+    ApiError::new(
+        Code::Conflict,
+        format!("changed {MAX_PROPOSAL_RECHECKS} times — needs your review"),
+    )
+}
+
+fn host_error(e: HostError) -> ApiError {
+    match e {
+        HostError::NotFound => ApiError::new(Code::NotFound, "owning agent session not found"),
+        HostError::Ended => ApiError::new(Code::Conflict, "owning agent session has ended"),
+        HostError::Conflict(msg) => ApiError::new(Code::Conflict, msg),
+        HostError::Refused(msg) => ApiError::new(Code::Conflict, msg),
+        HostError::Invalid(msg) => ApiError::invalid_params(None, msg),
+        HostError::Busy | HostError::Full | HostError::Gone | HostError::Store(_) => {
+            unavailable("the owning agent session is unavailable right now")
+        }
+        HostError::AskEnded { .. } => ApiError::new(Code::Conflict, "ask already ended"),
+        HostError::DrafterBusy { .. } => ApiError::new(Code::Conflict, "session is busy"),
+    }
+}
+
 impl Rechecks {
     pub(super) fn new(inference: Arc<dyn Inference>) -> Self {
         Self {
@@ -95,11 +135,11 @@ impl Rechecks {
         if active.contains(&id) {
             return Err(ApiError::new(
                 Code::Conflict,
-                "this reply is already being rechecked",
+                "this proposal is already being rechecked",
             ));
         }
         if active.len() >= MAX_ROLE_AT_ONCE as usize {
-            return Err(unavailable("too many replies are being rechecked"));
+            return Err(unavailable("too many proposals are being rechecked"));
         }
         active.insert(id.clone());
         Ok(Ticket {
@@ -124,6 +164,318 @@ impl Rechecks {
             result = ticket.generate(ctx, cwd) => result,
         }
     }
+
+    /// Re-checks a stale or not-sent proposal: keeps the fast tool-free redraft for eligible
+    /// legacy reply drafter cards (`prepare_recheck`), and falls back to resuming the owning
+    /// agent session with a generic `StaleProposalContext` prompt for all other action proposals.
+    pub(crate) async fn recheck_or_draft(
+        self: &Arc<Self>,
+        ctx: &Ctx,
+        commands: &Commands,
+        id: ProposalId,
+    ) -> Result<Outcome, ApiError> {
+        let probe_id = id.clone();
+        let route = ctx
+            .store
+            .call(move |s| Ok(classify_recheck(s, &probe_id)))
+            .await
+            .map_err(|_| unavailable("cannot read the proposal"))??;
+
+        match route {
+            Route::LegacyDraft => Ok(Outcome::Draft(self.draft(ctx, &commands.cwd, id).await?)),
+            Route::GenericAgent => {
+                let brief = self
+                    .send_agent_recheck(&ctx.store, &commands.host, id, false)
+                    .await?;
+                Ok(Outcome::Sent(Box::new(brief)))
+            }
+        }
+    }
+
+    async fn send_agent_recheck(
+        self: &Arc<Self>,
+        store: &StoreHandle,
+        host: &Host,
+        id: ProposalId,
+        background: bool,
+    ) -> Result<ProposalBrief, ApiError> {
+        let _ticket = self.admit(id.clone())?;
+        let load_id = id.clone();
+        let loaded = store
+            .call(move |s| Ok(load_generic_recheck(s, &load_id, background)))
+            .await
+            .map_err(|_| unavailable("cannot read the proposal"))??;
+        let nonce = Nonce::fresh().map_err(|_| unavailable("cannot create recheck nonce"))?;
+        let prompt = build_prompt(&loaded.context, nonce)
+            .map_err(|_| unavailable("cannot build recheck prompt"))?;
+        host.message(&loaded.session, &prompt)
+            .await
+            .map_err(host_error)?;
+        Ok(loaded.brief)
+    }
+}
+
+struct LoadedRecheck {
+    session: SessionId,
+    brief: ProposalBrief,
+    context: StaleProposalContext,
+}
+
+fn classify_recheck(s: &Store, id: &ProposalId) -> Result<Route, ApiError> {
+    match s.prepare_recheck(id) {
+        Ok(_) => Ok(Route::LegacyDraft),
+        Err(err) => {
+            let proposal = s
+                .proposal(&GetProposal { id: id.clone() })
+                .map_err(call_error)?;
+            if proposal.brief.recheck_count >= MAX_PROPOSAL_RECHECKS {
+                return Err(max_rechecks_error());
+            }
+            if !matches!(
+                proposal.brief.state,
+                ProposalState::Stale { .. } | ProposalState::NotSent { .. }
+            ) {
+                return Err(call_error(err));
+            }
+            let stale = s
+                .stale_proposals_for_agent_recheck(10_000)
+                .map_err(|_| unavailable("cannot read stale proposals"))?
+                .into_iter()
+                .find(|row| &row.proposal == id);
+            let Some(stale) = stale else {
+                return Err(call_error(err));
+            };
+            if matches!(proposal.brief.state, ProposalState::Stale { .. })
+                && s.agent_session_record(&stale.session)
+                    .map_err(|_| unavailable("cannot read owning session"))?
+                    .is_some_and(|rec| matches!(rec.record.proposes, MayPropose::Reply { .. }))
+            {
+                return Err(call_error(err));
+            }
+            Ok(Route::GenericAgent)
+        }
+    }
+}
+
+fn load_generic_recheck(
+    s: &Store,
+    id: &ProposalId,
+    background: bool,
+) -> Result<LoadedRecheck, ApiError> {
+    let proposal = s
+        .proposal(&GetProposal { id: id.clone() })
+        .map_err(call_error)?;
+    let (What::Action(action_brief), Some(detail)) = (&proposal.brief.what, proposal.action) else {
+        return Err(ApiError::new(
+            Code::Conflict,
+            "only action proposals can be rechecked",
+        ));
+    };
+    if proposal.brief.recheck_count >= MAX_PROPOSAL_RECHECKS {
+        return Err(max_rechecks_error());
+    }
+    if !matches!(
+        proposal.brief.state,
+        ProposalState::Stale { .. } | ProposalState::NotSent { .. }
+    ) {
+        return Err(ApiError::new(
+            Code::Conflict,
+            "this proposal is not stale or unsent",
+        ));
+    }
+    let stale = s
+        .stale_proposals_for_agent_recheck(10_000)
+        .map_err(|_| unavailable("cannot read stale proposals"))?
+        .into_iter()
+        .find(|row| &row.proposal == id)
+        .ok_or_else(|| {
+            ApiError::new(
+                Code::Conflict,
+                "this proposal is not eligible for agent re-check",
+            )
+        })?;
+    if background {
+        let Some(rec) = s
+            .agent_session_record(&stale.session)
+            .map_err(|_| unavailable("cannot read owning session"))?
+        else {
+            return Err(ApiError::new(Code::NotFound, "owning session not found"));
+        };
+        if matches!(proposal.brief.state, ProposalState::Stale { .. })
+            && matches!(rec.record.proposes, MayPropose::Reply { .. })
+        {
+            return Err(ApiError::new(
+                Code::Conflict,
+                "legacy reply drafter re-checks are user-triggered",
+            ));
+        }
+        if matches!(
+            rec.record.state,
+            SessionState::Queued { .. }
+                | SessionState::Working { .. }
+                | SessionState::NeedsYou { .. }
+                | SessionState::Live { .. }
+        ) {
+            return Err(ApiError::new(
+                Code::Conflict,
+                "owning session is currently active",
+            ));
+        }
+    }
+
+    let (failed_check, found, changed_ref) = match &proposal.brief.state {
+        ProposalState::Stale { since, changed } => (
+            "target_or_dependent_changed".to_owned(),
+            format!("ref {} updated at {}", changed, since),
+            Some(changed.clone()),
+        ),
+        ProposalState::NotSent {
+            precondition,
+            found,
+            ..
+        } => (
+            precondition.as_str().to_owned(),
+            found
+                .clone()
+                .unwrap_or_else(|| "precondition no longer holds".to_owned()),
+            None,
+        ),
+        _ => {
+            return Err(ApiError::new(
+                Code::Conflict,
+                "this proposal is not stale or unsent",
+            ));
+        }
+    };
+
+    let mut search_bridges: BTreeSet<BridgeId> = BTreeSet::new();
+    search_bridges.insert(action_brief.bridge.clone());
+    for pre in &detail.precondition_displays {
+        search_bridges.insert(pre.bridge.clone());
+    }
+    let mut candidate_refs: Vec<Ref> = Vec::new();
+    if let Some(r) = &changed_ref {
+        candidate_refs.push(r.clone());
+    }
+    for r in &detail.depends_on {
+        if !candidate_refs.contains(r) {
+            candidate_refs.push(r.clone());
+        }
+    }
+    for ev in &detail.context.events {
+        if !candidate_refs.contains(&ev.event.subject) {
+            candidate_refs.push(ev.event.subject.clone());
+        }
+    }
+
+    let mut seen_events: HashSet<(EventId, u32)> = HashSet::new();
+    let mut new_events: Vec<Event> = Vec::new();
+    for bridge in &search_bridges {
+        for r in candidate_refs.iter().take(6) {
+            if let Ok(eid) = EventId::try_from(r.as_str())
+                && let Ok(Some(row)) = s.event(bridge, &eid)
+                && !row.event.deleted
+                && seen_events.insert((row.event.id.clone(), row.revision))
+            {
+                new_events.push(row.event);
+            }
+            if let Ok(thread) = s.thread_events(bridge, r, 6) {
+                for row in thread {
+                    if !row.event.deleted
+                        && seen_events.insert((row.event.id.clone(), row.revision))
+                    {
+                        new_events.push(row.event);
+                    }
+                }
+            }
+        }
+    }
+    new_events.sort_by_key(|e| e.occurred_at);
+    if new_events.len() > 10 {
+        let keep_from = new_events.len() - 10;
+        new_events.drain(..keep_from);
+    }
+
+    let target = changed_ref
+        .as_ref()
+        .map(|r| r.as_str().to_owned())
+        .or_else(|| {
+            detail
+                .context
+                .events
+                .first()
+                .map(|e| e.event.id.as_str().to_owned())
+        })
+        .or_else(|| detail.depends_on.first().map(|r| r.as_str().to_owned()));
+
+    let preconditions: Vec<AgentPrecondition> = detail
+        .precondition_displays
+        .into_iter()
+        .map(|p| AgentPrecondition {
+            bridge: (p.bridge != action_brief.bridge).then_some(p.bridge),
+            name: p.name,
+            value: p.value,
+        })
+        .collect();
+
+    let payload = detail.payload.as_object().cloned().unwrap_or_default();
+
+    let context = StaleProposalContext {
+        proposal_id: id.clone(),
+        bridge: action_brief.bridge.clone(),
+        kind: action_brief.kind.clone(),
+        target,
+        payload,
+        preconditions,
+        failed_check,
+        found,
+        changed_ref,
+        recheck_number: stale.recheck_count.saturating_add(1),
+        max_rechecks: MAX_PROPOSAL_RECHECKS,
+        new_events,
+    };
+
+    Ok(LoadedRecheck {
+        session: stale.session,
+        brief: proposal.brief,
+        context,
+    })
+}
+
+/// Non-blocking background worker that sends eligible stale / cross-bridge-failed proposals back
+/// to their owning agent sessions without blocking the executor or ingest loop.
+pub(super) async fn deliver(
+    rechecks: Arc<Rechecks>,
+    host: Host,
+    store: StoreHandle,
+    mut rx: UnboundedReceiver<ProposalId>,
+) {
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut stopped = rechecks.stopping.subscribe();
+    loop {
+        tokio::select! {
+            _ = stopped.wait_for(|s| *s) => break,
+            maybe = rx.recv() => {
+                let Some(id) = maybe else { break };
+                let rechecks = rechecks.clone();
+                let host = host.clone();
+                let store = store.clone();
+                tasks.spawn(async move {
+                    if let Err(err) = rechecks.send_agent_recheck(&store, &host, id.clone(), true).await {
+                        tracing::debug!(
+                            proposal = id.as_str(),
+                            code = ?err.code,
+                            reason = err.message.as_str(),
+                            "automatic stale-proposal recheck skipped"
+                        );
+                    }
+                });
+            }
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+        }
+    }
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
 }
 
 #[derive(PartialEq)]

@@ -14,7 +14,7 @@ use armageddon_proto::vocab::StandardRequestKind;
 use serde_json::json;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use super::tools::Tools;
+use super::tools::{ProvenanceStore, Tools};
 use crate::store::{StoreCallError, StoreHandle};
 
 #[derive(Clone, Debug)]
@@ -73,7 +73,10 @@ impl Requests for Tools {
 /// Read the first resolution, even if a public outcome later superseded a
 /// failure. Only checked data is given to the model. Event bodies stay in
 /// the store for events_get.
-async fn read(store: &StoreHandle, p: Pending) -> Result<Option<Data>, StoreCallError> {
+async fn read(
+    store: &StoreHandle,
+    p: Pending,
+) -> Result<Option<(Data, serde_json::Value)>, StoreCallError> {
     store
         .call(move |s| {
             let Some(r) = s.agent_request(&p.session, &p.wait.key).map_err(|_| {
@@ -119,7 +122,8 @@ async fn read(store: &StoreHandle, p: Pending) -> Result<Option<Data>, StoreCall
                     _ => json!({"completed":true}),
                 },
             };
-            Ok(Some(Data::from(value)))
+            let data = Data::from(value.clone());
+            Ok(Some((data, value)))
         })
         .await
 }
@@ -127,6 +131,7 @@ async fn read(store: &StoreHandle, p: Pending) -> Result<Option<Data>, StoreCall
 async fn answer(
     host: Host,
     store: StoreHandle,
+    provenance: ProvenanceStore,
     p: Pending,
     slots: std::sync::Arc<tokio::sync::Semaphore>,
 ) {
@@ -137,10 +142,13 @@ async fn answer(
         };
         match read(&store, p.clone()).await {
             Ok(None) | Err(StoreCallError::Closed) => return,
-            Ok(Some(data)) => match host.bridge_answered(&p.session, p.wait.clone(), data).await {
-                Err(HostError::Busy | HostError::Store(_)) => {}
-                _ => return,
-            },
+            Ok(Some((data, raw))) => {
+                provenance.record_value(&p.session, &raw);
+                match host.bridge_answered(&p.session, p.wait.clone(), data).await {
+                    Err(HostError::Busy | HostError::Store(_)) => {}
+                    _ => return,
+                }
+            }
             Err(_) => tracing::error!("Could not recover a bridge answer. Retrying."),
         }
         drop(permit);
@@ -149,14 +157,19 @@ async fn answer(
     }
 }
 
-pub(super) async fn deliver(host: Host, store: StoreHandle, mut rx: UnboundedReceiver<Pending>) {
+pub(super) async fn deliver(
+    host: Host,
+    store: StoreHandle,
+    provenance: ProvenanceStore,
+    mut rx: UnboundedReceiver<Pending>,
+) {
     // Limit simultaneous result reads, as each can return up to 4 MiB.
     let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             Some(p) = rx.recv() => {
-                tasks.spawn(answer(host.clone(), store.clone(), p, slots.clone()));
+                tasks.spawn(answer(host.clone(), store.clone(), provenance.clone(), p, slots.clone()));
             }
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
             else => break,

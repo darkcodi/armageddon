@@ -104,16 +104,21 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
         Params::BridgesRecent(p) => ok(&read(ctx, move |s| s.recent(&p)).await?),
         // Operate.
         Params::ProposalsRecheck(p) => {
-            let commands = super::agents::commands(ctx)?;
-            let draft = commands
+            let commands = super::agents::commands(ctx)?.clone();
+            match commands
                 .rechecks
-                .draft(ctx, &commands.cwd, p.id.clone())
-                .await?;
-            let check = check();
-            ok(&change(ctx, Some(p.id), move |s, now| {
-                draft.finish(s, check.as_ref(), now)
-            })
-            .await?)
+                .recheck_or_draft(ctx, &commands, p.id.clone())
+                .await?
+            {
+                crate::agents::recheck::Outcome::Draft(draft) => {
+                    let check = check();
+                    ok(&change(ctx, Some(p.id), move |s, now| {
+                        draft.finish(s, check.as_ref(), now)
+                    })
+                    .await?)
+                }
+                crate::agents::recheck::Outcome::Sent(brief) => ok(&*brief),
+            }
         }
         Params::ProposalsDeferSuggestions(p) => {
             let until = p.until;

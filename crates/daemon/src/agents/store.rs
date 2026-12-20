@@ -38,7 +38,7 @@ use armageddon_proto::local_api::ids::{AskId, PlaybookId, RuleId, WorkstreamId};
 use armageddon_proto::local_api::playbooks::Playbook;
 use armageddon_proto::local_api::triage::WorkstreamDecision;
 use armageddon_proto::local_api::workstreams::{
-    CreateWorkstream, GetWorkstream, Priority, SetWorkstreamState, WorkstreamState,
+    CreateWorkstream, Priority, SetWorkstreamState, WorkstreamState,
 };
 use armageddon_proto::text::cleaned;
 use armageddon_proto::time::Timestamp;
@@ -763,23 +763,28 @@ impl IntakeStore for CoreStore {
         &self,
         _bridge: BridgeId,
         _event_id: EventId,
-        _subject: Ref,
-        _refs: Vec<Ref>,
+        subject: Ref,
+        refs: Vec<Ref>,
         op: WorkstreamOp,
     ) -> BoxFuture<'_, Result<WorkstreamDecision, StoreError>> {
         Box::pin(async move {
+            let mut all_refs = Vec::with_capacity(refs.len() + 1);
+            all_refs.push(subject);
+            for r in refs {
+                if !all_refs.contains(&r) {
+                    all_refs.push(r);
+                }
+            }
             match op {
                 WorkstreamOp::None | WorkstreamOp::Hide => Ok(WorkstreamDecision::None),
                 WorkstreamOp::Link { workstream } => {
                     self.write(move |s, changes| {
-                        match s.workstream(&GetWorkstream {
-                            id: workstream.clone(),
-                        }) {
-                            Ok(_) => {
-                                changes.touch_workstreams(std::slice::from_ref(&workstream));
-                                Ok(WorkstreamDecision::Linked { workstream })
-                            }
-                            Err(_) => Ok(WorkstreamDecision::None),
+                        let at: Timestamp = now().into();
+                        if s.link_workstream_refs(&workstream, &all_refs, at)? {
+                            changes.touch_workstreams(std::slice::from_ref(&workstream));
+                            Ok(WorkstreamDecision::Linked { workstream })
+                        } else {
+                            Ok(WorkstreamDecision::None)
                         }
                     })
                     .await
@@ -806,6 +811,7 @@ impl IntakeStore for CoreStore {
                             return Ok(WorkstreamDecision::None);
                         };
                         let ws_id = head.id;
+                        s.link_workstream_refs(&ws_id, &all_refs, at.into())?;
                         if doing {
                             let _ = s.set_workstream_state(
                                 &SetWorkstreamState {

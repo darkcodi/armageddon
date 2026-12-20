@@ -11,7 +11,7 @@ use armageddon_agents::triage::{
     EventKey, Fallback, Floor, OpenWork, Rule, Skip, TriageEvent, TriagePlaybook, Verdict, Why,
     WorkstreamOp, replay_events,
 };
-use armageddon_core::store::{CallError, StoredEvent};
+use armageddon_core::store::{CallError, NewEventDecision, StoredEvent};
 use armageddon_proto::error::Problem;
 use armageddon_proto::local_api::bounds::MAX_LABEL_CHARS;
 use armageddon_proto::local_api::ids::{SessionId, WorkstreamId};
@@ -463,6 +463,32 @@ pub(super) async fn call(ctx: &Ctx, p: ReplayTriage) -> Result<Value, ApiError> 
             new,
             changed,
         });
+    }
+
+    if !p.dry_run && !items.is_empty() {
+        let new_decisions: Vec<NewEventDecision> = items
+            .iter()
+            .map(|item| NewEventDecision {
+                bridge: item.new.bridge.clone(),
+                event_id: item.new.event_id.clone(),
+                event_revision: item.new.event_revision,
+                outcome: item.new.outcome.clone(),
+                playbook: item.new.playbook.clone(),
+                workstream: item.new.workstream.clone(),
+                needs_you: item.new.needs_you,
+                reason: item.new.reason.clone(),
+                runs: item.new.runs.clone(),
+            })
+            .collect();
+        let changes = ctx.changes.clone();
+        ctx.store
+            .call(move |s| {
+                s.record_replay_decisions(now_ts, &new_decisions)?;
+                changes.proposals();
+                Ok(())
+            })
+            .await
+            .map_err(super::methods::store_error)?;
     }
 
     let result = ReplayTriageResult {

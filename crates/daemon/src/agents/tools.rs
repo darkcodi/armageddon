@@ -1,31 +1,39 @@
 //! MCP authority is checked again against the session on disk, in the
 //! same store job as the effect. Only the executor carries a proposal.
 
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use armageddon_agents::McpTool;
 use armageddon_agents::host::agent_role;
 use armageddon_agents::host::{DaemonTools, HostRun, SessionRecord};
 use armageddon_agents::mcp::catalogue::{
-    BridgeRequest, Check, EventsGet, EventsSearch, PinSet, ProposeAction, WorkstreamGet,
-    WorkstreamNote, tools_for,
+    BridgeRequest, Check, EventsGet, EventsSearch, PinSet, ProposeAction, WithdrawProposal,
+    WorkstreamGet, WorkstreamNote, tools_for,
 };
 use armageddon_agents::mcp::host::ToolResult;
-use armageddon_agents::mcp::{CallKey, Data, Done, DoneWords, Proposes, ToolError};
+use armageddon_agents::mcp::{
+    CallKey, Data, Done, DoneWords, Proposes, ProvenanceCheck, RunDataProvenance, ToolError,
+};
 use armageddon_agents::playbook::reply::REPLY_KINDS;
 use armageddon_agents::runtime::BoxFuture;
 use armageddon_core::clock::Clock;
 use armageddon_core::store::{
-    AgentsError, CallError, FETCH_AGAIN, Fetched, Missing, SearchQuery, Store, StoredEvent,
+    AgentsError, CallError, FETCH_AGAIN, Fetched, Missing, NewProposalPrecondition, ProposalExtras,
+    SearchQuery, Store, StoredEvent,
 };
 use armageddon_core::token::mask_all;
 use armageddon_proto::ids::OpaqueId;
 use armageddon_proto::local_api::dev::{DevContext, DevPropose, Target};
+use armageddon_proto::local_api::ids::SessionId;
 use armageddon_proto::local_api::proposals::Author;
 use armageddon_proto::local_api::proposals::{GetProposal, Provenance, Source};
 use armageddon_proto::local_api::workstreams::{AddNote, GetWorkstream};
 use armageddon_proto::local_api::{ApiError, ApiErrorCode, NoticeKind, StateName};
-use serde_json::{Value, json};
+use armageddon_proto::{
+    BridgeId, CheckRequest, CheckResponse, Event, Preconditions, Ref, Timestamp,
+};
+use serde_json::{Map, Value, json};
 
 use crate::changes::Queued;
 use crate::executor::Executor;
@@ -33,12 +41,98 @@ use crate::links::Links;
 use crate::payload::Payloads;
 use crate::store::StoreHandle;
 
+const MAX_PROVENANCE_SESSIONS: usize = 256;
+
+#[derive(Default)]
+struct ProvenanceMap {
+    tick: u64,
+    sessions: HashMap<SessionId, (u64, RunDataProvenance)>,
+}
+
+/// Bounded per-session provenance tracker for MCP tool results and bridge answers.
+#[derive(Clone, Default)]
+pub(super) struct ProvenanceStore {
+    inner: Arc<Mutex<ProvenanceMap>>,
+}
+
+impl ProvenanceStore {
+    pub(super) fn record_value(&self, session: &SessionId, value: &Value) {
+        let mut map = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        map.tick = map.tick.wrapping_add(1);
+        let tick = map.tick;
+        if let Some((last_used, prov)) = map.sessions.get_mut(session) {
+            *last_used = tick;
+            prov.record_tool_result(value);
+            return;
+        }
+        if map.sessions.len() >= MAX_PROVENANCE_SESSIONS
+            && let Some(oldest) = map
+                .sessions
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(k, _)| k.clone())
+        {
+            map.sessions.remove(&oldest);
+        }
+        let mut prov = RunDataProvenance::new();
+        prov.record_tool_result(value);
+        map.sessions.insert(session.clone(), (tick, prov));
+    }
+
+    fn snapshot_for(
+        &self,
+        session: &SessionId,
+        source_events: &[Event],
+        fetched_objects: &[Value],
+    ) -> RunDataProvenance {
+        let mut prov = {
+            let mut map = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            map.tick = map.tick.wrapping_add(1);
+            let tick = map.tick;
+            if let Some((last_used, existing)) = map.sessions.get_mut(session) {
+                *last_used = tick;
+                existing.clone()
+            } else {
+                RunDataProvenance::new()
+            }
+        };
+        for event in source_events {
+            seed_event_provenance(&mut prov, event);
+        }
+        for obj in fetched_objects {
+            prov.record_tool_result(obj);
+        }
+        prov
+    }
+}
+
+fn seed_event_provenance(prov: &mut RunDataProvenance, e: &Event) {
+    prov.record_text(e.id.as_str());
+    prov.record_text(e.subject.as_str());
+    for r in e.refs.iter() {
+        prov.record_text(r.as_str());
+    }
+    prov.record_text(&e.occurred_at.to_string());
+    if let Some(title) = &e.title {
+        prov.record_text(title);
+    }
+    if let Some(text) = &e.text {
+        prov.record_text(text.as_str());
+    }
+    if !e.fields.is_empty()
+        && let Ok(fields) = serde_json::to_value(&e.fields)
+    {
+        prov.record_tool_result(&fields);
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Tools {
     pub store: StoreHandle,
     pub links: Arc<Links>,
     pub executor: Arc<Executor>,
     pub clock: Arc<dyn Clock>,
+    pub provenance: ProvenanceStore,
 }
 
 fn unavailable<T>(_: T) -> ToolError {
@@ -141,6 +235,7 @@ impl Tools {
         rec: SessionRecord,
         key: CallKey,
         a: ProposeAction,
+        verified_preconditions: Vec<NewProposalPrecondition>,
     ) -> ToolResult<Done> {
         a.check().map_err(invalid)?;
         rec.setup
@@ -209,6 +304,10 @@ impl Tools {
             }
             context.objects.push(object);
         }
+        let extras = ProposalExtras {
+            preconditions: verified_preconditions,
+            depends_on: a.depends_on,
+        };
         let params = DevPropose {
             key: OpaqueId::try_from(key.as_str()).map_err(unavailable)?,
             workstream: Target::None,
@@ -221,7 +320,7 @@ impl Tools {
         };
         let check = Payloads::new(self.links.clone());
         let (made, executed) = s
-            .propose_as_agent(&rec.id, &params, check.as_ref(), now)
+            .propose_as_agent_with_extras(&rec.id, &params, &extras, check.as_ref(), now)
             .map_err(call_error)?;
         self.executor.carry(executed);
         let changes = self.links.changes();
@@ -248,6 +347,131 @@ impl Tools {
             },
             data: data(&json!({"proposal":made.proposal,"revision":made.revision}))?,
         })
+    }
+    async fn verify_preconditions(
+        &self,
+        run: &HostRun,
+        a: &ProposeAction,
+    ) -> ToolResult<Vec<NewProposalPrecondition>> {
+        if a.preconditions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let target_bridges: BTreeSet<BridgeId> = a
+            .preconditions
+            .iter()
+            .map(|pre| pre.bridge.clone().unwrap_or_else(|| a.bridge.clone()))
+            .collect();
+        let run_check = run.clone();
+        let action_check = a.clone();
+        let bridges_for_store = target_bridges.clone();
+        let (source_events, fetched_objects, receipts_by_bridge): (
+            Vec<Event>,
+            Vec<Value>,
+            BTreeMap<BridgeId, Vec<Ref>>,
+        ) = self
+            .store
+            .call(move |s| {
+                let rec = match live(s, &run_check, McpTool::ProposeAction) {
+                    Ok(rec) => rec,
+                    Err(e) => return Ok(Err(e)),
+                };
+                if let Err(msg) = rec.setup.proposes.allows(rec.setup.role, &action_check) {
+                    return Ok(Err(refused(msg)));
+                }
+                let mut source_events = Vec::with_capacity(action_check.sources.len());
+                for source in &action_check.sources {
+                    if let Ok(Some(row)) = s.event(&source.bridge, &source.id)
+                        && !row.event.deleted
+                    {
+                        source_events.push(row.event);
+                    }
+                }
+                let mut fetched_objects = Vec::new();
+                for name in &action_check.objects {
+                    if let Ok(Ok(obj)) =
+                        s.fetched_object(&rec.id, &action_check.bridge, name.as_str())
+                        && let Ok(val) = serde_json::to_value(&obj.object)
+                    {
+                        fetched_objects.push(val);
+                    }
+                }
+                let mut receipts = BTreeMap::new();
+                for bridge in bridges_for_store {
+                    let list = s
+                        .recent_action_receipts_for_bridge(&bridge, 50)
+                        .unwrap_or_default();
+                    receipts.insert(bridge, list);
+                }
+                Ok(Ok((source_events, fetched_objects, receipts)))
+            })
+            .await
+            .map_err(unavailable)??;
+
+        let mut prov = self
+            .provenance
+            .snapshot_for(&run.session, &source_events, &fetched_objects);
+        let mut verified = Vec::with_capacity(a.preconditions.len());
+        for pre in &a.preconditions {
+            let target_bridge = pre.bridge.clone().unwrap_or_else(|| a.bridge.clone());
+            match prov.check_precondition_value(&pre.value) {
+                ProvenanceCheck::Grounded => {
+                    verified.push(NewProposalPrecondition {
+                        bridge: target_bridge,
+                        name: pre.name.clone(),
+                        value: pre.value.clone(),
+                    });
+                }
+                ProvenanceCheck::NeedsLiveLookup { ungrounded } => {
+                    let caller = self.links.action_caller(&target_bridge).map_err(|_| {
+                        refused(&format!(
+                            "Precondition `{}` on `{target_bridge}` uses ungrounded value(s) ({}) not observed in tool data from this run, and `{target_bridge}` is currently unavailable for live verification. Read the live object from `{target_bridge}` first.",
+                            pre.name,
+                            ungrounded.join(", ")
+                        ))
+                    })?;
+                    let mut map = Map::new();
+                    map.insert(pre.name.as_str().to_owned(), pre.value.clone());
+                    let preconditions = Preconditions::try_from(map)
+                        .map_err(|e| invalid(format!("precondition `{}`: {e}", pre.name)))?;
+                    let req = CheckRequest {
+                        preconditions,
+                        ignore_receipts: receipts_by_bridge
+                            .get(&target_bridge)
+                            .cloned()
+                            .unwrap_or_default(),
+                    };
+                    match caller.client.check_preconditions(&req).await {
+                        Ok(CheckResponse::Ok) => {
+                            prov.record_tool_result(&pre.value);
+                            self.provenance.record_value(&run.session, &pre.value);
+                            verified.push(NewProposalPrecondition {
+                                bridge: target_bridge,
+                                name: pre.name.clone(),
+                                value: pre.value.clone(),
+                            });
+                        }
+                        Ok(CheckResponse::Failed { found, message, .. }) => {
+                            let detail = match message {
+                                Some(m) if !m.trim().is_empty() => format!("{found} ({m})"),
+                                _ => found,
+                            };
+                            return Err(refused(&format!(
+                                "Precondition `{}` on `{target_bridge}` was not grounded in tool data from this run, and the bridge currently reports `{detail}`. Read the live object and re-propose grounded in real data.",
+                                pre.name
+                            )));
+                        }
+                        Ok(CheckResponse::Unsupported { .. }) | Err(_) => {
+                            return Err(refused(&format!(
+                                "Precondition `{}` on `{target_bridge}` contains ungrounded value(s) ({}) not seen in tool results from this run, and could not be confirmed live. Read the live object from `{target_bridge}` first.",
+                                pre.name,
+                                ungrounded.join(", ")
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(verified)
     }
 }
 
@@ -291,15 +515,56 @@ impl DaemonTools for Tools {
         key: CallKey,
         a: ProposeAction,
     ) -> BoxFuture<'_, ToolResult<Done>> {
+        let this = self.clone();
         let owner = run.clone();
-        self.job(run, McpTool::ProposeAction, move |this, s, rec| {
-            owner.once(key.clone(), || this.propose(s, rec, key, a))
+        Box::pin(async move {
+            a.check().map_err(invalid)?;
+            let verified = this.verify_preconditions(&owner, &a).await?;
+            let owner_inner = owner.clone();
+            this.job(&owner, McpTool::ProposeAction, move |this, s, rec| {
+                owner_inner.once(key.clone(), || this.propose(s, rec, key, a, verified))
+            })
+            .await
+        })
+    }
+
+    fn withdraw_proposal(
+        &self,
+        run: &HostRun,
+        key: CallKey,
+        a: WithdrawProposal,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        let owner = run.clone();
+        self.job(run, McpTool::WithdrawProposal, move |this, s, rec| {
+            a.check().map_err(invalid)?;
+            owner.once(key, || {
+                let now: Timestamp = this.clock.now().into();
+                let changed = s
+                    .withdraw_proposal_by_agent(&a.proposal_id, &rec.id, now)
+                    .map_err(|e| match e {
+                        CallError::Refused(err) if err.code == ApiErrorCode::Conflict => {
+                            refused(&err.message)
+                        }
+                        other => call_error(other),
+                    })?;
+                if changed {
+                    this.links.changes().proposals();
+                    this.links.changes().workstreams();
+                }
+                Ok(Done {
+                    words: DoneWords::ProposalWithdrawn,
+                    data: data(&json!({
+                        "proposal_id": a.proposal_id,
+                        "withdrawn": changed,
+                    }))?,
+                })
+            })
         })
     }
 
     fn events_search(&self, run: &HostRun, a: EventsSearch) -> BoxFuture<'_, ToolResult<Data>> {
         let id = run.run.0.clone();
-        self.job(run, McpTool::EventsSearch, move |this, s, _| {
+        self.job(run, McpTool::EventsSearch, move |this, s, rec| {
             a.check().map_err(invalid)?;
             let query = SearchQuery {
                 bridge: a.bridge,
@@ -332,13 +597,14 @@ impl DaemonTools for Tools {
             }
             let mut payload = json!({"events": events, "more": more});
             mask_value(&mut payload);
+            this.provenance.record_value(&rec.id, &payload);
             data(&payload)
         })
     }
 
     fn events_get(&self, run: &HostRun, a: EventsGet) -> BoxFuture<'_, ToolResult<Data>> {
         let id = run.run.0.clone();
-        self.job(run, McpTool::EventsGet, move |this, s, _| {
+        self.job(run, McpTool::EventsGet, move |this, s, rec| {
             a.check().map_err(invalid)?;
             let mut events = Vec::new();
             let mut missing = Vec::new();
@@ -356,12 +622,13 @@ impl DaemonTools for Tools {
             }
             let mut payload = json!({"events": events, "missing": missing});
             mask_value(&mut payload);
+            this.provenance.record_value(&rec.id, &payload);
             data(&payload)
         })
     }
 
     fn workstream_get(&self, run: &HostRun, a: WorkstreamGet) -> BoxFuture<'_, ToolResult<Data>> {
-        self.job(run, McpTool::WorkstreamGet, move |_, s, _| {
+        self.job(run, McpTool::WorkstreamGet, move |this, s, rec| {
             a.check().map_err(invalid)?;
             let id = a
                 .workstream
@@ -381,6 +648,7 @@ impl DaemonTools for Tools {
                 }
             });
             mask_value(&mut payload);
+            this.provenance.record_value(&rec.id, &payload);
             data(&payload)
         })
     }

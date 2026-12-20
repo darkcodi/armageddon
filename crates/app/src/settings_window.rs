@@ -1205,9 +1205,11 @@ mod tests {
         };
         let last = cx.update(|_, cx| view.read(cx).row_focus.len() - 1);
         cx.update(|window, cx| view.read(cx).row_focus[last].clone().focus(window, cx));
-        // Bridges with none: the page's one control, Add bridge.
-        cx.simulate_keystrokes("tab");
-        assert_eq!(focused(cx), None);
+        // Bridges with no registered bridges shows the five native switches and Add bridge….
+        for _ in 0..(BuiltinBridge::ALL.len() + 1) {
+            cx.simulate_keystrokes("tab");
+            assert_eq!(focused(cx), None);
+        }
         cx.simulate_keystrokes("tab");
         assert_eq!(focused(cx), Some(0));
     }

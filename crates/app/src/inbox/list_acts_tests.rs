@@ -2126,6 +2126,46 @@ fn an_edit_ends_with_no_draft_when_the_card_is_withdrawn(cx: &mut TestAppContext
     assert!(rig.sent("proposals.save_draft").is_empty());
 }
 
+/// Clicking Re-check on a stale card calls `proposals.recheck` with the proposal's id.
+#[gpui::test]
+fn recheck_on_stale_card_calls_proposals_recheck(cx: &mut TestAppContext) {
+    let target = id(1);
+    let (rig, cx) = rig(
+        target.clone(),
+        |_| {},
+        |fake| {
+            let mut reply = cards().api.proposals[0].brief.clone();
+            reply.id = id(1);
+            reply.state = ProposalState::Pending;
+            reply.recheck_count = 2;
+            let body = serde_json::to_value(reply).unwrap();
+            fake.handle("proposals.recheck", move |req| {
+                Some((Response::ok(req.id, &body).unwrap(), Vec::new()))
+            });
+        },
+        cx,
+    );
+    let mut stale_row = cards().api.proposals[0].brief.clone();
+    stale_row.id = target.clone();
+    stale_row.state = serde_json::from_value(json!({
+        "state": "stale",
+        "changed": "gitlab:mr:pay/api!118",
+        "since": "2026-12-15T11:20:00Z"
+    }))
+    .unwrap();
+    stale_row.recheck_count = 1;
+    rig.push_row(stale_row, cx);
+    cx.refresh().unwrap();
+
+    let sel: &'static str = format!("{target}-act-0").leak();
+    let button = cx.debug_bounds(sel).expect("Re-check button on stale card");
+    cx.simulate_click(button.center(), gpui::Modifiers::none());
+    until(cx, &[], |_| !rig.sent("proposals.recheck").is_empty());
+    let sent = rig.sent("proposals.recheck");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].params["id"], json!(target.as_str()));
+}
+
 /// A suggestion whose facts went away says it is no longer needed.
 #[gpui::test]
 fn a_withdrawn_suggestion_is_no_longer_needed(cx: &mut TestAppContext) {

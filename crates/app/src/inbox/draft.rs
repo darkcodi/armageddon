@@ -340,7 +340,9 @@ impl Card {
         self.finish_edit(None);
         if self.detached()
             || self.outdated
-            || !matches!(self.proposal.brief.state, ProposalState::Pending)
+            || !(matches!(self.proposal.brief.state, ProposalState::Pending)
+                || (matches!(self.proposal.brief.state, ProposalState::Stale { .. })
+                    && self.recheck_count() >= MAX_PROPOSAL_RECHECKS))
         {
             return;
         }

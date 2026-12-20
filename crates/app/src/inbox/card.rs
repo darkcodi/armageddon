@@ -8,10 +8,10 @@ use armageddon_proto::local_api::Bridge;
 use armageddon_proto::local_api::Method;
 use armageddon_proto::local_api::bridges::HelloFacts;
 use armageddon_proto::local_api::proposals::{
-    Approve, Author, Defer, Draft, EditAndApprove, Proposal, ProposalBrief, ProposalState,
-    SaveDraft, Suggestion, WatchFor, What,
+    Approve, Author, Defer, Draft, EditAndApprove, MAX_PROPOSAL_RECHECKS, PreconditionDisplay,
+    Proposal, ProposalBrief, ProposalState, SaveDraft, Suggestion, WatchFor, What,
 };
-use armageddon_proto::{EventKind, PayloadHash};
+use armageddon_proto::{BridgeId, EventKind, PayloadHash};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
@@ -68,6 +68,8 @@ pub enum Act {
     Accept,
     /// *Restore* or *Show anyway*: back to pending.
     Restore,
+    /// Re-check a stale proposal with an agent.
+    Recheck,
 }
 
 /// Approving what the card shows (I1): the revision shown as it is, or your text, an edit in
@@ -149,6 +151,8 @@ pub struct Card {
     hello: Option<HelloFacts>,
     /// The bridge's name, for "Slack" and "View in Slack".
     source: String,
+    /// Snapshot of known bridge display names for cross-bridge preconditions when no live store is mounted.
+    bridge_names: Vec<(BridgeId, String)>,
     size: Size,
     triage: bool,
     view: View,
@@ -227,6 +231,10 @@ impl Card {
                 .unwrap_or_else(|| identity::display_name_for(&a.bridge, bridges)),
             What::Suggestion(_) => String::new(),
         };
+        let bridge_names = bridges
+            .iter()
+            .map(|b| (b.id.clone(), identity::bridge_display_name(b)))
+            .collect();
         // A draft made on the revision shown is what the card shows, and what Approve sends.
         let mut proposal = proposal;
         let revision = revision_of(&proposal.brief);
@@ -261,6 +269,7 @@ impl Card {
             recovery: Recovery::default(),
             hello: bridge.and_then(|b| b.hello.clone()),
             source,
+            bridge_names,
             proposal,
             draft,
             draft_base,
@@ -371,6 +380,7 @@ impl Card {
         }
         self.proposal.brief.state = brief.state.clone();
         self.proposal.brief.needs_you = brief.needs_you;
+        self.proposal.brief.recheck_count = brief.recheck_count;
         if revision_of(brief) != self.revision() {
             self.outdated = true;
         }
@@ -480,6 +490,13 @@ impl Card {
         detached(&self.proposal)
     }
 
+    pub(super) fn recheck_count(&self) -> u32 {
+        self.proposal
+            .brief
+            .recheck_count
+            .max(self.proposal.action.as_ref().map_or(0, |d| d.recheck_count))
+    }
+
     pub fn draft(&self) -> Option<&Draft> {
         self.draft.as_ref()
     }
@@ -492,7 +509,10 @@ impl Card {
         if self.outdated || self.busy || self.detached() || self.paused(cx) || self.needs_review() {
             return None;
         }
-        if !matches!(self.proposal.brief.state, ProposalState::Pending) {
+        let stale_manual_edit = matches!(self.proposal.brief.state, ProposalState::Stale { .. })
+            && self.recheck_count() >= MAX_PROPOSAL_RECHECKS
+            && (self.edit.is_some() || self.draft.is_some());
+        if !matches!(self.proposal.brief.state, ProposalState::Pending) && !stale_manual_edit {
             return None;
         }
         // A push is approved only as the card shows it whole.
@@ -611,7 +631,9 @@ impl Card {
             now: jiff::Timestamp::UNIX_EPOCH,
             tz: &tz,
         };
-        matches!(self.proposal.brief.state, ProposalState::Pending)
+        let stale_manual = matches!(self.proposal.brief.state, ProposalState::Stale { .. })
+            && self.recheck_count() >= MAX_PROPOSAL_RECHECKS;
+        (matches!(self.proposal.brief.state, ProposalState::Pending) || stale_manual)
             && !self.detached()
             && f.payload().as_ref().and_then(preview::text_field).is_some()
             && preview::raw_text(&f).is_some()
@@ -1173,6 +1195,145 @@ impl Card {
         column = column.child(det);
         Some(column.into_any_element())
     }
+
+    fn preconditions_block(&self, tz: &TimeZone, cx: &App) -> Option<AnyElement> {
+        let What::Action(action) = &self.proposal.brief.what else {
+            return None;
+        };
+        let detail = self.proposal.action.as_ref()?;
+        if detail.precondition_displays.is_empty() {
+            return None;
+        }
+        let bridges: &[Bridge] = Store::global(cx).map_or(&[], |s| s.read(cx).bridges());
+        let muted = cx.theme().muted_foreground;
+        let rows = detail
+            .precondition_displays
+            .iter()
+            .enumerate()
+            .map(|(i, display)| {
+                let words = format_precondition_display_with_fallback(
+                    display,
+                    &action.bridge,
+                    bridges,
+                    &self.bridge_names,
+                    tz,
+                );
+                #[cfg(test)]
+                let label = words.clone();
+                let row = div()
+                    .debug_selector(move || format!("card-precondition-{i}"))
+                    .child(text(12., 400, muted, words));
+                #[cfg(test)]
+                let row = div().debug_selector(move || label).child(row);
+                row
+            });
+        Some(
+            v_flex()
+                .debug_selector(|| "card-preconditions".into())
+                .w_full()
+                .mt(px(10.))
+                .gap(px(2.))
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+}
+
+fn format_scalar_value(raw: &str, tz: &TimeZone) -> Option<String> {
+    let cleaned = crate::agents::words::visible(raw.trim());
+    if cleaned.is_empty() {
+        return None;
+    }
+    if cleaned.len() == 40 && cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(crate::inbox::push::short(&cleaned));
+    }
+    if let Ok(ts) = cleaned.parse::<Timestamp>() {
+        return Some(
+            ts.to_zoned_datetime(tz.clone())
+                .strftime("%H:%M")
+                .to_string(),
+        );
+    }
+    if cleaned.chars().count() > 60 {
+        let short: String = cleaned.chars().take(59).collect();
+        return Some(format!("{short}…"));
+    }
+    Some(cleaned)
+}
+
+fn format_precondition_value(value: &Value, tz: &TimeZone) -> Option<String> {
+    match value {
+        Value::String(s) => format_scalar_value(s, tz),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Object(map) => {
+            let mut parts = Vec::new();
+            for v in map.values() {
+                if parts.len() == 2 {
+                    break;
+                }
+                match v {
+                    Value::String(s) => {
+                        if let Some(formatted) = format_scalar_value(s, tz) {
+                            parts.push(formatted);
+                        }
+                    }
+                    Value::Number(n) => parts.push(n.to_string()),
+                    _ => {}
+                }
+            }
+            (!parts.is_empty()).then(|| parts.join(" · "))
+        }
+        Value::Null | Value::Bool(_) | Value::Array(_) => None,
+    }
+}
+
+/// Format a [`PreconditionDisplay`] for display above a card's action buttons.
+/// Prefixes the evaluating bridge's display name when it differs from the action's bridge.
+#[cfg(test)]
+pub(crate) fn format_precondition_display(
+    display: &PreconditionDisplay,
+    action_bridge: &BridgeId,
+    bridges: &[Bridge],
+    tz: &TimeZone,
+) -> String {
+    format_precondition_display_with_fallback(display, action_bridge, bridges, &[], tz)
+}
+
+fn format_precondition_display_with_fallback(
+    display: &PreconditionDisplay,
+    action_bridge: &BridgeId,
+    bridges: &[Bridge],
+    fallback_names: &[(BridgeId, String)],
+    tz: &TimeZone,
+) -> String {
+    let about = crate::agents::words::visible(display.about.trim());
+    let about = about.trim_end_matches('.');
+    let about = if about.is_empty() {
+        let raw = display.name.as_str();
+        raw.split_once('.')
+            .map_or(raw, |(_, rest)| rest)
+            .replace(['_', '.'], " ")
+    } else {
+        about.to_owned()
+    };
+    let prefix = if display.bridge != *action_bridge {
+        let bridge_name = if bridges.iter().any(|b| b.id == display.bridge) {
+            identity::display_name_for(&display.bridge, bridges)
+        } else {
+            fallback_names
+                .iter()
+                .find(|(id, _)| *id == display.bridge)
+                .map(|(_, name)| name.clone())
+                .unwrap_or_else(|| identity::display_name_for(&display.bridge, bridges))
+        };
+        format!("{bridge_name}: ")
+    } else {
+        String::new()
+    };
+    match format_precondition_value(&display.value, tz) {
+        Some(val) if !about.contains(&val) => format!("Posts only if: {prefix}{about} ({val})"),
+        _ => format!("Posts only if: {prefix}{about}"),
+    }
 }
 
 impl gpui::Focusable for Card {
@@ -1258,7 +1419,35 @@ impl Render for Card {
                     sep.into_iter()
                         .chain(std::iter::once(div().child(m).into_any_element()))
                 }));
+        let preconditions = if compact {
+            None
+        } else {
+            self.preconditions_block(&tz, cx)
+        };
+        let recheck_note = if !compact
+            && matches!(self.proposal.brief.state, ProposalState::Pending)
+            && self
+                .proposal
+                .action
+                .as_ref()
+                .is_some_and(|d| d.recheck_requires_ask)
+        {
+            Some(
+                div()
+                    .debug_selector(|| "recheck-requires-ask".into())
+                    .mt(px(8.))
+                    .child(text(
+                        12.,
+                        400,
+                        theme.muted_foreground,
+                        "Revised after a failed check — requires your approval",
+                    )),
+            )
+        } else {
+            None
+        };
         let acts = match &line {
+            Some(_) if self.edit.is_some() => self.acts(cx, window),
             Some(l) => {
                 // A stale card offers only ⋯'s Defer, Reject and Dismiss.
                 let more = matches!(self.proposal.brief.state, ProposalState::Stale { .. })
@@ -1277,15 +1466,20 @@ impl Render for Card {
                     _ => None,
                 };
                 let on: state_line::OnButton =
-                    Rc::new(move |label: &str, _: &mut Window, cx: &mut App| {
+                    Rc::new(move |label: &str, window: &mut Window, cx: &mut App| {
+                        if label == "Edit" {
+                            card.update(cx, |this, cx| this.edit(window, cx)).ok();
+                            return;
+                        }
                         let act = match label {
                             "Cancel" => Act::CancelCountdown,
                             "No" => Act::AnswerUnknown(false),
                             "Yes" => Act::AnswerUnknown(true),
                             "Dismiss" => Act::Dismiss,
                             "Restore" | "Show anyway" => Act::Restore,
+                            l if l.starts_with("Re-check") => Act::Recheck,
                             _ => {
-                                // View in Slack: the bridge's own link to what was sent.
+                                // View in source: the bridge's own link to what was sent.
                                 if let Some(url) = &receipt {
                                     cx.open_url(url);
                                 }
@@ -1298,13 +1492,20 @@ impl Render for Card {
                     ProposalState::CountingDown { .. } => Some(Method::ProposalsCancelCountdown),
                     ProposalState::Unknown { .. } => Some(Method::ProposalsAnswerUnknown),
                     ProposalState::NotSent { .. } => Some(Method::ProposalsDismiss),
+                    ProposalState::Stale { .. } => {
+                        if self.recheck_count() < MAX_PROPOSAL_RECHECKS {
+                            Some(Method::ProposalsRecheck)
+                        } else {
+                            Some(Method::ProposalsDismiss)
+                        }
+                    }
                     ProposalState::Deferred { .. }
                     | ProposalState::Hidden { .. }
                     | ProposalState::Rejected { .. }
                     | ProposalState::Dismissed { .. } => Some(Method::ProposalsRestore),
                     _ => None,
                 };
-                // View in Slack needs no method.
+                // View in source needs no method.
                 let ready = match method {
                     Some(method) => self.ready(method, cx),
                     None => matches!(state, ProposalState::Sent { .. }),
@@ -1434,6 +1635,8 @@ impl Render for Card {
                             .w_full()
                             .child(shown),
                     )
+                    .children(preconditions)
+                    .children(recheck_note)
                     .child(acts)
                     .children(refusal)
                     .children(details)
@@ -2032,5 +2235,206 @@ pub(super) mod tests {
         card.update(cx, |card, cx| card.set_view(true, false, false, cx));
         redrawn(cx);
         assert!(cx.debug_bounds("raw").is_some());
+    }
+
+    fn sample_linear_bridge() -> Bridge {
+        serde_json::from_value(serde_json::json!({
+            "id": "linear-work",
+            "name": "linear-work",
+            "mode": { "mode": "url", "base_url": "http://127.0.0.1:9999" },
+            "enabled": true,
+            "registered_at": "2026-12-15T09:00:00Z",
+            "status": { "state": "ok", "since": "2026-12-15T09:00:00Z" },
+            "coverage": { "fresh": 0, "stale": 0, "broken": 0, "archived": 0 },
+            "hello": {
+                "at": "2026-12-15T09:00:00Z",
+                "protocol": "1.0",
+                "name": "linear-bridge",
+                "version": "1.0.0",
+                "display_name": "Linear",
+                "icon": "layers",
+                "system": "linear",
+                "scopes": [],
+                "event_kinds": [],
+                "action_kinds": [],
+                "request_kinds": [],
+                "has_settings": false
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn format_precondition_display_same_and_cross_bridge() {
+        let action_bridge: BridgeId = serde_json::from_value(serde_json::json!("chat")).unwrap();
+        let linear_bridge = sample_linear_bridge();
+
+        let same_sha: PreconditionDisplay = serde_json::from_value(serde_json::json!({
+            "bridge": "chat",
+            "name": "head_sha",
+            "about": "Branch head unchanged",
+            "value": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
+        }))
+        .unwrap();
+        assert_eq!(
+            format_precondition_display(
+                &same_sha,
+                &action_bridge,
+                std::slice::from_ref(&linear_bridge),
+                &TimeZone::UTC
+            ),
+            "Posts only if: Branch head unchanged (a1b2c3d)"
+        );
+
+        let same_time: PreconditionDisplay = serde_json::from_value(serde_json::json!({
+            "bridge": "chat",
+            "name": "not_replied_since",
+            "about": "No new reply in thread",
+            "value": "2026-12-15T10:04:00Z"
+        }))
+        .unwrap();
+        assert_eq!(
+            format_precondition_display(
+                &same_time,
+                &action_bridge,
+                std::slice::from_ref(&linear_bridge),
+                &TimeZone::UTC
+            ),
+            "Posts only if: No new reply in thread (10:04)"
+        );
+
+        let cross: PreconditionDisplay = serde_json::from_value(serde_json::json!({
+            "bridge": "linear-work",
+            "name": "issue_status",
+            "about": "Issue is still open",
+            "value": "In Progress"
+        }))
+        .unwrap();
+        assert_eq!(
+            format_precondition_display(&cross, &action_bridge, &[linear_bridge], &TimeZone::UTC),
+            "Posts only if: Linear: Issue is still open (In Progress)"
+        );
+    }
+
+    #[gpui::test]
+    fn card_renders_precondition_displays_and_recheck_requires_ask(cx: &mut TestAppContext) {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/app");
+        let fixture = crate::fixture::load(&dir.join("cards.json")).unwrap();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx).unwrap();
+            cx.set_global(Clock::Fixed(fixture.now));
+        });
+        let mut v = serde_json::to_value(&fixture.api.proposals[0]).unwrap();
+        v["action"]["recheck_requires_ask"] = Value::Bool(true);
+        v["action"]["precondition_displays"] = serde_json::json!([
+            {
+                "bridge": "slack",
+                "name": "no_reply",
+                "about": "No new reply in thread",
+                "value": "2026-12-15T10:04:00Z",
+                "is_default": true
+            },
+            {
+                "bridge": "linear-work",
+                "name": "issue_status",
+                "about": "Issue is still open",
+                "value": "In Progress"
+            }
+        ]);
+        let proposal: Proposal = serde_json::from_value(v).unwrap();
+        let mut bridges = fixture.api.bridges.clone();
+        bridges.push(sample_linear_bridge());
+        let mut card = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let c = cx.new(|cx| Card::new(proposal, &bridges, Size::Full, cx));
+            card = Some(c.clone());
+            Root::new(c, window, cx)
+        });
+        redrawn(cx);
+        assert!(cx.debug_bounds("card-preconditions").is_some());
+        assert!(cx.debug_bounds("card-precondition-0").is_some());
+        assert!(cx.debug_bounds("card-precondition-1").is_some());
+        assert!(
+            cx.debug_bounds("Posts only if: Linear: Issue is still open (In Progress)")
+                .is_some(),
+            "cross-bridge precondition should show evaluating bridge display name"
+        );
+        assert!(cx.debug_bounds("recheck-requires-ask").is_some());
+
+        // Switching away from Pending hides the Pending-only recheck_requires_ask notice.
+        let card = card.unwrap();
+        card.update(cx, |c, cx| {
+            let mut row = c.proposal().brief.clone();
+            row.state = ProposalState::Dismissed { at: row.created_at };
+            c.set_state(&row, cx);
+        });
+        redrawn(cx);
+        assert!(cx.debug_bounds("recheck-requires-ask").is_none());
+    }
+
+    #[gpui::test]
+    fn stale_card_recheck_button_and_max_recheck_review(cx: &mut TestAppContext) {
+        // recheck_count < 3: shows Needs re-check + Re-check button emitting Act::Recheck.
+        let (card, cx) = opened_with(cx, 0, |v| {
+            v["brief"]["state"] = serde_json::json!({
+                "state": "stale",
+                "changed": "gitlab:mr:pay/api!118",
+                "since": "2026-12-15T11:20:00Z"
+            });
+            v["brief"]["recheck_count"] = serde_json::json!(1);
+            v["action"]["recheck_count"] = serde_json::json!(1);
+        });
+        let emitted = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Act>::new()));
+        let seen = emitted.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&card, move |_, act: &Act, _| {
+                seen.borrow_mut().push(act.clone());
+            })
+            .detach();
+        });
+        redrawn(cx);
+        let id = card.read_with(cx, |c, _| c.proposal().brief.id.as_str().to_owned());
+        assert_eq!(
+            card.read_with(cx, |c, cx| c.state_words(&TimeZone::UTC, cx)),
+            Some("Needs re-check · pay/api!118 changed since this was prepared".to_owned())
+        );
+        let act0: &'static str = format!("{id}-act-0").leak();
+        let act1: &'static str = format!("{id}-act-1").leak();
+        let act2: &'static str = format!("{id}-act-2").leak();
+        let recheck_btn = cx
+            .debug_bounds(act0)
+            .expect("Re-check (1/3) button should render");
+        cx.simulate_click(recheck_btn.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(&*emitted.borrow(), &[Act::Recheck]);
+
+        // recheck_count >= 3: shows Needs your review — changed 3 times with Edit / Dismiss (no Re-check).
+        card.update(cx, |c, cx| {
+            let mut row = c.proposal().brief.clone();
+            row.recheck_count = MAX_PROPOSAL_RECHECKS;
+            c.set_state(&row, cx);
+        });
+        redrawn(cx);
+        assert_eq!(
+            card.read_with(cx, |c, cx| c.state_words(&TimeZone::UTC, cx)),
+            Some("Needs your review — changed 3 times".to_owned())
+        );
+        let edit_btn = cx
+            .debug_bounds(act0)
+            .expect("Edit button should render at max recheck count");
+        let dismiss_btn = cx
+            .debug_bounds(act1)
+            .expect("Dismiss button should render at max recheck count");
+        assert!(cx.debug_bounds(act2).is_none());
+
+        emitted.borrow_mut().clear();
+        cx.simulate_click(dismiss_btn.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(&*emitted.borrow(), &[Act::Dismiss]);
+
+        cx.simulate_click(edit_btn.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(card.read_with(cx, |c, _| c.editing()));
     }
 }

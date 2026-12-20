@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use armageddon_proto::local_api::proposals::{Defer, ProposalState, What};
+use armageddon_proto::local_api::proposals::{Defer, MAX_PROPOSAL_RECHECKS, ProposalState, What};
 use armageddon_proto::local_api::wire::BridgeChange;
 use gpui::{
     AnyElement, App, ElementId, FontWeight, Hsla, InteractiveElement as _, InteractiveText,
@@ -16,7 +16,7 @@ use jiff::tz::TimeZone;
 
 use crate::assets::SANS;
 use crate::identity;
-use crate::inbox::preview::Facts;
+use crate::inbox::preview::{self, Facts};
 use crate::inbox::title::first_name;
 use crate::theme::States;
 use crate::ui::{self, ButtonHeight, ButtonKind, ButtonState, glyph_box, icon};
@@ -172,30 +172,13 @@ pub fn line_named(f: &Facts, source_override: Option<&str>) -> Option<Line> {
             changed_at,
             ..
         } => {
-            let reason = match precondition.as_str() {
-                "not_replied_since" => match changed_at {
-                    Some(t) => format!(" you replied in this thread at {}", at(t)),
-                    None => " you replied in this thread".to_owned(),
-                },
-                "ticket_status" => match found {
-                    Some(status) => format!(" the ticket is {status} now"),
-                    None => " the ticket's status changed".to_owned(),
-                },
-                "change_head_sha" => " the MR has new commits".to_owned(),
-                "exists" => " it isn't there any more".to_owned(),
-                armageddon_proto::vocab::RULE => match found {
-                    Some(name) => format!(" your rule “{name}”"),
-                    None => " one of your rules".to_owned(),
-                },
-                armageddon_proto::vocab::REMOTE_REF_AT => match found {
-                    Some(sha) => format!(
-                        " the branch moved to {}",
-                        crate::inbox::push::short(&crate::agents::words::visible(sha))
-                    ),
-                    None => " the branch is gone".to_owned(),
-                },
-                other => format!(" {other} changed"),
-            };
+            let reason = not_sent_reason(
+                f.proposal.action.as_ref(),
+                precondition.as_str(),
+                found.as_deref(),
+                changed_at.as_ref(),
+                f.tz,
+            );
             Line::new(
                 Mark::Icon("circle-slash", Tone::Subtle),
                 "Not sent:",
@@ -228,11 +211,38 @@ pub fn line_named(f: &Facts, source_override: Option<&str>) -> Option<Line> {
             line.opens_link = target_url(f);
             line.button("No").button("Yes")
         }
-        ProposalState::Stale { .. } => Line::new(
-            Mark::Icon("circle-dashed", Tone::Degraded),
-            "What it rests on changed",
-            " since this was prepared",
-        ),
+        ProposalState::Stale { changed, .. } => {
+            let recheck_count = brief
+                .recheck_count
+                .max(f.proposal.action.as_ref().map_or(0, |d| d.recheck_count));
+            if recheck_count >= MAX_PROPOSAL_RECHECKS {
+                let mut line = Line::new(
+                    Mark::Icon("circle-dashed", Tone::Degraded),
+                    "Needs your review",
+                    format!(" — changed {MAX_PROPOSAL_RECHECKS} times"),
+                );
+                let can_edit = !push
+                    && f.payload().as_ref().and_then(preview::text_field).is_some()
+                    && preview::raw_text(f).is_some();
+                if can_edit {
+                    line = line.button("Edit");
+                }
+                line.button("Dismiss")
+            } else {
+                let what = crate::agents::words::visible(changed.key());
+                let recheck_label = if recheck_count > 0 {
+                    format!("Re-check ({recheck_count}/{MAX_PROPOSAL_RECHECKS})")
+                } else {
+                    "Re-check".to_owned()
+                };
+                Line::new(
+                    Mark::Icon("circle-dashed", Tone::Degraded),
+                    "Needs re-check",
+                    format!(" · {what} changed since this was prepared"),
+                )
+                .button(recheck_label)
+            }
+        }
         ProposalState::Expired { .. } => Line::new(
             Mark::Icon("timer-off", Tone::Subtle),
             "Expired",
@@ -344,6 +354,58 @@ fn withdrawn_because(what: &What, source: &str, reason: Option<&BridgeChange>) -
         Some(BridgeChange::Removing) => "The bridge is being removed".into(),
         Some(BridgeChange::Other(_)) => "This action is no longer available".into(),
     })
+}
+
+fn format_found_value(raw: &str) -> String {
+    let cleaned = crate::agents::words::visible(raw.trim());
+    if cleaned.len() == 40 && cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
+        crate::inbox::push::short(&cleaned)
+    } else {
+        cleaned
+    }
+}
+
+fn humanize_precondition_name(name: &str) -> String {
+    let tail = name.split_once('.').map_or(name, |(_, rest)| rest);
+    tail.replace(['_', '.'], " ")
+}
+
+/// Generic wording for a `NotSent` precondition failure: prefers `PreconditionDisplay::about`
+/// when present on the action detail, otherwise formats the precondition name cleanly with `found`
+/// or `changed_at`.
+fn not_sent_reason(
+    detail: Option<&armageddon_proto::local_api::proposals::ActionDetail>,
+    precondition: &str,
+    found: Option<&str>,
+    changed_at: Option<&armageddon_proto::Timestamp>,
+    tz: &TimeZone,
+) -> String {
+    let found = found
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(format_found_value);
+    if let Some(about) = detail
+        .and_then(|d| {
+            d.precondition_displays
+                .iter()
+                .find(|p| p.name.as_str() == precondition)
+        })
+        .map(|p| crate::agents::words::visible(p.about.trim()))
+        .map(|s| s.trim_end_matches('.').to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        return match (found, changed_at) {
+            (Some(val), _) => format!(" {about} ({val})"),
+            (None, Some(t)) => format!(" {about} at {}", hm(t.as_jiff(), tz)),
+            (None, None) => format!(" {about}"),
+        };
+    }
+    let label = humanize_precondition_name(precondition);
+    match (found, changed_at) {
+        (Some(val), _) => format!(" {label} ({val})"),
+        (None, Some(t)) => format!(" {label} at {}", hm(t.as_jiff(), tz)),
+        (None, None) => format!(" {label} failed"),
+    }
 }
 
 fn hm(t: Timestamp, tz: &TimeZone) -> String {
@@ -615,27 +677,45 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_send_your_rule_stopped_names_the_rule() {
+    fn not_sent_uses_precondition_display_about_and_found() {
         let mut card = states()
             .into_iter()
             .find(|p| matches!(p.brief.state, ProposalState::NotSent { .. }))
             .unwrap();
         let now: Timestamp = "2026-12-15T11:24:00Z".parse().unwrap();
-        for (found, want) in [
+
+        // Generic fallback when no PreconditionDisplay matches: humanized name + found / failed.
+        for (precondition, found, changed_at, want) in [
             (
+                "custom_guard",
                 Some("Never post in #random".to_owned()),
-                " your rule “Never post in #random”",
+                None,
+                " custom guard (Never post in #random)",
             ),
-            (None, " one of your rules"),
+            (
+                "bridge.head_sha",
+                Some("9f3b2d1c0e8a7f6b5c4d3e2f1a0b9c8d7e6f5a43".to_owned()),
+                None,
+                " head sha (9f3b2d1)",
+            ),
+            (
+                "custom_guard",
+                None,
+                Some("2026-12-15T10:04:00Z".parse().unwrap()),
+                " custom guard at 10:04",
+            ),
+            ("custom_guard", None, None, " custom guard failed"),
         ] {
             if let ProposalState::NotSent {
-                precondition,
+                precondition: p,
                 found: f,
+                changed_at: c,
                 ..
             } = &mut card.brief.state
             {
-                *precondition = armageddon_proto::vocab::RULE.try_into().unwrap();
+                *p = precondition.try_into().unwrap();
                 *f = found;
+                *c = changed_at;
             }
             let f = Facts {
                 proposal: &card,
@@ -648,6 +728,92 @@ pub(crate) mod tests {
                 (line.bold.as_str(), line.rest.as_str()),
                 ("Not sent:", want)
             );
+        }
+
+        // When PreconditionDisplay matches `precondition`, prefer its `about` + `found`.
+        card.action.as_mut().unwrap().precondition_displays.push(
+            serde_json::from_value(serde_json::json!({
+                "bridge": "tracker",
+                "name": "issue_status",
+                "about": "Issue is still In Progress.",
+                "value": "In Progress"
+            }))
+            .unwrap(),
+        );
+        if let ProposalState::NotSent {
+            precondition: p,
+            found: f,
+            changed_at: c,
+            ..
+        } = &mut card.brief.state
+        {
+            *p = "issue_status".try_into().unwrap();
+            *f = Some("Done".to_owned());
+            *c = None;
+        }
+        let l = line(&Facts {
+            proposal: &card,
+            hello: None,
+            now,
+            tz: &TimeZone::UTC,
+        })
+        .unwrap();
+        assert_eq!(
+            (l.bold.as_str(), l.rest.as_str()),
+            ("Not sent:", " Issue is still In Progress (Done)")
+        );
+    }
+
+    #[test]
+    fn stale_recheck_counts_and_max_recheck_review() {
+        let now: Timestamp = "2026-12-15T11:24:00Z".parse().unwrap();
+        let base = states()
+            .into_iter()
+            .find(|p| matches!(p.brief.state, ProposalState::Stale { .. }))
+            .unwrap();
+        for (count, want_bold, want_rest, want_buttons) in [
+            (
+                0,
+                "Needs re-check",
+                " · pay/api!118 changed since this was prepared",
+                vec!["Re-check"],
+            ),
+            (
+                1,
+                "Needs re-check",
+                " · pay/api!118 changed since this was prepared",
+                vec!["Re-check (1/3)"],
+            ),
+            (
+                2,
+                "Needs re-check",
+                " · pay/api!118 changed since this was prepared",
+                vec!["Re-check (2/3)"],
+            ),
+            (
+                MAX_PROPOSAL_RECHECKS,
+                "Needs your review",
+                " — changed 3 times",
+                vec!["Edit", "Dismiss"],
+            ),
+        ] {
+            let mut card = base.clone();
+            card.brief.recheck_count = count;
+            if let Some(d) = card.action.as_mut() {
+                d.recheck_count = count;
+            }
+            let l = line(&Facts {
+                proposal: &card,
+                hello: None,
+                now,
+                tz: &TimeZone::UTC,
+            })
+            .unwrap();
+            assert_eq!(l.mark, Mark::Icon("circle-dashed", Tone::Degraded));
+            assert_eq!(l.bold, want_bold);
+            assert_eq!(l.rest, want_rest);
+            let buttons: Vec<&str> = l.buttons.iter().map(|(b, _)| b.as_str()).collect();
+            assert_eq!(buttons, want_buttons, "count={count}");
         }
     }
 
@@ -669,7 +835,7 @@ pub(crate) mod tests {
             ("sending", "Sending to Slack…"),
             ("sent", "Sent at 11:24"),
             ("failed", "Not posted: the thread was archived"),
-            ("not_sent", "Not sent: you replied in this thread at 10:04"),
+            ("not_sent", "Not sent: not replied since at 10:04"),
             (
                 "unknown",
                 "Did it post? Slack didn't confirm · Check in Slack",
@@ -678,7 +844,10 @@ pub(crate) mod tests {
             ("deferred", "Deferred until tomorrow 9:00"),
             ("rejected", "Rejected at 11:24"),
             ("dismissed", "Dismissed at 11:24"),
-            ("stale", "What it rests on changed since this was prepared"),
+            (
+                "stale",
+                "Needs re-check · pay/api!118 changed since this was prepared",
+            ),
             (
                 "hidden",
                 "Hidden by your rule “Naming-only review findings” · Edit rule",
@@ -808,7 +977,7 @@ pub(crate) mod tests {
             ("deferred", &["Restore"]),
             ("rejected", &["Restore"]),
             ("dismissed", &["Restore"]),
-            ("stale", &[]),
+            ("stale", &["Re-check"]),
             ("hidden", &["Show anyway"]),
         ];
         for (state, labels) in want {

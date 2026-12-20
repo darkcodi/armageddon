@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use armageddon_proto::local_api::proposals::{
     AcceptSuggestion, AnswerUnknown, CancelCountdown as CancelCountdownCall, DeferProposal,
-    DismissProposal, RejectProposal, RestoreProposal, SaveDraft,
+    DismissProposal, MAX_PROPOSAL_RECHECKS, Recheck, RejectProposal, RestoreProposal, SaveDraft,
 };
 use futures::FutureExt as _;
 use futures::future::{LocalBoxFuture, Shared};
@@ -1270,7 +1270,7 @@ impl InboxView {
         let Some(card) = self.shown_card() else {
             return;
         };
-        let (id, state, busy, approval, suggestion, setup) = {
+        let (id, state, recheck_count, busy, approval, suggestion, setup) = {
             let c = card.read(cx);
             if matches!(act, Act::Approve | Act::Accept)
                 && (c.outdated()
@@ -1287,9 +1287,15 @@ impl InboxView {
                 return;
             }
             let what = &c.proposal().brief.what;
+            let recheck_count = c
+                .proposal()
+                .brief
+                .recheck_count
+                .max(c.proposal().action.as_ref().map_or(0, |d| d.recheck_count));
             (
                 c.proposal().brief.id.clone(),
                 c.proposal().brief.state.clone(),
+                recheck_count,
                 c.busy(),
                 c.approval(cx),
                 matches!(what, What::Suggestion(_)),
@@ -1352,6 +1358,12 @@ impl InboxView {
                 }
                 Act::Accept if suggestion && matches!(state, ProposalState::Pending) => {
                     brief(s.call(&AcceptSuggestion { id }))
+                }
+                Act::Recheck
+                    if matches!(state, ProposalState::Stale { .. })
+                        && recheck_count < MAX_PROPOSAL_RECHECKS =>
+                {
+                    brief(s.call(&Recheck { id }))
                 }
                 _ => return None,
             })

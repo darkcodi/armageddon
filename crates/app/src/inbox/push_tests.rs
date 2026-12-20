@@ -308,13 +308,29 @@ fn each_outcome_says_what_happened_to_the_push() {
         (pushes()[SENT].clone(), Some("Pushed at 11:31 []")),
         (
             pushes()[NOT_SENT].clone(),
-            Some("Not sent: the branch moved to 9f3b2d1 [Dismiss]"),
+            Some("Not sent: remote ref at (9f3b2d1) [Dismiss]"),
+        ),
+        (
+            {
+                let mut p = pushes()[NOT_SENT].clone();
+                p.action.as_mut().unwrap().precondition_displays.push(
+                    serde_json::from_value(json!({
+                        "bridge": "gitlab",
+                        "name": "remote_ref_at",
+                        "about": "Branch head unchanged",
+                        "value": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
+                    }))
+                    .unwrap(),
+                );
+                p
+            },
+            Some("Not sent: Branch head unchanged (9f3b2d1) [Dismiss]"),
         ),
         (
             with(
                 json!({"state":"not_sent","approval":approval,"at":"2026-12-15T11:31:03Z","precondition":"remote_ref_at","by":"daemon"}),
             ),
-            Some("Not sent: the branch is gone [Dismiss]"),
+            Some("Not sent: remote ref at failed [Dismiss]"),
         ),
         (
             with(

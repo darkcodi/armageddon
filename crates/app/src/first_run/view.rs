@@ -193,7 +193,7 @@ impl Setup {
                 if automated {
                     (
                         "Your automation settings",
-                        "Auto sends without asking. Countdown sends when the timer ends unless you cancel.",
+                        "Always allow sends without asking. Countdown sends when the timer ends unless you cancel.",
                         Some("shield-check"),
                     )
                 } else {

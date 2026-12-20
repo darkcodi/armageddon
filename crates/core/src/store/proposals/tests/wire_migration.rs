@@ -11,12 +11,13 @@ pub(super) fn through_v24(path: &std::path::Path) {
     crate::store::migrate(&mut conn, 24).unwrap();
 }
 
-/// Rolls a V59 schema straight back to V30 by undoing only the staying changes from V31..V59
+/// Rolls a V60 schema straight back to V30 by undoing only the staying changes from V31..V60
 /// (all legacy fixed-playbook tables, triggers, views, and indexes from V31..V50 were already
 /// dropped in V57). This keeps `UNDO_V30`..`UNDO_V16` exact against V29..V15.
 macro_rules! undo_v31 {
     () => {
-        "DROP TABLE proposal_preconditions;
+        "DROP TABLE autonomy_request_levels;
+DROP TABLE proposal_preconditions;
 DROP TABLE proposal_dependent_refs;
 ALTER TABLE proposals DROP COLUMN recheck_requires_ask;
 ALTER TABLE proposals DROP COLUMN recheck_count;

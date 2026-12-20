@@ -5,13 +5,12 @@ mod form;
 #[cfg(test)]
 mod tests;
 
-use armageddon_proto::BridgeId;
 use armageddon_proto::local_api::agents::settings::{
     AgentSettings, GetAgentSettings, PutAgentSettings,
 };
 use armageddon_proto::local_api::{ApiErrorCode, Capability};
 use gpui::{
-    App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, ScrollHandle, StatefulInteractiveElement as _, Styled as _,
     Subscription, Task, Window, div, prelude::FluentBuilder as _, px,
 };
@@ -21,12 +20,12 @@ use gpui_component::{
     input::{InputEvent, InputState},
     v_flex,
 };
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 use super::bridge_pages::{group, group_row};
 use crate::api::{client::CallError, store::Store};
 use crate::theme::States;
-use crate::ui::{self, ButtonHeight, ButtonKind, ButtonState, Choice, ChoiceAt, FieldLook, text};
+use crate::ui::{self, ButtonHeight, ButtonKind, ButtonState, FieldLook, text};
 use form::Field::{self, *};
 
 #[derive(Default, PartialEq, Eq)]
@@ -41,8 +40,6 @@ enum Pending {
 pub(super) struct Agents {
     saved: Option<AgentSettings>,
     inputs: HashMap<Field, Entity<InputState>>,
-    ask: BTreeSet<BridgeId>,
-    switches: HashMap<BridgeId, FocusHandle>,
     scroll: ScrollHandle,
     online: bool,
     pending: Pending,
@@ -76,8 +73,7 @@ impl Agents {
     }
 
     fn draft(&self, cx: &App) -> Option<Result<AgentSettings, form::Problem>> {
-        let mut settings = self.saved.clone()?;
-        settings.investigator_ask = self.ask.iter().cloned().collect();
+        let settings = self.saved.clone()?;
         Some(form::edited(settings, |field| {
             self.inputs[&field].read(cx).value().to_string()
         }))
@@ -196,7 +192,6 @@ impl Agents {
                 }));
             self.inputs.insert(field, input);
         }
-        self.ask = settings.investigator_ask.iter().cloned().collect();
         self.saved = Some(settings);
         cx.notify();
     }
@@ -408,102 +403,6 @@ impl Agents {
             .child(rows)
     }
 
-    fn permissions(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
-        let mut bridges = Store::global(cx)
-            .map(|s| {
-                s.read(cx)
-                    .bridges()
-                    .iter()
-                    .map(|b| (b.id.clone(), b.name.clone()))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let mut ids: BTreeSet<_> = bridges.iter().map(|(id, _)| id.clone()).collect();
-        // Don't silently revoke a choice while the bridge list is still arriving.
-        if let Some(saved) = &self.saved {
-            for id in saved.investigator_ask.iter().chain(&self.ask) {
-                if ids.insert(id.clone()) {
-                    bridges.push((id.clone(), id.to_string()));
-                }
-            }
-        }
-        self.switches.retain(|id, _| ids.contains(id));
-        let mut names = HashMap::new();
-        for (_, label) in &bridges {
-            *names.entry(label.clone()).or_insert(0usize) += 1;
-        }
-        let mut section = v_flex()
-            .mt(px(24.))
-            .child(section("Investigator permissions", cx))
-            .child(
-                caption(
-                    "Ask before reading or searching a bridge when its switch is on.",
-                    cx,
-                )
-                .mb(px(8.)),
-            );
-        if bridges.is_empty() {
-            return section;
-        }
-        let mut rows = group(cx);
-        let choice = if self.locked(cx) {
-            Choice::Disabled
-        } else {
-            Choice::Ready
-        };
-        for (i, (id, label)) in bridges.into_iter().enumerate() {
-            let label = if names[&label] > 1 || label.trim().is_empty() {
-                id.to_string()
-            } else {
-                label
-            };
-            let focus = self
-                .switches
-                .entry(id.clone())
-                .or_insert_with(|| cx.focus_handle().tab_stop(true));
-            let on = self.ask.contains(&id);
-            let at = ChoiceAt {
-                on,
-                choice,
-                focus,
-                surface: States::current(cx).surface.0,
-            };
-            let entity = cx.entity();
-            let toggle = ui::switch(
-                ("agent-ask", i),
-                at,
-                Box::new(move |_, cx| {
-                    entity.update(cx, |this, cx| {
-                        if !this.locked(cx) {
-                            if !this.ask.remove(&id) {
-                                this.ask.insert(id.clone());
-                            }
-                            cx.notify();
-                        }
-                    })
-                }),
-                window,
-                cx,
-            );
-            rows = rows.child(
-                group_row(i == 0, cx)
-                    .child(
-                        text(13., 400, cx.theme().foreground, label)
-                            .flex_1()
-                            .min_w_0()
-                            .truncate(),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(move || format!("agent-ask-{i}"))
-                            .child(toggle),
-                    ),
-            );
-        }
-        section = section.child(rows);
-        section
-    }
-
     fn footer(
         &self,
         draft: &Result<AgentSettings, form::Problem>,
@@ -648,7 +547,6 @@ impl Render for Agents {
                 .child(self.roles(saved, narrow, problem, window, cx))
                 .child(self.triage_timing(problem, window, cx));
         }
-        content = content.child(self.permissions(window, cx));
         root.child(
             div()
                 .relative()

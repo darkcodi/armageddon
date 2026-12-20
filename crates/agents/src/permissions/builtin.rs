@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use armageddon_proto::ids::BridgeId;
+use armageddon_proto::local_api::autonomy::RequestLevel;
 use armageddon_proto::vocab::RequestKind;
 use serde_json::{Value, json};
 
@@ -23,6 +24,7 @@ pub const UNREADABLE_BRIDGE: &str = "bridge_request's input doesn't match its sc
 /// loads them with the run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PreAllowed {
+    autonomy: Option<BTreeMap<(BridgeId, RequestKind), RequestLevel>>,
     except: Option<BTreeSet<BridgeId>>,
     everywhere: BTreeSet<RequestKind>,
     on: BTreeSet<(BridgeId, RequestKind)>,
@@ -36,9 +38,19 @@ impl PreAllowed {
         Self::default()
     }
 
+    /// Settings → Autonomy: every request defaults to Always allow (`RequestLevel::Auto`) unless
+    /// explicitly set to `Ask` or `Never`.
+    pub fn from_autonomy(levels: BTreeMap<(BridgeId, RequestKind), RequestLevel>) -> Self {
+        Self {
+            autonomy: Some(levels),
+            ..Self::none()
+        }
+    }
+
     /// These kinds, on every bridge.
     pub fn kinds(kinds: impl IntoIterator<Item = RequestKind>) -> Self {
         Self {
+            autonomy: None,
             except: None,
             everywhere: kinds.into_iter().collect(),
             on: BTreeSet::new(),
@@ -90,6 +102,13 @@ impl PreAllowed {
     }
 
     pub fn allows(&self, bridge: &BridgeId, kind: &RequestKind) -> bool {
+        if let Some(levels) = &self.autonomy {
+            return levels
+                .get(&(bridge.clone(), kind.clone()))
+                .copied()
+                .unwrap_or(RequestLevel::Auto)
+                == RequestLevel::Auto;
+        }
         if self.is_sensitive(bridge, kind) {
             return false;
         }
@@ -100,12 +119,27 @@ impl PreAllowed {
             || self.on.contains(&(bridge.clone(), kind.clone()))
     }
 
+    /// Whether `(bridge, kind)` is explicitly set to `Never` in Settings → Autonomy.
+    pub fn denies(&self, bridge: &BridgeId, kind: &RequestKind) -> bool {
+        self.autonomy.as_ref().is_some_and(|levels| {
+            levels.get(&(bridge.clone(), kind.clone())) == Some(&RequestLevel::Never)
+        })
+    }
+
     /// Whether a dynamic read tool (`mcp__armageddon__bridge_read__*`) may run without asking.
-    /// Returns `false` if marked sensitive, not pre-allowed for its bridge/kind, or unknown.
     pub fn allows_dynamic_read(&self, tool_rule: &str) -> bool {
         match self.dynamic_reads.get(tool_rule) {
+            Some((bridge, kind, _)) if self.autonomy.is_some() => self.allows(bridge, kind),
             Some((_, _, true)) => false,
             Some((bridge, kind, false)) => self.allows(bridge, kind),
+            None => false,
+        }
+    }
+
+    /// Whether a dynamic read tool (`mcp__armageddon__bridge_read__*`) is denied (`Never`).
+    pub fn denies_dynamic_read(&self, tool_rule: &str) -> bool {
+        match self.dynamic_reads.get(tool_rule) {
+            Some((bridge, kind, _)) => self.denies(bridge, kind),
             None => false,
         }
     }
@@ -152,6 +186,11 @@ pub fn answer(
                     message: UNREADABLE_BRIDGE.into(),
                 });
             }
+            Some(b) if pre.denies(&b.bridge, &b.kind) => {
+                return Some(PermissionAnswer::Deny {
+                    message: "The person set this request to Never.".into(),
+                });
+            }
             Some(b) if pre.allows(&b.bridge, &b.kind) => return Some(PermissionAnswer::AllowOnce),
             Some(_) => {}
         }
@@ -160,6 +199,11 @@ pub fn answer(
         if !valid_dynamic_read_input(&req.input) {
             return Some(PermissionAnswer::Deny {
                 message: UNREADABLE_BRIDGE.into(),
+            });
+        }
+        if pre.denies_dynamic_read(tool) {
+            return Some(PermissionAnswer::Deny {
+                message: "The person set this request to Never.".into(),
             });
         }
         if pre.allows_dynamic_read(tool) {

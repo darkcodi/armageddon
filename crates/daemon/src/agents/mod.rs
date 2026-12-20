@@ -180,11 +180,11 @@ impl Agents {
                     let store = permissions.clone();
                     let links = pre_links.clone();
                     Box::pin(async move {
-                        let base = match store.call(|s| Ok(s.agent_settings())).await {
-                            Ok(Ok(settings)) => PreAllowed::except(settings.investigator_ask),
-                            _ => {
+                        let base = match store.call(|s| s.request_autonomy()).await {
+                            Ok(levels) => PreAllowed::from_autonomy(levels),
+                            Err(_) => {
                                 tracing::error!(
-                                    "Cannot read agent settings. No investigator reads pre-approved."
+                                    "Cannot read request autonomy. No reads pre-approved."
                                 );
                                 PreAllowed::none()
                             }
@@ -196,15 +196,7 @@ impl Agents {
                             hellos = stored;
                         }
                         let dynamic = armageddon_agents::mcp::dynamic::tools_from_hellos(&hellos);
-                        let mut pre = base.with_dynamic_tools(&dynamic);
-                        for (bridge, hello) in &hellos {
-                            for req in &hello.request_kinds {
-                                if req.sensitive {
-                                    pre = pre.with_sensitive(bridge.clone(), req.kind.clone());
-                                }
-                            }
-                        }
-                        pre
+                        base.with_dynamic_tools(&dynamic)
                     })
                 }),
                 backoff: Default::default(),

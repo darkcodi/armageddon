@@ -1,14 +1,14 @@
 //! Rows are addressed by the daemon's IDs. A label is never a lookup key.
 use super::*;
 use armageddon_proto::{
-    ActionKind, BridgeId, ScopeId, StandardActionKind, local_api::BridgeStatus,
+    ActionKind, BridgeId, RequestKind, StandardActionKind, StandardRequestKind,
+    local_api::BridgeStatus,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Target {
     pub bridge: BridgeId,
     pub kind: ActionKind,
-    pub scope: Option<ScopeId>,
 }
 
 impl Target {
@@ -16,40 +16,38 @@ impl Target {
         Self {
             bridge: row.bridge.clone(),
             kind: row.kind.clone(),
-            scope: None,
         }
-    }
-    pub fn scoped(row: &Override) -> Self {
-        Self {
-            bridge: row.bridge.clone(),
-            kind: row.kind.clone(),
-            scope: Some(row.scope.clone()),
-        }
-    }
-    pub fn supports_scopes(&self) -> bool {
-        !matches!(
-            self.kind.standard(),
-            None | Some(StandardActionKind::TestEcho)
-        )
     }
     pub fn set(self, level: Level) -> AutonomyChange {
         AutonomyChange::Set {
             bridge: self.bridge,
             kind: self.kind,
-            scope: self.scope,
+            scope: None,
             level,
             confirmed: level == Level::Auto,
         }
     }
-    pub fn remove(self, rules: &Autonomy) -> Option<AutonomyChange> {
-        let scope = self.scope?;
-        let confirmed = rules.removal_may_enable_auto(&self.bridge, &self.kind, &scope);
-        Some(AutonomyChange::Remove {
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RequestTarget {
+    pub bridge: BridgeId,
+    pub kind: RequestKind,
+}
+
+impl RequestTarget {
+    pub fn of(row: &RequestKindLevel) -> Self {
+        Self {
+            bridge: row.bridge.clone(),
+            kind: row.kind.clone(),
+        }
+    }
+    pub fn set(self, level: RequestLevel) -> AutonomyChange {
+        AutonomyChange::SetRequest {
             bridge: self.bridge,
             kind: self.kind,
-            scope,
-            confirmed,
-        })
+            level,
+        }
     }
 }
 
@@ -94,10 +92,18 @@ pub(super) fn visible(s: &str) -> String {
 
 pub(super) fn level_name(level: Level) -> String {
     match level {
+        Level::Auto => "Always allow".into(),
+        Level::Countdown { seconds } => format!("Countdown {seconds} s"),
         Level::Ask => "Ask".into(),
         Level::Never => "Never".into(),
-        Level::Countdown { seconds } => format!("Countdown {seconds} s"),
-        Level::Auto => "Auto".into(),
+    }
+}
+
+pub(super) fn request_level_name(level: RequestLevel) -> &'static str {
+    match level {
+        RequestLevel::Auto => "Always allow",
+        RequestLevel::Ask => "Ask",
+        RequestLevel::Never => "Never",
     }
 }
 
@@ -110,16 +116,34 @@ pub(super) fn seconds(raw: &str) -> Option<u32> {
         .filter(|v| (1..=MAX_COUNTDOWN_SECONDS).contains(v))
 }
 
+fn standard_request_label(kind: &RequestKind) -> Option<&'static str> {
+    match kind.standard()? {
+        StandardRequestKind::Search => Some("Search"),
+        StandardRequestKind::Thread => Some("Read a thread"),
+        StandardRequestKind::Object => Some("Read an item"),
+        StandardRequestKind::ChangeDiff => Some("Read a change"),
+        StandardRequestKind::Scan | StandardRequestKind::TestPing => None,
+    }
+}
+
 pub(super) struct Snapshot {
     pub rules: Autonomy,
     pub bridges: Vec<Bridge>,
 }
 
 impl Snapshot {
-    pub fn bridge(&self, t: &Target) -> Option<&Bridge> {
+    fn bridge_by_id(&self, id: &BridgeId) -> Option<&Bridge> {
         self.bridges
             .iter()
-            .find(|b| b.id == t.bridge && !matches!(b.status, BridgeStatus::Removing { .. }))
+            .find(|b| &b.id == id && !matches!(b.status, BridgeStatus::Removing { .. }))
+    }
+
+    pub fn bridge(&self, t: &Target) -> Option<&Bridge> {
+        self.bridge_by_id(&t.bridge)
+    }
+
+    pub fn request_bridge(&self, t: &RequestTarget) -> Option<&Bridge> {
+        self.bridge_by_id(&t.bridge)
     }
 
     fn kind(&self, t: &Target) -> Option<&KindLevel> {
@@ -129,20 +153,15 @@ impl Snapshot {
             .find(|r| r.bridge == t.bridge && r.kind == t.kind)
     }
 
-    pub fn base(&self, t: &Target) -> Option<Level> {
-        self.kind(t).map(|r| r.level)
+    fn request_row(&self, t: &RequestTarget) -> Option<&RequestKindLevel> {
+        self.rules
+            .requests
+            .iter()
+            .find(|r| r.bridge == t.bridge && r.kind == t.kind)
     }
 
     fn levels(&self, t: &Target) -> Option<(Level, Option<Level>)> {
-        match &t.scope {
-            None => self.kind(t).map(|r| (r.level, r.previous_level)),
-            Some(id) => self
-                .rules
-                .overrides
-                .iter()
-                .find(|r| r.bridge == t.bridge && r.kind == t.kind && &r.scope == id)
-                .map(|r| (r.level, r.previous_level)),
-        }
+        self.kind(t).map(|r| (r.level, r.previous_level))
     }
 
     pub fn level(&self, t: &Target) -> Option<Level> {
@@ -153,6 +172,10 @@ impl Snapshot {
         self.levels(t).and_then(|(_, previous)| previous)
     }
 
+    pub fn request_level(&self, t: &RequestTarget) -> Option<RequestLevel> {
+        self.request_row(t).map(|r| r.level)
+    }
+
     pub fn can_apply(&self, t: &Target, level: Level) -> bool {
         // Keeping a capped level is itself a decision, once per affected rule.
         self.declared(t)
@@ -160,38 +183,34 @@ impl Snapshot {
             && self.levels(t) != Some((level, None))
     }
 
-    // Removing an expired scope still requires the current kind and its base level.
-    pub fn listing(&self, t: &Target) -> Option<&armageddon_proto::local_api::bridges::HelloFacts> {
-        let h = self.bridge(t)?.hello.as_ref()?;
-        (self.kind(t).is_some()
-            && h.action_kinds.iter().any(|k| k.kind == t.kind)
-            && t.kind.standard() != Some(StandardActionKind::TestEcho))
-        .then_some(h)
+    pub fn can_apply_request(&self, t: &RequestTarget, level: RequestLevel) -> bool {
+        self.request_declared(t) && self.request_level(t) != Some(level)
     }
 
     pub fn declared(&self, t: &Target) -> bool {
         // The daemon's own kinds (git.push) are no bridge's to declare: the daemon lists one for
-        // a bridge it serves, and it stands while that bridge does. They have no scopes.
+        // a bridge it serves, and it stands while that bridge does.
         if t.kind.local().is_some() {
-            return t.scope.is_none() && self.bridge(t).is_some() && self.kind(t).is_some();
+            return self.bridge(t).is_some() && self.kind(t).is_some();
         }
-        self.listing(t).is_some_and(|h| {
-            t.scope
-                .as_ref()
-                .is_none_or(|id| t.supports_scopes() && h.scopes.iter().any(|s| &s.id == id))
-        })
+        let Some(h) = self.bridge(t).and_then(|b| b.hello.as_ref()) else {
+            return false;
+        };
+        self.kind(t).is_some()
+            && h.action_kinds.iter().any(|k| k.kind == t.kind)
+            && t.kind.standard() != Some(StandardActionKind::TestEcho)
     }
 
-    pub fn unused<'a>(&'a self, t: &'a Target) -> impl Iterator<Item = Target> + 'a {
-        self.listing(t)
-            .into_iter()
-            .filter(|_| t.scope.is_none() && t.supports_scopes())
-            .flat_map(|h| &h.scopes)
-            .map(|s| Target {
-                scope: Some(s.id.clone()),
-                ..t.clone()
-            })
-            .filter(|row| self.level(row).is_none())
+    pub fn request_declared(&self, t: &RequestTarget) -> bool {
+        let Some(h) = self.request_bridge(t).and_then(|b| b.hello.as_ref()) else {
+            return false;
+        };
+        self.request_row(t).is_some()
+            && h.request_kinds.iter().any(|k| k.kind == t.kind)
+            && !matches!(
+                t.kind.standard(),
+                Some(StandardRequestKind::TestPing | StandardRequestKind::Scan)
+            )
     }
 
     pub fn names(&self, t: &Target) -> Names {
@@ -222,30 +241,11 @@ impl Snapshot {
             })
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| t.kind.to_string());
-        let scope = t.scope.as_ref().map(|id| {
-            hello
-                .and_then(|h| h.scopes.iter().find(|s| &s.id == id))
-                .map(|s| visible(&s.label))
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| id.to_string())
-        });
         let mut identity = format!("{bridge_name} ({}) · {label} ({})", t.bridge, t.kind);
-        if let (Some(name), Some(id)) = (&scope, &t.scope) {
-            identity.push_str(&format!(" · {name} ({id})"));
-        }
         if let Some(user) = &account {
             identity.push_str(&format!(" · as {user}"));
         }
-        let duplicate_scope = hello.is_some_and(|h| {
-            h.scopes.iter().any(|s| {
-                Some(&s.id) != t.scope.as_ref() && Some(&visible(&s.label)) == scope.as_ref()
-            })
-        });
-        let title = match scope {
-            Some(name) if t.kind.as_str() == "message.reply" => format!("Reply in {name}"),
-            Some(name) => format!("{label} · {name}"),
-            None => label,
-        };
+        let title = label;
         let duplicate = self
             .bridges
             .iter()
@@ -255,12 +255,8 @@ impl Snapshot {
                     .iter()
                     .any(|k| k.kind != t.kind && visible(&k.label) == title)
             });
-        let subtitle = if duplicate || duplicate_scope || !self.declared(t) {
-            let mut s = format!("{bridge_name} · {} · {}", t.bridge, t.kind);
-            if let Some(id) = &t.scope {
-                s.push_str(&format!(" · {id}"));
-            }
-            s
+        let subtitle = if duplicate || !self.declared(t) {
+            format!("{bridge_name} · {} · {}", t.bridge, t.kind)
         } else {
             bridge_name.clone()
         };
@@ -273,6 +269,64 @@ impl Snapshot {
             subtitle,
             identity,
             warning,
+        }
+    }
+
+    pub fn request_names(&self, t: &RequestTarget) -> Names {
+        let bridge = self.request_bridge(t);
+        let hello = bridge.and_then(|b| b.hello.as_ref());
+        let account = hello.and_then(|h| h.account.as_ref());
+        let who = account
+            .and_then(|a| a.name.as_deref())
+            .filter(|n| !n.trim().is_empty())
+            .map(|n| format!("@{}", visible(n.trim_start_matches('@'))));
+        let account = account.map(|a| {
+            let id = visible(a.id.as_str());
+            who.as_ref()
+                .map_or_else(|| id.clone(), |n| format!("{n} ({id})"))
+        });
+        let bridge_name = bridge
+            .map(|b| visible(&b.name))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| t.bridge.to_string());
+        let label = hello
+            .and_then(|h| h.request_kinds.iter().find(|k| k.kind == t.kind))
+            .and_then(|k| k.label.as_deref())
+            .map(visible)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| standard_request_label(&t.kind).map(str::to_owned))
+            .unwrap_or_else(|| t.kind.to_string());
+        let mut identity = format!("{bridge_name} ({}) · {label} ({})", t.bridge, t.kind);
+        if let Some(user) = &account {
+            identity.push_str(&format!(" · as {user}"));
+        }
+        let title = label;
+        let duplicate = self
+            .bridges
+            .iter()
+            .any(|b| b.id != t.bridge && visible(&b.name) == bridge_name)
+            || hello.is_some_and(|h| {
+                h.request_kinds.iter().any(|k| {
+                    k.kind != t.kind
+                        && k.label
+                            .as_deref()
+                            .map(visible)
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| standard_request_label(&k.kind).map(str::to_owned))
+                            .unwrap_or_else(|| k.kind.to_string())
+                            == title
+                })
+            });
+        let subtitle = if duplicate || !self.request_declared(t) {
+            format!("{bridge_name} · {} · {}", t.bridge, t.kind)
+        } else {
+            bridge_name
+        };
+        Names {
+            title,
+            subtitle,
+            identity,
+            warning: String::new(),
         }
     }
 }
@@ -320,5 +374,13 @@ pub(super) fn applied(reply: &AppliedAutonomy, change: &AutonomyChange) -> bool 
             .overrides
             .iter()
             .any(|r| &r.bridge == bridge && &r.kind == kind && &r.scope == scope),
+        AutonomyChange::SetRequest {
+            bridge,
+            kind,
+            level,
+        } => reply
+            .requests
+            .iter()
+            .any(|r| &r.bridge == bridge && &r.kind == kind && r.level == *level),
     }
 }

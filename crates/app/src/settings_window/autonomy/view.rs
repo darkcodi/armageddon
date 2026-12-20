@@ -6,22 +6,21 @@ use crate::{
 };
 use gpui::{AnyElement, Div, SharedString, div, px};
 use gpui_component::{ActiveTheme as _, h_flex, scroll::ScrollableElement as _, v_flex};
-use model::{level_name, seconds};
+use model::{level_name, request_level_name, seconds};
 
 #[derive(Clone)]
 enum Act {
     Edit(Target),
-    Add,
-    Scope(Target),
+    EditRequest(RequestTarget),
     Choose(Level),
+    ChooseRequest(RequestLevel),
     Cancel,
     Apply,
-    Remove(Target),
 }
 
 impl Page {
-    fn selected(&self, cx: &App) -> Option<(Target, Level)> {
-        let Editor::Level(t, choice) = self.editor.as_ref()? else {
+    fn selected_action(&self, cx: &App) -> Option<(Target, Level)> {
+        let Editor::Action(t, choice) = self.editor.as_ref()? else {
             return None;
         };
         let level = if matches!(choice, Level::Countdown { .. }) {
@@ -34,6 +33,13 @@ impl Page {
         Some((t.clone(), level))
     }
 
+    fn selected_request(&self) -> Option<(RequestTarget, RequestLevel)> {
+        let Editor::Request(t, choice) = self.editor.as_ref()? else {
+            return None;
+        };
+        Some((t.clone(), *choice))
+    }
+
     fn act(&mut self, epoch: u64, act: Act, window: &mut Window, cx: &mut Context<Self>) {
         if epoch != self.epoch || self.confirming || !self.editable(cx) {
             return;
@@ -42,10 +48,14 @@ impl Page {
         self.epoch = self.epoch.wrapping_add(1);
         match act {
             Act::Edit(t) => self.edit(t, window, cx),
-            Act::Add => self.editor = Some(Editor::Kind),
-            Act::Scope(t) => self.editor = Some(Editor::Scope(t)),
+            Act::EditRequest(t) => self.edit_request(t),
             Act::Choose(level) => {
-                if let Some(Editor::Level(_, choice)) = &mut self.editor {
+                if let Some(Editor::Action(_, choice)) = &mut self.editor {
+                    *choice = level;
+                }
+            }
+            Act::ChooseRequest(level) => {
+                if let Some(Editor::Request(_, choice)) = &mut self.editor {
                     *choice = level;
                 }
             }
@@ -54,21 +64,20 @@ impl Page {
                 self.input = None;
             }
             Act::Apply => {
-                let Some((t, level)) = self.selected(cx) else {
-                    return;
-                };
-                if !s.can_apply(&t, level) {
-                    return;
-                }
-                if level == Level::Auto {
-                    self.confirm(t, false, window, cx);
-                } else {
+                if let Some((t, level)) = self.selected_action(cx) {
+                    if !s.can_apply(&t, level) {
+                        return;
+                    }
+                    if level == Level::Auto {
+                        self.confirm(t, window, cx);
+                    } else {
+                        self.submit(t.set(level), window, cx);
+                    }
+                } else if let Some((t, level)) = self.selected_request() {
+                    if !s.can_apply_request(&t, level) {
+                        return;
+                    }
                     self.submit(t.set(level), window, cx);
-                }
-            }
-            Act::Remove(t) => {
-                if s.listing(&t).is_some() && s.level(&t).is_some() {
-                    self.confirm(t, true, window, cx);
                 }
             }
         }
@@ -144,6 +153,33 @@ impl Page {
             .into_any_element()
     }
 
+    fn chip(&self, shown: impl Into<SharedString>, warning: bool, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
+        let (fg, muted, danger) = (theme.foreground, theme.muted_foreground, theme.danger);
+        let glyph = || icon("chevron-down", 12, muted).absolute().left(px(1.));
+        let arrows = div()
+            .relative()
+            .w(px(14.))
+            .h(px(14.))
+            .child(
+                glyph()
+                    .top(px(-2.))
+                    .with_transformation(gpui::Transformation::rotate(gpui::percentage(0.5))),
+            )
+            .child(glyph().bottom(px(-2.)));
+        h_flex()
+            .flex_none()
+            .h(px(24.))
+            .pl(px(10.))
+            .pr(px(6.))
+            .gap(px(4.))
+            .rounded(px(6.))
+            .bg(theme.secondary)
+            .when(warning, |r| r.border_1().border_color(danger.opacity(0.45)))
+            .child(text(13., 400, fg, shown))
+            .child(arrows)
+    }
+
     fn row(
         &self,
         s: &Snapshot,
@@ -156,19 +192,16 @@ impl Page {
         let n = s.names(&t);
         let theme = cx.theme();
         let (fg, muted, danger) = (theme.foreground, theme.muted_foreground, theme.danger);
-        let scoped = t.scope.is_some();
         let active = s.declared(&t);
-        let warning = level == Level::Auto && (!scoped || t.supports_scopes());
-        let sub = if scoped && !t.supports_scopes() {
-            format!("No effect · {}", n.subtitle)
-        } else if !active {
+        let warning = level == Level::Auto;
+        let sub = if !active {
             format!("No longer declared · {}", n.subtitle)
         } else if warning {
             n.warning
         } else {
             n.subtitle
         };
-        let id = format!("{}-{i}", if scoped { "override" } else { "level" });
+        let id = format!("level-{i}");
         let mut summary = v_flex()
             .flex_1()
             .min_w_0()
@@ -203,50 +236,51 @@ impl Page {
                         .flex_none()
                         .p(px(6.))
                         .rounded(px(6.)),
-                    Act::Edit(t.clone()),
+                    Act::Edit(t),
                     cx,
                 ),
             );
         } else if active && editable {
-            let glyph = || icon("chevron-down", 12, muted).absolute().left(px(1.));
-            let arrows = div()
-                .relative()
-                .w(px(14.))
-                .h(px(14.))
-                .child(
-                    glyph()
-                        .top(px(-2.))
-                        .with_transformation(gpui::Transformation::rotate(gpui::percentage(0.5))),
-                )
-                .child(glyph().bottom(px(-2.)));
-            let chip = h_flex()
-                .flex_none()
-                .h(px(24.))
-                .pl(px(10.))
-                .pr(px(6.))
-                .gap(px(4.))
-                .rounded(px(6.))
-                .bg(theme.secondary)
-                .when(warning, |r| r.border_1().border_color(danger.opacity(0.45)))
-                .child(text(13., 400, fg, shown))
-                .child(arrows);
-            row = row.child(self.control(id, chip, Act::Edit(t.clone()), cx));
+            let chip = self.chip(shown, warning, cx);
+            row = row.child(self.control(id, chip, Act::Edit(t), cx));
         } else if previous.is_none() {
             row = row.child(text(13., 400, muted, shown).flex_none());
         }
-        if scoped && editable && s.listing(&t).is_some() {
-            row = row.child(
-                self.control(
-                    format!("remove-{i}"),
-                    h_flex()
-                        .size(px(24.))
-                        .justify_center()
-                        .rounded(px(6.))
-                        .child(icon("circle-minus", 14, muted)),
-                    Act::Remove(t),
-                    cx,
-                ),
-            );
+        row
+    }
+
+    fn request_row(
+        &self,
+        s: &Snapshot,
+        t: RequestTarget,
+        level: RequestLevel,
+        i: usize,
+        editable: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let n = s.request_names(&t);
+        let theme = cx.theme();
+        let (fg, muted) = (theme.foreground, theme.muted_foreground);
+        let active = s.request_declared(&t);
+        let sub = if !active {
+            format!("No longer declared · {}", n.subtitle)
+        } else {
+            n.subtitle
+        };
+        let id = format!("request-{i}");
+        let summary = v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(px(2.))
+            .child(text(13., 400, fg, n.title).truncate())
+            .child(text(12., 400, muted, sub).min_w_0().truncate());
+        let shown = request_level_name(level);
+        let mut row = group_row(i == 0, cx).min_h(px(58.)).child(summary);
+        if active && editable {
+            let chip = self.chip(shown, false, cx);
+            row = row.child(self.control(id, chip, Act::EditRequest(t), cx));
+        } else {
+            row = row.child(text(13., 400, muted, shown).flex_none());
         }
         row
     }
@@ -281,7 +315,7 @@ impl Page {
         cx: &mut Context<Self>,
     ) -> Div {
         let mut body = v_flex().gap(px(8.)).p(px(16.));
-        let (fg, muted) = (cx.theme().foreground, cx.theme().muted_foreground);
+        let muted = cx.theme().muted_foreground;
         let mut buttons = h_flex().gap(px(8.)).justify_end().child(self.option(
             "cancel-edit".into(),
             "Cancel",
@@ -290,59 +324,13 @@ impl Page {
             cx,
         ));
         match editor {
-            Editor::Kind | Editor::Scope(_) => {
-                let targets: Vec<_> = match editor {
-                    Editor::Scope(t) => s.unused(t).collect(),
-                    _ => s
-                        .rules
-                        .kinds
-                        .iter()
-                        .map(Target::base)
-                        .filter(|t| s.unused(t).next().is_some())
-                        .collect(),
-                };
-                let title = if matches!(editor, Editor::Kind) {
-                    "Choose an action"
-                } else {
-                    "Choose a scope"
-                };
-                body = body.child(text(13., 600, fg, title));
-                for (i, t) in targets.into_iter().enumerate() {
-                    let name = s.names(&t).identity;
-                    let act = if t.scope.is_some() {
-                        Act::Edit(t)
-                    } else {
-                        Act::Scope(t)
-                    };
-                    body = body.child(
-                        self.control(
-                            format!("pick-{i}"),
-                            text(13., 400, fg, name)
-                                .p(px(6.))
-                                .rounded(px(6.))
-                                .whitespace_normal(),
-                            act,
-                            cx,
-                        ),
-                    );
-                }
-            }
-            Editor::Level(t, choice) => {
+            Editor::Action(t, choice) => {
                 body = body.child(text(12., 400, muted, s.names(t).identity).whitespace_normal());
-                if t.scope.is_some()
-                    && let Some(base) = s.base(t)
-                {
-                    let inherited = format!(
-                        "Without an override this follows {}. Where scopes overlap, the most cautious override wins.",
-                        level_name(base)
-                    );
-                    body = body.child(text(12., 400, muted, inherited).whitespace_normal());
-                }
                 let mut options = h_flex().gap(px(6.)).flex_wrap();
                 for (name, level) in [
-                    ("Ask", Level::Ask),
+                    ("Always allow", Level::Auto),
                     ("Countdown", Level::Countdown { seconds: 30 }),
-                    ("Auto", Level::Auto),
+                    ("Ask", Level::Ask),
                     ("Never", Level::Never),
                 ] {
                     // git.push is Ask or Never: no other level is offered for it.
@@ -359,7 +347,7 @@ impl Page {
                     ));
                 }
                 body = body.child(options);
-                let selected = self.selected(cx);
+                let selected = self.selected_action(cx);
                 if matches!(choice, Level::Countdown { .. })
                     && let Some(input) = &self.input
                 {
@@ -395,7 +383,7 @@ impl Page {
                             12.,
                             400,
                             cx.theme().danger,
-                            "Auto sends without showing you first.",
+                            "Always allow sends without showing you first.",
                         )
                         .whitespace_normal(),
                     );
@@ -406,65 +394,67 @@ impl Page {
                 } else {
                     "Apply"
                 };
-                if ready {
-                    buttons = buttons.child(
-                        self.control(
-                            "apply".into(),
-                            h_flex()
-                                .h(px(28.))
-                                .px(px(12.))
-                                .rounded(px(6.))
-                                .bg(cx.theme().button_primary)
-                                .child(text(13., 500, cx.theme().button_primary_foreground, label)),
-                            Act::Apply,
-                            cx,
-                        ),
-                    );
-                } else {
-                    buttons = buttons.child(ui::button(
-                        "disabled-apply",
-                        label,
-                        ButtonKind::Primary,
-                        ButtonHeight::Regular,
-                        ButtonState::Disabled,
+                buttons = buttons.child(self.apply_button(ready, label, cx));
+            }
+            Editor::Request(t, choice) => {
+                body = body
+                    .child(text(12., 400, muted, s.request_names(t).identity).whitespace_normal());
+                let mut options = h_flex().gap(px(6.)).flex_wrap();
+                for (name, level) in [
+                    ("Always allow", RequestLevel::Auto),
+                    ("Ask", RequestLevel::Ask),
+                    ("Never", RequestLevel::Never),
+                ] {
+                    let selected = level == *choice;
+                    options = options.child(self.option(
+                        format!("choose-{name}"),
+                        name,
+                        selected,
+                        Act::ChooseRequest(level),
                         cx,
                     ));
                 }
+                body = body.child(options);
+                let ready = s.can_apply_request(t, *choice);
+                buttons = buttons.child(self.apply_button(ready, "Apply", cx));
             }
         }
         body.child(buttons)
     }
 
-    fn confirm(&mut self, t: Target, remove: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn apply_button(&self, ready: bool, label: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        if ready {
+            self.control(
+                "apply".into(),
+                h_flex()
+                    .h(px(28.))
+                    .px(px(12.))
+                    .rounded(px(6.))
+                    .bg(cx.theme().button_primary)
+                    .child(text(13., 500, cx.theme().button_primary_foreground, label)),
+                Act::Apply,
+                cx,
+            )
+        } else {
+            ui::button(
+                "disabled-apply",
+                label,
+                ButtonKind::Primary,
+                ButtonHeight::Regular,
+                ButtonState::Disabled,
+                cx,
+            )
+            .into_any_element()
+        }
+    }
+
+    fn confirm(&mut self, t: Target, window: &mut Window, cx: &mut Context<Self>) {
         let Some(s) = &self.snapshot else { return };
         let identity = s.names(&t).identity;
-        let (title, body, action, change) = if remove {
-            let base = level_name(s.base(&t).unwrap_or(Level::Ask));
-            let Some(change) = t.remove(&s.rules) else {
-                return;
-            };
-            let message = if matches!(
-                change,
-                AutonomyChange::Remove {
-                    confirmed: true,
-                    ..
-                }
-            ) {
-                format!(
-                    "The base level is {base}. Removing this override may enable Auto and send without asking."
-                )
-            } else {
-                format!("The base level is {base}. Other matching overrides still apply.")
-            };
-            ("Remove this override?", message, "Remove", change)
-        } else {
-            (
-                "Send without asking?",
-                "Armageddon will do this without showing you first.".into(),
-                "Set to Auto",
-                t.set(Level::Auto),
-            )
-        };
+        let title = "Send without asking?";
+        let body = "Armageddon will do this without showing you first.".to_owned();
+        let action = "Set to Always allow";
+        let change = t.set(Level::Auto);
         self.confirming = true;
         let epoch = self.epoch;
         let page = cx.weak_entity();
@@ -589,15 +579,15 @@ impl Page {
     }
 }
 
-fn heading(label: &'static str, cx: &App) -> Div {
+fn heading(label: &'static str, first: bool, cx: &App) -> Div {
     text(13., 600, cx.theme().foreground, label)
-        .mt(px(26.))
+        .mt(px(if first { 4. } else { 26. }))
         .mb(px(8.))
 }
 
 impl Render for Page {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (muted, link) = (cx.theme().muted_foreground, cx.theme().link);
+        let muted = cx.theme().muted_foreground;
         let mut body = v_flex()
             .w_full()
             .max_w(px(super::super::COLUMN_WIDTH + 40.))
@@ -666,28 +656,23 @@ impl Render for Page {
         }
         let editable = self.editable(cx);
         if let Some(s) = &self.snapshot {
-            let review = s.rules.kinds.iter().any(|r| r.previous_level.is_some())
-                || s.rules.overrides.iter().any(|r| r.previous_level.is_some());
-            let intro = if review {
-                "The previous sender couldn’t be verified. Review each affected rule and apply the level you want to keep."
-            } else {
-                "Ask is the default. Auto and Countdown can send without asking again."
-            };
-            body = body.child(
-                text(13., 400, muted, intro)
-                    .debug_selector(move || intro.into())
-                    .whitespace_normal(),
-            );
-            if s.rules.kinds.is_empty() {
+            let review = s.rules.kinds.iter().any(|r| r.previous_level.is_some());
+            if review {
+                let intro = "The previous sender couldn’t be verified. Review each affected rule and apply the level you want to keep.";
                 body = body.child(
-                    text(
-                        13.,
-                        400,
-                        muted,
-                        "No bridge has declared an outward action yet.",
-                    )
-                    .mt(px(16.)),
+                    text(13., 400, muted, intro)
+                        .debug_selector(move || intro.into())
+                        .whitespace_normal(),
                 );
+            }
+            body = body.child(heading("Actions", !review, cx));
+            if s.rules.kinds.is_empty() {
+                body = body.child(text(
+                    13.,
+                    400,
+                    muted,
+                    "No bridge has declared an action yet.",
+                ));
             } else {
                 let mut kinds = group(cx);
                 for (i, r) in s.rules.kinds.iter().enumerate() {
@@ -700,73 +685,41 @@ impl Render for Page {
                         editable,
                         cx,
                     ));
-                    if let Some(e @ Editor::Level(target, _)) = &self.editor
+                    if let Some(e @ Editor::Action(target, _)) = &self.editor
                         && *target == t
                     {
                         kinds = kinds.child(self.editor(s, e, window, cx));
                     }
                 }
                 let hint = "Countdown sends when the timer runs out unless you cancel. Never stops Armageddon from preparing it.";
-                body = body
-                    .child(heading("Outward actions", cx))
-                    .child(kinds)
-                    .child(
-                        text(12., 400, muted, hint)
-                            .whitespace_normal()
-                            .mt(px(8.))
-                            .px(px(16.)),
-                    );
+                body = body.child(kinds).child(
+                    text(12., 400, muted, hint)
+                        .whitespace_normal()
+                        .mt(px(8.))
+                        .px(px(16.)),
+                );
             }
-            if !s.rules.overrides.is_empty() || editable {
-                let mut overrides = group(cx);
-                for (i, r) in s.rules.overrides.iter().enumerate() {
-                    let t = Target::scoped(r);
-                    overrides = overrides.child(self.row(
-                        s,
-                        t.clone(),
-                        (r.level, r.previous_level),
-                        i,
-                        editable,
-                        cx,
-                    ));
-                    if let Some(e @ Editor::Level(target, _)) = &self.editor
+            body = body.child(heading("Requests", false, cx));
+            if s.rules.requests.is_empty() {
+                body = body.child(text(
+                    13.,
+                    400,
+                    muted,
+                    "No bridge has declared a request yet.",
+                ));
+            } else {
+                let mut requests = group(cx);
+                for (i, r) in s.rules.requests.iter().enumerate() {
+                    let t = RequestTarget::of(r);
+                    requests =
+                        requests.child(self.request_row(s, t.clone(), r.level, i, editable, cx));
+                    if let Some(e @ Editor::Request(target, _)) = &self.editor
                         && *target == t
                     {
-                        overrides = overrides.child(self.editor(s, e, window, cx));
+                        requests = requests.child(self.editor(s, e, window, cx));
                     }
                 }
-                let can_add = s
-                    .rules
-                    .kinds
-                    .iter()
-                    .map(Target::base)
-                    .any(|t| s.unused(&t).next().is_some());
-                if editable && can_add {
-                    overrides = overrides.child(
-                        group_row(s.rules.overrides.is_empty(), cx)
-                            .min_h(px(40.))
-                            .child(
-                                self.control(
-                                    "add-override".into(),
-                                    h_flex()
-                                        .gap(px(12.))
-                                        .rounded(px(5.))
-                                        .child(icon("plus", 16, link))
-                                        .child(text(13., 400, link, "Add override")),
-                                    Act::Add,
-                                    cx,
-                                ),
-                            ),
-                    );
-                }
-                if let Some(e) = &self.editor
-                    && !matches!(e, Editor::Level(t, _) if s.level(t).is_some())
-                {
-                    overrides = overrides.child(self.editor(s, e, window, cx));
-                }
-                if !s.rules.overrides.is_empty() || editable && can_add {
-                    body = body.child(heading("Overrides", cx)).child(overrides);
-                }
+                body = body.child(requests);
             }
         }
         div()

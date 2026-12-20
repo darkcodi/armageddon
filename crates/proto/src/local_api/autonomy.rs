@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::Problem;
 use crate::ids::{BridgeId, ScopeId, ascii_grammar};
 use crate::macros::checked_string;
-use crate::vocab::ActionKind;
+use crate::vocab::{ActionKind, RequestKind};
 
 /// A kind's level. `{"level": "countdown", "seconds": 30}` where it sits in its owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -29,6 +29,18 @@ pub enum Level {
     /// Sends without showing it to you first.
     Auto,
     /// Never even prepared.
+    Never,
+}
+
+/// A request kind's level: Always allow (`auto`), `ask`, or `never`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "level", rename_all = "snake_case")]
+pub enum RequestLevel {
+    /// Allowed without asking (the default for requests).
+    Auto,
+    /// Asks the person each time.
+    Ask,
+    /// Denied without asking.
     Never,
 }
 
@@ -68,6 +80,18 @@ pub struct Autonomy {
     pub revision: Option<AutonomyRevision>,
     pub kinds: Vec<KindLevel>,
     pub overrides: Vec<Override>,
+    /// Request kinds each bridge declares (excluding `test.ping` and `scan`), at their level.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requests: Vec<RequestKindLevel>,
+}
+
+/// A request kind of a bridge, at its level. Its label is the bridge's, from hello.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestKindLevel {
+    pub bridge: BridgeId,
+    pub kind: RequestKind,
+    #[serde(flatten)]
+    pub level: RequestLevel,
 }
 
 /// A kind of a bridge, at its level. Its label is the bridge's, from hello.
@@ -196,6 +220,12 @@ pub enum AutonomyChange {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         confirmed: bool,
     },
+    SetRequest {
+        bridge: BridgeId,
+        kind: RequestKind,
+        #[serde(flatten)]
+        level: RequestLevel,
+    },
 }
 
 /// The resulting snapshot. Unlike a legacy read, a successful apply always
@@ -205,6 +235,9 @@ pub struct AppliedAutonomy {
     pub revision: AutonomyRevision,
     pub kinds: Vec<KindLevel>,
     pub overrides: Vec<Override>,
+    /// Request kinds each bridge declares (excluding `test.ping` and `scan`), at their level.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requests: Vec<RequestKindLevel>,
 }
 
 impl From<AppliedAutonomy> for Autonomy {
@@ -213,6 +246,7 @@ impl From<AppliedAutonomy> for Autonomy {
             revision: Some(value.revision),
             kinds: value.kinds,
             overrides: value.overrides,
+            requests: value.requests,
         }
     }
 }
@@ -276,6 +310,7 @@ impl ApplyAutonomy {
                 current.removal_may_enable_auto(bridge, kind, scope),
                 *confirmed,
             ),
+            AutonomyChange::SetRequest { .. } => (false, false),
         };
         if confirmed != needs_confirmation {
             return Err(ApplyError::Invalid(Problem::new(
@@ -364,5 +399,47 @@ mod tests {
         assert_eq!(o.level, Level::Never);
         assert_eq!(o.previous_level, Some(Level::Countdown { seconds: 30 }));
         assert!(!current.removal_may_enable_auto(&k.bridge, &k.kind, &o.scope));
+    }
+
+    #[test]
+    fn request_levels_round_trip_and_set_request_checks_revision() {
+        let data = json!({
+            "revision": "r1",
+            "kinds": [],
+            "overrides": [],
+            "requests": [
+                {"bridge": "slack", "kind": "search", "level": "auto"},
+                {"bridge": "slack", "kind": "thread", "level": "ask"},
+                {"bridge": "splunk", "kind": "x.splunk.export", "level": "never"}
+            ]
+        });
+        let applied: AppliedAutonomy = serde_json::from_value(data.clone()).unwrap();
+        assert_eq!(json!(applied), data);
+        let current: Autonomy = applied.into();
+        assert_eq!(current.requests[0].level, RequestLevel::Auto);
+        assert_eq!(current.requests[1].level, RequestLevel::Ask);
+        assert_eq!(current.requests[2].level, RequestLevel::Never);
+
+        let change = ApplyAutonomy {
+            revision: "r1".try_into().unwrap(),
+            change: AutonomyChange::SetRequest {
+                bridge: "slack".try_into().unwrap(),
+                kind: "search".try_into().unwrap(),
+                level: RequestLevel::Ask,
+            },
+        };
+        assert_eq!(change.check_against(&current), Ok(()));
+        assert_eq!(
+            json!(change),
+            json!({
+                "revision": "r1",
+                "change": {
+                    "op": "set_request",
+                    "bridge": "slack",
+                    "kind": "search",
+                    "level": "ask"
+                }
+            })
+        );
     }
 }

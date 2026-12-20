@@ -41,7 +41,12 @@ pub(in crate::store) fn forget(
     out: &mut Executed,
 ) -> Result<(), StoreError> {
     retire(conn, bridge, now, out, MARK)?;
-    for table in ["autonomy_levels", "autonomy_overrides", "target_scopes"] {
+    for table in [
+        "autonomy_levels",
+        "autonomy_overrides",
+        "autonomy_request_levels",
+        "target_scopes",
+    ] {
         conn.execute(
             &format!("DELETE FROM {table} WHERE bridge_id = ?1"),
             [bridge.as_str()],

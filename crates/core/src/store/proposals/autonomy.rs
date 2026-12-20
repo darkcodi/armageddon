@@ -40,13 +40,17 @@
 //!   matches. Losing the binding invalidates the post. Other proposals never
 //!   inherit the route as evidence.
 
+use std::collections::BTreeMap;
+
 use armageddon_proto::error::Problem;
 use armageddon_proto::local_api::autonomy::{
     AppliedAutonomy, ApplyAutonomy, ApplyError, Autonomy, AutonomyChange, AutonomyRevision,
-    KindLevel, Level, Override, RemoveOverride, SetAutonomy,
+    KindLevel, Level, Override, RemoveOverride, RequestKindLevel, RequestLevel, SetAutonomy,
 };
 use armageddon_proto::local_api::{ApiError, ApiErrorCode};
-use armageddon_proto::{ActionKind, BridgeId, Hello, ScopeId, StandardActionKind};
+use armageddon_proto::{
+    ActionKind, BridgeId, Hello, RequestKind, ScopeId, StandardActionKind, StandardRequestKind,
+};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
 
@@ -128,6 +132,41 @@ fn read_level(level: &str, seconds: Option<u32>) -> Result<Level, StoreError> {
         ("never", None) => Level::Never,
         _ => return Err(StoreError::decode("level", level)),
     })
+}
+
+fn request_level_column(level: RequestLevel) -> &'static str {
+    match level {
+        RequestLevel::Auto => "auto",
+        RequestLevel::Ask => "ask",
+        RequestLevel::Never => "never",
+    }
+}
+
+fn read_request_level(level: &str) -> Result<RequestLevel, StoreError> {
+    Ok(match level {
+        "auto" => RequestLevel::Auto,
+        "ask" => RequestLevel::Ask,
+        "never" => RequestLevel::Never,
+        _ => return Err(StoreError::decode("request level", level)),
+    })
+}
+
+const REQUEST_LEVEL: &str =
+    "SELECT level FROM autonomy_request_levels WHERE bridge_id = ?1 AND kind = ?2";
+
+fn request_level(
+    conn: &Connection,
+    bridge: &BridgeId,
+    kind: &RequestKind,
+) -> Result<RequestLevel, StoreError> {
+    let row: Option<String> = conn
+        .prepare_cached(REQUEST_LEVEL)?
+        .query_row(params![bridge.as_str(), kind.as_str()], |row| row.get(0))
+        .optional()?;
+    match row {
+        Some(level) => read_request_level(&level),
+        None => Ok(RequestLevel::Auto),
+    }
 }
 
 /// One indexed lookup per override. A target matching either role on this
@@ -424,6 +463,17 @@ fn listed(hello: &Hello) -> impl Iterator<Item = &ActionKind> {
         .filter(|k| k.standard() != Some(StandardActionKind::TestEcho))
 }
 
+/// The request kinds a hello lists in Settings → Autonomy: every one it declares except
+/// `test.ping` and `scan`.
+fn listed_requests(hello: &Hello) -> impl Iterator<Item = &RequestKind> {
+    hello.request_kinds.iter().map(|d| &d.kind).filter(|k| {
+        !matches!(
+            k.standard(),
+            Some(StandardRequestKind::TestPing | StandardRequestKind::Scan)
+        )
+    })
+}
+
 /// The daemon's own kinds `bridge` has a level for.
 /// No hello declares them (SPEC §15.2).
 fn local_kinds(_conn: &Connection, _bridge: &BridgeId) -> Result<Vec<ActionKind>, StoreError> {
@@ -508,6 +558,7 @@ fn read(conn: &Connection) -> Result<AppliedAutonomy, StoreError> {
         revision: revision(conn)?,
         kinds: Vec::new(),
         overrides: Vec::new(),
+        requests: Vec::new(),
     };
     for (bridge, hello) in bridges {
         let bridge: BridgeId = checked("bridge id", bridge)?;
@@ -542,6 +593,13 @@ fn read(conn: &Connection) -> Result<AppliedAutonomy, StoreError> {
             }
         }
         autonomy.overrides.extend(overrides);
+        for kind in listed_requests(&hello) {
+            autonomy.requests.push(RequestKindLevel {
+                bridge: bridge.clone(),
+                kind: kind.clone(),
+                level: request_level(conn, &bridge, kind)?,
+            });
+        }
     }
     fit_review(
         &mut autonomy,
@@ -557,6 +615,28 @@ impl Store {
         let snapshot = read(&tx)?;
         tx.commit()?;
         Ok(snapshot.into())
+    }
+
+    /// Explicit per-(bridge, request kind) autonomy levels for non-removing bridges.
+    /// Absent entries default to [`RequestLevel::Auto`].
+    pub fn request_autonomy(
+        &self,
+    ) -> Result<BTreeMap<(BridgeId, RequestKind), RequestLevel>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT r.bridge_id, r.kind, r.level
+             FROM autonomy_request_levels r
+             JOIN bridges b USING (bridge_id)
+             WHERE b.removing = 0",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            let bridge: BridgeId = checked("bridge id", row.get(0)?)?;
+            let kind: RequestKind = checked("request kind", row.get(1)?)?;
+            let level = read_request_level(&row.get::<_, String>(2)?)?;
+            out.insert((bridge, kind), level);
+        }
+        Ok(out)
     }
 
     /// Apply exactly the choice confirmed against the current snapshot.
@@ -646,46 +726,65 @@ fn write(
     guarded: bool,
     now: jiff::Timestamp,
 ) -> Result<(AppliedAutonomy, Executed), CallError> {
-    let (bridge, kind) = match change {
-        AutonomyChange::Set { bridge, kind, .. } | AutonomyChange::Remove { bridge, kind, .. } => {
-            (bridge, kind)
-        }
-    };
     let prefix = if guarded { "change." } else { "" };
-    if guarded || matches!(change, AutonomyChange::Set { .. }) {
-        let hello = hello(conn, bridge)?.ok_or_else(|| not_found(format!("no bridge {bridge}")))?;
-        if !listed(&hello).any(|k| k == kind) && !local_kinds(conn, bridge)?.contains(kind) {
-            return Err(invalid_all(vec![Problem::new(
-                format!("{prefix}kind"),
-                format!("{bridge} declares no {kind} with a level of its own"),
-            )]));
-        }
-        if let AutonomyChange::Set {
-            scope: Some(scope), ..
-        } = change
-        {
-            if roles(kind).is_empty() {
-                return Err(invalid(
-                    &format!("{prefix}scope"),
-                    format!("{kind} has no scoped target"),
-                ));
+    let (bridge, kind, scope) = match change {
+        AutonomyChange::SetRequest {
+            bridge,
+            kind,
+            level,
+        } => {
+            let hello =
+                hello(conn, bridge)?.ok_or_else(|| not_found(format!("no bridge {bridge}")))?;
+            if !listed_requests(&hello).any(|k| k == kind) {
+                return Err(invalid_all(vec![Problem::new(
+                    format!("{prefix}kind"),
+                    format!("{bridge} declares no {kind} request with a level of its own"),
+                )]));
             }
-            if !hello.scopes.iter().any(|s| &s.id == scope) {
-                return Err(invalid(
-                    &format!("{prefix}scope"),
-                    format!("{bridge} declares no scope {scope}"),
-                ));
-            }
+            let at = ns(now.into())?;
+            conn.prepare_cached(
+                "INSERT INTO autonomy_request_levels (bridge_id, kind, level, set_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (bridge_id, kind) DO UPDATE SET level = excluded.level,
+                   set_at = excluded.set_at",
+            )?
+            .execute(params![
+                bridge.as_str(),
+                kind.as_str(),
+                request_level_column(*level),
+                at
+            ])?;
+            return Ok((read(conn)?, Executed::default()));
         }
-    }
-
-    match change {
         AutonomyChange::Set {
+            bridge,
+            kind,
             scope,
             level,
             confirmed,
-            ..
         } => {
+            let hello =
+                hello(conn, bridge)?.ok_or_else(|| not_found(format!("no bridge {bridge}")))?;
+            if !listed(&hello).any(|k| k == kind) && !local_kinds(conn, bridge)?.contains(kind) {
+                return Err(invalid_all(vec![Problem::new(
+                    format!("{prefix}kind"),
+                    format!("{bridge} declares no {kind} with a level of its own"),
+                )]));
+            }
+            if let Some(scope) = scope {
+                if roles(kind).is_empty() {
+                    return Err(invalid(
+                        &format!("{prefix}scope"),
+                        format!("{kind} has no scoped target"),
+                    ));
+                }
+                if !hello.scopes.iter().any(|s| &s.id == scope) {
+                    return Err(invalid(
+                        &format!("{prefix}scope"),
+                        format!("{bridge} declares no scope {scope}"),
+                    ));
+                }
+            }
             let at = ns(now.into())?;
             let (level, seconds) = level_columns(*level);
             if let Some(scope) = scope {
@@ -723,8 +822,25 @@ fn write(
                     at
                 ])?;
             }
+            (bridge, kind, scope.as_ref())
         }
-        AutonomyChange::Remove { scope, .. } => {
+        AutonomyChange::Remove {
+            bridge,
+            kind,
+            scope,
+            ..
+        } => {
+            if guarded {
+                let hello =
+                    hello(conn, bridge)?.ok_or_else(|| not_found(format!("no bridge {bridge}")))?;
+                if !listed(&hello).any(|k| k == kind) && !local_kinds(conn, bridge)?.contains(kind)
+                {
+                    return Err(invalid_all(vec![Problem::new(
+                        format!("{prefix}kind"),
+                        format!("{bridge} declares no {kind} with a level of its own"),
+                    )]));
+                }
+            }
             let removed = conn
                 .prepare_cached(
                     "DELETE FROM autonomy_overrides WHERE bridge_id = ?1 AND kind = ?2 AND scope = ?3",
@@ -735,13 +851,10 @@ fn write(
                     "no override of {kind} in {scope} on {bridge}"
                 )));
             }
+            (bridge, kind, Some(scope))
         }
-    }
-    // V22 already rotates on the write, including a same-level Set.
-    let scope = match change {
-        AutonomyChange::Set { scope, .. } => scope.as_ref(),
-        AutonomyChange::Remove { scope, .. } => Some(scope),
     };
+    // V22 already rotates on the write, including a same-level Set.
     conn.prepare_cached(
         "UPDATE autonomy_review SET pending=0
         WHERE bridge_id=?1 AND kind=?2 AND scope=?3 AND pending=1",

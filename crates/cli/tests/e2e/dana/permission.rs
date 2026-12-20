@@ -239,10 +239,15 @@ async fn investigator_search_is_preallowed_then_held_for_the_app() {
     let first = dispatched(&e, session, &calls, 1, &default).await;
     check_permission_mode(&e);
     let pid = fs::read_to_string(e.path("log/pid")).unwrap();
-    let mut settings = app.ok("agents.settings_get", json!({})).await;
-    settings["investigator_ask"] = json!(["slack"]);
-    app.ok("agents.settings_put", json!({"settings":settings}))
-        .await;
+    let autonomy = app.ok("autonomy.get", json!({})).await;
+    app.ok(
+        "autonomy.apply",
+        json!({
+            "revision": autonomy["revision"],
+            "change": {"op": "set_request", "bridge": "slack", "kind": "search", "level": "ask"}
+        }),
+    )
+    .await;
     complete(&e, &first, FIRST).await;
 
     let denied = waiting(&e, &mut inbox, session, &refused).await;

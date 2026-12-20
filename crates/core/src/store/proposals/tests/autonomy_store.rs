@@ -522,3 +522,78 @@ fn equal_writes_via_either_writer_invalidate_an_older_revision() {
         denied(&mut store, &old, ApiErrorCode::Conflict, None);
     }
 }
+
+#[test]
+fn request_autonomy_defaults_to_auto_rotates_revision_and_cleans_up_on_removal() {
+    use armageddon_proto::local_api::autonomy::RequestLevel;
+
+    let mut store = world();
+    let mut h = hello(
+        "slack",
+        serde_json::json!([{"kind":"message.reply","label":"Reply"}]),
+    );
+    h.request_kinds = serde_json::from_value(serde_json::json!([
+        {"kind": "test.ping"},
+        {"kind": "scan"},
+        {"kind": "thread", "label": "Read a thread"},
+        {"kind": "search", "label": "Search", "sensitive": true}
+    ]))
+    .unwrap();
+    store.set_hello(&bridge("slack"), &h, t("11:05")).unwrap();
+
+    // Only non-scan, non-test.ping requests are listed, all defaulting to Auto.
+    let initial = store.autonomy().unwrap();
+    assert_eq!(initial.requests.len(), 2);
+    assert_eq!(initial.requests[0].kind.as_str(), "thread");
+    assert_eq!(initial.requests[0].level, RequestLevel::Auto);
+    assert_eq!(initial.requests[1].kind.as_str(), "search");
+    assert_eq!(initial.requests[1].level, RequestLevel::Auto);
+    assert!(store.request_autonomy().unwrap().is_empty());
+
+    // Setting a request rotates revision and persists.
+    let rev = initial.revision.unwrap();
+    let (applied, _) = store
+        .apply_autonomy(
+            &ApplyAutonomy {
+                revision: rev.clone(),
+                change: AutonomyChange::SetRequest {
+                    bridge: bridge("slack"),
+                    kind: "search".parse().unwrap(),
+                    level: RequestLevel::Ask,
+                },
+            },
+            t("11:06"),
+        )
+        .unwrap();
+    assert_ne!(applied.revision, rev);
+    assert_eq!(applied.requests[1].level, RequestLevel::Ask);
+    assert_eq!(
+        store
+            .request_autonomy()
+            .unwrap()
+            .get(&(bridge("slack"), "search".parse().unwrap())),
+        Some(&RequestLevel::Ask)
+    );
+
+    // test.ping, scan, and undeclared request kinds are refused.
+    for bad in ["test.ping", "scan", "object"] {
+        let req = ApplyAutonomy {
+            revision: version(&store),
+            change: AutonomyChange::SetRequest {
+                bridge: bridge("slack"),
+                kind: bad.parse().unwrap(),
+                level: RequestLevel::Never,
+            },
+        };
+        denied(
+            &mut store,
+            &req,
+            ApiErrorCode::InvalidParams,
+            Some("change.kind"),
+        );
+    }
+
+    // Forgetting the bridge cleans up its request autonomy rows.
+    store.forget_bridge(&bridge("slack"), t("11:10")).unwrap();
+    assert!(store.request_autonomy().unwrap().is_empty());
+}

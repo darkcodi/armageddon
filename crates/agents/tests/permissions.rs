@@ -1078,3 +1078,81 @@ async fn sensitive_dynamic_read_triggers_permission_ask_and_allows_when_person_a
     .expect("approved sensitive dynamic read should be answered AllowOnce");
     handle.stop().await.unwrap();
 }
+
+#[test]
+fn request_autonomy_allows_by_default_including_sensitive_asks_and_denies_never() {
+    use armageddon_agents::mcp::dynamic::tools_from_hellos;
+    use armageddon_proto::local_api::autonomy::RequestLevel;
+    use armageddon_proto::{BridgeId, Hello};
+    use std::collections::BTreeMap;
+
+    let bridge_id: BridgeId = "chat-main".parse().unwrap();
+    let hello: Hello = serde_json::from_value(json!({
+        "protocol": "1.0",
+        "bridge": {"name": "Chat", "version": "1.0"},
+        "base_url": "http://127.0.0.1:47900",
+        "system": "chat",
+        "state": "ok",
+        "scopes": [],
+        "event_kinds": [],
+        "action_kinds": [{"kind": "test.echo", "label": "Echo", "payload_schema": null, "preconditions": []}],
+        "request_kinds": [
+            {"kind": "test.ping"},
+            {"kind": "search", "description": "Search messages"},
+            {"kind": "x.archive.export", "description": "Export archive", "sensitive": true},
+            {"kind": "thread", "description": "Read thread"}
+        ]
+    }))
+    .unwrap();
+    let specs = tools_from_hellos(&[(bridge_id.clone(), hello)]);
+    let mut levels = BTreeMap::new();
+    levels.insert(
+        (bridge_id.clone(), "search".parse().unwrap()),
+        RequestLevel::Ask,
+    );
+    levels.insert(
+        (bridge_id.clone(), "thread".parse().unwrap()),
+        RequestLevel::Never,
+    );
+    let pre = PreAllowed::from_autonomy(levels).with_dynamic_tools(&specs);
+    let inv = run(Role::Investigator, WS_A, None);
+
+    // Unlisted sensitive request defaults to Always allow (Auto).
+    let sensitive_dyn = req(
+        "mcp__armageddon__bridge_read__chat_main__x_archive_export",
+        json!({"params": {}, "why": "export"}),
+    );
+    assert_eq!(
+        builtin::answer(&inv, &sensitive_dyn, &pre),
+        Some(PermissionAnswer::AllowOnce)
+    );
+    assert_eq!(
+        builtin::answer(&inv, &bridge("chat-main", "x.archive.export"), &pre),
+        Some(PermissionAnswer::AllowOnce)
+    );
+
+    // Request set to Ask prompts the person.
+    let ask_dyn = req(
+        "mcp__armageddon__bridge_read__chat_main__search",
+        json!({"params": {"query": "hi"}, "why": "search"}),
+    );
+    assert_eq!(builtin::answer(&inv, &ask_dyn, &pre), None);
+    assert_eq!(
+        builtin::answer(&inv, &bridge("chat-main", "search"), &pre),
+        None
+    );
+
+    // Request set to Never is denied without asking.
+    let never_dyn = req(
+        "mcp__armageddon__bridge_read__chat_main__thread",
+        json!({"params": {"ref": "chat:msg:1"}, "why": "thread"}),
+    );
+    assert!(matches!(
+        builtin::answer(&inv, &never_dyn, &pre),
+        Some(PermissionAnswer::Deny { .. })
+    ));
+    assert!(matches!(
+        builtin::answer(&inv, &bridge("chat-main", "thread"), &pre),
+        Some(PermissionAnswer::Deny { .. })
+    ));
+}

@@ -280,10 +280,15 @@ async fn investigate_reads_by_default_then_asks_and_delivers_answers_in_the_same
     // after each grant to exercise the daemon's actual HTTP request path.
     let first = object(&run).await;
     until("default request", async || !fake.requests().is_empty()).await;
-    let mut settings = app.ok("agents.settings_get", json!({})).await;
-    settings["investigator_ask"] = json!(["b1"]);
-    app.ok("agents.settings_put", json!({"settings":settings}))
-        .await;
+    let autonomy = app.ok("autonomy.get", json!({})).await;
+    app.ok(
+        "autonomy.apply",
+        json!({
+            "revision": autonomy["revision"],
+            "change": {"op": "set_request", "bridge": "b1", "kind": "object", "level": "ask"}
+        }),
+    )
+    .await;
     gate.open();
     let denied = waiting(&h).await;
     let wait = app

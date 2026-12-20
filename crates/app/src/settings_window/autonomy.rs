@@ -14,7 +14,7 @@ use gpui_component::{
     WindowExt as _,
     input::{InputEvent, InputState},
 };
-use model::{Snapshot, Target, same_bridges};
+use model::{RequestTarget, Snapshot, Target, same_bridges};
 
 /// First run uses the same registration comparison and unambiguous rule
 /// names as Settings. It has no editor or write path.
@@ -27,13 +27,12 @@ pub(crate) fn setup_rows(rules: &Autonomy, bridges: &[Bridge]) -> Vec<(String, S
         rules: rules.clone(),
         bridges: bridges.to_vec(),
     };
-    let kinds = rules.kinds.iter().map(|r| (Target::base(r), r.level));
-    let scopes = rules.overrides.iter().map(|r| (Target::scoped(r), r.level));
-    kinds
-        .chain(scopes)
-        .map(|(target, level)| {
-            let names = snapshot.names(&target);
-            (names.title, names.subtitle, model::level_name(level))
+    rules
+        .kinds
+        .iter()
+        .map(|r| {
+            let names = snapshot.names(&Target::base(r));
+            (names.title, names.subtitle, model::level_name(r.level))
         })
         .collect()
 }
@@ -48,9 +47,8 @@ enum Pending {
 }
 
 enum Editor {
-    Kind,
-    Scope(Target),
-    Level(Target, Level),
+    Action(Target, Level),
+    Request(RequestTarget, RequestLevel),
 }
 
 #[derive(Default)]
@@ -321,7 +319,17 @@ impl Page {
         })
         .detach();
         self.input = Some(input);
-        self.editor = Some(Editor::Level(t, level));
+        self.editor = Some(Editor::Action(t, level));
+    }
+
+    fn edit_request(&mut self, t: RequestTarget) {
+        let Some(s) = &self.snapshot else { return };
+        if !s.request_declared(&t) {
+            return;
+        }
+        let level = s.request_level(&t).unwrap_or(RequestLevel::Auto);
+        self.input = None;
+        self.editor = Some(Editor::Request(t, level));
     }
 
     fn submit(&mut self, change: AutonomyChange, window: &mut Window, cx: &mut Context<Self>) {

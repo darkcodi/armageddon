@@ -544,21 +544,23 @@ async fn waiting(h: &Harness) -> armageddon_proto::local_api::ids::AskId {
 #[tokio::test]
 async fn investigator_reads_use_the_latest_settings_and_restart_with_a_new_prompt() {
     use armageddon_agents::{PermissionAnswer, fake::Gate};
-    use armageddon_proto::local_api::agents::{asks::AskState, settings::PutAgentSettings};
+    use armageddon_proto::local_api::{
+        agents::asks::AskState,
+        autonomy::{ApplyAutonomy, AutonomyChange, RequestLevel},
+    };
     let mut h = Harness::start(Options::default()).await;
     let fake = Fake::start().await;
     let mut app = h.app().await;
     app.ok("bridges.register", url("b1", "B1", &fake.url)).await;
-    assert_eq!(
-        h.push("b1", "/v1/hello", &common::hello(&fake.url)).await.0,
-        200
-    );
+    let mut hello = common::hello(&fake.url);
+    hello["request_kinds"] = json!([{"kind": "test.ping"}, {"kind": "object"}]);
+    assert_eq!(h.push("b1", "/v1/hello", &hello).await.0, 200);
     drop(app);
     queue(&h, Role::Investigator).await;
     let gate = Gate::new();
     let ask = || Step::Ask {
         tool_name: McpTool::BridgeRequest.rule(),
-        input: json!({"bridge":"b1","kind":"test.ping","params":{},"why":"Check availability."}),
+        input: json!({"bridge":"b1","kind":"object","params":{"ref":"slack:msg:C1:1"},"why":"Check availability."}),
     };
     let (launcher, record) = resume(
         &mut h,
@@ -578,10 +580,19 @@ async fn investigator_reads_use_the_latest_settings_and_restart_with_a_new_promp
     h.daemon()
         .store()
         .call(|s| {
-            let mut settings = s.agent_settings().unwrap();
-            settings.investigator_ask.push("b1".parse().unwrap());
-            s.put_agent_settings(&PutAgentSettings { settings })
-                .unwrap();
+            let revision = s.autonomy().unwrap().revision.unwrap();
+            s.apply_autonomy(
+                &ApplyAutonomy {
+                    revision,
+                    change: AutonomyChange::SetRequest {
+                        bridge: "b1".parse().unwrap(),
+                        kind: "object".parse().unwrap(),
+                        level: RequestLevel::Ask,
+                    },
+                },
+                jiff::Timestamp::now(),
+            )
+            .unwrap();
             Ok(())
         })
         .await
@@ -1058,7 +1069,7 @@ async fn mcp_tools_mask_bridge_tokens_in_events_and_workstreams() {
 }
 
 #[tokio::test]
-async fn dynamic_mcp_tools_synthesized_from_live_hellos_and_sensitive_reads_ask() {
+async fn dynamic_mcp_tools_synthesized_from_live_hellos_and_follow_request_autonomy() {
     use armageddon_agents::PermissionAnswer;
 
     let mut h = Harness::start(Options::default()).await;
@@ -1069,7 +1080,8 @@ async fn dynamic_mcp_tools_synthesized_from_live_hellos_and_sensitive_reads_ask(
     hello["request_kinds"] = json!([
         {"kind": "test.ping"},
         {"kind": "search", "label": "Search", "description": "Search items"},
-        {"kind": "x.export", "label": "Export", "description": "Export sensitive archive", "sensitive": true}
+        {"kind": "x.export", "label": "Export", "description": "Export sensitive archive", "sensitive": true},
+        {"kind": "object", "label": "Read an item", "description": "Fetch item"}
     ]);
     hello["action_kinds"] = json!([
         {"kind": "test.echo", "label": "Echo", "payload_schema": null, "preconditions": []},
@@ -1083,6 +1095,37 @@ async fn dynamic_mcp_tools_synthesized_from_live_hellos_and_sensitive_reads_ask(
     ]);
     let (status, body) = h.push("b1", "/v1/hello", &hello).await;
     assert_eq!(status, 200, "{body}");
+
+    // Default for all requests (including sensitive) is Always allow (`auto`).
+    let autonomy = app.ok("autonomy.get", json!({})).await;
+    assert_eq!(
+        autonomy["requests"],
+        json!([
+            {"bridge": "b1", "kind": "search", "level": "auto"},
+            {"bridge": "b1", "kind": "x.export", "level": "auto"},
+            {"bridge": "b1", "kind": "object", "level": "auto"}
+        ])
+    );
+    // Set `x.export` to Ask and `object` to Never; leave `search` at default Always allow.
+    let rev = autonomy["revision"].as_str().unwrap().to_owned();
+    let after_ask = app
+        .ok(
+            "autonomy.apply",
+            json!({
+                "revision": rev,
+                "change": {"op": "set_request", "bridge": "b1", "kind": "x.export", "level": "ask"}
+            }),
+        )
+        .await;
+    let rev = after_ask["revision"].as_str().unwrap().to_owned();
+    app.ok(
+        "autonomy.apply",
+        json!({
+            "revision": rev,
+            "change": {"op": "set_request", "bridge": "b1", "kind": "object", "level": "never"}
+        }),
+    )
+    .await;
     drop(app);
 
     queue(&h, Role::Investigator).await;
@@ -1091,12 +1134,17 @@ async fn dynamic_mcp_tools_synthesized_from_live_hellos_and_sensitive_reads_ask(
         vec![Script {
             on_start: vec![],
             turns: vec![vec![
-                // Non-sensitive dynamic read: pre-allowed automatically.
+                // Always allow dynamic read: pre-allowed automatically.
                 Step::Ask {
                     tool_name: "mcp__armageddon__bridge_read__b1__search".into(),
                     input: json!({"params": {"query": "latency"}, "why": "Check recent errors"}),
                 },
-                // Sensitive dynamic read: must NOT be pre-allowed; surfaces a waiting ask.
+                // Never dynamic read: denied automatically without asking.
+                Step::Ask {
+                    tool_name: "mcp__armageddon__bridge_read__b1__object".into(),
+                    input: json!({"params": {"ref": "b1:item:1"}, "why": "Read item"}),
+                },
+                // Ask dynamic read: surfaces a waiting ask.
                 Step::Ask {
                     tool_name: "mcp__armageddon__bridge_read__b1__x_export".into(),
                     input: json!({"params": {}, "why": "Need archive export"}),
@@ -1115,19 +1163,23 @@ async fn dynamic_mcp_tools_synthesized_from_live_hellos_and_sensitive_reads_ask(
         [
             "bridge_read__b1__search",
             "bridge_read__b1__x_export",
+            "bridge_read__b1__object",
             "bridge_propose__b1__message_reply",
         ]
     );
     assert!(!tools[0].sensitive);
     assert!(tools[1].sensitive);
     assert!(!tools[2].sensitive);
+    assert!(!tools[3].sensitive);
 
-    // Non-sensitive read was auto-allowed, and sensitive read is waiting for user approval.
-    until("non-sensitive read auto-allowed", async || {
-        record
-            .actions()
-            .iter()
+    // Search was auto-allowed, object was denied automatically, and x.export is waiting for approval.
+    until("search allowed and object denied", async || {
+        let acts = record.actions();
+        acts.iter()
             .any(|a| matches!(a, HostAction::Answered(_, PermissionAnswer::AllowOnce)))
+            && acts
+                .iter()
+                .any(|a| matches!(a, HostAction::Answered(_, PermissionAnswer::Deny { .. })))
     })
     .await;
     let ask_id = waiting(&h).await;

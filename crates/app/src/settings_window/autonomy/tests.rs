@@ -46,6 +46,10 @@ fn data() -> Value {
     .unwrap();
     let mut rules = fixture["response"]["result"].take();
     rules["revision"] = json!("old");
+    rules["requests"] = json!([
+        {"bridge": "slack", "kind": "thread", "level": "auto"},
+        {"bridge": "gitlab", "kind": "change.diff", "level": "ask"}
+    ]);
     rules
 }
 
@@ -150,19 +154,35 @@ impl Open {
         cx.run_until_parked();
     }
 }
-fn auto(cx: &mut VisualTestContext) {
+fn always_allow(cx: &mut VisualTestContext) {
     click(cx, "level-0");
-    click(cx, "choose-Auto");
+    click(cx, "choose-Always allow");
     click(cx, "apply");
     assert!(cx.debug_bounds("dialog-body").is_some());
 }
 
 #[gpui::test]
-async fn the_intro_explains_automatic_sending_before_and_after_confirming_auto(
+async fn options_are_sorted_no_intro_or_overrides_and_always_allow_confirms(
     cx: &mut TestAppContext,
 ) {
     let (o, cx) = open(cx, data(), |_| {}).await;
-    assert!(cx.debug_bounds(NORMAL).is_some());
+    assert!(cx.debug_bounds(NORMAL).is_none());
+    for absent in ["override-0", "remove-0", "add-override"] {
+        assert!(cx.debug_bounds(absent).is_none(), "{absent}");
+    }
+    click(cx, "level-0");
+    let xs: Vec<_> = [
+        "choose-Always allow",
+        "choose-Countdown",
+        "choose-Ask",
+        "choose-Never",
+    ]
+    .into_iter()
+    .map(|id| cx.debug_bounds(id).expect(id).left())
+    .collect();
+    assert!(xs.windows(2).all(|w| w[0] < w[1]), "{xs:?}");
+    click(cx, "cancel-edit");
+
     let rules = o.rules.clone();
     o.fake.handle(APPLY, move |r| {
         let mut a = rules.lock().unwrap();
@@ -170,7 +190,7 @@ async fn the_intro_explains_automatic_sending_before_and_after_confirming_auto(
         a["kinds"][0]["level"] = json!("auto");
         Some((Response::ok(r.id, &*a).ok()?, vec![]))
     });
-    auto(cx);
+    always_allow(cx);
     cx.simulate_keystrokes("tab enter");
     o.done(cx).await;
     let writes = o.writes();
@@ -182,13 +202,61 @@ async fn the_intro_explains_automatic_sending_before_and_after_confirming_auto(
             .read_with(cx, |p, _| p.snapshot.as_ref().unwrap().rules.kinds[0].level),
         Level::Auto
     );
-    assert!(cx.debug_bounds(NORMAL).is_some());
+    assert!(cx.debug_bounds(NORMAL).is_none());
+}
+
+#[gpui::test]
+async fn requests_offer_always_allow_ask_never_without_confirmation(cx: &mut TestAppContext) {
+    let mut b = bridges();
+    b["bridges"][0]["hello"]["request_kinds"] = json!([
+        {"kind": "test.ping"},
+        {"kind": "scan"},
+        {"kind": "thread", "label": "Read a thread"}
+    ]);
+    b["bridges"][1]["hello"]["request_kinds"] = json!([
+        {"kind": "test.ping"},
+        {"kind": "change.diff"}
+    ]);
+    let (o, cx) = open(cx, data(), |d| declare(d, b)).await;
+    assert!(cx.debug_bounds("request-0").is_some());
+    assert!(cx.debug_bounds("request-1").is_some());
+    click(cx, "request-0");
+    assert!(cx.debug_bounds("choose-Countdown").is_none());
+    let xs: Vec<_> = ["choose-Always allow", "choose-Ask", "choose-Never"]
+        .into_iter()
+        .map(|id| cx.debug_bounds(id).expect(id).left())
+        .collect();
+    assert!(xs.windows(2).all(|w| w[0] < w[1]), "{xs:?}");
+
+    let rules = o.rules.clone();
+    o.fake.handle(APPLY, move |r| {
+        let mut a = rules.lock().unwrap();
+        a["revision"] = json!("next");
+        a["requests"][0]["level"] = json!("never");
+        Some((Response::ok(r.id, &*a).ok()?, vec![]))
+    });
+    click(cx, "choose-Never");
+    click(cx, "apply");
+    assert!(!has_dialog(cx));
+    o.done(cx).await;
+    assert_eq!(
+        o.writes(),
+        [
+            json!({"revision":"old","change":{"op":"set_request","bridge":"slack","kind":"thread","level":"never"}})
+        ]
+    );
+    assert_eq!(
+        o.page
+            .read_with(cx, |p, _| p.snapshot.as_ref().unwrap().rules.requests[0]
+                .level),
+        RequestLevel::Never
+    );
 }
 
 #[gpui::test]
 async fn auto_cancel_first_then_exactly_one_confirmation(cx: &mut TestAppContext) {
     let (o, cx) = open(cx, data(), |_| {}).await;
-    auto(cx);
+    always_allow(cx);
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert!(cx.debug_bounds("dialog-body").is_none());
@@ -214,64 +282,6 @@ async fn auto_cancel_first_then_exactly_one_confirmation(cx: &mut TestAppContext
     o.done(cx).await;
     assert!(cx.debug_bounds("level-0").is_some());
     assert_eq!(o.writes().len(), 1);
-}
-
-#[gpui::test]
-async fn removal_is_always_deliberate_but_only_auto_sets_confirmed(cx: &mut TestAppContext) {
-    let (o, cx) = open(cx, data(), |_| {}).await;
-    for risk in [false, true] {
-        click(cx, "remove-0");
-        click(cx, "dialog-cancel");
-        assert_eq!(o.writes().len(), usize::from(risk));
-        click(cx, "remove-0");
-        click(cx, "dialog-action");
-        o.done(cx).await;
-        let mut change =
-            json!({"op":"remove","bridge":"slack","kind":"message.reply","scope":"channel:C0123"});
-        if risk {
-            change["confirmed"] = json!(true);
-        }
-        assert_eq!(
-            o.writes().last(),
-            Some(&json!({"revision":if risk{"new"}else{"old"},"change":change}))
-        );
-        {
-            let mut a = o.rules.lock().unwrap();
-            a["revision"] = json!("new");
-            a["kinds"][0]["level"] = json!("auto");
-        }
-        click(cx, "reload");
-        o.done(cx).await;
-    }
-}
-
-#[gpui::test]
-async fn add_only_a_declared_unused_scope_and_update_the_exact_override(cx: &mut TestAppContext) {
-    let (o, cx) = open(cx, data(), |_| {}).await;
-    click(cx, "add-override");
-    click(cx, "pick-0");
-    click(cx, "pick-0");
-    assert!(o.page.read_with(cx, |p, _| matches!(
-        p.editor,
-        Some(Editor::Level(_, Level::Ask))
-    )));
-    click(cx, "apply");
-    o.done(cx).await;
-    let first = json!({"revision":"old","change":{"op":"set","bridge":"slack","kind":"message.reply","scope":"channel:C0456","level":"ask"}});
-    assert_eq!(o.writes(), std::slice::from_ref(&first));
-    click(cx, "reload");
-    o.done(cx).await;
-    click(cx, "override-0");
-    click(cx, "choose-Never");
-    click(cx, "apply");
-    o.done(cx).await;
-    assert_eq!(
-        o.writes(),
-        [
-            first,
-            json!({"revision":"old","change":{"op":"set","bridge":"slack","kind":"message.reply","scope":"channel:C0123","level":"never"}})
-        ]
-    );
 }
 
 #[gpui::test]
@@ -328,7 +338,13 @@ async fn no_decide_no_edits(cx: &mut TestAppContext) {
         )
     })
     .await;
-    for id in ["level-0", "remove-0", "add-override"] {
+    for id in [
+        "level-0",
+        "request-0",
+        "override-0",
+        "remove-0",
+        "add-override",
+    ] {
         assert!(cx.debug_bounds(id).is_none());
     }
     assert!(o.writes().is_empty());
@@ -343,7 +359,7 @@ async fn a_missing_method_never_falls_back_or_rearms_on_the_same_socket(cx: &mut
         )
     })
     .await;
-    auto(cx);
+    always_allow(cx);
     click(cx, "dialog-action");
     o.done(cx).await;
     o.nav(Nav::General, cx);
@@ -356,7 +372,7 @@ async fn a_missing_method_never_falls_back_or_rearms_on_the_same_socket(cx: &mut
 #[gpui::test]
 async fn matching_facts_after_a_replacement_still_require_a_new_decision(cx: &mut TestAppContext) {
     let (o, cx) = open(cx, data(), |_| {}).await;
-    auto(cx);
+    always_allow(cx);
     o.rules.lock().unwrap()["revision"] = json!("replacement");
     click(cx, "dialog-action");
     o.done(cx).await;
@@ -364,7 +380,7 @@ async fn matching_facts_after_a_replacement_still_require_a_new_decision(cx: &mu
     assert!(cx.debug_bounds("reload").is_some());
     click(cx, "reload");
     o.done(cx).await;
-    auto(cx);
+    always_allow(cx);
     let mut list = bridges();
     list["bridges"][0]["hello"]["account"]["id"] = json!("different");
     o.fake.answer_with(LIST, Response::ok(0, &list).unwrap());
@@ -376,7 +392,7 @@ async fn matching_facts_after_a_replacement_still_require_a_new_decision(cx: &mu
 #[gpui::test]
 async fn live_label_change_closes_the_dialog_and_discards_the_editor(cx: &mut TestAppContext) {
     let (o, cx) = open(cx, data(), |_| {}).await;
-    auto(cx);
+    always_allow(cx);
     assert!(has_dialog(cx));
     let mut b = bridges()["bridges"][0].take();
     b["hello"]["action_kinds"][0]["label"] = json!("New meaning");
@@ -403,7 +419,7 @@ async fn live_label_change_closes_the_dialog_and_discards_the_editor(cx: &mut Te
 #[gpui::test]
 async fn disconnect_while_saving_reports_uncertainty_and_does_not_repeat(cx: &mut TestAppContext) {
     let (o, cx) = open(cx, data(), |d| d.silence(APPLY)).await;
-    auto(cx);
+    always_allow(cx);
     click(cx, "dialog-action");
     until(&o.page, cx, |p| p.pending == Pending::Write).await;
     assert!(o.fake.wait_for(APPLY, 1));
@@ -424,7 +440,7 @@ async fn held_preflight_is_inert_after_leaving_and_returning(cx: &mut TestAppCon
     let (o, cx) = open(cx, data(), |_| {}).await;
     o.fake.handle(GET, |_| None);
     o.fake.silence(GET);
-    auto(cx);
+    always_allow(cx);
     click(cx, "dialog-action");
     assert!(o.fake.wait_for(GET, 3));
     let id = o
@@ -462,7 +478,7 @@ fn key(cx: &mut VisualTestContext, key: &'static str, held: bool) {
 #[gpui::test]
 async fn a_repeat_cannot_confirm_auto(cx: &mut TestAppContext) {
     let (o, cx) = open(cx, data(), |_| {}).await;
-    auto(cx);
+    always_allow(cx);
     cx.simulate_keystrokes("tab");
     key(cx, "enter", true);
     key(cx, "space", true);
@@ -493,43 +509,29 @@ async fn keyboard_selects_and_saves_at_minimum_width(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn duplicate_names_keep_ids_and_vendor_scopes_only_allow_removal(cx: &mut TestAppContext) {
+async fn duplicate_names_keep_ids_for_actions_and_requests(cx: &mut TestAppContext) {
     let mut b = bridges();
     b["bridges"][1]["name"] = json!("Slack");
     b["bridges"][0]["hello"]["action_kinds"][0]["label"] = json!("New\nlabel");
-    b["bridges"][0]["hello"]["scopes"][1]["label"] = json!("#team-payments");
-    b["bridges"][0]["hello"]["action_kinds"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"kind":"x.slack.custom","label":"Custom"}));
-    let mut a = data();
-    a["kinds"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"bridge":"slack","kind":"x.slack.custom","level":"ask"}));
-    a["overrides"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"bridge":"slack","kind":"x.slack.custom","level":"never","scope":"dms"}));
-    let (o, cx) = open(cx, a, |d| declare(d, b)).await;
-    assert!(cx.debug_bounds("override-1").is_none());
-    assert!(cx.debug_bounds("remove-1").is_some());
+    b["bridges"][0]["hello"]["request_kinds"] = json!([
+        {"kind": "test.ping"},
+        {"kind": "thread", "label": "Read\nthread"}
+    ]);
+    let (o, cx) = open(cx, data(), |d| declare(d, b)).await;
     o.page.read_with(cx, |p, _| {
         let s = p.snapshot.as_ref().unwrap();
-        let vendor = Target::base(&s.rules.kinds[6]);
-        assert!(s.unused(&vendor).next().is_none());
-        let t = Target::scoped(&s.rules.overrides[0]);
+        let t = Target::base(&s.rules.kinds[0]);
         let names = s.names(&t);
-        for part in [
-            "slack",
-            "message.reply",
-            "channel:C0123",
-            "U0ZZZ",
-            "New\\u{a}label",
-        ] {
+        for part in ["slack", "message.reply", "U0ZZZ", "New\\u{a}label"] {
             assert!(names.identity.contains(part));
         }
-        assert!(names.subtitle.contains("channel:C0123"));
+        assert!(names.subtitle.contains("message.reply"));
+        let rt = RequestTarget::of(&s.rules.requests[0]);
+        let rnames = s.request_names(&rt);
+        for part in ["slack", "thread", "U0ZZZ", "Read\\u{a}thread"] {
+            assert!(rnames.identity.contains(part));
+        }
+        assert!(rnames.subtitle.contains("thread"));
     });
 }
 
@@ -587,103 +589,55 @@ async fn refused_and_unexpected_results_never_replay_the_choice(cx: &mut TestApp
     }
 }
 
-#[gpui::test]
-async fn inconsistent_bracket_and_stale_scope_cannot_change_a_rule(cx: &mut TestAppContext) {
-    let mut a = data();
-    a["overrides"][0]["scope"] = json!("retired");
-    let (o, cx) = open(cx, a, |_| {}).await;
-    assert!(cx.debug_bounds("override-0").is_none());
-    assert!(cx.debug_bounds("remove-0").is_some());
-    let rules = o.rules.clone();
-    o.fake.handle(LIST, move |_| {
-        rules.lock().unwrap()["revision"] = json!("other");
-        None
-    });
-    click(cx, "remove-0");
-    click(cx, "dialog-action");
-    o.done(cx).await;
-    assert!(o.writes().is_empty());
-    assert!(o.page.read_with(cx, |p, _| p.error == Some(CHANGED)));
-}
-
-#[gpui::test]
-async fn a_scoped_auto_names_only_the_selected_scope(cx: &mut TestAppContext) {
-    let (o, cx) = open(cx, data(), |_| {}).await;
-    click(cx, "override-0");
-    click(cx, "choose-Auto");
-    click(cx, "apply");
-    click(cx, "dialog-action");
-    o.done(cx).await;
-    assert_eq!(
-        o.writes(),
-        [
-            json!({"revision":"old","change":{"op":"set","scope":"channel:C0123","bridge":"slack","kind":"message.reply","level":"auto","confirmed":true}})
-        ]
-    );
-}
-
 fn upgrade() -> Value {
     let mut a = data();
     a["kinds"][0]["previous_level"] = json!({"level":"auto"});
-    a["overrides"] = json!([
-        {"bridge":"slack","kind":"message.reply","scope":"channel:C0456","level":"never"},
-        {"bridge":"slack","kind":"message.reply","scope":"channel:C0123","level":"never",
-        "previous_level":{"level":"countdown","seconds":137}}
-    ]);
+    a["kinds"][1]["previous_level"] = json!({"level":"countdown","seconds":137});
     a
 }
 
 #[gpui::test]
-async fn apply_can_keep_ask_and_then_never_only_on_the_reviewed_rules(cx: &mut TestAppContext) {
-    let mut list = bridges();
-    list["bridges"][0]["hello"]["scopes"][1]["label"] = json!("#team-payments");
-    let (o, cx) = open(cx, upgrade(), |d| declare(d, list)).await;
+async fn apply_can_keep_ask_on_the_reviewed_rules(cx: &mut TestAppContext) {
+    let (o, cx) = open(cx, upgrade(), |_| {}).await;
     assert!(cx.debug_bounds(REVIEW).is_some());
     assert!(cx.debug_bounds("history-level-0").is_some());
-    assert!(cx.debug_bounds("history-override-1").is_some());
-    assert!(cx.debug_bounds("history-override-0").is_none());
-    click(cx, "override-0");
-    assert!(cx.debug_bounds("apply").is_none());
+    assert!(cx.debug_bounds("history-level-1").is_some());
     click(cx, "level-0");
     assert!(o.page.read_with(cx, |p, _| matches!(
         p.editor,
-        Some(Editor::Level(_, Level::Ask))
+        Some(Editor::Action(_, Level::Ask))
     )));
     assert!(o.writes().is_empty());
     let rules = o.rules.clone();
     o.fake.handle(APPLY, move |r| {
         let mut a = rules.lock().unwrap();
-        let (name, i, revision) = if r.params["change"]["scope"].is_null() {
-            ("kinds", 0, "next")
+        let (i, revision) = if r.params["change"]["kind"] == "message.reply" {
+            (0, "next")
         } else {
-            ("overrides", 1, "last")
+            (1, "last")
         };
-        a[name][i].as_object_mut()?.remove("previous_level");
+        a["kinds"][i].as_object_mut()?.remove("previous_level");
         a["revision"] = json!(revision);
         Some((Response::ok(r.id, &*a).ok()?, vec![]))
     });
     click(cx, "apply");
     o.done(cx).await;
     assert!(cx.debug_bounds("history-level-0").is_none());
-    assert!(cx.debug_bounds("history-override-1").is_some());
+    assert!(cx.debug_bounds("history-level-1").is_some());
     assert!(cx.debug_bounds(REVIEW).is_some());
     click(cx, "level-0");
     assert!(cx.debug_bounds("apply").is_none());
-    click(cx, "override-1");
-    assert!(o.page.read_with(cx, |p, _| matches!(
-        p.editor,
-        Some(Editor::Level(_, Level::Never))
-    )));
+    click(cx, "level-1");
     click(cx, "apply");
     o.done(cx).await;
-    assert!(cx.debug_bounds("history-override-1").is_none());
+    assert!(cx.debug_bounds("history-level-1").is_none());
     assert!(cx.debug_bounds(REVIEW).is_none());
-    assert!(cx.debug_bounds(NORMAL).is_some());
+    assert!(cx.debug_bounds(NORMAL).is_none());
     assert_eq!(
         o.writes(),
         [
             json!({"revision":"old","change":{"op":"set","bridge":"slack","kind":"message.reply","level":"ask"}}),
-            json!({"revision":"next","change":{"op":"set","bridge":"slack","kind":"message.reply","scope":"channel:C0123","level":"never"}})
+            json!({"revision":"next","change":{"op":"set","bridge":"slack","kind":"message.send","level":"ask"}})
         ]
     );
 }
@@ -693,7 +647,7 @@ async fn previous_countdown_needs_an_explicit_choice_and_keeps_exact_seconds(
     cx: &mut TestAppContext,
 ) {
     let (o, cx) = open(cx, upgrade(), |_| {}).await;
-    click(cx, "override-1");
+    click(cx, "level-1");
     assert!(cx.debug_bounds("seconds").is_none());
     click(cx, "choose-Countdown");
     assert!(o.writes().is_empty());
@@ -702,7 +656,7 @@ async fn previous_countdown_needs_an_explicit_choice_and_keeps_exact_seconds(
     assert_eq!(
         o.writes(),
         [
-            json!({"revision":"old","change":{"op":"set","bridge":"slack","kind":"message.reply","scope":"channel:C0123","level":"countdown","seconds":137}})
+            json!({"revision":"old","change":{"op":"set","bridge":"slack","kind":"message.send","level":"countdown","seconds":137}})
         ]
     );
     assert!(o.page.read_with(cx, |p, _| p.error == Some(CHANGED)));
@@ -714,7 +668,7 @@ async fn previous_countdown_needs_an_explicit_choice_and_keeps_exact_seconds(
 #[gpui::test]
 async fn previous_auto_requires_fresh_consent_and_never_repeats(cx: &mut TestAppContext) {
     let (o, cx) = open(cx, upgrade(), |_| {}).await;
-    auto(cx);
+    always_allow(cx);
     key(cx, "enter", false);
     assert!(!has_dialog(cx));
     assert!(o.writes().is_empty());
@@ -733,72 +687,14 @@ async fn previous_auto_requires_fresh_consent_and_never_repeats(cx: &mut TestApp
 }
 
 #[gpui::test]
-async fn changed_history_or_scope_label_invalidates_a_review(cx: &mut TestAppContext) {
+async fn changed_history_invalidates_a_review(cx: &mut TestAppContext) {
     let (o, cx) = open(cx, upgrade(), |_| {}).await;
-    auto(cx);
+    always_allow(cx);
     o.rules.lock().unwrap()["kinds"][0]["previous_level"] =
         json!({"level":"countdown","seconds":12});
     click(cx, "dialog-action");
     o.done(cx).await;
     assert!(o.writes().is_empty());
-    click(cx, "reload");
-    o.done(cx).await;
-    click(cx, "override-1");
-    let mut list = bridges();
-    list["bridges"][0]["hello"]["scopes"][0]["label"] = json!("Changed");
-    o.fake.answer_with(LIST, Response::ok(0, &list).unwrap());
-    click(cx, "apply");
-    o.done(cx).await;
-    assert!(o.writes().is_empty());
-    assert!(o.page.read_with(cx, |p, _| p.error == Some(CHANGED)));
-}
-
-#[gpui::test]
-async fn clearing_history_for_another_scope_is_not_success(cx: &mut TestAppContext) {
-    let mut initial = upgrade();
-    initial["overrides"][0]["previous_level"] = json!({"level":"auto"});
-    let (o, cx) = open(cx, initial, |_| {}).await;
-    let mut result = upgrade();
-    result["revision"] = json!("rotated");
-    o.fake.answer_with(APPLY, Response::ok(0, &result).unwrap());
-    click(cx, "override-1");
-    click(cx, "apply");
-    o.done(cx).await;
-    assert!(o.page.read_with(cx, |p, _| p.error == Some(UNKNOWN)));
-    assert_eq!(o.writes().len(), 1);
-}
-
-#[gpui::test]
-async fn missing_sources_leave_history_visible_without_a_grant(cx: &mut TestAppContext) {
-    let mut a = upgrade();
-    a["kinds"] = json!([]);
-    a["overrides"][1]["scope"] = json!("expired");
-    let (o, cx) = open(cx, a, |_| {}).await;
-    assert!(cx.debug_bounds("history-override-1").is_some());
-    assert!(cx.debug_bounds("override-1").is_none());
-    assert!(cx.debug_bounds("remove-1").is_none());
-    assert!(o.writes().is_empty());
-}
-
-#[gpui::test]
-async fn an_expired_scope_can_only_be_removed_and_history_does_not_authorize_auto(
-    cx: &mut TestAppContext,
-) {
-    let mut a = upgrade();
-    a["overrides"][1]["scope"] = json!("expired");
-    let (o, cx) = open(cx, a, |_| {}).await;
-    assert!(cx.debug_bounds("history-override-1").is_some());
-    assert!(cx.debug_bounds("override-1").is_none());
-    click(cx, "remove-1");
-    assert!(o.writes().is_empty());
-    click(cx, "dialog-action");
-    o.done(cx).await;
-    assert_eq!(
-        o.writes(),
-        [
-            json!({"revision":"old","change":{"op":"remove","bridge":"slack","kind":"message.reply","scope":"expired"}})
-        ]
-    );
 }
 
 /// git.push, the daemon's own action, is listed for a bridge with a local fix project. It stands
@@ -808,6 +704,7 @@ async fn a_push_row_offers_only_ask_and_never(cx: &mut TestAppContext) {
     let mut rules = data();
     rules["kinds"] = json!([{"bridge":"gitlab","kind":"git.push","level":"ask"}]);
     rules["overrides"] = json!([]);
+    rules["requests"] = json!([]);
     let (o, cx) = open(cx, rules, |_| {}).await;
     let names = o.page.read_with(cx, |p, _| {
         let s = p.snapshot.as_ref().unwrap();
@@ -825,7 +722,7 @@ async fn a_push_row_offers_only_ask_and_never(cx: &mut TestAppContext) {
         ("choose-Ask", true),
         ("choose-Never", true),
         ("choose-Countdown", false),
-        ("choose-Auto", false),
+        ("choose-Always allow", false),
     ] {
         assert_eq!(cx.debug_bounds(choice).is_some(), shown, "{choice}");
     }

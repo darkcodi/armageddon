@@ -505,9 +505,9 @@ impl Executor {
         let links = self.links.clone();
         self.refusable(move |s, now| {
             let id = match &params.change {
-                AutonomyChange::Set { bridge, .. } | AutonomyChange::Remove { bridge, .. } => {
-                    bridge
-                }
+                AutonomyChange::Set { bridge, .. }
+                | AutonomyChange::Remove { bridge, .. }
+                | AutonomyChange::SetRequest { bridge, .. } => bridge,
             };
             if !autonomy_published(s, &links, Some(id))? {
                 // A stale revision still takes precedence.

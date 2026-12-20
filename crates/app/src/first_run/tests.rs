@@ -294,11 +294,9 @@ async fn returning_users_keep_their_levels_and_a_change_invalidates_confirmation
                 "Countdown 30 s",
                 "Ask",
                 "Never",
-                "Auto",
-                "Countdown 30 s"
+                "Always allow",
             ]
         );
-        assert!(rows[6].0.contains("#team-payments"));
     });
     cx.simulate_keystrokes("end");
     assert!(rig.setup.read_with(cx, |s, _| s.scroll.offset().y < px(0.)));

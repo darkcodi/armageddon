@@ -202,28 +202,6 @@ async fn opening_agents_reads_the_form_without_writing(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
-async fn a_removed_bridge_keeps_its_unsaved_permission(cx: &mut TestAppContext) {
-    let (open, cx) = open(cx, |_| {}).await;
-    cx.simulate_resize(gpui::size(px(1440.), px(1400.)));
-    cx.run_until_parked();
-    let removed: BridgeId = "confluence".parse().unwrap();
-    assert_eq!(
-        open.store.read_with(cx, |s, _| s.bridges()[4].id.clone()),
-        removed
-    );
-    click(cx, "agent-ask-4");
-    for line in open.daemon.goldens().pushes("bridges") {
-        open.daemon.send(&line).unwrap();
-    }
-    until(&open.store, cx, |s| {
-        !s.bridges().iter().any(|b| b.id == removed)
-    })
-    .await;
-    assert_eq!(open.draft(cx).investigator_ask, [removed]);
-    assert!(open.puts().is_empty());
-}
-
-#[gpui::test]
 async fn one_explicit_save_includes_hidden_ids_and_all_edits(cx: &mut TestAppContext) {
     let mut loaded = example();
     loaded.investigator_ask.push("absent".parse().unwrap());
@@ -239,14 +217,10 @@ async fn one_explicit_save_includes_hidden_ids_and_all_edits(cx: &mut TestAppCon
     .await;
     cx.simulate_resize(gpui::size(px(1440.), px(1400.)));
     cx.run_until_parked();
+    assert!(cx.debug_bounds("agent-ask-0").is_none());
     open.edit(Model(6), "sonnet", cx);
     open.edit(AtOnce(None), "8", cx);
     open.edit(Run(1), "0.124567", cx);
-    click(cx, "agent-ask-0");
-    loaded
-        .investigator_ask
-        .push(open.store.read_with(cx, |s, _| s.bridges()[0].id.clone()));
-    loaded.investigator_ask.sort();
     loaded.roles[6].model = "sonnet".parse().unwrap();
     loaded.total.at_once = 8;
     loaded.roles[1].per_run_micros = Some(124_567);

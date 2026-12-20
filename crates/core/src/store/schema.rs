@@ -7,6 +7,7 @@ pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
     V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V40,
     V41, V42, V43, V44, V45, V46, V47, V48, V49, V50, V51, V52, V53, V54, V55, V56, V57, V58, V59,
+    V60,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -3838,4 +3839,23 @@ CREATE TABLE proposal_preconditions (
   FOREIGN KEY (proposal_id, revision) REFERENCES revisions(proposal_id, n) ON DELETE CASCADE,
   PRIMARY KEY (proposal_id, revision, bridge_id, name)
 ) STRICT;
+"#;
+
+/// V60: per-(bridge, request kind) autonomy levels (`auto` / `ask` / `never`).
+/// No row means `auto` (Always allow).
+const V60: &str = r#"
+CREATE TABLE autonomy_request_levels (
+  bridge_id TEXT NOT NULL,
+  kind      TEXT NOT NULL,
+  level     TEXT NOT NULL CHECK (level IN ('auto', 'ask', 'never')),
+  set_at    INTEGER NOT NULL,
+  PRIMARY KEY (bridge_id, kind)
+) STRICT;
+
+CREATE TRIGGER autonomy_request_level_added AFTER INSERT ON autonomy_request_levels
+BEGIN UPDATE autonomy_revision SET counter = counter + 1; END;
+CREATE TRIGGER autonomy_request_level_changed AFTER UPDATE ON autonomy_request_levels
+BEGIN UPDATE autonomy_revision SET counter = counter + 1; END;
+CREATE TRIGGER autonomy_request_level_removed AFTER DELETE ON autonomy_request_levels
+BEGIN UPDATE autonomy_revision SET counter = counter + 1; END;
 "#;

@@ -13,7 +13,7 @@ use armageddon_proto::requests::{RefParams, RequestCall, SearchParams, StandardP
 use serde_json::{Map, Value, json};
 
 use crate::bridge::{CHANNEL_PREFIX, DMS, MENTIONS, Session};
-use crate::claude::{self, Call, Reply, one_line};
+use crate::claude::{self, Call, MAX_CALLS, Reply, one_line};
 use crate::events::{self, Around, Found, Origin, Place, View, dm_label, is_dm, workspace_of};
 use crate::messages::{self, Message, is_ts};
 use crate::settings::is_channel_id;
@@ -25,7 +25,6 @@ const DEFAULT_SEARCH: u32 = 20;
 const SEARCH_PAGE: u32 = 20;
 const MAX_SEARCH_PAGES: usize = 3;
 const THREAD_LIMIT: u32 = 1000;
-const MAX_CALLS: usize = 10;
 
 /// A word that starts with one of these is a Slack search filter, not a keyword.
 const MODIFIERS: [&str; 11] = [
@@ -325,6 +324,7 @@ impl<'a> Reader<'a> {
         };
         let limit = params.limit.unwrap_or(DEFAULT_SEARCH).clamp(1, MAX_SEARCH);
         let mut hits: Vec<Message> = Vec::new();
+        let mut seen_hits: HashSet<(String, String)> = HashSet::new();
         let mut problems = Vec::new();
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_SEARCH_PAGES {
@@ -346,10 +346,7 @@ impl<'a> Reader<'a> {
             };
             for hit in page.messages {
                 self.learn(&hit);
-                if !hits
-                    .iter()
-                    .any(|h| h.channel == hit.channel && h.ts == hit.ts)
-                {
+                if seen_hits.insert((hit.channel.clone(), hit.ts.clone())) {
                     hits.push(hit);
                 }
             }
@@ -372,9 +369,10 @@ impl<'a> Reader<'a> {
             hits.retain(|h| check.mentions_me(h));
         }
         let mut roots: Vec<(String, String)> = Vec::new();
+        let mut seen_roots: HashSet<(String, String)> = HashSet::new();
         for hit in &hits {
             if let Some(root) = thread_to_read(&check, hit)
-                && !roots.contains(&root)
+                && seen_roots.insert(root.clone())
             {
                 roots.push(root);
             }

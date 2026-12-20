@@ -21,6 +21,9 @@ const MAX_OUTPUT: u64 = 16 * 1024 * 1024;
 const MAX_STDERR: usize = 4096;
 const MAX_ERROR_TEXT: usize = 200;
 
+/// Maximum Slack tool calls batched into one `claude -p` invocation.
+pub(crate) const MAX_CALLS: usize = 25;
+
 /// The mod's name, which is also its command.
 pub const MOD: &str = "armageddon-slack";
 const MOD_FILES: [(&str, &str); 3] = [
@@ -35,12 +38,13 @@ const MOD_FILES: [(&str, &str); 3] = [
     ),
 ];
 
-const ENV: [(&str, &str); 4] = [
+const ENV: [(&str, &str); 5] = [
     // Without these two, the run can start before the connector is ready.
     ("MCP_CONNECTION_NONBLOCKING", "false"),
     ("CLAUDE_CODE_MCP_CONNECTOR_PREWAIT_MS", "20000"),
     ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
     ("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "1"),
+    ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
 ];
 /// Kept although it starts with CLAUDE: it says where the sign-in lives.
 const KEPT_ENV: &str = "CLAUDE_CONFIG_DIR";
@@ -609,5 +613,101 @@ mod tests {
         assert!(is_stripped(OsStr::new("CLAUDE_CODE_ENTRYPOINT")));
         assert!(!is_stripped(OsStr::new("CLAUDE_CONFIG_DIR")));
         assert!(!is_stripped(OsStr::new("HOME")));
+    }
+
+    #[test]
+    fn env_disables_nonessential_traffic() {
+        assert!(ENV.contains(&("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")));
+    }
+
+    #[test]
+    fn the_mod_bounds_concurrency_preserves_order_and_polls_at_100ms() {
+        let mod_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("mod/hooks/register.js");
+        let harness = r#"
+import { pathToFileURL } from "node:url";
+const { register } = await import(pathToFileURL(process.argv[1]).href);
+
+let runHandler = null;
+register((event, filterOrFn, maybeFn) => {
+  if (event === "command.run") {
+    runHandler = typeof filterOrFn === "function" ? filterOrFn : maybeFn;
+  }
+  return { catch() {} };
+});
+if (!runHandler) throw new Error("command.run handler was not registered");
+
+const sleeps = [];
+let connectAttempts = 0;
+let inFlight = 0;
+let maxInFlight = 0;
+const $ = {
+  clock: {
+    async sleep(ms) {
+      sleeps.push(ms);
+    },
+  },
+  mcp: {
+    async connect() {
+      connectAttempts++;
+      if (connectAttempts < 3) return { isConnected: false };
+      return { isConnected: true, server: "slack" };
+    },
+    async call(_server, _tool, input) {
+      inFlight++;
+      if (inFlight > maxInFlight) maxInFlight = inFlight;
+      // Reverse completion latencies so out-of-order completion exercises index preservation.
+      const delayMs = 20 - (input.idx % 10) * 2;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      try {
+        if (input.fail) throw new Error(`boom-${input.idx}`);
+        return { content: [{ type: "text", text: `ok-${input.idx}` }], isError: false };
+      } finally {
+        inFlight--;
+      }
+    },
+  },
+};
+
+const calls = Array.from({ length: 20 }, (_, idx) => {
+  if (idx === 5) return { tool: "evil_tool", input: { idx } };
+  return { tool: "slack_read_thread", input: { idx, fail: idx === 12 } };
+});
+const reply = await runHandler($, { args: JSON.stringify({ calls }) });
+console.log(JSON.stringify({ sleeps, maxInFlight, exitCode: reply.exitCode, body: JSON.parse(reply.text) }));
+"#;
+        let output = match std::process::Command::new("node")
+            .args(["--input-type=module", "-e", harness])
+            .arg(&mod_path)
+            .output()
+        {
+            Ok(output) => output,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            Err(e) => panic!("failed to spawn node: {e}"),
+        };
+        assert!(
+            output.status.success(),
+            "node failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(summary["exitCode"], 0);
+        assert_eq!(summary["sleeps"], json!([100, 100]));
+        assert_eq!(summary["maxInFlight"], 6);
+        let results = summary["body"]["results"].as_array().unwrap();
+        assert_eq!(results.len(), 20);
+        for (i, item) in results.iter().enumerate() {
+            match i {
+                5 => assert_eq!(item["refused"], "not a tool of the bridge"),
+                12 => assert_eq!(item["lost"], "Error: boom-12"),
+                _ => {
+                    assert_eq!(item["result"]["isError"], false, "index {i}: {item}");
+                    assert_eq!(
+                        item["result"]["content"][0]["text"],
+                        format!("ok-{i}"),
+                        "index {i}: {item}"
+                    );
+                }
+            }
+        }
     }
 }

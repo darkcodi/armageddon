@@ -278,3 +278,134 @@ async fn an_unknown_scope_reads_nothing() {
     assert_eq!(fake.runs(), 0);
     assert!(matches!(result.into_scanned(), Scanned::Partial(..)));
 }
+
+fn thread_pair(root_ts: &str, reply_ts: &str, text: &str) -> Value {
+    json!({"messages": format!(
+        "Channel: #pay-team ({CHANNEL})\n\n\
+         === THREAD PARENT MESSAGE ===\n\
+         From: sam <sam@example.com> (U0SAM00001)\n\
+         Time: 2026-12-14 23:33:20 PST\n\
+         Message TS: {root_ts}\n\
+         > root {root_ts}\n\n\
+         === THREAD REPLIES (1 of 1 replies) ===\n\n\
+         --- Reply 1 of 1 ---\n\
+         From: dana <dana@example.com> (U0DANA0001)\n\
+         Time: 2026-12-15 01:59:10 PST\n\
+         Message TS: {reply_ts}\n\
+         > {text}\n"),
+        "pagination_info": "There are no more messages in this thread.\n"})
+}
+
+#[tokio::test]
+async fn a_busy_channel_batches_20_thread_reads_in_one_run() {
+    let fake = Fake::new();
+    fake.answer(1, 1, &history(""));
+    let mut hits = Vec::new();
+    for i in 0..20 {
+        let root_ts = format!("1797320000.{:06}", 100 + i);
+        let reply_ts = format!("1797328750.{:06}", 100 + i);
+        hits.push(hit(
+            CHANNEL,
+            dana(),
+            &reply_ts,
+            Some(&root_ts),
+            &format!("reply {i}"),
+        ));
+    }
+    // Duplicate reply on the first thread must be deduplicated into one thread read.
+    hits.push(hit(
+        CHANNEL,
+        dana(),
+        "1797328751.000100",
+        Some("1797320000.000100"),
+        "duplicate thread hit",
+    ));
+    fake.answer(1, 2, &search(&hits, None));
+    for i in 0..20 {
+        let root_ts = format!("1797320000.{:06}", 100 + i);
+        let reply_ts = format!("1797328750.{:06}", 100 + i);
+        fake.answer(
+            2,
+            i + 1,
+            &thread_pair(&root_ts, &reply_ts, &format!("reply {i}")),
+        );
+    }
+
+    let result = fake.scan(&format!("channel:{CHANNEL}")).await;
+
+    assert_eq!(fake.runs(), 2);
+    assert_eq!(fake.calls(2).len(), 20);
+    assert!(result.missed.is_empty(), "{:?}", result.missed);
+    let Scanned::Complete(events) = result.into_scanned() else {
+        panic!("expected complete scan");
+    };
+    assert_eq!(events.len(), 20);
+}
+
+#[tokio::test]
+async fn a_multi_page_busy_channel_prioritizes_the_next_cursor_page() {
+    let fake = Fake::new();
+    fake.answer(1, 1, &history(""));
+    let mut page1 = Vec::new();
+    for i in 0..25 {
+        let root_ts = format!("1797320000.{:06}", 100 + i);
+        let reply_ts = format!("1797328750.{:06}", 100 + i);
+        page1.push(hit(
+            CHANNEL,
+            dana(),
+            &reply_ts,
+            Some(&root_ts),
+            &format!("reply {i}"),
+        ));
+    }
+    fake.answer(1, 2, &search(&page1, Some("PAGE2")));
+
+    // Run 2 batches the prioritized PAGE2 cursor call first + 24 thread reads (25 total).
+    let mut page2 = Vec::new();
+    for i in 25..27 {
+        let root_ts = format!("1797320000.{:06}", 100 + i);
+        let reply_ts = format!("1797328750.{:06}", 100 + i);
+        page2.push(hit(
+            CHANNEL,
+            dana(),
+            &reply_ts,
+            Some(&root_ts),
+            &format!("reply {i}"),
+        ));
+    }
+    fake.answer(2, 1, &search(&page2, None));
+    for i in 0..24 {
+        let root_ts = format!("1797320000.{:06}", 100 + i);
+        let reply_ts = format!("1797328750.{:06}", 100 + i);
+        fake.answer(
+            2,
+            i + 2,
+            &thread_pair(&root_ts, &reply_ts, &format!("reply {i}")),
+        );
+    }
+
+    // Run 3 reads the remaining 1 thread from page 1 + 2 threads from page 2 (3 calls total).
+    for (slot, i) in (24..27).enumerate() {
+        let root_ts = format!("1797320000.{:06}", 100 + i);
+        let reply_ts = format!("1797328750.{:06}", 100 + i);
+        fake.answer(
+            3,
+            slot + 1,
+            &thread_pair(&root_ts, &reply_ts, &format!("reply {i}")),
+        );
+    }
+
+    let result = fake.scan(&format!("channel:{CHANNEL}")).await;
+
+    assert_eq!(fake.runs(), 3);
+    let run2 = fake.calls(2);
+    assert_eq!(run2.len(), 25);
+    assert_eq!(run2[0].0, "slack_search_public_and_private");
+    assert_eq!(run2[0].1["cursor"], "PAGE2");
+    assert_eq!(fake.calls(3).len(), 3);
+    assert!(result.missed.is_empty(), "{:?}", result.missed);
+    let Scanned::Complete(events) = result.into_scanned() else {
+        panic!("expected complete scan");
+    };
+    assert_eq!(events.len(), 27);
+}

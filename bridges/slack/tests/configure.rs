@@ -32,7 +32,7 @@ fi
 case "$prompt" in *slack_read_user_profile*) ;; *) exit 1 ;; esac
 printf '%s\0' "$@" > "$dir/args"
 pwd > "$dir/cwd"
-printf '%s\n' "MCP_CONNECTION_NONBLOCKING=$MCP_CONNECTION_NONBLOCKING" "CLAUDECODE=${CLAUDECODE-unset}" > "$dir/env"
+printf '%s\n' "MCP_CONNECTION_NONBLOCKING=$MCP_CONNECTION_NONBLOCKING" "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=$CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" "CLAUDECODE=${CLAUDECODE-unset}" > "$dir/env"
 printf '%s\n' "$prompt" > "$dir/prompt"
 echo run >> "$dir/runs"
 [ -f "$dir/stderr" ] && cat "$dir/stderr" >&2
@@ -330,7 +330,7 @@ async fn a_run_loads_only_slack_and_the_mod_and_never_the_persons_settings() {
     assert_eq!(cwd.canonicalize().unwrap(), workdir);
     assert_eq!(
         w.fake.read("env"),
-        "MCP_CONNECTION_NONBLOCKING=false\nCLAUDECODE=unset\n"
+        "MCP_CONNECTION_NONBLOCKING=false\nCLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\nCLAUDECODE=unset\n"
     );
 }
 

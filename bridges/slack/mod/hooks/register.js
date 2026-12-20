@@ -13,8 +13,10 @@ const TOOLS = [
   "slack_add_reaction",
 ];
 // The connector can still be connecting when the command runs.
-const CONNECT_TRIES = 25;
-const CONNECT_PAUSE_MS = 200;
+const CONNECT_TRIES = 50;
+const CONNECT_PAUSE_MS = 100;
+// Bound in-flight calls to avoid bursting Slack rate limits on large batches.
+const MAX_CONCURRENCY = 6;
 
 // Claude Code shows the text after the mod's name: `armageddon-slack: {...}`.
 function answer(body, exitCode) {
@@ -50,6 +52,20 @@ async function call($, server, asked) {
   }
 }
 
+async function runBatch($, server, calls) {
+  const results = new Array(calls.length);
+  let next = 0;
+  async function worker() {
+    while (next < calls.length) {
+      const i = next++;
+      results[i] = await call($, server, calls[i]);
+    }
+  }
+  const workers = Math.min(MAX_CONCURRENCY, calls.length);
+  await Promise.all(Array.from({ length: workers }, worker));
+  return results;
+}
+
 export function register(on) {
   on("session.start", async ($, e, next) => {
     await $.command.register({
@@ -74,7 +90,7 @@ export function register(on) {
     if (!slack.isConnected) {
       return answer({ connected: false, reason: slack.reason, message: slack.message }, 1);
     }
-    const results = await Promise.all(calls.map((asked) => call($, slack.server, asked)));
+    const results = await runBatch($, slack.server, calls);
     return answer({ results }, 0);
   }).catch(($, e, next) => {
     // Without this answer, the command would go on to Claude Code itself.

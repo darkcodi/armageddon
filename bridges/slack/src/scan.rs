@@ -12,7 +12,7 @@ use armageddon_proto::{ErrorCode, Window};
 use serde_json::{Value, json};
 
 use crate::bridge::{CHANNEL_PREFIX, DMS, MENTIONS, Session};
-use crate::claude::{self, Call, Reply, one_line};
+use crate::claude::{self, Call, MAX_CALLS, Reply, one_line};
 use crate::events::{
     self, Around, Found, Origin, Place, View, bound, channel_label, dm_label, ts_time,
 };
@@ -22,7 +22,6 @@ use crate::slack;
 
 /// Each run starts Claude Code anew, in a few seconds. A window that needs more is partial.
 const MAX_RUNS: usize = 6;
-const MAX_CALLS: usize = 10;
 const HISTORY_PAGE: u32 = 100;
 const SEARCH_PAGE: u32 = 20;
 const THREAD_LIMIT: u32 = 1000;
@@ -133,9 +132,10 @@ pub async fn scan(session: &Session, scope: &str, window: Window) -> ScanResult 
         window,
         queue: VecDeque::new(),
         history: Vec::new(),
-        roots: Vec::new(),
+        roots: HashSet::new(),
         threads: Vec::new(),
         hits: Vec::new(),
+        seen_hits: HashSet::new(),
         missed: Vec::new(),
         workspace: None,
     };
@@ -156,11 +156,13 @@ struct Run<'a> {
     window: Window,
     queue: VecDeque<Job>,
     history: Vec<Message>,
-    /// The roots of the threads with replies in the window, in the order found.
-    roots: Vec<String>,
+    /// The roots of the threads with replies in the window, already queued.
+    roots: HashSet<String>,
     /// Each thread read: its root, then its replies.
     threads: Vec<Vec<Message>>,
     hits: Vec<Message>,
+    /// `(channel, ts)` keys already added to `hits`.
+    seen_hits: HashSet<(String, String)>,
     missed: Vec<String>,
     workspace: Option<String>,
 }
@@ -262,7 +264,7 @@ impl Run<'_> {
                         .collect();
                     self.history.extend(in_window);
                     if let Some(cursor) = page.cursor {
-                        self.queue.push_back(Job::History {
+                        self.queue.push_front(Job::History {
                             cursor: Some(cursor),
                         });
                     }
@@ -275,14 +277,13 @@ impl Run<'_> {
                     if let Some(root) = root
                         && hit.channel == id
                         && self.contains(hit)
-                        && !self.roots.contains(root)
+                        && self.roots.insert(root.clone())
                     {
-                        self.roots.push(root.clone());
                         self.queue.push_back(Job::Thread { root: root.clone() });
                     }
                 }
                 if let Some(cursor) = page.cursor {
-                    self.queue.push_back(Job::Replies {
+                    self.queue.push_front(Job::Replies {
                         cursor: Some(cursor),
                     });
                 }
@@ -299,16 +300,14 @@ impl Run<'_> {
             (Job::Search { .. }, _) => messages::parse_search(text).map(|page| {
                 for hit in page.messages {
                     self.learn(&hit);
-                    let known = self
-                        .hits
-                        .iter()
-                        .any(|h| h.channel == hit.channel && h.ts == hit.ts);
-                    if self.contains(&hit) && !known {
+                    if self.contains(&hit)
+                        && self.seen_hits.insert((hit.channel.clone(), hit.ts.clone()))
+                    {
                         self.hits.push(hit);
                     }
                 }
                 if let Some(cursor) = page.cursor {
-                    self.queue.push_back(Job::Search {
+                    self.queue.push_front(Job::Search {
                         cursor: Some(cursor),
                     });
                 }

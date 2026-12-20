@@ -16,9 +16,9 @@ pub const INTERVAL: &str = "interval_minutes";
 pub const BUDGET: &str = "request_budget_per_min";
 
 const DEFAULT_INTERVAL: u32 = 2;
-const DEFAULT_BUDGET: u32 = 120;
+const DEFAULT_BUDGET: u32 = 300;
 const INTERVALS: RangeInclusive<u32> = 1..=60;
-const BUDGETS: RangeInclusive<u32> = 1..=600;
+const BUDGETS: RangeInclusive<u32> = 1..=1200;
 // "project:" and the path must fit in a scope id of 200 bytes.
 const MAX_PROJECT_PATH: usize = 192;
 
@@ -343,9 +343,11 @@ mod tests {
     #[test]
     fn numbers_out_of_range_are_problems() {
         assert_eq!(
-            paths(json!({"interval_minutes": 0, "request_budget_per_min": 601})),
+            paths(json!({"interval_minutes": 0, "request_budget_per_min": 1201})),
             ["interval_minutes", "request_budget_per_min"]
         );
+        assert!(paths(json!({"request_budget_per_min": 1200})).is_empty());
+        assert_eq!(check(&values(json!({}))).budget_per_min, 300);
     }
 
     #[test]

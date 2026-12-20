@@ -1,7 +1,7 @@
 //! The GitLab REST API (v4), as far as the bridge uses it.
 
 use std::fmt;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use armageddon_proto::{Secret, Timestamp};
@@ -11,12 +11,13 @@ use serde::Deserialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::Value;
 
+use crate::events;
 use crate::model::{
     Approvals, Discussion, Job, MergeRequest, Note, Pipeline, PipelineSummary, Version,
     VersionDetail,
 };
 
-const TIMEOUT: Duration = Duration::from_secs(30);
+const TIMEOUT: Duration = Duration::from_secs(45);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const USER_AGENT: &str = concat!("armageddon-gitlab-bridge/", env!("CARGO_PKG_VERSION"));
 const PER_PAGE: usize = 100;
@@ -58,6 +59,16 @@ pub struct Paged<T> {
     pub complete: bool,
 }
 
+/// Diff versions read newest-first back to a lower timestamp bound.
+#[derive(Debug)]
+pub struct VersionsPage {
+    pub items: Vec<Version>,
+    /// True when all versions back to `since` (or the MR's creation) were read.
+    pub complete: bool,
+    /// True when older versions exist beyond `items` (pagination stopped early or hit the page cap).
+    pub has_older: bool,
+}
+
 /// A project in an API path: its id, or its path.
 #[derive(Clone, Copy, Debug)]
 pub enum Project<'a> {
@@ -89,11 +100,12 @@ pub enum MrFilter<'a> {
     Project(&'a str),
 }
 
+#[derive(Clone)]
 pub struct GitLab {
     http: reqwest::Client,
     api: Url,
     token: Secret,
-    budget: Budget,
+    budget: Arc<Budget>,
 }
 
 impl GitLab {
@@ -113,7 +125,7 @@ impl GitLab {
             http,
             api,
             token,
-            budget: Budget::new(budget_per_min),
+            budget: Arc::new(Budget::new(budget_per_min)),
         })
     }
 
@@ -220,6 +232,78 @@ impl GitLab {
     pub async fn versions(&self, project: u64, iid: u64) -> Result<Paged<Version>, Error> {
         let path = format!("projects/{project}/merge_requests/{iid}/versions");
         self.get_all(&path, &[], MAX_DISCUSSION_PAGES).await
+    }
+
+    /// Reads an MR's diff versions newest-first, stopping as soon as a verified newest-first page
+    /// reaches a version strictly older than `since`.
+    pub async fn versions_since(
+        &self,
+        project: u64,
+        iid: u64,
+        since: Timestamp,
+    ) -> Result<VersionsPage, Error> {
+        let path = format!("projects/{project}/merge_requests/{iid}/versions");
+        let mut items = Vec::new();
+        let mut page = 1;
+        let mut prev_oldest: Option<Timestamp> = None;
+        let mut newest_first = true;
+        loop {
+            let paged = [
+                ("per_page", PER_PAGE.to_string()),
+                ("page", page.to_string()),
+            ];
+            let (batch, next): (Vec<Version>, Next) = self.get_page(&path, &paged).await?;
+            let full = batch.len() >= PER_PAGE;
+            let mut page_prev = prev_oldest;
+            let mut saw_older = false;
+            for version in &batch {
+                match events::time(&version.created_at) {
+                    Some(ts) => {
+                        if let Some(prev) = page_prev
+                            && ts > prev
+                        {
+                            newest_first = false;
+                        }
+                        if ts < since {
+                            saw_older = true;
+                        }
+                        page_prev = Some(ts);
+                    }
+                    None => {
+                        newest_first = false;
+                    }
+                }
+            }
+            prev_oldest = page_prev;
+            items.extend(batch);
+            let more = match next {
+                Next::Page(n) => n > page,
+                Next::Last => false,
+                Next::Unknown => full,
+            };
+            if !more {
+                return Ok(VersionsPage {
+                    items,
+                    complete: true,
+                    has_older: false,
+                });
+            }
+            if newest_first && saw_older {
+                return Ok(VersionsPage {
+                    items,
+                    complete: true,
+                    has_older: true,
+                });
+            }
+            if page >= MAX_DISCUSSION_PAGES {
+                return Ok(VersionsPage {
+                    items,
+                    complete: false,
+                    has_older: true,
+                });
+            }
+            page += 1;
+        }
     }
 
     /// The newest pipelines of an MR, newest first.
@@ -419,7 +503,9 @@ impl Next {
     }
 }
 
-/// A token bucket: `per_min` requests a minute, with bursts of up to 10 seconds' worth.
+/// A reservation-based token bucket: `per_min` requests a minute, with bursts of up to 10
+/// seconds' worth. Each caller reserves its exact slot under the lock and sleeps once with no
+/// relock loop.
 struct Budget {
     per_min: f64,
     capacity: f64,
@@ -437,20 +523,22 @@ impl Budget {
         }
     }
 
+    fn reserve(&self, now: Instant) -> Duration {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let refill = now.saturating_duration_since(state.1).as_secs_f64() * self.per_min / 60.0;
+        state.0 = (state.0 + refill).min(self.capacity);
+        state.1 = now;
+        state.0 -= 1.0;
+        if state.0 >= 0.0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs_f64((-state.0) * 60.0 / self.per_min)
+        }
+    }
+
     async fn take(&self) {
-        loop {
-            let wait = {
-                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                let now = Instant::now();
-                let refill = now.duration_since(state.1).as_secs_f64() * self.per_min / 60.0;
-                state.0 = (state.0 + refill).min(self.capacity);
-                state.1 = now;
-                if state.0 >= 1.0 {
-                    state.0 -= 1.0;
-                    return;
-                }
-                Duration::from_secs_f64((1.0 - state.0) * 60.0 / self.per_min)
-            };
+        let wait = self.reserve(Instant::now());
+        if !wait.is_zero() {
             tokio::time::sleep(wait).await;
         }
     }
@@ -477,4 +565,32 @@ fn chain(error: &dyn std::error::Error) -> String {
         source = cause.source();
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_reserves_staggered_slots_without_relocking() {
+        let budget = Budget::new(60); // 1 req/s, burst capacity = 10
+        let t0 = Instant::now();
+        for _ in 0..10 {
+            assert_eq!(budget.reserve(t0), Duration::ZERO);
+        }
+        let w1 = budget.reserve(t0);
+        let w2 = budget.reserve(t0);
+        let w3 = budget.reserve(t0);
+        assert!((w1.as_secs_f64() - 1.0).abs() < 1e-6, "{w1:?}");
+        assert!((w2.as_secs_f64() - 2.0).abs() < 1e-6, "{w2:?}");
+        assert!((w3.as_secs_f64() - 3.0).abs() < 1e-6, "{w3:?}");
+
+        // Idle for 20s refills back up to capacity (10), never exceeding it.
+        let t1 = t0 + Duration::from_secs(20);
+        for _ in 0..10 {
+            assert_eq!(budget.reserve(t1), Duration::ZERO);
+        }
+        let next = budget.reserve(t1);
+        assert!((next.as_secs_f64() - 1.0).abs() < 1e-6, "{next:?}");
+    }
 }

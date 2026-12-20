@@ -14,6 +14,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use gitlab_bridge::GitLabBridge;
 use gitlab_bridge::bridge::Session;
 use gitlab_bridge::client::{GitLab, User};
+use gitlab_bridge::scan::ScanCache;
 use gitlab_bridge::settings::Config;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -342,6 +343,7 @@ pub async fn session(world: &Shared) -> Session {
             interval_minutes: 2,
             budget_per_min: 600,
         },
+        cache: ScanCache::default(),
     }
 }
 

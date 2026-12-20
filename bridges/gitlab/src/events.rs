@@ -314,10 +314,28 @@ fn system_note(view: &MrView<'_>, note: &Note, at: Timestamp) -> Option<Draft> {
 
 /// A push: each diff version but the first, which came with the MR.
 pub fn version_events(view: &MrView<'_>, versions: &[Version], window: Window, found: &mut Found) {
-    let Some(first) = versions.iter().map(|v| v.id).min() else {
-        return;
+    version_events_with_older(view, versions, false, window, found);
+}
+
+/// Like [`version_events`], but when `has_older` is true (pagination stopped early after passing
+/// `window.from()`), the MR's initial push is already older than `versions`, so no version in
+/// `versions` is excluded by minimum id.
+pub fn version_events_with_older(
+    view: &MrView<'_>,
+    versions: &[Version],
+    has_older: bool,
+    window: Window,
+    found: &mut Found,
+) {
+    let first = if has_older {
+        None
+    } else {
+        let Some(min_id) = versions.iter().map(|v| v.id).min() else {
+            return;
+        };
+        Some(min_id)
     };
-    for version in versions.iter().filter(|v| v.id != first) {
+    for version in versions.iter().filter(|v| Some(v.id) != first) {
         let Some(at) = time(&version.created_at).filter(|t| window.contains(*t)) else {
             continue;
         };

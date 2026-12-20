@@ -18,6 +18,7 @@ use tokio::task::JoinHandle;
 
 use crate::client::{self, GitLab, User};
 use crate::events::EVENT_KINDS;
+use crate::scan::ScanCache;
 use crate::settings::{self, Config, Read};
 use crate::{actions, requests, scan};
 
@@ -37,10 +38,12 @@ const ACTION_PRECONDITIONS: [&str; 4] = [
 ];
 
 /// A configured bridge: the client, and who it acts as.
+#[derive(Clone)]
 pub struct Session {
     pub gitlab: GitLab,
     pub me: User,
     pub config: Config,
+    pub cache: ScanCache,
 }
 
 #[derive(Default)]
@@ -248,7 +251,12 @@ impl Bridge for GitLabBridge {
             format!("configured as @{} on {}", me.username, config.base_url),
         );
         self.limited.store(false, Ordering::SeqCst);
-        self.set_session(Some(Arc::new(Session { gitlab, me, config })));
+        self.set_session(Some(Arc::new(Session {
+            gitlab,
+            me,
+            config,
+            cache: ScanCache::default(),
+        })));
         configured
     }
 

@@ -19,7 +19,6 @@
 
 pub mod activity;
 pub mod agents;
-pub mod attention;
 pub mod autonomy;
 pub mod bounds;
 pub mod bridges;
@@ -47,7 +46,6 @@ pub use activity::{ActivityFilter, ActivityItem, ActivityPage, Happened, ListAct
 pub use agents::{
     AgentList, AgentSession, AgentsChange, CompactAgent, SessionBrief, SessionChange, SessionState,
 };
-pub use attention::{Attention, BreakThrough, ClockTime, FocusOn, Show};
 pub use autonomy::{Autonomy, Level};
 pub use bounds::gist;
 pub use bridges::{
@@ -65,7 +63,7 @@ pub use ids::{
     PlaybookId, ProposalId, RuleId, SessionId, WatchId, WorkstreamId, WorkstreamProposalId,
 };
 pub use inbox::{
-    AskedKind, Behind, HealthKind, Inbox, InboxChange, Lag, Notice, NoticeKind, Summary,
+    AskedKind, Behind, HealthKind, Inbox, InboxChange, Lag, Notice, NoticeKind, Show, Summary,
 };
 pub use method::{Call, Capability, Empty, Method, Params};
 pub use playbooks::{

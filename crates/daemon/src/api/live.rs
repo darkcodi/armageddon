@@ -1,12 +1,12 @@
 //! The `inbox`, `workstreams`, `notifications` and `activity` topics (plan §3.3): what the
 //! topics task holds of them, how it reads the store, and what it pushes.
 //!
-//! - **One read.** A proposal mark, a coverage change or an Attention deadline leads to
+//! - **One read.** A proposal mark, a coverage change or a calendar midnight boundary leads to
 //!   one store job. It reads the Inbox (core's, fitted), the
 //!   brief of each row that left it, and the notices the carry queued, together, so the queued
 //!   notices are exactly those of the state read. The same job takes the final rows of asks
 //!   that ended, even during a short wait between reads. A new ask still waiting gets one
-//!   `asked` notice when allowed. A workstream mark refreshes its title on asks and in the list.
+//!   `asked` notice. A workstream mark refreshes its title on asks and in the list.
 //! - **The diff.** A row new or changed is pushed `row`; a row gone, `removed`, with its brief
 //!   as it is now; the summary only when it differs. A workstream new or changed is `changed`;
 //!   one gone from the list, `removed`. A committed detail change also pushes its visible
@@ -20,8 +20,7 @@
 //! - **Notices,** in the order they happened: the carry's (sent, failed, unknown, countdown
 //!   started), and `arrived` for each row new to the Inbox that needs you, made at or after the
 //!   read before. None for the first read: what is there at start isn't news. A notice's brief
-//!   is the proposal as the read finds it. Apply Focus, quiet hours and the person's
-//!   notification settings at this read. Never replay suppressed notices.
+//!   is the proposal as the read finds it. Each notice carries its default presentation mode.
 //! - **Activity** is held by nobody: every read drains what was queued (the proposals marked,
 //!   and the items core named apart) and reads their items again, as they now stand: each once,
 //!   oldest first, to push. A subscribe reads the newest page in that
@@ -31,15 +30,15 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use armageddon_core::store::{CallError, NoticeAttention, Store, StoreError};
+use armageddon_core::store::{CallError, Store, StoreError};
 use armageddon_proto::Timestamp;
 use armageddon_proto::local_api::activity::{ActivityItem, ActivityPage};
 use armageddon_proto::local_api::bridges::Bridge;
 use armageddon_proto::local_api::proposals::{GetProposal, ProposalBrief};
 use armageddon_proto::local_api::workstreams::{ListWorkstreams, MAX_WORKSTREAMS, WorkstreamList};
 use armageddon_proto::local_api::{
-    ActivityId, Behind, Inbox, InboxChange, Notice, NoticeKind, ProposalId, Summary, WorkstreamId,
-    WorkstreamsChange,
+    ActivityId, Behind, Inbox, InboxChange, Notice, NoticeKind, ProposalId, Show, Summary,
+    WorkstreamId, WorkstreamsChange,
 };
 use jiff::tz::TimeZone;
 
@@ -51,16 +50,13 @@ use crate::changes::{ActivityQueued, Changes, agents::Asks};
 pub struct Read {
     touched: HashSet<WorkstreamId>,
     pub at: jiff::Timestamp,
-    schedule: Option<Schedule>,
-    policy: Option<NoticeAttention>,
     asks: Asks,
     /// `None`: the proposals weren't marked. With the rows shown before that the Inbox no
     /// longer has, as they are now.
     pub inbox: Option<Result<(Inbox, Vec<ProposalBrief>), StoreError>>,
     /// `None`: the workstreams weren't marked.
     pub workstreams: Option<Result<WorkstreamList, StoreError>>,
-    /// Also receives health transitions observed by the publisher before this
-    /// read. All notices go through the same policy once, even on suppression.
+    /// Also receives health transitions observed by the publisher before this read.
     pub notices: Vec<Notice>,
     /// The Activity items of the proposals queued and those named, each once as it now stands,
     /// oldest first; those no longer listed left out. An error if any couldn't be read: the
@@ -86,27 +82,17 @@ pub fn read(
     page: bool,
 ) -> Read {
     let zone = TimeZone::system();
-    let mut schedule = None;
-    let mut policy = None;
     let asks = if inbox {
         changes.take_asks()
     } else {
         Asks::default()
     };
     let inbox = inbox.then(|| {
-        // Core observes and permanently retires an elapsed interval here,
-        // including at startup and after a clock rollback past its start.
         let inbox = store.inbox_in(now, &zone)?;
-        schedule = Some(Schedule {
-            next: store.next_attention_wake(now, &zone)?,
-            zone: zone.clone(),
-        });
-        policy = Some(store.attention_for(None, now, &zone)?);
         let rows: HashSet<&ProposalId> = inbox.rows.iter().map(|r| &r.id).collect();
         let mut removed = Vec::new();
         for id in shown.iter().filter(|id| !rows.contains(id)) {
-            if let Some(mut brief) = brief(store, id)? {
-                brief.breaks_through = store.attention_for(Some(id), now, &zone)?.breaks_through;
+            if let Some(brief) = brief(store, id)? {
                 removed.push(brief);
             }
         }
@@ -124,16 +110,7 @@ pub fn read(
     });
     let mut notices = Vec::new();
     for queued in changes.take_notices() {
-        // The proposal might no longer be in the Inbox. Resolve its
-        // current reason in this job too, before applying the same policy.
-        let row = brief(store, &queued.proposal).and_then(|row| {
-            let Some(mut row) = row else { return Ok(None) };
-            let mut facts = store.attention_for(Some(&row.id), now, &zone)?;
-            row.breaks_through = facts.breaks_through.take();
-            policy.get_or_insert(facts);
-            Ok(Some(row))
-        });
-        match row {
+        match brief(store, &queued.proposal) {
             Ok(Some(proposal)) => notices.push(Notice::about(queued.what, queued.at, proposal)),
             Ok(None) => {}
             Err(e) => tracing::error!(
@@ -156,8 +133,6 @@ pub fn read(
     Read {
         at: now,
         touched,
-        schedule,
-        policy,
         asks,
         inbox,
         workstreams,
@@ -229,15 +204,9 @@ pub struct Lost {
     pub activity: bool,
 }
 
-struct Schedule {
-    next: Option<Timestamp>,
-    zone: TimeZone,
-}
-
 /// The `inbox` and `workstreams` topics as last pushed.
 #[derive(Default)]
 pub struct Live {
-    schedule: Option<Schedule>,
     /// `None` before the first read of the proposals.
     inbox: Option<Inbox>,
     /// Core's summary as last read: the Inbox's, before the runtime's bridges are added.
@@ -250,23 +219,19 @@ pub struct Live {
     since: Option<jiff::Timestamp>,
     /// When the day turns, `decided_today` with it.
     next_midnight: Option<jiff::Timestamp>,
+    /// The system time zone when `next_midnight` was computed.
+    zone: Option<TimeZone>,
     /// The topics whose reads fail now: a failure is logged once, when it starts.
     failing: Lost,
 }
 
 impl Live {
-    pub(super) fn next_attention_wake(&self) -> Option<Timestamp> {
-        self.schedule.as_ref()?.next
-    }
-
-    /// Check before answering a subscriber too. A due timer can race a
-    /// request, and moving the clock backwards need not wake a wall timer.
-    pub(super) fn attention_changed(&self, now: jiff::Timestamp) -> bool {
-        self.schedule.as_ref().is_some_and(|s| {
-            self.since.is_some_and(|at| now < at)
-                || s.next.is_some_and(|at| now >= at.as_jiff())
-                || s.zone != TimeZone::system()
-        })
+    /// Whether the calendar day or local clock moved past the last read, so `decided_today`
+    /// needs a fresh read.
+    pub(super) fn day_changed(&self, now: jiff::Timestamp) -> bool {
+        self.next_midnight.is_some_and(|at| now >= at)
+            || self.since.is_some_and(|at| now < at)
+            || self.zone.as_ref().is_some_and(|z| *z != TimeZone::system())
     }
 
     /// The rows shown now.
@@ -277,8 +242,8 @@ impl Live {
             .collect()
     }
 
-    pub fn next_midnight(&self) -> Option<jiff::Timestamp> {
-        self.next_midnight
+    pub fn next_midnight(&self) -> Option<Timestamp> {
+        self.next_midnight.map(Timestamp::from)
     }
 
     /// The Inbox as last read; `None` until a read succeeds. Never an unread state as empty.
@@ -313,7 +278,6 @@ impl Live {
         }
         match read.inbox {
             Some(Ok((inbox, removed))) => {
-                self.schedule = read.schedule;
                 self.read_again(Part::Inbox);
                 self.take_inbox(inbox, removed, read.asks, read.at, &mut pushes);
             }
@@ -328,11 +292,7 @@ impl Live {
             Some(Err(e)) => self.lose(Part::Workstreams, &e, &mut pushes.lost),
             None => {}
         }
-        pushes.notices = pushes
-            .notices
-            .into_iter()
-            .filter_map(|notice| super::attention::show(notice, read.policy.as_ref()?))
-            .collect();
+        pushes.notices = pushes.notices.into_iter().map(default_show).collect();
         pushes.notices.sort_by_key(Notice::at);
         for notice in &mut pushes.notices {
             notice.fit();
@@ -378,7 +338,8 @@ impl Live {
         let (failing, held) = match part {
             Part::Inbox => {
                 self.inbox = None;
-                self.schedule = None;
+                self.next_midnight = None;
+                self.zone = None;
                 (&mut self.failing.inbox, &mut lost.inbox)
             }
             Part::Workstreams => {
@@ -420,6 +381,7 @@ impl Live {
     ) {
         let (_, next_midnight) = day(at);
         self.next_midnight = next_midnight;
+        self.zone = Some(TimeZone::system());
         let since = self.since.replace(at);
         self.core = read.summary.clone();
         let next = Inbox {
@@ -551,6 +513,22 @@ impl Live {
     }
 }
 
+/// Default presentation mode for each kind of notice.
+fn default_show(notice: Notice) -> Notice {
+    let show = match &notice {
+        Notice::About { what, .. } => match what {
+            NoticeKind::Arrived => Show::Banner,
+            NoticeKind::Sent
+            | NoticeKind::Failed
+            | NoticeKind::Unknown
+            | NoticeKind::CountdownStarted => Show::InApp,
+        },
+        Notice::Asked { .. } => Show::BannerAndSound,
+        Notice::Health { .. } => Show::InApp,
+    };
+    notice.shown(show)
+}
+
 /// Core's summary with the runtime's bridges behind after its scopes, fitted.
 fn compose(core: &Summary, runtime: &[Behind]) -> Summary {
     let mut summary = core.clone();
@@ -632,8 +610,6 @@ mod tests {
         let pushes = live.take(Read {
             touched: Default::default(),
             asks: Default::default(),
-            schedule: None,
-            policy: None,
             at: jiff::Timestamp::now(),
             inbox: Some(Ok((
                 snapshot(include_str!(
@@ -744,8 +720,6 @@ mod tests {
         let drained = |activity| Read {
             touched: Default::default(),
             asks: Default::default(),
-            schedule: None,
-            policy: None,
             at: jiff::Timestamp::now(),
             inbox: None,
             workstreams: None,
@@ -839,8 +813,6 @@ mod tests {
         let read = Read {
             touched: Default::default(),
             asks: Default::default(),
-            schedule: None,
-            policy: None,
             at,
             inbox: Some(Ok((inbox, Vec::new()))),
             workstreams: None,

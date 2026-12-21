@@ -221,7 +221,7 @@ fn the_laptop_slept_overnight_and_the_gap_fills() {
     let id = EventId::try_from("slack:msg:C0123:999").unwrap();
     assert!(store.event(&slack, &id).unwrap().unwrap().late);
 
-    // Splunk is fresh again, with a 40-minute gap overnight, as the morning briefing says.
+    // Splunk is fresh again, with a 40-minute gap overnight.
     let c = store
         .coverage(&splunk, &scope("checkout-p95"), night_range, now("+08:33"))
         .unwrap();

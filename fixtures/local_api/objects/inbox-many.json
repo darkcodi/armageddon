@@ -30,11 +30,7 @@
       "state": {
         "state": "pending"
       },
-      "needs_you": true,
-      "breaks_through": {
-        "rule": "alert",
-        "severity": "high"
-      }
+      "needs_you": true
     },
     {
       "id": "prop_01JFP000000000000000000001",

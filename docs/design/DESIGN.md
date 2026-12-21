@@ -25,7 +25,7 @@ sidebar can overlay the work area.
 | Workstream | A single expanded approval or agent request sits among the other pending items. Details, editing and postponement keep the action and its destination together. Investigation commands prepare a question in chat. |
 | WsAgents, WsPins, WsActivity | Switch tabs under the workstream header (Inbox, Events, Notes, Agents, Pins, Activity). Filter and relink workstream events, read and add workstream notes, open a transcript below the agent table, inspect the pin grid or expand an activity row. Lead chat stays on the right and can be resized or hidden. Enter adds a line. ⌘Enter or Ctrl+Enter sends. |
 | Bridges, Bridge, AddBridge | The navigation lists built-ins and registered bridges. Health, actions, coverage and settings reflect the bridge's capabilities. Add bridge starts with a choice of URL or program. |
-| Autonomy, Attention | Review action levels by bridge and notification delivery by event. Only Apply or Save writes edits. Collect quietly suppresses notices and keeps the underlying items available. |
+| Autonomy | Review action levels by bridge. Only Apply writes edits. |
 | Rules, AgentsSettings, Tools, Playbooks | Review rules and memory, configure agents, set global defaults (`Off` / `Ask` / `Allow`) for optional built-in tools and user-level Claude Code MCP servers (overridable per workstream from its header `Tools` chip), and edit a selected playbook alongside its list. Changes stay in the editor until Save. |
 | General | Check the installed version and locate the data folder. |
 

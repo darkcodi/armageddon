@@ -58,32 +58,10 @@ fn waiting(row: &AskRow) -> bool {
     row.needs_you && row.state.needs_you()
 }
 
-/// A local reveal belongs to one Focus interval on one snapshot. The count
-/// may change during that interval as rows arrive and leave.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Period {
-    snapshot: u64,
-    start: jiff::Timestamp,
-    pub until: jiff::Timestamp,
-}
-
 impl InboxState {
-    pub(crate) fn period(&self) -> Option<Period> {
-        let f = self.summary.focus.as_ref()?;
-        Some(Period {
-            snapshot: self.epoch(),
-            start: f.started_at.as_jiff(),
-            until: f.until.as_jiff(),
-        })
-    }
-
     /// A new snapshot or a push for this proposal invalidates its controls.
     pub(crate) fn version(&self, id: &ProposalId) -> u64 {
         self.touched.get(id).copied().unwrap_or(self.snapshot_at)
-    }
-
-    pub(crate) fn epoch(&self) -> u64 {
-        self.snapshot_at
     }
 
     /// A snapshot, keeping what `before` knew of rows that left.

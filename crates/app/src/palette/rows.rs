@@ -8,7 +8,6 @@ pub(super) enum Target {
     Go(Place),
     NewWorkstream,
     Add,
-    Focus(focus::State),
     More,
     Stream(WorkstreamId),
     Decision(Box<ProposalBrief>),
@@ -104,9 +103,6 @@ impl Palette {
         }
         if self.source.decide {
             commands.push(Item::new(Target::Add, "plus", "Add bridge"));
-        }
-        if let Some((state, label)) = self.source.focus {
-            commands.push(Item::new(Target::Focus(state), "moon", label));
         }
         self.items.extend(commands.into_iter().filter(|i| {
             let label = i.title.to_lowercase();

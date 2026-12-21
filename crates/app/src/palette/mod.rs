@@ -85,9 +85,9 @@ impl Shell {
         if let Some(store) = Store::global(cx) {
             cx.observe_in(&store, w, |s, _, w, cx| {
                 if let Some(p) = &s.palette {
-                    if focus::modal(w, cx) || !p.input.focus_handle(cx).is_focused(w) {
+                    if modal(w, cx) || !p.input.focus_handle(cx).is_focused(w) {
                         s.close_palette(w, cx);
-                    } else if p.source != Source::current(s, cx) {
+                    } else if p.source != Source::current(cx) {
                         s.refresh_search(false, cx);
                     }
                 }
@@ -145,11 +145,7 @@ impl Shell {
     }
 
     pub(super) fn show_palette(&mut self, _: &ShowPalette, w: &mut Window, cx: &mut Context<Self>) {
-        if self.palette_open()
-            || crate::first_run::active(cx)
-            || self.overlay_open
-            || self.focus_menu_open()
-            || focus::modal(w, cx)
+        if self.palette_open() || crate::first_run::active(cx) || self.overlay_open || modal(w, cx)
         {
             return;
         }
@@ -180,7 +176,7 @@ impl Shell {
         self.palette = Some(Palette {
             input,
             previous,
-            source: Source::current(self, cx),
+            source: Source::current(cx),
             filters: Filters::default(),
             text: String::new(),
             items: vec![],
@@ -200,7 +196,7 @@ impl Shell {
 
     pub(super) fn close_palette(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = self.palette.take() {
-            if p.input.focus_handle(cx).is_focused(w) && !focus::modal(w, cx) {
+            if p.input.focus_handle(cx).is_focused(w) && !modal(w, cx) {
                 p.previous
                     .unwrap_or_else(|| self.first_focus(cx))
                     .focus(w, cx);

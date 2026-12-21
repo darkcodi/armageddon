@@ -82,8 +82,8 @@ impl Args {
                         None => Page::Bridges,
                         Some(words) => Page::from_words(words).with_context(|| {
                             format!(
-                                "--settings takes bridges, bridge:ID, autonomy, rules, attention, \
-                                 agents, tools, playbooks or general, not {words:?}"
+                                "--settings takes bridges, bridge:ID, autonomy, rules, agents, \
+                                 tools, playbooks or general, not {words:?}"
                             )
                         })?,
                     });
@@ -485,7 +485,7 @@ pub(crate) fn notice_window(cx: &App) -> Option<gpui::AnyWindowHandle> {
     .then_some(active)
 }
 
-/// A notice or briefing can reveal a bridge without abandoning another
+/// A notice can reveal a bridge without abandoning another
 /// Settings page. None means a conflict now. For a new window the caller
 /// can wait for the destination to be checked again and actually opened.
 pub(crate) fn guarded_bridge_settings(
@@ -589,7 +589,7 @@ pub(crate) fn notice_open(
         .unwrap_or(false)
 }
 
-/// Empty window registry for tests and the private briefing fixture.
+/// Empty window registry for tests.
 #[doc(hidden)]
 pub fn windows_for_tests(cx: &mut App) {
     cx.set_global(Windows {
@@ -1054,6 +1054,7 @@ mod tests {
             Some(Page::Autonomy)
         );
         assert!(parse(&["--settings", "nowhere"]).is_err());
+        assert!(parse(&["--settings", "attention"]).is_err());
         assert!(parse(&["--settings", "appearance"]).is_err());
         assert!(parse(&["--fixture"]).is_err());
         assert!(parse(&["--frobnicate"]).is_err());

@@ -3,7 +3,6 @@
 
 mod activity;
 mod agent;
-mod attention;
 mod autonomy;
 mod autonomy_model;
 mod autonomy_store;

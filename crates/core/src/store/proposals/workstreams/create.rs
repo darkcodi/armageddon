@@ -49,13 +49,10 @@ impl Subject {
 pub(in crate::store::proposals) const SUBJECT: &str = "SELECT e.event,e.change_seq,b.link_source
      FROM bridges b JOIN hellos h ON h.bridge_id=b.bridge_id
      JOIN events e ON e.bridge_id=b.bridge_id AND e.link_source=b.link_source
-     LEFT JOIN attention_detached d ON d.bridge_id=b.bridge_id
      WHERE b.bridge_id=?1 AND b.enabled=1 AND b.removing=0
        AND NOT EXISTS (SELECT 1 FROM awaiting_hello WHERE bridge_id=b.bridge_id)
        AND (?3='url' OR json_extract(h.hello,'$.system')=?3)
        AND e.subject=?2 AND e.deleted=0
-       AND (d.last_change IS NULL OR e.change_seq>d.last_change OR EXISTS
-           (SELECT 1 FROM attention_refreshed f WHERE f.bridge_id=b.bridge_id AND f.event_id=e.id))
      ORDER BY e.occurred_at DESC,e.id DESC LIMIT 1";
 
 pub(in crate::store) fn subject(

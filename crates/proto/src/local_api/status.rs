@@ -8,6 +8,12 @@ use crate::time::Timestamp;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GetStatus {}
 
+/// `first_run.done`: first run is over. Before the service is installed there is no daemon,
+/// so the app decides alone; after it, the app shows first run while
+/// [`Status::first_run_done_at`] is absent. Doing it again changes nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinishFirstRun {}
+
 /// `status`'s answer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {

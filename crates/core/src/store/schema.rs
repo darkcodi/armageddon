@@ -8,7 +8,7 @@
 pub const APPLICATION_ID: i32 = 0x4152_4D33;
 
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
-pub const MIGRATIONS: &[&str] = &[V1, V2, V3];
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
 
 /// Versions that rebuild a table referenced by others.
 #[cfg(test)]
@@ -1602,4 +1602,22 @@ CREATE TABLE workstream_tool_overrides (
   override_json TEXT    NOT NULL DEFAULT '{}' CHECK (json_valid(override_json)),
   updated_at    INTEGER NOT NULL
 ) STRICT;
+"#;
+
+/// V4: drop Attention tables and triggers; keep `first_run_done_at` in `app_state`.
+const V4: &str = r#"
+CREATE TABLE app_state (
+  singleton         INTEGER PRIMARY KEY CHECK (singleton = 1),
+  first_run_done_at INTEGER
+) STRICT;
+INSERT INTO app_state (singleton, first_run_done_at)
+  SELECT 1, first_run_done_at FROM attention WHERE singleton = 1;
+
+DROP TRIGGER IF EXISTS attention_duplicate;
+DROP TRIGGER IF EXISTS attention_on_removal;
+DROP TABLE IF EXISTS attention_refreshed;
+DROP TABLE IF EXISTS attention_detached;
+DROP TABLE IF EXISTS attention_sources;
+DROP TABLE IF EXISTS attention_people;
+DROP TABLE IF EXISTS attention;
 "#;

@@ -79,11 +79,7 @@
             "state": {
               "state": "pending"
             },
-            "needs_you": true,
-            "breaks_through": {
-              "rule": "alert",
-              "severity": "high"
-            }
+            "needs_you": true
           },
           {
             "id": "prop_01JFP000000000000000000001",
@@ -798,11 +794,6 @@
           "watching": {
             "bridges": 5,
             "checked_at": "2026-12-15T11:22:00Z"
-          },
-          "focus": {
-            "started_at": "2026-12-15T13:56:00Z",
-            "until": "2026-12-15T15:56:00Z",
-            "held": 6
           }
         }
       }

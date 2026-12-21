@@ -8,10 +8,9 @@ use std::time::Duration;
 
 use armageddon_proto::local_api::{
     Bridge, Capability,
-    attention::FinishFirstRun,
     autonomy::{Autonomy, GetAutonomy},
     bridges::ListBridges,
-    status::{GetStatus, Status},
+    status::{FinishFirstRun, GetStatus, Status},
 };
 use gpui::{App, AppContext as _, Context, Entity, FocusHandle, Global, Task, WeakEntity};
 
@@ -31,7 +30,7 @@ pub(crate) fn install(cx: &mut App) {
     cx.set_global(Gate::default());
 }
 
-/// Main-window routes (including the palette and pending briefings) must
+/// Main-window routes (including the palette) must
 /// wait until this becomes false. Never consume their state on deferral.
 pub(crate) fn active(cx: &App) -> bool {
     cx.try_global::<Gate>()

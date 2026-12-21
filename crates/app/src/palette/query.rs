@@ -19,14 +19,13 @@ pub(super) struct Source {
         String,
         bool,
     )>,
-    pub focus: Option<(focus::State, &'static str)>,
     pub decide: bool,
     pub operate: bool,
     pub create: bool,
 }
 
 impl Source {
-    pub fn current(s: &Shell, cx: &App) -> Self {
+    pub fn current(cx: &App) -> Self {
         let store = Store::global(cx);
         let live = store.as_ref().map(|s| s.read(cx));
         let connection = live
@@ -55,7 +54,6 @@ impl Source {
         Self {
             connection,
             bridges,
-            focus: s.two_hours(cx),
             decide: live.is_some_and(|s| s.can(Capability::Decide)),
             operate: live.is_some_and(|s| s.can(Capability::Operate)),
             create: crate::workstreams::create::can_create(cx),
@@ -178,7 +176,7 @@ impl Shell {
     }
 
     pub(super) fn refresh_search(&mut self, more: bool, cx: &mut Context<Self>) {
-        let source = Source::current(self, cx);
+        let source = Source::current(cx);
         let Some(p) = &mut self.palette else { return };
         if more && (source != p.source || p.next.is_none() || p.task.is_some()) {
             return;
@@ -232,7 +230,7 @@ impl Shell {
                 if p.input.entity_id() != input
                     || p.generation != generation
                     || !p.current(cx)
-                    || p.source != Source::current(s, cx)
+                    || p.source != Source::current(cx)
                 {
                     return None;
                 }
@@ -241,7 +239,7 @@ impl Shell {
             let Ok(Some(call)) = call else { return };
             let result = call.await;
             this.update(cx, |s, cx| {
-                let source = Source::current(s, cx);
+                let source = Source::current(cx);
                 let Some(p) = &mut s.palette else { return };
                 if p.input.entity_id() != input
                     || p.generation != generation

@@ -80,14 +80,9 @@ fn a_thousand_maximal_rows_fit_a_line() {
     .unwrap();
     suggestion(&mut store, 1);
     let zone = jiff::tz::TimeZone::UTC;
-    let active = store
-        .start_focus(&Default::default(), t("11:25"), &zone)
-        .unwrap();
     let after = store.inbox_in(t("11:26"), &zone).unwrap();
     assert!(after.more > 1);
     assert_eq!(after.summary.needs_you, 1001);
-    assert_eq!(active.held, 1001);
-    assert_eq!(after.summary.focus, Some(active));
 }
 
 #[test]
@@ -250,10 +245,27 @@ fn a_page_is_newest_first_filtered_and_continues_from_its_cursor() {
 }
 
 #[test]
-fn proposal_reads_validate_before_attention_and_leave_the_store_alone() {
+fn first_run_completion_persists_once_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("first_run.db");
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(store.first_run_done_at().unwrap(), None);
+    assert_eq!(
+        store.finish_first_run(t("10:00")).unwrap(),
+        t("10:00").into()
+    );
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(
+        store.finish_first_run(t("08:00")).unwrap(),
+        t("10:00").into()
+    );
+    assert_eq!(store.first_run_done_at().unwrap(), Some(t("10:00").into()));
+}
+
+#[test]
+fn proposal_reads_leave_the_store_alone_and_reject_bad_ids_and_cursors() {
     let mut store = world();
-    let now = t("11:25");
-    let zone = jiff::tz::TimeZone::UTC;
     let p = dev(&previews()[3], "alert");
     let id = store
         .propose(&p, &Author::Dev, &Accept, t("11:15"))
@@ -267,35 +279,23 @@ fn proposal_reads_validate_before_attention_and_leave_the_store_alone() {
         before: None,
         limit: Some(1),
     };
-    let original = store.proposal(&request).unwrap();
-    assert_eq!(original.brief.breaks_through, None);
-    assert_eq!(store.proposal_page(&list).unwrap().rows[0], original.brief);
     let before = store.connection().total_changes();
-    let mut decorated = store.proposal_in(&request, now, &zone).unwrap();
-    assert!(decorated.brief.breaks_through.is_some());
-    let page = store.proposal_page_in(&list, now, &zone).unwrap();
-    assert_eq!(page.rows[0], decorated.brief);
+    let original = store.proposal(&request).unwrap();
+    let page = store.proposal_page(&list).unwrap();
+    assert_eq!(page.rows[0], original.brief);
     assert!(page.next.is_none());
-    decorated.brief.breaks_through = None;
-    assert_eq!(decorated, original);
     assert_eq!(store.connection().total_changes(), before);
 
-    // Even an unreadable policy cannot turn a missing id or a bad cursor
-    // into an internal error.
-    store
-        .connection()
-        .execute("UPDATE attention SET settings='invalid'", [])
-        .unwrap();
     let absent = GetProposal {
         id: "prop_01JFP000000000000000000099".parse().unwrap(),
     };
     assert_eq!(
-        refused(store.proposal_in(&absent, now, &zone)).code,
+        refused(store.proposal(&absent)).code,
         ApiErrorCode::NotFound
     );
     for bad in ["nonsense", "999"] {
         list.before = Some(bad.parse().unwrap());
-        assert_invalid_at(store.proposal_page_in(&list, now, &zone), "before");
+        assert_invalid_at(store.proposal_page(&list), "before");
     }
     assert_eq!(store.proposal(&request).unwrap(), original);
 }

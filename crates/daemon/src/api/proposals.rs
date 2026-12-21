@@ -28,7 +28,6 @@ use armageddon_proto::local_api::proposals::Suggestion;
 use armageddon_proto::local_api::tools::WorkstreamTools;
 use armageddon_proto::local_api::workstreams::{GetWorkstream, WorkstreamState};
 use armageddon_proto::local_api::{ApiError, ApiErrorCode, Empty, Params, ProposalId};
-use jiff::tz::TimeZone;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -45,20 +44,8 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
         Params::WorkstreamsList(p) => ok(&read(ctx, move |s| Ok(s.workstreams(&p)?)).await?),
         Params::WorkstreamsGet(p) => ok(&read(ctx, move |s| s.workstream(&p)).await?),
         Params::WorkstreamsTimeline(p) => ok(&read(ctx, move |s| s.timeline(&p)).await?),
-        Params::ProposalsGet(p) => {
-            let timer = ctx.timer.clone();
-            ok(&read(ctx, move |s| {
-                s.proposal_in(&p, timer.now(), &TimeZone::system())
-            })
-            .await?)
-        }
-        Params::ProposalsList(p) => {
-            let timer = ctx.timer.clone();
-            ok(&read(ctx, move |s| {
-                s.proposal_page_in(&p, timer.now(), &TimeZone::system())
-            })
-            .await?)
-        }
+        Params::ProposalsGet(p) => ok(&read(ctx, move |s| s.proposal(&p)).await?),
+        Params::ProposalsList(p) => ok(&read(ctx, move |s| s.proposal_page(&p)).await?),
         Params::AutonomyGet(_) => {
             let registry = ctx.registry.clone();
             ok(&read(ctx, move |s| {
@@ -371,11 +358,9 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
         Params::SuggestionsAccept(p) => {
             let pid = p.id.clone();
             let folder_notice = read(ctx, move |s| {
-                let Ok(prop) = s.proposal_in(
-                    &armageddon_proto::local_api::proposals::GetProposal { id: pid },
-                    jiff::Timestamp::now(),
-                    &TimeZone::system(),
-                ) else {
+                let Ok(prop) =
+                    s.proposal(&armageddon_proto::local_api::proposals::GetProposal { id: pid })
+                else {
                     return Ok(None);
                 };
                 Ok(match prop.brief.what {

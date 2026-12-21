@@ -109,7 +109,6 @@ impl Palette {
         }
         let title = StyledText::new(line).with_highlights(marks);
         let tag = match item.target {
-            Target::Focus(_) => "palette-focus",
             Target::More => "palette-more",
             Target::Add => "palette-add",
             Target::NewWorkstream => "palette-new",

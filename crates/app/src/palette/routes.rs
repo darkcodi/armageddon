@@ -31,8 +31,8 @@ impl Shell {
                 && !crate::first_run::active(cx)
                 && p.current(cx)
                 && p.input.focus_handle(cx).is_focused(w)
-                && p.source == Source::current(self, cx)
-                && !focus::modal(w, cx)
+                && p.source == Source::current(cx)
+                && !modal(w, cx)
         })
     }
 
@@ -57,10 +57,6 @@ impl Shell {
                 } else {
                     self.search_problem("Finish in Settings before adding a bridge.", cx)
                 }
-            }
-            Target::Focus(state) => {
-                self.close_palette(w, cx);
-                self.start_two_hours(state, w, cx);
             }
             Target::Web(url) => {
                 self.close_palette(w, cx);

@@ -45,7 +45,7 @@ fn make_event(id: &str, subject: &str, occurred: &str, text: &str) -> PerItem<Ev
 
 #[test]
 fn clean_v1_schema_sets_arm3_application_id_and_rejects_foreign_db() {
-    assert_eq!(MIGRATIONS.len(), 3);
+    assert_eq!(MIGRATIONS.len(), 4);
     assert!(REBUILDS.is_empty());
 
     let dir = tempfile::tempdir().unwrap();
@@ -871,8 +871,8 @@ fn v1_to_v2_migration_upgrades_existing_arm3_db_preserving_rows() {
     }
 
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 2);
-    assert_eq!(Store::known_version(), 2);
+    assert_eq!(store.schema_version().unwrap(), Store::known_version());
+    assert_eq!(Store::known_version(), 4);
 
     let ws_title: String = store
         .connection()
@@ -902,6 +902,45 @@ fn v1_to_v2_migration_upgrades_existing_arm3_db_preserving_rows() {
             .active_fast_link_rules(t("10:00").into())
             .unwrap()
             .is_empty()
+    );
+}
+
+#[test]
+fn v3_to_v4_migration_drops_attention_and_preserves_first_run_done_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v3_arm3.db");
+    let done_at = t("10:00");
+    let done_ns = i64::try_from(done_at.as_nanosecond()).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        for step in &MIGRATIONS[..3] {
+            conn.execute_batch(step).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 3i64).unwrap();
+        conn.pragma_update(None, "application_id", APPLICATION_ID)
+            .unwrap();
+        conn.execute(
+            "UPDATE attention SET first_run_done_at = ?1 WHERE singleton = 1",
+            [done_ns],
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 4);
+    assert_eq!(store.first_run_done_at().unwrap(), Some(done_at.into()));
+    let leftover: i64 = store
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name LIKE 'attention%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        leftover, 0,
+        "all attention tables and triggers must be gone"
     );
 }
 

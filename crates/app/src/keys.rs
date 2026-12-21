@@ -8,7 +8,6 @@ actions!(
     [
         /// Show or hide the sidebar.
         ToggleSidebar,
-        ShowFocus,
         ShowPalette,
         OpenInSource,
         /// Move focus between the terminal and its controls without activating either.
@@ -65,16 +64,13 @@ pub const SHELL: &str = "Shell";
 /// N uses the raw key event so holding it can never reopen the dialog.
 /// Use the same exclusions as a letter binding on the Shell.
 pub(crate) fn new_workstream_allowed(w: &gpui::Window) -> bool {
-    !w.context_stack().iter().any(|c| {
-        c.contains("Input")
-            || c.contains("LivePanel")
-            || c.contains("Palette")
-            || c.contains("FocusMenu")
-    })
+    !w.context_stack()
+        .iter()
+        .any(|c| c.contains("Input") || c.contains("LivePanel") || c.contains("Palette"))
 }
 /// GPUI checks !Input along the whole focus path. Even the first g must go straight
 /// to a focused field, without waiting for a possible second key.
-const GO_KEYS: &str = "Shell && !Input && !FocusMenu";
+const GO_KEYS: &str = "Shell && !Input";
 /// The key context of a list of rows that Up and Down move through.
 pub const ROWS: &str = "Rows";
 /// The history list has navigation keys and no proposal actions.
@@ -111,20 +107,15 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new(
             secondary!("k"),
             ShowPalette,
-            Some("Shell && !Input && !LivePanel && !FocusMenu"),
+            Some("Shell && !Input && !LivePanel"),
         ),
         KeyBinding::new("up", PreviousRow, Some("Palette")),
         KeyBinding::new("down", NextRow, Some("Palette")),
         KeyBinding::new(secondary!("enter"), OpenInSource, Some("Palette")),
         KeyBinding::new(
-            secondary!("shift-f"),
-            ShowFocus,
-            Some("Shell && !Input && !LivePanel"),
-        ),
-        KeyBinding::new(
             secondary!("alt-s"),
             ToggleSidebar,
-            Some("Shell && !FocusMenu && !Palette"),
+            Some("Shell && !Palette"),
         ),
         KeyBinding::new(secondary!(","), OpenSettings, None),
         KeyBinding::new("g h", GoHome, Some(GO_KEYS)),
@@ -218,7 +209,7 @@ mod tests {
         }
         let (fields, cx) = cx.add_window_view(|_, cx| {
             Fields(
-                ["Palette", "LivePanel", "Input", "FocusMenu", "InboxList"]
+                ["Palette", "LivePanel", "Input", "InboxList"]
                     .into_iter()
                     .map(|name| (name, cx.focus_handle()))
                     .collect(),

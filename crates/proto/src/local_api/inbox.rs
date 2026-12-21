@@ -14,9 +14,21 @@ use crate::serde_util::{is_default, or_default};
 use crate::time::Timestamp;
 
 use super::agents::asks::AskRow;
-use super::attention::{FocusOn, Show};
 use super::ids::WorkstreamId;
 use super::proposals::ProposalBrief;
+
+/// How a notice is shown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Show {
+    /// A toast while the app is in front, a system banner otherwise.
+    #[default]
+    Banner,
+    /// The same, with the system's sound.
+    BannerAndSound,
+    /// A toast while the app is in front; nothing otherwise.
+    InApp,
+}
 
 /// Why a source is behind (DESIGN, Source health): degraded, a scope stale or failing, or a
 /// failed state.
@@ -100,9 +112,6 @@ pub struct Summary {
     )]
     pub behind: Vec<Behind>,
     pub watching: Watching,
-    /// Focus, while it is on: "6 held until 15:56". Absent, it is off, and every row shows.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub focus: Option<FocusOn>,
 }
 
 /// The filter menu: "Deferred 2", "Hidden by rules 3", "Decided 14".
@@ -158,9 +167,7 @@ pub enum InboxChange {
     AskRemoved { ask: Box<AskRow> },
 }
 
-/// A push on `notifications`: one notice, shown as its `show` says. The daemon decides that
-/// from Attention's notifications per kind, working hours and focus, and pushes nothing for
-/// what focus holds or what quiet hours keep quiet; the app follows it.
+/// A push on `notifications`: one notice, shown as its `show` says; the app follows it.
 /// `{"at": ..., "what": "sent", "proposal": {...}}`, `{"at": ..., "what": "asked", "ask":
 /// {...}}` or `{"at": ..., "what": "behind", "bridge": ...}`: `what` tells them apart.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

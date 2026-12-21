@@ -405,13 +405,6 @@ async fn each_workstream_change_is_pushed_and_one_done_leaves_the_list() {
     assert_eq!(sub.model.rest["done"]["count"], 1);
 }
 
-/// Delivery regardless of the machine's local hour.
-async fn notices_at_any_hour(app: &mut Client) {
-    let mut form = app.ok("attention.get", json!({})).await;
-    form["outside_hours"] = json!("as_usual");
-    app.ok("attention.set", json!({"attention":form})).await;
-}
-
 /// The notices up to the first that `last` matches.
 async fn notices_until(c: &mut Client, last: impl Fn(&Value) -> bool) -> Vec<(String, String)> {
     let mut notices = Vec::new();
@@ -445,7 +438,6 @@ fn of(notices: &[(String, String)], id: &str) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn each_notice_comes_once_and_none_for_what_was_there_at_start() {
     let (mut h, mut app, fake) = setup(Options::default()).await;
-    notices_at_any_hour(&mut app).await;
     propose(&mut app, "k0").await;
     // Started again: k0 was there at start, which isn't news.
     h.restart().await;
@@ -562,7 +554,6 @@ async fn held_with(options: Options) -> (Harness, Client, Fake, Holding) {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_action_sent_while_the_task_is_held_gives_one_sent() {
     let (h, mut app, fake, hold) = held().await;
-    notices_at_any_hour(&mut app).await;
     let a = &mut app;
     let mut sub = h.client("armctl").await;
     sub.ok("subscribe", json!({"topic": "notifications"})).await;
@@ -589,7 +580,6 @@ async fn an_action_sent_while_the_task_is_held_gives_one_sent() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_countdown_that_sends_while_the_task_is_held_gives_countdown_started_then_sent() {
     let (h, mut app, fake, hold) = held().await;
-    notices_at_any_hour(&mut app).await;
     let a = &mut app;
     let mut sub = h.client("armctl").await;
     sub.ok("subscribe", json!({"topic": "notifications"})).await;
@@ -1334,46 +1324,6 @@ async fn workstreams_whose_read_fails_tell_their_subscribers_to_start_again() {
     let (_, fresh) = fresh(&h, "workstreams").await;
     assert_eq!(sub.model, fresh);
     assert_eq!(sub.model.items.len(), 3, "{:?}", sub.model.items);
-    h.stop_now().await;
-}
-
-#[tokio::test]
-async fn focus_leaves_countdown_and_sending_reachable_and_does_not_send() {
-    let (h, mut app, fake) = setup(Options::default()).await;
-    app.apply_autonomy(
-        json!({"op": "set", "bridge":"b1","kind":"message.send","level":"countdown","seconds":600}),
-    )
-    .await;
-    app.ok("focus.start", json!({})).await;
-    let id = propose_with(
-        &mut app,
-        params("counting", true, None, jiff::Timestamp::now()),
-    )
-    .await;
-    until_state(&mut app, &id, "counting_down").await;
-    let mut sub = Sub::new(&h, "inbox").await;
-    assert_eq!(sub.model.items[&id]["state"]["state"], "counting_down");
-    assert!(sub.model.rest["focus"].get("held").is_none());
-    app.ok("proposals.cancel_countdown", json!({"id":id})).await;
-    sub.check(&h, "cancel").await;
-    assert_eq!(sub.model.items[&id]["state"]["state"], "pending");
-    assert_eq!(sub.model.rest["focus"]["held"], 1);
-    assert!(fake.action_calls().is_empty());
-
-    // Explicitly approve a second action. Changing Focus while the bridge
-    // is sending must leave the action visible and dispatch nothing else.
-    fake.answer_post(ActionAnswer::Held(Box::new(succeeded())));
-    let second = propose(&mut app, "second").await;
-    let approve = approval(&mut app, &second).await;
-    app.ok("proposals.approve", approve).await;
-    fake.action_calls_reach(1).await;
-    app.ok("focus.start", json!({"minutes":5})).await;
-    sub.check(&h, "sending").await;
-    assert_eq!(sub.model.items[&second]["state"]["state"], "sending");
-    assert_eq!(sub.model.rest["focus"]["held"], 1);
-    fake.release_actions();
-    until_state(&mut app, &second, "sent").await;
-    assert_eq!(fake.action_calls().len(), 1);
     h.stop_now().await;
 }
 

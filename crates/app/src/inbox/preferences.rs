@@ -1,7 +1,7 @@
 //! Local feedback and deferral. The wire takes only an id, so check that
 //! the same visit and row are still on screen right up to the write.
 use super::*;
-use crate::api::{client::CallError, inbox::Period};
+use crate::api::client::CallError;
 use armageddon_proto::local_api::{
     ApiErrorCode,
     proposals::{DeferProposal, MAX_FEEDBACK_CHARS, SendFeedback},
@@ -20,7 +20,6 @@ pub(in crate::inbox) struct PreferenceTarget {
     connection: u64,
     pub(super) version: u64,
     revision: u32,
-    focus: Option<Period>,
 }
 
 pub(super) enum Request {
@@ -63,7 +62,6 @@ impl Card {
             connection: s.client().connection()?,
             version: inbox.version(&brief.id),
             revision: self.revision(),
-            focus: inbox.period(),
         })
     }
 

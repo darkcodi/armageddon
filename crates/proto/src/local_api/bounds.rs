@@ -41,7 +41,6 @@ use crate::text::Text;
 
 use super::activity::{ActivityItem, ActivityPage, Happened};
 use super::agents::asks::AskRow;
-use super::attention::BreakThrough;
 use super::events::{EventListPage, EventRow, FoundEvent};
 use super::inbox::{Inbox, InboxChange, Notice, Summary};
 use super::playbooks::MAX_PLAYBOOK_NAME_CHARS;
@@ -446,9 +445,6 @@ impl ProposalBrief {
             cut_cause(cause);
         }
         cut_opt(&mut self.why_now, MAX_WHY_NOW_CHARS);
-        if let Some(BreakThrough::DirectMessage { from }) = &mut self.breaks_through {
-            cut_actor(from);
-        }
         match &mut self.state {
             ProposalState::Sent {
                 receipt: Some(receipt),
@@ -2299,18 +2295,6 @@ mod tests {
         assert!(json_len(&hits) <= MAX_SEARCH_BYTES, "{}", json_len(&hits));
         assert_eq!(hits.refs.len(), refs.len() - 1, "two shed");
         assert_eq!(hits.more, [Section::Refs]);
-    }
-
-    #[test]
-    fn a_direct_messages_sender_is_cut_with_its_row() {
-        let mut brief = largest_brief();
-        brief.breaks_through = Some(of(json!({"rule": "direct_message", "from": actor()})));
-        brief.fit();
-        let Some(BreakThrough::DirectMessage { from }) = &brief.breaks_through else {
-            panic!("{:?}", brief.breaks_through);
-        };
-        assert_eq!(from.name.chars().count(), MAX_LABEL_CHARS);
-        assert!(json_len(&brief) <= MAX_BRIEF_BYTES);
     }
 
     #[test]

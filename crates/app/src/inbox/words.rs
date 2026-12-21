@@ -95,18 +95,6 @@ pub fn quiet_line(
     now: Timestamp,
     tz: &TimeZone,
 ) -> String {
-    row_line(brief, title, bridges, now, tz, false)
-}
-
-pub(super) fn row_line(
-    brief: &ProposalBrief,
-    title: &str,
-    bridges: &[Bridge],
-    now: Timestamp,
-    tz: &TimeZone,
-    in_focus: bool,
-) -> String {
-    use armageddon_proto::{events::Severity, local_api::BreakThrough};
     let mut parts: Vec<String> = Vec::new();
     if let Some(place) = &brief.place
         && super::title::channel(brief, None).is_none()
@@ -114,20 +102,7 @@ pub(super) fn row_line(
     {
         parts.push(place.label.clone());
     }
-    if in_focus
-        && matches!(
-            brief.breaks_through,
-            Some(BreakThrough::Alert {
-                severity: Severity::High | Severity::Critical
-            })
-        )
-        && let Some(Cause::AlertFiring { since }) = &brief.cause
-    {
-        let age = span(now.as_second() - since.as_jiff().as_second());
-        parts.push(format!("Urgent · alert firing for {age}"));
-    } else {
-        parts.extend(cause(brief, bridges, now, tz));
-    }
+    parts.extend(cause(brief, bridges, now, tz));
     if parts.is_empty() {
         if let What::Action(a) = &brief.what {
             parts.push(identity::source_display_name(a.bridge.as_str()));

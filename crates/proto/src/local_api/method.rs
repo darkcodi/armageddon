@@ -15,9 +15,6 @@ use super::agents::{
     AgentPage, AgentSession, CompactAgent, GetAgent, ListAgents, RetryAgent, SessionBrief,
     StopAgent,
 };
-use super::attention::{
-    Attention, FinishFirstRun, FocusOn, GetAttention, SetAttention, StartFocus, StopFocus,
-};
 use super::autonomy::{AppliedAutonomy, ApplyAutonomy, Autonomy, GetAutonomy};
 use super::bridges::{
     Bridge, BridgeList, EditConnection, GetBridge, GetBridgeLog, GetSettings, ListBridges, LogPage,
@@ -50,7 +47,7 @@ use super::rules::{
     UndoMemory, UndoRule,
 };
 use super::search::{SearchHits, SearchQuery};
-use super::status::{GetStatus, Status};
+use super::status::{FinishFirstRun, GetStatus, Status};
 use super::tools::{
     GetToolSettings, GetWorkstreamTools, PutToolSettings, SetWorkstreamTools, ToolSettings,
     WorkstreamTools,
@@ -75,11 +72,11 @@ pub enum Capability {
     Read,
     /// What sends nothing and changes no rule: scan now, test, restart, enable; defer, reject,
     /// dismiss, restore, feedback, cancel a countdown, drafts, notes, watches, commitments;
-    /// workstream CRUD & proposals; relinking events; stop or compact an agent; end focus.
+    /// workstream CRUD & proposals; relinking events; stop or compact an agent.
     Operate,
     /// What sends, grants write folder access, or sets what may send: approve, edit and approve,
     /// answer *Did it post?*, autonomy, rules, playbooks, bridges and their secrets, agent
-    /// permissions/questions/messages/live/retry/settings, attention/focus/first_run.
+    /// permissions/questions/messages/live/retry/settings, first_run.
     Decide,
 }
 
@@ -293,12 +290,8 @@ methods! {
     ToolsSettingsGet = "tools.settings_get", Read, GetToolSettings => ToolSettings;
     ToolsSettingsPut = "tools.settings_put", Decide, PutToolSettings => ToolSettings;
 
-    // Search & attention.
+    // Search & first run.
     Search = "search.query", Read, SearchQuery => SearchHits;
-    AttentionGet = "attention.get", Read, GetAttention => Attention;
-    FocusStop = "focus.stop", Operate, StopFocus => Empty;
-    FocusStart = "focus.start", Decide, StartFocus => FocusOn;
-    AttentionSet = "attention.set", Decide, SetAttention => Attention;
     FirstRunDone = "first_run.done", Decide, FinishFirstRun => Empty;
 
     // Pins.

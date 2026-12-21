@@ -1,6 +1,6 @@
 //! The main window's shell: the resizable left sidebar (232 px default; Home, Events, Workstreams,
-//! create button, health footer, Settings), the sidebar toggle, top-right tools (Focus, Search,
-//! Linux window controls), and the active content view.
+//! create button, health footer, Settings), the sidebar toggle, top bar (Search, Linux window
+//! controls), and the active content view.
 
 use armageddon_proto::local_api::WorkstreamId;
 use gpui::{
@@ -14,8 +14,6 @@ use gpui_component::{ActiveTheme as _, InteractiveElementExt as _, h_flex, resiz
 
 use crate::api::store::Store;
 use crate::events::EventsView;
-#[path = "focus.rs"]
-mod focus;
 use crate::home::{HomeEvent, HomeView};
 use crate::keys::{self, *};
 use crate::model::Snapshot;
@@ -70,7 +68,6 @@ pub struct Shell {
     dragging_sidebar: bool,
     focus: FocusHandle,
     toggle: FocusHandle,
-    attention: focus::Tool,
     palette: Option<palette::Palette>,
     search: FocusHandle,
     /// One per sidebar row, in `rows()` order.
@@ -111,7 +108,6 @@ impl Shell {
             dragging_sidebar: false,
             focus: cx.focus_handle(),
             toggle: cx.focus_handle(),
-            attention: focus::Tool::new(cx),
             palette: None,
             search: cx.focus_handle(),
             row_focus: Vec::new(),
@@ -148,7 +144,6 @@ impl Shell {
             },
         )
         .detach();
-        self.watch_attention(window, cx);
         self.watch_palette(window, cx);
         self._focus_lost = Some(cx.on_focus_lost(window, Self::focus_lost));
     }
@@ -281,7 +276,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.overlay_open || self.palette_open() || self.focus_menu_open() {
+        if self.overlay_open || self.palette_open() {
             return false;
         }
         match destination {
@@ -294,7 +289,7 @@ impl Shell {
     }
 
     pub(crate) fn open_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.overlay_open || self.palette_open() || self.focus_menu_open() {
+        if self.overlay_open || self.palette_open() {
             return false;
         }
         self.go(Place::Home, window, cx);
@@ -302,7 +297,7 @@ impl Shell {
     }
 
     pub(crate) fn new_workstream(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.setup.is_some() || self.palette_open() || self.focus_menu_open() {
+        if self.setup.is_some() || self.palette_open() {
             return;
         }
         self.overlay_open = false;
@@ -751,6 +746,40 @@ impl Shell {
                 cx.listener(|this, _, window, cx| this.toggle_sidebar(&ToggleSidebar, window, cx)),
             )
     }
+
+    fn tools(&self, w: &mut Window, offline: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let home = self.place == Place::Home;
+        let controls = chrome::draws_controls(w);
+        let toggle = Self::is_narrow(w) || !self.sidebar_shown;
+        if !home && !controls && !toggle && !offline {
+            return None;
+        }
+        let drag = chrome::drag_area("content-bar", w, cx);
+        let expanded = home && !offline;
+        Some(
+            h_flex()
+                .relative()
+                .flex_none()
+                .h(px(if home { 59. } else { BAR_HEIGHT }))
+                .pl(px(if toggle { PAST_TOGGLE } else { 28. }))
+                .pr(px(if controls { 12. } else { 28. }))
+                .gap(px(12.))
+                .when(home, |row| {
+                    row.border_b_1()
+                        .border_color(States::current(cx).border_subtle.0)
+                })
+                .child(drag)
+                .when(home, |row| row.child(self.search_button(w, expanded, cx)))
+                .child(div().flex_grow(1.))
+                .when(controls, |row| row.child(chrome::window_controls(w, cx)))
+                .into_any_element(),
+        )
+    }
+}
+
+pub(super) fn modal(w: &mut Window, cx: &mut App) -> bool {
+    use gpui_component::WindowExt as _;
+    matches!(w.root::<gpui_component::Root>(), Some(Some(_))) && w.has_active_dialog(cx)
 }
 
 impl Focusable for Shell {
@@ -819,7 +848,6 @@ impl Render for Shell {
                     s.new_workstream(w, cx);
                 }
             }))
-            .on_action(cx.listener(Self::show_focus))
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::dismiss))
             .on_action(cx.listener(|this, _: &GoHome, window, cx| this.go(Place::Home, window, cx)))
@@ -848,9 +876,6 @@ impl Render for Shell {
             .child(self.toggle_button(sidebar_width, window, cx));
         if let Some(p) = &self.palette {
             return root.child(p.render(window, cx));
-        }
-        if self.focus_menu_open() {
-            return root.children(self.focus_menu(window, cx));
         }
         root.children(crate::notifications::overlay(
             window,
@@ -953,7 +978,7 @@ mod tests {
         let search = cx.debug_bounds("search-tool").unwrap();
         assert_eq!(search.left(), sidebar.right() + px(28.));
         assert_eq!(search.size, size(px(520.), px(34.)));
-        assert!(search.right() < cx.debug_bounds("focus-tool").unwrap().left());
+        assert!(cx.debug_bounds("focus-tool").is_none());
         cx.simulate_click(search.center(), Default::default());
         cx.run_until_parked();
         let panel = cx.debug_bounds("palette").unwrap();

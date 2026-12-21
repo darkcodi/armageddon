@@ -230,51 +230,6 @@ async fn overdue_read_and_clock_rollback_do_not_repeat_a_stale_deadline() {
 }
 
 #[tokio::test]
-async fn focus_and_working_hours_consume_edges_and_the_next_edge_uses_current_settings() {
-    let mut w = World::new().await;
-    let mut form = w.app.ok("attention.get", json!({})).await;
-    form["working_hours"]["from"] = json!("11:00");
-    let mut saved = w.app.ok("attention.set", json!({"attention":form})).await;
-    w.status("error").await;
-    w.seq(0).await;
-    saved["working_hours"]["from"] = json!("09:00");
-    saved["notifications"]["bridge_health"] = json!("banner_and_sound");
-    w.app.ok("attention.set", json!({"attention":saved})).await;
-    w.seq(0).await;
-    let mut notices = w.listen().await;
-    w.status("ok").await;
-    w.seq(1).await;
-    let mut expected = w.notice("recovered", "failed");
-    expected["show"] = json!("banner_and_sound");
-    assert_eq!(notices.push().await["data"], expected);
-    w.app.ok("focus.start", json!({})).await;
-    w.status("degraded").await;
-    w.seq(1).await;
-    w.status("ok").await;
-    w.seq(1).await;
-    w.app.ok("focus.stop", json!({})).await;
-    w.seq(1).await;
-    w.h.stop_now().await;
-}
-
-#[tokio::test]
-async fn missing_policy_discards_the_edge_and_repair_does_not_replay_it() {
-    let mut w = World::new().await;
-    let db = rusqlite::Connection::open(w.h.data.join("armageddon.db")).unwrap();
-    db.execute("UPDATE attention SET settings='invalid'", [])
-        .unwrap();
-    w.status("error").await;
-    w.seq(0).await;
-    db.execute("UPDATE attention SET settings=NULL", [])
-        .unwrap();
-    w.status("error").await;
-    w.seq(0).await;
-    w.status("ok").await;
-    w.seq(1).await;
-    w.h.stop_now().await;
-}
-
-#[tokio::test]
 async fn archive_and_return_in_one_batch_do_not_make_a_recovery() {
     let mut w = World::new().await;
     w.clock.advance(Duration::from_secs(31));
@@ -388,22 +343,5 @@ async fn a_timer_alone_announces_stale_only_while_watched() {
     w.scan(1, false).await;
     assert_eq!(notices.push().await["data"], w.notice("recovered", "stale"));
     w.seq(2).await;
-    w.h.stop_now().await;
-}
-
-#[tokio::test]
-async fn a_quiet_category_suppresses_only_new_notifications_while_selected() {
-    let mut w = World::new().await;
-    let mut form = w.app.ok("attention.get", json!({})).await;
-    form["notifications"]["bridge_health"] = json!("collect_quietly");
-    let mut saved = w.app.ok("attention.set", json!({"attention":form})).await;
-    assert_eq!(saved["notifications"]["bridge_health"], "collect_quietly");
-    w.status("error").await;
-    w.seq(0).await;
-    saved["notifications"]["bridge_health"] = json!("banner");
-    w.app.ok("attention.set", json!({"attention":saved})).await;
-    w.seq(0).await;
-    w.status("ok").await;
-    w.seq(1).await;
     w.h.stop_now().await;
 }

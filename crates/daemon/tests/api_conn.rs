@@ -512,3 +512,44 @@ async fn recheck_needs_a_host_and_an_unknown_session_is_not_found() {
     c.ok("status", json!({})).await;
     h.stop_now().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn first_run_done_persists_across_restart_and_attention_methods_are_unknown() {
+    use armageddon_core::clock::Clock;
+    use armageddond::timer::ManualTimer;
+
+    let clock = Arc::new(ManualTimer::new("2026-12-15T12:00:00Z".parse().unwrap()));
+    let mut h = Harness::start(Options {
+        timer: clock.clone(),
+        ..Options::default()
+    })
+    .await;
+    let mut app = h.app().await;
+    for method in [
+        "attention.get",
+        "attention.set",
+        "focus.start",
+        "focus.stop",
+    ] {
+        assert_eq!(
+            app.err(method, json!({})).await["code"],
+            "unknown_method",
+            "{method}"
+        );
+    }
+    assert!(
+        app.ok("status", json!({}))
+            .await
+            .get("first_run_done_at")
+            .is_none()
+    );
+    app.ok("first_run.done", json!({})).await;
+    let at = clock.now().to_string();
+    drop(app);
+    h.restart().await;
+    let mut app = h.app().await;
+    clock.advance(Duration::from_secs(60));
+    app.ok("first_run.done", json!({})).await;
+    assert_eq!(app.ok("status", json!({})).await["first_run_done_at"], at);
+    h.stop_now().await;
+}

@@ -464,8 +464,6 @@ fn brief(conn: &Connection, row: &Row) -> Result<ProposalBrief, StoreError> {
         why_now: row.why_now.clone(),
         needs_you: row.state.needs_you(),
         state: row.state.clone(),
-        // The Inbox adds the reason using its clock and time zone.
-        breaks_through: None,
         playbook: playbook_ref(conn, row.playbook.as_ref())?,
         origin: row.origin,
     })

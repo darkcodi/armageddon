@@ -450,7 +450,7 @@ pub(super) fn add_revision(
         )?
         .execute(params![id.as_str(), dep.as_str()])?;
     }
-    crate::store::attention::sources(tx, id, &made.context)
+    Ok(())
 }
 
 /// Does what `level` says with the pending proposal `id`: at *Ask* nothing; at *Countdown* it

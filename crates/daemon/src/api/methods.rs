@@ -31,8 +31,6 @@
 //! | `from` | `coverage` | not before `to` |
 //! | `revision` | `events.get` | zero |
 //! | `text`, `to`, `before` | `search.query` | no words or overlong, invalid interval, or a cursor outside this section and query |
-//! | `attention.…` | `attention.set` | invalid settings, as checked by proto |
-//! | `minutes` | `focus.start` | outside 1 to 720 minutes |
 //!
 //! Proposals (`super::proposals`), from core's and proto's checks:
 //!
@@ -111,10 +109,6 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         // Only with `--dev`.
         Method::DevPropose => dev,
         Method::Hello
-        | Method::AttentionGet
-        | Method::FocusStop
-        | Method::FocusStart
-        | Method::AttentionSet
         | Method::FirstRunDone
         | Method::AgentsList
         | Method::AgentsGet
@@ -341,11 +335,14 @@ pub(super) async fn call(
         | Params::AgentsSettingsPut(_)
         | Params::ToolsSettingsGet(_)
         | Params::ToolsSettingsPut(_)) => super::agents::call(ctx, params, caller, peer).await,
-        params @ (Params::AttentionGet(_)
-        | Params::FocusStop(_)
-        | Params::FocusStart(_)
-        | Params::AttentionSet(_)
-        | Params::FirstRunDone(_)) => super::attention::call(ctx, params, peer).await,
+        Params::FirstRunDone(_) => {
+            let now = ctx.timer.now();
+            ctx.store
+                .call(move |s| s.finish_first_run(now))
+                .await
+                .map_err(store_error)?;
+            ok(&Empty {})
+        }
         Params::Status(_) => ok(&status(ctx).await?),
         Params::BridgesList(_) => ok(&BridgeList {
             bridges: ctx.topics.bridges().await.map_err(stopping)?,

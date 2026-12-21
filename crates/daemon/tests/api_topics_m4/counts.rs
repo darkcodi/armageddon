@@ -163,8 +163,7 @@ async fn recover(c: &mut Client, topic: &str, more: u64) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn both_clients_recover_at_overflow_and_drain_and_stay_subscribed_between() {
-    let (mut h, mut app, _fake) = setup(Options::default()).await;
-    notices_at_any_hour(&mut app).await;
+    let (mut h, app, _fake) = setup(Options::default()).await;
     drop(app);
     h.stop().await;
     fill(&h);
@@ -202,8 +201,12 @@ async fn both_clients_recover_at_overflow_and_drain_and_stay_subscribed_between(
 
     // Two consecutive updates at the same count. A reset after the first
     // would end the subscription before the second could arrive.
-    for method in ["focus.start", "focus.stop"] {
-        app.ok(method, json!({})).await;
+    for enabled in [false, true] {
+        app.ok(
+            "bridges.set_enabled",
+            json!({"id": "b1", "enabled": enabled}),
+        )
+        .await;
         for c in &mut inbox {
             assert_eq!(c.push().await["data"]["change"], "summary");
         }

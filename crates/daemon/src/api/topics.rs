@@ -5,11 +5,10 @@
 //! Every fact a bridge's status or coverage is made of marks it in [`Changes`]. The task takes
 //! the marks, recomputes what they touch, and pushes what changed. A status is recomputed on
 //! every fact, not only when asked, so ok → unreachable → ok gets a fresh `since` each time. A
-//! scope going stale, Focus ending or a calendar boundary can wake the task.
+//! scope going stale or a calendar midnight boundary can wake the task.
 //!
 //! The proposals and the workstreams are marked the same way, inside the store job that changed
-//! them. The Inbox is also read again for coverage, changes to Attention or event evidence,
-//! and at the calendar deadlines (including midnight for `decided_today`). A change of a
+//! them. The Inbox is also read again for coverage and at midnight (for `decided_today`). A change of a
 //! bridge's status can change the summary's `behind`.
 //!
 //! A subscribe, and every read of the bridges, is a message to the task. It first takes what is
@@ -375,7 +374,7 @@ impl Task {
                 .min()
                 .copied()
                 .into_iter()
-                .chain(self.live.next_attention_wake())
+                .chain(self.live.next_midnight())
                 .min();
             let timer = self.timer.clone();
             let sleep = async move {
@@ -670,7 +669,7 @@ impl Task {
             }
         }
         let (requested_inbox, requested_workstreams, page) = self.requested(asks);
-        let requested_inbox = requested_inbox || self.live.attention_changed(now);
+        let requested_inbox = requested_inbox || self.live.day_changed(now);
         let plan = self
             .agents
             .plan(asks, dirty.agents || dirty.workstreams, &self.changes);
@@ -713,10 +712,8 @@ impl Task {
             }
         }
         self.runtime_behind();
-        // Even a runtime-only edge needs the current notification policy.
-        inbox |= !health.is_empty();
         let workstreams = dirty.workstreams || requested_workstreams;
-        if inbox || workstreams || dirty.activity || page || plan.needed() {
+        if inbox || workstreams || dirty.activity || page || plan.needed() || !health.is_empty() {
             self.reread(inbox, workstreams, page, plan, health).await;
         }
         // After the pushes read before it: Activity's set changed, and each subscriber takes a

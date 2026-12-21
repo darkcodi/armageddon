@@ -451,7 +451,7 @@ async fn held_preflight_is_inert_after_leaving_and_returning(cx: &mut TestAppCon
         .find(|r| r.method == GET)
         .unwrap()
         .id;
-    o.nav(Nav::Attention, cx);
+    o.nav(Nav::General, cx);
     o.fake.speak(GET);
     o.fake.answer_with(GET, Response::ok(0, &data()).unwrap());
     o.nav(Nav::Autonomy, cx);
@@ -491,7 +491,7 @@ async fn keyboard_selects_and_saves_at_minimum_width(cx: &mut TestAppContext) {
     let (o, cx) = open(cx, data(), |_| {}).await;
     cx.simulate_resize(size(px(720.), px(600.)));
     o.nav(Nav::Autonomy, cx);
-    cx.simulate_keystrokes("tab tab tab tab tab tab tab");
+    cx.simulate_keystrokes("tab tab tab tab tab tab");
     key(cx, "enter", false);
     cx.simulate_keystrokes("tab tab tab tab");
     key(cx, "space", false);

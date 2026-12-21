@@ -90,9 +90,6 @@ async fn permission_in_the_inbox_and_session_is_answered_once_and_the_rule_survi
     let mut inbox = h.app().await;
     let mut transcript = h.app().await;
     let mut notices = h.app().await;
-    let mut form = notices.ok("attention.get", json!({})).await;
-    form["outside_hours"] = json!("as_usual");
-    notices.ok("attention.set", json!({"attention":form})).await;
     inbox.ok("subscribe", json!({"topic":"inbox"})).await;
     notices
         .ok("subscribe", json!({"topic":"notifications"}))

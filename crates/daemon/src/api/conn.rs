@@ -356,14 +356,6 @@ impl Conn {
         let readers = self.calls.readers.clone();
         let peer = self.verdict;
         let caller = super::agents::Caller::prepare(self.app.as_ref(), &params, id, max_line);
-        // Capture identity and wall time at dispatch. A later hello, disconnect,
-        // or a slower earlier call must not change the morning's boundary.
-        let action = (self.hello == Some(true)
-            && matches!(
-                params.method().capability(),
-                Capability::Operate | Capability::Decide
-            ))
-        .then(|| ctx.timer.now());
         self.calls.spawn(async move {
             let _permit = permit;
             let method = params.method();
@@ -392,18 +384,6 @@ impl Conn {
                         })
                 }
             };
-            // Some params are checked inside the method. A valid call still
-            // counts if it found a conflict or the item had already gone.
-            if let Some(_at) = action
-                && result.as_ref().err().is_none_or(|e| {
-                    !matches!(
-                        e.code,
-                        ApiErrorCode::InvalidParams | ApiErrorCode::Forbidden
-                    )
-                })
-            {
-                // Intentionally no-op: briefings/record_app_action removed in v0.3.0.
-            }
             let code = result.as_ref().err().map(|e| e.code.to_string());
             tracing::info!(
                 method = method.as_str(),

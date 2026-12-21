@@ -12,9 +12,6 @@ use armageddon_proto::Revision;
 use armageddon_proto::local_api::agents::SessionState;
 use armageddon_proto::local_api::agents::asks::AskRow;
 use armageddon_proto::local_api::agents::transcript::Entry;
-use armageddon_proto::local_api::attention::{
-    Attention, BreakThrough, FocusOn, SetAttention, Show, StartFocus,
-};
 use armageddon_proto::local_api::bridges::{
     BridgeStatus, DaemonEvent, Event, LogLine, NewCommand, NewEnvVar, NewMode, PutSettings,
 };
@@ -24,8 +21,8 @@ use armageddon_proto::local_api::wire::{LineError, encode_line_capped};
 use armageddon_proto::local_api::{
     API_VERSION, ApiError, ApiErrorCode, BridgeToken, Capability, ClientHello, ClientKind, Inbox,
     Incoming, KeyringFailure, LineSplitter, MAX_LINE, Method, Params, Proposal, ProposalBrief,
-    Push, RegenerationRecovery, Request, Response, ServerLine, Subscribed, encode_line, read_line,
-    read_line_capped,
+    Push, RegenerationRecovery, Request, Response, ServerLine, Show, Subscribed, encode_line,
+    read_line, read_line_capped,
 };
 use armageddon_proto::settings::{Secret, SettingsPut};
 use serde::Serialize;
@@ -88,7 +85,6 @@ fn result_again(method: Method, value: &Value) -> Value {
     use armageddon_proto::local_api::agents::{
         CompactAgent, GetAgent, ListAgents, RetryAgent, StopAgent,
     };
-    use armageddon_proto::local_api::attention::*;
     use armageddon_proto::local_api::autonomy::{ApplyAutonomy, GetAutonomy};
     use armageddon_proto::local_api::bridges::*;
     use armageddon_proto::local_api::coverage::GetCoverage;
@@ -105,7 +101,7 @@ fn result_again(method: Method, value: &Value) -> Value {
         RemoveMemory, RemoveRule, SetRuleEnabled, UndoMemory, UndoRule,
     };
     use armageddon_proto::local_api::search::SearchQuery;
-    use armageddon_proto::local_api::status::GetStatus;
+    use armageddon_proto::local_api::status::{FinishFirstRun, GetStatus};
     use armageddon_proto::local_api::tools::{
         GetToolSettings, GetWorkstreamTools, PutToolSettings, SetWorkstreamTools,
     };
@@ -202,10 +198,6 @@ fn result_again(method: Method, value: &Value) -> Value {
         Method::ToolsSettingsGet => of::<GetToolSettings>(value),
         Method::ToolsSettingsPut => of::<PutToolSettings>(value),
         Method::Search => of::<SearchQuery>(value),
-        Method::AttentionGet => of::<GetAttention>(value),
-        Method::FocusStop => of::<StopFocus>(value),
-        Method::FocusStart => of::<StartFocus>(value),
-        Method::AttentionSet => of::<SetAttention>(value),
         Method::FirstRunDone => of::<FinishFirstRun>(value),
         Method::PinsList => of::<ListPins>(value),
         Method::PinsUnpin => of::<UnpinPin>(value),
@@ -991,10 +983,6 @@ fn every_method_needs_the_capability_of_plan_3_3() {
         ("tools.settings_get", Read),
         ("tools.settings_put", Decide),
         ("search.query", Read),
-        ("attention.get", Read),
-        ("focus.stop", Operate),
-        ("focus.start", Decide),
-        ("attention.set", Decide),
         ("first_run.done", Decide),
         ("pins.list", Read),
         ("pins.unpin", Operate),
@@ -1766,18 +1754,7 @@ fn the_params_pass_their_checks() {
         of::<EditAndApprove>(params_in("proposals.edit_and_approve")).check(),
         Ok(())
     );
-    assert_eq!(
-        of::<SetAttention>(params_in("attention.set")).check(),
-        Ok(())
-    );
-    assert_eq!(of::<StartFocus>(params_in("focus.start")).check(), Ok(()));
     assert_eq!(of::<SearchQuery>(params_in("search.query")).check(), Ok(()));
-    let stale = read(&fixtures().join("errors/conflict.attention.json"));
-    assert_eq!(
-        of::<SetAttention>(stale["request"]["params"].clone()).check(),
-        Ok(()),
-        "a conflict, never invalid params"
-    );
 
     let fixture = read(&fixtures().join("errors/invalid_params.packet.json"));
     let problems = of::<DevPropose>(fixture["request"]["params"].clone())
@@ -2778,17 +2755,11 @@ fn the_agents_times_hold_together() {
     assert!(times.windows(2).all(|w| w[0] <= w[1]), "{times:?}");
 }
 
-/// The seconds from `from` to `to`.
-fn secs(from: armageddon_proto::Timestamp, to: armageddon_proto::Timestamp) -> i64 {
-    to.as_jiff().as_second() - from.as_jiff().as_second()
-}
-
-/// The M5 frames, from the fixtures: the palette's "pay-42", the Inbox in focus with one shown
-/// and six held until 15:56, Settings → Attention, and the 08:45 and 17:30 briefings.
+/// The palette, Inbox, notifications, and first-run fixtures tell the frames' story.
 #[test]
 fn the_m5_fixtures_tell_the_frames_story() {
     use armageddon_proto::local_api::topics::PushData;
-    use armageddon_proto::local_api::{InboxChange, Notice, StateName};
+    use armageddon_proto::local_api::{InboxChange, Notice};
 
     // palette: each section in its order, and every hit's `matched` is in what it shows.
     let hits: SearchHits = of(result_of("search.query"));
@@ -2834,36 +2805,9 @@ fn the_m5_fixtures_tell_the_frames_story() {
         }
     }
 
-    // settings-attention: the defaults, but for whose DMs break through.
-    let attention: Attention = of(result_of("attention.get"));
-    let mut defaults = Attention {
-        revision: attention.revision,
-        ..Attention::default()
-    };
-    defaults.focus.people.people = attention.focus.people.people.clone();
-    assert_eq!(attention, defaults);
-    let people: Vec<_> = attention
-        .focus
-        .people
-        .people
-        .iter()
-        .map(|p| p.actor.display_name.clone().unwrap_or_default())
-        .collect();
-    assert_eq!(people, ["Dana Kim", "Priya Nair"]);
-    let set: Attention = of(result_of("attention.set"));
-    assert_eq!(set.revision, attention.revision + 1);
-    assert!(set.focus.promises_due);
-
-    // focus: from 13:56 for its 2 h; the post in #checkout-oncall breaks through on Splunk's
-    // high alert, and every other row or ask that needs you is held, still counted.
-    let started: FocusOn = of(result_of("focus.start"));
-    assert_eq!(
-        secs(started.started_at, started.until),
-        i64::from(attention.focus.minutes) * 60
-    );
+    // inbox pushes apply cleanly and keep counts consistent.
     let topic = read(&fixtures().join("topics/inbox.json"));
     let mut inbox: Inbox = of(topic["response"]["result"]["snapshot"].clone());
-    let mut focus = None;
     for push in topic["pushes"].as_array().unwrap() {
         let push: armageddon_proto::local_api::Push = of(push.clone());
         let PushData::Inbox(change) = push.decode().unwrap() else {
@@ -2876,7 +2820,6 @@ fn the_m5_fixtures_tell_the_frames_story() {
             },
             InboxChange::Removed { row } => inbox.rows.retain(|r| r.id != row.id),
             InboxChange::Summary { summary } => {
-                focus = summary.focus.clone();
                 inbox.summary = summary;
             }
             InboxChange::Ask { ask } => match inbox.asks.iter_mut().find(|a| a.id == ask.id) {
@@ -2886,47 +2829,23 @@ fn the_m5_fixtures_tell_the_frames_story() {
             InboxChange::AskRemoved { ask } => inbox.asks.retain(|a| a.id != ask.id),
         }
     }
-    assert_eq!(focus.as_ref(), Some(&started));
-    assert_eq!(started.until.to_string(), "2026-12-15T15:56:00Z");
-    let never_held =
-        |r: &ProposalBrief| matches!(r.state.name(), StateName::CountingDown | StateName::Sending);
-    let through: Vec<_> = inbox
-        .rows
-        .iter()
-        .filter(|r| r.breaks_through.is_some() || never_held(r))
-        .collect();
-    assert_eq!(through.len(), 1);
-    assert_eq!(
-        through[0].breaks_through,
-        Some(BreakThrough::Alert {
-            severity: armageddon_proto::events::Severity::High
-        })
-    );
-    let held = inbox
-        .rows
-        .iter()
-        .filter(|r| r.breaks_through.is_none() && !never_held(r))
-        .count()
-        + inbox.asks.len();
-    assert_eq!(held, 6);
-    assert_eq!(started.held as usize, held);
-    assert_eq!(inbox.summary.needs_you, 7, "held rows still need you");
+    assert_eq!(inbox.summary.needs_you, 7);
     assert!(
         inbox.rows.iter().all(|r| r.needs_you),
         "only what needs you is left"
     );
 
-    // notifications: each shown as Attention says for its kind.
+    // notifications: each shown with its default show mode.
     let topic = read(&fixtures().join("topics/notifications.json"));
     let mut health = 0;
     for push in topic["pushes"].as_array().unwrap() {
         let notice: Notice = of(push["data"].clone());
         let wanted = match &notice {
-            Notice::About { .. } => attention.notifications.actions,
-            Notice::Asked { .. } => attention.notifications.asks,
+            Notice::About { .. } => Show::InApp,
+            Notice::Asked { .. } => Show::BannerAndSound,
             Notice::Health { .. } => {
                 health += 1;
-                attention.notifications.bridge_health
+                Show::InApp
             }
         };
         assert_eq!(notice.show(), wanted, "{push}");
@@ -2937,8 +2856,7 @@ fn the_m5_fixtures_tell_the_frames_story() {
     assert!(result_of("status").get("first_run_done_at").is_none());
 }
 
-/// M5's fields are additive: what an M4 or M6 daemon sends reads with them at their defaults,
-/// and so as today's Inbox, and what M5 sends at its defaults is what M4 sent.
+/// Optional notification and status fields remain additive on the wire.
 #[test]
 fn m5s_fields_are_additive() {
     use armageddon_proto::local_api::Notice;
@@ -2956,14 +2874,6 @@ fn m5s_fields_are_additive() {
             _ => {}
         }
     }
-    let topic = read(&fixtures().join("topics/inbox.json"));
-    let mut old = topic["response"]["result"]["snapshot"].clone();
-    strip(&mut old, &["focus", "breaks_through"]);
-    let inbox: Inbox = of(old.clone());
-    assert_eq!(inbox.summary.focus, None);
-    assert!(inbox.rows.iter().all(|r| r.breaks_through.is_none()));
-    assert_eq!(serde_json::to_value(&inbox).unwrap(), old);
-
     let topic = read(&fixtures().join("topics/notifications.json"));
     for push in topic["pushes"].as_array().unwrap() {
         let mut old = push["data"].clone();

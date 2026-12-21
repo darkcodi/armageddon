@@ -11,7 +11,6 @@
 //! its transaction leaves nothing behind.
 
 mod agents;
-mod attention;
 mod bridges;
 mod events;
 mod open_work;
@@ -42,7 +41,6 @@ pub use agents::{
     NewWorkstreamProposal, RunEnded, RunOf, RunOutcome, Saved, SessionRecord, StoredSession,
     TEMPLATE_RULE_TTL_SECS, UpsertFastLinkRule,
 };
-pub use attention::NoticeAttention;
 pub use bridges::keyring::{
     KeyringApplied, KeyringBasis, KeyringChange, KeyringStage, RetiredKeyring, keyring_user,
 };
@@ -163,6 +161,27 @@ impl Store {
         i64::try_from(schema::MIGRATIONS.len()).unwrap_or(i64::MAX)
     }
 
+    pub fn first_run_done_at(&self) -> Result<Option<Timestamp>, StoreError> {
+        first_run(&self.conn)
+    }
+
+    /// Completing first run again returns the original instant, even across a restart.
+    pub fn finish_first_run(&mut self, now: jiff::Timestamp) -> Result<Timestamp, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(done) = first_run(&tx)? {
+            return Ok(done);
+        }
+        let at = now_ns(now)?;
+        tx.execute(
+            "UPDATE app_state SET first_run_done_at = ?1 WHERE singleton = 1",
+            rusqlite::params![at],
+        )?;
+        tx.commit()?;
+        Ok(now.into())
+    }
+
     #[cfg(test)]
     pub(crate) fn connection(&self) -> &Connection {
         &self.conn
@@ -230,6 +249,16 @@ fn run_steps(conn: &mut Connection, known: i64) -> Result<(), StoreError> {
 fn now_ns(now: jiff::Timestamp) -> Result<i64, StoreError> {
     let now = Timestamp::from(now);
     time::to_ns(now).ok_or(StoreError::Clock(now))
+}
+
+fn first_run(conn: &Connection) -> Result<Option<Timestamp>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT first_run_done_at FROM app_state WHERE singleton = 1",
+            [],
+            |r| r.get::<_, Option<i64>>(0),
+        )?
+        .map(time::from_ns))
 }
 
 #[cfg(unix)]

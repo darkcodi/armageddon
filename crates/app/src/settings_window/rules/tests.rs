@@ -541,7 +541,7 @@ async fn leaving_the_page_drops_a_removed_row_and_an_open_history(cx: &mut TestA
     assert!(drawn(cx, &format!("rule-{SHORT3}-version-0")));
     // The read on return never comes back.
     open.daemon.silence(LIST);
-    open.show(Page::Attention, cx);
+    open.show(Page::General, cx);
     open.show(Page::Rules, cx);
     assert_eq!(open.lists(), 2);
     assert!(open.rules.read_with(cx, |r, _| r.reading));
@@ -766,7 +766,7 @@ async fn unserved_says_so_and_a_reopen_fills_it(cx: &mut TestAppContext) {
     assert!(drawn(cx, "rules-unread"));
     assert!(!drawn(cx, "rules-group"));
     served.store(true, std::sync::atomic::Ordering::SeqCst);
-    open.show(Page::Attention, cx);
+    open.show(Page::General, cx);
     open.show(Page::Rules, cx);
     open.settle(cx).await;
     assert!(drawn(cx, "rules-group") && !drawn(cx, "rules-unread"));

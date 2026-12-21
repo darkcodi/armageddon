@@ -118,7 +118,6 @@ fn suggestion_titles_and_playbook_attribution_pills() {
                 why_now: None,
                 state: armageddon_proto::local_api::proposals::ProposalState::Pending,
                 needs_you: true,
-                breaks_through: None,
                 playbook,
                 origin,
             }

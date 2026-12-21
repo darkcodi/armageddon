@@ -100,9 +100,8 @@ impl Case {
         .unwrap();
         p.brief.why_now = Some(why);
         p.brief.created_at = self.now().parse().unwrap();
-        // A past alert doesn't establish a continuing incident or a Focus exception.
+        // A past alert doesn't establish a continuing incident.
         p.brief.cause = None;
-        p.brief.breaks_through = None;
         if let What::Action(a) = &mut p.brief.what {
             (a.gist, a.gist_cut) = gist(&d.payload);
         }

@@ -1,11 +1,10 @@
 //! The Settings window (frames `bridges`, `bridges-empty`, `bridge-overview`, `bridge-coverage`,
 //! and the nav of `settings-*`): its own window, with the same sidebar as the main one carrying
 //! Settings' pages. Bridges lists the daemon's bridges, each with a page of its own
-//! ([`bridge_pages`]). Agents and Attention each keep one form for the window.
+//! ([`bridge_pages`]). Agents keeps one form for the window.
 
 pub mod add_dialog;
 mod agents;
-mod attention;
 pub(crate) mod autonomy;
 mod bridge_pages;
 pub mod form_view;
@@ -53,7 +52,6 @@ pub enum Page {
     NativeBridge(BuiltinBridge),
     Autonomy,
     Rules,
-    Attention,
     Agents,
     Tools,
     Playbooks,
@@ -62,10 +60,9 @@ pub enum Page {
 
 impl Page {
     /// The pages after Bridges, in the nav's order, with their titles.
-    const REST: [(Page, &'static str); 7] = [
+    const REST: [(Page, &'static str); 6] = [
         (Page::Autonomy, "Autonomy"),
         (Page::Rules, "Rules and memory"),
-        (Page::Attention, "Attention"),
         (Page::Agents, "Agents"),
         (Page::Tools, "Tools"),
         (Page::Playbooks, "Playbooks"),
@@ -73,7 +70,7 @@ impl Page {
     ];
 
     /// The page in the words `--settings` takes and Restart's file keeps: `bridges`,
-    /// `bridge:ID`, `autonomy`, `rules`, `attention`, `agents`, `tools`, `playbooks`, `general`.
+    /// `bridge:ID`, `autonomy`, `rules`, `agents`, `tools`, `playbooks`, `general`.
     pub fn words(&self) -> String {
         match self {
             Page::Bridges => "bridges".into(),
@@ -81,7 +78,6 @@ impl Page {
             Page::NativeBridge(builtin) => format!("native:{}", builtin.as_str()),
             Page::Autonomy => "autonomy".into(),
             Page::Rules => "rules".into(),
-            Page::Attention => "attention".into(),
             Page::Agents => "agents".into(),
             Page::Tools => "tools".into(),
             Page::Playbooks => "playbooks".into(),
@@ -149,7 +145,6 @@ pub struct SettingsWindow {
     edit_connection: Option<gpui::WeakEntity<add_dialog::AddDialog>>,
     unsupported_edit: Option<u64>,
     autonomy: Option<Entity<autonomy::Page>>,
-    attention: Option<Entity<attention::Page>>,
     agents: Option<Entity<agents::Agents>>,
     tools: Option<Entity<tools::Tools>>,
     playbooks: Option<Entity<playbooks::Playbooks>>,
@@ -271,11 +266,6 @@ impl SettingsWindow {
         {
             return;
         }
-        if self.page == Page::Attention
-            && let Some(form) = &self.attention
-        {
-            form.update(cx, |form, cx| form.save(window, cx));
-        }
         if self.page == Page::Agents
             && let Some(form) = &self.agents
         {
@@ -348,7 +338,6 @@ impl SettingsWindow {
             edit_connection: None,
             unsupported_edit: None,
             autonomy: None,
-            attention: None,
             agents: None,
             tools: None,
             playbooks: None,
@@ -675,13 +664,6 @@ impl SettingsWindow {
                     form.update(cx, |p, cx| p.open(window, cx));
                 }
             }
-            if let Some(form) = &self.attention {
-                if self.page == Page::Attention {
-                    form.update(cx, |form, _| form.leave());
-                } else if page == Page::Attention {
-                    form.update(cx, |form, cx| form.open(window, cx));
-                }
-            }
             if page == Page::Agents
                 && let Some(form) = &self.agents
             {
@@ -1001,12 +983,6 @@ impl SettingsWindow {
                     .get_or_insert_with(|| cx.new(|cx| autonomy::Page::new(window, cx)));
                 Some(form.clone().into_any_element())
             }
-            Page::Attention => {
-                let form = self
-                    .attention
-                    .get_or_insert_with(|| cx.new(|cx| attention::Page::new(window, cx)));
-                Some(form.clone().into_any_element())
-            }
             Page::Agents => {
                 let form = self
                     .agents
@@ -1112,10 +1088,7 @@ impl SettingsWindow {
                     }),
             )
             .child(
-                if matches!(
-                    self.page,
-                    Page::Agents | Page::Tools | Page::Attention | Page::Autonomy
-                ) {
+                if matches!(self.page, Page::Agents | Page::Tools | Page::Autonomy) {
                     // These pages manage their own scrolling rows.
                     div()
                         .flex()
@@ -1161,7 +1134,7 @@ fn column_left_at(window_width: f32, sidebar_width: f32, page: &Page) -> f32 {
         Page::Playbooks => return 32.,
         Page::General => 696.,
         Page::Rules => 796.,
-        Page::Attention | Page::Autonomy => 756.,
+        Page::Autonomy => 756.,
         _ => COLUMN_WIDTH,
     };
     ((window_width - sidebar_width - column) / 2.).max(32.)
@@ -1235,6 +1208,7 @@ mod tests {
             "bridge:Not An Id",
             "Bridges",
             "settings",
+            "attention",
             "appearance",
         ] {
             assert_eq!(Page::from_words(bad), None, "{bad:?}");
@@ -1349,7 +1323,6 @@ mod tests {
                 Bridge(id("gitlab")),
                 Autonomy,
                 Rules,
-                Attention,
                 Agents,
                 Tools,
                 Playbooks,
@@ -1376,7 +1349,6 @@ mod tests {
                 "GitLab",
                 "Autonomy",
                 "Rules and memory",
-                "Attention",
                 "Agents",
                 "Tools",
                 "Playbooks",
@@ -1430,7 +1402,7 @@ mod tests {
         cx.simulate_keystrokes("up space");
         assert_eq!(
             cx.update(|_, cx| view.read(cx).page().clone()),
-            Page::Attention
+            Page::Agents
         );
     }
 

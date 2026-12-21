@@ -1,163 +1,27 @@
-# The Armageddon workspace (docs/IMPLEMENTATION_PLAN.md §3.1).
-#
-# Dependencies are pinned exactly here and taken by each crate with
-# `name.workspace = true`, and Cargo.lock is committed, so a build is exactly
-# what was reviewed. Moving one is a change of its own. Keep the lists sorted.
-
-[workspace]
-resolver = "3"
-members = ["crates/*", "bridges/*", "xtask"]
-# Spikes (M0) are throwaway Cargo workspaces of their own. third_party holds
-# copies of upstream crates, kept as upstream wrote them (no fmt, no clippy).
-exclude = ["spikes", "third_party"]
-
-[workspace.package]
-version = "0.3.0"
+[package]
+name = "armageddon"
+version = "0.1.0"
 edition = "2024"
-rust-version = "1.100"
-publish = false
 
-[workspace.dependencies]
-# Ours.
-armageddon-agents = { path = "crates/agents" }
-armageddon-bridge = { path = "crates/bridge", default-features = false }
-armageddon-core = { path = "crates/core" }
-armageddon-desktop = { path = "crates/desktop" }
-armageddon-mock = { path = "crates/mock" }
-armageddon-proto = { path = "crates/proto" }
-gitlab-bridge = { path = "bridges/gitlab" }
-jira-bridge = { path = "bridges/jira" }
-sentry-bridge = { path = "bridges/sentry" }
-slack-bridge = { path = "bridges/slack" }
-splunk-bridge = { path = "bridges/splunk" }
+[dependencies]
+eframe = { version = "=0.38.0", default-features = false, features = ["glow", "default_fonts", "clipboard", "wayland", "x11"] }
+png = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+url = "2"
+libc = "0.2"
+tempfile = "3"
+rusqlite = { version = "0.39", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json"] }
+keyring = "4.2"
+zeroize = "1"
+sha2 = "0.10"
+crossbeam-channel = "0.5"
+uuid = { version = "1", features = ["v4", "serde"] }
 
-# Theirs.
-anyhow = "=1.0.105"
-# Open live's terminal (spike S2): the PTY, its reader thread and the grid. No winit, no
-# config files: default features off.
-alacritty_terminal = { version = "=0.26.0", default-features = false }
-apple-native-keyring-store = { version = "=1.0.3", features = ["keychain"] }
-# Linux: the desktop's settings portal, at the version and features GPUI reads it with.
-ashpd = { version = "=0.13.13", default-features = false, features = ["async-io", "settings"] }
-async-io = "=2.6.0"
-# The daemon's HTTP for bridges, the bridge SDK's server (armageddon-bridge, feature `sdk`), and
-# the fake bridge in the bridge client's tests.
-axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
-# Stored agent turns have to fit a second JSON encoding even if every byte needs escaping.
-base64 = "=0.22.1"
-# macOS: AppKit and Foundation, at the versions GPUI's macOS backend builds.
-block2 = "=0.6.2"
-# armctl's arguments.
-clap = { version = "=4.6.10", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
-# gzip bodies, on the pure-Rust backend only: no C zlib.
-flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
-# The app's API client: its reader thread's bounded channel, awaited from GPUI (spike S4).
-flume = { version = "=0.12.0", default-features = false, features = ["async"] }
-# The app's one-shot answers and its waits on a timer or a wake (GPUI depends on it already).
-futures = { version = "=0.3.34", default-features = false, features = ["std"] }
-# Dev-only: a streamed body in the bridge client's tests.
-futures-core = "=0.3.34"
-getrandom = "=0.4.4"
-# The UI stack, as spike S1 chose it (plan §4 M0). gpui_platform's backends are per OS: the app
-# adds wayland and x11 on Linux, font-kit and runtime_shaders on macOS.
-gpui = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
-gpui-component = "=1.0.0"
-gpui-kit-assets = "=1.0.0"
-gpui_platform = { version = "=0.3.0", default-features = false }
-http-body-util = "=0.1.5"
-# The daemon's accept loop, at axum's versions, for the header-read timeout axum::serve hides.
-hyper = { version = "=1.13.1", default-features = false, features = ["http1", "server"] }
-hyper-util = { version = "=0.1.22", default-features = false, features = ["tokio", "server", "service"] }
-image = { version = "=0.25.10", default-features = false, features = ["png"] }
-jiff = { version = "=1.1.1", default-features = false, features = ["std", "serde"] }
-# No HTTP or file resolution: a schema's `$ref` is never fetched.
-jsonschema = { version = "=0.66.1", default-features = false }
-jsonschema-regex = "=0.66.1"
-jsonschema-value = "=0.66.1"
-keyring-core = "=1.1.0"
-libc = "=0.2.191"
-objc2 = "=0.6.5"
-objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSAccessibility", "NSApplication", "NSResponder", "NSWorkspace"] }
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "block2", "NSNotification", "NSOperation", "NSRunLoop", "NSString"] }
-objc2-user-notifications = { version = "=0.3.2", default-features = false, features = ["std", "block2", "bitflags", "UNNotificationContent", "UNNotificationRequest", "UNNotificationSettings", "UNNotificationTrigger", "UNUserNotificationCenter"] }
-# Dev-only: xtask reads back the Info.plist it writes, with a reader that isn't its own.
-plist = { version = "=1.10.3", default-features = false }
-polling = "=3.12.0"
-proptest = "=1.12.0"
-# alacritty_terminal's own openpty, at its version: the term opens its PTY itself, to keep a copy
-# of the slave (crates/term/src/pty.rs).
-rustix-openpty = "=0.2.0"
-# The coder checkout's bounded removal walks by fd (openat, unlinkat), never by path.
-rustix = { version = "=1.1.6", default-features = false, features = ["std", "fs"] }
-regex = "=1.13.2"
-regex-syntax = { version = "=0.8.12", default-features = false, features = ["std", "unicode"] }
-regex-automata = { version = "=0.4.19", default-features = false, features = ["std", "syntax", "unicode", "dfa-build", "dfa-search"] }
-# HTTP/1 to loopback only, so no TLS at all, and no system proxy.
-reqwest = { version = "=0.13.5", default-features = false }
-# xtask draws the app icon's PNGs from its SVGs (GPUI draws SVGs with it already). No text.
-resvg = { version = "=0.49.0", default-features = false }
-rusqlite = { version = "=0.44.0", features = ["bundled"] }
-ryu-js = "=1.0.4"
-schemars = "=1.2.3"
-# The stores' own error types, at the stores' versions: the daemon reads what the keyring did
-# from them (M3-status-why).
-secret-service = { version = "=5.2.0", default-features = false }
-security-framework = { version = "=3.7.0", default-features = false }
-serde = { version = "=1.0.230", features = ["derive"] }
-# `float_roundtrip` reads every number as the nearest double: without it, a number can come out
-# one unit off, and its JCS form and payload hash with it (RFC 8785 §3.2.2 example).
-serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
-serde_path_to_error = "=0.1.20"
-sha2 = "=0.11.3"
-# `armctl bridge check --command`: a bridge's command line, split by the shell's rules.
-shlex = "=2.0.1"
-tempfile = "=3.27.0"
-thiserror = "=2.0.21"
-tokio = { version = "=1.54.2", default-features = false }
-# The mock bridge's scenarios (fixtures/scenarios): reading TOML into serde types, nothing else.
-toml = { version = "=1.2.3", default-features = false, features = ["std", "serde", "parse"] }
-# Driving a router in the daemon's unit tests; axum depends on it already.
-tower = { version = "=0.5.3", default-features = false, features = ["util"] }
-# A panic in a handler answers 500 with SPEC §16's body.
-tower-http = { version = "=0.6.11", default-features = false, features = ["catch-panic"] }
-tracing = { version = "=0.1.45", default-features = false, features = ["std"] }
-tracing-subscriber = { version = "=0.3.24", default-features = false, features = ["fmt", "registry", "std"] }
-# The app's tests read fonts with it; the same version GPUI's text stack uses.
-ttf-parser = "=0.25.1"
-uuid = { version = "=1.29.3", features = ["v4"] }
-zbus = { version = "=5.19.0", default-features = false }
-zbus-secret-service-keyring-store = { version = "=1.0.1", features = ["crypto-rust"] }
-# Wipes the bridge token the app holds once it goes (M3-bridges, decision E).
-zeroize = { version = "=1.9.2", default-features = false }
+[profile.dev]
+debug = 0
 
-[workspace.lints.rust]
-# The few places that need `unsafe` (peer credentials, process groups and
-# signals) allow it locally, next to a SAFETY comment.
-unsafe_code = "deny"
-unused_must_use = "deny"
-
-[workspace.lints.clippy]
-dbg_macro = "deny"
-todo = "deny"
-unimplemented = "deny"
-mem_forget = "deny"
-# No panics on data from outside: a malformed bridge body, model answer or
-# file becomes an error, never a crash of the daemon. Tests may unwrap
-# (clippy.toml); a justified exception in code says why, next to the line.
-unwrap_used = "deny"
-expect_used = "deny"
-panic = "deny"
-unreachable = "deny"
-# `&s[..n]` panics in the middle of a character; `str::get` doesn't.
-string_slice = "deny"
-exit = "deny"
-undocumented_unsafe_blocks = "deny"
-
-# Upstream crates we carry a fix in until upstream ships it; each has a
-# README.md saying what changed and when the copy goes.
-[patch.crates-io]
-gpui_platform_linux = { path = "third_party/gpui_platform_linux" }
-
-# Dependencies optimised, our code not: GPUI and SQLite are slow unoptimised.
-[profile.dev.package."*"]
+[profile.dev.package.armageddon]
 opt-level = 2

@@ -1,0 +1,609 @@
+use super::*;
+use domain::{Batch, Message, Task};
+
+fn draft<'a>(v: &'a mut Live, s: &State, id: Id) -> &'a mut Composer {
+    v.composers.entry(id).or_insert_with(|| Composer {
+        text: s.drafts.get(&id).cloned().unwrap_or_default(),
+        events: s.draft_events.get(&id).cloned().unwrap_or_default(),
+        sent: None,
+    })
+}
+
+impl Desktop<'_> {
+    pub(super) fn composer(&mut self, a: &mut Page, id: Id) {
+        let (x, y, w, t) = (a.x, a.y, a.w, a.t);
+        let p = a.ui.painter().clone();
+        t.box_at(&p, rect(x, y, w, 99.), 16);
+        let d = draft(self.v, self.s, id);
+        if d.sent.is_some() {
+            fit(&p, x + 20., y + 28., &d.text, w - 40., 16., "R", t.muted);
+            right(&p, x + w - 18., y + 69., "Saving message…", 14., t.subtle);
+            return;
+        }
+        let field = t.editor(
+            a.ui,
+            rect(x + 20., y + 16., w - 45., 26.),
+            &format!("draft-{id}"),
+            &mut d.text,
+            if id == 0 {
+                "Message The Sorting Hat…"
+            } else {
+                "Message Lead…"
+            },
+            false,
+        );
+        let enter = field.lost_focus() && a.ui.input(|i| i.key_pressed(Key::Enter));
+        let ready = !d.text.trim().is_empty()
+            && d.events.iter().all(|event| {
+                self.s
+                    .event(*event)
+                    .is_some_and(|e| id == 0 || e.links.contains(&id))
+            });
+        let send = t.button(
+            a.ui,
+            rect(x + w - 49., y + 51., 34., 34.),
+            "",
+            "send",
+            primary(ready),
+        );
+        if field.changed() {
+            (self.send)(Command::Draft(id, d.text.clone(), d.events.clone()));
+        }
+        if ready && (send || enter) {
+            d.sent = Some(self.s.next);
+            (self.send)(Command::Send {
+                stream: id,
+                text: d.text.clone(),
+                events: d.events.clone(),
+            });
+            field.request_focus();
+        }
+        let mut references = t.button(a.ui, rect(x + 9., y + 51., 34., 34.), "", "attach", "");
+        if !d.events.is_empty() {
+            let name = if d.events.len() == 1 {
+                format!("1 event  ·  #{}", d.events[0])
+            } else {
+                format!("{} events", d.events.len())
+            };
+            references |= t.button(
+                a.ui,
+                rect(x + 47., y + 51., 158., 34.),
+                &name,
+                "events",
+                "active",
+            );
+            if !ready && !d.text.trim().is_empty() {
+                label(
+                    &p,
+                    x + 220.,
+                    y + 68.,
+                    "Remove unlinked references",
+                    14.,
+                    "M",
+                    t.orange,
+                );
+            }
+        }
+        if references {
+            self.v.go(Attach(id));
+        }
+        if !self.s.settings.agents
+            && t.button(
+                a.ui,
+                rect(x + w - 186., y + 51., 130., 34.),
+                "Claude is off",
+                "code",
+                "",
+            )
+        {
+            self.v.go(Tools);
+        }
+    }
+
+    pub(super) fn attach(&mut self, a: &mut Page, id: Id) {
+        if a.action("Done", "check", "outline") {
+            self.v.go(Chat(id));
+        }
+        a.heading(
+            "Reference an event",
+            "Choose up to 25 events to include with your message.",
+        );
+        let limit = self.v.limit;
+        let d = draft(self.v, self.s, id);
+        let mut choices: Vec<_> = d.events.clone();
+        choices.extend(
+            self.s
+                .events
+                .iter()
+                .rev()
+                .filter(|e| (id == 0 || e.links.contains(&id)) && !d.events.contains(&e.id))
+                .map(|e| e.id),
+        );
+        if choices.is_empty() {
+            a.note("No events available yet.");
+        }
+        for key in choices.iter().take(limit) {
+            let selected = d.events.contains(key);
+            let e = self.s.event(*key);
+            let valid = e.is_some_and(|e| id == 0 || e.links.contains(&id));
+            let title = e.map_or("Unavailable", |e| &e.data.title);
+            let detail = if !valid {
+                "No longer linked"
+            } else {
+                e.map_or("", |e| &e.data.body)
+            };
+            let glyph = e.map_or("events", |e| events::source_icon(e.source));
+            let click = a.row(
+                &format!("ref-{key}"),
+                glyph,
+                &format!("#{key}   {title}"),
+                detail,
+                if selected { "Remove" } else { "Reference" },
+                if valid { a.t.muted } else { a.t.orange },
+            );
+            if click && (selected || d.events.len() < 25) {
+                if selected {
+                    d.events.retain(|k| k != key);
+                } else {
+                    d.events.push(*key);
+                }
+                (self.send)(Command::Draft(id, d.text.clone(), d.events.clone()));
+            }
+        }
+        if choices.len() > self.v.limit && a.action("More events", "down", "outline") {
+            self.v.limit += 100;
+        }
+        a.y += 42.;
+    }
+
+    pub(super) fn sorting_status(&mut self, ui: &Ui, t: &Theme, w: f32) {
+        let count = self.s.events.iter().filter(|e| e.pending).count();
+        let label = if self.s.sorting {
+            "Sorting…".to_owned()
+        } else if count == 0 {
+            "No events waiting".to_owned()
+        } else if !self.s.settings.agents {
+            format!("{count} waiting   ·   Claude is off")
+        } else if let Some(at) = self.s.sort_at {
+            let sec = (at - domain::now()).max(0);
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+            format!(
+                "{count} waiting   ·   Next batch {}:{:02}",
+                sec / 60,
+                sec % 60
+            )
+        } else {
+            format!("{count} waiting")
+        };
+        right(ui.painter(), w - 158., 34., &label, 14., t.muted);
+        if t.button(
+            ui,
+            rect(w - 140., 16., 116., 36.),
+            "Sort now",
+            "scan",
+            if count > 0 && !self.s.sorting {
+                "outline"
+            } else {
+                "off"
+            },
+        ) {
+            if self.s.settings.agents {
+                (self.send)(Command::Sort);
+            } else {
+                self.v.go(Tools);
+            }
+        }
+    }
+
+    pub(super) fn thread(&mut self, a: &mut Page, id: Id) {
+        if id != 0 && self.s.stream(id).is_none() {
+            a.note("Workstream unavailable.");
+            return;
+        }
+        if self.s.stream(id).is_some_and(|s| s.archived) {
+            a.subhead("Workstream archived");
+        }
+        enum Entry<'a> {
+            Msg(&'a Message),
+            Sort(&'a Batch),
+            Task(&'a Task),
+        }
+        let mut log = Vec::new();
+        let mut delegated = BTreeSet::new();
+
+        for b in self.s.batches.iter().filter(|_| id == 0) {
+            log.push((b.id, Entry::Sort(b)));
+        }
+        for task in self.s.tasks.iter().filter(|t| {
+            t.stream == id
+                && (t.status != "Completed" || !matches!(t.role.as_str(), "Hat" | "Lead" | "Sort"))
+        }) {
+            if task.status == "Completed" {
+                delegated.insert((task.role.as_str(), task.result.as_str()));
+            }
+            log.push((task.id, Entry::Task(task)));
+        }
+        // Completed subagents are already expandable in the task row. Their
+        // message stays in history as context for subsequent agent turns.
+        for m in self.s.messages.iter().filter(|m| m.stream == id) {
+            if !delegated.contains(&(m.author.as_str(), m.text.as_str())) {
+                log.push((m.id, Entry::Msg(m)));
+            }
+        }
+        let waiting = id == 0 && self.s.events.iter().any(|e| e.pending);
+        if log.is_empty() && !waiting {
+            let mid = a.x + a.w / 2.;
+            a.y += a.ui.clip_rect().height() * 0.24;
+            if id == 0 {
+                sorting_hat(a.ui.painter(), pos2(mid, a.y), 4.7, a.t.dark);
+                a.y += 66.;
+                a.hero(
+                    "The Sorting Hat",
+                    "I group incoming events and suggest where they belong.",
+                );
+            } else {
+                sprite(a.ui.painter(), id as usize, pos2(mid, a.y), 5., a.t.dark);
+                a.y += 66.;
+                a.hero(
+                    "What should I look into?",
+                    "Send a message or link an event to this workstream.",
+                );
+            }
+            return;
+        }
+        log.sort_unstable_by_key(|(key, _)| *key);
+        let skip = log.len().saturating_sub(self.v.limit);
+        if skip > 0 {
+            if a.action("Show earlier activity", "back", "outline") {
+                self.v.limit += 100;
+            }
+            a.y += 60.;
+        }
+        for (_, entry) in log.into_iter().skip(skip) {
+            match entry {
+                Entry::Msg(m) => self.message(a, m),
+                Entry::Sort(b) => self.batch(a, b),
+                Entry::Task(t) => self.task(a, t),
+            }
+        }
+        if waiting {
+            self.waiting(a);
+        }
+    }
+
+    fn waiting(&mut self, a: &mut Page) {
+        let (p, t) = (a.ui.painter().clone(), a.t);
+        let count = self.s.events.iter().filter(|e| e.pending).count();
+        a.rule();
+        a.y += 18.;
+        icon(&p, "clock", pos2(a.x + 15., a.y + 19.), 18., t.orange);
+        label(
+            &p,
+            a.x + 45.,
+            a.y + 19.,
+            &format!("{count} waiting to sort"),
+            16.,
+            "M",
+            t.text,
+        );
+        if a.action("Open Events", "arrow", "") {
+            self.v.go(Events(None));
+        }
+        a.y += 48.;
+        a.x += 45.;
+        a.w -= 45.;
+        let ids = self
+            .s
+            .events
+            .iter()
+            .filter(|e| e.pending)
+            .take(5)
+            .map(|e| e.id)
+            .collect::<Vec<_>>();
+        self.evidence(a, &ids);
+        if count > ids.len() {
+            a.y += 10.;
+            a.note(&format!("{} more in Events", count - ids.len()));
+        }
+        a.x -= 45.;
+        a.w += 45.;
+    }
+
+    fn message(&mut self, a: &mut Page, m: &Message) {
+        let (x, w, y, t, p) = (a.x, a.w, a.y, a.t, a.ui.painter().clone());
+        if let Some(id) = m.proposal {
+            if let Some(q) = self.s.proposal(id) {
+                a.x += 45.;
+                a.w -= 45.;
+                self.card(a, q);
+                a.x = x;
+                a.w = w;
+            } else {
+                a.note("Proposal unavailable.");
+            }
+        } else if m.author == "Wake" {
+            let mut sources = BTreeMap::new();
+            for event in m.events.iter().filter_map(|id| self.s.event(*id)) {
+                *sources
+                    .entry(events::source_icon(event.source))
+                    .or_insert(0) += 1;
+            }
+            let details = sources
+                .iter()
+                .map(|(source, n)| {
+                    format!("{n} event{} from {source}", if *n == 1 { "" } else { "s" })
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let r = rect(x - 7., y, w + 14., 36.);
+            if t.hit(a.ui, r, &format!("wake-{}", m.id)) {
+                self.v.go(Wake(m.stream, m.id));
+            }
+            for (i, source) in sources.keys().take(3).enumerate() {
+                let at = pos2(x + 14. + 22. * i as f32, y + 18.);
+                p.circle(at, 14., t.pop, (1., t.line));
+                icon(&p, source, at, 16., t.text);
+            }
+            let left = x + 18. + 22. * sources.len().min(3) as f32;
+            fit(
+                &p,
+                left,
+                y + 18.,
+                &format!("{details} woke Lead"),
+                a.end() - left - 183.,
+                14.,
+                "M",
+                t.muted,
+            );
+            right(&p, a.end() - 24., y + 18., &timestamp(m.at), 13., t.subtle);
+            icon(&p, "arrow", pos2(a.end() - 8., y + 18.), 15., t.subtle);
+            a.y += 36.;
+        } else if m.author == "You" {
+            let g = paragraph(&p, &m.text, w * 0.84, 16., t.text);
+            let r = rect(
+                a.end() - g.size().x - 34.,
+                y,
+                g.size().x + 34.,
+                g.size().y + 20.,
+            );
+            p.rect_filled(r, 16, t.side);
+            p.galley(r.min + vec2(17., 10.), g, t.text);
+            a.y = r.bottom() + 5.;
+            self.evidence(a, &m.events);
+        } else {
+            let at = pos2(x + 15., y + 14.);
+            if m.stream == 0 {
+                sorting_hat(&p, at, 2.25, t.dark);
+            } else {
+                sprite(&p, m.stream as usize, at, 2.6, t.dark);
+            }
+            let name = if m.author == "Hat" {
+                "The Sorting Hat"
+            } else {
+                &m.author
+            };
+            fit(&p, x + 45., y + 14., name, w - 218., 16., "B", t.text);
+            right(&p, a.end(), y + 14., &timestamp(m.at), 13., t.subtle);
+            a.y = para(&p, x + 45., y + 37., w - 45., &m.text, 16., t.text);
+            self.evidence(a, &m.events);
+        }
+        a.y += 25.;
+    }
+
+    fn batch(&mut self, a: &mut Page, b: &Batch) {
+        let (x, w, y, t, p) = (a.x, a.w, a.y, a.t, a.ui.painter().clone());
+        let open = self.v.batches.contains(&b.id);
+        if t.hit(
+            a.ui,
+            rect(x - 8., y, w + 16., 44.),
+            &format!("batch-{}", b.id),
+        ) {
+            if open {
+                self.v.batches.remove(&b.id);
+            } else {
+                self.v.batches.insert(b.id);
+            }
+        }
+        sorting_hat(&p, pos2(x + 15., y + 22.), 2.1, t.dark);
+        let linked = b.decisions.iter().filter(|r| !r.links.is_empty()).count();
+        let proposed = b
+            .decisions
+            .iter()
+            .filter_map(|r| r.proposal)
+            .collect::<Vec<_>>();
+        let groups = proposed.iter().collect::<BTreeSet<_>>().len();
+        let summary = if groups == proposed.len() {
+            format!("{groups} proposed")
+        } else {
+            format!(
+                "{} events in {groups} proposal{}",
+                proposed.len(),
+                if groups == 1 { "" } else { "s" }
+            )
+        };
+        label(
+            &p,
+            x + 45.,
+            y + 22.,
+            &format!(
+                "{linked} linked   ·   {summary}   ·   {} skipped",
+                b.decisions.len() - linked - proposed.len()
+            ),
+            15.,
+            "M",
+            t.ink,
+        );
+        right(&p, a.end() - 30., y + 22., &timestamp(b.at), 13., t.subtle);
+        icon(
+            &p,
+            if open { "down" } else { "arrow" },
+            pos2(a.end() - 12., y + 22.),
+            16.,
+            t.muted,
+        );
+        a.y += 52.;
+        if open {
+            a.x += 45.;
+            a.w -= 45.;
+            // A burst still has one durable decision per delivery. Render the
+            // representative once, with the exact number of matching rows.
+            let mut groups = BTreeMap::<Id, usize>::new();
+            for id in b.decisions.iter().filter_map(|r| r.log_group) {
+                *groups.entry(id).or_default() += 1;
+            }
+            for r in &b.decisions {
+                if let Some(id) = r.log_group {
+                    let Some(count) = groups.remove(&id) else {
+                        continue;
+                    };
+                    if count > 1 {
+                        a.note(&format!("{count} matching Splunk logs"));
+                        a.y += 8.;
+                    }
+                }
+                a.rule();
+                a.y += 7.;
+                self.evidence(a, &[r.event]);
+                a.y = para(&p, a.x + 33., a.y + 6., a.w - 55., &r.reason, 15., t.ink) + 9.;
+                for (screen, name) in r
+                    .links
+                    .iter()
+                    .map(|id| {
+                        (
+                            Chat(*id),
+                            self.s
+                                .stream(*id)
+                                .map_or("Unavailable", |s| s.name.as_str()),
+                        )
+                    })
+                    .chain(r.proposal.map(|id| (Review(id), r.propose.as_str())))
+                {
+                    let key = format!("batch-{}-{}-{screen:?}", b.id, r.event);
+                    if t.hit(a.ui, rect(a.x + 25., a.y, a.w - 25., 33.), &key) {
+                        self.v.go(screen);
+                    }
+                    icon(&p, "to", pos2(a.x + 40., a.y + 16.), 16., t.orange);
+                    fit(
+                        &p,
+                        a.x + 60.,
+                        a.y + 16.,
+                        name,
+                        a.w - 68.,
+                        14.,
+                        "M",
+                        t.orange,
+                    );
+                    a.y += 34.;
+                }
+                a.y += 13.;
+            }
+            a.x = x;
+            a.w = w;
+        }
+        a.y += 10.;
+    }
+
+    pub(super) fn agents(&mut self, a: &mut Page, id: Id) {
+        a.heading(
+            "Agents",
+            "Review Lead’s turns and delegated tasks in this workstream.",
+        );
+        let mut tasks = self
+            .s
+            .tasks
+            .iter()
+            .rev()
+            .filter(|t| t.stream == id)
+            .peekable();
+        if tasks.peek().is_none() {
+            a.note("No tasks yet.");
+        }
+        for t in tasks {
+            self.task(a, t);
+        }
+    }
+
+    fn task(&mut self, a: &mut Page, task: &Task) {
+        let (t, x, y, w, p) = (a.t, a.x, a.y, a.w, a.ui.painter().clone());
+        let open = self.v.tasks.contains(&task.id);
+        let done = task.status == "Completed";
+        let retry = matches!(task.status.as_str(), "Interrupted" | "Stopped" | "Failed");
+        let control = !done
+            && (!retry || task.role != "Sort")
+            && !self.s.stream(task.stream).is_some_and(|s| s.archived);
+        let width = if control { w - 109. } else { w };
+        if t.hit(a.ui, rect(x, y, width, 39.), &format!("task-{}", task.id)) {
+            if open {
+                self.v.tasks.remove(&task.id);
+            } else {
+                self.v.tasks.insert(task.id);
+            }
+        }
+        icon(
+            &p,
+            if done { "check" } else { "agents" },
+            pos2(x + 15., y + 20.),
+            16.,
+            if done { t.green } else { t.muted },
+        );
+        fit(&p, x + 41., y + 20., &task.role, 130., 15., "M", t.text);
+        let status = if task.status == "Queued" && !self.s.settings.agents {
+            "Queued  ·  Claude is off"
+        } else {
+            &task.status
+        };
+        fit(
+            &p,
+            x + 177.,
+            y + 20.,
+            status,
+            width - 214.,
+            14.,
+            "R",
+            if retry { t.orange } else { t.muted },
+        );
+        icon(
+            &p,
+            if open { "down" } else { "arrow" },
+            pos2(x + width - 14., y + 20.),
+            16.,
+            t.subtle,
+        );
+        if control {
+            let r = rect(a.end() - 97., y + 3., 97., 33.);
+            let scoped = a.ui.new_child(
+                UiBuilder::new()
+                    .max_rect(r)
+                    .id_salt(("task-control", task.id)),
+            );
+            if t.button(
+                &scoped,
+                r,
+                if retry { "Retry" } else { "Stop" },
+                "",
+                "outline",
+            ) {
+                (self.send)(if retry {
+                    Command::Retry(task.id)
+                } else {
+                    Command::Stop(task.id)
+                });
+            }
+        }
+        a.y += 46.;
+        if open {
+            a.x += 41.;
+            a.w -= 41.;
+            a.note(&timestamp(task.at));
+            a.y += 6.;
+            a.note(&task.prompt);
+            self.evidence(a, &task.events);
+            a.x = x;
+            a.w = w;
+        }
+        if !task.result.is_empty() && (open || !done) {
+            a.y = para(&p, x + 41., a.y + 7., w - 51., &task.result, 15., t.ink) + 8.;
+        }
+        a.y += 13.;
+    }
+}

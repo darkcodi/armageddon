@@ -1,0 +1,433 @@
+use super::*;
+
+pub(super) fn operation(kind: &str) -> &str {
+    match kind {
+        "change.comment" => "Comment on a merge request",
+        "change.approve" => "Approve a merge request",
+        "ticket.comment" => "Comment on an issue",
+        "ticket.transition" => "Change issue status",
+        "ticket.assign" => "Assign an issue",
+        "message.send" => "Post a message",
+        "message.reply" => "Reply in a thread",
+        "message.react" => "React to a message",
+        "thread" => "Read conversation",
+        "search" => "Search",
+        "object" => "Read details",
+        "pipeline" => "Read pipeline",
+        "change.diff" => "Read diff",
+        "x.splunk.query" => "Run a table query",
+        _ => kind,
+    }
+}
+
+fn title(q: &Proposal) -> &str {
+    match &q.change {
+        Change::Create if q.status == Status::Approved => "Workstream proposal",
+        Change::Create => "Create workstream",
+        Change::Archive => "Archive workstream",
+        Change::Guideline(0) => "Add guideline",
+        Change::Guideline(_) => "Update guideline",
+        Change::Action(k) | Change::Read(k) => operation(k),
+        Change::Push => "Push to origin",
+        Change::Route(_) => "Link event",
+        Change::Tool(k) => match k.as_str() {
+            "Edit" => "Share files with Coder",
+            "Write" => "Add files to a Git commit",
+            "Bash" => "Run a command",
+            "WebFetch" => "Fetch a web page",
+            "WebSearch" => "Search the web",
+            _ => "Run MCP tool",
+        },
+    }
+}
+fn status(q: &Proposal, t: &Theme) -> (&'static str, Color32) {
+    match q.status {
+        Status::Pending => ("Needs review", t.orange),
+        Status::Countdown(_) => ("Countdown", t.orange),
+        Status::Rejected => ("Rejected", t.muted),
+        Status::Approved => ("Approved", t.green),
+        Status::Withdrawn => ("Withdrawn", t.muted),
+        Status::Superseded => ("Outdated", t.subtle),
+        Status::Sending => ("In progress", t.orange),
+        Status::Sent if matches!(q.change, Change::Read(_)) => ("Read complete", t.green),
+        Status::Sent if matches!(q.change, Change::Tool(_)) => ("Completed", t.green),
+        Status::Sent => ("Sent", t.green),
+        Status::Unknown => ("Unconfirmed", t.orange),
+        Status::Failed => ("Failed", t.orange),
+    }
+}
+fn section(q: &Proposal) -> &'static str {
+    if q.status == Status::Unknown {
+        return "Check delivery";
+    }
+    if !pending(q) {
+        return "Reviewed";
+    }
+    match q.change {
+        Change::Archive | Change::Create | Change::Route(_) => "Workstreams",
+        Change::Guideline(_) => "Guidelines",
+        _ => "Actions",
+    }
+}
+
+impl Desktop<'_> {
+    fn glyph(&self, q: &Proposal) -> &'static str {
+        match q.change {
+            Change::Archive => "Archive",
+            Change::Guideline(_) => "Guideline",
+            Change::Tool(_) | Change::Push => "code",
+            _ => q
+                .events
+                .first()
+                .and_then(|id| self.s.event(*id))
+                .map_or("agents", |e| events::source_icon(e.source)),
+        }
+    }
+
+    pub(super) fn queue(&mut self, a: &mut Page) {
+        if !self
+            .s
+            .proposals
+            .iter()
+            .any(|q| pending(q) || q.status == Status::Unknown)
+        {
+            a.heading("All caught up", "No decisions waiting for review.");
+        }
+        for name in [
+            "Check delivery",
+            "Workstreams",
+            "Guidelines",
+            "Actions",
+            "Reviewed",
+        ] {
+            let mut rows = self
+                .s
+                .proposals
+                .iter()
+                .rev()
+                .filter(|q| section(q) == name)
+                .peekable();
+            if rows.peek().is_none() {
+                continue;
+            }
+            a.subhead(name);
+            for q in rows.by_ref().take(self.v.limit) {
+                let (status, color) = status(q, a.t);
+                let detail = self.s.stream(q.stream).map_or(q.body.as_str(), |s| &s.name);
+                let count;
+                let target = if q.change == Change::Create && q.events.len() > 1 {
+                    count = format!("{} events", q.events.len());
+                    &count
+                } else {
+                    q.target.lines().next().unwrap_or_default()
+                };
+                if a.row(
+                    &format!("review-{}", q.id),
+                    self.glyph(q),
+                    title(q),
+                    &format!("{detail}   ·   {target}"),
+                    status,
+                    color,
+                ) {
+                    self.v.go(Review(q.id));
+                }
+            }
+            if rows.next().is_some() {
+                if a.action("Show more", "down", "outline") {
+                    self.v.limit += 100;
+                }
+                a.y += 43.;
+            }
+            a.y += 20.;
+        }
+    }
+
+    pub(super) fn review(&mut self, a: &mut Page, id: Id) {
+        if a.back("All proposals") {
+            self.v.go(Queue);
+        }
+        let Some(q) = self.s.proposal(id) else {
+            a.note("Proposal unavailable.");
+            return;
+        };
+        if let Some(s) = self.s.stream(q.stream) {
+            sprite(
+                a.ui.painter(),
+                s.id as usize,
+                pos2(a.x + 13., a.y + 17.),
+                2.,
+                a.t.dark,
+            );
+            fit(
+                a.ui.painter(),
+                a.x + 38.,
+                a.y + 17.,
+                &s.name,
+                a.w - 245.,
+                19.,
+                "B",
+                a.t.text,
+            );
+            if a.action("Open workstream", "arrow", "") {
+                self.v.go(Chat(s.id));
+            }
+            a.y += 60.;
+            if q.change != Change::Create
+                && let Some(m) = self
+                    .s
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.stream == q.stream && m.id < q.id && m.author == "Lead")
+            {
+                a.note(&m.text);
+                a.y += 24.;
+            }
+        } else {
+            a.subhead("The Sorting Hat");
+        }
+        self.card(a, q);
+    }
+
+    fn merge_picker(&mut self, b: &mut Page, q: &Proposal) {
+        let t = b.t;
+        let r = rect(b.x + 84., b.y, 132., 37.);
+        let response =
+            b.ui.interact(r, b.ui.scope_id().with("merge"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+        let popup = Popup::from_toggle_button_response(&response).align(RectAlign::BOTTOM_START);
+        let p = b.ui.painter();
+        if response.hovered() || response.has_focus() || popup.is_open() {
+            p.rect_filled(r, 8, t.hover);
+        }
+        label(
+            p,
+            r.left() + 12.,
+            r.center().y,
+            "Merge into…",
+            14.,
+            "M",
+            t.ink,
+        );
+        icon(p, "down", pos2(r.right() - 16., r.center().y), 14., t.muted);
+        let frame = Frame::popup(b.ui.style())
+            .inner_margin(6)
+            .fill(t.pop)
+            .stroke((1., t.line))
+            .corner_radius(11);
+        popup.width(294.).frame(frame).show(|ui| {
+            ui.set_width(282.);
+            ScrollArea::vertical().max_height(260.).show(ui, |ui| {
+                for s in self.s.streams.iter().filter(|s| !s.archived) {
+                    let (_, r) = ui.allocate_space(vec2(282., 36.));
+                    if t.hit(ui, r, &format!("merge-{}-{}-{}", q.id, q.revision, s.id)) {
+                        (self.send)(Command::Merge {
+                            id: q.id,
+                            revision: q.revision,
+                            stream: s.id,
+                        });
+                    }
+                    sprite(
+                        ui.painter(),
+                        s.id as usize,
+                        pos2(r.left() + 18., r.center().y),
+                        1.5,
+                        t.dark,
+                    );
+                    fit(
+                        ui.painter(),
+                        r.left() + 36.,
+                        r.center().y,
+                        &s.name,
+                        185.,
+                        14.,
+                        "M",
+                        t.ink,
+                    );
+                    right(
+                        ui.painter(),
+                        r.right() - 9.,
+                        r.center().y,
+                        &format!("#{}", s.id),
+                        13.,
+                        t.subtle,
+                    );
+                }
+            });
+        });
+    }
+
+    pub(super) fn card(&mut self, a: &mut Page, q: &Proposal) {
+        // Each card has an independent scope. A new version invalidates the
+        // previous version's button IDs even when the pointer is held down.
+        let (x, y, w, t, p) = (a.x, a.y, a.w, a.t, a.ui.painter().clone());
+        let bg = p.add(Shape::Noop);
+        let mut ui = a.ui.new_child(
+            UiBuilder::new()
+                .max_rect(rect(x, y, w, 1.))
+                .id_salt(("proposal", q.id, q.revision)),
+        );
+        let mut b = Page {
+            ui: &mut ui,
+            x: x + 22.,
+            w: w - 44.,
+            y: y + 18.,
+            t,
+        };
+        icon(&p, self.glyph(q), pos2(b.x + 11., b.y + 15.), 22., t.text);
+        fit(
+            &p,
+            b.x + 34.,
+            b.y + 15.,
+            title(q),
+            b.w - 185.,
+            16.,
+            "B",
+            t.text,
+        );
+        let (mut state, color) = status(q, t);
+        let remaining;
+        if let Status::Countdown(at) = q.status {
+            remaining = format!("Sending in {}s", (at - domain::now()).max(0));
+            state = &remaining;
+            b.ui.ctx().request_repaint_after(Duration::from_millis(500));
+        }
+        right(&p, b.end(), b.y + 15., state, 14., color);
+        b.y += 40.;
+        if q.change == Change::Create && q.events.len() > 1 {
+            b.note(&format!("{} related events", q.events.len()));
+            b.y += 15.;
+        } else if !q.target.is_empty() {
+            b.note(&q.target);
+            b.y += 15.;
+        }
+        if matches!(&q.change, Change::Tool(k) if k=="Edit") {
+            b.note("Approving shares the contents of the selected files with Claude Code for this Coder turn.");
+            b.y += 15.;
+        }
+        if !q.original.is_empty() {
+            b.note(if q.change == Change::Push {
+                "Changes"
+            } else {
+                "Original"
+            });
+            b.y = para(&p, b.x, b.y + 5., b.w, &q.original, 15., t.ink) + 16.;
+            if q.change != Change::Push {
+                b.note("Proposed");
+                b.y += 5.;
+            }
+        }
+        let editing = self.v.edits.get_mut(&q.id);
+        if let Some(edit) = editing {
+            b.field("Draft", &mut edit.body, "Draft", 120.);
+            let valid = edit.revision == q.revision && pending(q);
+            if !valid {
+                b.note("This proposal changed. Copy your edits before closing this draft.");
+                b.y += 10.;
+            }
+            if b.action(
+                "Save draft",
+                "",
+                primary(valid && !edit.body.trim().is_empty()),
+            ) {
+                (self.send)(Command::Edit {
+                    id: q.id,
+                    revision: q.revision,
+                    body: edit.body.trim().into(),
+                });
+            }
+            if t.button(b.ui, rect(b.x, b.y, 87., 36.), "Cancel", "", "") {
+                self.v.edits.remove(&q.id);
+            }
+            b.y += 36.;
+        } else {
+            if !q.body.is_empty() {
+                b.y = para(&p, b.x, b.y, b.w, &q.body, 16., t.text) + 15.;
+            }
+            if !q.note.is_empty() {
+                b.note(&q.note);
+                b.y += 14.;
+            }
+            if let Some(id) = q.changed_by
+                && !q.events.contains(&id)
+            {
+                b.note("New evidence");
+                self.evidence(&mut b, &[id]);
+                b.y += 10.;
+            }
+            if matches!(q.change, Change::Action(_)) && q.events.len() > 1 {
+                b.note("Target and supporting evidence");
+                b.y += 8.;
+            }
+            self.evidence(&mut b, &q.events);
+            b.y += 14.;
+            let decide = |approve| Command::Decide {
+                id: q.id,
+                revision: q.revision,
+                approve,
+            };
+            if q.status == Status::Unknown {
+                b.note("Check the destination before recording the outcome. Neither button resends the action.");
+                b.y += 14.;
+                if b.action("Verified sent", "check", "outline") {
+                    (self.send)(decide(true));
+                }
+                if t.button(
+                    b.ui,
+                    rect(b.x, b.y, 160., 37.),
+                    "Verified not sent",
+                    "",
+                    "outline",
+                ) {
+                    (self.send)(decide(false));
+                }
+                b.y += 37.;
+            } else if pending(q) {
+                if t.button(b.ui, rect(b.x - 8., b.y, 82., 37.), "Reject", "", "") {
+                    (self.send)(decide(false));
+                }
+                if q.change == Change::Create && self.s.streams.iter().any(|s| !s.archived) {
+                    self.merge_picker(&mut b, q);
+                }
+                if matches!(q.status, Status::Countdown(_)) {
+                    if b.action("Hold for review", "", "outline") {
+                        (self.send)(Command::Edit {
+                            id: q.id,
+                            revision: q.revision,
+                            body: q.body.clone(),
+                        });
+                    }
+                } else {
+                    if b.action("Approve", "check", "main") {
+                        (self.send)(decide(true));
+                    }
+                    if matches!(
+                        q.change,
+                        Change::Action(_) | Change::Create | Change::Guideline(_)
+                    ) && t.button(
+                        b.ui,
+                        rect(b.end() - 218., b.y, 80., 37.),
+                        "Edit",
+                        "edit",
+                        "outline",
+                    ) {
+                        self.v.edits.insert(
+                            q.id,
+                            TextEditState {
+                                revision: q.revision,
+                                body: q.body.clone(),
+                            },
+                        );
+                    }
+                }
+                b.y += 37.;
+            } else {
+                b.note(&format!("{}   ·   Proposal #{}", timestamp(q.at), q.id));
+            }
+        }
+        let r = rect(x, y, w, b.y - y + 20.);
+        p.set(bg, Shape::rect_filled(r, 15, t.pop));
+        p.rect_stroke(r, 15, (1., t.line), StrokeKind::Inside);
+        a.y = r.bottom() + 12.;
+    }
+}

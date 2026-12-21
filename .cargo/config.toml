@@ -1,3 +1,0 @@
-[alias]
-# `cargo xtask ci`, `cargo xtask schemas`, …: the only build scripting.
-xtask = "run --quiet --package xtask --"

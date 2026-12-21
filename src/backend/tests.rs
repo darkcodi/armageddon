@@ -1,0 +1,1337 @@
+use super::*;
+use std::time::Instant;
+
+fn seeded() -> State {
+    let mut s = State::default();
+    for name in ["Checkout", "Support"] {
+        s.command(Command::Create {
+            name: name.into(),
+            first: String::new(),
+        })
+        .unwrap();
+    }
+    let id = s.id();
+    let (actions, reads) = providers::capabilities(Source::GitLab);
+    s.connections.push(Connection {
+        id,
+        enabled: true,
+        interval: 2,
+        actions,
+        reads,
+        revision: 1,
+        ..Default::default()
+    });
+    for _ in 0..2 {
+        s.scanned(
+            id,
+            1,
+            100,
+            Ok(Scan {
+                account: "Test".into(),
+                deliveries: ["a", "b", "c"]
+                    .into_iter()
+                    .map(|k| Delivery {
+                        key: k.into(),
+                        title: "Same incident".into(),
+                        urgent: k == "a",
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }),
+        );
+    }
+    s
+}
+fn route(event: Id, links: &[Id]) -> Routing {
+    Routing {
+        event,
+        links: links.to_vec(),
+        event_revision: 1,
+        reason: "Verified".into(),
+        ..Default::default()
+    }
+}
+fn action(s: &mut State) -> Id {
+    s.command(Command::Link {
+        event: 4,
+        revision: 1,
+        remove: None,
+        add: Some(1),
+    })
+    .unwrap();
+    s.suggest_action(
+        1,
+        Action {
+            event: 4,
+            kind: "change.comment".into(),
+            body: "Draft".into(),
+            ..Default::default()
+        },
+        false,
+        false,
+    )
+    .unwrap();
+    s.proposals.last().unwrap().id
+}
+#[test]
+fn delivery_replays_manual_override_and_one_wake_per_batch() {
+    let mut s = seeded();
+    assert_eq!(s.events.len(), 3);
+    s.settings.agents = true;
+    s.begin_sort().unwrap();
+    let task = s.tasks[0].id;
+    assert!(s.begin_sort().is_err());
+    s.command(Command::Link {
+        event: 4,
+        revision: 1,
+        remove: None,
+        add: Some(2),
+    })
+    .unwrap();
+    s.command(Command::Link {
+        event: 4,
+        revision: 2,
+        remove: Some(2),
+        add: None,
+    })
+    .unwrap();
+    let output = AgentOutput {
+        routing: vec![route(4, &[2]), route(5, &[1, 2]), route(6, &[1])],
+        ..Default::default()
+    };
+    s.complete(
+        task,
+        Ok(agents::Turn {
+            output,
+            allowed: Default::default(),
+            patch: None,
+        }),
+    );
+    assert_eq!(s.event(4).unwrap().links, Vec::<Id>::new());
+    assert_eq!(s.batches[0].decisions.len(), 2);
+    let wakes: Vec<_> = s
+        .messages
+        .iter()
+        .filter(|m| m.stream == 1 && m.author == "Wake")
+        .collect();
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].events, [5, 6]);
+    s.command(Command::Link {
+        event: 5,
+        revision: 2,
+        remove: Some(1),
+        add: None,
+    })
+    .unwrap();
+    assert_eq!(s.event(5).unwrap().links, [2]);
+    assert_eq!(s.batches[0].decisions[0].links, [1, 2]);
+}
+#[test]
+fn invalid_agent_result_rolls_back_all_partial_changes() {
+    let mut s = seeded();
+    s.settings.agents = true;
+    s.begin_sort().unwrap();
+    let output = AgentOutput {
+        routing: vec![route(4, &[1]), route(5, &[999])],
+        ..Default::default()
+    };
+    s.complete(
+        s.tasks[0].id,
+        Ok(agents::Turn {
+            output,
+            allowed: Default::default(),
+            patch: None,
+        }),
+    );
+    assert_eq!(s.tasks[0].status, "Failed");
+    assert!(s.batches.is_empty() && s.events.iter().all(|e| e.pending && e.links.is_empty()));
+}
+#[test]
+fn exact_revision_and_uncertain_delivery_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut db, empty) = Store::open(dir.path()).unwrap();
+    assert!(Store::open(dir.path()).is_err());
+    let mut s = seeded();
+    let id = action(&mut s);
+    s.command(Command::Edit {
+        id,
+        revision: 1,
+        body: "Corrected".into(),
+    })
+    .unwrap();
+    assert!(s.decide(id, 1, true).is_err());
+    s.decide(id, 2, true).unwrap();
+    assert_eq!(s.proposal(id).unwrap().status, Status::Sending);
+    assert!(s.decide(id, 2, true).is_err());
+    s.command(Command::Draft(1, "Follow-up".into(), vec![4]))
+        .unwrap();
+    db.commit(&empty, &s).unwrap();
+    drop(db);
+    let (mut db, mut loaded) = Store::open(dir.path()).unwrap();
+    loaded.recover();
+    assert_eq!(loaded.draft_events[&1], [4]);
+    assert_eq!(loaded.drafts[&1], "Follow-up");
+    let p = loaded.proposal(id).unwrap();
+    assert_eq!(p.body, "Corrected");
+    assert_eq!(p.status, Status::Unknown);
+    loaded.decide(id, p.revision, true).unwrap();
+    assert_eq!(loaded.proposal(id).unwrap().status, Status::Sent);
+    loaded.command(Command::Disconnect(3)).unwrap();
+    db.commit(&s, &loaded).unwrap();
+    drop(db);
+    let (_, again) = Store::open(dir.path()).unwrap();
+    assert!(again.connections.is_empty());
+    assert_eq!(again.events.len(), 3);
+    assert_eq!(again.proposal(id).unwrap().status, Status::Sent);
+}
+#[test]
+fn approval_is_checked_again_after_policy_and_connection_changes() {
+    let mut s = seeded();
+    s.command(Command::Policy(
+        3,
+        "change.comment".into(),
+        Policy::Countdown(15),
+    ))
+    .unwrap();
+    let id = action(&mut s);
+    assert!(matches!(
+        s.proposal(id).unwrap().status,
+        Status::Countdown(_)
+    ));
+    s.recover();
+    assert_eq!(s.proposal(id).unwrap().status, Status::Pending);
+    let p = s.proposal(id).unwrap().clone();
+    s.command(Command::Policy(3, "change.comment".into(), Policy::Never))
+        .unwrap();
+    assert!(s.check_dispatch(&p).is_err());
+    assert_eq!(s.proposal(id).unwrap().status, Status::Superseded);
+    assert!(s.decide(id, p.revision, true).is_err());
+    s.command(Command::Enable(3, false)).unwrap();
+    assert!(s.check_dispatch(&p).is_err());
+}
+#[test]
+fn stale_guideline_cannot_overwrite_a_newer_edit() {
+    let mut s = State::default();
+    s.command(Command::Guideline {
+        id: 0,
+        revision: 0,
+        text: Some("Original".into()),
+    })
+    .unwrap();
+    let id = s.propose(Proposal {
+        change: Change::Guideline(1),
+        base: 1,
+        body: "New".into(),
+        ..Default::default()
+    });
+    s.command(Command::Guideline {
+        id: 1,
+        revision: 1,
+        text: Some("Manual".into()),
+    })
+    .unwrap();
+    assert!(s.decide(id, 1, true).is_err());
+    assert_eq!(s.proposal(id).unwrap().status, Status::Superseded);
+    assert_eq!(s.guidelines[0].text, "Manual");
+}
+
+#[test]
+fn lead_drafts_without_dispatch_and_applies_only_confirmed_internal_actions() {
+    let mut s = seeded();
+    s.command(Command::Link {
+        event: 4,
+        revision: 1,
+        remove: None,
+        add: Some(1),
+    })
+    .unwrap();
+    let t = &s.tasks[0];
+    let allowed = s.input(t).capabilities;
+    let output = AgentOutput {
+        text: "Drafted a response.".into(),
+        actions: vec![Action {
+            event: 4,
+            kind: "change.comment".into(),
+            body: "Reply".into(),
+            ..Default::default()
+        }],
+        guidelines: vec!["Check release".into()],
+        ..Default::default()
+    };
+    s.complete(
+        t.id,
+        Ok(agents::Turn {
+            output,
+            allowed,
+            patch: None,
+        }),
+    );
+    assert_eq!(s.proposals.len(), 2);
+    assert!(s.proposals.iter().all(|p| p.status == Status::Pending));
+    s.decide(s.proposals[1].id, 1, true).unwrap();
+    assert_eq!(s.guidelines[0].text, "Check release");
+    let id = s.proposals[0].id;
+    s.decide(id, 1, true).unwrap();
+    s.dispatched(id, Err("Unknown: timeout".into()));
+    s.dispatched(id, Ok("Unexpected duplicate answer".into()));
+    assert_eq!(s.proposal(id).unwrap().status, Status::Unknown);
+}
+
+#[test]
+fn coder_permission_is_specific_to_the_active_file_selection() {
+    let mut s = seeded();
+    s.settings.tools.insert("Edit".into(), Policy::Ask);
+    s.command(Command::Files(1, vec!["src/lib.rs".into()]))
+        .unwrap();
+    let id = s.queue(1, "Coder", "Check foo".into(), vec![]);
+    assert!(s.needs_consent(&s.tasks[0]));
+    s.file_consent(id).unwrap();
+    s.command(Command::Files(1, vec!["src/main.rs".into()]))
+        .unwrap();
+    assert_eq!(s.tasks[0].status, "Stopped");
+    assert_eq!(s.proposals[0].status, Status::Superseded);
+    assert!(
+        s.command(Command::Files(1, vec!["../private".into()]))
+            .is_err()
+    );
+}
+
+fn wait_for(backend: &Backend, ready: impl Fn(&State) -> bool) -> Arc<State> {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        if let Some(view) = backend.poll()
+            && ready(&view)
+        {
+            return view;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out waiting for a committed view")
+}
+#[test]
+fn live_coordinator_scans_a_local_process_and_recovers_after_close() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixture");
+    fs::write(
+        &path,
+        r#"#!/bin/sh
+printf '%s' '[{"key":"123","title":"Build completed","body":"Verified"}]'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let (backend, initial) = Backend::open(Context::default(), dir.path()).unwrap();
+    assert!(initial.streams.is_empty() && !initial.settings.agents);
+    assert!(
+        backend
+            .submit(Command::Connect {
+                connection: Box::new(Connection {
+                    name: "Local fixture".into(),
+                    source: Source::Custom,
+                    address: path.to_str().unwrap().into(),
+                    interval: 5,
+                    enabled: false,
+                    ..Default::default()
+                }),
+                secret: String::new()
+            })
+            .is_ok()
+    );
+    let paused = wait_for(&backend, |s| s.connections.len() == 1);
+    assert!(paused.events.is_empty());
+    assert!(backend.submit(Command::Enable(1, true)).is_ok());
+    let scanned = wait_for(&backend, |s| s.events.len() == 1);
+    assert_eq!(scanned.events[0].data.body, "Verified");
+    assert!(
+        backend
+            .submit(Command::Create {
+                name: "Release".into(),
+                first: "Verify the build".into()
+            })
+            .is_ok()
+    );
+    let state = wait_for(&backend, |s| !s.streams.is_empty());
+    let stream = state.streams[0].id;
+    assert!(
+        backend
+            .submit(Command::Link {
+                event: 2,
+                revision: 1,
+                add: Some(stream),
+                remove: None
+            })
+            .is_ok()
+    );
+    wait_for(&backend, |s| s.tasks.len() == 2);
+    drop(backend);
+    let (_backend, view) = Backend::open(Context::default(), dir.path()).unwrap();
+    assert_eq!(view.events[0].links, [stream]);
+    assert_eq!(view.messages[0].text, "Verify the build");
+    assert_eq!(view.tasks.len(), 2);
+}
+
+fn in_claude_fixture(test: &str, script: &str) -> bool {
+    // Keep changes to PATH and HOME in a new process. No model credentials,
+    // MCP configuration or shell startup files from the developer's account.
+    use std::{fs, os::unix::fs::PermissionsExt};
+    const MARKER: &str = "ARMAGEDDON_TEST_WORKFLOW_CHILD";
+    if std::env::var_os(MARKER).is_some() {
+        return true;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = dir.path().join("claude");
+    fs::write(&fixture, script).unwrap();
+    fs::set_permissions(&fixture, fs::Permissions::from_mode(0o700)).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .env_clear()
+        .env("HOME", dir.path())
+        .env(MARKER, "1")
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+        .args(["--exact", test, "--nocapture"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    false
+}
+
+#[test]
+fn lead_sessions_survive_reopen_and_only_replace_missing_transcripts() {
+    if !in_claude_fixture(
+        "backend::tests::lead_sessions_survive_reopen_and_only_replace_missing_transcripts",
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, sys, uuid
+args=sys.argv
+data=json.load(sys.stdin)
+task=data["task"]
+assert data["role"]=="Lead" and "--no-session-persistence" not in args
+assert args[args.index("--autocompact")+1]=="auto"
+assert "--safe-mode" in args and "--restricted" in args
+cwd=pathlib.Path.cwd()
+assert cwd.name==str(data["stream"]) and str(cwd)!=os.environ["TMPDIR"]
+record=cwd/"transcript"
+resume="--resume" in args
+assert resume!=("--session-id" in args)
+sid=args[args.index("--resume" if resume else "--session-id")+1]
+assert str(uuid.UUID(sid))==sid and sid not in str(data)
+history=[m["text"] for m in data["history"]]
+if resume:
+    assert record.read_text()==sid and "first" not in history
+    if task=="missing":
+        record.unlink()
+        print(json.dumps(dict(type="result",session_id=sid,is_error=True,num_turns=0,
+            subtype="error_during_execution",startup_failure_reason="resume_target_not_found")))
+        sys.exit(1)
+    if task=="mismatch":
+        sid=str(uuid.uuid4())
+else:
+    assert not record.exists()
+    if task=="missing":
+        assert "first" in history and "answered second" in history
+    else:
+        assert task in ("first","other") and history==[task]
+    record.write_text(sid)
+print(json.dumps(dict(type="system",subtype="compact_boundary",session_id=sid)))
+out=dict(text="answered "+task,actions=[],reads=[],updates=[],guidelines=[],tasks=[],withdrawals=[],archive=False)
+print(json.dumps(dict(type="result",subtype="success",is_error=False,session_id=sid,structured_output=out)))
+"#,
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Backend::open(Context::default(), dir.path()).unwrap();
+    let (backend, initial) = open();
+    for first in ["first", "other"] {
+        assert!(
+            backend
+                .submit(Command::Create {
+                    name: first.into(),
+                    first: first.into(),
+                })
+                .is_ok()
+        );
+    }
+    assert!(
+        backend
+            .submit(Command::Configure(Settings {
+                agents: true,
+                ..initial.settings.clone()
+            }))
+            .is_ok()
+    );
+    let view = wait_for(&backend, |s| {
+        s.tasks.len() == 2 && s.tasks.iter().all(|t| terminal(&t.status))
+    });
+    let first = view.streams[0].lead_session.clone().unwrap();
+    let other = view.streams[1].lead_session.clone().unwrap();
+    assert_ne!(first.id, other.id);
+    drop(backend);
+
+    let (backend, restored) = open();
+    assert_eq!(restored.streams[0].lead_session.as_ref(), Some(&first));
+    let send = |text: &str, status: &str| {
+        assert!(
+            backend
+                .submit(Command::Send {
+                    stream: restored.streams[0].id,
+                    text: text.into(),
+                    events: vec![],
+                })
+                .is_ok()
+        );
+        let state = wait_for(&backend, |s| {
+            s.tasks
+                .iter()
+                .any(|t| t.prompt == text && terminal(&t.status))
+        });
+        assert_eq!(state.tasks.last().unwrap().status, status);
+        assert_eq!(state.streams[1].lead_session.as_ref(), Some(&other));
+        state.streams[0].lead_session.clone().unwrap()
+    };
+    let second = send("second", "Completed");
+    assert_eq!(second.id, first.id);
+    assert!(second.through > first.through);
+    assert_eq!(send("mismatch", "Failed"), second);
+    let replacement = send("missing", "Completed");
+    assert_ne!(replacement.id, first.id);
+    assert_eq!(send("next", "Completed").id, replacement.id);
+}
+
+#[test]
+fn end_to_end_with_isolated_executables() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    if !in_claude_fixture(
+        "backend::tests::end_to_end_with_isolated_executables",
+        r#"#!/bin/sh
+set -eu
+input=$(cat)
+sid=
+stateless=false
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --no-session-persistence) stateless=true ;;
+    --session-id) test ! -e "$HOME/lead"; sid=$2; echo "$sid" > "$HOME/lead" ;;
+    --resume) sid=$2; test "$sid" = "$(cat "$HOME/lead")" ;;
+  esac
+  shift
+done
+case "$input" in
+  *'"role":"Lead"'*) test -n "$sid" && test "$stateless" = false || exit 1 ;;
+  *) test -z "$sid" && test "$stateless" = true || exit 1 ;;
+esac
+case "$input" in
+  *'"role":"Sort"'*) result='{"text":"","routing":[{"event":3,"links":[1],"propose":"","proposal_key":"","reason":"Release candidate"}]}' ;;
+  *'Summarize the delegated findings'*) echo "$input" | grep -q 'Artifact verified.'; result='{"text":"Review complete.","updates":[],"actions":[],"reads":[],"guidelines":[],"withdrawals":[],"archive":false,"tasks":[{"role":"Reviewer","prompt":"Loop."}]}' ;;
+  *'"role":"Lead"'*) result='{"text":"Reviewed build.","updates":[],"actions":[],"reads":[],"guidelines":["Verify artifacts."],"withdrawals":[],"archive":false,"tasks":[{"role":"Reviewer","prompt":"Check artifacts."}]}' ;;
+  *'"role":"Reviewer"'*) result='{"text":"Artifact verified."}' ;;
+  *) exit 1 ;;
+esac
+printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s","structured_output":%s}\n' "$sid" "$result"
+"#,
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("bridge");
+    fs::write(
+        &exe,
+        r#"#!/bin/sh
+echo '[{"key":"release-1","title":"New build","body":"Artifact ready"}]'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    let (backend, initial) = Backend::open(Context::default(), dir.path()).unwrap();
+    let send = |cmd| assert!(backend.submit(cmd).is_ok());
+    send(Command::Create {
+        name: "Release".into(),
+        first: String::new(),
+    });
+    send(Command::Configure(Settings {
+        agents: true,
+        ..initial.settings.clone()
+    }));
+    send(Command::Connect {
+        connection: Box::new(Connection {
+            source: Source::Custom,
+            name: "Artifact".into(),
+            address: exe.display().to_string(),
+            enabled: false,
+            interval: 5,
+            ..Default::default()
+        }),
+        secret: String::new(),
+    });
+    send(Command::Enable(2, true));
+    wait_for(&backend, |s| s.events.len() == 1);
+    send(Command::Sort);
+    let view = wait_for(&backend, |s| {
+        s.messages.iter().any(|m| m.text == "Review complete.")
+    });
+    assert_eq!(view.event(3).unwrap().links, [1]);
+    assert_eq!(view.tasks.len(), 4);
+    assert_eq!(view.tasks[2].result, "Artifact verified.");
+    assert_eq!(view.tasks[3].parent, Some(view.tasks[1].id));
+    assert_eq!(view.batches.len(), 1);
+    assert_eq!(view.proposals.len(), 1);
+    let id = view.proposals[0].id;
+    send(Command::Edit {
+        id,
+        revision: 1,
+        body: "Always check the release signature.".into(),
+    });
+    send(Command::Decide {
+        id,
+        revision: 1,
+        approve: true,
+    });
+    let stale = wait_for(&backend, |s| !s.notice.is_empty());
+    assert!(stale.guidelines.is_empty());
+    assert_eq!(stale.proposals[0].status, Status::Pending);
+    send(Command::Decide {
+        id,
+        revision: 2,
+        approve: true,
+    });
+    wait_for(&backend, |s| s.guidelines.len() == 1);
+    send(Command::Scan(2));
+    let replay = wait_for(&backend, |s| s.connections[0].coverage.len() == 2);
+    assert_eq!(replay.events.len(), 1);
+    assert_eq!(replay.tasks.len(), 4);
+    drop(backend);
+    let (_, loaded) = Store::open(dir.path()).unwrap();
+    assert_eq!(
+        loaded.guidelines[0].text,
+        "Always check the release signature."
+    );
+    assert_eq!(loaded.proposals[0].status, Status::Approved);
+    assert_eq!(loaded.batches[0].decisions[0].links, [1]);
+}
+
+#[test]
+fn unresolved_write_blocks_rewording_across_events_for_one_object() {
+    let mut s = seeded();
+    for e in &mut s.events {
+        e.data.target = serde_json::json!({"object":"project/1/mr/2"});
+    }
+    let id = action(&mut s);
+    s.decide(id, 1, true).unwrap();
+    s.dispatched(id, Err("Unknown: timeout".into()));
+    s.command(Command::Policy(3, "change.comment".into(), Policy::Always))
+        .unwrap();
+    s.command(Command::Link {
+        event: 5,
+        revision: 1,
+        remove: None,
+        add: Some(2),
+    })
+    .unwrap();
+    s.suggest_action(
+        2,
+        Action {
+            event: 5,
+            kind: "change.comment".into(),
+            body: "Reworded".into(),
+            ..Default::default()
+        },
+        false,
+        false,
+    )
+    .unwrap();
+    let p = s.proposals.last().unwrap().clone();
+    assert_eq!(p.status, Status::Pending);
+    assert!(s.check_dispatch(&p).is_err());
+    s.decide(id, s.proposal(id).unwrap().revision, false)
+        .unwrap();
+    s.decide(p.id, p.revision, true).unwrap();
+    assert_eq!(s.proposal(p.id).unwrap().status, Status::Sending);
+}
+
+#[test]
+fn queued_input_includes_late_answers_without_future_questions() {
+    let mut s = seeded();
+    for question in ["One", "Two", "Three"] {
+        s.command(Command::Send {
+            stream: 1,
+            text: question.into(),
+            events: vec![],
+        })
+        .unwrap();
+    }
+    s.message(1, "Lead", "Answer to one".into(), vec![], None);
+    let input = s.input(&s.tasks[1]);
+    let messages: Vec<_> = input.history.iter().map(|m| m.text.as_str()).collect();
+    assert_eq!(messages, ["One", "Two", "Answer to one"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires dbus-run-session and gnome-keyring-daemon"]
+fn isolated_secret_service_token_lifecycle() {
+    use std::{env, fs, process::Command as Process};
+    const MARKER: &str = "ARMAGEDDON_TEST_PRIVATE_KEYRING";
+    if env::var_os(MARKER).is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = Process::new("timeout")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", dir.path())
+            .env("XDG_RUNTIME_DIR", dir.path())
+            .env(MARKER, "1")
+            .args(["20", "dbus-run-session", "--", "/bin/bash", "-ec", r#"
+                printf testpass | gnome-keyring-daemon --foreground --unlock --components=secrets --control-directory "$HOME/keyring" &
+                pid=$!
+                trap 'kill "$pid" || true' EXIT
+                for i in {1..100}; do
+                    test -S "$HOME/keyring/control" && break
+                    sleep 0.02
+                done
+                test -S "$HOME/keyring/control"
+                sleep 0.2
+                "$1" --exact backend::tests::isolated_secret_service_token_lifecycle --ignored --nocapture
+            "#, "private-keyring"])
+            .arg(env::current_exe().unwrap())
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let home = std::path::PathBuf::from(env::var_os("HOME").unwrap());
+    assert!(home.join("keyring/control").exists());
+    let dir = home.join("profile");
+    let (backend, _) = Backend::open(Context::default(), &dir).unwrap();
+    let save = |connection, secret: &str| {
+        assert!(
+            backend
+                .submit(Command::Connect {
+                    connection: Box::new(connection),
+                    secret: secret.into(),
+                })
+                .is_ok()
+        );
+    };
+    let first = "synthetic-first-token-for-storage-check";
+    let second = "synthetic-second-token-for-storage-check";
+    save(
+        Connection {
+            name: "Local test".into(),
+            address: "https://example.invalid".into(),
+            interval: 5,
+            enabled: false,
+            ..Default::default()
+        },
+        first,
+    );
+    let initial = wait_for(&backend, |s| !s.connections.is_empty());
+    let before = &initial.connections[0];
+    assert_eq!(bridges::secret(before).unwrap().as_str(), first);
+    save(before.clone(), second);
+    let updated = wait_for(&backend, |s| s.connections[0].revision == 2);
+    let after = &updated.connections[0];
+    assert!(bridges::secret(before).is_err());
+    assert_eq!(bridges::secret(after).unwrap().as_str(), second);
+    for file in fs::read_dir(&dir).unwrap() {
+        let data = fs::read(file.unwrap().path()).unwrap();
+        for token in [first, second] {
+            assert!(!data.windows(token.len()).any(|w| w == token.as_bytes()));
+        }
+    }
+    assert!(backend.submit(Command::Disconnect(after.id)).is_ok());
+    wait_for(&backend, |s| s.connections.is_empty());
+    assert!(bridges::secret(after).is_err());
+}
+
+#[test]
+fn changing_to_automatic_sending_cannot_upgrade_an_earlier_turn() {
+    let mut s = seeded();
+    let before = s.connections.clone();
+    let output = AgentOutput {
+        actions: vec![Action {
+            event: 4,
+            kind: "change.comment".into(),
+            body: "Reply".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(s.check_permissions(&before, &output).is_ok());
+    s.command(Command::Policy(3, "change.approve".into(), Policy::Always))
+        .unwrap();
+    assert!(s.check_permissions(&before, &output).is_ok());
+    s.command(Command::Policy(3, "change.comment".into(), Policy::Always))
+        .unwrap();
+    assert!(s.check_permissions(&before, &output).is_err());
+}
+
+#[test]
+fn close_stops_running_bridge_and_flushes_drafts_without_waiting_for_timeout() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("slow-bridge");
+    fs::write(
+        &path,
+        r#"#!/bin/sh
+printf '%s' "$$" > "$0.pid"
+exec /bin/sleep 20
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let (backend, _) = Backend::open(Context::default(), dir.path()).unwrap();
+    assert!(
+        backend
+            .submit(Command::Connect {
+                connection: Box::new(Connection {
+                    name: "Slow fixture".into(),
+                    source: Source::Custom,
+                    address: path.display().to_string(),
+                    interval: 5,
+                    ..Default::default()
+                }),
+                secret: String::new()
+            })
+            .is_ok()
+    );
+    assert!(backend.submit(Command::Enable(1, true)).is_ok());
+    let start = Instant::now();
+    let pid = loop {
+        if let Ok(value) = fs::read_to_string(path.with_extension("pid"))
+            && let Ok(pid) = value.parse::<libc::pid_t>()
+        {
+            break pid;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        backend
+            .submit(Command::Draft(0, "Closing draft".into(), vec![]))
+            .is_ok()
+    );
+    let close = Instant::now();
+    drop(backend);
+    assert!(close.elapsed() < Duration::from_secs(3));
+    // Signal 0 checks existence without sending a signal.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+    let (_, view) = Store::open(dir.path()).unwrap();
+    assert_eq!(view.drafts[&0], "Closing draft");
+    assert_eq!(view.connections[0].status, "Interrupted");
+}
+
+fn group(event: Id, key: &str) -> Routing {
+    Routing {
+        proposal_key: key.into(),
+        propose: if key.starts_with("new_") {
+            "Incident".into()
+        } else {
+            String::new()
+        },
+        ..route(event, &[])
+    }
+}
+
+fn finish_sort(s: &mut State, routing: Vec<Routing>) {
+    s.settings.agents = true;
+    s.begin_sort().unwrap();
+    let id = s.tasks.last().unwrap().id;
+    s.complete(
+        id,
+        Ok(agents::Turn {
+            output: AgentOutput {
+                routing,
+                ..Default::default()
+            },
+            patch: None,
+            allowed: Default::default(),
+        }),
+    );
+    let t = s.tasks.iter().find(|t| t.id == id).unwrap();
+    assert_eq!(t.status, "Completed", "{}", t.result);
+}
+
+#[test]
+fn group_across_batches_persist_and_merge_once() {
+    let mut s = seeded();
+    s.events[1].source = Source::Slack;
+    let last = s.events.pop().unwrap();
+    finish_sort(&mut s, vec![group(4, "new_1"), group(5, "new_1")]);
+    assert_eq!(s.proposals.len(), 1);
+    let id = s.proposals[0].id;
+    assert_eq!(s.proposals[0].events, [4, 5]);
+    assert!(
+        s.batches[0]
+            .decisions
+            .iter()
+            .all(|r| r.proposal == Some(id))
+    );
+    assert!(s.events.iter().all(|e| e.links.is_empty() && !e.pending));
+    assert!(s.tasks.iter().all(|t| t.role == "Sort"));
+    let dir = tempfile::tempdir().unwrap();
+    let (mut db, empty) = Store::open(dir.path()).unwrap();
+    db.commit(&empty, &s).unwrap();
+    drop(db);
+    let (_, mut s) = Store::open(dir.path()).unwrap();
+    s.events.push(last);
+    let input = s.input(&Task {
+        role: "Sort".into(),
+        events: vec![6],
+        ..Default::default()
+    });
+    assert_eq!(input.pending_streams.len(), 1);
+    assert_eq!(input.pending_streams[0].snippets.len(), 2);
+    finish_sort(&mut s, vec![group(6, &input.pending_streams[0].key)]);
+    assert_eq!(s.batches[1].decisions[0].proposal, Some(id));
+    assert_eq!(s.batches[1].decisions[0].propose, "Incident");
+    assert_eq!(s.proposals.len(), 1);
+    assert_eq!(s.messages.len(), 1);
+    assert_eq!(s.messages[0].events, [4, 5, 6]);
+    assert!(s.decide(id, 1, true).is_err());
+    for (revision, stream) in [(1, 1), (2, 0), (2, 999)] {
+        assert!(
+            s.command(Command::Merge {
+                id,
+                revision,
+                stream
+            })
+            .is_err()
+        );
+    }
+    s.command(Command::Archive(2)).unwrap();
+    assert!(
+        s.command(Command::Merge {
+            id,
+            revision: 2,
+            stream: 2
+        })
+        .is_err()
+    );
+    s.command(Command::Merge {
+        id,
+        revision: 2,
+        stream: 1,
+    })
+    .unwrap();
+    assert!(
+        s.command(Command::Merge {
+            id,
+            revision: 3,
+            stream: 1
+        })
+        .is_err()
+    );
+    assert_eq!(s.streams.len(), 2);
+    assert_eq!(s.proposals[0].stream, 1);
+    assert_eq!(s.proposals[0].status, Status::Approved);
+    assert!(s.events.iter().all(|e| e.links == [1]));
+    assert_eq!(s.tasks.iter().filter(|t| t.role == "Lead").count(), 1);
+    assert_eq!(s.tasks.last().unwrap().events, [4, 5, 6]);
+}
+
+#[test]
+fn moving_one_event_preserves_the_rest_and_original_batch() {
+    let mut s = seeded();
+    finish_sort(
+        &mut s,
+        vec![group(4, "new_1"), group(5, "new_1"), group(6, "new_2")],
+    );
+    assert_eq!(s.proposals.len(), 2); // distinct groups can share a title
+    let id = s.proposals[0].id;
+    s.command(Command::Link {
+        event: 4,
+        revision: 2,
+        remove: None,
+        add: Some(1),
+    })
+    .unwrap();
+    assert_eq!(s.proposals[0].events, [5]);
+    assert_eq!(s.messages[0].events, [5]);
+    assert_eq!(s.batches[0].decisions[0].proposal, Some(id));
+    assert!(s.decide(id, 1, true).is_err());
+    s.decide(id, 2, true).unwrap();
+    assert_eq!(s.streams.len(), 3);
+    assert_eq!(s.event(5).unwrap().links, [s.streams[2].id]);
+    assert_eq!(s.event(4).unwrap().links, [1]);
+    s.command(Command::Link {
+        event: 6,
+        revision: 2,
+        remove: None,
+        add: Some(2),
+    })
+    .unwrap();
+    assert_eq!(s.proposals[1].status, Status::Superseded);
+}
+
+#[test]
+fn corrected_assignments_guide_the_hat_and_cannot_be_automatically_restored() {
+    let mut s = seeded();
+    finish_sort(&mut s, vec![route(4, &[1]), route(5, &[1]), route(6, &[1])]);
+    for (event, add) in [(4, None), (5, Some(2)), (6, None)] {
+        s.command(Command::Link {
+            event,
+            revision: 2,
+            remove: Some(1),
+            add,
+        })
+        .unwrap();
+    }
+    assert!(
+        s.command(Command::Resort {
+            event: 5,
+            revision: 3
+        })
+        .is_err()
+    );
+    for event in [4, 6] {
+        s.command(Command::Resort { event, revision: 3 }).unwrap();
+        assert!(s.command(Command::Resort { event, revision: 3 }).is_err());
+    }
+    let input = s.input(&Task {
+        role: "Sort".into(),
+        events: vec![4, 6],
+        ..Default::default()
+    });
+    assert!(
+        input
+            .corrections
+            .iter()
+            .any(|c| c.removed == [1] && c.links == [2])
+    );
+    finish_sort(
+        &mut s,
+        vec![
+            Routing {
+                event_revision: 4,
+                ..route(4, &[1, 2])
+            },
+            Routing {
+                event_revision: 4,
+                ..route(6, &[1])
+            },
+        ],
+    );
+    assert_eq!(s.event(4).unwrap().links, [2]);
+    assert!(s.event(6).unwrap().links.is_empty());
+    assert!(s.batches[1].decisions[1].reason.contains("unlinked"));
+    s.command(Command::Link {
+        event: 6,
+        revision: 5,
+        remove: None,
+        add: Some(1),
+    })
+    .unwrap();
+    assert!(s.event(6).unwrap().removed_links.is_empty());
+}
+
+#[test]
+fn revised_proposal_invalidates_inflight_attachment_atomically() {
+    let mut s = seeded();
+    let remaining = s.events.split_off(1);
+    finish_sort(&mut s, vec![group(4, "new_1")]);
+    let id = s.proposals[0].id;
+    let key = s.proposals[0].pending_stream_key().unwrap();
+    s.events.extend(remaining);
+    s.begin_sort().unwrap();
+    let task = s.tasks.last().unwrap().id;
+    s.command(Command::Edit {
+        id,
+        revision: 1,
+        body: "Renamed".into(),
+    })
+    .unwrap();
+    s.complete(
+        task,
+        Ok(agents::Turn {
+            output: AgentOutput {
+                routing: vec![group(5, "new_2"), group(6, &key)],
+                ..Default::default()
+            },
+            allowed: Default::default(),
+            patch: None,
+        }),
+    );
+    assert_eq!(s.tasks.last().unwrap().status, "Failed");
+    assert_eq!(s.proposals.len(), 1);
+    assert_eq!(s.proposals[0].events, [4]);
+    assert_eq!(s.proposals[0].body, "Renamed");
+    assert_eq!(s.batches.len(), 1);
+    assert!(s.events[1..].iter().all(|e| e.pending));
+}
+
+#[test]
+fn sorting_hat_workflow_with_a_local_bridge() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    const MARKER: &str = "ARMAGEDDON_HAT_TEST_CHILD";
+    let dir = tempfile::tempdir().unwrap();
+    if std::env::var_os(MARKER).is_none() {
+        let fixture = dir.path().join("claude");
+        fs::write(
+            &fixture,
+            r#"#!/usr/bin/env python3
+import json, sys
+data = json.load(sys.stdin)
+assert data["role"] == "Sort"
+pending = data["pending_streams"]
+if pending:
+    assert len(pending)==1 and len(pending[0]["snippets"])==2
+    assert pending[0]["title"]=="Checkout"
+    key = pending[0]["key"]
+else:
+    key = "new_incident"
+rows = [dict(event=e["id"], links=[], proposal_key=key, propose="", reason="Timeout")
+        for e in data["events"]]
+if not pending:
+    rows[0]["propose"]="Checkout"
+print(json.dumps(dict(type="result", subtype="success", is_error=False,
+                      structured_output=dict(text="", routing=rows))))
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&fixture, fs::Permissions::from_mode(0o700)).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env_clear()
+            .env("HOME", dir.path())
+            .env(MARKER, "1")
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+            .args([
+                "--exact",
+                "backend::tests::sorting_hat_workflow_with_a_local_bridge",
+                "--nocapture",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let exe = dir.path().join("bridge");
+    fs::write(
+        &exe,
+        r#"#!/bin/sh
+if [ "$ARMAGEDDON_SINCE" = 0 ]; then
+    echo '[{"key":"1","title":"Checkout timeout"},{"key":"2","title":"Payment timeout"}]'
+else
+    echo '[{"key":"3","title":"Checkout still failing"}]'
+fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    let (backend, initial) = Backend::open(Context::default(), dir.path()).unwrap();
+    let send = |cmd| assert!(backend.submit(cmd).is_ok());
+    send(Command::Create {
+        name: "Store".into(),
+        first: String::new(),
+    });
+    send(Command::Configure(Settings {
+        agents: true,
+        ..initial.settings.clone()
+    }));
+    send(Command::Connect {
+        connection: Box::new(Connection {
+            source: Source::Custom,
+            name: "Failures".into(),
+            address: exe.display().to_string(),
+            interval: 5,
+            ..Default::default()
+        }),
+        secret: String::new(),
+    });
+    send(Command::Enable(2, true));
+    wait_for(&backend, |s| s.events.len() == 2);
+    send(Command::Sort);
+    let before = wait_for(&backend, |s| s.batches.len() == 1);
+    let id = before.proposals[0].id;
+    assert_eq!(before.proposals[0].events.len(), 2);
+    send(Command::Scan(2));
+    wait_for(&backend, |s| s.events.len() == 3);
+    send(Command::Sort);
+    let after = wait_for(&backend, |s| s.batches.len() == 2);
+    assert_eq!(after.proposals.len(), 1);
+    assert_eq!(after.proposals[0].events.len(), 3);
+    send(Command::Merge {
+        id,
+        revision: before.proposals[0].revision,
+        stream: 1,
+    });
+    let changed = wait_for(&backend, |s| !s.notice.is_empty());
+    assert!(changed.events.iter().all(|e| e.links.is_empty()));
+    send(Command::Configure(initial.settings.clone()));
+    send(Command::Merge {
+        id,
+        revision: after.proposals[0].revision,
+        stream: 1,
+    });
+    let merged = wait_for(&backend, |s| s.proposals[0].status == Status::Approved);
+    assert!(merged.events.iter().all(|e| e.links == [1]));
+    assert_eq!(merged.tasks.last().unwrap().events.len(), 3);
+    assert_eq!(merged.streams.len(), 1);
+}
+
+#[test]
+fn chat_group_reserves_events_for_review_and_rejection_does_not_wake() {
+    let mut s = seeded();
+    s.command(Command::Send {
+        stream: 0,
+        text: "Group these".into(),
+        events: vec![4, 5],
+    })
+    .unwrap();
+    let task = s.tasks[0].clone();
+    s.apply_routing(&task, vec![group(4, "new_1"), group(5, "new_1")])
+        .unwrap();
+    assert!(s.batches.is_empty());
+    let id = s.proposals[0].id;
+    assert_eq!(s.proposals[0].events, [4, 5]);
+    assert!(!s.event(4).unwrap().pending && !s.event(5).unwrap().pending);
+    assert!(
+        s.command(Command::Resort {
+            event: 4,
+            revision: 2
+        })
+        .is_err()
+    );
+    s.decide(id, 1, false).unwrap();
+    assert_eq!(s.tasks.len(), 1);
+    assert_eq!(s.streams.len(), 2);
+    assert!(s.events.iter().all(|e| e.links.is_empty()));
+    assert!(
+        s.command(Command::Merge {
+            id,
+            revision: 2,
+            stream: 1
+        })
+        .is_err()
+    );
+    s.command(Command::Resort {
+        event: 4,
+        revision: 2,
+    })
+    .unwrap();
+    assert!(s.event(4).unwrap().pending);
+}
+
+#[test]
+fn large_proposal_preserves_all_links_and_bounds_the_single_lead_turn() {
+    let mut s = seeded();
+    for _ in 0..27 {
+        let id = s.id();
+        s.events.push(Event {
+            id,
+            revision: 1,
+            pending: true,
+            ..Default::default()
+        });
+    }
+    let ids: Vec<_> = s.events.iter().map(|e| e.id).collect();
+    finish_sort(
+        &mut s,
+        ids[..25].iter().map(|id| group(*id, "new_1")).collect(),
+    );
+    let key = s.proposals[0].pending_stream_key().unwrap();
+    finish_sort(
+        &mut s,
+        ids[25..].iter().map(|id| group(*id, &key)).collect(),
+    );
+    s.decide(s.proposals[0].id, 2, true).unwrap();
+    let stream = s.streams.last().unwrap().id;
+    assert!(s.events.iter().all(|e| e.links == [stream]));
+    assert_eq!(s.messages.last().unwrap().events, ids);
+    assert_eq!(s.tasks.iter().filter(|t| t.role == "Lead").count(), 1);
+    let lead = s.tasks.last().unwrap();
+    assert_eq!(lead.events, ids[5..]);
+    assert_eq!(s.input(lead).events.len(), 25);
+}
+
+#[test]
+fn custom_bridge_retries_split_windows_through_the_coordinator_and_persists_coverage() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("bounded-scan");
+    fs::write(
+        &exe,
+        r#"#!/bin/sh
+set -eu
+if [ "$ARMAGEDDON_SINCE" = 0 ] && [ ! -e "$0.limited" ]; then
+    touch "$0.limited"
+    head -c 2097153 /dev/zero
+else
+    printf '[{"key":"%s","title":"window"}]' "$ARMAGEDDON_SINCE"
+fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    let (backend, _) = Backend::open(Context::default(), dir.path()).unwrap();
+    assert!(
+        backend
+            .submit(Command::Connect {
+                connection: Box::new(Connection {
+                    source: Source::Custom,
+                    address: exe.display().to_string(),
+                    name: "Local".into(),
+                    interval: 10,
+                    enabled: true,
+                    ..Default::default()
+                }),
+                secret: String::new(),
+            })
+            .is_ok()
+    );
+    let s = wait_for(&backend, |s| {
+        s.connections
+            .iter()
+            .any(|c| c.status.starts_with("Complete"))
+    });
+    let c = &s.connections[0];
+    assert!(c.coverage[0].partial);
+    let first = c.coverage[0].window.unwrap();
+    let retry = c.coverage[1].window.unwrap();
+    assert_eq!(retry.from, 0);
+    assert_eq!(retry.to, first.to / 2);
+    assert_eq!(c.coverage[2].window.unwrap().from, retry.to);
+    assert_eq!(s.events[1].data.key, retry.to.to_string());
+    assert_eq!(
+        c.watches["Local"].covered,
+        [crate::scans::Window {
+            from: 0,
+            to: c.last_scan
+        }]
+    );
+    drop(backend);
+    let (_, loaded) = Store::open(dir.path()).unwrap();
+    assert_eq!(loaded.connections[0].watches, c.watches);
+}
+
+#[test]
+fn failed_identification_and_late_scan_responses_cannot_advance_coverage() {
+    let mut state = seeded();
+    let c = &mut state.connections[0];
+    c.prepare_scans(100, false);
+    for t in [100, 220, 340] {
+        state.scanned(3, 1, t, Err("Credential unavailable".into()));
+    }
+    let c = &state.connections[0];
+    assert_eq!(c.coverage.len(), 6);
+    assert!(
+        c.watches
+            .values()
+            .all(|w| w.health(c.interval, 340) == crate::scans::Health::Broken)
+    );
+    assert!(!c.scan_due(341));
+    let old = c.watches.clone();
+    state.command(Command::Enable(3, false)).unwrap();
+    state.scanned(3, 1, 470, Ok(Scan::default()));
+    assert_eq!(state.connections[0].watches, old);
+    assert!(!state.connections[0].scan_due(1000));
+    state.command(Command::Enable(3, true)).unwrap();
+    assert!(state.connections[0].scan_due(471));
+    assert!(
+        state.connections[0]
+            .scan_windows(471)
+            .iter()
+            .all(|(_, w)| w.from == 0 && w.to == 100)
+    );
+}

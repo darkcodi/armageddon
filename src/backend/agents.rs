@@ -1,0 +1,471 @@
+use super::*;
+use crate::runtime;
+use std::collections::BTreeMap;
+
+impl State {
+    // An old turn must never inherit a more permissive policy or replacement
+    // account that the user selected while the model was running.
+    pub(super) fn check_permissions(
+        &self,
+        sources: &[Connection],
+        reply: &AgentOutput,
+    ) -> Result<(), String> {
+        for a in reply
+            .actions
+            .iter()
+            .chain(&reply.reads)
+            .filter(|a| a.event != 0)
+        {
+            let unchanged = self.event(a.event).is_some_and(|event| {
+                let initial = sources.iter().find(|c| c.id == event.connection);
+                initial
+                    .zip(self.connection(event.connection))
+                    .is_some_and(|(before, after)| {
+                        before.revision == after.revision
+                            && before.account == after.account
+                            && before.policies.get(&a.kind) == after.policies.get(&a.kind)
+                    })
+            });
+            let same_evidence = a.depends_on.iter().all(|&id| {
+                self.event(id).is_some_and(|event| {
+                    let before = sources.iter().find(|c| c.id == event.connection);
+                    let after = self.connection(event.connection);
+                    before.map(|c| (c.revision, &c.account))
+                        == after.map(|c| (c.revision, &c.account))
+                })
+            });
+            if !unchanged || !same_evidence {
+                return Err("Bridge permissions or account changed during this turn. Retry to use the current settings.".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn input(&self, t: &Task) -> AgentInput {
+        let offered = t
+            .events
+            .iter()
+            .filter_map(|&id| crate::splunk::event(&self.events, id))
+            .filter(|e| match t.role.as_str() {
+                "Sort" => e.pending,
+                "Hat" => true,
+                _ => e.links.contains(&t.stream),
+            });
+        let mut log_groups = vec![];
+        let mut events: Vec<_> = if t.role == "Sort" || t.log_wake {
+            let plan = crate::splunk::plan(offered, t.role == "Sort");
+            log_groups = plan.groups;
+            plan.selected.into_iter().cloned().collect()
+        } else {
+            offered.cloned().collect()
+        };
+        if t.role == "Lead" {
+            // Read continuations and later routing wakes may carry only
+            // the new delivery. Include the original target when still linked.
+            for p in t
+                .recheck
+                .iter()
+                .filter_map(|id| self.proposal(*id))
+                .filter(|p| p.stream == t.stream && p.status == Status::Superseded)
+            {
+                for &id in &p.events {
+                    if events.len() < 25
+                        && !events.iter().any(|e| e.id == id)
+                        && let Some(e) = self.event(id).filter(|e| e.links.contains(&t.stream))
+                    {
+                        events.push(e.clone());
+                    }
+                }
+            }
+        }
+        if t.stream != 0 && !t.log_wake {
+            for e in self
+                .events
+                .iter()
+                .rev()
+                .filter(|e| e.links.contains(&t.stream))
+                .take(10)
+            {
+                if events.len() < 25 && !events.iter().any(|other| other.id == e.id) {
+                    events.push(e.clone())
+                }
+            }
+        }
+        let mut capabilities = BTreeMap::new();
+        for e in &events {
+            if let Some(c) = self
+                .connection(e.connection)
+                .filter(|c| c.enabled && !c.account.is_empty())
+            {
+                let allowed = |k: &&String| c.policies.get(*k) != Some(&Policy::Never);
+                let caps = c
+                    .actions
+                    .iter()
+                    .filter(allowed)
+                    .cloned()
+                    .chain(c.reads.iter().filter(allowed).map(|k| format!("read:{k}")))
+                    .collect();
+                capabilities.insert(e.id, caps);
+            }
+        }
+        let streams = self
+            .streams
+            .iter()
+            .filter(|w| !w.archived && (t.stream == 0 || w.id == t.stream))
+            .cloned()
+            .collect();
+        let mut history: Vec<_> = self
+            .messages
+            .iter()
+            .rev()
+            // A preceding answer may arrive after the user has already
+            // queued this turn. Keep it, but exclude subsequent prompts.
+            .filter(|m| {
+                m.stream == t.stream
+                    && (m.id < t.id || !matches!(m.author.as_str(), "You" | "Wake"))
+            })
+            .take(24)
+            .cloned()
+            .collect();
+        history.reverse();
+        let mut input = AgentInput {
+            observed: self.next,
+            role: t.role.clone(),
+            prompt: t.prompt.clone(),
+            stream: t.stream,
+            streams,
+            log_groups,
+            events,
+            history,
+            capabilities,
+            guidelines: self.guidelines.to_vec(),
+            settings: self.settings.clone(),
+            ..Default::default()
+        };
+        if t.role == "Lead" {
+            input.proposals = self
+                .proposals
+                .iter()
+                .rev()
+                .filter(|p| p.lead_draft(t.stream))
+                .take(32)
+                .cloned()
+                .collect();
+            input.proposals.extend(
+                t.recheck
+                    .iter()
+                    .rev()
+                    .filter_map(|id| self.proposal(*id))
+                    .filter(|p| p.stream == t.stream && p.status == Status::Superseded)
+                    .take(16)
+                    .cloned(),
+            );
+        }
+        if matches!(t.role.as_str(), "Sort" | "Hat") {
+            self.routing_context(&mut input);
+        }
+        input
+    }
+
+    pub(super) fn complete(&mut self, id: Id, response: Result<Turn, String>) {
+        let Some(i) = self
+            .tasks
+            .iter()
+            .position(|t| t.id == id && !terminal(&t.status))
+        else {
+            return;
+        };
+        let t = self.tasks[i].clone();
+        let result = response.and_then(|turn| {
+            // Apply the whole validated reply atomically. Bad routing must not
+            // leave half a batch linked and the other half claimed.
+            let mut next = self.clone();
+            let answer = next.apply_turn(&t, turn)?;
+            *self = next;
+            Ok(answer)
+        });
+        let r = &mut self.tasks[i];
+        match result {
+            Ok(reply) => {
+                r.status = "Completed".into();
+                r.result = reply;
+                if let Some(parent) = t.parent
+                    && t.role != "Lead"
+                    && !self.tasks.iter().any(|other| {
+                        other.parent == Some(parent)
+                            && (other.role == "Lead" || !terminal(&other.status))
+                    })
+                {
+                    self.queue(t.stream, "Lead",
+                        "Summarize the delegated findings for the user and propose any necessary next action. Leave tasks and reads empty.".into(),
+                        t.events);
+                    let next = self.tasks.last_mut().unwrap();
+                    next.parent = Some(parent);
+                    next.recheck = t.recheck;
+                }
+            }
+            Err(error) => {
+                r.status = "Failed".into();
+                r.result = error.clone();
+                self.notice = error.clone();
+                self.message(
+                    t.stream,
+                    "System",
+                    format!("{} failed · {error}", t.role),
+                    vec![],
+                    None,
+                );
+            }
+        }
+    }
+    fn apply_turn(&mut self, t: &Task, turn: Turn) -> Result<String, String> {
+        let Turn {
+            output,
+            patch,
+            allowed,
+        } = turn;
+        if t.role == "Sort" {
+            self.apply_routing(t, output.routing)?;
+            return Ok("Batch recorded".into());
+        }
+        if !output.text.is_empty() {
+            self.message(t.stream, &t.role, output.text.clone(), vec![], None);
+        }
+        if t.role == "Hat" {
+            self.apply_routing(t, output.routing)?;
+        }
+        if t.role == "Lead" {
+            if let Some(session) = output.lead_session {
+                let stream = self
+                    .streams
+                    .iter_mut()
+                    .find(|w| w.id == t.stream)
+                    .ok_or("Missing Lead workstream")?;
+                stream.lead_session = Some(session);
+            }
+            let mut recheck = t.recheck.clone();
+            recheck.extend(output.withdrawals.iter().map(|w| w.id));
+            let force_review = !recheck.is_empty();
+            let first = self.proposals.len();
+            for request in output.withdrawals {
+                self.withdraw(t.stream, request)?;
+            }
+            for (read, actions) in [(true, output.reads), (false, output.actions)] {
+                if read && t.parent.is_some() {
+                    continue;
+                }
+                for a in actions.into_iter().take(4) {
+                    if read
+                        && a.event == 0
+                        && matches!(a.kind.as_str(), "Bash" | "WebSearch" | "WebFetch")
+                    {
+                        if let Err(error) = self.suggest_tool(t.stream, a) {
+                            self.message(t.stream, "System", error, vec![], None)
+                        }
+                        continue;
+                    }
+                    if read && a.event == 0 && a.kind.starts_with("mcp:") {
+                        self.suggest_mcp(t.stream, a);
+                        continue;
+                    }
+                    if allowed.get(&a.event).is_some_and(|ops| {
+                        ops.contains(&if read {
+                            format!("read:{}", a.kind)
+                        } else {
+                            a.kind.clone()
+                        })
+                    }) {
+                        self.suggest_action(t.stream, a, read, force_review)?;
+                    }
+                }
+            }
+            if force_review {
+                for p in &mut self.proposals[first..] {
+                    if matches!(p.change, Change::Read(_) | Change::Tool(_)) {
+                        p.recheck.clone_from(&recheck);
+                    }
+                }
+            }
+            let name = self
+                .stream(t.stream)
+                .ok_or("Workstream no longer available")?
+                .name
+                .clone();
+            if output.archive {
+                self.propose(Proposal {
+                    stream: t.stream,
+                    target: name.clone(),
+                    body: "Archive this workstream and retain its conversation.".into(),
+                    change: Change::Archive,
+                    ..Default::default()
+                });
+            }
+            for update in output.updates.into_iter().take(3) {
+                if let Some(g) = self
+                    .guidelines
+                    .iter()
+                    .find(|g| g.id == update.id && g.revision == update.revision)
+                {
+                    self.propose(Proposal {
+                        stream: t.stream,
+                        target: name.clone(),
+                        change: Change::Guideline(g.id),
+                        base: g.revision,
+                        original: g.text.clone(),
+                        body: update.text,
+                        ..Default::default()
+                    });
+                }
+            }
+            for body in output.guidelines.into_iter().take(3) {
+                self.propose(Proposal {
+                    stream: t.stream,
+                    target: name.clone(),
+                    change: Change::Guideline(0),
+                    body,
+                    ..Default::default()
+                });
+            }
+            // A synthesis turn may not create another round of delegates.
+            for task in output
+                .tasks
+                .into_iter()
+                .take(if t.parent.is_none() { 3 } else { 0 })
+            {
+                if matches!(task.role.as_str(), "Coder" | "Investigator" | "Reviewer")
+                    && !task.prompt.trim().is_empty()
+                {
+                    let ids = if t.log_wake {
+                        self.input(t).events.iter().map(|e| e.id).collect()
+                    } else {
+                        t.events.clone()
+                    };
+                    self.queue(t.stream, &task.role, task.prompt, ids);
+                    let next = self.tasks.last_mut().unwrap();
+                    next.parent = Some(t.id);
+                    next.recheck.clone_from(&recheck);
+                }
+            }
+        }
+        if let Some(mut p) = patch {
+            if code::adds_files(&p) && self.settings.tools.get("Write") != Some(&Policy::Ask) {
+                return Err("Adding files is disabled".into());
+            }
+            p.stream = t.stream;
+            self.propose(p);
+        }
+        Ok(output.text)
+    }
+    pub(super) fn dispatched(&mut self, id: Id, result: Result<String, String>) {
+        let Some(idx) = self
+            .proposals
+            .iter()
+            .position(|p| p.id == id && p.status == Status::Sending)
+        else {
+            return;
+        };
+        let p = &mut self.proposals[idx];
+        p.revision += 1;
+        let read = matches!(p.change, Change::Read(_));
+        match result {
+            Ok(reply) => {
+                p.status = Status::Sent;
+                if read || matches!(p.change, Change::Tool(_)) {
+                    p.note = "Request completed".into();
+                    let stream = p.stream;
+                    let events = p.events.clone();
+                    let recheck = p.recheck.clone();
+                    self.message(stream, "Bridge", reply, events.clone(), None);
+                    if self.stream(stream).is_some_and(|w| !w.archived) {
+                        // Bound automatic continuations. An agent may ask for more
+                        // context but cannot run an unbounded chain of lookups.
+                        let recent = self
+                            .messages
+                            .iter()
+                            .rev()
+                            .take_while(|m| {
+                                m.stream != stream || !matches!(m.author.as_str(), "You" | "Wake")
+                            })
+                            .filter(|m| m.stream == stream && m.author == "Bridge")
+                            .count();
+                        if recent <= 3 {
+                            self.queue(
+                                stream,
+                                "Lead",
+                                "Use the latest bridge result to finish the investigation. Do not repeat the same read.".into(),
+                                events,
+                            );
+                            self.tasks.last_mut().unwrap().recheck = recheck;
+                        }
+                    }
+                } else {
+                    p.note = reply
+                }
+            }
+            Err(error)
+                if matches!(p.change, Change::Action(_))
+                    && error.starts_with(providers::OUTDATED) =>
+            {
+                p.status = Status::Superseded;
+                p.note = error[providers::OUTDATED.len()..].into();
+                self.reconsider(idx);
+            }
+            Err(error) => {
+                p.status = if error.starts_with("Unknown:") && !read {
+                    Status::Unknown
+                } else {
+                    Status::Failed
+                };
+                p.note = error;
+            }
+        }
+    }
+}
+pub(super) struct Turn {
+    pub output: AgentOutput,
+    pub patch: Option<Proposal>,
+    pub allowed: BTreeMap<Id, Vec<String>>,
+}
+pub(super) fn run(
+    mut input: AgentInput,
+    sessions: &std::path::Path,
+    cancel: &AtomicBool,
+    progress: impl Fn(String),
+) -> Result<Turn, String> {
+    if input.role == "Sort" && input.events.is_empty() {
+        return Ok(Turn {
+            output: AgentOutput::default(),
+            patch: None,
+            allowed: BTreeMap::new(),
+        });
+    }
+    let mut base = String::new();
+    if input.role == "Coder"
+        && matches!(
+            input.settings.tools.get("Edit"),
+            Some(Policy::Always | Policy::Ask)
+        )
+        && let Some(w) = input.streams.first().filter(|w| !w.files.is_empty())
+    {
+        (input.files, base) = code::prepare(w, cancel)?;
+    }
+    let mut output = runtime::run(&input, sessions, cancel, progress)?;
+    if input.role == "Sort" {
+        crate::splunk::expand(input.log_groups, &mut output.routing);
+    }
+    let patch = if !output.edits.is_empty() && input.role == "Coder" && !base.is_empty() {
+        Some(code::propose(
+            &input.streams[0],
+            &base,
+            std::mem::take(&mut output.edits),
+            cancel,
+        )?)
+    } else {
+        None
+    };
+    Ok(Turn {
+        output,
+        patch,
+        allowed: input.capabilities,
+    })
+}

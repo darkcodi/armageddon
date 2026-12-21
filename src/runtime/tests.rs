@@ -1,0 +1,464 @@
+use super::*;
+use crate::domain::{Event, Message, Workspace};
+use std::{fs, os::unix::fs::PermissionsExt, sync::atomic::Ordering};
+
+fn fixture(role: &str) -> AgentInput {
+    let mut input = AgentInput {
+        role: role.into(),
+        streams: vec![Workspace {
+            id: 2,
+            folder: "private".into(),
+            ..Default::default()
+        }],
+        events: vec![Event {
+            id: 1,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    input.settings.agents = true;
+    input.settings.budget_usd = 1.0;
+    input
+}
+
+fn parse(input: &AgentInput, answer: Value) -> Result<AgentOutput, String> {
+    validate(
+        answer,
+        &contract(&input.role, !input.files.is_empty()).1,
+        input,
+    )
+}
+
+#[test]
+fn scope_and_shape_are_enforced_for_each_role() {
+    let mut input = fixture("Sort");
+    let route = json!({"event":1,"links":[2],"propose":"","proposal_key":"","reason":"Same issue"});
+    let answer = |routing: Value| json!({"routing":routing,"text":"Done"});
+    assert!(parse(&input, answer(json!([route]))).is_ok());
+    assert!(parse(&input, answer(json!([]))).is_err());
+    assert!(parse(&input, answer(json!([route, route]))).is_err());
+    assert!(parse(&input, answer(json!([{"event":1}]))).is_err());
+    input.streams[0].archived = true;
+    assert!(parse(&input, answer(json!([route]))).is_err());
+    input.role = "Hat".into();
+    assert!(parse(&input, answer(json!([]))).is_ok());
+    input.role = "Investigator".into();
+    assert!(parse(&input, answer(json!([]))).is_err());
+    assert!(parse(&input, json!({"text":"Result"})).is_ok());
+    input.role = "Lead".into();
+    let mut lead = json!({"text":"Investigating","reads":[{"kind":"thread","event":1,"body":""}],
+        "actions":[],"tasks":[{"role":"Investigator","prompt":"Review"}],"withdrawals":[],"archive":false,"guidelines":[],"updates":[]});
+    assert!(parse(&input, lead.clone()).is_err());
+    input.capabilities.insert(1, vec!["read:thread".into()]);
+    assert!(parse(&input, lead.clone()).is_ok());
+    lead["tasks"][0]["role"] = json!("Lead");
+    assert!(parse(&input, lead.clone()).is_err());
+    lead["tasks"] = json!([]);
+    lead["actions"] = lead["reads"].take();
+    lead["reads"] = json!([]);
+    assert!(parse(&input, lead).is_err());
+}
+
+#[test]
+fn context_omits_private_metadata_and_filters_file_access() {
+    let mut input = fixture("Coder");
+    input.history.push(Message {
+        stream: 123,
+        text: "private".into(),
+        ..Default::default()
+    });
+    input.events[0].data.target = json!({"private":true});
+    input.events[0].data.url = "private".into();
+    input.files.insert("src/lib.rs".into(), "old".into());
+    assert!(context(&input, None).is_err());
+    input.settings.tools.insert("Edit".into(), Policy::Ask);
+    let text = String::from_utf8(context(&input, None).unwrap()).unwrap();
+    assert!(!text.contains("private"));
+    let answer = |path: &str| json!({"text":"Updated","edits":[{"path":path,"content":"new"}]});
+    assert!(parse(&input, answer("../secret")).is_err());
+    assert_eq!(
+        parse(&input, answer("src/lib.rs")).unwrap().edits["src/lib.rs"],
+        "new"
+    );
+    input.role = "Lead".into();
+    assert!(context(&input, None).is_err());
+}
+
+#[test]
+fn metadata_discovery_does_not_launch_or_expose_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config");
+    let marker = dir.path().join("started");
+    fs::write(&path,json!({"mcpServers":{"sample":{"command":"touch","args":[marker],"env":{"key":"private"}},"bad\nname":{}}}).to_string()).unwrap();
+    assert_eq!(server_names(&path).unwrap(), ["sample"]);
+    assert!(!marker.exists());
+    fs::write(&path, "private").unwrap();
+    assert!(!server_names(&path).unwrap_err().contains("private"));
+}
+
+fn fake(
+    script: &str,
+    input: &[u8],
+    timeout: Duration,
+    stop: &AtomicBool,
+    progress: impl FnMut(&str),
+) -> Result<Value, String> {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("claude");
+    fs::write(&exe, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    let turn = process::Turn {
+        session: None,
+        executable: exe.as_os_str(),
+        system: "contract",
+        input,
+        schema: &json!({}),
+        budget: 0.25,
+        timeout,
+    };
+    process::invoke(turn, stop, progress)
+}
+
+#[test]
+fn restricted_cli_streams_progress_and_only_accepts_a_final_structured_result() {
+    let mut progress = String::new();
+    let stop = AtomicBool::new(false);
+    let result=fake(r#"
+test "$PWD" = "$TMPDIR"
+for opt in --safe-mode --restricted --strict-mcp-config --no-session-persistence --disable-slash-commands; do
+    case " $* " in *" $opt "*) ;; *) exit 1 ;; esac
+done
+case "$*" in *PRIVATE*) exit 2 ;; esac
+while [ "$1" != --tools ]; do shift; done
+test "$2" = ''
+test "$4" = '0.25'
+test "$(cat)" = PRIVATE
+printf '%s\n' '{"type":"stream_event","event":{"delta":{"partial_json":"chunk"}}}'
+printf '%s' '{"type":"result","subtype":"success","is_error":false,"structured_output":{"text":"ok"}}'
+"#,b"PRIVATE",TIMEOUT,&stop,|s| progress.push_str(s)).unwrap();
+    assert_eq!(result["text"], "ok");
+    assert_eq!(progress, "chunk");
+    for script in [
+        "echo PRIVATE >&2; exit 1",
+        "echo PRIVATE",
+        "echo '{\"type\":\"assistant\"}'",
+        "echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"structured_output\":{}}'",
+    ] {
+        assert!(
+            !fake(script, b"data", TIMEOUT, &stop, |_| {})
+                .unwrap_err()
+                .contains("PRIVATE")
+        );
+    }
+}
+
+#[test]
+fn cancellation_and_deadline_work_even_with_a_blocked_pipe() {
+    let stop = AtomicBool::new(false);
+    let started = Instant::now();
+    let err = fake(
+        "sleep 20",
+        &vec![b'x'; 512 * 1024],
+        Duration::from_millis(80),
+        &stop,
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(err.contains("timed out"));
+    let err = fake(
+        r#"
+sleep 20 &
+printf '%s\n' '{"type":"stream_event","event":{"delta":{"text":"ready"}}}'
+wait
+"#,
+        b"data",
+        Duration::from_secs(5),
+        &stop,
+        |_| stop.store(true, Ordering::Release),
+    )
+    .unwrap_err();
+    assert!(err.contains("Cancelled"));
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+fn mcp_requires_an_exact_ask_key_and_reviewable_payload() {
+    let mut input = fixture("Lead");
+    let answer = |body: Value| json!({"text":"List tools","reads":[{"kind":"mcp:local","event":0,"body":body.to_string()}],"actions":[],"withdrawals":[],"archive":false,"tasks":[],"guidelines":[],"updates":[]});
+    let list = answer(json!({"tool":"","arguments":{}}));
+    for mode in [Policy::Never, Policy::Always, Policy::Countdown(1)] {
+        input.settings.tools.insert("mcp:local".into(), mode);
+        assert!(parse(&input, list.clone()).is_err());
+        assert!(
+            !String::from_utf8(context(&input, None).unwrap())
+                .unwrap()
+                .contains("mcp:local")
+        );
+    }
+    input.settings.tools.insert("mcp:local".into(), Policy::Ask);
+    assert!(parse(&input, list).is_ok());
+    assert!(
+        parse(
+            &input,
+            answer(json!({"tool":"","arguments":{"unsafe":"extra"}}))
+        )
+        .is_err()
+    );
+    assert!(
+        parse(
+            &input,
+            answer(json!({"tool":"get","arguments":{},"command":"bad"}))
+        )
+        .is_err()
+    );
+    assert!(
+        parse(
+            &input,
+            answer(json!({"tool":"get","arguments":{"query":"hello"}}))
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn guideline_changes_must_cite_the_current_revision() {
+    let mut input = fixture("Lead");
+    input.guidelines.push(crate::domain::Guideline {
+        id: 12,
+        revision: 3,
+        text: "Old".into(),
+    });
+    let visible: Value = serde_json::from_slice(&context(&input, None).unwrap()).unwrap();
+    assert_eq!(
+        visible["guidelines"][0],
+        json!({"id":12,"revision":3,"text":"Old"})
+    );
+    let answer = |updates: Value| {
+        json!({"text":"Review","reads":[],"actions":[],"withdrawals":[],"archive":false,
+        "tasks":[],"guidelines":[],"updates":updates})
+    };
+    let update = json!({"id":12,"revision":3,"text":"Revised"});
+    assert!(parse(&input, answer(json!([update]))).is_ok());
+    assert!(parse(&input, answer(json!([update, update]))).is_err());
+    input.guidelines[0].revision += 1;
+    assert!(parse(&input, answer(json!([update]))).is_err());
+}
+
+#[test]
+fn reject_unexpected_runtime_tools_even_if_result_would_be_valid() {
+    let error = fake(
+        r#"
+echo '{"type":"system","subtype":"init","tools":["StructuredOutput","Bash"],"mcp_servers":[]}'
+echo '{"type":"result","subtype":"success","is_error":false,"structured_output":{"text":"ok"}}'
+"#,
+        b"{}",
+        TIMEOUT,
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(error.contains("unexpected tools"));
+}
+
+#[test]
+fn builtin_proposals_are_lead_only_and_require_individual_review() {
+    let mut input = fixture("Lead");
+    let answer = |kind: &str, body: &str| {
+        json!({"text":"Review this request","reads":[{"event":0,"kind":kind,"body":body}],
+        "actions":[],"withdrawals":[],"archive":false,"tasks":[],"guidelines":[],"updates":[]})
+    };
+    for (kind, body) in [
+        ("WebSearch", "Rust test assertions"),
+        ("WebFetch", "https://example.org/docs"),
+        ("Bash", "wc -l lib.rs"),
+    ] {
+        let request = answer(kind, body);
+        for mode in [Policy::Never, Policy::Always, Policy::Countdown(10)] {
+            input.settings.tools.insert(kind.into(), mode);
+            assert!(parse(&input, request.clone()).is_err());
+        }
+        input.settings.tools.insert(kind.into(), Policy::Ask);
+        assert_eq!(
+            parse(&input, request.clone()).is_ok(),
+            kind != "Bash" || cfg!(target_os = "linux")
+        );
+        let mut wrong = request.clone();
+        wrong["reads"][0]["event"] = json!(1);
+        assert!(parse(&input, wrong).is_err());
+        input.role = "Investigator".into();
+        assert!(parse(&input, request).is_err());
+        input.role = "Lead".into();
+    }
+    for url in [
+        "http://example.org",
+        "https://localhost",
+        "https://127.0.0.1",
+        "https://user:password@example.org",
+        "file:///etc/passwd",
+    ] {
+        assert!(parse(&input, answer("WebFetch", url)).is_err());
+    }
+}
+
+#[test]
+fn only_opted_in_coders_can_propose_new_source_files() {
+    let mut input = fixture("Coder");
+    input.settings.tools.insert("Edit".into(), Policy::Ask);
+    input.files.insert("lib.rs".into(), "old".into());
+    let reply =
+        |path: &str| json!({"text":"Review","edits":[{"path":path,"content":"fn sample() {}"}]});
+    for mode in [Policy::Never, Policy::Always, Policy::Countdown(5)] {
+        input.settings.tools.insert("Write".into(), mode);
+        assert!(parse(&input, reply("src/new.rs")).is_err());
+    }
+    input.settings.tools.insert("Write".into(), Policy::Ask);
+    assert!(parse(&input, reply("src/new.rs")).is_ok());
+    for path in [
+        "new.bin",
+        "../new.rs",
+        "/tmp/new.rs",
+        ".git/config.rs",
+        "dir/.hidden.rs",
+    ] {
+        assert!(parse(&input, reply(path)).is_err());
+    }
+    input.files.clear();
+    assert!(parse(&input, reply("src/new.rs")).is_err());
+}
+
+#[test]
+fn sorting_validates_group_keys_titles_and_visible_pending_revisions() {
+    let mut input = fixture("Sort");
+    input.events[0].revision = 7;
+    input.events.push(Event {
+        id: 3,
+        ..Default::default()
+    });
+    input.pending_streams.push(crate::domain::PendingStream {
+        key: "pending_42_2".into(),
+        title: "Timeouts".into(),
+        snippets: vec!["Sample".into()],
+    });
+    let decision = |id: u64, key: &str, name: &str| json!({"event":id,"links":[],"proposal_key":key,"propose":name,"reason":"Timed out"});
+    let run = |a: Value, b: Value| parse(&input, json!({"text":"","routing":[a,b]}));
+    let first = decision(1, "new_1", "");
+    let second = decision(3, "new_1", "Checkout");
+    let result = run(first.clone(), second.clone()).unwrap();
+    assert_eq!(result.routing[0].event_revision, 7);
+    assert_eq!(result.routing[0].propose, "Checkout");
+    assert!(run(decision(1, "pending_42_2", ""), second.clone()).is_ok());
+    for bad in [
+        decision(1, "new_1", "Different"),
+        decision(1, "new_2", ""),
+        decision(1, "pending_42_1", ""),
+        decision(1, "pending_42_2", "Rename"),
+        decision(1, "", "Missing key"),
+        decision(1, "new_", "Invalid"),
+    ] {
+        assert!(run(bad, second.clone()).is_err());
+    }
+    let mut mixed = first;
+    mixed["links"] = json!([2]);
+    assert!(run(mixed, second).is_err());
+    input.events[0].removed_links.push(2);
+    let ctx = || serde_json::from_slice::<Value>(&context(&input, None).unwrap()).unwrap();
+    assert_eq!(ctx()["pending_streams"][0]["snippets"][0], "Sample");
+    assert_eq!(ctx()["events"][0]["removed_links"], json!([2]));
+    input.role = "Lead".into();
+    let other: Value = serde_json::from_slice(&context(&input, None).unwrap()).unwrap();
+    assert!(
+        other.get("pending_streams").is_none()
+            && other.get("corrections").is_none()
+            && other["events"][0].get("removed_links").is_none()
+    );
+}
+
+#[test]
+fn splunk_wake_budget_measures_escaped_json() {
+    let mut input = fixture("Lead");
+    let events: Vec<_> = (1..=15)
+        .map(|id| Event {
+            id,
+            source: crate::domain::Source::Splunk,
+            data: crate::domain::Delivery {
+                body: format!("{} {}", char::from(b'a' + id as u8), "\u{1}".repeat(8000)),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .collect();
+    let plan = crate::splunk::plan(events.iter(), false);
+    input.events = plan.selected.into_iter().cloned().collect();
+    input.log_groups = plan.groups;
+    assert_eq!(input.events.len(), 15);
+    let bytes = context(&input, None).unwrap();
+    assert!(bytes.len() < 256 * 1024);
+    let data: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(data["events"].as_array().unwrap().len(), 15);
+}
+
+#[test]
+fn only_leads_see_scoped_drafts_and_can_bind_supplied_evidence_or_withdraw_exact_revisions() {
+    use crate::domain::{Change, Proposal, Status};
+    let mut input = fixture("Lead");
+    input.stream = 2;
+    input.observed = 13;
+    input.events.push(Event {
+        id: 3,
+        ..Default::default()
+    });
+    input.capabilities.insert(1, vec!["message.reply".into()]);
+    let p = Proposal {
+        id: 10,
+        revision: 2,
+        stream: 2,
+        change: Change::Action("message.reply".into()),
+        body: "Original draft".into(),
+        target: "PRIVATE TARGET".into(),
+        payload: json!({"private":"PRIVATE PAYLOAD"}),
+        ..Default::default()
+    };
+    input.proposals = vec![
+        p.clone(),
+        Proposal {
+            id: 11,
+            stream: 4,
+            body: "Other stream".into(),
+            ..p.clone()
+        },
+        Proposal {
+            id: 12,
+            status: Status::Superseded,
+            ..p.clone()
+        },
+    ];
+    let payload = String::from_utf8(context(&input, None).unwrap()).unwrap();
+    assert!(payload.contains("Original draft"));
+    assert!(!payload.contains("PRIVATE") && !payload.contains("Other stream"));
+    let reply = json!({"text":"Corrected", "reads":[],"tasks":[],"updates":[],"guidelines":[],"archive":false,
+        "actions":[{"event":1,"kind":"message.reply","body":"Updated","depends_on":[3]}],
+        "withdrawals":[{"id":10,"revision":2,"reason":"Deployment recovered"}]});
+    let answer = parse(&input, reply.clone()).unwrap();
+    assert_eq!(answer.actions[0].depends_on, [3]);
+    assert_eq!(answer.actions[0].observed, Some(13));
+    for ids in [json!([1]), json!([3, 3]), json!([4])] {
+        let mut invalid = reply.clone();
+        invalid["actions"][0]["depends_on"] = ids;
+        assert!(parse(&input, invalid).is_err());
+    }
+    for (id, revision) in [(10, 1), (11, 2), (12, 2), (99, 2)] {
+        let mut invalid = reply.clone();
+        invalid["withdrawals"][0]["id"] = json!(id);
+        invalid["withdrawals"][0]["revision"] = json!(revision);
+        assert!(parse(&input, invalid).is_err());
+    }
+    for role in ["Sort", "Hat", "Reviewer", "Coder"] {
+        input.role = role.into();
+        assert!(
+            !String::from_utf8(context(&input, None).unwrap())
+                .unwrap()
+                .contains("Original draft")
+        );
+        assert!(parse(&input, reply.clone()).is_err());
+    }
+}

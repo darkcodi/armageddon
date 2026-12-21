@@ -1,0 +1,189 @@
+// Headless rendering of the same egui frames as the native app.
+use super::*;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::BufWriter;
+const WIDTH: usize = 1220;
+const HEIGHT: usize = 850;
+const SCALE: usize = 2;
+
+pub fn generate() {
+    use Screen::*;
+    std::fs::create_dir_all("previews").unwrap();
+    for dark in [false, true] {
+        let ctx = Context::default();
+        let mut app = Concept::new(&ctx);
+        app.dark = dark;
+        let mut textures = HashMap::new();
+        for (name, screen) in [
+            ("workstream", Thread),
+            ("sorting-hat", SortingHat),
+            ("sdk-release", Thread),
+            ("proposals", Queue),
+            ("linked-events", Events),
+            ("reference", Attach),
+            ("agents", Agents),
+            ("events", AllEvents),
+            ("relink", AllEvents),
+            ("guidelines", Rules),
+            ("bridges", Bridges),
+            ("mcp-tools", Tools),
+            ("bridge-coverage", Bridge(0)),
+            ("bridge-settings", Bridge(1)),
+            ("bridge-projects", Bridge(0)),
+            ("bridge-actions", Bridge(0)),
+            ("bridge-requests", Bridge(3)),
+            ("new", New),
+            ("custom", Bridge(5)),
+            ("guideline-proposal", Review(2)),
+            ("push", Review(1)),
+            ("suggestion", Review(3)),
+            ("guideline-update", Review(4)),
+            ("edit", Thread),
+        ] {
+            app.m.active = if name == "sdk-release" { 2 } else { 0 };
+            app.m.go(screen);
+            app.m.bridge_page.tab = match name {
+                "bridge-settings" | "bridge-projects" => bridges::Tab::Settings,
+                "bridge-actions" => bridges::Tab::Actions,
+                "bridge-requests" => bridges::Tab::Requests,
+                _ => bridges::Tab::Coverage,
+            };
+            if name == "edit" {
+                app.m.editing = true;
+                app.m.value = app.m.proposals[0].draft.clone();
+            }
+            let last = if name == "relink" { 18 } else { 2 };
+            for round in 0..=last {
+                let mut input = RawInput {
+                    screen_rect: Some(rect(0., 0., WIDTH as f32, HEIGHT as f32)),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(SCALE as f32);
+                if name == "linked-events" {
+                    input.events.push(Event::PointerMoved(pos2(568., 202.)));
+                } else if round == 0 {
+                    input.events.push(Event::PointerGone);
+                }
+                if name == "relink" && (round == 1 || round == 2) {
+                    let pos = pos2(1040., 434.);
+                    input.events = vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed: round == 1,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ];
+                }
+                let mut out = ctx.run_ui(input, |ui| app.show(ui));
+                for (&id, deltas) in &out.textures_delta.set {
+                    for delta in deltas {
+                        let ImageData::Color(im) = &delta.image;
+                        if let Some([x, y]) = delta.pos {
+                            let tex: &mut ColorImage = textures.get_mut(&id).unwrap();
+                            for j in 0..im.height() {
+                                for i in 0..im.width() {
+                                    tex[(x + i, y + j)] = im[(i, j)];
+                                }
+                            }
+                        } else {
+                            textures.insert(id, (**im).clone());
+                        }
+                    }
+                }
+                out.textures_delta.clear();
+                if round == last {
+                    let primitives = ctx.tessellate(out.shapes, out.pixels_per_point);
+                    let theme = if dark { "-dark" } else { "" };
+                    paint(
+                        &textures,
+                        primitives,
+                        &format!("previews/{name}{theme}.png"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn paint(
+    textures: &HashMap<TextureId, ColorImage>,
+    shapes: Vec<epaint::ClippedPrimitive>,
+    file: &str,
+) {
+    let w = WIDTH * SCALE;
+    let h = HEIGHT * SCALE;
+    let mut canvas = vec![0_u8; w * h * 3];
+    for shape in shapes {
+        let epaint::Primitive::Mesh(m) = shape.primitive else {
+            continue;
+        };
+        let tex = &textures[&m.texture_id];
+        let clip = shape
+            .clip_rect
+            .intersect(rect(0., 0., WIDTH as f32, HEIGHT as f32));
+        for tri in m.indices.as_chunks::<3>().0 {
+            let [a, b, c] = [0, 1, 2].map(|j| m.vertices[tri[j] as usize]);
+            let u = b.pos - a.pos;
+            let v = c.pos - a.pos;
+            let cross = |a: Vec2, b: Vec2| a.x * b.y - b.x * a.y;
+            let d = cross(u, v);
+            if d.abs() < 0.00001 {
+                continue;
+            }
+            let r = Rect::from_two_pos(a.pos, b.pos)
+                .union(Rect::from_two_pos(a.pos, c.pos))
+                .intersect(clip);
+            let scale = SCALE as f32;
+            let colors = [a, b, c].map(|v| v.color.to_array());
+            for y in (r.top() * scale) as usize..(r.bottom() * scale).ceil() as usize {
+                for x in (r.left() * scale) as usize..(r.right() * scale).ceil() as usize {
+                    let pt = pos2((x as f32 + 0.5) / scale, (y as f32 + 0.5) / scale) - a.pos;
+                    let s = cross(pt, v) / d;
+                    let t = cross(u, pt) / d;
+                    let l = 1. - s - t;
+                    if l < -0.00001 || s < -0.00001 || t < -0.00001 {
+                        continue;
+                    }
+                    let uv = a.uv + (b.uv - a.uv) * s + (c.uv - a.uv) * t;
+                    let pixel = tex[(
+                        ((uv.x * tex.width() as f32) as usize).min(tex.width() - 1),
+                        ((uv.y * tex.height() as f32) as usize).min(tex.height() - 1),
+                    )]
+                        .to_array();
+                    let channel = |i: usize| {
+                        (l * colors[0][i] as f32
+                            + s * colors[1][i] as f32
+                            + t * colors[2][i] as f32)
+                            * pixel[i] as f32
+                            / 255.
+                    };
+                    let opacity = channel(3) / 255.;
+                    let offset = 3 * (y * w + x);
+                    for i in 0..3 {
+                        canvas[offset + i] =
+                            (channel(i) + (1. - opacity) * canvas[offset + i] as f32).round() as u8;
+                    }
+                }
+            }
+        }
+    }
+    let mut encoder = png::Encoder::new(
+        BufWriter::new(File::create(file).unwrap()),
+        w as u32,
+        h as u32,
+    );
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(&canvas)
+        .unwrap();
+}

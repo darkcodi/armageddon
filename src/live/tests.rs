@@ -1,0 +1,653 @@
+use super::*;
+use domain::{Delivery, Message, Workspace};
+
+struct Harness {
+    ctx: Context,
+    live: Live,
+    state: State,
+    commands: Vec<Command>,
+    size: Vec2,
+}
+
+impl Harness {
+    fn new(state: State) -> Self {
+        let ctx = Context::default();
+        setup(&ctx);
+        let live = Live::new(&ctx);
+        let mut h = Self {
+            ctx,
+            live,
+            state,
+            commands: Vec::new(),
+            size: vec2(1220., 850.),
+        };
+        h.frame(vec![]);
+        h
+    }
+
+    fn frame(&mut self, events: Vec<Event>) -> Vec<(String, Pos2)> {
+        let input = RawInput {
+            events,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            ..Default::default()
+        };
+        let mut output = self.ctx.run_ui(input, |ui| {
+            self.live
+                .show(ui, &self.state, &mut |command| self.commands.push(command))
+        });
+        output.textures_delta.clear();
+        output
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos + t.galley.size() / 2.)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn label(&mut self, name: &str) {
+        let labels = self.frame(vec![]);
+        let (_, pos) = labels
+            .iter()
+            .find(|(s, _)| s == name)
+            .unwrap_or_else(|| panic!("missing {name} in {labels:?}"));
+        assert!(
+            pos.x < self.size.x && pos.y < self.size.y,
+            "{name} off screen at {pos}"
+        );
+        self.click(*pos);
+    }
+
+    fn click(&mut self, pos: Pos2) {
+        for pressed in [true, false] {
+            self.frame(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        self.frame(vec![]);
+    }
+}
+
+fn state() -> State {
+    State {
+        next: 7,
+        settings: Settings {
+            budget_usd: 1.,
+            ..Default::default()
+        },
+        streams: vec![Workspace {
+            id: 5,
+            name: "Investigate".into(),
+            ..Default::default()
+        }]
+        .into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn first_run_create_waits_for_confirmation_and_preserves_errors() {
+    let mut h = Harness::new(State::default());
+    h.label("Create workstream");
+    assert_eq!(h.live.screen, New);
+    h.live.name = "Investigate".into();
+    h.live.first = "What happened?".into();
+    h.label("Create workstream");
+    assert!(
+        matches!(h.commands.last(),Some(Command::Create{name,first}) if name=="Investigate" && first=="What happened?")
+    );
+    assert_eq!(h.live.screen, New);
+    h.state.notice = "Disk full".into();
+    h.frame(vec![]);
+    assert_eq!(h.live.name, "Investigate");
+    assert_eq!(h.live.first, "What happened?");
+    h.state.notice.clear();
+    h.frame(vec![]);
+    h.label("Create workstream");
+    h.state = state();
+    h.frame(vec![]);
+    assert_eq!(h.live.screen, Chat(5));
+    assert!(h.live.first.is_empty());
+}
+
+#[test]
+fn shared_proposal_edit_and_queue_keep_revision_and_result() {
+    let mut s = state();
+    s.messages.push(Message {
+        id: 7,
+        proposal: Some(6),
+        stream: 5,
+        ..Default::default()
+    });
+    s.proposals.push(Proposal {
+        id: 6,
+        stream: 5,
+        revision: 3,
+        change: Change::Action("change.comment".into()),
+        body: "First".into(),
+        target: "project !1".into(),
+        ..Default::default()
+    });
+    let mut h = Harness::new(s);
+    h.label("Edit");
+    h.live.edits.get_mut(&6).unwrap().body = "Revised".into();
+    h.label("Save draft");
+    assert!(
+        matches!(h.commands.last(),Some(Command::Edit{id:6,revision:3,body})if body=="Revised")
+    );
+    h.state.proposals[0].body = "Revised".into();
+    h.state.proposals[0].revision = 4;
+    h.label("Proposals");
+    h.label("Comment on a merge request");
+    h.label("Approve");
+    assert!(matches!(
+        h.commands.last(),
+        Some(Command::Decide {
+            id: 6,
+            revision: 4,
+            approve: true
+        })
+    ));
+    h.state.proposals[0].status = Status::Unknown;
+    h.state.proposals[0].revision += 1;
+    h.label("Open workstream");
+    h.label("Verified sent");
+    assert!(matches!(
+        h.commands.last(),
+        Some(Command::Decide {
+            id: 6,
+            revision: 5,
+            approve: true
+        })
+    ));
+}
+
+#[test]
+fn event_reference_writes_draft_then_sends_to_correct_stream() {
+    let mut s = state();
+    s.events.push(domain::Event {
+        id: 2,
+        links: vec![5],
+        data: Delivery {
+            title: "Reference".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    s.drafts.insert(5, "Investigate this".into());
+    let mut h = Harness::new(s);
+    h.click(pos2(388., 789.));
+    assert_eq!(h.live.screen, Attach(5));
+    h.label("Reference");
+    assert!(
+        matches!(h.commands.last(),Some(Command::Draft(5,body,ids))if body=="Investigate this"&&ids==&[2])
+    );
+    h.label("Done");
+    h.click(pos2(1087., 789.));
+    assert!(
+        matches!(h.commands.last(),Some(Command::Send{stream:5,text,events})if text=="Investigate this"&&events==&[2])
+    );
+    h.frame(vec![]);
+    assert_eq!(h.live.composers[&5].text, "Investigate this");
+    h.state.messages.push(Message {
+        id: 8,
+        author: "You".into(),
+        stream: 5,
+        ..Default::default()
+    });
+    h.frame(vec![]);
+    assert!(h.live.composers[&5].text.is_empty());
+}
+
+#[test]
+fn bridge_setup_masks_token_and_custom_starts_paused() {
+    let mut h = Harness::new(State::default());
+    h.label("Connect bridge");
+    h.label("GitLab");
+    h.live.bridge.secret.push_str("test-token");
+    let labels = h.frame(vec![]);
+    assert!(!labels.iter().any(|(s, _)| s.contains("test-token")));
+    h.label("Connect and scan");
+    assert!(
+        matches!(h.commands.last(),Some(Command::Connect{connection,secret})if connection.enabled&&secret=="test-token")
+    );
+    h.state.notice = "Simulated error".into();
+    h.frame(vec![]);
+    h.label("Bridges");
+    assert!(h.live.bridge.secret.is_empty());
+    h.label("Custom bridge");
+    assert_eq!(h.live.screen, Bridge(0));
+    assert!(h.commands.len() == 1);
+}
+
+#[test]
+fn tool_changes_survive_metadata_refresh() {
+    let mut h = Harness::new(state());
+    h.label("Settings");
+    h.label("MCP & Tools");
+    h.label("On");
+    h.label("Refresh");
+    assert!(matches!(h.commands.last(), Some(Command::Discover)));
+    h.state
+        .settings
+        .tools
+        .insert("mcp:sample".into(), Policy::Never);
+    h.label("Save changes");
+    assert!(
+        matches!(h.commands.last(),Some(Command::Configure(s)) if s.agents&&s.tools.get("mcp:sample")==Some(&Policy::Never))
+    );
+}
+
+#[test]
+fn empty_and_missing_records_render_in_both_themes_at_minimum_size() {
+    let mut h = Harness::new(State::default());
+    h.size = vec2(960., 650.);
+    for dark in [false, true] {
+        h.state.settings.dark = dark;
+        for screen in [
+            Home,
+            Archive,
+            New,
+            Chat(0),
+            Chat(5),
+            Agents(5),
+            Attach(0),
+            Attach(3),
+            Wake(4, 5),
+            Events(None),
+            Events(Some(2)),
+            Queue,
+            Review(5),
+            Workspace(2),
+            Bridges,
+            Bridge(3),
+            Tools,
+            Guidelines,
+            Guideline(0),
+        ] {
+            h.live.go(screen);
+            let labels = h.frame(vec![]);
+            for (text, pos) in labels {
+                assert!(
+                    pos.is_finite() && pos.x <= 960.,
+                    "{screen:?} drew {text} at {pos:?}"
+                );
+            }
+        }
+    }
+    assert!(h.commands.is_empty());
+}
+
+#[test]
+fn sorting_preview_and_new_batch_follow_confirmed_state() {
+    let mut h = Harness::new(state());
+    h.state.events.push(domain::Event {
+        id: 2,
+        pending: true,
+        data: Delivery {
+            title: "Pending issue".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    h.label("The Sorting Hat");
+    let labels = h.frame(vec![]);
+    assert!(labels.iter().any(|(s, _)| s.contains("Pending issue")));
+    h.label("Open Events");
+    assert_eq!(h.live.screen, Events(None));
+    h.state.events[0].pending = false;
+    h.state.batches.push(domain::Batch {
+        id: 8,
+        decisions: vec![domain::Routing {
+            event: 2,
+            links: vec![5],
+            reason: "Same thread".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    h.label("The Sorting Hat");
+    let labels = h.frame(vec![]);
+    assert!(labels.iter().any(|(s, _)| s == "Same thread"));
+    h.label("1 linked   ·   0 proposed   ·   0 skipped");
+    let labels = h.frame(vec![]);
+    assert!(!labels.iter().any(|(s, _)| s == "Same thread"));
+}
+
+#[test]
+fn delegated_results_display_once_in_the_expanded_task() {
+    let mut s = state();
+    s.tasks.push(domain::Task {
+        id: 6,
+        stream: 5,
+        role: "Investigator".into(),
+        status: "Completed".into(),
+        result: "Found it".into(),
+        ..Default::default()
+    });
+    s.messages.push(Message {
+        id: 7,
+        stream: 5,
+        author: "Investigator".into(),
+        text: "Found it".into(),
+        ..Default::default()
+    });
+    let mut h = Harness::new(s);
+    let labels = h.frame(vec![]);
+    assert!(!labels.iter().any(|(s, _)| s == "Found it"));
+    h.label("Investigator");
+    let labels = h.frame(vec![]);
+    assert_eq!(labels.iter().filter(|(s, _)| s == "Found it").count(), 1);
+}
+
+#[test]
+fn custom_bridge_start_and_always_allow_require_distinct_confirmation() {
+    let mut s = state();
+    s.connections.push(Connection {
+        id: 6,
+        source: Source::Custom,
+        name: "Example".into(),
+        address: "/path/to/bridge".into(),
+        ..Default::default()
+    });
+    s.connections.push(Connection {
+        id: 7,
+        source: Source::GitLab,
+        name: "Reviews".into(),
+        actions: vec!["change.comment".into()],
+        ..Default::default()
+    });
+    let mut h = Harness::new(s);
+    h.label("Settings");
+    h.label("Example");
+    h.label("Enable executable");
+    assert!(h.commands.is_empty());
+    h.label("Trust and enable");
+    assert!(matches!(h.commands.pop(), Some(Command::Enable(6, true))));
+    h.label("Bridges");
+    h.label("Reviews");
+    h.label("Actions");
+    h.label("Always allow");
+    assert!(h.commands.is_empty());
+    h.label("Confirm always allow");
+    assert!(
+        matches!(h.commands.pop(),Some(Command::Policy(7,kind,Policy::Always)) if kind=="change.comment")
+    );
+}
+
+#[test]
+fn staged_builtin_tool_grants_save_in_one_command() {
+    let mut h = Harness::new(state());
+    h.size.y = 1800.;
+    h.label("Settings");
+    h.label("MCP & Tools");
+    let choices = h
+        .frame(vec![])
+        .into_iter()
+        .filter_map(|(s, pos)| (s == "Ask").then_some(pos))
+        .collect::<Vec<_>>();
+    let mut expected = vec!["Edit", "Write", "WebFetch", "WebSearch"];
+    if cfg!(target_os = "linux") {
+        expected.push("Bash");
+    }
+    assert_eq!(choices.len(), expected.len());
+    for pos in choices {
+        h.click(pos);
+    }
+    assert!(h.commands.is_empty());
+    h.label("Save changes");
+    let Some(Command::Configure(s)) = h.commands.pop() else {
+        panic!("missing staged configuration")
+    };
+    for key in expected {
+        assert_eq!(s.tools.get(key), Some(&Policy::Ask));
+    }
+}
+
+#[test]
+fn approved_tool_binds_exact_request_without_editing() {
+    let mut s = state();
+    s.proposals.push(Proposal {
+        id: 7,
+        stream: 5,
+        revision: 9,
+        change: Change::Tool("WebFetch".into()),
+        target: "Read this page".into(),
+        body: "https://example.invalid/".into(),
+        ..Default::default()
+    });
+    let mut h = Harness::new(s);
+    h.live.go(Review(7));
+    let labels = h.frame(vec![]);
+    assert!(labels.iter().any(|(s, _)| s == "https://example.invalid/"));
+    assert!(!labels.iter().any(|(s, _)| s == "Edit"));
+    h.label("Approve");
+    assert!(matches!(
+        h.commands.last(),
+        Some(Command::Decide {
+            id: 7,
+            revision: 9,
+            approve: true
+        })
+    ));
+}
+
+#[test]
+fn grouped_proposal_can_merge_from_review_and_hat_chat() {
+    for screen in [Review(8), Chat(0)] {
+        let mut s = state();
+        s.streams.push(Workspace {
+            id: 7,
+            archived: true,
+            name: "Old".into(),
+            ..Default::default()
+        });
+        s.proposals.push(Proposal {
+            id: 8,
+            events: vec![2, 3],
+            body: "Outage".into(),
+            revision: 4,
+            change: Change::Create,
+            ..Default::default()
+        });
+        s.messages.push(Message {
+            id: 9,
+            proposal: Some(8),
+            ..Default::default()
+        });
+        let mut h = Harness::new(s);
+        h.size = vec2(960., 650.);
+        h.live.go(screen);
+        h.frame(vec![]);
+        h.label("Merge into…");
+        let labels = h.frame(vec![]);
+        assert!(labels.iter().any(|(s, _)| s == "2 related events"));
+        assert!(!labels.iter().any(|(s, _)| s == "Old"));
+        let pos = labels
+            .iter()
+            .rev()
+            .find(|(s, _)| s == "Investigate")
+            .unwrap()
+            .1;
+        h.click(pos);
+        assert!(matches!(
+            h.commands.last(),
+            Some(Command::Merge {
+                id: 8,
+                revision: 4,
+                stream: 5
+            })
+        ));
+    }
+}
+
+#[test]
+fn unlinked_event_can_be_sent_back_for_sorting() {
+    let mut s = state();
+    s.events.push(domain::Event {
+        id: 9,
+        revision: 5,
+        ..Default::default()
+    });
+    let mut h = Harness::new(s);
+    h.live.go(Events(None));
+    h.label("Unlinked");
+    h.label("Send to Sorting Hat");
+    assert!(matches!(
+        h.commands.last(),
+        Some(Command::Resort {
+            event: 9,
+            revision: 5
+        })
+    ));
+}
+
+#[test]
+fn hat_shows_one_splunk_representative_and_keeps_other_rows() {
+    let mut s = state();
+    let mut b = domain::Batch {
+        id: 15,
+        ..Default::default()
+    };
+    for id in 8..12 {
+        let log = id != 10;
+        s.events.push(domain::Event {
+            id,
+            source: if log { Source::Splunk } else { Source::Slack },
+            data: Delivery {
+                title: format!("Sample {id}"),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        b.decisions.push(domain::Routing {
+            event: id,
+            log_group: log.then_some(8),
+            reason: "Timeout".into(),
+            ..Default::default()
+        });
+    }
+    s.batches.push(b);
+    let mut h = Harness::new(s);
+    h.label("The Sorting Hat");
+    let labels = h.frame(vec![]);
+    assert!(labels.iter().any(|(s, _)| s == "3 matching Splunk logs"));
+    assert!(labels.iter().any(|(s, _)| s.contains("Sample 10")));
+    assert_eq!(
+        labels.iter().filter(|(s, _)| s.contains("Sample ")).count(),
+        2
+    );
+}
+
+#[test]
+fn coverage_distinguishes_a_stale_watch_from_historical_failures() {
+    let mut s = state();
+    let mut c = Connection {
+        id: 6,
+        name: "Log feed".into(),
+        source: Source::Splunk,
+        scopes: vec!["errors=index=app".into()],
+        interval: 1,
+        enabled: true,
+        status: "Complete · 0 new".into(),
+        ..Default::default()
+    };
+    let at = domain::now() - 300;
+    c.prepare_scans(at, false);
+    let window = c.scan_windows(at)[0].1;
+    c.record_scans(
+        vec![domain::Coverage {
+            scope: c.scopes[0].clone(),
+            window: Some(window),
+            at,
+            ..Default::default()
+        }],
+        at,
+    );
+    s.connections.push(c);
+    let mut h = Harness::new(s);
+    h.size.y = 1400.;
+    h.label("Settings");
+    let labels = h.frame(vec![]);
+    assert!(labels.iter().any(|(s, _)| s == "Behind schedule"));
+    h.label("Log feed");
+    let labels = h.frame(vec![]);
+    assert!(
+        labels
+            .iter()
+            .any(|(s, _)| s.starts_with("Covered") && s.ends_with("UTC"))
+    );
+    assert!(
+        labels
+            .iter()
+            .any(|(s, _)| s.starts_with("Gap") && s.ends_with("UTC"))
+    );
+    let c = h.state.connections.iter_mut().find(|c| c.id == 6).unwrap();
+    let now = domain::now();
+    let window = c.scan_windows(now)[0].1;
+    let report = domain::Coverage {
+        scope: c.scopes[0].clone(),
+        window: Some(window),
+        at: now,
+        ..Default::default()
+    };
+    c.record_scans(
+        vec![
+            domain::Coverage {
+                error: Some("Timeout".into()),
+                ..report.clone()
+            },
+            report,
+        ],
+        now,
+    );
+    let labels = h.frame(vec![]);
+    assert!(
+        labels
+            .iter()
+            .any(|(s, _)| s.starts_with("Failed") && s.contains("Timeout"))
+    );
+    assert!(!labels.iter().any(|(s, _)| s.starts_with("Gap")));
+}
+
+#[test]
+fn outdated_and_withdrawn_proposals_explain_the_change_without_approval_controls() {
+    for (status, label) in [
+        (Status::Superseded, "Outdated"),
+        (Status::Withdrawn, "Withdrawn"),
+    ] {
+        let mut s = state();
+        s.messages.push(Message {
+            id: 7,
+            proposal: Some(6),
+            stream: 5,
+            ..Default::default()
+        });
+        s.proposals.push(Proposal {
+            id: 6,
+            stream: 5,
+            revision: 2,
+            change: Change::Action("message.reply".into()),
+            body: "Original".into(),
+            note: "Already answered".into(),
+            status,
+            ..Default::default()
+        });
+        let mut h = Harness::new(s);
+        let labels = h.frame(vec![]);
+        assert!(labels.iter().any(|(s, _)| s == label));
+        assert!(labels.iter().any(|(s, _)| s == "Already answered"));
+        assert!(
+            !labels
+                .iter()
+                .any(|(s, _)| matches!(s.as_str(), "Approve" | "Edit" | "Reject"))
+        );
+    }
+}

@@ -1,5 +1,0 @@
-# Tests state what they expect with `unwrap`, `expect` and `panic!`; the
-# workspace denies all three everywhere else (Cargo.toml).
-allow-unwrap-in-tests = true
-allow-expect-in-tests = true
-allow-panic-in-tests = true

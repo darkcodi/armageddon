@@ -1,0 +1,499 @@
+//! Value types shared across the desktop and its embedded coordinator.
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+pub type Id = u64; // 0 is reserved for the Hat or a new record.
+pub type Time = i64; // Unix seconds, UTC
+pub fn now() -> Time {
+    chrono::Utc::now().timestamp()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Source {
+    #[default]
+    GitLab,
+    Slack,
+    Jira,
+    Sentry,
+    Splunk,
+    Custom,
+}
+impl Source {
+    pub const ALL: [Self; 6] = [
+        Self::GitLab,
+        Self::Slack,
+        Self::Jira,
+        Self::Sentry,
+        Self::Splunk,
+        Self::Custom,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::GitLab => "GitLab",
+            Self::Slack => "Slack",
+            Self::Jira => "Jira",
+            Self::Sentry => "Sentry",
+            Self::Splunk => "Splunk",
+            Self::Custom => "Custom",
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Policy {
+    Never,
+    #[default]
+    Ask,
+    Countdown(u32),
+    Always,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Connection {
+    pub id: Id,
+    pub source: Source,
+    pub name: String,
+    pub address: String,
+    pub username: String,    // Jira email, Splunk etc if needed
+    pub scopes: Vec<String>, // project paths / channel IDs / name=SPL
+    pub mentions: bool,
+    pub dms: bool,
+    pub interval: u32, // minutes
+    pub enabled: bool,
+    pub policies: BTreeMap<String, Policy>,
+    pub account: String,
+    pub last_scan: Time,
+    pub status: String,
+    pub revision: u64,
+    pub credential: String, // opaque keyring reference only
+    pub watches: BTreeMap<String, crate::scans::Watch>,
+    pub coverage: Vec<Coverage>,
+    pub actions: Vec<String>,
+    pub reads: Vec<String>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Coverage {
+    pub window: Option<crate::scans::Window>,
+    pub partial: bool,
+    pub scope: String,
+    pub at: Time,
+    pub count: usize,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Delivery {
+    pub key: String, // provider-unique delivery identifier, stable on replay
+    pub scope: String,
+    pub title: String,
+    pub body: String,
+    pub url: String,
+    pub at: Time,
+    pub urgent: bool,
+    pub target: serde_json::Value, // opaque, provider-specific action context
+}
+#[derive(Clone, Debug, Default)]
+pub struct Scan {
+    pub account: String,
+    pub deliveries: Vec<Delivery>,
+    pub coverage: Vec<Coverage>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Event {
+    pub id: Id,
+    pub connection: Id,
+    pub source: Source,
+    pub data: Delivery,
+    pub received: Time,
+    /// Workspace sequence of the last provider replacement of this key.
+    #[serde(default)]
+    pub changed: Id,
+    pub links: Vec<Id>,
+    pub pending: bool,
+    pub revision: u64,
+    /// Manual removals are exclusions for this delivery, not global routing rules.
+    #[serde(default)]
+    pub removed_links: Vec<Id>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Workspace {
+    pub id: Id,
+    pub name: String,
+    pub archived: bool,
+    pub folder: String,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub lead_session: Option<LeadSession>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LeadSession {
+    pub id: uuid::Uuid,
+    /// Workspace snapshot supplied at the start of the last accepted turn.
+    pub through: Id,
+}
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Message {
+    pub id: Id,
+    pub stream: Id,
+    pub at: Time,
+    pub author: String,
+    pub text: String,
+    pub events: Vec<Id>,
+    pub proposal: Option<Id>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Batch {
+    pub id: Id,
+    pub at: Time,
+    pub decisions: Vec<Routing>,
+    #[serde(default)]
+    pub cached: bool,
+}
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Routing {
+    pub event: Id,
+    pub links: Vec<Id>,
+    pub propose: String,
+    pub reason: String,
+    pub proposal: Option<Id>,
+    // Transient model key and snapshot version. Batches retain the resolved
+    // proposal id and title even if a proposal is later changed or merged.
+    #[serde(skip_serializing, default)]
+    pub proposal_key: String,
+    #[serde(skip)]
+    pub event_revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_group: Option<Id>,
+    #[serde(skip)]
+    pub learned: Option<Box<crate::splunk::Pattern>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PendingStream {
+    pub key: String,
+    pub title: String,
+    pub snippets: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Correction {
+    pub source: Source,
+    pub title: String,
+    pub removed: Vec<Id>,
+    pub links: Vec<Id>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Guideline {
+    pub id: Id,
+    pub text: String,
+    pub revision: u64,
+}
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Action {
+    pub event: Id,
+    pub depends_on: Vec<Id>,
+    /// Last workspace sequence visible when the Lead began drafting.
+    #[serde(skip)]
+    pub observed: Option<Id>,
+    pub kind: String,
+    pub body: String,
+} // body = new text, assignee, reaction, status, etc. Target always derived from event.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Change {
+    #[default]
+    Create,
+    Archive,
+    Guideline(Id),
+    Action(String),
+    Read(String),
+    Push,
+    Tool(String),
+    Route(Vec<Id>),
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Status {
+    #[default]
+    Pending,
+    Approved,
+    Rejected,
+    Superseded,
+    Withdrawn,
+    Countdown(Time),
+    Sending,
+    Sent,
+    Failed,
+    Unknown,
+}
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Proposal {
+    pub id: Id,
+    /// The arrival that invalidated the draft, separate from the original evidence.
+    pub changed_by: Option<Id>,
+    /// Preserve the review requirement through a bridge or tool continuation.
+    pub recheck: Vec<Id>,
+    pub at: Time,
+    pub stream: Id,
+    pub events: Vec<Id>,
+    pub change: Change,
+    pub target: String,
+    pub body: String,
+    pub original: String,
+    pub payload: serde_json::Value,
+    pub status: Status,
+    pub note: String,
+    pub revision: u64,
+    pub base: u64,
+}
+impl Proposal {
+    // These proposal kinds originate only from Lead turns. File consent,
+    // patches and routing decisions have separate owners.
+    pub fn lead_draft(&self, stream: Id) -> bool {
+        stream != 0
+            && self.stream == stream
+            && matches!(self.status, Status::Pending | Status::Countdown(_))
+            && match &self.change {
+                Change::Action(_) | Change::Read(_) | Change::Archive | Change::Guideline(_) => {
+                    true
+                }
+                Change::Tool(k) => k != "Edit",
+                _ => false,
+            }
+    }
+
+    pub fn pending_stream_key(&self) -> Option<String> {
+        (self.change == Change::Create && self.status == Status::Pending)
+            .then(|| format!("pending_{}_{}", self.id, self.revision))
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Task {
+    pub id: Id,
+    #[serde(default)]
+    pub parent: Option<Id>,
+    #[serde(default)]
+    pub log_wake: bool,
+    #[serde(default)]
+    pub recheck: Vec<Id>,
+    pub stream: Id,
+    pub role: String,
+    pub prompt: String,
+    pub status: String,
+    pub result: String,
+    pub events: Vec<Id>,
+    pub at: Time,
+}
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub agents: bool,
+    pub tools: BTreeMap<String, Policy>,
+    pub dark: bool,
+    pub budget_usd: f64,
+}
+// A new UI snapshot shares unchanged collections. In particular, typing a
+// draft and receiving agent progress never recopy the event archive.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Records<T>(std::sync::Arc<Vec<T>>);
+impl<T> From<Vec<T>> for Records<T> {
+    fn from(v: Vec<T>) -> Self {
+        Self(v.into())
+    }
+}
+impl<T> Records<T> {
+    pub fn unchanged(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl<T> std::ops::Deref for Records<T> {
+    type Target = Vec<T>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl<T: Clone> std::ops::DerefMut for Records<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+impl<'a, T> IntoIterator for &'a Records<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+impl<'a, T: Clone> IntoIterator for &'a mut Records<T> {
+    type Item = &'a mut T;
+    type IntoIter = std::slice::IterMut<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct State {
+    pub next: Id,
+    #[serde(skip)]
+    pub streams: Records<Workspace>,
+    #[serde(skip)]
+    pub events: Records<Event>,
+    #[serde(skip)]
+    pub messages: Records<Message>,
+    pub drafts: BTreeMap<Id, String>,
+    pub draft_events: BTreeMap<Id, Vec<Id>>,
+    #[serde(skip)]
+    pub connections: Records<Connection>,
+    #[serde(skip)]
+    pub batches: Records<Batch>,
+    #[serde(skip)]
+    pub proposals: Records<Proposal>,
+    #[serde(skip)]
+    pub tasks: Records<Task>,
+    #[serde(skip)]
+    pub guidelines: Records<Guideline>,
+    #[serde(skip)]
+    pub log_rules: Records<crate::splunk::Rule>,
+    #[serde(skip)]
+    pub log_wakes: Records<crate::splunk::Wake>,
+    pub settings: Settings,
+    #[serde(skip)]
+    pub sort_at: Option<Time>,
+    #[serde(skip)]
+    pub sorting: bool,
+    #[serde(skip)]
+    pub notice: String,
+}
+impl State {
+    pub fn stream(&self, id: Id) -> Option<&Workspace> {
+        self.streams.iter().find(|s| s.id == id)
+    }
+    pub fn event(&self, id: Id) -> Option<&Event> {
+        self.events.iter().find(|e| e.id == id)
+    }
+    pub fn connection(&self, id: Id) -> Option<&Connection> {
+        self.connections.iter().find(|c| c.id == id)
+    }
+    pub fn proposal(&self, id: Id) -> Option<&Proposal> {
+        self.proposals.iter().find(|p| p.id == id)
+    }
+}
+
+pub enum Command {
+    Create {
+        name: String,
+        first: String,
+    },
+    Archive(Id),
+    Folder(Id, String),
+    Files(Id, Vec<String>),
+    Draft(Id, String, Vec<Id>),
+    Send {
+        stream: Id,
+        text: String,
+        events: Vec<Id>,
+    },
+    Link {
+        revision: u64,
+        event: Id,
+        remove: Option<Id>,
+        add: Option<Id>,
+    },
+    Resort {
+        event: Id,
+        revision: u64,
+    },
+    Merge {
+        id: Id,
+        revision: u64,
+        stream: Id,
+    },
+    Sort,
+    Stop(Id),
+    Retry(Id), // task id
+    Edit {
+        id: Id,
+        revision: u64,
+        body: String,
+    },
+    Decide {
+        id: Id,
+        revision: u64,
+        approve: bool,
+    }, // reject on countdown cancels. For unknown approve means verified sent
+    Guideline {
+        id: Id,
+        revision: u64,
+        text: Option<String>,
+    },
+    Connect {
+        connection: Box<Connection>,
+        secret: String,
+    }, // empty secret keeps existing
+    Scan(Id),
+    Enable(Id, bool),
+    Disconnect(Id),
+    Policy(Id, String, Policy),
+    Configure(Settings),
+    Discover,
+    ClearNotice,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentInput {
+    #[serde(skip)]
+    pub observed: Id,
+    #[serde(skip)]
+    pub proposals: Vec<Proposal>,
+    pub files: BTreeMap<String, String>,
+    pub role: String, // "Sort", "Hat", "Lead", or delegated role
+    pub prompt: String,
+    pub stream: Id,
+    pub streams: Vec<Workspace>,
+    pub pending_streams: Vec<PendingStream>,
+    pub corrections: Vec<Correction>,
+    #[serde(skip)]
+    pub log_groups: Vec<crate::splunk::Group>,
+    pub events: Vec<Event>,
+    pub history: Vec<Message>,
+    pub guidelines: Vec<Guideline>,
+    pub settings: Settings,
+    pub capabilities: BTreeMap<Id, Vec<String>>, // by event
+}
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentOutput {
+    // Set by the transport after validation. Never supplied by the model.
+    #[serde(skip)]
+    pub lead_session: Option<LeadSession>,
+    pub text: String,
+    pub routing: Vec<Routing>,
+    pub edits: BTreeMap<String, String>,
+    pub actions: Vec<Action>,
+    pub withdrawals: Vec<Withdrawal>,
+    pub reads: Vec<Action>,
+    pub tasks: Vec<Delegation>,
+    pub guidelines: Vec<String>,
+    pub updates: Vec<Guideline>,
+    pub archive: bool,
+}
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Delegation {
+    pub role: String,
+    pub prompt: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Withdrawal {
+    pub id: Id,
+    pub revision: u64,
+    pub reason: String,
+}

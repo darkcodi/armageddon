@@ -1,0 +1,840 @@
+//! Live workspace. Only transient view state and unconfirmed edits live here.
+//! The coordinator owns all records, including the current conversation drafts.
+use crate::art::*;
+use crate::domain::{
+    self, Change, Command, Connection, Id, Policy, Proposal, Settings, Source, State, Status,
+};
+use crate::ui::Theme;
+use crate::ui::*;
+use eframe::egui::*;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+mod bridge;
+mod chat;
+mod events;
+mod layout;
+mod review;
+mod settings;
+
+use bridge::BridgeEdit;
+use layout::{Page, primary, timestamp};
+use settings::ToolEdit;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Screen {
+    Home,
+    New,
+    Archive,
+    Workspace(Id),
+    Chat(Id),
+    Agents(Id),
+    Attach(Id),
+    Wake(Id, Id),
+    Events(Option<Id>),
+    Queue,
+    Review(Id),
+    Bridges,
+    Bridge(Id),
+    Tools,
+    Guidelines,
+    Guideline(Id),
+}
+
+use Screen::*;
+
+impl Screen {
+    fn section(self) -> Option<Self> {
+        match self {
+            Bridges | Bridge(_) => Some(Bridges),
+            Tools => Some(Tools),
+            Guidelines | Guideline(_) => Some(Guidelines),
+            _ => None,
+        }
+    }
+
+    fn thread(self) -> Option<Id> {
+        match self {
+            Chat(id) | Attach(id) | Agents(id) | Events(Some(id)) | Wake(id, _) | Workspace(id) => {
+                Some(id)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct TextEditState {
+    revision: u64,
+    body: String,
+}
+
+#[derive(Default)]
+struct Composer {
+    text: String,
+    events: Vec<Id>,
+    sent: Option<Id>,
+}
+
+enum Pending {
+    Create(Id),
+    Rule(Id, Id),
+    Connect(Id, Id),
+    Disconnect(Id),
+    Folder(Id, String),
+}
+
+pub struct Live {
+    view: [TextureHandle; 2],
+    small: bool,
+    screen: Screen,
+    workspace: Screen,
+    before_new: Screen,
+    opened: bool,
+    pending: Option<Pending>,
+    name: String,
+    first: String,
+    folder: String,
+    files: String,
+    confirm: bool,
+    composers: BTreeMap<Id, Composer>,
+    edits: BTreeMap<Id, TextEditState>,
+    rule: TextEditState,
+    tools: Option<ToolEdit>,
+    bridge: BridgeEdit,
+    expanded: Option<Id>,
+    batches: BTreeSet<Id>,
+    latest_batch: Option<Id>,
+    tasks: BTreeSet<Id>,
+    limit: usize,
+}
+
+struct Desktop<'a> {
+    v: &'a mut Live,
+    s: &'a State,
+    send: &'a mut dyn FnMut(Command),
+}
+
+fn needs_attention(q: &Proposal) -> bool {
+    pending(q) || q.status == Status::Unknown
+}
+
+fn pending(q: &Proposal) -> bool {
+    matches!(q.status, Status::Pending | Status::Countdown(_))
+}
+
+impl Live {
+    pub fn new(ctx: &Context) -> Self {
+        Self {
+            view: [false, true]
+                .map(|dark| ctx.load_texture("Dusk", landscape(dark), TextureOptions::NEAREST)),
+            small: false,
+            screen: Home,
+            workspace: Home,
+            before_new: Home,
+            opened: false,
+            pending: None,
+            name: String::new(),
+            first: String::new(),
+            folder: String::new(),
+            files: String::new(),
+            confirm: false,
+            composers: BTreeMap::new(),
+            edits: BTreeMap::new(),
+            rule: TextEditState::default(),
+            tools: None,
+            bridge: BridgeEdit::default(),
+            expanded: None,
+            batches: BTreeSet::new(),
+            latest_batch: None,
+            tasks: BTreeSet::new(),
+            limit: 100,
+        }
+    }
+
+    fn go(&mut self, next: Screen) {
+        if self.screen == next {
+            return;
+        }
+        if next.section().is_some() && self.screen.section().is_none() {
+            self.workspace = self.screen;
+        }
+        if next == New {
+            self.before_new = self.screen;
+        }
+        if matches!(self.screen, Bridge(_)) {
+            zeroize::Zeroize::zeroize(&mut *self.bridge.secret);
+        }
+        self.screen = next;
+        self.expanded = None;
+        self.limit = 100;
+        self.confirm = false;
+    }
+
+    fn sync(&mut self, s: &State) {
+        if !self.opened {
+            self.opened = true;
+            if let Some(stream) = s.streams.iter().find(|stream| !stream.archived) {
+                self.go(Chat(stream.id));
+            }
+        }
+        if let Some(batch) = s.batches.last()
+            && self.latest_batch != Some(batch.id)
+        {
+            self.batches.insert(batch.id);
+            self.latest_batch = Some(batch.id);
+        }
+        for (&id, draft) in &mut self.composers {
+            if let Some(after) = draft.sent {
+                if s.messages
+                    .iter()
+                    .rev()
+                    .take_while(|m| m.id > after)
+                    .any(|m| m.stream == id && m.author == "You")
+                {
+                    *draft = Composer::default();
+                } else if !s.notice.is_empty() {
+                    draft.sent = None;
+                }
+            }
+        }
+        self.edits.retain(|id, edit| {
+            !s.proposal(*id)
+                .is_some_and(|q| q.revision != edit.revision && q.body == edit.body.trim())
+        });
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        // Only navigate on a confirmed write, and only if the user is still
+        // on the submitting page. A failed command leaves the editor intact.
+        match &pending {
+            Pending::Create(after) => {
+                if let Some(w) = s
+                    .streams
+                    .iter()
+                    .find(|w| w.id > *after && w.name == self.name.trim())
+                {
+                    self.name.clear();
+                    self.first.clear();
+                    if self.screen == New {
+                        self.go(Chat(w.id));
+                    }
+                    return;
+                }
+            }
+            Pending::Rule(id, revision) => {
+                let saved = if *id == 0 {
+                    s.guidelines
+                        .iter()
+                        .any(|g| g.id > *revision && g.text == self.rule.body.trim())
+                } else {
+                    !s.guidelines
+                        .iter()
+                        .any(|g| g.id == *id && g.revision == *revision)
+                };
+                if saved {
+                    if self.screen == Guideline(*id) {
+                        self.go(Guidelines);
+                    }
+                    return;
+                }
+            }
+            Pending::Connect(id, revision) => {
+                if let Some(c) = s.connections.iter().find(|c| {
+                    if *id == 0 {
+                        c.id > *revision
+                    } else {
+                        c.id == *id && c.revision != *revision
+                    }
+                }) {
+                    if self.screen == Bridge(*id) {
+                        self.bridge = BridgeEdit::from_connection(c);
+                        self.go(Bridge(c.id));
+                    }
+                    return;
+                }
+            }
+            Pending::Disconnect(id) if s.connection(*id).is_none() => {
+                if self.screen == Bridge(*id) {
+                    self.go(Bridges);
+                }
+                return;
+            }
+            Pending::Folder(id, folder) if s.stream(*id).is_some_and(|w| w.folder == *folder) => {
+                self.files.clear();
+                return;
+            }
+            _ => {}
+        }
+        if s.notice.is_empty() {
+            self.pending = Some(pending);
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, state: &State, send: &mut dyn FnMut(Command)) {
+        self.sync(state);
+        Desktop {
+            v: self,
+            s: state,
+            send,
+        }
+        .show(ui);
+    }
+}
+
+impl Desktop<'_> {
+    fn show(&mut self, ui: &mut Ui) {
+        let t = Theme::new(self.s.settings.dark);
+        *ui.visuals_mut() = if t.dark {
+            Visuals::dark()
+        } else {
+            Visuals::light()
+        };
+        ui.visuals_mut().override_text_color = Some(t.text);
+        ui.visuals_mut().selection.bg_fill = t.warm;
+        let area = ui.max_rect();
+        let (w, h) = (area.width(), area.height());
+        let side = if self.v.small { 68. } else { 264. };
+        let p = &ui.painter().clone();
+        p.rect_filled(area, 0, t.bg);
+        self.sidebar(ui, &t, side, h);
+        let screen = self.v.screen;
+        self.header(ui, &t, side, w);
+        t.rule(p, side, 68., w - side);
+        let mut top = 69.;
+        if !self.s.notice.is_empty() {
+            let width = w - side - 160.;
+            let galley = paragraph(p, &self.s.notice, width, 14., t.ink);
+            let height = (galley.size().y + 22.).clamp(52., 120.);
+            let r = rect(side, top, w - side, height);
+            p.rect_filled(r, 0, t.warm);
+            let notice = rect(side + 25., top + 10., width, height - 18.);
+            let mut inner = ui.new_child(UiBuilder::new().max_rect(notice).id_salt("notice"));
+            inner.set_clip_rect(notice);
+            ScrollArea::vertical().show(&mut inner, |ui| {
+                ui.painter()
+                    .galley(ui.max_rect().min, galley.clone(), t.ink);
+                ui.set_min_height(galley.size().y);
+            });
+            if t.button(
+                ui,
+                rect(w - 108., r.center().y - 17., 90., 34.),
+                "Dismiss",
+                "",
+                "",
+            ) {
+                (self.send)(Command::ClearNotice);
+            }
+            top += height;
+        }
+        let wide = matches!(screen, Events(_) | Wake(_, _));
+        let width = if wide {
+            (w - side - 60.).min(1140.)
+        } else {
+            (w - side - 80.).min(756.)
+        };
+        let x = (w + side - width) / 2.;
+        let chat =
+            matches!(screen, Chat(id) if id == 0 || self.s.stream(id).is_some_and(|s| !s.archived));
+        let end = if chat { h - 140. } else { h };
+        let viewport = rect(side + 1., top, w - side - 1., end - top);
+        let mut child = ui.new_child(UiBuilder::new().max_rect(viewport).id_salt(screen));
+        child.set_clip_rect(viewport);
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .stick_to_bottom(chat)
+            .show(&mut child, |ui| {
+                let origin = ui.max_rect().top();
+                let mut page = Page {
+                    ui,
+                    t: &t,
+                    x,
+                    w: width,
+                    y: origin + if wide { 0. } else { 40. },
+                };
+                let a = &mut page;
+                match screen {
+                    Home => self.home(a),
+                    New => self.create(a),
+                    Archive => self.archive(a),
+                    Workspace(id) => self.workspace(a, id),
+                    Chat(id) => self.thread(a, id),
+                    Agents(id) => self.agents(a, id),
+                    Attach(id) => self.attach(a, id),
+                    Events(id) => self.events(a, id, None),
+                    Wake(id, msg) => self.events(a, Some(id), Some(msg)),
+                    Queue => self.queue(a),
+                    Review(id) => self.review(a, id),
+                    Bridges => self.bridges(a),
+                    Bridge(id) => self.bridge(a, id),
+                    Tools => self.tools(a),
+                    Guidelines => self.guidelines(a),
+                    Guideline(id) => self.guideline(a, id),
+                }
+                a.ui.set_min_height((a.y - origin + 28.).max(1.));
+            });
+        if chat
+            && self.v.screen == screen
+            && let Chat(id) = screen
+        {
+            self.composer(
+                &mut Page {
+                    ui,
+                    t: &t,
+                    x,
+                    w: width,
+                    y: end + 12.,
+                },
+                id,
+            );
+        }
+        if screen == Tools {
+            self.tool_actions(ui, &t, w - 28.);
+        }
+        if self.v.screen != screen {
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn header(&mut self, ui: &mut Ui, t: &Theme, side: f32, w: f32) {
+        let screen = self.v.screen;
+        let stream = screen.thread();
+        let title = match screen {
+            Home => "Workspace",
+            New => "New workstream",
+            Archive => "Archived workstreams",
+            Queue | Review(_) => "Proposals",
+            Events(None) => "Events",
+            _ if stream == Some(0) => "The Sorting Hat",
+            _ if stream.is_some() => stream
+                .and_then(|id| self.s.stream(id))
+                .map_or("Workstream", |s| &s.name),
+            _ => "Settings",
+        };
+        let mut x = side + 30.;
+        if let Some(id) = stream
+            && !matches!(screen, Chat(_))
+        {
+            if t.button(ui, rect(side + 15., 17., 34., 34.), "", "back", "") {
+                self.v.go(Chat(id));
+            }
+            x += 29.;
+        }
+        let p = ui.painter();
+        let mut end = w - 25.;
+        if let Some(id) = stream {
+            if id == 0 {
+                self.sorting_status(ui, t, w);
+                end -= 390.;
+            } else {
+                let settings = rect(end - 34., 17., 34., 34.);
+                let hit = ui
+                    .interact(
+                        settings,
+                        ui.scope_id().with("workspace-settings"),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Workstream settings");
+                if hit.hovered() {
+                    p.rect_filled(settings, 8, t.hover);
+                }
+                icon(p, "settings", settings.center(), 18., t.muted);
+                if hit.clicked()
+                    && let Some(s) = self.s.stream(id)
+                {
+                    self.v.folder = s.folder.clone();
+                    self.v.files = s.files.join("\n");
+                    self.v.go(Workspace(id));
+                }
+                end -= 46.;
+                for (next, glyph, name, count) in [
+                    (
+                        Agents(id),
+                        "agents",
+                        "Agents",
+                        self.s.tasks.iter().filter(|task| task.stream == id).count(),
+                    ),
+                    (
+                        Events(Some(id)),
+                        "events",
+                        "Events",
+                        self.s
+                            .events
+                            .iter()
+                            .filter(|e| e.links.contains(&id))
+                            .count(),
+                    ),
+                ] {
+                    let text = count.to_string();
+                    let size = (measure(p, &text, 12., "M") + 10.).max(20.);
+                    let r = rect(end - size - 88., 16., size + 88., 36.);
+                    if t.hit(ui, r, glyph) {
+                        self.v.go(if screen == next { Chat(id) } else { next });
+                    }
+                    if screen == next {
+                        p.rect_filled(r, 8, t.side);
+                    }
+                    icon(p, glyph, pos2(r.left() + 17., 34.), 17., t.muted);
+                    label(p, r.left() + 32., 34., name, 14., "M", t.ink);
+                    p.rect_filled(rect(end - size - 7., 24., size, 20.), 6, t.hover);
+                    p.text(
+                        pos2(end - size / 2. - 7., 34.),
+                        Align2::CENTER_CENTER,
+                        text,
+                        font(12., "M"),
+                        t.muted,
+                    );
+                    end = r.left() - 4.;
+                }
+            }
+        }
+        fit(p, x, 34., title, end - x - 10., 19., "B", t.text);
+    }
+
+    fn sidebar(&mut self, ui: &mut Ui, t: &Theme, w: f32, h: f32) {
+        let p = &ui.painter().clone();
+        let full = w > 100.;
+        p.rect_filled(rect(0., 0., w, h), 0, t.side);
+        if full {
+            icon(p, "logo", pos2(34., 34.), 29., t.orange);
+            label(p, 56., 34., "Armageddon", 18., "B", t.text);
+            if ui
+                .interact(
+                    rect(14., 12., 180., 44.),
+                    ui.scope_id().with("home"),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .clicked()
+            {
+                self.v.go(Home);
+            }
+        }
+        if t.button(ui, rect(w - 51., 17., 34., 34.), "", "sidebar", "") {
+            self.v.small = !self.v.small;
+        }
+        let screen = self.v.screen;
+        let count = self
+            .s
+            .proposals
+            .iter()
+            .filter(|q| needs_attention(q))
+            .count();
+        for (next, name, glyph, cy, selected) in [
+            (
+                Queue,
+                "Proposals",
+                "queue",
+                92.,
+                matches!(screen, Queue | Review(_)),
+            ),
+            (
+                Events(None),
+                "Events",
+                "events",
+                133.,
+                screen == Events(None),
+            ),
+            (
+                Chat(0),
+                "The Sorting Hat",
+                "hat",
+                174.,
+                screen.thread() == Some(0),
+            ),
+        ] {
+            if nav(ui, t, w, cy, name, glyph, selected, None) {
+                self.v.go(next);
+            }
+            if next == Queue && count > 0 {
+                if full {
+                    let text = count.to_string();
+                    let size = (measure(p, &text, 13., "B") + 12.).max(23.);
+                    p.rect_filled(rect(w - 23. - size, cy - 11., size, 22.), 7, t.warm);
+                    p.text(
+                        pos2(w - 23. - size / 2., cy),
+                        Align2::CENTER_CENTER,
+                        text,
+                        font(13., "B"),
+                        t.orange,
+                    );
+                } else {
+                    p.circle_filled(pos2(47., cy - 9.), 3., t.orange);
+                }
+            }
+        }
+        let section = screen.section();
+        let heading = if section.is_some() {
+            "Settings"
+        } else {
+            "Workstreams"
+        };
+        if full {
+            label(p, 24., 231., heading, 13., "M", t.subtle);
+        }
+        if section.is_none() && t.button(ui, rect(w - 50., 215., 32., 32.), "", "plus", "") {
+            self.v.go(New);
+        }
+        let archive = self.s.streams.iter().any(|s| s.archived);
+        let rows = if section.is_some() {
+            3
+        } else {
+            self.s.streams.iter().filter(|s| !s.archived).count() + usize::from(archive)
+        };
+        let height = rows as f32 * 42.;
+        let floor = h - 64.;
+        let area = rect(0., 252., w, height.min(floor - 252.).max(1.));
+        let mut list = ui.new_child(UiBuilder::new().max_rect(area).id_salt(heading));
+        list.set_clip_rect(area);
+        ScrollArea::vertical().show(&mut list, |ui| {
+            let mut cy = ui.max_rect().top() + 21.;
+            ui.set_min_height(height);
+            if let Some(active) = section {
+                for (s, name, glyph) in [
+                    (Bridges, "Bridges", "plug"),
+                    (Tools, "MCP & Tools", "code"),
+                    (Guidelines, "Guidelines", "Guideline"),
+                ] {
+                    if nav(ui, t, w, cy, name, glyph, active == s, None) {
+                        self.v.go(s);
+                    }
+                    if s == Tools && self.v.tools.is_some() {
+                        ui.painter().circle_filled(pos2(w - 25., cy), 3.5, t.orange);
+                    }
+                    cy += 42.;
+                }
+                return;
+            }
+            for stream in self.s.streams.iter().filter(|s| !s.archived) {
+                let id = stream.id;
+                if nav(
+                    ui,
+                    t,
+                    w,
+                    cy,
+                    &stream.name,
+                    "",
+                    screen.thread() == Some(id),
+                    Some(id),
+                ) {
+                    self.v.go(Chat(id));
+                }
+                if self
+                    .s
+                    .proposals
+                    .iter()
+                    .any(|q| q.stream == id && needs_attention(q))
+                {
+                    ui.painter().circle_filled(pos2(w - 25., cy), 3.5, t.orange);
+                }
+                cy += 42.;
+            }
+            if archive && nav(ui, t, w, cy, "Archived", "Archive", screen == Archive, None) {
+                self.v.go(Archive);
+            }
+        });
+        if full && floor - area.bottom() > 90. {
+            let height = (floor - area.bottom() - 6.).min(176.);
+            p.image(
+                self.v.view[t.dark as usize].id(),
+                rect(0., floor - height, w, height),
+                rect(0., 0., 1., 1.),
+                Color32::WHITE,
+            );
+        }
+        let (glyph, name) = if section.is_some() {
+            ("back", "Back to workspace")
+        } else {
+            ("settings", "Settings")
+        };
+        if nav(
+            ui,
+            t,
+            if full { w - 46. } else { w },
+            h - 31.,
+            name,
+            glyph,
+            false,
+            None,
+        ) {
+            self.v.go(if section.is_some() {
+                self.v.workspace
+            } else {
+                Bridges
+            });
+        }
+        if full
+            && t.button(
+                ui,
+                rect(w - 51., h - 48., 34., 34.),
+                "",
+                if t.dark { "sun" } else { "moon" },
+                "",
+            )
+        {
+            (self.send)(Command::Configure(Settings {
+                dark: !t.dark,
+                ..self.s.settings.clone()
+            }));
+        }
+        p.vline(w, 0.0..=h, (1., t.line));
+    }
+
+    fn home(&mut self, a: &mut Page) {
+        let t = a.t;
+        let mid = a.x + a.w / 2.;
+        a.y += a.ui.clip_rect().height() * 0.30;
+        for (i, dx) in [(2, -73.), (0, 0.), (1, 73.)] {
+            sprite(
+                a.ui.painter(),
+                i,
+                pos2(mid + dx, a.y + if i == 0 { 0. } else { 8. }),
+                if i == 0 { 5. } else { 3.5 },
+                t.dark,
+            );
+        }
+        a.y += 71.;
+        a.hero(
+            "Welcome to Armageddon",
+            "Start a conversation with Lead or connect a source for incoming events.",
+        );
+        if t.button(
+            a.ui,
+            rect(mid - 183., a.y, 188., 40.),
+            "Create workstream",
+            "plus",
+            "main",
+        ) {
+            self.v.go(New);
+        }
+        if t.button(
+            a.ui,
+            rect(mid + 16., a.y, 167., 40.),
+            "Connect bridge",
+            "plug",
+            "outline",
+        ) {
+            self.v.go(Bridges);
+        }
+        a.y += 65.;
+        if !self.s.settings.agents
+            && t.button(
+                a.ui,
+                rect(mid - 112., a.y, 224., 34.),
+                "Set up Claude Code",
+                "code",
+                "",
+            )
+        {
+            self.v.go(Tools);
+        }
+        a.y += 44.;
+    }
+
+    fn create(&mut self, a: &mut Page) {
+        if a.back("Cancel") {
+            self.v.go(self.v.before_new);
+        }
+        a.heading(
+            "Start a workstream",
+            "A dedicated Lead follows the conversation and linked events.",
+        );
+        a.field(
+            "Name",
+            &mut self.v.name,
+            "e.g. Investigate slow builds",
+            46.,
+        );
+        a.field(
+            "First message  ·  Optional",
+            &mut self.v.first,
+            "What should Lead work on?",
+            118.,
+        );
+        if a.action(
+            "Create workstream",
+            "plus",
+            primary(!self.v.name.trim().is_empty() && self.v.pending.is_none()),
+        ) {
+            self.v.pending = Some(Pending::Create(self.s.streams.last().map_or(0, |s| s.id)));
+            (self.send)(Command::Create {
+                name: self.v.name.trim().into(),
+                first: self.v.first.trim().into(),
+            });
+        }
+        a.y += 55.;
+        if !self.s.settings.agents {
+            a.note("Claude Code is off. You can enable it in Settings → MCP & Tools.");
+        }
+    }
+
+    fn archive(&mut self, a: &mut Page) {
+        a.heading(
+            "Archived",
+            "Conversations and linked events are still available here.",
+        );
+        for s in self.s.streams.iter().filter(|s| s.archived) {
+            if a.row(
+                &format!("archive-{}", s.id),
+                "Archive",
+                &s.name,
+                &s.folder,
+                "Open conversation",
+                a.t.muted,
+            ) {
+                self.v.go(Chat(s.id));
+            }
+        }
+    }
+}
+
+fn nav(
+    ui: &Ui,
+    t: &Theme,
+    w: f32,
+    cy: f32,
+    name: &str,
+    glyph: &str,
+    selected: bool,
+    stream: Option<Id>,
+) -> bool {
+    let p = ui.painter();
+    let r = rect(13., cy - 19., w - 26., 38.);
+    let row = ui
+        .interact(r, ui.scope_id().with((glyph, stream)), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    if selected {
+        t.box_at(p, r, 9);
+    } else if row.hovered() || row.has_focus() {
+        p.rect_filled(r, 9, t.hover);
+    }
+    let at = pos2(34., cy);
+    if let Some(id) = stream {
+        sprite(p, id as usize, at, 1.7, t.dark);
+    } else if glyph == "hat" {
+        sorting_hat(p, at, 1.6, t.dark);
+    } else {
+        icon(p, glyph, at, 19., t.ink);
+    }
+    if w > 100. {
+        fit(
+            p,
+            56.,
+            cy,
+            name,
+            if stream.is_none() { w - 72. } else { w - 98. },
+            15.,
+            if selected || stream.is_none() {
+                "M"
+            } else {
+                "R"
+            },
+            if selected { t.text } else { t.ink },
+        );
+    }
+    row.on_hover_text(name).clicked()
+}
+
+#[cfg(test)]
+mod tests;

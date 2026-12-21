@@ -1,0 +1,539 @@
+//! The application owns one coordinator from open to close. Commands and worker
+//! results are serialized here. Workers cannot publish or mutate UI state.
+mod agents;
+mod bridges;
+mod code;
+mod custom;
+mod mcp;
+mod routing;
+mod shell;
+mod splunk;
+mod stale;
+mod store;
+#[cfg(test)]
+mod tests;
+mod tools;
+mod web;
+mod workspace;
+use crate::{domain::*, providers};
+use bridges::SCANNING;
+use crossbeam_channel::{Receiver, Sender, bounded};
+use eframe::egui::Context;
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+use store::Store;
+use workspace::terminal;
+
+enum Update {
+    Turn(Id, Records<Connection>, Box<Result<agents::Turn, String>>),
+    Progress(Id, String),
+    Scan(Id, u64, Time, Result<Scan, String>),
+    Action(Id, Result<String, String>),
+}
+struct Job {
+    cancel: Arc<AtomicBool>,
+    handle: JoinHandle<()>,
+    local: bool,
+}
+type View = Arc<Mutex<Option<Arc<State>>>>;
+pub struct Backend {
+    commands: Option<Sender<Command>>,
+    closing: Arc<AtomicBool>,
+    update: View,
+    thread: Option<JoinHandle<()>>,
+}
+impl Backend {
+    pub fn start(ctx: Context) -> Result<(Self, Arc<State>), String> {
+        Self::open(ctx, &store::profile()?)
+    }
+    fn open(ctx: Context, dir: &std::path::Path) -> Result<(Self, Arc<State>), String> {
+        let (mut store, mut state) = Store::open(dir)?;
+        let old = state.clone();
+        state.recover();
+        store.commit(&old, &state)?;
+        let initial = Arc::new(state);
+        let (tx, rx) = bounded(128);
+        let shared: View = Arc::default();
+        let view = shared.clone();
+        let s = initial.clone();
+        let closing = Arc::new(AtomicBool::new(false));
+        let shutdown = closing.clone();
+        let sessions = dir.join("lead-sessions");
+        let handle = thread::Builder::new()
+            .name("workspace".into())
+            .spawn(move || {
+                let (out, results) = bounded(64);
+                let mut engine = Engine {
+                    sessions,
+                    closing: shutdown,
+                    store,
+                    state: s,
+                    view,
+                    ctx,
+                    jobs: HashMap::new(),
+                    out,
+                    sort_retry: 0,
+                    last_tick: now(),
+                    halted: false,
+                };
+                engine.run(rx, results);
+            })
+            .map_err(|e| e.to_string())?;
+        Ok((
+            Self {
+                commands: Some(tx),
+                closing,
+                update: shared,
+                thread: Some(handle),
+            },
+            initial,
+        ))
+    }
+    pub fn poll(&self) -> Option<Arc<State>> {
+        self.update.lock().unwrap().take()
+    }
+    pub fn submit(&self, c: Command) -> Result<(), Box<Command>> {
+        self.commands
+            .as_ref()
+            .unwrap()
+            .try_send(c)
+            .map_err(|e| Box::new(e.into_inner()))
+    }
+}
+impl Drop for Backend {
+    fn drop(&mut self) {
+        self.closing.store(true, Ordering::Release);
+        self.commands.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+impl State {
+    fn hold(&mut self) {
+        for p in &mut self.proposals {
+            if matches!(p.status, Status::Countdown(_)) {
+                p.status = Status::Pending;
+                p.revision += 1;
+                p.note = "Timer interrupted. Review before sending.".into();
+            }
+        }
+    }
+    fn recover(&mut self) {
+        self.hold();
+        for t in &mut self.tasks {
+            if !terminal(&t.status)
+                && t.status != "Awaiting approval"
+                && (t.status != "Queued" || t.role == "Sort")
+            {
+                t.status = "Interrupted".into();
+            }
+        }
+        for c in &mut self.connections {
+            c.prepare_scans(now(), false);
+            if c.status == SCANNING {
+                c.status = "Interrupted".into();
+                c.last_scan = 0;
+            }
+        }
+        for p in &mut self.proposals {
+            if p.status == Status::Sending {
+                p.status = if matches!(p.change, Change::Read(_)) {
+                    Status::Failed
+                } else {
+                    Status::Unknown
+                };
+                p.revision += 1;
+                p.note = "Interrupted. Check the destination before taking further action.".into();
+            }
+        }
+        self.review_changes(None);
+        self.refresh_deadline()
+    }
+    fn command(&mut self, c: Command) -> Result<(), String> {
+        if !matches!(c, Command::Draft(..)) {
+            self.notice.clear();
+        }
+        match c {
+            Command::Connect { .. }
+            | Command::Scan(_)
+            | Command::Enable(..)
+            | Command::Disconnect(_)
+            | Command::Policy(..) => self.bridge(c),
+            _ => self.workspace(c),
+        }
+    }
+}
+
+struct Engine {
+    sessions: std::path::PathBuf,
+    closing: Arc<AtomicBool>,
+    store: Store,
+    state: Arc<State>,
+    view: View,
+    ctx: Context,
+    jobs: HashMap<Id, Job>,
+    out: Sender<Update>,
+    sort_retry: Time,
+    last_tick: Time,
+    halted: bool,
+}
+impl Engine {
+    fn run(&mut self, rx: Receiver<Command>, results: Receiver<Update>) {
+        loop {
+            crossbeam_channel::select! {
+                recv(rx)->cmd=>match cmd {
+                    Ok(c)=>{self.change(|s|s.command(c));}
+                    Err(_)=>break
+                },
+                recv(results)->event=>if let Ok(e)=event{self.handle(e)},
+                default(Duration::from_millis(350))=>{}
+            }
+            // Persist buffered commands (especially drafts) without
+            // launching new work during shutdown.
+            if !self.halted && !self.closing.load(Ordering::Acquire) {
+                self.tick();
+            }
+        }
+        for job in self.jobs.values() {
+            job.cancel.store(true, Ordering::Release);
+        }
+        drop(results);
+        for (_, job) in self.jobs.drain() {
+            if job.local || job.handle.is_finished() {
+                let _ = job.handle.join();
+            }
+        }
+        if !self.halted {
+            self.change(|s| {
+                s.recover();
+                Ok(())
+            });
+        }
+    }
+    fn publish(&mut self, s: State) {
+        self.state = Arc::new(s);
+        *self.view.lock().unwrap() = Some(self.state.clone());
+        self.ctx.request_repaint();
+    }
+    fn change(&mut self, f: impl FnOnce(&mut State) -> Result<(), String>) -> bool {
+        if self.halted {
+            return false;
+        }
+        let mut next = (*self.state).clone();
+        if let Err(e) = f(&mut next) {
+            let mut old = (*self.state).clone();
+            old.notice = e;
+            self.publish(old);
+            return false;
+        }
+        if (!next.events.unchanged(&self.state.events)
+            || !self.state.settings.agents && next.settings.agents
+            || self.state.sorting && !next.tasks.unchanged(&self.state.tasks))
+            && let Err(e) = next.cached_logs(now())
+        {
+            let mut old = (*self.state).clone();
+            old.notice = e;
+            self.publish(old);
+            return false;
+        }
+        if !next.events.unchanged(&self.state.events) || !next.tasks.unchanged(&self.state.tasks) {
+            next.refresh_deadline();
+        }
+        next.sort_at = next.sort_at.map(|at| at.max(self.sort_retry));
+        if let Err(e) = self.store.commit(&self.state, &next) {
+            for job in self.jobs.values() {
+                job.cancel.store(true, Ordering::Release);
+            }
+            for key in removed_keys(&next, &self.state) {
+                let _ = bridges::forget(key);
+            }
+            self.halted = true;
+            let mut old = (*self.state).clone();
+            old.notice = format!("{e}. Work stopped. Reopen after fixing storage.");
+            self.publish(old);
+            return false;
+        }
+        let failed = removed_keys(&self.state, &next)
+            .filter_map(|key| bridges::forget(key).err())
+            .last();
+        if let Some(e) = failed {
+            next.notice = e;
+        }
+        self.publish(next);
+        true
+    }
+    fn handle(&mut self, u: Update) {
+        let id = match &u {
+            Update::Progress(id, msg) => {
+                let mut next = (*self.state).clone();
+                if let Some(t) = next
+                    .tasks
+                    .iter_mut()
+                    .find(|t| t.id == *id && !terminal(&t.status))
+                {
+                    t.status = msg.clone();
+                    self.publish(next);
+                }
+                return;
+            }
+            Update::Turn(id, ..) | Update::Action(id, _) | Update::Scan(id, ..) => *id,
+        };
+        if let Some(j) = self.jobs.remove(&id) {
+            let _ = j.handle.join();
+        }
+        if matches!(&u, Update::Turn(..))
+            && self
+                .state
+                .tasks
+                .iter()
+                .any(|t| t.id == id && t.role == "Sort")
+        {
+            self.sort_retry = now() + 300;
+        }
+        self.change(move |s| {
+            match u {
+                Update::Turn(id, sources, r) => {
+                    let checked = r.and_then(|turn| {
+                        s.check_permissions(&sources, &turn.output)?;
+                        Ok(turn)
+                    });
+                    s.complete(id, checked);
+                }
+                Update::Scan(id, rev, at, r) => s.scanned(id, rev, at, r),
+                Update::Action(id, r) => s.dispatched(id, r),
+                Update::Progress(..) => unreachable!(),
+            }
+            Ok(())
+        });
+        if self
+            .state
+            .tasks
+            .iter()
+            .any(|t| t.id == id && t.role == "Sort" && t.status == "Completed")
+        {
+            self.sort_retry = 0;
+            let mut next = (*self.state).clone();
+            next.refresh_deadline();
+            self.publish(next);
+        }
+    }
+    fn start(
+        &mut self,
+        id: Id,
+        local: bool,
+        run: impl FnOnce(&AtomicBool, &Sender<Update>) -> Update + Send + 'static,
+    ) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let closing = self.closing.clone();
+        let tx = self.out.clone();
+        let handle = thread::spawn(move || {
+            if closing.load(Ordering::Acquire) {
+                return;
+            }
+            let reply = run(&flag, &tx);
+            let _ = tx.send(reply);
+        });
+        self.jobs.insert(
+            id,
+            Job {
+                cancel,
+                handle,
+                local,
+            },
+        );
+    }
+    fn tick(&mut self) {
+        let at = now();
+        let elapsed = at - self.last_tick;
+        self.last_tick = at;
+        if !(0..=3).contains(&elapsed) {
+            self.change(|s| {
+                s.hold();
+                Ok(())
+            });
+        }
+        for (&id, j) in &self.jobs {
+            let s = &self.state;
+            if !s.tasks.iter().any(|t| t.id == id && !terminal(&t.status))
+                && !s
+                    .connection(id)
+                    .is_some_and(|c| c.enabled && c.status == SCANNING)
+                && !s
+                    .proposal(id)
+                    .is_some_and(|p| p.status == Status::Sending && s.check_dispatch(p).is_ok())
+            {
+                j.cancel.store(true, Ordering::Release);
+            }
+        }
+        if self.state.settings.agents
+            && self
+                .state
+                .log_wakes
+                .iter()
+                .any(|w| w.due.is_some_and(|due| due <= at))
+        {
+            self.change(|s| {
+                s.flush_logs(at);
+                Ok(())
+            });
+        }
+        if self.state.settings.agents
+            && !self.state.sorting
+            && at >= self.sort_retry
+            && self.state.sort_at.is_some_and(|due| due <= at)
+        {
+            self.change(|s| s.begin_sort());
+        }
+        if self
+            .state
+            .proposals
+            .iter()
+            .any(|p| matches!(p.status,Status::Countdown(d) if d<=at))
+        {
+            self.change(|s| {
+                let due: Vec<_> = s
+                    .proposals
+                    .iter()
+                    .filter(|p| matches!(p.status,Status::Countdown(d) if d<=at))
+                    .map(|p| (p.id, p.revision))
+                    .collect();
+                for (id, rev) in due {
+                    if let Err(e) = s.decide(id, rev, true) {
+                        let p = s.proposals.iter_mut().find(|p| p.id == id).unwrap();
+                        p.status = Status::Superseded;
+                        p.note = e;
+                    }
+                }
+                Ok(())
+            });
+        }
+        if self.halted || self.jobs.len() >= 6 {
+            return;
+        }
+        if let Some(p) = self
+            .state
+            .proposals
+            .iter()
+            .find(|p| p.status == Status::Sending && !self.jobs.contains_key(&p.id))
+            .cloned()
+        {
+            let s = self.state.clone();
+            self.start(
+                p.id,
+                matches!(p.change, Change::Push | Change::Tool(_)),
+                move |cancel, _| Update::Action(p.id, dispatch(&s, &p, cancel)),
+            );
+        }
+        if self.jobs.len() >= 6 {
+            return;
+        }
+        if let Some(c) = self
+            .state
+            .connections
+            .iter()
+            .filter(|c| c.scan_due(at) && !self.jobs.contains_key(&c.id))
+            .min_by_key(|c| c.last_scan)
+            .cloned()
+        {
+            let id = c.id;
+            if self.change(|s| {
+                s.connections
+                    .iter_mut()
+                    .find(|r| r.id == id)
+                    .unwrap()
+                    .status = SCANNING.into();
+                Ok(())
+            }) {
+                self.start(id, c.source == Source::Custom, move |cancel, _| {
+                    let result = if c.source == Source::Custom {
+                        custom::scan(&c, at, cancel)
+                    } else {
+                        bridges::secret(&c)
+                            .and_then(|secret| providers::scan(&c, &secret, at, cancel))
+                    };
+                    Update::Scan(id, c.revision, at, result)
+                });
+            }
+        }
+        if self.halted || !self.state.settings.agents || self.jobs.len() >= 6 {
+            return;
+        }
+        let tasks = &self.state.tasks;
+        let running: Vec<_> = tasks
+            .iter()
+            .filter(|t| self.jobs.contains_key(&t.id))
+            .map(|t| t.stream)
+            .collect();
+        if running.len() >= 2 {
+            return;
+        }
+        if let Some(t) = tasks
+            .iter()
+            .find(|t| t.status == "Queued" && !running.contains(&t.stream))
+        {
+            let id = t.id;
+            if self.state.needs_consent(t) {
+                self.change(|s| s.file_consent(id));
+                return;
+            }
+            let input = self.state.input(t);
+            let sessions = self.sessions.clone();
+            let sources = self.state.connections.clone();
+            if self.change(|s| {
+                s.tasks.iter_mut().find(|t| t.id == id).unwrap().status = "Running".into();
+                Ok(())
+            }) {
+                self.start(id, true, move |cancel, tx| {
+                    Update::Turn(
+                        id,
+                        sources,
+                        Box::new(agents::run(input, &sessions, cancel, |status| {
+                            let _ = tx.try_send(Update::Progress(id, status));
+                        })),
+                    )
+                });
+            }
+        }
+    }
+}
+fn removed_keys<'a>(old: &'a State, new: &'a State) -> impl Iterator<Item = &'a str> {
+    old.connections
+        .iter()
+        .map(|c| c.credential.as_str())
+        .filter(|k| !k.is_empty() && !new.connections.iter().any(|n| n.credential == *k))
+}
+fn dispatch(s: &State, p: &Proposal, cancel: &AtomicBool) -> Result<String, String> {
+    s.check_dispatch(p)?;
+    if let Change::Tool(key) = &p.change {
+        return tools::execute(s, key, p, cancel);
+    }
+    if matches!(p.change, Change::Push) {
+        return code::execute(s.stream(p.stream).ok_or("Workstream removed")?, p, cancel);
+    }
+    let event = s.event(p.events[0]).ok_or("Missing event")?;
+    let c = s.connection(event.connection).ok_or("Missing connection")?;
+    let secret = bridges::secret(c)?;
+    if cancel.load(Ordering::Acquire) {
+        return Err("Cancelled before dispatch".into());
+    }
+    let action = |kind: &String| Action {
+        event: event.id,
+        kind: kind.clone(),
+        body: p.body.clone(),
+        ..Default::default()
+    };
+    match &p.change {
+        Change::Read(k) => providers::read(c, &secret, &event.data, &action(k), cancel),
+        Change::Action(k) => providers::execute(c, &secret, &event.data, &action(k), cancel),
+        _ => Err("Unsupported action".into()),
+    }
+}

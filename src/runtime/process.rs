@@ -1,0 +1,320 @@
+//! Noninteractive Claude Code transport. No workspace content goes on
+//! argv. A Lead also gets its app-generated session UUID.
+use serde_json::Value;
+use std::{
+    env,
+    ffi::OsStr,
+    io::{self, Read, Write},
+    os::{
+        fd::AsRawFd,
+        unix::{fs::DirBuilderExt, process::CommandExt},
+    },
+    process::{Child, Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+const MAX_INPUT: usize = 512 * 1024;
+const MAX_OUTPUT: usize = 4 * 1024 * 1024;
+const IO_ERROR: &str = "Lost communication with Claude Code. Check the installation and retry.";
+const FAILED: &str = "Claude Code failed. Check your Claude login, CLI version and usage limits.";
+const INVALID: &str = "Claude Code returned an invalid or incomplete result. Retry this turn.";
+pub(super) const MISSING_SESSION: &str = "Claude Code could not find the Lead transcript.";
+
+/// Use only for a child started with CommandExt::process_group(0).
+pub(crate) struct Managed(pub(crate) Child);
+
+impl Drop for Managed {
+    fn drop(&mut self) {
+        // process_group(0) gives each turn its own group. Include descendants
+        // even if the command exited before closing all of its output pipes.
+        unsafe { libc::kill(-(self.0.id() as libc::pid_t), libc::SIGKILL) };
+        let _ = self.0.wait();
+    }
+}
+
+pub(crate) fn nonblocking(pipe: &impl AsRawFd) -> Result<(), String> {
+    // SAFETY: pipe is borrowed throughout both calls and owns a live fd.
+    let fd = pipe.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(IO_ERROR.into());
+    }
+    Ok(())
+}
+
+pub(crate) fn pending(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+    )
+}
+
+pub(super) struct Session {
+    pub id: uuid::Uuid,
+    pub resume_after: Option<crate::domain::Id>,
+    pub directory: std::path::PathBuf,
+}
+
+pub(super) struct Turn<'a> {
+    pub session: Option<&'a Session>,
+    pub executable: &'a OsStr,
+    pub system: &'a str,
+    pub schema: &'a Value,
+    pub input: &'a [u8],
+    pub budget: f64,
+    pub timeout: Duration,
+}
+
+pub(super) fn invoke(
+    turn: Turn<'_>,
+    cancelled: &AtomicBool,
+    mut progress: impl FnMut(&str),
+) -> Result<Value, String> {
+    let Turn {
+        session,
+        executable,
+        system,
+        schema,
+        input,
+        budget,
+        timeout,
+    } = turn;
+    if input.len() > MAX_INPUT {
+        return Err("This turn exceeds the Claude Code input limit of 512 KiB.".into());
+    }
+    if cancelled.load(Ordering::Acquire) {
+        return Err("Cancelled".into());
+    }
+    let work =
+        tempfile::tempdir().map_err(|_| "Could not create an isolated working directory.")?;
+    let path = env::var_os("PATH").ok_or("Missing PATH. Install Claude Code and restart.")?;
+    let path = env::join_paths(env::split_paths(&path).filter(|p| p.is_absolute()))
+        .map_err(|_| "Invalid PATH.")?;
+    let home = env::var_os("HOME").ok_or("Missing HOME. Claude Code needs a local login.")?;
+    let mut command = Command::new(executable);
+    command
+        .env_clear()
+        .env("PATH", path)
+        .env("HOME", home)
+        .env("LANG", "en_US.UTF-8")
+        .env("TMPDIR", work.path())
+        .current_dir(work.path())
+        .args([
+            "--print",
+            "--restricted",
+            "--safe-mode",
+            "--strict-mcp-config",
+            "--disable-slash-commands",
+            "--no-chrome",
+            "--permission-mode",
+            "dontAsk",
+            "--permission-prompts",
+            "none",
+            "--tools",
+            "",
+            "--max-budget-usd",
+            &budget.to_string(),
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--system-prompt",
+            system,
+            "--json-schema",
+            &schema.to_string(),
+        ]);
+    let session_id = if let Some(s) = session {
+        let id = s.id.to_string();
+        // Claude indexes transcripts by project directory. Keep a private,
+        // stable cwd for this stream, with a disposable TMPDIR on every turn.
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&s.directory)
+            .map_err(|_| "Could not create the Lead session directory.")?;
+        command
+            .current_dir(&s.directory)
+            .args([
+                "--autocompact",
+                "auto",
+                "--settings",
+                r#"{"autoMemoryEnabled":false}"#,
+            ])
+            .arg(if s.resume_after.is_some() {
+                "--resume"
+            } else {
+                "--session-id"
+            })
+            .arg(&id);
+        Some(id)
+    } else {
+        command.arg("--no-session-persistence");
+        None
+    };
+    let mut line = Vec::new();
+    let mut result = None;
+    pump(
+        &mut command,
+        input,
+        cancelled,
+        timeout,
+        MAX_OUTPUT,
+        |chunk| {
+            for bytes in chunk.split_inclusive(|b| *b == b'\n') {
+                line.extend_from_slice(bytes);
+                if bytes.ends_with(b"\n") {
+                    record(&line, session_id.as_deref(), &mut result, &mut progress)?;
+                    line.clear();
+                }
+            }
+            Ok(())
+        },
+    )?;
+    record(&line, session_id.as_deref(), &mut result, &mut progress)?;
+    result.ok_or_else(|| INVALID.into())
+}
+
+// Shared by Git plumbing. The caller builds the exact argv and allowlist of
+// inherited variables and supplies its own output and elapsed-time limits.
+pub(crate) fn pump(
+    command: &mut Command,
+    mut input: &[u8],
+    cancelled: &AtomicBool,
+    timeout: Duration,
+    limit: usize,
+    mut consume: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err("Cancelled".into());
+    }
+    let start = Instant::now();
+    let child = command
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "Could not start claude. Install Claude Code on PATH and sign in.")?;
+    let mut child = Managed(child);
+    let mut stdin = child.0.stdin.take();
+    let mut stdout = child.0.stdout.take().unwrap();
+    nonblocking(stdin.as_ref().unwrap())?;
+    nonblocking(&stdout)?;
+
+    // Pump both pipes without blocking, including when a hung child never
+    // reads the prompt. Poll cancellation even during a flood of output.
+    let mut count = 0;
+    let mut buf = [0; 16384];
+    let mut eof = false;
+    loop {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("Cancelled".into());
+        }
+        if start.elapsed() >= timeout {
+            return Err("Claude Code timed out. Retry this turn.".into());
+        }
+        if let Some(pipe) = &mut stdin {
+            match pipe.write(input) {
+                Ok(n) => input = &input[n..],
+                Err(e) if pending(&e) => (),
+                Err(_) => return Err(FAILED.into()),
+            }
+            if input.is_empty() {
+                stdin.take();
+            }
+        }
+        match stdout.read(&mut buf) {
+            Ok(0) => eof = true,
+            Ok(n) => {
+                count += n;
+                if count > limit {
+                    return Err("Claude Code exceeded the output limit.".into());
+                }
+                consume(&buf[..n])?;
+                continue;
+            }
+            Err(e) if pending(&e) => (),
+            Err(_) => return Err(IO_ERROR.into()),
+        }
+        if eof && let Some(status) = child.0.try_wait().map_err(|_| IO_ERROR)? {
+            if !status.success() || !input.is_empty() {
+                return Err(FAILED.into());
+            }
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn record(
+    line: &[u8],
+    session_id: Option<&str>,
+    result: &mut Option<Value>,
+    progress: &mut impl FnMut(&str),
+) -> Result<(), String> {
+    if line.iter().all(u8::is_ascii_whitespace) {
+        return Ok(());
+    }
+    let mut event: Value = serde_json::from_slice(line).map_err(|_| INVALID)?;
+    match event["type"].as_str() {
+        Some("system") if event["subtype"] == "init" => {
+            if session_id.is_some_and(|id| event["session_id"] != id) {
+                return Err(INVALID.into());
+            }
+            if event["tools"] != serde_json::json!(["StructuredOutput"])
+                || event["mcp_servers"] != serde_json::json!([])
+            {
+                return Err(
+                    "Claude Code reported unexpected tools. Update the CLI and retry.".into(),
+                );
+            }
+        }
+        Some("stream_event") => {
+            let delta = &event["event"]["delta"];
+            if let Some(text) = delta["text"]
+                .as_str()
+                .or_else(|| delta["partial_json"].as_str())
+            {
+                progress(text);
+            }
+        }
+        Some("result") => {
+            if result.is_some() {
+                return Err(INVALID.into());
+            }
+            if event["startup_failure_reason"] == "resume_target_not_found"
+                && event["is_error"] == true
+                && event["num_turns"] == 0
+                && session_id.is_some_and(|id| event["session_id"] == id)
+            {
+                return Err(MISSING_SESSION.into());
+            }
+            if event["is_error"] == true
+                && event["result"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("Not logged in"))
+            {
+                return Err("Sign in to Claude Code and retry this turn.".into());
+            }
+            if event["subtype"] == "error_max_budget_usd" {
+                return Err("Claude Code reached the spending limit for this turn.".into());
+            }
+            if event["subtype"] != "success" || event["is_error"] != false {
+                return Err(FAILED.into());
+            }
+            if session_id.is_some_and(|id| event["session_id"] != id) {
+                return Err(INVALID.into());
+            }
+            let value = event["structured_output"].take();
+            if !value.is_object() {
+                return Err(INVALID.into());
+            }
+            *result = Some(value);
+        }
+        Some(_) => (),
+        None => return Err(INVALID.into()),
+    }
+    Ok(())
+}

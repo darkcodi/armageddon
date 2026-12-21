@@ -771,6 +771,8 @@ impl Ctx {
                 write_dirs: Vec::new(),
                 deny_read: Vec::new(),
                 sandbox_dir: None,
+                tool_policy: Default::default(),
+                active_mcps: Vec::new(),
             },
             expected,
         })

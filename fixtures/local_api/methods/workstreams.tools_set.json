@@ -1,0 +1,72 @@
+{
+  "request": {
+    "id": 307,
+    "method": "workstreams.tools_set",
+    "params": {
+      "id": "ws_01JFW0000000000000000PAY42",
+      "overrides": {
+        "builtins": [
+          {
+            "tool": "bash",
+            "mode": "off"
+          }
+        ],
+        "mcps": [
+          {
+            "server": "linear",
+            "mode": "allow"
+          }
+        ]
+      }
+    }
+  },
+  "response": {
+    "id": 307,
+    "result": {
+      "id": "ws_01JFW0000000000000000PAY42",
+      "overrides": {
+        "builtins": [
+          {
+            "tool": "bash",
+            "mode": "off"
+          }
+        ],
+        "mcps": [
+          {
+            "server": "linear",
+            "mode": "allow"
+          }
+        ]
+      },
+      "effective": {
+        "mcps": [
+          {
+            "server": "linear",
+            "mode": "allow"
+          }
+        ]
+      },
+      "global": {
+        "builtins": [
+          {
+            "tool": "bash",
+            "mode": "ask"
+          }
+        ],
+        "mcps": [
+          {
+            "server": "linear",
+            "mode": "ask"
+          }
+        ]
+      },
+      "discovered_mcps": [
+        {
+          "name": "linear",
+          "transport": "http",
+          "summary": "https://mcp.linear.app"
+        }
+      ]
+    }
+  }
+}

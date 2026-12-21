@@ -26,12 +26,12 @@ sidebar can overlay the work area.
 | WsAgents, WsPins, WsActivity | Switch tabs under the workstream header (Inbox, Events, Notes, Agents, Pins, Activity). Filter and relink workstream events, read and add workstream notes, open a transcript below the agent table, inspect the pin grid or expand an activity row. Lead chat stays on the right and can be resized or hidden. Enter adds a line. ⌘Enter or Ctrl+Enter sends. |
 | Bridges, Bridge, AddBridge | The navigation lists built-ins and registered bridges. Health, actions, coverage and settings reflect the bridge's capabilities. Add bridge starts with a choice of URL or program. |
 | Autonomy, Attention | Review action levels by bridge and notification delivery by event. Only Apply or Save writes edits. Collect quietly suppresses notices and keeps the underlying items available. |
-| Rules, AgentsSettings, Playbooks | Review rules and memory, configure agents and edit a selected playbook alongside its list. Changes to the playbook, including permissions, stay in the editor until Save. |
+| Rules, AgentsSettings, Tools, Playbooks | Review rules and memory, configure agents, set global defaults (`Off` / `Ask` / `Allow`) for optional built-in tools and user-level Claude Code MCP servers (overridable per workstream from its header `Tools` chip), and edit a selected playbook alongside its list. Changes stay in the editor until Save. |
 | Appearance, General | Choose a live theme preview, check the installed version and locate the data folder. |
 
 For visual checks use the isolated examples in [`crates/app/examples`](../../crates/app/examples).
 `workstream --board` includes pending proposals and pins. `settings-pages --page appearance`
-also accepts `general`, `bridges` and `playbooks`. The specialised settings examples provide
+also accepts `general`, `bridges`, `tools` and `playbooks`. The specialised settings examples provide
 populated matrices, rules, agent settings and bridge history. Use separate development config,
 cache and socket paths and check each view in light and dark.
 

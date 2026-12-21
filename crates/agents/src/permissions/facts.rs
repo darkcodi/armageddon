@@ -287,6 +287,7 @@ impl Prompt {
                     bridge: bridge.clone(),
                     kind: kind.clone(),
                 },
+                Matcher::Tool { name } => AlwaysAllow::Tool { tool: name.clone() },
             }),
         })
     }

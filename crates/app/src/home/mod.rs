@@ -803,6 +803,7 @@ mod tests {
             lead_session: None,
             folders: Vec::new(),
             promises_due,
+            tool_overrides_count: 0,
         }
     }
 

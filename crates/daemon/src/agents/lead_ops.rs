@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use armageddon_agents::EffectiveTools;
+use armageddon_agents::claude::user_mcp::discover_user_mcps;
 use armageddon_agents::host::{
     Ends, Host, HostError, HostSessionId, SessionRecord as HostSessionRecord, SessionSetup, Turn,
     TurnKind,
@@ -61,6 +63,32 @@ fn usd(micros: u64) -> f64 {
     armageddon_agents::governor::day::usd(micros)
 }
 
+fn resolve_ws_tools(
+    s: &Store,
+    sandbox: &SandboxPaths,
+    ws_id: &WorkstreamId,
+    kind: AgentKind,
+    capability: SubagentCapability,
+) -> (
+    armageddon_proto::local_api::tools::ToolPolicy,
+    Vec<String>,
+    EffectiveTools,
+) {
+    let policy = s.effective_tool_policy(Some(ws_id)).unwrap_or_default();
+    let enabled = policy.enabled_mcps();
+    let active_mcps = if enabled.is_empty() {
+        Vec::new()
+    } else {
+        let (_, discovered) = discover_user_mcps(sandbox.claude_json_path().as_deref());
+        enabled
+            .into_iter()
+            .filter(|name| discovered.iter().any(|d| d.name == *name))
+            .collect()
+    };
+    let effective = EffectiveTools::resolve(kind, capability, &policy, &active_mcps);
+    (policy, active_mcps, effective)
+}
+
 /// Ensures a persistent `Lead` session exists and is bound to `ws_id`, parked asleep in `Idle`
 /// (zero spawned processes) so the Lead Chat composer works immediately even on a 0-event
 /// workstream.
@@ -93,11 +121,24 @@ pub(crate) fn ensure_lead_session_in(
     let sid = armageddon_core::ids::session_id(now).map_err(|e| format!("session id: {e}"))?;
     let at: armageddon_proto::Timestamp = now.into();
     let model = settings.lead.default_model.as_str().to_owned();
+    let (tool_policy, active_mcps, effective) = resolve_ws_tools(
+        s,
+        sandbox,
+        ws_id,
+        AgentKind::Lead,
+        SubagentCapability::ReadOnly,
+    );
+    let write_dirs = if effective.needs_write_dirs() {
+        let raw: Vec<PathBuf> = ws.head.folders.iter().map(PathBuf::from).collect();
+        canonical_existing(&raw)
+    } else {
+        Vec::new()
+    };
     let setup = SessionSetup {
         kind: AgentKind::Lead,
         capability: SubagentCapability::ReadOnly,
         cwd,
-        write_dirs: Vec::new(),
+        write_dirs,
         deny_read,
         sandbox_dir,
         model: Some(model.clone()),
@@ -111,6 +152,8 @@ pub(crate) fn ensure_lead_session_in(
         ends: Ends::Idle,
         proposes: Proposes::Any,
         nonce: Nonce::fresh().ok(),
+        tool_policy,
+        active_mcps,
     };
     let mut rec = HostSessionRecord {
         id: sid.clone(),
@@ -185,10 +228,11 @@ pub(crate) async fn ensure_lead_session(
 pub(crate) fn build_wake_turn(
     s: &Store,
     links: &Links,
+    sandbox: &SandboxPaths,
     ws_id: &WorkstreamId,
     trigger: WakeTrigger,
 ) -> Result<WakeTurn, String> {
-    build_wake_turn_with_tools(s, bridge_tools_from_links(links), ws_id, trigger)
+    build_wake_turn_with_tools(s, bridge_tools_from_links(links), sandbox, ws_id, trigger)
 }
 
 fn bridge_tools_from_links(links: &Links) -> Vec<String> {
@@ -202,6 +246,7 @@ fn bridge_tools_from_links(links: &Links) -> Vec<String> {
 fn build_wake_turn_with_tools(
     s: &Store,
     available_bridge_tools: Vec<String>,
+    sandbox: &SandboxPaths,
     ws_id: &WorkstreamId,
     trigger: WakeTrigger,
 ) -> Result<WakeTurn, String> {
@@ -230,6 +275,19 @@ fn build_wake_turn_with_tools(
             due: c.due.map(|d| d.to_string()),
         })
         .collect();
+    let (_, _, effective) = resolve_ws_tools(
+        s,
+        sandbox,
+        ws_id,
+        AgentKind::Lead,
+        SubagentCapability::ReadOnly,
+    );
+    let enabled_tools = effective
+        .extra_builtins()
+        .into_iter()
+        .map(|t| t.name().to_owned())
+        .collect();
+    let enabled_mcps = effective.extra_mcp_names();
     Ok(WakeTurn {
         workstream: WorkstreamContext {
             id: ws.head.id,
@@ -241,6 +299,8 @@ fn build_wake_turn_with_tools(
             promises,
             playbooks,
             available_bridge_tools,
+            enabled_tools,
+            enabled_mcps,
         },
         trigger,
     })
@@ -298,10 +358,18 @@ pub(crate) async fn spawn_subagent_session(
                     .or(pb_model)
                     .map(|m| m.as_str().to_owned())
                     .unwrap_or_else(|| settings.subagent.default_model.as_str().to_owned());
+                let (tool_policy, active_mcps, effective) = resolve_ws_tools(
+                    s,
+                    &sandbox,
+                    &params.workstream,
+                    AgentKind::Subagent,
+                    params.capability,
+                );
                 let raw_folders: Vec<PathBuf> = ws.head.folders.iter().map(PathBuf::from).collect();
-                let write_dirs = match params.capability {
-                    SubagentCapability::WriteFolders => canonical_existing(&raw_folders),
-                    SubagentCapability::ReadOnly => Vec::new(),
+                let write_dirs = if effective.needs_write_dirs() {
+                    canonical_existing(&raw_folders)
+                } else {
+                    Vec::new()
                 };
                 let deny_read = default_deny_read_with_socket(
                     sandbox.home.as_deref(),
@@ -321,6 +389,12 @@ pub(crate) async fn spawn_subagent_session(
                     workstream_id: Some(params.workstream.clone()),
                     workstream_summary: Some(ws.head.title),
                     playbook: inherited_pb,
+                    enabled_tools: effective
+                        .extra_builtins()
+                        .into_iter()
+                        .map(|t| t.name().to_owned())
+                        .collect(),
+                    enabled_mcps: effective.extra_mcp_names(),
                 };
                 let rendered = match build_subagent_prompt(&nonce, &task_input) {
                     Ok(t) => t,
@@ -352,6 +426,8 @@ pub(crate) async fn spawn_subagent_session(
                     ends: Ends::Done,
                     proposes: Proposes::Any,
                     nonce: Some(nonce),
+                    tool_policy,
+                    active_mcps,
                 }))
             },
         )
@@ -610,11 +686,16 @@ pub(super) async fn prepare_event_wake(
                     Ok(id) => id,
                     Err(e) => return Ok(Err(e)),
                 };
-                let wake_turn =
-                    match build_wake_turn_with_tools(s, available_bridge_tools, &ws_c, trigger) {
-                        Ok(w) => w,
-                        Err(e) => return Ok(Err(e)),
-                    };
+                let wake_turn = match build_wake_turn_with_tools(
+                    s,
+                    available_bridge_tools,
+                    &sandbox_c,
+                    &ws_c,
+                    trigger,
+                ) {
+                    Ok(w) => w,
+                    Err(e) => return Ok(Err(e)),
+                };
                 let nonce = match Nonce::fresh() {
                     Ok(n) => n,
                     Err(e) => return Ok(Err(e.to_string())),
@@ -785,7 +866,8 @@ async fn deliver_single_wake(ctx: &WakeDeliveryCtx, wake: LeadWake) {
                 ) else {
                     return Ok(None);
                 };
-                let Ok(wake_turn) = build_wake_turn(s, &links_c, &ws_id, trigger) else {
+                let Ok(wake_turn) = build_wake_turn(s, &links_c, &sandbox_c, &ws_id, trigger)
+                else {
                     return Ok(None);
                 };
                 let Ok(nonce) = Nonce::fresh() else {
@@ -1482,6 +1564,7 @@ mod tests {
         let turn = super::build_wake_turn_with_tools(
             &store,
             Vec::new(),
+            &SandboxPaths::default(),
             &ws_id,
             WakeTrigger::UserChat {
                 message: "Status?".into(),

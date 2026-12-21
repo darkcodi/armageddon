@@ -45,7 +45,7 @@ fn make_event(id: &str, subject: &str, occurred: &str, text: &str) -> PerItem<Ev
 
 #[test]
 fn clean_v1_schema_sets_arm3_application_id_and_rejects_foreign_db() {
-    assert_eq!(MIGRATIONS.len(), 2);
+    assert_eq!(MIGRATIONS.len(), 3);
     assert!(REBUILDS.is_empty());
 
     let dir = tempfile::tempdir().unwrap();

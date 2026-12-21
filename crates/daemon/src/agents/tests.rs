@@ -50,6 +50,8 @@ fn setup(kind: AgentKind, capability: SubagentCapability) -> SessionSetup {
         },
         proposes: Proposes::Any,
         nonce: None,
+        tool_policy: Default::default(),
+        active_mcps: Vec::new(),
     }
 }
 
@@ -155,6 +157,7 @@ async fn core_store_live_config_reads_current_workstream_folders() {
         data_dir: Some(tmp.path().join("data")),
         runtime_dir: Some(tmp.path().join("rt")),
         api_socket: Some(tmp.path().join("sock/api.sock")),
+        claude_json: None,
     });
 
     let ws = handle
@@ -615,6 +618,149 @@ async fn end_to_end_splunk_drain_collapse_fast_link_relink_and_lead_rollup() {
     assert_eq!(rolled_up[0]["omitted_count"], 496);
 
     intake.close().await;
+    drop(cs);
+    drop(handle);
+    thread.join();
+}
+
+#[tokio::test]
+async fn core_store_live_config_resolves_tool_policy_mcps_and_lead_write_dirs() {
+    use armageddon_proto::local_api::tools::{
+        BuiltinToolSetting, ConfigurableTool, McpServerSetting, PutToolSettings,
+        SetWorkstreamTools, ToolMode, ToolPolicy, ToolPolicyOverride,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let repo_canon = repo.canonicalize().unwrap();
+    let claude_json = tmp.path().join(".claude.json");
+    std::fs::write(
+        &claude_json,
+        serde_json::to_vec(&json!({
+            "mcpServers": {
+                "linear": { "type": "http", "url": "https://mcp.linear.app/sse" },
+                "github": { "command": "mcp-github" }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (thread, handle) = StoreThread::spawn(Store::open_in_memory().unwrap(), 16).unwrap();
+    let changes = Arc::new(Changes::new());
+    let cs = CoreStore::with_changes(handle.clone(), changes).with_sandbox(SandboxPaths {
+        home: Some(tmp.path().join("home")),
+        data_dir: Some(tmp.path().join("data")),
+        runtime_dir: Some(tmp.path().join("rt")),
+        api_socket: Some(tmp.path().join("sock/api.sock")),
+        claude_json: Some(claude_json),
+    });
+
+    let ws = handle
+        .call(move |s| {
+            let ws = s
+                .create_workstream(
+                    &CreateWorkstream {
+                        key: OpaqueId::try_from("ws-tools-live").unwrap(),
+                        title: "Tools live".into(),
+                        goal: None,
+                        priority: Priority::Normal,
+                        links: Vec::new(),
+                        folders: vec![repo.to_string_lossy().into_owned()],
+                    },
+                    ts("09:00:00").as_jiff(),
+                )
+                .unwrap()
+                .0;
+            // Global: Bash = Ask, linear = Allow, stale = Allow (not in .claude.json).
+            s.put_tool_settings(&PutToolSettings {
+                revision: 0,
+                policy: ToolPolicy {
+                    builtins: vec![BuiltinToolSetting {
+                        tool: ConfigurableTool::Bash,
+                        mode: ToolMode::Ask,
+                    }],
+                    mcps: vec![
+                        McpServerSetting {
+                            server: "linear".into(),
+                            mode: ToolMode::Allow,
+                        },
+                        McpServerSetting {
+                            server: "stale".into(),
+                            mode: ToolMode::Allow,
+                        },
+                    ],
+                },
+            })
+            .unwrap();
+            Ok(ws)
+        })
+        .await
+        .unwrap();
+
+    // Lead gets write_dirs when Bash is enabled, plus only verified active_mcps (`linear`).
+    let lead_sid = cs.new_id().unwrap();
+    let mut lead_rec = sample_record(lead_sid.clone(), AgentKind::Lead);
+    lead_rec.setup.workstream = Some(ws.id.clone());
+    cs.save(lead_rec, ts("09:00:00")).await.unwrap();
+
+    let lead_live = cs
+        .live_session_config(lead_sid.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lead_live.write_dirs, vec![repo_canon]);
+    assert_eq!(lead_live.active_mcps, vec!["linear".to_owned()]);
+    assert_eq!(
+        lead_live.tool_policy.builtin_mode(ConfigurableTool::Bash),
+        ToolMode::Ask
+    );
+
+    // ReadOnly subagent NEVER receives write_dirs even when Bash is enabled.
+    let ro_sid = cs.new_id().unwrap();
+    let mut ro_rec = sample_record(ro_sid.clone(), AgentKind::Subagent);
+    ro_rec.setup.capability = SubagentCapability::ReadOnly;
+    ro_rec.setup.workstream = Some(ws.id.clone());
+    cs.save(ro_rec, ts("09:00:00")).await.unwrap();
+
+    let ro_live = cs.live_session_config(ro_sid).await.unwrap().unwrap();
+    assert!(ro_live.write_dirs.is_empty());
+    assert_eq!(ro_live.active_mcps, vec!["linear".to_owned()]);
+
+    // Per-workstream override turning Bash Off removes Lead's write_dirs on next wake.
+    let ws_id_for_set = ws.id.clone();
+    handle
+        .call(move |s| {
+            s.set_workstream_tool_overrides(
+                &SetWorkstreamTools {
+                    id: ws_id_for_set,
+                    overrides: ToolPolicyOverride {
+                        builtins: vec![BuiltinToolSetting {
+                            tool: ConfigurableTool::Bash,
+                            mode: ToolMode::Off,
+                        }],
+                        mcps: vec![McpServerSetting {
+                            server: "github".into(),
+                            mode: ToolMode::Ask,
+                        }],
+                    },
+                },
+                ts("09:01:00").as_jiff(),
+            )
+            .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let lead_live_after = cs.live_session_config(lead_sid).await.unwrap().unwrap();
+    assert!(lead_live_after.write_dirs.is_empty());
+    assert_eq!(
+        lead_live_after.active_mcps,
+        vec!["github".to_owned(), "linear".to_owned()]
+    );
+
     drop(cs);
     drop(handle);
     thread.join();

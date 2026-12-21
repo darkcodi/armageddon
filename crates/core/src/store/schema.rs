@@ -8,7 +8,7 @@
 pub const APPLICATION_ID: i32 = 0x4152_4D33;
 
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
-pub const MIGRATIONS: &[&str] = &[V1, V2];
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3];
 
 /// Versions that rebuild a table referenced by others.
 #[cfg(test)]
@@ -1586,4 +1586,20 @@ CREATE INDEX fast_link_rules_by_proposal ON fast_link_rules (proposal_id) WHERE 
 CREATE INDEX fast_link_rules_by_expiry ON fast_link_rules (expires_at);
 
 ALTER TABLE event_categorizations ADD COLUMN fast_link_key TEXT;
+"#;
+
+/// V3: global tool & MCP settings and per-workstream overrides.
+const V3: &str = r#"
+CREATE TABLE tool_settings (
+  singleton   INTEGER PRIMARY KEY CHECK (singleton = 1),
+  revision    INTEGER NOT NULL DEFAULT 0 CHECK (revision BETWEEN 0 AND 4294967295),
+  policy_json TEXT    NOT NULL DEFAULT '{}' CHECK (json_valid(policy_json))
+) STRICT;
+INSERT INTO tool_settings (singleton) VALUES (1);
+
+CREATE TABLE workstream_tool_overrides (
+  workstream_id TEXT    PRIMARY KEY REFERENCES workstreams (id) ON DELETE CASCADE,
+  override_json TEXT    NOT NULL DEFAULT '{}' CHECK (json_valid(override_json)),
+  updated_at    INTEGER NOT NULL
+) STRICT;
 "#;

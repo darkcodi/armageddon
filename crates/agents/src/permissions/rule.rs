@@ -226,6 +226,10 @@ pub enum Matcher {
     /// The investigator's request of this kind to this bridge, whatever its params.
     #[serde(rename = "bridge_request")]
     BridgeRequest { bridge: BridgeId, kind: RequestKind },
+    /// One configured optional built-in or external MCP tool (`WebSearch`, `WebFetch`,
+    /// `mcp__<server>__<tool>`).
+    #[serde(rename = "tool")]
+    Tool { name: String },
 }
 
 /// `bridge_request`'s input, when it reads as the tool's arguments.
@@ -287,23 +291,25 @@ impl Matcher {
             Self::Edit {} => BuiltinTool::Edit.name().into(),
             Self::Write {} => BuiltinTool::Write.name().into(),
             Self::BridgeRequest { .. } => McpTool::BridgeRequest.rule(),
+            Self::Tool { name } => name.clone(),
         }
     }
 
-    /// Whether `role` asks for this tool at all: only then can a rule for it exist.
+    /// Whether `role` may hold a rule for this matcher at all (actual availability is also
+    /// checked against the run's live [`EffectiveTools`](crate::roles::EffectiveTools)).
     pub fn in_role(&self, role: AgentKind) -> bool {
-        let cap = if role == AgentKind::Subagent {
-            SubagentCapability::WriteFolders
-        } else {
-            SubagentCapability::ReadOnly
-        };
-        let spec = RoleSpec::of(role, cap);
-        let builtin = |b: BuiltinTool| spec.tools.contains(&b);
+        let spec = RoleSpec::of(role, SubagentCapability::ReadOnly);
         match self {
-            Self::BashPrefix { .. } => builtin(BuiltinTool::Bash),
-            Self::Edit {} => builtin(BuiltinTool::Edit),
-            Self::Write {} => builtin(BuiltinTool::Write),
+            Self::BashPrefix { .. } | Self::Edit {} | Self::Write {} => {
+                matches!(role, AgentKind::Lead | AgentKind::Subagent)
+            }
             Self::BridgeRequest { .. } => spec.allows_dynamic_tools(),
+            Self::Tool { name } => {
+                matches!(role, AgentKind::Lead | AgentKind::Subagent)
+                    && (name == BuiltinTool::WebSearch.name()
+                        || name == BuiltinTool::WebFetch.name()
+                        || hook::external_mcp_server(name).is_some())
+            }
         }
     }
 
@@ -311,19 +317,27 @@ impl Matcher {
         if req.tool_name != self.tool() {
             return false;
         }
+        let effective = run.effective_tools();
         match self {
             Self::BashPrefix { prefix } => {
-                blocked_inside(run, req)
+                effective.has_tool(BuiltinTool::Bash.name())
+                    && blocked_inside(run, req)
                     && req
                         .input
                         .get("command")
                         .and_then(Value::as_str)
                         .is_some_and(|c| prefix.covers(c))
             }
-            Self::Edit {} | Self::Write {} => file_inside(run, &req.input),
+            Self::Edit {} => {
+                effective.has_tool(BuiltinTool::Edit.name()) && file_inside(run, &req.input)
+            }
+            Self::Write {} => {
+                effective.has_tool(BuiltinTool::Write.name()) && file_inside(run, &req.input)
+            }
             Self::BridgeRequest { bridge, kind } => {
                 bridge_request(&req.input).is_some_and(|b| &b.bridge == bridge && &b.kind == kind)
             }
+            Self::Tool { name } => effective.has_tool(name),
         }
     }
 }
@@ -411,7 +425,14 @@ impl Rule {
     ) -> Result<Self, NoRule> {
         let workstream = run.workstream.clone().ok_or(NoRule::Loose)?;
         let tool = req.tool_name.as_str();
+        let effective = run.effective_tools();
         let matcher = if tool == BuiltinTool::Bash.name() {
+            if !effective.has_tool(tool) {
+                return Err(NoRule::NotInRole {
+                    role: run.kind,
+                    tool: tool.to_owned(),
+                });
+            }
             let prefix = req
                 .input
                 .get("command")
@@ -421,14 +442,39 @@ impl Rule {
                 .ok_or(NoRule::Uncoverable)?;
             Matcher::BashPrefix { prefix }
         } else if tool == BuiltinTool::Edit.name() {
+            if !effective.has_tool(tool) {
+                return Err(NoRule::NotInRole {
+                    role: run.kind,
+                    tool: tool.to_owned(),
+                });
+            }
             Matcher::Edit {}
         } else if tool == BuiltinTool::Write.name() {
+            if !effective.has_tool(tool) {
+                return Err(NoRule::NotInRole {
+                    role: run.kind,
+                    tool: tool.to_owned(),
+                });
+            }
             Matcher::Write {}
         } else if tool == McpTool::BridgeRequest.rule() {
             let b = bridge_request(&req.input).ok_or(NoRule::Uncoverable)?;
             Matcher::BridgeRequest {
                 bridge: b.bridge,
                 kind: b.kind,
+            }
+        } else if tool == BuiltinTool::WebSearch.name()
+            || tool == BuiltinTool::WebFetch.name()
+            || hook::external_mcp_server(tool).is_some()
+        {
+            if !effective.has_tool(tool) {
+                return Err(NoRule::NotInRole {
+                    role: run.kind,
+                    tool: tool.to_owned(),
+                });
+            }
+            Matcher::Tool {
+                name: tool.to_owned(),
             }
         } else {
             return Err(NoRule::NoMatcher(tool.to_owned()));

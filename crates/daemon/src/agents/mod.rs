@@ -76,7 +76,20 @@ pub(crate) struct Agents {
     intake: Arc<Intake>,
 }
 
-fn sandbox_paths(data_dir: &Path, socket: &Path) -> SandboxPaths {
+pub(crate) fn env_claude_json_path() -> Option<PathBuf> {
+    let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    armageddon_agents::claude::user_mcp::user_claude_json_from_paths(
+        config_dir.as_deref(),
+        home.as_deref(),
+    )
+}
+
+fn sandbox_paths(data_dir: &Path, socket: &Path, claude_json: Option<PathBuf>) -> SandboxPaths {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let runtime_dir = if cfg!(target_os = "macos") {
         std::env::var_os("TMPDIR").map(PathBuf::from)
@@ -88,6 +101,7 @@ fn sandbox_paths(data_dir: &Path, socket: &Path) -> SandboxPaths {
         data_dir: Some(data_dir.to_owned()),
         runtime_dir,
         api_socket: Some(socket.to_owned()),
+        claude_json: claude_json.or_else(env_claude_json_path),
     }
 }
 
@@ -97,11 +111,13 @@ impl Agents {
         config: Config,
         data: &Path,
         socket: &Path,
+        claude_json: Option<PathBuf>,
         store: StoreHandle,
         registry: Arc<Registry>,
         executor: Arc<Executor>,
         timer: Arc<dyn Timer>,
     ) -> Result<Option<Self>, String> {
+        let resolved_claude_json = claude_json.clone().or_else(env_claude_json_path);
         let links = registry.links().clone();
         let make: Box<dyn FnOnce(Governor) -> Drivers + Send> = match config {
             Config::Production => {
@@ -112,7 +128,8 @@ impl Agents {
                     return Ok(None);
                 };
                 let socket = socket.to_owned();
-                Box::new(move |g| launch::drivers(program, &socket, g))
+                let claude_json = resolved_claude_json.clone();
+                Box::new(move |g| launch::drivers(program, &socket, g, claude_json))
             }
             Config::Injected(make) => make,
         };
@@ -140,7 +157,7 @@ impl Agents {
             std::fs::create_dir_all(&cwd).map_err(|e| format!("agents folder: {e}"))?;
             std::fs::create_dir_all(&run_dir).map_err(|e| format!("run folder: {e}"))?;
         }
-        let sandbox = sandbox_paths(&data_dir, socket);
+        let sandbox = sandbox_paths(&data_dir, socket, resolved_claude_json);
 
         let settings = store
             .call(|s| Ok(s.agent_settings()))

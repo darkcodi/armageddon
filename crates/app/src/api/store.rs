@@ -567,6 +567,26 @@ impl Store {
         self.call(params)
     }
 
+    /// `workstreams.tools_get`: read a workstream's tool & MCP overrides alongside global defaults.
+    pub fn get_workstream_tools(
+        &mut self,
+        params: &armageddon_proto::local_api::tools::GetWorkstreamTools,
+    ) -> impl Future<Output = Result<armageddon_proto::local_api::tools::WorkstreamTools, CallError>>
+    + 'static
+    + use<> {
+        self.call(params)
+    }
+
+    /// `workstreams.tools_set`: replace a workstream's tool & MCP overrides.
+    pub fn set_workstream_tools(
+        &mut self,
+        params: &armageddon_proto::local_api::tools::SetWorkstreamTools,
+    ) -> impl Future<Output = Result<armageddon_proto::local_api::tools::WorkstreamTools, CallError>>
+    + 'static
+    + use<> {
+        self.call(params)
+    }
+
     /// `commitments.add`: add a promise to a workstream.
     pub fn add_commitment(
         &mut self,

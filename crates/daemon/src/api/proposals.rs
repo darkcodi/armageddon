@@ -22,8 +22,10 @@
 
 use std::sync::Arc;
 
+use armageddon_agents::claude::user_mcp::discover_user_mcps;
 use armageddon_core::store::{CallError, PayloadCheck, Store};
 use armageddon_proto::local_api::proposals::Suggestion;
+use armageddon_proto::local_api::tools::WorkstreamTools;
 use armageddon_proto::local_api::workstreams::{GetWorkstream, WorkstreamState};
 use armageddon_proto::local_api::{ApiError, ApiErrorCode, Empty, Params, ProposalId};
 use jiff::tz::TimeZone;
@@ -183,6 +185,36 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
         }
         Params::WorkstreamsSetFolders(p) => {
             ok(&change(ctx, None, move |s, now| s.set_workstream_folders(&p, now)).await?)
+        }
+        Params::WorkstreamsToolsGet(p) => {
+            let id = p.id.clone();
+            let (global, overrides) =
+                read(ctx, move |s| s.workstream_tool_overrides(&p.id)).await?;
+            let effective = global.resolve(&overrides);
+            let (_, discovered_mcps) = discover_user_mcps(ctx.claude_json.as_deref());
+            ok(&WorkstreamTools {
+                id,
+                overrides,
+                effective,
+                global,
+                discovered_mcps,
+            })
+        }
+        Params::WorkstreamsToolsSet(p) => {
+            let id = p.id.clone();
+            let (global, overrides) = change(ctx, None, move |s, now| {
+                s.set_workstream_tool_overrides(&p, now)
+            })
+            .await?;
+            let effective = global.resolve(&overrides);
+            let (_, discovered_mcps) = discover_user_mcps(ctx.claude_json.as_deref());
+            ok(&WorkstreamTools {
+                id,
+                overrides,
+                effective,
+                global,
+                discovered_mcps,
+            })
         }
         Params::WorkstreamProposalsList(_) => {
             ok(&read(ctx, |s| Ok(s.list_workstream_proposals()?)).await?)

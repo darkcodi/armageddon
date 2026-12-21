@@ -11,6 +11,7 @@ mod promises;
 pub(crate) mod split;
 #[cfg(test)]
 mod tests;
+mod tools;
 mod words;
 
 pub(crate) use words::state as state_label;

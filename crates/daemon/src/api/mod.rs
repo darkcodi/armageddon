@@ -58,6 +58,8 @@ pub struct Ctx {
     /// `--dev`: `dev.propose` is served.
     pub dev: bool,
     pub timer: Arc<dyn Timer>,
+    /// Resolved path to the user's `~/.claude.json` for MCP discovery.
+    pub claude_json: Option<PathBuf>,
     pub info: Info,
 }
 

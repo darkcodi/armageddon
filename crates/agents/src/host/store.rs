@@ -13,6 +13,7 @@ use armageddon_proto::local_api::agents::asks::{
 };
 use armageddon_proto::local_api::agents::transcript::{EntryWhat, ToolCall};
 use armageddon_proto::local_api::ids::{AskId, PlaybookId, WorkstreamId, WorkstreamProposalId};
+use armageddon_proto::local_api::tools::ToolPolicy;
 use armageddon_proto::time::Timestamp;
 use armageddon_proto::vocab::RequestKind;
 use serde::{Deserialize, Serialize};
@@ -46,6 +47,8 @@ pub struct LiveSessionConfig {
     pub model: Option<String>,
     pub budget_usd: Option<f64>,
     pub sandbox_dir: Option<PathBuf>,
+    pub tool_policy: ToolPolicy,
+    pub active_mcps: Vec<String>,
 }
 
 /// What a session is started with.
@@ -85,6 +88,12 @@ pub struct SessionSetup {
     pub proposes: Proposes,
     /// Optional nonce kept for continuity.
     pub nonce: Option<Nonce>,
+    /// Effective tool and MCP policy resolved for this session.
+    #[serde(default, skip_serializing_if = "ToolPolicy::is_empty")]
+    pub tool_policy: ToolPolicy,
+    /// Enabled external MCP server names verified present in `~/.claude.json`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_mcps: Vec<String>,
 }
 
 const fn default_read_only() -> SubagentCapability {

@@ -6,6 +6,7 @@ pub(crate) mod group;
 pub mod inference;
 pub mod leftovers;
 pub mod session;
+pub mod user_mcp;
 pub mod wire;
 
 pub use argv::{LaunchSpec, Start};

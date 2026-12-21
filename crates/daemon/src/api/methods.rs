@@ -131,6 +131,8 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         | Method::AgentsHandBack
         | Method::AgentsRetry
         | Method::AgentsSettingsPut
+        | Method::ToolsSettingsGet
+        | Method::ToolsSettingsPut
         | Method::Status
         | Method::BridgesList
         | Method::BridgesGet
@@ -167,6 +169,8 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         | Method::WorkstreamsUpdate
         | Method::WorkstreamsDelete
         | Method::WorkstreamsSetFolders
+        | Method::WorkstreamsToolsGet
+        | Method::WorkstreamsToolsSet
         | Method::WorkstreamsNote
         | Method::WorkstreamsWatch
         | Method::WorkstreamsMarkShown
@@ -297,6 +301,8 @@ pub(super) async fn call(
         | Params::WorkstreamsUpdate(_)
         | Params::WorkstreamsDelete(_)
         | Params::WorkstreamsSetFolders(_)
+        | Params::WorkstreamsToolsGet(_)
+        | Params::WorkstreamsToolsSet(_)
         | Params::WorkstreamsNote(_)
         | Params::WorkstreamsWatch(_)
         | Params::WorkstreamsMarkShown(_)
@@ -332,7 +338,9 @@ pub(super) async fn call(
         | Params::AgentsLiveStarted(_)
         | Params::AgentsHandBack(_)
         | Params::AgentsRetry(_)
-        | Params::AgentsSettingsPut(_)) => super::agents::call(ctx, params, caller, peer).await,
+        | Params::AgentsSettingsPut(_)
+        | Params::ToolsSettingsGet(_)
+        | Params::ToolsSettingsPut(_)) => super::agents::call(ctx, params, caller, peer).await,
         params @ (Params::AttentionGet(_)
         | Params::FocusStop(_)
         | Params::FocusStart(_)

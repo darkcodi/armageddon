@@ -176,7 +176,17 @@ pub fn answer(
 ) -> Option<PermissionAnswer> {
     let tool = req.tool_name.as_str();
     let class = hook::class(tool);
-    if !hook::in_role(run.kind, run.capability, tool, class) {
+    let effective = run.effective_tools();
+    let check_fence = Fence {
+        kind: run.kind,
+        capability: run.capability,
+        write_dirs: run.write_dirs.clone(),
+        deny_read: run.deny_read.clone(),
+        api_socket: run.api_socket.clone(),
+        extra_tools: effective.extra_builtins(),
+        allowed_mcps: effective.extra_mcp_names(),
+    };
+    if !hook::in_fence(&check_fence, tool, class) {
         return Some(PermissionAnswer::Deny {
             message: format!("This agent has no tool {}.", Cut::new(tool, SHORT).text),
         });
@@ -186,6 +196,9 @@ pub fn answer(
         return Some(PermissionAnswer::Deny { message });
     }
     if class == Class::ReadOnly {
+        return Some(PermissionAnswer::AllowOnce);
+    }
+    if effective.allows_tool(tool) {
         return Some(PermissionAnswer::AllowOnce);
     }
     if tool == McpTool::BridgeRequest.rule() {
@@ -231,12 +244,15 @@ pub fn answer(
 /// The hook's judge again, on a call about to be allowed: its words when it denies. Nothing
 /// here, a rule or the person, allows what the fence refuses.
 pub fn fence(run: &RunFacts, req: &PermissionRequest) -> Option<String> {
+    let effective = run.effective_tools();
     let fence = Fence {
         kind: run.kind,
         capability: run.capability,
         write_dirs: run.write_dirs.clone(),
         deny_read: run.deny_read.clone(),
         api_socket: run.api_socket.clone(),
+        extra_tools: effective.extra_builtins(),
+        allowed_mcps: effective.extra_mcp_names(),
     };
     let call = json!({"tool_name": req.tool_name, "tool_input": req.input});
     match hook::judge(&fence, call.to_string().as_bytes()) {

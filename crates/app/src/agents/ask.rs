@@ -148,6 +148,15 @@ fn scope(rule: &AlwaysAllow) -> String {
         AlwaysAllow::BridgeRequest { bridge, kind } => {
             format!("All {} requests to {}", kind.as_str(), bridge.as_str())
         }
+        AlwaysAllow::Tool { tool } => {
+            if let Some(rest) = tool.strip_prefix("mcp__")
+                && let Some((server, name)) = rest.split_once("__")
+            {
+                format!("All {} calls on {}", visible(name), visible(server))
+            } else {
+                format!("All {} calls in this workstream", visible(tool))
+            }
+        }
     }
 }
 

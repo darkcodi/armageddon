@@ -16,6 +16,7 @@ mod playbooks;
 mod recent;
 mod rules;
 mod secret_input;
+pub(crate) mod tools;
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -55,6 +56,7 @@ pub enum Page {
     Rules,
     Attention,
     Agents,
+    Tools,
     Playbooks,
     Appearance,
     General,
@@ -62,11 +64,12 @@ pub enum Page {
 
 impl Page {
     /// The pages after Bridges, in the nav's order, with their titles.
-    const REST: [(Page, &'static str); 7] = [
+    const REST: [(Page, &'static str); 8] = [
         (Page::Autonomy, "Autonomy"),
         (Page::Rules, "Rules and memory"),
         (Page::Attention, "Attention"),
         (Page::Agents, "Agents"),
+        (Page::Tools, "Tools"),
         (Page::Playbooks, "Playbooks"),
         (Page::Appearance, "Appearance"),
         (Page::General, "General"),
@@ -84,6 +87,7 @@ impl Page {
             Page::Rules => "rules".into(),
             Page::Attention => "attention".into(),
             Page::Agents => "agents".into(),
+            Page::Tools => "tools".into(),
             Page::Playbooks => "playbooks".into(),
             Page::Appearance => "appearance".into(),
             Page::General => "general".into(),
@@ -152,6 +156,7 @@ pub struct SettingsWindow {
     autonomy: Option<Entity<autonomy::Page>>,
     attention: Option<Entity<attention::Page>>,
     agents: Option<Entity<agents::Agents>>,
+    tools: Option<Entity<tools::Tools>>,
     playbooks: Option<Entity<playbooks::Playbooks>>,
     rules: Option<Entity<rules::Rules>>,
     appearance: Option<Entity<appearance::Page>>,
@@ -282,6 +287,11 @@ impl SettingsWindow {
         {
             form.update(cx, |form, cx| form.save(window, cx));
         }
+        if self.page == Page::Tools
+            && let Some(form) = &self.tools
+        {
+            form.update(cx, |form, cx| form.save(window, cx));
+        }
         if self.page == Page::Playbooks
             && let Some(form) = &self.playbooks
         {
@@ -346,6 +356,7 @@ impl SettingsWindow {
             autonomy: None,
             attention: None,
             agents: None,
+            tools: None,
             playbooks: None,
             rules: None,
             appearance: None,
@@ -683,6 +694,11 @@ impl SettingsWindow {
             {
                 form.update(cx, |form, cx| form.open(window, cx));
             }
+            if page == Page::Tools
+                && let Some(form) = &self.tools
+            {
+                form.update(cx, |form, cx| form.open(window, cx));
+            }
             if page == Page::Playbooks
                 && let Some(form) = &self.playbooks
             {
@@ -1004,6 +1020,12 @@ impl SettingsWindow {
                     .get_or_insert_with(|| cx.new(|cx| agents::Agents::new(window, cx)));
                 Some(form.clone().into_any_element())
             }
+            Page::Tools => {
+                let form = self
+                    .tools
+                    .get_or_insert_with(|| cx.new(|cx| tools::Tools::new(window, cx)));
+                Some(form.clone().into_any_element())
+            }
             Page::Playbooks => {
                 let page = self
                     .playbooks
@@ -1103,7 +1125,10 @@ impl SettingsWindow {
                     }),
             )
             .child(
-                if matches!(self.page, Page::Agents | Page::Attention | Page::Autonomy) {
+                if matches!(
+                    self.page,
+                    Page::Agents | Page::Tools | Page::Attention | Page::Autonomy
+                ) {
                     // These pages manage their own scrolling rows.
                     div()
                         .flex()

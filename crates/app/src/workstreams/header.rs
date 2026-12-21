@@ -16,6 +16,7 @@ use jiff::tz::TimeZone;
 
 use super::folders::{FoldersChanged, FoldersPanel};
 use super::promises::{PromisesChanged, PromisesPanel, promise_counts};
+use super::tools::{ToolsChanged, ToolsPanel, tools_summary};
 use crate::api::{store::Store, words::call_error};
 use crate::clock::Clock;
 use crate::dialogs;
@@ -34,6 +35,7 @@ enum OpenMenu {
     Priority,
     Promises,
     Folders,
+    Tools,
     Overflow,
 }
 
@@ -75,6 +77,7 @@ pub(crate) struct WorkstreamHeader {
     open_menu: Option<OpenMenu>,
     promises_panel: Option<Entity<PromisesPanel>>,
     folders_panel: Option<Entity<FoldersPanel>>,
+    tools_panel: Option<Entity<ToolsPanel>>,
     chat_collapsed: bool,
     busy: bool,
     error: Option<String>,
@@ -98,6 +101,7 @@ impl WorkstreamHeader {
             open_menu: None,
             promises_panel: None,
             folders_panel: None,
+            tools_panel: None,
             chat_collapsed: false,
             busy: false,
             error: None,
@@ -246,6 +250,22 @@ impl WorkstreamHeader {
             .detach();
             self.folders_panel = Some(panel);
             self.open_menu = Some(OpenMenu::Folders);
+        }
+        cx.notify();
+    }
+
+    fn toggle_tools(&mut self, cx: &mut Context<Self>) {
+        if self.open_menu == Some(OpenMenu::Tools) {
+            self.open_menu = None;
+        } else {
+            let id = self.id.clone();
+            let panel = cx.new(|cx| ToolsPanel::new(id, cx));
+            cx.subscribe(&panel, |_, _, _: &ToolsChanged, cx| {
+                cx.emit(HeaderEvent::Changed);
+            })
+            .detach();
+            self.tools_panel = Some(panel);
+            self.open_menu = Some(OpenMenu::Tools);
         }
         cx.notify();
     }
@@ -731,6 +751,44 @@ impl Render for WorkstreamHeader {
                             )
                             .when(open_menu == Some(OpenMenu::Folders), |d| {
                                 d.children(self.folders_panel.clone().map(|panel| {
+                                    gpui::deferred(
+                                        div()
+                                            .absolute()
+                                            .top(px(32.))
+                                            .left_0()
+                                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                                this.open_menu = None;
+                                                cx.notify();
+                                            }))
+                                            .child(panel),
+                                    )
+                                    .with_priority(2)
+                                }))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .child({
+                                let override_count =
+                                    head.as_ref().map_or(0, |h| h.tool_overrides_count);
+                                chip(
+                                    "ws-tools-btn",
+                                    tools_summary(override_count),
+                                    open_menu == Some(OpenMenu::Tools),
+                                )
+                                .debug_selector(|| "ws-tools-btn".into())
+                                .when(override_count == 0, |d| {
+                                    d.child(icon("terminal", 12, theme.muted_foreground))
+                                })
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.toggle_tools(cx);
+                                    },
+                                ))
+                            })
+                            .when(open_menu == Some(OpenMenu::Tools), |d| {
+                                d.children(self.tools_panel.clone().map(|panel| {
                                     gpui::deferred(
                                         div()
                                             .absolute()

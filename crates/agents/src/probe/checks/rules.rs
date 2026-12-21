@@ -107,6 +107,8 @@ pub(super) async fn permission_rules(ctx: &Ctx) -> Result<(), String> {
             write_dirs: vec![work.clone()],
             deny_read: Vec::new(),
             api_socket: None,
+            tool_policy: Default::default(),
+            active_mcps: Vec::new(),
         };
         let host = ScriptedHost::new(PreAllowed::none());
         if with_rule {

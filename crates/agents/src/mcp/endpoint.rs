@@ -42,6 +42,7 @@
 //! - **The probe** binds in a fresh 0700 folder of its own in the system's temporary folder,
 //!   removed when its check ends.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -283,12 +284,21 @@ impl Endpoint {
     /// beside the socket, and returns its path. The file goes with the socket: at the first
     /// valid connection, at the deadline, or when the endpoint is dropped.
     pub fn write_config(&mut self, armctl: &str) -> io::Result<PathBuf> {
+        self.write_config_with_extra(armctl, &BTreeMap::new())
+    }
+
+    /// Writes `--mcp-config` with Armageddon's server plus any enabled user-level MCP servers.
+    pub fn write_config_with_extra(
+        &mut self,
+        armctl: &str,
+        extra: &BTreeMap<String, serde_json::Value>,
+    ) -> io::Result<PathBuf> {
         let dir = self
             .path
             .parent()
             .ok_or_else(|| io::Error::other("the socket has no folder"))?
             .to_owned();
-        let file = McpConfigFile::write(&dir, &self.mcp_server(armctl))?;
+        let file = McpConfigFile::write_with_extra(&dir, &self.mcp_server(armctl), extra)?;
         let path = file.path().to_owned();
         self.config = Some(file);
         Ok(path)

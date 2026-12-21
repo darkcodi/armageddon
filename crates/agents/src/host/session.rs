@@ -429,6 +429,8 @@ impl Task {
                 cwd: rec.setup.cwd.clone(),
                 write_dirs: rec.setup.write_dirs.clone(),
                 deny_read: rec.setup.deny_read.clone(),
+                tool_policy: rec.setup.tool_policy.clone(),
+                active_mcps: rec.setup.active_mcps.clone(),
                 resumed,
                 run,
                 tools: Arc::clone(&self.shared.tools) as Arc<dyn crate::mcp::ToolHost>,
@@ -794,6 +796,8 @@ impl Task {
             rec.setup.write_dirs = live_cfg.write_dirs;
             rec.setup.deny_read = live_cfg.deny_read;
             rec.setup.sandbox_dir = live_cfg.sandbox_dir;
+            rec.setup.tool_policy = live_cfg.tool_policy;
+            rec.setup.active_mcps = live_cfg.active_mcps;
             if live_cfg.model.is_some() {
                 rec.setup.model = live_cfg.model;
             }
@@ -954,6 +958,8 @@ impl Task {
             write_dirs: launch.write_dirs.clone(),
             deny_read: launch.deny_read.clone(),
             sandbox_dir: rec.setup.sandbox_dir.clone(),
+            tool_policy: launch.tool_policy.clone(),
+            active_mcps: launch.active_mcps.clone(),
         };
         rec.model = spec.model().to_owned();
         let handle = match admitted.start(spec).await {
@@ -986,6 +992,8 @@ impl Task {
                 write_dirs: launch.write_dirs.clone(),
                 deny_read: launch.deny_read.clone(),
                 api_socket: launch.api_socket.clone(),
+                tool_policy: launch.tool_policy.clone(),
+                active_mcps: launch.active_mcps.clone(),
             },
         );
         let Some(turn) = rec.queued_turn.take() else {

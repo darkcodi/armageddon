@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use armageddon_proto::local_api::ids::WorkstreamId;
+use armageddon_proto::local_api::tools::ToolPolicy;
 
 use super::store::HostSessionId;
 use crate::mcp::endpoint::ParentPid;
@@ -25,6 +26,8 @@ pub struct LaunchFor {
     pub cwd: PathBuf,
     pub write_dirs: Vec<PathBuf>,
     pub deny_read: Vec<PathBuf>,
+    pub tool_policy: ToolPolicy,
+    pub active_mcps: Vec<String>,
     /// Whether the run resumes Claude Code's session.
     pub resumed: bool,
     /// The run, as its endpoint's server names it.
@@ -54,6 +57,8 @@ pub struct Launch {
     pub hook: Option<HookCommand>,
     pub write_dirs: Vec<PathBuf>,
     pub deny_read: Vec<PathBuf>,
+    pub tool_policy: ToolPolicy,
+    pub active_mcps: Vec<String>,
     pub api_socket: Option<PathBuf>,
     pub parent: Option<ParentPid>,
     pub ended: BoxFuture<'static, crate::mcp::endpoint::End>,

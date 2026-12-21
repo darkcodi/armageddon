@@ -1,6 +1,7 @@
 //! What a caller says about a session or a call. The daemon fills these in; the runtimes
 //! turn them into processes.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write as _};
 use std::os::unix::fs::{
@@ -10,9 +11,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use armageddon_proto::local_api::ids::LiveId;
+use armageddon_proto::local_api::tools::ToolPolicy;
+use serde_json::Value;
 
 use crate::model::{AgentKind, SessionId, SubagentCapability};
-use crate::roles::{RoleKind, RoleSpec};
+use crate::roles::{EffectiveTools, RoleKind, RoleSpec};
 
 /// A run's budget in US dollars: positive and finite (`--max-budget-usd`).
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
@@ -71,8 +74,19 @@ pub struct McpConfigFile {
 impl McpConfigFile {
     /// Writes `server`'s config in a new folder `<random hex>` in `parent`, which must exist.
     pub fn write(parent: &Path, server: &McpServer) -> io::Result<Self> {
-        let json = crate::claude::argv::canonical(&crate::claude::argv::mcp_config(server))
-            .map_err(|e| io::Error::other(e.to_string()))?;
+        Self::write_with_extra(parent, server, &BTreeMap::new())
+    }
+
+    /// Writes `server`'s config together with any enabled user-level MCP servers in `extra`.
+    pub fn write_with_extra(
+        parent: &Path,
+        server: &McpServer,
+        extra: &BTreeMap<String, Value>,
+    ) -> io::Result<Self> {
+        let json = crate::claude::argv::canonical(&crate::claude::argv::mcp_config_with_extra(
+            server, extra,
+        ))
+        .map_err(|e| io::Error::other(e.to_string()))?;
         let mut b = [0u8; 8];
         getrandom::fill(&mut b).map_err(|e| io::Error::other(e.to_string()))?;
         let name: String = b.iter().map(|x| format!("{x:02x}")).collect();
@@ -243,11 +257,24 @@ pub struct SessionSpec {
     /// Optional private `0700` directory (e.g. `<data_dir>/run/`) for per-run `--settings`
     /// and live settings files instead of global `/tmp`.
     pub sandbox_dir: Option<PathBuf>,
+    /// Effective tool & MCP policy (global defaults merged with workstream overrides).
+    pub tool_policy: ToolPolicy,
+    /// Enabled user-level MCP server names actually present in `~/.claude.json` for this run.
+    pub active_mcps: Vec<String>,
 }
 
 impl SessionSpec {
     pub fn role_spec(&self) -> RoleSpec {
         RoleSpec::of(self.kind, self.capability)
+    }
+
+    pub fn effective_tools(&self) -> EffectiveTools {
+        EffectiveTools::resolve(
+            self.kind,
+            self.capability,
+            &self.tool_policy,
+            &self.active_mcps,
+        )
     }
 
     pub fn model(&self) -> &str {

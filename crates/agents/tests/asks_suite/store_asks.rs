@@ -70,6 +70,8 @@ fn record(n: u32, kind: AgentKind, workstream: Option<&WorkstreamId>) -> Session
             ends: Ends::Idle,
             proposes: Proposes::Any,
             nonce: None,
+            tool_policy: Default::default(),
+            active_mcps: Vec::new(),
         },
         model: "claude-haiku-5-5".into(),
         state: SessionState::Queued {

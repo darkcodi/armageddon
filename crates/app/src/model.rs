@@ -370,6 +370,7 @@ mod sidebar_tests {
                     lead_session: None,
                     folders: Vec::new(),
                     promises_due: 0,
+                    tool_overrides_count: 0,
                 }
             };
         let heads = vec![

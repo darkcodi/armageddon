@@ -40,6 +40,8 @@ fn run(
         write_dirs: worktree.map(|p| vec![p.to_owned()]).unwrap_or_default(),
         deny_read: Vec::new(),
         api_socket: None,
+        tool_policy: Default::default(),
+        active_mcps: Vec::new(),
     }
 }
 
@@ -554,7 +556,7 @@ fn no_rule_can_be_made_for_a_tool_outside_the_role() {
         );
     }
     // A tool with no matcher can't have a rule at all, in any role.
-    for tool in ["Read", "WebFetch", "mcp__armageddon__pin_set", "Task"] {
+    for tool in ["Read", "NotebookEdit", "mcp__armageddon__pin_set", "Task"] {
         let r = run(
             AgentKind::Subagent,
             SubagentCapability::WriteFolders,
@@ -587,7 +589,8 @@ fn a_stored_rule_is_checked_again_as_it_is_read() {
     );
     for (role, matcher) in [
         ("drafter", json!({"tool": "Bash", "prefix": ["cargo"]})),
-        ("lead", json!({"tool": "Edit"})),
+        ("categorizer", json!({"tool": "Edit"})),
+        ("categorizer", json!({"tool": "tool", "name": "WebFetch"})),
         ("categorizer", json!({"tool": "Bash", "prefix": ["cargo"]})),
         (
             "categorizer",
@@ -1142,6 +1145,8 @@ async fn sensitive_dynamic_read_triggers_permission_ask_and_allows_when_person_a
             write_dirs: Vec::new(),
             deny_read: Vec::new(),
             sandbox_dir: None,
+            tool_policy: Default::default(),
+            active_mcps: Vec::new(),
         })
         .await
         .unwrap(),
@@ -1253,4 +1258,92 @@ fn request_autonomy_allows_by_default_including_sensitive_asks_and_denies_never(
         builtin::answer(&inv, &never_dyn, &pre),
         Some(PermissionAnswer::Deny { .. })
     ));
+}
+
+#[test]
+fn configurable_tools_and_mcps_follow_policy_and_rules_respect_off() {
+    use armageddon_proto::local_api::tools::{
+        BuiltinToolSetting, ConfigurableTool, McpServerSetting, ToolMode, ToolPolicy,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let wt = tmp.path().canonicalize().unwrap();
+    let pre = PreAllowed::none();
+
+    let mut lead = run(
+        AgentKind::Lead,
+        SubagentCapability::ReadOnly,
+        WS_A,
+        Some(&wt),
+    );
+    lead.tool_policy = ToolPolicy {
+        builtins: vec![
+            BuiltinToolSetting {
+                tool: ConfigurableTool::Bash,
+                mode: ToolMode::Ask,
+            },
+            BuiltinToolSetting {
+                tool: ConfigurableTool::WebSearch,
+                mode: ToolMode::Allow,
+            },
+        ],
+        mcps: vec![
+            McpServerSetting {
+                server: "linear".into(),
+                mode: ToolMode::Ask,
+            },
+            McpServerSetting {
+                server: "docs".into(),
+                mode: ToolMode::Allow,
+            },
+        ],
+    };
+    lead.active_mcps = vec!["linear".into(), "docs".into()];
+
+    // WebSearch (Allow) and docs MCP (Allow) auto-allow without asking.
+    let ws_req = req("WebSearch", json!({"query": "rust"}));
+    assert_eq!(
+        builtin::answer(&lead, &ws_req, &pre),
+        Some(PermissionAnswer::AllowOnce)
+    );
+    let docs_req = req("mcp__docs__search", json!({"q": "gpui"}));
+    assert_eq!(
+        builtin::answer(&lead, &docs_req, &pre),
+        Some(PermissionAnswer::AllowOnce)
+    );
+
+    // Bash (Ask) and linear MCP (Ask) prompt the person (answer == None) and can form rules.
+    let bash_req = bash("git status");
+    assert_eq!(builtin::answer(&lead, &bash_req, &pre), None);
+    let bash_rule = Rule::for_request(&lead, &bash_req, now()).unwrap();
+    assert!(bash_rule.covers(&lead, &bash_req));
+
+    let linear_req = req("mcp__linear__list_issues", json!({}));
+    assert_eq!(builtin::answer(&lead, &linear_req, &pre), None);
+    let linear_rule = Rule::for_request(&lead, &linear_req, now()).unwrap();
+    assert!(linear_rule.covers(&lead, &linear_req));
+    assert_eq!(
+        linear_rule.matcher(),
+        &Matcher::Tool {
+            name: "mcp__linear__list_issues".into()
+        }
+    );
+
+    // Turning Bash and linear back Off makes builtin deny them and invalidates old rules.
+    let lead_off = run(
+        AgentKind::Lead,
+        SubagentCapability::ReadOnly,
+        WS_A,
+        Some(&wt),
+    );
+    assert!(matches!(
+        builtin::answer(&lead_off, &bash_req, &pre),
+        Some(PermissionAnswer::Deny { .. })
+    ));
+    assert!(!bash_rule.covers(&lead_off, &bash_req));
+    assert!(matches!(
+        builtin::answer(&lead_off, &linear_req, &pre),
+        Some(PermissionAnswer::Deny { .. })
+    ));
+    assert!(!linear_rule.covers(&lead_off, &linear_req));
 }

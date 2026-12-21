@@ -1431,6 +1431,8 @@ fn hook_allows_dynamic_bridge_tools_for_permitted_roles_and_still_fails_closed()
         write_dirs: Vec::new(),
         deny_read: Vec::new(),
         api_socket: None,
+        extra_tools: Vec::new(),
+        allowed_mcps: Vec::new(),
     };
     let reader = Fence {
         kind: AgentKind::Subagent,
@@ -1438,6 +1440,8 @@ fn hook_allows_dynamic_bridge_tools_for_permitted_roles_and_still_fails_closed()
         write_dirs: Vec::new(),
         deny_read: Vec::new(),
         api_socket: None,
+        extra_tools: Vec::new(),
+        allowed_mcps: Vec::new(),
     };
     let writer = Fence {
         kind: AgentKind::Subagent,
@@ -1445,6 +1449,8 @@ fn hook_allows_dynamic_bridge_tools_for_permitted_roles_and_still_fails_closed()
         write_dirs: Vec::new(),
         deny_read: Vec::new(),
         api_socket: None,
+        extra_tools: Vec::new(),
+        allowed_mcps: Vec::new(),
     };
     let cat = Fence {
         kind: AgentKind::Categorizer,
@@ -1452,6 +1458,8 @@ fn hook_allows_dynamic_bridge_tools_for_permitted_roles_and_still_fails_closed()
         write_dirs: Vec::new(),
         deny_read: Vec::new(),
         api_socket: None,
+        extra_tools: Vec::new(),
+        allowed_mcps: Vec::new(),
     };
 
     let call = |name: &str| {
@@ -1577,6 +1585,8 @@ async fn withdraw_proposal_works_through_mcp_server_and_hook_enforces_role() {
                 write_dirs: Vec::new(),
                 deny_read: Vec::new(),
                 api_socket: None,
+                extra_tools: Vec::new(),
+                allowed_mcps: Vec::new(),
             },
             &wire
         ),
@@ -1590,6 +1600,8 @@ async fn withdraw_proposal_works_through_mcp_server_and_hook_enforces_role() {
                 write_dirs: Vec::new(),
                 deny_read: Vec::new(),
                 api_socket: None,
+                extra_tools: Vec::new(),
+                allowed_mcps: Vec::new(),
             },
             &wire
         ),
@@ -1679,6 +1691,8 @@ async fn propose_archive_workstream_is_lead_only_validated_and_idempotent() {
                 write_dirs: Vec::new(),
                 deny_read: Vec::new(),
                 api_socket: None,
+                extra_tools: Vec::new(),
+                allowed_mcps: Vec::new(),
             },
             &wire
         ),
@@ -1692,6 +1706,8 @@ async fn propose_archive_workstream_is_lead_only_validated_and_idempotent() {
                 write_dirs: Vec::new(),
                 deny_read: Vec::new(),
                 api_socket: None,
+                extra_tools: Vec::new(),
+                allowed_mcps: Vec::new(),
             },
             &wire
         ),
@@ -1802,6 +1818,8 @@ async fn propose_unlink_events_is_lead_only_validated_and_idempotent() {
                 write_dirs: Vec::new(),
                 deny_read: Vec::new(),
                 api_socket: None,
+                extra_tools: Vec::new(),
+                allowed_mcps: Vec::new(),
             },
             &wire
         ),
@@ -1815,6 +1833,8 @@ async fn propose_unlink_events_is_lead_only_validated_and_idempotent() {
                 write_dirs: Vec::new(),
                 deny_read: Vec::new(),
                 api_socket: None,
+                extra_tools: Vec::new(),
+                allowed_mcps: Vec::new(),
             },
             &wire
         ),

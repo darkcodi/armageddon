@@ -106,6 +106,9 @@ fn result_again(method: Method, value: &Value) -> Value {
     };
     use armageddon_proto::local_api::search::SearchQuery;
     use armageddon_proto::local_api::status::GetStatus;
+    use armageddon_proto::local_api::tools::{
+        GetToolSettings, GetWorkstreamTools, PutToolSettings, SetWorkstreamTools,
+    };
     use armageddon_proto::local_api::topics::{Subscribe, Unsubscribe};
     use armageddon_proto::local_api::workstreams::*;
     match method {
@@ -161,6 +164,8 @@ fn result_again(method: Method, value: &Value) -> Value {
         Method::WorkstreamsUpdate => of::<UpdateWorkstream>(value),
         Method::WorkstreamsDelete => of::<DeleteWorkstream>(value),
         Method::WorkstreamsSetFolders => of::<SetWorkstreamFolders>(value),
+        Method::WorkstreamsToolsGet => of::<GetWorkstreamTools>(value),
+        Method::WorkstreamsToolsSet => of::<SetWorkstreamTools>(value),
         Method::WorkstreamsSetState => of::<SetWorkstreamState>(value),
         Method::WorkstreamsMove => of::<MoveWorkstream>(value),
         Method::CommitmentsAdd => of::<AddCommitment>(value),
@@ -194,6 +199,8 @@ fn result_again(method: Method, value: &Value) -> Value {
         Method::AgentsHandBack => of::<HandBack>(value),
         Method::AgentsRetry => of::<RetryAgent>(value),
         Method::AgentsSettingsPut => of::<PutAgentSettings>(value),
+        Method::ToolsSettingsGet => of::<GetToolSettings>(value),
+        Method::ToolsSettingsPut => of::<PutToolSettings>(value),
         Method::Search => of::<SearchQuery>(value),
         Method::AttentionGet => of::<GetAttention>(value),
         Method::FocusStop => of::<StopFocus>(value),
@@ -946,6 +953,8 @@ fn every_method_needs_the_capability_of_plan_3_3() {
         ("workstreams.update", Operate),
         ("workstreams.delete", Operate),
         ("workstreams.set_folders", Decide),
+        ("workstreams.tools_get", Read),
+        ("workstreams.tools_set", Decide),
         ("workstreams.set_state", Operate),
         ("workstreams.move", Operate),
         ("commitments.add", Operate),
@@ -979,6 +988,8 @@ fn every_method_needs_the_capability_of_plan_3_3() {
         ("agents.hand_back", Decide),
         ("agents.retry", Decide),
         ("agents.settings_put", Decide),
+        ("tools.settings_get", Read),
+        ("tools.settings_put", Decide),
         ("search.query", Read),
         ("attention.get", Read),
         ("focus.stop", Operate),

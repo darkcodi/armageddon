@@ -50,13 +50,6 @@ impl Task {
         let ulid = new.as_str().strip_prefix("ses_").ok_or(HostError::Gone)?;
         let live = LiveId::try_from(format!("live_{ulid}")).map_err(|_| HostError::Gone)?;
         let run = RunRef(format!("{}/{}", rec.id, RunId::random().as_str()));
-        let served = Self::host_run(rec, run.clone());
-        let (tx, asks) = mpsc::unbounded_channel();
-        let serving = self.shared.tools.serve(served.clone(), tx);
-        let launch = self
-            .launch_for(rec, run, true)
-            .await
-            .map_err(|_| HostError::Gone)?;
         let live_cfg = self
             .shared
             .parts
@@ -65,31 +58,45 @@ impl Task {
             .await
             .ok()
             .flatten();
-        let (write_dirs, deny_read, sandbox_dir, cfg_model) = match live_cfg {
-            Some(c) => (c.write_dirs, c.deny_read, c.sandbox_dir, c.model),
-            None => (
-                launch.write_dirs.clone(),
-                launch.deny_read.clone(),
-                rec.setup.sandbox_dir.clone(),
-                None,
-            ),
+        let mut live_rec = rec.clone();
+        let cfg_model = if let Some(c) = live_cfg {
+            live_rec.setup.write_dirs = c.write_dirs;
+            live_rec.setup.deny_read = c.deny_read;
+            live_rec.setup.sandbox_dir = c.sandbox_dir;
+            live_rec.setup.tool_policy = c.tool_policy;
+            live_rec.setup.active_mcps = c.active_mcps;
+            c.model
+        } else {
+            None
         };
+        let served = Self::host_run(&live_rec, run.clone());
+        let (tx, asks) = mpsc::unbounded_channel();
+        let serving = self.shared.tools.serve(served.clone(), tx);
+        let launch = self
+            .launch_for(&live_rec, run, true)
+            .await
+            .map_err(|_| HostError::Gone)?;
+        let write_dirs = launch.write_dirs.clone();
+        let deny_read = launch.deny_read.clone();
+        let sandbox_dir = live_rec.setup.sandbox_dir.clone();
         let model = cfg_model
-            .or_else(|| self.shared.snapshot(rec.setup.kind).map(|(m, _)| m))
-            .or_else(|| rec.setup.model.clone());
+            .or_else(|| self.shared.snapshot(live_rec.setup.kind).map(|(m, _)| m))
+            .or_else(|| live_rec.setup.model.clone());
         let spec = SessionSpec {
-            kind: rec.setup.kind,
-            capability: rec.setup.capability,
-            id: rec.claude.clone(),
-            cwd: rec.setup.cwd.clone(),
+            kind: live_rec.setup.kind,
+            capability: live_rec.setup.capability,
+            id: live_rec.claude.clone(),
+            cwd: live_rec.setup.cwd.clone(),
             model,
-            prompt: rec.setup.prompt.clone(),
+            prompt: live_rec.setup.prompt.clone(),
             budget: None,
             mcp_config: launch.mcp_config.clone(),
             hook: launch.hook.clone(),
             write_dirs,
             deny_read,
             sandbox_dir: sandbox_dir.clone(),
+            tool_policy: launch.tool_policy.clone(),
+            active_mcps: launch.active_mcps.clone(),
         };
         let command = self
             .shared

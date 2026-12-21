@@ -25,6 +25,7 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::catalogue::by_name;
+use crate::claude::user_mcp::mcp_server_matches;
 use crate::model::{AgentKind, BuiltinTool, MCP_SERVER, McpTool, SubagentCapability};
 use crate::roles::RoleSpec;
 use crate::spec::HookCommand;
@@ -46,7 +47,7 @@ pub const ANSI_C_QUOTE: &str =
     "ANSI-C quoting ($'...') can't be checked against Armageddon's sandbox policy.";
 
 /// The hook as a session's `--settings` runs it:
-/// `armctl hook --kind <lead|subagent> --capability <read_only|write_folders> [--write-dir <dir>]... [--deny-read <dir>]... [--api-socket <sock>]`
+/// `armctl hook --kind <lead|subagent> --capability <read_only|write_folders> [--write-dir <dir>]... [--deny-read <dir>]... [--api-socket <sock>] [--allow-tool <tool>]... [--allow-mcp <server>]...`
 pub fn command(
     armctl: &str,
     kind: AgentKind,
@@ -54,6 +55,29 @@ pub fn command(
     write_dirs: &[PathBuf],
     deny_read: &[PathBuf],
     api_socket: Option<&Path>,
+) -> HookCommand {
+    command_with_extras(
+        armctl,
+        kind,
+        capability,
+        write_dirs,
+        deny_read,
+        api_socket,
+        &[],
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn command_with_extras(
+    armctl: &str,
+    kind: AgentKind,
+    capability: SubagentCapability,
+    write_dirs: &[PathBuf],
+    deny_read: &[PathBuf],
+    api_socket: Option<&Path>,
+    extra_tools: &[BuiltinTool],
+    allowed_mcps: &[String],
 ) -> HookCommand {
     let mut argv = vec![
         armctl.to_owned(),
@@ -71,6 +95,12 @@ pub fn command(
     }
     if let Some(a) = api_socket {
         argv.extend(["--api-socket".into(), a.display().to_string()]);
+    }
+    for tool in extra_tools {
+        argv.extend(["--allow-tool".into(), tool.name().to_owned()]);
+    }
+    for server in allowed_mcps {
+        argv.extend(["--allow-mcp".into(), server.clone()]);
     }
     HookCommand { argv }
 }
@@ -129,13 +159,28 @@ pub enum Class {
     /// Writes the file at this field of its input.
     Writes(&'static str),
     Shell,
+    /// WebSearch and WebFetch (optional built-in tools).
+    Web,
     Mcp(McpTool),
     /// Dynamic bridge read tool (`mcp__armageddon__bridge_read__*`).
     DynamicRead,
     /// Dynamic bridge proposal tool (`mcp__armageddon__bridge_propose__*`).
     DynamicPropose,
+    /// External user-configured MCP tool (`mcp__<server>__<tool>` where `<server> != "armageddon"`).
+    ExternalMcp,
     /// Not one the hook knows: denied.
     Unknown,
+}
+
+/// Extracts `<server>` from an external MCP tool name `mcp__<server>__<tool>`, returning `None`
+/// for Armageddon's own server or malformed names.
+pub fn external_mcp_server(tool: &str) -> Option<&str> {
+    let rest = tool.strip_prefix("mcp__")?;
+    let (server, tool_name) = rest.split_once("__")?;
+    if server.is_empty() || tool_name.is_empty() || server.eq_ignore_ascii_case(MCP_SERVER) {
+        return None;
+    }
+    Some(server)
 }
 
 /// How a built-in tool is judged.
@@ -144,6 +189,7 @@ pub fn builtin_class(b: BuiltinTool) -> Class {
         BuiltinTool::Read | BuiltinTool::Grep | BuiltinTool::Glob => Class::ReadOnly,
         BuiltinTool::Edit | BuiltinTool::Write => Class::Writes("file_path"),
         BuiltinTool::Bash => Class::Shell,
+        BuiltinTool::WebSearch | BuiltinTool::WebFetch => Class::Web,
     }
 }
 
@@ -154,6 +200,7 @@ pub fn class(tool: &str) -> Class {
         "Edit" | "Write" | "MultiEdit" => Class::Writes("file_path"),
         "NotebookEdit" => Class::Writes("notebook_path"),
         "Bash" => Class::Shell,
+        "WebSearch" | "WebFetch" => Class::Web,
         _ => match tool
             .strip_prefix("mcp__")
             .and_then(|r| r.strip_prefix(MCP_SERVER))
@@ -170,13 +217,20 @@ pub fn class(tool: &str) -> Class {
                     Class::Unknown
                 }
             }
-            None => Class::Unknown,
+            None => {
+                if external_mcp_server(tool).is_some() {
+                    Class::ExternalMcp
+                } else {
+                    Class::Unknown
+                }
+            }
         },
     }
 }
 
 /// What the daemon gives the hook: the agent's kind, capability, granted write folders,
-/// hard credential denylist, and the daemon's API socket.
+/// hard credential denylist, the daemon's API socket, and any configured extra built-in tools
+/// or external MCP servers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fence {
     pub kind: AgentKind,
@@ -184,6 +238,8 @@ pub struct Fence {
     pub write_dirs: Vec<PathBuf>,
     pub deny_read: Vec<PathBuf>,
     pub api_socket: Option<PathBuf>,
+    pub extra_tools: Vec<BuiltinTool>,
+    pub allowed_mcps: Vec<String>,
 }
 
 impl Fence {
@@ -223,17 +279,21 @@ fn shown(s: &str) -> String {
     }
 }
 
-pub(crate) fn in_role(
-    kind: AgentKind,
-    capability: SubagentCapability,
-    tool: &str,
-    class: Class,
-) -> bool {
-    let spec = RoleSpec::of(kind, capability);
+pub(crate) fn in_fence(fence: &Fence, tool: &str, class: Class) -> bool {
+    let spec = RoleSpec::of(fence.kind, fence.capability);
     match class {
         Class::Mcp(t) => spec.mcp_tools().any(|m| m == t),
         Class::DynamicRead | Class::DynamicPropose => spec.allows_dynamic_tools(),
-        _ => spec.tools.iter().any(|b| b.name() == tool),
+        Class::ExternalMcp => external_mcp_server(tool).is_some_and(|srv| {
+            fence
+                .allowed_mcps
+                .iter()
+                .any(|allowed| mcp_server_matches(allowed, srv))
+        }),
+        _ => {
+            spec.tools.iter().any(|b| b.name() == tool)
+                || fence.extra_tools.iter().any(|b| b.name() == tool)
+        }
     }
 }
 
@@ -249,13 +309,16 @@ pub fn judge(fence: &Fence, input: &[u8]) -> Verdict {
         return Unreadable::NoToolName.verdict();
     };
     let class = class(tool);
-    if !in_role(fence.kind, fence.capability, tool, class) {
+    if !in_fence(fence, tool, class) {
         return Verdict::Deny(format!("This agent has no tool {}.", shown(tool)));
     }
     let input = call.get("tool_input").unwrap_or(&Value::Null);
     let deny_read = fence.resolved_deny_read();
     match class {
-        Class::Mcp(_) | Class::DynamicRead | Class::DynamicPropose => Verdict::Pass,
+        Class::Mcp(_) | Class::DynamicRead | Class::DynamicPropose | Class::ExternalMcp => {
+            Verdict::Pass
+        }
+        Class::Web => judge_web(tool, input),
         Class::ReadOnly => judge_read_only(tool, input, &deny_read, fence.api_socket.as_deref()),
         Class::Unknown => Verdict::Deny(format!(
             "Armageddon's hook doesn't know {}, so it is refused.",
@@ -277,17 +340,57 @@ pub fn judge(fence: &Fence, input: &[u8]) -> Verdict {
         }
         Class::Shell => {
             let write_dirs = fence.resolved_write_dirs();
-            if write_dirs.is_empty() {
-                return Verdict::Deny(
-                    "This agent has no granted write folders, so Bash is refused.".into(),
-                );
-            }
             let Some(cmd) = input.get("command").and_then(Value::as_str) else {
                 return Verdict::Deny("Bash needs a command.".into());
             };
             bash(cmd, &write_dirs, &deny_read, fence.api_socket.as_deref())
         }
     }
+}
+
+/// Blocks `WebFetch` against `file://` or loopback hosts so an agent can't probe local files or
+/// Armageddon's loopback bridge ingest server (`127.0.0.1`).
+fn judge_web(tool: &str, input: &Value) -> Verdict {
+    if tool != "WebFetch" {
+        return Verdict::Pass;
+    }
+    let Some(raw) = input.get("url").and_then(Value::as_str) else {
+        return Verdict::Pass;
+    };
+    let trimmed = raw.trim();
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let lower_scheme = scheme.to_ascii_lowercase();
+        if lower_scheme != "http" && lower_scheme != "https" {
+            return Verdict::Deny(format!(
+                "WebFetch may only access http or https URLs, not {}.",
+                shown(trimmed)
+            ));
+        }
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+            bracketed.split(']').next().unwrap_or_default()
+        } else {
+            host_port.split(':').next().unwrap_or_default()
+        }
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+        let is_loopback = host == "localhost"
+            || host.ends_with(".localhost")
+            || host == "localhost.localdomain"
+            || host == "::1"
+            || host == "0:0:0:0:0:0:0:1"
+            || host == "0.0.0.0"
+            || host.starts_with("127.")
+            || host == "127";
+        if is_loopback {
+            return Verdict::Deny(format!(
+                "WebFetch may not target loopback addresses: {}.",
+                shown(trimmed)
+            ));
+        }
+    }
+    Verdict::Pass
 }
 
 fn is_denied(resolved: &Path, deny_read: &[PathBuf]) -> bool {
@@ -945,7 +1048,8 @@ fn bash(
     if has_ansi_c_quote(cmd) {
         return Verdict::Deny(ANSI_C_QUOTE.to_owned());
     }
-    let primary_base = &write_dirs[0];
+    let fallback_base = PathBuf::from("/");
+    let primary_base = write_dirs.first().unwrap_or(&fallback_base);
     if names_socket(cmd, api_socket, primary_base) {
         return Verdict::Deny(API_SOCKET.to_owned());
     }
@@ -1128,6 +1232,8 @@ mod tests {
             write_dirs,
             deny_read,
             api_socket,
+            extra_tools: Vec::new(),
+            allowed_mcps: Vec::new(),
         }
     }
 
@@ -1445,6 +1551,88 @@ mod tests {
         ));
         assert!(matches!(
             judge_json(&fence, "Edit", json!({"file_path": "/w/a/x"})),
+            Verdict::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn configured_extra_tools_and_external_mcps_respect_fence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let secret = root.join("ssh");
+        std::fs::create_dir_all(&secret).unwrap();
+
+        let fence = Fence {
+            kind: AgentKind::Lead,
+            capability: SubagentCapability::ReadOnly,
+            write_dirs: Vec::new(),
+            deny_read: vec![secret.clone()],
+            api_socket: None,
+            extra_tools: vec![
+                BuiltinTool::Bash,
+                BuiltinTool::WebSearch,
+                BuiltinTool::WebFetch,
+            ],
+            allowed_mcps: vec!["linear".into(), "acme.docs".into()],
+        };
+
+        // Read-only Bash passes even when write_dirs is empty, while writes and deny_read fail.
+        assert_eq!(
+            judge_json(&fence, "Bash", json!({"command": "git status"})),
+            Verdict::Pass
+        );
+        assert!(matches!(
+            judge_json(&fence, "Bash", json!({"command": "echo hi > /tmp/pwn"})),
+            Verdict::Deny(_)
+        ));
+        assert!(matches!(
+            judge_json(
+                &fence,
+                "Bash",
+                json!({"command": format!("cat {}/key", secret.display())})
+            ),
+            Verdict::Deny(_)
+        ));
+
+        // WebSearch passes; WebFetch allows public HTTPS and blocks loopback / file://.
+        assert_eq!(
+            judge_json(&fence, "WebSearch", json!({"query": "rust jiff"})),
+            Verdict::Pass
+        );
+        assert_eq!(
+            judge_json(
+                &fence,
+                "WebFetch",
+                json!({"url": "https://docs.rs/jiff/latest"})
+            ),
+            Verdict::Pass
+        );
+        for blocked in [
+            "http://127.0.0.1:47821/v1/events",
+            "http://localhost:47821/v1/events",
+            "http://[::1]:47821/v1/events",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                matches!(
+                    judge_json(&fence, "WebFetch", json!({"url": blocked})),
+                    Verdict::Deny(_)
+                ),
+                "expected WebFetch to block {blocked}"
+            );
+        }
+
+        // Allowed external MCPs pass (including dot-normalized wire prefix); others are denied.
+        assert_eq!(
+            judge_json(&fence, "mcp__linear__list_issues", json!({})),
+            Verdict::Pass
+        );
+        assert_eq!(
+            judge_json(&fence, "mcp__acme_docs__search", json!({})),
+            Verdict::Pass
+        );
+        assert!(matches!(
+            judge_json(&fence, "mcp__unapproved__exec", json!({})),
             Verdict::Deny(_)
         ));
     }

@@ -434,3 +434,63 @@ fn the_api_socket_it_is_given_is_denied_to_bash_and_read() {
     let (_, stdout, _) = hook(&args[..6], Some(&call("Bash", json!({"command": line}))));
     assert_eq!(stdout, "");
 }
+
+#[test]
+fn allow_tool_and_allow_mcp_flags_enable_extra_tools_inside_fence() {
+    let (_d, w1, _w2, _secret, other) = sandbox_dirs();
+    let f1 = Path::new(&w1).join("notes.md");
+    let outside = Path::new(&other).join("outside.md");
+
+    let args = [
+        "--kind",
+        "lead",
+        "--capability",
+        "read_only",
+        "--write-dir",
+        &w1,
+        "--allow-tool",
+        "Bash",
+        "--allow-tool",
+        "Edit",
+        "--allow-tool",
+        "WebFetch",
+        "--allow-mcp",
+        "linear-work",
+    ];
+
+    // Lead with --allow-tool Edit can edit inside --write-dir, still blocked outside.
+    assert_eq!(
+        hook(&args, Some(&call("Edit", json!({"file_path": f1})))),
+        (0, String::new(), String::new())
+    );
+    let (code, stdout, _) = hook(&args, Some(&call("Edit", json!({"file_path": outside}))));
+    assert_eq!(code, 0);
+    assert!(reason(&stdout).contains("is outside them"), "{stdout}");
+
+    // Lead with --allow-tool WebFetch allows https, blocks loopback SSRF.
+    assert_eq!(
+        hook(
+            &args,
+            Some(&call("WebFetch", json!({"url": "https://example.com"})))
+        ),
+        (0, String::new(), String::new())
+    );
+    let (code, stdout, _) = hook(
+        &args,
+        Some(&call("WebFetch", json!({"url": "http://127.0.0.1:8080/"}))),
+    );
+    assert_eq!(code, 0);
+    assert!(reason(&stdout).contains("loopback"), "{stdout}");
+
+    // Allowed external MCP passes (preserving hyphens); unconfigured MCP is denied.
+    assert_eq!(
+        hook(
+            &args,
+            Some(&call("mcp__linear-work__list_issues", json!({})))
+        ),
+        (0, String::new(), String::new())
+    );
+    let (code, stdout, _) = hook(&args, Some(&call("mcp__other__call", json!({}))));
+    assert_eq!(code, 0);
+    assert!(reason(&stdout).contains("has no tool"), "{stdout}");
+}

@@ -9,7 +9,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use armageddon_agents::mcp::hook::{self, Fence, MAX_INPUT, Unreadable, Verdict};
-use armageddon_agents::{AgentKind, SubagentCapability, canonical_existing};
+use armageddon_agents::{AgentKind, BuiltinTool, SubagentCapability, canonical_existing};
 
 /// How long the call may take to arrive on stdin.
 const READ_TIME: Duration = Duration::from_secs(10);
@@ -31,6 +31,12 @@ pub struct Args {
     /// The daemon's API socket, which Bash and read tools may not name.
     #[arg(long)]
     api_socket: Option<PathBuf>,
+    /// Extra built-in tool enabled by global/workstream policy. Repeatable.
+    #[arg(long = "allow-tool")]
+    allow_tools: Vec<String>,
+    /// External user-level Claude Code MCP server enabled by policy. Repeatable.
+    #[arg(long = "allow-mcp")]
+    allow_mcps: Vec<String>,
 }
 
 /// stdin, up to one byte past the bound, within [`READ_TIME`].
@@ -80,6 +86,22 @@ fn verdict(args: &Args) -> Verdict {
         .cloned()
         .collect();
     let write_dirs = canonical_existing(&abs_write_dirs);
+    let mut extra_tools = Vec::with_capacity(args.allow_tools.len());
+    for raw in &args.allow_tools {
+        let Some(tool) = BuiltinTool::parse(raw) else {
+            return Verdict::Deny(
+                "Armageddon's hook doesn't know an allowed tool flag, so this call is refused."
+                    .into(),
+            );
+        };
+        extra_tools.push(tool);
+    }
+    let allowed_mcps: Vec<String> = args
+        .allow_mcps
+        .iter()
+        .filter(|name| armageddon_proto::local_api::tools::validate_mcp_name(name).is_ok())
+        .cloned()
+        .collect();
     match read_input() {
         Err(why) => why.verdict(),
         Ok(input) => hook::judge(
@@ -89,6 +111,8 @@ fn verdict(args: &Args) -> Verdict {
                 write_dirs,
                 deny_read: args.deny_read.clone(),
                 api_socket: args.api_socket.clone(),
+                extra_tools,
+                allowed_mcps,
             },
             &input,
         ),

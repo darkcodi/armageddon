@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use armageddon_agents::EffectiveTools;
+use armageddon_agents::claude::user_mcp::load_selected_user_mcps;
 use armageddon_agents::claude::{ClaudeInference, ClaudeRuntime};
 use armageddon_agents::governor::{GovernedInference, GovernedRuntime, Governor};
 use armageddon_agents::host::{Launch, LaunchFor, Launcher};
@@ -45,7 +47,12 @@ pub(super) fn discover() -> Option<PathBuf> {
     )
 }
 
-pub(super) fn drivers(program: PathBuf, socket: &Path, governor: Governor) -> Drivers {
+pub(super) fn drivers(
+    program: PathBuf,
+    socket: &Path,
+    governor: Governor,
+    claude_json: Option<PathBuf>,
+) -> Drivers {
     let armctl = std::env::current_exe()
         .ok()
         .map(|p| p.with_file_name("armctl"));
@@ -71,6 +78,7 @@ pub(super) fn drivers(program: PathBuf, socket: &Path, governor: Governor) -> Dr
             dir,
             armctl,
             socket: socket.to_owned(),
+            claude_json,
         }),
     }
 }
@@ -82,6 +90,7 @@ pub fn test_launcher(dir: PathBuf, armctl: PathBuf, socket: PathBuf) -> Arc<dyn 
         dir,
         armctl: Some(armctl),
         socket,
+        claude_json: None,
     })
 }
 
@@ -89,6 +98,7 @@ struct Endpoints {
     dir: PathBuf,
     armctl: Option<PathBuf>,
     socket: PathBuf,
+    claude_json: Option<PathBuf>,
 }
 
 struct Stop(tokio::task::AbortHandle);
@@ -108,17 +118,32 @@ impl Launcher for Endpoints {
                 .filter(|p| executable(p))
                 .and_then(Path::to_str)
                 .ok_or("no executable armctl beside armageddond")?;
-            let hook = hook::command(
+            let initial = EffectiveTools::resolve(
+                run.kind,
+                run.capability,
+                &run.tool_policy,
+                &run.active_mcps,
+            );
+            let extra_mcps =
+                load_selected_user_mcps(self.claude_json.as_deref(), &initial.extra_mcp_names());
+            let loaded_mcps: Vec<String> = extra_mcps.keys().cloned().collect();
+            let effective =
+                EffectiveTools::resolve(run.kind, run.capability, &run.tool_policy, &loaded_mcps);
+            let hook = hook::command_with_extras(
                 armctl,
                 run.kind,
                 run.capability,
                 &run.write_dirs,
                 &run.deny_read,
                 Some(&self.socket),
+                &effective.extra_builtins(),
+                &effective.extra_mcp_names(),
             );
             let mut endpoint = Endpoint::bind(&self.dir).map_err(|e| e.to_string())?;
             let parent = endpoint.parent();
-            let mcp_config = endpoint.write_config(armctl).map_err(|e| e.to_string())?;
+            let mcp_config = endpoint
+                .write_config_with_extra(armctl, &extra_mcps)
+                .map_err(|e| e.to_string())?;
             let server = Server::new(run.tools, run.run, Bounds::default());
             let task = tokio::spawn(endpoint.serve(server));
             let stop = Stop(task.abort_handle());
@@ -127,6 +152,8 @@ impl Launcher for Endpoints {
                 hook: Some(hook),
                 write_dirs: run.write_dirs,
                 deny_read: run.deny_read,
+                tool_policy: run.tool_policy,
+                active_mcps: loaded_mcps,
                 api_socket: Some(self.socket.clone()),
                 parent: Some(parent),
                 ended: Box::pin(async move { task.await.unwrap_or(End::Closed) }),
@@ -185,6 +212,7 @@ mod tests {
             dir: dir.path().join("m"),
             armctl: Some(armctl.clone()),
             socket: dir.path().join("api.sock"),
+            claude_json: None,
         };
         let run = LaunchFor {
             session: "ses_00000000000000000000000001".parse().unwrap(),
@@ -195,6 +223,8 @@ mod tests {
             cwd: dir.path().to_owned(),
             write_dirs: Vec::new(),
             deny_read: Vec::new(),
+            tool_policy: Default::default(),
+            active_mcps: Vec::new(),
             resumed: false,
             run: RunRef("test".into()),
             tools: Arc::new(FakeHost::new(AgentKind::Lead, SubagentCapability::ReadOnly)),
@@ -229,5 +259,84 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn launch_merges_selected_user_mcps_and_passes_hook_extras() {
+        use armageddon_agents::fake::FakeHost;
+        use armageddon_agents::mcp::RunRef;
+        use armageddon_agents::{AgentKind, SessionId, SubagentCapability};
+        use armageddon_proto::local_api::tools::{
+            BuiltinToolSetting, ConfigurableTool, McpServerSetting, ToolMode, ToolPolicy,
+        };
+        use serde_json::{Value, json};
+
+        let dir = tempfile::tempdir().unwrap();
+        let armctl = dir.path().join("armctl");
+        std::fs::write(&armctl, []).unwrap();
+        std::fs::set_permissions(&armctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let claude_json = dir.path().join(".claude.json");
+        std::fs::write(
+            &claude_json,
+            serde_json::to_vec(&json!({
+                "mcpServers": {
+                    "linear": {
+                        "type": "http",
+                        "url": "https://mcp.linear.app/sse",
+                        "headers": { "Authorization": "Bearer secret-tok" }
+                    },
+                    "unused": { "command": "npx" }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let endpoints = Endpoints {
+            dir: dir.path().join("m"),
+            armctl: Some(armctl),
+            socket: dir.path().join("api.sock"),
+            claude_json: Some(claude_json),
+        };
+        let run = LaunchFor {
+            session: "ses_00000000000000000000000002".parse().unwrap(),
+            claude: SessionId::random(),
+            kind: AgentKind::Lead,
+            capability: SubagentCapability::ReadOnly,
+            workstream: None,
+            cwd: dir.path().to_owned(),
+            write_dirs: Vec::new(),
+            deny_read: Vec::new(),
+            tool_policy: ToolPolicy {
+                builtins: vec![BuiltinToolSetting {
+                    tool: ConfigurableTool::Bash,
+                    mode: ToolMode::Ask,
+                }],
+                mcps: vec![McpServerSetting {
+                    server: "linear".into(),
+                    mode: ToolMode::Allow,
+                }],
+            },
+            active_mcps: vec!["linear".into(), "missing".into()],
+            resumed: false,
+            run: RunRef("test-extra".into()),
+            tools: Arc::new(FakeHost::new(AgentKind::Lead, SubagentCapability::ReadOnly)),
+        };
+        let launch = endpoints.launch(run).await.unwrap();
+        // `missing` wasn't in `.claude.json`, so `active_mcps` narrows to actually loaded `linear`.
+        assert_eq!(launch.active_mcps, vec!["linear".to_owned()]);
+        let file: Value =
+            serde_json::from_slice(&std::fs::read(&launch.mcp_config).unwrap()).unwrap();
+        assert!(file["mcpServers"]["armageddon"].is_object());
+        assert_eq!(
+            file["mcpServers"]["linear"]["headers"]["Authorization"],
+            "Bearer secret-tok"
+        );
+        assert!(file["mcpServers"].get("unused").is_none());
+
+        let hook = launch.hook.unwrap().argv;
+        assert!(hook.windows(2).any(|w| w == ["--allow-tool", "Bash"]));
+        assert!(hook.windows(2).any(|w| w == ["--allow-mcp", "linear"]));
+        assert!(!hook.iter().any(|a| a == "missing"));
     }
 }

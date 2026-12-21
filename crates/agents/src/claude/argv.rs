@@ -9,6 +9,7 @@
 //! - `--permission-mode manual` is used for interactive Open live sessions.
 //! - `--autocompact auto` is always passed for sessions.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -37,19 +38,22 @@ pub enum Start {
 }
 
 /// The `--settings` JSON of a session: auto-memory and git instructions off, the agent's
-/// pre-allowed MCP tools, the hook, and (for `WriteFolders` subagents) the OS sandbox with
+/// pre-allowed tools/MCPs, the hook, and (whenever `Bash` is enabled) the OS sandbox with
 /// `filesystem.allowWrite` and `filesystem.denyRead`.
 pub fn session_settings(spec: &SessionSpec) -> Value {
-    let role = spec.role_spec();
+    let effective = spec.effective_tools();
     let mut s = Map::new();
     s.insert("autoMemoryEnabled".into(), json!(false));
     s.insert("includeGitInstructions".into(), json!(false));
-    s.insert("permissions".into(), json!({ "allow": role.allow_rules() }));
+    s.insert(
+        "permissions".into(),
+        json!({ "allow": effective.allow_rules() }),
+    );
     let allow_write = canonical_existing(&spec.write_dirs);
     fence_settings(
         &mut s,
         spec.hook.as_ref(),
-        role.sandbox,
+        effective.needs_sandbox(),
         &allow_write,
         &spec.deny_read,
     );
@@ -99,17 +103,33 @@ fn fence_settings(
 
 /// The `--mcp-config` JSON: our server alone.
 pub fn mcp_config(server: &McpServer) -> Value {
+    mcp_config_with_extra(server, &BTreeMap::new())
+}
+
+/// The `--mcp-config` JSON: our server plus any enabled user-level MCP servers.
+/// `"armageddon"` is always owned by Armageddon and can never be overwritten.
+pub fn mcp_config_with_extra(server: &McpServer, extra: &BTreeMap<String, Value>) -> Value {
     let env: Map<String, Value> = server
         .env
         .iter()
         .map(|(k, v)| (k.clone(), Value::String(v.clone())))
         .collect();
-    json!({ "mcpServers": { MCP_SERVER: {
-        "type": "stdio",
-        "command": server.command,
-        "args": server.args,
-        "env": env,
-    } } })
+    let mut servers = Map::new();
+    for (name, cfg) in extra {
+        if !name.eq_ignore_ascii_case(MCP_SERVER) && cfg.is_object() {
+            servers.insert(name.clone(), cfg.clone());
+        }
+    }
+    servers.insert(
+        MCP_SERVER.to_owned(),
+        json!({
+            "type": "stdio",
+            "command": server.command,
+            "args": server.args,
+            "env": env,
+        }),
+    );
+    json!({ "mcpServers": Value::Object(servers) })
 }
 
 /// A JSON argument as RFC 8785 writes it (proto's JCS, the workspace's one canonical form).
@@ -128,7 +148,7 @@ fn fence_flags(spec: &SessionSpec) -> Result<Vec<String>, SpecError> {
         "--setting-sources".into(),
         String::new(),
         "--tools".into(),
-        spec.role_spec().tools_arg(),
+        spec.effective_tools().tools_arg(),
         "--strict-mcp-config".into(),
         "--mcp-config".into(),
         mcp_config.to_owned(),
@@ -345,6 +365,8 @@ mod tests {
             write_dirs: vec![w1.clone(), missing],
             deny_read: vec![deny.clone()],
             sandbox_dir: None,
+            tool_policy: Default::default(),
+            active_mcps: Vec::new(),
         };
 
         let args = session_args(&spec, Start::New).unwrap();

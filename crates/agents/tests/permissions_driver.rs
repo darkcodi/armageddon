@@ -111,6 +111,8 @@ fn run_of(kind: AgentKind, capability: SubagentCapability, wt: &Path) -> RunFact
         },
         deny_read: Vec::new(),
         api_socket: None,
+        tool_policy: Default::default(),
+        active_mcps: Vec::new(),
     }
 }
 

@@ -51,6 +51,10 @@ use super::rules::{
 };
 use super::search::{SearchHits, SearchQuery};
 use super::status::{GetStatus, Status};
+use super::tools::{
+    GetToolSettings, GetWorkstreamTools, PutToolSettings, SetWorkstreamTools, ToolSettings,
+    WorkstreamTools,
+};
 use super::topics::{Subscribe, Subscribed, Unsubscribe};
 use super::wire::{ApiError, Request, params_as};
 use super::workstreams::{
@@ -228,6 +232,8 @@ methods! {
     WorkstreamsUpdate = "workstreams.update", Operate, UpdateWorkstream => WorkstreamHead;
     WorkstreamsDelete = "workstreams.delete", Operate, DeleteWorkstream => Empty;
     WorkstreamsSetFolders = "workstreams.set_folders", Decide, SetWorkstreamFolders => WorkstreamHead;
+    WorkstreamsToolsGet = "workstreams.tools_get", Read, GetWorkstreamTools => WorkstreamTools;
+    WorkstreamsToolsSet = "workstreams.tools_set", Decide, SetWorkstreamTools => WorkstreamTools;
     WorkstreamsSetState = "workstreams.set_state", Operate, SetWorkstreamState => WorkstreamHead;
     /// Moves only the head the person saw: a changed one answers `conflict`.
     WorkstreamsMove = "workstreams.move", Operate, MoveWorkstream => WorkstreamHead;
@@ -284,6 +290,8 @@ methods! {
     AgentsHandBack = "agents.hand_back", Decide, HandBack => SessionBrief;
     AgentsRetry = "agents.retry", Decide, RetryAgent => SessionBrief;
     AgentsSettingsPut = "agents.settings_put", Decide, PutAgentSettings => AgentSettings;
+    ToolsSettingsGet = "tools.settings_get", Read, GetToolSettings => ToolSettings;
+    ToolsSettingsPut = "tools.settings_put", Decide, PutToolSettings => ToolSettings;
 
     // Search & attention.
     Search = "search.query", Read, SearchQuery => SearchHits;

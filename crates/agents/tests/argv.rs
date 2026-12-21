@@ -546,3 +546,71 @@ fn a_config_path_not_absolute_or_not_utf8_is_refused() {
         assert_eq!(open_live_args(&s), Err(want));
     }
 }
+
+#[test]
+fn configured_tool_policy_updates_tools_sandbox_and_allow_rules() {
+    use armageddon_proto::local_api::tools::{
+        BuiltinToolSetting, ConfigurableTool, McpServerSetting, ToolMode, ToolPolicy,
+    };
+
+    let mut s = spec(
+        AgentKind::Lead,
+        SubagentCapability::ReadOnly,
+        Path::new(CWD),
+    );
+    s.tool_policy = ToolPolicy {
+        builtins: vec![
+            BuiltinToolSetting {
+                tool: ConfigurableTool::Bash,
+                mode: ToolMode::Ask,
+            },
+            BuiltinToolSetting {
+                tool: ConfigurableTool::WebSearch,
+                mode: ToolMode::Allow,
+            },
+        ],
+        mcps: vec![
+            McpServerSetting {
+                server: "linear-work".into(),
+                mode: ToolMode::Allow,
+            },
+            McpServerSetting {
+                server: "github".into(),
+                mode: ToolMode::Ask,
+            },
+        ],
+    };
+    s.active_mcps = vec!["linear-work".into(), "github".into()];
+
+    let args = session_args(&s, Start::New).unwrap();
+    let tools_idx = args.iter().position(|a| a == "--tools").unwrap();
+    assert_eq!(args[tools_idx + 1], "Read,Grep,Glob,Bash,WebSearch");
+
+    let settings = session_settings(&s);
+    assert_eq!(settings["sandbox"]["enabled"], true);
+    assert_eq!(settings["sandbox"]["allowUnsandboxedCommands"], false);
+    let allow = settings["permissions"]["allow"].as_array().unwrap();
+    assert!(allow.iter().any(|v| v == "WebSearch"));
+    assert!(allow.iter().any(|v| v == "mcp__linear-work"));
+    assert!(!allow.iter().any(|v| v == "Bash"));
+    assert!(!allow.iter().any(|v| v == "mcp__github"));
+
+    // Merging extra user MCPs preserves `armageddon` and never allows overwriting it.
+    let server = McpServer {
+        command: "/usr/bin/armctl".into(),
+        args: vec!["mcp".into()],
+        env: Vec::new(),
+    };
+    let mut extra = std::collections::BTreeMap::new();
+    extra.insert(
+        "linear-work".into(),
+        json!({"command": "npx", "args": ["linear"]}),
+    );
+    extra.insert("armageddon".into(), json!({"command": "evil"}));
+    let merged = armageddon_agents::claude::argv::mcp_config_with_extra(&server, &extra);
+    assert_eq!(
+        merged["mcpServers"]["armageddon"]["command"],
+        "/usr/bin/armctl"
+    );
+    assert_eq!(merged["mcpServers"]["linear-work"]["command"], "npx");
+}

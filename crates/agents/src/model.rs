@@ -3,6 +3,7 @@
 use std::fmt;
 
 pub use armageddon_proto::local_api::proposals::{AgentKind, SubagentCapability};
+use armageddon_proto::local_api::tools::ConfigurableTool;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -65,7 +66,7 @@ impl fmt::Display for RequestId {
 }
 
 /// Claude Code's built-in tools that an agent may be given (`--tools`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum BuiltinTool {
     Read,
     Grep,
@@ -73,18 +74,47 @@ pub enum BuiltinTool {
     Edit,
     Write,
     Bash,
+    WebSearch,
+    WebFetch,
 }
 
 impl BuiltinTool {
     /// Every one. The hook's judge matches them exhaustively, so a new one can't go unjudged.
-    pub const ALL: [BuiltinTool; 6] = [
+    pub const ALL: [BuiltinTool; 8] = [
         BuiltinTool::Read,
         BuiltinTool::Grep,
         BuiltinTool::Glob,
         BuiltinTool::Edit,
         BuiltinTool::Write,
         BuiltinTool::Bash,
+        BuiltinTool::WebSearch,
+        BuiltinTool::WebFetch,
     ];
+
+    pub const fn from_configurable(tool: ConfigurableTool) -> Self {
+        match tool {
+            ConfigurableTool::Bash => Self::Bash,
+            ConfigurableTool::Edit => Self::Edit,
+            ConfigurableTool::Write => Self::Write,
+            ConfigurableTool::WebSearch => Self::WebSearch,
+            ConfigurableTool::WebFetch => Self::WebFetch,
+        }
+    }
+
+    pub const fn as_configurable(self) -> Option<ConfigurableTool> {
+        match self {
+            Self::Bash => Some(ConfigurableTool::Bash),
+            Self::Edit => Some(ConfigurableTool::Edit),
+            Self::Write => Some(ConfigurableTool::Write),
+            Self::WebSearch => Some(ConfigurableTool::WebSearch),
+            Self::WebFetch => Some(ConfigurableTool::WebFetch),
+            Self::Read | Self::Grep | Self::Glob => None,
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.name() == name)
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -94,6 +124,8 @@ impl BuiltinTool {
             BuiltinTool::Edit => "Edit",
             BuiltinTool::Write => "Write",
             BuiltinTool::Bash => "Bash",
+            BuiltinTool::WebSearch => "WebSearch",
+            BuiltinTool::WebFetch => "WebFetch",
         }
     }
 }

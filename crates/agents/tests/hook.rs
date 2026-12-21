@@ -62,6 +62,8 @@ fn writer(t: &Tree) -> Fence {
         write_dirs: vec![t.dir_a.clone(), t.dir_b.clone()],
         deny_read: vec![t.secret.clone()],
         api_socket: Some(t.api_socket.clone()),
+        extra_tools: Vec::new(),
+        allowed_mcps: Vec::new(),
     }
 }
 
@@ -72,6 +74,8 @@ fn reader(t: &Tree) -> Fence {
         write_dirs: Vec::new(),
         deny_read: vec![t.secret.clone()],
         api_socket: Some(t.api_socket.clone()),
+        extra_tools: Vec::new(),
+        allowed_mcps: Vec::new(),
     }
 }
 
@@ -82,6 +86,8 @@ fn lead(t: &Tree) -> Fence {
         write_dirs: Vec::new(),
         deny_read: vec![t.secret.clone()],
         api_socket: Some(t.api_socket.clone()),
+        extra_tools: Vec::new(),
+        allowed_mcps: Vec::new(),
     }
 }
 
@@ -179,6 +185,8 @@ fn role_tools_are_enforced_for_all_primitives() {
                         "new_string": "b"
                     }),
                     BuiltinTool::Bash => json!({"command": "echo ok"}),
+                    BuiltinTool::WebSearch => json!({"query": "rust"}),
+                    BuiltinTool::WebFetch => json!({"url": "https://example.com"}),
                 },
             );
             if spec.tools.contains(&b) {

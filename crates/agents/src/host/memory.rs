@@ -734,18 +734,28 @@ impl Launcher for FakeLauncher {
                             .push((run.clone(), path.clone()));
                         let write_dirs = run.write_dirs.clone();
                         let deny_read = run.deny_read.clone();
+                        let effective = crate::roles::EffectiveTools::resolve(
+                            run.kind,
+                            run.capability,
+                            &run.tool_policy,
+                            &run.active_mcps,
+                        );
                         let mut launch = Launch {
                             mcp_config: path,
-                            hook: Some(crate::mcp::hook::command(
+                            hook: Some(crate::mcp::hook::command_with_extras(
                                 "armctl",
                                 run.kind,
                                 run.capability,
                                 &write_dirs,
                                 &deny_read,
                                 None,
+                                &effective.extra_builtins(),
+                                &effective.extra_mcp_names(),
                             )),
                             write_dirs,
                             deny_read,
+                            tool_policy: run.tool_policy.clone(),
+                            active_mcps: run.active_mcps.clone(),
                             api_socket: None,
                             parent: Some(crate::mcp::endpoint::ParentPid::simulated()),
                             ended: match self

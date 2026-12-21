@@ -993,3 +993,182 @@ fn workstream_notes_tab_loads_and_adds_notes(cx: &mut TestAppContext) {
     assert_eq!(calls[0]["id"], ws_id.as_str());
     assert_eq!(calls[0]["text"], "Check staging before Thursday release.");
 }
+
+#[test]
+fn workstream_tools_helpers_handle_overrides_and_explicit_off() {
+    use armageddon_proto::local_api::tools::{
+        BuiltinToolSetting, ConfigurableTool, DiscoveredMcpServer, McpServerSetting, McpTransport,
+        ToolMode, ToolPolicy, ToolPolicyOverride, WorkstreamTools,
+    };
+
+    assert_eq!(super::tools::tools_summary(0), "Tools");
+    assert_eq!(super::tools::tools_summary(2), "Tools · 2");
+
+    let global = ToolPolicy {
+        builtins: vec![BuiltinToolSetting {
+            tool: ConfigurableTool::Bash,
+            mode: ToolMode::Ask,
+        }],
+        mcps: vec![McpServerSetting {
+            server: "linear".into(),
+            mode: ToolMode::Allow,
+        }],
+    };
+    let mut overrides = ToolPolicyOverride::default();
+    // Explicit Off overrides global Ask; mcp github overrides global Off -> Ask.
+    super::tools::apply_builtin_override(
+        &mut overrides,
+        ConfigurableTool::Bash,
+        Some(ToolMode::Off),
+    );
+    super::tools::apply_mcp_override(&mut overrides, "github", Some(ToolMode::Ask));
+    assert_eq!(overrides.override_count(), 2);
+
+    let effective = global.resolve(&overrides);
+    assert_eq!(
+        effective.builtin_mode(ConfigurableTool::Bash),
+        ToolMode::Off
+    );
+    assert_eq!(effective.mcp_mode("linear"), ToolMode::Allow);
+    assert_eq!(effective.mcp_mode("github"), ToolMode::Ask);
+
+    // Clearing returns to inheriting global default.
+    super::tools::apply_builtin_override(&mut overrides, ConfigurableTool::Bash, None);
+    assert_eq!(overrides.override_count(), 1);
+    assert_eq!(
+        global
+            .resolve(&overrides)
+            .builtin_mode(ConfigurableTool::Bash),
+        ToolMode::Ask
+    );
+
+    let data = WorkstreamTools {
+        id: "ws_01JFAX3K6Q0W8M9V2B7N4C5D01".parse().unwrap(),
+        overrides: overrides.clone(),
+        effective: global.resolve(&overrides),
+        global,
+        discovered_mcps: vec![DiscoveredMcpServer {
+            name: "docs".into(),
+            transport: McpTransport::Http,
+            summary: "https://docs.example.com".into(),
+        }],
+    };
+    let names: Vec<String> = super::tools::workstream_mcp_names(&data)
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(names, vec!["docs", "github", "linear"]);
+}
+
+#[gpui::test]
+async fn workstream_tools_popover_opens_and_saves_override(cx: &mut TestAppContext) {
+    use armageddon_proto::local_api::tools::{
+        BuiltinToolSetting, ConfigurableTool, SetWorkstreamTools, ToolMode,
+    };
+    use gpui::{AppContext as _, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake = crate::api::fake::FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+    let ws_id: WorkstreamId = "ws_01JFAX3K6Q0W8M9V2B7N4C5D01".parse().unwrap();
+
+    let set_calls: Arc<Mutex<Vec<SetWorkstreamTools>>> = Arc::new(Mutex::new(Vec::new()));
+    let set_calls_c = set_calls.clone();
+    fake.handle("workstreams.tools_set", move |req| {
+        let parsed: SetWorkstreamTools = serde_json::from_value(req.params.clone()).unwrap();
+        set_calls_c.lock().unwrap().push(parsed.clone());
+        let resp = armageddon_proto::local_api::Response::ok(
+            req.id,
+            &armageddon_proto::local_api::tools::WorkstreamTools {
+                id: parsed.id,
+                overrides: parsed.overrides.clone(),
+                effective: Default::default(),
+                global: Default::default(),
+                discovered_mcps: Vec::new(),
+            },
+        )
+        .unwrap();
+        Some((resp, Vec::new()))
+    });
+
+    let config = crate::api::store::Config {
+        socket: Ok(fake.path().to_owned()),
+        cache: None,
+        backoff: vec![std::time::Duration::from_millis(20)],
+        start_patience: std::time::Duration::from_secs(2),
+        binary: None,
+        starter: Arc::new(|| Err(std::io::Error::other("test"))),
+    };
+
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::theme::init(cx).unwrap();
+        cx.set_global(crate::clock::Clock::Fixed(
+            "2026-12-15T11:24:00Z".parse().unwrap(),
+        ));
+        let store = cx.new(|cx| crate::api::store::Store::live(config, cx));
+        cx.set_global(crate::api::store::StoreHandle(store));
+    });
+
+    let (split, cx) = cx.add_window_view(|w, cx| WorkstreamSplit::new(ws_id.clone(), w, cx));
+    cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(800.)));
+
+    let wait_until = |cx: &mut gpui::VisualTestContext,
+                      pred: &dyn Fn(&mut gpui::VisualTestContext) -> bool| {
+        for _ in 0..100 {
+            cx.run_until_parked();
+            if pred(cx) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("condition not met in time");
+    };
+
+    wait_until(cx, &|cx| {
+        split.read_with(cx, |_, cx| {
+            crate::api::store::Store::global(cx).is_some_and(|st| {
+                st.read(cx)
+                    .can(armageddon_proto::local_api::Capability::Decide)
+            })
+        })
+    });
+
+    let click_selector = |cx: &mut gpui::VisualTestContext, selector: &str| {
+        let leaked: &'static str = Box::leak(selector.to_owned().into_boxed_str());
+        let pos = cx
+            .debug_bounds(leaked)
+            .unwrap_or_else(|| panic!("missing selector {selector}"))
+            .center();
+        cx.simulate_event(MouseDownEvent {
+            position: pos,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            position: pos,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+        });
+        cx.run_until_parked();
+    };
+
+    click_selector(cx, "ws-tools-btn");
+    wait_until(cx, &|cx| cx.debug_bounds("ws-tool-bash-off").is_some());
+
+    // Click Bash -> Off override and verify `workstreams.tools_set` fires with Bash=Off.
+    click_selector(cx, "ws-tool-bash-off");
+    wait_until(cx, &|_| !set_calls.lock().unwrap().is_empty());
+
+    let calls = set_calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].id, ws_id);
+    assert!(calls[0].overrides.builtins.contains(&BuiltinToolSetting {
+        tool: ConfigurableTool::Bash,
+        mode: ToolMode::Off,
+    }));
+}

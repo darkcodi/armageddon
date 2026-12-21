@@ -118,6 +118,7 @@ pub struct Script {
 
 /// What the host did, in order.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum HostAction {
     Started { spec: SessionSpec, resumed: bool },
     Sent(String),

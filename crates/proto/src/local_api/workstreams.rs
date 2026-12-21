@@ -126,6 +126,9 @@ pub struct WorkstreamHead {
     /// Unfinished promises with a due date today or overdue.
     #[serde(default, skip_serializing_if = "is_default")]
     pub promises_due: u32,
+    /// Number of per-workstream tool or MCP overrides differing from global defaults.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub tool_overrides_count: u32,
 }
 
 /// A board card's second line, as facts the app words: never an agent's own text.

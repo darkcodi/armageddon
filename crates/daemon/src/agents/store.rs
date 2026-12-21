@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use armageddon_agents::EffectiveTools;
 use armageddon_agents::categorizer::{ActiveWorkstream, PendingProposal};
+use armageddon_agents::claude::user_mcp::discover_user_mcps;
 use armageddon_agents::host::store::Current;
 use armageddon_agents::host::{
     AskChanges, AskSaved, CategorizeWrite, EventWorkstream, FastLinkRule as HostFastLinkRule,
@@ -16,7 +18,7 @@ use armageddon_agents::host::{
     StoreError, StoredEvent, UpsertFastLinkRule as HostUpsertFastLinkRule, WaitingQuestion,
 };
 use armageddon_agents::mcp::RunRef;
-use armageddon_agents::model::{AgentKind, SubagentCapability};
+use armageddon_agents::model::AgentKind;
 use armageddon_agents::runtime::BoxFuture;
 use armageddon_agents::sandbox::{canonical_existing, default_deny_read_with_socket};
 use armageddon_core::store::{
@@ -50,6 +52,19 @@ pub struct SandboxPaths {
     pub data_dir: Option<PathBuf>,
     pub runtime_dir: Option<PathBuf>,
     pub api_socket: Option<PathBuf>,
+    /// Resolved path to the user's Claude Code config (`~/.claude.json`).
+    pub claude_json: Option<PathBuf>,
+}
+
+impl SandboxPaths {
+    /// Returns the resolved user `.claude.json` path (explicit override first, else
+    /// `$CLAUDE_CONFIG_DIR/.claude.json`, else `self.home/.claude.json`).
+    pub fn claude_json_path(&self) -> Option<PathBuf> {
+        if self.claude_json.is_some() {
+            return self.claude_json.clone();
+        }
+        armageddon_agents::claude::user_mcp::user_claude_json_from_paths(None, self.home.as_deref())
+    }
 }
 
 /// Core's store, for the host and its Categorizer intake.
@@ -321,8 +336,26 @@ impl HostStore for CoreStore {
                     return Ok(None);
                 };
                 let rec = stored.record;
-                let write_dirs = match (rec.kind, rec.capability, rec.workstream.as_ref()) {
-                    (AgentKind::Subagent, SubagentCapability::WriteFolders, Some(ws_id)) => {
+                let tool_policy = s
+                    .effective_tool_policy(rec.workstream.as_ref())
+                    .unwrap_or_default();
+                let active_mcps = {
+                    let enabled = tool_policy.enabled_mcps();
+                    if enabled.is_empty() {
+                        Vec::new()
+                    } else {
+                        let (_, discovered) =
+                            discover_user_mcps(sandbox.claude_json_path().as_deref());
+                        enabled
+                            .into_iter()
+                            .filter(|name| discovered.iter().any(|d| d.name == *name))
+                            .collect()
+                    }
+                };
+                let effective =
+                    EffectiveTools::resolve(rec.kind, rec.capability, &tool_policy, &active_mcps);
+                let write_dirs = match (effective.needs_write_dirs(), rec.workstream.as_ref()) {
+                    (true, Some(ws_id)) => {
                         match s.workstream(&GetWorkstream { id: ws_id.clone() }) {
                             Ok(ws) => {
                                 let raw: Vec<PathBuf> =
@@ -382,6 +415,8 @@ impl HostStore for CoreStore {
                     model,
                     budget_usd,
                     sandbox_dir,
+                    tool_policy,
+                    active_mcps,
                 }))
             })
             .await

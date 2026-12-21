@@ -14,6 +14,7 @@ mod ledger;
 mod runs;
 mod sessions;
 mod settings;
+pub(in crate::store) mod tool_settings;
 
 #[cfg(test)]
 mod tests;

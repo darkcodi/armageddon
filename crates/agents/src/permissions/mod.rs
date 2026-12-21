@@ -26,9 +26,11 @@ use std::fmt;
 use std::path::PathBuf;
 
 use armageddon_proto::local_api::ids::WorkstreamId;
+use armageddon_proto::local_api::tools::ToolPolicy;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{AgentKind, SessionId, SubagentCapability};
+use crate::roles::EffectiveTools;
 
 pub use builtin::PreAllowed;
 pub use driver::WeakPermissions;
@@ -134,4 +136,19 @@ pub struct RunFacts {
     pub deny_read: Vec<PathBuf>,
     /// The daemon's API socket: the hook's `--api-socket`.
     pub api_socket: Option<PathBuf>,
+    /// Effective global + workstream tool & MCP policy for this run.
+    pub tool_policy: ToolPolicy,
+    /// Enabled user-level MCP server names present in `~/.claude.json` for this run.
+    pub active_mcps: Vec<String>,
+}
+
+impl RunFacts {
+    pub fn effective_tools(&self) -> EffectiveTools {
+        EffectiveTools::resolve(
+            self.kind,
+            self.capability,
+            &self.tool_policy,
+            &self.active_mcps,
+        )
+    }
 }

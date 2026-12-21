@@ -88,6 +88,8 @@ pub(in crate::store) fn head_in(
                 .transpose()?;
             let folders = folders_of(conn, id)?;
             let promises_due = promises_due(conn, id, zone)?;
+            let tool_overrides_count =
+                crate::store::agents::tool_settings::override_count(conn, id)?;
             Ok(WorkstreamHead {
                 id: id.clone(),
                 title,
@@ -101,6 +103,7 @@ pub(in crate::store) fn head_in(
                 lead_session,
                 folders,
                 promises_due,
+                tool_overrides_count,
             })
         },
     )

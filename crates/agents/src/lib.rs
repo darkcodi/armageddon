@@ -28,7 +28,7 @@ pub use model::{
     AgentEvent, AgentKind, BuiltinTool, McpTool, PermissionAnswer, PermissionRequest, RequestId,
     RunResult, RuntimeCaps, SessionId, SubagentCapability, Usage,
 };
-pub use roles::{DirKind, RoleKind, RoleSpec};
+pub use roles::{DirKind, EffectiveTools, RoleKind, RoleSpec};
 pub use runtime::{
     AgentRuntime, Generated, Inference, InferenceError, RuntimeError, SessionHandle, generate,
     schema_for,

@@ -1,6 +1,7 @@
 //! Stored agent sessions are readable without a running model. Commands go only to
 //! the daemon's host, after the connection has checked the method's capability.
 
+use armageddon_agents::claude::user_mcp::discover_user_mcps;
 use armageddon_agents::host::{Host, HostError, StoreError};
 use armageddon_core::store::{AgentsError, Store};
 use armageddon_proto::error::Problem;
@@ -17,6 +18,7 @@ use super::{Ctx, peer::Verdict, permissions::PermissionView};
 use crate::agents::handovers::App;
 use crate::executor::Executor;
 use armageddon_proto::local_api::agents::settings::{AgentSettings, PutAgentSettings};
+use armageddon_proto::local_api::tools::ToolSettings;
 
 pub(super) struct Caller {
     app: Arc<App>,
@@ -83,6 +85,29 @@ pub(super) async fn call(
         }
         Params::AgentsTranscript(p) => visible(ctx, peer, move |s| s.transcript(&p)).await,
         Params::AgentsSettingsGet(_) => stored(ctx, |s| s.agent_settings()).await,
+        Params::ToolsSettingsGet(_) => {
+            let (revision, policy) = read(ctx, |s| s.tool_settings()).await?;
+            let (claude_config_found, discovered_mcps) =
+                discover_user_mcps(ctx.claude_json.as_deref());
+            encode(ToolSettings {
+                revision,
+                policy,
+                discovered_mcps,
+                claude_config_found,
+            })
+        }
+        Params::ToolsSettingsPut(p) => {
+            p.check().map_err(invalid)?;
+            let (revision, policy) = read(ctx, move |s| s.put_tool_settings(&p)).await?;
+            let (claude_config_found, discovered_mcps) =
+                discover_user_mcps(ctx.claude_json.as_deref());
+            encode(ToolSettings {
+                revision,
+                policy,
+                discovered_mcps,
+                claude_config_found,
+            })
+        }
         Params::AgentsSettingsPut(p) => {
             p.check().map_err(invalid)?;
             let limits = crate::agents::settings::limits(&p.settings)

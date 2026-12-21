@@ -38,6 +38,7 @@ pub mod recent;
 pub mod rules;
 pub mod search;
 pub mod status;
+pub mod tools;
 pub mod topics;
 pub mod wire;
 pub mod workstreams;
@@ -78,6 +79,11 @@ pub use proposals::{
     Provenance, StateName, SubagentCapability, Suggestion, UnlinkEvent, What,
 };
 pub use recent::RecentItem;
+pub use tools::{
+    BuiltinToolSetting, ConfigurableTool, DiscoveredMcpServer, GetToolSettings, GetWorkstreamTools,
+    McpServerSetting, McpTransport, PutToolSettings, SetWorkstreamTools, ToolMode, ToolPolicy,
+    ToolPolicyOverride, ToolSettings, WorkstreamTools,
+};
 pub use topics::{
     BridgesChange, CoverageChange, HomeChange, PushData, Snapshot, Subscribed, Topic,
     WorkstreamsChange,

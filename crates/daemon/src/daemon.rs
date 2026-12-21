@@ -85,6 +85,8 @@ pub struct Tuning {
     pub agents: Option<crate::agents::Config>,
     /// Tests only: holds the topics task.
     pub topics_hold: Option<api::topics::Hold>,
+    /// Tests only: overrides the user's `~/.claude.json` path for MCP discovery/loading.
+    pub claude_json: Option<PathBuf>,
 }
 
 impl Default for Tuning {
@@ -103,6 +105,7 @@ impl Default for Tuning {
             dev: false,
             agents: None,
             topics_hold: None,
+            claude_json: None,
         }
     }
 }
@@ -491,11 +494,16 @@ async fn assemble(
     if let Err(e) = executor.resume().await {
         return Err(StartError::Other(format!("the actions left open: {e}")));
     }
+    let resolved_claude_json = tuning
+        .claude_json
+        .clone()
+        .or_else(crate::agents::env_claude_json_path);
     if let Some(config) = tuning.agents {
         let agents = crate::agents::Agents::start(
             config,
             &data_dir,
             &socket,
+            resolved_claude_json.clone(),
             store.clone(),
             registry.clone(),
             executor.clone(),
@@ -548,6 +556,7 @@ async fn assemble(
         payloads: crate::payload::Payloads::new(links.clone()),
         dev: tuning_dev,
         timer,
+        claude_json: resolved_claude_json,
         info: Info {
             started_at: started_at.into(),
             data_dir,

@@ -242,6 +242,8 @@ pub fn coder_in(dir: &std::path::Path) -> SessionSetup {
         ends: Ends::Idle,
         proposes: Proposes::Any,
         nonce: None,
+        tool_policy: Default::default(),
+        active_mcps: Vec::new(),
     }
 }
 

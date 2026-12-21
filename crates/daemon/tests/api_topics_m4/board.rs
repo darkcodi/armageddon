@@ -169,6 +169,8 @@ fn drafter(id: armageddon_agents::host::HostSessionId, ws: &str) -> SessionRecor
             ends: Ends::Done,
             proposes: Proposes::Any,
             nonce: None,
+            tool_policy: Default::default(),
+            active_mcps: Vec::new(),
         },
         model: "haiku".into(),
         state: SessionState::Queued {

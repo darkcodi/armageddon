@@ -36,6 +36,8 @@ fn session(n: u32) -> SessionRecord {
             ends: Ends::Idle,
             proposes: Proposes::Any,
             nonce: None,
+            tool_policy: Default::default(),
+            active_mcps: Vec::new(),
         },
         model: "fake".into(),
         claude_started: false,

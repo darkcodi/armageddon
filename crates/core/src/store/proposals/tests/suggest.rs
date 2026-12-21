@@ -531,6 +531,7 @@ fn accept_workstream_unlink_events_unlinks_cleans_fast_links_preserves_other_ws_
         FastLinkTarget, UpsertFastLinkRule,
     };
     use crate::store::events::last_change;
+    use armageddon_proto::local_api::events::EventStatusFilter;
     use armageddon_proto::{Event, PerItem};
 
     let mut store = world();
@@ -703,6 +704,8 @@ fn accept_workstream_unlink_events_unlinks_cleans_fast_links_preserves_other_ws_
         .unwrap();
     assert_eq!(before_a.items.len(), 3);
 
+    let cursor_before = store.begin_intake().unwrap();
+
     // Accept the suggestion.
     let (brief, out) = store
         .accept_suggestion(
@@ -714,6 +717,9 @@ fn accept_workstream_unlink_events_unlinks_cleans_fast_links_preserves_other_ws_
         .unwrap();
     assert!(matches!(brief.state, ProposalState::Accepted { .. }));
     assert!(out.workstreams.contains(&ws_a));
+    let bumped_seq = out
+        .intake_through
+        .expect("ev_only_a must bump change_seq for Categorizer re-evaluation");
 
     // ws_a now has only ev_keep; ws_b still keeps ev_both!
     let after_a = store
@@ -734,19 +740,57 @@ fn accept_workstream_unlink_events_unlinks_cleans_fast_links_preserves_other_ws_
     assert_eq!(after_b.items.len(), 1);
     assert_eq!(after_b.items[0].event.event.id, ev_both.id);
 
-    // ev_only_a became Discarded with an Unlinked reason so it stays visible on general Events tab.
+    // ev_only_a moved back to Pending with the Lead's unlink reason so Categorizer re-evaluates it.
     let all_events = store.list_events(&ListEvents::default()).unwrap();
     let row_only_a = all_events
         .items
         .iter()
         .find(|r| r.event.event.id == ev_only_a.id)
         .unwrap();
-    assert_eq!(row_only_a.status, EventCatStatus::Discarded);
+    assert_eq!(row_only_a.status, EventCatStatus::Pending);
+    assert!(row_only_a.why.as_deref().is_some_and(|w| {
+        w.contains("Unlinked from PAY-42 Refunds") && w.contains("categorizer")
+    }));
+
+    let pending_events = store
+        .list_events(&ListEvents {
+            status: Some(EventStatusFilter::Pending),
+            ..Default::default()
+        })
+        .unwrap();
     assert!(
-        row_only_a
-            .why
-            .as_deref()
-            .is_some_and(|w| w.contains("Unlinked") && w.contains("categorizer"))
+        pending_events
+            .items
+            .iter()
+            .any(|r| r.event.event.id == ev_only_a.id)
+    );
+    let discarded_events = store
+        .list_events(&ListEvents {
+            status: Some(EventStatusFilter::Discarded),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        !discarded_events
+            .items
+            .iter()
+            .any(|r| r.event.event.id == ev_only_a.id)
+    );
+
+    // Categorizer intake sees only ev_only_a (not ev_both, which is still linked to ws_b)
+    // carrying structured Lead unlink feedback.
+    let requeued = store.intake_after(cursor_before, 10, 1024 * 1024).unwrap();
+    assert_eq!(requeued.len(), 1);
+    assert_eq!(requeued[0].seq, bumped_seq);
+    assert_eq!(requeued[0].event.event.id, ev_only_a.id);
+    assert!(!requeued[0].already_categorized);
+    assert_eq!(
+        requeued[0].unlinked_from,
+        vec![crate::store::EventUnlink {
+            workstream_id: ws_a.clone(),
+            workstream_title: "PAY-42 Refunds".into(),
+            reason: "Unrelated lunch/social chatter misrouted by categorizer.".into(),
+        }]
     );
 
     // Fast-link rule for ev_only_a (which only targeted ws_a) was deleted;
@@ -759,7 +803,7 @@ fn accept_workstream_unlink_events_unlinks_cleans_fast_links_preserves_other_ws_
     // Activity logs both the WorkstreamChange and the accepted Disposition.
     let act = store
         .activity(&ListActivity {
-            workstream_id: ws_a,
+            workstream_id: ws_a.clone(),
             filter: ActivityFilter::All,
             archived: false,
             before: None,
@@ -776,6 +820,21 @@ fn accept_workstream_unlink_events_unlinks_cleans_fast_links_preserves_other_ws_
         Happened::Disposition { proposal }
             if proposal.id == prop_id && matches!(proposal.state, ProposalState::Accepted { .. })
     )));
+
+    // Manually relinking ev_only_a back to ws_a clears its prior unlink rejection for ws_a.
+    store
+        .relink_event(
+            &RelinkEvent {
+                bridge: BridgeId::try_from("splunk").unwrap(),
+                event_id: ev_only_a.id.clone(),
+                workstream_ids: vec![ws_a],
+            },
+            t("10:09"),
+        )
+        .unwrap();
+    let after_manual = store.intake_after(cursor_before, 10, 1024 * 1024).unwrap();
+    assert_eq!(after_manual.len(), 1);
+    assert!(after_manual[0].unlinked_from.is_empty());
 }
 
 #[test]

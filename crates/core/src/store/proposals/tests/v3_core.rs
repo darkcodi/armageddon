@@ -45,7 +45,7 @@ fn make_event(id: &str, subject: &str, occurred: &str, text: &str) -> PerItem<Ev
 
 #[test]
 fn clean_v1_schema_sets_arm3_application_id_and_rejects_foreign_db() {
-    assert_eq!(MIGRATIONS.len(), 4);
+    assert_eq!(MIGRATIONS.len(), 5);
     assert!(REBUILDS.is_empty());
 
     let dir = tempfile::tempdir().unwrap();
@@ -872,7 +872,7 @@ fn v1_to_v2_migration_upgrades_existing_arm3_db_preserving_rows() {
 
     let store = Store::open(&path).unwrap();
     assert_eq!(store.schema_version().unwrap(), Store::known_version());
-    assert_eq!(Store::known_version(), 4);
+    assert_eq!(Store::known_version(), 5);
 
     let ws_title: String = store
         .connection()
@@ -928,7 +928,7 @@ fn v3_to_v4_migration_drops_attention_and_preserves_first_run_done_at() {
     }
 
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 4);
+    assert_eq!(store.schema_version().unwrap(), Store::known_version());
     assert_eq!(store.first_run_done_at().unwrap(), Some(done_at.into()));
     let leftover: i64 = store
         .connection()
@@ -942,6 +942,34 @@ fn v3_to_v4_migration_drops_attention_and_preserves_first_run_done_at() {
         leftover, 0,
         "all attention tables and triggers must be gone"
     );
+}
+
+#[test]
+fn v4_to_v5_migration_adds_event_unlinks_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v4_arm3.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        for step in &MIGRATIONS[..4] {
+            conn.execute_batch(step).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 4i64).unwrap();
+        conn.pragma_update(None, "application_id", APPLICATION_ID)
+            .unwrap();
+    }
+
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.schema_version().unwrap(), Store::known_version());
+    let has_table: i64 = store
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'event_unlinks'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(has_table, 1);
 }
 
 #[test]

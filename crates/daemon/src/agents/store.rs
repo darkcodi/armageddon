@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use armageddon_agents::EffectiveTools;
-use armageddon_agents::categorizer::{ActiveWorkstream, PendingProposal};
+use armageddon_agents::categorizer::{ActiveWorkstream, PendingProposal, UnlinkFeedback};
 use armageddon_agents::claude::user_mcp::discover_user_mcps;
 use armageddon_agents::host::store::Current;
 use armageddon_agents::host::{
@@ -830,6 +830,15 @@ impl IntakeStore for CoreStore {
                             history: e.history,
                             sent_by_armageddon: e.sent_by_armageddon,
                             already_categorized: e.already_categorized,
+                            unlinked_from: e
+                                .unlinked_from
+                                .into_iter()
+                                .map(|u| UnlinkFeedback {
+                                    workstream_id: u.workstream_id,
+                                    workstream_title: u.workstream_title,
+                                    reason: u.reason,
+                                })
+                                .collect(),
                         },
                     )
                 })

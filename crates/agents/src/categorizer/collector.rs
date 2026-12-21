@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use armageddon_proto::vocab::StandardEventKind;
 
-use super::{CategorizerEvent, EventKey};
+use super::{CategorizerEvent, EventKey, UnlinkFeedback};
 
 /// How long a burst waits after its first event so quick replies land in one call.
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_secs(20);
@@ -177,14 +177,15 @@ impl Collector {
         }
     }
 
-    /// Updates the in-batch collapse metadata (`occurrences`, `window_end`, `sample_hosts`)
-    /// on a pending representative event identified by `key`.
+    /// Updates the in-batch collapse metadata (`occurrences`, `window_end`, `sample_hosts`,
+    /// `unlinked_from`) on a pending representative event identified by `key`.
     pub(crate) fn update_collapse(
         &mut self,
         key: &EventKey,
         occurrences: usize,
         window_end: Option<String>,
         sample_hosts: Vec<String>,
+        unlinked_from: Vec<UnlinkFeedback>,
     ) {
         if let Some(p) = self
             .pending
@@ -194,6 +195,7 @@ impl Collector {
             p.occurrences = occurrences;
             p.window_end = window_end;
             p.sample_hosts = sample_hosts;
+            p.unlinked_from = unlinked_from;
         }
     }
 

@@ -37,6 +37,14 @@ pub struct PendingProposal {
     pub event_snippets: Vec<String>,
 }
 
+/// Prior Lead-proposed unlink feedback attached to an event on re-categorization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnlinkedFromView {
+    pub workstream_id: String,
+    pub workstream_title: String,
+    pub reason: String,
+}
+
 /// One event formatted for the Categorizer's untrusted data block.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct EventView {
@@ -64,6 +72,8 @@ pub struct EventView {
     pub window_end: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sample_hosts: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unlinked_from: Vec<UnlinkedFromView>,
 }
 
 /// Everything inside the Categorizer's untrusted `<<<DATA n>>>` block.
@@ -91,7 +101,11 @@ relative paths; omit `proposal_folders` (or leave it empty) when no absolute pat
 \n\
 Set `why` to one short plain-English sentence (at most 200 characters) explaining the routing. \
 If an event has `occurrences` greater than 1, it represents a collapsed group of matching events \
-and your single verdict will apply to all of them.\n\
+and your single verdict will apply to all of them. \
+If an event has `unlinked_from`, it was previously linked to those workstreams and the person \
+accepted unlinking it for the stated reason(s): use that feedback to categorize it more accurately, \
+and do NOT link it back to any workstream in `unlinked_from` (choose a different matching \
+workstream, propose a new workstream, or `discard` it if it belongs nowhere).\n\
 \n";
 
 const GUIDANCE_1: &str = "If a `<<<GUIDANCE ";

@@ -8,7 +8,7 @@
 pub const APPLICATION_ID: i32 = 0x4152_4D33;
 
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
-pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5];
 
 /// Versions that rebuild a table referenced by others.
 #[cfg(test)]
@@ -1620,4 +1620,17 @@ DROP TABLE IF EXISTS attention_detached;
 DROP TABLE IF EXISTS attention_sources;
 DROP TABLE IF EXISTS attention_people;
 DROP TABLE IF EXISTS attention;
+"#;
+
+/// V5: record per-workstream Lead unlink reasons so re-queued events carry feedback to Categorizer.
+const V5: &str = r#"
+CREATE TABLE event_unlinks (
+  bridge_id     TEXT    NOT NULL,
+  event_id      TEXT    NOT NULL,
+  workstream_id TEXT    NOT NULL REFERENCES workstreams (id) ON DELETE CASCADE,
+  reason        TEXT    NOT NULL,
+  unlinked_at   INTEGER NOT NULL,
+  PRIMARY KEY (bridge_id, event_id, workstream_id)
+) STRICT;
+CREATE INDEX event_unlinks_by_event ON event_unlinks (bridge_id, event_id, unlinked_at DESC);
 "#;

@@ -24,7 +24,7 @@ pub enum Ruled {
 }
 
 pub fn rule(ev: &CategorizerEvent) -> Ruled {
-    if ev.history {
+    if ev.history && ev.unlinked_from.is_empty() {
         return Ruled::Skip(Skip::History);
     }
     if ev.event.deleted {

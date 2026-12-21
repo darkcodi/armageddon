@@ -1190,6 +1190,21 @@ async fn lead_proposes_unlinking_events_and_accept_or_relink_updates_workstream_
     assert_eq!(items_b.len(), 1);
     assert_eq!(items_b[0]["event"]["event"]["id"], e2_id);
 
+    // e1 (unlinked from its only workstream) moves back to Pending with the Lead's unlink reason.
+    let pending = app.ok("events.list", json!({"status": "pending"})).await;
+    let pending_e1 = pending["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["event"]["event"]["id"] == e1_id)
+        .expect("e1 should move to pending after unlink accept");
+    assert_eq!(pending_e1["status"]["status"], "pending");
+    assert!(
+        pending_e1["why"]
+            .as_str()
+            .is_some_and(|w| w.contains("PAY-42 Refunds") && w.contains("lunch"))
+    );
+
     // Workstreams topic pushed a change for ws_a.
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {

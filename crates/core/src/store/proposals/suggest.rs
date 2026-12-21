@@ -918,20 +918,24 @@ impl Store {
                         "workstream.unlink_events requires a workstream",
                     ));
                 };
-                let exists: bool = tx
-                    .prepare_cached("SELECT 1 FROM workstreams WHERE id = ?1")?
-                    .exists([ws.as_str()])?;
-                if !exists {
+                let ws_title: Option<String> = tx
+                    .prepare_cached("SELECT title FROM workstreams WHERE id = ?1")?
+                    .query_row([ws.as_str()], |r| r.get(0))
+                    .optional()?;
+                let Some(ws_title) = ws_title else {
                     return Err(super::not_found(format!("no workstream {ws}")));
-                }
+                };
                 let pairs: Vec<(BridgeId, EventId)> = events
                     .iter()
                     .map(|ev| (ev.bridge.clone(), ev.event_id.clone()))
                     .collect();
-                let why = format!("Unlinked: {reason}");
-                let removed = crate::store::agents::categorizer::unlink_workstream_events_in(
-                    &tx, ws, &pairs, &why, now,
-                )?;
+                let (removed, intake_through) =
+                    crate::store::agents::categorizer::unlink_workstream_events_in(
+                        &tx, ws, &ws_title, &pairs, reason, now,
+                    )?;
+                if let Some(seq) = intake_through {
+                    out.advance_intake(seq);
+                }
                 let count = if removed > 0 { removed } else { events.len() };
                 let noun = if count == 1 { "event" } else { "events" };
                 add_workstream_change_activity(

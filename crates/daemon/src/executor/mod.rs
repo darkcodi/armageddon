@@ -610,7 +610,13 @@ impl Executor {
             board,
             activity_reset,
             pins,
+            intake_through,
         } = executed;
+        if let Some(seq) = intake_through
+            && let Some(intake) = self.changes.intake.get().and_then(std::sync::Weak::upgrade)
+        {
+            intake.stored(seq);
+        }
         if activity_reset {
             self.changes.activity_reset();
         }

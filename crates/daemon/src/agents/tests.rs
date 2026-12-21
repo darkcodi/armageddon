@@ -762,3 +762,287 @@ async fn core_store_live_config_resolves_tool_policy_mcps_and_lead_write_dirs() 
     drop(handle);
     thread.join();
 }
+
+#[tokio::test]
+async fn accepted_unlink_moves_event_to_pending_and_recategorizes_with_lead_reason() {
+    use std::time::Duration;
+
+    use armageddon_agents::categorizer::{CategorizerConfig, CollectorTiming};
+    use armageddon_agents::fake::FakeInference;
+    use armageddon_agents::governor::SystemWall;
+    use armageddon_agents::host::{Intake, IntakeParts};
+    use armageddon_proto::PerItem;
+    use armageddon_proto::local_api::events::{EventCatStatus, ListEvents};
+    use armageddon_proto::local_api::proposals::{
+        AcceptSuggestion, ProposalOrigin, Suggestion, UnlinkEvent,
+    };
+
+    use crate::changes::LeadWake;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (thread, handle) = StoreThread::spawn(Store::open_in_memory().unwrap(), 64).unwrap();
+    let changes = Arc::new(Changes::new());
+    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::unbounded_channel();
+    changes.lead_wakes.set(wake_tx).unwrap();
+
+    let cs = Arc::new(CoreStore::with_changes(handle.clone(), changes.clone()));
+    assert_eq!(cs.begin_intake().await.unwrap(), 0);
+
+    let now = jiff::Timestamp::now();
+    let bridge_created = now - jiff::SignedDuration::from_hours(1);
+    let slack = BridgeId::try_from("slack").unwrap();
+
+    let (ws_1, ws_2) = {
+        let slack_c = slack.clone();
+        handle
+            .call(move |s| {
+                let reg = armageddon_core::store::Registration {
+                    id: slack_c,
+                    name: "Slack".into(),
+                    mode: armageddon_core::store::Mode::Url(
+                        "http://127.0.0.1:47896".parse().unwrap(),
+                    ),
+                    enabled: true,
+                    created_at: bridge_created.into(),
+                    removing: false,
+                };
+                s.insert_bridge(&reg).unwrap();
+                let ws_1 = s
+                    .create_workstream(
+                        &CreateWorkstream {
+                            key: OpaqueId::try_from("ws-unlink-requeue-1").unwrap(),
+                            title: "PAY-42 Refunds".into(),
+                            goal: Some("Fix refund rounding".into()),
+                            priority: Priority::High,
+                            links: Vec::new(),
+                            folders: Vec::new(),
+                        },
+                        bridge_created,
+                    )
+                    .unwrap()
+                    .0
+                    .id;
+                let ws_2 = s
+                    .create_workstream(
+                        &CreateWorkstream {
+                            key: OpaqueId::try_from("ws-unlink-requeue-2").unwrap(),
+                            title: "Auth Token Expiry".into(),
+                            goal: Some("Investigate JWT refresh failures".into()),
+                            priority: Priority::High,
+                            links: Vec::new(),
+                            folders: Vec::new(),
+                        },
+                        bridge_created,
+                    )
+                    .unwrap()
+                    .0
+                    .id;
+                Ok((ws_1, ws_2))
+            })
+            .await
+            .unwrap()
+    };
+
+    let fake = Arc::new(FakeInference::new(vec![
+        // Pass 1: Categorizer mistakenly links event to ws_1.
+        FakeInference::value(json!({
+            "verdicts": [{
+                "event": "e1",
+                "action": "link",
+                "workstream_ids": [ws_1.as_str()],
+                "proposal_key": null,
+                "proposal_title": null,
+                "proposal_goal": null,
+                "proposal_priority": null,
+                "proposal_folders": [],
+                "why": "Initial guess: billing issue."
+            }]
+        })),
+        // Pass 2: after Lead unlink with reason, Categorizer routes cleanly to ws_2.
+        FakeInference::value(json!({
+            "verdicts": [{
+                "event": "e1",
+                "action": "link",
+                "workstream_ids": [ws_2.as_str()],
+                "proposal_key": null,
+                "proposal_title": null,
+                "proposal_goal": null,
+                "proposal_priority": null,
+                "proposal_folders": [],
+                "why": "Re-routed to Auth Token Expiry per Lead unlink note."
+            }]
+        })),
+    ]));
+
+    let timing = CollectorTiming {
+        debounce: Duration::from_millis(10),
+        cooldown: Duration::from_millis(10),
+        fast_lane_cooldown: Some(Duration::from_millis(10)),
+    };
+    let (_timing_tx, timing_rx) = tokio::sync::watch::channel(timing);
+    let intake = Arc::new(Intake::start_with_timing(
+        IntakeParts {
+            store: cs.clone(),
+            inference: fake.clone(),
+            categorizer: CategorizerConfig::new(tmp.path().to_path_buf()),
+            wall: Arc::new(SystemWall::new(jiff::tz::TimeZone::UTC)),
+        },
+        Some(timing_rx),
+    ));
+
+    let wait_cursor = |handle: StoreHandle, target: i64| async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let cur = handle.call(|s| s.intake_cursor()).await.unwrap();
+            if cur == Some(target) {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for intake cursor {target}, currently {cur:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+
+    let ev: Event = serde_json::from_value(json!({
+        "id": "slack:msg:C1:1734259000.000777",
+        "kind": "message.channel",
+        "occurred_at": now.to_string(),
+        "scope": "channel:C1",
+        "subject": "slack:thread:C1:jwt-401",
+        "text": "Users are hitting 401 token expired errors on checkout."
+    }))
+    .unwrap();
+    let ev_id = ev.id.clone();
+
+    let through1 = {
+        let slack_c = slack.clone();
+        handle
+            .call(move |s| {
+                let receipt = s.ingest_events_with_changes(&slack_c, &[PerItem::Valid(ev)], now)?;
+                Ok(receipt.through.unwrap())
+            })
+            .await
+            .unwrap()
+    };
+    intake.stored(through1);
+    wait_cursor(handle.clone(), through1).await;
+
+    let wake1 = tokio::time::timeout(Duration::from_secs(2), wake_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(wake1, LeadWake::Events(ws_1.clone()));
+
+    // Lead proposes unlinking the event from ws_1 with a clear reason, and the person accepts.
+    let unlink_reason = "Checkout 401 is an auth JWT expiry issue, not PAY-42 refund rounding.";
+    let bumped_seq = {
+        let ws1_c = ws_1.clone();
+        let slack_c = slack.clone();
+        let ev_id_c = ev_id.clone();
+        let reason_c = unlink_reason.to_owned();
+        handle
+            .call(move |s| {
+                let (prop_id, _) = s
+                    .propose_suggestion(
+                        Some(&ws1_c),
+                        &Suggestion::WorkstreamUnlinkEvents {
+                            events: vec![UnlinkEvent {
+                                bridge: slack_c,
+                                event_id: ev_id_c.clone(),
+                                label: None,
+                                occurred_at: None,
+                            }],
+                            reason: reason_c,
+                        },
+                        ProposalOrigin::Proactive,
+                        None,
+                        None,
+                        now + jiff::SignedDuration::from_secs(10),
+                    )
+                    .unwrap();
+                let (_brief, out) = s
+                    .accept_suggestion(
+                        &AcceptSuggestion { id: prop_id },
+                        now + jiff::SignedDuration::from_secs(20),
+                    )
+                    .unwrap();
+                // Immediately after accept (before Categorizer re-runs), event is Pending with reason.
+                let page = s.list_events(&ListEvents::default()).unwrap();
+                let row = page
+                    .items
+                    .iter()
+                    .find(|r| r.event.event.id == ev_id_c)
+                    .unwrap();
+                assert_eq!(row.status, EventCatStatus::Pending);
+                assert!(
+                    row.why
+                        .as_deref()
+                        .is_some_and(|w| w.contains("PAY-42 Refunds") && w.contains("JWT expiry"))
+                );
+                Ok(out
+                    .intake_through
+                    .expect("unlink must return intake_through"))
+            })
+            .await
+            .unwrap()
+    };
+    assert!(bumped_seq > through1);
+
+    // Wake intake just as Executor::carry_at does and wait for Pass 2 to complete.
+    intake.stored(bumped_seq);
+    wait_cursor(handle.clone(), bumped_seq).await;
+
+    let wake2 = tokio::time::timeout(Duration::from_secs(2), wake_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(wake2, LeadWake::Events(ws_2.clone()));
+
+    // Verify Pass 2 prompt carried structured unlinked_from feedback inside <<<DATA>>>.
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 2);
+    let (_, after_open) = reqs[1].0.prompt.split_once("<<<DATA ").unwrap();
+    let (_, after_header) = after_open.split_once(">>>\n").unwrap();
+    let (json_body, _) = after_header.split_once("\n<<<END DATA ").unwrap();
+    let payload: serde_json::Value = serde_json::from_str(json_body).unwrap();
+    let unlinked = payload["events"][0]["unlinked_from"].as_array().unwrap();
+    assert_eq!(unlinked.len(), 1);
+    assert_eq!(unlinked[0]["workstream_id"], ws_1.as_str());
+    assert_eq!(unlinked[0]["workstream_title"], "PAY-42 Refunds");
+    assert_eq!(unlinked[0]["reason"], unlink_reason);
+
+    // Event is now Linked to ws_2 (not ws_1) with Categorizer's updated why.
+    let ev_id_c = ev_id.clone();
+    let ws2_c = ws_2.clone();
+    handle
+        .call(move |s| {
+            let page = s.list_events(&ListEvents::default()).unwrap();
+            let row = page
+                .items
+                .iter()
+                .find(|r| r.event.event.id == ev_id_c)
+                .unwrap();
+            match &row.status {
+                EventCatStatus::Linked { workstreams } => {
+                    assert_eq!(workstreams.len(), 1);
+                    assert_eq!(workstreams[0].id, ws2_c);
+                }
+                other => panic!("expected Linked to ws_2, got {other:?}"),
+            }
+            assert!(
+                row.why
+                    .as_deref()
+                    .is_some_and(|w| w.contains("Auth Token Expiry"))
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    intake.close().await;
+    drop(cs);
+    drop(handle);
+    thread.join();
+}

@@ -1126,6 +1126,7 @@ pub mod injection {
                 occurrences: 1,
                 window_end: None,
                 sample_hosts: Vec::new(),
+                unlinked_from: Vec::new(),
             }
         }
     }

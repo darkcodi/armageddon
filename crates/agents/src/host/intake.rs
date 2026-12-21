@@ -29,7 +29,8 @@ use crate::categorizer::cluster::{
 };
 use crate::categorizer::{
     CategorizeAction, CategorizedEvent, CategorizerConfig, CategorizerEvent, CategorizerInput,
-    Collector, CollectorTiming, EventKey, MAX_EVENTS, MAX_WHY_CHARS, Ruled, Skip, categorize, rule,
+    Collector, CollectorTiming, EventKey, MAX_EVENTS, MAX_WHY_CHARS, Ruled, Skip, UnlinkFeedback,
+    categorize, rule,
 };
 use crate::governor::Wall;
 use crate::prompt::Nonce;
@@ -123,6 +124,21 @@ struct PendingCluster {
     siblings: Vec<(i64, StoredEvent)>,
     window_end: Timestamp,
     sample_hosts: Vec<String>,
+    unlinked_from: Vec<UnlinkFeedback>,
+}
+
+fn merge_unlinks(dst: &mut Vec<UnlinkFeedback>, src: &[UnlinkFeedback]) {
+    for item in src {
+        if let Some(existing) = dst
+            .iter_mut()
+            .find(|u| u.workstream_id == item.workstream_id)
+        {
+            existing.workstream_title = item.workstream_title.clone();
+            existing.reason = item.reason.clone();
+        } else if dst.len() < 10 {
+            dst.push(item.clone());
+        }
+    }
 }
 
 #[derive(Default)]
@@ -425,6 +441,7 @@ impl Task {
                             occurrences: 1,
                             window_end: None,
                             sample_hosts: Vec::new(),
+                            unlinked_from: se.unlinked_from.clone(),
                         };
                         let key = ce.key();
 
@@ -504,8 +521,10 @@ impl Task {
                         if is_splunk {
                             let norm = normalize_event(&se.bridge, &se.event);
 
-                            // Persisted Splunk template fast-link cache lookup.
-                            if let Some((cidx, _changed)) = template_rules.match_existing(&norm)
+                            // Persisted Splunk template fast-link cache lookup (bypassed when
+                            // re-categorizing with Lead unlink feedback so the model sees it).
+                            if se.unlinked_from.is_empty()
+                                && let Some((cidx, _changed)) = template_rules.match_existing(&norm)
                                 && let Some(cluster) = template_rules.get(cidx)
                             {
                                 let matched_rule = &cluster.payload;
@@ -546,14 +565,19 @@ impl Task {
 
                             // Edit to an already-pending cluster representative: replace in place.
                             if let Some(&cidx) = read.rep_to_cluster.get(&key)
-                                && let Some(cluster) = read.pending_templates.get(cidx)
+                                && let Some(cluster) = read.pending_templates.get_mut(cidx)
                             {
+                                merge_unlinks(
+                                    &mut cluster.payload.unlinked_from,
+                                    &ce.unlinked_from,
+                                );
                                 let total = 1 + cluster.payload.siblings.len();
                                 let mut updated = ce;
                                 updated.occurrences = total;
                                 updated.window_end =
                                     (total > 1).then(|| cluster.payload.window_end.to_string());
                                 updated.sample_hosts = cluster.payload.sample_hosts.clone();
+                                updated.unlinked_from = cluster.payload.unlinked_from.clone();
                                 read.stored.insert(key, (seq, se));
                                 collector.insert(updated, std::time::Instant::now());
                                 read.through = seq;
@@ -578,15 +602,21 @@ impl Task {
                                 {
                                     cluster.payload.sample_hosts.push(host);
                                 }
+                                merge_unlinks(
+                                    &mut cluster.payload.unlinked_from,
+                                    &se.unlinked_from,
+                                );
                                 let occurrences = 1 + cluster.payload.siblings.len();
                                 let window_end = Some(cluster.payload.window_end.to_string());
                                 let sample_hosts = cluster.payload.sample_hosts.clone();
+                                let unlinked_from = cluster.payload.unlinked_from.clone();
                                 let rep_key = cluster.payload.rep_key.clone();
                                 collector.update_collapse(
                                     &rep_key,
                                     occurrences,
                                     window_end,
                                     sample_hosts,
+                                    unlinked_from,
                                 );
                                 read.through = seq;
                                 continue;
@@ -647,6 +677,7 @@ impl Task {
                                     siblings: Vec::new(),
                                     window_end: se.event.occurred_at,
                                     sample_hosts: sample_hosts.clone(),
+                                    unlinked_from: se.unlinked_from.clone(),
                                 },
                             );
                             read.rep_to_cluster.insert(key.clone(), cidx);
@@ -974,6 +1005,7 @@ mod tests {
             history: false,
             sent_by_armageddon: false,
             already_categorized: false,
+            unlinked_from: Vec::new(),
         }
     }
 
@@ -1637,6 +1669,91 @@ mod tests {
             "capped_on_subject must prevent busy-spinning during cooldown; events_after_calls = {}",
             store.events_after_calls()
         );
+
+        intake.close().await;
+    }
+
+    #[tokio::test]
+    async fn unlinked_splunk_event_bypasses_fast_link_cache_and_passes_feedback_to_categorizer() {
+        let ws_a = ws(1);
+        let ws_b = ws(2);
+        let store = MemoryStore::new();
+        store.set_cursor(0);
+        store.set_active_workstreams(vec![
+            active_ws(&ws_a, "PAY-42 Refunds"),
+            active_ws(&ws_b, "DB Timeouts"),
+        ]);
+
+        // Seed an active Splunk template rule pointing at ws_b, then push a matching event that
+        // carries Lead unlink feedback from ws_a -> must still go to Categorizer model with the note.
+        let mut ev = splunk_error_event(
+            1,
+            "splunk:search:armageddon/errors",
+            "acme",
+            "gw-1",
+            3,
+            "2026-12-20T10:01:02Z",
+        );
+        let norm = normalize_event(&ev.bridge, &ev.event);
+        let tpl = template_string(&norm.tokens);
+        let rule_key = template_rule_key(
+            &norm.bucket.bridge,
+            &norm.bucket.kind,
+            &norm.bucket.subject,
+            &norm.bucket.meta_key,
+            &tpl,
+        );
+        store.seed_fast_link_rule(FastLinkRule {
+            rule_key,
+            bridge: ev.bridge.clone(),
+            event_kind: ev.event.kind.as_str().to_owned(),
+            subject: ev.event.subject.as_str().to_owned(),
+            meta_key: norm.bucket.meta_key,
+            token_len: u32::try_from(norm.tokens.len()).unwrap(),
+            template: tpl,
+            target: FastLinkTarget::Workstreams(vec![ws_b.clone()]),
+        });
+        ev.unlinked_from.push(UnlinkFeedback {
+            workstream_id: ws_a.clone(),
+            workstream_title: "PAY-42 Refunds".into(),
+            reason: "DB shard timeout belongs to infra, not refunds.".into(),
+        });
+        store.push_event(1, ev);
+
+        let fake = Arc::new(FakeInference::new(vec![link_verdicts(
+            1,
+            &ws_b,
+            "Routed to DB Timeouts per unlink feedback.",
+        )]));
+        let timing = CollectorTiming {
+            debounce: Duration::from_millis(10),
+            cooldown: Duration::from_millis(10),
+            fast_lane_cooldown: Some(Duration::from_millis(10)),
+        };
+        let (intake, _timing_tx) = start_intake(&store, Arc::clone(&fake), timing);
+        intake.stored(1);
+        wait_for_cursor(&store, 1).await;
+
+        let reqs = fake.requests();
+        assert_eq!(
+            reqs.len(),
+            1,
+            "unlinked event must bypass Layer 2 cache and reach Categorizer"
+        );
+        let data = extract_data_json(&reqs[0].0.prompt);
+        let unlinked = data["events"][0]["unlinked_from"].as_array().unwrap();
+        assert_eq!(unlinked.len(), 1);
+        assert_eq!(unlinked[0]["workstream_id"], ws_a.as_str());
+        assert_eq!(unlinked[0]["workstream_title"], "PAY-42 Refunds");
+        assert_eq!(
+            unlinked[0]["reason"],
+            "DB shard timeout belongs to infra, not refunds."
+        );
+
+        let writes = store.categorize_writes();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].decisions[0].action, CategorizeAction::Link);
+        assert_eq!(writes[0].decisions[0].workstream_ids, vec![ws_b.as_str()]);
 
         intake.close().await;
     }

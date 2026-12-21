@@ -137,6 +137,8 @@ pub struct Executed {
     pub activity_reset: bool,
     /// Pins that left the page at their `until`, as the `pins` topic pushes them.
     pub pins: Vec<armageddon_proto::local_api::pins::PinsChange>,
+    /// Highest `events.change_seq` bumped for re-categorization (e.g. accepted unlink suggestions).
+    pub intake_through: Option<i64>,
 }
 
 /// An accepted `subagent.launch` suggestion handed back to the daemon to spawn.
@@ -157,6 +159,11 @@ impl Executed {
         if !self.workstreams.contains(id) {
             self.workstreams.push(id.clone());
         }
+    }
+
+    /// Records a bumped `events.change_seq` that the Categorizer intake should read through.
+    pub(crate) fn advance_intake(&mut self, seq: i64) {
+        self.intake_through = Some(self.intake_through.map_or(seq, |prev| prev.max(seq)));
     }
 }
 

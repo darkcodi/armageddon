@@ -18,7 +18,7 @@ use armageddon_proto::time::Timestamp;
 use armageddon_proto::vocab::RequestKind;
 use serde::{Deserialize, Serialize};
 
-use crate::categorizer::{ActiveWorkstream, CategorizedEvent, PendingProposal};
+use crate::categorizer::{ActiveWorkstream, CategorizedEvent, PendingProposal, UnlinkFeedback};
 use crate::mcp::{Proposes, RunRef, TurnSource};
 use crate::model::{AgentKind, SessionId, SubagentCapability};
 use crate::prompt::Nonce;
@@ -618,6 +618,7 @@ pub struct StoredEvent {
     pub history: bool,
     pub sent_by_armageddon: bool,
     pub already_categorized: bool,
+    pub unlinked_from: Vec<UnlinkFeedback>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -54,6 +54,7 @@ fn view(ev: &CategorizerEvent, r#ref: &str) -> EventView {
         occurrences: (ev.occurrences > 1).then_some(ev.occurrences),
         window_end: ev.window_end.clone(),
         sample_hosts: ev.sample_hosts.clone(),
+        unlinked_from: Vec::new(),
     }
 }
 
@@ -157,6 +158,7 @@ fn the_instructions_are_the_same_bytes_whatever_the_event() {
         occurrences: 1,
         window_end: None,
         sample_hosts: Vec::new(),
+        unlinked_from: Vec::new(),
     };
     let data = CategorizerData {
         active_workstreams: Vec::new(),

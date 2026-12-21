@@ -51,6 +51,16 @@ fn is_splunk_subject(subject: &str) -> bool {
 }
 
 const NS_PER_SEC: i64 = 1_000_000_000;
+/// Maximum prior Lead unlink notes attached to one event for Categorizer re-evaluation.
+const MAX_EVENT_UNLINKS: i64 = 10;
+
+/// Previous Lead-proposed unlink feedback recorded for an event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EventUnlink {
+    pub workstream_id: WorkstreamId,
+    pub workstream_title: String,
+    pub reason: String,
+}
 
 /// An event read from `events` after the intake cursor, with facts for categorizer filtering.
 #[derive(Clone, Debug, PartialEq)]
@@ -68,6 +78,8 @@ pub struct IntakeEvent {
     pub sent_by_armageddon: bool,
     /// Event already has a current categorization (`categorized_at >= revised_at`).
     pub already_categorized: bool,
+    /// Workstreams this event was previously unlinked from (with Lead reasons), newest first.
+    pub unlinked_from: Vec<EventUnlink>,
 }
 
 /// One event decision inside a [`CategorizationBatch`] or [`FastLinkBatch`].
@@ -293,6 +305,40 @@ fn linked_workstreams(
     Ok(out)
 }
 
+fn event_unlinks(
+    conn: &Connection,
+    bridge: &str,
+    event_id: &str,
+) -> Result<Vec<EventUnlink>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT u.workstream_id, w.title, u.reason
+         FROM event_unlinks u
+         JOIN workstreams w ON w.id = u.workstream_id
+         WHERE u.bridge_id = ?1 AND u.event_id = ?2
+         ORDER BY u.unlinked_at DESC, u.workstream_id ASC
+         LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(params![bridge, event_id, MAX_EVENT_UNLINKS], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        let (id, workstream_title, reason) = r?;
+        out.push(EventUnlink {
+            workstream_id: id
+                .parse()
+                .map_err(|e| StoreError::decode("workstream id", e))?,
+            workstream_title,
+            reason,
+        });
+    }
+    Ok(out)
+}
+
 fn event_flags(
     conn: &Connection,
     bridge: &str,
@@ -338,6 +384,7 @@ fn intake(conn: &Connection, row: &rusqlite::Row<'_>) -> Result<IntakeEvent, Sto
         revised_at
     ])?;
     let workstreams = linked_workstreams(conn, event.bridge.as_str(), event.event.id.as_str())?;
+    let unlinked_from = event_unlinks(conn, event.bridge.as_str(), event.event.id.as_str())?;
     Ok(IntakeEvent {
         seq: row.get(8)?,
         event,
@@ -346,6 +393,7 @@ fn intake(conn: &Connection, row: &rusqlite::Row<'_>) -> Result<IntakeEvent, Sto
         history,
         sent_by_armageddon,
         already_categorized,
+        unlinked_from,
     })
 }
 
@@ -1013,20 +1061,32 @@ pub(in crate::store) fn event_unlink_summary(
     )))
 }
 
-/// Unlinks `events` from `ws_id` inside an open transaction, cleaning cached fast-link rules for
-/// `ws_id` and marking events with no remaining links or pending proposals as `discarded`.
+/// Unlinks `events` from `ws_id` inside an open transaction, recording Lead unlink feedback for
+/// the Categorizer, cleaning cached fast-link rules for `ws_id`, and moving events with no
+/// remaining links or pending proposals back to `pending` (bumping `events.change_seq` so the
+/// Categorizer re-evaluates them on its next pass). Tombstones and Armageddon-sent echoes cannot
+/// be categorized and fall back to `discarded`.
 pub(in crate::store) fn unlink_workstream_events_in(
-    conn: &Connection,
+    tx: &rusqlite::Transaction<'_>,
     ws_id: &WorkstreamId,
+    ws_title: &str,
     events: &[(BridgeId, EventId)],
-    why: &str,
+    reason: &str,
     now: jiff::Timestamp,
-) -> Result<usize, StoreError> {
+) -> Result<(usize, Option<i64>), StoreError> {
     let at_ns = crate::store::now_ns(now)?;
-    let why_clean = cleaned(why, MAX_PROPOSAL_WHY_CHARS);
+    let reason_clean = cleaned(reason, MAX_PROPOSAL_WHY_CHARS);
+    let title_clean = cleaned(ws_title, MAX_LABEL_CHARS);
+    let why_raw = if title_clean.is_empty() {
+        format!("Unlinked: {reason_clean}")
+    } else {
+        format!("Unlinked from {title_clean}: {reason_clean}")
+    };
+    let why_clean = cleaned(&why_raw, MAX_PROPOSAL_WHY_CHARS);
     let mut removed = 0usize;
+    let mut max_seq: Option<i64> = None;
     for (bridge, event_id) in events {
-        let changed = conn
+        let changed = tx
             .prepare_cached(
                 "DELETE FROM workstream_events
                  WHERE workstream_id = ?1 AND bridge_id = ?2 AND event_id = ?3",
@@ -1037,7 +1097,22 @@ pub(in crate::store) fn unlink_workstream_events_in(
         }
         removed += 1;
 
-        let fast_link_key: Option<String> = conn
+        tx.prepare_cached(
+            "INSERT INTO event_unlinks (bridge_id, event_id, workstream_id, reason, unlinked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (bridge_id, event_id, workstream_id) DO UPDATE SET
+               reason = excluded.reason,
+               unlinked_at = excluded.unlinked_at",
+        )?
+        .execute(params![
+            bridge.as_str(),
+            event_id.as_str(),
+            ws_id.as_str(),
+            reason_clean.as_str(),
+            at_ns,
+        ])?;
+
+        let fast_link_key: Option<String> = tx
             .prepare_cached(
                 "SELECT fast_link_key FROM event_categorizations
                  WHERE bridge_id = ?1 AND event_id = ?2",
@@ -1051,15 +1126,15 @@ pub(in crate::store) fn unlink_workstream_events_in(
         {
             rule_keys.insert(key);
         }
-        remove_workstream_from_fast_link_rules(conn, &rule_keys, ws_id, at_ns)?;
+        remove_workstream_from_fast_link_rules(tx, &rule_keys, ws_id, at_ns)?;
 
-        let still_linked: bool = conn
+        let still_linked: bool = tx
             .prepare_cached(
                 "SELECT 1 FROM workstream_events WHERE bridge_id = ?1 AND event_id = ?2 LIMIT 1",
             )?
             .exists(params![bridge.as_str(), event_id.as_str()])?;
         if !still_linked {
-            let in_proposal: bool = conn
+            let in_proposal: bool = tx
                 .prepare_cached(
                     "SELECT 1 FROM workstream_proposal_events pe
                      JOIN workstream_proposals p ON p.id = pe.proposal_id
@@ -1067,19 +1142,51 @@ pub(in crate::store) fn unlink_workstream_events_in(
                 )?
                 .exists(params![bridge.as_str(), event_id.as_str()])?;
             if !in_proposal {
-                upsert_categorization(
-                    conn,
-                    bridge.as_str(),
-                    event_id.as_str(),
-                    "discarded",
-                    Some(why_clean.as_str()),
-                    None,
-                    at_ns,
-                )?;
+                let stored_meta: Option<(i64, bool)> = tx
+                    .prepare_cached(
+                        "SELECT rowid, deleted FROM events WHERE bridge_id = ?1 AND id = ?2",
+                    )?
+                    .query_row(params![bridge.as_str(), event_id.as_str()], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
+                    .optional()?;
+                let recategorize_rowid = match stored_meta {
+                    Some((rowid, false))
+                        if !crate::store::proposals::is_action_result(tx, rowid)? =>
+                    {
+                        Some(rowid)
+                    }
+                    _ => None,
+                };
+                if let Some(rowid) = recategorize_rowid {
+                    upsert_categorization(
+                        tx,
+                        bridge.as_str(),
+                        event_id.as_str(),
+                        "pending",
+                        Some(why_clean.as_str()),
+                        None,
+                        at_ns,
+                    )?;
+                    let seq = crate::store::events::next_change(tx)?;
+                    tx.prepare_cached("UPDATE events SET change_seq = ?2 WHERE rowid = ?1")?
+                        .execute(params![rowid, seq])?;
+                    max_seq = Some(max_seq.map_or(seq, |prev| prev.max(seq)));
+                } else {
+                    upsert_categorization(
+                        tx,
+                        bridge.as_str(),
+                        event_id.as_str(),
+                        "discarded",
+                        Some(why_clean.as_str()),
+                        None,
+                        at_ns,
+                    )?;
+                }
             }
         }
     }
-    Ok(removed)
+    Ok((removed, max_seq))
 }
 
 fn relink_fast_link_rules(
@@ -1957,6 +2064,16 @@ impl Store {
         // Insert newly added links with delivered_to_lead = 0.
         let mut wake = Vec::new();
         for ws_id in &params.workstream_ids {
+            // Manual link explicitly overrides any prior Lead unlink rejection for this workstream.
+            tx.prepare_cached(
+                "DELETE FROM event_unlinks
+                 WHERE bridge_id = ?1 AND event_id = ?2 AND workstream_id = ?3",
+            )?
+            .execute(params![
+                params.bridge.as_str(),
+                params.event_id.as_str(),
+                ws_id.as_str()
+            ])?;
             if insert_workstream_event(
                 &tx,
                 ws_id,

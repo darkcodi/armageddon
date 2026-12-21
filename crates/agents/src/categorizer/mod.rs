@@ -18,6 +18,7 @@ use armageddon_proto::Event;
 use armageddon_proto::ids::{BridgeId, EventId};
 use armageddon_proto::local_action::folder_path_problem;
 use armageddon_proto::local_api::bounds::cut_text;
+use armageddon_proto::local_api::ids::WorkstreamId;
 use armageddon_proto::local_api::workstreams::{MAX_WORKSTREAM_FOLDERS, Priority};
 use serde::{Deserialize, Serialize};
 
@@ -25,7 +26,9 @@ pub use collector::{
     Collector, CollectorTiming, DEFAULT_COOLDOWN, DEFAULT_DEBOUNCE, DEFAULT_FAST_LANE_COOLDOWN,
     MAX_EVENTS, is_fast_lane,
 };
-pub use prompt::{ActiveWorkstream, CategorizerData, EventView, PendingProposal, build_prompt};
+pub use prompt::{
+    ActiveWorkstream, CategorizerData, EventView, PendingProposal, UnlinkedFromView, build_prompt,
+};
 pub use rules::{Ruled, rule};
 pub use schema::{
     AnswerError, CategorizeAction, CategorizeAnswer, CategorizeVerdict, MAX_WHY_CHARS, validate,
@@ -65,6 +68,14 @@ pub enum Skip {
     ArmageddonSent,
 }
 
+/// Prior Lead-proposed unlink feedback carried when an event returns to the Categorizer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnlinkFeedback {
+    pub workstream_id: WorkstreamId,
+    pub workstream_title: String,
+    pub reason: String,
+}
+
 /// One event prepared for the Categorizer collector and skip rules.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CategorizerEvent {
@@ -76,6 +87,7 @@ pub struct CategorizerEvent {
     pub occurrences: usize,
     pub window_end: Option<String>,
     pub sample_hosts: Vec<String>,
+    pub unlinked_from: Vec<UnlinkFeedback>,
 }
 
 impl CategorizerEvent {
@@ -90,6 +102,7 @@ impl CategorizerEvent {
             occurrences: 1,
             window_end: None,
             sample_hosts: Vec::new(),
+            unlinked_from: Vec::new(),
         }
     }
 
@@ -208,6 +221,21 @@ fn event_view(idx: usize, ev: &CategorizerEvent) -> EventView {
             s
         })
         .collect();
+    let unlinked_from = ev
+        .unlinked_from
+        .iter()
+        .map(|u| {
+            let mut workstream_title = mask_tokens(&u.workstream_title).into_owned();
+            cut_text(&mut workstream_title, 200);
+            let mut reason = mask_tokens(&u.reason).into_owned();
+            cut_text(&mut reason, 500);
+            UnlinkedFromView {
+                workstream_id: u.workstream_id.as_str().to_owned(),
+                workstream_title,
+                reason,
+            }
+        })
+        .collect();
     EventView {
         r#ref: format!("e{}", idx + 1),
         bridge: ev.bridge.as_str().to_owned(),
@@ -225,6 +253,7 @@ fn event_view(idx: usize, ev: &CategorizerEvent) -> EventView {
         occurrences: (ev.occurrences > 1).then_some(ev.occurrences),
         window_end: ev.window_end.clone(),
         sample_hosts,
+        unlinked_from,
     }
 }
 
@@ -291,16 +320,46 @@ pub async fn categorize(
                 ref_name,
             )));
         };
+        let mut action = v.action;
+        let mut workstream_ids = v.workstream_ids.clone();
+        let mut why = v.why.clone();
+        if action == CategorizeAction::Link && !ev.unlinked_from.is_empty() {
+            let rejected: BTreeSet<&str> = ev
+                .unlinked_from
+                .iter()
+                .map(|u| u.workstream_id.as_str())
+                .collect();
+            if workstream_ids
+                .iter()
+                .any(|id| rejected.contains(id.as_str()))
+            {
+                workstream_ids.retain(|id| !rejected.contains(id.as_str()));
+                if workstream_ids.is_empty() {
+                    action = CategorizeAction::Discard;
+                    let first = &ev.unlinked_from[0];
+                    let mut note = if first.workstream_title.trim().is_empty() {
+                        "Previously unlinked; no other matching workstream.".to_owned()
+                    } else {
+                        format!(
+                            "Unlinked from {}; no other matching workstream.",
+                            first.workstream_title.trim()
+                        )
+                    };
+                    cut_text(&mut note, MAX_WHY_CHARS);
+                    why = note;
+                }
+            }
+        }
         events.push(CategorizedEvent {
             key: ev.key(),
-            action: v.action,
-            workstream_ids: v.workstream_ids.clone(),
+            action,
+            workstream_ids,
             proposal_key: v.proposal_key.clone(),
             proposal_title: v.proposal_title.clone(),
             proposal_goal: v.proposal_goal.clone(),
             proposal_priority: v.proposal_priority,
             proposal_folders: sanitize_proposal_folders(&v.proposal_folders),
-            why: v.why.clone(),
+            why,
             fast_link_key: None,
         });
     }
@@ -566,5 +625,128 @@ mod tests {
             got[MAX_WORKSTREAM_FOLDERS - 1],
             format!("/abs/dir-{:02}", MAX_WORKSTREAM_FOLDERS - 1)
         );
+    }
+
+    #[test]
+    fn event_view_includes_masked_unlinked_from_and_rule_does_not_skip_unlinked_history() {
+        let mut ev = sample_event(1);
+        ev.history = true;
+        assert_eq!(rule(&ev), Ruled::Skip(Skip::History));
+
+        let single_json = serde_json::to_value(event_view(0, &ev)).unwrap();
+        assert!(
+            !single_json
+                .as_object()
+                .unwrap()
+                .contains_key("unlinked_from")
+        );
+
+        let ws_a: WorkstreamId = "ws_01JFW000000000000000000001".parse().unwrap();
+        ev.unlinked_from.push(UnlinkFeedback {
+            workstream_id: ws_a.clone(),
+            workstream_title: "PAY-42 Refunds".into(),
+            reason: "Not about refunds; token armb_secret_12345".into(),
+        });
+        // Explicit Lead unlink feedback lets a previously linked historical event reach Categorizer.
+        assert_eq!(rule(&ev), Ruled::Ask);
+
+        let view_json = serde_json::to_value(event_view(0, &ev)).unwrap();
+        let unlinked = view_json["unlinked_from"].as_array().unwrap();
+        assert_eq!(unlinked.len(), 1);
+        assert_eq!(unlinked[0]["workstream_id"], ws_a.as_str());
+        assert_eq!(unlinked[0]["workstream_title"], "PAY-42 Refunds");
+        let reason_str = unlinked[0]["reason"].as_str().unwrap();
+        assert!(reason_str.contains("Not about refunds"));
+        assert!(!reason_str.contains("armb_secret_12345"));
+        assert!(reason_str.contains("armb_[redacted]"));
+    }
+
+    #[tokio::test]
+    async fn categorize_blocks_relinking_to_unlinked_from_workstreams() {
+        let ws_a: WorkstreamId = "ws_01JFW000000000000000000001".parse().unwrap();
+        let ws_b: WorkstreamId = "ws_01JFW000000000000000000002".parse().unwrap();
+
+        let mut ev1 = sample_event(1);
+        ev1.unlinked_from.push(UnlinkFeedback {
+            workstream_id: ws_a.clone(),
+            workstream_title: "PAY-42 Refunds".into(),
+            reason: "Unrelated lunch chatter.".into(),
+        });
+        let mut ev2 = sample_event(2);
+        ev2.unlinked_from.push(UnlinkFeedback {
+            workstream_id: ws_a.clone(),
+            workstream_title: "PAY-42 Refunds".into(),
+            reason: "Belongs in auth instead.".into(),
+        });
+
+        let fake = FakeInference::new(vec![FakeInference::value(json!({
+            "verdicts": [
+                {
+                    "event": "e1",
+                    "action": "link",
+                    "workstream_ids": [ws_a.as_str()],
+                    "proposal_key": null,
+                    "proposal_title": null,
+                    "proposal_goal": null,
+                    "proposal_priority": null,
+                    "proposal_folders": [],
+                    "why": "Stubbornly linking back to ws_a."
+                },
+                {
+                    "event": "e2",
+                    "action": "link",
+                    "workstream_ids": [ws_a.as_str(), ws_b.as_str()],
+                    "proposal_key": null,
+                    "proposal_title": null,
+                    "proposal_goal": null,
+                    "proposal_priority": null,
+                    "proposal_folders": [],
+                    "why": "Linking to both."
+                }
+            ]
+        }))]);
+
+        let cfg = CategorizerConfig::new(PathBuf::from("/tmp/empty"));
+        let input = CategorizerInput {
+            events: vec![ev1, ev2],
+            active_workstreams: vec![
+                ActiveWorkstream {
+                    id: ws_a.as_str().to_owned(),
+                    title: "PAY-42 Refunds".into(),
+                    goal: None,
+                    priority: Priority::Normal,
+                    folders: Vec::new(),
+                    linked_refs: Vec::new(),
+                },
+                ActiveWorkstream {
+                    id: ws_b.as_str().to_owned(),
+                    title: "Auth".into(),
+                    goal: None,
+                    priority: Priority::Normal,
+                    folders: Vec::new(),
+                    linked_refs: Vec::new(),
+                },
+            ],
+            ..Default::default()
+        };
+        let res = categorize(&fake, &cfg, Nonce::fixed([3; 16]), &input)
+            .await
+            .unwrap();
+        assert_eq!(res.events.len(), 2);
+
+        // e1 only tried to link back to rejected ws_a -> downgraded to Discard.
+        assert_eq!(res.events[0].action, CategorizeAction::Discard);
+        assert!(res.events[0].workstream_ids.is_empty());
+        assert!(res.events[0].why.contains("PAY-42 Refunds"));
+
+        // e2 tried both ws_a (rejected) and ws_b (valid) -> keeps only ws_b.
+        assert_eq!(res.events[1].action, CategorizeAction::Link);
+        assert_eq!(res.events[1].workstream_ids, vec![ws_b.as_str()]);
+
+        // Prompt data block carried unlinked_from inside <<<DATA>>>.
+        let reqs = fake.requests();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].0.system_prompt.contains("unlinked_from"));
+        assert!(reqs[0].0.prompt.contains("Unrelated lunch chatter."));
     }
 }

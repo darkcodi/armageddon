@@ -66,10 +66,11 @@ proposal-only actions (`propose_action`, `bridge_propose__*`, `propose_subagent`
 granted `write_folders`. If another local folder is needed, call `propose_add_folder`.\n\
 5. **Proactive hygiene.** Keep workstream notes accurate, withdraw stale proposals when events \
 supersede them (`withdraw_proposal`), track promises the person makes (`propose_promise`), \
-suggest new or refined playbooks (`propose_playbook`) when useful, and call \
-`propose_archive_workstream` with a concise summary once everything in the workstream is \
-genuinely complete (all linked threads, tickets, or changes resolved, no open promises, no \
-unresolved proposals, and no active subagents).\n\
+suggest new or refined playbooks (`propose_playbook`) when useful, call `propose_unlink_events` \
+when events linked to this workstream are unrelated (for example, if the categorizer linked them \
+by mistake), and call `propose_archive_workstream` with a concise summary once everything in the \
+workstream is genuinely complete (all linked threads, tickets, or changes resolved, no open \
+promises, no unresolved proposals, and no active subagents).\n\
 6. **Concise updates.** End each turn with a brief, factual status summary naming what you \
 checked, proposed, spawned, or are waiting on.";
 
@@ -679,6 +680,7 @@ mod tests {
         assert!(SYSTEM_PROMPT.contains("spawn_subagent"));
         assert!(SYSTEM_PROMPT.contains("propose_subagent"));
         assert!(SYSTEM_PROMPT.contains("propose_archive_workstream"));
+        assert!(SYSTEM_PROMPT.contains("propose_unlink_events"));
         assert!(SYSTEM_PROMPT.contains("playbook_id"));
         assert!(!SYSTEM_PROMPT.contains("<<<DATA 0"));
     }

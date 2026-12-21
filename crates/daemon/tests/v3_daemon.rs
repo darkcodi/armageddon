@@ -1031,3 +1031,222 @@ async fn lead_withdraws_own_suggestion_proposals_and_updates_inbox_and_workstrea
     drop((run, launcher, inbox_sub, app));
     h.stop().await;
 }
+
+#[tokio::test]
+async fn lead_proposes_unlinking_events_and_accept_or_relink_updates_workstream_events() {
+    use armageddon_agents::mcp::catalogue::{EventRef, ProposeUnlinkEvents};
+
+    let mut h = Harness::prepare(Options::default());
+    let fake = Fake::start().await;
+    let (launcher, _record) = start_with_runtime(&mut h, vec![working(), working()]).await;
+    let mut app = h.app().await;
+    app.ok("bridges.register", url("b1", "Slack", &fake.url))
+        .await;
+    let (st, _) = h.push("b1", "/v1/hello", &common::hello(&fake.url)).await;
+    assert_eq!(st, 200);
+
+    let ws_a = app
+        .ok(
+            "workstreams.create",
+            json!({"key":"ws-unlink-a","title":"PAY-42 Refunds","priority":"normal","links":[],"folders":[]}),
+        )
+        .await;
+    let ws_b = app
+        .ok(
+            "workstreams.create",
+            json!({"key":"ws-unlink-b","title":"Office Lunch","priority":"low","links":[],"folders":[]}),
+        )
+        .await;
+    let ws_a_id = ws_a["id"].as_str().unwrap().to_owned();
+    let ws_b_id = ws_b["id"].as_str().unwrap().to_owned();
+    let lead_a_id = ws_a["lead_session"].as_str().unwrap().to_owned();
+
+    // Ingest 3 events and link them to ws_a (ev2 also linked to ws_b).
+    let now_str = jiff::Timestamp::now().to_string();
+    let mut e1 = common::event(11);
+    let mut e2 = common::event(12);
+    let mut e3 = common::event(13);
+    e1["occurred_at"] = json!(now_str);
+    e2["occurred_at"] = json!(now_str);
+    e3["occurred_at"] = json!(now_str);
+    e1["text"] = json!("Wrongly categorized lunch ping");
+    e2["text"] = json!("Shared ping wrongly on PAY-42");
+    e3["text"] = json!("Real PAY-42 rounding discussion");
+    let e1_id = e1["id"].as_str().unwrap().to_owned();
+    let e2_id = e2["id"].as_str().unwrap().to_owned();
+    let e3_id = e3["id"].as_str().unwrap().to_owned();
+    let (st, res) = h
+        .push("b1", "/v1/events", &json!({"events": [e1, e2, e3]}))
+        .await;
+    assert_eq!(st, 200, "{res}");
+
+    app.ok(
+        "events.relink",
+        json!({"bridge":"b1","event_id":e1_id,"workstream_ids":[ws_a_id]}),
+    )
+    .await;
+    app.ok(
+        "events.relink",
+        json!({"bridge":"b1","event_id":e2_id,"workstream_ids":[ws_a_id, ws_b_id]}),
+    )
+    .await;
+    app.ok(
+        "events.relink",
+        json!({"bridge":"b1","event_id":e3_id,"workstream_ids":[ws_a_id]}),
+    )
+    .await;
+
+    // Workstream-scoped events.list shows all 3 events on ws_a.
+    let listed = app
+        .ok("events.list", json!({"workstream_id": ws_a_id}))
+        .await;
+    assert_eq!(listed["items"].as_array().unwrap().len(), 3);
+
+    // Wait for Lead A launch (woken by relink or user message).
+    app.ok(
+        "agents.message",
+        json!({"session": lead_a_id, "text": "Check for unrelated events"}),
+    )
+    .await;
+    until("Lead A launched", async || {
+        launcher
+            .launched()
+            .iter()
+            .any(|(r, _)| r.session.as_str() == lead_a_id)
+    })
+    .await;
+    let run = launcher
+        .launched()
+        .into_iter()
+        .find(|(r, _)| r.session.as_str() == lead_a_id)
+        .unwrap()
+        .0;
+
+    // Lead proposes unlinking e1 and e2 from ws_a.
+    let args = ProposeUnlinkEvents {
+        events: vec![
+            EventRef {
+                bridge: "b1".parse().unwrap(),
+                id: e1_id.parse().unwrap(),
+            },
+            EventRef {
+                bridge: "b1".parse().unwrap(),
+                id: e2_id.parse().unwrap(),
+            },
+        ],
+        reason: "Categorizer linked unrelated lunch messages to PAY-42.".into(),
+        playbook_id: None,
+    };
+    let key = CallKey::of(&run.run, McpTool::ProposeUnlinkEvents, &json!(args)).unwrap();
+    let done = run
+        .tools
+        .propose_unlink_events(&run.run, key, args)
+        .await
+        .unwrap();
+    assert_eq!(done.words, DoneWords::WorkstreamUnlinkEventsProposed);
+    let prop_id = done.data.value()["proposal"].as_str().unwrap().to_owned();
+
+    // Proposal carries daemon-grounded labels and timestamps and leaves links unchanged until accepted (I1).
+    let got = app.ok("proposals.get", json!({"id": prop_id})).await;
+    assert_eq!(got["brief"]["workstream"]["id"], ws_a_id);
+    assert_eq!(got["brief"]["state"]["state"], "pending");
+    assert_eq!(got["brief"]["what"]["type"], "suggestion");
+    assert_eq!(
+        got["brief"]["what"]["suggestion"],
+        "workstream.unlink_events"
+    );
+    let evs = got["brief"]["what"]["events"].as_array().unwrap();
+    assert_eq!(evs.len(), 2);
+    assert!(
+        evs[0]["label"]
+            .as_str()
+            .unwrap()
+            .contains("Wrongly categorized lunch ping")
+    );
+    assert!(evs[0]["occurred_at"].is_string());
+
+    // Subscribe to workstreams so we verify accepting notifies the workstream view.
+    let mut ws_sub = h.app().await;
+    ws_sub
+        .ok("subscribe", json!({"topic": "workstreams"}))
+        .await;
+
+    // Accept the suggestion.
+    let accepted = app.ok("suggestions.accept", json!({"id": prop_id})).await;
+    assert_eq!(accepted["state"]["state"], "accepted");
+
+    // ws_a now only has e3; ws_b still has e2!
+    let after_a = app
+        .ok("events.list", json!({"workstream_id": ws_a_id}))
+        .await;
+    let items_a = after_a["items"].as_array().unwrap();
+    assert_eq!(items_a.len(), 1);
+    assert_eq!(items_a[0]["event"]["event"]["id"], e3_id);
+
+    let after_b = app
+        .ok("events.list", json!({"workstream_id": ws_b_id}))
+        .await;
+    let items_b = after_b["items"].as_array().unwrap();
+    assert_eq!(items_b.len(), 1);
+    assert_eq!(items_b[0]["event"]["event"]["id"], e2_id);
+
+    // Workstreams topic pushed a change for ws_a.
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let push = ws_sub.push().await;
+            if push["topic"] == "workstreams"
+                && push["data"]["workstream"]["id"].as_str() == Some(ws_a_id.as_str())
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("workstreams topic did not push update after unlink accept");
+
+    // Proposing to unlink e1 again is refused because it is no longer linked to ws_a.
+    let bad_args = ProposeUnlinkEvents {
+        events: vec![EventRef {
+            bridge: "b1".parse().unwrap(),
+            id: e1_id.parse().unwrap(),
+        }],
+        reason: "Already unlinked".into(),
+        playbook_id: None,
+    };
+    let bad_key = CallKey::of(&run.run, McpTool::ProposeUnlinkEvents, &json!(bad_args)).unwrap();
+    assert!(matches!(
+        run.tools
+            .propose_unlink_events(&run.run, bad_key, bad_args)
+            .await,
+        Err(ToolError::Refused(_))
+    ));
+
+    // Propose unlinking e3, then manually relink e3 away from ws_a -> proposal auto-withdraws!
+    let args3 = ProposeUnlinkEvents {
+        events: vec![EventRef {
+            bridge: "b1".parse().unwrap(),
+            id: e3_id.parse().unwrap(),
+        }],
+        reason: "Move e3 out too".into(),
+        playbook_id: None,
+    };
+    let key3 = CallKey::of(&run.run, McpTool::ProposeUnlinkEvents, &json!(args3)).unwrap();
+    let done3 = run
+        .tools
+        .propose_unlink_events(&run.run, key3, args3)
+        .await
+        .unwrap();
+    let prop3_id = done3.data.value()["proposal"].as_str().unwrap().to_owned();
+
+    app.ok(
+        "events.relink",
+        json!({"bridge":"b1","event_id":e3_id,"workstream_ids":[ws_b_id]}),
+    )
+    .await;
+
+    let got3 = app.ok("proposals.get", json!({"id": prop3_id})).await;
+    assert_eq!(got3["brief"]["state"]["state"], "withdrawn");
+
+    drop((run, launcher, ws_sub, app, fake));
+    h.stop().await;
+}

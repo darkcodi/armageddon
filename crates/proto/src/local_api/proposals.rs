@@ -41,7 +41,7 @@ use serde_json::{Number, Value};
 use crate::actions::{Preconditions, Receipt};
 use crate::error::{ErrorDetail, Problem};
 use crate::events::{Actor, Location};
-use crate::ids::{BridgeId, IdempotencyKey, Link, Ref};
+use crate::ids::{BridgeId, EventId, IdempotencyKey, Link, Ref};
 use crate::jcs::{JcsError, PayloadHash};
 use crate::limits::MAX_CALL_BODY_BYTES;
 use crate::requests::{ChangeDiffResult, ObjectResult};
@@ -188,6 +188,22 @@ pub struct ActionBrief {
     pub gist_cut: bool,
 }
 
+/// Maximum events proposed for unlinking in one `workstream.unlink_events` suggestion.
+pub const MAX_UNLINK_EVENTS: usize = 20;
+
+/// One event proposed for unlinking from a workstream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnlinkEvent {
+    pub bridge: BridgeId,
+    pub event_id: EventId,
+    /// Daemon-derived human summary of the event, bounded to [`MAX_LABEL_CHARS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// When the event occurred, populated from the stored event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurred_at: Option<Timestamp>,
+}
+
 /// What a suggestion would do. `{"suggestion": "subagent.launch", ...}`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "suggestion")]
@@ -208,6 +224,12 @@ pub enum Suggestion {
     /// Propose archiving the workstream once its work is complete.
     #[serde(rename = "workstream.archive")]
     WorkstreamArchive { reason: String },
+    /// Propose unlinking unrelated events from the workstream.
+    #[serde(rename = "workstream.unlink_events")]
+    WorkstreamUnlinkEvents {
+        events: Vec<UnlinkEvent>,
+        reason: String,
+    },
     /// Propose creating a new plain-English playbook.
     #[serde(rename = "playbook.create")]
     PlaybookCreate {

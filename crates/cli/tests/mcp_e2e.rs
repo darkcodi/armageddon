@@ -124,7 +124,7 @@ async fn it_relays_a_whole_session_and_exits_when_claude_closes() {
         .await;
     let v = r.ask(1, "tools/list", json!({})).await;
     let tools = v["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 15);
+    assert_eq!(tools.len(), 16);
     assert!(tools.iter().any(|t| t["name"] == "withdraw_proposal"));
     assert!(tools.iter().any(|t| t["name"] == "spawn_subagent"));
     assert!(
@@ -132,6 +132,7 @@ async fn it_relays_a_whole_session_and_exits_when_claude_closes() {
             .iter()
             .any(|t| t["name"] == "propose_archive_workstream")
     );
+    assert!(tools.iter().any(|t| t["name"] == "propose_unlink_events"));
     assert!(tools.iter().any(|t| t["name"] == "pin_set"));
     assert!(tools.iter().all(|t| t["name"] != "bridge_request"));
     let v = r

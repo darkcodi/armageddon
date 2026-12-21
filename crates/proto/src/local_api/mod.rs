@@ -75,7 +75,7 @@ pub use playbooks::{
 pub use proposals::{
     ActionBrief, ActionDetail, AgentKind, Approval, Approver, Author, Cause, Context, Packet,
     PlaybookRef, PreconditionDisplay, Proposal, ProposalBrief, ProposalOrigin, ProposalState,
-    Provenance, StateName, SubagentCapability, Suggestion, What,
+    Provenance, StateName, SubagentCapability, Suggestion, UnlinkEvent, What,
 };
 pub use recent::RecentItem;
 pub use topics::{

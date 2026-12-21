@@ -17,6 +17,7 @@ use super::inbox_tab::{AskLead, InboxTab};
 use super::notes_tab::{NotesChanged, NotesTab};
 use crate::activity::Activity;
 use crate::api::{store::Store, words::call_error};
+use crate::events::EventsView;
 use crate::pins::Pins;
 use crate::sidebars::{self, LeadChatDrag, Sidebars};
 use crate::ui::{StyledExt as _, text};
@@ -25,6 +26,7 @@ use crate::ui::{StyledExt as _, text};
 pub(crate) enum WorkstreamTab {
     #[default]
     Inbox,
+    Events,
     Notes,
     Agents,
     Pins,
@@ -32,8 +34,9 @@ pub(crate) enum WorkstreamTab {
 }
 
 impl WorkstreamTab {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Inbox,
+        Self::Events,
         Self::Notes,
         Self::Agents,
         Self::Pins,
@@ -43,6 +46,7 @@ impl WorkstreamTab {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Inbox => "Inbox",
+            Self::Events => "Events",
             Self::Notes => "Notes",
             Self::Agents => "Agents",
             Self::Pins => "Pins",
@@ -71,6 +75,7 @@ pub(crate) struct WorkstreamSplit {
     header: Entity<WorkstreamHeader>,
     chat: Entity<LeadChat>,
     inbox_tab: Entity<InboxTab>,
+    events_tab: Entity<EventsView>,
     notes_tab: Entity<NotesTab>,
     agents_tab: Entity<AgentsTab>,
     pins: Entity<Pins>,
@@ -95,6 +100,7 @@ impl WorkstreamSplit {
         let header = cx.new(|cx| WorkstreamHeader::new(id.clone(), initial_head, cx));
         let chat = cx.new(|cx| LeadChat::new(initial_lead, window, cx));
         let inbox_tab = cx.new(|cx| InboxTab::new(id.clone(), cx));
+        let events_tab = cx.new(|cx| EventsView::for_workstream(id.clone(), window, cx));
         let notes_tab = cx.new(|cx| NotesTab::new(id.clone(), window, cx));
         let agents_tab = cx.new(|cx| AgentsTab::new(id.clone(), cx));
         let pins = cx.new(|cx| Pins::for_workstream(id.clone(), cx));
@@ -154,6 +160,10 @@ impl WorkstreamSplit {
                     this.last_version = current;
                     this.sync_head_from_store(cx);
                     this.refresh_page(cx);
+                    if this.tab == WorkstreamTab::Events && !this.events_tab.read(cx).is_relinking()
+                    {
+                        this.events_tab.update(cx, |e, cx| e.reload(cx));
+                    }
                 }
                 cx.notify();
             })
@@ -171,6 +181,7 @@ impl WorkstreamSplit {
             header,
             chat,
             inbox_tab,
+            events_tab,
             notes_tab,
             agents_tab,
             pins,
@@ -277,6 +288,11 @@ impl WorkstreamSplit {
     }
 
     #[cfg(test)]
+    pub(crate) fn events_tab(&self) -> &Entity<EventsView> {
+        &self.events_tab
+    }
+
+    #[cfg(test)]
     pub(crate) fn notes_tab(&self) -> &Entity<NotesTab> {
         &self.notes_tab
     }
@@ -284,6 +300,9 @@ impl WorkstreamSplit {
     pub(crate) fn set_tab(&mut self, tab: WorkstreamTab, cx: &mut Context<Self>) {
         let changed = self.tab != tab;
         self.tab = tab;
+        if changed && tab == WorkstreamTab::Events && !self.events_tab.read(cx).is_relinking() {
+            self.events_tab.update(cx, |e, cx| e.reload(cx));
+        }
         if changed && tab == WorkstreamTab::Notes {
             self.refresh_page(cx);
         }
@@ -443,6 +462,7 @@ impl Render for WorkstreamSplit {
             }));
         let content: gpui::AnyElement = match self.tab {
             WorkstreamTab::Inbox => self.inbox_tab.clone().into_any_element(),
+            WorkstreamTab::Events => self.events_tab.clone().into_any_element(),
             WorkstreamTab::Notes => self.notes_tab.clone().into_any_element(),
             WorkstreamTab::Agents => self.agents_tab.clone().into_any_element(),
             WorkstreamTab::Pins => self.pins.clone().into_any_element(),

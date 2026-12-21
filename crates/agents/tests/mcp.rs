@@ -316,6 +316,7 @@ fn expected_tools(kind: AgentKind, cap: SubagentCapability) -> Vec<&'static str>
             "propose_promise",
             "propose_git_push",
             "propose_archive_workstream",
+            "propose_unlink_events",
         ],
         AgentKind::Subagent => {
             let _ = cap;
@@ -1667,6 +1668,129 @@ async fn propose_archive_workstream_is_lead_only_validated_and_idempotent() {
     let wire = json!({
         "tool_name": "mcp__armageddon__propose_archive_workstream",
         "tool_input": { "reason": "All done." }
+    })
+    .to_string()
+    .into_bytes();
+    assert_eq!(
+        judge(
+            &Fence {
+                kind: AgentKind::Lead,
+                capability: SubagentCapability::ReadOnly,
+                write_dirs: Vec::new(),
+                deny_read: Vec::new(),
+                api_socket: None,
+            },
+            &wire
+        ),
+        Verdict::Pass
+    );
+    assert!(matches!(
+        judge(
+            &Fence {
+                kind: AgentKind::Subagent,
+                capability: SubagentCapability::ReadOnly,
+                write_dirs: Vec::new(),
+                deny_read: Vec::new(),
+                api_socket: None,
+            },
+            &wire
+        ),
+        Verdict::Deny(_)
+    ));
+}
+
+#[tokio::test]
+async fn propose_unlink_events_is_lead_only_validated_and_idempotent() {
+    use armageddon_agents::mcp::DoneWords;
+    use armageddon_agents::mcp::hook::{Fence, Verdict, judge};
+
+    let host = FakeHost::new(AgentKind::Lead, SubagentCapability::ReadOnly);
+    let mut c = Client::start(&host, Bounds::default());
+    c.init().await;
+
+    // Empty events list is rejected.
+    let bad_empty_events = c
+        .call(
+            1,
+            "propose_unlink_events",
+            json!({ "events": [], "reason": "Unrelated" }),
+        )
+        .await;
+    assert!(result_text(&bad_empty_events).1);
+
+    // Duplicate events are rejected.
+    let bad_dup = c
+        .call(
+            2,
+            "propose_unlink_events",
+            json!({
+                "events": [
+                    { "bridge": "slack", "id": "slack:msg:C1:1.1" },
+                    { "bridge": "slack", "id": "slack:msg:C1:1.1" }
+                ],
+                "reason": "Duplicate"
+            }),
+        )
+        .await;
+    assert!(result_text(&bad_dup).1);
+
+    // Whitespace reason is rejected.
+    let bad_reason = c
+        .call(
+            3,
+            "propose_unlink_events",
+            json!({
+                "events": [{ "bridge": "slack", "id": "slack:msg:C1:1.1" }],
+                "reason": "   "
+            }),
+        )
+        .await;
+    assert!(result_text(&bad_reason).1);
+
+    // Valid call succeeds with WorkstreamUnlinkEventsProposed wording.
+    let valid_args = json!({
+        "events": [
+            { "bridge": "slack", "id": "slack:msg:C1:1.1" },
+            { "bridge": "slack", "id": "slack:msg:C1:1.2" }
+        ],
+        "reason": "Categorizer linked unrelated lunch thread to this bug."
+    });
+    let res = c.call(4, "propose_unlink_events", valid_args.clone()).await;
+    let (text, is_err) = result_text(&res);
+    assert!(!is_err, "{text}");
+    assert!(text.starts_with(DoneWords::WorkstreamUnlinkEventsProposed.text()));
+    let calls = host.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, McpTool::ProposeUnlinkEvents);
+    assert_eq!(calls[0].1["events"].as_array().unwrap().len(), 2);
+
+    // Repeating the exact same call is idempotent (1 effect).
+    let res2 = c.call(5, "propose_unlink_events", valid_args).await;
+    assert!(!result_text(&res2).1);
+    assert_eq!(host.effects(McpTool::ProposeUnlinkEvents), 1);
+
+    // Subagents do not have propose_unlink_events.
+    host.set_kind(AgentKind::Subagent, SubagentCapability::ReadOnly);
+    let denied = c
+        .call(
+            6,
+            "propose_unlink_events",
+            json!({
+                "events": [{ "bridge": "slack", "id": "slack:msg:C1:1.1" }],
+                "reason": "Unrelated"
+            }),
+        )
+        .await;
+    assert_eq!(error_code(&denied), -32602);
+    c.close().await.unwrap();
+
+    // PreToolUse hook passes for Lead and denies for Subagent.
+    let wire = json!({
+        "tool_name": "mcp__armageddon__propose_unlink_events",
+        "tool_input": {
+            "events": [{ "bridge": "slack", "id": "slack:msg:C1:1.1" }],
+            "reason": "Unrelated"
+        }
     })
     .to_string()
     .into_bytes();

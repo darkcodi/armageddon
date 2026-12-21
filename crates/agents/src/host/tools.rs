@@ -11,7 +11,7 @@ use super::store::HostSessionId;
 use crate::mcp::catalogue::{
     AskUser, BridgeRequest, EventsGet, EventsSearch, PinSet, ProposeAction, ProposeAddFolder,
     ProposeArchiveWorkstream, ProposeGitPush, ProposePlaybook, ProposePromise, ProposeSubagent,
-    SpawnSubagent, WithdrawProposal, WorkstreamGet, WorkstreamNote,
+    ProposeUnlinkEvents, SpawnSubagent, WithdrawProposal, WorkstreamGet, WorkstreamNote,
 };
 use crate::mcp::host::{PlaybookPermission, ToolResult};
 use crate::mcp::{CallKey, Data, Done, RunRecord, RunRef, ToolError, ToolHost};
@@ -175,6 +175,18 @@ pub trait DaemonTools: Send + Sync {
         Box::pin(async move {
             Err(ToolError::Refused(Data::from(serde_json::json!(
                 "propose_archive_workstream is not supported by this host."
+            ))))
+        })
+    }
+    fn propose_unlink_events(
+        &self,
+        _run: &HostRun,
+        _key: CallKey,
+        _a: ProposeUnlinkEvents,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        Box::pin(async move {
+            Err(ToolError::Refused(Data::from(serde_json::json!(
+                "propose_unlink_events is not supported by this host."
             ))))
         })
     }
@@ -417,6 +429,16 @@ impl ToolHost for HostTools {
     ) -> BoxFuture<'_, ToolResult<Done>> {
         let run = self.get(run);
         Box::pin(async move { self.daemon.propose_archive_workstream(&run?, key, a).await })
+    }
+
+    fn propose_unlink_events(
+        &self,
+        run: &RunRef,
+        key: CallKey,
+        a: ProposeUnlinkEvents,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        let run = self.get(run);
+        Box::pin(async move { self.daemon.propose_unlink_events(&run?, key, a).await })
     }
 
     fn dropped(&self, run: &RunRef, tool: McpTool, key: Option<CallKey>) {

@@ -9,7 +9,7 @@ use armageddon_proto::local_api::ids::{ModelName, PlaybookId, ProposalId};
 use armageddon_proto::local_api::playbooks::PlaybookAutonomy;
 use armageddon_proto::local_api::proposals::{
     Claim, MAX_ALTERNATIVES, MAX_CLAIMS, MAX_CONTEXT_OBJECTS, MAX_PACKET_TEXT_CHARS, MAX_SOURCES,
-    MAX_WHY_NOW_CHARS, Packet, Provenance, SubagentCapability,
+    MAX_UNLINK_EVENTS, MAX_WHY_NOW_CHARS, Packet, Provenance, SubagentCapability,
 };
 use armageddon_proto::vocab::{ActionKind, EventKind, PreconditionName, RequestKind};
 use schemars::JsonSchema;
@@ -357,6 +357,22 @@ pub struct ProposeArchiveWorkstream {
     pub playbook_id: Option<PlaybookId>,
 }
 
+/// Suggests unlinking unrelated events from this workstream (for example when the categorizer
+/// linked them by mistake).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProposeUnlinkEvents {
+    /// The events to unlink from this workstream: 1 to 20.
+    #[schemars(length(min = 1, max = 20))]
+    pub events: Vec<EventRef>,
+    /// Plain-English explanation of why these events do not belong in this workstream (1 to 500 chars).
+    #[schemars(length(min = 1, max = 500))]
+    pub reason: String,
+    /// Optional playbook attribution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playbook_id: Option<PlaybookId>,
+}
+
 /// Proposes a `git.push` action for the person to review and approve (never pushes directly).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -691,6 +707,22 @@ impl Check for ProposeArchiveWorkstream {
     }
 }
 
+impl Check for ProposeUnlinkEvents {
+    fn check(&self) -> Result<(), String> {
+        count("events", self.events.len(), 1, MAX_UNLINK_EVENTS)?;
+        for (i, ev) in self.events.iter().enumerate() {
+            if self.events[..i]
+                .iter()
+                .any(|prev| prev.bridge == ev.bridge && prev.id == ev.id)
+            {
+                return Err(format!("events[{i}]: duplicate event"));
+            }
+        }
+        chars("reason", self.reason.trim(), 1, 500)?;
+        chars("reason", &self.reason, 1, 500)
+    }
+}
+
 impl Check for ProposeGitPush {
     fn check(&self) -> Result<(), String> {
         if let Some(why) = check_folder_path(&self.folder) {
@@ -797,6 +829,11 @@ pub fn description(tool: McpTool) -> &'static str {
              to review and accept. Only call this once no open promises, unresolved proposals, or \
              unfinished tasks remain. Nothing is archived until the person accepts it."
         }
+        McpTool::ProposeUnlinkEvents => {
+            "Proposes unlinking unrelated events from this workstream (for example when the \
+             categorizer linked them by mistake), for the person to review and accept. Nothing is \
+             unlinked until the person accepts it."
+        }
     }
 }
 
@@ -834,6 +871,7 @@ pub fn input_schema(tool: McpTool) -> Value {
         McpTool::ProposePromise => schema::<ProposePromise>(),
         McpTool::ProposeGitPush => schema::<ProposeGitPush>(),
         McpTool::ProposeArchiveWorkstream => schema::<ProposeArchiveWorkstream>(),
+        McpTool::ProposeUnlinkEvents => schema::<ProposeUnlinkEvents>(),
     }
 }
 

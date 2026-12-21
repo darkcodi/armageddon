@@ -6,7 +6,8 @@ use std::collections::BTreeSet;
 use armageddon_proto::local_api::events::{
     EventCatStatus, EventRow, EventStatusFilter, ListEvents, RelinkEvent,
 };
-use armageddon_proto::local_api::{Cursor, WorkstreamId};
+use armageddon_proto::local_api::workstreams::{WorkstreamHead, WorkstreamTitle};
+use armageddon_proto::local_api::{Capability, Cursor, WorkstreamId};
 use armageddon_proto::{BridgeId, EventId};
 use gpui::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -71,6 +72,7 @@ struct RelinkState {
 }
 
 pub(crate) struct EventsView {
+    workstream_id: Option<WorkstreamId>,
     bridge_filter: Option<BridgeId>,
     bridge_menu: bool,
     status_filter: StatusChoice,
@@ -86,6 +88,22 @@ pub(crate) struct EventsView {
 
 impl EventsView {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::build(None, window, cx)
+    }
+
+    pub(crate) fn for_workstream(
+        workstream_id: WorkstreamId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(Some(workstream_id), window, cx)
+    }
+
+    fn build(
+        workstream_id: Option<WorkstreamId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search events…"));
         cx.subscribe(&search_input, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -101,6 +119,7 @@ impl EventsView {
             cx.observe(&store, |_, _, cx| cx.notify()).detach();
         }
         let mut this = Self {
+            workstream_id,
             bridge_filter: None,
             bridge_menu: false,
             status_filter: StatusChoice::All,
@@ -117,18 +136,36 @@ impl EventsView {
         this
     }
 
+    pub(crate) fn is_relinking(&self) -> bool {
+        self.relinking.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rows(&self) -> &[EventRow] {
+        &self.rows
+    }
+
+    #[cfg(test)]
+    pub(crate) fn workstream_id(&self) -> Option<&WorkstreamId> {
+        self.workstream_id.as_ref()
+    }
+
     pub(crate) fn list_params(&self, before: Option<Cursor>) -> ListEvents {
         ListEvents {
             bridge: self.bridge_filter.clone(),
-            workstream_id: None,
-            status: self.status_filter.as_filter(),
+            workstream_id: self.workstream_id.clone(),
+            status: if self.workstream_id.is_some() {
+                None
+            } else {
+                self.status_filter.as_filter()
+            },
             query: (!self.query.is_empty()).then(|| self.query.clone()),
             before,
             limit: Some(50),
         }
     }
 
-    fn reload(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
         let Some(store) = Store::global(cx) else {
             return;
         };
@@ -150,6 +187,15 @@ impl EventsView {
                     Ok(page) => {
                         this.rows = page.items;
                         this.next = page.next;
+                        if let Some(relink) = &this.relinking
+                            && !relink.busy
+                            && !this.rows.iter().any(|r| {
+                                r.event.bridge == relink.bridge
+                                    && r.event.event.id == relink.event_id
+                            })
+                        {
+                            this.relinking = None;
+                        }
                     }
                     Err(e) => {
                         this.error = Some(call_error(&e).to_string());
@@ -267,11 +313,22 @@ impl EventsView {
             let res = fut.await;
             let _ = this.update(cx, |this, cx| match res {
                 Ok(updated) => {
-                    if let Some(existing) = this.rows.iter_mut().find(|r| {
-                        r.event.bridge == updated.event.bridge
-                            && r.event.event.id == updated.event.event.id
-                    }) {
-                        *existing = updated;
+                    let keep = match &this.workstream_id {
+                        Some(ws_id) => is_linked_to(&updated.status, ws_id),
+                        None => true,
+                    };
+                    if keep {
+                        if let Some(existing) = this.rows.iter_mut().find(|r| {
+                            r.event.bridge == updated.event.bridge
+                                && r.event.event.id == updated.event.event.id
+                        }) {
+                            *existing = updated;
+                        }
+                    } else {
+                        this.rows.retain(|r| {
+                            !(r.event.bridge == updated.event.bridge
+                                && r.event.event.id == updated.event.event.id)
+                        });
                     }
                     this.relinking = None;
                     cx.notify();
@@ -287,6 +344,35 @@ impl EventsView {
         })
         .detach();
     }
+}
+
+pub(crate) fn is_linked_to(status: &EventCatStatus, workstream_id: &WorkstreamId) -> bool {
+    matches!(
+        status,
+        EventCatStatus::Linked { workstreams }
+            if workstreams.iter().any(|w| &w.id == workstream_id)
+    )
+}
+
+pub(crate) fn relink_workstream_options(
+    heads: &[WorkstreamHead],
+    status: &EventCatStatus,
+) -> Vec<WorkstreamTitle> {
+    let mut options: Vec<WorkstreamTitle> = heads
+        .iter()
+        .map(|w| WorkstreamTitle {
+            id: w.id.clone(),
+            title: w.title.clone(),
+        })
+        .collect();
+    if let EventCatStatus::Linked { workstreams } = status {
+        for linked in workstreams {
+            if !options.iter().any(|o| o.id == linked.id) {
+                options.push(linked.clone());
+            }
+        }
+    }
+    options
 }
 
 pub(crate) fn status_pill_label(status: &EventCatStatus) -> String {
@@ -312,16 +398,18 @@ pub(crate) fn status_pill_label(status: &EventCatStatus) -> String {
 
 impl Render for EventsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (bridges, workstreams, behind) = Store::global(cx)
+        let (bridges, workstreams, behind, can_operate) = Store::global(cx)
             .map(|store| {
                 let s = store.read(cx);
                 (
                     s.bridges().iter().map(|b| b.id.clone()).collect::<Vec<_>>(),
                     s.workstream_heads().to_vec(),
                     s.snapshot(&Default::default()).health_line(),
+                    s.can(Capability::Operate),
                 )
             })
             .unwrap_or_default();
+        let embedded = self.workstream_id.is_some();
 
         let theme = cx.theme();
         let states = States::current(cx);
@@ -426,6 +514,7 @@ impl Render for EventsView {
         let now = crate::clock::Clock::current(cx);
         let zone = jiff::tz::TimeZone::system();
         let mut list = v_flex()
+            .debug_selector(|| "events-table".into())
             .w_full()
             .rounded(px(12.))
             .border_1()
@@ -444,20 +533,18 @@ impl Render for EventsView {
                     .child(div().w(px(64.))),
             );
         if self.rows.is_empty() {
+            let empty = if self.loading {
+                "Loading events…"
+            } else if embedded && self.bridge_filter.is_none() && self.query.is_empty() {
+                "No events linked to this workstream yet."
+            } else {
+                "No events match these filters."
+            };
             list = list.child(
-                text(
-                    13.,
-                    400,
-                    muted,
-                    if self.loading {
-                        "Loading events…"
-                    } else {
-                        "No events match these filters."
-                    },
-                )
-                .p(px(20.))
-                .border_t_1()
-                .border_color(border),
+                text(13., 400, muted, empty)
+                    .p(px(20.))
+                    .border_t_1()
+                    .border_color(border),
             );
         }
         for (index, row) in self.rows.iter().enumerate() {
@@ -533,6 +620,7 @@ impl Render for EventsView {
                         .child(
                             v_flex()
                                 .w(gpui::relative(0.28))
+                                .min_w_0()
                                 .child(
                                     text(
                                         13.,
@@ -553,16 +641,27 @@ impl Render for EventsView {
                                     "Relink…",
                                     ButtonKind::Plain,
                                     ButtonHeight::Small,
-                                    ButtonState::Ready,
+                                    if can_operate {
+                                        ButtonState::Ready
+                                    } else {
+                                        ButtonState::Disabled
+                                    },
                                     cx,
                                 )
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| this.start_relink(&row_for_relink, cx),
-                                )),
+                                .debug_selector({
+                                    let id = format!("events-relink-{row_key}");
+                                    move || id.clone()
+                                })
+                                .when(can_operate, |b| {
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.start_relink(&row_for_relink, cx)
+                                    }))
+                                }),
                             ),
                         ),
                 );
             if is_relinking && let Some(relink) = &self.relinking {
+                let options = relink_workstream_options(&workstreams, &row.status);
                 let mut picker = v_flex()
                     .gap(px(6.))
                     .p(px(10.))
@@ -571,18 +670,17 @@ impl Render for EventsView {
                     .border_color(border)
                     .bg(subtle_bg)
                     .child(text(12., 500, muted, "Link event to workstreams:"));
-                if workstreams.is_empty() {
+                if options.is_empty() {
                     picker = picker.child(text(12., 400, muted, "No active workstreams."));
                 } else {
-                    for ws in &workstreams {
+                    for ws in &options {
                         let checked = relink.selected.contains(&ws.id);
                         let wsid = ws.id.clone();
+                        let toggle_id = format!("events-relink-ws-{row_key}-{}", ws.id);
                         picker = picker.child(
                             h_flex()
-                                .id(SharedString::from(format!(
-                                    "events-relink-ws-{row_key}-{}",
-                                    ws.id
-                                )))
+                                .id(SharedString::from(toggle_id.clone()))
+                                .debug_selector(move || toggle_id.clone())
                                 .gap(px(8.))
                                 .items_center()
                                 .px(px(6.))
@@ -610,24 +708,31 @@ impl Render for EventsView {
                 if let Some(err) = &relink.error {
                     picker = picker.child(text(12., 400, states.failed.foreground.0, err.clone()));
                 }
+                let save_id = format!("events-relink-save-{row_key}");
+                let save_state = if relink.busy {
+                    ButtonState::Busy
+                } else if can_operate {
+                    ButtonState::Ready
+                } else {
+                    ButtonState::Disabled
+                };
                 picker = picker.child(
                     h_flex()
                         .gap(px(8.))
                         .pt(px(4.))
                         .child(
                             button(
-                                SharedString::from(format!("events-relink-save-{row_key}")),
+                                SharedString::from(save_id.clone()),
                                 "Save links",
                                 ButtonKind::Primary,
                                 ButtonHeight::Small,
-                                if relink.busy {
-                                    ButtonState::Busy
-                                } else {
-                                    ButtonState::Ready
-                                },
+                                save_state,
                                 cx,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| this.save_relink(cx))),
+                            .debug_selector(move || save_id.clone())
+                            .when(save_state == ButtonState::Ready, |b| {
+                                b.on_click(cx.listener(|this, _, _, cx| this.save_relink(cx)))
+                            }),
                         )
                         .child(
                             button(
@@ -668,82 +773,111 @@ impl Render for EventsView {
             );
         }
 
+        let refresh_btn = button(
+            "events-refresh",
+            "Refresh",
+            ButtonKind::Secondary,
+            ButtonHeight::Regular,
+            if self.loading {
+                ButtonState::Busy
+            } else {
+                ButtonState::Ready
+            },
+            cx,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.reload(cx)));
+
+        let content = if embedded {
+            v_flex()
+                .w_full()
+                .gap(px(16.))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .gap(px(10.))
+                        .when_some(self.search_input.clone(), |d, input| {
+                            d.child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(160.))
+                                    .max_w(px(320.))
+                                    .child(Input::new(&input).typed()),
+                            )
+                        })
+                        .child(div().flex_1())
+                        .child(text(13., 400, muted, "Bridge"))
+                        .child(bridge_row)
+                        .child(refresh_btn),
+                )
+                .when_some(self.error.clone(), |v, err| {
+                    v.child(ui::field_problem(err, cx))
+                })
+                .child(list)
+        } else {
+            v_flex()
+                .w_full()
+                .gap(px(16.))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .child(text(22., 600, fg, "Events"))
+                        .child(refresh_btn),
+                )
+                .when_some(behind, |v, line| {
+                    v.child(
+                        h_flex()
+                            .w_full()
+                            .px(px(14.))
+                            .py(px(10.))
+                            .gap(px(10.))
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(states.needs_you.border.0)
+                            .bg(states.needs_you.background.0)
+                            .child(text(13., 500, amber, line).flex_1())
+                            .child(
+                                button(
+                                    "events-open-bridges",
+                                    "Check bridges",
+                                    ButtonKind::Secondary,
+                                    ButtonHeight::Regular,
+                                    ButtonState::Ready,
+                                    cx,
+                                )
+                                .on_click(|_, w, cx| {
+                                    w.dispatch_action(Box::new(crate::keys::OpenBridges), cx)
+                                }),
+                            ),
+                    )
+                })
+                .child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .gap(px(10.))
+                        .child(filters)
+                        .child(div().flex_1())
+                        .when_some(self.search_input.clone(), |d, input| {
+                            d.child(div().w(px(166.)).child(Input::new(&input).typed()))
+                        })
+                        .child(text(13., 400, muted, "Bridge"))
+                        .child(bridge_row),
+                )
+                .when_some(self.error.clone(), |v, err| {
+                    v.child(ui::field_problem(err, cx))
+                })
+                .child(list)
+        };
+
         div()
             .id("events-scroll")
             .size_full()
             .overflow_y_scroll()
-            .py(px(24.))
-            .px(px(28.))
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap(px(16.))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .child(text(22., 600, fg, "Events"))
-                            .child(
-                                button(
-                                    "events-refresh",
-                                    "Refresh",
-                                    ButtonKind::Secondary,
-                                    ButtonHeight::Regular,
-                                    if self.loading {
-                                        ButtonState::Busy
-                                    } else {
-                                        ButtonState::Ready
-                                    },
-                                    cx,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
-                            ),
-                    )
-                    .when_some(behind, |v, line| {
-                        v.child(
-                            h_flex()
-                                .w_full()
-                                .px(px(14.))
-                                .py(px(10.))
-                                .gap(px(10.))
-                                .rounded(px(10.))
-                                .border_1()
-                                .border_color(states.needs_you.border.0)
-                                .bg(states.needs_you.background.0)
-                                .child(text(13., 500, amber, line).flex_1())
-                                .child(
-                                    button(
-                                        "events-open-bridges",
-                                        "Check bridges",
-                                        ButtonKind::Secondary,
-                                        ButtonHeight::Regular,
-                                        ButtonState::Ready,
-                                        cx,
-                                    )
-                                    .on_click(|_, w, cx| {
-                                        w.dispatch_action(Box::new(crate::keys::OpenBridges), cx)
-                                    }),
-                                ),
-                        )
-                    })
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .flex_wrap()
-                            .gap(px(10.))
-                            .child(filters)
-                            .child(div().flex_1())
-                            .when_some(self.search_input.clone(), |d, input| {
-                                d.child(div().w(px(166.)).child(Input::new(&input).typed()))
-                            })
-                            .child(text(13., 400, muted, "Bridge"))
-                            .child(bridge_row),
-                    )
-                    .when_some(self.error.clone(), |v, err| {
-                        v.child(ui::field_problem(err, cx))
-                    })
-                    .child(list),
-            )
+            .when(embedded, |d| d.p(px(24.)))
+            .when(!embedded, |d| d.py(px(24.)).px(px(28.)))
+            .child(content)
     }
 }
 
@@ -793,5 +927,38 @@ mod tests {
             StatusChoice::Discarded.as_filter(),
             Some(EventStatusFilter::Discarded)
         );
+    }
+
+    #[test]
+    fn is_linked_to_and_relink_options_preserve_non_active_linked_workstreams() {
+        let ws_active: WorkstreamId = "ws_01JFAX3K6Q0W8M9V2B7N4C5D1E".parse().unwrap();
+        let ws_done: WorkstreamId = "ws_01JFAX3K6Q0W8M9V2B7N4C5D1F".parse().unwrap();
+        let status = EventCatStatus::Linked {
+            workstreams: vec![
+                WorkstreamTitle {
+                    id: ws_active.clone(),
+                    title: "PAY-42".into(),
+                },
+                WorkstreamTitle {
+                    id: ws_done.clone(),
+                    title: "PAY-38 (Done)".into(),
+                },
+            ],
+        };
+        assert!(is_linked_to(&status, &ws_active));
+        assert!(is_linked_to(&status, &ws_done));
+        assert!(!is_linked_to(&EventCatStatus::Discarded, &ws_active));
+
+        let head: WorkstreamHead = serde_json::from_value(serde_json::json!({
+            "id": ws_active,
+            "title": "PAY-42",
+            "state": "doing",
+            "updated_at": "2026-12-15T10:00:00Z"
+        }))
+        .unwrap();
+        let opts = relink_workstream_options(&[head], &status);
+        assert_eq!(opts.len(), 2);
+        assert_eq!(opts[0].id, ws_active);
+        assert_eq!(opts[1].id, ws_done);
     }
 }

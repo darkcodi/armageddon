@@ -122,10 +122,11 @@ pub enum McpTool {
     ProposePromise,
     ProposeGitPush,
     ProposeArchiveWorkstream,
+    ProposeUnlinkEvents,
 }
 
 impl McpTool {
-    pub const ALL: [McpTool; 16] = [
+    pub const ALL: [McpTool; 17] = [
         McpTool::EventsSearch,
         McpTool::EventsGet,
         McpTool::WorkstreamGet,
@@ -142,6 +143,7 @@ impl McpTool {
         McpTool::ProposePromise,
         McpTool::ProposeGitPush,
         McpTool::ProposeArchiveWorkstream,
+        McpTool::ProposeUnlinkEvents,
     ];
 
     /// The name `armctl mcp` gives the tool.
@@ -163,6 +165,7 @@ impl McpTool {
             McpTool::ProposePromise => "propose_promise",
             McpTool::ProposeGitPush => "propose_git_push",
             McpTool::ProposeArchiveWorkstream => "propose_archive_workstream",
+            McpTool::ProposeUnlinkEvents => "propose_unlink_events",
         }
     }
 

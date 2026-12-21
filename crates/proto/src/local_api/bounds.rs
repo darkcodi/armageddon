@@ -46,8 +46,9 @@ use super::events::{EventListPage, EventRow, FoundEvent};
 use super::inbox::{Inbox, InboxChange, Notice, Summary};
 use super::playbooks::MAX_PLAYBOOK_NAME_CHARS;
 use super::proposals::{
-    Cause, Defer, MAX_REASON_CHARS, MAX_REVISIONS_SHOWN, MAX_WATCH_KINDS, MAX_WHY_NOW_CHARS,
-    Proposal, ProposalBrief, ProposalPage, ProposalState, Suggestion, WatchFor, What,
+    Cause, Defer, MAX_REASON_CHARS, MAX_REVISIONS_SHOWN, MAX_UNLINK_EVENTS, MAX_WATCH_KINDS,
+    MAX_WHY_NOW_CHARS, Proposal, ProposalBrief, ProposalPage, ProposalState, Suggestion, WatchFor,
+    What,
 };
 use super::recent::{RecentCall, RecentItem, RecentPage};
 use super::search::{MAX_MATCHED, MAX_SEARCH_BYTES, MAX_SNIPPET_CHARS, SearchHits, Section};
@@ -399,6 +400,13 @@ impl ProposalBrief {
                 cut_text(reason, MAX_GOAL_CHARS);
             }
             What::Suggestion(Suggestion::WorkstreamArchive { reason }) => {
+                cut_text(reason, MAX_GOAL_CHARS);
+            }
+            What::Suggestion(Suggestion::WorkstreamUnlinkEvents { events, reason }) => {
+                events.truncate(MAX_UNLINK_EVENTS);
+                for ev in events {
+                    cut_opt(&mut ev.label, MAX_LABEL_CHARS);
+                }
                 cut_text(reason, MAX_GOAL_CHARS);
             }
             What::Suggestion(Suggestion::PlaybookCreate {

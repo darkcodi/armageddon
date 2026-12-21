@@ -5,15 +5,20 @@
 //! - `subagent.launch`: marks accepted and emits [`SubagentLaunchRequest`] in `Executed`.
 //! - `workstream.add_folder`: grants the local write folder and logs a `WorkstreamChange`.
 //! - `workstream.archive`: archives the workstream, logs a `WorkstreamChange`, and resets Activity.
+//! - `workstream.unlink_events`: unlinks unrelated events from the workstream and logs a `WorkstreamChange`.
 //! - `playbook.create` / `playbook.update`: inserts or updates a plain-English playbook.
 //! - `promise.add`: inserts a commitment on the workstream and logs a `WorkstreamChange`.
 //! - `bridge.setup`: acknowledged so the app opens the bridge's settings.
 //! - `rule.add`: records a learned `hide` rule and re-evaluates open proposals.
 
+use std::collections::BTreeSet;
+
+use armageddon_proto::local_api::bounds::MAX_GOAL_CHARS;
 use armageddon_proto::local_api::ids::{PlaybookId, SessionId};
 use armageddon_proto::local_api::playbooks::{CreatePlaybook, PlaybookBudget, UpdatePlaybook};
 use armageddon_proto::local_api::proposals::{
-    AcceptSuggestion, Cause, Packet, ProposalOrigin, ProposalState, Suggestion,
+    AcceptSuggestion, Cause, MAX_UNLINK_EVENTS, Packet, ProposalOrigin, ProposalState, Suggestion,
+    UnlinkEvent,
 };
 use armageddon_proto::local_api::rules::{
     FindingCategory, NewRule, RulePart, SUGGEST_AFTER, SUGGEST_WITHIN_DAYS,
@@ -22,7 +27,7 @@ use armageddon_proto::local_api::workstreams::{AddCommitment, WorkstreamState};
 use armageddon_proto::local_api::{
     ApiError, ApiErrorCode, ProposalBrief, ProposalId, StateName, WorkstreamId,
 };
-use armageddon_proto::{ActionKind, Actor, BridgeId, Timestamp};
+use armageddon_proto::{ActionKind, Actor, BridgeId, EventId, Timestamp};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::activity::add_workstream_change_activity;
@@ -451,6 +456,66 @@ pub(super) fn withdraw_archive_suggestions(
     Ok(())
 }
 
+/// Withdraws open `workstream.unlink_events` suggestions on `workstream` whose events are all
+/// already unlinked from `workstream`.
+pub(in crate::store) fn withdraw_satisfied_unlink_suggestions(
+    conn: &Connection,
+    workstream: &WorkstreamId,
+    now: jiff::Timestamp,
+    out: &mut Executed,
+) -> Result<(), StoreError> {
+    let ids: Vec<String> = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id FROM proposals
+             WHERE workstream_id = ?1
+               AND json_extract(suggestion, '$.suggestion') = 'workstream.unlink_events'
+               AND state_name IN ('pending', 'deferred', 'hidden')
+             ORDER BY seq",
+        )?;
+        stmt.query_map([workstream.as_str()], |r| r.get(0))?
+            .collect::<Result<_, _>>()?
+    };
+    for raw in ids {
+        let id = super::checked("proposal id", raw)?;
+        let Some(row) = load(conn, &id)? else {
+            continue;
+        };
+        let Kind::Suggestion(suggestion) = &row.what else {
+            continue;
+        };
+        let Suggestion::WorkstreamUnlinkEvents { events, .. } = suggestion.as_ref() else {
+            continue;
+        };
+        let mut any_linked = false;
+        let mut exists_stmt = conn.prepare_cached(
+            "SELECT 1 FROM workstream_events
+             WHERE workstream_id = ?1 AND bridge_id = ?2 AND event_id = ?3",
+        )?;
+        for ev in events {
+            if exists_stmt.exists(params![
+                workstream.as_str(),
+                ev.bridge.as_str(),
+                ev.event_id.as_str()
+            ])? {
+                any_linked = true;
+                break;
+            }
+        }
+        if !any_linked {
+            withdraw(conn, &row, now, out)?;
+            out.touched(workstream);
+        }
+    }
+    Ok(())
+}
+
+fn unlink_event_key_set(events: &[UnlinkEvent]) -> BTreeSet<(&str, &str)> {
+    events
+        .iter()
+        .map(|ev| (ev.bridge.as_str(), ev.event_id.as_str()))
+        .collect()
+}
+
 impl Store {
     /// Creates a new pending suggestion proposal (used by tests and non-session callers).
     pub fn propose_suggestion(
@@ -542,6 +607,7 @@ impl Store {
             None
         };
         let mut out = Executed::default();
+        let mut normalized_suggestion: Option<Suggestion> = None;
         if matches!(suggestion, Suggestion::WorkstreamArchive { .. }) {
             let Some(ws) = workstream else {
                 return Err(invalid(
@@ -590,13 +656,127 @@ impl Store {
                 return Ok((id, out));
             }
         }
+        if let Suggestion::WorkstreamUnlinkEvents { events, reason } = suggestion {
+            let Some(ws) = workstream else {
+                return Err(invalid(
+                    "workstream",
+                    "workstream.unlink_events requires a workstream",
+                ));
+            };
+            if events.is_empty() {
+                return Err(invalid("events", "at least one event is required"));
+            }
+            if events.len() > MAX_UNLINK_EVENTS {
+                return Err(invalid(
+                    "events",
+                    format!("at most {MAX_UNLINK_EVENTS} events may be unlinked at once"),
+                ));
+            }
+            let trimmed_reason = reason.trim();
+            let reason_chars = trimmed_reason.chars().count();
+            if reason_chars == 0 || reason_chars > MAX_GOAL_CHARS {
+                return Err(invalid(
+                    "reason",
+                    format!("reason must be 1 to {MAX_GOAL_CHARS} characters"),
+                ));
+            }
+            let mut seen = BTreeSet::new();
+            let mut enriched_events = Vec::with_capacity(events.len());
+            for ev in events {
+                if !seen.insert((ev.bridge.as_str(), ev.event_id.as_str())) {
+                    return Err(invalid("events", "duplicate event"));
+                }
+                let linked: bool = tx
+                    .prepare_cached(
+                        "SELECT 1 FROM workstream_events
+                         WHERE workstream_id = ?1 AND bridge_id = ?2 AND event_id = ?3",
+                    )?
+                    .exists(params![
+                        ws.as_str(),
+                        ev.bridge.as_str(),
+                        ev.event_id.as_str()
+                    ])?;
+                if !linked {
+                    return Err(CallError::Refused(ApiError::new(
+                        ApiErrorCode::Conflict,
+                        format!(
+                            "event {} on {} is not linked to this workstream",
+                            ev.event_id, ev.bridge
+                        ),
+                    )));
+                }
+                let (label, occurred_at) = crate::store::agents::categorizer::event_unlink_summary(
+                    &tx,
+                    &ev.bridge,
+                    &ev.event_id,
+                )?
+                .map_or((None, None), |(l, t)| (Some(l), Some(t)));
+                enriched_events.push(UnlinkEvent {
+                    bridge: ev.bridge.clone(),
+                    event_id: ev.event_id.clone(),
+                    label,
+                    occurred_at,
+                });
+            }
+            let enriched = Suggestion::WorkstreamUnlinkEvents {
+                events: enriched_events,
+                reason: trimmed_reason.to_owned(),
+            };
+            let open_rows: Vec<(String, String, String)> = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT id, state_name, suggestion FROM proposals
+                     WHERE workstream_id = ?1
+                       AND json_extract(suggestion, '$.suggestion') = 'workstream.unlink_events'
+                       AND state_name IN ('pending', 'deferred', 'hidden')
+                     ORDER BY seq DESC",
+                )?;
+                stmt.query_map([ws.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<_, _>>()?
+            };
+            for (raw_id, state_name, raw_sug) in open_rows {
+                let Ok(Suggestion::WorkstreamUnlinkEvents {
+                    events: existing_events,
+                    ..
+                }) = serde_json::from_str::<Suggestion>(&raw_sug)
+                else {
+                    continue;
+                };
+                if unlink_event_key_set(&existing_events) != seen {
+                    continue;
+                }
+                if state_name != "pending" {
+                    return Err(CallError::Refused(ApiError::new(
+                        ApiErrorCode::Conflict,
+                        "an unlink suggestion for these events is already deferred or hidden",
+                    )));
+                }
+                let id: ProposalId = super::checked("proposal id", raw_id)?;
+                tx.prepare_cached(
+                    "UPDATE proposals
+                     SET suggestion = ?2, playbook_id = coalesce(?3, playbook_id), origin = ?4
+                     WHERE id = ?1",
+                )?
+                .execute(params![
+                    id.as_str(),
+                    json(Some(&enriched))?,
+                    playbook_id.map(PlaybookId::as_str),
+                    origin_str(origin),
+                ])?;
+                super::workstreams::touch(&tx, ws, now)?;
+                out.touched(ws);
+                tx.commit()?;
+                return Ok((id, out));
+            }
+            normalized_suggestion = Some(enriched);
+        }
+        let suggestion_to_save = normalized_suggestion.as_ref().unwrap_or(suggestion);
         let id = suggest(
             &tx,
             None,
             workstream,
             playbook_id,
             origin,
-            suggestion,
+            suggestion_to_save,
             None,
             cause,
             session_seq,
@@ -729,6 +909,48 @@ impl Store {
                     now,
                 )?;
                 withdraw_archive_suggestions(&tx, ws, now, &mut out)?;
+                out.touched(ws);
+            }
+            Suggestion::WorkstreamUnlinkEvents { events, reason } => {
+                let Some(ws) = &row.workstream else {
+                    return Err(invalid(
+                        "id",
+                        "workstream.unlink_events requires a workstream",
+                    ));
+                };
+                let exists: bool = tx
+                    .prepare_cached("SELECT 1 FROM workstreams WHERE id = ?1")?
+                    .exists([ws.as_str()])?;
+                if !exists {
+                    return Err(super::not_found(format!("no workstream {ws}")));
+                }
+                let pairs: Vec<(BridgeId, EventId)> = events
+                    .iter()
+                    .map(|ev| (ev.bridge.clone(), ev.event_id.clone()))
+                    .collect();
+                let why = format!("Unlinked: {reason}");
+                let removed = crate::store::agents::categorizer::unlink_workstream_events_in(
+                    &tx, ws, &pairs, &why, now,
+                )?;
+                let count = if removed > 0 { removed } else { events.len() };
+                let noun = if count == 1 { "event" } else { "events" };
+                add_workstream_change_activity(
+                    &tx,
+                    ws,
+                    &format!("Unlinked {count} {noun}: {reason}"),
+                    now,
+                )?;
+                super::workstreams::touch(&tx, ws, now)?;
+                set_state(
+                    &tx,
+                    &row.id,
+                    &ProposalState::Accepted {
+                        at,
+                        workstream: Some(ws.clone()),
+                    },
+                    now,
+                )?;
+                withdraw_satisfied_unlink_suggestions(&tx, ws, now, &mut out)?;
                 out.touched(ws);
             }
             Suggestion::PlaybookCreate {

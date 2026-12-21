@@ -937,6 +937,172 @@ fn discard_proposal_fast_link_rules(
     Ok(())
 }
 
+fn remove_workstream_from_fast_link_rules(
+    conn: &Connection,
+    rule_keys: &BTreeSet<String>,
+    ws_id: &WorkstreamId,
+    at_ns: i64,
+) -> Result<(), StoreError> {
+    for key in rule_keys {
+        let row: Option<(String, String)> = conn
+            .prepare_cached(
+                "SELECT target_kind, workstream_ids_json FROM fast_link_rules WHERE rule_key = ?1",
+            )?
+            .query_row([key.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((target_kind, ws_json)) = row else {
+            continue;
+        };
+        if target_kind != "workstreams" {
+            continue;
+        }
+        let mut ids: Vec<String> = serde_json::from_str(&ws_json)
+            .map_err(|e| StoreError::decode("fast link workstream ids", e))?;
+        let before = ids.len();
+        ids.retain(|id| id != ws_id.as_str());
+        if ids.len() == before {
+            continue;
+        }
+        if ids.is_empty() {
+            conn.prepare_cached("DELETE FROM fast_link_rules WHERE rule_key = ?1")?
+                .execute([key.as_str()])?;
+        } else {
+            let next_json = serde_json::to_string(&ids)
+                .map_err(|e| StoreError::decode("fast link workstream ids", e))?;
+            conn.prepare_cached(
+                "UPDATE fast_link_rules
+                 SET workstream_ids_json = ?2,
+                     last_hit_at = max(last_hit_at, ?3)
+                 WHERE rule_key = ?1",
+            )?
+            .execute(params![key.as_str(), next_json.as_str(), at_ns])?;
+        }
+    }
+    Ok(())
+}
+
+/// Builds a bounded human summary and occurrence time for a stored event, used to ground
+/// `workstream.unlink_events` suggestions in daemon-verified data.
+pub(in crate::store) fn event_unlink_summary(
+    conn: &Connection,
+    bridge: &BridgeId,
+    event_id: &EventId,
+) -> Result<Option<(String, Timestamp)>, StoreError> {
+    let sql = format!("SELECT {EVENT_COLUMNS} FROM events e WHERE e.bridge_id = ?1 AND e.id = ?2");
+    let found = conn
+        .prepare_cached(&sql)?
+        .query_row(params![bridge.as_str(), event_id.as_str()], |row| {
+            Ok(read_event(row))
+        })
+        .optional()?
+        .transpose()?;
+    let Some(stored) = found else {
+        return Ok(None);
+    };
+    let actor = stored
+        .event
+        .actor
+        .as_ref()
+        .map(|a| a.display_name.as_deref().unwrap_or(&a.name));
+    let mut snippet = if stored.event.deleted {
+        "Deleted event".to_owned()
+    } else {
+        stored
+            .event
+            .title
+            .as_deref()
+            .or_else(|| stored.event.text.as_ref().map(|t| t.as_str()))
+            .unwrap_or(stored.event.kind.as_str())
+            .to_owned()
+    };
+    if let Some(actor) = actor
+        && !stored.event.deleted
+        && !snippet.starts_with(actor)
+    {
+        snippet = format!("{actor}: {snippet}");
+    }
+    Ok(Some((
+        cleaned(&snippet, MAX_LABEL_CHARS),
+        stored.event.occurred_at,
+    )))
+}
+
+/// Unlinks `events` from `ws_id` inside an open transaction, cleaning cached fast-link rules for
+/// `ws_id` and marking events with no remaining links or pending proposals as `discarded`.
+pub(in crate::store) fn unlink_workstream_events_in(
+    conn: &Connection,
+    ws_id: &WorkstreamId,
+    events: &[(BridgeId, EventId)],
+    why: &str,
+    now: jiff::Timestamp,
+) -> Result<usize, StoreError> {
+    let at_ns = crate::store::now_ns(now)?;
+    let why_clean = cleaned(why, MAX_PROPOSAL_WHY_CHARS);
+    let mut removed = 0usize;
+    for (bridge, event_id) in events {
+        let changed = conn
+            .prepare_cached(
+                "DELETE FROM workstream_events
+                 WHERE workstream_id = ?1 AND bridge_id = ?2 AND event_id = ?3",
+            )?
+            .execute(params![ws_id.as_str(), bridge.as_str(), event_id.as_str()])?;
+        if changed == 0 {
+            continue;
+        }
+        removed += 1;
+
+        let subject: Option<String> = conn
+            .prepare_cached("SELECT subject FROM events WHERE bridge_id = ?1 AND id = ?2")?
+            .query_row(params![bridge.as_str(), event_id.as_str()], |r| r.get(0))
+            .optional()?;
+        let fast_link_key: Option<String> = conn
+            .prepare_cached(
+                "SELECT fast_link_key FROM event_categorizations
+                 WHERE bridge_id = ?1 AND event_id = ?2",
+            )?
+            .query_row(params![bridge.as_str(), event_id.as_str()], |r| r.get(0))
+            .optional()?
+            .flatten();
+        let mut rule_keys = BTreeSet::new();
+        if let Some(key) = fast_link_key
+            && !key.is_empty()
+        {
+            rule_keys.insert(key);
+        }
+        if let Some(subject) = subject {
+            rule_keys.insert(format!("sub:{}:{subject}", bridge.as_str()));
+        }
+        remove_workstream_from_fast_link_rules(conn, &rule_keys, ws_id, at_ns)?;
+
+        let still_linked: bool = conn
+            .prepare_cached(
+                "SELECT 1 FROM workstream_events WHERE bridge_id = ?1 AND event_id = ?2 LIMIT 1",
+            )?
+            .exists(params![bridge.as_str(), event_id.as_str()])?;
+        if !still_linked {
+            let in_proposal: bool = conn
+                .prepare_cached(
+                    "SELECT 1 FROM workstream_proposal_events pe
+                     JOIN workstream_proposals p ON p.id = pe.proposal_id
+                     WHERE pe.bridge_id = ?1 AND pe.event_id = ?2 AND p.state = 'pending' LIMIT 1",
+                )?
+                .exists(params![bridge.as_str(), event_id.as_str()])?;
+            if !in_proposal {
+                upsert_categorization(
+                    conn,
+                    bridge.as_str(),
+                    event_id.as_str(),
+                    "discarded",
+                    Some(why_clean.as_str()),
+                    None,
+                    at_ns,
+                )?;
+            }
+        }
+    }
+    Ok(removed)
+}
+
 fn relink_fast_link_rules(
     conn: &Connection,
     rule_keys: &BTreeSet<String>,
@@ -1717,6 +1883,17 @@ impl Store {
         params: &RelinkEvent,
         now: jiff::Timestamp,
     ) -> Result<(EventRow, Vec<WorkstreamId>), CallError> {
+        let (row, wake, _) = self.relink_event_with_effects(params, now)?;
+        Ok((row, wake))
+    }
+
+    /// As [`Store::relink_event`], also returning [`Executed`] for affected workstreams and any
+    /// auto-withdrawn unlink suggestions.
+    pub fn relink_event_with_effects(
+        &mut self,
+        params: &RelinkEvent,
+        now: jiff::Timestamp,
+    ) -> Result<(EventRow, Vec<WorkstreamId>, Executed), CallError> {
         params.check().map_err(invalid_all)?;
         let at_ns = crate::store::now_ns(now)?;
         let tx = self
@@ -1778,6 +1955,8 @@ impl Store {
             .map(|id| id.as_str().to_owned())
             .collect();
 
+        let mut out = Executed::default();
+
         // Remove links no longer desired.
         for old in current_ws.difference(&desired_ws) {
             tx.prepare_cached(
@@ -1789,6 +1968,17 @@ impl Store {
                 params.bridge.as_str(),
                 params.event_id.as_str()
             ])?;
+            let old_ws: WorkstreamId = old
+                .parse()
+                .map_err(|e| StoreError::decode("workstream id", e))?;
+            tx.prepare_cached(
+                "UPDATE workstreams SET updated_at = max(updated_at, ?2) WHERE id = ?1",
+            )?
+            .execute(params![old_ws.as_str(), at_ns])?;
+            out.touched(&old_ws);
+            crate::store::proposals::withdraw_satisfied_unlink_suggestions(
+                &tx, &old_ws, now, &mut out,
+            )?;
         }
 
         // Insert newly added links with delivered_to_lead = 0.
@@ -1803,6 +1993,7 @@ impl Store {
                 "user",
             )? {
                 wake.push(ws_id.clone());
+                out.touched(ws_id);
                 tx.prepare_cached(
                     "UPDATE workstreams SET updated_at = max(updated_at, ?2) WHERE id = ?1",
                 )?
@@ -1853,6 +2044,6 @@ impl Store {
         let row = event_row(&tx, params.bridge.as_str(), params.event_id.as_str())?
             .ok_or_else(|| StoreError::decode("event", "disappeared during relink"))?;
         tx.commit()?;
-        Ok((row, wake))
+        Ok((row, wake, out))
     }
 }

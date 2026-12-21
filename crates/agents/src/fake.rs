@@ -922,6 +922,31 @@ impl crate::mcp::ToolHost for FakeHost {
         })
     }
 
+    fn propose_unlink_events(
+        &self,
+        _run: &crate::mcp::RunRef,
+        key: crate::mcp::CallKey,
+        a: crate::mcp::catalogue::ProposeUnlinkEvents,
+    ) -> BoxFuture<'_, crate::mcp::host::ToolResult<crate::mcp::Done>> {
+        Box::pin(async move {
+            self.arrive(
+                McpTool::ProposeUnlinkEvents,
+                serde_json::to_value(&a).unwrap_or(Value::Null),
+            )
+            .await;
+            let (id, repeated) = self.keyed(McpTool::ProposeUnlinkEvents, key);
+            Self::done(
+                crate::mcp::DoneWords::WorkstreamUnlinkEventsProposed,
+                serde_json::json!({
+                    "proposal": id,
+                    "events": a.events,
+                    "reason": a.reason,
+                    "repeated": repeated
+                }),
+            )
+        })
+    }
+
     fn ask_user(
         &self,
         _run: &crate::mcp::RunRef,

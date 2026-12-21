@@ -515,21 +515,28 @@ pub(super) async fn call(
         Params::EventsList(p) => ok(&read(ctx, move |s| s.list_events(&p)).await?),
         Params::EventsRelink(p) => {
             let changes = ctx.changes.clone();
+            let executor = ctx.executor.clone();
             let now = ctx.timer.now();
             let row = ctx
                 .store
                 .call(move |s| {
-                    Ok(s.relink_event(&p, now).inspect(|(_, wake_ws)| {
-                        changes.workstreams();
-                        for ws in wake_ws {
-                            changes.lead_wake(crate::changes::LeadWake::Events(ws.clone()));
-                        }
-                    }))
+                    Ok(s.relink_event_with_effects(&p, now)
+                        .map(|(row, wake_ws, executed)| {
+                            let had_ws = !executed.workstreams.is_empty();
+                            executor.carry(executed);
+                            if !had_ws {
+                                changes.workstreams();
+                            }
+                            for ws in wake_ws {
+                                changes.lead_wake(crate::changes::LeadWake::Events(ws));
+                            }
+                            row
+                        }))
                 })
                 .await
                 .map_err(store_error)?
                 .map_err(super::proposals::call_error)?;
-            ok(&row.0)
+            ok(&row)
         }
         Params::PlaybooksList(_) => {
             let list = ctx

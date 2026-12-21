@@ -195,6 +195,14 @@ pub fn tool(call: &ToolCall, finished: bool) -> (String, Option<String>) {
             ),
             "",
         ),
+        ToolCall::ProposeUnlinkEvents { count, .. } => (
+            if *count == 1 {
+                verb("Proposed unlinking 1 event", "proposing to unlink 1 event")
+            } else {
+                verb("Proposed unlinking events", "proposing to unlink events")
+            },
+            "",
+        ),
         ToolCall::ProposePlaybook { .. } => (verb("Proposed playbook", "proposing playbook"), ""),
         ToolCall::ProposePromise { .. } => (verb("Proposed promise", "proposing promise"), ""),
         ToolCall::ProposeGitPush { branch, .. } => {

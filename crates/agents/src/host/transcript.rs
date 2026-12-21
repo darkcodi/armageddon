@@ -8,7 +8,8 @@ use armageddon_proto::local_api::bounds::{cut_text, gist};
 use serde_json::Value;
 
 use crate::mcp::catalogue::{
-    BridgeRequest, EventsGet, EventsSearch, ProposeAddFolder, ProposeGitPush, SpawnSubagent,
+    BridgeRequest, EventsGet, EventsSearch, ProposeAddFolder, ProposeGitPush, ProposeUnlinkEvents,
+    SpawnSubagent,
 };
 use crate::model::{MCP_SERVER, McpTool};
 use armageddon_proto::local_api::agents::transcript::{
@@ -112,6 +113,15 @@ pub fn tool_call(name: &str, input: &Value) -> ToolCall {
         (_, Some(McpTool::ProposePromise)) => Some(ToolCall::ProposePromise { proposal: None }),
         (_, Some(McpTool::ProposeArchiveWorkstream)) => {
             Some(ToolCall::ProposeArchiveWorkstream { proposal: None })
+        }
+        (_, Some(McpTool::ProposeUnlinkEvents)) => {
+            let count = serde_json::from_value::<ProposeUnlinkEvents>(input.clone())
+                .ok()
+                .map_or(0, |p| u32::try_from(p.events.len()).unwrap_or(u32::MAX));
+            Some(ToolCall::ProposeUnlinkEvents {
+                count,
+                proposal: None,
+            })
         }
         (_, Some(McpTool::ProposeGitPush)) => {
             serde_json::from_value::<ProposeGitPush>(input.clone())

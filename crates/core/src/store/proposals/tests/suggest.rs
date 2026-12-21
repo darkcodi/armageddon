@@ -1,12 +1,14 @@
 //! v0.3.0 Suggestions: `subagent.launch`, `workstream.add_folder`, `workstream.archive`,
-//! `playbook.create`, `playbook.update`, `promise.add`, `bridge.setup`, and `rule.add`.
+//! `workstream.unlink_events`, `playbook.create`, `playbook.update`, `promise.add`,
+//! `bridge.setup`, and `rule.add`.
 
 use armageddon_proto::local_api::ProposalState;
 use armageddon_proto::local_api::activity::{ActivityFilter, Happened, ListActivity};
+use armageddon_proto::local_api::events::{EventCatStatus, ListEvents, RelinkEvent};
 use armageddon_proto::local_api::playbooks::PlaybookAutonomy;
 use armageddon_proto::local_api::proposals::{
     AcceptSuggestion, Defer, DeferProposal, DismissProposal, GetProposal, ProposalOrigin,
-    RestoreProposal, SubagentCapability, Suggestion, What,
+    RestoreProposal, SubagentCapability, Suggestion, UnlinkEvent, What,
 };
 use armageddon_proto::local_api::workstreams::{
     CreateWorkstream, GetWorkstream, Priority, SetWorkstreamState, UpdateWorkstream,
@@ -517,6 +519,462 @@ fn propose_workstream_archive_deduplicates_respects_state_and_auto_withdraws_on_
     let after_set_state = store.proposal(&GetProposal { id: id4 }).unwrap();
     assert!(matches!(
         after_set_state.brief.state,
+        ProposalState::Withdrawn { .. }
+    ));
+}
+
+#[test]
+fn accept_workstream_unlink_events_unlinks_cleans_fast_links_preserves_other_ws_and_logs_activity()
+{
+    use crate::store::agents::categorizer::{
+        CategorizationBatch, CategorizeAction, CategorizeItem, FastLinkRuleKind,
+        FastLinkRuleTargetInput, FastLinkTarget, UpsertFastLinkRule,
+    };
+    use crate::store::events::last_change;
+    use armageddon_proto::{Event, PerItem};
+
+    let mut store = world();
+    let slack = BridgeId::try_from("slack").unwrap();
+    let ws_a = make_ws(&mut store, "ws-unlink-a", "PAY-42 Refunds");
+    let ws_b = make_ws(&mut store, "ws-unlink-b", "Lunch & Social");
+    store.begin_intake().unwrap();
+
+    let ev_only_a: Event = serde_json::from_value(serde_json::json!({
+        "id": "slack:msg:C1:100.1",
+        "kind": "message.channel",
+        "occurred_at": "2026-12-15T10:01:00Z",
+        "scope": "channel:C1",
+        "subject": "slack:msg:C1:100.1",
+        "text": "Anyone want tacos for lunch?",
+        "actor": { "id": "U1", "name": "dana", "display_name": "Dana Kim" }
+    }))
+    .unwrap();
+    let ev_both: Event = serde_json::from_value(serde_json::json!({
+        "id": "slack:msg:C1:100.2",
+        "kind": "message.channel",
+        "occurred_at": "2026-12-15T10:02:00Z",
+        "scope": "channel:C1",
+        "subject": "slack:msg:C1:100.2",
+        "text": "Team social at 5pm",
+        "actor": { "id": "U2", "name": "sam" }
+    }))
+    .unwrap();
+    let ev_keep: Event = serde_json::from_value(serde_json::json!({
+        "id": "slack:msg:C1:100.3",
+        "kind": "message.channel",
+        "occurred_at": "2026-12-15T10:03:00Z",
+        "scope": "channel:C1",
+        "subject": "slack:msg:C1:100.3",
+        "text": "Rounding fix deployed to staging"
+    }))
+    .unwrap();
+
+    let (resp, _) = store
+        .ingest_events(
+            &slack,
+            &[
+                PerItem::Valid(ev_only_a.clone()),
+                PerItem::Valid(ev_both.clone()),
+                PerItem::Valid(ev_keep.clone()),
+            ],
+            t("10:04"),
+        )
+        .unwrap();
+    assert!(resp.rejected.is_empty());
+    let through = last_change(store.connection()).unwrap();
+
+    store
+        .apply_categorization_batch(&CategorizationBatch {
+            at: t("10:05").into(),
+            through,
+            new_proposals: vec![],
+            items: vec![
+                CategorizeItem {
+                    bridge: slack.clone(),
+                    event_id: ev_only_a.id.clone(),
+                    why: Some("Misrouted by categorizer".into()),
+                    action: CategorizeAction::Link {
+                        workstream_ids: vec![ws_a.clone()],
+                    },
+                    fast_link_key: Some("tpl:tacos".into()),
+                },
+                CategorizeItem {
+                    bridge: slack.clone(),
+                    event_id: ev_both.id.clone(),
+                    why: Some("Linked to both".into()),
+                    action: CategorizeAction::Link {
+                        workstream_ids: vec![ws_a.clone(), ws_b.clone()],
+                    },
+                    fast_link_key: Some("tpl:social".into()),
+                },
+                CategorizeItem {
+                    bridge: slack.clone(),
+                    event_id: ev_keep.id.clone(),
+                    why: Some("Actually about PAY-42".into()),
+                    action: CategorizeAction::Link {
+                        workstream_ids: vec![ws_a.clone()],
+                    },
+                    fast_link_key: None,
+                },
+            ],
+            fast_link_rules: vec![
+                UpsertFastLinkRule {
+                    rule_key: "sub:slack:slack:msg:C1:100.1".into(),
+                    rule_kind: FastLinkRuleKind::Subject,
+                    bridge: slack.clone(),
+                    event_kind: "message.channel".into(),
+                    subject: "slack:msg:C1:100.1".into(),
+                    meta_key: String::new(),
+                    token_len: 0,
+                    template: String::new(),
+                    target: FastLinkRuleTargetInput::Workstreams(vec![ws_a.clone()]),
+                    hits_delta: 1,
+                },
+                UpsertFastLinkRule {
+                    rule_key: "tpl:tacos".into(),
+                    rule_kind: FastLinkRuleKind::Template,
+                    bridge: slack.clone(),
+                    event_kind: "message.channel".into(),
+                    subject: "slack:msg:C1:100.1".into(),
+                    meta_key: String::new(),
+                    token_len: 5,
+                    template: "Anyone want <*> for lunch?".into(),
+                    target: FastLinkRuleTargetInput::Workstreams(vec![ws_a.clone()]),
+                    hits_delta: 1,
+                },
+                UpsertFastLinkRule {
+                    rule_key: "sub:slack:slack:msg:C1:100.2".into(),
+                    rule_kind: FastLinkRuleKind::Subject,
+                    bridge: slack.clone(),
+                    event_kind: "message.channel".into(),
+                    subject: "slack:msg:C1:100.2".into(),
+                    meta_key: String::new(),
+                    token_len: 0,
+                    template: String::new(),
+                    target: FastLinkRuleTargetInput::Workstreams(vec![ws_a.clone(), ws_b.clone()]),
+                    hits_delta: 1,
+                },
+            ],
+        })
+        .unwrap();
+
+    let (prop_id, _) = store
+        .propose_suggestion(
+            Some(&ws_a),
+            &Suggestion::WorkstreamUnlinkEvents {
+                events: vec![
+                    UnlinkEvent {
+                        bridge: slack.clone(),
+                        event_id: ev_only_a.id.clone(),
+                        label: Some("forged model text should be overwritten".into()),
+                        occurred_at: None,
+                    },
+                    UnlinkEvent {
+                        bridge: slack.clone(),
+                        event_id: ev_both.id.clone(),
+                        label: None,
+                        occurred_at: None,
+                    },
+                ],
+                reason: "Unrelated lunch/social chatter misrouted by categorizer.".into(),
+            },
+            ProposalOrigin::Proactive,
+            None,
+            None,
+            t("10:06"),
+        )
+        .unwrap();
+
+    // Proposal labels and timestamps are grounded from stored events, never model text.
+    let loaded = store
+        .proposal(&GetProposal {
+            id: prop_id.clone(),
+        })
+        .unwrap();
+    let What::Suggestion(Suggestion::WorkstreamUnlinkEvents { events, reason }) = loaded.brief.what
+    else {
+        panic!("expected WorkstreamUnlinkEvents");
+    };
+    assert_eq!(
+        reason,
+        "Unrelated lunch/social chatter misrouted by categorizer."
+    );
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        events[0].label.as_deref(),
+        Some("Dana Kim: Anyone want tacos for lunch?")
+    );
+    assert_eq!(events[0].occurred_at, Some(ev_only_a.occurred_at));
+    assert_eq!(events[1].label.as_deref(), Some("sam: Team social at 5pm"));
+    assert_eq!(events[1].occurred_at, Some(ev_both.occurred_at));
+
+    // Before accept, all 3 events are still linked to ws_a (I1).
+    let before_a = store
+        .list_events(&ListEvents {
+            workstream_id: Some(ws_a.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(before_a.items.len(), 3);
+
+    // Accept the suggestion.
+    let (brief, out) = store
+        .accept_suggestion(
+            &AcceptSuggestion {
+                id: prop_id.clone(),
+            },
+            t("10:07"),
+        )
+        .unwrap();
+    assert!(matches!(brief.state, ProposalState::Accepted { .. }));
+    assert!(out.workstreams.contains(&ws_a));
+
+    // ws_a now has only ev_keep; ws_b still keeps ev_both!
+    let after_a = store
+        .list_events(&ListEvents {
+            workstream_id: Some(ws_a.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(after_a.items.len(), 1);
+    assert_eq!(after_a.items[0].event.event.id, ev_keep.id);
+
+    let after_b = store
+        .list_events(&ListEvents {
+            workstream_id: Some(ws_b.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(after_b.items.len(), 1);
+    assert_eq!(after_b.items[0].event.event.id, ev_both.id);
+
+    // ev_only_a became Discarded with an Unlinked reason so it stays visible on general Events tab.
+    let all_events = store.list_events(&ListEvents::default()).unwrap();
+    let row_only_a = all_events
+        .items
+        .iter()
+        .find(|r| r.event.event.id == ev_only_a.id)
+        .unwrap();
+    assert_eq!(row_only_a.status, EventCatStatus::Discarded);
+    assert!(
+        row_only_a
+            .why
+            .as_deref()
+            .is_some_and(|w| w.contains("Unlinked") && w.contains("categorizer"))
+    );
+
+    // Fast-link rules for ev_only_a (which only targeted ws_a) were deleted;
+    // the shared rule for ev_both dropped ws_a and retained ws_b!
+    let rules = store.active_fast_link_rules(t("10:08").into()).unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].rule_key, "sub:slack:slack:msg:C1:100.2");
+    assert_eq!(rules[0].target, FastLinkTarget::Workstreams(vec![ws_b]));
+
+    // Activity logs both the WorkstreamChange and the accepted Disposition.
+    let act = store
+        .activity(&ListActivity {
+            workstream_id: ws_a,
+            filter: ActivityFilter::All,
+            archived: false,
+            before: None,
+            limit: None,
+        })
+        .unwrap();
+    assert!(act.items.iter().any(|i| matches!(
+        &i.item,
+        Happened::WorkstreamChange { summary }
+            if summary.contains("Unlinked 2 events") && summary.contains("categorizer")
+    )));
+    assert!(act.items.iter().any(|i| matches!(
+        &i.item,
+        Happened::Disposition { proposal }
+            if proposal.id == prop_id && matches!(proposal.state, ProposalState::Accepted { .. })
+    )));
+}
+
+#[test]
+fn propose_workstream_unlink_events_validates_deduplicates_and_auto_withdraws_on_manual_relink() {
+    use armageddon_proto::{Event, PerItem};
+
+    let mut store = world();
+    let slack = BridgeId::try_from("slack").unwrap();
+    let ws = make_ws(&mut store, "ws-unlink-edge", "PAY-45 Edge Cases");
+
+    let ev1: Event = serde_json::from_value(serde_json::json!({
+        "id": "slack:msg:C2:200.1",
+        "kind": "message.channel",
+        "occurred_at": "2026-12-15T10:01:00Z",
+        "scope": "channel:C2",
+        "subject": "slack:msg:C2:200.1",
+        "text": "Wrong event 1"
+    }))
+    .unwrap();
+    let ev2: Event = serde_json::from_value(serde_json::json!({
+        "id": "slack:msg:C2:200.2",
+        "kind": "message.channel",
+        "occurred_at": "2026-12-15T10:02:00Z",
+        "scope": "channel:C2",
+        "subject": "slack:msg:C2:200.2",
+        "text": "Unlinked event 2"
+    }))
+    .unwrap();
+    store
+        .ingest_events(
+            &slack,
+            &[PerItem::Valid(ev1.clone()), PerItem::Valid(ev2.clone())],
+            t("10:03"),
+        )
+        .unwrap();
+    store
+        .relink_event(
+            &RelinkEvent {
+                bridge: slack.clone(),
+                event_id: ev1.id.clone(),
+                workstream_ids: vec![ws.clone()],
+            },
+            t("10:04"),
+        )
+        .unwrap();
+
+    let mk_ev = |id: &armageddon_proto::EventId| UnlinkEvent {
+        bridge: slack.clone(),
+        event_id: id.clone(),
+        label: None,
+        occurred_at: None,
+    };
+
+    // Refuses when event is not linked to this workstream.
+    let err = store
+        .propose_suggestion(
+            Some(&ws),
+            &Suggestion::WorkstreamUnlinkEvents {
+                events: vec![mk_ev(&ev2.id)],
+                reason: "Not linked".into(),
+            },
+            ProposalOrigin::Proactive,
+            None,
+            None,
+            t("10:05"),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        CallError::Refused(e) if e.code == armageddon_proto::local_api::ApiErrorCode::Conflict
+    ));
+
+    // Refuses empty events list and duplicate events.
+    assert!(
+        store
+            .propose_suggestion(
+                Some(&ws),
+                &Suggestion::WorkstreamUnlinkEvents {
+                    events: vec![],
+                    reason: "Empty".into(),
+                },
+                ProposalOrigin::Proactive,
+                None,
+                None,
+                t("10:05"),
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .propose_suggestion(
+                Some(&ws),
+                &Suggestion::WorkstreamUnlinkEvents {
+                    events: vec![mk_ev(&ev1.id), mk_ev(&ev1.id)],
+                    reason: "Duplicate".into(),
+                },
+                ProposalOrigin::Proactive,
+                None,
+                None,
+                t("10:05"),
+            )
+            .is_err()
+    );
+
+    // Proposing twice for the same event set updates in place.
+    let (id1, _) = store
+        .propose_suggestion(
+            Some(&ws),
+            &Suggestion::WorkstreamUnlinkEvents {
+                events: vec![mk_ev(&ev1.id)],
+                reason: "First reason".into(),
+            },
+            ProposalOrigin::Proactive,
+            None,
+            None,
+            t("10:06"),
+        )
+        .unwrap();
+    let (id2, _) = store
+        .propose_suggestion(
+            Some(&ws),
+            &Suggestion::WorkstreamUnlinkEvents {
+                events: vec![mk_ev(&ev1.id)],
+                reason: "Updated reason".into(),
+            },
+            ProposalOrigin::Proactive,
+            None,
+            None,
+            t("10:07"),
+        )
+        .unwrap();
+    assert_eq!(id1, id2);
+    let loaded = store.proposal(&GetProposal { id: id1.clone() }).unwrap();
+    assert!(matches!(
+        loaded.brief.what,
+        What::Suggestion(Suggestion::WorkstreamUnlinkEvents { ref reason, .. })
+            if reason == "Updated reason"
+    ));
+
+    // Deferring prevents re-proposing the same event set until restored/dismissed.
+    store
+        .defer(
+            &DeferProposal {
+                id: id1.clone(),
+                until: Defer::Time {
+                    at: t("12:00").into(),
+                },
+            },
+            t("10:08"),
+        )
+        .unwrap();
+    let deferred_err = store
+        .propose_suggestion(
+            Some(&ws),
+            &Suggestion::WorkstreamUnlinkEvents {
+                events: vec![mk_ev(&ev1.id)],
+                reason: "While deferred".into(),
+            },
+            ProposalOrigin::Proactive,
+            None,
+            None,
+            t("10:09"),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        deferred_err,
+        CallError::Refused(e) if e.code == armageddon_proto::local_api::ApiErrorCode::Conflict
+    ));
+
+    // Manually unlinking ev1 via events.relink auto-withdraws the open suggestion!
+    let (_, _, executed) = store
+        .relink_event_with_effects(
+            &RelinkEvent {
+                bridge: slack,
+                event_id: ev1.id,
+                workstream_ids: vec![],
+            },
+            t("10:10"),
+        )
+        .unwrap();
+    assert!(executed.withdrawn.contains(&id1));
+    assert!(executed.workstreams.contains(&ws));
+    let after_relink = store.proposal(&GetProposal { id: id1 }).unwrap();
+    assert!(matches!(
+        after_relink.brief.state,
         ProposalState::Withdrawn { .. }
     ));
 }

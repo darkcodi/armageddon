@@ -233,6 +233,29 @@ fn main() {
         page["since_looked"][0]["event"]["text"] = serde_json::json!("@zzz can you look");
         page["since_looked_more"] = serde_json::json!(1);
     }
+    let ws_titles: Vec<Value> = board
+        .iter()
+        .map(|h| json!({"id": h["id"], "title": h["title"]}))
+        .collect();
+    let initial_events: Vec<Value> = fixture["response"]["result"]["timeline"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| i["item"] == "event")
+        .map(|i| {
+            json!({
+                "event": i["event"],
+                "status": {
+                    "status": "linked",
+                    "workstreams": [{
+                        "id": fixture["response"]["result"]["head"]["id"],
+                        "title": fixture["response"]["result"]["head"]["title"],
+                    }]
+                },
+                "why": "Linked to PAY-42",
+            })
+        })
+        .collect();
     let shared = std::sync::Arc::new(std::sync::Mutex::new(page));
     let created = std::sync::Arc::new(std::sync::Mutex::new(serde_json::Value::Null));
     let writing = created.clone();
@@ -347,6 +370,70 @@ fn main() {
             page["next"] = serde_json::json!("tl-PAY42-0008");
         }
         Some((Response::ok(r.id, &page).ok()?, vec![]))
+    });
+    let event_rows = std::sync::Arc::new(std::sync::Mutex::new(initial_events));
+    let event_rows_list = event_rows.clone();
+    fake.handle("events.list", move |r| {
+        let rows = event_rows_list.lock().ok()?;
+        let bridge_f = r.params["bridge"].as_str();
+        let ws_f = r.params["workstream_id"].as_str();
+        let query_f = r.params["query"].as_str().map(str::to_lowercase);
+        let items: Vec<Value> = rows
+            .iter()
+            .filter(|row| {
+                if let Some(b) = bridge_f
+                    && row["event"]["bridge"].as_str() != Some(b)
+                {
+                    return false;
+                }
+                if let Some(ws) = ws_f {
+                    let linked = row["status"]["workstreams"]
+                        .as_array()
+                        .is_some_and(|arr| arr.iter().any(|w| w["id"].as_str() == Some(ws)));
+                    if !linked {
+                        return false;
+                    }
+                }
+                if let Some(q) = &query_f
+                    && !row["event"].to_string().to_lowercase().contains(q)
+                {
+                    return false;
+                }
+                true
+            })
+            .cloned()
+            .collect();
+        Some((Response::ok(r.id, &json!({"items": items})).ok()?, vec![]))
+    });
+    fake.handle("events.relink", move |r| {
+        let mut rows = event_rows.lock().ok()?;
+        let row = rows.iter_mut().find(|row| {
+            row["event"]["bridge"] == r.params["bridge"]
+                && row["event"]["event"]["id"] == r.params["event_id"]
+        })?;
+        let ids: Vec<String> = r.params["workstream_ids"]
+            .as_array()?
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        if ids.is_empty() {
+            row["status"] = json!({"status": "discarded"});
+            row["why"] = json!("Manually unlinked");
+        } else {
+            let linked: Vec<Value> = ids
+                .iter()
+                .map(|id| {
+                    ws_titles
+                        .iter()
+                        .find(|w| w["id"].as_str() == Some(id.as_str()))
+                        .cloned()
+                        .unwrap_or_else(|| json!({"id": id, "title": id}))
+                })
+                .collect();
+            row["status"] = json!({"status": "linked", "workstreams": linked});
+            row["why"] = json!("Manually linked");
+        }
+        Some((Response::ok(r.id, &*row).ok()?, vec![]))
     });
     let config = Config {
         socket: Ok(fake.path().to_owned()),

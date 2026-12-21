@@ -187,6 +187,13 @@ pub enum ToolCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         proposal: Option<ProposalId>,
     },
+    /// `propose_unlink_events`: suggest unlinking unrelated events from the workstream.
+    ProposeUnlinkEvents {
+        #[serde(default, skip_serializing_if = "is_default")]
+        count: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proposal: Option<ProposalId>,
+    },
     /// `propose_promise`: suggest adding a promise to the workstream.
     ProposePromise {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -257,6 +264,7 @@ impl ToolCall {
             | Self::ProposePlaybook { .. }
             | Self::ProposeAddFolder { .. }
             | Self::ProposeArchiveWorkstream { .. }
+            | Self::ProposeUnlinkEvents { .. }
             | Self::ProposePromise { .. }
             | Self::ProposeGitPush { .. }
             | Self::WorkstreamNote { .. }

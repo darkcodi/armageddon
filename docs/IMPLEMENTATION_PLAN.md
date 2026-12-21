@@ -1249,7 +1249,7 @@ schema, and UI around zero hardcoded roles or starter playbooks:
 - **Simplified Playbooks:** `Name`, `Enabled`, unified `Prompt`, and a structured
   Permissions/Autonomy strip, with playbook attribution on decisions and deterministic
   playbook-gated autonomous `spawn_subagent`. Zero hardcoded agent roles or starter playbooks.
-- **Workstream view** with **Inbox**, **Agents**, **Pins** and **Activity** tabs alongside
+- **Workstream view** with **Inbox**, **Events**, **Agents**, **Pins** and **Activity** tabs alongside
   collapsible **Lead chat** on the right.
 - **Hardened local `git.push`:** executes against an ephemeral bare directory (`0700`) under
   `<data_dir>/run/git-push-<id>/` with `objects/info/alternates` pointing at the checkout's

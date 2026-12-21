@@ -67,7 +67,7 @@ pub(in crate::store) use removed::{
 };
 pub(in crate::store) use results::is_result as is_action_result;
 pub(in crate::store) use stale::action_kinds_removed;
-pub(in crate::store) use suggest::needs_settings;
+pub(in crate::store) use suggest::{needs_settings, withdraw_satisfied_unlink_suggestions};
 pub(in crate::store) use workstreams::Arrived;
 pub(super) use workstreams::create::subject as link_subject;
 pub(super) use workstreams::read::{found, head as search_head};

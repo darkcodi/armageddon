@@ -67,6 +67,7 @@ const LEAD_MCP_TOOLS: &[McpTool] = &[
     McpTool::ProposePromise,
     McpTool::ProposeGitPush,
     McpTool::ProposeArchiveWorkstream,
+    McpTool::ProposeUnlinkEvents,
 ];
 
 const SUBAGENT_MCP_TOOLS: &[McpTool] = &[
@@ -228,6 +229,7 @@ mod tests {
             LEAD.mcp_allowed
                 .contains(&McpTool::ProposeArchiveWorkstream)
         );
+        assert!(LEAD.mcp_allowed.contains(&McpTool::ProposeUnlinkEvents));
         assert!(LEAD.mcp_allowed.contains(&McpTool::WithdrawProposal));
 
         assert!(
@@ -264,6 +266,16 @@ mod tests {
             !SUBAGENT_WRITE_FOLDERS
                 .mcp_allowed
                 .contains(&McpTool::ProposeArchiveWorkstream)
+        );
+        assert!(
+            !SUBAGENT_READ_ONLY
+                .mcp_allowed
+                .contains(&McpTool::ProposeUnlinkEvents)
+        );
+        assert!(
+            !SUBAGENT_WRITE_FOLDERS
+                .mcp_allowed
+                .contains(&McpTool::ProposeUnlinkEvents)
         );
         assert!(
             SUBAGENT_READ_ONLY

@@ -3,7 +3,7 @@
 use armageddon_proto::local_api::playbooks::PlaybookAutonomy;
 use armageddon_proto::local_api::proposals::{
     Author, PlaybookRef, Proposal, ProposalBrief, ProposalOrigin, SubagentCapability, Suggestion,
-    What,
+    UnlinkEvent, What,
 };
 use armageddon_proto::local_api::workstreams::{
     Commitment, MAX_COMMITMENT_CHARS, MAX_NOTE_CHARS, MAX_WORKSTREAM_FOLDERS, Priority,
@@ -257,6 +257,62 @@ fn suggestion_titles_and_playbook_attribution_pills() {
         "Archive workstream"
     );
 
+    let unlink_one = mk_brief(
+        Suggestion::WorkstreamUnlinkEvents {
+            events: vec![UnlinkEvent {
+                bridge: "slack".parse().unwrap(),
+                event_id: "slack:msg:C1:1.1".parse().unwrap(),
+                label: Some("Dana: Lunch?".into()),
+                occurred_at: None,
+            }],
+            reason: "Unrelated lunch chatter".into(),
+        },
+        None,
+        ProposalOrigin::Proactive,
+    );
+    assert_eq!(
+        title::title(
+            &Proposal {
+                brief: unlink_one,
+                action: None
+            },
+            None
+        ),
+        "Unlink 1 event"
+    );
+
+    let unlink_two = mk_brief(
+        Suggestion::WorkstreamUnlinkEvents {
+            events: vec![
+                UnlinkEvent {
+                    bridge: "slack".parse().unwrap(),
+                    event_id: "slack:msg:C1:1.1".parse().unwrap(),
+                    label: Some("Dana: Lunch?".into()),
+                    occurred_at: None,
+                },
+                UnlinkEvent {
+                    bridge: "slack".parse().unwrap(),
+                    event_id: "slack:msg:C1:1.2".parse().unwrap(),
+                    label: Some("Sam: Tacos!".into()),
+                    occurred_at: None,
+                },
+            ],
+            reason: "Categorizer mistake".into(),
+        },
+        None,
+        ProposalOrigin::Proactive,
+    );
+    assert_eq!(
+        title::title(
+            &Proposal {
+                brief: unlink_two,
+                action: None
+            },
+            None
+        ),
+        "Unlink 2 events"
+    );
+
     assert_eq!(capability_label(SubagentCapability::ReadOnly), "Read-only");
     assert_eq!(
         capability_label(SubagentCapability::WriteFolders),
@@ -286,7 +342,7 @@ fn split_routes_proposal_and_subagent_chips_and_toggles_chat(cx: &mut TestAppCon
     let prop_id: ProposalId = "prop_01JFP000000000000000000009".parse().unwrap();
     let ses_id: SessionId = "ses_01JFN0000000000000000SUB01".parse().unwrap();
 
-    let (split, cx) = cx.add_window_view(|w, cx| WorkstreamSplit::new(ws_id, w, cx));
+    let (split, cx) = cx.add_window_view(|w, cx| WorkstreamSplit::new(ws_id.clone(), w, cx));
     cx.run_until_parked();
     let body = cx.debug_bounds("ws-tab-content").unwrap();
     let chat = cx.debug_bounds("ws-lead-chat").unwrap();
@@ -295,6 +351,15 @@ fn split_routes_proposal_and_subagent_chips_and_toggles_chat(cx: &mut TestAppCon
     split.read_with(cx, |s, _| {
         assert_eq!(s.tab(), WorkstreamTab::Inbox);
         assert!(!s.chat_collapsed());
+    });
+
+    split.update(cx, |s, cx| s.set_tab(WorkstreamTab::Events, cx));
+    split.read_with(cx, |s, cx| {
+        assert_eq!(s.tab(), WorkstreamTab::Events);
+        assert_eq!(s.events_tab().read(cx).workstream_id(), Some(&ws_id));
+        let params = s.events_tab().read(cx).list_params(None);
+        assert_eq!(params.workstream_id, Some(ws_id.clone()));
+        assert_eq!(params.status, None);
     });
 
     split.update(cx, |s, cx| s.set_tab(WorkstreamTab::Notes, cx));
@@ -431,6 +496,257 @@ fn lead_chat_sidebar_resizes_by_dragging_and_persists_across_toggle_and_reset(
     );
 }
 
+#[gpui::test]
+fn workstream_events_tab_loads_linked_events_and_relinks_away(cx: &mut TestAppContext) {
+    use armageddon_proto::local_api::wire::Response;
+    use gpui::{AppContext as _, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+
+    cx.executor().allow_parking();
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake = crate::api::fake::FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+
+    let ws_a: WorkstreamId = "ws_01JFW0000000000000000PAY42".parse().unwrap();
+    let ws_b: WorkstreamId = "ws_01JFW0000000000000000PAY57".parse().unwrap();
+    let ws_snapshot = json!({
+        "topic": "workstreams",
+        "seq": 1,
+        "snapshot": {
+            "workstreams": [
+                {"id": ws_a, "title": "PAY-42 Refunds", "state": "doing", "updated_at": "2026-12-15T11:00:00Z"},
+                {"id": ws_b, "title": "PAY-57 Exports", "state": "next", "updated_at": "2026-12-15T10:00:00Z"}
+            ]
+        }
+    });
+    fake.handle("subscribe", move |r| {
+        if r.params["topic"] == "workstreams" {
+            return Some((Response::ok(r.id, &ws_snapshot).ok()?, vec![]));
+        }
+        None
+    });
+
+    let initial_rows = vec![
+        json!({
+            "event": {
+                "bridge": "slack",
+                "event": {
+                    "id": "slack:msg:C1:100.1",
+                    "kind": "message.channel",
+                    "occurred_at": "2026-12-15T11:10:00Z",
+                    "subject": "slack:msg:C1:100.1",
+                    "text": "Unrelated lunch message"
+                },
+                "observed_at": "2026-12-15T11:10:01Z",
+                "received_at": "2026-12-15T11:10:01Z",
+                "revised_at": "2026-12-15T11:10:01Z",
+                "revision": 1
+            },
+            "status": {
+                "status": "linked",
+                "workstreams": [{"id": ws_a, "title": "PAY-42 Refunds"}]
+            },
+            "why": "Categorizer linked"
+        }),
+        json!({
+            "event": {
+                "bridge": "slack",
+                "event": {
+                    "id": "slack:msg:C1:100.2",
+                    "kind": "message.channel",
+                    "occurred_at": "2026-12-15T11:12:00Z",
+                    "subject": "slack:msg:C1:100.2",
+                    "text": "PAY-42 rounding detail"
+                },
+                "observed_at": "2026-12-15T11:12:01Z",
+                "received_at": "2026-12-15T11:12:01Z",
+                "revised_at": "2026-12-15T11:12:01Z",
+                "revision": 1
+            },
+            "status": {
+                "status": "linked",
+                "workstreams": [{"id": ws_a, "title": "PAY-42 Refunds"}]
+            },
+            "why": "Mentioned PAY-42"
+        }),
+        json!({
+            "event": {
+                "bridge": "jira",
+                "event": {
+                    "id": "jira:issue:PAY-57",
+                    "kind": "ticket.created",
+                    "occurred_at": "2026-12-15T11:05:00Z",
+                    "subject": "jira:issue:PAY-57",
+                    "text": "Export CSV fails"
+                },
+                "observed_at": "2026-12-15T11:05:01Z",
+                "received_at": "2026-12-15T11:05:01Z",
+                "revised_at": "2026-12-15T11:05:01Z",
+                "revision": 1
+            },
+            "status": {
+                "status": "linked",
+                "workstreams": [{"id": ws_b, "title": "PAY-57 Exports"}]
+            },
+            "why": "PAY-57 ticket"
+        }),
+    ];
+    let rows_state = Arc::new(Mutex::new(initial_rows));
+    let relink_calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let rows_list = rows_state.clone();
+    fake.handle("events.list", move |r| {
+        let ws = r.params["workstream_id"].as_str()?;
+        let rows = rows_list.lock().ok()?;
+        let items: Vec<Value> = rows
+            .iter()
+            .filter(|row| {
+                row["status"]["workstreams"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|w| w["id"].as_str() == Some(ws)))
+            })
+            .cloned()
+            .collect();
+        Some((Response::ok(r.id, &json!({"items": items})).ok()?, vec![]))
+    });
+    let rows_relink = rows_state.clone();
+    let relink_log = relink_calls.clone();
+    let ws_a_str = ws_a.as_str().to_owned();
+    let ws_b_str = ws_b.as_str().to_owned();
+    fake.handle("events.relink", move |r| {
+        relink_log.lock().ok()?.push(r.params.clone());
+        let mut rows = rows_relink.lock().ok()?;
+        let row = rows.iter_mut().find(|row| {
+            row["event"]["bridge"] == r.params["bridge"]
+                && row["event"]["event"]["id"] == r.params["event_id"]
+        })?;
+        let ids: Vec<String> = r.params["workstream_ids"]
+            .as_array()?
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        if ids.is_empty() {
+            row["status"] = json!({"status": "discarded"});
+        } else {
+            let linked: Vec<Value> = ids
+                .iter()
+                .map(|id| {
+                    let title = if id == &ws_a_str {
+                        "PAY-42 Refunds"
+                    } else if id == &ws_b_str {
+                        "PAY-57 Exports"
+                    } else {
+                        id.as_str()
+                    };
+                    json!({"id": id, "title": title})
+                })
+                .collect();
+            row["status"] = json!({"status": "linked", "workstreams": linked});
+        }
+        Some((Response::ok(r.id, &*row).ok()?, vec![]))
+    });
+
+    let config = crate::api::store::Config {
+        socket: Ok(fake.path().to_owned()),
+        cache: None,
+        backoff: vec![std::time::Duration::from_millis(20)],
+        start_patience: std::time::Duration::from_secs(2),
+        binary: None,
+        starter: Arc::new(|| Err(std::io::Error::other("test"))),
+    };
+
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::theme::init(cx).unwrap();
+        cx.set_global(crate::clock::Clock::Fixed(
+            "2026-12-15T11:24:00Z".parse().unwrap(),
+        ));
+        let store = cx.new(|cx| crate::api::store::Store::live(config, cx));
+        cx.set_global(crate::api::store::StoreHandle(store));
+    });
+
+    let (split, cx) = cx.add_window_view(|w, cx| WorkstreamSplit::new(ws_a.clone(), w, cx));
+    cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(800.)));
+
+    let wait_until = |cx: &mut gpui::VisualTestContext,
+                      pred: &dyn Fn(&mut gpui::VisualTestContext) -> bool| {
+        for _ in 0..100 {
+            cx.run_until_parked();
+            if pred(cx) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("condition not met in time");
+    };
+
+    // Wait for Store to connect with Operate capability and load workstream heads.
+    wait_until(cx, &|cx| {
+        cx.read(|cx| {
+            crate::api::store::Store::global(cx).is_some_and(|s| {
+                let s = s.read(cx);
+                s.can(armageddon_proto::local_api::Capability::Operate)
+                    && s.workstream_heads().len() == 2
+            })
+        })
+    });
+
+    // Click the Events tab and wait for PAY-42's 2 linked events (excluding PAY-57's event).
+    let click_selector = |cx: &mut gpui::VisualTestContext, selector: &str| {
+        let leaked: &'static str = Box::leak(selector.to_owned().into_boxed_str());
+        let pos = cx
+            .debug_bounds(leaked)
+            .unwrap_or_else(|| panic!("missing selector {selector}"))
+            .center();
+        cx.simulate_event(MouseDownEvent {
+            position: pos,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            position: pos,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+        });
+        cx.run_until_parked();
+    };
+
+    click_selector(cx, "ws-tab-Events");
+    wait_until(cx, &|cx| {
+        split.read_with(cx, |s, cx| {
+            s.tab() == WorkstreamTab::Events && s.events_tab().read(cx).rows().len() == 2
+        })
+    });
+
+    // Click Relink… on the unrelated lunch event, move it from PAY-42 to PAY-57, and save.
+    let row_key = "slack-slack:msg:C1:100.1";
+    click_selector(cx, &format!("events-relink-{row_key}"));
+    click_selector(cx, &format!("events-relink-ws-{row_key}-{ws_a}"));
+    click_selector(cx, &format!("events-relink-ws-{row_key}-{ws_b}"));
+    click_selector(cx, &format!("events-relink-save-{row_key}"));
+
+    // Wait for events.relink to complete and remove the moved event from PAY-42's Events tab.
+    wait_until(cx, &|cx| {
+        split.read_with(cx, |s, cx| s.events_tab().read(cx).rows().len() == 1)
+    });
+
+    split.read_with(cx, |s, cx| {
+        let rows = s.events_tab().read(cx).rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].event.event.id.as_str(), "slack:msg:C1:100.2");
+    });
+
+    let calls = relink_calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["bridge"], "slack");
+    assert_eq!(calls[0]["event_id"], "slack:msg:C1:100.1");
+    assert_eq!(calls[0]["workstream_ids"], json!([ws_b]));
+}
+
 #[test]
 fn note_author_labels_and_validation() {
     let ses: SessionId = "ses_01JFN000000000000000000001".parse().unwrap();
@@ -565,9 +881,13 @@ fn workstream_notes_tab_loads_and_adds_notes(cx: &mut TestAppContext) {
         starter: Arc::new(|| Err(std::io::Error::other("test"))),
     };
 
+    cx.executor().allow_parking();
     cx.update(|cx| {
         gpui_component::init(cx);
         crate::theme::init(cx).unwrap();
+        cx.set_global(crate::clock::Clock::Fixed(
+            "2026-12-15T11:24:00Z".parse().unwrap(),
+        ));
         let store = cx.new(|cx| crate::api::store::Store::live(config, cx));
         cx.set_global(crate::api::store::StoreHandle(store));
     });

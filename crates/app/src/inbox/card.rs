@@ -864,6 +864,13 @@ impl Card {
                 Suggestion::SubagentLaunch { .. } => "Launch",
                 Suggestion::WorkstreamAddFolder { .. } => "Add folder",
                 Suggestion::WorkstreamArchive { .. } => "Archive workstream",
+                Suggestion::WorkstreamUnlinkEvents { events, .. } => {
+                    if events.len() == 1 {
+                        "Unlink event"
+                    } else {
+                        "Unlink events"
+                    }
+                }
                 Suggestion::PlaybookCreate { .. } => "Create playbook",
                 Suggestion::PlaybookUpdate { .. } => "Update playbook",
                 Suggestion::PromiseAdd { .. } => "Add promise",
@@ -1869,7 +1876,6 @@ fn suggestion(
             .border_color(states.border_subtle.0)
             .child(text(13., 400, theme.foreground, vis(&content)).whitespace_normal())
     };
-    let _ = (now, tz);
     let body = match s {
         Suggestion::SubagentLaunch {
             title: name,
@@ -1937,6 +1943,68 @@ fn suggestion(
                     .into_any_element(),
             ))
             .into_any_element(),
+        Suggestion::WorkstreamUnlinkEvents { events, reason } => {
+            let mut list = v_flex()
+                .w_full()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(states.border_subtle.0)
+                .bg(states.code_background.0)
+                .overflow_hidden();
+            for (idx, ev) in events.iter().enumerate() {
+                let summary = ev
+                    .label
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(ev.event_id.as_str());
+                let ts = ev
+                    .occurred_at
+                    .map(|at| crate::clock::when(at.into(), now, tz));
+                list = list.child(
+                    h_flex()
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(7.))
+                        .gap(px(8.))
+                        .items_start()
+                        .when(idx > 0, |r| {
+                            r.border_t_1().border_color(states.border_subtle.0)
+                        })
+                        .child(ui::source_badge(ev.bridge.as_str(), 18., cx))
+                        .child(
+                            text(13., 400, theme.foreground, vis(summary))
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal(),
+                        )
+                        .when_some(ts, |r, ts| {
+                            r.child(text(12., 400, muted, ts).tabular().flex_none())
+                        }),
+                );
+            }
+            v_flex()
+                .w_full()
+                .gap(px(8.))
+                .when_some(proposal.brief.workstream.as_ref(), |v, ws| {
+                    v.child(kv(
+                        "Workstream",
+                        text(13., 500, theme.foreground, vis(&ws.title))
+                            .whitespace_normal()
+                            .into_any_element(),
+                    ))
+                })
+                .child(kv(
+                    if events.len() == 1 { "Event" } else { "Events" },
+                    list.into_any_element(),
+                ))
+                .child(kv(
+                    "Reason",
+                    text(13., 400, theme.foreground, vis(reason))
+                        .whitespace_normal()
+                        .into_any_element(),
+                ))
+                .into_any_element()
+        }
         Suggestion::PlaybookCreate {
             name,
             prompt,

@@ -442,6 +442,7 @@ impl ToolCall {
             | Self::ProposeSubagent { .. }
             | Self::ProposePlaybook { .. }
             | Self::ProposeArchiveWorkstream { .. }
+            | Self::ProposeUnlinkEvents { .. }
             | Self::ProposePromise { .. } => {}
         }
     }

@@ -10,7 +10,7 @@ use armageddon_agents::host::{DaemonTools, Host, HostRun, SessionRecord};
 use armageddon_agents::mcp::catalogue::{
     BridgeRequest, Check, EventsGet, EventsSearch, PinSet, ProposeAction, ProposeAddFolder,
     ProposeArchiveWorkstream, ProposeGitPush, ProposePlaybook, ProposePromise, ProposeSubagent,
-    SpawnSubagent, WithdrawProposal, WorkstreamGet, WorkstreamNote, tools_for,
+    ProposeUnlinkEvents, SpawnSubagent, WithdrawProposal, WorkstreamGet, WorkstreamNote, tools_for,
 };
 use armageddon_agents::mcp::host::{
     PlaybookPermission, SPAWN_PLAYBOOK_NOT_PERMITTED, SPAWN_PLAYBOOK_REQUIRED, ToolResult,
@@ -32,7 +32,7 @@ use armageddon_proto::local_action::{GitPush, RemoteUrl, Signature};
 use armageddon_proto::local_api::dev::{DevContext, DevPropose, Target};
 use armageddon_proto::local_api::ids::{PlaybookId, SessionId, WorkstreamId};
 use armageddon_proto::local_api::proposals::{
-    Author, GetProposal, ProposalOrigin, Provenance, Source, Suggestion,
+    Author, GetProposal, ProposalOrigin, Provenance, Source, Suggestion, UnlinkEvent,
 };
 use armageddon_proto::local_api::workstreams::{AddNote, GetWorkstream};
 use armageddon_proto::local_api::{ApiError, ApiErrorCode, NoticeKind, StateName};
@@ -826,6 +826,41 @@ impl DaemonTools for Tools {
             McpTool::ProposeArchiveWorkstream,
             key,
             DoneWords::WorkstreamArchiveProposed,
+            suggestion,
+            pb,
+            true,
+        )
+    }
+
+    fn propose_unlink_events(
+        &self,
+        run: &HostRun,
+        key: CallKey,
+        a: ProposeUnlinkEvents,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        if let Err(e) = a.check() {
+            return Box::pin(async move { Err(invalid(e)) });
+        }
+        let pb = a.playbook_id;
+        let events = a
+            .events
+            .into_iter()
+            .map(|ev| UnlinkEvent {
+                bridge: ev.bridge,
+                event_id: ev.id,
+                label: None,
+                occurred_at: None,
+            })
+            .collect();
+        let suggestion = Suggestion::WorkstreamUnlinkEvents {
+            events,
+            reason: a.reason.trim().to_owned(),
+        };
+        self.save_suggestion(
+            run,
+            McpTool::ProposeUnlinkEvents,
+            key,
+            DoneWords::WorkstreamUnlinkEventsProposed,
             suggestion,
             pb,
             true,

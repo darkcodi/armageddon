@@ -1,10 +1,12 @@
 //! The intake: stored events to the Categorizer, then notifying the daemon of newly linked
 //! workstreams for coalesced Lead wakes.
 //!
-//! Zero playbooks are evaluated here. Mechanical skips (history, tombstone, sent_by_armageddon),
-//! already-linked events (Layer 0), and persisted fast-link rules (Layer 2) settle before invoking
-//! the Categorizer model. Uncached template-clustered events (Splunk/log/alert streams) collapse
-//! in-batch with Drain (Layer 1) before batching in [`Collector`] and calling [`categorize`].
+//! Zero playbooks are evaluated here. Mechanical skips (history, tombstone, sent_by_armageddon)
+//! and idempotent replays settle immediately for all bridges.
+//!
+//! Deterministic fast-linking (already-linked short-circuit and persisted template rules) and
+//! in-batch Drain collapse apply **only to Splunk events** (`splunk:search:*`, `splunk:query:*`,
+//! `splunk:event:*`). All other bridges always go through [`Collector`] and [`categorize`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -18,12 +20,12 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::store::{
-    CategorizeWrite, FastLinkRule, FastLinkRuleKind, FastLinkRuleTargetInput, FastLinkTarget,
-    FastLinkWrite, IntakeStore, MAX_EVENTS_AFTER, StoreError, StoredEvent, UpsertFastLinkRule,
+    CategorizeWrite, FastLinkRule, FastLinkRuleTargetInput, FastLinkTarget, FastLinkWrite,
+    IntakeStore, MAX_EVENTS_AFTER, StoreError, StoredEvent, UpsertFastLinkRule,
 };
 use crate::categorizer::cluster::{
-    BucketKey, DrainClusterer, extract_sample_host, is_template_clustered, normalize_event,
-    parse_template, subject_rule_key, template_rule_key, template_string,
+    BucketKey, DrainClusterer, extract_sample_host, is_splunk_subject, is_template_clustered,
+    normalize_event, parse_template, template_rule_key, template_string,
 };
 use crate::categorizer::{
     CategorizeAction, CategorizedEvent, CategorizerConfig, CategorizerEvent, CategorizerInput,
@@ -179,44 +181,36 @@ fn linked_workstreams(se: &StoredEvent) -> Vec<WorkstreamId> {
     out
 }
 
-fn index_active_rules(
-    rules: Vec<FastLinkRule>,
-) -> (HashMap<String, FastLinkRule>, DrainClusterer<FastLinkRule>) {
-    let mut subject_rules: HashMap<String, FastLinkRule> = HashMap::new();
+fn index_active_rules(rules: Vec<FastLinkRule>) -> DrainClusterer<FastLinkRule> {
     let mut template_rules: DrainClusterer<FastLinkRule> = DrainClusterer::new();
     for rule in rules {
-        match rule.rule_kind {
-            FastLinkRuleKind::Subject => {
-                subject_rules.entry(rule.rule_key.clone()).or_insert(rule);
-            }
-            FastLinkRuleKind::Template => {
-                let tokens = parse_template(&rule.template);
-                if tokens.is_empty() {
-                    continue;
-                }
-                let token_len = usize::try_from(rule.token_len)
-                    .ok()
-                    .filter(|&n| n == tokens.len())
-                    .unwrap_or(tokens.len());
-                let bucket = BucketKey {
-                    bridge: rule.bridge.as_str().to_owned(),
-                    kind: rule.event_kind.clone(),
-                    subject: rule.subject.clone(),
-                    meta_key: rule.meta_key.clone(),
-                    token_len,
-                };
-                template_rules.seed(bucket, tokens, rule);
-            }
+        if !is_splunk_subject(&rule.subject) {
+            continue;
         }
+        let tokens = parse_template(&rule.template);
+        if tokens.is_empty() {
+            continue;
+        }
+        let token_len = usize::try_from(rule.token_len)
+            .ok()
+            .filter(|&n| n == tokens.len())
+            .unwrap_or(tokens.len());
+        let bucket = BucketKey {
+            bridge: rule.bridge.as_str().to_owned(),
+            kind: rule.event_kind.clone(),
+            subject: rule.subject.clone(),
+            meta_key: rule.meta_key.clone(),
+            token_len,
+        };
+        template_rules.seed(bucket, tokens, rule);
     }
-    (subject_rules, template_rules)
+    template_rules
 }
 
 fn build_fast_link_decision(
     key: EventKey,
     rule: &FastLinkRule,
     why: &str,
-    allow_discard: bool,
 ) -> Option<(CategorizedEvent, FastLinkRuleTargetInput, Vec<WorkstreamId>)> {
     match &rule.target {
         FastLinkTarget::Workstreams(ids) => {
@@ -261,9 +255,6 @@ fn build_fast_link_decision(
             ))
         }
         FastLinkTarget::Discard => {
-            if !allow_discard {
-                return None;
-            }
             let decision = CategorizedEvent {
                 key,
                 action: CategorizeAction::Discard,
@@ -281,10 +272,7 @@ fn build_fast_link_decision(
     }
 }
 
-fn rule_target_from_decision(
-    d: &CategorizedEvent,
-    allow_discard: bool,
-) -> Option<FastLinkRuleTargetInput> {
+fn rule_target_from_decision(d: &CategorizedEvent) -> Option<FastLinkRuleTargetInput> {
     match d.action {
         CategorizeAction::Link => {
             let mut seen = BTreeSet::new();
@@ -311,7 +299,7 @@ fn rule_target_from_decision(
                 }),
             }
         }
-        CategorizeAction::Discard => allow_discard.then_some(FastLinkRuleTargetInput::Discard),
+        CategorizeAction::Discard => Some(FastLinkRuleTargetInput::Discard),
     }
 }
 
@@ -417,7 +405,7 @@ impl Task {
                 if !batch.is_empty() {
                     let now_ts: Timestamp = self.parts.wall.now().into();
                     let active_rules = self.parts.store.active_fast_link_rules(now_ts).await?;
-                    let (subject_rules, mut template_rules) = index_active_rules(active_rules);
+                    let mut template_rules = index_active_rules(active_rules);
 
                     let mut fast_decisions: Vec<CategorizedEvent> = Vec::new();
                     let mut fast_rule_updates: BTreeMap<String, UpsertFastLinkRule> =
@@ -467,35 +455,39 @@ impl Task {
                             Ruled::Ask => {}
                         }
 
-                        // Layer 0 #1: Already linked events short-circuit the Categorizer.
-                        let existing_ws = linked_workstreams(&se);
-                        if !existing_ws.is_empty() {
-                            collector.remove(&ce);
-                            read.remove_pending(&key);
-                            if !se.already_categorized {
-                                fast_decisions.push(CategorizedEvent {
-                                    key,
-                                    action: CategorizeAction::Link,
-                                    workstream_ids: existing_ws
-                                        .iter()
-                                        .map(|id| id.as_str().to_owned())
-                                        .collect(),
-                                    proposal_key: None,
-                                    proposal_title: None,
-                                    proposal_goal: None,
-                                    proposal_priority: None,
-                                    proposal_folders: Vec::new(),
-                                    why: "Fast-linked (already linked)".to_owned(),
-                                    fast_link_key: None,
-                                });
-                                for ws in existing_ws {
-                                    fast_wake_ws.insert(ws);
+                        let is_splunk = is_template_clustered(&se.event);
+
+                        // Splunk-only Layer 0: already linked Splunk events short-circuit the Categorizer.
+                        if is_splunk {
+                            let existing_ws = linked_workstreams(&se);
+                            if !existing_ws.is_empty() {
+                                collector.remove(&ce);
+                                read.remove_pending(&key);
+                                if !se.already_categorized {
+                                    fast_decisions.push(CategorizedEvent {
+                                        key,
+                                        action: CategorizeAction::Link,
+                                        workstream_ids: existing_ws
+                                            .iter()
+                                            .map(|id| id.as_str().to_owned())
+                                            .collect(),
+                                        proposal_key: None,
+                                        proposal_title: None,
+                                        proposal_goal: None,
+                                        proposal_priority: None,
+                                        proposal_folders: Vec::new(),
+                                        why: "Fast-linked (already linked)".to_owned(),
+                                        fast_link_key: None,
+                                    });
+                                    for ws in existing_ws {
+                                        fast_wake_ws.insert(ws);
+                                    }
+                                } else {
+                                    skipped_any = true;
                                 }
-                            } else {
-                                skipped_any = true;
+                                read.through = seq;
+                                continue;
                             }
-                            read.through = seq;
-                            continue;
                         }
 
                         // Idempotent replay skip: already categorized after latest revision.
@@ -507,11 +499,12 @@ impl Task {
                             continue;
                         }
 
-                        // Layers 2 & 1: persisted fast-link lookup, then Drain collapse / Collector.
-                        if is_template_clustered(&se.event) {
+                        // Splunk-only fast-link cache and Drain collapse; all other bridges go
+                        // straight to the Categorizer Collector.
+                        if is_splunk {
                             let norm = normalize_event(&se.bridge, &se.event);
 
-                            // Layer 2: persisted template fast-link cache lookup.
+                            // Persisted Splunk template fast-link cache lookup.
                             if let Some((cidx, _changed)) = template_rules.match_existing(&norm)
                                 && let Some(cluster) = template_rules.get(cidx)
                             {
@@ -524,7 +517,6 @@ impl Task {
                                         key.clone(),
                                         matched_rule,
                                         "Fast-linked (matching template)",
-                                        true,
                                     )
                                 {
                                     fast_decisions.push(decision);
@@ -535,7 +527,6 @@ impl Task {
                                         &mut fast_rule_updates,
                                         UpsertFastLinkRule {
                                             rule_key: matched_rule.rule_key.clone(),
-                                            rule_kind: matched_rule.rule_kind,
                                             bridge: matched_rule.bridge.clone(),
                                             event_kind: matched_rule.event_kind.clone(),
                                             subject: matched_rule.subject.clone(),
@@ -684,43 +675,7 @@ impl Task {
                                 break;
                             }
                         } else {
-                            // Layer 2: persisted 1:1 subject fast-link lookup (never Discard).
-                            let rule_key = subject_rule_key(&se.bridge, &se.event.subject);
-                            if let Some(matched_rule) = subject_rules.get(&rule_key)
-                                && let Some((decision, target_input, wake)) =
-                                    build_fast_link_decision(
-                                        key.clone(),
-                                        matched_rule,
-                                        "Fast-linked (matching subject)",
-                                        false,
-                                    )
-                            {
-                                fast_decisions.push(decision);
-                                for ws in wake {
-                                    fast_wake_ws.insert(ws);
-                                }
-                                coalesce_rule_update(
-                                    &mut fast_rule_updates,
-                                    UpsertFastLinkRule {
-                                        rule_key: matched_rule.rule_key.clone(),
-                                        rule_kind: matched_rule.rule_kind,
-                                        bridge: matched_rule.bridge.clone(),
-                                        event_kind: matched_rule.event_kind.clone(),
-                                        subject: matched_rule.subject.clone(),
-                                        meta_key: matched_rule.meta_key.clone(),
-                                        token_len: matched_rule.token_len,
-                                        template: matched_rule.template.clone(),
-                                        target: target_input,
-                                        hits_delta: 1,
-                                    },
-                                );
-                                collector.remove(&ce);
-                                read.remove_pending(&key);
-                                read.through = seq;
-                                continue;
-                            }
-
-                            // Layer 1: uncached 1:1 entity goes to Collector.
+                            // All non-Splunk bridges go straight to the Categorizer Collector.
                             if !collector.has_capacity() && !read.stored.contains_key(&key) {
                                 break;
                             }
@@ -825,6 +780,8 @@ impl Task {
 
     async fn flush(&self, burst: Vec<CategorizerEvent>, read: &mut Read) -> Result<(), Stop> {
         let active_workstreams = self.parts.store.active_workstreams().await?;
+        let active_ws_ids: BTreeSet<String> =
+            active_workstreams.iter().map(|w| w.id.clone()).collect();
         let pending_proposals = self.parts.store.pending_proposals().await?;
         let categorizer_notes = self.parts.store.categorizer_notes().await?;
 
@@ -868,12 +825,11 @@ impl Task {
                     &cluster.bucket.meta_key,
                     &tpl,
                 );
-                let applied_key = if let Some(target) = rule_target_from_decision(&d, true) {
+                let applied_key = if let Some(target) = rule_target_from_decision(&d) {
                     coalesce_rule_update(
                         &mut learned_rules,
                         UpsertFastLinkRule {
                             rule_key: rule_key.clone(),
-                            rule_kind: FastLinkRuleKind::Template,
                             bridge: cluster.payload.bridge.clone(),
                             event_kind: cluster.payload.event_kind.clone(),
                             subject: cluster.payload.subject.clone(),
@@ -913,24 +869,10 @@ impl Task {
                     }
                 }
             } else if let Some((seq, se)) = read.stored.get(&d.key) {
-                if let Some(target) = rule_target_from_decision(&d, false) {
-                    let rule_key = subject_rule_key(&se.bridge, &se.event.subject);
-                    coalesce_rule_update(
-                        &mut learned_rules,
-                        UpsertFastLinkRule {
-                            rule_key: rule_key.clone(),
-                            rule_kind: FastLinkRuleKind::Subject,
-                            bridge: se.bridge.clone(),
-                            event_kind: se.event.kind.as_str().to_owned(),
-                            subject: se.event.subject.as_str().to_owned(),
-                            meta_key: String::new(),
-                            token_len: 0,
-                            template: String::new(),
-                            target,
-                            hits_delta: 1,
-                        },
-                    );
-                    d.fast_link_key = Some(rule_key);
+                for ws in linked_workstreams(se) {
+                    if active_ws_ids.contains(ws.as_str()) {
+                        linked_ws.insert(ws.as_str().to_owned());
+                    }
                 }
                 all_seqs.push(*seq);
                 expanded_decisions.push(d);
@@ -1212,7 +1154,6 @@ mod tests {
         assert_eq!(cat_writes[0].fast_link_rules.len(), 1);
 
         let learned = &cat_writes[0].fast_link_rules[0];
-        assert_eq!(learned.rule_kind, FastLinkRuleKind::Template);
         assert!(
             learned.template.contains("tenant=<*>"),
             "expected generalized tenant wildcard, got {:?}",
@@ -1303,19 +1244,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn subject_fast_link_caches_links_and_never_caches_discard() {
+    async fn non_splunk_bridges_never_fast_link_collapse_or_cache_rules() {
         let ws_1 = ws(1);
         let store = MemoryStore::new();
         store.set_cursor(0);
         store.set_active_workstreams(vec![active_ws(&ws_1, "Checkout incident")]);
 
+        // Even if a stale non-Splunk rule somehow existed in storage, intake must ignore it.
+        store.seed_fast_link_rule(FastLinkRule {
+            rule_key: "tpl:stale-non-splunk".into(),
+            bridge: bridge("dd"),
+            event_kind: "alert.fired".into(),
+            subject: "dd:monitor:42".into(),
+            meta_key: String::new(),
+            token_len: 5,
+            template: "cpu high on web <*>".into(),
+            target: FastLinkTarget::Workstreams(vec![ws_1.clone()]),
+        });
+
         let fake = Arc::new(FakeInference::new(vec![
-            // Call 1: Thread A msg #1 -> Link ws_1 (learns Subject rule).
+            // Call 1: Slack thread msg #1 -> Link ws_1 (must NOT learn any fast-link rule).
             link_verdicts(1, &ws_1, "Checkout discussion."),
-            // Call 2: Thread B msg #1 -> Discard (must NOT learn Subject discard rule).
+            // Call 2: Slack thread reply #2 -> still reaches Categorizer (no Subject fast-link).
+            link_verdicts(1, &ws_1, "Follow-up in checkout thread."),
+            // Call 3: Non-Splunk log/alert events -> no template fast-link or Drain collapse.
+            link_verdicts(2, &ws_1, "Two non-Splunk alerts."),
+            // Call 4: Discarded Slack message -> reaches Categorizer, no rule cached.
             discard_verdicts(1, "Casual chatter."),
-            // Call 3: Thread B msg #2 -> Link ws_1 (reaches Categorizer because Discard wasn't cached).
-            link_verdicts(1, &ws_1, "Now actionable for checkout."),
         ]));
         let timing = CollectorTiming {
             debounce: Duration::from_millis(10),
@@ -1324,7 +1279,7 @@ mod tests {
         };
         let (intake, _timing_tx) = start_intake(&store, Arc::clone(&fake), timing);
 
-        // Thread A msg #1 -> Categorizer call #1.
+        // Slack thread msg #1 -> Categorizer call #1; zero fast-link rules persisted.
         store.push_event(
             1,
             stored_event(
@@ -1340,13 +1295,13 @@ mod tests {
         intake.stored(1);
         wait_for_cursor(&store, 1).await;
         assert_eq!(fake.requests().len(), 1);
-        assert_eq!(store.categorize_writes()[0].fast_link_rules.len(), 1);
+        assert!(store.categorize_writes()[0].fast_link_rules.is_empty());
         assert_eq!(
-            store.categorize_writes()[0].fast_link_rules[0].rule_kind,
-            FastLinkRuleKind::Subject
+            store.categorize_writes()[0].decisions[0].fast_link_key,
+            None
         );
 
-        // Thread A reply #2 on same subject -> 0 additional LLM calls, fast-linked!
+        // Slack thread reply #2 on same subject -> still goes to Categorizer (call #2).
         store.push_event(
             2,
             stored_event(
@@ -1363,25 +1318,52 @@ mod tests {
         wait_for_cursor(&store, 2).await;
         assert_eq!(
             fake.requests().len(),
-            1,
-            "thread reply must fast-link with 0 LLM calls"
+            2,
+            "Slack thread reply must reach Categorizer without fast-linking"
         );
-        let fl_writes = store.fast_link_writes();
-        assert_eq!(fl_writes.len(), 1);
-        assert_eq!(fl_writes[0].decisions.len(), 1);
-        assert_eq!(fl_writes[0].decisions[0].action, CategorizeAction::Link);
-        assert_eq!(
-            fl_writes[0].decisions[0].workstream_ids,
-            vec![ws_1.as_str()]
-        );
-        assert_eq!(
-            fl_writes[0].decisions[0].fast_link_key.as_deref(),
-            Some("sub:slack:slack:thread:C1:100")
-        );
+        assert!(store.fast_link_writes().is_empty());
+        assert!(store.categorize_writes()[1].fast_link_rules.is_empty());
 
-        // Thread B msg #1 -> Discarded by Categorizer (call #2), NO subject rule created.
+        // Two similar non-Splunk alert.fired events -> neither fast-linked nor collapsed.
         store.push_event(
             3,
+            stored_event(
+                "dd",
+                "dd:alert:1",
+                "alert.fired",
+                "2026-12-20T10:00:10Z",
+                "dd:monitor:42",
+                "CPU high on web 1",
+                json!({}),
+            ),
+        );
+        store.push_event(
+            4,
+            stored_event(
+                "dd",
+                "dd:alert:2",
+                "alert.fired",
+                "2026-12-20T10:00:11Z",
+                "dd:monitor:42",
+                "CPU high on web 2",
+                json!({}),
+            ),
+        );
+        intake.stored(4);
+        wait_for_cursor(&store, 4).await;
+        assert_eq!(fake.requests().len(), 3);
+        let data3 = extract_data_json(&fake.requests()[2].0.prompt);
+        assert_eq!(
+            data3["events"].as_array().expect("events").len(),
+            2,
+            "non-Splunk alert.fired events must not collapse via Drain"
+        );
+        assert!(store.fast_link_writes().is_empty());
+        assert!(store.categorize_writes()[2].fast_link_rules.is_empty());
+
+        // Discarded Slack message -> reaches Categorizer (call #4).
+        store.push_event(
+            5,
             stored_event(
                 "slack",
                 "slack:msg:C1:1734259000.000003",
@@ -1392,67 +1374,44 @@ mod tests {
                 json!({}),
             ),
         );
-        intake.stored(3);
-        wait_for_cursor(&store, 3).await;
-        assert_eq!(fake.requests().len(), 2);
-        assert!(
-            store.categorize_writes()[1].fast_link_rules.is_empty(),
-            "discarded 1:1 subject must never persist a Subject discard rule"
-        );
-        assert_eq!(
-            store.categorize_writes()[1].decisions[0].fast_link_key,
-            None
-        );
-
-        // Thread B msg #2 on same subject -> still goes to Categorizer (call #3).
-        store.push_event(
-            4,
-            stored_event(
-                "slack",
-                "slack:msg:C1:1734259000.000004",
-                "message.channel",
-                "2026-12-20T10:01:30Z",
-                "slack:thread:C1:200",
-                "Actually checkout just started throwing 500s.",
-                json!({}),
-            ),
-        );
-        intake.stored(4);
-        wait_for_cursor(&store, 4).await;
-        assert_eq!(
-            fake.requests().len(),
-            3,
-            "second message in previously discarded thread must still reach Categorizer"
-        );
-        assert_eq!(store.categorize_writes().len(), 3);
-        assert_eq!(
-            store.categorize_writes()[2].decisions[0].action,
-            CategorizeAction::Link
-        );
+        intake.stored(5);
+        wait_for_cursor(&store, 5).await;
+        assert_eq!(fake.requests().len(), 4);
+        assert!(store.fast_link_writes().is_empty());
+        assert!(store.categorize_writes()[3].fast_link_rules.is_empty());
 
         intake.close().await;
     }
 
     #[tokio::test]
-    async fn already_linked_event_short_circuits_categorizer_and_notifies_workstream() {
+    async fn already_linked_splunk_event_short_circuits_while_non_splunk_reaches_categorizer() {
         let ws_1 = ws(1);
+        let ws_2 = ws(2);
         let store = MemoryStore::new();
         store.set_cursor(0);
+        store.set_active_workstreams(vec![
+            active_ws(&ws_1, "DB shard timeouts"),
+            active_ws(&ws_2, "Billing follow-up"),
+        ]);
 
-        let mut linked_ev = stored_event(
-            "jira",
-            "jira:issue:PAY-42:1",
-            "ticket.commented",
+        // Already-linked Splunk event -> short-circuits Categorizer with 0 LLM calls.
+        let mut linked_splunk = splunk_error_event(
+            1,
+            "splunk:search:armageddon/db-errors",
+            "acme_corp",
+            "prod-web-01",
+            1,
             "2026-12-20T10:00:00Z",
-            "jira:issue:PAY-42",
-            "Follow-up comment on an already linked issue.",
-            json!({}),
         );
-        linked_ev.workstreams = vec![ws_1.clone()];
-        store.push_event(1, linked_ev);
+        linked_splunk.workstreams = vec![ws_1.clone()];
+        store.push_event(1, linked_splunk);
 
-        // Zero scripted answers: any Categorizer LLM call would fail.
-        let fake = Arc::new(FakeInference::new(vec![]));
+        // One scripted answer for the non-Splunk already-linked Jira event below.
+        let fake = Arc::new(FakeInference::new(vec![link_verdicts(
+            1,
+            &ws_2,
+            "Comment also belongs to ws_2.",
+        )]));
         let timing = CollectorTiming {
             debounce: Duration::from_millis(10),
             cooldown: Duration::from_millis(10),
@@ -1464,7 +1423,7 @@ mod tests {
 
         assert!(
             fake.requests().is_empty(),
-            "already-linked event must use 0 LLM calls"
+            "already-linked Splunk event must use 0 LLM calls"
         );
         assert!(store.categorize_writes().is_empty());
         let fl_writes = store.fast_link_writes();
@@ -1483,17 +1442,16 @@ mod tests {
         assert_eq!(fl_writes[0].decisions[0].fast_link_key, None);
         assert_eq!(store.notified_workstreams(), vec![ws_1.clone()]);
 
-        // Replaying an already-linked AND already-categorized event skips cleanly without duplicate writes.
-        let mut replayed = stored_event(
-            "jira",
-            "jira:issue:PAY-42:2",
-            "ticket.commented",
+        // Replaying an already-linked AND already-categorized Splunk event skips cleanly.
+        let mut replayed = splunk_error_event(
+            2,
+            "splunk:search:armageddon/db-errors",
+            "acme_corp",
+            "prod-web-01",
+            2,
             "2026-12-20T10:01:00Z",
-            "jira:issue:PAY-42",
-            "Already categorized revision.",
-            json!({}),
         );
-        replayed.workstreams = vec![ws_1];
+        replayed.workstreams = vec![ws_1.clone()];
         replayed.already_categorized = true;
         store.push_event(2, replayed);
         intake.stored(2);
@@ -1502,6 +1460,40 @@ mod tests {
         assert!(fake.requests().is_empty());
         assert_eq!(store.fast_link_writes().len(), 1);
         assert_eq!(store.notified_workstreams().len(), 1);
+
+        // Already-linked non-Splunk (Jira) event must NOT fast-link: it reaches Categorizer,
+        // learns 0 fast-link rules, and still wakes its already-linked active workstream ws_1
+        // alongside Categorizer's newly linked ws_2.
+        let mut linked_jira = stored_event(
+            "jira",
+            "jira:issue:PAY-42:1",
+            "ticket.commented",
+            "2026-12-20T10:02:00Z",
+            "jira:issue:PAY-42",
+            "Follow-up comment on an already linked issue.",
+            json!({}),
+        );
+        linked_jira.workstreams = vec![ws_1.clone()];
+        store.push_event(3, linked_jira);
+        intake.stored(3);
+        wait_for_cursor(&store, 3).await;
+
+        assert_eq!(
+            fake.requests().len(),
+            1,
+            "already-linked Jira event must reach Categorizer instead of fast-linking"
+        );
+        assert_eq!(store.fast_link_writes().len(), 1);
+        let cat_writes = store.categorize_writes();
+        // Write 0 was the empty cursor advance for the skipped replay; write 1 is the Jira flush.
+        assert_eq!(cat_writes.len(), 2);
+        assert!(cat_writes[0].decisions.is_empty());
+        assert_eq!(cat_writes[1].decisions.len(), 1);
+        assert!(cat_writes[1].fast_link_rules.is_empty());
+        let notified = store.notified_workstreams();
+        assert_eq!(notified.len(), 3);
+        assert!(notified[1..].contains(&ws_1));
+        assert!(notified[1..].contains(&ws_2));
 
         intake.close().await;
     }

@@ -30,9 +30,9 @@ use super::time::to_ns;
 pub use asks::{AskChanges, AskSaved, MAX_ASK_KEY_BYTES, MAX_RULE_BYTES, NewAsk};
 pub use categorizer::{
     CategorizationBatch, CategorizeAction, CategorizeItem, CategorizerBatchResult, FastLinkBatch,
-    FastLinkRuleKind, FastLinkRuleRecord, FastLinkRuleTargetInput, FastLinkTarget, IntakeEvent,
+    FastLinkRuleRecord, FastLinkRuleTargetInput, FastLinkTarget, IntakeEvent,
     MAX_ACTIVE_FAST_LINK_RULES, MAX_INTAKE_BATCH, MAX_INTAKE_BYTES, NewWorkstreamProposal,
-    SUBJECT_RULE_TTL_SECS, TEMPLATE_RULE_TTL_SECS, UpsertFastLinkRule,
+    TEMPLATE_RULE_TTL_SECS, UpsertFastLinkRule,
 };
 pub use entries::MAX_ENTRIES;
 pub use fetched::{FETCH_AGAIN, Fetched, MAX_FETCHED, MAX_FETCHED_BYTES, MAX_REF_BYTES, Missing};

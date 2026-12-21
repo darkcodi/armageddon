@@ -280,9 +280,7 @@ async fn end_to_end_splunk_drain_collapse_fast_link_relink_and_lead_rollup() {
     use armageddon_agents::categorizer::{CategorizerConfig, CollectorTiming};
     use armageddon_agents::fake::FakeInference;
     use armageddon_agents::governor::SystemWall;
-    use armageddon_agents::host::{
-        FastLinkRuleKind, FastLinkTarget, Intake, IntakeParts, MAX_QUEUED_TURN_BYTES,
-    };
+    use armageddon_agents::host::{FastLinkTarget, Intake, IntakeParts, MAX_QUEUED_TURN_BYTES};
     use armageddon_agents::lead::{
         LeadWakeThrottle, MAX_LEAD_BATCH_BYTES, MAX_SAMPLES_PER_TEMPLATE,
     };
@@ -457,7 +455,6 @@ async fn end_to_end_splunk_drain_collapse_fast_link_relink_and_lead_rollup() {
         .await
         .unwrap();
     assert_eq!(rules.len(), 1);
-    assert_eq!(rules[0].rule_kind, FastLinkRuleKind::Template);
     assert!(
         rules[0].template.contains("tenant=<*>"),
         "expected generalized tenant wildcard in template, got: {}",

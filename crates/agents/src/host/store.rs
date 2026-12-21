@@ -553,14 +553,6 @@ pub trait HostStore: Send + Sync {
     ) -> BoxFuture<'_, Result<Vec<String>, StoreError>>;
 }
 
-/// Kind of deterministic fast-link rule cached for intake routing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FastLinkRuleKind {
-    Subject,
-    Template,
-}
-
 /// Active target resolved for a stored [`FastLinkRule`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FastLinkTarget {
@@ -578,11 +570,10 @@ pub enum FastLinkRuleTargetInput {
     Discard,
 }
 
-/// One active fast-link rule loaded from the store.
+/// One active Splunk template fast-link rule loaded from the store.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FastLinkRule {
     pub rule_key: String,
-    pub rule_kind: FastLinkRuleKind,
     pub bridge: BridgeId,
     pub event_kind: String,
     pub subject: String,
@@ -592,11 +583,10 @@ pub struct FastLinkRule {
     pub target: FastLinkTarget,
 }
 
-/// One fast-link rule to upsert into the store.
+/// One Splunk template fast-link rule to upsert into the store.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpsertFastLinkRule {
     pub rule_key: String,
-    pub rule_kind: FastLinkRuleKind,
     pub bridge: BridgeId,
     pub event_kind: String,
     pub subject: String,

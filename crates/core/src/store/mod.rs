@@ -34,13 +34,13 @@ use rusqlite::{Connection, TransactionBehavior};
 
 pub use agents::{
     AgentsError, AskChanges, AskSaved, CategorizationBatch, CategorizeAction, CategorizeItem,
-    CategorizerBatchResult, FETCH_AGAIN, FastLinkBatch, FastLinkRuleKind, FastLinkRuleRecord,
+    CategorizerBatchResult, FETCH_AGAIN, FastLinkBatch, FastLinkRuleRecord,
     FastLinkRuleTargetInput, FastLinkTarget, Fetched, IntakeEvent, Interrupted, LedgerCharge,
     LedgerEntry, LedgerReservation, MAX_ACTIVE_FAST_LINK_RULES, MAX_ASK_KEY_BYTES, MAX_ENTRIES,
     MAX_FETCHED, MAX_FETCHED_BYTES, MAX_HOST_BYTES, MAX_INTAKE_BATCH, MAX_INTAKE_BYTES,
     MAX_LEDGER_SESSION_BYTES, MAX_REF_BYTES, MAX_RULE_BYTES, MayPropose, Missing, NewAsk,
-    NewWorkstreamProposal, RunEnded, RunOf, RunOutcome, SUBJECT_RULE_TTL_SECS, Saved,
-    SessionRecord, StoredSession, TEMPLATE_RULE_TTL_SECS, UpsertFastLinkRule,
+    NewWorkstreamProposal, RunEnded, RunOf, RunOutcome, Saved, SessionRecord, StoredSession,
+    TEMPLATE_RULE_TTL_SECS, UpsertFastLinkRule,
 };
 pub use attention::NoticeAttention;
 pub use bridges::keyring::{

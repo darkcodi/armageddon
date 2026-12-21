@@ -527,51 +527,51 @@ fn propose_workstream_archive_deduplicates_respects_state_and_auto_withdraws_on_
 fn accept_workstream_unlink_events_unlinks_cleans_fast_links_preserves_other_ws_and_logs_activity()
 {
     use crate::store::agents::categorizer::{
-        CategorizationBatch, CategorizeAction, CategorizeItem, FastLinkRuleKind,
-        FastLinkRuleTargetInput, FastLinkTarget, UpsertFastLinkRule,
+        CategorizationBatch, CategorizeAction, CategorizeItem, FastLinkRuleTargetInput,
+        FastLinkTarget, UpsertFastLinkRule,
     };
     use crate::store::events::last_change;
     use armageddon_proto::{Event, PerItem};
 
     let mut store = world();
-    let slack = BridgeId::try_from("slack").unwrap();
+    let splunk = BridgeId::try_from("splunk").unwrap();
     let ws_a = make_ws(&mut store, "ws-unlink-a", "PAY-42 Refunds");
     let ws_b = make_ws(&mut store, "ws-unlink-b", "Lunch & Social");
     store.begin_intake().unwrap();
 
     let ev_only_a: Event = serde_json::from_value(serde_json::json!({
-        "id": "slack:msg:C1:100.1",
-        "kind": "message.channel",
+        "id": "splunk:event:app~8~4E1F:8:1@1797328500001",
+        "kind": "query.result",
         "occurred_at": "2026-12-15T10:01:00Z",
-        "scope": "channel:C1",
-        "subject": "slack:msg:C1:100.1",
+        "scope": "query:lunch",
+        "subject": "splunk:search:armageddon/lunch",
         "text": "Anyone want tacos for lunch?",
         "actor": { "id": "U1", "name": "dana", "display_name": "Dana Kim" }
     }))
     .unwrap();
     let ev_both: Event = serde_json::from_value(serde_json::json!({
-        "id": "slack:msg:C1:100.2",
-        "kind": "message.channel",
+        "id": "splunk:event:app~8~4E1F:8:2@1797328500002",
+        "kind": "query.result",
         "occurred_at": "2026-12-15T10:02:00Z",
-        "scope": "channel:C1",
-        "subject": "slack:msg:C1:100.2",
+        "scope": "query:social",
+        "subject": "splunk:search:armageddon/social",
         "text": "Team social at 5pm",
         "actor": { "id": "U2", "name": "sam" }
     }))
     .unwrap();
     let ev_keep: Event = serde_json::from_value(serde_json::json!({
-        "id": "slack:msg:C1:100.3",
-        "kind": "message.channel",
+        "id": "splunk:event:app~8~4E1F:8:3@1797328500003",
+        "kind": "query.result",
         "occurred_at": "2026-12-15T10:03:00Z",
-        "scope": "channel:C1",
-        "subject": "slack:msg:C1:100.3",
+        "scope": "query:deploy",
+        "subject": "splunk:search:armageddon/deploy",
         "text": "Rounding fix deployed to staging"
     }))
     .unwrap();
 
     let (resp, _) = store
         .ingest_events(
-            &slack,
+            &splunk,
             &[
                 PerItem::Valid(ev_only_a.clone()),
                 PerItem::Valid(ev_both.clone()),
@@ -590,7 +590,7 @@ fn accept_workstream_unlink_events_unlinks_cleans_fast_links_preserves_other_ws_
             new_proposals: vec![],
             items: vec![
                 CategorizeItem {
-                    bridge: slack.clone(),
+                    bridge: splunk.clone(),
                     event_id: ev_only_a.id.clone(),
                     why: Some("Misrouted by categorizer".into()),
                     action: CategorizeAction::Link {
@@ -599,7 +599,7 @@ fn accept_workstream_unlink_events_unlinks_cleans_fast_links_preserves_other_ws_
                     fast_link_key: Some("tpl:tacos".into()),
                 },
                 CategorizeItem {
-                    bridge: slack.clone(),
+                    bridge: splunk.clone(),
                     event_id: ev_both.id.clone(),
                     why: Some("Linked to both".into()),
                     action: CategorizeAction::Link {
@@ -608,7 +608,7 @@ fn accept_workstream_unlink_events_unlinks_cleans_fast_links_preserves_other_ws_
                     fast_link_key: Some("tpl:social".into()),
                 },
                 CategorizeItem {
-                    bridge: slack.clone(),
+                    bridge: splunk.clone(),
                     event_id: ev_keep.id.clone(),
                     why: Some("Actually about PAY-42".into()),
                     action: CategorizeAction::Link {
@@ -619,23 +619,10 @@ fn accept_workstream_unlink_events_unlinks_cleans_fast_links_preserves_other_ws_
             ],
             fast_link_rules: vec![
                 UpsertFastLinkRule {
-                    rule_key: "sub:slack:slack:msg:C1:100.1".into(),
-                    rule_kind: FastLinkRuleKind::Subject,
-                    bridge: slack.clone(),
-                    event_kind: "message.channel".into(),
-                    subject: "slack:msg:C1:100.1".into(),
-                    meta_key: String::new(),
-                    token_len: 0,
-                    template: String::new(),
-                    target: FastLinkRuleTargetInput::Workstreams(vec![ws_a.clone()]),
-                    hits_delta: 1,
-                },
-                UpsertFastLinkRule {
                     rule_key: "tpl:tacos".into(),
-                    rule_kind: FastLinkRuleKind::Template,
-                    bridge: slack.clone(),
-                    event_kind: "message.channel".into(),
-                    subject: "slack:msg:C1:100.1".into(),
+                    bridge: splunk.clone(),
+                    event_kind: "query.result".into(),
+                    subject: "splunk:search:armageddon/lunch".into(),
                     meta_key: String::new(),
                     token_len: 5,
                     template: "Anyone want <*> for lunch?".into(),
@@ -643,14 +630,13 @@ fn accept_workstream_unlink_events_unlinks_cleans_fast_links_preserves_other_ws_
                     hits_delta: 1,
                 },
                 UpsertFastLinkRule {
-                    rule_key: "sub:slack:slack:msg:C1:100.2".into(),
-                    rule_kind: FastLinkRuleKind::Subject,
-                    bridge: slack.clone(),
-                    event_kind: "message.channel".into(),
-                    subject: "slack:msg:C1:100.2".into(),
+                    rule_key: "tpl:social".into(),
+                    bridge: splunk.clone(),
+                    event_kind: "query.result".into(),
+                    subject: "splunk:search:armageddon/social".into(),
                     meta_key: String::new(),
-                    token_len: 0,
-                    template: String::new(),
+                    token_len: 4,
+                    template: "Team social at <*>".into(),
                     target: FastLinkRuleTargetInput::Workstreams(vec![ws_a.clone(), ws_b.clone()]),
                     hits_delta: 1,
                 },
@@ -664,13 +650,13 @@ fn accept_workstream_unlink_events_unlinks_cleans_fast_links_preserves_other_ws_
             &Suggestion::WorkstreamUnlinkEvents {
                 events: vec![
                     UnlinkEvent {
-                        bridge: slack.clone(),
+                        bridge: splunk.clone(),
                         event_id: ev_only_a.id.clone(),
                         label: Some("forged model text should be overwritten".into()),
                         occurred_at: None,
                     },
                     UnlinkEvent {
-                        bridge: slack.clone(),
+                        bridge: splunk,
                         event_id: ev_both.id.clone(),
                         label: None,
                         occurred_at: None,
@@ -763,11 +749,11 @@ fn accept_workstream_unlink_events_unlinks_cleans_fast_links_preserves_other_ws_
             .is_some_and(|w| w.contains("Unlinked") && w.contains("categorizer"))
     );
 
-    // Fast-link rules for ev_only_a (which only targeted ws_a) were deleted;
+    // Fast-link rule for ev_only_a (which only targeted ws_a) was deleted;
     // the shared rule for ev_both dropped ws_a and retained ws_b!
     let rules = store.active_fast_link_rules(t("10:08").into()).unwrap();
     assert_eq!(rules.len(), 1);
-    assert_eq!(rules[0].rule_key, "sub:slack:slack:msg:C1:100.2");
+    assert_eq!(rules[0].rule_key, "tpl:social");
     assert_eq!(rules[0].target, FastLinkTarget::Workstreams(vec![ws_b]));
 
     // Activity logs both the WorkstreamChange and the accepted Disposition.

@@ -23,8 +23,8 @@ use armageddon_proto::{Event, OpaqueId, PerItem};
 use super::*;
 use crate::store::agents::{
     AgentsError, CategorizationBatch, CategorizeAction, CategorizeItem, FastLinkBatch,
-    FastLinkRuleKind, FastLinkRuleTargetInput, FastLinkTarget, NewWorkstreamProposal,
-    SUBJECT_RULE_TTL_SECS, SessionRecord, TEMPLATE_RULE_TTL_SECS, UpsertFastLinkRule,
+    FastLinkRuleTargetInput, FastLinkTarget, NewWorkstreamProposal, SessionRecord,
+    TEMPLATE_RULE_TTL_SECS, UpsertFastLinkRule,
 };
 use crate::store::events::last_change;
 use crate::store::schema::{APPLICATION_ID, MIGRATIONS, REBUILDS};
@@ -823,25 +823,6 @@ fn create_ws(store: &mut Store, key: &str, title: &str) -> WorkstreamId {
         .id
 }
 
-fn subject_rule(
-    bridge: &BridgeId,
-    subject: &str,
-    target: FastLinkRuleTargetInput,
-) -> UpsertFastLinkRule {
-    UpsertFastLinkRule {
-        rule_key: format!("sub:{}:{subject}", bridge.as_str()),
-        rule_kind: FastLinkRuleKind::Subject,
-        bridge: bridge.clone(),
-        event_kind: "message.channel".into(),
-        subject: subject.into(),
-        meta_key: String::new(),
-        token_len: 0,
-        template: String::new(),
-        target,
-        hits_delta: 1,
-    }
-}
-
 fn template_rule(
     key: &str,
     bridge: &BridgeId,
@@ -852,11 +833,10 @@ fn template_rule(
 ) -> UpsertFastLinkRule {
     UpsertFastLinkRule {
         rule_key: key.into(),
-        rule_kind: FastLinkRuleKind::Template,
         bridge: bridge.clone(),
-        event_kind: "message.channel".into(),
+        event_kind: "query.result".into(),
         subject: subject.into(),
-        meta_key: "bot:deploy".into(),
+        meta_key: "index=prod".into(),
         token_len: 4,
         template: template.into(),
         target,
@@ -928,6 +908,7 @@ fn v1_to_v2_migration_upgrades_existing_arm3_db_preserving_rows() {
 #[test]
 fn categorization_batch_saves_fast_link_rules_and_active_filters_targets_and_expiry() {
     let mut store = world();
+    let splunk = bridge("splunk");
     let slack = bridge("slack");
     store.begin_intake().unwrap();
 
@@ -938,23 +919,23 @@ fn categorization_batch_saves_fast_link_rules_and_active_filters_targets_and_exp
 
     let (resp, _) = store
         .ingest_events(
-            &slack,
+            &splunk,
             &[
                 make_event(
-                    "slack:msg:c:fl1",
-                    "slack:msg:c:fl1",
+                    "splunk:event:app~1~A:1:1@1797328500001",
+                    "splunk:search:armageddon/fl1",
                     "10:01",
-                    "active thread",
+                    "active db timeout error",
                 ),
                 make_event(
-                    "slack:msg:c:fl2",
-                    "slack:msg:c:fl2",
+                    "splunk:event:app~1~A:1:2@1797328500002",
+                    "splunk:search:armageddon/fl2",
                     "10:02",
                     "alert 42 failed",
                 ),
                 make_event(
-                    "slack:msg:c:fl3",
-                    "slack:msg:c:fl3",
+                    "splunk:event:app~1~A:1:3@1797328500003",
+                    "splunk:search:armageddon/fl3",
                     "10:03",
                     "heartbeat 99",
                 ),
@@ -980,17 +961,17 @@ fn categorization_batch_saves_fast_link_rules_and_active_filters_targets_and_exp
             }],
             items: vec![
                 CategorizeItem {
-                    bridge: slack.clone(),
-                    event_id: "slack:msg:c:fl1".parse().unwrap(),
+                    bridge: splunk.clone(),
+                    event_id: "splunk:event:app~1~A:1:1@1797328500001".parse().unwrap(),
                     why: Some("Matches active & done".into()),
                     action: CategorizeAction::Link {
                         workstream_ids: vec![ws_active.clone(), ws_done.clone()],
                     },
-                    fast_link_key: Some("sub:slack:slack:msg:c:fl1".into()),
+                    fast_link_key: Some("tpl:active".into()),
                 },
                 CategorizeItem {
-                    bridge: slack.clone(),
-                    event_id: "slack:msg:c:fl2".parse().unwrap(),
+                    bridge: splunk.clone(),
+                    event_id: "splunk:event:app~1~A:1:2@1797328500002".parse().unwrap(),
                     why: Some("New alert stream".into()),
                     action: CategorizeAction::ProposeNew {
                         temp_key: "p_new".into(),
@@ -998,39 +979,51 @@ fn categorization_batch_saves_fast_link_rules_and_active_filters_targets_and_exp
                     fast_link_key: Some("tpl:prop".into()),
                 },
                 CategorizeItem {
-                    bridge: slack.clone(),
-                    event_id: "slack:msg:c:fl3".parse().unwrap(),
+                    bridge: splunk.clone(),
+                    event_id: "splunk:event:app~1~A:1:3@1797328500003".parse().unwrap(),
                     why: Some("Noise".into()),
                     action: CategorizeAction::Discard,
                     fast_link_key: Some("tpl:noise".into()),
                 },
             ],
             fast_link_rules: vec![
-                subject_rule(
-                    &slack,
-                    "slack:msg:c:fl1",
+                template_rule(
+                    "tpl:active",
+                    &splunk,
+                    "splunk:search:armageddon/fl1",
+                    "active db timeout error",
                     FastLinkRuleTargetInput::Workstreams(vec![ws_active.clone(), ws_done.clone()]),
+                    1,
                 ),
-                subject_rule(
-                    &slack,
-                    "slack:msg:c:arch",
+                template_rule(
+                    "tpl:arch",
+                    &splunk,
+                    "splunk:search:armageddon/arch",
+                    "archived stream error",
                     FastLinkRuleTargetInput::Workstreams(vec![ws_archived.clone()]),
+                    1,
                 ),
-                subject_rule(
-                    &slack,
-                    "slack:msg:c:del",
+                template_rule(
+                    "tpl:del",
+                    &splunk,
+                    "splunk:search:armageddon/del",
+                    "deleted stream error",
                     FastLinkRuleTargetInput::Workstreams(vec![ws_deleted.clone()]),
+                    1,
                 ),
-                // Subject + Discard must never be persisted.
-                subject_rule(
+                // Non-Splunk rules must never be persisted.
+                template_rule(
+                    "tpl:non-splunk",
                     &slack,
-                    "slack:msg:c:skip_discard",
-                    FastLinkRuleTargetInput::Discard,
+                    "slack:msg:c:ignored",
+                    "slack chatter <*>",
+                    FastLinkRuleTargetInput::Workstreams(vec![ws_active.clone()]),
+                    1,
                 ),
                 template_rule(
                     "tpl:prop",
-                    &slack,
-                    "slack:msg:c:fl2",
+                    &splunk,
+                    "splunk:search:armageddon/fl2",
                     "alert <*> failed",
                     FastLinkRuleTargetInput::NewProposal {
                         temp_key: "p_new".into(),
@@ -1039,8 +1032,8 @@ fn categorization_batch_saves_fast_link_rules_and_active_filters_targets_and_exp
                 ),
                 template_rule(
                     "tpl:noise",
-                    &slack,
-                    "slack:msg:c:fl3",
+                    &splunk,
+                    "splunk:search:armageddon/fl3",
                     "heartbeat <*>",
                     FastLinkRuleTargetInput::Discard,
                     1,
@@ -1050,18 +1043,41 @@ fn categorization_batch_saves_fast_link_rules_and_active_filters_targets_and_exp
         .unwrap();
     let created_pid = res.created_proposals[0].clone();
 
-    // Subject + Discard was skipped, so only 5 rules were written.
+    // Non-Splunk rule was skipped, so only 5 Splunk template rules were written.
     assert_eq!(count(&store, "fast_link_rules"), 5);
     let stored_key: Option<String> = store
         .connection()
         .query_row(
             "SELECT fast_link_key FROM event_categorizations
-             WHERE bridge_id = 'slack' AND event_id = 'slack:msg:c:fl2'",
+             WHERE bridge_id = 'splunk' AND event_id = 'splunk:event:app~1~A:1:2@1797328500002'",
             [],
             |r| r.get(0),
         )
         .unwrap();
     assert_eq!(stored_key.as_deref(), Some("tpl:prop"));
+
+    // Simulate a legacy subject rule left over from an earlier DB version.
+    let batch_ns = i64::try_from(batch_at.as_nanosecond()).unwrap();
+    let legacy_exp = batch_ns + (7 * 24 * 3600 * 1_000_000_000i64);
+    store
+        .connection()
+        .execute(
+            "INSERT INTO fast_link_rules (
+               rule_key, rule_kind, bridge_id, event_kind, subject, meta_key, token_len, template,
+               target_kind, workstream_ids_json, proposal_id, created_at, last_hit_at, expires_at,
+               hits
+             ) VALUES (
+               'sub:slack:slack:msg:c:legacy', 'subject', 'slack', 'message.channel',
+               'slack:msg:c:legacy', '', 0, '', 'workstreams', ?1, NULL, ?2, ?2, ?3, 1
+             )",
+            rusqlite::params![
+                serde_json::to_string(&[ws_active.as_str()]).unwrap(),
+                batch_ns,
+                legacy_exp,
+            ],
+        )
+        .unwrap();
+    assert_eq!(count(&store, "fast_link_rules"), 6);
 
     // Transition ws_done -> Done, ws_archived -> Archived, delete ws_deleted.
     store
@@ -1092,33 +1108,27 @@ fn categorization_batch_saves_fast_link_rules_and_active_filters_targets_and_exp
         .delete_workstream(&DeleteWorkstream { id: ws_deleted }, t("10:06"))
         .unwrap();
 
-    // active_fast_link_rules filters done/archived/deleted workstreams and preserves active targets.
+    // active_fast_link_rules filters legacy subject rules, non-Splunk rules, and done/archived/deleted workstreams.
     let active = store.active_fast_link_rules(ts_plus(batch_at, 60)).unwrap();
     let keys: Vec<&str> = active.iter().map(|r| r.rule_key.as_str()).collect();
-    assert_eq!(
-        keys,
-        vec!["sub:slack:slack:msg:c:fl1", "tpl:noise", "tpl:prop"]
-    );
+    assert_eq!(keys, vec!["tpl:active", "tpl:noise", "tpl:prop"]);
 
-    assert_eq!(active[0].rule_kind, FastLinkRuleKind::Subject);
     assert_eq!(
         active[0].target,
         FastLinkTarget::Workstreams(vec![ws_active])
     );
     assert_eq!(
         active[0].expires_at,
-        ts_plus(batch_at, SUBJECT_RULE_TTL_SECS)
+        ts_plus(batch_at, TEMPLATE_RULE_TTL_SECS)
     );
     assert_eq!(active[0].hits, 1);
 
-    assert_eq!(active[1].rule_kind, FastLinkRuleKind::Template);
     assert_eq!(active[1].target, FastLinkTarget::Discard);
     assert_eq!(
         active[1].expires_at,
         ts_plus(batch_at, TEMPLATE_RULE_TTL_SECS)
     );
 
-    assert_eq!(active[2].rule_kind, FastLinkRuleKind::Template);
     assert_eq!(active[2].target, FastLinkTarget::Proposal(created_pid));
     assert_eq!(active[2].template, "alert <*> failed");
     assert_eq!(
@@ -1126,28 +1136,21 @@ fn categorization_batch_saves_fast_link_rules_and_active_filters_targets_and_exp
         ts_plus(batch_at, TEMPLATE_RULE_TTL_SECS)
     );
 
-    // At template TTL boundary, template rules expire while the 7-day subject rule remains active.
-    let after_template_ttl = store
-        .active_fast_link_rules(ts_plus(batch_at, TEMPLATE_RULE_TTL_SECS))
-        .unwrap();
-    assert_eq!(after_template_ttl.len(), 1);
-    assert_eq!(after_template_ttl[0].rule_key, "sub:slack:slack:msg:c:fl1");
-
-    // At subject TTL boundary, nothing remains active.
+    // At template TTL boundary, nothing remains active.
     assert!(
         store
-            .active_fast_link_rules(ts_plus(batch_at, SUBJECT_RULE_TTL_SECS))
+            .active_fast_link_rules(ts_plus(batch_at, TEMPLATE_RULE_TTL_SECS))
             .unwrap()
             .is_empty()
     );
 
-    // Next batch lazily prunes expired template rows from the table.
+    // Next batch lazily prunes both expired Splunk template rows AND legacy non-Splunk/subject rows.
     let (resp, _) = store
         .ingest_events(
-            &slack,
+            &splunk,
             &[make_event(
-                "slack:msg:c:fl4",
-                "slack:msg:c:fl4",
+                "splunk:event:app~1~A:1:4@1797328500004",
+                "splunk:search:armageddon/fl4",
                 "10:10",
                 "ping",
             )],
@@ -1165,30 +1168,30 @@ fn categorization_batch_saves_fast_link_rules_and_active_filters_targets_and_exp
             fast_link_rules: vec![],
         })
         .unwrap();
-    assert_eq!(count(&store, "fast_link_rules"), 3);
+    assert_eq!(count(&store, "fast_link_rules"), 0);
 }
 
 #[test]
 fn apply_fast_links_through_none_and_some_hits_template_and_conflicts() {
     let mut store = world();
-    let slack = bridge("slack");
+    let splunk = bridge("splunk");
     let ws_a = create_ws(&mut store, "fl2-ws-a", "Deploys");
     let ws_done = create_ws(&mut store, "fl2-ws-done", "Finished");
     let cursor0 = store.begin_intake().unwrap();
 
     let (resp, _) = store
         .ingest_events(
-            &slack,
+            &splunk,
             &[
                 make_event(
-                    "slack:msg:c:d1",
-                    "slack:msg:c:d1",
+                    "splunk:event:app~1~A:1:11@1797328500011",
+                    "splunk:search:armageddon/deploy",
                     "10:01",
                     "deploy v1 to prod",
                 ),
                 make_event(
-                    "slack:msg:c:d2",
-                    "slack:msg:c:d2",
+                    "splunk:event:app~1~A:1:12@1797328500012",
+                    "splunk:search:armageddon/deploy",
                     "10:02",
                     "deploy v2 to prod",
                 ),
@@ -1204,8 +1207,8 @@ fn apply_fast_links_through_none_and_some_hits_template_and_conflicts() {
             at: t("10:04").into(),
             through: None,
             items: vec![CategorizeItem {
-                bridge: slack.clone(),
-                event_id: "slack:msg:c:d1".parse().unwrap(),
+                bridge: splunk.clone(),
+                event_id: "splunk:event:app~1~A:1:11@1797328500011".parse().unwrap(),
                 why: Some("Fast linked".into()),
                 action: CategorizeAction::Link {
                     workstream_ids: vec![ws_a.clone()],
@@ -1214,8 +1217,8 @@ fn apply_fast_links_through_none_and_some_hits_template_and_conflicts() {
             }],
             rules: vec![template_rule(
                 "tpl:deploy",
-                &slack,
-                "slack:msg:c:d1",
+                &splunk,
+                "splunk:search:armageddon/deploy",
                 "deploy v1 to prod",
                 FastLinkRuleTargetInput::Workstreams(vec![ws_a.clone()]),
                 1,
@@ -1228,11 +1231,11 @@ fn apply_fast_links_through_none_and_some_hits_template_and_conflicts() {
     let intake_rows = store.intake_after(cursor0, 10, usize::MAX).unwrap();
     let d1 = intake_rows
         .iter()
-        .find(|e| e.event.event.id.as_str() == "slack:msg:c:d1")
+        .find(|e| e.event.event.id.as_str() == "splunk:event:app~1~A:1:11@1797328500011")
         .unwrap();
     let d2 = intake_rows
         .iter()
-        .find(|e| e.event.event.id.as_str() == "slack:msg:c:d2")
+        .find(|e| e.event.event.id.as_str() == "splunk:event:app~1~A:1:12@1797328500012")
         .unwrap();
     assert!(d1.already_categorized);
     assert!(!d2.already_categorized);
@@ -1240,10 +1243,10 @@ fn apply_fast_links_through_none_and_some_hits_template_and_conflicts() {
     // An edited revision of d1 arriving after categorized_at clears already_categorized.
     let (edit_resp, _) = store
         .ingest_events(
-            &slack,
+            &splunk,
             &[make_event(
-                "slack:msg:c:d1",
-                "slack:msg:c:d1",
+                "splunk:event:app~1~A:1:11@1797328500011",
+                "splunk:search:armageddon/deploy",
                 "10:01",
                 "deploy v1 to prod (rolled back)",
             )],
@@ -1254,7 +1257,7 @@ fn apply_fast_links_through_none_and_some_hits_template_and_conflicts() {
     let after_edit = store.intake_after(cursor0, 10, usize::MAX).unwrap();
     let d1_edited = after_edit
         .iter()
-        .find(|e| e.event.event.id.as_str() == "slack:msg:c:d1")
+        .find(|e| e.event.event.id.as_str() == "splunk:event:app~1~A:1:11@1797328500011")
         .unwrap();
     assert!(!d1_edited.already_categorized);
 
@@ -1265,8 +1268,8 @@ fn apply_fast_links_through_none_and_some_hits_template_and_conflicts() {
             at: t("10:06").into(),
             through: Some(through_seq),
             items: vec![CategorizeItem {
-                bridge: slack.clone(),
-                event_id: "slack:msg:c:d2".parse().unwrap(),
+                bridge: splunk.clone(),
+                event_id: "splunk:event:app~1~A:1:12@1797328500012".parse().unwrap(),
                 why: Some("Fast linked by template".into()),
                 action: CategorizeAction::Link {
                     workstream_ids: vec![ws_a.clone()],
@@ -1275,8 +1278,8 @@ fn apply_fast_links_through_none_and_some_hits_template_and_conflicts() {
             }],
             rules: vec![template_rule(
                 "tpl:deploy",
-                &slack,
-                "slack:msg:c:d1",
+                &splunk,
+                "splunk:search:armageddon/deploy",
                 "deploy <*> to prod",
                 FastLinkRuleTargetInput::Workstreams(vec![ws_a.clone()]),
                 2,
@@ -1303,8 +1306,8 @@ fn apply_fast_links_through_none_and_some_hits_template_and_conflicts() {
             at: t("10:07").into(),
             through: None,
             items: vec![CategorizeItem {
-                bridge: slack.clone(),
-                event_id: "slack:msg:c:d2".parse().unwrap(),
+                bridge: splunk.clone(),
+                event_id: "splunk:event:app~1~A:1:12@1797328500012".parse().unwrap(),
                 why: None,
                 action: CategorizeAction::ProposeNew {
                     temp_key: "nope".into(),
@@ -1340,8 +1343,8 @@ fn apply_fast_links_through_none_and_some_hits_template_and_conflicts() {
             at: t("10:08").into(),
             through: None,
             items: vec![CategorizeItem {
-                bridge: slack.clone(),
-                event_id: "slack:msg:c:d2".parse().unwrap(),
+                bridge: splunk.clone(),
+                event_id: "splunk:event:app~1~A:1:12@1797328500012".parse().unwrap(),
                 why: None,
                 action: CategorizeAction::Link {
                     workstream_ids: vec![ws_done],
@@ -1360,8 +1363,8 @@ fn apply_fast_links_through_none_and_some_hits_template_and_conflicts() {
             at: t("10:08").into(),
             through: None,
             items: vec![CategorizeItem {
-                bridge: slack,
-                event_id: "slack:msg:c:d2".parse().unwrap(),
+                bridge: splunk,
+                event_id: "splunk:event:app~1~A:1:12@1797328500012".parse().unwrap(),
                 why: None,
                 action: CategorizeAction::AttachProposal {
                     proposal_id: missing_pid,
@@ -1377,17 +1380,32 @@ fn apply_fast_links_through_none_and_some_hits_template_and_conflicts() {
 #[test]
 fn proposal_lifecycle_promotes_and_discards_fast_link_rules() {
     let mut store = world();
-    let slack = bridge("slack");
+    let splunk = bridge("splunk");
     let ws_target = create_ws(&mut store, "fl3-ws-target", "Target");
     store.begin_intake().unwrap();
 
     let (resp, _) = store
         .ingest_events(
-            &slack,
+            &splunk,
             &[
-                make_event("slack:msg:c:pa", "slack:msg:c:pa", "10:01", "approve topic"),
-                make_event("slack:msg:c:pm", "slack:msg:c:pm", "10:02", "merge topic"),
-                make_event("slack:msg:c:pd", "slack:msg:c:pd", "10:03", "discard topic"),
+                make_event(
+                    "splunk:event:app~1~A:1:21@1797328500021",
+                    "splunk:search:armageddon/pa",
+                    "10:01",
+                    "approve topic",
+                ),
+                make_event(
+                    "splunk:event:app~1~A:1:22@1797328500022",
+                    "splunk:search:armageddon/pm",
+                    "10:02",
+                    "merge topic",
+                ),
+                make_event(
+                    "splunk:event:app~1~A:1:23@1797328500023",
+                    "splunk:search:armageddon/pd",
+                    "10:03",
+                    "discard topic",
+                ),
             ],
             t("10:04"),
         )
@@ -1427,8 +1445,8 @@ fn proposal_lifecycle_promotes_and_discards_fast_link_rules() {
             ],
             items: vec![
                 CategorizeItem {
-                    bridge: slack.clone(),
-                    event_id: "slack:msg:c:pa".parse().unwrap(),
+                    bridge: splunk.clone(),
+                    event_id: "splunk:event:app~1~A:1:21@1797328500021".parse().unwrap(),
                     why: None,
                     action: CategorizeAction::ProposeNew {
                         temp_key: "app".into(),
@@ -1436,8 +1454,8 @@ fn proposal_lifecycle_promotes_and_discards_fast_link_rules() {
                     fast_link_key: Some("tpl:app".into()),
                 },
                 CategorizeItem {
-                    bridge: slack.clone(),
-                    event_id: "slack:msg:c:pm".parse().unwrap(),
+                    bridge: splunk.clone(),
+                    event_id: "splunk:event:app~1~A:1:22@1797328500022".parse().unwrap(),
                     why: None,
                     action: CategorizeAction::ProposeNew {
                         temp_key: "mrg".into(),
@@ -1445,8 +1463,8 @@ fn proposal_lifecycle_promotes_and_discards_fast_link_rules() {
                     fast_link_key: Some("tpl:mrg".into()),
                 },
                 CategorizeItem {
-                    bridge: slack.clone(),
-                    event_id: "slack:msg:c:pd".parse().unwrap(),
+                    bridge: splunk.clone(),
+                    event_id: "splunk:event:app~1~A:1:23@1797328500023".parse().unwrap(),
                     why: None,
                     action: CategorizeAction::ProposeNew {
                         temp_key: "dis".into(),
@@ -1455,51 +1473,30 @@ fn proposal_lifecycle_promotes_and_discards_fast_link_rules() {
                 },
             ],
             fast_link_rules: vec![
-                subject_rule(
-                    &slack,
-                    "slack:msg:c:pa",
-                    FastLinkRuleTargetInput::NewProposal {
-                        temp_key: "app".into(),
-                    },
-                ),
                 template_rule(
                     "tpl:app",
-                    &slack,
-                    "slack:msg:c:pa",
+                    &splunk,
+                    "splunk:search:armageddon/pa",
                     "approve <*>",
                     FastLinkRuleTargetInput::NewProposal {
                         temp_key: "app".into(),
                     },
                     1,
                 ),
-                subject_rule(
-                    &slack,
-                    "slack:msg:c:pm",
-                    FastLinkRuleTargetInput::NewProposal {
-                        temp_key: "mrg".into(),
-                    },
-                ),
                 template_rule(
                     "tpl:mrg",
-                    &slack,
-                    "slack:msg:c:pm",
+                    &splunk,
+                    "splunk:search:armageddon/pm",
                     "merge <*>",
                     FastLinkRuleTargetInput::NewProposal {
                         temp_key: "mrg".into(),
                     },
                     1,
                 ),
-                subject_rule(
-                    &slack,
-                    "slack:msg:c:pd",
-                    FastLinkRuleTargetInput::NewProposal {
-                        temp_key: "dis".into(),
-                    },
-                ),
                 template_rule(
                     "tpl:dis",
-                    &slack,
-                    "slack:msg:c:pd",
+                    &splunk,
+                    "splunk:search:armageddon/pd",
                     "discard <*>",
                     FastLinkRuleTargetInput::NewProposal {
                         temp_key: "dis".into(),
@@ -1513,7 +1510,7 @@ fn proposal_lifecycle_promotes_and_discards_fast_link_rules() {
     let mrg_id = res.created_proposals[1].clone();
     let dis_id = res.created_proposals[2].clone();
 
-    // Approve -> promotes both subject & template rules to the created workstream.
+    // Approve -> promotes Splunk template rule to the created workstream.
     let (approved_ws, _, _) = store
         .approve_workstream_proposal(
             &ApproveWorkstreamProposal {
@@ -1527,7 +1524,7 @@ fn proposal_lifecycle_promotes_and_discards_fast_link_rules() {
         )
         .unwrap();
 
-    // Merge -> promotes both subject & template rules to ws_target.
+    // Merge -> promotes Splunk template rule to ws_target.
     store
         .merge_workstream_proposal(
             &MergeWorkstreamProposal {
@@ -1538,7 +1535,7 @@ fn proposal_lifecycle_promotes_and_discards_fast_link_rules() {
         )
         .unwrap();
 
-    // Discard -> template rule becomes Discard (24h TTL), subject rule is deleted.
+    // Discard -> template rule becomes Discard (24h TTL).
     store
         .discard_workstream_proposal(&DiscardWorkstreamProposal { id: dis_id }, t("10:15"))
         .unwrap();
@@ -1546,19 +1543,7 @@ fn proposal_lifecycle_promotes_and_discards_fast_link_rules() {
     let active = store.active_fast_link_rules(t("10:16").into()).unwrap();
     let by_key: std::collections::BTreeMap<&str, _> =
         active.iter().map(|r| (r.rule_key.as_str(), r)).collect();
-    assert_eq!(by_key.len(), 5);
-    assert!(!by_key.contains_key("sub:slack:slack:msg:c:pd"));
-
-    let sub_app = by_key["sub:slack:slack:msg:c:pa"];
-    assert_eq!(
-        sub_app.target,
-        FastLinkTarget::Workstreams(vec![approved_ws.id.clone()])
-    );
-    assert_eq!(sub_app.last_hit_at, t("10:10").into());
-    assert_eq!(
-        sub_app.expires_at,
-        ts_plus(t("10:10"), SUBJECT_RULE_TTL_SECS)
-    );
+    assert_eq!(by_key.len(), 3);
 
     let tpl_app = by_key["tpl:app"];
     assert_eq!(
@@ -1571,13 +1556,6 @@ fn proposal_lifecycle_promotes_and_discards_fast_link_rules() {
         ts_plus(t("10:10"), TEMPLATE_RULE_TTL_SECS)
     );
 
-    let sub_mrg = by_key["sub:slack:slack:msg:c:pm"];
-    assert_eq!(
-        sub_mrg.target,
-        FastLinkTarget::Workstreams(vec![ws_target.clone()])
-    );
-    assert_eq!(sub_mrg.last_hit_at, t("10:12").into());
-
     let tpl_mrg = by_key["tpl:mrg"];
     assert_eq!(tpl_mrg.target, FastLinkTarget::Workstreams(vec![ws_target]));
     assert_eq!(tpl_mrg.last_hit_at, t("10:12").into());
@@ -1589,23 +1567,12 @@ fn proposal_lifecycle_promotes_and_discards_fast_link_rules() {
         tpl_dis.expires_at,
         ts_plus(t("10:15"), TEMPLATE_RULE_TTL_SECS)
     );
-
-    // Subject rule for discarded proposal was deleted from the table.
-    let remaining_sub_dis: i64 = store
-        .connection()
-        .query_row(
-            "SELECT count(*) FROM fast_link_rules WHERE rule_key = 'sub:slack:slack:msg:c:pd'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(remaining_sub_dis, 0);
 }
 
 #[test]
 fn relink_event_updates_and_deletes_cached_fast_link_rules() {
     let mut store = world();
-    let slack = bridge("slack");
+    let splunk = bridge("splunk");
     let ws_a = create_ws(&mut store, "fl4-ws-a", "Alpha");
     let ws_b = create_ws(&mut store, "fl4-ws-b", "Beta");
     let ws_c = create_ws(&mut store, "fl4-ws-c", "Gamma");
@@ -1613,10 +1580,20 @@ fn relink_event_updates_and_deletes_cached_fast_link_rules() {
 
     let (resp, _) = store
         .ingest_events(
-            &slack,
+            &splunk,
             &[
-                make_event("slack:msg:c:r1", "slack:msg:c:r1", "10:01", "event one"),
-                make_event("slack:msg:c:r2", "slack:msg:c:r2", "10:02", "event two"),
+                make_event(
+                    "splunk:event:app~1~A:1:31@1797328500031",
+                    "splunk:search:armageddon/r1",
+                    "10:01",
+                    "event one",
+                ),
+                make_event(
+                    "splunk:event:app~1~A:1:32@1797328500032",
+                    "splunk:search:armageddon/r2",
+                    "10:02",
+                    "event two",
+                ),
             ],
             t("10:03"),
         )
@@ -1631,8 +1608,8 @@ fn relink_event_updates_and_deletes_cached_fast_link_rules() {
             new_proposals: vec![],
             items: vec![
                 CategorizeItem {
-                    bridge: slack.clone(),
-                    event_id: "slack:msg:c:r1".parse().unwrap(),
+                    bridge: splunk.clone(),
+                    event_id: "splunk:event:app~1~A:1:31@1797328500031".parse().unwrap(),
                     why: Some("Initial link".into()),
                     action: CategorizeAction::Link {
                         workstream_ids: vec![ws_a.clone()],
@@ -1640,8 +1617,8 @@ fn relink_event_updates_and_deletes_cached_fast_link_rules() {
                     fast_link_key: Some("tpl:r1".into()),
                 },
                 CategorizeItem {
-                    bridge: slack.clone(),
-                    event_id: "slack:msg:c:r2".parse().unwrap(),
+                    bridge: splunk.clone(),
+                    event_id: "splunk:event:app~1~A:1:32@1797328500032".parse().unwrap(),
                     why: Some("Initial link".into()),
                     action: CategorizeAction::Link {
                         workstream_ids: vec![ws_a.clone()],
@@ -1650,28 +1627,18 @@ fn relink_event_updates_and_deletes_cached_fast_link_rules() {
                 },
             ],
             fast_link_rules: vec![
-                subject_rule(
-                    &slack,
-                    "slack:msg:c:r1",
-                    FastLinkRuleTargetInput::Workstreams(vec![ws_a.clone()]),
-                ),
                 template_rule(
                     "tpl:r1",
-                    &slack,
-                    "slack:msg:c:r1",
+                    &splunk,
+                    "splunk:search:armageddon/r1",
                     "event <*>",
                     FastLinkRuleTargetInput::Workstreams(vec![ws_a.clone()]),
                     1,
                 ),
-                subject_rule(
-                    &slack,
-                    "slack:msg:c:r2",
-                    FastLinkRuleTargetInput::Workstreams(vec![ws_a.clone()]),
-                ),
                 template_rule(
                     "tpl:r2",
-                    &slack,
-                    "slack:msg:c:r2",
+                    &splunk,
+                    "splunk:search:armageddon/r2",
                     "other <*>",
                     FastLinkRuleTargetInput::Workstreams(vec![ws_a.clone()]),
                     1,
@@ -1680,12 +1647,12 @@ fn relink_event_updates_and_deletes_cached_fast_link_rules() {
         })
         .unwrap();
 
-    // Relink r1 to [ws_b, ws_c] -> updates both its template rule and its subject rule.
+    // Relink r1 to [ws_b, ws_c] -> updates its template rule.
     store
         .relink_event(
             &RelinkEvent {
-                bridge: slack.clone(),
-                event_id: "slack:msg:c:r1".parse().unwrap(),
+                bridge: splunk.clone(),
+                event_id: "splunk:event:app~1~A:1:31@1797328500031".parse().unwrap(),
                 workstream_ids: vec![ws_b.clone(), ws_c.clone()],
             },
             t("10:20"),
@@ -1697,7 +1664,7 @@ fn relink_event_updates_and_deletes_cached_fast_link_rules() {
         .connection()
         .query_row(
             "SELECT fast_link_key FROM event_categorizations
-             WHERE bridge_id = 'slack' AND event_id = 'slack:msg:c:r1'",
+             WHERE bridge_id = 'splunk' AND event_id = 'splunk:event:app~1~A:1:31@1797328500031'",
             [],
             |r| r.get(0),
         )
@@ -1709,10 +1676,10 @@ fn relink_event_updates_and_deletes_cached_fast_link_rules() {
         .iter()
         .map(|r| (r.rule_key.as_str(), r))
         .collect();
-    assert_eq!(by_key.len(), 4);
+    assert_eq!(by_key.len(), 2);
     assert_eq!(
         by_key["tpl:r1"].target,
-        FastLinkTarget::Workstreams(vec![ws_b.clone(), ws_c.clone()])
+        FastLinkTarget::Workstreams(vec![ws_b, ws_c])
     );
     assert_eq!(by_key["tpl:r1"].last_hit_at, t("10:20").into());
     assert_eq!(
@@ -1720,28 +1687,16 @@ fn relink_event_updates_and_deletes_cached_fast_link_rules() {
         ts_plus(t("10:20"), TEMPLATE_RULE_TTL_SECS)
     );
     assert_eq!(
-        by_key["sub:slack:slack:msg:c:r1"].target,
-        FastLinkTarget::Workstreams(vec![ws_b, ws_c])
-    );
-    assert_eq!(
-        by_key["sub:slack:slack:msg:c:r1"].expires_at,
-        ts_plus(t("10:20"), SUBJECT_RULE_TTL_SECS)
-    );
-    assert_eq!(
         by_key["tpl:r2"].target,
-        FastLinkTarget::Workstreams(vec![ws_a.clone()])
-    );
-    assert_eq!(
-        by_key["sub:slack:slack:msg:c:r2"].target,
         FastLinkTarget::Workstreams(vec![ws_a])
     );
 
-    // Unlink r2 (workstream_ids = []) -> deletes both its template and subject rules.
+    // Unlink r2 (workstream_ids = []) -> deletes its template rule.
     store
         .relink_event(
             &RelinkEvent {
-                bridge: slack,
-                event_id: "slack:msg:c:r2".parse().unwrap(),
+                bridge: splunk,
+                event_id: "splunk:event:app~1~A:1:32@1797328500032".parse().unwrap(),
                 workstream_ids: vec![],
             },
             t("10:25"),
@@ -1750,21 +1705,21 @@ fn relink_event_updates_and_deletes_cached_fast_link_rules() {
 
     let after_unlink = store.active_fast_link_rules(t("10:26").into()).unwrap();
     let remaining_keys: Vec<&str> = after_unlink.iter().map(|r| r.rule_key.as_str()).collect();
-    assert_eq!(remaining_keys, vec!["sub:slack:slack:msg:c:r1", "tpl:r1"]);
-    assert_eq!(count(&store, "fast_link_rules"), 2);
+    assert_eq!(remaining_keys, vec!["tpl:r1"]);
+    assert_eq!(count(&store, "fast_link_rules"), 1);
 }
 
 #[test]
 fn apply_fast_links_allows_already_linked_event_on_archived_workstream_without_stalling() {
     let mut store = world();
-    let slack: BridgeId = "slack".parse().unwrap();
+    let splunk: BridgeId = "splunk".parse().unwrap();
 
-    // Workstream linked to a subject ref, then marked done.
+    // Workstream linked to a Splunk search ref, then marked done.
     let (ws_head, _) = store
         .create_workstream(
             &CreateWorkstream {
                 key: OpaqueId::try_from("ws-archived-ref").unwrap(),
-                title: "Finished thread".into(),
+                title: "Finished Splunk stream".into(),
                 goal: None,
                 priority: Priority::Normal,
                 links: vec![],
@@ -1778,7 +1733,7 @@ fn apply_fast_links_allows_already_linked_event_on_archived_workstream_without_s
         .connection()
         .execute(
             "INSERT INTO workstream_links (workstream_id, ref, n) VALUES (?1, ?2, 0)",
-            rusqlite::params![ws_done.as_str(), "slack:msg:c:done-thread"],
+            rusqlite::params![ws_done.as_str(), "splunk:search:armageddon/done-stream"],
         )
         .unwrap();
     store
@@ -1798,19 +1753,19 @@ fn apply_fast_links_allows_already_linked_event_on_archived_workstream_without_s
 
     // Event auto-linked on ingest via workstream_links even though the workstream is Done.
     let ev1 = make_event(
-        "slack:msg:c:e-done-1",
-        "slack:msg:c:done-thread",
+        "splunk:event:app~1~A:1:41@1797328500041",
+        "splunk:search:armageddon/done-stream",
         "09:10",
         "follow-up",
     );
     let ev2 = make_event(
-        "slack:msg:c:e-other-2",
-        "slack:msg:c:other-thread",
+        "splunk:event:app~1~A:1:42@1797328500042",
+        "splunk:search:armageddon/other-stream",
         "09:11",
         "unrelated",
     );
     store
-        .ingest_events_with_changes(&slack, &[ev1, ev2], t("09:11"))
+        .ingest_events_with_changes(&splunk, &[ev1, ev2], t("09:11"))
         .unwrap();
 
     let intake = store.intake_after(cursor, 10, 1024 * 1024).unwrap();
@@ -1825,8 +1780,8 @@ fn apply_fast_links_allows_already_linked_event_on_archived_workstream_without_s
             at: t("09:12").into(),
             through: Some(intake[0].seq),
             items: vec![CategorizeItem {
-                bridge: slack.clone(),
-                event_id: "slack:msg:c:e-done-1".parse().unwrap(),
+                bridge: splunk.clone(),
+                event_id: "splunk:event:app~1~A:1:41@1797328500041".parse().unwrap(),
                 why: Some("Fast-linked (already linked)".into()),
                 action: CategorizeAction::Link {
                     workstream_ids: vec![ws_done.clone()],
@@ -1845,13 +1800,13 @@ fn apply_fast_links_allows_already_linked_event_on_archived_workstream_without_s
             at: t("09:13").into(),
             through: Some(intake[1].seq),
             items: vec![CategorizeItem {
-                bridge: slack,
-                event_id: "slack:msg:c:e-other-2".parse().unwrap(),
-                why: Some("Fast-linked (matching subject)".into()),
+                bridge: splunk,
+                event_id: "splunk:event:app~1~A:1:42@1797328500042".parse().unwrap(),
+                why: Some("Fast-linked (matching template)".into()),
                 action: CategorizeAction::Link {
                     workstream_ids: vec![ws_done],
                 },
-                fast_link_key: Some("sub:slack:slack:msg:c:other-thread".into()),
+                fast_link_key: Some("tpl:other".into()),
             }],
             rules: vec![],
         })

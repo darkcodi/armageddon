@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
-use armageddon_proto::ids::{BridgeId, Ref};
+use armageddon_proto::ids::BridgeId;
 use armageddon_proto::{Event, FieldValue};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -86,28 +86,20 @@ const JSON_IGNORE_KEYS: &[&str] = &[
 const PROTECTED_ANCHOR_KEYS: &[&str] =
     &["level", "severity", "error_type", "exception", "error_code"];
 
-/// Returns `true` for query/log/alert stream events whose `subject` is many-to-one or per-line,
-/// and `false` for 1:1 entity events (Jira issues, GitLab MRs/pipelines, Sentry issues, Slack
-/// threads).
-pub fn is_template_clustered(event: &Event) -> bool {
-    let subject = event.subject.as_str();
-    let kind = event.kind.as_str();
-    // Sentry already groups error occurrences into 1:1 issue entities (`sentry:issue:<id>`),
-    // even when emitting `alert.fired`.
-    if subject.starts_with("sentry:issue:") {
-        return false;
-    }
+/// Returns `true` if `subject` is a Splunk ref (`splunk:search:*`, `splunk:query:*`, or
+/// `splunk:event:*`).
+pub fn is_splunk_subject(subject: &str) -> bool {
     subject.starts_with("splunk:search:")
         || subject.starts_with("splunk:query:")
         || subject.starts_with("splunk:event:")
-        || kind.starts_with("query.")
-        || kind.starts_with("log.")
-        || kind == "alert.fired"
 }
 
-/// Stable fast-link rule key for a 1:1 entity event's `(bridge, subject)`.
-pub fn subject_rule_key(bridge: &BridgeId, subject: &Ref) -> String {
-    format!("sub:{}:{}", bridge.as_str(), subject.as_str())
+/// Returns `true` for Splunk events (`splunk:search:*`, `splunk:query:*`, `splunk:event:*`),
+/// which are the only events eligible for Drain template clustering, deterministic fast-linking,
+/// and Lead wake rollup. All other bridges always go through the Categorizer without fast-linking
+/// or template clustering.
+pub fn is_template_clustered(event: &Event) -> bool {
+    is_splunk_subject(event.subject.as_str())
 }
 
 /// Stable fast-link rule key for a template-clustered event, computed as SHA-256 over
@@ -1230,16 +1222,13 @@ mod tests {
         assert!(is_template_clustered(&splunk_query));
         assert!(is_template_clustered(&splunk_line));
         assert!(is_template_clustered(&splunk_alert));
-        assert!(is_template_clustered(&generic_log));
-        assert!(is_template_clustered(&generic_alert));
+        // Non-Splunk log/alert bridges must NOT be template-clustered or fast-linked.
+        assert!(!is_template_clustered(&generic_log));
+        assert!(!is_template_clustered(&generic_alert));
     }
 
     #[test]
     fn rule_keys_and_sample_host_extraction() {
-        let b = bridge("splunk");
-        let subj: Ref = "jira:issue:PAY-42".parse().unwrap();
-        assert_eq!(subject_rule_key(&b, &subj), "sub:splunk:jira:issue:PAY-42");
-
         let k1 = template_rule_key(
             "splunk",
             "query.result",

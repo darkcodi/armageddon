@@ -12,10 +12,10 @@ use armageddon_agents::claude::user_mcp::discover_user_mcps;
 use armageddon_agents::host::store::Current;
 use armageddon_agents::host::{
     AskChanges, AskSaved, CategorizeWrite, EventWorkstream, FastLinkRule as HostFastLinkRule,
-    FastLinkRuleKind as HostFastLinkRuleKind, FastLinkRuleTargetInput as HostFastLinkTargetInput,
-    FastLinkTarget as HostFastLinkTarget, FastLinkWrite, HostSessionId, HostStore, IntakeStore,
-    Interrupted, LiveSessionConfig, MAX_EVENTS_AFTER, NewAsk, RunOutcome, SessionRecord,
-    StoreError, StoredEvent, UpsertFastLinkRule as HostUpsertFastLinkRule, WaitingQuestion,
+    FastLinkRuleTargetInput as HostFastLinkTargetInput, FastLinkTarget as HostFastLinkTarget,
+    FastLinkWrite, HostSessionId, HostStore, IntakeStore, Interrupted, LiveSessionConfig,
+    MAX_EVENTS_AFTER, NewAsk, RunOutcome, SessionRecord, StoreError, StoredEvent,
+    UpsertFastLinkRule as HostUpsertFastLinkRule, WaitingQuestion,
 };
 use armageddon_agents::mcp::RunRef;
 use armageddon_agents::model::AgentKind;
@@ -24,7 +24,7 @@ use armageddon_agents::sandbox::{canonical_existing, default_deny_read_with_sock
 use armageddon_core::store::{
     AgentsError, AskChanges as CoreChanges, AskSaved as CoreSaved, CategorizationBatch,
     CategorizeAction as CoreCatAction, CategorizeItem, FastLinkBatch,
-    FastLinkRuleKind as CoreFastLinkRuleKind, FastLinkRuleRecord as CoreFastLinkRuleRecord,
+    FastLinkRuleRecord as CoreFastLinkRuleRecord,
     FastLinkRuleTargetInput as CoreFastLinkTargetInput, FastLinkTarget as CoreFastLinkTarget,
     NewAsk as CoreAsk, NewWorkstreamProposal, OpenWorkContext, RunOutcome as CoreOutcome,
     SessionRecord as CoreRecord, Store, StoreError as CoreError,
@@ -638,20 +638,6 @@ impl HostStore for CoreStore {
     }
 }
 
-fn to_core_rule_kind(kind: HostFastLinkRuleKind) -> CoreFastLinkRuleKind {
-    match kind {
-        HostFastLinkRuleKind::Subject => CoreFastLinkRuleKind::Subject,
-        HostFastLinkRuleKind::Template => CoreFastLinkRuleKind::Template,
-    }
-}
-
-fn from_core_rule_kind(kind: CoreFastLinkRuleKind) -> HostFastLinkRuleKind {
-    match kind {
-        CoreFastLinkRuleKind::Subject => HostFastLinkRuleKind::Subject,
-        CoreFastLinkRuleKind::Template => HostFastLinkRuleKind::Template,
-    }
-}
-
 fn from_core_rule_target(target: CoreFastLinkTarget) -> HostFastLinkTarget {
     match target {
         CoreFastLinkTarget::Workstreams(ids) => HostFastLinkTarget::Workstreams(ids),
@@ -674,7 +660,6 @@ fn to_core_rule_target(target: HostFastLinkTargetInput) -> CoreFastLinkTargetInp
 fn to_core_upsert_rule(rule: HostUpsertFastLinkRule) -> CoreUpsertFastLinkRule {
     CoreUpsertFastLinkRule {
         rule_key: rule.rule_key,
-        rule_kind: to_core_rule_kind(rule.rule_kind),
         bridge: rule.bridge,
         event_kind: rule.event_kind,
         subject: rule.subject,
@@ -689,7 +674,6 @@ fn to_core_upsert_rule(rule: HostUpsertFastLinkRule) -> CoreUpsertFastLinkRule {
 fn from_core_rule(rule: CoreFastLinkRuleRecord) -> HostFastLinkRule {
     HostFastLinkRule {
         rule_key: rule.rule_key,
-        rule_kind: from_core_rule_kind(rule.rule_kind),
         bridge: rule.bridge,
         event_kind: rule.event_kind,
         subject: rule.subject,

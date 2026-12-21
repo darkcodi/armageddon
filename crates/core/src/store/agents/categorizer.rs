@@ -39,12 +39,16 @@ use armageddon_proto::local_api::{ApiError, ApiErrorCode};
 pub const MAX_INTAKE_BATCH: u32 = 500;
 /// Maximum serialized event JSON bytes returned by one intake read (always at least one event).
 pub const MAX_INTAKE_BYTES: usize = 8 * 1024 * 1024;
-/// Time-to-live for cached subject fast-link rules (7 days).
-pub const SUBJECT_RULE_TTL_SECS: i64 = 7 * 24 * 3600;
-/// Time-to-live for cached template fast-link rules (24 hours).
+/// Time-to-live for cached Splunk template fast-link rules (24 hours).
 pub const TEMPLATE_RULE_TTL_SECS: i64 = 24 * 3600;
 /// Maximum active fast-link rules returned by [`Store::active_fast_link_rules`].
 pub const MAX_ACTIVE_FAST_LINK_RULES: usize = 2_000;
+
+fn is_splunk_subject(subject: &str) -> bool {
+    subject.starts_with("splunk:search:")
+        || subject.starts_with("splunk:query:")
+        || subject.starts_with("splunk:event:")
+}
 
 const NS_PER_SEC: i64 = 1_000_000_000;
 
@@ -89,30 +93,6 @@ pub enum CategorizeAction {
     Discard,
 }
 
-/// Kind of deterministic fast-link rule stored in `fast_link_rules`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FastLinkRuleKind {
-    Subject,
-    Template,
-}
-
-impl FastLinkRuleKind {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Subject => "subject",
-            Self::Template => "template",
-        }
-    }
-
-    fn parse(text: &str) -> Result<Self, StoreError> {
-        match text {
-            "subject" => Ok(Self::Subject),
-            "template" => Ok(Self::Template),
-            other => Err(StoreError::decode("fast link rule kind", other)),
-        }
-    }
-}
-
 /// Active target resolved for a stored [`FastLinkRuleRecord`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FastLinkTarget {
@@ -121,11 +101,10 @@ pub enum FastLinkTarget {
     Discard,
 }
 
-/// One active fast-link rule read from `fast_link_rules`.
+/// One active Splunk template fast-link rule read from `fast_link_rules`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FastLinkRuleRecord {
     pub rule_key: String,
-    pub rule_kind: FastLinkRuleKind,
     pub bridge: BridgeId,
     pub event_kind: String,
     pub subject: String,
@@ -147,11 +126,10 @@ pub enum FastLinkRuleTargetInput {
     Discard,
 }
 
-/// One fast-link rule to upsert into `fast_link_rules`.
+/// One Splunk template fast-link rule to upsert into `fast_link_rules`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpsertFastLinkRule {
     pub rule_key: String,
-    pub rule_kind: FastLinkRuleKind,
     pub bridge: BridgeId,
     pub event_kind: String,
     pub subject: String,
@@ -584,12 +562,8 @@ fn upsert_categorization(
     Ok(())
 }
 
-fn rule_ttl_ns(kind: FastLinkRuleKind) -> i64 {
-    let secs = match kind {
-        FastLinkRuleKind::Subject => SUBJECT_RULE_TTL_SECS,
-        FastLinkRuleKind::Template => TEMPLATE_RULE_TTL_SECS,
-    };
-    secs.saturating_mul(NS_PER_SEC)
+fn template_rule_ttl_ns() -> i64 {
+    TEMPLATE_RULE_TTL_SECS.saturating_mul(NS_PER_SEC)
 }
 
 fn dedup_workstream_ids(ids: &[WorkstreamId]) -> Vec<&str> {
@@ -784,9 +758,18 @@ fn apply_categorize_items(
     Ok(())
 }
 
-fn prune_expired_fast_link_rules(conn: &Connection, at_ns: i64) -> Result<(), StoreError> {
-    conn.prepare_cached("DELETE FROM fast_link_rules WHERE expires_at <= ?1")?
-        .execute([at_ns])?;
+fn prune_fast_link_rules(conn: &Connection, at_ns: i64) -> Result<(), StoreError> {
+    conn.prepare_cached(
+        "DELETE FROM fast_link_rules
+         WHERE expires_at <= ?1
+            OR rule_kind != 'template'
+            OR NOT (
+              subject GLOB 'splunk:search:*'
+              OR subject GLOB 'splunk:query:*'
+              OR subject GLOB 'splunk:event:*'
+            )",
+    )?
+    .execute([at_ns])?;
     Ok(())
 }
 
@@ -800,13 +783,11 @@ fn upsert_fast_link_rules(
         if rule.rule_key.trim().is_empty() {
             return Err(invalid("fast_link_rules.rule_key", "must not be empty"));
         }
-        if rule.rule_kind == FastLinkRuleKind::Subject
-            && matches!(rule.target, FastLinkRuleTargetInput::Discard)
-        {
+        if !is_splunk_subject(&rule.subject) {
             continue;
         }
         let hits_delta = u64_col(rule.hits_delta, "fast_link_rules.hits_delta")?;
-        let expires_at = at_ns.saturating_add(rule_ttl_ns(rule.rule_kind));
+        let expires_at = at_ns.saturating_add(template_rule_ttl_ns());
         let (target_kind, workstream_ids_json, proposal_id): (&str, String, Option<String>) =
             match &rule.target {
                 FastLinkRuleTargetInput::Workstreams(ids) => {
@@ -847,7 +828,7 @@ fn upsert_fast_link_rules(
                rule_key, rule_kind, bridge_id, event_kind, subject, meta_key, token_len, template,
                target_kind, workstream_ids_json, proposal_id, created_at, last_hit_at, expires_at,
                hits
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13, ?14)
+             ) VALUES (?1, 'template', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13)
              ON CONFLICT (rule_key) DO UPDATE SET
                template = excluded.template,
                target_kind = excluded.target_kind,
@@ -863,7 +844,6 @@ fn upsert_fast_link_rules(
         )?
         .execute(params![
             rule.rule_key.as_str(),
-            rule.rule_kind.as_str(),
             rule.bridge.as_str(),
             rule.event_kind.as_str(),
             rule.subject.as_str(),
@@ -889,27 +869,30 @@ fn promote_proposal_fast_link_rules(
 ) -> Result<(), StoreError> {
     let ws_json = serde_json::to_string(&[ws_id.as_str()])
         .map_err(|e| StoreError::decode("fast link workstream ids", e))?;
-    let subject_exp = at_ns.saturating_add(rule_ttl_ns(FastLinkRuleKind::Subject));
-    let template_exp = at_ns.saturating_add(rule_ttl_ns(FastLinkRuleKind::Template));
+    let template_exp = at_ns.saturating_add(template_rule_ttl_ns());
     conn.prepare_cached(
         "UPDATE fast_link_rules
          SET target_kind = 'workstreams',
              workstream_ids_json = ?2,
              proposal_id = NULL,
              last_hit_at = ?3,
-             expires_at = max(
-               expires_at,
-               CASE rule_kind WHEN 'subject' THEN ?4 ELSE ?5 END
-             )
-         WHERE proposal_id = ?1",
+             expires_at = max(expires_at, ?4)
+         WHERE proposal_id = ?1
+           AND rule_kind = 'template'
+           AND (
+             subject GLOB 'splunk:search:*'
+             OR subject GLOB 'splunk:query:*'
+             OR subject GLOB 'splunk:event:*'
+           )",
     )?
     .execute(params![
         proposal_id.as_str(),
         ws_json.as_str(),
         at_ns,
-        subject_exp,
         template_exp,
     ])?;
+    conn.prepare_cached("DELETE FROM fast_link_rules WHERE proposal_id = ?1")?
+        .execute([proposal_id.as_str()])?;
     Ok(())
 }
 
@@ -918,7 +901,7 @@ fn discard_proposal_fast_link_rules(
     proposal_id: &WorkstreamProposalId,
     at_ns: i64,
 ) -> Result<(), StoreError> {
-    let template_exp = at_ns.saturating_add(rule_ttl_ns(FastLinkRuleKind::Template));
+    let template_exp = at_ns.saturating_add(template_rule_ttl_ns());
     conn.prepare_cached(
         "UPDATE fast_link_rules
          SET target_kind = 'discard',
@@ -926,14 +909,17 @@ fn discard_proposal_fast_link_rules(
              proposal_id = NULL,
              last_hit_at = ?2,
              expires_at = ?3
-         WHERE proposal_id = ?1 AND rule_kind = 'template'",
+         WHERE proposal_id = ?1
+           AND rule_kind = 'template'
+           AND (
+             subject GLOB 'splunk:search:*'
+             OR subject GLOB 'splunk:query:*'
+             OR subject GLOB 'splunk:event:*'
+           )",
     )?
     .execute(params![proposal_id.as_str(), at_ns, template_exp])?;
-    conn.prepare_cached(
-        "DELETE FROM fast_link_rules
-         WHERE proposal_id = ?1 AND rule_kind = 'subject'",
-    )?
-    .execute([proposal_id.as_str()])?;
+    conn.prepare_cached("DELETE FROM fast_link_rules WHERE proposal_id = ?1")?
+        .execute([proposal_id.as_str()])?;
     Ok(())
 }
 
@@ -1051,10 +1037,6 @@ pub(in crate::store) fn unlink_workstream_events_in(
         }
         removed += 1;
 
-        let subject: Option<String> = conn
-            .prepare_cached("SELECT subject FROM events WHERE bridge_id = ?1 AND id = ?2")?
-            .query_row(params![bridge.as_str(), event_id.as_str()], |r| r.get(0))
-            .optional()?;
         let fast_link_key: Option<String> = conn
             .prepare_cached(
                 "SELECT fast_link_key FROM event_categorizations
@@ -1068,9 +1050,6 @@ pub(in crate::store) fn unlink_workstream_events_in(
             && !key.is_empty()
         {
             rule_keys.insert(key);
-        }
-        if let Some(subject) = subject {
-            rule_keys.insert(format!("sub:{}:{subject}", bridge.as_str()));
         }
         remove_workstream_from_fast_link_rules(conn, &rule_keys, ws_id, at_ns)?;
 
@@ -1121,28 +1100,24 @@ fn relink_fast_link_rules(
         let ws_strs = dedup_workstream_ids(workstream_ids);
         let ws_json = serde_json::to_string(&ws_strs)
             .map_err(|e| StoreError::decode("fast link workstream ids", e))?;
-        let subject_exp = at_ns.saturating_add(rule_ttl_ns(FastLinkRuleKind::Subject));
-        let template_exp = at_ns.saturating_add(rule_ttl_ns(FastLinkRuleKind::Template));
+        let template_exp = at_ns.saturating_add(template_rule_ttl_ns());
         let mut stmt = conn.prepare_cached(
             "UPDATE fast_link_rules
              SET target_kind = 'workstreams',
                  workstream_ids_json = ?2,
                  proposal_id = NULL,
                  last_hit_at = ?3,
-                 expires_at = max(
-                   expires_at,
-                   CASE rule_kind WHEN 'subject' THEN ?4 ELSE ?5 END
-                 )
-             WHERE rule_key = ?1",
+                 expires_at = max(expires_at, ?4)
+             WHERE rule_key = ?1
+               AND rule_kind = 'template'
+               AND (
+                 subject GLOB 'splunk:search:*'
+                 OR subject GLOB 'splunk:query:*'
+                 OR subject GLOB 'splunk:event:*'
+               )",
         )?;
         for key in rule_keys {
-            stmt.execute(params![
-                key.as_str(),
-                ws_json.as_str(),
-                at_ns,
-                subject_exp,
-                template_exp,
-            ])?;
+            stmt.execute(params![key.as_str(), ws_json.as_str(), at_ns, template_exp])?;
         }
     }
     Ok(())
@@ -1150,7 +1125,6 @@ fn relink_fast_link_rules(
 
 struct RawFastLinkRuleRow {
     rule_key: String,
-    rule_kind: String,
     bridge_id: String,
     event_kind: String,
     subject: String,
@@ -1259,7 +1233,7 @@ impl Store {
             &mut wake_set,
             &mut result,
         )?;
-        prune_expired_fast_link_rules(&tx, at_ns)?;
+        prune_fast_link_rules(&tx, at_ns)?;
         upsert_fast_link_rules(&tx, &batch.fast_link_rules, Some(&temp_map), at_ns)?;
 
         tx.prepare_cached("UPDATE agent_intake SET cursor = ?1 WHERE only = 1")?
@@ -1298,7 +1272,7 @@ impl Store {
             &mut wake_set,
             &mut result,
         )?;
-        prune_expired_fast_link_rules(&tx, at_ns)?;
+        prune_fast_link_rules(&tx, at_ns)?;
         upsert_fast_link_rules(&tx, &batch.rules, None, at_ns)?;
 
         if let Some(through) = batch.through {
@@ -1310,8 +1284,9 @@ impl Store {
         Ok(result)
     }
 
-    /// Returns non-expired fast-link rules whose targets are still active, ordered most recently
-    /// hit first (`last_hit_at DESC, rule_key ASC`), limited to [`MAX_ACTIVE_FAST_LINK_RULES`].
+    /// Returns non-expired Splunk template fast-link rules whose targets are still active, ordered
+    /// most recently hit first (`last_hit_at DESC, rule_key ASC`), limited to
+    /// [`MAX_ACTIVE_FAST_LINK_RULES`].
     pub fn active_fast_link_rules(
         &self,
         now: Timestamp,
@@ -1333,11 +1308,17 @@ impl Store {
         };
         let raw_rows: Vec<RawFastLinkRuleRow> = {
             let mut stmt = self.conn.prepare_cached(
-                "SELECT rule_key, rule_kind, bridge_id, event_kind, subject, meta_key, token_len,
+                "SELECT rule_key, bridge_id, event_kind, subject, meta_key, token_len,
                         template, target_kind, workstream_ids_json, proposal_id, last_hit_at,
                         expires_at, hits
                  FROM fast_link_rules
                  WHERE expires_at > ?1
+                   AND rule_kind = 'template'
+                   AND (
+                     subject GLOB 'splunk:search:*'
+                     OR subject GLOB 'splunk:query:*'
+                     OR subject GLOB 'splunk:event:*'
+                   )
                  ORDER BY last_hit_at DESC, rule_key ASC
                  LIMIT ?2",
             )?;
@@ -1349,19 +1330,18 @@ impl Store {
                 |r| {
                     Ok(RawFastLinkRuleRow {
                         rule_key: r.get(0)?,
-                        rule_kind: r.get(1)?,
-                        bridge_id: r.get(2)?,
-                        event_kind: r.get(3)?,
-                        subject: r.get(4)?,
-                        meta_key: r.get(5)?,
-                        token_len: r.get(6)?,
-                        template: r.get(7)?,
-                        target_kind: r.get(8)?,
-                        workstream_ids_json: r.get(9)?,
-                        proposal_id: r.get(10)?,
-                        last_hit_at: r.get(11)?,
-                        expires_at: r.get(12)?,
-                        hits: r.get(13)?,
+                        bridge_id: r.get(1)?,
+                        event_kind: r.get(2)?,
+                        subject: r.get(3)?,
+                        meta_key: r.get(4)?,
+                        token_len: r.get(5)?,
+                        template: r.get(6)?,
+                        target_kind: r.get(7)?,
+                        workstream_ids_json: r.get(8)?,
+                        proposal_id: r.get(9)?,
+                        last_hit_at: r.get(10)?,
+                        expires_at: r.get(11)?,
+                        hits: r.get(12)?,
                     })
                 },
             )?
@@ -1406,7 +1386,6 @@ impl Store {
                 "discard" => FastLinkTarget::Discard,
                 other => return Err(StoreError::decode("fast link target kind", other)),
             };
-            let rule_kind = FastLinkRuleKind::parse(&row.rule_kind)?;
             let bridge = BridgeId::try_from(row.bridge_id)
                 .map_err(|e| StoreError::decode("bridge id", e))?;
             let token_len = u32::try_from(row.token_len)
@@ -1414,7 +1393,6 @@ impl Store {
             let hits = from_col(row.hits, "fast link hits")?;
             out.push(FastLinkRuleRecord {
                 rule_key: row.rule_key,
-                rule_kind,
                 bridge,
                 event_kind: row.event_kind,
                 subject: row.subject,
@@ -1899,19 +1877,15 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let subject: Option<String> = tx
-            .prepare_cached("SELECT subject FROM events WHERE bridge_id = ?1 AND id = ?2")?
-            .query_row(
-                params![params.bridge.as_str(), params.event_id.as_str()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(subject) = subject else {
+        let exists: bool = tx
+            .prepare_cached("SELECT 1 FROM events WHERE bridge_id = ?1 AND id = ?2")?
+            .exists(params![params.bridge.as_str(), params.event_id.as_str()])?;
+        if !exists {
             return Err(not_found(format!(
                 "no event {} on bridge {}",
                 params.event_id, params.bridge
             )));
-        };
+        }
         let fast_link_key: Option<String> = tx
             .prepare_cached(
                 "SELECT fast_link_key FROM event_categorizations
@@ -1929,7 +1903,6 @@ impl Store {
         {
             rule_keys.insert(key);
         }
-        rule_keys.insert(format!("sub:{}:{subject}", params.bridge.as_str()));
         for ws_id in &params.workstream_ids {
             let ws_exists: bool = tx
                 .prepare_cached("SELECT 1 FROM workstreams WHERE id = ?1")?

@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use super::launch::{Launch, LaunchFor, Launcher};
 use super::restart::{Reasked, Requests};
 use super::store::{
-    AskChanges, AskSaved, BridgeWait, CategorizeWrite, Current, FastLinkRule, FastLinkRuleKind,
+    AskChanges, AskSaved, BridgeWait, CategorizeWrite, Current, FastLinkRule,
     FastLinkRuleTargetInput, FastLinkTarget, FastLinkWrite, HostSessionId, HostStore, IntakeStore,
     Interrupted, LiveSessionConfig, MAX_EVENTS_AFTER, NewAsk, RunOutcome, SessionRecord,
     StoreError, StoredEvent, UpsertFastLinkRule,
@@ -449,9 +449,7 @@ impl Inner {
         let mut resolved: Vec<FastLinkRule> = Vec::with_capacity(rules.len());
         let mut next_prop = self.next_proposal;
         for rule in rules {
-            if rule.rule_kind == FastLinkRuleKind::Subject
-                && matches!(rule.target, FastLinkRuleTargetInput::Discard)
-            {
+            if !crate::categorizer::cluster::is_splunk_subject(&rule.subject) {
                 continue;
             }
             let target = match &rule.target {
@@ -486,7 +484,6 @@ impl Inner {
             };
             resolved.push(FastLinkRule {
                 rule_key: rule.rule_key.clone(),
-                rule_kind: rule.rule_kind,
                 bridge: rule.bridge.clone(),
                 event_kind: rule.event_kind.clone(),
                 subject: rule.subject.clone(),
@@ -573,7 +570,13 @@ impl IntakeStore for MemoryStore {
         &self,
         _at: Timestamp,
     ) -> BoxFuture<'_, Result<Vec<FastLinkRule>, StoreError>> {
-        let rules = self.lock().fast_link_rules.values().cloned().collect();
+        let rules = self
+            .lock()
+            .fast_link_rules
+            .values()
+            .filter(|r| crate::categorizer::cluster::is_splunk_subject(&r.subject))
+            .cloned()
+            .collect();
         Box::pin(async move { Ok(rules) })
     }
 

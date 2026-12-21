@@ -358,8 +358,8 @@ fn build_rolled_up(
 
 /// Rolls up a batch of undelivered workstream events for a single Lead wake turn.
 ///
-/// 1:1 entity events are prioritized in full up to [`MAX_FULL_EVENTS_PER_WAKE`]. Template-clustered
-/// stream/log/alert events are grouped with [`DrainClusterer`], keeping up to
+/// Non-Splunk events are prioritized in full up to [`MAX_FULL_EVENTS_PER_WAKE`]. Splunk events
+/// (`is_template_clustered`) are grouped with [`DrainClusterer`], keeping up to
 /// [`MAX_SAMPLES_PER_TEMPLATE`] representative samples (oldest + 2 newest when > 3) within the
 /// remaining slots and summarizing omitted events in [`RolledUpEventGroup`]. Every serialized event
 /// has its `text` capped to [`MAX_LEAD_EVENT_TEXT_BYTES`], and total serialized batch JSON is

@@ -941,10 +941,10 @@ pub(in crate::store::proposals) fn card_of(
     load(conn, key)?.map(|a| card(conn, &a)).transpose()
 }
 
-/// Exactly one immutable Activity item per reservation. The sequence orders retries
-/// even when the clock repeats or goes backwards. A withdrawn countdown has no item.
-const LAST_ACTION: &str = "SELECT idempotency_key FROM activity
-    WHERE proposal_id = ?1 AND type = 'action' ORDER BY seq DESC LIMIT 1";
+/// Exactly one immutable action row per reservation. `rowid` orders retries
+/// even when the clock repeats or goes backwards, and survives workstream deletion.
+const LAST_ACTION: &str = "SELECT idempotency_key FROM actions
+    WHERE proposal_id = ?1 ORDER BY rowid DESC LIMIT 1";
 
 /// The latest attempt's card and whether its bridge registration has ended. The
 /// executor may have learned more since the proposal was put away.

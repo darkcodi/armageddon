@@ -1,6 +1,7 @@
-//! Settings → Playbooks (Proposal §2 & §7).
-//! Plain-English playbooks with trigger criteria (`When`), optional agent instructions (`Do`),
-//! model, per-playbook rate/spend budgets, and starter presets.
+//! Settings → Playbooks.
+//! Plain-English playbooks with a single unified `Prompt`, explicit Permissions / Autonomy
+//! (`Propose only` | `Auto read subagents` | `Auto write subagents`), optional model, per-playbook
+//! rate/spend budgets, and starter presets.
 
 mod form;
 #[cfg(test)]
@@ -9,7 +10,8 @@ mod tests;
 use std::collections::HashMap;
 
 use armageddon_proto::local_api::playbooks::{
-    DeletePlaybook, ListPlaybooks, Playbook, PlaybookList, PlaybookPreset, UpdatePlaybook,
+    DeletePlaybook, ListPlaybooks, Playbook, PlaybookAutonomy, PlaybookList, PlaybookPreset,
+    UpdatePlaybook,
 };
 use armageddon_proto::local_api::{Capability, PlaybookId};
 use gpui::{
@@ -46,8 +48,9 @@ struct Editor {
     editing: Option<PlaybookId>,
     preset: Option<String>,
     name: Entity<InputState>,
-    when: Entity<TextareaState>,
-    do_instructions: Entity<TextareaState>,
+    prompt: Entity<TextareaState>,
+    autonomy: PlaybookAutonomy,
+    autonomy_focus: FocusHandle,
     model: Entity<InputState>,
     max_runs_per_hour: Entity<InputState>,
     max_open_per_subject: Entity<InputState>,
@@ -69,22 +72,15 @@ impl Editor {
             input.set_value(values.name, window, cx);
             input
         });
-        let when = cx.new(|cx| {
+        let prompt = cx.new(|cx| {
             let mut area = TextareaState::new(window, cx)
-                .auto_grow(2, 5)
-                .placeholder("Describe when triage should trigger this playbook");
-            area.set_value(values.when, window, cx);
-            area
-        });
-        let do_instructions = cx.new(|cx| {
-            let mut area = TextareaState::new(window, cx)
-                .auto_grow(3, 8)
-                .placeholder("Instructions for the agent run (optional)");
-            area.set_value(values.do_instructions, window, cx);
+                .auto_grow(4, 10)
+                .placeholder("Describe when to act and what to do");
+            area.set_value(values.prompt, window, cx);
             area
         });
         let model = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder("sonnet");
+            let mut input = InputState::new(window, cx).placeholder("Default");
             input.set_value(values.model, window, cx);
             input
         });
@@ -118,20 +114,19 @@ impl Editor {
                 }
             }));
         }
-        for area in [&when, &do_instructions] {
-            subs.push(cx.subscribe(area, |_, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
-            }));
-        }
+        subs.push(cx.subscribe(&prompt, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        }));
 
         Self {
             editing,
             preset: values.preset,
             name,
-            when,
-            do_instructions,
+            prompt,
+            autonomy: values.autonomy,
+            autonomy_focus: cx.focus_handle().tab_stop(true),
             model,
             max_runs_per_hour,
             max_open_per_subject,
@@ -145,8 +140,8 @@ impl Editor {
     fn values(&self, cx: &App) -> DraftValues {
         DraftValues {
             name: self.name.read(cx).value().to_string(),
-            when: self.when.read(cx).value().to_string(),
-            do_instructions: self.do_instructions.read(cx).value().to_string(),
+            prompt: self.prompt.read(cx).value().to_string(),
+            autonomy: self.autonomy,
             model: self.model.read(cx).value().to_string(),
             max_runs_per_hour: self.max_runs_per_hour.read(cx).value().to_string(),
             max_open_per_subject: self.max_open_per_subject.read(cx).value().to_string(),
@@ -166,9 +161,7 @@ impl Editor {
         ] {
             input.update(cx, |s, cx| s.set_disabled(disabled, cx));
         }
-        for area in [&self.when, &self.do_instructions] {
-            area.update(cx, |s, cx| s.set_disabled(disabled, cx));
-        }
+        self.prompt.update(cx, |s, cx| s.set_disabled(disabled, cx));
     }
 }
 
@@ -385,8 +378,8 @@ impl Playbooks {
             id: pb.id.clone(),
             name: pb.name,
             enabled: !pb.enabled,
-            when: pb.when,
-            do_instructions: pb.do_instructions,
+            prompt: pb.prompt,
+            autonomy: pb.autonomy,
             model: pb.model,
             budget: pb.budget,
         };
@@ -503,17 +496,20 @@ impl Playbooks {
             )
         };
 
-        let when_area = ui::field_box(
-            look_for(Field::When, editor.when.focus_handle(cx).is_focused(window)),
+        let prompt_area = ui::field_box(
+            look_for(
+                Field::Prompt,
+                editor.prompt.focus_handle(cx).is_focused(window),
+            ),
             cx,
         )
-        .debug_selector(|| "playbook-field-when".into())
-        .min_h(px(64.))
+        .debug_selector(|| "playbook-field-prompt".into())
+        .min_h(px(120.))
         .items_start()
         .py(px(6.))
         .child(
             div().typed().min_w_0().flex_1().child(
-                Textarea::new(&editor.when)
+                Textarea::new(&editor.prompt)
                     .appearance(false)
                     .disabled(disabled)
                     .px_0()
@@ -523,27 +519,36 @@ impl Playbooks {
             ),
         );
 
-        let do_area = ui::field_box(
-            look_for(
-                Field::Do,
-                editor.do_instructions.focus_handle(cx).is_focused(window),
-            ),
+        let autonomy_choices = [
+            PlaybookAutonomy::ProposeOnly,
+            PlaybookAutonomy::AutonomousReadSubagents,
+            PlaybookAutonomy::AutonomousWriteSubagents,
+        ];
+        let this_entity = cx.entity();
+        let autonomy_strip = ui::segmented(
+            "playbook-autonomy",
+            &[
+                "Propose only",
+                "Auto read subagents",
+                "Auto write subagents",
+            ],
+            autonomy_choices
+                .iter()
+                .position(|a| *a == editor.autonomy)
+                .unwrap_or(0),
+            &editor.autonomy_focus,
+            move |ix, _, cx| {
+                this_entity.update(cx, |this, cx| {
+                    if !this.locked(cx)
+                        && let Some(ed) = &mut this.editor
+                    {
+                        ed.autonomy = autonomy_choices[ix];
+                        cx.notify();
+                    }
+                });
+            },
+            window,
             cx,
-        )
-        .debug_selector(|| "playbook-field-do".into())
-        .min_h(px(96.))
-        .items_start()
-        .py(px(6.))
-        .child(
-            div().typed().min_w_0().flex_1().child(
-                Textarea::new(&editor.do_instructions)
-                    .appearance(false)
-                    .disabled(disabled)
-                    .px_0()
-                    .py_0()
-                    .text_size(px(13.))
-                    .line_height(px(20.)),
-            ),
         );
 
         let save_state = if self.pending == Pending::Saving {
@@ -650,20 +655,20 @@ impl Playbooks {
             .child(
                 v_flex()
                     .gap(px(4.))
-                    .child(field_label("When", cx))
-                    .child(when_area)
+                    .child(field_label("Prompt", cx))
+                    .child(prompt_area)
                     .child(caption(
-                        "Triage reads When on every batch — keep it short.",
+                        "One plain-English instruction telling the Lead agent when to act and what to do.",
                         cx,
                     )),
             )
             .child(
                 v_flex()
                     .gap(px(4.))
-                    .child(field_label("Do", cx))
-                    .child(do_area)
+                    .child(field_label("Permissions / Autonomy", cx))
+                    .child(h_flex().child(autonomy_strip))
                     .child(caption(
-                        "Read only when this playbook runs. Leave empty for triage-only workstream rules.",
+                        "Outbound bridge actions and git push always require approval rules.",
                         cx,
                     )),
             )
@@ -847,14 +852,13 @@ impl Playbooks {
                     window,
                     cx,
                 );
-                let mut meta = format!(
-                    "{} · {}",
-                    agent_words::visible(pb.model.as_str()),
+                let model_label = pb.model.as_ref().map_or("Default", |m| m.as_str());
+                let meta = format!(
+                    "{} · {} · {}",
+                    form::autonomy_label(pb.autonomy),
+                    agent_words::visible(model_label),
                     form::budget_summary(&pb.budget)
                 );
-                if pb.do_instructions.trim().is_empty() {
-                    meta.push_str(" · Triage only");
-                }
                 let edit_pb = pb.clone();
                 let delete_id = pb.id.clone();
                 let btn_state = if disabled {
@@ -935,9 +939,11 @@ impl Playbooks {
                 ButtonState::Ready
             };
             for (i, preset) in presets.into_iter().enumerate() {
+                let model_label = preset.model.as_ref().map_or("Default", |m| m.as_str());
                 let meta = format!(
-                    "{} · {}",
-                    agent_words::visible(preset.model.as_str()),
+                    "{} · {} · {}",
+                    form::autonomy_label(preset.autonomy),
+                    agent_words::visible(model_label),
                     form::budget_summary(&preset.budget)
                 );
                 let chosen = preset.clone();

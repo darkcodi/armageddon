@@ -9,10 +9,6 @@ use armageddon_agents::mcp::result::{DATA_NOTE, PERSON_NOTE};
 use armageddon_proto::local_api::pins::PressPin;
 use common::api::Client;
 
-fn event(n: u32) -> Value {
-    json!({"on":{"on":"event","bridge":"b1","id":common::event(n)["id"]}})
-}
-
 /// A daemon with a bridge and two events, its agents started on `scripts`.
 async fn fixture(scripts: Vec<Script>) -> (Harness, Arc<FakeLauncher>, Record) {
     let mut h = Harness::start(Options {
@@ -33,9 +29,27 @@ async fn fixture(scripts: Vec<Script>) -> (Harness, Arc<FakeLauncher>, Record) {
     (h, launcher, record)
 }
 
-/// An investigation of event `n`, its first run under way.
+/// A workstream Lead for event `n`, woken via a user message so its run is under way.
 async fn investigate(app: &mut Client, n: u32) -> Value {
-    app.ok("agents.investigate", event(n)).await
+    let ws = app
+        .ok(
+            "workstreams.create",
+            json!({
+                "key": format!("pin-ws-{n}"),
+                "title": format!("Pin WS {n}"),
+                "priority": "normal",
+                "links": [],
+                "folders": []
+            }),
+        )
+        .await;
+    let lead_id = ws["lead_session"].as_str().unwrap().to_owned();
+    app.ok(
+        "agents.message",
+        json!({"session": lead_id, "text": format!("Work on event {n}")}),
+    )
+    .await;
+    app.ok("agents.get", json!({"session": lead_id})).await["head"].clone()
 }
 
 /// "Deploy pay/api?": a choice, a row of buttons, a checklist and a field.
@@ -127,9 +141,9 @@ fn raw_session(h: &Harness, n: u32) -> armageddon_proto::local_api::SessionId {
     rusqlite::Connection::open(h.data.join("armageddon.db"))
         .unwrap()
         .execute(
-            "INSERT INTO agent_sessions (id, role, cwd, claude, model, state, state_name,
+            "INSERT INTO agent_sessions (id, kind, capability, cwd, claude_session_id, model, state, state_name,
                started_at, ran_ms, host)
-             VALUES (?1, 'investigator', '', ?1, '', '{\"state\":\"working\"}', 'working', 0,
+             VALUES (?1, 'subagent', 'read_only', '', ?1, '', '{\"state\":\"working\"}', 'working', 0,
                0, '{}')",
             [id.as_str()],
         )
@@ -161,7 +175,7 @@ async fn pin_set_sets_the_runs_own_pin_once_a_key_and_each_refusal_names_its_fie
     assert_eq!(shown[0]["id"], done["pin"]);
     assert_eq!(
         shown[0]["by"],
-        json!({"by": "agent", "role": "investigator",
+        json!({"by": "agent", "kind": "lead",
         "session": head["id"]})
     );
     assert_eq!(shown[0]["waits_on_you"], true);
@@ -285,13 +299,7 @@ async fn a_press_is_told_once_to_the_pins_own_session_and_deleted_after() {
     let (mut h, launcher, record) = fixture(vec![hang(), hang(), rests, hang()]).await;
     let mut app = h.app().await;
     let mut settings = app.ok("agents.settings_get", json!({})).await;
-    let role = settings["roles"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|r| r["role"] == "investigator")
-        .unwrap();
-    role["at_once"] = json!(3);
+    settings["subagent"]["at_once"] = json!(3);
     app.ok("agents.settings_put", json!({"settings": settings}))
         .await;
     let a = investigate(&mut app, 1).await;
@@ -388,7 +396,7 @@ async fn a_press_is_told_once_to_the_pins_own_session_and_deleted_after() {
     assert_eq!(told(&record, chose), 1);
 
     // At rest: it runs again, resumed, with the press as its turn.
-    let c = investigate(&mut app, 1).await;
+    let c = investigate(&mut app, 3).await;
     until("c's run", async || launcher.launched().len() == 3).await;
     let rested = launcher.launched()[2].0.clone();
     assert_eq!(json!(rested.session), c["id"]);

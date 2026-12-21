@@ -10,7 +10,6 @@ use crate::ids::{BranchName, CommitSha, Ref};
 use crate::limits::InvalidValue;
 use crate::local_api::bounds::MAX_LABEL_CHARS;
 use crate::macros::checked_string;
-use crate::text::is_escaped;
 
 /// A commit message, in characters.
 pub const MAX_COMMIT_MESSAGE_CHARS: usize = 4_000;
@@ -18,19 +17,19 @@ pub const MAX_COMMIT_MESSAGE_CHARS: usize = 4_000;
 pub const MAX_EMAIL_BYTES: usize = 254;
 /// A remote's URL, in bytes.
 pub const MAX_REMOTE_URL_BYTES: usize = 2_048;
+/// A local folder path, in bytes.
+pub const MAX_FOLDER_PATH_BYTES: usize = 4_096;
 
-/// `git.push`: adds one reviewed commit to an MR's own source branch, moving it from `base` to
-/// `new`.
+/// `git.push`: pushes one reviewed commit from a local repository folder to a remote branch,
+/// moving it from `base` (or creating it when `base` is absent) to `new`.
 ///
 /// The executor runs `git push --porcelain --atomic
-/// --force-with-lease=refs/heads/<branch>:<base> <remote> <new>:refs/heads/<branch>`. The lease
-/// makes "the branch is still at `base`" atomic at the remote, and the refspec has no `+`, so
-/// nothing is ever overwritten. Just before it pushes, the executor checks that `new`'s only
-/// parent is `base` and that its author, committer and message are these. A lost answer is
-/// settled by reading the remote's ref, never by a second push.
-///
-/// **The branch.** `branch` is the MR's own source branch, as its bridge reports the MR, checked
-/// when the push is proposed and again at dispatch. An MR from a fork gets no push.
+/// --force-with-lease=refs/heads/<branch>:<base> <remote> <new>:refs/heads/<branch>` when `base`
+/// is set, or `--force-with-lease=refs/heads/<branch>:` when creating a brand-new branch. The
+/// lease makes the precondition atomic at the remote, and the refspec has no `+`, so nothing is
+/// ever overwritten. Just before it pushes, the executor checks that `new`'s parent matches
+/// `base` and that its author, committer and message are these. A lost answer is settled by
+/// reading the remote's ref, never by a second push.
 ///
 /// **The person's own git.** It is the person's `git push`: their global config, credential
 /// helper, ssh config and agent, and their global hooks, which run (no `--no-verify`). It runs
@@ -48,24 +47,26 @@ pub const MAX_REMOTE_URL_BYTES: usize = 2_048;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GitPush {
-    /// Where it goes, as the person entered it for the project.
+    /// Absolute path to the local git repository folder to push from.
+    #[schemars(length(min = 1, max = MAX_FOLDER_PATH_BYTES))]
+    pub folder: String,
+    /// Where it goes, as configured for the repository.
     pub remote: RemoteUrl,
-    /// The MR's own source branch, at `base` until this push.
+    /// The branch to push to, at `base` until this push (or absent for a brand-new branch).
     pub branch: BranchName,
+    /// The expected remote head before the push; null when creating a brand-new branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<CommitSha>,
     /// The commit published: a full id, 40 or 64 lowercase hex digits.
     pub new: CommitSha,
-    /// The project, e.g. `gitlab:project:pay/api`.
-    pub project: Ref,
-    /// The project's MR the commit fixes, e.g. `gitlab:mr:pay/api!120`.
-    pub change: Ref,
-    /// The MR's verified head, which the commit is built on: `new`'s only parent, and where the
-    /// branch must still be.
-    pub base: CommitSha,
     pub author: Signature,
     pub committer: Signature,
     /// The commit's message, byte for byte: 1 to 4000 characters, with no control character
     /// but a line feed.
     pub message: String,
+    /// Optional display ref for an associated change (e.g. a PR or MR ref).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<Ref>,
 }
 
 /// A commit's author or committer, without the date.
@@ -81,18 +82,19 @@ impl GitPush {
     /// The values the daemon refuses, each at its path in the payload.
     pub fn check(&self) -> Result<(), Vec<Problem>> {
         let mut problems = Vec::new();
-        for (path, sha) in [("new", &self.new), ("base", &self.base)] {
-            if !full(sha) {
-                problems.push(Problem::new(path, "a full commit id in lowercase"));
+        if let Some(why) = folder_path_problem(&self.folder) {
+            problems.push(Problem::new("folder", why));
+        }
+        if !full(&self.new) {
+            problems.push(Problem::new("new", "a full commit id in lowercase"));
+        }
+        if let Some(base) = &self.base {
+            if !full(base) {
+                problems.push(Problem::new("base", "a full commit id in lowercase"));
             }
-        }
-        if self.new == self.base {
-            problems.push(Problem::new("new", "differs from base"));
-        }
-        if !is_project_ref(&self.project) {
-            problems.push(Problem::new("project", "a project"));
-        } else if !contains_merge_request(&self.project, &self.change) {
-            problems.push(Problem::new("change", "an MR of the project"));
+            if &self.new == base {
+                problems.push(Problem::new("new", "differs from base"));
+            }
         }
         for (path, who) in [("author", &self.author), ("committer", &self.committer)] {
             who.check(path, &mut problems);
@@ -116,6 +118,27 @@ impl GitPush {
             Err(problems)
         }
     }
+}
+
+/// Validates a local absolute folder path: non-empty, bounded bytes, starts with `/`, no control
+/// or null characters, and no `..` traversal component.
+pub(crate) fn folder_path_problem(path: &str) -> Option<&'static str> {
+    if path.is_empty() {
+        return Some("must not be empty");
+    }
+    if path.len() > MAX_FOLDER_PATH_BYTES {
+        return Some("too long (max 4096 bytes)");
+    }
+    if !path.starts_with('/') {
+        return Some("must be an absolute path");
+    }
+    if path.chars().any(|c| c.is_control()) {
+        return Some("must not contain control characters or null bytes");
+    }
+    if path.split('/').any(|part| part == "..") {
+        return Some("must not contain '..' traversal");
+    }
+    None
 }
 
 fn full(sha: &CommitSha) -> bool {
@@ -249,29 +272,6 @@ fn check_remote(value: &str) -> Result<(), InvalidValue> {
         return bad("its port isn't 1 to 65535");
     }
     Ok(())
-}
-
-fn component(part: &str) -> bool {
-    !matches!(part, "" | "." | "..")
-}
-
-fn is_project_ref(project: &Ref) -> bool {
-    project.ref_type() == "project"
-        && project.key().split('/').all(component)
-        && !project.key().contains(['!', ':', '\\'])
-        && !project.key().chars().any(is_escaped)
-}
-
-fn contains_merge_request(project: &Ref, subject: &Ref) -> bool {
-    is_project_ref(project)
-        && subject.ref_type() == "mr"
-        && project.system() == subject.system()
-        && subject.key().split_once('!').is_some_and(|(name, iid)| {
-            name == project.key()
-                && !iid.is_empty()
-                && !iid.starts_with('0')
-                && iid.bytes().all(|b| b.is_ascii_digit())
-        })
 }
 
 #[cfg(test)]

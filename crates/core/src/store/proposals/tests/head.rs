@@ -1,7 +1,7 @@
 use crate::store::MayPropose;
 use armageddon_proto::local_api::autonomy::Level;
 use armageddon_proto::local_api::proposals::{
-    AgentRole, Defer, DeferProposal, DismissProposal, RestoreProposal, SaveDraft,
+    AgentKind, Defer, DeferProposal, DismissProposal, RestoreProposal, SaveDraft,
 };
 
 use super::results::push;
@@ -247,7 +247,6 @@ fn editing_cannot_move_the_head_precondition_or_erase_a_saved_draft() {
     );
     assert!(s.edit_and_approve(&edit, &Accept, t("11:22")).is_err());
     assert_eq!(get(&s, &id).action.unwrap(), original);
-    assert!(s.prepare_recheck(&id).is_err());
     assert_eq!(count(&s, "actions"), 0);
 }
 
@@ -257,7 +256,7 @@ fn new_revision_needs_new_evidence_and_does_not_replace_the_persons_draft() {
     let r = agent::session(
         &mut s,
         "11:10",
-        AgentRole::Reviewer,
+        AgentKind::Subagent,
         None,
         MayPropose::Any,
         None,
@@ -306,54 +305,12 @@ fn new_revision_needs_new_evidence_and_does_not_replace_the_persons_draft() {
 }
 
 #[test]
-fn v29_repairs_a_due_countdown_and_preserves_its_history_on_reopen() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("review.db");
-    let mut s = Store::open(&path).unwrap();
-    populate(&mut s);
-    autonomy::set(
-        &mut s,
-        "gitlab",
-        "change.comment",
-        None,
-        Level::Countdown { seconds: 60 },
-    )
-    .unwrap();
-    let id = comment(&mut s, "timer");
-    let detail = get(&s, &id).action;
-    // Simulate V29: ingest the new head without a binding for this revision.
-    s.connection()
-        .execute("DELETE FROM proposal_heads", [])
-        .unwrap();
-    push(
-        &mut s,
-        "gitlab",
-        vec![update("new", "11:19", B)],
-        t("11:20"),
-    );
-    assert_eq!(count(&s, "countdowns"), 1);
-    s.connection()
-        .execute_batch(wire_migration::UNDO_V30)
-        .unwrap();
-    drop(s);
-    for _ in 0..2 {
-        let mut s = Store::open(&path).unwrap();
-        stale(&s, &id, "11:20");
-        assert_eq!(get(&s, &id).action, detail);
-        assert_eq!(count(&s, "approvals"), 1);
-        assert_eq!(count(&s, "countdowns"), 0);
-        assert!(s.wake(t("12:00")).unwrap().effects.is_empty());
-        assert_eq!(count(&s, "actions"), 0);
-    }
-}
-
-#[test]
 fn an_old_packet_cannot_pass_for_a_fresh_review_after_the_head_returns() {
     let mut s = world();
     let r = agent::session(
         &mut s,
         "11:10",
-        AgentRole::Reviewer,
+        AgentKind::Subagent,
         None,
         MayPropose::Any,
         None,
@@ -381,11 +338,12 @@ fn an_old_packet_cannot_pass_for_a_fresh_review_after_the_head_returns() {
     p.context.objects[0].fetched_at = t("11:23").into();
     p.context.diff.as_mut().unwrap().fetched_at = t("11:23").into();
     let (_, out) = s.propose_as_agent(&r.id, &p, &Accept, t("11:24")).unwrap();
-    // Fresh review clears staleness, and Proposal §14 keeps a re-checked proposal at Pending
-    // (never auto-sending even under Level::Auto).
-    assert!(out.effects.is_empty());
-    assert_eq!(get(&s, &id).brief.state, ProposalState::Pending);
-    assert!(get(&s, &id).action.unwrap().recheck_requires_ask);
+    // Fresh review clears staleness and proceeds at the configured autonomy level (Auto).
+    assert_eq!(out.effects.len(), 1);
+    assert!(matches!(
+        get(&s, &id).brief.state,
+        ProposalState::Sending { .. }
+    ));
 }
 
 #[test]

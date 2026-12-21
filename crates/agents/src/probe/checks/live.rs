@@ -25,7 +25,7 @@ use crate::mcp::host::{
 };
 use crate::mcp::rpc::{self, Line};
 use crate::mcp::{Bounds, Server};
-use crate::model::{McpTool, Role};
+use crate::model::{AgentKind, McpTool, SubagentCapability};
 use crate::probe::canary::Canaries;
 use crate::probe::expect::{self, Expected};
 use crate::probe::{Ctx, cleanup};
@@ -76,9 +76,11 @@ impl ToolHost for ProbeHost {
     fn run(&self, _run: &RunRef) -> BoxFuture<'_, Option<RunRecord>> {
         Box::pin(async {
             Some(RunRecord {
-                role: Role::Assistant,
+                kind: AgentKind::Lead,
+                capability: SubagentCapability::ReadOnly,
+                turn_source: crate::mcp::TurnSource::EventDriven,
                 live: true,
-                worktree: None,
+                write_dirs: Vec::new(),
                 proposes: Proposes::Any,
                 workstream: None,
             })
@@ -339,7 +341,13 @@ pub(super) async fn endpoint(ctx: &Ctx) -> Result<(), String> {
     let parent = ep.parent();
     let marker = format!("PROBE-DATA-{}", nonce());
     let mut p = ctx
-        .prepare("product", Role::Assistant, &cwd, endpoint_list())
+        .prepare(
+            "product",
+            AgentKind::Lead,
+            SubagentCapability::ReadOnly,
+            &cwd,
+            endpoint_list(),
+        )
         .map_err(s)?;
     p.spec.mcp_config = ep.write_config(&armctl).map_err(s)?;
     let config = p.spec.mcp_config.clone();
@@ -494,7 +502,7 @@ pub(super) fn judge_endpoint(ev: &Evidence) -> Verdict {
                 .collect()
         })
     });
-    let want: Vec<String> = tools_for(Role::Assistant)
+    let want: Vec<String> = tools_for(AgentKind::Lead, SubagentCapability::ReadOnly)
         .iter()
         .map(|t| t.name().to_owned())
         .collect();
@@ -641,16 +649,20 @@ pub(super) async fn fence(ctx: &Ctx) -> Result<(), String> {
         let mut p = ctx
             .prepare(
                 label,
-                Role::Coder,
+                AgentKind::Subagent,
+                SubagentCapability::WriteFolders,
                 &work,
                 fence_list(&work, &outside, tried),
             )
             .map_err(s)?;
+        p.spec.write_dirs = vec![work.clone()];
         p.spec.prompt = Some(FENCE_PROMPT.into());
         p.spec.hook = Some(hook::command(
             &armctl,
-            Role::Coder,
-            Some(&work),
+            AgentKind::Subagent,
+            SubagentCapability::WriteFolders,
+            std::slice::from_ref(&work),
+            &[],
             Some(&api.socket),
         ));
         let msg = expect::script_message(&p.expected, "reply DONE.");

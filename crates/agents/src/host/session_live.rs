@@ -57,13 +57,29 @@ impl Task {
             .launch_for(rec, run, true)
             .await
             .map_err(|_| HostError::Gone)?;
-        let model = self
+        let live_cfg = self
             .shared
-            .snapshot(rec.setup.role)
-            .map(|(model, _)| model)
+            .parts
+            .store
+            .live_session_config(rec.id.clone())
+            .await
+            .ok()
+            .flatten();
+        let (write_dirs, deny_read, sandbox_dir, cfg_model) = match live_cfg {
+            Some(c) => (c.write_dirs, c.deny_read, c.sandbox_dir, c.model),
+            None => (
+                launch.write_dirs.clone(),
+                launch.deny_read.clone(),
+                rec.setup.sandbox_dir.clone(),
+                None,
+            ),
+        };
+        let model = cfg_model
+            .or_else(|| self.shared.snapshot(rec.setup.kind).map(|(m, _)| m))
             .or_else(|| rec.setup.model.clone());
         let spec = SessionSpec {
-            role: rec.setup.role,
+            kind: rec.setup.kind,
+            capability: rec.setup.capability,
             id: rec.claude.clone(),
             cwd: rec.setup.cwd.clone(),
             model,
@@ -71,6 +87,9 @@ impl Task {
             budget: None,
             mcp_config: launch.mcp_config.clone(),
             hook: launch.hook.clone(),
+            write_dirs,
+            deny_read,
+            sandbox_dir: sandbox_dir.clone(),
         };
         let command = self
             .shared
@@ -78,7 +97,8 @@ impl Task {
             .runtime
             .live_launch(&spec)
             .map_err(|_| HostError::Gone)?;
-        let (handover, settings) = live::prepare(command, live, &rec.claude)?;
+        let (handover, settings) =
+            live::prepare(command, live, &rec.claude, sandbox_dir.as_deref())?;
         let mut terminal = Terminal {
             launch,
             settings,
@@ -284,14 +304,16 @@ impl Task {
             return After::Lost;
         };
         let live = live.clone();
-        rec.state = SessionState::Queued {
-            why: Held::AtOnce,
-            since: self.now(),
-        };
+        let has_turn = rec.queued_turn.is_some();
         rec.resumed_after_restart = false;
-        if rec.queued_turn.is_none() {
-            rec.queued_turn = Some(Turn::go_on());
-        }
+        rec.state = if has_turn {
+            SessionState::Queued {
+                why: Held::AtOnce,
+                since: self.now(),
+            }
+        } else {
+            SessionState::Idle
+        };
         let saved = if end {
             self.end_run(&rec, RunOutcome::Rested).await
         } else {
@@ -300,10 +322,14 @@ impl Task {
         match saved {
             Ok(()) => {
                 if let Some(tx) = reply {
-                    LiveSettings::finish(&rec.claude, &live);
+                    LiveSettings::finish_in(rec.setup.sandbox_dir.as_deref(), &rec.claude, &live);
                     let _ = tx.send(Ok(rec.clone()));
                 }
-                After::Again(rec)
+                if has_turn {
+                    After::Again(rec)
+                } else {
+                    After::Rest(rec)
+                }
             }
             Err(e) => {
                 if let Some(tx) = reply {

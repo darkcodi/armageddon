@@ -1,0 +1,20 @@
+{
+  "request": {
+    "id": 304,
+    "method": "commitments.update",
+    "params": {
+      "id": "cmt_01JFC000000000000000000001",
+      "text": "Merge pay/api!123 before Thursday release",
+      "done": true
+    }
+  },
+  "response": {
+    "id": 304,
+    "result": {
+      "id": "cmt_01JFC000000000000000000001",
+      "text": "Merge pay/api!123 before Thursday release",
+      "done_at": "2026-12-15T11:26:00Z",
+      "created_at": "2026-12-15T09:30:00Z"
+    }
+  }
+}

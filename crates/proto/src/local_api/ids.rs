@@ -19,10 +19,10 @@ checked_string! {
 }
 
 checked_string! {
-    /// One explicit, reversible suggestion deferral.
-    pub struct DeferralId;
-    check = |value| check_prefixed_ulid(value, "deferral id", "def_");
-    schema = {"type": "string", "pattern": "^def_[A-Za-z0-9]{26}$"};
+    /// A workstream proposal from the categorizer: `wsp_` and a ULID.
+    pub struct WorkstreamProposalId;
+    check = |value| check_prefixed_ulid(value, "workstream proposal id", "wsp_");
+    schema = {"type": "string", "pattern": "^wsp_[A-Za-z0-9]{26}$"};
 }
 
 checked_string! {
@@ -128,24 +128,3 @@ impl ModelName {
 
 /// Where a page ends: given back as `before` for the next one. Opaque to the client.
 pub type Cursor = crate::ids::OpaqueId;
-
-checked_string! {
-    /// One connection of a local repository to a review project.
-    pub struct ReviewMappingId;
-    check = |value| check_prefixed_ulid(value, "review mapping id", "repo_");
-    schema = {"type": "string", "pattern": "^repo_[A-Za-z0-9]{26}$"};
-}
-
-checked_string! {
-    /// One explicit selection for local Coder fixes. A new selection gets a fresh ID.
-    pub struct CoderMappingId;
-    check = |value| check_prefixed_ulid(value, "coder mapping id", "fix_");
-    schema = {"type": "string", "pattern": "^fix_[A-Za-z0-9]{26}$"};
-}
-
-checked_string! {
-    /// One version of a bridge's saved investigation.
-    pub struct IncidentMappingId;
-    check = |value| check_prefixed_ulid(value, "incident mapping id", "inc_");
-    schema = {"type": "string", "pattern": "^inc_[A-Za-z0-9]{26}$"};
-}

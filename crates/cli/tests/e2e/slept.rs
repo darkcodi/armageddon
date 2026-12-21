@@ -4,8 +4,7 @@
 //! is closed and the night's events are there.
 //!
 //! One DM scope every 5 minutes, with a message at 18:10 (in its history),
-//! one at 22:00 and one at 07:00. The coverage case runs on the story's
-//! UTC clock. The briefing case uses the daemon's local working day.
+//! one at 22:00 and one at 07:00. The coverage case runs on the story's UTC clock.
 
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -19,11 +18,10 @@ use armageddon_bridge::sdk::{
 use armageddon_core::clock::Clock as _;
 use armageddon_mock::{Mock, Scenario};
 use armageddon_proto::hello::Scope;
-use armageddon_proto::local_api::briefings::{Briefing, BriefingKind, Gap};
 use armageddon_proto::requests::RequestCall;
 use armageddon_proto::{ActionRequest, Problem, Window};
 use armageddond::timer::{ManualTimer, Timer as _};
-use jiff::{Timestamp, tz::TimeZone};
+use jiff::Timestamp;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
@@ -425,132 +423,5 @@ async fn the_laptop_slept_from_19_00_to_08_30() {
     night.timer.set(at("2026-12-16T08:30:00Z"));
     night.stale().await;
     night.catch_up().await;
-    night.stop().await;
-}
-
-async fn morning(api: &mut Api, at: Timestamp, since: Timestamp) -> Briefing {
-    let sheet: Briefing =
-        serde_json::from_value(api.ok("briefings.get", json!({"kind":"morning"})).await).unwrap();
-    assert_eq!(sheet.kind, BriefingKind::Morning);
-    assert_eq!(sheet.at.as_jiff(), at);
-    assert_eq!(sheet.since.as_jiff(), since);
-    assert_eq!(sheet.gaps.more, 0);
-    sheet
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn the_morning_briefing_names_the_gap_then_counts_the_overnight_arrivals() {
-    // The mock shifts the story to the clock at first start. Use the
-    // daemon's zone without touching TZ or changing Attention settings.
-    let zone = TimeZone::system();
-    let local = |day, hour, minute| {
-        zone.to_ambiguous_timestamp(jiff::civil::date(2026, 12, day).at(hour, minute, 0, 0))
-            .earlier()
-            .unwrap()
-    };
-    let evening = local(15, 18, 30);
-    let complete = local(15, 18, 55);
-    let wake = local(16, 8, 30);
-    let slot = local(16, 8, 45);
-    let mut night = pause_after(evening, complete).await;
-    let settings = night.api.ok("attention.get", json!({})).await;
-    assert_eq!(
-        settings["briefings"]["morning"],
-        json!({"on":true,"at":"08:45"})
-    );
-
-    // The evening's last app decision sets the cutoff, after history
-    // arrived. Reading coverage at lid close must not move it.
-    assert_eq!(night.api.ok("first_run.done", json!({})).await, json!({}));
-    let status = night.api.ok("status", json!({})).await;
-    assert_eq!(time(&status["first_run_done_at"]), Some(complete));
-    night.timer.set(local(15, 19, 0));
-    let last = dms(&mut night.api).await;
-    assert_eq!(last["health"]["state"], "fresh");
-    assert_eq!(time(&last["complete_until"]), Some(complete));
-
-    night.timer.set(wake);
-    let stale = night.stale().await;
-    assert_eq!(time(&stale["health"]["since"]), Some(local(15, 19, 10)));
-    // Today's app decisions also cannot move yesterday's cutoff.
-    night.api.ok("focus.stop", json!({})).await;
-    let mut sub = night.e2e.api().await;
-    let topic = json!({"topic":"briefings"});
-    assert_eq!(
-        sub.ok("subscribe", topic.clone()).await["snapshot"],
-        json!({})
-    );
-    let early = night
-        .api
-        .call("briefings.get", json!({"kind":"morning"}))
-        .await;
-    assert_eq!(early["error"]["code"], "not_found", "{early}");
-
-    night.timer.set(slot);
-    let due = json!({"kind":"morning","at":slot.to_string()});
-    let push = sub.push(DEADLINE).await.expect("morning due");
-    assert_eq!(push["topic"], "briefings");
-    assert_eq!(push["data"], json!({"due":due}));
-    let before = morning(&mut night.api, slot, complete).await;
-    assert_eq!(before.new_events, 0);
-    // Bridge outages and scope gaps have different meanings. Only
-    // complete scan reports can close this watched scope's gap.
-    let scopes = |b: &Briefing| {
-        b.gaps
-            .rows
-            .iter()
-            .filter(|g| g.scope.is_some())
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        scopes(&before),
-        [Gap {
-            bridge: "slept".try_into().unwrap(),
-            scope: Some("dms".try_into().unwrap()),
-            from: complete.into(),
-            to: slot.into(),
-        }]
-    );
-
-    let found = night.catch_up().await;
-    let mut arrivals: Vec<_> = found["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| {
-            (
-                row["event"]["id"].as_str().unwrap(),
-                time(&row["event"]["occurred_at"]).unwrap(),
-                time(&row["received_at"]).unwrap(),
-            )
-        })
-        .collect();
-    arrivals.sort_unstable();
-    assert_eq!(
-        arrivals,
-        [
-            ("slack:msg:D1:1.0", local(15, 18, 10), evening),
-            ("slack:msg:D1:2.0", local(15, 22, 0), slot),
-            ("slack:msg:D1:3.0", local(16, 7, 0), slot)
-        ]
-    );
-    let after = morning(&mut night.api, slot, complete).await;
-    assert!(scopes(&after).is_empty(), "{:?}", after.gaps);
-    assert_eq!(after.new_events, 2);
-    let current = night.api.ok("subscribe", topic.clone()).await;
-    assert_eq!(current["snapshot"], json!({"due":due}));
-    assert_eq!(current["seq"], push["seq"]);
-
-    assert_eq!(night.api.ok("briefings.seen", due.clone()).await, json!({}));
-    let cleared = sub.push(DEADLINE).await.expect("morning seen");
-    assert_eq!(cleared["topic"], "briefings");
-    assert_eq!(cleared["seq"], push["seq"].as_u64().unwrap() + 1);
-    assert_eq!(cleared["data"], json!({}));
-    assert_eq!(night.api.ok("briefings.seen", due).await, json!({}));
-    let last = night.e2e.api().await.ok("subscribe", topic).await;
-    assert_eq!(last["snapshot"], json!({}));
-    assert_eq!(last["seq"], cleared["seq"]);
-    assert_eq!(morning(&mut night.api, slot, complete).await, after);
     night.stop().await;
 }

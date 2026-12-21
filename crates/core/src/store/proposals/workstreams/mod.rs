@@ -1,23 +1,5 @@
-//! Workstreams (plan §4 M4): what a piece of work is about, what came since you looked, what it
-//! waits on, what you promised and your notes. The core half of `workstreams.*` and
-//! `commitments.add`.
-//!
-//! - **Links are exact** (vision.md, principle 2). An event joins a workstream when its subject,
-//!   or one of its `refs`, equals one of the workstream's links, byte for byte (SPEC §6.1):
-//!   never by its text, title or likeness. One event may join several. It happens inside
-//!   ingest's own transaction ([`ingested`]), so no event is stored unlinked, and a link given
-//!   later finds the events already stored ([`link`]). A deleted event stays linked.
-//! - **A watch** waits for the next event on a subject, of some kinds, by someone: "a reply in a
-//!   thread", "a pipeline's result on a change". It fires at most once, at the first new event
-//!   that matches it by the same exact refs, and ends at [`WATCH_LIFE`] with none. Only an event
-//!   the store didn't have when the watch was made fires it, one the person hadn't seen, however
-//!   late its bridge brings it; history brought later (a scan's backfill) doesn't: see
-//!   [`matches`]. Review watches require the original bridge registration and change (see [`review`]).
-//! - **A deferral comes back.** Until a time: at that time. Until something happens: when its
-//!   watch fires, or after [`WATCH_LIFE`]. It keeps the latest revision, its outcome and any
-//!   draft. Its return never approves, sends or adds an Activity item.
-//! - **The state is yours**: only [`Store::set_workstream_state`] changes it.
-//! - **Time is passed in**; every answer is bounded by proto's `fit`.
+//! Workstreams: what you're working on, granted write folders, M:N linked events, watches,
+//! promises (commitments), notes, and timeline.
 
 pub(super) mod create;
 pub(in crate::store) mod done;
@@ -26,9 +8,11 @@ mod moves;
 pub(super) mod read;
 pub(super) mod timeline;
 
+use armageddon_proto::local_api::ids::{CommitmentId, SessionId};
 use armageddon_proto::local_api::proposals::{Author, Defer, Watch, WatchFor};
 use armageddon_proto::local_api::workstreams::{
-    AddCommitment, AddNote, AddWatch, Commitment, MarkLooked, MarkShown, Note, SetWorkstreamState,
+    AddCommitment, AddNote, AddWatch, Commitment, DeleteCommitment, DeleteWorkstream, MarkShown,
+    Note, SetWorkstreamFolders, SetWorkstreamState, UpdateCommitment, UpdateWorkstream,
     WorkstreamHead, WorkstreamState,
 };
 use armageddon_proto::local_api::{
@@ -37,21 +21,23 @@ use armageddon_proto::local_api::{
 use armageddon_proto::{BridgeId, Event, Ref, Timestamp};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-use super::{CallError, checked, invalid_all, load, not_found, now_ns, set_state};
+use super::activity::add_workstream_change_activity;
+use super::{
+    CallError, checked, countdown, invalid, invalid_all, load, not_found, now_ns, set_state,
+};
 use crate::effects::{Effect, Ended, Executed, WatchEnded};
+use crate::store::agents::categorizer::priority_str;
 use crate::store::time::from_ns;
 use crate::store::{Store, StoreError};
 
 /// How long a watch waits for its event: a workstream's own, and a deferral's until something
-/// happens. A deferral is "not now", never "never", so it comes back at the end either way.
+/// happens.
 pub const WATCH_LIFE: jiff::SignedDuration = jiff::SignedDuration::from_hours(14 * 24);
 
 /// How much older than its watch, by this machine's clock, an event may be by its source's and
-/// still fire it: a source whose scopes come at different paces (a comment brought before a
-/// pipeline that ended earlier), or whose clock runs behind this machine's.
+/// still fire it.
 pub const WATCH_GRACE: jiff::SignedDuration = jiff::SignedDuration::from_hours(1);
 
-/// A workstream's state as stored.
 pub(super) fn state_str(state: WorkstreamState) -> &'static str {
     match state {
         WorkstreamState::Next => "next",
@@ -91,7 +77,6 @@ fn must_exist(conn: &Connection, id: &WorkstreamId) -> Result<(), CallError> {
     }
 }
 
-/// `id` was updated at `now`: it moves up the list. The time never goes back.
 pub(super) fn touch(
     conn: &Connection,
     id: &WorkstreamId,
@@ -103,9 +88,8 @@ pub(super) fn touch(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Links.
+// Links & event membership
 
-/// The refs an event can be linked or watched by: its subject, then each of its `refs`, once.
 fn refs_of(event: &Event) -> Vec<&Ref> {
     let mut refs: Vec<&Ref> = Vec::with_capacity(1 + event.refs.len());
     for r in std::iter::once(&event.subject).chain(event.refs.iter()) {
@@ -116,56 +100,49 @@ fn refs_of(event: &Event) -> Vec<&Ref> {
     refs
 }
 
-/// The workstreams linked to `ref`: one step of `workstream_links`' primary key.
 pub(super) const LINKED_TO: &str = "SELECT workstream_id FROM workstream_links WHERE ref = ?1";
 
-/// Links event `rowid` to `workstream`, at `now`; `true` if it wasn't yet. An update keeps
-/// when it first came, and takes its new time.
 fn link_event(
     conn: &Connection,
     workstream: &WorkstreamId,
-    rowid: i64,
-    occurred_at: i64,
-    now: i64,
+    bridge: &BridgeId,
+    event_id: &str,
+    linked_at: i64,
+    linked_by: &str,
 ) -> Result<bool, StoreError> {
     let added = conn
         .prepare_cached(
-            "INSERT OR IGNORE INTO workstream_events (workstream_id, event, occurred_at, arrived_at)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT OR IGNORE INTO workstream_events
+               (workstream_id, bridge_id, event_id, linked_at, linked_by, delivered_to_lead)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0)",
         )?
-        .execute(params![workstream.as_str(), rowid, occurred_at, now])?;
-    if added == 0 {
-        conn.prepare_cached(
-            "UPDATE workstream_events SET occurred_at = ?3
-             WHERE workstream_id = ?1 AND event = ?2 AND occurred_at <> ?3",
-        )?
-        .execute(params![workstream.as_str(), rowid, occurred_at])?;
-    }
+        .execute(params![
+            workstream.as_str(),
+            bridge.as_str(),
+            event_id,
+            linked_at,
+            linked_by
+        ])?;
     Ok(added == 1)
 }
 
-/// The events whose subject is a ref: one range of `events_by_subject`.
 pub(super) const BY_SUBJECT: &str = "INSERT OR IGNORE INTO workstream_events
-    (workstream_id,event,occurred_at,arrived_at)
-    SELECT ?2,rowid,occurred_at,?3 FROM events WHERE subject = ?1";
-/// The events that carry a ref among their `refs`: one range of `event_refs`.
+    (workstream_id, bridge_id, event_id, linked_at, linked_by, delivered_to_lead)
+    SELECT ?2, bridge_id, id, ?3, 'user', 0 FROM events WHERE subject = ?1";
+
 pub(super) const BY_REF: &str = "INSERT OR IGNORE INTO workstream_events
-    (workstream_id,event,occurred_at,arrived_at)
-    SELECT ?2,e.rowid,e.occurred_at,?3 FROM event_refs r
+    (workstream_id, bridge_id, event_id, linked_at, linked_by, delivered_to_lead)
+    SELECT ?2, e.bridge_id, e.id, ?3, 'user', 0 FROM event_refs r
     JOIN events e ON e.rowid = r.event WHERE r.ref = ?1";
-/// The deferrals due: one range of `proposals_deferred_until`.
+
 pub(super) const DEFERRED_DUE: &str =
     "SELECT id FROM proposals WHERE deferred_until <= ?1 ORDER BY deferred_until, seq";
-/// The live watches past their expiry: one range of `watches_live_by_expiry`.
+
 pub(super) const EXPIRED: &str = "SELECT id, workstream_id, proposal_id, watch, created_at,
                                     newest_at
                                   FROM watches WHERE expires_at <= ?1 AND ended IS NULL
                                   ORDER BY expires_at, id";
 
-/// Gives `workstream` the links `refs`, after those it has, each once, and links every event
-/// already stored that names one: as its subject, or among its refs. A new workstream's links
-/// (`dev.propose`, and a suggestion's "Start a workstream"). A ref linked here for the first
-/// time withdraws a suggestion to start a workstream for it ([`super::suggest::linked`]).
 pub(super) fn link(
     conn: &Connection,
     workstream: &WorkstreamId,
@@ -181,7 +158,7 @@ fn link_sources<'a>(
     workstream: &WorkstreamId,
     refs: impl IntoIterator<Item = (&'a Ref, Option<&'a create::Source>)>,
     now: jiff::Timestamp,
-    out: &mut Executed,
+    _out: &mut Executed,
 ) -> Result<(), StoreError> {
     let at = now_ns(now)?;
     let mut n: i64 = conn
@@ -208,8 +185,6 @@ fn link_sources<'a>(
             continue;
         }
         n += 1;
-        super::suggest::linked(conn, r, now, out)?;
-        // Copy each index range inside SQLite, even for very long threads.
         for query in [BY_SUBJECT, BY_REF] {
             conn.prepare_cached(query)?
                 .execute(params![r.as_str(), workstream.as_str(), at])?;
@@ -218,7 +193,6 @@ fn link_sources<'a>(
     touch(conn, workstream, now)
 }
 
-/// How an event came to ingest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::store) enum Arrived {
     New,
@@ -226,9 +200,6 @@ pub(in crate::store) enum Arrived {
     Duplicate,
 }
 
-/// What ingest does with each event it stores, inside its own transaction: its refs kept, the
-/// event linked to every workstream one of them is a link of, and, for a new event, each watch
-/// it matches fired. A workstream is touched by an event new to it, or new or changed.
 pub(in crate::store) fn ingested(
     conn: &Connection,
     bridge: &BridgeId,
@@ -239,7 +210,6 @@ pub(in crate::store) fn ingested(
     out: &mut Executed,
 ) -> Result<(), StoreError> {
     let at = now_ns(now)?;
-    let occurred_at = super::ns(event.occurred_at)?;
     for r in event.refs.iter() {
         conn.prepare_cached("INSERT OR IGNORE INTO event_refs (ref, event) VALUES (?1, ?2)")?
             .execute(params![r.as_str(), rowid])?;
@@ -257,14 +227,12 @@ pub(in crate::store) fn ingested(
         }
     }
     for id in &linked {
-        let added = link_event(conn, id, rowid, occurred_at, at)?;
-        // A duplicate already linked changes nothing on the page.
+        let added = link_event(conn, id, bridge, event.id.as_str(), at, "user")?;
         if added || arrived != Arrived::Duplicate {
             touch(conn, id, now)?;
             out.touched(id);
         }
     }
-    // Your own event that is an action's result is no news (`results`).
     if arrived == Arrived::New && !event.deleted && !super::results::is_result(conn, rowid)? {
         fire(conn, bridge, rowid, event, &refs, now, out)?;
     }
@@ -272,17 +240,14 @@ pub(in crate::store) fn ingested(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Watches.
+// Watches
 
-/// A live watch as stored.
 struct Live {
     id: WatchId,
     workstream: Option<WorkstreamId>,
     proposal: Option<ProposalId>,
     watch: WatchFor,
     created_at: i64,
-    /// The newest `occurred_at` stored on the watch's subject when it was made, by subject or
-    /// ref: the source's own time.
     newest: Option<i64>,
 }
 
@@ -302,19 +267,10 @@ fn read_live(row: &rusqlite::Row<'_>) -> Result<Live, StoreError> {
     })
 }
 
-/// The live watches on `ref` that haven't expired at `?2`: one step of their partial index.
 pub(super) const WATCHING: &str =
     "SELECT id, workstream_id, proposal_id, watch, created_at, newest_at FROM watches
-                        WHERE subject = ?1 AND ended IS NULL AND expires_at > ?2 AND review_bridge IS NULL";
+     WHERE subject = ?1 AND ended IS NULL AND expires_at > ?2";
 
-/// Whether the new `event` is what `watch` waits for: of one of its kinds (any when none), by
-/// its actor (anyone when none), and not history. Its subject was matched by the index.
-///
-/// Not history is either of two, so a reply sent just before the watch and brought after it
-/// still fires it, and a scan's backfill of an earlier one doesn't:
-/// - no older than the newest event stored on the subject when the watch was made: the
-///   source's time against the source's, whatever lag or sleep brought it late;
-/// - or no older than the watch less [`WATCH_GRACE`]: scopes at different paces, and skew.
 fn matches(watch: &Live, event: &Event, occurred_at: i64) -> bool {
     let grace = watch
         .created_at
@@ -329,7 +285,6 @@ fn matches(watch: &Live, event: &Event, occurred_at: i64) -> bool {
             .is_none_or(|by| event.actor.as_ref().is_some_and(|a| a.id == by.id))
 }
 
-/// Fires each live watch that the new event `rowid` matches, the oldest first.
 fn fire(
     conn: &Connection,
     bridge: &BridgeId,
@@ -372,7 +327,7 @@ fn fire_one(
     let ended = conn
         .prepare_cached(
             "UPDATE watches SET ended = 'fired', ended_at = ?2, fired_event = ?3
-                 WHERE id = ?1 AND ended IS NULL",
+             WHERE id = ?1 AND ended IS NULL",
         )?
         .execute(params![live.id.as_str(), at, rowid])?;
     if ended == 1 {
@@ -385,7 +340,6 @@ fn fire_one(
     Ok(())
 }
 
-/// What follows a watch's end: its deferral back, its workstream touched, and its news.
 fn end(
     conn: &Connection,
     live: Live,
@@ -409,8 +363,6 @@ fn end(
     Ok(())
 }
 
-/// `id` back from a deferral: its time came (`watch` None), or its watch ended. A
-/// proposal that has left that deferral since is left as it is.
 fn undefer(
     conn: &Connection,
     id: &ProposalId,
@@ -439,8 +391,6 @@ fn undefer(
         return Ok(());
     }
     let (mut state, orphaned) = super::stale::back(conn, &row, now)?;
-    // Removal withdraws live deferrals. A send still in flight at removal can
-    // fail and be deferred afterwards. Never offer its retry on a new registration.
     if orphaned
         && !matches!(
             state,
@@ -461,14 +411,10 @@ fn undefer(
     Ok(())
 }
 
-/// The newest event stored with `?1` as its subject: one step of `events_by_subject`.
 pub(super) const NEWEST_ON_SUBJECT: &str = "SELECT max(occurred_at) FROM events WHERE subject = ?1";
-/// The newest event stored with `?1` among its refs: one range of `event_refs`.
 pub(super) const NEWEST_BY_REF: &str = "SELECT max(e.occurred_at) FROM event_refs r
                                         JOIN events e ON e.rowid = r.event WHERE r.ref = ?1";
 
-/// Writes a live watch for `watch`, expiring [`WATCH_LIFE`] after `now`, with the newest event
-/// then stored on its subject, and the `WakeAt` of its expiry.
 fn add_live_watch(
     conn: &Connection,
     workstream: Option<&WorkstreamId>,
@@ -513,8 +459,6 @@ fn add_live_watch(
     })
 }
 
-/// A deferral until something happens: `id`'s watch, of its workstream if it has one. Its
-/// state is set by the caller first, which withdrew any watch it had.
 pub(super) fn defer_watch(
     conn: &Connection,
     id: &ProposalId,
@@ -530,8 +474,6 @@ pub(super) fn defer_watch(
     Ok(())
 }
 
-/// `id` left its deferral until something happens, or never had one: its live watch, if any,
-/// ends `withdrawn`, with no news.
 pub(super) fn withdraw_watch(
     conn: &Connection,
     id: &ProposalId,
@@ -545,8 +487,6 @@ pub(super) fn withdraw_watch(
     Ok(())
 }
 
-/// Everything due at `now`: each deferral whose time has come, then each watch past its
-/// expiry, the earliest first.
 pub(super) fn due(
     conn: &Connection,
     now: jiff::Timestamp,
@@ -581,7 +521,6 @@ pub(super) fn due(
     Ok(())
 }
 
-/// The earliest deferral's time or watch's expiry, in the store's nanoseconds.
 pub(super) fn next(conn: &Connection) -> Result<Option<i64>, StoreError> {
     let deferred: Option<i64> = conn
         .prepare_cached(
@@ -603,10 +542,8 @@ pub(super) fn next(conn: &Connection) -> Result<Option<i64>, StoreError> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The calls that write.
+// Mutations
 
-/// A note on an existing workstream, inside the caller's transaction, as `workstreams.note`
-/// writes it: newest first on its page, and the workstream touched.
 pub(in crate::store) fn add_note_in(
     conn: &Connection,
     id: &WorkstreamId,
@@ -634,23 +571,328 @@ pub(in crate::store) fn add_note_in(
     Ok(note)
 }
 
-/// A row can become an action result after the page was read. It then
-/// disappears from unread arrivals without needing an acknowledgment.
-pub(super) const SHOWN: &str = "SELECT w.event, w.looked_revision IS NULL AND
-            NOT EXISTS (SELECT 1 FROM action_results r WHERE r.event = w.event)
-     FROM events e JOIN workstream_events w ON w.event = e.rowid
-     WHERE w.workstream_id = ?1 AND e.bridge_id = ?2 AND e.id = ?3 AND e.revision = ?4";
+pub(in crate::store) fn add_workstream_folder_in(
+    conn: &Connection,
+    ws_id: &WorkstreamId,
+    path: &str,
+    now: jiff::Timestamp,
+) -> Result<bool, CallError> {
+    must_exist(conn, ws_id)?;
+    let trimmed = path.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('/') || trimmed.contains('\0') {
+        return Err(invalid("path", "must be an absolute local path"));
+    }
+    let added = conn
+        .prepare_cached(
+            "INSERT OR IGNORE INTO workstream_folders (workstream_id, path, added_at)
+             VALUES (?1, ?2, ?3)",
+        )?
+        .execute(params![ws_id.as_str(), trimmed, now_ns(now)?])?;
+    if added > 0 {
+        touch(conn, ws_id, now)?;
+        add_workstream_change_activity(conn, ws_id, &format!("Added folder {trimmed}"), now)?;
+    }
+    Ok(added > 0)
+}
 
-pub(super) const ACKNOWLEDGE: &str =
-    "UPDATE workstream_events SET looked_revision = ?3 WHERE workstream_id = ?1 AND event = ?2";
+pub(in crate::store) fn add_commitment_in(
+    conn: &Connection,
+    params: &AddCommitment,
+    now: jiff::Timestamp,
+) -> Result<Commitment, CallError> {
+    params.check().map_err(invalid_all)?;
+    must_exist(conn, &params.workstream)?;
+    let at = now_ns(now)?;
+    let commitment = Commitment {
+        id: crate::ids::commitment_id(now)?,
+        to: params.to.clone(),
+        text: params.text.clone(),
+        due: params.due,
+        done_at: None,
+        created_at: Timestamp::from(now),
+    };
+    conn.prepare_cached(
+        "INSERT INTO commitments (id, workstream_id, to_json, text, due_date, done_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?6)",
+    )?
+    .execute(params![
+        commitment.id.as_str(),
+        params.workstream.as_str(),
+        commitment
+            .to
+            .as_ref()
+            .map(|a| json("actor", a))
+            .transpose()?,
+        commitment.text,
+        commitment.due.map(|d| d.to_string()),
+        at
+    ])?;
+    touch(conn, &params.workstream, now)?;
+    Ok(commitment)
+}
+
+fn read_commitment(row: &rusqlite::Row<'_>) -> Result<Commitment, StoreError> {
+    let to_json: Option<String> = row.get(1)?;
+    let due: Option<String> = row.get(3)?;
+    let done_at: Option<i64> = row.get(4)?;
+    Ok(Commitment {
+        id: checked("commitment id", row.get(0)?)?,
+        to: to_json
+            .map(|s| serde_json::from_str(&s).map_err(|e| StoreError::decode("actor", e)))
+            .transpose()?,
+        text: row.get(2)?,
+        due: due
+            .map(|d| d.parse().map_err(|e| StoreError::decode("due", e)))
+            .transpose()?,
+        done_at: done_at.map(at),
+        created_at: at(row.get(5)?),
+    })
+}
 
 impl Store {
-    /// `workstreams.note`: your note, newest first on the page. `not_found` for an unknown id.
+    pub fn update_workstream(
+        &mut self,
+        params: &UpdateWorkstream,
+        now: jiff::Timestamp,
+    ) -> Result<WorkstreamHead, CallError> {
+        params.check().map_err(invalid_all)?;
+        let zone = self.zone();
+        let at_ns = now_ns(now)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        must_exist(&tx, &params.id)?;
+        let mut changes = Vec::new();
+        if let Some(title) = &params.title {
+            let trimmed = title.trim();
+            tx.prepare_cached(
+                "UPDATE workstreams SET title = ?2, updated_at = max(updated_at, ?3) WHERE id = ?1",
+            )?
+            .execute(params![params.id.as_str(), trimmed, at_ns])?;
+            changes.push(format!("Renamed to {trimmed}"));
+        }
+        if let Some(goal_opt) = &params.goal {
+            let goal = goal_opt.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            tx.prepare_cached(
+                "UPDATE workstreams SET goal = ?2, updated_at = max(updated_at, ?3) WHERE id = ?1",
+            )?
+            .execute(params![params.id.as_str(), goal, at_ns])?;
+            changes.push("Updated goal".to_owned());
+        }
+        if let Some(state) = params.state {
+            tx.prepare_cached(
+                "UPDATE workstreams SET state = ?2, updated_at = max(updated_at, ?3) WHERE id = ?1",
+            )?
+            .execute(params![params.id.as_str(), state_str(state), at_ns])?;
+            changes.push(format!("Moved to {}", state_str(state)));
+        }
+        if let Some(priority) = params.priority {
+            tx.prepare_cached(
+                "UPDATE workstreams SET priority = ?2, updated_at = max(updated_at, ?3) WHERE id = ?1",
+            )?
+            .execute(params![params.id.as_str(), priority_str(priority), at_ns])?;
+            changes.push(format!("Set priority to {}", priority_str(priority)));
+        }
+        if !changes.is_empty() {
+            add_workstream_change_activity(&tx, &params.id, &changes.join("; "), now)?;
+        }
+        let mut head = read::head_in(&tx, &params.id, &zone)?
+            .ok_or_else(|| StoreError::decode("workstream", "gone"))?;
+        head.fit();
+        tx.commit()?;
+        Ok(head)
+    }
+
+    /// `workstreams.delete`: refuses with `Conflict` if any action in the workstream is currently
+    /// `sending` or `unknown`. Otherwise withdraws pending/deferred/countdown proposals, detaches
+    /// historical sent proposals (`workstream_id = NULL`), deletes folders/commitments/pins/
+    /// activity/event links/watches/notes, and returns all `SessionId`s owned by the workstream
+    /// so the daemon can stop them and clean leftovers.
+    pub fn delete_workstream(
+        &mut self,
+        params: &DeleteWorkstream,
+        now: jiff::Timestamp,
+    ) -> Result<Vec<SessionId>, CallError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        must_exist(&tx, &params.id)?;
+        let ws = params.id.as_str();
+
+        let in_flight: bool = tx
+            .prepare_cached(
+                "SELECT 1 FROM proposals
+                 WHERE workstream_id = ?1 AND state_name IN ('sending', 'unknown')
+                 LIMIT 1",
+            )?
+            .exists([ws])?;
+        if in_flight {
+            return Err(CallError::Refused(ApiError::new(
+                ApiErrorCode::Conflict,
+                "cannot delete workstream while an action is sending or awaiting confirmation",
+            )));
+        }
+
+        // Withdraw pending, deferred, stale, hidden, and counting_down proposals.
+        let withdrawable: Vec<(String, String)> = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT id, state FROM proposals
+                 WHERE workstream_id = ?1
+                   AND state_name IN ('pending', 'counting_down', 'deferred', 'stale', 'hidden')",
+            )?;
+            stmt.query_map([ws], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        let mut dummy_out = Executed::default();
+        let withdrawn = ProposalState::Withdrawn {
+            bridge_change: None,
+            at: Timestamp::from(now),
+        };
+        for (raw_id, state_json) in withdrawable {
+            let id: ProposalId = checked("proposal id", raw_id)?;
+            let state: ProposalState =
+                serde_json::from_str(&state_json).map_err(|e| StoreError::decode("state", e))?;
+            if let ProposalState::CountingDown { approval, .. } = state {
+                countdown::withdraw(
+                    &tx,
+                    &id,
+                    &approval.idempotency_key,
+                    &withdrawn,
+                    now,
+                    &mut dummy_out,
+                )?;
+            } else {
+                set_state(&tx, &id, &withdrawn, now)?;
+            }
+        }
+
+        // Collect all agent sessions belonging to this workstream (including Lead).
+        let mut session_ids: Vec<SessionId> = Vec::new();
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT id FROM agent_sessions WHERE workstream_id = ?1 ORDER BY seq",
+            )?;
+            for raw in stmt.query_map([ws], |r| r.get::<_, String>(0))? {
+                session_ids.push(checked("session id", raw?)?);
+            }
+        }
+
+        // Detach historical proposals so sent/failed/etc. survive workstream deletion cleanly.
+        tx.prepare_cached("UPDATE proposals SET workstream_id = NULL WHERE workstream_id = ?1")?
+            .execute([ws])?;
+        tx.prepare_cached("UPDATE pushes SET workstream_id = NULL WHERE workstream_id = ?1")?
+            .execute([ws])?;
+        tx.prepare_cached(
+            "UPDATE agent_sessions SET workstream_id = NULL WHERE workstream_id = ?1",
+        )?
+        .execute([ws])?;
+
+        // Delete watches referencing this workstream's proposals explicitly? Only workstream_id ones cascade.
+        // Deleting the workstream cascades: workstream_folders, workstream_links,
+        // workstream_events, commitments, notes, watches, pins (+ pin_presses), activity, agent_rules.
+        tx.prepare_cached("DELETE FROM workstreams WHERE id = ?1")?
+            .execute([ws])?;
+
+        tx.commit()?;
+        Ok(session_ids)
+    }
+
+    pub fn set_workstream_folders(
+        &mut self,
+        params: &SetWorkstreamFolders,
+        now: jiff::Timestamp,
+    ) -> Result<WorkstreamHead, CallError> {
+        params.check().map_err(invalid_all)?;
+        let zone = self.zone();
+        let at_ns = now_ns(now)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        must_exist(&tx, &params.id)?;
+        tx.prepare_cached("DELETE FROM workstream_folders WHERE workstream_id = ?1")?
+            .execute([params.id.as_str()])?;
+        for folder in &params.folders {
+            tx.prepare_cached(
+                "INSERT INTO workstream_folders (workstream_id, path, added_at)
+                 VALUES (?1, ?2, ?3)",
+            )?
+            .execute(params![params.id.as_str(), folder, at_ns])?;
+        }
+        touch(&tx, &params.id, now)?;
+        add_workstream_change_activity(
+            &tx,
+            &params.id,
+            &format!("Updated write folders ({})", params.folders.len()),
+            now,
+        )?;
+        let mut head = read::head_in(&tx, &params.id, &zone)?
+            .ok_or_else(|| StoreError::decode("workstream", "gone"))?;
+        head.fit();
+        tx.commit()?;
+        Ok(head)
+    }
+
+    pub fn add_workstream_folder(
+        &mut self,
+        ws_id: &WorkstreamId,
+        path: &str,
+        now: jiff::Timestamp,
+    ) -> Result<bool, CallError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let added = add_workstream_folder_in(&tx, ws_id, path, now)?;
+        tx.commit()?;
+        Ok(added)
+    }
+
+    pub fn remove_workstream_folder(
+        &mut self,
+        ws_id: &WorkstreamId,
+        path: &str,
+        now: jiff::Timestamp,
+    ) -> Result<bool, CallError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        must_exist(&tx, ws_id)?;
+        let removed = tx
+            .prepare_cached(
+                "DELETE FROM workstream_folders WHERE workstream_id = ?1 AND path = ?2",
+            )?
+            .execute(params![ws_id.as_str(), path.trim()])?;
+        if removed > 0 {
+            touch(&tx, ws_id, now)?;
+            add_workstream_change_activity(
+                &tx,
+                ws_id,
+                &format!("Removed folder {}", path.trim()),
+                now,
+            )?;
+        }
+        tx.commit()?;
+        Ok(removed > 0)
+    }
+
+    pub fn set_workstream_lead_session(
+        &mut self,
+        ws_id: &WorkstreamId,
+        session: Option<&SessionId>,
+    ) -> Result<(), CallError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        must_exist(&tx, ws_id)?;
+        tx.prepare_cached("UPDATE workstreams SET lead_session_id = ?2 WHERE id = ?1")?
+            .execute(params![ws_id.as_str(), session.map(SessionId::as_str)])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn add_note(&mut self, params: &AddNote, now: jiff::Timestamp) -> Result<Note, CallError> {
         self.add_note_as(params, Author::You, now)
     }
 
-    /// The author is determined by the caller's authenticated run.
     pub fn add_note_as(
         &mut self,
         params: &AddNote,
@@ -667,9 +909,6 @@ impl Store {
         Ok(note)
     }
 
-    /// `workstreams.watch`: wait for the next event on a subject. It shows under *Waiting on*
-    /// until it fires or, after [`WATCH_LIFE`], expires: the `WakeAt` of its expiry comes with
-    /// it. `not_found` for an unknown id.
     pub fn add_watch(
         &mut self,
         params: &AddWatch,
@@ -687,22 +926,6 @@ impl Store {
         Ok((watch, out))
     }
 
-    /// An id alone says nothing about what was displayed. Fail closed for old callers.
-    pub fn mark_looked(
-        &mut self,
-        params: &MarkLooked,
-        _now: jiff::Timestamp,
-    ) -> Result<(), CallError> {
-        must_exist(&self.conn, &params.id)?;
-        Err(CallError::Refused(ApiError::new(
-            ApiErrorCode::Unavailable,
-            "Read the workstream and use workstreams.mark_shown",
-        )))
-    }
-
-    /// `workstreams.mark_shown`: acknowledge only the displayed arrivals.
-    /// Their revisions must still match. Once acknowledged, an edit of an
-    /// existing link isn't a new arrival. Other links remain independent.
     pub fn mark_shown(
         &mut self,
         params: &MarkShown,
@@ -713,48 +936,21 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         must_exist(&tx, &params.id)?;
-        let id = params.id.as_str();
-        let mut unread = Vec::new();
-        for row in &params.shown {
-            let link: Option<(i64, bool)> = tx
-                .prepare_cached(SHOWN)?
-                .query_row(
-                    params![id, row.bridge.as_str(), row.id.as_str(), row.revision],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let Some((event, needs_mark)) = link else {
-                return Err(CallError::Refused(ApiError::new(
-                    ApiErrorCode::Conflict,
-                    "The displayed events have changed. Read the workstream again.",
-                )));
-            };
-            if needs_mark {
-                unread.push((event, row.revision));
-            }
-        }
-        if !unread.is_empty() {
-            let mut mark = tx.prepare_cached(ACKNOWLEDGE)?;
-            for (event, revision) in unread {
-                mark.execute(params![id, event, revision])?;
-            }
-            tx.prepare_cached(
-                "UPDATE workstreams SET looked_at = ?2
-                 WHERE id = ?1 AND (looked_at IS NULL OR looked_at < ?2)",
-            )?
-            .execute(params![id, now_ns(now)?])?;
-        }
+        tx.prepare_cached(
+            "UPDATE workstreams SET looked_at = ?2
+             WHERE id = ?1 AND (looked_at IS NULL OR looked_at < ?2)",
+        )?
+        .execute(params![params.id.as_str(), now_ns(now)?])?;
         tx.commit()?;
         Ok(())
     }
 
-    /// `workstreams.set_state`: the column you put it in, the only way it changes. `not_found`
-    /// for an unknown id.
     pub fn set_workstream_state(
         &mut self,
         params: &SetWorkstreamState,
         now: jiff::Timestamp,
     ) -> Result<WorkstreamHead, CallError> {
+        let zone = self.zone();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -770,66 +966,104 @@ impl Store {
         if changed == 0 {
             return Err(not_found(format!("no workstream {}", params.id)));
         }
-        if matches!(
-            params.state,
-            WorkstreamState::Done | WorkstreamState::Archived
-        ) {
-            tx.prepare_cached(
-                "UPDATE watches SET ended='withdrawn',ended_at=?2
-                 WHERE workstream_id=?1 AND ended IS NULL AND review_bridge IS NOT NULL",
-            )?
-            .execute(params![params.id.as_str(), now_ns(now)?])?;
-        }
-        let mut head =
-            read::head(&tx, &params.id)?.ok_or_else(|| StoreError::decode("workstream", "gone"))?;
+        let mut head = read::head_in(&tx, &params.id, &zone)?
+            .ok_or_else(|| StoreError::decode("workstream", "gone"))?;
         head.fit();
         tx.commit()?;
         Ok(head)
     }
 
-    /// `commitments.add`: something you promised, by hand. `not_found` for an unknown
-    /// workstream.
     pub fn add_commitment(
         &mut self,
         params: &AddCommitment,
         now: jiff::Timestamp,
     ) -> Result<Commitment, CallError> {
-        params.check().map_err(invalid_all)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        must_exist(&tx, &params.workstream)?;
-        let commitment = Commitment {
-            id: crate::ids::commitment_id(now)?,
-            to: params.to.clone(),
-            text: params.text.clone(),
-            due: params.due,
-            created_at: Timestamp::from(now),
-        };
-        tx.prepare_cached(
-            "INSERT INTO commitments (id, workstream_id, to_actor, text, due, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        )?
-        .execute(params![
-            commitment.id.as_str(),
-            params.workstream.as_str(),
-            commitment
-                .to
-                .as_ref()
-                .map(|a| json("actor", a))
-                .transpose()?,
-            commitment.text,
-            commitment.due.map(|d| d.to_string()),
-            now_ns(now)?
-        ])?;
-        touch(&tx, &params.workstream, now)?;
+        let commitment = add_commitment_in(&tx, params, now)?;
         tx.commit()?;
         Ok(commitment)
     }
 
-    /// Inserts `refs` into `workstream_links` for an existing workstream without requiring a
-    /// Search-issued `LinkRevision`, linking any already-stored matching events as well. Returns
-    /// `Ok(false)` if `workstream` does not exist.
+    pub fn update_commitment(
+        &mut self,
+        params: &UpdateCommitment,
+        now: jiff::Timestamp,
+    ) -> Result<Commitment, CallError> {
+        params.check().map_err(invalid_all)?;
+        let at_ns = now_ns(now)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ws_id: Option<String> = tx
+            .prepare_cached("SELECT workstream_id FROM commitments WHERE id = ?1")?
+            .query_row([params.id.as_str()], |r| r.get(0))
+            .optional()?;
+        let Some(ws_raw) = ws_id else {
+            return Err(not_found(format!("no commitment {}", params.id)));
+        };
+        let ws_id: WorkstreamId = checked("workstream id", ws_raw)?;
+
+        if let Some(to_opt) = &params.to {
+            let encoded = to_opt.as_ref().map(|a| json("actor", a)).transpose()?;
+            tx.prepare_cached(
+                "UPDATE commitments SET to_json = ?2, updated_at = ?3 WHERE id = ?1",
+            )?
+            .execute(params![params.id.as_str(), encoded, at_ns])?;
+        }
+        if let Some(text) = &params.text {
+            tx.prepare_cached("UPDATE commitments SET text = ?2, updated_at = ?3 WHERE id = ?1")?
+                .execute(params![params.id.as_str(), text, at_ns])?;
+        }
+        if let Some(due_opt) = &params.due {
+            let due_str = due_opt.map(|d| d.to_string());
+            tx.prepare_cached(
+                "UPDATE commitments SET due_date = ?2, updated_at = ?3 WHERE id = ?1",
+            )?
+            .execute(params![params.id.as_str(), due_str, at_ns])?;
+        }
+        if let Some(done) = params.done {
+            let done_at = done.then_some(at_ns);
+            tx.prepare_cached(
+                "UPDATE commitments SET done_at = ?2, updated_at = ?3 WHERE id = ?1",
+            )?
+            .execute(params![params.id.as_str(), done_at, at_ns])?;
+        }
+        touch(&tx, &ws_id, now)?;
+        let updated = tx
+            .prepare_cached(
+                "SELECT id, to_json, text, due_date, done_at, created_at FROM commitments WHERE id = ?1",
+            )?
+            .query_row([params.id.as_str()], |r| Ok(read_commitment(r)))?
+            ?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn delete_commitment(
+        &mut self,
+        params: &DeleteCommitment,
+        now: jiff::Timestamp,
+    ) -> Result<CommitmentId, CallError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ws_raw: Option<String> = tx
+            .prepare_cached("SELECT workstream_id FROM commitments WHERE id = ?1")?
+            .query_row([params.id.as_str()], |r| r.get(0))
+            .optional()?;
+        let Some(ws_raw) = ws_raw else {
+            return Err(not_found(format!("no commitment {}", params.id)));
+        };
+        let ws_id: WorkstreamId = checked("workstream id", ws_raw)?;
+        tx.prepare_cached("DELETE FROM commitments WHERE id = ?1")?
+            .execute([params.id.as_str()])?;
+        touch(&tx, &ws_id, now)?;
+        tx.commit()?;
+        Ok(params.id.clone())
+    }
+
     pub fn link_workstream_refs(
         &mut self,
         workstream: &WorkstreamId,
@@ -852,7 +1086,6 @@ impl Store {
     }
 }
 
-/// A stored time, read back.
 fn at(ns: i64) -> Timestamp {
     from_ns(ns)
 }

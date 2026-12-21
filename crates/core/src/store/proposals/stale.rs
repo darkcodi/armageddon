@@ -23,8 +23,6 @@
 //! redrafts only eligible replies (M6). Staling writes no Activity item.
 
 pub(super) mod head;
-mod upgrade;
-pub(in crate::store) use upgrade::upgrade_targets;
 
 use std::collections::BTreeSet;
 
@@ -114,7 +112,6 @@ pub(super) fn ingested(
         return Ok(());
     }
     head::ingested(conn, bridge, event, now, out)?;
-    super::push::ingested(conn, bridge, event, now, out)?;
     if arrived == Arrived::Updated {
         let mut stmt = conn.prepare_cached(RESTING_ON)?;
         let ids = stmt

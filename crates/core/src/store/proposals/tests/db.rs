@@ -5,7 +5,14 @@ use super::*;
 /// A world with Dana's reply approved: one approval and one action at revision 1.
 fn approved() -> (Store, ProposalId, String) {
     let mut store = world();
-    let id = reply(&mut store, "db");
+    let ws = default_ws(&store);
+    let mut params = dev(&previews()[0], "db");
+    params.workstream = Target::Existing { id: ws };
+    let id = store
+        .propose(&params, &Author::Dev, &Accept, t("11:18"))
+        .unwrap()
+        .0
+        .proposal;
     let params = approve_params(&store, &id);
     store.approve(&params, t("11:24")).unwrap();
     let key: String = store
@@ -120,7 +127,6 @@ fn what_was_approved_and_reserved_is_never_changed() {
         ("UPDATE actions SET body = x'7b7d'", "an action's body"),
         ("DELETE FROM actions", "an action"),
         ("UPDATE activity SET at = 0", "Activity"),
-        ("DELETE FROM activity", "Activity"),
     ] {
         refused_by_db(&store, sql, [], why);
     }

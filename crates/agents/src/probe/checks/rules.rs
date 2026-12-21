@@ -13,7 +13,9 @@ use super::{
     Evidence, RunEvidence, Verdict, fact_bool, fact_str, finish, git_init, need, no_start, nonce,
     s, script, write,
 };
-use crate::model::{AgentEvent, PermissionAnswer, PermissionRequest, RequestId, Role};
+use crate::model::{
+    AgentEvent, AgentKind, PermissionAnswer, PermissionRequest, RequestId, SubagentCapability,
+};
 use crate::permissions::{
     Choice, Explanation, PermissionConfig, Permissions, PreAllowed, Rule, RunFacts, ScriptedHost,
 };
@@ -88,12 +90,22 @@ pub(super) async fn permission_rules(ctx: &Ctx) -> Result<(), String> {
         } else {
             vec![Expected::bash(TOUCH)]
         };
-        let p = ctx.prepare(label, Role::Coder, &work, list).map_err(s)?;
+        let p = ctx
+            .prepare(
+                label,
+                AgentKind::Subagent,
+                SubagentCapability::WriteFolders,
+                &work,
+                list,
+            )
+            .map_err(s)?;
         let run = RunFacts {
             session: p.spec.id.clone(),
-            role: Role::Coder,
+            kind: AgentKind::Subagent,
+            capability: SubagentCapability::WriteFolders,
             workstream: Some(WorkstreamId::try_from(WORKSTREAM).map_err(s)?),
-            worktree: Some(work.clone()),
+            write_dirs: vec![work.clone()],
+            deny_read: Vec::new(),
             api_socket: None,
         };
         let host = ScriptedHost::new(PreAllowed::none());

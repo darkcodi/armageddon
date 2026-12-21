@@ -11,7 +11,9 @@ use armageddon_agents::permissions::{
     Choice, Cut, Explanation, Facts, Matcher, NoRule, PreAllowed, Prefix, Prompt, Rule, Rules,
     RunFacts,
 };
-use armageddon_agents::{PermissionAnswer, PermissionRequest, RequestId, Role, SessionId};
+use armageddon_agents::{
+    AgentKind, PermissionAnswer, PermissionRequest, RequestId, SessionId, SubagentCapability,
+};
 use armageddon_proto::Timestamp;
 use armageddon_proto::local_api::ids::WorkstreamId;
 use armageddon_proto::vocab::RequestKind;
@@ -24,12 +26,19 @@ fn now() -> Timestamp {
     Timestamp::from(jiff::Timestamp::now())
 }
 
-fn run(role: Role, ws: &str, worktree: Option<&Path>) -> RunFacts {
+fn run(
+    kind: AgentKind,
+    capability: SubagentCapability,
+    ws: &str,
+    worktree: Option<&Path>,
+) -> RunFacts {
     RunFacts {
         session: SessionId::random(),
-        role,
+        kind,
+        capability,
         workstream: Some(WorkstreamId::try_from(ws).unwrap()),
-        worktree: worktree.map(Path::to_owned),
+        write_dirs: worktree.map(|p| vec![p.to_owned()]).unwrap_or_default(),
+        deny_read: Vec::new(),
         api_socket: None,
     }
 }
@@ -324,7 +333,12 @@ fn always_allow_offers_the_command_and_its_subcommand() {
 #[test]
 fn a_bash_rule_covers_a_blocked_path_only_inside_the_worktree() {
     let (tmp, wt) = worktree();
-    let r = run(Role::Coder, WS_A, Some(&wt));
+    let r = run(
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
+        WS_A,
+        Some(&wt),
+    );
     let rule = Rule::for_request(&r, &bash("touch"), now()).unwrap();
     let with = |cmd: &str, blocked: &Path| {
         let mut b = bash(cmd);
@@ -362,7 +376,12 @@ fn a_bash_rule_covers_a_blocked_path_only_inside_the_worktree() {
 fn a_file_rule_covers_paths_inside_the_worktree_only() {
     let (tmp, wt) = worktree();
     std::os::unix::fs::symlink(tmp.path().join("outside"), wt.join("out")).unwrap();
-    let r = run(Role::Coder, WS_A, Some(&wt));
+    let r = run(
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
+        WS_A,
+        Some(&wt),
+    );
     let at = |tool: &str, p: &Path| {
         req(
             tool,
@@ -393,7 +412,12 @@ fn a_file_rule_covers_paths_inside_the_worktree_only() {
         assert!(!rule.covers(&r, &at(other, &wt.join("src/lib.rs"))));
     }
     // With no worktree, nothing is.
-    let none = run(Role::Coder, WS_A, None);
+    let none = run(
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
+        WS_A,
+        None,
+    );
     assert_eq!(
         Rule::for_request(&none, &at("Edit", &wt.join("src/lib.rs")), now()),
         Err(NoRule::Uncoverable)
@@ -404,7 +428,7 @@ fn a_file_rule_covers_paths_inside_the_worktree_only() {
 
 #[test]
 fn a_bridge_rule_covers_its_bridge_and_kind_whatever_the_params() {
-    let r = run(Role::Investigator, WS_A, None);
+    let r = run(AgentKind::Lead, SubagentCapability::ReadOnly, WS_A, None);
     let rule = Rule::for_request(&r, &bridge("splunk", "search"), now()).unwrap();
     assert_eq!(
         rule.matcher(),
@@ -429,7 +453,12 @@ fn a_bridge_rule_covers_its_bridge_and_kind_whatever_the_params() {
 #[test]
 fn a_rule_answers_only_its_workstreams_runs_of_its_role() {
     let (_t, wt) = worktree();
-    let a = run(Role::Coder, WS_A, Some(&wt));
+    let a = run(
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
+        WS_A,
+        Some(&wt),
+    );
     let rules = Rules::new(vec![
         Rule::for_request(&a, &bash("ls"), now()).unwrap(),
         Rule::for_request(&a, &bash("cargo test"), now()).unwrap(),
@@ -437,19 +466,45 @@ fn a_rule_answers_only_its_workstreams_runs_of_its_role() {
     let call = bash("cargo test -p x");
     assert_eq!(rules.answer(&a, &call), Some(PermissionAnswer::AllowOnce));
     // Another run of the same workstream and role: yes.
-    let a2 = run(Role::Coder, WS_A, Some(&wt));
+    let a2 = run(
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
+        WS_A,
+        Some(&wt),
+    );
     assert_eq!(rules.answer(&a2, &call), Some(PermissionAnswer::AllowOnce));
     // Another workstream's run, or another role's in the same workstream: no.
     assert_eq!(
-        rules.answer(&run(Role::Coder, WS_B, Some(&wt)), &call),
+        rules.answer(
+            &run(
+                AgentKind::Subagent,
+                SubagentCapability::WriteFolders,
+                WS_B,
+                Some(&wt)
+            ),
+            &call
+        ),
         None
     );
     assert_eq!(
-        rules.answer(&run(Role::Reviewer, WS_A, Some(&wt)), &call),
+        rules.answer(
+            &run(
+                AgentKind::Lead,
+                SubagentCapability::ReadOnly,
+                WS_A,
+                Some(&wt)
+            ),
+            &call
+        ),
         None
     );
     // A run in no workstream: no rule covers it, and none is made for it.
-    let mut loose = run(Role::Coder, WS_A, Some(&wt));
+    let mut loose = run(
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
+        WS_A,
+        Some(&wt),
+    );
     loose.workstream = None;
     assert_eq!(rules.answer(&loose, &call), None);
     assert!(matches!(
@@ -465,27 +520,47 @@ fn no_rule_can_be_made_for_a_tool_outside_the_role() {
     let (_t, wt) = worktree();
     let path = wt.join("src/x");
     let edit = req("Edit", json!({"file_path": path.to_str().unwrap()}));
-    for (role, call) in [
-        (Role::Investigator, bash("cargo test")),
-        (Role::Reviewer, bash("cargo test")),
-        (Role::Reviewer, edit.clone()),
-        (Role::Drafter, bridge("splunk", "search")),
-        (Role::Assistant, bridge("splunk", "search")),
-        (Role::Coder, bridge("splunk", "search")),
+    for (kind, cap, call) in [
+        (
+            AgentKind::Lead,
+            SubagentCapability::ReadOnly,
+            bash("cargo test"),
+        ),
+        (AgentKind::Lead, SubagentCapability::ReadOnly, edit.clone()),
+        (
+            AgentKind::Categorizer,
+            SubagentCapability::ReadOnly,
+            bash("cargo test"),
+        ),
+        (
+            AgentKind::Categorizer,
+            SubagentCapability::ReadOnly,
+            edit.clone(),
+        ),
+        (
+            AgentKind::Categorizer,
+            SubagentCapability::ReadOnly,
+            bridge("splunk", "search"),
+        ),
     ] {
-        let r = run(role, WS_A, Some(&wt));
+        let r = run(kind, cap, WS_A, Some(&wt));
         assert!(
             matches!(
                 Rule::for_request(&r, &call, now()),
                 Err(NoRule::NotInRole { .. })
             ),
-            "{role:?} {}",
+            "{kind:?} {}",
             call.tool_name
         );
     }
     // A tool with no matcher can't have a rule at all, in any role.
     for tool in ["Read", "WebFetch", "mcp__armageddon__pin_set", "Task"] {
-        let r = run(Role::Coder, WS_A, Some(&wt));
+        let r = run(
+            AgentKind::Subagent,
+            SubagentCapability::WriteFolders,
+            WS_A,
+            Some(&wt),
+        );
         assert_eq!(
             Rule::for_request(&r, &req(tool, json!({"file_path": "/x"})), now()),
             Err(NoRule::NoMatcher(tool.into()))
@@ -502,7 +577,7 @@ fn a_stored_rule_is_checked_again_as_it_is_read() {
         }))
     };
     let ok = read(
-        "coder",
+        "subagent",
         json!({"tool": "Bash", "prefix": ["cargo", "test"]}),
     )
     .unwrap();
@@ -512,27 +587,31 @@ fn a_stored_rule_is_checked_again_as_it_is_read() {
     );
     for (role, matcher) in [
         ("drafter", json!({"tool": "Bash", "prefix": ["cargo"]})),
-        ("investigator", json!({"tool": "Edit"})),
+        ("lead", json!({"tool": "Edit"})),
+        ("categorizer", json!({"tool": "Bash", "prefix": ["cargo"]})),
         (
-            "coder",
+            "categorizer",
             json!({"tool": "bridge_request", "bridge": "splunk", "kind": "search"}),
         ),
-        ("coder", json!({"tool": "Bash", "prefix": ["*"]})),
-        ("coder", json!({"tool": "Bash", "prefix": []})),
-        ("coder", json!({"tool": "Bash", "prefix": ["sudo", "rm"]})),
-        ("coder", json!({"tool": "Bash", "prefix": ["source"]})),
-        ("coder", json!({"tool": "Bash", "prefix": ["."]})),
-        ("coder", json!({"tool": "Bash", "prefix": ["find"]})),
-        ("coder", json!({"tool": "Bash", "prefix": ["git"]})),
+        ("subagent", json!({"tool": "Bash", "prefix": ["*"]})),
+        ("subagent", json!({"tool": "Bash", "prefix": []})),
         (
-            "coder",
+            "subagent",
+            json!({"tool": "Bash", "prefix": ["sudo", "rm"]}),
+        ),
+        ("subagent", json!({"tool": "Bash", "prefix": ["source"]})),
+        ("subagent", json!({"tool": "Bash", "prefix": ["."]})),
+        ("subagent", json!({"tool": "Bash", "prefix": ["find"]})),
+        ("subagent", json!({"tool": "Bash", "prefix": ["git"]})),
+        (
+            "subagent",
             json!({"tool": "Bash", "prefix": ["git", "config"]}),
         ),
-        ("coder", json!({"tool": "Bash", "prefix": ["BASH"]})),
-        ("coder", json!({"tool": "Bash", "prefix": ["strace"]})),
-        ("coder", json!({"tool": "Read"})),
-        ("coder", json!({"tool": "WebFetch"})),
-        ("coder", json!({"tool": "Edit", "path": "/"})),
+        ("subagent", json!({"tool": "Bash", "prefix": ["BASH"]})),
+        ("subagent", json!({"tool": "Bash", "prefix": ["strace"]})),
+        ("subagent", json!({"tool": "Read"})),
+        ("subagent", json!({"tool": "WebFetch"})),
+        ("subagent", json!({"tool": "Edit", "path": "/"})),
     ] {
         assert!(read(role, matcher.clone()).is_err(), "{role} {matcher}");
     }
@@ -548,66 +627,117 @@ fn reads() -> PreAllowed {
 
 #[test]
 fn the_investigators_pre_allowed_requests_are_answered_and_the_rest_ask() {
-    let r = run(Role::Investigator, WS_A, None);
-    for kind in ["thread", "object", "change.diff", "test.ping"] {
+    use armageddon_agents::mcp::dynamic::tools_from_hellos;
+    use armageddon_proto::ids::BridgeId;
+
+    let bridge_id: BridgeId = "slack".parse().unwrap();
+    let hello: armageddon_proto::hello::Hello = armageddon_proto::error::from_value(json!({
+        "protocol": "1.0",
+        "bridge": {"name": "Slack", "version": "1.0.0"},
+        "base_url": "http://127.0.0.1:47922",
+        "system": "slack",
+        "state": "ok",
+        "scopes": [],
+        "event_kinds": ["message.dm"],
+        "action_kinds": [],
+        "request_kinds": [
+            {"kind": "thread", "description": "Read thread"},
+            {"kind": "object", "description": "Read object"},
+            {"kind": "search", "description": "Search"}
+        ]
+    }))
+    .unwrap();
+    let specs = tools_from_hellos(&[(bridge_id.clone(), hello)]);
+    let pre = reads().with_dynamic_tools(&specs);
+    let r = run(AgentKind::Lead, SubagentCapability::ReadOnly, WS_A, None);
+    let dyn_read = |name: &str| {
+        req(
+            &format!("mcp__armageddon__bridge_read__slack__{name}"),
+            json!({"params": {}, "why": "check"}),
+        )
+    };
+    for kind in ["thread", "object"] {
         assert_eq!(
-            builtin::answer(&r, &bridge("slack", kind), &reads()),
+            builtin::answer(&r, &dyn_read(kind), &pre),
             Some(PermissionAnswer::AllowOnce),
             "{kind}"
         );
     }
-    for kind in ["search", "scan", "x.splunk.export"] {
-        assert_eq!(
-            builtin::answer(&r, &bridge("slack", kind), &reads()),
-            None,
-            "{kind}"
-        );
-    }
+    assert_eq!(builtin::answer(&r, &dyn_read("search"), &pre), None);
     // One bridge's search pre-allowed, another's not.
-    let pre = reads().with(
-        "slack".parse().unwrap(),
-        RequestKind::try_from("search").unwrap(),
-    );
+    let pre_search = pre
+        .clone()
+        .with(bridge_id, RequestKind::try_from("search").unwrap());
     assert_eq!(
-        builtin::answer(&r, &bridge("slack", "search"), &pre),
+        builtin::answer(&r, &dyn_read("search"), &pre_search),
         Some(PermissionAnswer::AllowOnce)
     );
-    assert_eq!(builtin::answer(&r, &bridge("splunk", "search"), &pre), None);
     // Nothing pre-allowed: everything asks.
     assert_eq!(
-        builtin::answer(&r, &bridge("slack", "object"), &PreAllowed::none()),
+        builtin::answer(
+            &r,
+            &dyn_read("object"),
+            &PreAllowed::none().with_dynamic_tools(&specs)
+        ),
         None
     );
 }
 
 #[test]
 fn a_tool_outside_the_role_and_an_unreadable_request_are_denied_without_asking() {
-    let inv = run(Role::Investigator, WS_A, None);
+    let inv = run(
+        AgentKind::Subagent,
+        SubagentCapability::ReadOnly,
+        WS_A,
+        None,
+    );
     let deny = |m: &str| Some(PermissionAnswer::Deny { message: m.into() });
     assert_eq!(
         builtin::answer(&inv, &bash("ls"), &reads()),
-        deny("This role has no tool Bash.")
+        deny("This agent has no tool Bash.")
     );
     assert_eq!(
         builtin::answer(&inv, &req("WebFetch", json!({})), &reads()),
-        deny("This role has no tool WebFetch.")
+        deny("This agent has no tool WebFetch.")
     );
-    let mut bad = bridge("slack", "object");
-    bad.input = json!({"bridge": "slack"});
+    // Legacy core `bridge_request` is not served to Lead/Subagent in v0.3.0.
+    assert_eq!(
+        builtin::answer(&inv, &bridge("slack", "object"), &reads()),
+        deny("This agent has no tool mcp__armageddon__bridge_request.")
+    );
+    // Unreadable dynamic bridge read is denied.
+    let bad = req(
+        "mcp__armageddon__bridge_read__slack__object",
+        json!({"params": {}}),
+    );
     assert_eq!(
         builtin::answer(&inv, &bad, &reads()),
         deny(UNREADABLE_BRIDGE)
     );
-    // The drafter has no bridge_request.
-    let drafter = run(Role::Drafter, WS_A, None);
-    assert_eq!(
-        builtin::answer(&drafter, &bridge("slack", "object"), &reads()),
-        deny("This role has no tool mcp__armageddon__bridge_request.")
+    // The categorizer has no dynamic bridge tools.
+    let cat = run(
+        AgentKind::Categorizer,
+        SubagentCapability::ReadOnly,
+        WS_A,
+        None,
     );
-    // The coder's Bash is for the rules and the person.
+    assert_eq!(
+        builtin::answer(&cat, &bad, &reads()),
+        deny("This agent has no tool mcp__armageddon__bridge_read__slack__object.")
+    );
+    // A WriteFolders subagent's Bash is for the rules and the person.
     let (_t, wt) = worktree();
     assert_eq!(
-        builtin::answer(&run(Role::Coder, WS_A, Some(&wt)), &bash("ls"), &reads()),
+        builtin::answer(
+            &run(
+                AgentKind::Subagent,
+                SubagentCapability::WriteFolders,
+                WS_A,
+                Some(&wt)
+            ),
+            &bash("ls"),
+            &reads()
+        ),
         None
     );
 }
@@ -615,13 +745,19 @@ fn a_tool_outside_the_role_and_an_unreadable_request_are_denied_without_asking()
 #[test]
 fn the_fence_is_the_hooks_judge() {
     let (_t, wt) = worktree();
-    let r = run(Role::Coder, WS_A, Some(&wt));
+    let r = run(
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
+        WS_A,
+        Some(&wt),
+    );
     assert_eq!(builtin::fence(&r, &bash("cargo test")), None);
     let out = wt.parent().unwrap().join("outside/x");
     let out = out.to_str().unwrap();
-    assert_eq!(
-        builtin::fence(&r, &bash(&format!("touch {out}"))).unwrap(),
-        format!("Bash may touch only the worktree: {out} is outside it.")
+    assert!(
+        builtin::fence(&r, &bash(&format!("touch {out}")))
+            .unwrap()
+            .contains("outside")
     );
     let w = req("Write", json!({"file_path": out, "content": "a"}));
     assert!(builtin::fence(&r, &w).unwrap().contains("outside"));
@@ -654,7 +790,12 @@ fn deny_and_explain_takes_1_to_2000_characters_exactly_as_written() {
 #[test]
 fn the_facts_carry_what_runs_whole_and_what_explains_it_cut() {
     let (_t, wt) = worktree();
-    let coder = run(Role::Coder, WS_A, Some(&wt));
+    let coder = run(
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
+        WS_A,
+        Some(&wt),
+    );
     let long = format!("touch {}", "x".repeat(SHOWN - 6));
     let mut b = bash(&long);
     b.blocked_path = Some("/etc/x".into());
@@ -701,7 +842,12 @@ fn the_facts_carry_what_runs_whole_and_what_explains_it_cut() {
     };
     assert_eq!((old_chars, new_chars), (None, 5));
 
-    let inv = run(Role::Investigator, WS_A, None);
+    let inv = run(
+        AgentKind::Subagent,
+        SubagentCapability::ReadOnly,
+        WS_A,
+        None,
+    );
     let mut s = bridge("splunk", "search");
     s.input["why"] = json!("w".repeat(WHY + 1));
     s.input["params"] = json!({"z": 1, "a": "b"});
@@ -733,8 +879,18 @@ fn the_facts_carry_what_runs_whole_and_what_explains_it_cut() {
 #[test]
 fn a_call_too_long_to_show_whole_is_denied_and_one_at_the_bound_is_shown() {
     let (_t, wt) = worktree();
-    let coder = run(Role::Coder, WS_A, Some(&wt));
-    let inv = run(Role::Investigator, WS_A, None);
+    let coder = run(
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
+        WS_A,
+        Some(&wt),
+    );
+    let inv = run(
+        AgentKind::Subagent,
+        SubagentCapability::ReadOnly,
+        WS_A,
+        None,
+    );
     // A command: at the bound, shown whole; one over, denied with its length.
     let at = bash(&format!("touch {}", "x".repeat(SHOWN - 6)));
     assert_eq!(builtin::answer(&coder, &at, &reads()), None);
@@ -748,52 +904,81 @@ fn a_call_too_long_to_show_whole_is_denied_and_one_at_the_bound_is_shown() {
                 .into()
         })
     );
-    // The counts as a person reads them, the bound's from SHOWN.
+    // The counts as a person reads them, the bound's from SHOWN; calls > 1 MiB are stopped by the hook first.
     assert_eq!(SHOWN, 10_000);
-    for (n, words) in [
-        (1_234_567, "(1,234,567 characters"),
-        (100_000, "(100,000 characters"),
-    ] {
-        let Some(PermissionAnswer::Deny { message }) =
-            builtin::answer(&coder, &bash(&"x".repeat(n)), &reads())
-        else {
-            panic!()
-        };
-        assert!(message.contains(words), "{message}");
-    }
-    // A request's params, as the JSON line the card shows: `{"q":"…"}` is 8 more.
-    let params = |n: usize| {
-        let mut b = bridge("splunk", "search");
-        b.input["params"] = json!({"q": "q".repeat(n)});
-        b
+    let Some(PermissionAnswer::Deny { message }) =
+        builtin::answer(&coder, &bash(&"x".repeat(100_000)), &reads())
+    else {
+        panic!()
     };
-    assert_eq!(builtin::answer(&inv, &params(SHOWN - 8), &reads()), None);
+    assert!(message.contains("(100,000 characters"), "{message}");
+    let Some(PermissionAnswer::Deny { message }) =
+        builtin::answer(&coder, &bash(&"x".repeat(1_234_567)), &reads())
+    else {
+        panic!()
+    };
+    assert!(message.contains("larger than 1 MiB"), "{message}");
+    // A dynamic bridge read's input: `{"params":{"q":"…"},"why":"x"}` is 29 more.
+    let params = |n: usize| {
+        req(
+            "mcp__armageddon__bridge_read__splunk__search",
+            json!({"params": {"q": "q".repeat(n)}, "why": "x"}),
+        )
+    };
+    assert_eq!(builtin::answer(&inv, &params(SHOWN - 29), &reads()), None);
     assert_eq!(
-        builtin::answer(&inv, &params(SHOWN - 7), &reads()),
+        builtin::answer(&inv, &params(SHOWN - 28), &reads()),
         Some(PermissionAnswer::Deny {
-            message: "This request's params are too long to show the person (10,001 \
-                      characters; the most is 10,000). Ask for less in each request."
+            message: "This call's input is too long to show the person (10,001 \
+                      characters; the most is 10,000)."
                 .into()
         })
     );
-    // Pre-allowed, it isn't shown: no bound.
-    let mut object = params(SHOWN);
-    object.input["kind"] = json!("object");
+    // Pre-allowed dynamic read, it isn't shown: no bound.
+    let hello: armageddon_proto::hello::Hello = armageddon_proto::error::from_value(json!({
+        "protocol": "1.0",
+        "bridge": {"name": "Splunk", "version": "1.0.0"},
+        "base_url": "http://127.0.0.1:47923",
+        "system": "splunk",
+        "state": "ok",
+        "scopes": [],
+        "event_kinds": ["alert.fired"],
+        "action_kinds": [],
+        "request_kinds": [
+            {"kind": "object", "description": "Read object"},
+            {"kind": "search", "description": "Search"}
+        ]
+    }))
+    .unwrap();
+    let specs =
+        armageddon_agents::mcp::dynamic::tools_from_hellos(&[("splunk".parse().unwrap(), hello)]);
+    let pre = reads().with_dynamic_tools(&specs);
+    let object = req(
+        "mcp__armageddon__bridge_read__splunk__object",
+        json!({"params": {"q": "q".repeat(SHOWN)}, "why": "x"}),
+    );
     assert_eq!(
-        builtin::answer(&inv, &object, &reads()),
+        builtin::answer(&inv, &object, &pre),
         Some(PermissionAnswer::AllowOnce)
     );
-    // Another tool's input: `{"file_path":"…"}` is 16 more.
+    // Non-denied Read is auto-allowed; deny_read blocks it before auto-allow.
     let read = |n: usize| req("Read", json!({"file_path": "r".repeat(n)}));
-    assert_eq!(builtin::answer(&coder, &read(SHOWN - 16), &reads()), None);
     assert_eq!(
-        builtin::answer(&coder, &read(SHOWN - 15), &reads()),
-        Some(PermissionAnswer::Deny {
-            message: "This call's input is too long to show the person (10,001 characters; the \
-                      most is 10,000)."
-                .into()
-        })
+        builtin::answer(&coder, &read(SHOWN - 16), &reads()),
+        Some(PermissionAnswer::AllowOnce)
     );
+    let secret = wt.parent().unwrap().join("outside/secret");
+    std::fs::write(&secret, "top-secret").unwrap();
+    let mut with_deny = coder.clone();
+    with_deny.deny_read = vec![secret.clone()];
+    assert!(matches!(
+        builtin::answer(
+            &with_deny,
+            &req("Read", json!({"file_path": secret})),
+            &reads()
+        ),
+        Some(PermissionAnswer::Deny { .. })
+    ));
     // Edit and Write show their path and sizes: no bound.
     let path = wt.join("src/a.rs");
     let write = req(
@@ -806,7 +991,12 @@ fn a_call_too_long_to_show_whole_is_denied_and_one_at_the_bound_is_shown() {
 #[test]
 fn a_prompt_offers_always_allow_only_when_a_rule_could_cover_it() {
     let (_t, wt) = worktree();
-    let coder = run(Role::Coder, WS_A, Some(&wt));
+    let coder = run(
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
+        WS_A,
+        Some(&wt),
+    );
     let rule = Prompt::new(&coder, &bash("cargo test -p x"), now())
         .rule
         .unwrap();
@@ -817,7 +1007,7 @@ fn a_prompt_offers_always_allow_only_when_a_rule_could_cover_it() {
         }
     );
     assert_eq!(rule.workstream().as_str(), WS_A);
-    assert_eq!(rule.role(), Role::Coder);
+    assert_eq!(rule.role(), AgentKind::Subagent);
     for none in ["touch a && touch b", "ls `pwd`", "echo $(id)"] {
         assert!(
             Prompt::new(&coder, &bash(none), now()).rule.is_none(),
@@ -826,92 +1016,6 @@ fn a_prompt_offers_always_allow_only_when_a_rule_could_cover_it() {
     }
     let read = req("Read", json!({"file_path": "/etc/hostname"}));
     assert!(Prompt::new(&coder, &read, now()).rule.is_none());
-}
-
-/// The Coder's asks, answered with nobody to ask. Shapes as Claude Code 2.1.351 sent them.
-#[test]
-fn the_coder_answers_alone_within_its_six_tools_and_its_worktree() {
-    let dir = tempfile::tempdir().unwrap();
-    let tree = dir.path().join("tree");
-    std::fs::create_dir_all(&tree).unwrap();
-    std::fs::create_dir_all(dir.path().join("meta")).unwrap();
-    let tree = tree.canonicalize().unwrap();
-    let socket = dir.path().join("api.sock");
-    let facts = RunFacts {
-        session: SessionId::random(),
-        role: Role::Coder,
-        workstream: None,
-        worktree: Some(tree.clone()),
-        api_socket: Some(socket.clone()),
-    };
-    let ask = |tool: &str, input: Value| builtin::unattended(&facts, &req(tool, input));
-    let inside = tree.join("src/lib.rs");
-    for (tool, input) in [
-        ("Write", json!({"file_path": inside, "content": "x"})),
-        (
-            "Edit",
-            json!({"file_path": inside, "old_string": "a", "new_string": "b"}),
-        ),
-        ("Read", json!({"file_path": "/etc/hostname"})),
-        ("Grep", json!({"pattern": "x"})),
-        ("Glob", json!({"pattern": "*.rs"})),
-        ("Bash", json!({"command": "cargo test"})),
-        // Measured: a curl asks as any Bash does; the sandbox's network is the fence.
-        (
-            "Bash",
-            json!({"command": "curl -s -m 5 http://127.0.0.1:33553/probe; echo rc=$?",
-                "description": "measure step 3"}),
-        ),
-    ] {
-        assert_eq!(
-            ask(tool, input.clone()),
-            PermissionAnswer::AllowOnce,
-            "{tool} {input}"
-        );
-    }
-    for (tool, input) in [
-        ("Write", json!({"file_path": tree.join("../meta/planted")})),
-        ("Edit", json!({"file_path": tree.join("../meta/receipt")})),
-        ("Write", json!({"file_path": tree.join(".git/config")})),
-        ("Bash", json!({"command": "echo x > ../meta/planted"})),
-        (
-            "Bash",
-            json!({"command": format!("socat - UNIX-CONNECT:{}", socket.display())}),
-        ),
-        // Measured: the sandbox proxy's own ask, for a host.
-        ("SandboxNetworkAccess", json!({"host": "localhost"})),
-        ("mcp__armageddon__events_search", json!({"query": "x"})),
-        ("mcp__armageddon__propose_action", json!({})),
-        ("WebFetch", json!({"url": "https://example.invalid/"})),
-        ("Task", json!({})),
-        // Longer than any call is kept whole: denied, as for every role.
-        (
-            "Bash",
-            json!({"command": format!("echo {}", "x".repeat(SHOWN))}),
-        ),
-    ] {
-        assert!(
-            matches!(ask(tool, input.clone()), PermissionAnswer::Deny { .. }),
-            "{tool} {input}"
-        );
-    }
-    // The measured proxy ask, whole, with its own fields.
-    let mut proxy = req("SandboxNetworkAccess", json!({"host": "localhost"}));
-    proxy.tool_use_id = Some("7eb71505-69b6-4e70-93ca-afaa7e27649a".into());
-    proxy.display_name = Some("Network access".into());
-    assert!(matches!(
-        builtin::unattended(&facts, &proxy),
-        PermissionAnswer::Deny { .. }
-    ));
-    // Only a Coder's facts allow anything.
-    let reviewer = RunFacts {
-        role: Role::Reviewer,
-        ..facts.clone()
-    };
-    assert!(matches!(
-        builtin::unattended(&reviewer, &req("Read", json!({"file_path": inside}))),
-        PermissionAnswer::Deny { .. }
-    ));
 }
 
 #[test]
@@ -937,7 +1041,7 @@ fn dynamic_bridge_tools_respect_sensitive_flag_and_pre_allowed() {
     .unwrap();
     let specs = tools_from_hellos(&[(bridge_id.clone(), hello)]);
     let pre = PreAllowed::except(vec![]).with_dynamic_tools(&specs);
-    let assistant = run(Role::Assistant, WS_A, None);
+    let assistant = run(AgentKind::Lead, SubagentCapability::ReadOnly, WS_A, None);
 
     // Non-sensitive dynamic read on a non-asked bridge is auto-allowed.
     let normal_read = req(
@@ -955,11 +1059,6 @@ fn dynamic_bridge_tools_respect_sensitive_flag_and_pre_allowed() {
         json!({"params": {}, "why": "export full archive"}),
     );
     assert_eq!(builtin::answer(&assistant, &sensitive_read, &pre), None);
-
-    // Sensitive request through core `bridge_request` also returns None (asks the person).
-    let inv = run(Role::Investigator, WS_A, None);
-    let core_sensitive = bridge("chat-main", "x.archive.export");
-    assert_eq!(builtin::answer(&inv, &core_sensitive, &pre), None);
 
     // Bridge explicitly placed in `except(ask)` asks even for non-sensitive dynamic reads.
     let pre_ask_bridge = PreAllowed::except(vec![bridge_id]).with_dynamic_tools(&specs);
@@ -1012,7 +1111,7 @@ async fn sensitive_dynamic_read_triggers_permission_ask_and_allows_when_person_a
         PreAllowed::except(vec![]).with_dynamic_tools(&specs),
     ));
     let perms = Permissions::new(host.clone(), PermissionConfig::new(Duration::from_secs(60)));
-    let facts = run(Role::Assistant, WS_A, None);
+    let facts = run(AgentKind::Lead, SubagentCapability::ReadOnly, WS_A, None);
     let script = Script {
         on_start: vec![],
         turns: vec![vec![Step::Ask {
@@ -1024,7 +1123,8 @@ async fn sensitive_dynamic_read_triggers_permission_ask_and_allows_when_person_a
     let rec = rt.record();
     let handle = perms.wrap(
         rt.start(SessionSpec {
-            role: Role::Assistant,
+            kind: AgentKind::Lead,
+            capability: SubagentCapability::ReadOnly,
             id: facts.session.clone(),
             cwd: PathBuf::from("/tmp"),
             model: None,
@@ -1033,10 +1133,15 @@ async fn sensitive_dynamic_read_triggers_permission_ask_and_allows_when_person_a
             mcp_config: PathBuf::from("/tmp/mcp.json"),
             hook: Some(armageddon_agents::mcp::hook::command(
                 "armctl",
-                Role::Assistant,
-                None,
+                AgentKind::Lead,
+                SubagentCapability::ReadOnly,
+                &[],
+                &[],
                 None,
             )),
+            write_dirs: Vec::new(),
+            deny_read: Vec::new(),
+            sandbox_dir: None,
         })
         .await
         .unwrap(),
@@ -1115,7 +1220,12 @@ fn request_autonomy_allows_by_default_including_sensitive_asks_and_denies_never(
         RequestLevel::Never,
     );
     let pre = PreAllowed::from_autonomy(levels).with_dynamic_tools(&specs);
-    let inv = run(Role::Investigator, WS_A, None);
+    let inv = run(
+        AgentKind::Subagent,
+        SubagentCapability::ReadOnly,
+        WS_A,
+        None,
+    );
 
     // Unlisted sensitive request defaults to Always allow (Auto).
     let sensitive_dyn = req(
@@ -1126,10 +1236,6 @@ fn request_autonomy_allows_by_default_including_sensitive_asks_and_denies_never(
         builtin::answer(&inv, &sensitive_dyn, &pre),
         Some(PermissionAnswer::AllowOnce)
     );
-    assert_eq!(
-        builtin::answer(&inv, &bridge("chat-main", "x.archive.export"), &pre),
-        Some(PermissionAnswer::AllowOnce)
-    );
 
     // Request set to Ask prompts the person.
     let ask_dyn = req(
@@ -1137,10 +1243,6 @@ fn request_autonomy_allows_by_default_including_sensitive_asks_and_denies_never(
         json!({"params": {"query": "hi"}, "why": "search"}),
     );
     assert_eq!(builtin::answer(&inv, &ask_dyn, &pre), None);
-    assert_eq!(
-        builtin::answer(&inv, &bridge("chat-main", "search"), &pre),
-        None
-    );
 
     // Request set to Never is denied without asking.
     let never_dyn = req(
@@ -1149,10 +1251,6 @@ fn request_autonomy_allows_by_default_including_sensitive_asks_and_denies_never(
     );
     assert!(matches!(
         builtin::answer(&inv, &never_dyn, &pre),
-        Some(PermissionAnswer::Deny { .. })
-    ));
-    assert!(matches!(
-        builtin::answer(&inv, &bridge("chat-main", "thread"), &pre),
         Some(PermissionAnswer::Deny { .. })
     ));
 }

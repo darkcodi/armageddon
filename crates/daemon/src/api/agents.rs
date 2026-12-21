@@ -1,10 +1,8 @@
 //! Stored agent sessions are readable without a running model. Commands go only to
 //! the daemon's host, after the connection has checked the method's capability.
 
-use armageddon_agents::host::{AskAdapter, Host, HostError, StoreError};
-use armageddon_agents::prompt::Nonce;
+use armageddon_agents::host::{Host, HostError, StoreError};
 use armageddon_core::store::{AgentsError, Store};
-use armageddon_core::token::mask_all;
 use armageddon_proto::error::Problem;
 use armageddon_proto::local_api::Response;
 use armageddon_proto::local_api::agents::asks::{AskState, QuestionAnswer};
@@ -17,7 +15,6 @@ use std::sync::Arc;
 
 use super::{Ctx, peer::Verdict, permissions::PermissionView};
 use crate::agents::handovers::App;
-use crate::agents::investigate::Start;
 use crate::executor::Executor;
 use armageddon_proto::local_api::agents::settings::{AgentSettings, PutAgentSettings};
 
@@ -68,33 +65,6 @@ pub(super) async fn call(
     peer: Verdict,
 ) -> Result<Value, ApiError> {
     match params {
-        Params::AgentsAssistant(_) => stored(ctx, |s| Ok(s.assistant()?)).await,
-        Params::AgentsAskDetails(p) => {
-            p.check().map_err(invalid)?;
-            stored(ctx, move |s| s.ask_details(&p)).await
-        }
-        Params::AgentsAsk(p) => {
-            // A receipt is immutable and needs neither the host nor the current
-            // selection. Core repeats this check inside the acceptance transaction.
-            let (p, receipt) = read(ctx, move |s| {
-                let receipt = s.ask_receipt(&p)?;
-                Ok((p, receipt))
-            })
-            .await?;
-            if let Some(receipt) = receipt {
-                return encode(receipt);
-            }
-            p.check().map_err(invalid)?;
-            let commands = commands(ctx)?;
-            let adapter = AskAdapter::new(commands.cwd.clone(), mask_all);
-            encode(
-                commands
-                    .host
-                    .submit_assistant(p, adapter)
-                    .await
-                    .map_err(command_error)?,
-            )
-        }
         Params::AgentsList(p) => visible(ctx, peer, move |s| s.agents_page(&p)).await,
         Params::AgentsGet(p) => {
             visible(ctx, peer, move |s| {
@@ -129,7 +99,6 @@ pub(super) async fn call(
             .await
         }
         Params::AgentsOpenLive(p) => {
-            ordinary(ctx, &p.session).await?;
             let caller = terminal(ctx, caller)?;
             let offer = caller.app.open(&p.session).await.map_err(command_error)?;
             // The normal writer substitutes an error for a line over the cap.
@@ -165,28 +134,23 @@ pub(super) async fn call(
                 .map_err(command_error)?;
             head(ctx, peer, p.session).await
         }
-        Params::AgentsInvestigate(p) => {
-            let commands = commands(ctx)?;
-            let cwd = commands.cwd.clone();
-            let at = ctx.timer.now().into();
-            let nonce = Nonce::fresh()
-                .map_err(|_| ApiError::new(Code::Internal, "couldn't prepare an investigation"))?;
-            let start = read(ctx, move |s| Start::prepare(s, p.on, at, nonce, &cwd)).await?;
-            let id = start.run(&commands.host).await.map_err(command_error)?;
-            head(ctx, peer, id).await
-        }
         Params::AgentsStop(p) => {
             host(ctx)?.stop(&p.session).await.map_err(command_error)?;
             head(ctx, peer, p.session).await
         }
+        Params::AgentsCompact(p) => {
+            host(ctx)?
+                .compact(&p.session)
+                .await
+                .map_err(command_error)?;
+            head(ctx, peer, p.session).await
+        }
         Params::AgentsRetry(p) => {
-            ordinary(ctx, &p.session).await?;
             host(ctx)?.retry(&p.session).await.map_err(command_error)?;
             head(ctx, peer, p.session).await
         }
         Params::AgentsMessage(p) => {
             p.check().map_err(invalid)?;
-            ordinary(ctx, &p.session).await?;
             // Another message may already have arrived before we answer. Only
             // the host knows the number assigned to this particular command.
             let entry = host(ctx)?
@@ -220,14 +184,6 @@ pub(super) async fn call(
         }
         other => Err(super::methods::not_served(other.method())),
     }
-}
-
-async fn ordinary(ctx: &Ctx, id: &SessionId) -> Result<(), ApiError> {
-    let panel = read(ctx, |s| Ok(s.assistant()?.session)).await?;
-    if panel.as_ref() == Some(id) {
-        return Err(ApiError::new(Code::Conflict, "Use Ask for this session."));
-    }
-    Ok(())
 }
 
 fn host(ctx: &Ctx) -> Result<&Host, ApiError> {
@@ -271,11 +227,8 @@ fn command_error(e: HostError) -> ApiError {
         H::NotFound | H::Store(S::NotFound(_)) => {
             return ApiError::new(Code::NotFound, "no such session or ask");
         }
-        H::Conflict(_)
-        | H::DrafterBusy { .. }
-        | H::Ended
-        | H::Store(S::Conflict(_) | S::DrafterBusy { .. }) => Code::Conflict,
-        H::Invalid(_) | H::Store(S::Invalid(_)) => Code::InvalidParams,
+        H::Conflict(_) | H::Ended | H::Store(S::Conflict(_)) => Code::Conflict,
+        H::Invalid(_) => Code::InvalidParams,
         H::AskEnded { state } | H::Store(S::AskEnded { state }) => return ended(state),
         H::Busy | H::Gone | H::Full | H::Refused(_) => Code::Unavailable,
         H::Store(S::Failed(_)) => {
@@ -338,9 +291,7 @@ fn refused(error: AgentsError) -> ApiError {
             ApiError::invalid_params(Some(path.into()), message)
         }
         AgentsError::NotFound(_) => ApiError::new(Code::NotFound, error.to_string()),
-        AgentsError::Conflict(_) | AgentsError::DrafterBusy { .. } => {
-            ApiError::new(Code::Conflict, error.to_string())
-        }
+        AgentsError::Conflict(_) => ApiError::new(Code::Conflict, error.to_string()),
         AgentsError::AskEnded { state } => ended(state),
         AgentsError::Store(e) => super::methods::store_detail_error(e),
     }

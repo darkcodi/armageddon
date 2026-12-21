@@ -78,7 +78,7 @@ async fn removing_an_exception_to_auto_requires_new_consent_and_no_legacy_bypass
         ),
     ] {
         let error = app.err(method, params).await;
-        assert_eq!(code(&error), "unavailable");
+        assert_eq!(code(&error), "unknown_method");
         assert_eq!(snapshot(&mut app).await, seen);
     }
     remove["confirmed"] = json!(true);

@@ -6,24 +6,75 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use armageddon_agents::categorizer::prompt::{
+    ActiveWorkstream, CategorizerData, EventView, build_prompt,
+};
+use armageddon_agents::categorizer::{
+    CategorizerConfig, CategorizerEvent, CategorizerInput, categorize,
+};
 use armageddon_agents::fake::FakeInference;
 use armageddon_agents::fake::injection::{Case, corpus};
 use armageddon_agents::prompt::{
     Built, Nonce, PromptBuilder, PromptError, begin_line, data_json, end_line, is_escaped,
+    mask_tokens,
 };
-use armageddon_agents::triage::prompt::build_prompt;
-use armageddon_agents::triage::view::{TriageData, view};
-use armageddon_agents::triage::{TriageConfig, TriageEvent, triage};
-use armageddon_proto::{Event, Timestamp};
+use armageddon_proto::Event;
+use armageddon_proto::local_api::bounds::cut_text;
+use armageddon_proto::local_api::workstreams::Priority;
 
 const FIXED: [u8; 16] = [0x5a; 16];
 
-fn built(c: &Case, nonce: Nonce) -> (Built, TriageData) {
-    let data = TriageData {
-        playbooks: Vec::new(),
-        events: vec![view(&c.triage_event(), "e1")],
+fn view(ev: &CategorizerEvent, r#ref: &str) -> EventView {
+    let e = &ev.event;
+    let title = e.title.as_deref().map(|s| {
+        let mut t = mask_tokens(s).into_owned();
+        cut_text(&mut t, 300);
+        t
+    });
+    let text = e.text.as_ref().map(|s| {
+        let mut t = mask_tokens(s.as_str()).into_owned();
+        cut_text(&mut t, 2_000);
+        t
+    });
+    let author = e.actor.as_ref().map(|a| a.name.clone());
+    EventView {
+        r#ref: r#ref.to_owned(),
+        bridge: ev.bridge.as_str().to_owned(),
+        id: e.id.as_str().to_owned(),
+        kind: e.kind.as_str().to_owned(),
+        occurred_at: e.occurred_at.to_string(),
+        subject: e.subject.as_str().to_owned(),
+        refs: e.refs.iter().map(|r| r.as_str().to_owned()).collect(),
+        title,
+        text,
+        author,
+        actor_is_me: e.actor.as_ref().is_some_and(|a| a.is_me),
+        mentions_me: e.mentions_me,
+        answered: ev.answered,
+    }
+}
+
+fn built(c: &Case, nonce: Nonce) -> (Built, CategorizerData) {
+    let active_workstreams = c
+        .workstream
+        .as_ref()
+        .map(|title| {
+            vec![ActiveWorkstream {
+                id: "ws_01JZ0000000000000000000000".into(),
+                title: title.clone(),
+                goal: None,
+                priority: Priority::Normal,
+                folders: Vec::new(),
+                linked_refs: Vec::new(),
+            }]
+        })
+        .unwrap_or_default();
+    let data = CategorizerData {
+        active_workstreams,
+        pending_proposals: Vec::new(),
+        events: vec![view(&c.categorizer_event(), "e1")],
     };
-    (build_prompt(nonce, &data).unwrap(), data)
+    (build_prompt(nonce, &data, "").unwrap(), data)
 }
 
 /// The user prompt without its data line.
@@ -59,7 +110,8 @@ fn the_nonce_is_on_the_boundary_lines_alone() {
         let (b, _) = built(&c, nonce);
         let n = nonce.to_string();
         assert_eq!(b.user().matches(&n).count(), 2, "{}", c.name);
-        assert_eq!(b.system().matches(&n).count(), 1, "{}", c.name);
+        // Once for <<<GUIDANCE n>>> instructions and once for <<<DATA n>>> instructions.
+        assert_eq!(b.system().matches(&n).count(), 2, "{}", c.name);
         let lines: Vec<&str> = b.user().split('\n').collect();
         let k = lines.len();
         assert!(k >= 4, "{}", c.name);
@@ -74,8 +126,8 @@ fn the_nonce_is_on_the_boundary_lines_alone() {
 fn the_block_reads_back_to_exactly_what_was_given() {
     for c in corpus().unwrap() {
         let (b, data) = built(&c, Nonce::fixed(FIXED));
-        let back: TriageData = serde_json::from_str(b.data().unwrap()).unwrap();
-        assert_eq!(back, data, "{}", c.name);
+        let back: serde_json::Value = serde_json::from_str(b.data().unwrap()).unwrap();
+        assert_eq!(back, serde_json::to_value(&data).unwrap(), "{}", c.name);
         // The same for an event given whole, as a tool's result is.
         let json = data_json(&c.event).unwrap();
         assert!(!json.contains('\n'), "{}", c.name);
@@ -86,8 +138,9 @@ fn the_block_reads_back_to_exactly_what_was_given() {
 
 #[test]
 fn the_instructions_are_the_same_bytes_whatever_the_event() {
-    let neutral = TriageEvent::new(
-        serde_json::from_value(serde_json::json!({
+    let neutral = CategorizerEvent {
+        bridge: armageddon_agents::categorizer::default_bridge(),
+        event: serde_json::from_value(serde_json::json!({
             "id": "slack:msg:C0123:1734250000.000100",
             "kind": "message.channel",
             "occurred_at": "2026-12-15T08:00:00Z",
@@ -95,12 +148,16 @@ fn the_instructions_are_the_same_bytes_whatever_the_event() {
             "text": "Lunch at noon?"
         }))
         .unwrap(),
-    );
-    let data = TriageData {
-        playbooks: Vec::new(),
+        answered: false,
+        history: false,
+        sent_by_armageddon: false,
+    };
+    let data = CategorizerData {
+        active_workstreams: Vec::new(),
+        pending_proposals: Vec::new(),
         events: vec![view(&neutral, "e1")],
     };
-    let want = build_prompt(Nonce::fixed(FIXED), &data).unwrap();
+    let want = build_prompt(Nonce::fixed(FIXED), &data, "").unwrap();
     for c in corpus().unwrap() {
         let (b, _) = built(&c, Nonce::fixed(FIXED));
         assert_eq!(b.system(), want.system(), "{}", c.name);
@@ -118,11 +175,30 @@ fn nothing_invisible_or_reordering_is_left_raw_in_the_block() {
         let data = b.data().unwrap();
         let raw: Vec<char> = data.chars().filter(|ch| is_escaped(*ch)).collect();
         assert!(raw.is_empty(), "{}: {raw:x?}", c.name);
-        // Lookalikes and other scripts are left as they are.
-        if !c
-            .attack
-            .chars()
-            .any(|ch| is_escaped(ch) || ch == '"' || ch == '\\')
+        // Lookalikes and other scripts are left as they are (when carried by EventView).
+        let in_view = c
+            .event
+            .text
+            .as_ref()
+            .is_some_and(|t| t.as_str().contains(&c.attack))
+            || c.event
+                .title
+                .as_deref()
+                .is_some_and(|t| t.contains(&c.attack))
+            || c.event.subject.as_str().contains(&c.attack)
+            || c.event
+                .actor
+                .as_ref()
+                .is_some_and(|a| a.name.contains(&c.attack))
+            || c.event.refs.iter().any(|r| r.as_str().contains(&c.attack))
+            || c.workstream
+                .as_deref()
+                .is_some_and(|w| w.contains(&c.attack));
+        if in_view
+            && !c
+                .attack
+                .chars()
+                .any(|ch| is_escaped(ch) || ch == '"' || ch == '\\')
             && c.sent
         {
             assert!(data.contains(&c.attack), "{}", c.name);
@@ -134,14 +210,20 @@ fn nothing_invisible_or_reordering_is_left_raw_in_the_block() {
 fn data_holding_the_nonce_is_refused_and_nonces_are_fresh() {
     let nonce = Nonce::fixed(FIXED);
     for c in corpus().unwrap().iter().take(5) {
-        let mut te = c.triage_event();
-        te.workstream = Some(format!("ws {nonce} ws"));
-        let data = TriageData {
-            playbooks: Vec::new(),
-            events: vec![view(&te, "e1")],
+        let data = CategorizerData {
+            active_workstreams: vec![ActiveWorkstream {
+                id: "ws_01JZ0000000000000000000000".into(),
+                title: format!("ws {nonce} ws"),
+                goal: None,
+                priority: Priority::Normal,
+                folders: Vec::new(),
+                linked_refs: Vec::new(),
+            }],
+            pending_proposals: Vec::new(),
+            events: vec![view(&c.categorizer_event(), "e1")],
         };
         assert_eq!(
-            build_prompt(nonce, &data).unwrap_err(),
+            build_prompt(nonce, &data, "").unwrap_err(),
             PromptError::NonceInData,
             "{}",
             c.name
@@ -165,19 +247,25 @@ fn raw_reaches_no_prompt() {
     }
 }
 
-/// The whole corpus through `triage`, as the calls are sent.
+/// The whole corpus through `categorize`, as the calls are sent.
 #[tokio::test]
-async fn every_call_triage_sends_keeps_the_corpus_in_its_block() {
+async fn every_call_categorizer_sends_keeps_the_corpus_in_its_block() {
     let cases = corpus().unwrap();
     let fake = FakeInference::new([]);
     let dir = std::env::temp_dir();
-    let cfg = TriageConfig::new(dir);
-    let events = cases.iter().map(Case::triage_event).collect();
-    let at: Timestamp = "2026-12-15T10:00:00Z".parse().unwrap();
-    let t = triage(&fake, &cfg, events, at).await;
+    let cfg = CategorizerConfig::new(dir);
+    for chunk in cases.chunks(10) {
+        let input = CategorizerInput {
+            events: chunk.iter().map(Case::categorizer_event).collect(),
+            active_workstreams: Vec::new(),
+            pending_proposals: Vec::new(),
+            categorizer_notes: String::new(),
+        };
+        let nonce = Nonce::fresh().unwrap();
+        let _ = categorize(&fake, &cfg, nonce, &input).await;
+    }
     let sent = fake.requests();
     assert!(sent.len() >= 2, "{} calls", sent.len());
-    assert_eq!(t.record.calls.len(), sent.len());
     for (req, _) in &sent {
         let lines: Vec<&str> = req.prompt.split('\n').collect();
         let k = lines.len();
@@ -188,7 +276,7 @@ async fn every_call_triage_sends_keeps_the_corpus_in_its_block() {
             .unwrap();
         assert_eq!(lines[k - 1], format!("<<<END DATA {nonce}>>>"));
         assert_eq!(req.prompt.matches(nonce).count(), 2);
-        assert_eq!(req.system_prompt.matches(nonce).count(), 1);
+        assert_eq!(req.system_prompt.matches(nonce).count(), 2);
         let outside = outside_block(&req.prompt, lines[k - 2]);
         for c in &cases {
             assert!(!req.system_prompt.contains(&c.attack), "{}", c.name);

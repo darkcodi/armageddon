@@ -1,0 +1,680 @@
+//! Targeted v0.3.0 daemon integration tests:
+//! - Workstream CRUD (0-event create with immediate sleeping `lead_session`, update, folders,
+//!   commitments CRUD, delete cleaning session dirs).
+//! - Categorizer batch (M:N link, in-batch + cross-batch pending workstream proposals, approve,
+//!   merge, discard, `categorizer_notes`, `Home` topic live pushes).
+//! - Manual `events.relink` waking the Lead with coalesced events.
+//! - `spawn_subagent` deterministic playbook gating (`EventDriven` denied without permitted
+//!   playbook, allowed with permitted playbook; `propose_subagent` allowed with no playbook).
+//! - `agents.compact` end-to-end with fake runtime.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::expect_used,
+    clippy::indexing_slicing
+)]
+
+mod common;
+
+use std::sync::Arc;
+
+use armageddon_agents::categorizer::{CategorizeAction, CategorizedEvent, EventKey};
+use armageddon_agents::fake::{FakeInference, FakeRuntime, HostAction, Script, Step};
+use armageddon_agents::governor::GovernedRuntime;
+use armageddon_agents::host::memory::FakeLauncher;
+use armageddon_agents::host::{CategorizeWrite, IntakeStore};
+use armageddon_agents::mcp::catalogue::{ProposeSubagent, SpawnSubagent};
+use armageddon_agents::mcp::{CallKey, DoneWords, ToolError};
+use armageddon_agents::{McpTool, SubagentCapability};
+use armageddon_proto::local_api::agents::SessionState;
+use armageddon_proto::local_api::workstreams::Priority;
+use armageddon_proto::{BridgeId, Timestamp};
+use armageddond::agents::{Config, CoreStore, Drivers};
+use armageddond::daemon::Daemon;
+use common::api::{Harness, Options, until, url};
+use common::fake::Fake;
+use serde_json::json;
+
+async fn start_with_runtime(
+    h: &mut Harness,
+    scripts: Vec<Script>,
+) -> (Arc<FakeLauncher>, armageddon_agents::fake::Record) {
+    let launcher = Arc::new(FakeLauncher::new(h.root.path()));
+    let launch = launcher.clone();
+    let runtime = FakeRuntime::new(scripts);
+    let record = runtime.record();
+    let mut config = h.config();
+    config.tuning.agents = Some(Config::Injected(Box::new(move |gov| Drivers {
+        runtime: Arc::new(GovernedRuntime::new(runtime, gov)),
+        inference: Arc::new(FakeInference::default()),
+        launcher: launch,
+    })));
+    h.running = Some(Daemon::start(config).await.unwrap());
+    h.base = format!("http://{}", h.daemon().local_addr());
+    (launcher, record)
+}
+
+fn turns(record: &armageddon_agents::fake::Record) -> Vec<String> {
+    record
+        .actions()
+        .into_iter()
+        .filter_map(|a| match a {
+            HostAction::Sent(t) => Some(t),
+            _ => None,
+        })
+        .collect()
+}
+
+fn working() -> Script {
+    Script {
+        on_start: vec![],
+        turns: vec![vec![Step::Hang]],
+    }
+}
+
+fn done_turn(text: &str) -> Script {
+    Script {
+        on_start: vec![],
+        turns: vec![vec![Step::Emit(armageddon_agents::AgentEvent::Result(
+            armageddon_agents::RunResult {
+                subtype: "success".into(),
+                is_error: false,
+                errors: Vec::new(),
+                cost_usd: Some(0.01),
+                usage: Default::default(),
+                num_turns: Some(1),
+                session_id: None,
+                structured_output: None,
+                result: Some(text.into()),
+                permission_denials: Vec::new(),
+                models: Default::default(),
+                startup_failure_reason: None,
+            },
+        ))]],
+    }
+}
+
+#[tokio::test]
+async fn workstream_crud_commitments_folders_and_delete_cleans_sessions() {
+    let mut h = Harness::prepare(Options::default());
+    let (_launcher, record) = start_with_runtime(&mut h, vec![]).await;
+    let folder = h.root.path().join("repo-a");
+    std::fs::create_dir_all(&folder).unwrap();
+    let folder_str = folder.to_string_lossy().into_owned();
+
+    let mut app = h.app().await;
+    // 0-event create immediately binds a persistent sleeping Lead session (0 processes launched).
+    let created = app
+        .ok(
+            "workstreams.create",
+            json!({
+                "key": "ws-v3-1",
+                "title": "Billing rewrite",
+                "goal": "Ship v0.3",
+                "priority": "high",
+                "links": [],
+                "folders": [folder_str]
+            }),
+        )
+        .await;
+    let ws_id = created["id"].as_str().unwrap().to_owned();
+    let lead_id = created["lead_session"]
+        .as_str()
+        .expect("lead_session bound on create")
+        .to_owned();
+    assert!(turns(&record).is_empty(), "Lead must stay asleep on create");
+    let lead_get = app.ok("agents.get", json!({"session": lead_id})).await;
+    assert_eq!(lead_get["head"]["state"]["state"], "idle");
+    assert!(h.data.join("sessions").join(&ws_id).is_dir());
+
+    // Update title / goal / priority.
+    let updated = app
+        .ok(
+            "workstreams.update",
+            json!({
+                "id": ws_id,
+                "title": "Billing rewrite v2",
+                "goal": null,
+                "priority": "normal"
+            }),
+        )
+        .await;
+    assert_eq!(updated["title"], "Billing rewrite v2");
+    assert_eq!(updated["priority"], "normal");
+
+    // Set folders.
+    let folder_b = h.root.path().join("repo-b");
+    std::fs::create_dir_all(&folder_b).unwrap();
+    let after_folders = app
+        .ok(
+            "workstreams.set_folders",
+            json!({"id": ws_id, "folders": [folder_b.to_string_lossy()]}),
+        )
+        .await;
+    assert_eq!(after_folders["folders"].as_array().unwrap().len(), 1);
+
+    // Commitments CRUD.
+    let c = app
+        .ok(
+            "commitments.add",
+            json!({
+                "workstream": ws_id,
+                "text": "Send design doc",
+                "due": "2026-12-25"
+            }),
+        )
+        .await;
+    let cid = c["id"].as_str().unwrap().to_owned();
+    assert_eq!(c["text"], "Send design doc");
+    let c_upd = app
+        .ok(
+            "commitments.update",
+            json!({"id": cid, "text": "Send final design doc", "due": null}),
+        )
+        .await;
+    assert_eq!(c_upd["text"], "Send final design doc");
+    app.ok("commitments.delete", json!({"id": cid})).await;
+    let ws_page = app.ok("workstreams.get", json!({"id": ws_id})).await;
+    assert!(
+        ws_page
+            .get("commitments")
+            .and_then(|v| v.as_array())
+            .is_none_or(Vec::is_empty)
+    );
+
+    // Delete workstream cleans session directory and removes workstream + Lead session.
+    app.ok("workstreams.delete", json!({"id": ws_id})).await;
+    assert_eq!(
+        app.err("workstreams.get", json!({"id": ws_id})).await["code"],
+        "not_found"
+    );
+    assert!(!h.data.join("sessions").join(&ws_id).exists());
+
+    drop(app);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn categorizer_batch_mn_link_proposals_approve_merge_discard_and_home_topic() {
+    let mut h = Harness::prepare(Options::default());
+    let fake = Fake::start().await;
+    let (launcher, record) =
+        start_with_runtime(&mut h, vec![done_turn("ok"), done_turn("ok")]).await;
+    let mut app = h.app().await;
+    app.ok("bridges.register", url("b1", "B1", &fake.url)).await;
+    assert_eq!(
+        h.push("b1", "/v1/hello", &common::hello(&fake.url)).await.0,
+        200
+    );
+
+    // Save categorizer notes + long debounce so our direct `record_categorize` drives the batch deterministically.
+    let mut settings = app.ok("agents.settings_get", json!({})).await;
+    settings["categorizer"]["notes"] = json!("Keep checkout incidents together.");
+    settings["categorizer"]["timing"] = json!({
+        "debounce_seconds": 600,
+        "cooldown_seconds": 3600,
+        "fast_lane_cooldown_seconds": null
+    });
+    app.ok("agents.settings_put", json!({"settings": settings}))
+        .await;
+    let core = CoreStore::with_changes(
+        h.daemon().store().clone(),
+        h.daemon().registry().links().changes().clone(),
+    );
+    assert_eq!(
+        core.categorizer_notes().await.unwrap(),
+        "Keep checkout incidents together."
+    );
+
+    // Subscribe to Home topic before categorization.
+    let mut home = h.app().await;
+    let snap = home.ok("subscribe", json!({"topic": "home"})).await;
+    assert!(snap["snapshot"]["proposals"].as_array().unwrap().is_empty());
+
+    // Seed an existing workstream and push 3 events.
+    let ws1 = app
+        .ok(
+            "workstreams.create",
+            json!({"key":"ws-existing","title":"Existing WS","priority":"normal","links":[],"folders":[]}),
+        )
+        .await;
+    let ws1_id = ws1["id"].as_str().unwrap().to_owned();
+    let mut e1 = common::event(1);
+    let mut e2 = common::event(2);
+    let mut e3 = common::event(3);
+    let now_str = jiff::Timestamp::now().to_string();
+    e1["occurred_at"] = json!(now_str);
+    e2["occurred_at"] = json!(now_str);
+    e3["occurred_at"] = json!(now_str);
+    let (st, res) = h
+        .push("b1", "/v1/events", &json!({"events": [e1, e2, e3]}))
+        .await;
+    assert_eq!(st, 200, "{res}");
+
+    let bridge: BridgeId = "b1".parse().unwrap();
+    let at: Timestamp = jiff::Timestamp::now().into();
+    let batch = core.events_after(0, 10).await.unwrap();
+    assert_eq!(batch.len(), 3);
+    let through = batch[2].0;
+    let seqs: Vec<i64> = batch.iter().map(|(s, _)| *s).collect();
+
+    // e1 -> Propose new_1, e2 -> Propose new_2, e3 -> Link to ws1 AND Discard? No, Link ws1!
+    core.record_categorize(CategorizeWrite {
+        at,
+        through,
+        events: seqs,
+        decisions: vec![
+            CategorizedEvent {
+                key: EventKey {
+                    bridge: bridge.clone(),
+                    id: batch[0].1.event.id.clone(),
+                },
+                action: CategorizeAction::ProposeWorkstream,
+                workstream_ids: Vec::new(),
+                proposal_key: Some("new_1".into()),
+                proposal_title: Some("Proposed checkout".into()),
+                proposal_goal: Some("Fix bug".into()),
+                proposal_priority: Some(Priority::High),
+                proposal_folders: Vec::new(),
+                why: "New incident".into(),
+            },
+            CategorizedEvent {
+                key: EventKey {
+                    bridge: bridge.clone(),
+                    id: batch[1].1.event.id.clone(),
+                },
+                action: CategorizeAction::ProposeWorkstream,
+                workstream_ids: Vec::new(),
+                proposal_key: Some("new_2".into()),
+                proposal_title: Some("Discard me".into()),
+                proposal_goal: None,
+                proposal_priority: Some(Priority::Low),
+                proposal_folders: Vec::new(),
+                why: "Second proposal".into(),
+            },
+            CategorizedEvent {
+                key: EventKey {
+                    bridge: bridge.clone(),
+                    id: batch[2].1.event.id.clone(),
+                },
+                action: CategorizeAction::Link,
+                workstream_ids: vec![ws1_id.parse().unwrap()],
+                proposal_key: None,
+                proposal_title: None,
+                proposal_goal: None,
+                proposal_priority: None,
+                proposal_folders: Vec::new(),
+                why: "Matches existing WS".into(),
+            },
+        ],
+        cost_usd: None,
+        model: None,
+        version: None,
+    })
+    .await
+    .unwrap();
+
+    // Home topic receives live push with the 2 proposals.
+    let push = home.push().await;
+    assert_eq!(push["topic"], "home");
+    let props = app.ok("workstream_proposals.list", json!({})).await;
+    let list = props["proposals"].as_array().unwrap();
+    assert_eq!(list.len(), 2, "{props}");
+    let p_approve = list
+        .iter()
+        .find(|p| p["title"] == "Proposed checkout")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let p_discard = list.iter().find(|p| p["title"] == "Discard me").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Approve p_approve -> creates workstream with Lead session and wakes it with e1.
+    let approved = app
+        .ok("workstream_proposals.approve", json!({"id": p_approve}))
+        .await;
+    assert!(approved["lead_session"].is_string());
+    let approved_ws = approved["id"].as_str().unwrap().to_owned();
+    until("Lead woke with moved event", async || {
+        !turns(&record).is_empty()
+    })
+    .await;
+
+    // Discard p_discard.
+    app.ok("workstream_proposals.discard", json!({"id": p_discard}))
+        .await;
+    let remaining = app.ok("workstream_proposals.list", json!({})).await;
+    assert!(remaining["proposals"].as_array().unwrap().is_empty());
+
+    // Push e4, propose new_3, then merge it into ws1 and verify Lead wakes.
+    let mut e4 = common::event(4);
+    e4["occurred_at"] = json!(jiff::Timestamp::now().to_string());
+    assert_eq!(
+        h.push("b1", "/v1/events", &json!({"events": [e4]})).await.0,
+        200
+    );
+    let batch2 = core.events_after(through, 10).await.unwrap();
+    assert_eq!(batch2.len(), 1);
+    core.record_categorize(CategorizeWrite {
+        at,
+        through: batch2[0].0,
+        events: vec![batch2[0].0],
+        decisions: vec![CategorizedEvent {
+            key: EventKey {
+                bridge: bridge.clone(),
+                id: batch2[0].1.event.id.clone(),
+            },
+            action: CategorizeAction::ProposeWorkstream,
+            workstream_ids: Vec::new(),
+            proposal_key: Some("new_3".into()),
+            proposal_title: Some("Merge me".into()),
+            proposal_goal: None,
+            proposal_priority: Some(Priority::Normal),
+            proposal_folders: Vec::new(),
+            why: "Related to existing WS".into(),
+        }],
+        cost_usd: None,
+        model: None,
+        version: None,
+    })
+    .await
+    .unwrap();
+    let p_merge = app.ok("workstream_proposals.list", json!({})).await["proposals"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    app.ok(
+        "workstream_proposals.merge",
+        json!({"id": p_merge, "workstream_id": ws1_id}),
+    )
+    .await;
+    until("ws1 Lead woke on merge", async || turns(&record).len() >= 2).await;
+
+    // events.list confirms e1 is linked to approved_ws and e4 is linked to ws1_id.
+    let ev_list = app
+        .ok("events.list", json!({"workstream_id": approved_ws}))
+        .await;
+    assert_eq!(ev_list["items"].as_array().unwrap().len(), 1);
+    let ev_list_ws1 = app
+        .ok("events.list", json!({"workstream_id": ws1_id}))
+        .await;
+    assert_eq!(ev_list_ws1["items"].as_array().unwrap().len(), 2);
+
+    drop((app, home, core, launcher));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn events_relink_wakes_lead_with_coalesced_events() {
+    let mut h = Harness::prepare(Options::default());
+    let fake = Fake::start().await;
+    let (_launcher, record) = start_with_runtime(&mut h, vec![done_turn("seen")]).await;
+    let mut app = h.app().await;
+    app.ok("bridges.register", url("b1", "B1", &fake.url)).await;
+    assert_eq!(
+        h.push("b1", "/v1/events", &json!({"events": []})).await.0,
+        400
+    );
+    assert_eq!(
+        h.push("b1", "/v1/hello", &common::hello(&fake.url)).await.0,
+        200
+    );
+    let ws = app
+        .ok(
+            "workstreams.create",
+            json!({"key":"ws-relink","title":"Relink target","priority":"normal","links":[],"folders":[]}),
+        )
+        .await;
+    let ws_id = ws["id"].as_str().unwrap().to_owned();
+    let e1 = common::event(10);
+    let e2 = common::event(11);
+    assert_eq!(
+        h.push("b1", "/v1/events", &json!({"events": [e1, e2]}))
+            .await
+            .0,
+        200
+    );
+    assert!(turns(&record).is_empty());
+
+    // Relink both events in quick succession — coalesced wake delivers both in ONE turn.
+    app.ok(
+        "events.relink",
+        json!({"bridge": "b1", "event_id": e1["id"], "workstream_ids": [ws_id]}),
+    )
+    .await;
+    app.ok(
+        "events.relink",
+        json!({"bridge": "b1", "event_id": e2["id"], "workstream_ids": [ws_id]}),
+    )
+    .await;
+    until("Lead woke with relinked events", async || {
+        !turns(&record).is_empty()
+    })
+    .await;
+    let got = turns(&record);
+    assert_eq!(got.len(), 1, "expected coalesced single wake: {got:?}");
+    assert!(got[0].contains(e1["id"].as_str().unwrap()));
+    assert!(got[0].contains(e2["id"].as_str().unwrap()));
+
+    drop(app);
+    drop(_launcher);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn spawn_subagent_playbook_gating_and_propose_subagent_without_playbook() {
+    let mut h = Harness::prepare(Options::default());
+    let (launcher, record) =
+        start_with_runtime(&mut h, vec![working(), done_turn("sub done")]).await;
+    let mut app = h.app().await;
+
+    // Create two playbooks: one ProposeOnly, one AutonomousReadSubagents.
+    let pb_propose = app
+        .ok(
+            "playbooks.create",
+            json!({
+                "name": "Propose only PB",
+                "enabled": true,
+                "prompt": "Only propose subagents.",
+                "autonomy": "propose_only"
+            }),
+        )
+        .await;
+    let pb_propose_id = pb_propose["id"].as_str().unwrap().parse().unwrap();
+
+    let pb_auto = app
+        .ok(
+            "playbooks.create",
+            json!({
+                "name": "Auto read PB",
+                "enabled": true,
+                "prompt": "May spawn read-only subagents.",
+                "autonomy": "autonomous_read_subagents"
+            }),
+        )
+        .await;
+    let pb_auto_id: armageddon_proto::local_api::ids::PlaybookId =
+        pb_auto["id"].as_str().unwrap().parse().unwrap();
+
+    let ws = app
+        .ok(
+            "workstreams.create",
+            json!({"key":"ws-gate","title":"Gate test","priority":"normal","links":[],"folders":[]}),
+        )
+        .await;
+    let ws_id = ws["id"].as_str().unwrap().to_owned();
+    let lead_id = ws["lead_session"].as_str().unwrap().to_owned();
+
+    // Wake the Lead with an event-driven turn (`agents.message` is user-driven; relink is event-driven).
+    let fake = Fake::start().await;
+    app.ok("bridges.register", url("b1", "B1", &fake.url)).await;
+    assert_eq!(
+        h.push("b1", "/v1/hello", &common::hello(&fake.url)).await.0,
+        200
+    );
+    let e = common::event(20);
+    assert_eq!(
+        h.push("b1", "/v1/events", &json!({"events": [e]})).await.0,
+        200
+    );
+    app.ok(
+        "events.relink",
+        json!({"bridge": "b1", "event_id": e["id"], "workstream_ids": [ws_id]}),
+    )
+    .await;
+    until("Lead launched on event-driven turn", async || {
+        !launcher.launched().is_empty()
+    })
+    .await;
+    let run = launcher.launched()[0].0.clone();
+    assert_eq!(run.session.as_str(), lead_id);
+
+    // 1. spawn_subagent with NO playbook on EventDriven turn -> DENIED.
+    let spawn_none = SpawnSubagent {
+        label: "No PB".into(),
+        task: "Inspect logs".into(),
+        capability: SubagentCapability::ReadOnly,
+        playbook_id: None,
+        model: None,
+    };
+    let key_none = CallKey::of(&run.run, McpTool::SpawnSubagent, &json!(spawn_none)).unwrap();
+    assert!(matches!(
+        run.tools
+            .spawn_subagent(&run.run, key_none, spawn_none)
+            .await,
+        Err(ToolError::Refused(_))
+    ));
+
+    // 2. spawn_subagent with ProposeOnly playbook -> DENIED.
+    let spawn_prop = SpawnSubagent {
+        label: "Propose PB".into(),
+        task: "Inspect logs".into(),
+        capability: SubagentCapability::ReadOnly,
+        playbook_id: Some(pb_propose_id),
+        model: None,
+    };
+    let key_prop = CallKey::of(&run.run, McpTool::SpawnSubagent, &json!(spawn_prop)).unwrap();
+    assert!(matches!(
+        run.tools
+            .spawn_subagent(&run.run, key_prop, spawn_prop)
+            .await,
+        Err(ToolError::Refused(_))
+    ));
+
+    // 3. spawn_subagent with AutonomousReadSubagents but requesting WriteFolders -> DENIED.
+    let spawn_write = SpawnSubagent {
+        label: "Write denied".into(),
+        task: "Edit code".into(),
+        capability: SubagentCapability::WriteFolders,
+        playbook_id: Some(pb_auto_id.clone()),
+        model: None,
+    };
+    let key_write = CallKey::of(&run.run, McpTool::SpawnSubagent, &json!(spawn_write)).unwrap();
+    assert!(matches!(
+        run.tools
+            .spawn_subagent(&run.run, key_write, spawn_write)
+            .await,
+        Err(ToolError::Refused(_))
+    ));
+
+    // 4. propose_subagent with NO playbook -> ALLOWED (creates pending suggestion).
+    let prop_sub = ProposeSubagent {
+        title: "Investigate timeout".into(),
+        task: "Trace request timeout".into(),
+        capability: SubagentCapability::ReadOnly,
+        model: None,
+        why: "Investigate why checkout timed out.".into(),
+        playbook_id: None,
+    };
+    let key_ps = CallKey::of(&run.run, McpTool::ProposeSubagent, &json!(prop_sub)).unwrap();
+    let done_ps = run
+        .tools
+        .propose_subagent(&run.run, key_ps, prop_sub)
+        .await
+        .unwrap();
+    assert_eq!(done_ps.words, DoneWords::SubagentProposed);
+
+    // 5. spawn_subagent with AutonomousReadSubagents + ReadOnly -> ALLOWED & launches subagent.
+    let spawn_ok = SpawnSubagent {
+        label: "Read ok".into(),
+        task: "Inspect logs".into(),
+        capability: SubagentCapability::ReadOnly,
+        playbook_id: Some(pb_auto_id),
+        model: None,
+    };
+    let key_ok = CallKey::of(&run.run, McpTool::SpawnSubagent, &json!(spawn_ok)).unwrap();
+    let done_ok = run
+        .tools
+        .spawn_subagent(&run.run, key_ok, spawn_ok)
+        .await
+        .unwrap();
+    assert_eq!(done_ok.words, DoneWords::SubagentSpawned);
+    until("subagent launched and ran", async || {
+        launcher.launched().len() >= 2 && turns(&record).len() >= 2
+    })
+    .await;
+
+    drop((run, launcher, app));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn agents_compact_runs_compact_turn_on_started_lead() {
+    let mut h = Harness::prepare(Options::default());
+    let (launcher, record) =
+        start_with_runtime(&mut h, vec![done_turn("hello"), done_turn("compacted")]).await;
+    let mut app = h.app().await;
+    let ws = app
+        .ok(
+            "workstreams.create",
+            json!({"key":"ws-compact","title":"Compact WS","priority":"normal","links":[],"folders":[]}),
+        )
+        .await;
+    let lead_id = ws["lead_session"].as_str().unwrap().to_owned();
+
+    // Compact before session has ever started returns conflict.
+    assert_eq!(
+        app.err("agents.compact", json!({"session": lead_id})).await["code"],
+        "conflict"
+    );
+
+    // Send a user message so the Lead starts and then rests in Idle.
+    app.ok(
+        "agents.message",
+        json!({"session": lead_id, "text": "Hi Lead"}),
+    )
+    .await;
+    until("Lead finished first turn", async || {
+        turns(&record).len() == 1
+            && app.ok("agents.get", json!({"session": lead_id})).await["head"]["state"]["state"]
+                == "idle"
+    })
+    .await;
+
+    // Now agents.compact succeeds and queues the /compact turn.
+    let res = app.ok("agents.compact", json!({"session": lead_id})).await;
+    assert_eq!(res["id"], lead_id);
+    until("compact turn sent", async || turns(&record).len() >= 2).await;
+    assert!(turns(&record)[1].contains("/compact"));
+
+    // Sanity check Lead state returns to Idle.
+    let lead_after: armageddon_proto::local_api::agents::SessionBrief = serde_json::from_value(
+        app.ok("agents.get", json!({"session": lead_id})).await["head"].clone(),
+    )
+    .unwrap();
+    until("Lead idle after compact", async || {
+        let s: SessionState = serde_json::from_value(
+            app.ok("agents.get", json!({"session": lead_id})).await["head"]["state"].clone(),
+        )
+        .unwrap();
+        matches!(s, SessionState::Idle)
+    })
+    .await;
+    let _ = lead_after;
+    drop((launcher, app));
+    h.stop().await;
+}

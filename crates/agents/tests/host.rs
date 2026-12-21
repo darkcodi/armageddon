@@ -22,7 +22,7 @@ use armageddon_agents::host::{
 use armageddon_agents::host::{Backoff, PermissionParts, SettingsSource};
 use armageddon_agents::mcp::Proposes;
 use armageddon_agents::permissions::{PermissionConfig, PreAllowed};
-use armageddon_agents::{AgentEvent, Role, RunResult, SessionId};
+use armageddon_agents::{AgentEvent, AgentKind, RunResult, SessionId, SubagentCapability};
 use armageddon_proto::local_api::agents::asks::{
     AskBrief, AskWhat, Call, Cut, Permission, Question,
 };
@@ -46,7 +46,7 @@ struct World {
 }
 
 fn roomy() -> Limits {
-    Role::ALL
+    [AgentKind::Categorizer, AgentKind::Lead, AgentKind::Subagent]
         .iter()
         .fold(Limits::new(Limit::new(6).per_day(25.0)), |l, r| {
             l.with(*r, Limit::new(2).per_day(10.0))
@@ -120,19 +120,25 @@ async fn world(limits: Limits, scripts: Vec<Script>) -> World {
 
 fn setup(ends: Ends) -> SessionSetup {
     SessionSetup {
-        role: Role::Drafter,
+        kind: AgentKind::Lead,
+        capability: SubagentCapability::ReadOnly,
         cwd: "/data/runs/r1".into(),
+        write_dirs: Vec::new(),
+        deny_read: Vec::new(),
+        sandbox_dir: None,
         model: None,
         prompt: Some("PROMPT".into()),
         budget_usd: Some(0.5),
         workstream: Some(WorkstreamId::try_from("ws_01JFZ0000000000000000000WS").unwrap()),
+        parent_session: None,
+        label: None,
+        playbook_id: None,
         first: Turn {
             text: "FIRST".into(),
             kind: TurnKind::First,
         },
         ends,
         proposes: Proposes::Any,
-        thread: None,
         nonce: None,
     }
 }
@@ -374,42 +380,9 @@ async fn a_conversation_rests_idle_and_your_message_resumes_it_with_the_same_id(
 }
 
 #[tokio::test]
-async fn a_coders_session_is_never_started_resumed_opened_live_or_restarted_here() {
-    let x = world(roomy(), vec![]).await;
-    let mut coder = setup(Ends::Done);
-    coder.role = Role::Coder;
-    coder.first = Turn::of("", TurnKind::Coder);
-    assert_eq!(
-        w(x.host.start(coder)).await,
-        Err(HostError::Conflict("use the coder playbook"))
-    );
-    // A Coder a crash left working is the Coder host's to recover, never the restart rule's.
-    let mark = |r: &mut SessionRecord| {
-        r.setup.role = Role::Coder;
-        r.setup.first = Turn::of("", TurnKind::Coder);
-    };
-    let (x, id) = restarted(
-        SessionState::Working { doing: None },
-        mark,
-        Reasked::Lost,
-        vec![],
-    )
-    .await;
-    let left = x.store.record(&id).unwrap();
-    assert_eq!(left.state, SessionState::Working { doing: None });
-    let refused = Err(HostError::Conflict("this fix cannot be resumed"));
-    assert_eq!(w(x.host.message(&id, "go on")).await, refused);
-    assert_eq!(w(x.host.retry(&id)).await, refused);
-    assert_eq!(w(x.host.open_live(&id)).await.err(), refused.err());
-    assert!(x.store.record(&id).unwrap() == left);
-    assert!(x.store.entries(&id).is_empty());
-    assert!(x.record.actions().is_empty());
-}
-
-#[tokio::test]
 async fn a_message_is_refused_while_queued_and_when_it_has_no_words() {
     let x = world(
-        roomy().with(Role::Drafter, Limit::new(1)),
+        roomy().with(AgentKind::Lead, Limit::new(1)),
         vec![turns(vec![vec![Step::Hang]])],
     )
     .await;
@@ -467,7 +440,7 @@ async fn a_message_while_it_works_goes_to_the_same_process() {
 #[tokio::test]
 async fn a_session_waits_queued_for_its_slot_and_works_once_the_first_ends() {
     let x = world(
-        roomy().with(Role::Drafter, Limit::new(1)),
+        roomy().with(AgentKind::Lead, Limit::new(1)),
         vec![
             turns(vec![vec![Step::Hang]]),
             turns(vec![vec![result("second", 0.01)]]),
@@ -496,7 +469,7 @@ async fn a_session_waits_queued_for_its_slot_and_works_once_the_first_ends() {
 #[tokio::test]
 async fn a_session_held_by_the_days_budget_says_so() {
     let x = world(
-        roomy().with(Role::Drafter, Limit::new(2).per_day(0.6)),
+        roomy().with(AgentKind::Lead, Limit::new(2).per_day(0.6)),
         vec![turns(vec![vec![Step::Hang]])],
     )
     .await;
@@ -522,7 +495,7 @@ async fn a_session_held_by_the_days_budget_says_so() {
 #[tokio::test]
 async fn stop_while_queued_never_starts_it_and_the_next_takes_the_slot() {
     let x = world(
-        roomy().with(Role::Drafter, Limit::new(1)),
+        roomy().with(AgentKind::Lead, Limit::new(1)),
         vec![
             turns(vec![vec![Step::Hang]]),
             turns(vec![vec![result("third", 0.01)]]),
@@ -819,7 +792,7 @@ async fn after_a_hundred_sessions_end_no_task_and_no_sender_is_left() {
         .map(|i| turns(vec![vec![result(&format!("s{i}"), 0.001)]]))
         .collect();
     let x = world(
-        roomy().with(Role::Drafter, Limit::new(2).per_day(100.0)),
+        roomy().with(AgentKind::Lead, Limit::new(2).per_day(100.0)),
         scripts,
     )
     .await;
@@ -870,7 +843,7 @@ fn left(
         open_tools: Vec::new(),
         given_through: None,
         pressed_through: None,
-        pending_guides: Vec::new(),
+        turn_source: armageddon_agents::mcp::TurnSource::EventDriven,
     };
     f(&mut r);
     let id = r.id.clone();
@@ -1282,7 +1255,7 @@ async fn a_restart_cuts_only_the_calls_still_open_and_a_finished_one_keeps_its_o
 #[tokio::test]
 async fn closing_the_host_reaps_the_process_and_leaves_interrupted_work_for_restart() {
     let x = world(
-        roomy().with(Role::Drafter, Limit::new(1)),
+        roomy().with(AgentKind::Lead, Limit::new(1)),
         vec![turns(vec![vec![Step::Hang]])],
     )
     .await;
@@ -1324,8 +1297,7 @@ async fn the_tools_must_connect_and_stay_until_the_turn_ends() {
 
 #[tokio::test]
 async fn settings_one_snapshot_per_run_drives_admission_launch_and_the_record() {
-    use armageddon_agents::host::agent_role;
-    use armageddon_proto::local_api::agents::settings::RoleSettings;
+    use armageddon_agents::host::KindSettings;
     use std::sync::atomic::{AtomicUsize, Ordering};
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
@@ -1337,19 +1309,16 @@ async fn settings_one_snapshot_per_run_drives_admission_launch_and_the_record() 
         MemoryStore::default(),
         Reasked::Lost,
         Some(Arc::new(move |role| {
-            assert_eq!(role, Role::Drafter);
+            assert_eq!(role, AgentKind::Lead);
             let (model, per_run_micros) = match count.fetch_add(1, Ordering::SeqCst) {
                 0 => ("sonnet", Some(130_000)),
                 1 => ("opus", None),
                 2 => ("haiku", Some(210_000)),
                 _ => return None,
             };
-            Some(RoleSettings {
-                role: agent_role(role),
-                model: model.try_into().unwrap(),
+            Some(KindSettings {
+                model: model.into(),
                 per_run_micros,
-                at_once: 1,
-                per_day_micros: None,
             })
         })),
     )
@@ -1395,8 +1364,7 @@ async fn settings_one_snapshot_per_run_drives_admission_launch_and_the_record() 
 
 #[tokio::test]
 async fn an_interactive_resume_uses_current_settings_without_a_headless_reservation() {
-    use armageddon_agents::host::agent_role;
-    use armageddon_proto::local_api::agents::settings::RoleSettings;
+    use armageddon_agents::host::KindSettings;
     use std::sync::atomic::{AtomicUsize, Ordering};
     let count = AtomicUsize::new(0);
     let x = configured(
@@ -1406,15 +1374,10 @@ async fn an_interactive_resume_uses_current_settings_without_a_headless_reservat
             .collect(),
         MemoryStore::default(),
         Reasked::Lost,
-        Some(Arc::new(move |role| {
-            Some(RoleSettings {
-                role: agent_role(role),
-                model: ["sonnet", "haiku", "opus"][count.fetch_add(1, Ordering::SeqCst)]
-                    .try_into()
-                    .unwrap(),
+        Some(Arc::new(move |_role| {
+            Some(KindSettings {
+                model: ["sonnet", "haiku", "opus"][count.fetch_add(1, Ordering::SeqCst)].into(),
                 per_run_micros: Some(500_000),
-                at_once: 1,
-                per_day_micros: None,
             })
         })),
     )
@@ -1429,7 +1392,12 @@ async fn an_interactive_resume_uses_current_settings_without_a_headless_reservat
             .windows(2)
             .any(|pair| pair == ["--model", "haiku"])
     );
-    assert!(offer.args.windows(2).any(|pair| pair == ["--tools", ""]));
+    assert!(
+        offer
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--tools", "Read,Grep,Glob"])
+    );
     assert!(!offer.args.iter().any(|a| a == "--max-budget-usd"));
     let live = x.store.record(&id).unwrap();
     assert_eq!(live.model, "haiku");
@@ -1439,6 +1407,9 @@ async fn an_interactive_resume_uses_current_settings_without_a_headless_reservat
     end.send(armageddon_agents::mcp::endpoint::End::NeverConnected)
         .unwrap();
     w(x.host.hand_back(&id, &offer.live)).await.unwrap();
+    assert_eq!(x.at_rest(&id).await.state, SessionState::Idle);
+    assert_eq!(x.ledger.entries().len(), 1);
+    w(x.host.message(&id, "continue")).await.unwrap();
     assert_eq!(x.at_rest(&id).await.model, "opus");
     assert_eq!(x.ledger.entries().len(), 2);
 }

@@ -7,7 +7,9 @@
 use armageddon_proto::local_api::bounds::{cut_text, gist};
 use serde_json::Value;
 
-use crate::mcp::catalogue::{BridgeRequest, EventsGet, EventsSearch};
+use crate::mcp::catalogue::{
+    BridgeRequest, EventsGet, EventsSearch, ProposeAddFolder, ProposeGitPush, SpawnSubagent,
+};
 use crate::model::{MCP_SERVER, McpTool};
 use armageddon_proto::local_api::agents::transcript::{
     MAX_COMMAND_CHARS, MAX_TOOL_NAME_CHARS, MAX_TOOL_PATH_CHARS, MAX_TOOL_TEXT_CHARS,
@@ -90,6 +92,32 @@ pub fn tool_call(name: &str, input: &Value) -> ToolCall {
         }),
         (_, Some(McpTool::PinSet)) => Some(ToolCall::PinSet),
         (_, Some(McpTool::ProposeAction)) => Some(ToolCall::ProposeAction { proposal: None }),
+        (_, Some(McpTool::SpawnSubagent)) => serde_json::from_value::<SpawnSubagent>(input.clone())
+            .ok()
+            .map(|s| ToolCall::SpawnSubagent {
+                label: cut(&s.label, MAX_TOOL_TEXT_CHARS),
+                capability: s.capability,
+                session: None,
+            }),
+        (_, Some(McpTool::ProposeSubagent)) => Some(ToolCall::ProposeSubagent { proposal: None }),
+        (_, Some(McpTool::ProposePlaybook)) => Some(ToolCall::ProposePlaybook { proposal: None }),
+        (_, Some(McpTool::ProposeAddFolder)) => {
+            serde_json::from_value::<ProposeAddFolder>(input.clone())
+                .ok()
+                .map(|p| ToolCall::ProposeAddFolder {
+                    path: cut(&p.path, MAX_TOOL_PATH_CHARS),
+                    proposal: None,
+                })
+        }
+        (_, Some(McpTool::ProposePromise)) => Some(ToolCall::ProposePromise { proposal: None }),
+        (_, Some(McpTool::ProposeGitPush)) => {
+            serde_json::from_value::<ProposeGitPush>(input.clone())
+                .ok()
+                .map(|p| ToolCall::ProposeGitPush {
+                    branch: cut(&p.branch, MAX_TOOL_TEXT_CHARS),
+                    proposal: None,
+                })
+        }
         _ => None,
     };
     known.unwrap_or_else(|| {

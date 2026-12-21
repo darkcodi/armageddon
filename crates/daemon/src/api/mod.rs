@@ -17,7 +17,6 @@ pub mod methods;
 pub mod peer;
 mod permissions;
 pub mod proposals;
-mod replay;
 mod search;
 pub mod settled;
 pub mod topics;

@@ -1,25 +1,20 @@
-//! The host's one way into its store: every session record it writes is sealed first
-//! ([`SessionRecord::sealed`]). A move off NeedsYou withdraws the session's question in the
-//! store, and the record's copy of it goes in the same write, whoever built the record.
+//! The host's one way into its store: every session record it writes is sealed first.
 
-use super::{AskAdapter, AssistantFinish, AssistantPending, AssistantPreview, Submitted};
-use armageddon_proto::local_api::agents::assistant::Ask;
 use std::sync::Arc;
 
 use armageddon_proto::local_api::agents::asks::{Answer, AskRow};
 use armageddon_proto::local_api::agents::transcript::EntryWhat;
-use armageddon_proto::local_api::ids::{AskId, RuleId, WorkstreamId};
+use armageddon_proto::local_api::ids::{AskId, WorkstreamId};
 use armageddon_proto::time::Timestamp;
 
 use super::store::{
-    AskChanges, AskSaved, HostSessionId, HostStore, Interrupted, NewAsk, RunOutcome, SessionRecord,
-    StoreError, ThreadKey,
+    AskChanges, AskSaved, HostSessionId, HostStore, Interrupted, LiveSessionConfig, NewAsk,
+    RunOutcome, SessionRecord, StoreError,
 };
 use crate::mcp::RunRef;
-use crate::model::Role;
+use crate::model::AgentKind;
 use crate::runtime::BoxFuture;
 
-/// The daemon's store, each record it is given sealed.
 pub(super) struct Sealed(pub(super) Arc<dyn HostStore>);
 
 fn sealed(r: Option<SessionRecord>) -> Option<SessionRecord> {
@@ -27,34 +22,6 @@ fn sealed(r: Option<SessionRecord>) -> Option<SessionRecord> {
 }
 
 impl HostStore for Sealed {
-    fn submit_assistant(
-        &self,
-        request: Ask,
-        adapter: AskAdapter,
-        at: Timestamp,
-    ) -> BoxFuture<'_, Result<Submitted, StoreError>> {
-        self.0.submit_assistant(request, adapter, at)
-    }
-
-    fn finish_assistant(&self, finish: AssistantFinish) -> BoxFuture<'_, Result<(), StoreError>> {
-        self.0.finish_assistant(finish)
-    }
-
-    fn preview_assistant(
-        &self,
-        preview: AssistantPreview,
-    ) -> BoxFuture<'_, Result<u64, StoreError>> {
-        self.0.preview_assistant(preview)
-    }
-
-    fn assistant(&self) -> BoxFuture<'_, Result<Option<HostSessionId>, StoreError>> {
-        self.0.assistant()
-    }
-
-    fn pending_assistant(&self) -> BoxFuture<'_, Result<Option<AssistantPending>, StoreError>> {
-        self.0.pending_assistant()
-    }
-
     fn new_id(&self) -> Result<HostSessionId, StoreError> {
         self.0.new_id()
     }
@@ -74,23 +41,12 @@ impl HostStore for Sealed {
         self.0.save(record.sealed(), at)
     }
 
-    fn save_with_guides(
-        &self,
-        record: SessionRecord,
-        guides: Vec<RuleId>,
-        at: Timestamp,
-    ) -> BoxFuture<'_, Result<AskChanges, StoreError>> {
-        self.0.save_with_guides(record.sealed(), guides, at)
-    }
-
     fn append(
         &self,
         id: HostSessionId,
         at: Timestamp,
         what: EntryWhat,
     ) -> BoxFuture<'_, Result<u64, StoreError>> {
-        // An ask enters the transcript when it ends, including on restart.
-        // Its entry marks the start. The answer or withdrawal has its own time.
         let at = match &what {
             EntryWhat::Ask { ask } => ask.asked_at,
             _ => at,
@@ -111,11 +67,11 @@ impl HostStore for Sealed {
         self.0.open_sessions()
     }
 
-    fn drafter_of(
+    fn live_session_config(
         &self,
-        thread: ThreadKey,
-    ) -> BoxFuture<'_, Result<Option<HostSessionId>, StoreError>> {
-        self.0.drafter_of(thread)
+        id: HostSessionId,
+    ) -> BoxFuture<'_, Result<Option<LiveSessionConfig>, StoreError>> {
+        self.0.live_session_config(id)
     }
 
     fn start_run(
@@ -188,8 +144,8 @@ impl HostStore for Sealed {
     fn agent_rules(
         &self,
         workstream: WorkstreamId,
-        role: Role,
+        kind: AgentKind,
     ) -> BoxFuture<'_, Result<Vec<String>, StoreError>> {
-        self.0.agent_rules(workstream, role)
+        self.0.agent_rules(workstream, kind)
     }
 }

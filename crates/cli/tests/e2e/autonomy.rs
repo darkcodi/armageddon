@@ -131,7 +131,11 @@ async fn auto_sends_at_once_and_only_when_confirmed() {
     assert_eq!(refused["error"]["path"], "change.confirmed", "{refused}");
     let levels = api.ok("autonomy.get", json!({})).await;
     assert!(
-        !levels.to_string().contains("\"auto\""),
+        levels["kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|k| k["level"] != "auto"),
         "Auto without confirmation was set: {levels}"
     );
 

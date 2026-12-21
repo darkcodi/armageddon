@@ -10,23 +10,15 @@
 
 #[path = "agents_host/api.rs"]
 mod api;
-#[path = "agents_host/assistant.rs"]
-mod assistant;
 mod common;
-#[path = "agents_host/investigate.rs"]
-mod investigate;
 #[path = "agents_host/live.rs"]
 mod live;
 #[path = "agents_host/pins.rs"]
 mod pins;
-#[path = "agents_host/recheck.rs"]
-mod recheck;
-#[path = "agents_host/rules.rs"]
-mod rules;
 
 use armageddon_agents::McpTool;
 use armageddon_agents::fake::{FakeInference, FakeRuntime, HostAction, Script, Step};
-use armageddon_agents::governor::{GovernedInference, GovernedRuntime, Governor};
+use armageddon_agents::governor::{GovernedRuntime, Governor};
 use armageddon_agents::host::memory::FakeLauncher;
 use armageddon_agents::mcp::{CallKey, DoneWords, ToolError};
 use armageddond::agents::{Config, Drivers};
@@ -58,238 +50,29 @@ fn question(n: u32) -> Value {
     e
 }
 
-async fn fast_triage(app: &mut common::api::Client) {
-    let mut settings = app.ok("agents.settings_get", json!({})).await;
-    settings["triage_timing"] = json!({
-        "debounce_seconds": 1,
-        "cooldown_seconds": 0,
-        "fast_lane_cooldown_seconds": 0,
-    });
-    app.ok("agents.settings_put", json!({"settings": settings}))
-        .await;
-}
-
-#[tokio::test]
-async fn the_first_burst_makes_one_pending_reply_to_the_question_and_sends_nothing() {
-    let mut h = Harness::start(Options::default()).await;
-    let fake = Fake::start().await;
-    let mut app = h.app().await;
-    fast_triage(&mut app).await;
-    app.ok("bridges.register", url("b1", "B1", &fake.url)).await;
-    let mut hello = common::hello(&fake.url);
-    hello["event_kinds"] = json!(["message.dm", "alert.fired"]);
-    hello["action_kinds"].as_array_mut().unwrap().push(
-        json!({"kind":"message.reply","label":"Reply","payload_schema":null,"preconditions":[]}),
-    );
-    let (status, body) = h.push("b1", "/v1/hello", &hello).await;
-    assert_eq!(status, 200, "{body}");
-    let pb = app
-        .ok(
-            "playbooks.create",
-            json!({
-                "name": "Reply drafting",
-                "enabled": true,
-                "when": "Someone asks a direct question.",
-                "do_instructions": "Draft a concise reply.",
-                "model": "sonnet"
-            }),
-        )
-        .await;
-    let pb_id = pb["id"].as_str().unwrap().to_owned();
-    push(&h, &[question(1)]).await;
-    assert_eq!(
-        cursor(&h).await,
-        None,
-        "disabled launches leave intake alone"
-    );
-    drop(app);
-    h.stop().await;
-
-    let launcher = Arc::new(FakeLauncher::new(h.root.path()));
-    let model = FakeInference::new([FakeInference::value(json!({"verdicts":[
-        {"event":"e1","playbook":pb_id,"workstream_action":"none","workstream_id":null,"workstream_title":null,"workstream_state":null,"needs_you":true,"why":"Dana asked."},
-        {"event":"e2","playbook":null,"workstream_action":"none","workstream_id":null,"workstream_title":null,"workstream_state":null,"needs_you":false,"why":"Own message."},
-        {"event":"e3","playbook":null,"workstream_action":"none","workstream_id":null,"workstream_title":null,"workstream_state":null,"needs_you":false,"why":"No alert playbook."}
-    ]}))]);
-    let runtime = FakeRuntime::new([Script {
-        on_start: vec![],
-        turns: vec![vec![Step::Hang]],
-    }]);
-    let record = runtime.record();
-    let mut config = h.config();
-    let (infer, launch) = (model.clone(), launcher.clone());
-    config.tuning.agents = Some(Config::Injected(Box::new(move |gov| Drivers {
-        runtime: Arc::new(GovernedRuntime::new(runtime, gov.clone())),
-        inference: Arc::new(GovernedInference::new(infer, gov)),
-        launcher: launch,
-    })));
-    h.running = Some(Daemon::start(config).await.unwrap());
-    h.base = format!("http://{}", h.daemon().local_addr());
-    assert_eq!(cursor(&h).await, Some(1), "archive skipped before serving");
-    let q = question(2);
-    let mut own = question(3);
-    own["actor"]["is_me"] = json!(true);
-    let mut old = question(4);
-    old["occurred_at"] = json!(jiff::Timestamp::UNIX_EPOCH.to_string());
-    let mut alert = question(5);
-    alert["kind"] = json!("alert.fired");
-    let batch = [q.clone(), own, old, alert];
-    push(&h, &batch).await;
-    until("the burst's triage and the first turn", async || {
-        cursor(&h).await == Some(5)
-            && record
-                .actions()
-                .iter()
-                .any(|a| matches!(a, HostAction::Sent(_)))
-    })
-    .await;
-    let (status, result) = h.push("b1", "/v1/events", &json!({"events":batch})).await;
-    assert_eq!(status, 200);
-    assert_eq!(result["duplicates"], 4);
-    assert!(
-        h.daemon()
-            .store()
-            .call(|s| s.events_after(5, 1))
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(cursor(&h).await, Some(5));
-    let calls = model.requests();
-    assert_eq!(calls.len(), 1);
-    assert!(calls[0].0.prompt.contains("version 2?"));
-    for n in [1, 4] {
-        assert!(!calls[0].0.prompt.contains(&format!("version {n}?")));
-    }
-    let runs = launcher.launched();
-    assert_eq!(runs.len(), 1);
-    let run = &runs[0].0;
-    let search = run
-        .tools
-        .events_search(
-            &run.run,
-            serde_json::from_value(json!({"query":"ship version 2"})).unwrap(),
-        )
-        .await
-        .unwrap();
-    let name = &search.value()["events"][0]["ref"];
-    assert_eq!(name["id"], q["id"]);
-    let read = run
-        .tools
-        .events_get(
-            &run.run,
-            serde_json::from_value(json!({"events":[name,{"bridge":"b1","id":"s:m:missing"}]}))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(read.value()["events"][0]["text"], q["text"]);
-    assert!(read.value()["events"][0].get("raw").is_none());
-    assert_eq!(read.value()["missing"][0]["id"], "s:m:missing");
-    let session = run.session.clone();
-    h.daemon()
-        .store()
-        .call(move |s| {
-            let id = "slack:msg:D1:2.0".parse().unwrap();
-            let row = s.event_rowid(&"b1".parse().unwrap(), &id)?.unwrap();
-            assert_eq!(
-                s.fetched(&session, id.as_str()).unwrap(),
-                Ok(armageddon_core::store::Fetched::Event(row))
-            );
-            Ok(())
-        })
-        .await
-        .unwrap();
-    let draft = json!({"bridge":"b1","kind":"message.reply","payload":{"in":q["id"],"text":"Yes."},
-        "why_now":"Dana asked.","sources":[{"bridge":"b1","id":q["id"]}],"workstream":"elsewhere"});
-    let propose = async |args: Value| {
-        let key = CallKey::of(&run.run, McpTool::ProposeAction, &args).unwrap();
-        run.tools
-            .propose_action(&run.run, key, serde_json::from_value(args).unwrap())
-            .await
-    };
-    // Bypass the MCP server to exercise the daemon's own checks.
-    for (at, v) in [
-        ("/kind", json!("message.send")),
-        ("/kind", json!("message.react")),
-        ("/bridge", json!("b2")),
-        ("/sources/0/id", question(9)["id"].clone()),
-    ] {
-        let mut bad = draft.clone();
-        *bad.pointer_mut(at).unwrap() = v;
-        assert!(
-            matches!(
-                propose(bad).await,
-                Err(ToolError::Refused(_) | ToolError::Invalid(_))
-            ),
-            "{at}"
-        );
-    }
-    for name in [json!("jira:issue:madeup"), q["id"].clone()] {
-        let mut bad = draft.clone();
-        bad["objects"] = json!([name]);
-        assert!(matches!(propose(bad).await, Err(ToolError::Invalid(_))));
-    }
-    for _ in 0..2 {
-        assert_eq!(
-            propose(draft.clone()).await.unwrap().words,
-            DoneWords::ProposalSaved
-        );
-    }
-
-    let mut app = h.app().await;
-    let levels = app.ok("autonomy.get", json!({})).await;
-    assert_eq!(levels["kinds"][0]["level"], "ask");
-    let page = app
-        .ok("proposals.list", json!({"filter":"needs_you"}))
-        .await;
-    let rows = page["rows"].as_array().unwrap();
-    assert_eq!(rows.len(), 1);
-    let row = &rows[0];
-    assert_eq!(row["state"]["state"], "pending");
-    assert_eq!(row["what"]["kind"], "message.reply");
-    assert_eq!(row["what"]["bridge"], "b1");
-    assert_eq!(row["what"]["revision"], 1);
-    assert!(row["workstream"].is_null());
-    let proposal = app.ok("proposals.get", json!({"id":row["id"]})).await;
-    assert_eq!(proposal["action"]["payload"], draft["payload"]);
-    let mut revision = draft.clone();
-    revision["payload"]["text"] = json!("Tomorrow.");
-    let revised = propose(revision.clone()).await.unwrap();
-    assert_eq!(revised.words, DoneWords::ProposalRevised);
-    assert_eq!(propose(revision).await.unwrap(), revised);
-    assert_eq!(propose(draft).await.unwrap().data.value()["revision"], 1);
-    let page = app
-        .ok("proposals.list", json!({"filter":"needs_you"}))
-        .await;
-    assert_eq!(page["rows"].as_array().unwrap().len(), 1);
-    assert_eq!(page["rows"][0]["what"]["revision"], 2);
-    assert_eq!(model.requests().len(), 1);
-    assert!(fake.action_calls().is_empty());
-    let tools = Arc::downgrade(&run.tools);
-    drop(runs);
-    drop(launcher);
-    drop(app);
-    h.stop().await;
-    assert!(record.actions().contains(&HostAction::Stopped));
-    assert!(tools.upgrade().is_none());
-    assert!(fake.action_calls().is_empty());
-}
-
 use armageddon_agents::host::{Ends, HostStore, SessionRecord, SessionSetup, Turn, TurnKind};
-use armageddon_agents::mcp::Proposes;
-use armageddon_agents::{Role, SessionId};
+use armageddon_agents::mcp::{Proposes, TurnSource};
+use armageddon_agents::{AgentKind, SessionId, SubagentCapability};
 use armageddon_proto::local_api::agents::{Held, SessionState};
 use armageddond::agents::CoreStore;
 
 /// Queue a session as if the daemon exited before admission.
-async fn queue(h: &Harness, role: Role) {
-    queue_in(h, role, None).await;
+async fn queue(h: &Harness, kind: AgentKind) {
+    queue_in(h, kind, None).await;
 }
 
 async fn queue_in(
     h: &Harness,
-    role: Role,
+    kind: AgentKind,
+    workstream: Option<armageddon_proto::local_api::WorkstreamId>,
+) {
+    queue_in_cap(h, kind, SubagentCapability::ReadOnly, workstream).await;
+}
+
+async fn queue_in_cap(
+    h: &Harness,
+    kind: AgentKind,
+    capability: SubagentCapability,
     workstream: Option<armageddon_proto::local_api::WorkstreamId>,
 ) {
     let store = CoreStore::new(h.daemon().store().clone());
@@ -301,16 +84,22 @@ async fn queue_in(
                 id: store.new_id().unwrap(),
                 claude: SessionId::random(),
                 setup: SessionSetup {
-                    role,
+                    kind,
+                    capability,
                     cwd: h.data.join("agents"),
+                    write_dirs: Vec::new(),
+                    deny_read: Vec::new(),
+                    sandbox_dir: None,
                     model: None,
                     prompt: None,
                     budget_usd: None,
                     workstream,
+                    parent_session: None,
+                    label: None,
+                    playbook_id: None,
                     first: first.clone(),
                     ends: Ends::Idle,
                     proposes: Proposes::Any,
-                    thread: None,
                     nonce: None,
                 },
                 model: "opus".into(),
@@ -327,12 +116,12 @@ async fn queue_in(
                 cut_mid_turn: false,
                 resumed_after_restart: false,
                 queued_turn: Some(first),
+                turn_source: TurnSource::EventDriven,
                 bridge_waits: vec![],
                 question: None,
                 open_tools: vec![],
                 given_through: None,
                 pressed_through: None,
-                pending_guides: Vec::new(),
             },
             at,
         )
@@ -393,6 +182,7 @@ async fn start_with_driver(
     (launcher, rx.await.unwrap())
 }
 
+#[allow(dead_code)]
 async fn disconnect_after_dispatch(h: &Harness, method: &str, params: Value) {
     let mut app = h.app().await;
     let store = h.daemon().store().clone();
@@ -426,7 +216,7 @@ fn working() -> Script {
 #[tokio::test]
 async fn queued_cancelled_and_concurrent_notes_are_one_agent_note_beside_the_persons() {
     use armageddon_agents::mcp::catalogue::{WorkstreamGet, WorkstreamNote};
-    use armageddon_proto::local_api::proposals::{AgentRole, Author};
+    use armageddon_proto::local_api::proposals::Author;
     use armageddon_proto::local_api::workstreams::Workstream;
     use std::time::Duration;
     let mut h = Harness::start(Options {
@@ -454,7 +244,7 @@ async fn queued_cancelled_and_concurrent_notes_are_one_agent_note_beside_the_per
     app.ok("workstreams.note", json!({"id":ws,"text":"Mine"}))
         .await;
     drop(app);
-    queue(&h, Role::Assistant).await;
+    queue(&h, AgentKind::Lead).await;
     let (launcher, _) = resume(&mut h, vec![working()]).await;
     let runs = launcher.launched();
     let run = &runs[0].0;
@@ -510,8 +300,8 @@ async fn queued_cancelled_and_concurrent_notes_are_one_agent_note_beside_the_per
     assert_eq!(w.notes.len(), 2);
     assert_eq!(
         w.notes[0].by,
-        Author::Agent {
-            role: AgentRole::Assistant
+        Author::Lead {
+            session: run.session.clone()
         }
     );
     assert_eq!(w.notes[1].by, Author::You);
@@ -556,11 +346,11 @@ async fn investigator_reads_use_the_latest_settings_and_restart_with_a_new_promp
     hello["request_kinds"] = json!([{"kind": "test.ping"}, {"kind": "object"}]);
     assert_eq!(h.push("b1", "/v1/hello", &hello).await.0, 200);
     drop(app);
-    queue(&h, Role::Investigator).await;
+    queue(&h, AgentKind::Subagent).await;
     let gate = Gate::new();
     let ask = || Step::Ask {
-        tool_name: McpTool::BridgeRequest.rule(),
-        input: json!({"bridge":"b1","kind":"object","params":{"ref":"slack:msg:C1:1"},"why":"Check availability."}),
+        tool_name: "mcp__armageddon__bridge_read__b1__object".into(),
+        input: json!({"params":{"ref":"slack:msg:C1:1"},"why":"Check availability."}),
     };
     let (launcher, record) = resume(
         &mut h,
@@ -649,7 +439,7 @@ async fn bridge_fixture() -> (Harness, Fake, Arc<ManualTimer>) {
     let (status, body) = h.push("b1", "/v1/hello", &hello).await;
     assert_eq!(status, 200, "{body}");
     push(&h, &[question(1)]).await;
-    queue(&h, Role::Investigator).await;
+    queue(&h, AgentKind::Subagent).await;
     (h, fake, timer)
 }
 
@@ -1128,7 +918,7 @@ async fn dynamic_mcp_tools_synthesized_from_live_hellos_and_follow_request_auton
     .await;
     drop(app);
 
-    queue(&h, Role::Investigator).await;
+    queue(&h, AgentKind::Subagent).await;
     let (launcher, record) = resume(
         &mut h,
         vec![Script {

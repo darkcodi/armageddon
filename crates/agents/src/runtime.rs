@@ -9,44 +9,12 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::model::{AgentEvent, PermissionAnswer, RequestId, RuntimeCaps, Usage};
-use crate::playbook::reply::{AdmittedRedraft, RedraftError, RedraftRequest};
 use crate::spec::{InferenceRequest, SessionSpec, SpecError};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Only the governor constructs this launch. There is no tool, hook,
-/// endpoint, or interactive variant.
-pub struct AdmittedAssistant {
-    pub(crate) ticket: crate::governor::Ticket,
-    pub(crate) cwd: std::path::PathBuf,
-    pub(crate) model: String,
-    pub(crate) system: String,
-}
-
-impl AdmittedAssistant {
-    pub fn session(&self) -> &crate::SessionId {
-        &self.ticket.session
-    }
-    pub fn resumed(&self) -> bool {
-        self.ticket.resumed
-    }
-    pub fn model(&self) -> &str {
-        &self.model
-    }
-    pub fn budget(&self) -> Option<crate::Budget> {
-        self.ticket.budget
-    }
-}
-
 /// Sessions with tools: Claude Code now, others later. Object-safe, for `dyn`.
 pub trait AgentRuntime: Send + Sync {
-    fn admitted_assistant(
-        &self,
-        _spec: AdmittedAssistant,
-    ) -> BoxFuture<'_, Result<SessionHandle, RuntimeError>> {
-        Box::pin(async { Err(RuntimeError::Gone) })
-    }
-
     /// Build an interactive launch from this runtime's own program and
     /// environment. The app owns that process, outside headless admission.
     fn live_launch(&self, _spec: &SessionSpec) -> Result<crate::claude::LaunchSpec, RuntimeError> {
@@ -68,29 +36,13 @@ pub trait AgentRuntime: Send + Sync {
     fn capabilities(&self) -> RuntimeCaps;
     /// Starts a new session with `spec.id`.
     fn start(&self, spec: SessionSpec) -> BoxFuture<'_, Result<SessionHandle, RuntimeError>>;
-    /// Picks up the session `spec.id`, with the role's flags again.
+    /// Picks up the session `spec.id`, with the primitive's flags again.
     fn resume(&self, spec: SessionSpec) -> BoxFuture<'_, Result<SessionHandle, RuntimeError>>;
 }
 
 /// One structured call: Claude now, others later. Object-safe; [`generate`] is the typed
 /// way in.
 pub trait Inference: Send + Sync {
-    /// Only a governed inference accepts a playbook's redraft request.
-    fn redraft_json(
-        &self,
-        _request: RedraftRequest,
-    ) -> BoxFuture<'_, Result<Generated<Value>, RedraftError>> {
-        Box::pin(async { Err(RedraftError::Refused) })
-    }
-
-    /// Backend entry point. Only an admitted, preflighted request can reach it.
-    fn admitted_redraft(
-        &self,
-        _request: AdmittedRedraft,
-    ) -> BoxFuture<'_, Result<Generated<Value>, InferenceError>> {
-        Box::pin(async { Err(SpecError::NotInference(crate::Role::Drafter).into()) })
-    }
-
     /// Runs `req` and returns the output, which the runtime has checked against `schema`.
     fn generate_json(
         &self,
@@ -107,7 +59,7 @@ pub struct Generated<T> {
     pub usage: Usage,
     /// The model that answered, as the runtime names it (`claude-haiku-5-5`).
     pub model: Option<String>,
-    /// The runtime's version at the time of the call (`2.1.348 (Claude Code)`).
+    /// The runtime's version at the time of the call (`2.1.352 (Claude Code)`).
     pub version: Option<String>,
 }
 

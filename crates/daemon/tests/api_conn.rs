@@ -478,18 +478,20 @@ async fn recheck_needs_a_host_and_an_unknown_session_is_not_found() {
     let h = Harness::start(Options::default()).await;
     let mut c = Client::connect(&h.socket).await;
     c.hello("armctl").await;
-    let params =
-        common::golden::load("methods/proposals.recheck.json")["request"]["params"].clone();
-    let e = c.err("proposals.recheck", params).await;
-    assert_eq!(e["code"], "unavailable", "{e}");
-    assert!(e["message"].as_str().unwrap().contains("agent host"), "{e}");
+    let e = c
+        .err(
+            "proposals.recheck",
+            json!({"id": "prop_01JFZ00000000000000000000"}),
+        )
+        .await;
+    assert_eq!(e["code"], "unknown_method", "{e}");
     for topic in [
         "bridges",
         "coverage",
         "inbox",
         "workstreams",
         "notifications",
-        "briefings",
+        "home",
         "activity",
         "agents",
     ] {

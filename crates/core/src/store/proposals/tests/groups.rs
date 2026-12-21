@@ -7,9 +7,16 @@ use super::*;
 use crate::effects::Effect;
 
 fn fifty(store: &mut Store) -> Vec<Approve> {
+    let ws = default_ws(store);
     (0..50)
         .map(|n| {
-            let id = reply(store, &format!("group-{n}"));
+            let mut params = dev(&previews()[0], &format!("group-{n}"));
+            params.workstream = Target::Existing { id: ws.clone() };
+            let id = store
+                .propose(&params, &Author::Dev, &Accept, t("11:18"))
+                .unwrap()
+                .0
+                .proposal;
             approve_params(store, &id)
         })
         .collect()

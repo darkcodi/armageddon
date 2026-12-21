@@ -593,8 +593,8 @@ impl Live {
         let detail = client
             .sessions
             .open
-            .as_ref()
-            .filter(|s| client.has_snapshot(&Topic::Agent(s.head.id.clone())))
+            .values()
+            .find(|s| client.has_snapshot(&Topic::Agent(s.head.id.clone())))
             .map(|s| &s.head);
         let missing = self.recoveries(first, list, detail);
         let visible =
@@ -689,18 +689,5 @@ impl Live {
             self.close(cx);
         }
         self.finish(cx);
-    }
-}
-
-#[cfg(test)]
-impl Live {
-    pub(super) fn returning(&self) -> usize {
-        self.returns.len()
-    }
-
-    pub(super) fn registered(&self) -> bool {
-        self.child
-            .as_ref()
-            .is_some_and(|c| !c.registering && c.process == Process::Running)
     }
 }

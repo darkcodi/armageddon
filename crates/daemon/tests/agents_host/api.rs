@@ -56,9 +56,23 @@ async fn permission_in_the_inbox_and_session_is_answered_once_and_the_rule_survi
         "packet":{"why_now":"test","provenance":{"by":"dev"},"prepared_at":jiff::Timestamp::now().to_string()}
     })).await;
     let proposal = app.ok("proposals.get", json!({"id":p["proposal"]})).await;
-    let ws = serde_json::from_value(proposal["brief"]["workstream"]["id"].clone()).unwrap();
+    let ws: armageddon_proto::local_api::WorkstreamId =
+        serde_json::from_value(proposal["brief"]["workstream"]["id"].clone()).unwrap();
+    let repo = h.root.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    app.ok(
+        "workstreams.set_folders",
+        json!({"id": ws, "folders": [repo.to_string_lossy()]}),
+    )
+    .await;
     drop(app);
-    queue_in(&h, Role::Coder, Some(ws)).await;
+    queue_in_cap(
+        &h,
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
+        Some(ws),
+    )
+    .await;
     let gate = Gate::new();
     let bash = || Step::Ask {
         tool_name: "Bash".into(),
@@ -167,7 +181,7 @@ async fn question(run: &LaunchFor) {
 #[tokio::test]
 async fn question_index_is_checked_and_only_one_answer_reaches_the_model() {
     let mut h = Harness::start(Options::default()).await;
-    queue(&h, Role::Assistant).await;
+    queue(&h, AgentKind::Lead).await;
     let (launcher, record) = resume(&mut h, vec![working()]).await;
     question(&launcher.launched()[0].0).await;
     let ask = waiting(&h).await;
@@ -188,7 +202,7 @@ async fn question_index_is_checked_and_only_one_answer_reaches_the_model() {
 #[tokio::test]
 async fn simultaneous_messages_return_their_own_entries_and_stop_withdraws_a_question() {
     let mut h = Harness::start(Options::default()).await;
-    queue(&h, Role::Assistant).await;
+    queue(&h, AgentKind::Lead).await;
     let (launcher, _) = resume(&mut h, vec![working()]).await;
     let run = launcher.launched().remove(0).0;
     let mut app = h.app().await;
@@ -245,7 +259,7 @@ async fn simultaneous_messages_return_their_own_entries_and_stop_withdraws_a_que
 #[tokio::test]
 async fn retry_uses_the_saved_model_budget_and_limits_without_a_restart() {
     let mut h = Harness::start(Options::default()).await;
-    queue(&h, Role::Assistant).await;
+    queue(&h, AgentKind::Lead).await;
     h.stop().await;
     let launcher = Arc::new(FakeLauncher::new(h.root.path()));
     let launch = launcher.clone();
@@ -283,19 +297,13 @@ async fn retry_uses_the_saved_model_budget_and_limits_without_a_restart() {
     let mut app = h.app().await;
     let mut settings = app.ok("agents.settings_get", json!({})).await;
     settings["total"]["at_once"] = json!(4);
-    let role = settings["roles"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|r| r["role"] == "assistant")
-        .unwrap();
-    role["model"] = json!("test-model");
-    role["at_once"] = json!(2);
-    role["per_run_micros"] = json!(250000);
+    settings["lead"]["default_model"] = json!("test-model");
+    settings["lead"]["per_run_micros"] = json!(250000);
+    settings["subagent"]["at_once"] = json!(2);
     let put = json!({"settings":settings});
     app.ok("agents.settings_put", put.clone()).await;
     assert_eq!(gov.status().total.at_once, 4);
-    assert_eq!(gov.status().roles[&Role::Assistant].at_once, 2);
+    assert_eq!(gov.status().roles[&AgentKind::Subagent].at_once, 2);
     settings["total"]["at_once"] = json!(1);
     assert_eq!(
         app.err("agents.settings_put", json!({"settings":settings}))
@@ -324,7 +332,7 @@ async fn retry_uses_the_saved_model_budget_and_limits_without_a_restart() {
 #[tokio::test]
 async fn a_restarted_host_recovers_the_question_before_accepting_an_answer() {
     let mut h = Harness::start(Options::default()).await;
-    queue(&h, Role::Assistant).await;
+    queue(&h, AgentKind::Lead).await;
     let (launcher, _) = resume(&mut h, vec![working()]).await;
     let session = launcher.launched()[0].0.session.clone();
     question(&launcher.launched()[0].0).await;
@@ -394,10 +402,13 @@ async fn create_and_replay_with_a_local_selection_launch_nothing_and_send_nothin
     let link = app.select_link("slack:msg:D1:1.0").await;
     let params = json!({"key":"shipping","title":"Schedule shipment","links":[link]});
     let head = app.ok("workstreams.create", params.clone()).await;
-    assert_eq!(app.ok("workstreams.create", params).await, head);
+    let lead_id = head["lead_session"].as_str().unwrap().to_owned();
+    let replayed = app.ok("workstreams.create", params).await;
+    assert_eq!(replayed["id"], head["id"]);
+    assert_eq!(replayed["lead_session"], head["lead_session"]);
     assert_eq!(
-        app.ok("agents.list", json!({})).await,
-        json!({"sessions":[]})
+        app.ok("agents.get", json!({"session": lead_id})).await["head"]["state"]["state"],
+        "idle"
     );
     assert_eq!(cursor(&h).await, Some(1));
     drop(app);
@@ -408,13 +419,11 @@ async fn create_and_replay_with_a_local_selection_launch_nothing_and_send_nothin
     assert!(model.requests().is_empty());
     assert!(fake.requests().is_empty() && fake.action_calls().is_empty());
     let db = rusqlite::Connection::open(h.data.join("armageddon.db")).unwrap();
-    for table in [
-        "agent_sessions",
-        "requests",
-        "actions",
-        "action_calls",
-        "proposals",
-    ] {
+    let sessions: i64 = db
+        .query_row("SELECT count(*) FROM agent_sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(sessions, 1, "only the sleeping Lead session");
+    for table in ["requests", "actions", "action_calls", "proposals"] {
         let n: i64 = db
             .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
             .unwrap();

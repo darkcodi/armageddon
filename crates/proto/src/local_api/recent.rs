@@ -12,7 +12,7 @@ use crate::time::Timestamp;
 use crate::vocab::{ActionKind, RequestKind};
 
 use super::ids::{Cursor, ProposalId};
-use super::proposals::AgentRole;
+use super::proposals::AgentKind;
 
 /// One call the daemon made to the bridge.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -22,7 +22,7 @@ pub struct RecentItem {
     pub call: RecentCall,
 }
 
-/// Who asked for it. `{"by": "agent", "role": "reviewer"}`.
+/// Who asked for it. `{"by": "agent", "kind": "lead"}`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "by", rename_all = "snake_case")]
 pub enum Asker {
@@ -30,7 +30,7 @@ pub enum Asker {
     /// A level you set in Autonomy.
     Policy,
     Agent {
-        role: AgentRole,
+        kind: AgentKind,
     },
     /// The daemon itself: a scan you didn't ask for.
     Daemon,

@@ -175,6 +175,32 @@ pub fn entry(
             },
         )
         .into_any_element(),
+        EntryWhat::EventBatch { events } => text(
+            12.,
+            400,
+            muted,
+            format!("{} event(s) batched", events.len()),
+        )
+        .into_any_element(),
+        EntryWhat::Compacted { summary } => text(
+            12.,
+            400,
+            muted,
+            summary
+                .as_deref()
+                .map_or_else(|| "Conversation compacted".into(), visible),
+        )
+        .into_any_element(),
+        EntryWhat::ProposalCreated { .. } => {
+            text(12., 400, muted, "Created a proposal").into_any_element()
+        }
+        EntryWhat::SubagentSpawned { label, .. } => text(
+            12.,
+            400,
+            muted,
+            format!("Spawned subagent: {}", visible(label)),
+        )
+        .into_any_element(),
         EntryWhat::Tool {
             call,
             outcome,

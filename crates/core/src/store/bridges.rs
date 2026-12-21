@@ -329,14 +329,7 @@ impl Store {
         if changed != 1 {
             return Ok(None);
         }
-        let mut out = Executed::default();
-        if enabled {
-            super::briefings::open_watches(&tx, id)?;
-            super::lapses::turned_on(&tx, id, now, &mut out)?;
-        } else {
-            super::briefings::close_watches(&tx, id, None, super::now_ns(now)?)?;
-            super::lapses::close_bridge(&tx, id, now, &mut out)?;
-        }
+        let out = Executed::default();
         tx.commit()?;
         Ok(Some(out))
     }
@@ -379,9 +372,7 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut out = Executed::default();
-        super::briefings::close_watches(&tx, id, None, super::now_ns(now)?)?;
         forget_what_waits(&tx, id, now, &mut out)?;
-        super::pins::rest_bridge(&tx, id, now, &mut out)?;
         for table in ["bridges", "hellos", "scopes"] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE bridge_id = ?1"),
@@ -450,8 +441,7 @@ fn forget_what_waits(
     out: &mut Executed,
 ) -> Result<(), StoreError> {
     super::proposals::forget_actions(conn, id, now, out)?;
-    super::proposals::needs_settings(conn, id, false, now, out)?;
-    super::lapses::close_bridge(conn, id, now, out)
+    super::proposals::needs_settings(conn, id, false, now, out)
 }
 
 fn env(conn: &Connection, id: &BridgeId) -> Result<Vec<EnvVar>, StoreError> {

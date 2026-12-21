@@ -3,11 +3,11 @@
 //! the push that carries the new line or agent, never only for a push.
 
 use super::*;
-use armageddon_agents::Role;
 use armageddon_agents::host::{
     Ends, HostStore, NewAsk, SessionRecord, SessionSetup, Turn, TurnKind,
 };
 use armageddon_agents::mcp::Proposes;
+use armageddon_agents::{AgentKind, SubagentCapability};
 use armageddon_core::store::Store;
 use armageddon_proto::Timestamp;
 use armageddon_proto::local_api::agents::asks::{AskBrief, AskWhat};
@@ -105,33 +105,6 @@ async fn a_watch_that_expires_is_pushed_gone() {
     until_head(&mut sub, "OPS-7", |h| h.get("line").is_none()).await;
 }
 
-/// "Start a workstream for PAY-57?" accepted: the new card arrives with how it started.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_accepted_suggestion_arrives_with_how_it_started() {
-    let (h, mut app, _fake) = setup(Options::default()).await;
-    let mut inbox = Sub::new(&h, "inbox").await;
-    let mut sub = Sub::new(&h, "workstreams").await;
-    let mut assigned = common::event(1);
-    assigned["kind"] = json!("ticket.assigned");
-    assigned["subject"] = json!("jira:ticket:PAY-57");
-    assigned["subject_title"] = json!("PAY-57 Refund webhook retries");
-    assigned["actor"] = json!({"id": "557058:dana", "name": "dana", "display_name": "Dana Kim"});
-    let (status, body) = h
-        .push("b1", "/v1/events", &json!({"events": [assigned]}))
-        .await;
-    assert_eq!(status, 200, "{body}");
-    let push = inbox.next().await;
-    let id = push["data"]["row"]["id"].as_str().unwrap().to_owned();
-    let cause = push["data"]["row"]["cause"].clone();
-    assert_eq!(cause["cause"], "assigned", "{push}");
-    app.ok("suggestions.accept", json!({"id": id})).await;
-    let head = until_head(&mut sub, "PAY-57 Refund webhook retries", |h| {
-        line(h) == Some("started")
-    })
-    .await;
-    assert_eq!(head["line"]["cause"], cause);
-}
-
 // The agents' writers, through the daemon's own store adapter -------------------------------
 
 fn at(hm: &str) -> Timestamp {
@@ -166,35 +139,35 @@ async fn pushed(
         .workstreams
         .into_iter()
         .map(|change| match change {
-            WorkstreamsChange::Changed { workstream } => workstream,
+            WorkstreamsChange::Changed { workstream } => *workstream,
             other => panic!("{other:?}"),
         })
         .collect()
 }
 
-/// A drafter of Dana's thread in `ws`, queued at 11:00.
+/// A Lead of `ws`, queued at 11:00.
 fn drafter(id: armageddon_agents::host::HostSessionId, ws: &str) -> SessionRecord {
     let first = Turn::of("draft a reply", TurnKind::First);
     SessionRecord {
         id,
         claude: armageddon_agents::SessionId::random(),
         setup: SessionSetup {
-            role: Role::Drafter,
+            kind: AgentKind::Lead,
+            capability: SubagentCapability::ReadOnly,
             cwd: "/data/runs/a".into(),
+            write_dirs: Vec::new(),
+            deny_read: Vec::new(),
+            sandbox_dir: None,
             model: None,
             prompt: Some("draft a reply".into()),
             budget_usd: Some(0.5),
             workstream: Some(ws.parse().unwrap()),
+            parent_session: None,
+            label: None,
+            playbook_id: None,
             first: first.clone(),
             ends: Ends::Done,
-            proposes: Proposes::Reply {
-                bridge: "slack".try_into().unwrap(),
-                r#in: "slack:msg:C1:1".try_into().unwrap(),
-            },
-            thread: Some(armageddon_agents::host::ThreadKey {
-                bridge: "slack".try_into().unwrap(),
-                subject: "slack:msg:C1:1".try_into().unwrap(),
-            }),
+            proposes: Proposes::Any,
             nonce: None,
         },
         model: "haiku".into(),
@@ -211,12 +184,12 @@ fn drafter(id: armageddon_agents::host::HostSessionId, ws: &str) -> SessionRecor
         cut_mid_turn: false,
         resumed_after_restart: false,
         queued_turn: Some(first),
+        turn_source: armageddon_agents::mcp::TurnSource::EventDriven,
         bridge_waits: vec![],
         question: None,
         open_tools: vec![],
         given_through: None,
         pressed_through: None,
-        pending_guides: Vec::new(),
     }
 }
 
@@ -236,6 +209,7 @@ async fn a_sessions_states_and_its_ask_are_pushed_on_its_card() {
                 goal: None,
                 priority: Default::default(),
                 links: vec![],
+                folders: vec![],
             };
             Ok(
                 s.create_workstream(&params, "2026-12-15T10:00:00Z".parse().unwrap())
@@ -305,7 +279,7 @@ async fn a_sessions_states_and_its_ask_are_pushed_on_its_card() {
         agent(&heads),
         (
             Some(Line::Asks {
-                role: armageddon_proto::local_api::proposals::AgentRole::Drafter,
+                kind: AgentKind::Lead,
                 of: AskOf::Question
             }),
             Some(AgentState::NeedsYou)
@@ -335,7 +309,8 @@ async fn a_sessions_states_and_its_ask_are_pushed_on_its_card() {
     assert_eq!(
         heads[0].agent,
         Some(AgentNow {
-            role: armageddon_proto::local_api::proposals::AgentRole::Drafter,
+            kind: AgentKind::Lead,
+            label: None,
             state: AgentState::Idle
         })
     );

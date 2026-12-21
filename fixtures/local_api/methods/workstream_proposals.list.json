@@ -1,0 +1,24 @@
+{
+  "request": {
+    "id": 306,
+    "method": "workstream_proposals.list",
+    "params": {}
+  },
+  "response": {
+    "id": 306,
+    "result": {
+      "proposals": [
+        {
+          "id": "wsp_01JFW0000000000000000PROP1",
+          "title": "PAY-57 Refund webhook retries",
+          "goal": "Add backoff and a dead-letter queue for failed refund webhooks.",
+          "priority": "high",
+          "event_count": 2,
+          "why": "Two linked events mention PAY-57 and request assignment.",
+          "created_at": "2026-12-15T11:04:00Z",
+          "updated_at": "2026-12-15T11:10:00Z"
+        }
+      ]
+    }
+  }
+}

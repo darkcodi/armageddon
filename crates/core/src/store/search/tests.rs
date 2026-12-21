@@ -511,8 +511,8 @@ fn retained_objects_use_their_recorded_bridge_and_honor_time_filters() {
           VALUES ('prop_01JFP000000000000000000001',2,'{}','{}','','{}',
               '{"objects":[{"bridge":"bb","fetched_at":"1970-01-01T00:00:00.000000004Z",
                   "object":{"ref":"test:issue:P-52","title":"Revision"}}]}','{}',4);
-       INSERT INTO agent_sessions(id,role,cwd,claude,model,state,state_name,started_at,ran_ms,host)
-          VALUES ('session','investigator','','','','{"state":"working"}','working',0,0,'{}');
+       INSERT INTO agent_sessions(id,kind,capability,cwd,claude_session_id,model,state,state_name,started_at,ran_ms,host)
+          VALUES ('session','subagent','read_only','','','','{"state":"working"}','working',0,0,'{}');
        INSERT INTO agent_runs(session_seq,n,run_id,started_at) VALUES(1,1,'run',0);
        INSERT INTO agent_fetched(session_seq,run_seq,ref,kind,object,bytes,at)
           VALUES (1,1,'test:issue:P-52','object',

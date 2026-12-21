@@ -1,9 +1,13 @@
-//! The command lines of plan §3.5, as pure functions, so the daemon, `armctl doctor
-//! --probe` and the app's Open live all run exactly the same flags.
+//! The command lines for Claude Code sessions and inference calls, as pure functions, so the
+//! daemon, `armctl doctor --probe` and the app's Open live all run exactly the same flags.
 //!
-//! Sessions pass MCP and settings by separate private files. The probe can
-//! edit the settings JSON before spawn. One-shot calls have no MCP config
-//! and pass only their fixed auto-memory setting inline.
+//! Wave 0 empirical findings on `claude 2.1.352`:
+//! - `--setting-sources ""` + `--strict-mcp-config` WITHOUT `--restricted` ignores user config
+//!   (`CLAUDE.md`, `.claude/rules/`, `.claude/commands/`) AND lets `Read`/`Grep`/`Glob` read
+//!   outside `cwd` (while `armctl hook` enforces `--deny-read` and `--write-dir`).
+//! - Dropping `--disable-slash-commands` enables `/compact` over `-p --input-format stream-json`.
+//! - `--permission-mode manual` is used for interactive Open live sessions.
+//! - `--autocompact auto` is always passed for sessions.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -12,6 +16,7 @@ use serde_json::{Map, Value, json};
 
 use crate::claude::env::clean_env;
 use crate::model::MCP_SERVER;
+use crate::sandbox::canonical_existing;
 use crate::spec::{HookCommand, InferenceRequest, McpServer, SessionSpec, SpecError};
 
 /// A process to start: what the probe, the daemon and the app's terminal run.
@@ -31,20 +36,34 @@ pub enum Start {
     Resume,
 }
 
-/// The `--settings` JSON of a session: auto-memory and git instructions off, the role's
-/// pre-allowed MCP tools, the hook, and the coder's sandbox.
+/// The `--settings` JSON of a session: auto-memory and git instructions off, the agent's
+/// pre-allowed MCP tools, the hook, and (for `WriteFolders` subagents) the OS sandbox with
+/// `filesystem.allowWrite` and `filesystem.denyRead`.
 pub fn session_settings(spec: &SessionSpec) -> Value {
     let role = spec.role_spec();
     let mut s = Map::new();
     s.insert("autoMemoryEnabled".into(), json!(false));
     s.insert("includeGitInstructions".into(), json!(false));
     s.insert("permissions".into(), json!({ "allow": role.allow_rules() }));
-    fence_settings(&mut s, spec.hook.as_ref(), role.sandbox);
+    let allow_write = canonical_existing(&spec.write_dirs);
+    fence_settings(
+        &mut s,
+        spec.hook.as_ref(),
+        role.sandbox,
+        &allow_write,
+        &spec.deny_read,
+    );
     Value::Object(s)
 }
 
 /// The hook and the sandbox, written once for every session that has them.
-fn fence_settings(s: &mut Map<String, Value>, hook: Option<&HookCommand>, sandbox: bool) {
+fn fence_settings(
+    s: &mut Map<String, Value>,
+    hook: Option<&HookCommand>,
+    sandbox: bool,
+    allow_write: &[PathBuf],
+    deny_read: &[PathBuf],
+) {
     if let Some(hook) = hook {
         s.insert(
             "hooks".into(),
@@ -55,6 +74,11 @@ fn fence_settings(s: &mut Map<String, Value>, hook: Option<&HookCommand>, sandbo
         );
     }
     if sandbox {
+        let allow_write: Vec<String> = allow_write
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        let deny_read: Vec<String> = deny_read.iter().map(|p| p.display().to_string()).collect();
         // A host without the sandbox refuses to start the session
         // (startup_failure_reason "sandbox_required_unavailable"), never
         // runs it unsandboxed.
@@ -64,6 +88,10 @@ fn fence_settings(s: &mut Map<String, Value>, hook: Option<&HookCommand>, sandbo
                 "enabled": true,
                 "failIfUnavailable": true,
                 "allowUnsandboxedCommands": false,
+                "filesystem": {
+                    "allowWrite": allow_write,
+                    "denyRead": deny_read,
+                },
             }),
         );
     }
@@ -84,23 +112,21 @@ pub fn mcp_config(server: &McpServer) -> Value {
     } } })
 }
 
-/// A JSON argument as RFC 8785 writes it (proto's JCS, the workspace's one canonical
-/// form): its bytes depend on the value alone, never on serde_json's `preserve_order`,
-/// which a build that includes the app turns on for every crate.
+/// A JSON argument as RFC 8785 writes it (proto's JCS, the workspace's one canonical form).
 pub fn canonical(v: &Value) -> Result<String, SpecError> {
     armageddon_proto::jcs::to_string(v).map_err(|e| SpecError::NotCanonical(e.to_string()))
 }
 
-/// The flags that fence a session to its role: on every start, resume and Open live
-/// alike (a resume keeps no flags: S3).
+/// The flags that configure a session's isolation and MCP tools: on start, resume and Open
+/// live alike.
 fn fence_flags(spec: &SessionSpec) -> Result<Vec<String>, SpecError> {
     let mcp_config = spec
         .mcp_config
         .to_str()
         .ok_or_else(|| SpecError::McpConfig(spec.mcp_config.to_string_lossy().into_owned()))?;
     Ok(vec![
-        "--restricted".into(),
-        "--disable-slash-commands".into(),
+        "--setting-sources".into(),
+        String::new(),
         "--tools".into(),
         spec.role_spec().tools_arg(),
         "--strict-mcp-config".into(),
@@ -109,13 +135,15 @@ fn fence_flags(spec: &SessionSpec) -> Result<Vec<String>, SpecError> {
     ])
 }
 
-/// The role's settings, model and prompt, as fixed as the fence.
+/// The session's settings, model, compaction mode, and static system prompt.
 fn config_flags(spec: &SessionSpec) -> Result<Vec<String>, SpecError> {
     let mut a = vec![
         "--settings".into(),
         canonical(&session_settings(spec))?,
         "--model".into(),
         spec.model().to_owned(),
+        "--autocompact".into(),
+        "auto".into(),
     ];
     if let Some(p) = &spec.prompt {
         a.extend(["--append-system-prompt".into(), p.clone()]);
@@ -123,51 +151,7 @@ fn config_flags(spec: &SessionSpec) -> Result<Vec<String>, SpecError> {
     Ok(a)
 }
 
-/// The persistent panel is always tool-free, including on resume. No
-/// endpoint, config, pre-allowed rules or hooks are inherited from Assistant.
-pub(super) fn assistant_args(
-    spec: &crate::runtime::AdmittedAssistant,
-) -> Result<Vec<String>, SpecError> {
-    let mut args: Vec<_> = [
-        "-p",
-        "--verbose",
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-        if spec.resumed() {
-            "--resume"
-        } else {
-            "--session-id"
-        },
-        spec.session().as_str(),
-        "--restricted",
-        "--disable-slash-commands",
-        "--tools",
-        "",
-        "--strict-mcp-config",
-        "--permission-prompt-tool",
-        "stdio",
-        "--include-partial-messages",
-        "--settings",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
-    args.push(canonical(&json!({"autoMemoryEnabled":false,"includeGitInstructions":false,"permissions":{"allow":[]}}))?);
-    args.extend([
-        "--model".into(),
-        spec.model.clone(),
-        "--system-prompt".into(),
-        spec.system.clone(),
-    ]);
-    if let Some(b) = spec.budget() {
-        args.extend(["--max-budget-usd".into(), b.arg()]);
-    }
-    Ok(args)
-}
-
-/// A headless session's arguments, in plan §3.5's order.
+/// A headless session's arguments.
 pub fn session_args(spec: &SessionSpec, start: Start) -> Result<Vec<String>, SpecError> {
     spec.check()?;
     let mut a: Vec<String> = [
@@ -198,21 +182,19 @@ pub fn session_args(spec: &SessionSpec, start: Start) -> Result<Vec<String>, Spe
     Ok(a)
 }
 
-/// Open live's arguments, for `claude` in the app's terminal: the role's flags again, and
-/// `--permission-mode default`, since an interactive session otherwise starts in auto mode,
-/// where a classifier approves calls. Its prompts are the person's to answer there.
+/// Open live's arguments, for `claude` in the app's terminal: the session's flags again, and
+/// `--permission-mode manual`, since an interactive session otherwise starts in auto mode.
 pub fn open_live_args(spec: &SessionSpec) -> Result<Vec<String>, SpecError> {
     spec.check()?;
     let mut a = vec!["--resume".into(), spec.id.to_string()];
     a.extend(fence_flags(spec)?);
     a.extend(config_flags(spec)?);
-    a.extend(["--permission-mode".into(), "default".into()]);
+    a.extend(["--permission-mode".into(), "manual".into()]);
     Ok(a)
 }
 
-/// `--json-schema` turns down a schema that names its draft by `$schema` (2.1.348 knows
-/// no 2020-12 meta-schema), so the key is dropped. The rest of the schema, `$defs` and
-/// `$ref` included, is passed as it is, in canonical form.
+/// `--json-schema` turns down a schema that names its draft by `$schema`, so the key is
+/// dropped. The rest is passed in canonical form.
 pub fn schema_arg(schema: &Value) -> Result<String, SpecError> {
     let mut s = schema.clone();
     if let Value::Object(m) = &mut s {
@@ -221,21 +203,9 @@ pub fn schema_arg(schema: &Value) -> Result<String, SpecError> {
     canonical(&s)
 }
 
-/// One structured call's arguments. The prompt goes on stdin.
+/// One structured call's arguments (Categorizer). The prompt goes on stdin.
 pub fn inference_args(req: &InferenceRequest, schema: &Value) -> Result<Vec<String>, SpecError> {
     req.check()?;
-    structured_args(req, schema)
-}
-
-pub(super) fn redraft_args(
-    admitted: crate::playbook::reply::AdmittedRedraft,
-) -> Result<(InferenceRequest, Vec<String>), SpecError> {
-    let (req, schema) = admitted.into_parts();
-    let args = structured_args(&req, &schema)?;
-    Ok((req, args))
-}
-
-fn structured_args(req: &InferenceRequest, schema: &Value) -> Result<Vec<String>, SpecError> {
     let mut a: Vec<String> = ["-p", "--output-format", "json", "--json-schema"]
         .map(String::from)
         .into();
@@ -243,10 +213,10 @@ fn structured_args(req: &InferenceRequest, schema: &Value) -> Result<Vec<String>
     a.extend(["--system-prompt".into(), req.system_prompt.clone()]);
     a.extend(
         [
+            "--setting-sources",
+            "",
             "--tools",
             "",
-            "--restricted",
-            "--disable-slash-commands",
             "--strict-mcp-config",
             "--no-session-persistence",
             "--settings",
@@ -302,6 +272,7 @@ fn shell_quote(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{AgentKind, SessionId, SubagentCapability};
 
     #[test]
     fn quotes_what_the_shell_would_split_or_expand() {
@@ -330,8 +301,6 @@ mod tests {
         );
     }
 
-    // serde_json keeps insertion order under `preserve_order` (on in these tests, as in any
-    // build with the app): the argument must be sorted all the same, nested keys included.
     #[test]
     fn json_arguments_are_canonical_whatever_the_insertion_order() {
         let mut inner = Map::new();
@@ -351,5 +320,58 @@ mod tests {
     fn a_schema_with_no_canonical_form_is_refused() {
         let s = json!({"type": "integer", "maximum": u64::MAX});
         assert!(matches!(schema_arg(&s), Err(SpecError::NotCanonical(_))));
+    }
+
+    #[test]
+    fn session_flags_and_sandbox_settings_follow_wave_0() {
+        let tmp = tempfile::tempdir().unwrap();
+        let w1 = tmp.path().join("repo-a");
+        std::fs::create_dir(&w1).unwrap();
+        let missing = tmp.path().join("missing-dir");
+        let deny = PathBuf::from("/home/alice/.ssh");
+
+        let spec = SessionSpec {
+            kind: AgentKind::Subagent,
+            capability: SubagentCapability::WriteFolders,
+            id: SessionId::parse("11111111-1111-4111-8111-111111111111").unwrap(),
+            cwd: tmp.path().join("empty"),
+            model: Some("opus".into()),
+            prompt: Some("Constitution.".into()),
+            budget: None,
+            mcp_config: PathBuf::from("/tmp/mcp.json"),
+            hook: Some(HookCommand {
+                argv: vec!["armctl".into(), "hook".into()],
+            }),
+            write_dirs: vec![w1.clone(), missing],
+            deny_read: vec![deny.clone()],
+            sandbox_dir: None,
+        };
+
+        let args = session_args(&spec, Start::New).unwrap();
+        assert!(!args.contains(&"--restricted".to_string()));
+        assert!(!args.contains(&"--disable-slash-commands".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--setting-sources", ""]));
+        assert!(args.windows(2).any(|w| w == ["--autocompact", "auto"]));
+        assert!(args.contains(&"--strict-mcp-config".to_string()));
+
+        let settings = session_settings(&spec);
+        assert_eq!(settings["sandbox"]["enabled"], true);
+        assert_eq!(settings["sandbox"]["failIfUnavailable"], true);
+        assert_eq!(settings["sandbox"]["allowUnsandboxedCommands"], false);
+        assert_eq!(
+            settings["sandbox"]["filesystem"]["allowWrite"],
+            json!([std::fs::canonicalize(&w1).unwrap().display().to_string()])
+        );
+        assert_eq!(
+            settings["sandbox"]["filesystem"]["denyRead"],
+            json!([deny.display().to_string()])
+        );
+
+        let live = open_live_args(&spec).unwrap();
+        assert!(
+            live.windows(2)
+                .any(|w| w == ["--permission-mode", "manual"])
+        );
+        assert!(!live.contains(&"default".to_string()));
     }
 }

@@ -1,0 +1,13 @@
+{
+  "request": {
+    "id": 309,
+    "method": "workstream_proposals.discard",
+    "params": {
+      "id": "wsp_01JFW0000000000000000PROP1"
+    }
+  },
+  "response": {
+    "id": 309,
+    "result": {}
+  }
+}

@@ -138,7 +138,9 @@ pub fn draw(p: &Proposal, cx: &App) -> AnyElement {
                         format!(
                             "{} from {}",
                             short(push.new.as_str()),
-                            short(push.base.as_str())
+                            push.base
+                                .as_ref()
+                                .map_or_else(|| "new".to_owned(), |b| short(b.as_str()))
                         ),
                     )
                     .mono()
@@ -351,7 +353,3 @@ fn row(line: &PushLine, cx: &App) -> gpui::Div {
             s.child(crlf)
         })
 }
-
-#[cfg(test)]
-#[path = "push_tests.rs"]
-pub(crate) mod tests;

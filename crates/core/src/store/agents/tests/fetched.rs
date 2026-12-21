@@ -4,7 +4,7 @@ use crate::store::{
 };
 
 fn running(store: &mut Store, n: u32, run: &str) -> SessionId {
-    let r = record(n, AgentRole::Investigator, "09:00");
+    let r = record(n, AgentKind::Subagent, "09:00");
     store.save_session(&r, t("12:00")).unwrap();
     store.start_run(&r.id, run, t("09:00")).unwrap();
     r.id

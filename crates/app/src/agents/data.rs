@@ -1,7 +1,11 @@
-//! The app watches the list for live handovers. Only an open session needs its transcript. None go into the disk cache.
+//! The app watches the agents list for live handovers. Multiple sessions (such as a workstream's
+//! Lead Chat and one or more subagent transcripts) can remain open simultaneously. None go into
+//! the disk cache.
+
+use std::collections::HashMap;
 
 use armageddon_proto::local_api::agents::{
-    AgentList, AgentPage, AgentSession, AgentsChange, SessionBrief, SessionChange, SessionState,
+    AgentList, AgentSession, AgentsChange, SessionBrief, SessionChange, SessionState,
     transcript::{EntryWhat, TranscriptPage},
 };
 use armageddon_proto::local_api::{AskId, SessionId};
@@ -9,13 +13,13 @@ use armageddon_proto::local_api::{AskId, SessionId};
 #[derive(Default)]
 pub(crate) struct Sessions {
     pub list: Option<AgentList>,
-    /// In reading order, unlike the wire. Only one session can be open at a time.
-    pub open: Option<AgentSession>,
+    /// Open sessions keyed by id, each with entries in reading order (oldest first).
+    pub open: HashMap<SessionId, AgentSession>,
     /// Invalidate an outstanding page when the snapshot changes under it.
     pub list_epoch: u64,
-    pub session_epoch: u64,
+    pub session_epochs: HashMap<SessionId, u64>,
     /// An Inbox removal or transcript answer can beat the new session head.
-    closed: Option<AskId>,
+    closed: HashMap<SessionId, AskId>,
 }
 
 fn rank(s: &SessionBrief) -> u8 {
@@ -26,37 +30,12 @@ fn rank(s: &SessionBrief) -> u8 {
     }
 }
 
-/// The assignment belongs to the ID. A late page or head without a
-/// flag must not restore interactive controls. Keep it only on loaded heads.
-fn merge_flags(
-    head: &mut SessionBrief,
-    open: Option<&mut AgentSession>,
-    row: Option<&mut SessionBrief>,
-) {
-    let open = open.filter(|s| s.head.id == head.id);
-    let mut others = [open.map(|s| &mut s.head), row];
-    for r in others.iter().flatten() {
-        head.automatic_review |= r.automatic_review;
-        head.automatic_incident |= r.automatic_incident;
-    }
-    for r in others.iter_mut().flatten() {
-        r.automatic_review = head.automatic_review;
-        r.automatic_incident = head.automatic_incident;
-    }
-}
-
-fn listed<'a>(list: &'a mut AgentList, id: &SessionId) -> Option<&'a mut SessionBrief> {
-    list.current
-        .iter_mut()
-        .chain(&mut list.earlier)
-        .find(|r| r.id == *id)
-}
-
 impl Sessions {
-    pub(super) fn heads<'a>(&'a self, id: &'a SessionId) -> impl Iterator<Item = &'a SessionBrief> {
+    pub(crate) fn heads<'a>(&'a self, id: &'a SessionId) -> impl Iterator<Item = &'a SessionBrief> {
         self.open
-            .iter()
+            .get(id)
             .map(|p| &p.head)
+            .into_iter()
             .chain(
                 self.list
                     .iter()
@@ -65,54 +44,47 @@ impl Sessions {
             .filter(move |h| h.id == *id)
     }
 
-    pub fn list_snapshot(&mut self, mut list: Option<AgentList>) {
-        if let Some(new) = &mut list {
-            let known: std::collections::HashMap<_, _> = self
-                .list
-                .iter()
-                .flat_map(|l| l.current.iter().chain(&l.earlier))
-                .filter(|r| super::automatic(r))
-                .map(|r| (&r.id, r))
-                .collect();
-            for row in new.current.iter_mut().chain(&mut new.earlier) {
-                if let Some(old) = known.get(&row.id) {
-                    row.automatic_review |= old.automatic_review;
-                    row.automatic_incident |= old.automatic_incident;
-                }
-                merge_flags(row, self.open.as_mut(), None);
-            }
-        }
+    pub(crate) fn open_session(&self, id: &SessionId) -> Option<&AgentSession> {
+        self.open.get(id)
+    }
+
+    pub(crate) fn session_epoch(&self, id: &SessionId) -> u64 {
+        self.session_epochs.get(id).copied().unwrap_or(0)
+    }
+
+    pub fn list_snapshot(&mut self, list: Option<AgentList>) {
         self.list_epoch += 1;
         self.list = list;
     }
 
-    pub fn session_snapshot(&mut self, mut session: Option<AgentSession>) {
-        self.session_epoch += 1;
-        if let Some(s) = &mut session {
-            let row = self.list.as_mut().and_then(|l| listed(l, &s.head.id));
-            merge_flags(&mut s.head, self.open.as_mut(), row);
-            s.entries.reverse();
+    pub fn session_snapshot(&mut self, id: &SessionId, mut session: Option<AgentSession>) {
+        *self.session_epochs.entry(id.clone()).or_default() += 1;
+        self.closed.remove(id);
+        match session.take() {
+            Some(mut s) => {
+                s.entries.reverse();
+                self.open.insert(id.clone(), s);
+            }
+            None => {
+                self.open.remove(id);
+            }
         }
-        self.closed = None;
-        self.open = session;
     }
 
     pub fn end_ask(&mut self, id: &SessionId, ask: &AskId) {
-        if self.open.as_ref().is_some_and(|s| s.head.id == *id) {
-            self.closed = Some(ask.clone());
+        if self.open.contains_key(id) {
+            self.closed.insert(id.clone(), ask.clone());
         }
     }
 
     pub fn waiting(&self, id: &SessionId, ask: &AskId) -> bool {
-        let Some(page) = &self.open else { return false };
+        let Some(page) = self.open.get(id) else {
+            return false;
+        };
         let SessionState::NeedsYou { ask: brief } = &page.head.state else {
             return false;
         };
-        if page.head.automatic_review
-            || &page.head.id != id
-            || &brief.id != ask
-            || self.closed.as_ref() == Some(ask)
-        {
+        if &brief.id != ask || self.closed.get(id) == Some(ask) {
             return false;
         }
         !page.entries.iter().rev().any(|entry| {
@@ -126,20 +98,18 @@ impl Sessions {
         let Some(list) = &mut self.list else {
             return false;
         };
-        let mut s = match change {
+        let s = match change {
             AgentsChange::Removed { id } => {
                 list.current.retain(|row| row.id != id);
                 list.earlier.retain(|row| row.id != id);
                 self.list_epoch += 1;
-                if self.open.as_ref().is_some_and(|s| s.head.id == id) {
-                    self.session_snapshot(None);
+                if self.open.contains_key(&id) {
+                    self.session_snapshot(&id, None);
                 }
                 return false;
             }
             AgentsChange::Changed { session } => *session,
         };
-        let row = listed(list, &s.id);
-        merge_flags(&mut s, self.open.as_mut(), row);
         let key = |row: &SessionBrief| {
             (
                 rank(row),
@@ -171,26 +141,12 @@ impl Sessions {
         tied
     }
 
-    pub fn earlier(&mut self, page: AgentPage) {
-        let Some(list) = &mut self.list else { return };
-        for mut session in page.sessions {
-            let mut row = listed(list, &session.id);
-            merge_flags(&mut session, self.open.as_mut(), row.as_deref_mut());
-            if row.is_none() {
-                list.earlier.push(session);
-            }
-        }
-        list.next = page.next;
-    }
-
     pub fn push(&mut self, id: &SessionId, change: SessionChange) {
-        let Some(s) = self.open.as_mut().filter(|s| &s.head.id == id) else {
+        let Some(s) = self.open.get_mut(id) else {
             return;
         };
         match change {
-            SessionChange::Head { mut session } if session.id == *id => {
-                let row = self.list.as_mut().and_then(|l| listed(l, id));
-                merge_flags(&mut session, Some(s), row);
+            SessionChange::Head { session } if session.id == *id => {
                 s.head = *session;
             }
             SessionChange::Head { .. } => {}
@@ -203,8 +159,10 @@ impl Sessions {
         }
     }
 
-    pub fn older(&mut self, page: TranscriptPage) {
-        let Some(s) = &mut self.open else { return };
+    pub fn older(&mut self, id: &SessionId, page: TranscriptPage) {
+        let Some(s) = self.open.get_mut(id) else {
+            return;
+        };
         // A live replacement is newer than an overlapping read.
         let mut older = page
             .entries

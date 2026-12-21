@@ -15,12 +15,12 @@
         "pins": [
           {
             "id": "pin_01JFQ00000000000000ONCALL1",
-            "kind": "on_call",
+            "kind": "agent",
             "title": "On-call: checkout p95",
             "by": {
               "by": "agent",
-              "role": "investigator",
-              "session": "ses_01JFN0000000000INVESTIGAT1"
+              "session": "ses_01JFN0000000000INVESTIGAT1",
+              "kind": "subagent"
             },
             "workstream": {
               "id": "ws_01JFW000000000000000CHK231",
@@ -173,8 +173,8 @@
             "title": "Minor units: tests",
             "by": {
               "by": "agent",
-              "role": "coder",
-              "session": "ses_01JFN000000000000000CODER1"
+              "session": "ses_01JFN000000000000000CODER1",
+              "kind": "subagent"
             },
             "workstream": {
               "id": "ws_01JFW000000000000000000BMN",
@@ -260,8 +260,8 @@
             "title": "Billing: two questions",
             "by": {
               "by": "agent",
-              "role": "coder",
-              "session": "ses_01JFN000000000000000CODER1"
+              "session": "ses_01JFN000000000000000CODER1",
+              "kind": "subagent"
             },
             "workstream": {
               "id": "ws_01JFW000000000000000000BMN",
@@ -293,7 +293,7 @@
           },
           {
             "id": "pin_01JFQ000000000000000MYMRS1",
-            "kind": "my_mrs",
+            "kind": "agent",
             "title": "My MRs",
             "by": {
               "by": "bridge",
@@ -377,7 +377,7 @@
           },
           {
             "id": "pin_01JFQ000000000000000TODAY1",
-            "kind": "today",
+            "kind": "agent",
             "title": "Today",
             "by": {
               "by": "you"
@@ -420,8 +420,8 @@
             "title": "Plan: fix test_proration",
             "by": {
               "by": "agent",
-              "role": "coder",
-              "session": "ses_01JFN000000000000000CODER1"
+              "session": "ses_01JFN000000000000000CODER1",
+              "kind": "subagent"
             },
             "workstream": {
               "id": "ws_01JFW000000000000000000BMN",
@@ -483,8 +483,8 @@
           "title": "Billing: two questions",
           "by": {
             "by": "agent",
-            "role": "coder",
-            "session": "ses_01JFN000000000000000CODER1"
+            "session": "ses_01JFN000000000000000CODER1",
+            "kind": "subagent"
           },
           "workstream": {
             "id": "ws_01JFW000000000000000000BMN",

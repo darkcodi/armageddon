@@ -247,7 +247,7 @@ impl Center {
             let mark = store.read(cx).inbox().map(|i| i.mark());
             let request = ListProposals {
                 filter: ProposalFilter::Decided,
-                workstream: None,
+                workstream_id: None,
                 before: None,
                 limit: None,
             };

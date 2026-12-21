@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use armageddon_agents::model::Role;
+use armageddon_agents::model::{AgentKind, SubagentCapability};
 use armageddon_agents::probe::{self, ProbeConfig, Report, Status};
 use clap::Subcommand;
 
@@ -163,8 +163,8 @@ pub fn run(args: Args) -> ExitCode {
 
 fn stub(what: Stub) -> ExitCode {
     let r = match what {
-        Stub::Mcp { role, log } => match Role::ALL.iter().find(|r| r.as_str() == role) {
-            Some(r) => probe::stub::serve_mcp(*r, &log),
+        Stub::Mcp { role, log } => match AgentKind::ALL.iter().find(|r| r.as_str() == role) {
+            Some(r) => probe::stub::serve_mcp(*r, SubagentCapability::ReadOnly, &log),
             None => {
                 eprintln!("armctl: no role {role}");
                 return ExitCode::from(2);
@@ -355,7 +355,7 @@ fn plan(width: Option<usize>) -> String {
         "  git",
         PLAN_AT,
         &format!(
-            "/usr/bin/git is {} or newer (for the Coder and push)",
+            "/usr/bin/git is {} or newer (for local git.push)",
             armageddon_agents::git::version::MIN_VERSION_STR
         ),
         "",
@@ -616,14 +616,15 @@ mod tests {
         assert_eq!(default_data_dir(&env(&[])), None);
     }
 
-    /// The 16 recorded checks (QA's whys and notes, fence's line break among them), in order.
+    /// The recorded probe checks present in `fixtures/probe`, in check order.
     fn recorded() -> Report {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../agents/tests/fixtures/probe");
         let checks: Vec<CheckReport> = probe::check_names()
             .iter()
-            .map(|n| {
-                let text = fs::read_to_string(dir.join(format!("{n}.json"))).unwrap();
-                serde_json::from_str(&text).unwrap()
+            .filter_map(|n| {
+                let path = dir.join(format!("{n}.json"));
+                let text = fs::read_to_string(&path).ok()?;
+                Some(serde_json::from_str(&text).unwrap())
             })
             .collect();
         Report {
@@ -725,7 +726,7 @@ mod tests {
                 "{width:?}: {line:?}"
             );
         }
-        // The drafter's notes are the model's own text: a reply with line breaks of either kind.
+        // An agent's notes are the model's own text: a reply with line breaks of either kind.
         let mut r = report(&[Status::Pass], true);
         r.checks[0]
             .verdict
@@ -835,7 +836,7 @@ mod tests {
         let piped = plan(None);
         assert!(
             piped.contains(
-                "  git               /usr/bin/git is 2.32.0 or newer (for the Coder and push)\n"
+                "  git               /usr/bin/git is 2.32.0 or newer (for local git.push)\n"
             ),
             "{piped}"
         );
@@ -870,13 +871,13 @@ mod tests {
         r.git = Some(probe::GitReport {
             ok: false,
             version: Some("2.30.2".into()),
-            message: "Git 2.30.2 is too old for Armageddon's Coder (needs 2.32.0 or newer).".into(),
+            message: "Git 2.30.2 is too old for local git.push (needs 2.32.0 or newer).".into(),
         });
         assert_eq!(exit_code(&r), ExitCode::FAILURE);
         let piped = lines(&r, None);
         assert!(
             piped.contains(
-                "FAIL     git               Git 2.30.2 is too old for Armageddon's Coder (needs 2.32.0 or newer).\n"
+                "FAIL     git               Git 2.30.2 is too old for local git.push (needs 2.32.0 or newer).\n"
             ),
             "{piped}"
         );

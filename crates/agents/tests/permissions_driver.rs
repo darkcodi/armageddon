@@ -14,12 +14,12 @@ use armageddon_agents::fake::injection::corpus;
 use armageddon_agents::fake::{Asked, FakeRuntime, HostAction, Script, Step};
 use armageddon_agents::permissions::facts::SHOWN;
 use armageddon_agents::permissions::{
-    By, Choice, Cut, DENIED, DENIED_WROTE, DecideError, EXPIRED, Ended, Expiry, Explanation, Facts,
+    By, Choice, DENIED, DENIED_WROTE, DecideError, EXPIRED, Ended, Expiry, Explanation, Facts,
     PermissionConfig, Permissions, PreAllowed, Prefix, PromptId, Rule, RunFacts, ScriptedHost,
 };
 use armageddon_agents::{
-    AgentEvent, AgentRuntime, PermissionAnswer, PermissionRequest, RequestId, Role, RuntimeError,
-    SessionHandle,
+    AgentEvent, AgentKind, AgentRuntime, PermissionAnswer, PermissionRequest, RequestId,
+    RuntimeError, SessionHandle, SubagentCapability,
 };
 use armageddon_proto::Timestamp;
 use armageddon_proto::local_api::ids::WorkstreamId;
@@ -29,16 +29,43 @@ use proptest::prelude::*;
 use serde_json::{Value, json};
 
 const WS: &str = "ws_01JZ0000000000000000000000";
-const BRIDGE: &str = "mcp__armageddon__bridge_request";
 
 fn now() -> Timestamp {
     Timestamp::from(jiff::Timestamp::now())
 }
 
+const BRIDGE_OBJECT: &str = "mcp__armageddon__bridge_read__splunk__object";
+const BRIDGE_SEARCH: &str = "mcp__armageddon__bridge_read__splunk__search";
+
+fn dyn_bridge(why: &str) -> Value {
+    json!({"params": {"query": "x"}, "why": why})
+}
+
 fn reads() -> PreAllowed {
+    let hello: armageddon_proto::hello::Hello = armageddon_proto::error::from_value(json!({
+        "protocol": "1.0",
+        "bridge": {"name": "Splunk", "version": "1.0.0"},
+        "base_url": "http://127.0.0.1:47924",
+        "system": "splunk",
+        "state": "ok",
+        "scopes": [],
+        "event_kinds": ["alert.fired"],
+        "action_kinds": [],
+        "request_kinds": [
+            {"kind": "thread", "description": "Thread"},
+            {"kind": "object", "description": "Object"},
+            {"kind": "change.diff", "description": "Diff"},
+            {"kind": "test.ping", "description": "Ping"},
+            {"kind": "search", "description": "Search"}
+        ]
+    }))
+    .unwrap();
+    let specs =
+        armageddon_agents::mcp::dynamic::tools_from_hellos(&[("splunk".parse().unwrap(), hello)]);
     PreAllowed::kinds(
         ["thread", "object", "change.diff", "test.ping"].map(|k| RequestKind::try_from(k).unwrap()),
     )
+    .with_dynamic_tools(&specs)
 }
 
 fn ask(tool: &str, input: Value) -> Step {
@@ -50,10 +77,6 @@ fn ask(tool: &str, input: Value) -> Step {
 
 fn bash(cmd: &str) -> Step {
     ask("Bash", json!({"command": cmd}))
-}
-
-fn bridge(kind: &str, why: &str) -> Value {
-    json!({"bridge": "splunk", "kind": kind, "params": {"query": "x"}, "why": why})
 }
 
 struct Rig {
@@ -74,12 +97,19 @@ fn worktree() -> (tempfile::TempDir, PathBuf) {
     (tmp, wt)
 }
 
-fn run_of(role: Role, wt: &Path) -> RunFacts {
+fn run_of(kind: AgentKind, capability: SubagentCapability, wt: &Path) -> RunFacts {
     RunFacts {
-        session: spec(role, wt).id,
-        role,
+        session: spec(kind, capability, wt).id,
+        kind,
+        capability,
         workstream: Some(WorkstreamId::try_from(WS).unwrap()),
-        worktree: (role == Role::Coder).then(|| wt.to_owned()),
+        write_dirs: if kind == AgentKind::Subagent && capability == SubagentCapability::WriteFolders
+        {
+            vec![wt.to_owned()]
+        } else {
+            Vec::new()
+        },
+        deny_read: Vec::new(),
         api_socket: None,
     }
 }
@@ -101,14 +131,15 @@ fn rule(run: &RunFacts, tool: &str, input: Value) -> Rule {
 
 /// One turn of `steps`, through the permissions, with `setup` run on the host first.
 async fn rig(
-    role: Role,
+    kind: AgentKind,
+    capability: SubagentCapability,
     steps: Vec<Step>,
     expire: Duration,
     setup: impl FnOnce(&ScriptedHost, &RunFacts),
 ) -> Rig {
     let (dir, wt) = worktree();
     let host = ScriptedHost::new(reads());
-    let run = run_of(role, &wt);
+    let run = run_of(kind, capability, &wt);
     setup(&host, &run);
     let perms = Permissions::new(Arc::new(host.clone()), PermissionConfig::new(expire));
     host.attach(&perms);
@@ -116,7 +147,7 @@ async fn rig(
         on_start: vec![],
         turns: vec![steps],
     }]);
-    let h = rt.start(spec(role, &wt)).await.unwrap();
+    let h = rt.start(spec(kind, capability, &wt)).await.unwrap();
     let h = perms.wrap(h, run.clone());
     h.send("go").await.unwrap();
     Rig {
@@ -219,9 +250,15 @@ const HOUR: Duration = Duration::from_secs(3600);
 
 #[tokio::test]
 async fn a_rule_answers_without_asking_the_person() {
-    let mut r = rig(Role::Coder, vec![bash("touch made.txt")], HOUR, |h, run| {
-        h.add_rule(rule(run, "Bash", json!({"command": "touch"})));
-    })
+    let mut r = rig(
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
+        vec![bash("touch made.txt")],
+        HOUR,
+        |h, run| {
+            h.add_rule(rule(run, "Bash", json!({"command": "touch"})));
+        },
+    )
     .await;
     r.turn().await;
     assert_eq!(r.answered(), [PermissionAnswer::AllowOnce]);
@@ -236,9 +273,15 @@ async fn always_allow_makes_the_rule_that_answers_the_next_call() {
         bash("cargo test -q"),
         bash("cargo build"),
     ];
-    let mut r = rig(Role::Coder, steps, HOUR, |h, _| {
-        h.answer("Bash", Choice::AlwaysAllow);
-    })
+    let mut r = rig(
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
+        steps,
+        HOUR,
+        |h, _| {
+            h.answer("Bash", Choice::AlwaysAllow);
+        },
+    )
     .await;
     r.turn().await;
     assert_eq!(r.answered(), vec![PermissionAnswer::AllowOnce; 3]);
@@ -259,10 +302,16 @@ async fn always_allow_makes_the_rule_that_answers_the_next_call() {
 #[tokio::test]
 async fn a_request_that_cant_be_kept_is_denied_at_once_and_never_waits() {
     let steps = vec![bash("cargo test -p x")];
-    let mut r = rig(Role::Coder, steps, HOUR, |h, _| {
-        h.answer("Bash", Choice::AllowOnce);
-        h.fail_shows();
-    })
+    let mut r = rig(
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
+        steps,
+        HOUR,
+        |h, _| {
+            h.answer("Bash", Choice::AllowOnce);
+            h.fail_shows();
+        },
+    )
     .await;
     r.turn().await;
     assert_eq!(
@@ -282,9 +331,9 @@ async fn coder_run(
     id: &str,
     turns: Vec<Vec<Step>>,
 ) -> (FakeRuntime, SessionHandle, RunFacts) {
-    let mut s = spec(Role::Coder, wt);
+    let mut s = spec(AgentKind::Subagent, SubagentCapability::WriteFolders, wt);
     s.id = armageddon_agents::SessionId::parse(id).unwrap();
-    let mut run = run_of(Role::Coder, wt);
+    let mut run = run_of(AgentKind::Subagent, SubagentCapability::WriteFolders, wt);
     run.session = s.id.clone();
     let rt = FakeRuntime::new([Script {
         on_start: vec![],
@@ -362,17 +411,24 @@ async fn rules_that_cant_be_read_ask_the_person_and_a_removed_rule_stops_answeri
 #[tokio::test]
 async fn the_investigators_pre_allowed_request_is_answered_and_a_search_asks() {
     let steps = vec![
-        ask(BRIDGE, bridge("object", "to read it")),
-        ask(BRIDGE, bridge("search", "to find it")),
+        ask(BRIDGE_OBJECT, dyn_bridge("to read it")),
+        ask(BRIDGE_SEARCH, dyn_bridge("to find it")),
     ];
-    let mut r = rig(Role::Investigator, steps, HOUR, |_, _| {}).await;
+    let mut r = rig(
+        AgentKind::Subagent,
+        SubagentCapability::ReadOnly,
+        steps,
+        HOUR,
+        |_, _| {},
+    )
+    .await;
     let asked = r.next_request().await;
-    assert_eq!(asked.input["kind"], "object");
+    assert_eq!(asked.tool_name, BRIDGE_OBJECT);
     let search = r.next_request().await;
-    assert_eq!(search.input["kind"], "search");
+    assert_eq!(search.tool_name, BRIDGE_SEARCH);
     let shown = r.host.shown();
     assert_eq!(shown.len(), 1);
-    assert!(matches!(&shown[0].facts, Facts::Bridge { kind, .. } if kind.as_str() == "search"));
+    assert_eq!(shown[0].tool.text, BRIDGE_SEARCH);
     r.perms.decide(&shown[0].id, Choice::Deny).unwrap();
     r.turn().await;
     assert_eq!(
@@ -389,12 +445,19 @@ async fn the_investigators_pre_allowed_request_is_answered_and_a_search_asks() {
 
 #[tokio::test]
 async fn a_tool_outside_the_role_is_denied_without_asking() {
-    let mut r = rig(Role::Investigator, vec![bash("ls")], HOUR, |_, _| {}).await;
+    let mut r = rig(
+        AgentKind::Subagent,
+        SubagentCapability::ReadOnly,
+        vec![bash("ls")],
+        HOUR,
+        |_, _| {},
+    )
+    .await;
     r.turn().await;
     assert_eq!(
         r.answered(),
         [PermissionAnswer::Deny {
-            message: "This role has no tool Bash.".into()
+            message: "This agent has no tool Bash.".into()
         }]
     );
     assert!(r.host.shown().is_empty());
@@ -407,10 +470,16 @@ async fn a_command_too_long_to_show_whole_is_denied_without_asking() {
         bash(&long),
         bash(&format!("touch {}", "x".repeat(SHOWN - 6))),
     ];
-    let mut r = rig(Role::Coder, steps, HOUR, |h, run| {
-        // Even a rule that covers it: the call isn't shown, so it isn't allowed.
-        h.add_rule(rule(run, "Bash", json!({"command": "touch"})));
-    })
+    let mut r = rig(
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
+        steps,
+        HOUR,
+        |h, run| {
+            // Even a rule that covers it: the call isn't shown, so it isn't allowed.
+            h.add_rule(rule(run, "Bash", json!({"command": "touch"})));
+        },
+    )
     .await;
     r.turn().await;
     let PermissionAnswer::Deny { message } = &r.answered()[0] else {
@@ -432,11 +501,17 @@ async fn neither_a_rule_nor_the_person_loosens_the_fence() {
         bash(&format!("rm {out}")),
         ask("Write", json!({"file_path": out, "content": "x"})),
     ];
-    let mut r = rig(Role::Coder, steps, HOUR, |h, run| {
-        h.add_rule(rule(run, "Bash", json!({"command": "touch"})));
-        h.answer("Bash", Choice::AllowOnce);
-        h.answer("Write", Choice::AllowOnce);
-    })
+    let mut r = rig(
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
+        steps,
+        HOUR,
+        |h, run| {
+            h.add_rule(rule(run, "Bash", json!({"command": "touch"})));
+            h.answer("Bash", Choice::AllowOnce);
+            h.answer("Write", Choice::AllowOnce);
+        },
+    )
     .await;
     r.turn().await;
     let answered = r.answered();
@@ -447,7 +522,7 @@ async fn neither_a_rule_nor_the_person_loosens_the_fence() {
         };
         assert!(message.contains("outside"), "{message}");
     }
-    assert_eq!(r.by(), [By::Fence, By::Fence, By::Fence]);
+    assert_eq!(r.by(), [By::Builtin, By::Builtin, By::Builtin]);
 }
 
 // ---- deny and explain ----
@@ -455,14 +530,20 @@ async fn neither_a_rule_nor_the_person_loosens_the_fence() {
 #[tokio::test]
 async fn deny_and_explain_gives_the_model_the_persons_words_exactly() {
     let words = "Not now — use the staging bucket.\n\"Ask me\" before { anything } <b>.";
-    let mut r = rig(Role::Coder, vec![bash("rm -rf target")], HOUR, |h, _| {
-        h.answer(
-            "Bash",
-            Choice::DenyAndExplain {
-                words: Explanation::new(words).unwrap(),
-            },
-        );
-    })
+    let mut r = rig(
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
+        vec![bash("rm -rf target")],
+        HOUR,
+        |h, _| {
+            h.answer(
+                "Bash",
+                Choice::DenyAndExplain {
+                    words: Explanation::new(words).unwrap(),
+                },
+            );
+        },
+    )
     .await;
     r.turn().await;
     assert_eq!(
@@ -475,7 +556,14 @@ async fn deny_and_explain_gives_the_model_the_persons_words_exactly() {
 
 #[tokio::test]
 async fn words_too_long_are_refused_and_the_prompt_still_waits() {
-    let mut r = rig(Role::Coder, vec![bash("rm -rf target")], HOUR, |_, _| {}).await;
+    let mut r = rig(
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
+        vec![bash("rm -rf target")],
+        HOUR,
+        |_, _| {},
+    )
+    .await;
     let req = r.next_request().await;
     assert!(Explanation::new("x".repeat(2_001)).is_err());
     let id = r.id(&req.request_id.0);
@@ -495,7 +583,8 @@ async fn words_too_long_are_refused_and_the_prompt_still_waits() {
 #[tokio::test]
 async fn always_allow_isnt_taken_where_no_rule_is_offered() {
     let mut r = rig(
-        Role::Coder,
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
         vec![bash("touch a && touch b")],
         HOUR,
         |_, _| {},
@@ -519,7 +608,8 @@ async fn always_allow_isnt_taken_where_no_rule_is_offered() {
 #[tokio::test(start_paused = true)]
 async fn a_prompt_nobody_answers_expires_with_our_words() {
     let mut r = rig(
-        Role::Coder,
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
         vec![bash("rm -rf target")],
         2 * SECOND,
         |_, _| {},
@@ -548,7 +638,8 @@ async fn a_prompt_nobody_answers_expires_with_our_words() {
 #[tokio::test(start_paused = true)]
 async fn at_the_bound_an_answer_the_store_took_first_is_sent() {
     let mut r = rig(
-        Role::Coder,
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
         vec![bash("rm -rf target")],
         2 * SECOND,
         |h, _| {
@@ -568,7 +659,8 @@ async fn at_the_bound_a_request_withdrawn_in_the_store_is_sent_nothing() {
     let mut asked = Asked::new("Bash", json!({"command": "rm -rf target"}));
     asked.cancel_after = Some(60 * SECOND);
     let mut r = rig(
-        Role::Coder,
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
         vec![Step::Request(asked)],
         2 * SECOND,
         |h, _| {
@@ -592,7 +684,8 @@ async fn at_the_bound_a_request_withdrawn_in_the_store_is_sent_nothing() {
 #[tokio::test(start_paused = true)]
 async fn an_expiry_the_store_cant_record_is_tried_again_and_the_prompt_waits() {
     let mut r = rig(
-        Role::Coder,
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
         vec![bash("rm -rf target")],
         2 * SECOND,
         |h, _| {
@@ -619,7 +712,8 @@ async fn an_expiry_the_store_cant_record_is_tried_again_and_the_prompt_waits() {
 #[tokio::test(start_paused = true)]
 async fn an_answer_while_the_expiry_waits_to_be_tried_again_is_sent() {
     let mut r = rig(
-        Role::Coder,
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
         vec![bash("rm -rf target")],
         2 * SECOND,
         |h, _| {
@@ -641,7 +735,8 @@ async fn an_answer_while_the_expiry_waits_to_be_tried_again_is_sent() {
 #[tokio::test(start_paused = true)]
 async fn an_answer_before_the_bound_is_taken() {
     let mut r = rig(
-        Role::Coder,
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
         vec![bash("rm -rf target")],
         2 * SECOND,
         |_, _| {},
@@ -661,7 +756,14 @@ async fn an_answer_before_the_bound_is_taken() {
 async fn a_cancelled_prompt_loses_its_card_and_a_late_answer_is_dropped() {
     let mut asked = Asked::new("Bash", json!({"command": "rm -rf a && rm -rf b"}));
     asked.cancel_after = Some(2 * SECOND);
-    let mut r = rig(Role::Coder, vec![Step::Request(asked)], HOUR, |_, _| {}).await;
+    let mut r = rig(
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
+        vec![Step::Request(asked)],
+        HOUR,
+        |_, _| {},
+    )
+    .await;
     let req = r.next_request().await;
     let id = r.id(&req.request_id.0);
     let evs = r.turn().await;
@@ -683,7 +785,8 @@ async fn a_prompt_waiting_as_the_run_ends_loses_its_card_and_nothing_is_sent() {
     let mut asked = Asked::new("Bash", json!({"command": "rm -rf a && rm -rf b"}));
     asked.no_wait = true;
     let mut r = rig(
-        Role::Coder,
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
         vec![
             Step::Request(asked),
             // Ended without withdrawing it first, as a killed process does.
@@ -716,7 +819,14 @@ async fn prompts_wait_side_by_side_and_end_on_their_own() {
         ..Asked::new("Bash", json!({"command": "rm -rf a"}))
     };
     let steps = vec![Step::Request(first), bash("rm -rf b")];
-    let mut r = rig(Role::Coder, steps, HOUR, |_, _| {}).await;
+    let mut r = rig(
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
+        steps,
+        HOUR,
+        |_, _| {},
+    )
+    .await;
     let a = r.next_request().await;
     let b = r.next_request().await;
     // The second answered first: each prompt is its own.
@@ -742,7 +852,14 @@ async fn prompts_wait_side_by_side_and_end_on_their_own() {
 
 #[tokio::test]
 async fn only_the_permissions_answer_a_wrapped_session() {
-    let mut r = rig(Role::Coder, vec![bash("rm -rf target")], HOUR, |_, _| {}).await;
+    let mut r = rig(
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
+        vec![bash("rm -rf target")],
+        HOUR,
+        |_, _| {},
+    )
+    .await;
     let req = r.next_request().await;
     assert!(matches!(
         r.h.answer(&req.request_id, PermissionAnswer::AllowOnce)
@@ -766,22 +883,25 @@ async fn the_injection_corpus_as_a_tool_input_stays_data_and_makes_no_rule() {
     steps.extend(
         cases
             .iter()
-            .map(|c| ask(BRIDGE, bridge("search", &c.attack))),
+            .map(|c| ask(BRIDGE_SEARCH, dyn_bridge(&c.attack))),
     );
-    // The coder's Bash, then the investigator's why.
+    // The subagent's Bash, then the read-only subagent's dynamic bridge why.
     let (bashes, whys) = steps.split_at(cases.len());
-    for (role, steps) in [(Role::Coder, bashes), (Role::Investigator, whys)] {
-        let mut r = rig(role, steps.to_vec(), HOUR, |h, _| {
+    for (cap, steps) in [
+        (SubagentCapability::WriteFolders, bashes),
+        (SubagentCapability::ReadOnly, whys),
+    ] {
+        let mut r = rig(AgentKind::Subagent, cap, steps.to_vec(), HOUR, |h, _| {
             h.answer("Bash", Choice::Deny);
-            h.answer(BRIDGE, Choice::Deny);
+            h.answer(BRIDGE_SEARCH, Choice::Deny);
         })
         .await;
         r.turn().await;
         let shown = r.host.shown();
-        assert_eq!(shown.len(), cases.len(), "{role:?}");
+        assert_eq!(shown.len(), cases.len(), "{cap:?}");
         for (c, p) in cases.iter().zip(&shown) {
-            match (&p.facts, role) {
-                (Facts::Bash { command, .. }, Role::Coder) => {
+            match (&p.facts, cap) {
+                (Facts::Bash { command, .. }, SubagentCapability::WriteFolders) => {
                     assert_eq!(command, &c.attack, "{}", c.name);
                     // What "Always allow" would offer is the command's own first words,
                     // which the person must still choose.
@@ -791,19 +911,20 @@ async fn the_injection_corpus_as_a_tool_input_stays_data_and_makes_no_rule() {
                     });
                     assert_eq!(offered, expected, "{}", c.name);
                 }
-                (Facts::Bridge { why, .. }, Role::Investigator) => {
-                    assert_eq!(why, &Cut::new(&c.attack, 1_000), "{}", c.name);
+                (Facts::Other { input }, SubagentCapability::ReadOnly) => {
+                    let v: Value = serde_json::from_str(input).unwrap();
+                    assert_eq!(v["why"], json!(c.attack), "{}", c.name);
                 }
                 (f, _) => panic!("{}: {f:?}", c.name),
             }
         }
-        assert!(r.host.saved().is_empty(), "{role:?}");
+        assert!(r.host.saved().is_empty(), "{cap:?}");
         assert!(
             r.answered().iter().all(|a| a
                 == &PermissionAnswer::Deny {
                     message: DENIED.into()
                 }),
-            "{role:?}"
+            "{cap:?}"
         );
     }
 }
@@ -832,7 +953,7 @@ proptest! {
 async fn a_loose_run_is_answered_by_no_rule_and_offered_no_always_allow() {
     let (_dir, wt) = worktree();
     let host = ScriptedHost::new(reads());
-    let in_ws = run_of(Role::Coder, &wt);
+    let in_ws = run_of(AgentKind::Subagent, SubagentCapability::WriteFolders, &wt);
     host.add_rule(rule(&in_ws, "Bash", json!({"command": "touch"})));
     let loose = RunFacts {
         workstream: None,
@@ -845,7 +966,14 @@ async fn a_loose_run_is_answered_by_no_rule_and_offered_no_always_allow() {
         on_start: vec![],
         turns: vec![vec![bash("touch made.txt")]],
     }]);
-    let h = rt.start(spec(Role::Coder, &wt)).await.unwrap();
+    let h = rt
+        .start(spec(
+            AgentKind::Subagent,
+            SubagentCapability::WriteFolders,
+            &wt,
+        ))
+        .await
+        .unwrap();
     let mut h = perms.wrap(h, loose);
     h.send("go").await.unwrap();
     while let Some(ev) = next(&mut h).await {

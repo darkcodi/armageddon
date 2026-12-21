@@ -32,15 +32,15 @@ fn local_fields(kind: LocalActionKind) -> (&'static [&'static str], Nested) {
     match kind {
         LocalActionKind::GitPush => (
             &[
+                "folder",
                 "remote",
                 "branch",
-                "new",
-                "project",
-                "change",
                 "base",
+                "new",
                 "author",
                 "committer",
                 "message",
+                "change",
             ],
             &[("author", SIGNATURE), ("committer", SIGNATURE)],
         ),
@@ -154,7 +154,7 @@ mod tests {
     fn a_push_has_only_its_fields_and_plain_identities() {
         let kind = "git.push".try_into().unwrap();
         let author = json!({"name": "Ana", "email": "ana@acme.dev"});
-        let ok = json!({"branch": "billing-minor-units", "author": author, "committer": author, "message": "Fix"});
+        let ok = json!({"folder": "/home/ana/src/pay/api", "branch": "billing-minor-units", "author": author, "committer": author, "message": "Fix"});
         assert_eq!(check_preview_fields(&kind, &ok), Ok(()));
         for (payload, path) in [
             (json!({"force": null}), "payload.force"),

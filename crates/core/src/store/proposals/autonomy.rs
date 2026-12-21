@@ -45,7 +45,7 @@ use std::collections::BTreeMap;
 use armageddon_proto::error::Problem;
 use armageddon_proto::local_api::autonomy::{
     AppliedAutonomy, ApplyAutonomy, ApplyError, Autonomy, AutonomyChange, AutonomyRevision,
-    KindLevel, Level, Override, RemoveOverride, RequestKindLevel, RequestLevel, SetAutonomy,
+    KindLevel, Level, Override, RequestKindLevel, RequestLevel,
 };
 use armageddon_proto::local_api::{ApiError, ApiErrorCode};
 use armageddon_proto::{
@@ -496,23 +496,13 @@ pub(in crate::store) fn revision(conn: &Connection) -> Result<AutonomyRevision, 
 /// those kinds, in the same order, by scope.
 /// The review covers an exact rule only. The current registration can never
 /// inherit an old reminder after deletion and re-addition.
-const PREVIOUS: &str = "SELECT level, seconds FROM autonomy_review
-    WHERE bridge_id=?1 AND kind=?2 AND scope=?3 AND pending=1";
-
 fn previous(
-    conn: &Connection,
-    bridge: &BridgeId,
-    kind: &ActionKind,
-    scope: &str,
+    _conn: &Connection,
+    _bridge: &BridgeId,
+    _kind: &ActionKind,
+    _scope: &str,
 ) -> Result<Option<Level>, StoreError> {
-    let row: Option<(String, Option<u32>)> = conn
-        .prepare_cached(PREVIOUS)?
-        .query_row(params![bridge.as_str(), kind.as_str(), scope], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
-        .optional()?;
-    row.map(|(level, seconds)| read_level(&level, seconds))
-        .transpose()
+    Ok(None)
 }
 
 /// Never drop active rules. The added optional hints yield first on a large
@@ -664,57 +654,6 @@ impl Store {
         tx.commit()?;
         Ok(result)
     }
-
-    /// Legacy core writer. Validates the level and declaration but has no
-    /// caller revision. The write still invalidates every prior snapshot.
-    pub fn set_autonomy(
-        &mut self,
-        params: &SetAutonomy,
-        now: jiff::Timestamp,
-    ) -> Result<(Autonomy, Executed), CallError> {
-        params.check().map_err(|p| invalid_all(vec![p]))?;
-        self.legacy_change(
-            AutonomyChange::Set {
-                bridge: params.bridge.clone(),
-                kind: params.kind.clone(),
-                scope: params.scope.clone(),
-                level: params.level,
-                confirmed: params.confirmed,
-            },
-            now,
-        )
-    }
-
-    /// Legacy core removal. As before, a stored override can be removed
-    /// even if its kind has since disappeared.
-    pub fn remove_override(
-        &mut self,
-        params: &RemoveOverride,
-        now: jiff::Timestamp,
-    ) -> Result<(Autonomy, Executed), CallError> {
-        self.legacy_change(
-            AutonomyChange::Remove {
-                bridge: params.bridge.clone(),
-                kind: params.kind.clone(),
-                scope: params.scope.clone(),
-                confirmed: false,
-            },
-            now,
-        )
-    }
-
-    fn legacy_change(
-        &mut self,
-        change: AutonomyChange,
-        now: jiff::Timestamp,
-    ) -> Result<(Autonomy, Executed), CallError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (answer, out) = write(&tx, &change, false, now)?;
-        tx.commit()?;
-        Ok((answer.into(), out))
-    }
 }
 
 /// Both writers share the same mutation and countdown consequences.
@@ -854,53 +793,8 @@ fn write(
             (bridge, kind, Some(scope))
         }
     };
-    // V22 already rotates on the write, including a same-level Set.
-    conn.prepare_cached(
-        "UPDATE autonomy_review SET pending=0
-        WHERE bridge_id=?1 AND kind=?2 AND scope=?3 AND pending=1",
-    )?
-    .execute(params![
-        bridge.as_str(),
-        kind.as_str(),
-        scope.map_or("", ScopeId::as_str)
-    ])?;
+    let _ = (bridge, kind, scope);
     let mut out = Executed::default();
     countdown::recheck(conn, bridge, kind, now, &mut out)?;
     Ok((read(conn)?, out))
-}
-
-#[test]
-fn review_hints_fit_without_shedding_a_current_rule_or_changing_consent() {
-    use armageddon_proto::local_api::bounds::json_len;
-    let mut snapshot: AppliedAutonomy = serde_json::from_value(serde_json::json!({
-        "revision":"v1",
-        "kinds":[{"bridge":"jira","kind":"ticket.transition","level":"ask",
-                    "previous_level":{"level":"auto"}}],
-        "overrides":[{"bridge":"jira","kind":"ticket.transition","scope":"d","level":"never",
-                    "previous_level":{"level":"countdown","seconds":3600}}]
-    }))
-    .unwrap();
-    let full = snapshot.clone();
-    fit_review(&mut snapshot, json_len(&full));
-    assert_eq!(snapshot, full);
-    let mut less = full.clone();
-    less.kinds[0].previous_level = None;
-    fit_review(&mut snapshot, json_len(&less));
-    assert_eq!(snapshot, less);
-    less.overrides[0].previous_level = None;
-    fit_review(&mut snapshot, json_len(&less));
-    assert_eq!(snapshot, less);
-    let s = crate::store::tests::blank();
-    let plan: String = s
-        .connection()
-        .query_row(
-            &format!("EXPLAIN QUERY PLAN {PREVIOUS}"),
-            ["jira", "ticket.transition", "d"],
-            |r| r.get(3),
-        )
-        .unwrap();
-    assert!(
-        plan.contains("SEARCH autonomy_review USING PRIMARY KEY"),
-        "{plan}"
-    );
 }

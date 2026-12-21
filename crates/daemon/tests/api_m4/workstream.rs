@@ -210,12 +210,12 @@ async fn saving_a_draft_after_review_blocks_the_whole_workstream() {
 // Start a question in the store as the host would. The daemon needs no model.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_question_that_arrives_after_review_blocks_both_sends() {
+    use armageddon_agents::{AgentKind, SubagentCapability};
     use armageddon_core::{
         ids,
-        store::{MayPropose, NewAsk, SessionRecord},
+        store::{NewAsk, SessionRecord},
     };
     use armageddon_proto::local_api::agents::{Held, SessionState, asks::AskBrief};
-    use armageddon_proto::local_api::proposals::AgentRole;
 
     let mut g = group().await;
     let ws: WorkstreamId = read("workstream", g.reviewed["workstream"].clone());
@@ -226,12 +226,14 @@ async fn a_question_that_arrives_after_review_blocks_both_sends() {
             let at = now.into();
             let mut record = SessionRecord {
                 id: ids::session_id(now).unwrap(),
-                role: AgentRole::Investigator,
+                kind: AgentKind::Lead,
+                capability: SubagentCapability::ReadOnly,
                 workstream: Some(ws),
-                thread: None,
-                proposes: MayPropose::Any,
+                parent_session: None,
+                playbook: None,
+                label: None,
                 cwd: "/unused".into(),
-                claude: "0193f000-0000-7000-8000-000000000001".into(),
+                claude_session_id: "0193f000-0000-7000-8000-000000000001".into(),
                 model: "fake".try_into().unwrap(),
                 state: SessionState::Queued {
                     why: Held::AtOnce,
@@ -242,6 +244,9 @@ async fn a_question_that_arrives_after_review_blocks_both_sends() {
                 ran_ms: 0,
                 running_since: None,
                 cost_micros: None,
+                queued_turn: None,
+                given_through: 0,
+                pressed_through: 0,
                 host: "{}".into(),
             };
             s.save_session(&record, at).unwrap();

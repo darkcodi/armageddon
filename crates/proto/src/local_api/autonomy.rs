@@ -5,11 +5,8 @@
 //! bridge kind is outward (`test.echo` isn't listed), so *Auto* is set only with
 //! the person's explicit confirmation (I1).
 //!
-//! The daemon refuses legacy `autonomy.set` and `autonomy.remove_override` writes
-//! as `unavailable`. Neither compares the context the person saw.
-//! Settings must use [`ApplyAutonomy`] exclusively for edits. A snapshot without a
-//! revision or an `unknown_method` response leaves it read-only. Never retry a write
-//! via a legacy method or reuse a confirmation after a refresh.
+//! The daemon refuses legacy `autonomy.set` and `autonomy.remove_override` calls
+//! as `unknown_method`. Settings must use [`ApplyAutonomy`] exclusively for edits.
 
 use serde::{Deserialize, Serialize};
 
@@ -127,30 +124,6 @@ pub struct Override {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GetAutonomy {}
 
-/// `autonomy.set`: a kind's level, or with `scope` an override's. Answers the whole
-/// [`Autonomy`]. `{"bridge": "slack", "kind": "message.react", "level": "countdown", "seconds": 30}`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SetAutonomy {
-    pub bridge: BridgeId,
-    pub kind: ActionKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope: Option<ScopeId>,
-    #[serde(flatten)]
-    pub level: Level,
-    /// The person confirmed *Set to Auto* in the dialog. Required for [`Level::Auto`].
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub confirmed: bool,
-}
-
-impl SetAutonomy {
-    /// What the daemon refuses as `invalid_params`, at its path: *Auto* without the dialog's
-    /// confirmation, and a countdown of 0 or over [`MAX_COUNTDOWN_SECONDS`].
-    pub fn check(&self) -> Result<(), Problem> {
-        check_kind_level(&self.kind, self.level)?;
-        check_level(self.level, self.confirmed)
-    }
-}
-
 /// The daemon's own kinds take only the levels they allow: `git.push` is Ask or Never.
 fn check_kind_level(kind: &ActionKind, level: Level) -> Result<(), Problem> {
     match kind.local() {
@@ -173,15 +146,6 @@ fn check_level(level: Level, confirmed: bool) -> Result<(), Problem> {
         ),
         _ => Ok(()),
     }
-}
-
-/// `autonomy.remove_override`: the kind in that scope follows the kind's level again. Answers
-/// the whole [`Autonomy`]; an override that isn't there is `not_found`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RemoveOverride {
-    pub bridge: BridgeId,
-    pub kind: ActionKind,
-    pub scope: ScopeId,
 }
 
 /// `autonomy.apply` updates one setting at the exact revision the person saw.
@@ -368,14 +332,6 @@ mod tests {
             Ok(())
         );
         assert_eq!(apply("change.open", Level::Auto, true), Ok(()));
-        let legacy = SetAutonomy {
-            bridge: "gitlab".try_into().unwrap(),
-            kind: "git.push".try_into().unwrap(),
-            scope: None,
-            level: Level::Auto,
-            confirmed: true,
-        };
-        assert_eq!(legacy.check().unwrap_err().path, "level");
     }
 
     #[test]

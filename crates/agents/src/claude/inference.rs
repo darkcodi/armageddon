@@ -49,16 +49,12 @@ impl ClaudeInference {
     }
 
     pub fn launch(&self, req: &InferenceRequest, schema: &Value) -> Result<LaunchSpec, SpecError> {
-        Ok(self.command(req, argv::inference_args(req, schema)?))
-    }
-
-    fn command(&self, req: &InferenceRequest, args: Vec<String>) -> LaunchSpec {
-        LaunchSpec {
+        Ok(LaunchSpec {
             program: self.program.clone(),
-            args,
+            args: argv::inference_args(req, schema)?,
             env: clean_env(self.parent_env.iter().cloned()),
             cwd: req.cwd.clone(),
-        }
+        })
     }
 
     async fn call(
@@ -298,17 +294,6 @@ impl Inference for ClaudeInference {
     ) -> BoxFuture<'_, Result<Generated<Value>, InferenceError>> {
         Box::pin(async move {
             let launch = self.launch(&req, &schema)?;
-            self.call(req, launch).await
-        })
-    }
-
-    fn admitted_redraft(
-        &self,
-        admitted: crate::playbook::reply::AdmittedRedraft,
-    ) -> BoxFuture<'_, Result<Generated<Value>, InferenceError>> {
-        Box::pin(async move {
-            let (req, args) = argv::redraft_args(admitted)?;
-            let launch = self.command(&req, args);
             self.call(req, launch).await
         })
     }

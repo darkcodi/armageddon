@@ -13,8 +13,7 @@ use super::facts::{Cut, Facts, SHORT};
 use super::rule::bridge_request;
 use crate::mcp::dynamic::{DynamicToolKind, DynamicToolSpec};
 use crate::mcp::hook::{self, Class, Fence, Verdict};
-use crate::model::{McpTool, PermissionAnswer, PermissionRequest, Role};
-use crate::roles::CODER;
+use crate::model::{McpTool, PermissionAnswer, PermissionRequest};
 
 /// What the model is told of a `bridge_request` whose input isn't the tool's arguments.
 pub const UNREADABLE_BRIDGE: &str = "bridge_request's input doesn't match its schema.";
@@ -161,7 +160,10 @@ fn valid_dynamic_read_input(input: &Value) -> bool {
 }
 
 /// The daemon's own answer, when it has one:
-/// - a tool outside the role is denied: the person is never asked for it;
+/// - a tool outside the agent primitive is denied: the person is never asked for it;
+/// - every allow is checked through `hook::judge` (`fence`) first so nothing loosens `deny_read`
+///   or `write_dirs`;
+/// - non-denied `Read`/`Grep`/`Glob` are auto-allowed;
 /// - a `bridge_request` or dynamic bridge read whose input doesn't read as one is denied;
 /// - a pre-allowed, non-sensitive `bridge_request` or dynamic bridge read is allowed;
 /// - a sensitive bridge read asks the person;
@@ -174,10 +176,17 @@ pub fn answer(
 ) -> Option<PermissionAnswer> {
     let tool = req.tool_name.as_str();
     let class = hook::class(tool);
-    if !hook::in_role(run.role, tool, class) {
+    if !hook::in_role(run.kind, run.capability, tool, class) {
         return Some(PermissionAnswer::Deny {
-            message: format!("This role has no tool {}.", Cut::new(tool, SHORT).text),
+            message: format!("This agent has no tool {}.", Cut::new(tool, SHORT).text),
         });
+    }
+    // Always run hook::judge before allowing anything so deny_read and write_dirs hold.
+    if let Some(message) = fence(run, req) {
+        return Some(PermissionAnswer::Deny { message });
+    }
+    if class == Class::ReadOnly {
+        return Some(PermissionAnswer::AllowOnce);
     }
     if tool == McpTool::BridgeRequest.rule() {
         match bridge_request(&req.input) {
@@ -219,42 +228,14 @@ pub fn answer(
     None
 }
 
-/// The Coder's answer, with nobody to ask: its turn is unattended, and
-/// nothing it does leaves the machine (the sandbox has no network of its
-/// own, and a push is the daemon's own proposal later).
-/// - whatever [`answer`] denies, with nothing pre-allowed;
-/// - whatever the hook's [`fence`] denies: a write outside the worktree,
-///   the API socket, `.git`;
-/// - anything but the Coder's six tools, whatever asks for it.
-///
-/// Measured on 2.1.351: every Bash call asks, network or not, in the same
-/// shape, so no words here mark a network call. The sandbox's own network
-/// namespace holds those.
-pub fn unattended(run: &RunFacts, req: &PermissionRequest) -> PermissionAnswer {
-    if let Some(deny @ PermissionAnswer::Deny { .. }) = answer(run, req, &PreAllowed::none()) {
-        return deny;
-    }
-    if let Some(message) = fence(run, req) {
-        return PermissionAnswer::Deny { message };
-    }
-    if run.role == Role::Coder && CODER.tools.iter().any(|t| t.name() == req.tool_name) {
-        PermissionAnswer::AllowOnce
-    } else {
-        PermissionAnswer::Deny {
-            message: format!(
-                "The Coder has no tool {}.",
-                Cut::new(&req.tool_name, SHORT).text
-            ),
-        }
-    }
-}
-
 /// The hook's judge again, on a call about to be allowed: its words when it denies. Nothing
 /// here, a rule or the person, allows what the fence refuses.
 pub fn fence(run: &RunFacts, req: &PermissionRequest) -> Option<String> {
     let fence = Fence {
-        role: run.role,
-        worktree: run.worktree.clone(),
+        kind: run.kind,
+        capability: run.capability,
+        write_dirs: run.write_dirs.clone(),
+        deny_read: run.deny_read.clone(),
         api_socket: run.api_socket.clone(),
     };
     let call = json!({"tool_name": req.tool_name, "tool_input": req.input});

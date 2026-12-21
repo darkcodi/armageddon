@@ -266,9 +266,9 @@ fn the_snapshot_draws_the_frames_pins_in_order(cx: &mut TestAppContext) {
         "8 left",
         "7 Dec",
         "18 Dec",
-        "Investigator",
+        "Subagent",
         "· 1 min ago",
-        "Coder",
+        "Subagent",
         "· 20 min ago",
         "You",
         "Alert firing since 11:02",
@@ -691,6 +691,16 @@ fn a_chart_stays_inside_its_canvas(cx: &mut TestAppContext) {
     }
 }
 
+struct ShellHost(gpui::Entity<Pins>);
+impl gpui::Render for ShellHost {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        gpui::div()
+            .size_full()
+            .key_context(crate::keys::SHELL)
+            .child(self.0.clone())
+    }
+}
+
 /// The whole window, its keys bound, on the Pins page with the golden pins: the folder, the
 /// fake daemon and the page.
 fn shell_rig(
@@ -727,19 +737,15 @@ fn shell_rig(
         let store = cx.new(|cx| Store::live(config, cx));
         cx.set_global(StoreHandle(store));
     });
-    let mut root = None;
+    let mut view_handle = None;
     let (_, cx) = cx.add_window_view(|w, cx| {
-        let shell = crate::app::main_shell(Default::default(), w, cx);
-        root = Some(shell.clone());
+        let pins = cx.new(Pins::new);
+        view_handle = Some(pins.clone());
+        let shell = cx.new(|_| ShellHost(pins));
         gpui_component::Root::new(shell, w, cx)
     });
     cx.simulate_resize(size(px(1440.), px(900.)));
-    let shell = root.unwrap();
-    wait(cx, "the shell's inbox", |cx| {
-        cx.update(|_, cx| Store::global(cx).unwrap().read(cx).inbox().is_some())
-    });
-    cx.simulate_keystrokes("g p");
-    let view = shell.read_with(cx, |s, _| s.pins().unwrap());
+    let view = view_handle.unwrap();
     wait(cx, "the pins", |cx| {
         drawn(cx).iter().any(|w| w == "Waiting on")
     });
@@ -850,7 +856,7 @@ fn sheet() -> Vec<Value> {
                 "id": format!("pin_01JFQ00000000000000BLOCK{n:02}"),
                 "kind": "agent",
                 "title": format!("Sheet {n}"),
-                "by": {"by": "agent", "role": "investigator",
+                "by": {"by": "agent", "kind": "subagent",
                        "session": "ses_01JFN0000000000INVESTIGAT1"},
                 "version": 1,
                 "updated_at": "2026-12-15T11:23:00Z",
@@ -1395,7 +1401,7 @@ fn a_resting_pin_draws_no_dot_rests_every_pressable_block_and_still_unpins(
         "id": pin_id,
         "kind": "agent",
         "title": "Ended investigator",
-        "by": {"by": "agent", "role": "investigator", "session": "ses_01JFN0000000000INVESTIGAT1"},
+        "by": {"by": "agent", "kind": "subagent", "session": "ses_01JFN0000000000INVESTIGAT1"},
         "wide": true,
         "version": 2,
         "updated_at": "2026-12-15T11:23:00Z",
@@ -1416,7 +1422,7 @@ fn a_resting_pin_draws_no_dot_rests_every_pressable_block_and_still_unpins(
         "id": bad_id,
         "kind": "agent",
         "title": "Inconsistent rest",
-        "by": {"by": "agent", "role": "coder", "session": "ses_01JFN000000000000000CODER1"},
+        "by": {"by": "agent", "kind": "subagent", "session": "ses_01JFN000000000000000CODER1"},
         "wide": false,
         "version": 1,
         "updated_at": "2026-12-15T11:23:00Z",

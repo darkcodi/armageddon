@@ -58,6 +58,7 @@ impl Recovery {
     /// Only positive evidence from the live Inbox can retire a base.
     /// Missing rows can be outside the snapshot. Even a rejected or
     /// dismissed action can come back on the same revision via Restore.
+    #[allow(dead_code)]
     pub(in crate::inbox) fn reconcile(&self, inbox: &crate::api::inbox::InboxState) {
         self.0.borrow_mut().retain_mut(|slot| {
             if let Some(row) = inbox.find(&slot.base.id) {
@@ -324,6 +325,7 @@ impl Card {
         })
     }
 
+    #[allow(dead_code)]
     pub(in crate::inbox) fn saved(
         &mut self,
         save: SaveDraft,
@@ -340,9 +342,10 @@ impl Card {
         self.finish_edit(None);
         if self.detached()
             || self.outdated
-            || !(matches!(self.proposal.brief.state, ProposalState::Pending)
-                || (matches!(self.proposal.brief.state, ProposalState::Stale { .. })
-                    && self.recheck_count() >= MAX_PROPOSAL_RECHECKS))
+            || !matches!(
+                self.proposal.brief.state,
+                ProposalState::Pending | ProposalState::Stale { .. }
+            )
         {
             return;
         }
@@ -373,6 +376,7 @@ impl Card {
 
 #[cfg(test)]
 impl Card {
+    #[allow(dead_code)]
     pub(in crate::inbox) fn fill_seven_other_slots(&self) {
         let mut base = self.base().unwrap();
         for n in 2..=8 {

@@ -93,8 +93,6 @@ impl Store {
             workstreams::next(&self.conn)?,
             workstreams::done::next(&self.conn, &self.zone())?,
             crate::store::pins::next(&self.conn)?,
-            crate::store::lapses::next(&self.conn)?,
-            crate::store::agents::triage::next(&self.conn)?,
         ]
         .into_iter()
         .flatten()
@@ -119,8 +117,6 @@ impl Store {
         workstreams::due(&tx, now, &mut out)?;
         workstreams::done::roll(&tx, now, &zone, &mut out)?;
         crate::store::pins::expire(&tx, now, &mut out)?;
-        crate::store::lapses::due(&tx, now, &mut out)?;
-        crate::store::agents::triage::due(&tx, now)?;
 
         let now = Timestamp::from(now);
         let due = keys(

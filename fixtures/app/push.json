@@ -97,8 +97,8 @@
           "risk": "Other callers of prorate now get amounts up to one minor unit higher.",
           "provenance": {
             "by": "agent",
-            "role": "coder",
-            "session": "ses_01JFN000000000000000CODER1"
+            "session": "ses_01JFN000000000000000CODER1",
+            "kind": "subagent"
           },
           "prepared_at": "2026-12-15T11:29:00Z"
         },
@@ -199,8 +199,9 @@
             },
             "payload_hash": "d5d0457461ca1d6bf21cbb795e2cf5ec54761e9485e1fc367260d4cba2a32ac5",
             "by": {
-              "by": "agent",
-              "role": "coder"
+              "by": "subagent",
+              "session": "ses_01JFN0000000000000000SUB01",
+              "label": "Subagent"
             },
             "at": "2026-12-15T11:29:00Z"
           }
@@ -303,8 +304,8 @@
           "risk": "Other callers of prorate now get amounts up to one minor unit higher.",
           "provenance": {
             "by": "agent",
-            "role": "coder",
-            "session": "ses_01JFN000000000000000CODER1"
+            "session": "ses_01JFN000000000000000CODER1",
+            "kind": "subagent"
           },
           "prepared_at": "2026-12-15T11:29:00Z"
         },
@@ -470,8 +471,9 @@
             },
             "payload_hash": "9cc9a0ca813df5b6d8c427ad262975b17cc5ee972f8f8ef1576ee912d9bb1691",
             "by": {
-              "by": "agent",
-              "role": "coder"
+              "by": "subagent",
+              "session": "ses_01JFN0000000000000000SUB01",
+              "label": "Subagent"
             },
             "at": "2026-12-15T11:29:00Z"
           }
@@ -583,8 +585,8 @@
           "risk": "Other callers of prorate now get amounts up to one minor unit higher.",
           "provenance": {
             "by": "agent",
-            "role": "coder",
-            "session": "ses_01JFN000000000000000CODER1"
+            "session": "ses_01JFN000000000000000CODER1",
+            "kind": "subagent"
           },
           "prepared_at": "2026-12-15T11:29:00Z"
         },
@@ -685,8 +687,9 @@
             },
             "payload_hash": "d5d0457461ca1d6bf21cbb795e2cf5ec54761e9485e1fc367260d4cba2a32ac5",
             "by": {
-              "by": "agent",
-              "role": "coder"
+              "by": "subagent",
+              "session": "ses_01JFN0000000000000000SUB01",
+              "label": "Subagent"
             },
             "at": "2026-12-15T11:29:00Z"
           }
@@ -800,8 +803,8 @@
           "risk": "Other callers of prorate now get amounts up to one minor unit higher.",
           "provenance": {
             "by": "agent",
-            "role": "coder",
-            "session": "ses_01JFN000000000000000CODER1"
+            "session": "ses_01JFN000000000000000CODER1",
+            "kind": "subagent"
           },
           "prepared_at": "2026-12-15T11:29:00Z"
         },
@@ -902,8 +905,9 @@
             },
             "payload_hash": "d5d0457461ca1d6bf21cbb795e2cf5ec54761e9485e1fc367260d4cba2a32ac5",
             "by": {
-              "by": "agent",
-              "role": "coder"
+              "by": "subagent",
+              "session": "ses_01JFN0000000000000000SUB01",
+              "label": "Subagent"
             },
             "at": "2026-12-15T11:29:00Z"
           }

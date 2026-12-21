@@ -9,8 +9,7 @@ use tokio::sync::mpsc;
 
 use super::day::{Micros, micros};
 use super::{Governor, Outcome, Permit, RunId, Waiting};
-use crate::model::{AgentEvent, Role, RuntimeCaps, SessionId};
-use crate::playbook::reply::{RedraftError, RedraftRequest};
+use crate::model::{AgentEvent, AgentKind, RuntimeCaps, SessionId};
 use crate::runtime::{
     AgentRuntime, BoxFuture, Generated, Inference, InferenceError, RuntimeError, SessionHandle,
 };
@@ -28,41 +27,7 @@ impl<I> GovernedInference<I> {
     }
 }
 
-/// During the writer check a reservation has been made but no call has
-/// started. In particular a timeout here costs zero, even with a budget.
-struct Unused(Option<Permit>);
-
-impl Drop for Unused {
-    fn drop(&mut self) {
-        if let Some(permit) = self.0.take() {
-            permit.unused();
-        }
-    }
-}
-
 impl<I: Inference> Inference for GovernedInference<I> {
-    fn redraft_json(
-        &self,
-        request: RedraftRequest,
-    ) -> BoxFuture<'_, Result<Generated<Value>, RedraftError>> {
-        Box::pin(async move {
-            let permit = self
-                .governor
-                .permit(Role::Drafter, request.budget())
-                .await
-                .map_err(|e| match e {
-                    super::Refused::Ledger(_) => RedraftError::Unavailable,
-                    _ => RedraftError::Refused,
-                })?;
-            let mut held = Unused(Some(permit));
-            let admitted = request.preflight().await?;
-            let permit = held.0.take().ok_or(RedraftError::Unavailable)?;
-            let result = self.inner.admitted_redraft(admitted).await;
-            let _ = finish_call(permit, &result).await;
-            result.map_err(Into::into)
-        })
-    }
-
     fn generate_json(
         &self,
         req: InferenceRequest,
@@ -73,7 +38,7 @@ impl<I: Inference> Inference for GovernedInference<I> {
             req.check()?;
             let permit = self
                 .governor
-                .permit(req.role, req.budget)
+                .permit(req.kind, req.budget)
                 .await
                 .map_err(InferenceError::Refused)?;
             let r = self.inner.generate_json(req, schema).await;
@@ -138,7 +103,7 @@ pub trait Admit: Send + Sync {
 
     /// Checks whether starting a run of `role` with `most_micros` is currently blocked by a
     /// global daily budget or role limit.
-    fn budget_block(&self, _role: Role, _most_micros: Option<Micros>) -> Option<String> {
+    fn budget_block(&self, _role: AgentKind, _most_micros: Option<Micros>) -> Option<String> {
         None
     }
 
@@ -154,7 +119,7 @@ pub trait Admit: Send + Sync {
 /// endpoint whose deadline runs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ticket {
-    pub role: Role,
+    pub kind: AgentKind,
     pub session: SessionId,
     pub budget: Option<Budget>,
     pub resumed: bool,
@@ -163,7 +128,7 @@ pub struct Ticket {
 impl Ticket {
     pub fn of(spec: &SessionSpec, resumed: bool) -> Self {
         Self {
-            role: spec.role,
+            kind: spec.kind,
             session: spec.id.clone(),
             budget: spec.budget,
             resumed,
@@ -218,27 +183,6 @@ impl Admitted {
         self.forward_started(started, permit, session, false).await
     }
 
-    pub(crate) async fn start_assistant(
-        mut self,
-        cwd: std::path::PathBuf,
-        model: String,
-        system: String,
-    ) -> Result<SessionHandle, RuntimeError> {
-        if self.ticket.role != Role::Assistant || !cwd.is_absolute() {
-            return Err(RuntimeError::Gone);
-        }
-        let permit = self.permit.take().ok_or(RuntimeError::Gone)?;
-        let session = self.ticket.session.as_str().to_owned();
-        let spec = crate::runtime::AdmittedAssistant {
-            ticket: self.ticket.clone(),
-            cwd,
-            model,
-            system,
-        };
-        let started = self.inner.admitted_assistant(spec).await;
-        self.forward_started(started, permit, session, false).await
-    }
-
     async fn forward_started(
         &self,
         started: Result<SessionHandle, RuntimeError>,
@@ -288,7 +232,7 @@ impl<R: AgentRuntime + 'static> Admit for GovernedRuntime<R> {
         self.inner.forget(run, step)
     }
 
-    fn budget_block(&self, role: Role, most_micros: Option<Micros>) -> Option<String> {
+    fn budget_block(&self, role: AgentKind, most_micros: Option<Micros>) -> Option<String> {
         self.governor.budget_block(role, most_micros)
     }
 
@@ -356,7 +300,7 @@ impl<R: AgentRuntime + 'static> GovernedRuntime<R> {
         };
         let permit = self
             .governor
-            .permit_for(ticket.role, ticket.budget, Some(session))
+            .permit_for(ticket.kind, ticket.budget, Some(session))
             .await
             .map_err(RuntimeError::Refused)?;
         let inner: Arc<dyn AgentRuntime> = self.inner.clone();

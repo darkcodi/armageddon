@@ -5,7 +5,7 @@
 use armageddon_proto::local_api::activity::{ActivityFilter, ActivityItem, Happened, ListActivity};
 use armageddon_proto::local_api::autonomy::Level;
 use armageddon_proto::local_api::proposals::{
-    AgentRole, Defer, DeferProposal, DismissProposal, RuleTitle,
+    AgentKind, Defer, DeferProposal, DismissProposal, RuleTitle,
 };
 use armageddon_proto::local_api::rules::{
     AddRule, EditRule, FindingCategory, RemoveRule, Rule, RuleBook, RulePart, SetRuleEnabled,
@@ -50,8 +50,14 @@ fn comment(key: &str, finding: Option<FindingCategory>) -> DevPropose {
 }
 
 fn propose(store: &mut Store, params: &DevPropose) -> (ProposalId, Executed) {
+    let mut params = params.clone();
+    if matches!(params.workstream, Target::None) {
+        params.workstream = Target::Existing {
+            id: default_ws(store),
+        };
+    }
     let (proposed, out) = store
-        .propose(params, &Author::Dev, &Accept, t("11:18"))
+        .propose(&params, &Author::Dev, &Accept, t("11:18"))
         .unwrap();
     (proposed.proposal, out)
 }
@@ -66,10 +72,23 @@ fn applied(store: &Store, id: &armageddon_proto::local_api::RuleId) -> u32 {
 }
 
 fn rule_items(store: &Store) -> Vec<ActivityItem> {
+    let ws = store
+        .connection()
+        .query_row(
+            "SELECT workstream_id FROM activity WHERE type = 'rule' LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok();
+    let Some(ws) = ws else { return Vec::new() };
     store
         .activity(&ListActivity {
+            workstream_id: armageddon_proto::local_api::WorkstreamId::try_from(ws.as_str())
+                .unwrap(),
             filter: ActivityFilter::Rules,
-            ..Default::default()
+            archived: false,
+            before: None,
+            limit: None,
         })
         .unwrap()
         .items
@@ -645,8 +664,12 @@ fn turning_an_ask_rule_on_holds_only_covered_policy_countdowns_and_reserves_noth
     };
     // Policy-started countdown on unknown target (#exec, no scope reported yet): MUST be held.
     // Proposed one minute later so `pol_cd` deterministically sorts first by `sends_at`.
+    let mut unk_params = to_exec("p-unk");
+    unk_params.workstream = Target::Existing {
+        id: default_ws(&store),
+    };
     let (unk_cd, _) = store
-        .propose(&to_exec("p-unk"), &Author::Dev, &Accept, t("11:19"))
+        .propose(&unk_params, &Author::Dev, &Accept, t("11:19"))
         .unwrap();
     let unk_cd = unk_cd.proposal;
     let unk_key = match state(&store, &unk_cd) {
@@ -1106,12 +1129,23 @@ fn rule_activity_appears_under_all_and_rules_only() {
         (ActivityFilter::Rules, 1),
         (ActivityFilter::AsYou, 0),
         (ActivityFilter::Agents, 0),
-        (ActivityFilter::Bridges, 0),
     ] {
+        let ws = store
+            .connection()
+            .query_row(
+                "SELECT workstream_id FROM activity WHERE type = 'rule' LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap();
         let items = store
             .activity(&ListActivity {
+                workstream_id: armageddon_proto::local_api::WorkstreamId::try_from(ws.as_str())
+                    .unwrap(),
                 filter,
-                ..Default::default()
+                archived: false,
+                before: None,
+                limit: None,
             })
             .unwrap()
             .items;
@@ -1147,13 +1181,14 @@ fn agent_run_arrival_hides_write_one_item_per_rule_on_end_run_and_on_interrupt()
     assert!(rule_items(&store).is_empty());
 
     // Start an agent session and its first run.
+    let ws = default_ws(&store);
     let s1 = session(
         &mut store,
         "11:10",
-        AgentRole::Reviewer,
+        AgentKind::Subagent,
         None,
         MayPropose::Any,
-        None,
+        Some(ws.as_str()),
     );
     store.start_run(&s1.id, "run-1", t("11:10").into()).unwrap();
 
@@ -1227,220 +1262,18 @@ fn agent_run_arrival_hides_write_one_item_per_rule_on_end_run_and_on_interrupt()
     assert_eq!(applied(&store, &r_nam.id), 1);
 }
 
-// ---------------------------------------------------------------------------------------------
-// V53 migration: activity rebuilt with rows and seqs kept, lapses FK intact, CHECKs & triggers.
-
-#[track_caller]
-fn sql_refused(r: rusqlite::Result<usize>, words: &str) {
-    let e = r.expect_err(words).to_string();
-    assert!(e.contains(words), "{e} (wanted {words})");
-}
-
-#[test]
-fn v52_upgrades_with_activity_and_lapses_kept() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("reeval.db");
-    let old_rows: Vec<(i64, String, String)>;
-    {
-        let mut c = rusqlite::Connection::open(&path).unwrap();
-        c.pragma_update(None, "foreign_keys", true).unwrap();
-        crate::store::migrate(&mut c, 52).unwrap();
-        c.execute_batch(
-            "INSERT INTO bridges (bridge_id, name, created_at, enabled, removing, mode, url, watched_since)
-             VALUES ('legacy', 'Legacy', 100, 1, 0, 'url', 'http://127.0.0.1:47900', 100);
-             INSERT INTO activity (id, at, type)
-             VALUES ('act_00000000000000000000000001', 100, 'source');
-             INSERT INTO lapses (activity_id, bridge_id, scope, lag, from_at)
-             VALUES ('act_00000000000000000000000001', 'legacy', NULL, 'degraded', 100);",
-        )
-        .unwrap();
-        old_rows = c
-            .prepare("SELECT seq, id, type FROM activity ORDER BY seq")
-            .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
-    }
-
-    let copy = dir.path().join("copy.db");
-    std::fs::copy(&path, &copy).unwrap();
-    let mut s = Store::open(&copy).unwrap();
-    assert_eq!(s.schema_version().unwrap(), Store::known_version());
-    let c = s.connection();
-    // foreign_keys is back on after REBUILDS, integrity and FKs are clean.
-    let fk: i64 = c
-        .pragma_query_value(None, "foreign_keys", |r| r.get(0))
-        .unwrap();
-    assert_eq!(fk, 1);
-    let ok: String = c
-        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(ok, "ok");
-    let broken: i64 = c
-        .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    assert_eq!(broken, 0);
-    // Every activity row kept its exact seq, id, type.
-    let after_rows: Vec<(i64, String, String)> = c
-        .prepare("SELECT seq, id, type FROM activity ORDER BY seq")
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    assert_eq!(after_rows, old_rows);
-    assert_eq!(count(&s, "lapses"), 1);
-
-    // Add a rule and a proposal so we can test the new CHECKs and triggers on activity and agent_rule_hides.
-    populate(&mut s);
-    let _ = propose(&mut s, &comment("mig-1", None));
-    let (rule, _) = add(
-        &mut s,
-        "Hide formatting",
-        json!({"does": "hide", "kind": "change.comment", "findings": ["formatting"]}),
-        false,
-    );
-    let c = s.connection();
-    let rule_seq: i64 = c
-        .query_row(
-            "SELECT seq FROM rules WHERE id = ?1",
-            [rule.id.as_str()],
-            |r| r.get(0),
-        )
-        .unwrap();
-    // Valid rule row inserts.
-    c.execute(
-        "INSERT INTO activity (id, at, type, rule, hidden, held, shown)
-         VALUES ('act_00000000000000000000000099', 1, 'rule', ?1, 1, 0, 0)",
-        [rule_seq],
-    )
-    .unwrap();
-    // Trigger blocks UPDATE on new columns and DELETE.
-    for col in ["rule", "hidden", "held", "shown"] {
-        sql_refused(
-            c.execute(
-                &format!(
-                    "UPDATE activity SET {col} = 2 WHERE id = 'act_00000000000000000000000099'"
-                ),
-                [],
-            ),
-            "Activity is appended to, never changed",
-        );
-    }
-    sql_refused(
-        c.execute(
-            "DELETE FROM activity WHERE id = 'act_00000000000000000000000099'",
-            [],
-        ),
-        "Activity is appended to, never changed",
-    );
-    // CHECKs refuse zero total counts, missing rule/counts, negative counts, non-rule carrying rule,
-    // and rule carrying proposal_id or workstream_id.
-    sql_refused(
-        c.execute(
-            "INSERT INTO activity (id, at, type, rule, hidden, held, shown)
-             VALUES ('act_00000000000000000000000098', 1, 'rule', ?1, 0, 0, 0)",
-            [rule_seq],
-        ),
-        "CHECK constraint failed",
-    );
-    sql_refused(
-        c.execute(
-            "INSERT INTO activity (id, at, type, rule, hidden, held, shown)
-             VALUES ('act_00000000000000000000000097', 1, 'rule', NULL, 1, 0, 0)",
-            [],
-        ),
-        "CHECK constraint failed",
-    );
-    sql_refused(
-        c.execute(
-            "INSERT INTO activity (id, at, type, rule, hidden, held, shown)
-             VALUES ('act_00000000000000000000000096', 1, 'source', ?1, 1, 0, 0)",
-            [rule_seq],
-        ),
-        "CHECK constraint failed",
-    );
-    sql_refused(
-        c.execute(
-            "INSERT INTO activity (id, at, type, rule, hidden, held, shown)
-             VALUES ('act_00000000000000000000000095', 1, 'rule', ?1, -1, 2, 0)",
-            [rule_seq],
-        ),
-        "CHECK constraint failed",
-    );
-    let existing_prop: String = c
-        .query_row("SELECT id FROM proposals LIMIT 1", [], |r| r.get(0))
-        .unwrap();
-    sql_refused(
-        c.execute(
-            "INSERT INTO activity (id, at, type, proposal_id, rule, hidden, held, shown)
-             VALUES ('act_00000000000000000000000094', 1, 'rule', ?1, ?2, 1, 0, 0)",
-            rusqlite::params![existing_prop, rule_seq],
-        ),
-        "CHECK constraint failed",
-    );
-    // activity_by_proposal index survived the rebuild.
-    let has_idx: bool = c
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'activity_by_proposal')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert!(has_idx);
-    // agent_rule_hides refuses invalid FK and hidden = 0 on a valid run.
-    sql_refused(
-        c.execute(
-            "INSERT INTO agent_rule_hides (run_seq, rule, hidden) VALUES (999999, ?1, 1)",
-            [rule_seq],
-        ),
-        "FOREIGN KEY constraint failed",
-    );
-    let sess = session(
-        &mut s,
-        "10:10",
-        AgentRole::Reviewer,
-        None,
-        MayPropose::Any,
-        None,
-    );
-    s.start_run(&sess.id, "mig-run", t("10:10").into()).unwrap();
-    let run_seq: i64 = s
-        .connection()
-        .query_row(
-            "SELECT seq FROM agent_runs WHERE run_id = 'mig-run'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    sql_refused(
-        s.connection().execute(
-            "INSERT INTO agent_rule_hides (run_seq, rule, hidden) VALUES (?1, ?2, 0)",
-            rusqlite::params![run_seq, rule_seq],
-        ),
-        "CHECK constraint failed",
-    );
-}
-
 #[test]
 fn editing_or_undoing_an_active_never_or_ask_rule_reevaluates_immediately() {
     let mut store = world();
     // Put slack message.reply on Countdown so we can watch active edits withdraw countdowns.
-    store
-        .set_autonomy(
-            &armageddon_proto::local_api::autonomy::SetAutonomy {
-                bridge: bridge("slack"),
-                kind: "message.reply".parse().unwrap(),
-                scope: None,
-                level: armageddon_proto::local_api::autonomy::Level::Countdown { seconds: 120 },
-                confirmed: false,
-            },
-            t("11:10"),
-        )
-        .unwrap();
+    super::autonomy::set(
+        &mut store,
+        "slack",
+        "message.reply",
+        None,
+        armageddon_proto::local_api::autonomy::Level::Countdown { seconds: 120 },
+    )
+    .unwrap();
     let (cd, _) = propose(&mut store, &dev(&previews()[0], "cd-edit"));
     assert!(matches!(
         state(&store, &cd),

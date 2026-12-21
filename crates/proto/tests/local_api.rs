@@ -18,7 +18,6 @@ use armageddon_proto::local_api::attention::{
 use armageddon_proto::local_api::bridges::{
     BridgeStatus, DaemonEvent, Event, LogLine, NewCommand, NewEnvVar, NewMode, PutSettings,
 };
-use armageddon_proto::local_api::briefings::{Briefing, BriefingKind, BriefingsDue, NeedsYou};
 use armageddon_proto::local_api::method::Call;
 use armageddon_proto::local_api::search::{SearchHits, SearchQuery};
 use armageddon_proto::local_api::wire::{LineError, encode_line_capped};
@@ -83,22 +82,18 @@ fn result_again(method: Method, value: &Value) -> Value {
     use armageddon_proto::local_api::agents::asks::{
         AnswerPermission, AnswerQuestion, GetWaitingAsk,
     };
-    use armageddon_proto::local_api::agents::assistant::{Ask, GetAskDetails, GetAssistant};
     use armageddon_proto::local_api::agents::live::{HandBack, LiveStarted, OpenLive};
     use armageddon_proto::local_api::agents::settings::{GetAgentSettings, PutAgentSettings};
     use armageddon_proto::local_api::agents::transcript::{GetTranscript, SendMessage};
     use armageddon_proto::local_api::agents::{
-        GetAgent, Investigate, ListAgents, RetryAgent, StopAgent,
+        CompactAgent, GetAgent, ListAgents, RetryAgent, StopAgent,
     };
     use armageddon_proto::local_api::attention::*;
-    use armageddon_proto::local_api::autonomy::{
-        ApplyAutonomy, GetAutonomy, RemoveOverride, SetAutonomy,
-    };
+    use armageddon_proto::local_api::autonomy::{ApplyAutonomy, GetAutonomy};
     use armageddon_proto::local_api::bridges::*;
-    use armageddon_proto::local_api::briefings::{GetBriefing, SeenBriefing};
     use armageddon_proto::local_api::coverage::GetCoverage;
     use armageddon_proto::local_api::dev::DevPropose;
-    use armageddon_proto::local_api::events::{GetEvent, SearchEvents};
+    use armageddon_proto::local_api::events::{GetEvent, ListEvents, RelinkEvent, SearchEvents};
     use armageddon_proto::local_api::pins::{ListPins, PressPin, UnpinPin};
     use armageddon_proto::local_api::playbooks::{
         CreatePlaybook, DeletePlaybook, GetPlaybook, ListPlaybooks, UpdatePlaybook,
@@ -112,9 +107,6 @@ fn result_again(method: Method, value: &Value) -> Value {
     use armageddon_proto::local_api::search::SearchQuery;
     use armageddon_proto::local_api::status::GetStatus;
     use armageddon_proto::local_api::topics::{Subscribe, Unsubscribe};
-    use armageddon_proto::local_api::triage::{
-        DismissTriageEvent, GetEventTriage, ListTriageEvents, ReplayTriage,
-    };
     use armageddon_proto::local_api::workstreams::*;
     match method {
         Method::Hello => of::<ClientHello>(value),
@@ -135,12 +127,10 @@ fn result_again(method: Method, value: &Value) -> Value {
         Method::BridgesSettingsGet => of::<GetSettings>(value),
         Method::BridgesSettingsPut => of::<PutSettings>(value),
         Method::Coverage => of::<GetCoverage>(value),
+        Method::EventsList => of::<ListEvents>(value),
         Method::EventsSearch => of::<SearchEvents>(value),
         Method::EventsGet => of::<GetEvent>(value),
-        Method::EventsTriage => of::<GetEventTriage>(value),
-        Method::TriageList => of::<ListTriageEvents>(value),
-        Method::TriageDismissEvent => of::<DismissTriageEvent>(value),
-        Method::TriageReplay => of::<ReplayTriage>(value),
+        Method::EventsRelink => of::<RelinkEvent>(value),
         // The snapshot is a `Value` until it is read as its topic's type.
         Method::Subscribe => {
             let _: fn(&Value) -> Value = of::<Subscribe>;
@@ -164,15 +154,22 @@ fn result_again(method: Method, value: &Value) -> Value {
         Method::ProposalsFeedback => of::<SendFeedback>(value),
         Method::ProposalsCancelCountdown => of::<CancelCountdown>(value),
         Method::ProposalsSaveDraft => of::<SaveDraft>(value),
-        Method::ProposalsRecheck => of::<Recheck>(value),
         Method::WorkstreamsNote => of::<AddNote>(value),
         Method::WorkstreamsWatch => of::<AddWatch>(value),
-        Method::WorkstreamsMarkLooked => of::<MarkLooked>(value),
         Method::WorkstreamsMarkShown => of::<MarkShown>(value),
         Method::WorkstreamsCreate => of::<CreateWorkstream>(value),
+        Method::WorkstreamsUpdate => of::<UpdateWorkstream>(value),
+        Method::WorkstreamsDelete => of::<DeleteWorkstream>(value),
+        Method::WorkstreamsSetFolders => of::<SetWorkstreamFolders>(value),
         Method::WorkstreamsSetState => of::<SetWorkstreamState>(value),
         Method::WorkstreamsMove => of::<MoveWorkstream>(value),
         Method::CommitmentsAdd => of::<AddCommitment>(value),
+        Method::CommitmentsUpdate => of::<UpdateCommitment>(value),
+        Method::CommitmentsDelete => of::<DeleteCommitment>(value),
+        Method::WorkstreamProposalsList => of::<ListWorkstreamProposals>(value),
+        Method::WorkstreamProposalsApprove => of::<ApproveWorkstreamProposal>(value),
+        Method::WorkstreamProposalsMerge => of::<MergeWorkstreamProposal>(value),
+        Method::WorkstreamProposalsDiscard => of::<DiscardWorkstreamProposal>(value),
         Method::BridgesCheckAction => of::<CheckAction>(value),
         Method::DevPropose => of::<DevPropose>(value),
         Method::ProposalsApprove => of::<Approve>(value),
@@ -181,8 +178,6 @@ fn result_again(method: Method, value: &Value) -> Value {
         Method::ProposalsApproveWorkstream => of::<ApproveWorkstream>(value),
         Method::ProposalsAnswerUnknown => of::<AnswerUnknown>(value),
         Method::SuggestionsAccept => of::<AcceptSuggestion>(value),
-        Method::AutonomySet => of::<SetAutonomy>(value),
-        Method::AutonomyRemoveOverride => of::<RemoveOverride>(value),
         Method::AutonomyApply => of::<ApplyAutonomy>(value),
         Method::AgentsList => of::<ListAgents>(value),
         Method::AgentsGet => of::<GetAgent>(value),
@@ -190,6 +185,7 @@ fn result_again(method: Method, value: &Value) -> Value {
         Method::AgentsTranscript => of::<GetTranscript>(value),
         Method::AgentsSettingsGet => of::<GetAgentSettings>(value),
         Method::AgentsStop => of::<StopAgent>(value),
+        Method::AgentsCompact => of::<CompactAgent>(value),
         Method::AgentsAnswerPermission => of::<AnswerPermission>(value),
         Method::AgentsAnswerQuestion => of::<AnswerQuestion>(value),
         Method::AgentsMessage => of::<SendMessage>(value),
@@ -198,21 +194,11 @@ fn result_again(method: Method, value: &Value) -> Value {
         Method::AgentsHandBack => of::<HandBack>(value),
         Method::AgentsRetry => of::<RetryAgent>(value),
         Method::AgentsSettingsPut => of::<PutAgentSettings>(value),
-        Method::AgentsInvestigate => of::<Investigate>(value),
-        Method::AgentsAssistant => of::<GetAssistant>(value),
-        Method::AgentsAsk => of::<Ask>(value),
-        Method::AgentsAskDetails => of::<GetAskDetails>(value),
-        Method::ProposalsPreviewDeferSuggestions => of::<PreviewDeferSuggestions>(value),
-        Method::ProposalsDeferSuggestions => of::<DeferSuggestions>(value),
-        Method::ProposalsUndoDefer => of::<UndoDefer>(value),
-        Method::ProposalsSuggestionDeferral => of::<GetSuggestionDeferral>(value),
         Method::Search => of::<SearchQuery>(value),
         Method::AttentionGet => of::<GetAttention>(value),
-        Method::BriefingsGet => of::<GetBriefing>(value),
         Method::FocusStop => of::<StopFocus>(value),
         Method::FocusStart => of::<StartFocus>(value),
         Method::AttentionSet => of::<SetAttention>(value),
-        Method::BriefingsSeen => of::<SeenBriefing>(value),
         Method::FirstRunDone => of::<FinishFirstRun>(value),
         Method::PinsList => of::<ListPins>(value),
         Method::PinsUnpin => of::<UnpinPin>(value),
@@ -269,136 +255,6 @@ fn a_cited_event_needs_all_three_parts_of_the_reference() {
         bad[field] = json!("");
         assert!(serde_json::from_value::<GetEvent>(bad).is_err());
     }
-}
-
-#[test]
-fn suggestion_deferral_requires_the_reviewed_set_and_undo_names_one_receipt() {
-    let parse = |name: &str, params: Value| {
-        let request =
-            serde_json::from_value(json!({"method":name, "id":1, "params":params})).unwrap();
-        Params::parse(&request)
-    };
-    let apply = "proposals.defer_suggestions";
-    let p = params_in(apply);
-    assert!(parse(apply, p.clone()).is_ok());
-    for field in ["key", "revision", "until"] {
-        let mut bad = p.clone();
-        bad.as_object_mut().unwrap().remove(field);
-        assert!(parse(apply, bad.clone()).is_err());
-        bad[field] = json!("");
-        assert!(parse(apply, bad).is_err());
-    }
-    for revision in ["/".to_owned(), "a".repeat(129)] {
-        let mut bad = p.clone();
-        bad["revision"] = json!(revision);
-        assert!(parse(apply, bad).is_err());
-    }
-    let undo = "proposals.undo_defer";
-    let receipt = params_in(undo);
-    assert!(parse(undo, receipt.clone()).is_ok());
-    assert!(parse(undo, json!({})).is_err());
-    assert!(parse(undo, json!({"id":null})).is_err());
-    assert!(parse(undo, params_in("proposals.defer")).is_err());
-    let get = "proposals.suggestion_deferral";
-    assert!(parse(get, receipt).is_ok());
-    assert!(parse(get, json!({})).is_ok());
-    assert!(parse(get, json!({"id":"def_wrong"})).is_err());
-}
-
-#[test]
-fn a_lost_deferral_can_be_looked_up_by_key_without_selecting_latest() {
-    use armageddon_proto::local_api::proposals::GetSuggestionDeferral;
-    let key = params_in("proposals.defer_suggestions")["key"].clone();
-    let get = json!({"key":key});
-    assert_eq!(again::<GetSuggestionDeferral>(&get), get);
-    let query: GetSuggestionDeferral = of(get);
-    query.check().unwrap();
-    GetSuggestionDeferral::default().check().unwrap();
-    let mut both = params_in("proposals.undo_defer");
-    both["key"] = key;
-    let mixed: GetSuggestionDeferral = of(both);
-    assert_eq!(mixed.check().unwrap_err()[0].path, "key");
-    let blank: GetSuggestionDeferral = of(json!({"key":" "}));
-    assert_eq!(blank.check().unwrap_err()[0].path, "key");
-    for field in ["key", "id"] {
-        assert!(serde_json::from_value::<GetSuggestionDeferral>(json!({field:null})).is_err());
-    }
-}
-
-#[test]
-fn a_deferral_receipt_preserves_the_short_reviewed_labels_and_deadline() {
-    use armageddon_proto::local_api::bounds::MAX_LABEL_CHARS;
-    use armageddon_proto::local_api::proposals::*;
-
-    let mut preview: SuggestionPreview = of(result_of("proposals.preview_defer_suggestions"));
-    let apply: DeferSuggestions = of(params_in("proposals.defer_suggestions"));
-    let active: SuggestionReceipt = of(result_of("proposals.defer_suggestions"));
-    let read: SuggestionDeferral = of(result_of("proposals.suggestion_deferral"));
-    let undo: UndoDefer = of(params_in("proposals.undo_defer"));
-    let restored: SuggestionReceipt = of(result_of("proposals.undo_defer"));
-    preview.check().unwrap();
-    active.check().unwrap();
-    assert_eq!(preview.revision, apply.revision);
-    assert_eq!(preview.until, apply.until);
-    assert_eq!(active.until, apply.until);
-    assert_eq!(active.items, preview.items);
-    assert_eq!(active.id, undo.id);
-    assert_eq!(active.status, DeferralStatus::Active);
-    assert_eq!(read.receipt.as_ref(), Some(&active));
-    assert_eq!(again::<SuggestionDeferral>(&json!({})), json!({}));
-    assert_eq!(
-        restored,
-        SuggestionReceipt {
-            status: DeferralStatus::Undone,
-            ..active.clone()
-        }
-    );
-    for status in [DeferralStatus::Changed, DeferralStatus::Expired] {
-        let value = json!(SuggestionReceipt {
-            status,
-            ..active.clone()
-        });
-        assert_eq!(again::<SuggestionReceipt>(&value), value);
-    }
-
-    let mut bad = active.clone();
-    bad.at = bad.until;
-    assert!(bad.check().is_err());
-    let mut bad = active.clone();
-    bad.items.clear();
-    assert!(bad.check().is_err());
-    preview.too_many = true;
-    assert!(preview.check().is_err());
-    preview.items.clear();
-    preview.check().unwrap();
-    preview.too_many = false;
-    preview.check().unwrap();
-    for n in 0..=MAX_GROUP {
-        let mut item = active.items[0].clone();
-        item.id = format!("prop_{n:026}").try_into().unwrap();
-        preview.items.push(item);
-        assert_eq!(preview.check().is_ok(), n < MAX_GROUP);
-    }
-    preview.items.pop();
-    preview.items[0].id = preview.items[1].id.clone();
-    assert!(preview.check().is_err());
-    let mut bad = active;
-    let Suggestion::WorkstreamStart { goal, .. } = &mut bad.items[0].suggestion else {
-        panic!()
-    };
-    *goal = Some("extra".to_owned());
-    assert!(bad.check().is_err());
-    let Suggestion::WorkstreamStart { title, goal, .. } = &mut bad.items[0].suggestion else {
-        panic!()
-    };
-    *goal = None;
-    *title = "例".repeat(MAX_LABEL_CHARS);
-    bad.check().unwrap();
-    let Suggestion::WorkstreamStart { title, .. } = &mut bad.items[0].suggestion else {
-        panic!()
-    };
-    title.push('!');
-    assert!(bad.check().is_err());
 }
 
 #[test]
@@ -1030,7 +886,6 @@ fn unknown_fields_are_ignored_everywhere() {
     each_with_unknown::<armageddon_proto::local_api::activity::ActivityItem>(
         "objects/source-lapses.json",
     );
-    each_with_unknown::<armageddon_proto::local_api::Briefing>("objects/briefings.json");
     each_with_unknown::<armageddon_proto::local_api::pins::Pin>("objects/pins.json");
     each_with_unknown::<armageddon_proto::local_api::pins::Block>("objects/pin-blocks.json");
     each_with_unknown::<armageddon_proto::local_api::rules::RuleBook>("objects/rules.json");
@@ -1063,12 +918,10 @@ fn every_method_needs_the_capability_of_plan_3_3() {
         ("bridges.settings_get", Read),
         ("bridges.settings_put", Decide),
         ("coverage", Read),
+        ("events.list", Read),
         ("events.search", Read),
         ("events.get", Read),
-        ("events.triage", Read),
-        ("triage.list", Read),
-        ("triage.dismiss_event", Operate),
-        ("triage.replay", Decide),
+        ("events.relink", Operate),
         ("subscribe", Read),
         ("unsubscribe", Read),
         ("workstreams.list", Read),
@@ -1086,15 +939,22 @@ fn every_method_needs_the_capability_of_plan_3_3() {
         ("proposals.feedback", Operate),
         ("proposals.cancel_countdown", Operate),
         ("proposals.save_draft", Operate),
-        ("proposals.recheck", Operate),
         ("workstreams.note", Operate),
         ("workstreams.watch", Operate),
-        ("workstreams.mark_looked", Operate),
         ("workstreams.mark_shown", Operate),
         ("workstreams.create", Operate),
+        ("workstreams.update", Operate),
+        ("workstreams.delete", Operate),
+        ("workstreams.set_folders", Decide),
         ("workstreams.set_state", Operate),
         ("workstreams.move", Operate),
         ("commitments.add", Operate),
+        ("commitments.update", Operate),
+        ("commitments.delete", Operate),
+        ("workstream_proposals.list", Read),
+        ("workstream_proposals.approve", Operate),
+        ("workstream_proposals.merge", Operate),
+        ("workstream_proposals.discard", Operate),
         ("bridges.check_action", Operate),
         ("dev.propose", Operate),
         ("proposals.approve", Decide),
@@ -1103,8 +963,6 @@ fn every_method_needs_the_capability_of_plan_3_3() {
         ("proposals.approve_workstream", Decide),
         ("proposals.answer_unknown", Decide),
         ("suggestions.accept", Decide),
-        ("autonomy.set", Decide),
-        ("autonomy.remove_override", Decide),
         ("autonomy.apply", Decide),
         ("agents.list", Read),
         ("agents.get", Read),
@@ -1112,6 +970,7 @@ fn every_method_needs_the_capability_of_plan_3_3() {
         ("agents.transcript", Read),
         ("agents.settings_get", Read),
         ("agents.stop", Operate),
+        ("agents.compact", Operate),
         ("agents.answer_permission", Decide),
         ("agents.answer_question", Decide),
         ("agents.message", Decide),
@@ -1120,21 +979,11 @@ fn every_method_needs_the_capability_of_plan_3_3() {
         ("agents.hand_back", Decide),
         ("agents.retry", Decide),
         ("agents.settings_put", Decide),
-        ("agents.investigate", Decide),
-        ("agents.assistant", Read),
-        ("agents.ask", Decide),
-        ("agents.ask_details", Read),
-        ("proposals.preview_defer_suggestions", Read),
-        ("proposals.defer_suggestions", Operate),
-        ("proposals.undo_defer", Operate),
-        ("proposals.suggestion_deferral", Read),
         ("search.query", Read),
         ("attention.get", Read),
-        ("briefings.get", Read),
         ("focus.stop", Operate),
         ("focus.start", Decide),
         ("attention.set", Decide),
-        ("briefings.seen", Decide),
         ("first_run.done", Decide),
         ("pins.list", Read),
         ("pins.unpin", Operate),
@@ -1700,7 +1549,7 @@ fn the_push_card_shows_all_it_publishes() {
     let push: GitPush = of(action.payload.clone());
     assert_eq!(
         Value::Object(action.preconditions.as_map().clone()),
-        json!({"remote_ref_at": push.base.as_str()})
+        json!({"remote_ref_at": push.base.as_ref().unwrap().as_str()})
     );
     let diff = action.context.push.as_ref().unwrap();
     assert_eq!(diff.check(), Ok(()));
@@ -1768,7 +1617,11 @@ fn mark_shown_names_only_displayed_rows_and_bounds_the_check() {
             .collect::<Vec<_>>()
     );
     assert_eq!(mark.check(), Ok(()));
-    assert!(serde_json::from_value::<MarkShown>(params_in("workstreams.mark_looked")).is_err());
+    // A workstream head requires explicit event acknowledgements.
+    assert!(
+        serde_json::from_value::<MarkShown>(json!({"id": "ws_01JFW0000000000000000PAY42"}))
+            .is_err()
+    );
 
     mark.shown[1].id = mark.shown[0].id.clone();
     assert_eq!(mark.check(), Ok(()), "same id on a different bridge");
@@ -1859,7 +1712,6 @@ fn workstream_approval_requires_the_authority_workstream_and_each_review() {
 /// packet's error is the problem `DevPropose::check` gives, at its path.
 #[test]
 fn the_params_pass_their_checks() {
-    use armageddon_proto::local_api::autonomy::SetAutonomy;
     use armageddon_proto::local_api::dev::DevPropose;
     use armageddon_proto::local_api::pins::PressPin;
     use armageddon_proto::local_api::proposals::{
@@ -1903,7 +1755,6 @@ fn the_params_pass_their_checks() {
         of::<EditAndApprove>(params_in("proposals.edit_and_approve")).check(),
         Ok(())
     );
-    assert_eq!(of::<SetAutonomy>(params_in("autonomy.set")).check(), Ok(()));
     assert_eq!(
         of::<SetAttention>(params_in("attention.set")).check(),
         Ok(())
@@ -2012,15 +1863,6 @@ fn every_answer_in_the_fixtures_is_within_its_bounds() {
     let before = hits.clone();
     hits.fit(None);
     assert_eq!(hits, before);
-    let briefings: Vec<Briefing> = of(read(&fixtures().join("objects/briefings.json")));
-    for mut briefing in briefings
-        .into_iter()
-        .chain([of(result_of("briefings.get"))])
-    {
-        let before = briefing.clone();
-        briefing.fit();
-        assert_eq!(briefing, before);
-    }
 }
 
 /// The head of workstream `id` in a method's answer.
@@ -2131,9 +1973,9 @@ fn the_m4_fixtures_tell_the_frames_story() {
     // "Allow a Splunk search · 3 min" and "Answer Coder: keep the old column? · 14 min".
     let asked: Vec<_> = many_asks
         .iter()
-        .map(|a| (a["role"].as_str().unwrap(), age(&a["asked_at"])))
+        .map(|a| (a["kind"].as_str().unwrap(), age(&a["asked_at"])))
         .collect();
-    assert_eq!(asked, [("investigator", 3), ("coder", 14)]);
+    assert_eq!(asked, [("subagent", 3), ("subagent", 14)]);
     let ids: BTreeSet<_> = many_rows
         .iter()
         .map(|r| r["id"].as_str().unwrap())
@@ -2533,7 +2375,7 @@ fn the_m6_fixtures_tell_the_frames_story() {
     let list = &topic["response"]["result"]["snapshot"];
     let row = |s: &Value| {
         (
-            s["role"].as_str().unwrap().to_owned(),
+            s["kind"].as_str().unwrap().to_owned(),
             s["workstream"]["title"].as_str().unwrap_or("").to_owned(),
             s["state"]["state"].as_str().unwrap().to_owned(),
             ran(s),
@@ -2553,14 +2395,14 @@ fn the_m6_fixtures_tell_the_frames_story() {
         current[..2],
         [
             owned(
-                "investigator",
+                "subagent",
                 "Checkout latency after v2.31.0",
                 "needs_you",
                 12,
                 380_000
             ),
             owned(
-                "coder",
+                "subagent",
                 "Billing: move to minor units",
                 "working",
                 8,
@@ -2570,7 +2412,7 @@ fn the_m6_fixtures_tell_the_frames_story() {
     );
     assert_eq!(
         (current[2].0.as_str(), current[2].2.as_str()),
-        ("assistant", "idle")
+        ("lead", "idle")
     );
     assert_eq!(current[2].4, Some(60_000));
     let earlier: Vec<_> = list["earlier"]
@@ -2583,22 +2425,22 @@ fn the_m6_fixtures_tell_the_frames_story() {
         earlier,
         [
             owned(
-                "reviewer",
+                "subagent",
                 "Review: pay/api!118 retry budget",
                 "done",
                 4,
                 210_000
             ),
-            owned("drafter", "PAY-42 Refund rounding", "done", 1, 30_000),
+            owned("subagent", "PAY-42 Refund rounding", "done", 1, 30_000),
             owned(
-                "coder",
+                "subagent",
                 "Billing: move to minor units",
                 "failed",
                 6,
                 350_000
             ),
             owned(
-                "investigator",
+                "subagent",
                 "OPS-7 Rotate staging certificates",
                 "stopped",
                 2,
@@ -2747,26 +2589,12 @@ fn the_m6_fixtures_tell_the_frames_story() {
         ])
     );
 
-    // Settings → Agents: the governor's defaults, and no budget anywhere (16 Dec).
+    // Settings → Agents: categorizer, lead, subagent, and total defaults with no budgets set.
     let settings = result_of("agents.settings_get");
-    let at_once: Vec<_> = settings["roles"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| (r["role"].as_str().unwrap(), r["at_once"].as_u64().unwrap()))
-        .collect();
-    assert_eq!(
-        at_once,
-        [
-            ("triage", 1),
-            ("summarize", 1),
-            ("drafter", 3),
-            ("assistant", 1),
-            ("investigator", 2),
-            ("reviewer", 2),
-            ("coder", 1)
-        ]
-    );
+    assert_eq!(settings["categorizer"]["model"], "haiku");
+    assert_eq!(settings["lead"]["default_model"], "opus");
+    assert_eq!(settings["subagent"]["default_model"], "sonnet");
+    assert_eq!(settings["subagent"]["at_once"], 2);
     assert_eq!(settings["total"], json!({"at_once": 6}));
     let mut budgets = Vec::new();
     having(&settings, "per_run_micros", &mut budgets);
@@ -3045,17 +2873,6 @@ fn the_m5_fixtures_tell_the_frames_story() {
                 None => inbox.asks.push(*ask),
             },
             InboxChange::AskRemoved { ask } => inbox.asks.retain(|a| a.id != ask.id),
-            InboxChange::Event { event } => match inbox
-                .events
-                .iter_mut()
-                .find(|e| e.bridge == event.bridge && e.event_id == event.event_id)
-            {
-                Some(known) => *known = *event,
-                None => inbox.events.push(*event),
-            },
-            InboxChange::EventRemoved { event } => inbox
-                .events
-                .retain(|e| !(e.bridge == event.bridge && e.event_id == event.event_id)),
         }
     }
     assert_eq!(focus.as_ref(), Some(&started));
@@ -3104,93 +2921,6 @@ fn the_m5_fixtures_tell_the_frames_story() {
         assert_eq!(notice.show(), wanted, "{push}");
     }
     assert_eq!(health, 1);
-
-    // briefing: Tuesday 08:45, since 18:10 yesterday; 3 need you, 31 new events, Splunk's
-    // gap; the promise to Dana, what Priya owes.
-    let briefings: Vec<Briefing> = of(read(&fixtures().join("objects/briefings.json")));
-    let [morning, end_of_day] = &briefings[..] else {
-        panic!("{}", briefings.len())
-    };
-    assert_eq!(morning, &of::<Briefing>(result_of("briefings.get")));
-    assert_eq!(morning.kind, BriefingKind::Morning);
-    assert_eq!(morning.at.to_string(), "2026-12-15T08:45:00Z");
-    assert_eq!(morning.since.to_string(), "2026-12-14T18:10:00Z");
-    assert_eq!(morning.needs_you.total(), 3);
-    assert!(morning.needs_you.rows.iter().all(|row| match row {
-        NeedsYou::Proposal { proposal } => proposal.needs_you,
-        NeedsYou::Ask { ask } => ask.needs_you,
-    }));
-    assert_eq!(morning.new_events, 31);
-    assert_eq!(morning.changed.total(), 2);
-    let gap = &morning.gaps.rows[0];
-    assert_eq!(gap.bridge.to_string(), "splunk");
-    assert_eq!(secs(gap.from, gap.to), 40 * 60);
-    assert!(morning.since <= gap.from && gap.to <= morning.at);
-    let promise = &morning.promises.rows[0].commitment;
-    assert_eq!(promise.text, "!123 merged");
-    assert_eq!(
-        promise.due.map(|d| d.to_string()).as_deref(),
-        Some("2026-12-16")
-    );
-    assert!(morning.done.is_empty());
-
-    // briefing-eod: 17:30, since the morning's 08:45; done oldest first, each sent; two
-    // waited on, the longest first; the promise due tomorrow.
-    assert_eq!(end_of_day.kind, BriefingKind::EndOfDay);
-    assert_eq!(end_of_day.since, morning.at);
-    assert!(
-        end_of_day
-            .done
-            .rows
-            .iter()
-            .all(|b| b.state.name() == StateName::Sent && !b.needs_you)
-    );
-    let sent_at: Vec<_> = end_of_day
-        .done
-        .rows
-        .iter()
-        .map(|b| match &b.state {
-            armageddon_proto::local_api::ProposalState::Sent { at, .. } => *at,
-            other => panic!("{other:?}"),
-        })
-        .collect();
-    assert!(sent_at.is_sorted(), "oldest first");
-    assert!(
-        sent_at
-            .iter()
-            .all(|at| end_of_day.since <= *at && *at <= end_of_day.at)
-    );
-    let waited: Vec<_> = end_of_day
-        .waiting_on
-        .rows
-        .iter()
-        .map(|w| w.watch.created_at)
-        .collect();
-    assert!(waited.is_sorted(), "the longest waiting first");
-    assert_eq!(end_of_day.waiting_on.total(), 2);
-    assert_eq!(end_of_day.promises.total(), 1);
-    assert!(end_of_day.needs_you.is_empty() && end_of_day.gaps.is_empty());
-
-    // briefings: the morning's due, seen, then the end of day's.
-    let topic = read(&fixtures().join("topics/briefings.json"));
-    let due: BriefingsDue = of(topic["response"]["result"]["snapshot"].clone());
-    let at = |due: &BriefingsDue| due.due.as_ref().map(|d| (d.kind, d.at));
-    assert_eq!(at(&due), Some((BriefingKind::Morning, morning.at)));
-    let seen = params_in("briefings.seen");
-    assert_eq!(
-        seen,
-        json!({"kind": "morning", "at": "2026-12-15T08:45:00Z"})
-    );
-    let pushes: Vec<BriefingsDue> = topic["pushes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|p| of(p["data"].clone()))
-        .collect();
-    assert_eq!(
-        pushes.iter().map(at).collect::<Vec<_>>(),
-        [None, Some((BriefingKind::EndOfDay, end_of_day.at))]
-    );
 
     // first-run: not kept until the daemon serves `first_run.done` (the README's differences).
     assert!(result_of("status").get("first_run_done_at").is_none());
@@ -3280,7 +3010,7 @@ mod autonomy_apply {
         let mut params = params_in("autonomy.apply");
         let apply: ApplyAutonomy = of(params.clone());
         assert_eq!(apply.check_against(&read), Err(ApplyError::Conflict));
-        let mut before: Autonomy = of(result_of("autonomy.remove_override"));
+        let mut before: Autonomy = of(result_of("autonomy.get"));
         before.revision = Some(apply.revision.clone());
         assert_eq!(apply.check_against(&before), Ok(()));
         let after: Autonomy = of::<AppliedAutonomy>(result_of("autonomy.apply")).into();
@@ -3427,7 +3157,7 @@ fn create_workstream_has_bounded_distinct_selections_and_local_defaults() {
     create.check().unwrap();
     let head: WorkstreamHead = of(result_of("workstreams.create"));
     assert_eq!(head.state, WorkstreamState::Next);
-    assert_eq!(head.priority, Some(Priority::Normal));
+    assert_eq!(head.priority, Priority::Normal);
     let empty: CreateWorkstream =
         serde_json::from_value(serde_json::json!({"key":"new","title":"Local"})).unwrap();
     empty.check().unwrap();
@@ -3519,7 +3249,7 @@ fn creating_a_workstream_requires_operate_and_never_needs_decide() {
 /// show, and pressing the version already answered is `conflict`.
 #[test]
 fn the_pins_frame_is_one_story_across_its_fixtures() {
-    use PinKind::{Agent, MyMrs, OnCall, Today};
+    use PinKind::Agent;
     use armageddon_proto::local_api::pins::{
         Pin, PinKind, PinList, PinsChange, PressError, PressPin, UnpinPin,
     };
@@ -3528,7 +3258,7 @@ fn the_pins_frame_is_one_story_across_its_fixtures() {
     let list = PinList { pins: pins.clone() };
     assert_eq!(list.check(), Ok(()));
     let kinds: Vec<&PinKind> = pins.iter().map(|p| &p.kind).collect();
-    assert_eq!(kinds, [&OnCall, &Agent, &Agent, &MyMrs, &Today, &Agent]);
+    assert_eq!(kinds, [&Agent, &Agent, &Agent, &Agent, &Agent, &Agent]);
     let waits: Vec<bool> = pins.iter().map(|p| p.waits_on_you).collect();
     assert_eq!(waits, [false, false, true, false, false, true]);
     let wide: Vec<bool> = pins.iter().map(|p| p.wide).collect();
@@ -3894,7 +3624,6 @@ fn a_suggested_rule_is_one_a_person_could_add() {
 /// story's own; and "12 done this week", from Monday 00:00.
 #[test]
 fn the_board_frame_is_one_story_across_its_fixtures() {
-    use armageddon_proto::local_api::proposals::{Suggestion, What};
     use armageddon_proto::local_api::topics::WorkstreamsChange;
     use armageddon_proto::local_api::workstreams::{
         AgentState, AskOf, Line, WorkstreamHead, WorkstreamList,
@@ -3906,7 +3635,6 @@ fn the_board_frame_is_one_story_across_its_fixtures() {
     let kind = |h: &WorkstreamHead| match &h.line {
         Some(Line::Asks { .. }) => "asks",
         Some(Line::Decision { .. }) => "decision",
-        Some(Line::Fixing { .. }) => "fixing",
         Some(Line::WaitingOn { .. }) => "waiting_on",
         Some(Line::Started { .. }) => "started",
         Some(Line::Other) | None => "none",
@@ -3926,7 +3654,7 @@ fn the_board_frame_is_one_story_across_its_fixtures() {
             ),
             (
                 "Billing: move to minor units",
-                "fixing",
+                "none",
                 Some(AgentState::Working)
             ),
             ("PAY-42 Refund rounding", "decision", None),
@@ -3934,9 +3662,8 @@ fn the_board_frame_is_one_story_across_its_fixtures() {
             ("OPS-7 Rotate staging certificates", "waiting_on", None),
         ]
     );
-    // OPS-7 is on Priya's reply ("On Priya's reply since yesterday"): its kinds are a reply's,
-    // and it is the briefing's own watch, since it was made.
-    let Some(Line::WaitingOn { watch, since }) = &list.workstreams[4].line else {
+    // OPS-7 is on Priya's reply ("On Priya's reply since yesterday"): its kinds are a reply's.
+    let Some(Line::WaitingOn { watch, .. }) = &list.workstreams[4].line else {
         panic!("{:?}", list.workstreams[4])
     };
     let replies = [
@@ -3949,17 +3676,6 @@ fn the_board_frame_is_one_story_across_its_fixtures() {
         !watch.kinds.is_empty() && watch.kinds.iter().all(|k| replies.contains(&k.as_str())),
         "{:?}",
         watch.kinds
-    );
-    let briefing: Briefing = of(result_of("briefings.get"));
-    let waiting = briefing
-        .waiting_on
-        .rows
-        .iter()
-        .find(|w| w.workstream.id == list.workstreams[4].id)
-        .unwrap();
-    assert_eq!(
-        (&waiting.watch.watch, waiting.watch.created_at),
-        (watch, *since)
     );
     let checkout = &list.workstreams[0];
     assert!(
@@ -3985,18 +3701,6 @@ fn the_board_frame_is_one_story_across_its_fixtures() {
         }
     }
 
-    // The failed job is a pipeline event's, never the Coder's words.
-    let mut failed_jobs = Vec::new();
-    for file in ["topics/activity.json", "objects/briefings.json"] {
-        let text = fs::read_to_string(fixtures().join(file)).unwrap();
-        let value: Value = serde_json::from_str(&text).unwrap();
-        collect_failed_jobs(&value, &mut failed_jobs);
-    }
-    let Some(Line::Fixing { failed, .. }) = &list.workstreams[1].line else {
-        panic!("{:?}", list.workstreams[1])
-    };
-    assert!(failed_jobs.contains(failed), "{failed_jobs:?}");
-
     // "12 done this week", from Monday 00:00; OPS-7 leaving makes it 13.
     let done = list.done.unwrap();
     let monday = jiff::tz::Offset::UTC.to_datetime(done.since.as_jiff());
@@ -4016,36 +3720,4 @@ fn the_board_frame_is_one_story_across_its_fixtures() {
     assert!(
         matches!(&pushes[3], WorkstreamsChange::Done { done: d } if d.count == 13 && d.since == done.since)
     );
-    // PAY-57 arrives with how it started: the suggestion's own cause.
-    let WorkstreamsChange::Changed { workstream: pay57 } = &pushes[0] else {
-        panic!("{:?}", pushes[0])
-    };
-    let suggestion = all
-        .iter()
-        .find(|p| {
-            matches!(
-                &p.brief.what,
-                What::Suggestion(Suggestion::WorkstreamStart { .. })
-            )
-        })
-        .unwrap();
-    assert_eq!(
-        pay57.line,
-        Some(Line::Started {
-            cause: suggestion.brief.cause.clone().unwrap()
-        })
-    );
-}
-
-fn collect_failed_jobs(value: &Value, into: &mut Vec<String>) {
-    match value {
-        Value::Object(map) => {
-            if let Some(Value::Array(jobs)) = map.get("failed_jobs") {
-                into.extend(jobs.iter().filter_map(|j| j.as_str().map(str::to_owned)));
-            }
-            map.values().for_each(|v| collect_failed_jobs(v, into));
-        }
-        Value::Array(items) => items.iter().for_each(|v| collect_failed_jobs(v, into)),
-        _ => {}
-    }
 }

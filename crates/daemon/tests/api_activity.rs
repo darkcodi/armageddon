@@ -140,15 +140,41 @@ async fn activity_lists_newest_first_with_archived_and_by_its_cursor() {
     let (h, mut app, fake) = setup().await;
     fake.answer_post(succeeded());
     let p1 = propose(&mut app, "k1", Some("PAY-42")).await;
+    let ws = app.ok("workstreams.list", json!({})).await["workstreams"][0]["id"].clone();
+    let ws_id = ws.as_str().unwrap().to_owned();
+    async fn propose_in_ws(app: &mut Client, key: &str, ws_id: &str) -> String {
+        let proposed = app
+            .ok(
+                "dev.propose",
+                json!({
+                    "key": key, "workstream": {"target": "existing", "id": ws_id},
+                    "bridge": "b1", "kind": "test.echo",
+                    "payload": {"text": format!("echo {key}")},
+                    "packet": {"why_now": "a test", "provenance": {"by": "dev"},
+                               "prepared_at": jiff::Timestamp::now().to_string()}
+                }),
+            )
+            .await;
+        proposed["proposal"].as_str().unwrap().to_owned()
+    }
     approve(&mut app, &p1).await;
     until_state(&mut app, &p1, "sent").await;
-    let p2 = propose(&mut app, "k2", None).await;
+    let p2 = propose_in_ws(&mut app, "k2", &ws_id).await;
     app.ok("proposals.dismiss", json!({"id": p2})).await;
-    let p3 = propose(&mut app, "k3", None).await;
+    let p3 = propose_in_ws(&mut app, "k3", &ws_id).await;
     app.ok("proposals.reject", json!({"id": p3})).await;
-    // armctl reads it too.
+    // armctl reads it too; workstream_id is required in v0.3.0.
     let mut armctl = h.client("armctl").await;
-    let page: ActivityPage = read("activity.list", armctl.ok("activity.list", json!({})).await);
+    assert_eq!(
+        armctl.err("activity.list", json!({})).await["path"],
+        "workstream_id"
+    );
+    let page: ActivityPage = read(
+        "activity.list",
+        armctl
+            .ok("activity.list", json!({"workstream_id": ws}))
+            .await,
+    );
     let types: Vec<String> = page
         .items
         .iter()
@@ -161,23 +187,26 @@ async fn activity_lists_newest_first_with_archived_and_by_its_cursor() {
         .collect();
     assert_eq!(types, ["disposition", "disposition", "action"]);
     assert_eq!(
-        listed(&mut armctl, json!({})).await,
+        listed(&mut armctl, json!({"workstream_id": ws})).await,
         (vec![p3.clone(), p2.clone(), p1.clone()], None)
     );
 
-    // PAY-42 archived: its item only with `archived`.
-    let ws = app.ok("workstreams.list", json!({})).await["workstreams"][0]["id"].clone();
+    // PAY-42 archived: its items are still returned for its own workstream when queried with `archived`.
     app.ok(
         "workstreams.set_state",
         json!({"id": ws, "state": "archived"}),
     )
     .await;
-    assert_eq!(
-        listed(&mut armctl, json!({})).await.0,
-        [p3.clone(), p2.clone()]
+    assert!(
+        listed(&mut armctl, json!({"workstream_id": ws}))
+            .await
+            .0
+            .is_empty()
     );
     assert_eq!(
-        listed(&mut armctl, json!({"archived": true})).await.0,
+        listed(&mut armctl, json!({"workstream_id": ws, "archived": true}))
+            .await
+            .0,
         [p3.clone(), p2.clone(), p1.clone()]
     );
 
@@ -185,7 +214,7 @@ async fn activity_lists_newest_first_with_archived_and_by_its_cursor() {
     let mut seen = Vec::new();
     let mut before: Option<String> = None;
     loop {
-        let mut params = json!({"archived": true, "limit": 1});
+        let mut params = json!({"workstream_id": ws, "archived": true, "limit": 1});
         if let Some(before) = &before {
             params["before"] = json!(before);
         }
@@ -198,7 +227,10 @@ async fn activity_lists_newest_first_with_archived_and_by_its_cursor() {
     }
     assert_eq!(seen, [p3, p2, p1]);
     let e = armctl
-        .err("activity.list", json!({"before": "not-ours"}))
+        .err(
+            "activity.list",
+            json!({"workstream_id": ws, "before": "not-ours"}),
+        )
         .await;
     assert_eq!(
         (e["code"].as_str(), e["path"].as_str()),

@@ -59,15 +59,12 @@ fn byte_shedding_alone_can_change_the_older_count() {
     // Six bytes per character after JSON escaping. Bound the input to one page.
     let wide = "\u{1}".repeat(200);
     let actor = json!({"id":"U".repeat(500),"name":wide,"display_name":wide});
-    let links: Vec<_> = (0..10)
-        .map(|n| format!("gitlab:mr:{n}-{}", "a".repeat(490)))
-        .collect();
     let at = "2026-12-15T10:00:00Z";
     let mut row: ProposalBrief = serde_json::from_value(json!({
         "id":"prop_01JFP000000000000000000001", "created_at":at, "needs_you":true,
-        "what":{"type":"suggestion","suggestion":"workstream.start","title":wide,
-                "goal":"\u{1}".repeat(500),"links":links,"state":"next"},
-        "state":{"state":"pending"},"why_now":wide,"about":actor,
+        "what":{"type":"suggestion","suggestion":"promise.add","text":format!("{wide}{}", "\u{1}".repeat(500)),
+                "to":actor},
+        "state":{"state":"pending"},"why_now":format!("{wide}{wide}{wide}"),"about":actor,
         "cause":{"cause":"asked","by":actor,"at":at},
         "place":{"label":wide,"url":format!("https://x/{}","a".repeat(2000))}
     }))
@@ -121,7 +118,7 @@ fn fill(h: &Harness) {
     for n in 0..MAX_INBOX_ROWS {
         tx.execute(
             r#"INSERT INTO proposals(id,created_at,suggestion,state,state_name,state_at,needs_you)
-        VALUES (?1,0,'{"suggestion":"workstream.start","title":"Old","state":"next"}',
+        VALUES (?1,0,'{"suggestion":"promise.add","text":"Old"}',
         '{"state":"pending"}','pending',0,1)"#,
             [format!("prop_01JFP0000000000000000{n:05}")],
         )

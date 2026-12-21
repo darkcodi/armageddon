@@ -19,8 +19,6 @@ use armageddon_proto::local_api::ProposalId;
 use armageddon_proto::local_api::agents::asks::AskRow;
 use armageddon_proto::local_api::inbox::{Inbox, InboxChange, Summary};
 use armageddon_proto::local_api::proposals::{ProposalBrief, ProposalState};
-use armageddon_proto::local_api::triage::NeedsYouEvent;
-use armageddon_proto::{BridgeId, EventId};
 
 /// How many rows that left the Inbox are kept for the card showing one.
 const GONE: usize = 32;
@@ -36,10 +34,6 @@ pub struct InboxState {
     /// Whole waiting asks, newest first.
     pub asks: Vec<AskRow>,
     pub asks_more: u32,
-    /// Events flagged as needing you without a playbook, newest first by `triaged_at`.
-    pub events: Vec<NeedsYouEvent>,
-    /// The oldest needs-you events the daemon left out.
-    pub events_more: u32,
     /// Rows that left in a final state, newest last.
     pub gone: VecDeque<ProposalBrief>,
     /// Each row's last word from the daemon: [`InboxState::changes`] then.
@@ -97,16 +91,12 @@ impl InboxState {
         let changes = before.map_or(0, |b| b.changes) + 1;
         let mut rows = inbox.rows;
         rows.sort_by_key(|r| std::cmp::Reverse(r.created_at));
-        let mut events = inbox.events;
-        events.sort_by_key(|e| std::cmp::Reverse(e.triaged_at));
         Self {
             rows,
             more: inbox.more,
             summary: inbox.summary,
             asks: inbox.asks.into_iter().filter(waiting).collect(),
             asks_more: inbox.asks_more,
-            events,
-            events_more: inbox.events_more,
             gone: before.map(|b| b.gone.clone()).unwrap_or_default(),
             touched: HashMap::new(),
             changes,
@@ -148,28 +138,7 @@ impl InboxState {
             InboxChange::AskRemoved { ask } => self
                 .asks
                 .retain(|a| a.id != ask.id || a.session != ask.session),
-            InboxChange::Event { event } => {
-                self.events
-                    .retain(|e| e.bridge != event.bridge || e.event_id != event.event_id);
-                let at = self
-                    .events
-                    .iter()
-                    .position(|e| e.triaged_at < event.triaged_at)
-                    .unwrap_or(self.events.len());
-                self.events.insert(at, *event);
-            }
-            InboxChange::EventRemoved { event } => {
-                self.events
-                    .retain(|e| e.bridge != event.bridge || e.event_id != event.event_id);
-            }
         }
-    }
-
-    /// The needs-you event with `(bridge, event_id)`, if present.
-    pub fn find_event(&self, bridge: &BridgeId, event_id: &EventId) -> Option<&NeedsYouEvent> {
-        self.events
-            .iter()
-            .find(|e| &e.bridge == bridge && &e.event_id == event_id)
     }
 
     /// What the daemon has said so far, to give with an action's call: its answer applies only
@@ -409,122 +378,5 @@ mod tests {
         inbox.apply(push(at("ask")));
         assert_eq!(inbox.asks.len(), 1, "the same ask again replaces it");
         assert_eq!(inbox.rows.len(), rows, "no row comes of an ask");
-    }
-
-    fn sample_event(bridge: &str, id: &str, triaged_at: &str, title: &str) -> NeedsYouEvent {
-        NeedsYouEvent {
-            bridge: bridge.parse().unwrap(),
-            event_id: id.parse().unwrap(),
-            event_revision: 1,
-            occurred_at: "2026-12-15T10:00:00Z".parse().unwrap(),
-            triaged_at: triaged_at.parse().unwrap(),
-            subject: id.parse().unwrap(),
-            title: title.into(),
-            summary: format!("Summary for {title}"),
-            workstream: None,
-            reason: "Needs direct attention".into(),
-            playbook: None,
-            runs: Vec::new(),
-        }
-    }
-
-    /// Needs-you events sort newest first by `triaged_at`, replace in place by `(bridge, event_id)`,
-    /// and leave cleanly on `EventRemoved`.
-    #[test]
-    fn event_pushes_insert_replace_sort_and_remove() {
-        let older = sample_event(
-            "source-a",
-            "source-a:msg:1",
-            "2026-12-15T10:05:00Z",
-            "Older",
-        );
-        let newer = sample_event(
-            "source-a",
-            "source-a:msg:2",
-            "2026-12-15T10:15:00Z",
-            "Newer",
-        );
-        let mut raw = Inbox::new(Vec::new(), 0, Summary::default());
-        raw.events = vec![older.clone(), newer.clone()];
-        raw.events_more = 4;
-
-        let mut state = InboxState::snapshot(raw, None);
-        assert_eq!(state.events_more, 4);
-        assert_eq!(
-            state
-                .events
-                .iter()
-                .map(|e| e.title.as_str())
-                .collect::<Vec<_>>(),
-            vec!["Newer", "Older"]
-        );
-
-        // Insert a middle event between Newer and Older.
-        let middle = sample_event(
-            "source-b",
-            "source-a:msg:1",
-            "2026-12-15T10:10:00Z",
-            "Middle on another bridge",
-        );
-        state.apply(InboxChange::Event {
-            event: Box::new(middle.clone()),
-        });
-        assert_eq!(
-            state
-                .events
-                .iter()
-                .map(|e| e.title.as_str())
-                .collect::<Vec<_>>(),
-            vec!["Newer", "Middle on another bridge", "Older"]
-        );
-
-        // Replace `older` with a newer `triaged_at` and revision: moves to the top without touching
-        // the same `event_id` on `source-b`.
-        let mut updated = older.clone();
-        updated.event_revision = 2;
-        updated.triaged_at = "2026-12-15T10:20:00Z".parse().unwrap();
-        updated.title = "Older revised".into();
-        state.apply(InboxChange::Event {
-            event: Box::new(updated.clone()),
-        });
-        assert_eq!(
-            state
-                .events
-                .iter()
-                .map(|e| e.title.as_str())
-                .collect::<Vec<_>>(),
-            vec!["Older revised", "Newer", "Middle on another bridge"]
-        );
-        assert_eq!(
-            state
-                .find_event(&updated.bridge, &updated.event_id)
-                .map(|e| e.event_revision),
-            Some(2)
-        );
-
-        // Remove `older` only; `middle` on `source-b` stays.
-        state.apply(InboxChange::EventRemoved {
-            event: Box::new(updated.clone()),
-        });
-        assert_eq!(
-            state
-                .events
-                .iter()
-                .map(|e| e.title.as_str())
-                .collect::<Vec<_>>(),
-            vec!["Newer", "Middle on another bridge"]
-        );
-        assert!(
-            state
-                .find_event(&updated.bridge, &updated.event_id)
-                .is_none()
-        );
-        assert!(state.find_event(&middle.bridge, &middle.event_id).is_some());
-
-        // Removing an already-absent event is a clean no-op.
-        state.apply(InboxChange::EventRemoved {
-            event: Box::new(updated),
-        });
-        assert_eq!(state.events.len(), 2);
     }
 }

@@ -7,7 +7,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use armageddon_agents::claude::ClaudeInference;
-use armageddon_agents::{Budget, InferenceError, InferenceRequest, Role, generate};
+use armageddon_agents::{AgentKind, Budget, InferenceError, InferenceRequest, generate};
 use common::*;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -29,7 +29,7 @@ struct Triage {
 
 fn request(d: &Dirs, timeout: Duration) -> InferenceRequest {
     InferenceRequest {
-        role: Role::Triage,
+        kind: AgentKind::Categorizer,
         cwd: d.work.clone(),
         model: None,
         system_prompt: "Classify the event.".into(),
@@ -258,7 +258,7 @@ async fn a_session_role_is_refused() {
     let d = Dirs::new(&json!({}));
     let inf = ClaudeInference::new(fake_claude(), d.parent_env());
     let mut req = request(&d, MINUTE);
-    req.role = Role::Reviewer;
+    req.kind = AgentKind::Lead;
     assert!(matches!(
         w(generate::<Triage>(&inf, req)).await,
         Err(InferenceError::Spec(_))

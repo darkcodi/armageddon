@@ -1,14 +1,10 @@
 //! Settings → Autonomy writes are bound to the exact snapshot the person saw.
 use super::autonomy::{declare_scopes, kind, scope, set};
-use super::wire_migration::UNDO_V22;
-use super::workstreams_migration::{columns, rows, schema, tables};
 use super::*;
 use crate::effects::Executed;
-use crate::store::schema::MIGRATIONS;
 use armageddon_proto::local_api::autonomy::{
-    ApplyAutonomy, Autonomy, AutonomyChange, AutonomyRevision, Level, RemoveOverride,
+    ApplyAutonomy, Autonomy, AutonomyChange, AutonomyRevision, Level,
 };
-use rusqlite::Connection;
 
 fn version(store: &Store) -> AutonomyRevision {
     store.autonomy().unwrap().revision.unwrap()
@@ -165,65 +161,6 @@ fn an_identical_registration_at_the_same_time_invalidates_old_consent() {
     denied(&mut store, &old, ApiErrorCode::Conflict, None);
     let fresh = change(&store, None, Level::Auto);
     apply(&mut store, &fresh);
-}
-
-#[test]
-fn v21_gains_a_stable_revision_without_changing_rules_or_countdowns() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("v21.db");
-    let mut store = Store::open(&path).unwrap();
-    populate(&mut store);
-    declare_scopes(&mut store);
-    set(&mut store, "slack", "message.reply", None, Level::Never).unwrap();
-    set(
-        &mut store,
-        "slack",
-        "message.reply",
-        Some("mentions"),
-        Level::Countdown { seconds: 30 },
-    )
-    .unwrap();
-    let pending = reply(&mut store, "policy");
-    let original = get(&store, &pending);
-    let mut snapshot = store.autonomy().unwrap();
-    store.connection().execute_batch(UNDO_V22).unwrap();
-    let old = Connection::open_in_memory().unwrap();
-    for sql in &MIGRATIONS[..21] {
-        old.execute_batch(sql).unwrap();
-    }
-    assert_eq!(schema(&old), schema(store.connection()));
-    let history = |s: &Store| {
-        tables(&old)
-            .iter()
-            .map(|name| rows(s.connection(), name, &columns(&old, name, "main")))
-            .collect::<Vec<_>>()
-    };
-    let before = history(&store);
-    drop(store);
-
-    super::wire_migration::through_v24(&path);
-    let store = Store::open(&path).unwrap();
-    assert_eq!(before, history(&store));
-    assert_eq!(get(&store, &pending), original);
-    let current = version(&store);
-    assert_ne!(Some(&current), snapshot.revision.as_ref());
-    snapshot.revision = Some(current);
-    assert_eq!(snapshot, store.autonomy().unwrap());
-    drop(store);
-    let mut store = Store::open(&path).unwrap();
-    assert_eq!(snapshot, store.autonomy().unwrap());
-    let old = change(&store, None, Level::Auto);
-    store
-        .remove_override(
-            &RemoveOverride {
-                bridge: bridge("slack"),
-                kind: kind("message.reply"),
-                scope: scope("mentions"),
-            },
-            t("11:19"),
-        )
-        .unwrap();
-    denied(&mut store, &old, ApiErrorCode::Conflict, None);
 }
 
 #[test]

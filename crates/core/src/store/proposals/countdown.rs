@@ -159,14 +159,6 @@ pub(super) fn recheck(
     recheck_policy(conn, started, Some(now), out)
 }
 
-/// V21 rechecks every approval made by policy before the first wake.
-/// Where authority is missing, treat the approval as withdrawn from its
-/// start. There is no supplied daemon clock during migration.
-pub(in crate::store) fn upgrade_countdowns(conn: &Connection) -> Result<(), StoreError> {
-    let started = live(conn, "a.by = 'countdown'", [])?;
-    recheck_policy(conn, started, None, &mut Executed::default())
-}
-
 fn recheck_policy(
     conn: &Connection,
     started: Vec<(IdempotencyKey, ProposalId)>,

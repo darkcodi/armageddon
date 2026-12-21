@@ -124,12 +124,28 @@ fn root() -> PathBuf {
 }
 
 /// BRIEF §10's card `name` (`fixtures/cards/`), as `dev.propose`'s params, its key made
-/// `<key>-<suffix>` so each test's proposal is new.
+/// `<key>-<suffix>` so each test's proposal is new. Normalizes legacy v0.2 provenance fields
+/// in-memory to the v0.3.0 schema without altering `fixtures/cards/`.
 pub fn card(name: &str, suffix: &str) -> Value {
     let text = std::fs::read_to_string(root().join(format!("fixtures/cards/{name}.json"))).unwrap();
     let mut card: Value = serde_json::from_str(&text).unwrap();
     let key = format!("{}-{suffix}", card["key"].as_str().unwrap());
     card["key"] = json!(key);
+    if let Some(prov) = card
+        .pointer_mut("/packet/provenance")
+        .and_then(Value::as_object_mut)
+    {
+        match prov.get("by").and_then(Value::as_str) {
+            Some("agent") if !prov.contains_key("kind") => {
+                prov.remove("role");
+                prov.insert("kind".into(), json!("lead"));
+            }
+            Some("playbook") if !prov.contains_key("id") => {
+                prov.insert("id".into(), json!("pb_01JFN000000000000000000000"));
+            }
+            _ => {}
+        }
+    }
     card
 }
 

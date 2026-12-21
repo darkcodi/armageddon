@@ -8,7 +8,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use super::day::Micros;
-use crate::model::Role;
+use crate::model::AgentKind;
 use crate::runtime::BoxFuture;
 
 /// A run's id in the ledger: a v7 uuid, so ids sort by when they were made.
@@ -34,7 +34,7 @@ impl RunId {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reservation {
     pub id: RunId,
-    pub role: Role,
+    pub role: AgentKind,
     /// The most it may spend, when it has a budget.
     pub most: Option<Micros>,
     pub at: Timestamp,

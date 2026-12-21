@@ -453,7 +453,7 @@ async fn seeded(
         open_tools: Vec::new(),
         given_through: None,
         pressed_through: None,
-        pending_guides: Vec::new(),
+        turn_source: armageddon_agents::mcp::TurnSource::EventDriven,
     };
     s.save(rec.clone(), at).await.unwrap();
     s.start_run(id.clone(), RunRef(format!("{id}/run1")), at)
@@ -615,7 +615,8 @@ async fn a_bridge_answer_runs_the_waiting_session_with_it_as_data() {
     let r = x.store.record(&id).unwrap();
     assert_eq!(
         r.model,
-        armageddon_agents::RoleSpec::of(Role::Coder).default_model
+        armageddon_agents::RoleSpec::of(AgentKind::Subagent, SubagentCapability::WriteFolders)
+            .default_model
     );
     assert_eq!(r.bridge_waits.len(), 1);
     assert_eq!(r.bridge_waits[0].key, key.as_str());
@@ -858,7 +859,7 @@ async fn a_restart_asks_each_wait_again_and_tells_of_one_lost() {
         open_tools: Vec::new(),
         given_through: None,
         pressed_through: None,
-        pending_guides: Vec::new(),
+        turn_source: armageddon_agents::mcp::TurnSource::EventDriven,
     };
     s.save(rec.clone(), at).await.unwrap();
     let mut idle = rec;

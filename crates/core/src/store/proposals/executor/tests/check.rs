@@ -324,7 +324,7 @@ fn a_failing_check_on_a_resend_waits_for_the_deadline() {
 
 #[test]
 fn action_call_current_at_rechecks_deadline_rules_and_preconditions_read_only() {
-    use armageddon_proto::local_api::autonomy::{Level, SetAutonomy};
+    use armageddon_proto::local_api::autonomy::{ApplyAutonomy, AutonomyChange, Level};
     use armageddon_proto::local_api::rules::{AddRule, RulePart};
 
     let slack = bridge("slack");
@@ -393,14 +393,18 @@ fn action_call_current_at_rechecks_deadline_rules_and_preconditions_read_only() 
 
     // 3) `ask` rule added during permit wait for an Auto approval -> false, read-only.
     let mut store = world();
+    let rev = store.autonomy().unwrap().revision.unwrap();
     store
-        .set_autonomy(
-            &SetAutonomy {
-                bridge: slack.clone(),
-                kind: "message.reply".parse().unwrap(),
-                scope: None,
-                level: Level::Auto,
-                confirmed: true,
+        .apply_autonomy(
+            &ApplyAutonomy {
+                revision: rev,
+                change: AutonomyChange::Set {
+                    bridge: slack.clone(),
+                    kind: "message.reply".parse().unwrap(),
+                    scope: None,
+                    level: Level::Auto,
+                    confirmed: true,
+                },
             },
             t("11:10"),
         )

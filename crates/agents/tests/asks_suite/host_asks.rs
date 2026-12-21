@@ -108,7 +108,11 @@ async fn always_allow_makes_its_rule_and_the_next_matching_call_is_allowed_by_it
         ]
     );
     assert_eq!(
-        x.store.agent_rules(ws(), Role::Coder).await.unwrap().len(),
+        x.store
+            .agent_rules(ws(), AgentKind::Subagent)
+            .await
+            .unwrap()
+            .len(),
         1
     );
     // Asked once: the second was the rule's, kept answered, and never needed you.

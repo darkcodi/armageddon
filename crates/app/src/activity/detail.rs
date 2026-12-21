@@ -2,7 +2,7 @@
 //! proposal through Card::new: in the Inbox a saved draft takes precedence.
 use super::*;
 use crate::{
-    agents::words::{role, visible},
+    agents::words::visible,
     clock::Clock,
     identity::source_display_name,
     inbox::{look, markdown, preview, title::first_name},
@@ -61,13 +61,6 @@ pub(super) fn history(row: &ActivityItem, p: Proposal) -> Option<History> {
     reconstruct(brief, answered.as_ref(), p)
 }
 
-pub(crate) fn sent(
-    brief: &armageddon_proto::local_api::proposals::ProposalBrief,
-    p: Proposal,
-) -> Option<Proposal> {
-    reconstruct(brief, None, p).map(|h| h.proposal)
-}
-
 fn reconstruct(
     brief: &armageddon_proto::local_api::proposals::ProposalBrief,
     answered: Option<&Answered>,
@@ -118,8 +111,9 @@ fn reconstruct(
     armageddon_proto::local_api::proposals::check_preview_fields(&a.kind, &d.payload).ok()?;
     let author = revision.map(|r| match &r.by {
         Author::You => "Written by you".into(),
-        Author::Agent { role: r } => format!("Drafted by {}", role(*r)),
-        Author::Playbook { name } => format!("Drafted by {}", visible(name.as_str())),
+        Author::Lead { .. } => "Drafted by Lead".into(),
+        Author::Subagent { label, .. } => format!("Drafted by {}", visible(label)),
+        Author::Categorizer => "Sorted by Categorizer".into(),
         Author::Dev => "Developer proposal".into(),
     });
     // A push's diff is read from the commit its current revision names: it is the approved
@@ -405,13 +399,10 @@ impl Activity {
                 }
                 state = format!("Received at {}", when(event.received_at.as_jiff()));
             }
-            Happened::Source { from, until, .. } => {
-                origin = format!("Since {}", when(from.as_jiff()));
-                if let Some(end) = until {
-                    origin.push_str(&format!(" · ended at {}", when(end.as_jiff())));
-                }
-            }
-            Happened::Disposition { .. } | Happened::Rule { .. } => {}
+            Happened::Subagent { .. }
+            | Happened::WorkstreamChange { .. }
+            | Happened::Disposition { .. }
+            | Happened::Rule { .. } => {}
         }
         let id = row.id.clone();
         let revision = self.serial;

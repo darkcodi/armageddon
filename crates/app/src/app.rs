@@ -12,7 +12,6 @@ use armageddon_proto::BridgeId;
 use crate::api::cache;
 use crate::api::store::{self, Store, StoreHandle};
 use crate::clock::Clock;
-use crate::inbox::card::{Card, Size as CardSize};
 use crate::keys::{
     About, CloseWindow, Hide, HideOthers, Minimize, OpenBridges, OpenSettings, Quit, ShowAll,
 };
@@ -187,6 +186,7 @@ struct Windows {
 }
 
 #[derive(Clone)]
+#[allow(dead_code)]
 struct ShownCard {
     proposal: armageddon_proto::local_api::proposals::Proposal,
     bridges: Vec<armageddon_proto::local_api::Bridge>,
@@ -340,7 +340,6 @@ fn notice_new_main(
             window.remove_window();
         } else if let Some(handle) = window.window_handle().downcast::<Root>() {
             cx.global_mut::<Windows>().main = Some(handle);
-            shell.update(cx, |s, cx| s.watch_briefings(window, cx));
         }
         cx.new(|cx| Root::new(shell, window, cx))
     });
@@ -353,18 +352,8 @@ pub(crate) fn main_shell(snapshot: Snapshot, window: &mut Window, cx: &mut App) 
     let shell = cx.new(|cx| Shell::new(snapshot, cx));
     window.focus(&shell.read(cx).first_focus(cx), cx);
     shell.update(cx, |shell, cx| shell.watch_focus(window, cx));
-    if let Some(shown) = cx.try_global::<Windows>().and_then(|w| w.card.clone()) {
-        let card = cx.new(|cx| {
-            let mut card = Card::new(shown.proposal, &shown.bridges, CardSize::Full, cx);
-            card.set_view(shown.args.raw, shown.args.unfold, false, cx);
-            card.show_details(shown.args.details, cx);
-            card
-        });
-        if shown.args.edit {
-            card.update(cx, |card, cx| card.edit(window, cx));
-        }
-        let id = card.read(cx).proposal().brief.id.clone();
-        shell.update(cx, |shell, cx| shell.show_card(id, card, cx));
+    if let Some(_shown) = cx.try_global::<Windows>().and_then(|w| w.card.clone()) {
+        // Standalone --card preview is replaced by the Workstream Split View in Wave 3 Part 2.
     }
     shell
 }

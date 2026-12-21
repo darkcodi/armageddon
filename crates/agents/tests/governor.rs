@@ -17,8 +17,8 @@ use armageddon_agents::governor::{
 };
 use armageddon_agents::runtime::BoxFuture;
 use armageddon_agents::{
-    AgentEvent, AgentRuntime, Budget, Inference, InferenceError, InferenceRequest, Role, RunResult,
-    RuntimeError,
+    AgentEvent, AgentKind, AgentRuntime, Budget, Inference, InferenceError, InferenceRequest,
+    RunResult, RuntimeError, SubagentCapability,
 };
 use common::*;
 use jiff::Timestamp;
@@ -43,9 +43,11 @@ fn usd(x: f64) -> Budget {
     Budget::usd(x).unwrap()
 }
 
+const ALL_KINDS: [AgentKind; 3] = [AgentKind::Categorizer, AgentKind::Lead, AgentKind::Subagent];
+
 /// Each role 2 at once and $10 a day; the total 6 and $25.
 fn roomy() -> Limits {
-    Role::ALL
+    ALL_KINDS
         .iter()
         .fold(Limits::new(Limit::new(6).per_day(25.0)), |l, r| {
             l.with(*r, Limit::new(2).per_day(10.0))
@@ -72,12 +74,12 @@ async fn world(limits: Limits) -> World {
 }
 
 impl World {
-    async fn permit(&self, role: Role, most: f64) -> Permit {
+    async fn permit(&self, role: AgentKind, most: f64) -> Permit {
         w(self.gov.permit(role, Some(usd(most)))).await.unwrap()
     }
 
     /// Asks for a permit in a task of its own.
-    fn ask(&self, role: Role, most: f64) -> JoinHandle<Result<Permit, Refused>> {
+    fn ask(&self, role: AgentKind, most: f64) -> JoinHandle<Result<Permit, Refused>> {
         let gov = self.gov.clone();
         tokio::spawn(async move { gov.permit(role, Some(usd(most))).await })
     }
@@ -86,7 +88,7 @@ impl World {
         self.gov.status()
     }
 
-    fn spent(&self, role: Role) -> f64 {
+    fn spent(&self, role: AgentKind) -> f64 {
         self.status().roles[&role].spent_usd
     }
 
@@ -129,26 +131,26 @@ async fn ran(p: Permit, cost: f64) {
 #[tokio::test]
 async fn two_at_once_in_a_role_lets_a_third_wait_until_one_finishes() {
     let x = world(roomy()).await;
-    let a = x.permit(Role::Drafter, 0.1).await;
-    let _b = x.permit(Role::Drafter, 0.1).await;
-    let c = x.ask(Role::Drafter, 0.1);
+    let a = x.permit(AgentKind::Lead, 0.1).await;
+    let _b = x.permit(AgentKind::Lead, 0.1).await;
+    let c = x.ask(AgentKind::Lead, 0.1);
     waiting(&c).await;
     let s = x.status();
-    assert_eq!(s.roles[&Role::Drafter].running, 2);
+    assert_eq!(s.roles[&AgentKind::Lead].running, 2);
     assert_eq!(s.queue.len(), 1);
     assert_eq!(s.queue[0].waiting, Waiting::Slots);
     ran(a, 0.05).await;
     let c = w(c).await.unwrap().unwrap();
-    assert_eq!(c.role(), Role::Drafter);
-    assert_eq!(x.status().roles[&Role::Drafter].running, 2);
+    assert_eq!(c.role(), AgentKind::Lead);
+    assert_eq!(x.status().roles[&AgentKind::Lead].running, 2);
 }
 
 #[tokio::test]
 async fn the_total_holds_across_roles() {
     let x = world(roomy().with_total(Limit::new(2).per_day(25.0))).await;
-    let a = x.permit(Role::Drafter, 0.1).await;
-    let _b = x.permit(Role::Reviewer, 0.1).await;
-    let c = x.ask(Role::Coder, 0.1);
+    let a = x.permit(AgentKind::Lead, 0.1).await;
+    let _b = x.permit(AgentKind::Categorizer, 0.1).await;
+    let c = x.ask(AgentKind::Subagent, 0.1);
     waiting(&c).await;
     assert_eq!(x.status().total.running, 2);
     ran(a, 0.0).await;
@@ -157,13 +159,13 @@ async fn the_total_holds_across_roles() {
 
 #[tokio::test]
 async fn a_role_whose_day_is_spent_holds_up_no_other_role() {
-    let x = world(roomy().with(Role::Triage, Limit::new(2).per_day(1.0))).await;
-    ran(x.permit(Role::Triage, 1.0).await, 1.0).await;
-    let t = x.ask(Role::Triage, 0.1);
+    let x = world(roomy().with(AgentKind::Categorizer, Limit::new(2).per_day(1.0))).await;
+    ran(x.permit(AgentKind::Categorizer, 1.0).await, 1.0).await;
+    let t = x.ask(AgentKind::Categorizer, 0.1);
     waiting(&t).await;
     // Summarize asked after, and starts at once.
-    let s = x.permit(Role::Summarize, 0.1).await;
-    assert_eq!(s.role(), Role::Summarize);
+    let s = x.permit(AgentKind::Lead, 0.1).await;
+    assert_eq!(s.role(), AgentKind::Lead);
     assert!(matches!(
         x.status().queue[0].waiting,
         Waiting::RoleDay { .. }
@@ -172,11 +174,11 @@ async fn a_role_whose_day_is_spent_holds_up_no_other_role() {
 
 #[tokio::test]
 async fn a_role_is_first_in_first_out() {
-    let x = world(roomy().with(Role::Drafter, Limit::new(1).per_day(1.0))).await;
-    let first = x.permit(Role::Drafter, 0.1).await;
-    let a = x.ask(Role::Drafter, 0.1);
+    let x = world(roomy().with(AgentKind::Lead, Limit::new(1).per_day(1.0))).await;
+    let first = x.permit(AgentKind::Lead, 0.1).await;
+    let a = x.ask(AgentKind::Lead, 0.1);
     settle().await;
-    let b = x.ask(Role::Drafter, 0.1);
+    let b = x.ask(AgentKind::Lead, 0.1);
     waiting(&b).await;
     ran(first, 0.1).await;
     let a = w(a).await.unwrap().unwrap();
@@ -187,12 +189,12 @@ async fn a_role_is_first_in_first_out() {
 
 #[tokio::test]
 async fn a_small_run_never_overtakes_its_roles_head() {
-    let x = world(roomy().with(Role::Drafter, Limit::new(3).per_day(1.0))).await;
-    ran(x.permit(Role::Drafter, 0.8).await, 0.8).await;
-    let big = x.ask(Role::Drafter, 0.5);
+    let x = world(roomy().with(AgentKind::Lead, Limit::new(3).per_day(1.0))).await;
+    ran(x.permit(AgentKind::Lead, 0.8).await, 0.8).await;
+    let big = x.ask(AgentKind::Lead, 0.5);
     settle().await;
     // Would fit, but the head asked first.
-    let small = x.ask(Role::Drafter, 0.1);
+    let small = x.ask(AgentKind::Lead, 0.1);
     waiting(&small).await;
     let q = x.status().queue;
     assert!(matches!(q[0].waiting, Waiting::RoleDay { .. }));
@@ -205,9 +207,9 @@ async fn a_small_run_never_overtakes_its_roles_head() {
 
 #[tokio::test]
 async fn a_spent_day_waits_until_local_midnight_and_not_a_second_before() {
-    let x = world(roomy().with(Role::Triage, Limit::new(1).per_day(1.0))).await;
-    ran(x.permit(Role::Triage, 1.0).await, 1.0).await;
-    let t = x.ask(Role::Triage, 0.1);
+    let x = world(roomy().with(AgentKind::Categorizer, Limit::new(1).per_day(1.0))).await;
+    ran(x.permit(AgentKind::Categorizer, 1.0).await, 1.0).await;
+    let t = x.ask(AgentKind::Categorizer, 0.1);
     waiting(&t).await;
     let midnight = ts("2027-01-11T00:00:00+01:00");
     assert_eq!(x.wall.next_wake(), Some(midnight));
@@ -219,17 +221,17 @@ async fn a_spent_day_waits_until_local_midnight_and_not_a_second_before() {
     waiting(&t).await;
     x.wall.set(midnight);
     w(t).await.unwrap().unwrap();
-    assert_eq!(x.spent(Role::Triage), 0.0);
+    assert_eq!(x.spent(AgentKind::Categorizer), 0.0);
 }
 
 #[tokio::test]
 async fn a_charge_at_23_59_59_counts_that_day_and_not_the_next() {
     let x = world(roomy()).await;
     x.wall.set(ts("2027-01-10T23:59:59+01:00"));
-    ran(x.permit(Role::Drafter, 0.5).await, 0.5).await;
-    assert_eq!(x.spent(Role::Drafter), 0.5);
+    ran(x.permit(AgentKind::Lead, 0.5).await, 0.5).await;
+    assert_eq!(x.spent(AgentKind::Lead), 0.5);
     x.wall.set(ts("2027-01-11T00:00:01+01:00"));
-    assert_eq!(x.spent(Role::Drafter), 0.0);
+    assert_eq!(x.spent(AgentKind::Lead), 0.0);
     assert_eq!(x.status().day, jiff::civil::date(2027, 1, 11));
 }
 
@@ -237,13 +239,13 @@ async fn a_charge_at_23_59_59_counts_that_day_and_not_the_next() {
 async fn waits_out(tz: TimeZone, from: &str, turn: &str) {
     let wall = ManualWall::new(ts(from), tz);
     let x = world_with(
-        roomy().with(Role::Triage, Limit::new(1).per_day(1.0)),
+        roomy().with(AgentKind::Categorizer, Limit::new(1).per_day(1.0)),
         MemoryLedger::default(),
         wall,
     )
     .await;
-    ran(x.permit(Role::Triage, 1.0).await, 1.0).await;
-    let t = x.ask(Role::Triage, 0.1);
+    ran(x.permit(AgentKind::Categorizer, 1.0).await, 1.0).await;
+    let t = x.ask(AgentKind::Categorizer, 0.1);
     waiting(&t).await;
     let turn = ts(turn);
     assert_eq!(x.wall.next_wake(), Some(turn));
@@ -288,10 +290,10 @@ async fn a_midnight_that_doesnt_exist_turns_the_day_at_the_first_instant_that_do
 
 #[tokio::test]
 async fn a_waiter_recomputes_its_midnight_each_time_it_wakes() {
-    let x = world(roomy().with(Role::Triage, Limit::new(1).per_day(1.0))).await;
+    let x = world(roomy().with(AgentKind::Categorizer, Limit::new(1).per_day(1.0))).await;
     x.wall.set(ts("2027-01-10T23:00:00+01:00"));
-    ran(x.permit(Role::Triage, 1.0).await, 1.0).await;
-    let t = x.ask(Role::Triage, 0.1);
+    ran(x.permit(AgentKind::Categorizer, 1.0).await, 1.0).await;
+    let t = x.ask(AgentKind::Categorizer, 0.1);
     waiting(&t).await;
     // The person flies to New York: it is 17:00 there, still the 10th.
     x.wall.set_tz(est());
@@ -305,16 +307,16 @@ async fn a_waiter_recomputes_its_midnight_each_time_it_wakes() {
 
 #[tokio::test]
 async fn a_run_bigger_than_a_day_is_refused_at_once() {
-    let x = world(roomy().with(Role::Triage, Limit::new(1).per_day(1.0))).await;
+    let x = world(roomy().with(AgentKind::Categorizer, Limit::new(1).per_day(1.0))).await;
     assert_eq!(
-        w(x.gov.permit(Role::Triage, Some(usd(1.5))))
+        w(x.gov.permit(AgentKind::Categorizer, Some(usd(1.5))))
             .await
             .unwrap_err(),
         Refused::MoreThanADay
     );
     let x = world(roomy().with_total(Limit::new(6).per_day(5.0))).await;
     assert_eq!(
-        w(x.gov.permit(Role::Coder, Some(usd(6.0))))
+        w(x.gov.permit(AgentKind::Subagent, Some(usd(6.0))))
             .await
             .unwrap_err(),
         Refused::MoreThanADay
@@ -324,9 +326,9 @@ async fn a_run_bigger_than_a_day_is_refused_at_once() {
 
 #[tokio::test]
 async fn a_role_turned_off_is_refused() {
-    let x = world(roomy().with(Role::Coder, Limit::new(0).per_day(10.0))).await;
+    let x = world(roomy().with(AgentKind::Subagent, Limit::new(0).per_day(10.0))).await;
     assert_eq!(
-        w(x.gov.permit(Role::Coder, Some(usd(1.0))))
+        w(x.gov.permit(AgentKind::Subagent, Some(usd(1.0))))
             .await
             .unwrap_err(),
         Refused::Off
@@ -335,17 +337,17 @@ async fn a_role_turned_off_is_refused() {
 
 #[tokio::test]
 async fn new_limits_admit_what_now_fits_and_refuse_what_never_will() {
-    let x = world(roomy().with(Role::Triage, Limit::new(1).per_day(1.0))).await;
-    ran(x.permit(Role::Triage, 1.0).await, 1.0).await;
-    let t = x.ask(Role::Triage, 0.5);
+    let x = world(roomy().with(AgentKind::Categorizer, Limit::new(1).per_day(1.0))).await;
+    ran(x.permit(AgentKind::Categorizer, 1.0).await, 1.0).await;
+    let t = x.ask(AgentKind::Categorizer, 0.5);
     waiting(&t).await;
     x.gov
-        .set_limits(roomy().with(Role::Triage, Limit::new(1).per_day(2.0)));
+        .set_limits(roomy().with(AgentKind::Categorizer, Limit::new(1).per_day(2.0)));
     let p = w(t).await.unwrap().unwrap();
-    let u = x.ask(Role::Triage, 0.5);
+    let u = x.ask(AgentKind::Categorizer, 0.5);
     waiting(&u).await;
     x.gov
-        .set_limits(roomy().with(Role::Triage, Limit::new(1).per_day(0.4)));
+        .set_limits(roomy().with(AgentKind::Categorizer, Limit::new(1).per_day(0.4)));
     assert_eq!(w(u).await.unwrap().unwrap_err(), Refused::MoreThanADay);
     drop(p);
 }
@@ -353,7 +355,7 @@ async fn new_limits_admit_what_now_fits_and_refuse_what_never_will() {
 // ---------------------------------------------------------------- no cap
 
 /// Asks for a permit with no budget, in a task of its own.
-fn ask_unbudgeted(x: &World, role: Role) -> JoinHandle<Result<Permit, Refused>> {
+fn ask_unbudgeted(x: &World, role: AgentKind) -> JoinHandle<Result<Permit, Refused>> {
     let gov = x.gov.clone();
     tokio::spawn(async move { gov.permit(role, None).await })
 }
@@ -361,21 +363,17 @@ fn ask_unbudgeted(x: &World, role: Role) -> JoinHandle<Result<Permit, Refused>> 
 #[tokio::test]
 async fn the_proposed_limits_keep_the_slots_and_set_no_cap() {
     let l = Limits::proposed();
-    assert_eq!(l.total, Limit::new(6));
-    let at_once: Vec<(Role, u32)> = Role::ALL.iter().map(|r| (*r, l.of(*r).at_once)).collect();
+    assert_eq!(l.total, Limit::new(8));
+    let at_once: Vec<(AgentKind, u32)> = ALL_KINDS.iter().map(|r| (*r, l.of(*r).at_once)).collect();
     assert_eq!(
         at_once,
         [
-            (Role::Triage, 1),
-            (Role::Summarize, 1),
-            (Role::Drafter, 3),
-            (Role::Assistant, 1),
-            (Role::Investigator, 2),
-            (Role::Reviewer, 2),
-            (Role::Coder, 1),
+            (AgentKind::Categorizer, 1),
+            (AgentKind::Lead, 6),
+            (AgentKind::Subagent, 4),
         ]
     );
-    for r in Role::ALL {
+    for r in ALL_KINDS {
         assert_eq!(l.of(r).per_day, None, "{r:?}");
     }
 }
@@ -384,45 +382,48 @@ async fn the_proposed_limits_keep_the_slots_and_set_no_cap() {
 async fn with_no_cap_a_run_of_any_cost_starts_and_none_waits_on_money() {
     let x = world(Limits::proposed()).await;
     // A run with no budget, and one with a budget past any cap there was.
-    let a = w(x.gov.permit(Role::Drafter, None)).await.unwrap();
-    let b = w(x.gov.permit(Role::Drafter, Some(usd(1000.0))))
+    let a = w(x.gov.permit(AgentKind::Lead, None)).await.unwrap();
+    let b = w(x.gov.permit(AgentKind::Lead, Some(usd(1000.0))))
         .await
         .unwrap();
     assert_eq!((a.most(), b.most()), (None, Some(1_000_000_000)));
     ran(a, 400.0).await;
     ran(b, 999.0).await;
-    assert_eq!(x.spent(Role::Drafter), 1399.0);
+    assert_eq!(x.spent(AgentKind::Lead), 1399.0);
     // Spending that much stops nothing.
-    let c = w(x.gov.permit(Role::Drafter, Some(usd(1000.0))))
+    let c = w(x.gov.permit(AgentKind::Lead, Some(usd(1000.0))))
         .await
         .unwrap();
     let s = x.status();
-    assert_eq!(s.roles[&Role::Drafter].per_day_usd, None);
+    assert_eq!(s.roles[&AgentKind::Lead].per_day_usd, None);
     assert_eq!(s.total.per_day_usd, None);
-    assert_eq!(s.roles[&Role::Drafter].reserved_usd, 1000.0);
+    assert_eq!(s.roles[&AgentKind::Lead].reserved_usd, 1000.0);
     drop(c);
 }
 
 #[tokio::test]
 async fn with_no_cap_runs_still_wait_for_a_slot() {
     let x = world(Limits::proposed()).await;
-    let held = w(x.gov.permit(Role::Coder, None)).await.unwrap();
-    let t = ask_unbudgeted(&x, Role::Coder);
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(w(x.gov.permit(AgentKind::Subagent, None)).await.unwrap());
+    }
+    let t = ask_unbudgeted(&x, AgentKind::Subagent);
     waiting(&t).await;
     assert_eq!(x.status().queue[0].waiting, Waiting::Slots);
     assert_eq!(x.status().queue[0].most_usd, None);
-    ran(held, 0.1).await;
+    ran(held.pop().unwrap(), 0.1).await;
     w(t).await.unwrap().unwrap();
 }
 
 #[tokio::test]
 async fn with_no_cap_the_ledger_keeps_what_each_run_cost() {
     let x = world(Limits::proposed()).await;
-    let p = w(x.gov.permit(Role::Assistant, None)).await.unwrap();
+    let p = w(x.gov.permit(AgentKind::Lead, None)).await.unwrap();
     ran(p, 0.42).await;
-    let p = w(x.gov.permit(Role::Assistant, None)).await.unwrap();
+    let p = w(x.gov.permit(AgentKind::Lead, None)).await.unwrap();
     w(p.finish(Outcome::Ran { cost: None })).await.unwrap();
-    let p = w(x.gov.permit(Role::Assistant, None)).await.unwrap();
+    let p = w(x.gov.permit(AgentKind::Lead, None)).await.unwrap();
     drop(p);
     settle().await;
     let e = x.ledger.entries();
@@ -440,15 +441,15 @@ async fn with_no_cap_the_ledger_keeps_what_each_run_cost() {
         charged,
         [(420_000, false, false), (0, false, true), (0, true, true)]
     );
-    assert_eq!(x.spent(Role::Assistant), 0.42);
+    assert_eq!(x.spent(AgentKind::Lead), 0.42);
 }
 
 #[tokio::test]
 async fn a_charge_not_reported_is_marked_estimated_with_a_budget_too() {
     let x = world(roomy()).await;
-    let p = x.permit(Role::Drafter, 0.4).await;
+    let p = x.permit(AgentKind::Lead, 0.4).await;
     w(p.finish(Outcome::Ran { cost: None })).await.unwrap();
-    let p = x.permit(Role::Drafter, 0.4).await;
+    let p = x.permit(AgentKind::Lead, 0.4).await;
     w(p.finish(Outcome::NothingRan)).await.unwrap();
     let c: Vec<(u64, bool)> = x
         .ledger
@@ -463,32 +464,35 @@ async fn a_charge_not_reported_is_marked_estimated_with_a_budget_too() {
 async fn under_a_daily_cap_a_run_must_have_a_budget() {
     // The role's cap, or the total's alone.
     for limits in [
-        Limits::proposed().with(Role::Drafter, Limit::new(3).per_day(5.0)),
+        Limits::proposed().with(AgentKind::Lead, Limit::new(3).per_day(5.0)),
         Limits::proposed().with_total(Limit::new(6).per_day(25.0)),
     ] {
         let x = world(limits).await;
         assert_eq!(
-            w(x.gov.permit(Role::Drafter, None)).await.unwrap_err(),
+            w(x.gov.permit(AgentKind::Lead, None)).await.unwrap_err(),
             Refused::NoBudget
         );
         assert_eq!(x.status().total.reserved_usd, 0.0);
-        w(x.gov.permit(Role::Drafter, Some(usd(1.0))))
+        w(x.gov.permit(AgentKind::Lead, Some(usd(1.0))))
             .await
             .unwrap();
     }
     // Another role's cap is not this one's.
-    let x = world(Limits::proposed().with(Role::Coder, Limit::new(1).per_day(5.0))).await;
-    w(x.gov.permit(Role::Drafter, None)).await.unwrap();
+    let x = world(Limits::proposed().with(AgentKind::Subagent, Limit::new(1).per_day(5.0))).await;
+    w(x.gov.permit(AgentKind::Lead, None)).await.unwrap();
 }
 
 #[tokio::test]
 async fn a_cap_set_later_refuses_a_waiting_run_with_no_budget() {
     let x = world(Limits::proposed()).await;
-    let held = w(x.gov.permit(Role::Coder, None)).await.unwrap();
-    let t = ask_unbudgeted(&x, Role::Coder);
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(w(x.gov.permit(AgentKind::Subagent, None)).await.unwrap());
+    }
+    let t = ask_unbudgeted(&x, AgentKind::Subagent);
     waiting(&t).await;
     x.gov
-        .set_limits(Limits::proposed().with(Role::Coder, Limit::new(1).per_day(15.0)));
+        .set_limits(Limits::proposed().with(AgentKind::Subagent, Limit::new(4).per_day(15.0)));
     assert_eq!(w(t).await.unwrap().unwrap_err(), Refused::NoBudget);
     drop(held);
 }
@@ -497,15 +501,15 @@ async fn a_cap_set_later_refuses_a_waiting_run_with_no_budget() {
 async fn new_limits_refuse_every_waiter_that_can_never_start_not_only_the_head() {
     let x = world(Limits::proposed()).await;
     let mut held = Vec::new();
-    for _ in 0..3 {
-        held.push(w(x.gov.permit(Role::Drafter, None)).await.unwrap());
+    for _ in 0..6 {
+        held.push(w(x.gov.permit(AgentKind::Lead, None)).await.unwrap());
     }
-    let a = x.ask(Role::Drafter, 0.5);
+    let a = x.ask(AgentKind::Lead, 0.5);
     waiting(&a).await;
-    let b = ask_unbudgeted(&x, Role::Drafter);
+    let b = ask_unbudgeted(&x, AgentKind::Lead);
     waiting(&b).await;
     x.gov
-        .set_limits(Limits::proposed().with_total(Limit::new(6).per_day(25.0)));
+        .set_limits(Limits::proposed().with_total(Limit::new(8).per_day(25.0)));
     // B, behind A, is refused at once; A still waits for a slot.
     assert_eq!(w(b).await.unwrap().unwrap_err(), Refused::NoBudget);
     waiting(&a).await;
@@ -518,15 +522,15 @@ async fn new_limits_refuse_every_waiter_that_can_never_start_not_only_the_head()
 
 #[tokio::test]
 async fn a_lower_cap_refuses_a_waiter_over_it_behind_the_head() {
-    let capped = |usd| Limits::proposed().with(Role::Drafter, Limit::new(3).per_day(usd));
+    let capped = |usd| Limits::proposed().with(AgentKind::Lead, Limit::new(3).per_day(usd));
     let x = world(capped(10.0)).await;
     let mut held = Vec::new();
     for _ in 0..3 {
-        held.push(x.permit(Role::Drafter, 0.1).await);
+        held.push(x.permit(AgentKind::Lead, 0.1).await);
     }
-    let a = x.ask(Role::Drafter, 0.5);
+    let a = x.ask(AgentKind::Lead, 0.5);
     waiting(&a).await;
-    let c = x.ask(Role::Drafter, 5.0);
+    let c = x.ask(AgentKind::Lead, 5.0);
     waiting(&c).await;
     x.gov.set_limits(capped(2.0));
     assert_eq!(w(c).await.unwrap().unwrap_err(), Refused::MoreThanADay);
@@ -541,7 +545,7 @@ async fn a_restart_charges_a_run_with_no_budget_left_open_0_estimated() {
     ledger.insert(Entry {
         reservation: Reservation {
             id: RunId::random(),
-            role: Role::Coder,
+            role: AgentKind::Subagent,
             most: None,
             at: ts("2027-01-10T11:00:00+01:00"),
             session: None,
@@ -552,7 +556,7 @@ async fn a_restart_charges_a_run_with_no_budget_left_open_0_estimated() {
     let x = world_with(Limits::proposed(), ledger, wall).await;
     let c = x.ledger.entries()[0].charge.unwrap();
     assert_eq!((c.usd, c.failed, c.estimated), (0, true, true));
-    assert_eq!(x.status().roles[&Role::Coder].failed, 1);
+    assert_eq!(x.status().roles[&AgentKind::Subagent].failed, 1);
 }
 
 #[test]
@@ -568,12 +572,12 @@ fn a_charge_written_before_estimated_reads_as_not_estimated() {
 
 #[tokio::test]
 async fn ten_runs_of_ten_cents_fit_a_dollar_and_an_eleventh_waits() {
-    let x = world(roomy().with(Role::Triage, Limit::new(1).per_day(1.0))).await;
+    let x = world(roomy().with(AgentKind::Categorizer, Limit::new(1).per_day(1.0))).await;
     for _ in 0..10 {
-        ran(x.permit(Role::Triage, 0.1).await, 0.1).await;
+        ran(x.permit(AgentKind::Categorizer, 0.1).await, 0.1).await;
     }
-    assert_eq!(x.spent(Role::Triage), 1.0);
-    let t = x.ask(Role::Triage, 0.1);
+    assert_eq!(x.spent(AgentKind::Categorizer), 1.0);
+    let t = x.ask(AgentKind::Categorizer, 0.1);
     waiting(&t).await;
     t.abort();
 }
@@ -581,8 +585,8 @@ async fn ten_runs_of_ten_cents_fit_a_dollar_and_an_eleventh_waits() {
 #[tokio::test]
 async fn a_run_over_its_most_is_charged_all_it_cost() {
     let x = world(roomy()).await;
-    ran(x.permit(Role::Drafter, 0.1).await, 0.3).await;
-    assert_eq!(x.spent(Role::Drafter), 0.3);
+    ran(x.permit(AgentKind::Lead, 0.1).await, 0.3).await;
+    assert_eq!(x.spent(AgentKind::Lead), 0.3);
     let e = &x.ledger.entries()[0];
     assert_eq!(e.charge.unwrap().usd, 300_000);
 }
@@ -591,22 +595,22 @@ async fn a_run_over_its_most_is_charged_all_it_cost() {
 async fn a_run_with_no_usable_cost_is_charged_its_most() {
     for cost in [None, Some(f64::NAN), Some(f64::INFINITY), Some(-0.01)] {
         let x = world(roomy()).await;
-        let p = x.permit(Role::Drafter, 0.4).await;
+        let p = x.permit(AgentKind::Lead, 0.4).await;
         w(p.finish(Outcome::Ran { cost })).await.unwrap();
-        assert_eq!(x.spent(Role::Drafter), 0.4, "{cost:?}");
+        assert_eq!(x.spent(AgentKind::Lead), 0.4, "{cost:?}");
     }
 }
 
 #[tokio::test]
 async fn a_run_that_never_ran_is_charged_nothing_and_counted_failed() {
     let x = world(roomy()).await;
-    let p = x.permit(Role::Drafter, 0.4).await;
+    let p = x.permit(AgentKind::Lead, 0.4).await;
     w(p.finish(Outcome::NothingRan)).await.unwrap();
-    let p = x.permit(Role::Drafter, 0.4).await;
+    let p = x.permit(AgentKind::Lead, 0.4).await;
     w(p.finish(Outcome::Failed { cost: Some(0.02) }))
         .await
         .unwrap();
-    let u = x.status().roles[&Role::Drafter];
+    let u = x.status().roles[&AgentKind::Lead];
     assert_eq!((u.spent_usd, u.failed, u.running), (0.02, 2, 0));
     assert_eq!(x.status().total.failed, 2);
 }
@@ -666,35 +670,39 @@ async fn gated_with_wall(limits: Limits) -> (Governor, Gated, ManualWall) {
 #[tokio::test]
 async fn a_finished_runs_slot_frees_only_once_its_charge_is_written() {
     let (gov, g) = gated(roomy()).await;
-    let p = w(gov.permit(Role::Drafter, Some(usd(0.5)))).await.unwrap();
+    let p = w(gov.permit(AgentKind::Lead, Some(usd(0.5))))
+        .await
+        .unwrap();
     g.hold_charge.store(true, Ordering::SeqCst);
     let gov2 = gov.clone();
     let f = tokio::spawn(async move { p.finish(Outcome::Ran { cost: Some(0.2) }).await });
     settle().await;
-    assert_eq!(gov2.status().roles[&Role::Drafter].running, 1);
+    assert_eq!(gov2.status().roles[&AgentKind::Lead].running, 1);
     assert_eq!(g.inner.entries()[0].charge, None);
     g.gate.notify_one();
     w(f).await.unwrap().unwrap();
-    let s = gov.status().roles[&Role::Drafter];
+    let s = gov.status().roles[&AgentKind::Lead];
     assert_eq!((s.running, s.spent_usd, s.reserved_usd), (0, 0.2, 0.0));
 }
 
 #[tokio::test]
 async fn a_dropped_permit_is_charged_its_most_and_frees_its_slot_after_the_write() {
     let (gov, g) = gated(roomy()).await;
-    let p = w(gov.permit(Role::Drafter, Some(usd(0.5)))).await.unwrap();
+    let p = w(gov.permit(AgentKind::Lead, Some(usd(0.5))))
+        .await
+        .unwrap();
     g.hold_charge.store(true, Ordering::SeqCst);
     drop(p);
     settle().await;
-    assert_eq!(gov.status().roles[&Role::Drafter].running, 1);
+    assert_eq!(gov.status().roles[&AgentKind::Lead].running, 1);
     g.gate.notify_one();
     eventually("the slot to free", || {
-        gov.status().roles[&Role::Drafter].running == 0
+        gov.status().roles[&AgentKind::Lead].running == 0
     })
     .await;
     let c = g.inner.entries()[0].charge.unwrap();
     assert_eq!((c.usd, c.failed), (500_000, true));
-    assert_eq!(gov.status().roles[&Role::Drafter].spent_usd, 0.5);
+    assert_eq!(gov.status().roles[&AgentKind::Lead].spent_usd, 0.5);
 }
 
 #[test]
@@ -709,17 +717,17 @@ fn a_permit_dropped_with_no_runtime_frees_its_slot_and_the_next_open_charges_it(
         let gov = Governor::open(roomy(), Arc::new(ledger.clone()), Arc::new(wall.clone()))
             .await
             .unwrap();
-        let p = gov.permit(Role::Drafter, Some(usd(0.5))).await.unwrap();
+        let p = gov.permit(AgentKind::Lead, Some(usd(0.5))).await.unwrap();
         (gov, p)
     });
     drop(p);
-    assert_eq!(gov.status().roles[&Role::Drafter].running, 0);
+    assert_eq!(gov.status().roles[&AgentKind::Lead].running, 0);
     assert_eq!(ledger.entries()[0].charge, None);
     rt.block_on(async {
         let again = Governor::open(roomy(), Arc::new(ledger.clone()), Arc::new(wall))
             .await
             .unwrap();
-        assert_eq!(again.status().roles[&Role::Drafter].spent_usd, 0.5);
+        assert_eq!(again.status().roles[&AgentKind::Lead].spent_usd, 0.5);
     });
 }
 
@@ -727,15 +735,15 @@ fn a_permit_dropped_with_no_runtime_frees_its_slot_and_the_next_open_charges_it(
 
 #[tokio::test]
 async fn a_waiter_dropped_while_queued_leaves_nothing() {
-    let x = world(roomy().with(Role::Drafter, Limit::new(1).per_day(10.0))).await;
-    let p = x.permit(Role::Drafter, 0.5).await;
-    let t = x.ask(Role::Drafter, 0.5);
+    let x = world(roomy().with(AgentKind::Lead, Limit::new(1).per_day(10.0))).await;
+    let p = x.permit(AgentKind::Lead, 0.5).await;
+    let t = x.ask(AgentKind::Lead, 0.5);
     waiting(&t).await;
     t.abort();
     settle().await;
     let s = x.status();
     assert_eq!(s.queue, []);
-    assert_eq!(s.roles[&Role::Drafter].reserved_usd, 0.5);
+    assert_eq!(s.roles[&AgentKind::Lead].reserved_usd, 0.5);
     ran(p, 0.5).await;
     assert_eq!(x.status().total.running, 0);
     assert_eq!(x.ledger.entries().len(), 1);
@@ -743,9 +751,9 @@ async fn a_waiter_dropped_while_queued_leaves_nothing() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_waiter_admitted_but_dropped_before_it_took_its_permit_frees_its_slot() {
-    let x = world(roomy().with(Role::Drafter, Limit::new(1).per_day(10.0))).await;
-    let p = x.permit(Role::Drafter, 0.5).await;
-    let t = x.ask(Role::Drafter, 0.5);
+    let x = world(roomy().with(AgentKind::Lead, Limit::new(1).per_day(10.0))).await;
+    let p = x.permit(AgentKind::Lead, 0.5).await;
+    let t = x.ask(AgentKind::Lead, 0.5);
     waiting(&t).await;
     // Finishing admits the waiter; on this one thread, it can't run before the abort.
     ran(p, 0.5).await;
@@ -768,7 +776,7 @@ async fn a_waiter_dropped_while_its_reservation_is_written_closes_it_at_nothing(
     let (gov, g) = gated(roomy()).await;
     g.hold_reserve.store(true, Ordering::SeqCst);
     let gov2 = gov.clone();
-    let t = tokio::spawn(async move { gov2.permit(Role::Drafter, Some(usd(0.5))).await });
+    let t = tokio::spawn(async move { gov2.permit(AgentKind::Lead, Some(usd(0.5))).await });
     eventually("the reservation", || g.inner.entries().len() == 1).await;
     assert_eq!(gov.status().total.running, 1);
     t.abort();
@@ -787,9 +795,9 @@ async fn a_waiter_dropped_while_its_reservation_is_written_closes_it_at_nothing(
 
 #[tokio::test]
 async fn a_reservation_that_cant_be_written_refuses_and_frees_its_slot() {
-    let x = world(roomy().with(Role::Drafter, Limit::new(1).per_day(10.0))).await;
+    let x = world(roomy().with(AgentKind::Lead, Limit::new(1).per_day(10.0))).await;
     x.ledger.fail_reserve(true);
-    let r = w(x.gov.permit(Role::Drafter, Some(usd(0.5)))).await;
+    let r = w(x.gov.permit(AgentKind::Lead, Some(usd(0.5)))).await;
     assert!(matches!(r, Err(Refused::Ledger(_))), "{r:?}");
     let s = x.status();
     assert_eq!(
@@ -797,12 +805,12 @@ async fn a_reservation_that_cant_be_written_refuses_and_frees_its_slot() {
         (0, 0.0, 0.0)
     );
     x.ledger.fail_reserve(false);
-    x.permit(Role::Drafter, 0.5).await;
+    x.permit(AgentKind::Lead, 0.5).await;
 }
 
 // ---------------------------------------------------------------- the ledger
 
-fn entry(role: Role, most: u64, at: &str, charged: Option<u64>) -> Entry {
+fn entry(role: AgentKind, most: u64, at: &str, charged: Option<u64>) -> Entry {
     Entry {
         reservation: Reservation {
             id: RunId::random(),
@@ -828,7 +836,7 @@ async fn reopened(entries: Vec<Entry>) -> World {
     }
     let wall = ManualWall::new(ts("2027-01-10T12:00:00+01:00"), cet());
     world_with(
-        roomy().with(Role::Triage, Limit::new(2).per_day(1.0)),
+        roomy().with(AgentKind::Categorizer, Limit::new(2).per_day(1.0)),
         ledger,
         wall,
     )
@@ -838,49 +846,49 @@ async fn reopened(entries: Vec<Entry>) -> World {
 #[tokio::test]
 async fn a_restart_admits_only_what_is_left_of_today() {
     let x = reopened(vec![entry(
-        Role::Triage,
+        AgentKind::Categorizer,
         700_000,
         "2027-01-10T09:00:00+01:00",
         Some(700_000),
     )])
     .await;
-    assert_eq!(x.spent(Role::Triage), 0.7);
-    let t = x.ask(Role::Triage, 0.5);
+    assert_eq!(x.spent(AgentKind::Categorizer), 0.7);
+    let t = x.ask(AgentKind::Categorizer, 0.5);
     waiting(&t).await;
     t.abort();
     settle().await;
-    x.permit(Role::Triage, 0.3).await;
+    x.permit(AgentKind::Categorizer, 0.3).await;
 }
 
 #[tokio::test]
 async fn a_restart_ignores_yesterday() {
     let x = reopened(vec![entry(
-        Role::Triage,
+        AgentKind::Categorizer,
         1_000_000,
         "2027-01-09T23:59:59+01:00",
         Some(1_000_000),
     )])
     .await;
-    assert_eq!(x.spent(Role::Triage), 0.0);
-    x.permit(Role::Triage, 1.0).await;
+    assert_eq!(x.spent(AgentKind::Categorizer), 0.0);
+    x.permit(AgentKind::Categorizer, 1.0).await;
 }
 
 #[tokio::test]
 async fn a_restart_charges_a_run_left_open_its_most() {
     let x = reopened(vec![entry(
-        Role::Triage,
+        AgentKind::Categorizer,
         600_000,
         "2027-01-10T11:00:00+01:00",
         None,
     )])
     .await;
-    assert_eq!(x.spent(Role::Triage), 0.6);
+    assert_eq!(x.spent(AgentKind::Categorizer), 0.6);
     let c = x.ledger.entries()[0].charge.unwrap();
     assert_eq!(
         (c.usd, c.failed, c.at),
         (600_000, true, ts("2027-01-10T11:00:00+01:00"))
     );
-    let t = x.ask(Role::Triage, 0.5);
+    let t = x.ask(AgentKind::Categorizer, 0.5);
     waiting(&t).await;
     t.abort();
 }
@@ -888,19 +896,19 @@ async fn a_restart_charges_a_run_left_open_its_most() {
 #[tokio::test]
 async fn a_charge_that_cant_be_written_still_counts() {
     let x = world(roomy()).await;
-    let p = x.permit(Role::Drafter, 0.5).await;
+    let p = x.permit(AgentKind::Lead, 0.5).await;
     x.ledger.fail_charge(true);
     let r = w(p.finish(Outcome::Ran { cost: Some(0.4) })).await;
     assert!(r.is_err());
-    let s = x.status().roles[&Role::Drafter];
+    let s = x.status().roles[&AgentKind::Lead];
     assert_eq!((s.running, s.spent_usd, s.reserved_usd), (0, 0.4, 0.0));
 }
 
 // ---------------------------------------------------------------- inference
 
-fn request(role: Role, budget: f64) -> InferenceRequest {
+fn request(kind: AgentKind, budget: f64) -> InferenceRequest {
     InferenceRequest {
-        role,
+        kind,
         cwd: "/data/runs/t".into(),
         model: None,
         system_prompt: "Sort.".into(),
@@ -923,22 +931,22 @@ async fn an_inference_call_is_charged_what_it_cost() {
     let x = world(roomy()).await;
     let fake = FakeInference::new([costing(0.0013)]);
     let inf = GovernedInference::new(fake.clone(), x.gov.clone());
-    w(inf.generate_json(request(Role::Triage, 0.1), json!({})))
+    w(inf.generate_json(request(AgentKind::Categorizer, 0.1), json!({})))
         .await
         .unwrap();
-    assert_eq!(x.spent(Role::Triage), 0.0013);
+    assert_eq!(x.spent(AgentKind::Categorizer), 0.0013);
     assert_eq!(x.status().total.running, 0);
 }
 
 #[tokio::test]
 async fn a_waiting_inference_call_sends_nothing() {
-    let x = world(roomy().with(Role::Triage, Limit::new(1).per_day(1.0))).await;
-    let held = x.permit(Role::Triage, 0.1).await;
+    let x = world(roomy().with(AgentKind::Categorizer, Limit::new(1).per_day(1.0))).await;
+    let held = x.permit(AgentKind::Categorizer, 0.1).await;
     let fake = FakeInference::new([costing(0.001)]);
     let inf = Arc::new(GovernedInference::new(fake.clone(), x.gov.clone()));
     let inf2 = Arc::clone(&inf);
     let call = tokio::spawn(async move {
-        inf2.generate_json(request(Role::Triage, 0.1), json!({}))
+        inf2.generate_json(request(AgentKind::Categorizer, 0.1), json!({}))
             .await
     });
     waiting(&call).await;
@@ -980,9 +988,9 @@ async fn an_inference_call_is_charged_by_how_it_failed() {
     for (err, spent, failures) in cases {
         let x = world(roomy()).await;
         let inf = GovernedInference::new(FakeInference::new([Err(err.clone())]), x.gov.clone());
-        let r = w(inf.generate_json(request(Role::Triage, 0.1), json!({}))).await;
+        let r = w(inf.generate_json(request(AgentKind::Categorizer, 0.1), json!({}))).await;
         assert_eq!(r.unwrap_err(), err);
-        let u = x.status().roles[&Role::Triage];
+        let u = x.status().roles[&AgentKind::Categorizer];
         assert_eq!(
             (u.spent_usd, u.failed, u.running),
             (spent, failures, 0),
@@ -996,7 +1004,7 @@ async fn an_inference_request_that_cant_run_asks_for_no_permit() {
     let x = world(roomy()).await;
     let inf = GovernedInference::new(FakeInference::default(), x.gov.clone());
     // A session's role is not one structured calls run as.
-    let req = request(Role::Drafter, 0.1);
+    let req = request(AgentKind::Lead, 0.1);
     let r = w(inf.generate_json(req, json!({}))).await;
     assert!(matches!(r, Err(InferenceError::Spec(_))), "{r:?}");
     assert_eq!(x.ledger.entries(), []);
@@ -1004,9 +1012,9 @@ async fn an_inference_request_that_cant_run_asks_for_no_permit() {
 
 #[tokio::test]
 async fn a_refused_inference_call_says_so() {
-    let x = world(roomy().with(Role::Triage, Limit::new(1).per_day(1.0))).await;
+    let x = world(roomy().with(AgentKind::Categorizer, Limit::new(1).per_day(1.0))).await;
     let inf = GovernedInference::new(FakeInference::default(), x.gov.clone());
-    let r = w(inf.generate_json(request(Role::Triage, 2.0), json!({}))).await;
+    let r = w(inf.generate_json(request(AgentKind::Categorizer, 2.0), json!({}))).await;
     assert_eq!(
         r.unwrap_err(),
         InferenceError::Refused(Refused::MoreThanADay)
@@ -1034,14 +1042,18 @@ fn session(turns: Vec<Vec<Step>>) -> Script {
     }
 }
 
-fn sspec(role: Role, most: f64) -> armageddon_agents::SessionSpec {
-    let mut s = spec(role, Path::new("/data/runs/r1"));
+fn sspec(role: AgentKind, most: f64) -> armageddon_agents::SessionSpec {
+    let mut s = spec(
+        role,
+        SubagentCapability::ReadOnly,
+        Path::new("/data/runs/r1"),
+    );
     s.budget = Some(usd(most));
     s
 }
 
 /// A session of its own id.
-fn own(role: Role, most: f64) -> armageddon_agents::SessionSpec {
+fn own(role: AgentKind, most: f64) -> armageddon_agents::SessionSpec {
     let mut s = sspec(role, most);
     s.id = armageddon_agents::SessionId::random();
     s
@@ -1049,11 +1061,11 @@ fn own(role: Role, most: f64) -> armageddon_agents::SessionSpec {
 
 #[tokio::test]
 async fn an_admitted_session_dropped_before_it_starts_is_charged_nothing_and_frees_its_slot() {
-    let x = world(roomy().with(Role::Drafter, Limit::new(1))).await;
+    let x = world(roomy().with(AgentKind::Lead, Limit::new(1))).await;
     let fake = FakeRuntime::new([]);
     let record = fake.record();
     let rt = Arc::new(GovernedRuntime::new(fake, x.gov.clone()));
-    let (a, b) = (own(Role::Drafter, 0.5), own(Role::Drafter, 0.5));
+    let (a, b) = (own(AgentKind::Lead, 0.5), own(AgentKind::Lead, 0.5));
     let first = w(rt.admit(Ticket::of(&a, false))).await.unwrap();
     let next = {
         let (rt, b) = (Arc::clone(&rt), b.clone());
@@ -1067,7 +1079,7 @@ async fn an_admitted_session_dropped_before_it_starts_is_charged_nothing_and_fre
     assert_eq!(rt.waiting(b.id.as_str()), None);
     let c = x.ledger.entries()[0].charge.unwrap();
     assert_eq!((c.usd, c.failed, c.estimated), (0, true, false));
-    assert_eq!(x.spent(Role::Drafter), 0.0);
+    assert_eq!(x.spent(AgentKind::Lead), 0.0);
     assert!(record.actions().is_empty(), "{:?}", record.actions());
 }
 
@@ -1077,14 +1089,14 @@ async fn an_admitted_session_starts_only_the_spec_it_was_admitted_for() {
     let fake = FakeRuntime::new([session(vec![])]);
     let record = fake.record();
     let rt = GovernedRuntime::new(fake, x.gov.clone());
-    let a = own(Role::Drafter, 0.5);
-    for other in [own(Role::Drafter, 0.5), own(Role::Coder, 0.5), {
+    let a = own(AgentKind::Lead, 0.5);
+    for other in [own(AgentKind::Lead, 0.5), own(AgentKind::Subagent, 0.5), {
         let mut b = a.clone();
         b.budget = Some(usd(0.9));
         b
     }] {
         let mut other = other;
-        if other.role == Role::Coder {
+        if other.kind == AgentKind::Subagent {
             other.id = a.id.clone();
         }
         let admitted = w(rt.admit(Ticket::of(&a, false))).await.unwrap();
@@ -1095,21 +1107,21 @@ async fn an_admitted_session_starts_only_the_spec_it_was_admitted_for() {
     for e in x.ledger.entries() {
         assert_eq!(e.charge.unwrap().usd, 0);
     }
-    assert_eq!(x.status().roles[&Role::Drafter].running, 0);
+    assert_eq!(x.status().roles[&AgentKind::Lead].running, 0);
 }
 
 #[tokio::test]
 async fn a_session_stopped_while_queued_lets_the_next_take_the_slot() {
-    let x = world(roomy().with(Role::Drafter, Limit::new(1))).await;
+    let x = world(roomy().with(AgentKind::Lead, Limit::new(1))).await;
     let rt = Arc::new(GovernedRuntime::new(FakeRuntime::new([]), x.gov.clone()));
-    let first = w(rt.admit(Ticket::of(&own(Role::Drafter, 0.5), false)))
+    let first = w(rt.admit(Ticket::of(&own(AgentKind::Lead, 0.5), false)))
         .await
         .unwrap();
     let ask = |s: armageddon_agents::SessionSpec| {
         let rt = Arc::clone(&rt);
         tokio::spawn(async move { rt.admit(Ticket::of(&s, false)).await })
     };
-    let (stopped, after) = (own(Role::Drafter, 0.5), own(Role::Drafter, 0.5));
+    let (stopped, after) = (own(AgentKind::Lead, 0.5), own(AgentKind::Lead, 0.5));
     let stop = ask(stopped.clone());
     waiting(&stop).await;
     let next = ask(after.clone());
@@ -1134,7 +1146,7 @@ async fn a_session_stopped_while_queued_lets_the_next_take_the_slot() {
             .count(),
         0
     );
-    assert_eq!(x.status().roles[&Role::Drafter].running, 1);
+    assert_eq!(x.status().roles[&AgentKind::Lead].running, 1);
 }
 
 /// Runs a session: each message in `turns`, to its result, then `end`.
@@ -1183,7 +1195,7 @@ async fn a_session_is_charged_its_last_total_across_turns() {
         vec![result(Some(0.000_763))],
     ])]);
     let rt = GovernedRuntime::new(fake, x.gov.clone());
-    play(&rt, sspec(Role::Assistant, 1.0), false, 2, End::Close).await;
+    play(&rt, sspec(AgentKind::Lead, 1.0), false, 2, End::Close).await;
     let c = x.ledger.entries()[0].charge.unwrap();
     assert_eq!((c.usd, c.failed, c.session_total), (763, false, Some(763)));
     assert_eq!(x.status().total.running, 0);
@@ -1200,8 +1212,8 @@ async fn a_resumed_session_is_charged_what_it_added() {
         session(vec![vec![result(Some(0.000_894))]]),
     ]);
     let rt = GovernedRuntime::new(fake, x.gov.clone());
-    play(&rt, sspec(Role::Assistant, 1.0), false, 2, End::Close).await;
-    play(&rt, sspec(Role::Assistant, 1.0), true, 1, End::Close).await;
+    play(&rt, sspec(AgentKind::Lead, 1.0), false, 2, End::Close).await;
+    play(&rt, sspec(AgentKind::Lead, 1.0), true, 1, End::Close).await;
     let charges: Vec<u64> = x
         .ledger
         .entries()
@@ -1209,7 +1221,7 @@ async fn a_resumed_session_is_charged_what_it_added() {
         .map(|e| e.charge.unwrap().usd)
         .collect();
     assert_eq!(charges, [829, 65]);
-    assert_eq!(x.status().roles[&Role::Assistant].spent_usd, 0.000_894);
+    assert_eq!(x.status().roles[&AgentKind::Lead].spent_usd, 0.000_894);
 }
 
 #[tokio::test]
@@ -1219,13 +1231,13 @@ async fn a_session_resumed_after_a_restart_takes_its_total_from_the_ledger() {
         FakeRuntime::new([session(vec![vec![result(Some(0.000_829))]])]),
         x.gov.clone(),
     );
-    play(&first, sspec(Role::Assistant, 1.0), false, 1, End::Close).await;
+    play(&first, sspec(AgentKind::Lead, 1.0), false, 1, End::Close).await;
     // A new runtime, as after a restart: it knows the session only from the ledger.
     let again = GovernedRuntime::new(
         FakeRuntime::new([session(vec![vec![result(Some(0.000_894))]])]),
         x.gov.clone(),
     );
-    play(&again, sspec(Role::Assistant, 1.0), true, 1, End::Close).await;
+    play(&again, sspec(AgentKind::Lead, 1.0), true, 1, End::Close).await;
     assert_eq!(x.ledger.entries()[1].charge.unwrap().usd, 65);
 }
 
@@ -1239,8 +1251,8 @@ async fn a_resume_whose_total_starts_over_is_charged_that_total() {
         session(vec![vec![result(Some(0.000_100))]]),
     ]);
     let rt = GovernedRuntime::new(fake, x.gov.clone());
-    play(&rt, sspec(Role::Assistant, 1.0), false, 1, End::Close).await;
-    play(&rt, sspec(Role::Assistant, 1.0), true, 1, End::Close).await;
+    play(&rt, sspec(AgentKind::Lead, 1.0), false, 1, End::Close).await;
+    play(&rt, sspec(AgentKind::Lead, 1.0), true, 1, End::Close).await;
     assert_eq!(x.ledger.entries()[1].charge.unwrap().usd, 100);
 }
 
@@ -1253,7 +1265,7 @@ async fn a_session_killed_mid_turn_is_charged_at_least_its_most() {
             vec![text("working"), Step::Hang],
         ])]);
         let rt = GovernedRuntime::new(fake, x.gov.clone());
-        play(&rt, sspec(Role::Investigator, most), false, 1, End::Kill).await;
+        play(&rt, sspec(AgentKind::Subagent, most), false, 1, End::Kill).await;
         let c = x.ledger.entries()[0].charge.unwrap();
         assert_eq!((c.usd, c.failed), (charged, true), "{cost}");
     }
@@ -1264,7 +1276,7 @@ async fn a_session_with_no_result_is_charged_its_most() {
     let x = world(roomy()).await;
     let fake = FakeRuntime::new([session(vec![vec![text("hi"), Step::Exit(1)]])]);
     let rt = GovernedRuntime::new(fake, x.gov.clone());
-    let mut h = w(rt.start(sspec(Role::Drafter, 0.7))).await.unwrap();
+    let mut h = w(rt.start(sspec(AgentKind::Lead, 0.7))).await.unwrap();
     w(h.send("go")).await.unwrap();
     all(&mut h).await;
     let c = x.ledger.entries()[0].charge.unwrap();
@@ -1277,7 +1289,7 @@ async fn a_sessions_last_result_with_a_bad_cost_charges_its_most() {
         let x = world(roomy()).await;
         let fake = FakeRuntime::new([session(vec![vec![result(cost)]])]);
         let rt = GovernedRuntime::new(fake, x.gov.clone());
-        play(&rt, sspec(Role::Drafter, 0.7), false, 1, End::Close).await;
+        play(&rt, sspec(AgentKind::Lead, 0.7), false, 1, End::Close).await;
         assert_eq!(
             x.ledger.entries()[0].charge.unwrap().usd,
             700_000,
@@ -1298,7 +1310,7 @@ async fn a_session_with_no_budget_is_charged_what_it_reports_or_0_estimated() {
         ]),
     ]);
     let rt = GovernedRuntime::new(fake, x.gov.clone());
-    let mut s = sspec(Role::Investigator, 1.0);
+    let mut s = sspec(AgentKind::Subagent, 1.0);
     s.budget = None;
     play(&rt, s.clone(), false, 1, End::Close).await;
     let mut h = w(rt.start(s.clone())).await.unwrap();
@@ -1330,7 +1342,7 @@ async fn the_charge_is_written_before_exited_is_read() {
     let x = world(roomy()).await;
     let fake = FakeRuntime::new([session(vec![vec![result(Some(0.25))]])]);
     let rt = GovernedRuntime::new(fake, x.gov.clone());
-    let mut h = w(rt.start(sspec(Role::Drafter, 1.0))).await.unwrap();
+    let mut h = w(rt.start(sspec(AgentKind::Lead, 1.0))).await.unwrap();
     w(h.send("go")).await.unwrap();
     until(&mut h, is_result).await;
     w(h.close_input()).await.unwrap();
@@ -1343,13 +1355,14 @@ async fn the_charge_is_written_before_exited_is_read() {
 
 #[tokio::test]
 async fn a_session_that_waits_starts_nothing() {
-    let x = world(roomy().with(Role::Coder, Limit::new(1).per_day(15.0))).await;
-    let held = x.permit(Role::Coder, 1.0).await;
+    let x = world(roomy().with(AgentKind::Subagent, Limit::new(1).per_day(15.0))).await;
+    let held = x.permit(AgentKind::Subagent, 1.0).await;
     let fake = FakeRuntime::new([session(vec![vec![result(Some(0.1))]])]);
     let record = fake.record();
     let rt = Arc::new(GovernedRuntime::new(fake, x.gov.clone()));
     let rt2 = Arc::clone(&rt);
-    let t = tokio::spawn(async move { rt2.start(sspec(Role::Coder, 1.0)).await.map(|_| ()) });
+    let t =
+        tokio::spawn(async move { rt2.start(sspec(AgentKind::Subagent, 1.0)).await.map(|_| ()) });
     waiting(&t).await;
     assert_eq!(record.actions(), []);
     ran(held, 0.0).await;
@@ -1362,12 +1375,12 @@ async fn a_session_that_couldnt_start_is_charged_by_why() {
     // The fake with no script left answers `Other`: something ran, so its most.
     let x = world(roomy()).await;
     let rt = GovernedRuntime::new(FakeRuntime::new([]), x.gov.clone());
-    let r = w(rt.start(sspec(Role::Drafter, 0.7))).await;
+    let r = w(rt.start(sspec(AgentKind::Lead, 0.7))).await;
     assert!(matches!(r, Err(RuntimeError::Other(_))), "{r:?}");
-    let u = x.status().roles[&Role::Drafter];
+    let u = x.status().roles[&AgentKind::Lead];
     assert_eq!((u.spent_usd, u.failed, u.running), (0.7, 1, 0));
     // A spec that can't run is turned down before any permit.
-    let mut bad = sspec(Role::Drafter, 0.7);
+    let mut bad = sspec(AgentKind::Lead, 0.7);
     bad.mcp_config = "relative/mcp.json".into();
     let r = w(rt.start(bad)).await;
     assert!(matches!(r, Err(RuntimeError::Spec(_))), "{r:?}");
@@ -1379,7 +1392,7 @@ async fn a_dropped_session_handle_is_still_charged_when_it_exits() {
     let x = world(roomy()).await;
     let fake = FakeRuntime::new([session(vec![vec![result(Some(0.2)), Step::Exit(0)]])]);
     let rt = GovernedRuntime::new(fake, x.gov.clone());
-    let h = w(rt.start(sspec(Role::Drafter, 1.0))).await.unwrap();
+    let h = w(rt.start(sspec(AgentKind::Lead, 1.0))).await.unwrap();
     w(h.send("go")).await.unwrap();
     drop(h);
     eventually("the charge", || x.ledger.entries()[0].charge.is_some()).await;
@@ -1390,21 +1403,21 @@ async fn a_dropped_session_handle_is_still_charged_when_it_exits() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn under_load_no_limit_is_passed_and_every_run_is_charged_once() {
-    const ROLES: [Role; 4] = [Role::Triage, Role::Drafter, Role::Reviewer, Role::Coder];
+    const ROLES: [AgentKind; 3] = [AgentKind::Categorizer, AgentKind::Lead, AgentKind::Subagent];
     let limits = ROLES
         .iter()
         .fold(Limits::new(Limit::new(5).per_day(100.0)), |l, r| {
             l.with(*r, Limit::new(2).per_day(100.0))
         });
     let x = Arc::new(world(limits).await);
-    let running: Arc<Vec<AtomicU32>> = Arc::new((0..5).map(|_| AtomicU32::new(0)).collect());
+    let running: Arc<Vec<AtomicU32>> = Arc::new((0..4).map(|_| AtomicU32::new(0)).collect());
     let ran_ids = Arc::new(std::sync::Mutex::new(BTreeSet::new()));
     let tasks: Vec<_> = (0..300u32)
         .map(|i| {
             let (x, running, ran_ids) =
                 (Arc::clone(&x), Arc::clone(&running), Arc::clone(&ran_ids));
             tokio::spawn(async move {
-                let ri = (i % 4) as usize;
+                let ri = (i % 3) as usize;
                 let role = ROLES[ri];
                 let ask = x.gov.permit(role, Some(usd(0.01)));
                 let p = if i % 3 == 0 {
@@ -1418,13 +1431,13 @@ async fn under_load_no_limit_is_passed_and_every_run_is_charged_once() {
                     ask.await.unwrap()
                 };
                 let mine = running[ri].fetch_add(1, Ordering::SeqCst) + 1;
-                let all = running[4].fetch_add(1, Ordering::SeqCst) + 1;
+                let all = running[3].fetch_add(1, Ordering::SeqCst) + 1;
                 assert!(mine <= 2, "{role:?} ran {mine} at once");
                 assert!(all <= 5, "{all} ran at once");
                 ran_ids.lock().unwrap().insert(p.id().clone());
                 tokio::time::sleep(Duration::from_micros(200)).await;
                 running[ri].fetch_sub(1, Ordering::SeqCst);
-                running[4].fetch_sub(1, Ordering::SeqCst);
+                running[3].fetch_sub(1, Ordering::SeqCst);
                 if i % 5 == 0 {
                     drop(p);
                 } else {
@@ -1470,12 +1483,12 @@ async fn under_load_no_limit_is_passed_and_every_run_is_charged_once() {
 
 #[tokio::test]
 async fn status_shows_what_runs_and_what_waits() {
-    let x = world(roomy().with(Role::Drafter, Limit::new(1).per_day(10.0))).await;
-    let _p = x.permit(Role::Drafter, 0.5).await;
-    let t = x.ask(Role::Drafter, 0.25);
+    let x = world(roomy().with(AgentKind::Lead, Limit::new(1).per_day(10.0))).await;
+    let _p = x.permit(AgentKind::Lead, 0.5).await;
+    let t = x.ask(AgentKind::Lead, 0.25);
     waiting(&t).await;
     let s = x.status();
-    let d = s.roles[&Role::Drafter];
+    let d = s.roles[&AgentKind::Lead];
     assert_eq!(
         (
             d.running,
@@ -1487,7 +1500,7 @@ async fn status_shows_what_runs_and_what_waits() {
         (1, 1, 0.5, Some(10.0), 1)
     );
     assert_eq!(s.total.at_once, 6);
-    assert_eq!(s.queue[0].role, Role::Drafter);
+    assert_eq!(s.queue[0].role, AgentKind::Lead);
     assert_eq!(s.queue[0].most_usd, Some(0.25));
     assert_eq!(s.queue[0].since, ts("2027-01-10T12:00:00+01:00"));
     assert_eq!(x.queued(), 1);
@@ -1506,8 +1519,8 @@ async fn a_session_whose_last_result_is_an_error_is_counted_failed() {
         },
     ))]])]);
     let rt = GovernedRuntime::new(fake, x.gov.clone());
-    play(&rt, sspec(Role::Drafter, 0.3), false, 1, End::Close).await;
-    let u = x.status().roles[&Role::Drafter];
+    play(&rt, sspec(AgentKind::Lead, 0.3), false, 1, End::Close).await;
+    let u = x.status().roles[&AgentKind::Lead];
     assert_eq!((u.spent_usd, u.failed), (0.31, 1));
 }
 
@@ -1523,18 +1536,18 @@ async fn run_ids_sort_by_when_they_were_made() {
 
 #[tokio::test]
 async fn a_clock_set_back_keeps_todays_spending() {
-    let x = world(roomy().with(Role::Triage, Limit::new(1).per_day(1.0))).await;
-    ran(x.permit(Role::Triage, 1.0).await, 1.0).await;
-    let p = x.permit(Role::Drafter, 0.1).await;
+    let x = world(roomy().with(AgentKind::Categorizer, Limit::new(1).per_day(1.0))).await;
+    ran(x.permit(AgentKind::Categorizer, 1.0).await, 1.0).await;
+    let p = x.permit(AgentKind::Lead, 0.1).await;
     w(p.finish(Outcome::NothingRan)).await.unwrap();
     x.wall.set(ts("2027-01-09T12:00:00+01:00"));
     // Read while the clock is back: still the 10th, still spent.
     let s = x.status();
     assert_eq!(s.day, jiff::civil::date(2027, 1, 10));
-    assert_eq!(s.roles[&Role::Triage].spent_usd, 1.0);
+    assert_eq!(s.roles[&AgentKind::Categorizer].spent_usd, 1.0);
     x.wall.set(ts("2027-01-10T12:00:01+01:00"));
     let s = x.status();
-    assert_eq!(s.roles[&Role::Triage].spent_usd, 1.0);
+    assert_eq!(s.roles[&AgentKind::Categorizer].spent_usd, 1.0);
     assert_eq!(s.total.failed, 1);
     assert_eq!(s.day, jiff::civil::date(2027, 1, 10));
 }
@@ -1542,13 +1555,13 @@ async fn a_clock_set_back_keeps_todays_spending() {
 #[tokio::test]
 async fn a_new_day_starts_with_nothing_spent_and_nothing_failed() {
     let x = world(roomy()).await;
-    ran(x.permit(Role::Drafter, 0.5).await, 0.5).await;
-    let p = x.permit(Role::Drafter, 0.1).await;
+    ran(x.permit(AgentKind::Lead, 0.5).await, 0.5).await;
+    let p = x.permit(AgentKind::Lead, 0.1).await;
     w(p.finish(Outcome::NothingRan)).await.unwrap();
-    assert_eq!(x.status().roles[&Role::Drafter].failed, 1);
+    assert_eq!(x.status().roles[&AgentKind::Lead].failed, 1);
     x.wall.set(ts("2027-01-11T00:00:00+01:00"));
     let s = x.status();
-    let d = s.roles[&Role::Drafter];
+    let d = s.roles[&AgentKind::Lead];
     assert_eq!((d.spent_usd, d.failed), (0.0, 0));
     assert_eq!((s.total.spent_usd, s.total.failed), (0.0, 0));
 }
@@ -1557,7 +1570,7 @@ async fn a_new_day_starts_with_nothing_spent_and_nothing_failed() {
 async fn the_total_turned_off_refuses_every_role() {
     let x = world(roomy().with_total(Limit::new(0).per_day(25.0))).await;
     assert_eq!(
-        w(x.gov.permit(Role::Drafter, Some(usd(0.1))))
+        w(x.gov.permit(AgentKind::Lead, Some(usd(0.1))))
             .await
             .unwrap_err(),
         Refused::Off
@@ -1567,8 +1580,8 @@ async fn the_total_turned_off_refuses_every_role() {
 #[tokio::test]
 async fn what_is_reserved_counts_against_the_totals_day() {
     let x = world(roomy().with_total(Limit::new(6).per_day(1.0))).await;
-    let a = x.permit(Role::Drafter, 0.6).await;
-    let b = x.ask(Role::Reviewer, 0.6);
+    let a = x.permit(AgentKind::Lead, 0.6).await;
+    let b = x.ask(AgentKind::Categorizer, 0.6);
     waiting(&b).await;
     let s = x.status();
     assert_eq!(s.total.reserved_usd, 0.6);
@@ -1585,11 +1598,11 @@ async fn what_is_reserved_counts_against_the_totals_day() {
 #[tokio::test]
 async fn roles_take_freed_slots_in_the_order_they_asked() {
     let x = world(roomy().with_total(Limit::new(1).per_day(25.0))).await;
-    let held = x.permit(Role::Coder, 0.1).await;
+    let held = x.permit(AgentKind::Subagent, 0.1).await;
     // The reviewer asks first; the drafter, which sorts before it, second.
-    let reviewer = x.ask(Role::Reviewer, 0.1);
+    let reviewer = x.ask(AgentKind::Categorizer, 0.1);
     settle().await;
-    let drafter = x.ask(Role::Drafter, 0.1);
+    let drafter = x.ask(AgentKind::Lead, 0.1);
     waiting(&drafter).await;
     ran(held, 0.0).await;
     let r = w(reviewer).await.unwrap().unwrap();
@@ -1600,13 +1613,13 @@ async fn roles_take_freed_slots_in_the_order_they_asked() {
 
 #[tokio::test]
 async fn every_waiter_that_fits_starts_when_the_day_turns() {
-    let x = world(roomy().with(Role::Triage, Limit::new(3).per_day(1.0))).await;
-    ran(x.permit(Role::Triage, 1.0).await, 1.0).await;
-    let a = x.ask(Role::Triage, 0.1);
+    let x = world(roomy().with(AgentKind::Categorizer, Limit::new(3).per_day(1.0))).await;
+    ran(x.permit(AgentKind::Categorizer, 1.0).await, 1.0).await;
+    let a = x.ask(AgentKind::Categorizer, 0.1);
     settle().await;
-    let b = x.ask(Role::Triage, 0.1);
+    let b = x.ask(AgentKind::Categorizer, 0.1);
     settle().await;
-    let c = x.ask(Role::Triage, 0.1);
+    let c = x.ask(AgentKind::Categorizer, 0.1);
     waiting(&c).await;
     x.wall.set(ts("2027-01-11T00:00:00+01:00"));
     for t in [a, b, c] {
@@ -1619,23 +1632,27 @@ async fn a_charge_counts_against_the_day_it_is_made() {
     let (gov, g, wall) = gated_with_wall(roomy()).await;
     // Made at 23:59:59 and written after midnight: yesterday's.
     wall.set(ts("2027-01-10T23:59:59+01:00"));
-    let p = w(gov.permit(Role::Drafter, Some(usd(0.5)))).await.unwrap();
+    let p = w(gov.permit(AgentKind::Lead, Some(usd(0.5))))
+        .await
+        .unwrap();
     g.hold_charge.store(true, Ordering::SeqCst);
     let f = tokio::spawn(async move { p.finish(Outcome::Ran { cost: Some(0.2) }).await });
     settle().await;
     wall.set(ts("2027-01-11T00:00:01+01:00"));
     g.gate.notify_one();
     w(f).await.unwrap().unwrap();
-    assert_eq!(gov.status().roles[&Role::Drafter].spent_usd, 0.0);
+    assert_eq!(gov.status().roles[&AgentKind::Lead].spent_usd, 0.0);
     // Reserved before midnight and made after: today's.
     g.hold_charge.store(false, Ordering::SeqCst);
     wall.set(ts("2027-01-11T23:59:00+01:00"));
-    let p = w(gov.permit(Role::Drafter, Some(usd(0.5)))).await.unwrap();
+    let p = w(gov.permit(AgentKind::Lead, Some(usd(0.5))))
+        .await
+        .unwrap();
     wall.set(ts("2027-01-12T00:00:01+01:00"));
     w(p.finish(Outcome::Ran { cost: Some(0.3) })).await.unwrap();
     let s = gov.status();
     assert_eq!(s.day, jiff::civil::date(2027, 1, 12));
-    assert_eq!(s.roles[&Role::Drafter].spent_usd, 0.3);
+    assert_eq!(s.roles[&AgentKind::Lead].spent_usd, 0.3);
 }
 
 /// A runtime whose `claude` isn't there.
@@ -1670,28 +1687,28 @@ impl AgentRuntime for NoClaude {
 async fn a_session_whose_claude_cant_start_is_charged_nothing() {
     let x = world(roomy()).await;
     let rt = GovernedRuntime::new(NoClaude, x.gov.clone());
-    let r = w(rt.start(sspec(Role::Drafter, 0.7))).await;
+    let r = w(rt.start(sspec(AgentKind::Lead, 0.7))).await;
     assert!(matches!(r, Err(RuntimeError::Spawn(_))), "{r:?}");
-    let u = x.status().roles[&Role::Drafter];
+    let u = x.status().roles[&AgentKind::Lead];
     assert_eq!((u.spent_usd, u.failed, u.running), (0.0, 1, 0));
 }
 
 #[tokio::test]
 async fn new_limits_admit_every_waiter_that_now_fits_in_one_go() {
-    let x = world(roomy().with(Role::Triage, Limit::new(3).per_day(1.0))).await;
-    ran(x.permit(Role::Triage, 1.0).await, 1.0).await;
-    let a = x.ask(Role::Triage, 0.1);
+    let x = world(roomy().with(AgentKind::Categorizer, Limit::new(3).per_day(1.0))).await;
+    ran(x.permit(AgentKind::Categorizer, 1.0).await, 1.0).await;
+    let a = x.ask(AgentKind::Categorizer, 0.1);
     settle().await;
-    let b = x.ask(Role::Triage, 0.1);
+    let b = x.ask(AgentKind::Categorizer, 0.1);
     waiting(&b).await;
     x.gov
-        .set_limits(roomy().with(Role::Triage, Limit::new(3).per_day(2.0)));
+        .set_limits(roomy().with(AgentKind::Categorizer, Limit::new(3).per_day(2.0)));
     // Held, so no release starts the second: one dispatch admits both.
     let mut held = Vec::new();
     for t in [a, b] {
         held.push(w(t).await.unwrap().unwrap());
     }
-    assert_eq!(x.status().roles[&Role::Triage].running, 2);
+    assert_eq!(x.status().roles[&AgentKind::Categorizer].running, 2);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1702,7 +1719,7 @@ async fn a_handle_dropped_before_its_first_event_is_still_charged_its_cost() {
         turns: vec![],
     }]);
     let rt = GovernedRuntime::new(fake, x.gov.clone());
-    let h = w(rt.start(sspec(Role::Drafter, 1.0))).await.unwrap();
+    let h = w(rt.start(sspec(AgentKind::Lead, 1.0))).await.unwrap();
     // On this one thread, nothing has been forwarded yet: the result finds no reader.
     drop(h);
     eventually("the charge", || x.ledger.entries()[0].charge.is_some()).await;
@@ -1714,14 +1731,14 @@ async fn a_handle_dropped_before_its_first_event_is_still_charged_its_cost() {
 
 #[tokio::test]
 async fn a_charge_made_while_the_clock_reads_an_earlier_day_still_counts() {
-    let x = world(roomy().with(Role::Triage, Limit::new(1).per_day(1.0))).await;
+    let x = world(roomy().with(AgentKind::Categorizer, Limit::new(1).per_day(1.0))).await;
     x.wall.set(ts("2027-01-09T12:00:00+01:00"));
-    ran(x.permit(Role::Triage, 0.6).await, 0.6).await;
+    ran(x.permit(AgentKind::Categorizer, 0.6).await, 0.6).await;
     let s = x.status();
     assert_eq!(s.day, jiff::civil::date(2027, 1, 10));
-    assert_eq!(s.roles[&Role::Triage].spent_usd, 0.6);
+    assert_eq!(s.roles[&AgentKind::Categorizer].spent_usd, 0.6);
     assert_eq!(s.total.spent_usd, 0.6);
-    let t = x.ask(Role::Triage, 0.6);
+    let t = x.ask(AgentKind::Categorizer, 0.6);
     waiting(&t).await;
     t.abort();
 }
@@ -1730,27 +1747,27 @@ async fn a_charge_made_while_the_clock_reads_an_earlier_day_still_counts() {
 async fn a_charge_made_after_moving_west_across_midnight_still_counts() {
     let wall = ManualWall::new(ts("2027-01-10T00:30:00+01:00"), cet());
     let x = world_with(
-        roomy().with(Role::Triage, Limit::new(1).per_day(1.0)),
+        roomy().with(AgentKind::Categorizer, Limit::new(1).per_day(1.0)),
         MemoryLedger::default(),
         wall,
     )
     .await;
     // 18:30 on the 9th in New York.
     x.wall.set_tz(est());
-    ran(x.permit(Role::Triage, 0.6).await, 0.6).await;
+    ran(x.permit(AgentKind::Categorizer, 0.6).await, 0.6).await;
     let s = x.status();
     assert_eq!(s.day, jiff::civil::date(2027, 1, 10));
-    assert_eq!(s.roles[&Role::Triage].spent_usd, 0.6);
-    let t = x.ask(Role::Triage, 0.6);
+    assert_eq!(s.roles[&AgentKind::Categorizer].spent_usd, 0.6);
+    let t = x.ask(AgentKind::Categorizer, 0.6);
     waiting(&t).await;
     t.abort();
 }
 
 #[tokio::test]
 async fn while_the_clock_reads_an_earlier_day_the_day_turns_after_the_governors() {
-    let x = world(roomy().with(Role::Triage, Limit::new(1).per_day(1.0))).await;
-    ran(x.permit(Role::Triage, 1.0).await, 1.0).await;
-    let t = x.ask(Role::Triage, 0.1);
+    let x = world(roomy().with(AgentKind::Categorizer, Limit::new(1).per_day(1.0))).await;
+    ran(x.permit(AgentKind::Categorizer, 1.0).await, 1.0).await;
+    let t = x.ask(AgentKind::Categorizer, 0.1);
     waiting(&t).await;
     x.wall.set(ts("2027-01-09T12:00:00+01:00"));
     let turn = ts("2027-01-11T00:00:00+01:00");
@@ -1768,7 +1785,7 @@ async fn while_the_clock_reads_an_earlier_day_the_day_turns_after_the_governors(
 #[tokio::test]
 async fn a_run_left_open_yesterday_is_charged_to_yesterday() {
     let x = reopened(vec![entry(
-        Role::Triage,
+        AgentKind::Categorizer,
         600_000,
         "2027-01-09T23:00:00+01:00",
         None,
@@ -1776,8 +1793,8 @@ async fn a_run_left_open_yesterday_is_charged_to_yesterday() {
     .await;
     let c = x.ledger.entries()[0].charge.unwrap();
     assert_eq!((c.usd, c.at), (600_000, ts("2027-01-09T23:00:00+01:00")));
-    assert_eq!(x.spent(Role::Triage), 0.0);
-    x.permit(Role::Triage, 1.0).await;
+    assert_eq!(x.spent(AgentKind::Categorizer), 0.0);
+    x.permit(AgentKind::Categorizer, 1.0).await;
 }
 
 #[tokio::test]
@@ -1785,14 +1802,14 @@ async fn a_charge_stamped_on_a_later_day_still_counts_after_a_restart() {
     // The clock ran a day ahead, a run was charged, the clock was set right and the daemon
     // restarted the same real day.
     let x = reopened(vec![entry(
-        Role::Triage,
+        AgentKind::Categorizer,
         600_000,
         "2027-01-11T09:00:00+01:00",
         Some(600_000),
     )])
     .await;
-    assert_eq!(x.spent(Role::Triage), 0.6);
-    let t = x.ask(Role::Triage, 0.6);
+    assert_eq!(x.spent(AgentKind::Categorizer), 0.6);
+    let t = x.ask(AgentKind::Categorizer, 0.6);
     waiting(&t).await;
     t.abort();
 }

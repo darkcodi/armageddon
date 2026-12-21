@@ -1,0 +1,453 @@
+//! The Categorizer: batches incoming events and routes them into active workstreams,
+//! pending workstream proposals, new workstream proposals, or discards them.
+//!
+//! Zero playbooks appear anywhere in the Categorizer. Playbook evaluation happens inside each
+//! workstream's persistent Lead agent.
+
+pub mod collector;
+pub mod prompt;
+pub mod rules;
+pub mod schema;
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use armageddon_proto::Event;
+use armageddon_proto::ids::{BridgeId, EventId};
+use armageddon_proto::local_api::bounds::cut_text;
+use armageddon_proto::local_api::workstreams::Priority;
+use serde::{Deserialize, Serialize};
+
+pub use collector::{
+    Collector, CollectorTiming, DEFAULT_COOLDOWN, DEFAULT_DEBOUNCE, DEFAULT_FAST_LANE_COOLDOWN,
+    MAX_EVENTS, is_fast_lane,
+};
+pub use prompt::{ActiveWorkstream, CategorizerData, EventView, PendingProposal, build_prompt};
+pub use rules::{Ruled, rule};
+pub use schema::{
+    AnswerError, CategorizeAction, CategorizeAnswer, CategorizeVerdict, MAX_WHY_CHARS, validate,
+};
+
+use crate::model::AgentKind;
+use crate::prompt::{Nonce, PromptError, mask_tokens};
+use crate::runtime::{Inference, InferenceError, generate};
+use crate::spec::{Budget, InferenceRequest};
+
+/// Default timeout for one Categorizer inference call.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Default bridge id used by test/fake helpers when constructing events without an explicit bridge.
+#[cfg(any(test, feature = "fake"))]
+#[allow(clippy::expect_used, reason = "test helper with static valid BridgeId")]
+pub fn default_bridge() -> BridgeId {
+    "bridge".parse().expect("static bridge id is valid")
+}
+
+/// Identifies one event across bridges.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct EventKey {
+    pub bridge: BridgeId,
+    pub id: EventId,
+}
+
+/// Why an event was settled mechanically before reaching the Categorizer model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Skip {
+    /// Occurred before its scope was first declared (or before its bridge was added).
+    History,
+    /// Deleted event tombstone (`SPEC §10.3`).
+    Tombstone,
+    /// Echo of an action Armageddon itself sent.
+    ArmageddonSent,
+}
+
+/// One event prepared for the Categorizer collector and skip rules.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CategorizerEvent {
+    pub bridge: BridgeId,
+    pub event: Event,
+    pub answered: bool,
+    pub history: bool,
+    pub sent_by_armageddon: bool,
+}
+
+impl CategorizerEvent {
+    #[cfg(test)]
+    pub fn new(event: Event) -> Self {
+        Self {
+            bridge: default_bridge(),
+            event,
+            answered: false,
+            history: false,
+            sent_by_armageddon: false,
+        }
+    }
+
+    pub fn key(&self) -> EventKey {
+        EventKey {
+            bridge: self.bridge.clone(),
+            id: self.event.id.clone(),
+        }
+    }
+}
+
+/// Runtime settings for the Categorizer inference call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CategorizerConfig {
+    pub cwd: PathBuf,
+    pub model: Option<String>,
+    pub budget_usd: Option<f64>,
+    pub timeout: Duration,
+}
+
+impl CategorizerConfig {
+    pub fn new(cwd: PathBuf) -> Self {
+        Self {
+            cwd,
+            model: None,
+            budget_usd: None,
+            timeout: DEFAULT_TIMEOUT,
+        }
+    }
+}
+
+/// Everything the Categorizer reads for one burst.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CategorizerInput {
+    pub events: Vec<CategorizerEvent>,
+    pub active_workstreams: Vec<ActiveWorkstream>,
+    pub pending_proposals: Vec<PendingProposal>,
+    pub categorizer_notes: String,
+}
+
+/// One event's settled decision from the Categorizer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategorizedEvent {
+    pub key: EventKey,
+    pub action: CategorizeAction,
+    pub workstream_ids: Vec<String>,
+    pub proposal_key: Option<String>,
+    pub proposal_title: Option<String>,
+    pub proposal_goal: Option<String>,
+    pub proposal_priority: Option<Priority>,
+    pub proposal_folders: Vec<String>,
+    pub why: String,
+}
+
+/// The result of one Categorizer inference call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CategorizeResult {
+    pub events: Vec<CategorizedEvent>,
+    pub cost_usd: Option<f64>,
+    pub model: Option<String>,
+    pub version: Option<String>,
+}
+
+/// Why a Categorizer call could not produce valid verdicts.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum CategorizeError {
+    #[error("no events to categorize")]
+    Empty,
+    #[error(transparent)]
+    Prompt(#[from] PromptError),
+    #[error(transparent)]
+    Inference(#[from] InferenceError),
+    #[error(transparent)]
+    InvalidAnswer(#[from] AnswerError),
+}
+
+fn event_view(idx: usize, ev: &CategorizerEvent) -> EventView {
+    let e = &ev.event;
+    let title = e.title.as_deref().map(|s| {
+        let mut t = mask_tokens(s).into_owned();
+        cut_text(&mut t, 300);
+        t
+    });
+    let text = e.text.as_ref().map(|s| {
+        let mut t = mask_tokens(s.as_str()).into_owned();
+        cut_text(&mut t, 2_000);
+        t
+    });
+    let author = e.actor.as_ref().map(|a| a.name.clone());
+    EventView {
+        r#ref: format!("e{}", idx + 1),
+        bridge: ev.bridge.as_str().to_owned(),
+        id: e.id.as_str().to_owned(),
+        kind: e.kind.as_str().to_owned(),
+        occurred_at: e.occurred_at.to_string(),
+        subject: e.subject.as_str().to_owned(),
+        refs: e.refs.iter().map(|r| r.as_str().to_owned()).collect(),
+        title,
+        text,
+        author,
+        actor_is_me: e.actor.as_ref().is_some_and(|a| a.is_me),
+        mentions_me: e.mentions_me,
+        answered: ev.answered,
+    }
+}
+
+/// Runs the Categorizer over one burst of events using `inference`.
+pub async fn categorize(
+    inference: &dyn Inference,
+    config: &CategorizerConfig,
+    nonce: Nonce,
+    input: &CategorizerInput,
+) -> Result<CategorizeResult, CategorizeError> {
+    if input.events.is_empty() {
+        return Err(CategorizeError::Empty);
+    }
+    let data = CategorizerData {
+        active_workstreams: input.active_workstreams.clone(),
+        pending_proposals: input.pending_proposals.clone(),
+        events: input
+            .events
+            .iter()
+            .enumerate()
+            .map(|(i, ev)| event_view(i, ev))
+            .collect(),
+    };
+    let built = build_prompt(nonce, &data, &input.categorizer_notes)?;
+    let budget = config.budget_usd.and_then(|u| Budget::usd(u).ok());
+    let req = InferenceRequest {
+        kind: AgentKind::Categorizer,
+        cwd: config.cwd.clone(),
+        model: config.model.clone(),
+        system_prompt: built.system().to_owned(),
+        prompt: built.user().to_owned(),
+        budget,
+        timeout: config.timeout,
+    };
+    let generated = generate::<CategorizeAnswer>(inference, req).await?;
+
+    let known_ws: BTreeSet<String> = input
+        .active_workstreams
+        .iter()
+        .map(|w| w.id.clone())
+        .collect();
+    let existing_props: BTreeSet<String> = input
+        .pending_proposals
+        .iter()
+        .map(|p| p.id.clone())
+        .collect();
+    validate(
+        &generated.value,
+        input.events.len(),
+        &known_ws,
+        &existing_props,
+    )?;
+
+    let mut events = Vec::with_capacity(input.events.len());
+    for (i, ev) in input.events.iter().enumerate() {
+        let ref_name = format!("e{}", i + 1);
+        let Some(v) = generated
+            .value
+            .verdicts
+            .iter()
+            .find(|v| v.event == ref_name)
+        else {
+            return Err(CategorizeError::InvalidAnswer(AnswerError::MissingEvent(
+                ref_name,
+            )));
+        };
+        events.push(CategorizedEvent {
+            key: ev.key(),
+            action: v.action,
+            workstream_ids: v.workstream_ids.clone(),
+            proposal_key: v.proposal_key.clone(),
+            proposal_title: v.proposal_title.clone(),
+            proposal_goal: v.proposal_goal.clone(),
+            proposal_priority: v.proposal_priority,
+            proposal_folders: v.proposal_folders.clone(),
+            why: v.why.clone(),
+        });
+    }
+
+    Ok(CategorizeResult {
+        events,
+        cost_usd: generated.cost_usd,
+        model: generated.model,
+        version: generated.version,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::FakeInference;
+    use serde_json::json;
+
+    fn sample_event(n: usize) -> CategorizerEvent {
+        let event: Event = serde_json::from_value(json!({
+            "id": format!("slack:msg:C1:1734259000.{n:06}"),
+            "kind": "message.mention",
+            "occurred_at": "2026-12-15T09:00:00Z",
+            "subject": format!("slack:thread:C1:{n}"),
+            "title": "Billing retry",
+            "body": "Can we investigate the refund rounding bug?",
+            "mentions_me": true
+        }))
+        .unwrap();
+        CategorizerEvent::new(event)
+    }
+
+    #[test]
+    fn prompt_has_zero_playbooks_and_separates_notes_from_untrusted_data() {
+        let nonce = Nonce::fixed([0xab; 16]);
+        let data = CategorizerData {
+            active_workstreams: vec![ActiveWorkstream {
+                id: "ws_01JFW000000000000000000001".into(),
+                title: "Refund rounding".into(),
+                goal: Some("Fix rounding drift".into()),
+                priority: Priority::High,
+                folders: vec!["/srv/billing".into()],
+                linked_refs: vec!["jira:issue:PAY-42".into()],
+            }],
+            pending_proposals: vec![PendingProposal {
+                id: "wsp_01JFW000000000000000000001".into(),
+                title: "Invoice export".into(),
+                goal: None,
+                priority: Priority::Normal,
+                folders: vec![],
+                event_snippets: vec!["Need CSV export".into()],
+            }],
+            events: vec![event_view(0, &sample_event(1))],
+        };
+        let notes = "Route anything mentioning PAY-42 to Refund rounding.";
+        let built = build_prompt(nonce, &data, notes).unwrap();
+
+        // Zero playbook references in system prompt, guidance, or data block
+        assert!(!built.system().to_lowercase().contains("playbook_id"));
+        assert!(!built.data().unwrap().to_lowercase().contains("playbook"));
+
+        // Schema has zero playbook fields
+        let schema_str = crate::runtime::schema_for::<CategorizeAnswer>().to_string();
+        assert!(!schema_str.to_lowercase().contains("playbook"));
+
+        // categorizer_notes are inside <<<GUIDANCE n>>>, NOT inside <<<DATA n>>>
+        let guidance = built.guidance().expect("guidance block present");
+        assert!(guidance.contains(notes));
+        let data_block = built.data().expect("data block present");
+        assert!(!data_block.contains(notes));
+        let user = built.user();
+        let g_pos = user.find("<<<GUIDANCE").unwrap();
+        let d_pos = user.find("<<<DATA").unwrap();
+        assert!(
+            g_pos < d_pos,
+            "guidance must appear separate from and before data block"
+        );
+    }
+
+    #[test]
+    fn validates_in_batch_and_cross_batch_proposals() {
+        let known_ws: BTreeSet<String> = ["ws_1".to_owned()].into_iter().collect();
+        let existing_props: BTreeSet<String> = ["wsp_1".to_owned()].into_iter().collect();
+
+        // Valid: e1 links, e2 attaches to existing wsp_1, e3+e4 share new_1 (only e3 gives title), e5 discards
+        let ok = CategorizeAnswer {
+            verdicts: vec![
+                CategorizeVerdict {
+                    event: "e1".into(),
+                    action: CategorizeAction::Link,
+                    workstream_ids: vec!["ws_1".into()],
+                    proposal_key: None,
+                    proposal_title: None,
+                    proposal_goal: None,
+                    proposal_priority: None,
+                    proposal_folders: vec![],
+                    why: "Matches ws_1.".into(),
+                },
+                CategorizeVerdict {
+                    event: "e2".into(),
+                    action: CategorizeAction::ProposeWorkstream,
+                    workstream_ids: vec![],
+                    proposal_key: Some("wsp_1".into()),
+                    proposal_title: None,
+                    proposal_goal: None,
+                    proposal_priority: None,
+                    proposal_folders: vec![],
+                    why: "Continues pending proposal.".into(),
+                },
+                CategorizeVerdict {
+                    event: "e3".into(),
+                    action: CategorizeAction::ProposeWorkstream,
+                    workstream_ids: vec![],
+                    proposal_key: Some("new_1".into()),
+                    proposal_title: Some("Cache invalidation".into()),
+                    proposal_goal: Some("Investigate stale reads".into()),
+                    proposal_priority: Some(Priority::High),
+                    proposal_folders: vec!["/repo/cache".into()],
+                    why: "New topic.".into(),
+                },
+                CategorizeVerdict {
+                    event: "e4".into(),
+                    action: CategorizeAction::ProposeWorkstream,
+                    workstream_ids: vec![],
+                    proposal_key: Some("new_1".into()),
+                    proposal_title: None,
+                    proposal_goal: None,
+                    proposal_priority: None,
+                    proposal_folders: vec![],
+                    why: "Same new topic.".into(),
+                },
+                CategorizeVerdict {
+                    event: "e5".into(),
+                    action: CategorizeAction::Discard,
+                    workstream_ids: vec![],
+                    proposal_key: None,
+                    proposal_title: None,
+                    proposal_goal: None,
+                    proposal_priority: None,
+                    proposal_folders: vec![],
+                    why: "Bot noise.".into(),
+                },
+            ],
+        };
+        assert_eq!(validate(&ok, 5, &known_ws, &existing_props), Ok(()));
+
+        // New temp key without any title is rejected
+        let mut missing_title = ok.clone();
+        missing_title.verdicts[2].proposal_title = None;
+        assert!(matches!(
+            validate(&missing_title, 5, &known_ws, &existing_props),
+            Err(AnswerError::MissingProposalTitle { .. })
+        ));
+
+        // Unknown workstream id rejected
+        let mut bad_ws = ok.clone();
+        bad_ws.verdicts[0].workstream_ids = vec!["ws_unknown".into()];
+        assert!(matches!(
+            validate(&bad_ws, 5, &known_ws, &existing_props),
+            Err(AnswerError::UnknownWorkstream { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn categorize_runs_through_inference_trait() {
+        let fake = FakeInference::new(vec![FakeInference::value(json!({
+            "verdicts": [{
+                "event": "e1",
+                "action": "discard",
+                "workstream_ids": [],
+                "proposal_key": null,
+                "proposal_title": null,
+                "proposal_goal": null,
+                "proposal_priority": null,
+                "proposal_folders": [],
+                "why": "Not actionable."
+            }]
+        }))]);
+        let cfg = CategorizerConfig::new(PathBuf::from("/tmp/empty"));
+        let input = CategorizerInput {
+            events: vec![sample_event(1)],
+            ..Default::default()
+        };
+        let res = categorize(&fake, &cfg, Nonce::fixed([1; 16]), &input)
+            .await
+            .unwrap();
+        assert_eq!(res.events.len(), 1);
+        assert_eq!(res.events[0].action, CategorizeAction::Discard);
+        assert_eq!(res.events[0].why, "Not actionable.");
+    }
+}

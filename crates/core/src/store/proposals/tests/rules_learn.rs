@@ -27,7 +27,13 @@ fn propose_at(
     params: &DevPropose,
     at: jiff::Timestamp,
 ) -> (ProposalId, crate::effects::Executed) {
-    let (proposed, out) = store.propose(params, &Author::Dev, &Accept, at).unwrap();
+    let mut params = params.clone();
+    if matches!(params.workstream, Target::None) {
+        params.workstream = Target::Existing {
+            id: default_ws(store),
+        };
+    }
+    let (proposed, out) = store.propose(&params, &Author::Dev, &Accept, at).unwrap();
     (proposed.proposal, out)
 }
 
@@ -151,13 +157,10 @@ fn five_dismissals_or_not_like_this_suggest_a_rule_and_accepting_hides_pending_a
             accept_at,
         )
         .unwrap();
-    assert_eq!(
+    assert!(matches!(
         accepted.state,
-        ProposalState::Accepted {
-            at: accept_at.into(),
-            workstream: None,
-        }
-    );
+        ProposalState::Accepted { at, .. } if at == accept_at.into()
+    ));
     let book = store.rules_book().unwrap();
     assert_eq!(book.rules.len(), 1);
     let rule = &book.rules[0];
@@ -202,8 +205,20 @@ fn five_dismissals_or_not_like_this_suggest_a_rule_and_accepting_hides_pending_a
     ));
     let rule_acts = store
         .activity(&ListActivity {
+            workstream_id: store
+                .connection()
+                .query_row(
+                    "SELECT workstream_id FROM activity WHERE type = 'rule' LIMIT 1",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .unwrap()
+                .parse()
+                .unwrap(),
             filter: ActivityFilter::Rules,
-            ..Default::default()
+            archived: false,
+            before: None,
+            limit: None,
         })
         .unwrap()
         .items;

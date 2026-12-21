@@ -1,12 +1,11 @@
-//! A selection names an exact subject, bridge and version observed in local
-//! search. Membership in the timeline is broader and follows SPEC §6.1.
+//! `workstreams.create`: supports 0 links/events, priority (including Urgent), and optional
+//! granted write folders.
 
 use super::{checked, invalid_all, json, link_sources, now_ns, read};
 use crate::effects::Executed;
+use crate::store::agents::categorizer::priority_str;
 use crate::store::{CallError, Store, StoreError, proposals};
-use armageddon_proto::local_api::workstreams::{
-    CreateWorkstream, LinkRevision, Priority, WorkstreamHead,
-};
+use armageddon_proto::local_api::workstreams::{CreateWorkstream, LinkRevision, WorkstreamHead};
 use armageddon_proto::local_api::{ApiError, ApiErrorCode, WorkstreamId};
 use armageddon_proto::{BridgeId, Event, Ref};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -25,8 +24,6 @@ pub(in crate::store) struct Subject {
 }
 
 impl Subject {
-    /// change_seq catches edits even if undone. A duplicate can also
-    /// refresh metadata such as the URL without advancing that sequence.
     pub fn revision(
         &self,
         conn: &Connection,
@@ -49,8 +46,6 @@ impl Subject {
     }
 }
 
-// The retained event may come from an earlier registration. For V26 rows
-// also honor the existing detachment and duplicate-refresh evidence.
 pub(in crate::store::proposals) const SUBJECT: &str = "SELECT e.event,e.change_seq,b.link_source
      FROM bridges b JOIN hellos h ON h.bridge_id=b.bridge_id
      JOIN events e ON e.bridge_id=b.bridge_id AND e.link_source=b.link_source
@@ -100,8 +95,7 @@ fn conflict(message: &'static str) -> CallError {
 }
 
 impl Store {
-    /// `workstreams.create`. Replays return the current head, even if a
-    /// selected source is now gone. Only the original creation has effects.
+    /// `workstreams.create`: allows 0 links/events, stores priority and optional write folders.
     pub fn create_workstream(
         &mut self,
         params: &CreateWorkstream,
@@ -114,15 +108,10 @@ impl Store {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let priority = match params.priority {
-            Priority::Normal => "normal",
-            Priority::Low => "low",
-            Priority::High => "high",
-        };
-        // Compare against the submission, never mutable current state.
+        let priority = priority_str(params.priority);
         let digest = Sha256::digest(json(
             "workstream submission",
-            &(title, goal, priority, &params.links),
+            &(title, goal, priority, &params.folders, &params.links),
         )?);
         let tx = self
             .conn
@@ -155,26 +144,36 @@ impl Store {
                 });
             }
             let id = crate::ids::workstream_id(now)?;
+            let at = now_ns(now)?;
             tx.prepare_cached(
                 "INSERT INTO workstreams
-                (id,title,state,created_at,updated_at,goal,priority,create_key,create_digest)
-                VALUES (?1,?2,'next',?3,?3,?4,?5,?6,?7)",
+                   (id, title, state, created_at, updated_at, goal, priority, create_key, create_digest)
+                 VALUES (?1, ?2, 'next', ?3, ?3, ?4, ?5, ?6, ?7)",
             )?
             .execute(params![
                 id.as_str(),
                 title,
-                now_ns(now)?,
+                at,
                 goal,
                 priority,
                 params.key.as_str(),
                 &digest[..]
             ])?;
-            let selected = params
-                .links
-                .iter()
-                .zip(&sources)
-                .map(|(l, s)| (&l.r#ref, Some(s)));
-            link_sources(&tx, &id, selected, now, &mut out)?;
+            for folder in &params.folders {
+                tx.prepare_cached(
+                    "INSERT INTO workstream_folders (workstream_id, path, added_at)
+                     VALUES (?1, ?2, ?3)",
+                )?
+                .execute(params![id.as_str(), folder, at])?;
+            }
+            if !params.links.is_empty() {
+                let selected = params
+                    .links
+                    .iter()
+                    .zip(&sources)
+                    .map(|(l, s)| (&l.r#ref, Some(s)));
+                link_sources(&tx, &id, selected, now, &mut out)?;
+            }
             out.touched(&id);
             id
         };

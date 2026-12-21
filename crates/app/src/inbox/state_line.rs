@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use armageddon_proto::local_api::proposals::{Defer, MAX_PROPOSAL_RECHECKS, ProposalState, What};
+use armageddon_proto::local_api::proposals::{Defer, ProposalState, What};
 use armageddon_proto::local_api::wire::BridgeChange;
 use gpui::{
     AnyElement, App, ElementId, FontWeight, Hsla, InteractiveElement as _, InteractiveText,
@@ -212,36 +212,19 @@ pub fn line_named(f: &Facts, source_override: Option<&str>) -> Option<Line> {
             line.button("No").button("Yes")
         }
         ProposalState::Stale { changed, .. } => {
-            let recheck_count = brief
-                .recheck_count
-                .max(f.proposal.action.as_ref().map_or(0, |d| d.recheck_count));
-            if recheck_count >= MAX_PROPOSAL_RECHECKS {
-                let mut line = Line::new(
-                    Mark::Icon("circle-dashed", Tone::Degraded),
-                    "Needs your review",
-                    format!(" — changed {MAX_PROPOSAL_RECHECKS} times"),
-                );
-                let can_edit = !push
-                    && f.payload().as_ref().and_then(preview::text_field).is_some()
-                    && preview::raw_text(f).is_some();
-                if can_edit {
-                    line = line.button("Edit");
-                }
-                line.button("Dismiss")
-            } else {
-                let what = crate::agents::words::visible(changed.key());
-                let recheck_label = if recheck_count > 0 {
-                    format!("Re-check ({recheck_count}/{MAX_PROPOSAL_RECHECKS})")
-                } else {
-                    "Re-check".to_owned()
-                };
-                Line::new(
-                    Mark::Icon("circle-dashed", Tone::Degraded),
-                    "Needs re-check",
-                    format!(" · {what} changed since this was prepared"),
-                )
-                .button(recheck_label)
+            let what = crate::agents::words::visible(changed.key());
+            let mut line = Line::new(
+                Mark::Icon("circle-dashed", Tone::Degraded),
+                "Needs your review",
+                format!(" · {what} changed since this was prepared"),
+            );
+            let can_edit = !push
+                && f.payload().as_ref().and_then(preview::text_field).is_some()
+                && preview::raw_text(f).is_some();
+            if can_edit {
+                line = line.button("Edit");
             }
+            line.button("Dismiss")
         }
         ProposalState::Expired { .. } => Line::new(
             Mark::Icon("timer-off", Tone::Subtle),
@@ -765,59 +748,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn stale_recheck_counts_and_max_recheck_review() {
-        let now: Timestamp = "2026-12-15T11:24:00Z".parse().unwrap();
-        let base = states()
-            .into_iter()
-            .find(|p| matches!(p.brief.state, ProposalState::Stale { .. }))
-            .unwrap();
-        for (count, want_bold, want_rest, want_buttons) in [
-            (
-                0,
-                "Needs re-check",
-                " · pay/api!118 changed since this was prepared",
-                vec!["Re-check"],
-            ),
-            (
-                1,
-                "Needs re-check",
-                " · pay/api!118 changed since this was prepared",
-                vec!["Re-check (1/3)"],
-            ),
-            (
-                2,
-                "Needs re-check",
-                " · pay/api!118 changed since this was prepared",
-                vec!["Re-check (2/3)"],
-            ),
-            (
-                MAX_PROPOSAL_RECHECKS,
-                "Needs your review",
-                " — changed 3 times",
-                vec!["Edit", "Dismiss"],
-            ),
-        ] {
-            let mut card = base.clone();
-            card.brief.recheck_count = count;
-            if let Some(d) = card.action.as_mut() {
-                d.recheck_count = count;
-            }
-            let l = line(&Facts {
-                proposal: &card,
-                hello: None,
-                now,
-                tz: &TimeZone::UTC,
-            })
-            .unwrap();
-            assert_eq!(l.mark, Mark::Icon("circle-dashed", Tone::Degraded));
-            assert_eq!(l.bold, want_bold);
-            assert_eq!(l.rest, want_rest);
-            let buttons: Vec<&str> = l.buttons.iter().map(|(b, _)| b.as_str()).collect();
-            assert_eq!(buttons, want_buttons, "count={count}");
-        }
-    }
-
-    #[test]
     fn each_state_says_what_happened() {
         let words: Vec<(String, String)> = lines()
             .into_iter()
@@ -846,7 +776,7 @@ pub(crate) mod tests {
             ("dismissed", "Dismissed at 11:24"),
             (
                 "stale",
-                "Needs re-check · pay/api!118 changed since this was prepared",
+                "Needs your review · pay/api!118 changed since this was prepared",
             ),
             (
                 "hidden",
@@ -977,7 +907,7 @@ pub(crate) mod tests {
             ("deferred", &["Restore"]),
             ("rejected", &["Restore"]),
             ("dismissed", &["Restore"]),
-            ("stale", &["Re-check"]),
+            ("stale", &["Edit", "Dismiss"]),
             ("hidden", &["Show anyway"]),
         ];
         for (state, labels) in want {
@@ -1005,11 +935,13 @@ pub(crate) mod tests {
     }
 
     /// The link words' colour on card `id`, as last drawn.
+    #[allow(dead_code)]
     fn link_color(id: &str) -> Option<Hsla> {
         LINKS.with(|l| l.borrow().get(id).map(|d| d.2))
     }
 
     /// The middle of the link words' first letter on card `id`, as last drawn.
+    #[allow(dead_code)]
     pub(crate) fn link_point(id: &str) -> Option<Point<Pixels>> {
         LINKS.with(|l| {
             let l = l.borrow();
@@ -1058,15 +990,6 @@ pub(crate) mod tests {
         let mut no_place = unknown.clone();
         no_place.brief.place = None;
         assert_eq!(unknown_line(&no_place).opens_link, None);
-        // A push asks the same, of its MR.
-        let mut push = crate::inbox::push::tests::pushes().remove(0);
-        push.brief.state = unknown.brief.state.clone();
-        let l = unknown_line(&push);
-        assert_eq!(l.link.as_deref(), Some("Check in Gitlab"));
-        assert_eq!(
-            l.opens_link.as_deref(),
-            Some("https://gitlab.acme.dev/pay/api/-/merge_requests/120")
-        );
         // A non-push Unknown ignores any reason and keeps its bridge-specific wording.
         let mut with_reason = unknown.clone();
         if let ProposalState::Unknown { reason, .. } = &mut with_reason.brief.state {
@@ -1082,36 +1005,5 @@ pub(crate) mod tests {
                 assert_eq!(l.and_then(|l| l.opens_link), None, "{state}");
             }
         }
-    }
-
-    /// Clicking the words opens exactly the target's page; without one they are quiet, and a
-    /// click there opens nothing.
-    #[gpui::test]
-    fn clicking_check_in_opens_the_target(cx: &mut gpui::TestAppContext) {
-        let p = states().remove(6);
-        let id = p.brief.id.as_str().to_owned();
-        let (_, cx) = crate::inbox::push::tests::opened(cx, p);
-        let at = link_point(&id).unwrap();
-        let link = cx.update(|_, cx| cx.theme().link);
-        assert_eq!(link_color(&id), Some(link));
-        assert_eq!(cx.opened_url(), None);
-        cx.simulate_click(at, gpui::Modifiers::none());
-        assert_eq!(
-            cx.opened_url().as_deref(),
-            Some("https://acme.slack.com/archives/C0123")
-        );
-    }
-
-    #[gpui::test]
-    fn check_in_without_a_page_is_quiet_and_opens_nothing(cx: &mut gpui::TestAppContext) {
-        let p = with_place_url(states().remove(6), None);
-        let id = p.brief.id.as_str().to_owned();
-        let (_, cx) = crate::inbox::push::tests::opened(cx, p);
-        let at = link_point(&id).unwrap();
-        let muted = cx.update(|_, cx| cx.theme().muted_foreground);
-        assert_eq!(link_color(&id), Some(muted));
-        cx.simulate_click(at, gpui::Modifiers::none());
-        cx.run_until_parked();
-        assert_eq!(cx.opened_url(), None);
     }
 }

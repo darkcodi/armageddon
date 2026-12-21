@@ -23,8 +23,8 @@ pub mod server;
 pub use catalogue::{AgentPrecondition, WithdrawProposal};
 pub use dynamic::{DynamicToolKind, DynamicToolSpec, tools_from_hellos};
 pub use host::{
-    CallKey, Data, Done, DoneWords, ONLY_THIS_REPLY, Proposes, REPLY_KEYS, REPLY_KEYS_ONLY,
-    RunRecord, RunRef, ToolError, ToolHost,
+    CallKey, Data, Done, DoneWords, PlaybookPermission, Proposes, RunRecord, RunRef,
+    SPAWN_PLAYBOOK_NOT_PERMITTED, SPAWN_PLAYBOOK_REQUIRED, ToolError, ToolHost, TurnSource,
 };
 pub use provenance::{ProvenanceCheck, RunDataProvenance};
 pub use server::{Bounds, Server};

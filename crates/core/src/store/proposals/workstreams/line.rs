@@ -1,11 +1,9 @@
 //! A board card's line and agent ([`Line`], [`AgentNow`]): typed facts read from the rows they
-//! name, never an agent's text (I4). Each read is one indexed query of the workstream's own
-//! rows, and the line stops at the first that holds, in [`Line`]'s order.
-//!
+//! name, never an agent's text (I4).
 
 use armageddon_proto::local_api::WorkstreamId;
 use armageddon_proto::local_api::agents::asks::{AskWhat, Call};
-use armageddon_proto::local_api::proposals::{AgentRole, Cause, WatchFor};
+use armageddon_proto::local_api::proposals::{AgentKind, Cause, WatchFor};
 use armageddon_proto::local_api::workstreams::{AgentNow, AgentState, AskOf, Line};
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde::de::DeserializeOwned;
@@ -14,7 +12,7 @@ use super::at;
 use crate::store::StoreError;
 
 /// The oldest waiting ask of the workstream's sessions: [`Line::Asks`].
-pub(in crate::store) const OLDEST_ASK: &str = "SELECT s.role, a.what FROM agent_sessions s
+pub(in crate::store) const OLDEST_ASK: &str = "SELECT s.kind, a.what FROM agent_sessions s
      JOIN agent_asks a ON a.session_seq = s.seq AND a.state_name = 'waiting'
      WHERE s.workstream_id = ?1 ORDER BY a.asked_at, a.seq LIMIT 1";
 
@@ -29,30 +27,22 @@ pub(in crate::store) const FIRST_DECISION: &str = "SELECT cause FROM proposals
 pub(in crate::store) const OLDEST_WATCH: &str = "SELECT watch, created_at FROM watches
      WHERE workstream_id = ?1 AND ended IS NULL ORDER BY created_at, id LIMIT 1";
 
-/// The accepted `workstream.start` that made the workstream: [`Line::Started`]. Its own index
-/// is core's `proposals_started`, on the same expression.
-pub(in crate::store) const STARTED: &str = "SELECT cause FROM proposals
-     WHERE state_name = 'accepted' AND json_extract(state, '$.workstream') = ?1
-       AND cause IS NOT NULL
-     LIMIT 1";
-
-/// The workstream's first open session by the sessions' own rank (needs you, working, the
-/// rest), then the newest: [`AgentNow`].
-pub(in crate::store) const CURRENT_AGENT: &str = "SELECT role, state_name FROM agent_sessions
+/// The workstream's first open session by rank (needs you, working, the rest), then newest.
+pub(in crate::store) const CURRENT_AGENT: &str =
+    "SELECT kind, label, state_name FROM agent_sessions
      WHERE workstream_id = ?1 AND ended_at IS NULL
      ORDER BY rank, started_at DESC, seq DESC LIMIT 1";
 
-/// The card's line: the first of [`Line`]'s order that holds; `None` when none does.
 pub(in crate::store) fn line(
     conn: &Connection,
     id: &WorkstreamId,
 ) -> Result<Option<Line>, StoreError> {
-    if let Some((role, what)) = one(conn, OLDEST_ASK, id, |r| {
+    if let Some((kind, what)) = one(conn, OLDEST_ASK, id, |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
     })? {
         let what: AskWhat = json("ask", &what)?;
         return Ok(Some(Line::Asks {
-            role: named("role", &role)?,
+            kind: named("kind", &kind)?,
             of: ask_of(what),
         }));
     }
@@ -69,32 +59,30 @@ pub(in crate::store) fn line(
             since: at(since),
         }));
     }
-    if let Some(cause) = one(conn, STARTED, id, |r| r.get::<_, String>(0))? {
-        return Ok(Some(Line::Started {
-            cause: json::<Cause>("cause", &cause)?,
-        }));
-    }
     Ok(None)
 }
 
-/// The card's agent: its first open session; `None` when it has none open.
 pub(in crate::store) fn agent(
     conn: &Connection,
     id: &WorkstreamId,
 ) -> Result<Option<AgentNow>, StoreError> {
     one(conn, CURRENT_AGENT, id, |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, String>(2)?,
+        ))
     })?
-    .map(|(role, state)| {
+    .map(|(kind, label, state)| {
         Ok(AgentNow {
-            role: named::<AgentRole>("role", &role)?,
+            kind: named::<AgentKind>("kind", &kind)?,
+            label,
             state: named::<AgentState>("session state", &state)?,
         })
     })
     .transpose()
 }
 
-/// What an ask asks for, by its call: never its words, command or params.
 fn ask_of(what: AskWhat) -> AskOf {
     match what {
         AskWhat::Question(_) => AskOf::Question,
@@ -123,7 +111,6 @@ fn json<T: DeserializeOwned>(what: &'static str, text: &str) -> Result<T, StoreE
     serde_json::from_str(text).map_err(|e| StoreError::decode(what, e))
 }
 
-/// A stored name (`investigator`, `needs_you`) as the wire's value of the same name.
 fn named<T: DeserializeOwned>(what: &'static str, name: &str) -> Result<T, StoreError> {
     serde_json::from_value(serde_json::Value::String(name.to_owned()))
         .map_err(|e| StoreError::decode(what, e))

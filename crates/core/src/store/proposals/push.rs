@@ -1,107 +1,79 @@
-//! `git.push` proposals (SPEC §15.2): a reviewed Coder commit, added to its merge request's
-//! source branch by the executor itself, under a lease at its parent. The proposal belongs to the coder project's bridge only for its scope,
-//! workstream and autonomy; nothing of it is ever sent to that bridge.
+//! `git.push` proposals (SPEC §15.2): a reviewed local commit pushed from one of a workstream's
+//! granted write folders under `--force-with-lease`. Completely decoupled from Coder and GitLab MR.
 //!
-//! **Before its Push starts**, a push is stale for its first cause, kept in `pushes`:
-//! - `pipeline`: another pipeline reported for its merge request;
-//! - `head`: its merge request at a commit other than `base`, the commit's parent, through the
-//!   review cards' own `proposal_heads` (`stale::head`), never recorded here;
-//! - `closed`, `merged`: its merge request ended;
-//! - `disabled`: its coder project disabled, or enabled again (a new id, a new selection);
-//! - `problem`: a problem latched on its coder project;
-//! - `checkout`: its Coder checkout removed ([`checkout_gone`]).
-//!
-//! Each needs evidence no older than the draft's. A pending card becomes stale; an approved push
-//! not yet started is refused by [`Store::push_call_current`] and ends `not_sent`. A Push that
-//! started keeps its outcome, and the checkout is never touched here.
+//! Always requires `Ask` or `Never` autonomy (never `Auto`, never countdown).
 
 use armageddon_proto::local_action::GitPush;
 use armageddon_proto::local_api::autonomy::Level;
-use armageddon_proto::local_api::proposals::{Author, Context, Packet, PushDiff};
+use armageddon_proto::local_api::ids::PlaybookId;
+use armageddon_proto::local_api::proposals::{Author, Context, Packet, ProposalOrigin, PushDiff};
 use armageddon_proto::local_api::{
-    AgentRole, CoderMappingId, ProposalId, ProposalState, SessionId, WorkstreamId,
+    ApiError, ApiErrorCode, ProposalId, ProposalState, SessionId, WorkstreamId,
 };
 use armageddon_proto::vocab::REMOTE_REF_AT;
-use armageddon_proto::{
-    ActionKind, BridgeId, Event, FieldValue, LocalActionKind, PayloadHash, Ref, Timestamp, jcs,
-};
+use armageddon_proto::{ActionKind, BridgeId, LocalActionKind, PayloadHash, jcs};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Map, Value};
 
 use super::autonomy::{level_of, never};
-use super::{
-    CallError, Kind, Row, checked, invalid, invalid_all, load, not_found, ns, workstreams,
-};
+use super::workstreams;
+use super::{CallError, Kind, Row, checked, invalid, invalid_all, not_found};
 use crate::effects::Executed;
 use crate::store::rules::{self, RuleHit};
 use crate::store::time::from_ns;
 use crate::store::{Store, StoreError};
-use armageddon_proto::local_api::{ApiError, ApiErrorCode};
 
-/// The daemon's own precondition for a push that may no longer go: its finding names the
-/// stale cause. Never a bridge's.
+/// The daemon's own precondition for a push that may no longer go.
 pub(super) const LOCAL_FIX: &str = "the local fix";
-/// The commit in the checkout wasn't the one approved.
+/// The commit in the folder wasn't the one approved.
 pub(super) const LOCAL_COMMIT: &str = "the local commit";
-/// The checkout was gone when the Push was to start.
+/// The folder was gone or ungranted when the Push was to start.
 pub(super) const CHECKOUT: &str = "the checkout";
 
-/// A reviewed Coder commit to publish: what agents hand the store.
+/// A reviewed commit in a granted workstream folder, ready to propose for `git.push`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PushDraft {
     pub bridge: BridgeId,
-    /// The coder project the fix was made under.
-    pub coder: CoderMappingId,
-    /// The Coder session whose checkout holds the commit: at most one push pending each.
-    pub session: SessionId,
     pub workstream: WorkstreamId,
-    /// The remote URL and the identity are the payload's.
+    pub session: Option<SessionId>,
+    pub playbook: Option<PlaybookId>,
+    pub origin: ProposalOrigin,
     pub payload: GitPush,
     pub push: PushDiff,
     pub packet: Packet,
-    /// The failed pipeline the fix answers.
-    pub pipeline: Ref,
-    /// When the pipeline and merge request were read: older evidence never stales it.
-    pub evidence_at: Timestamp,
 }
 
-/// A push not settled and still approvable, or possibly in flight, holds its session.
-const PENDING: &str = "SELECT 1 FROM pushes s JOIN proposals p ON p.id=s.proposal_id
-    WHERE s.session=?1 AND (p.state_name IN ('pending','sending','unknown','deferred')
-      OR (p.state_name IN ('failed','expired') AND s.stale_at IS NULL
-          AND NOT EXISTS(SELECT 1 FROM proposal_heads h
-            WHERE h.proposal_id=p.id AND h.n=p.revision AND h.stale_at IS NOT NULL))) LIMIT 1";
-
-/// The first enabled `never` rule covering a `git.push`'s `change` or `project`, with the
-/// payload field it matched.
+/// Checks if any enabled `never` rule covers `change` (when present) or `branch`.
 pub(super) fn never_rule(
     conn: &Connection,
     bridge: &BridgeId,
-    change: &str,
-    project: &str,
+    change: Option<&str>,
+    branch: &str,
 ) -> Result<Option<(RuleHit, &'static str)>, StoreError> {
-    if let Some(rule) = rules::never_to(conn, bridge, change)? {
+    if let Some(ch) = change
+        && let Some(rule) = rules::never_to(conn, bridge, ch)?
+    {
         return Ok(Some((rule, "change")));
     }
-    if project != change
-        && let Some(rule) = rules::never_to(conn, bridge, project)?
-    {
-        return Ok(Some((rule, "project")));
+    if let Some(rule) = rules::never_to(conn, bridge, branch)? {
+        return Ok(Some((rule, "branch")));
     }
     Ok(None)
 }
 
-/// The project ref of a `git.push` proposal, if `id` is one.
-pub(super) fn project_of(conn: &Connection, id: &ProposalId) -> Result<Option<String>, StoreError> {
+/// Verifies `folder` is currently granted in `workstream_folders` for `workstream`.
+fn folder_granted(
+    conn: &Connection,
+    workstream: &WorkstreamId,
+    folder: &str,
+) -> Result<bool, StoreError> {
     Ok(conn
-        .prepare_cached("SELECT project FROM pushes WHERE proposal_id=?1")?
-        .query_row([id.as_str()], |r| r.get(0))
-        .optional()?)
+        .prepare_cached(
+            "SELECT 1 FROM workstream_folders WHERE workstream_id = ?1 AND path = ?2 LIMIT 1",
+        )?
+        .exists(params![workstream.as_str(), folder])?)
 }
 
-/// The first reason the push of `proposal` may no longer go, if any: a recorded stale cause,
-/// its merge request's head moved, or its coder project no longer the one it was drafted
-/// under, or latched.
 pub(super) fn cause(
     conn: &Connection,
     proposal: &ProposalId,
@@ -109,50 +81,45 @@ pub(super) fn cause(
     Ok(cause_at(conn, proposal)?.map(|(why, _)| why))
 }
 
-/// [`cause`], and when it was recorded: `None` for a consent found gone.
 fn cause_at(
     conn: &Connection,
     proposal: &ProposalId,
 ) -> Result<Option<(&'static str, Option<i64>)>, StoreError> {
-    type Found = (Option<String>, Option<i64>, Option<i64>);
-    let found: Option<Found> = conn
+    type PushCauseRow = (Option<String>, Option<i64>, Option<String>, String);
+    let found: Option<PushCauseRow> = conn
         .prepare_cached(
-            "SELECT s.stale_why,s.stale_at,h.stale_at FROM pushes s
-             JOIN proposals p ON p.id=s.proposal_id
-             LEFT JOIN proposal_heads h ON h.proposal_id=p.id AND h.n=p.revision
-             WHERE s.proposal_id=?1",
+            "SELECT stale_why, stale_at, workstream_id, folder FROM pushes WHERE proposal_id = ?1",
         )?
         .query_row([proposal.as_str()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })
         .optional()?;
-    let Some((why, at, head)) = found else {
+    let Some((why, at, ws_id, folder)) = found else {
         return Ok(None);
     };
-    // The earlier of the two.
-    match (why, at, head) {
-        (Some(why), Some(at), head) if head.is_none_or(|head| at <= head) => {
-            Ok(Some((word(&why)?, Some(at))))
+    if let (Some(why), Some(at)) = (why, at) {
+        return Ok(Some((word(&why), Some(at))));
+    }
+    if let Some(ws_raw) = ws_id {
+        let ws: WorkstreamId = checked("workstream id", ws_raw)?;
+        if !folder_granted(conn, &ws, &folder)? {
+            return Ok(Some(("folder_ungranted", None)));
         }
-        (_, _, Some(head)) => Ok(Some(("head", Some(head)))),
-        _ => Ok(None),
+    }
+    Ok(None)
+}
+
+fn word(why: &str) -> &'static str {
+    match why {
+        "checkout" => "checkout",
+        "folder_ungranted" => "folder_ungranted",
+        "closed" => "closed",
+        "merged" => "merged",
+        "pipeline" => "pipeline",
+        _ => "stale",
     }
 }
 
-fn word(why: &str) -> Result<&'static str, StoreError> {
-    Ok(match why {
-        "pipeline" => "pipeline",
-        "closed" => "closed",
-        "merged" => "merged",
-        "disabled" => "disabled",
-        "problem" => "problem",
-        "checkout" => "checkout",
-        other => return Err(StoreError::decode("push stale cause", other)),
-    })
-}
-
-/// The stale state of a `git.push` card, if it has a cause: since the cause was recorded, or
-/// `now` for a consent found gone. It names the merge request for its causes, else the project.
 pub(super) fn stale(
     conn: &Connection,
     row: &Row,
@@ -162,166 +129,16 @@ pub(super) fn stale(
     {
         return Ok(None);
     }
-    let Some((why, at)) = cause_at(conn, &row.id)? else {
+    let Some((_why, at)) = cause_at(conn, &row.id)? else {
         return Ok(None);
     };
-    let (change, project): (String, String) = conn
-        .prepare_cached("SELECT change,project FROM pushes WHERE proposal_id=?1")?
-        .query_row([row.id.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    let changed = if matches!(why, "pipeline" | "head" | "closed" | "merged") {
-        change
-    } else {
-        project
-    };
+    let branch: String = conn
+        .prepare_cached("SELECT branch FROM pushes WHERE proposal_id = ?1")?
+        .query_row([row.id.as_str()], |r| r.get(0))?;
     Ok(Some(ProposalState::Stale {
         since: at.map_or_else(|| now.into(), from_ns),
-        changed: checked("stale push", changed)?,
+        changed: checked("stale push", branch)?,
     }))
-}
-
-/// Records `why` as the first cause of each push `sql` selects with `args`, then stales each
-/// card still waiting for you.
-fn mark_all(
-    conn: &Connection,
-    sql: &str,
-    args: impl rusqlite::Params,
-    why: &str,
-    now: jiff::Timestamp,
-    out: &mut Executed,
-) -> Result<(), StoreError> {
-    let ids = conn
-        .prepare_cached(sql)?
-        .query_map(args, |r| r.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    for id in ids {
-        let id: ProposalId = checked("proposal id", id)?;
-        if conn
-            .prepare_cached(
-                "UPDATE pushes SET stale_at=?2,stale_why=?3 WHERE proposal_id=?1 AND stale_at IS NULL",
-            )?
-            .execute(params![id.as_str(), ns(now.into())?, why])?
-            == 0
-        {
-            continue;
-        }
-        mark_card(conn, &id, now, out)?;
-    }
-    Ok(())
-}
-
-fn mark_card(
-    conn: &Connection,
-    id: &ProposalId,
-    now: jiff::Timestamp,
-    out: &mut Executed,
-) -> Result<(), StoreError> {
-    let Some(row) = load(conn, id)? else {
-        return Ok(());
-    };
-    // A deferred card is checked on its return; one approved, before its Push starts.
-    if row.state == ProposalState::Pending
-        && let Some(state) = stale(conn, &row, now)?
-    {
-        super::stale::mark(conn, &row, &state, now, out)?;
-    }
-    Ok(())
-}
-
-/// An event from `bridge` that ends the evidence a push was drafted on.
-pub(super) fn ingested(
-    conn: &Connection,
-    bridge: &BridgeId,
-    event: &Event,
-    now: jiff::Timestamp,
-    out: &mut Executed,
-) -> Result<(), StoreError> {
-    if event.deleted {
-        return Ok(());
-    }
-    let kind = event.kind.as_str();
-    let at = ns(event.occurred_at)?;
-    // Only those not yet stale, through the partial index.
-    let on = "SELECT proposal_id FROM pushes INDEXED BY pushes_by_change
-        WHERE bridge_id=?1 AND change=?2 AND stale_at IS NULL AND evidence_at<=?3";
-    if kind.starts_with("pipeline.") {
-        for change in event.refs.iter() {
-            mark_all(
-                conn,
-                &format!("{on} AND pipeline<>?4 ORDER BY proposal_id"),
-                params![bridge.as_str(), change.as_str(), at, event.subject.as_str()],
-                "pipeline",
-                now,
-                out,
-            )?;
-        }
-        return Ok(());
-    }
-    if !kind.starts_with("change.") {
-        return Ok(());
-    }
-    let subject = event.subject.as_str();
-    let state = match event.fields.get("state") {
-        Some(FieldValue::String(s)) => s.as_str(),
-        _ => "",
-    };
-    let ended = match (kind, state) {
-        ("change.merged", _) | (_, "merged") => Some("merged"),
-        ("change.closed", _) | (_, "closed") => Some("closed"),
-        _ => None,
-    };
-    if let Some(why) = ended {
-        mark_all(
-            conn,
-            &format!("{on} ORDER BY proposal_id"),
-            params![bridge.as_str(), subject, at],
-            why,
-            now,
-            out,
-        )?;
-    }
-    if matches!(event.fields.get("head_sha"), Some(FieldValue::String(_))) {
-        // After `stale::head` observed it; its own time decides, as a review card's.
-        let heads = conn
-            .prepare_cached(
-                "SELECT p.id,p.revision FROM pushes s INDEXED BY pushes_by_change
-                 JOIN proposals p ON p.id=s.proposal_id
-                 WHERE s.bridge_id=?1 AND s.change=?2 AND s.stale_at IS NULL
-                 ORDER BY p.seq",
-            )?
-            .query_map(params![bridge.as_str(), subject], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        for (id, n) in heads {
-            if super::stale::head::invalidate(conn, &id, n)? {
-                mark_card(conn, &checked("proposal id", id)?, now, out)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The checkout of `session` is removed: its push waiting for you, or approved and not
-/// yet started, is withdrawn as stale (`checkout`). A Push that started keeps its outcome.
-pub(in crate::store) fn checkout_gone(
-    conn: &Connection,
-    session: &SessionId,
-    now: jiff::Timestamp,
-    out: &mut Executed,
-) -> Result<(), StoreError> {
-    mark_all(
-        conn,
-        "SELECT proposal_id FROM pushes INDEXED BY pushes_by_session
-         WHERE session=?1 AND stale_at IS NULL ORDER BY proposal_id",
-        [session.as_str()],
-        "checkout",
-        now,
-        out,
-    )
-}
-
-fn conflict_message(message: &str) -> CallError {
-    CallError::Refused(ApiError::new(ApiErrorCode::Conflict, message))
 }
 
 fn refused(problems: Vec<armageddon_proto::error::Problem>, prefix: &str) -> CallError {
@@ -337,25 +154,8 @@ fn refused(problems: Vec<armageddon_proto::error::Problem>, prefix: &str) -> Cal
 }
 
 impl Store {
-    /// [`checkout_gone`] in a transaction of its own: for the CoderStore's retire of a checkout.
-    pub fn push_checkout_gone(
-        &mut self,
-        session: &SessionId,
-        now: jiff::Timestamp,
-    ) -> Result<Executed, StoreError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut out = Executed::default();
-        checkout_gone(&tx, session, now, &mut out)?;
-        tx.commit()?;
-        Ok(out)
-    }
-
-    /// Proposes publishing a reviewed Coder commit (`git.push`), at *Ask*. Refused unless the
-    /// payload and its whole-commit context are valid (`invalid_params`), the coder project is
-    /// the one named, for the payload's project, with no problem, the session is a Coder's
-    /// whose fix finished unverified, and it has no other push pending (`conflict`). *Never* refuses it, as for any kind.
+    /// Proposes publishing a local commit (`git.push`) from a granted workstream write folder.
+    /// Autonomy is strictly forced to `Ask`/`Never` (never `Auto`).
     pub fn propose_push(
         &mut self,
         draft: &PushDraft,
@@ -368,8 +168,6 @@ impl Store {
         let id = match propose_push_in(&tx, draft, now, &mut out) {
             Ok(id) => id,
             Err(e @ CallError::Refused(_)) => {
-                // Every `Refused` in `propose_push_in` precedes any proposal/push write;
-                // commit so a `never` rule's `applied` count persists.
                 tx.commit()?;
                 return Err(e);
             }
@@ -380,7 +178,6 @@ impl Store {
     }
 }
 
-/// [`Store::propose_push`] inside the caller's transaction. A refusal comes before any write.
 pub(in crate::store) fn propose_push_in(
     tx: &Connection,
     draft: &PushDraft,
@@ -390,25 +187,24 @@ pub(in crate::store) fn propose_push_in(
     draft.payload.check().map_err(|p| refused(p, "payload"))?;
     draft.push.check().map_err(|p| refused(p, "push"))?;
     draft.packet.check().map_err(invalid_all)?;
+
     let bridge = &draft.bridge;
     if !tx
-        .prepare_cached("SELECT 1 FROM bridges WHERE bridge_id=?1 AND removing=0")?
-        .exists([bridge.as_str()])?
-    {
-        return Err(not_found(format!("no bridge {bridge}")));
-    }
-    if tx
-        .prepare_cached(PENDING)?
-        .exists([draft.session.as_str()])?
-    {
-        return Err(conflict_message("This fix already has a push waiting."));
-    }
-    if !tx
-        .prepare_cached("SELECT 1 FROM workstreams WHERE id=?1")?
+        .prepare_cached("SELECT 1 FROM workstreams WHERE id = ?1")?
         .exists([draft.workstream.as_str()])?
     {
         return Err(not_found(format!("no workstream {}", draft.workstream)));
     }
+    if !folder_granted(tx, &draft.workstream, &draft.payload.folder)? {
+        return Err(CallError::Refused(ApiError::new(
+            ApiErrorCode::Forbidden,
+            format!(
+                "folder '{}' is not granted to workstream {}",
+                draft.payload.folder, draft.workstream
+            ),
+        )));
+    }
+
     let kind = ActionKind::from(LocalActionKind::GitPush);
     let payload =
         serde_json::to_value(&draft.payload).map_err(|e| StoreError::decode("git.push", e))?;
@@ -416,22 +212,26 @@ pub(in crate::store) fn propose_push_in(
     if decided.level == Level::Never {
         return Err(never(tx, bridge, &decided));
     }
-    if let Some((rule, field)) = never_rule(
-        tx,
-        bridge,
-        draft.payload.change.as_str(),
-        draft.payload.project.as_str(),
-    )? {
+    // `git.push` never runs Auto or Countdown (always Ask/Never).
+    let change_str = draft.payload.change.as_ref().map(|r| r.as_str());
+    if let Some((rule, field)) = never_rule(tx, bridge, change_str, draft.payload.branch.as_str())?
+    {
         rules::applied(tx, &rule)?;
         return Err(invalid(
             &format!("payload.{field}"),
             format!("The person's rule \"{}\" stops this", rule.title.name),
         ));
     }
+
     let mut pre = Map::new();
     pre.insert(
         REMOTE_REF_AT.to_owned(),
-        Value::String(draft.payload.base.as_str().to_owned()),
+        draft
+            .payload
+            .base
+            .as_ref()
+            .map(|sha| Value::String(sha.as_str().to_owned()))
+            .unwrap_or(Value::Null),
     );
     let hash = PayloadHash::of(kind.as_str(), &payload, &pre)
         .map_err(|e| invalid("payload", e.to_string()))?;
@@ -444,12 +244,18 @@ pub(in crate::store) fn propose_push_in(
         cut: false,
     };
     context.check().map_err(invalid_all)?;
+    let target = draft
+        .payload
+        .change
+        .as_ref()
+        .map(|c| c.as_str().to_owned())
+        .unwrap_or_else(|| draft.payload.branch.as_str().to_owned());
     let made = super::propose::Made::local(
         jcs::to_string(&payload).map_err(|e| invalid("payload", e.to_string()))?,
         jcs::to_string(&Value::Object(pre)).map_err(|e| invalid("payload", e.to_string()))?,
         hash,
         context,
-        draft.payload.change.as_str().to_owned(),
+        target,
     );
     let params = armageddon_proto::local_api::dev::DevPropose {
         key: "git.push"
@@ -463,13 +269,19 @@ pub(in crate::store) fn propose_push_in(
         context: Default::default(),
         cause: None,
     };
-    let author = Author::Agent {
-        role: AgentRole::Coder,
+    let author = match &draft.session {
+        Some(sid) => Author::Subagent {
+            session: sid.clone(),
+            label: "git.push".to_owned(),
+        },
+        None => Author::You,
     };
     let id = super::agent::insert_card(
         tx,
         None,
         Some(&draft.workstream),
+        draft.playbook.as_ref(),
+        draft.origin,
         &params,
         &draft.packet,
         &made,
@@ -477,30 +289,22 @@ pub(in crate::store) fn propose_push_in(
         None,
         now,
     )?;
+
     let p = &draft.payload;
     tx.prepare_cached(
-        "INSERT INTO pushes(proposal_id,bridge_id,coder_id,session,project,change,
-           pipeline,base,new,branch,remote,evidence_at,created_at)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+        "INSERT INTO pushes (proposal_id, workstream_id, folder, remote, branch, base, new)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?
     .execute(params![
         id.as_str(),
-        bridge.as_str(),
-        draft.coder.as_str(),
-        draft.session.as_str(),
-        p.project.as_str(),
-        p.change.as_str(),
-        draft.pipeline.as_str(),
-        p.base.as_str(),
-        p.new.as_str(),
-        p.branch.as_str(),
+        draft.workstream.as_str(),
+        p.folder.as_str(),
         p.remote.as_str(),
-        ns(draft.evidence_at)?,
-        ns(now.into())?
+        p.branch.as_str(),
+        p.base.as_ref().map(|b| b.as_str()),
+        p.new.as_str(),
     ])?;
-    // A head reported after its evidence was read, before it was drafted, stales it now.
-    super::stale::head::bind_at(tx, &id, 1, p.base.as_str(), draft.evidence_at)?;
-    mark_card(tx, &id, now, out)?;
+
     workstreams::touch(tx, &draft.workstream, now)?;
     out.touched(&draft.workstream);
     Ok(id)

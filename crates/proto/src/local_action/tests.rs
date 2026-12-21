@@ -4,15 +4,15 @@ use super::*;
 
 fn push() -> Value {
     json!({
+        "folder": "/home/ana/src/pay/api",
         "remote": "ssh://git@gitlab.acme.dev/pay/api.git",
         "branch": "billing-minor-units",
-        "new": "b".repeat(40),
-        "project": "gitlab:project:pay/api",
-        "change": "gitlab:mr:pay/api!120",
         "base": "a".repeat(40),
+        "new": "b".repeat(40),
         "author": {"name": "Ana Petrova", "email": "ana@acme.dev"},
         "committer": {"name": "Ana Petrova", "email": "ana@acme.dev"},
         "message": "Fix failing test_proration for !120\n\nCoder's report: rounds before prorating.\n",
+        "change": "gitlab:mr:pay/api!120",
     })
 }
 
@@ -70,23 +70,31 @@ fn only_a_full_distinct_commit_on_its_base_is_allowed() {
 }
 
 #[test]
-fn the_change_is_an_mr_of_the_project() {
-    assert_eq!(
-        paths(with("project", json!("gitlab:mr:pay/api!120"))),
-        ["project"]
-    );
-    assert_eq!(
-        paths(with("change", json!("gitlab:mr:pay/web!120"))),
-        ["change"]
-    );
-    assert_eq!(
-        paths(with("change", json!("gitlab:issue:pay/api#120"))),
-        ["change"]
-    );
-    assert_eq!(
-        paths(with("change", json!("github:mr:pay/api!120"))),
-        ["change"]
-    );
+fn folder_is_a_bounded_absolute_path_without_traversal_or_control() {
+    for bad in [
+        "",
+        "relative/path",
+        "/home/ana/../etc",
+        "/home/ana/repo\0x",
+        "/home/ana/repo\nx",
+        &format!("/{}", "a".repeat(MAX_FOLDER_PATH_BYTES)),
+    ] {
+        assert_eq!(paths(with("folder", json!(bad))), ["folder"], "{bad:?}");
+    }
+    let edge = format!("/{}", "a".repeat(MAX_FOLDER_PATH_BYTES - 1));
+    assert_eq!(paths(with("folder", json!(edge))), Vec::<String>::new());
+}
+
+#[test]
+fn base_and_change_are_optional_for_new_branches() {
+    let mut payload = push();
+    payload.as_object_mut().unwrap().remove("base");
+    payload.as_object_mut().unwrap().remove("change");
+    assert_eq!(paths(payload.clone()), Vec::<String>::new());
+    let read: GitPush = serde_json::from_value(payload.clone()).unwrap();
+    assert_eq!(read.base, None);
+    assert_eq!(read.change, None);
+    assert_eq!(serde_json::to_value(&read).unwrap(), payload);
 }
 
 #[test]
@@ -236,9 +244,10 @@ fn the_described_limits_are_the_checked_ones() {
             MAX_LABEL_CHARS,
             MAX_EMAIL_BYTES,
             MAX_COMMIT_MESSAGE_CHARS,
-            MAX_REMOTE_URL_BYTES
+            MAX_REMOTE_URL_BYTES,
+            MAX_FOLDER_PATH_BYTES
         ),
-        (200, 254, 4_000, 2_048)
+        (200, 254, 4_000, 2_048, 4_096)
     );
 }
 

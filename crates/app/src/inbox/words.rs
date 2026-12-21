@@ -4,8 +4,8 @@
 //! wrote is a place's label, a bridge's needs message, and an agent's `why_now`, drawn as text.
 
 use armageddon_proto::local_api::Bridge;
-use armageddon_proto::local_api::activity::Lag;
 use armageddon_proto::local_api::bridges::BridgeStatus;
+use armageddon_proto::local_api::inbox::Lag;
 use armageddon_proto::local_api::inbox::{Behind, Summary};
 use armageddon_proto::local_api::proposals::{Cause, ProposalBrief, What};
 use jiff::tz::TimeZone;
@@ -350,7 +350,7 @@ mod tests {
         .unwrap();
         row.place.as_mut().unwrap().r#ref = Some("slack:channel:C0457".parse().unwrap());
         let bridges = bridges();
-        let title = crate::inbox::list::row_title(&row, &bridges);
+        let title = crate::inbox::title::row_title(&row, &bridges);
         assert_eq!(title, "Post in slack:channel:C0456");
         assert_eq!(
             quiet_line(&row, &title, &bridges, now(), &TimeZone::UTC),
@@ -400,7 +400,7 @@ mod tests {
                 "pay/api!118 · Sam waiting 26 h",
             ),
             (
-                "Start a workstream for PAY-57?",
+                "Launch subagent: PAY-57 Refund webhook retries",
                 "20 min",
                 "Assigned to you by Dana",
             ),

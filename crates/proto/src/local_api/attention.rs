@@ -1,5 +1,5 @@
-//! Settings → Attention and Focus (plan §4 M5): working hours, Focus's length and its
-//! break-through rules, how each kind of notice is shown, and the briefings' times.
+//! Settings → Attention and Focus: working hours, Focus's length and its break-through rules,
+//! and how each kind of notice is shown.
 //!
 //! **The clock.** Every time here is a wall time on the machine's clock, as the person reads
 //! it: the daemon and the app share the machine's calendar, as [`Commitment::due`] does. The
@@ -158,7 +158,6 @@ pub struct Attention {
     pub outside_hours: OutsideHours,
     pub focus: FocusSettings,
     pub notifications: NotificationSettings,
-    pub briefings: BriefingSettings,
 }
 
 impl Default for Attention {
@@ -194,28 +193,11 @@ impl Default for Attention {
                 actions: Show::InApp,
                 bridge_health: Show::InApp,
             },
-            briefings: BriefingSettings {
-                morning: BriefingTime {
-                    on: true,
-                    at: ClockTime {
-                        hour: 8,
-                        minute: 45,
-                    },
-                },
-                end_of_day: BriefingTime {
-                    on: true,
-                    at: ClockTime {
-                        hour: 17,
-                        minute: 30,
-                    },
-                },
-            },
         }
     }
 }
 
-/// "Mon–Fri, 09:00–18:00": the same hours on each of `days`. Briefings come on these days
-/// alone.
+/// "Mon–Fri, 09:00–18:00": the same hours on each of `days`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkingHours {
     /// Each once, at least one.
@@ -298,20 +280,6 @@ pub struct NotificationSettings {
     pub bridge_health: Show,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BriefingSettings {
-    pub morning: BriefingTime,
-    /// The end of day must follow the morning briefing, or the start of working hours
-    /// when the morning briefing is off. A disabled briefing's time imposes no constraint.
-    pub end_of_day: BriefingTime,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BriefingTime {
-    pub on: bool,
-    pub at: ClockTime,
-}
-
 // ---------------------------------------------------------------------------------------------
 // Focus.
 
@@ -391,21 +359,6 @@ impl SetAttention {
             problems.push(Problem::new(
                 "attention.working_hours.to",
                 "after from: hours don't span midnight",
-            ));
-        }
-        let BriefingSettings {
-            morning,
-            end_of_day,
-        } = &a.briefings;
-        let (since, requirement) = if morning.on {
-            (morning.at, "after the morning briefing")
-        } else {
-            (hours.from, "after the start of working hours")
-        };
-        if end_of_day.on && end_of_day.at <= since {
-            problems.push(Problem::new(
-                "attention.briefings.end_of_day.at",
-                requirement,
             ));
         }
         focus_minutes(&mut problems, "attention.focus.minutes", a.focus.minutes);
@@ -582,8 +535,6 @@ mod tests {
             attention.focus.alerts.severities,
             [Severity::Critical, Severity::High]
         );
-        assert_eq!(attention.briefings.morning.at.to_string(), "08:45");
-        assert_eq!(attention.briefings.end_of_day.at.to_string(), "17:30");
     }
 
     #[test]
@@ -616,34 +567,6 @@ mod tests {
                 a.working_hours.to = at(23, 59);
             }),
             [] as [&str; 0]
-        );
-    }
-
-    #[test]
-    fn the_end_of_day_briefing_follows_the_start_of_its_period() {
-        let check = |morning, end_of_day, hour, minute| {
-            set(|a| {
-                a.briefings.morning.on = morning;
-                a.briefings.end_of_day.on = end_of_day;
-                a.briefings.end_of_day.at = ClockTime::new(hour, minute).unwrap();
-            })
-        };
-        let path = ["attention.briefings.end_of_day.at"];
-        // Morning at 08:45, working hours from 09:00.
-        assert_eq!(check(true, true, 8, 44), path);
-        assert_eq!(check(true, true, 8, 45), path);
-        assert!(check(true, true, 8, 46).is_empty());
-        assert_eq!(check(false, true, 8, 59), path);
-        assert_eq!(check(false, true, 9, 0), path);
-        assert!(check(false, true, 9, 1).is_empty());
-        assert!(check(true, false, 0, 0).is_empty());
-        assert!(check(false, false, 0, 0).is_empty());
-        assert!(
-            set(|a| {
-                a.briefings.morning.on = false;
-                a.briefings.morning.at = ClockTime::new(23, 59).unwrap();
-            })
-            .is_empty()
         );
     }
 

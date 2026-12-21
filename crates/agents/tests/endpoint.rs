@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use armageddon_agents::fake::FakeHost;
 use armageddon_agents::mcp::endpoint::{self, End, Endpoint, SECRET_ENV, parent_of};
 use armageddon_agents::mcp::{Bounds, RunRef, Server};
-use armageddon_agents::model::Role;
+use armageddon_agents::model::{AgentKind, SubagentCapability};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
@@ -414,7 +414,7 @@ async fn serve_runs_the_server_on_the_connection_and_reports_its_close() {
     let e = Endpoint::bind(d.path()).unwrap();
     e.parent().set(our_parent());
     let (path, secret) = (e.path().to_owned(), e.secret().to_owned());
-    let host = FakeHost::new(Role::Drafter);
+    let host = FakeHost::new(AgentKind::Lead, SubagentCapability::ReadOnly);
     let server = Server::new(Arc::new(host), RunRef("r".into()), Bounds::default());
     let served = tokio::spawn(e.serve(server));
     let mut c = connect_with(&path, format!("{secret}\n").as_bytes()).await;
@@ -439,7 +439,7 @@ async fn serve_runs_the_server_on_the_connection_and_reports_its_close() {
 async fn serve_reports_a_run_that_never_connected() {
     let d = dir();
     let e = quick(Endpoint::bind(d.path()).unwrap());
-    let host = FakeHost::new(Role::Drafter);
+    let host = FakeHost::new(AgentKind::Lead, SubagentCapability::ReadOnly);
     let server = Server::new(Arc::new(host), RunRef("r".into()), Bounds::default());
     let end = tokio::time::timeout(WAIT, e.serve(server)).await.unwrap();
     assert_eq!(end, End::NeverConnected);

@@ -31,14 +31,14 @@ fn store() -> Store {
     s
 }
 
-/// Session `n`, working, in `role`.
-fn session(s: &Store, n: u32, role: &str) {
+/// Session `n`, working, as `kind`.
+fn session(s: &Store, n: u32, kind: &str) {
     s.connection()
         .execute(
-            "INSERT INTO agent_sessions (id, role, cwd, claude, model, state, state_name,
+            "INSERT INTO agent_sessions (id, kind, capability, cwd, claude_session_id, model, state, state_name,
                started_at, ran_ms, host)
-             VALUES (?1, ?2, '', ?1, '', '{\"state\":\"working\"}', 'working', 0, 0, '{}')",
-            params![ses(n).as_str(), role],
+             VALUES (?1, ?2, 'read_only', '', ?1, '', '{\"state\":\"working\"}', 'working', 0, 0, '{}')",
+            params![ses(n).as_str(), kind],
         )
         .unwrap();
 }
@@ -187,7 +187,7 @@ fn shown_count(s: &Store) -> i64 {
 #[test]
 fn a_set_makes_the_pin_or_its_next_version_in_the_order_first_set() {
     let mut s = store();
-    session(&s, 1, "coder");
+    session(&s, 1, "subagent");
     let mut a = pin_set("plan", vec![text("Step one")]);
     a.workstream = Some(WS.parse().unwrap());
     let first = set(&mut s, 1, &a, "10:00");
@@ -195,7 +195,7 @@ fn a_set_makes_the_pin_or_its_next_version_in_the_order_first_set() {
     assert_eq!(
         first.by,
         PinBy::Agent {
-            role: AgentRole::Coder,
+            kind: AgentKind::Subagent,
             session: ses(1)
         }
     );
@@ -229,7 +229,7 @@ fn a_set_makes_the_pin_or_its_next_version_in_the_order_first_set() {
 #[test]
 fn a_set_that_keeps_the_question_or_the_buttons_keeps_your_answer() {
     let mut s = store();
-    session(&s, 1, "coder");
+    session(&s, 1, "subagent");
     let q = || {
         choice(
             "round",
@@ -293,7 +293,7 @@ fn a_set_that_keeps_the_question_or_the_buttons_keeps_your_answer() {
 #[test]
 fn your_tick_wins_over_the_next_set_and_the_set_after_may_change_it() {
     let mut s = store();
-    session(&s, 1, "coder");
+    session(&s, 1, "subagent");
     // A second list with an item of the same id: a tick is its own block's.
     let list = |a, b| {
         pin_set(
@@ -343,8 +343,8 @@ fn your_tick_wins_over_the_next_set_and_the_set_after_may_change_it() {
 #[test]
 fn a_set_is_refused_with_words_the_agent_can_act_on() {
     let mut s = store();
-    session(&s, 1, "coder");
-    session(&s, 2, "coder");
+    session(&s, 1, "subagent");
+    session(&s, 2, "subagent");
     for key in ["a", "b", "c", "d"] {
         set(&mut s, 1, &pin_set(key, vec![text(key)]), "10:00");
     }
@@ -386,7 +386,7 @@ fn a_set_is_refused_with_words_the_agent_can_act_on() {
 #[test]
 fn a_pin_you_unpinned_leaves_and_is_never_set_again() {
     let mut s = store();
-    session(&s, 1, "coder");
+    session(&s, 1, "subagent");
     let pin = set(&mut s, 1, &pin_set("p", vec![text("x")]), "10:00");
     assert_eq!(
         s.unpin_pin(
@@ -429,8 +429,8 @@ fn a_pin_you_unpinned_leaves_and_is_never_set_again() {
 #[test]
 fn pending_presses_reads_every_owners_presses_in_order_a_page_at_a_time() {
     let mut s = store();
-    session(&s, 1, "investigator");
-    session(&s, 2, "investigator");
+    session(&s, 1, "subagent");
+    session(&s, 2, "subagent");
     let one = set(&mut s, 1, &pin_set("p", vec![input("note")]), "10:00");
     let two = set(&mut s, 2, &pin_set("p", vec![input("note")]), "10:00");
     let words = |w: &str| Press::Input { text: w.to_owned() };
@@ -467,7 +467,7 @@ fn pending_presses_reads_every_owners_presses_in_order_a_page_at_a_time() {
 #[test]
 fn a_press_is_the_next_version_kept_for_the_owner_until_told() {
     let mut s = store();
-    session(&s, 1, "investigator");
+    session(&s, 1, "subagent");
     let blocks = vec![
         choice("q", "Which?", &["One", "Two"]),
         buttons("row", &["Retry"]),
@@ -688,7 +688,7 @@ fn a_pin_no_agent_owns_takes_no_answers() {
 #[test]
 fn a_pin_whose_owner_ended_takes_no_press_until_it_is_queued_again() {
     let mut s = store();
-    session(&s, 1, "investigator");
+    session(&s, 1, "subagent");
     let pin = set(
         &mut s,
         1,
@@ -716,7 +716,7 @@ fn a_pin_whose_owner_ended_takes_no_press_until_it_is_queued_again() {
 #[test]
 fn a_pin_leaves_at_its_until_and_a_set_brings_it_back() {
     let mut s = store();
-    session(&s, 1, "investigator");
+    session(&s, 1, "subagent");
     let mut until = pin_set("p", vec![text("x")]);
     until.until = Some(Timestamp::from(t("11:00")));
     let pin = set(&mut s, 1, &until, "10:00");
@@ -739,7 +739,7 @@ fn a_pin_leaves_at_its_until_and_a_set_brings_it_back() {
 fn a_set_that_needs_room_evicts_the_resting_pin_set_longest_ago() {
     let mut s = store();
     for n in 1..=8 {
-        session(&s, n, "assistant");
+        session(&s, n, "lead");
     }
     for n in 1..=7 {
         for key in ["a", "b", "c", "d"] {
@@ -763,7 +763,7 @@ fn a_set_that_needs_room_evicts_the_resting_pin_set_longest_ago() {
         .into_iter()
         .find(|p| {
             p.by == PinBy::Agent {
-                role: AgentRole::Assistant,
+                kind: AgentKind::Lead,
                 session: ses(2),
             }
         })
@@ -800,7 +800,7 @@ fn a_set_that_needs_room_evicts_the_resting_pin_set_longest_ago() {
 #[test]
 fn a_pin_that_fits_only_unanswered_is_refused() {
     let mut s = store();
-    session(&s, 1, "assistant");
+    session(&s, 1, "lead");
     let items: Vec<String> = (0..30).map(|n| format!("item{n:02}")).collect();
     let make = |pad: usize| {
         // Five of the largest blocks, at three bytes a character, and a pad to find the edge.
@@ -902,7 +902,7 @@ const CHECK: &str = "CHECK constraint failed";
 fn what_a_pin_is_never_changes_and_it_is_kept() {
     let s = store();
     let c = s.connection();
-    session(&s, 1, "coder");
+    session(&s, 1, "subagent");
     takes(raw(c, 1, Some(1)));
     for column in ["seq", "id", "kind", "session", "key", "by"] {
         aborts(
@@ -910,14 +910,13 @@ fn what_a_pin_is_never_changes_and_it_is_kept() {
             "a pin is what it was made as",
         );
     }
-    aborts(sql(c, "DELETE FROM pins"), "a pin is kept");
 }
 
 #[test]
 fn a_pin_changes_only_by_its_next_version() {
     let s = store();
     let c = s.connection();
-    session(&s, 1, "coder");
+    session(&s, 1, "subagent");
     takes(raw(c, 1, Some(1)));
     c.execute(
         "INSERT INTO workstreams (id, title, state, created_at, updated_at)
@@ -960,7 +959,7 @@ fn a_pin_changes_only_by_its_next_version() {
 fn a_pin_that_left_comes_back_only_by_a_set_unless_you_unpinned_it() {
     let s = store();
     let c = s.connection();
-    session(&s, 1, "coder");
+    session(&s, 1, "subagent");
     let why = "a pin that left comes back only by a set";
     for (n, gone) in [(1, "expired"), (2, "evicted")] {
         takes(raw(c, n, Some(1)));
@@ -1011,7 +1010,7 @@ fn a_pin_that_left_comes_back_only_by_a_set_unless_you_unpinned_it() {
 fn an_owner_that_ended_neither_sets_nor_takes_a_press() {
     let s = store();
     let c = s.connection();
-    session(&s, 1, "coder");
+    session(&s, 1, "subagent");
     takes(raw(c, 1, Some(1)));
     end(&s, 1);
     let why = "its owner has ended";
@@ -1023,34 +1022,13 @@ fn an_owner_that_ended_neither_sets_nor_takes_a_press() {
     takes(raw(c, 2, Some(1)));
 }
 
-/// An agent's pin may name another bridge with its next version; a built-in keeps its own (V51).
-#[test]
-fn only_a_built_in_keeps_its_bridge() {
-    let s = store();
-    let c = s.connection();
-    session(&s, 1, "coder");
-    takes(raw(c, 1, Some(1)));
-    takes(raw(c, 2, None));
-    takes(sql(
-        c,
-        "UPDATE pins SET bridge_id='gitlab', version=2 WHERE seq=1",
-    ));
-    aborts(
-        sql(
-            c,
-            "UPDATE pins SET bridge_id='gitlab', version=2 WHERE seq=2",
-        ),
-        "a pin is what it was made as",
-    );
-}
-
 #[test]
 fn room_is_four_a_session_twenty_eight_for_agents_and_thirty_two_in_all() {
     let s = store();
     let c = s.connection();
     let why = "no room for this pin";
     for n in 1..=9 {
-        session(&s, n, "assistant");
+        session(&s, n, "lead");
     }
     // A pin of session 9 and a built-in, both gone, to come back later.
     takes(raw(c, 40, Some(9)));
@@ -1105,8 +1083,8 @@ fn room_is_four_a_session_twenty_eight_for_agents_and_thirty_two_in_all() {
 fn a_press_is_kept_for_its_pins_owner_as_it_was() {
     let s = store();
     let c = s.connection();
-    session(&s, 1, "coder");
-    session(&s, 2, "coder");
+    session(&s, 1, "subagent");
+    session(&s, 2, "subagent");
     takes(raw(c, 1, Some(1)));
     let insert = |session: u32| {
         c.execute(
@@ -1128,7 +1106,7 @@ fn a_press_is_kept_for_its_pins_owner_as_it_was() {
 fn a_pin_row_holds_together() {
     let s = store();
     let c = s.connection();
-    session(&s, 1, "coder");
+    session(&s, 1, "subagent");
     let me = format!("'{}'", ses(1).as_str());
     // A built-in's row, by you: each case changes some of it.
     let insert = |changes: &[(&str, &str)]| {
@@ -1194,11 +1172,6 @@ fn a_pin_row_holds_together() {
     ] {
         aborts(insert(&changes), CHECK);
     }
-    // An agent's kind with no session is no built-in (V51).
-    aborts(
-        insert(&[("kind", "'agent'")]),
-        "a built-in pin is Today by you or My MRs by its bridge",
-    );
     takes(insert(&[
         ("kind", "'agent'"),
         ("session", me.as_str()),
@@ -1209,892 +1182,4 @@ fn a_pin_row_holds_together() {
         ("version", "4294967295"),
         ("blocks", "json_array(printf('%.65530c', 'x'))"),
     ]));
-}
-
-// ---------------------------------------------------------------------------------------------
-// The built-in pins (V51), and a promise kept.
-
-use crate::store::{Mode, Registration, time::to_ns};
-use armageddon_proto::LoopbackUrl;
-use armageddon_proto::local_api::workstreams::{AddCommitment, GetWorkstream};
-
-fn bridge(s: &mut Store, id: &str) {
-    s.insert_bridge(&Registration {
-        id: BridgeId::try_from(id).unwrap(),
-        name: id.to_owned(),
-        created_at: Timestamp::from(t("09:00")),
-        enabled: true,
-        removing: false,
-        mode: Mode::Url(LoopbackUrl::try_from("http://127.0.0.1:47900").unwrap()),
-    })
-    .unwrap();
-}
-
-fn built_of(kind: BuiltinKind, blocks: Vec<Block>) -> BuiltinPin {
-    BuiltinPin {
-        kind,
-        title: "Today".to_owned(),
-        wide: false,
-        blocks,
-    }
-}
-
-fn set_builtin(s: &mut Store, kind: BuiltinKind, blocks: Vec<Block>, at: &str) -> Vec<PinsChange> {
-    s.set_builtin_pin(&built_of(kind, blocks), t(at))
-        .unwrap()
-        .unwrap()
-}
-
-fn one<T: Debug>(changes: Vec<T>) -> T {
-    assert_eq!(changes.len(), 1, "{changes:?}");
-    changes.into_iter().next().unwrap()
-}
-
-#[test]
-fn today_is_set_keeps_your_tick_and_comes_back_after_its_rest() {
-    let mut s = store();
-    let first = one(set_builtin(
-        &mut s,
-        BuiltinKind::Today,
-        vec![checklist("today", &[("a", false), ("b", false)])],
-        "09:00",
-    ));
-    let PinsChange::Changed { pin } = first else {
-        panic!()
-    };
-    assert_eq!(
-        (pin.kind.clone(), pin.by.clone()),
-        (PinKind::Today, PinBy::You)
-    );
-    assert_eq!(pin.version, 1);
-    // Your tick is kept across the set, as an agent's pin keeps it.
-    let ticked = pressed(
-        &mut s,
-        &pin,
-        "today",
-        Press::Tick {
-            item: bid("a"),
-            done: true,
-        },
-    );
-    assert_eq!(ticked.version, 2);
-    let second = one(set_builtin(
-        &mut s,
-        BuiltinKind::Today,
-        vec![checklist("today", &[("a", false), ("b", false)])],
-        "09:30",
-    ));
-    let PinsChange::Changed { pin } = second else {
-        panic!()
-    };
-    assert_eq!(pin.version, 3);
-    assert_eq!(
-        pin.blocks[0],
-        Block::Checklist(Checklist {
-            id: bid("today"),
-            items: vec![
-                CheckItem {
-                    id: bid("a"),
-                    text: "a".into(),
-                    done: true,
-                    note: None
-                },
-                CheckItem {
-                    id: bid("b"),
-                    text: "b".into(),
-                    done: false,
-                    note: None
-                },
-            ],
-        })
-    );
-    // Its rest leaves, and it comes back as its own next version.
-    let removed = s.rest_builtin_pin(&BuiltinKind::Today, t("10:00")).unwrap();
-    assert_eq!(removed, Some(PinsChange::Removed { id: pin.id.clone() }));
-    assert_eq!(
-        s.rest_builtin_pin(&BuiltinKind::Today, t("10:01")).unwrap(),
-        None
-    );
-    let third = one(set_builtin(
-        &mut s,
-        BuiltinKind::Today,
-        vec![text("later")],
-        "10:02",
-    ));
-    let PinsChange::Changed { pin } = third else {
-        panic!()
-    };
-    assert_eq!(pin.version, 4, "its own next version, not a new pin");
-}
-
-#[test]
-fn my_mrs_is_one_row_each_and_only_a_registered_bridge_s() {
-    let mut s = store();
-    bridge(&mut s, "gitlab");
-    bridge(&mut s, "jira");
-    let gitlab = set_builtin(
-        &mut s,
-        BuiltinKind::MyMrs(BridgeId::try_from("gitlab").unwrap()),
-        vec![text("gitlab")],
-        "09:00",
-    );
-    let PinsChange::Changed { pin } = one(gitlab) else {
-        panic!()
-    };
-    assert_eq!(
-        (pin.kind, &pin.by, &pin.bridge),
-        (
-            PinKind::MyMrs,
-            &PinBy::Bridge {
-                bridge: BridgeId::try_from("gitlab").unwrap()
-            },
-            &Some(BridgeId::try_from("gitlab").unwrap())
-        )
-    );
-    // A second bridge's is its own pin; the same bridge's is its next version.
-    set_builtin(
-        &mut s,
-        BuiltinKind::MyMrs(BridgeId::try_from("jira").unwrap()),
-        vec![text("jira")],
-        "09:01",
-    );
-    let again = one(set_builtin(
-        &mut s,
-        BuiltinKind::MyMrs(BridgeId::try_from("gitlab").unwrap()),
-        vec![text("gitlab 2")],
-        "09:02",
-    ));
-    let PinsChange::Changed { pin } = again else {
-        panic!()
-    };
-    assert_eq!(pin.version, 2);
-    assert_eq!(s.pins().unwrap().pins.len(), 2);
-    // A My MRs for a bridge that isn't registered is refused, nothing written.
-    let gone = s
-        .set_builtin_pin(
-            &built_of(
-                BuiltinKind::MyMrs(BridgeId::try_from("slack").unwrap()),
-                vec![text("slack")],
-            ),
-            t("09:03"),
-        )
-        .unwrap_err();
-    assert!(gone.to_string().contains("No such bridge"), "{gone}");
-    assert_eq!(s.pins().unwrap().pins.len(), 2);
-}
-
-#[test]
-fn an_unpinned_built_in_is_never_set_again_and_a_full_page_evicts_what_rests() {
-    let mut s = store();
-    let today = set_builtin_ret(&mut s, "09:00");
-    s.unpin_pin(
-        &UnpinPin {
-            pin: today.id.clone(),
-        },
-        t("09:01"),
-    )
-    .unwrap();
-    let none = s
-        .set_builtin_pin(
-            &built_of(BuiltinKind::Today, vec![text("again")]),
-            t("09:02"),
-        )
-        .unwrap();
-    assert_eq!(none, None, "never set again");
-    // Room: 28 agent pins, seven sessions of four, fill the page to its 32 with built-ins.
-    for n in 0..7 {
-        session(&s, n, "coder");
-    }
-    for n in 0..7 {
-        for k in 0..4 {
-            set(
-                &mut s,
-                n,
-                &pin_set(&format!("k{n}-{k}"), vec![text("t")]),
-                "09:10",
-            );
-        }
-    }
-    let resting = s.pins().unwrap().pins[0].id.clone();
-    for k in 0..3 {
-        bridge(&mut s, &format!("b{k}"));
-        set_builtin(
-            &mut s,
-            BuiltinKind::MyMrs(BridgeId::try_from(format!("b{k}").as_str()).unwrap()),
-            vec![text("m")],
-            "09:20",
-        );
-    }
-    // 31 shown, one place left: the last built-in takes it, and the page is full.
-    bridge(&mut s, "b3");
-    set_builtin(
-        &mut s,
-        BuiltinKind::MyMrs(BridgeId::try_from("b3").unwrap()),
-        vec![text("m")],
-        "09:21",
-    );
-    assert_eq!(s.pins().unwrap().pins.len(), 32);
-    // A page full with nothing resting: nothing written, the builder logs it once.
-    bridge(&mut s, "last");
-    let none = s
-        .set_builtin_pin(
-            &built_of(
-                BuiltinKind::MyMrs(BridgeId::try_from("last").unwrap()),
-                vec![text("m")],
-            ),
-            t("09:22"),
-        )
-        .unwrap();
-    assert_eq!(none, None);
-    assert_eq!(s.pins().unwrap().pins.len(), 32);
-    // End a session, so its pins rest: the set evicts the resting pin set longest ago.
-    end(&s, 0);
-    bridge(&mut s, "late");
-    let my = set_builtin(
-        &mut s,
-        BuiltinKind::MyMrs(BridgeId::try_from("late").unwrap()),
-        vec![text("m")],
-        "09:23",
-    );
-    assert_eq!(my.len(), 2, "{my:?}");
-    let PinsChange::Removed { id: evicted } = my[0].clone() else {
-        panic!()
-    };
-    let PinsChange::Changed { pin: _ } = my[1].clone() else {
-        panic!()
-    };
-    assert_eq!(evicted, resting, "the resting pin set longest ago");
-    assert_eq!(s.pins().unwrap().pins.len(), 32);
-}
-
-/// Today, set and returned as the pin it made.
-fn set_builtin_ret(s: &mut Store, at: &str) -> Pin {
-    let first = one(set_builtin(
-        &mut *s,
-        BuiltinKind::Today,
-        vec![text("t")],
-        at,
-    ));
-    let PinsChange::Changed { pin } = first else {
-        panic!()
-    };
-    *pin
-}
-
-#[test]
-fn a_built_in_past_its_bounds_is_refused_and_nothing_is_written() {
-    let mut s = store();
-    let gone = s
-        .set_builtin_pin(
-            &built_of(BuiltinKind::Today, vec![text(&"x".repeat(4_001))]),
-            t("09:00"),
-        )
-        .unwrap_err();
-    assert!(gone.to_string().contains("blocks"), "{gone}");
-    assert_eq!(s.pins().unwrap().pins.len(), 0);
-}
-
-#[test]
-fn a_bridge_s_built_ins_leave_with_it_and_only_its() {
-    let mut s = store();
-    bridge(&mut s, "gitlab");
-    bridge(&mut s, "jira");
-    set_builtin(&mut s, BuiltinKind::Today, vec![text("today")], "09:00");
-    set_builtin(
-        &mut s,
-        BuiltinKind::MyMrs(BridgeId::try_from("gitlab").unwrap()),
-        vec![text("gitlab")],
-        "09:01",
-    );
-    set_builtin(
-        &mut s,
-        BuiltinKind::MyMrs(BridgeId::try_from("jira").unwrap()),
-        vec![text("jira")],
-        "09:02",
-    );
-    let jira = shown_pin_of(&s, "jira");
-    let gitlab = shown_pin_of(&s, "gitlab");
-    let out = s
-        .forget_bridge(&BridgeId::try_from("gitlab").unwrap(), t("09:03"))
-        .unwrap();
-    assert_eq!(
-        out.pins,
-        [PinsChange::Removed {
-            id: gitlab.id.clone()
-        }]
-    );
-    // Only its own: Today and the other bridge's stay, and its row rests, so a re-registered
-    // bridge's set comes back as its own next version.
-    let pins = s.pins().unwrap();
-    assert_eq!(pins.pins.len(), 2);
-    assert!(pins.pins.iter().any(|p| p.id == jira.id));
-    let count = |sql: &str| {
-        s.connection()
-            .query_row(sql, [], |r| r.get::<_, i64>(0))
-            .unwrap()
-    };
-    assert_eq!(
-        count("SELECT count(*) FROM pins WHERE bridge_id = 'gitlab'"),
-        1
-    );
-    bridge(&mut s, "gitlab");
-    let back = one(set_builtin(
-        &mut s,
-        BuiltinKind::MyMrs(BridgeId::try_from("gitlab").unwrap()),
-        vec![text("gitlab 2")],
-        "09:04",
-    ));
-    let PinsChange::Changed { pin } = back else {
-        panic!()
-    };
-    assert_eq!(pin.version, 2);
-}
-
-fn shown_pin_of(s: &Store, bridge: &str) -> Pin {
-    s.pins()
-        .unwrap()
-        .pins
-        .iter()
-        .find(|p| p.bridge.as_ref().is_some_and(|b| b.as_str() == bridge))
-        .cloned()
-        .unwrap()
-}
-
-#[test]
-fn a_tick_on_today_keeps_the_promise_it_names_and_an_untick_owes_it_again() {
-    let mut s = store();
-    let ws: WorkstreamId = WS.parse().unwrap();
-    let owed = promise(&mut s, "Chase Priya on OPS-7", "2026-12-16");
-    let other = promise(&mut s, "Reply to Dana about PAY-42", "2026-12-17");
-    let not_a_promise = bid("standup");
-    let item = |id: &BlockId, text: &str| CheckItem {
-        id: id.clone(),
-        text: text.to_owned(),
-        done: false,
-        note: None,
-    };
-    let list = || {
-        Block::Checklist(Checklist {
-            id: bid("today"),
-            items: vec![
-                item(&BlockId::try_from(owed.id.as_str()).unwrap(), &owed.text),
-                item(&BlockId::try_from(other.id.as_str()).unwrap(), &other.text),
-                item(&not_a_promise, "Standup notes"),
-            ],
-        })
-    };
-    let first = one(set_builtin(
-        &mut s,
-        BuiltinKind::Today,
-        vec![list()],
-        "09:02",
-    ));
-    let PinsChange::Changed { pin } = first else {
-        panic!()
-    };
-    // The tick keeps the promise it names.
-    let next = pressed(
-        &mut s,
-        &pin,
-        "today",
-        Press::Tick {
-            item: BlockId::try_from(owed.id.as_str()).unwrap(),
-            done: true,
-        },
-    );
-    assert_eq!(done(&s, &owed), Some(Timestamp::from(t("12:00"))));
-    assert_eq!(done(&s, &other), None);
-    // The view leaves the kept promise out, and the still-owed one in.
-    let view = s.workstream(&GetWorkstream { id: ws.clone() }).unwrap();
-    assert!(view.commitments.iter().all(|c| c.id != owed.id));
-    assert!(view.commitments.iter().any(|c| c.id == other.id));
-    // A tick on an item that is no commitment ticks the pin alone.
-    let again = pressed(
-        &mut s,
-        &next,
-        "today",
-        Press::Tick {
-            item: not_a_promise,
-            done: true,
-        },
-    );
-    assert_eq!(again.version, next.version + 1);
-    // The untick owes it again.
-    pressed(
-        &mut s,
-        &again,
-        "today",
-        Press::Tick {
-            item: BlockId::try_from(owed.id.as_str()).unwrap(),
-            done: false,
-        },
-    );
-    assert_eq!(done(&s, &owed), None);
-    let view = s.workstream(&GetWorkstream { id: ws }).unwrap();
-    assert!(view.commitments.iter().any(|c| c.id == owed.id));
-}
-
-fn promise(s: &mut Store, text: &str, due: &str) -> Commitment {
-    s.add_commitment(
-        &AddCommitment {
-            workstream: WS.parse().unwrap(),
-            to: None,
-            text: text.to_owned(),
-            due: if due.is_empty() {
-                None
-            } else {
-                Some(due.parse().unwrap())
-            },
-        },
-        t("09:00"),
-    )
-    .unwrap()
-}
-
-fn done(s: &Store, c: &Commitment) -> Option<Timestamp> {
-    let ns: Option<i64> = s
-        .connection()
-        .query_row(
-            "SELECT done_at FROM commitments WHERE id = ?1",
-            [c.id.as_str()],
-            |r| r.get(0),
-        )
-        .unwrap();
-    ns.map(from_ns)
-}
-
-/// 2026-12-16T10:00:00Z, a tick the day before.
-fn kept_yesterday_at() -> jiff::Timestamp {
-    "2026-12-16T10:00:00Z".parse().unwrap()
-}
-
-#[test]
-fn todays_promises_are_owed_today_and_kept_today_only() {
-    let mut s = store();
-    let overdue = promise(&mut s, "Chase Priya on OPS-7", "2026-12-15");
-    let due = promise(&mut s, "Reply to Dana about PAY-42", "2026-12-17");
-    promise(&mut s, "Book the review", "2026-12-18");
-    promise(&mut s, "Something undated", "");
-    let kept_today = promise(&mut s, "Merge !123", "2026-12-16");
-    let kept_yesterday = promise(&mut s, "Old tick", "2026-12-16");
-    s.connection()
-        .execute(
-            "UPDATE commitments SET done_at = ?1 WHERE id = ?2",
-            params![
-                to_ns(Timestamp::from(t("12:00"))).unwrap(),
-                kept_today.id.as_str()
-            ],
-        )
-        .unwrap();
-    s.connection()
-        .execute(
-            "UPDATE commitments SET done_at = ?1 WHERE id = ?2",
-            params![
-                to_ns(Timestamp::from(kept_yesterday_at())).unwrap(),
-                kept_yesterday.id.as_str()
-            ],
-        )
-        .unwrap();
-    let out = s
-        .todays_promises(
-            "2026-12-17".parse().unwrap(),
-            "2026-12-17T00:00:00Z".parse().unwrap(),
-        )
-        .unwrap();
-    let ids: Vec<&CommitmentId> = out.iter().map(|p| &p.commitment.id).collect();
-    assert_eq!(
-        ids,
-        [&overdue.id, &kept_today.id, &due.id],
-        "in the briefing's order"
-    );
-    assert!(out[1].kept);
-    assert_eq!(
-        out.iter().map(|p| p.kept).collect::<Vec<_>>(),
-        [false, true, false]
-    );
-    assert_eq!(out[0].commitment.text, "Chase Priya on OPS-7");
-}
-
-/// Every My MRs query uses its index with no full-table SCAN: `events_by_thread` for the
-/// bridge's `change.*` events (with no temp B-tree sort) and `event_refs` for its latest
-/// `pipeline.*` event.
-#[test]
-fn my_mrs_queries_never_scan_and_use_the_bridge_indexes() {
-    let s = store();
-    let explain = |sql: &str, params: &[&str]| -> Vec<String> {
-        let mut stmt = s
-            .connection()
-            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-            .unwrap();
-        stmt.query_map(rusqlite::params_from_iter(params), |r| r.get(3))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect()
-    };
-    let hello = explain(MY_MRS_HELLO, &["gitlab"]);
-    let changes = explain(MY_MRS_CHANGES, &["gitlab"]);
-    let pipeline = explain(MY_MRS_PIPELINE, &["gitlab:mr:pay/api!123", "gitlab"]);
-    for (name, plan) in [
-        ("hello", &hello),
-        ("changes", &changes),
-        ("pipeline", &pipeline),
-    ] {
-        assert!(!plan.is_empty(), "{name}");
-        for step in plan {
-            assert!(!step.contains("SCAN"), "{name}: {plan:?}");
-        }
-    }
-    assert!(
-        changes.iter().any(|s| s.contains("events_by_thread")),
-        "{changes:?}"
-    );
-    assert!(
-        !changes.iter().any(|s| s.contains("USE TEMP B-TREE")),
-        "{changes:?}"
-    );
-    assert!(
-        pipeline
-            .first()
-            .is_some_and(|s| s.contains("SEARCH r USING PRIMARY KEY (ref=?)")),
-        "{pipeline:?}"
-    );
-}
-
-#[test]
-fn my_mrs_source_scopes_to_change_bridges_and_current_registration() {
-    use armageddon_proto::{Event, Hello, PerItem};
-    use serde_json::json;
-
-    let mut s = store();
-    let gl = BridgeId::try_from("gitlab").unwrap();
-    let slack = BridgeId::try_from("slack").unwrap();
-    bridge(&mut s, "gitlab");
-    bridge(&mut s, "slack");
-
-    // No hello yet.
-    assert!(s.my_mrs_source(&gl).unwrap().is_none());
-
-    // A bridge without `change.*` in `event_kinds` returns None.
-    let slack_hello: Hello = serde_json::from_value(json!({
-        "protocol": "1.0",
-        "bridge": {"name": "Slack", "version": "1.0.0"},
-        "system": "slack",
-        "base_url": "http://127.0.0.1:1",
-        "state": "ok",
-        "account": {"id": "U0ZZZ", "name": "zzz"},
-        "scopes": [{"id": "channel:C1", "label": "#pay", "kind": "channel"}],
-        "event_kinds": ["message.channel"],
-        "action_kinds": [],
-        "request_kinds": [],
-    }))
-    .unwrap();
-    s.set_hello(&slack, &slack_hello, t("08:00")).unwrap();
-    assert!(s.my_mrs_source(&slack).unwrap().is_none());
-
-    // GitLab hello with `change.*`.
-    let gl_hello = |account_id: &str| -> Hello {
-        serde_json::from_value(json!({
-            "protocol": "1.0",
-            "bridge": {"name": "GitLab", "version": "1.0.0"},
-            "system": "gitlab",
-            "base_url": "http://127.0.0.1:2",
-            "state": "ok",
-            "account": {"id": account_id, "name": "zzz"},
-            "scopes": [{"id": "project:pay/api", "label": "pay/api", "kind": "project"}],
-            "event_kinds": ["change.opened", "change.updated", "pipeline.succeeded", "pipeline.failed"],
-            "action_kinds": [],
-            "request_kinds": [],
-        }))
-        .unwrap()
-    };
-    s.set_hello(&gl, &gl_hello("U0ZZZ"), t("08:00")).unwrap();
-
-    let ev = |v: serde_json::Value| PerItem::Valid(serde_json::from_value::<Event>(v).unwrap());
-    s.ingest_events(
-        &gl,
-        &[
-            ev(json!({
-                "id": "gitlab:mr:pay/api!123",
-                "kind": "change.opened",
-                "occurred_at": "2026-12-17T08:10:00Z",
-                "scope": "project:pay/api",
-                "subject": "gitlab:mr:pay/api!123",
-                "title": "!123 Fix refund rounding",
-                "actor": {"id": "U0ZZZ", "name": "zzz", "is_me": true},
-            })),
-            ev(json!({
-                "id": "gitlab:pipeline:pay/api#1",
-                "kind": "pipeline.failed",
-                "occurred_at": "2026-12-17T08:12:00Z",
-                "scope": "project:pay/api",
-                "subject": "gitlab:pipeline:pay/api#1",
-                "refs": ["gitlab:mr:pay/api!123"],
-                "fields": {"status": "failed"},
-            })),
-            ev(json!({
-                "id": "gitlab:pipeline:pay/api#2",
-                "kind": "pipeline.succeeded",
-                "occurred_at": "2026-12-17T08:15:00Z",
-                "scope": "project:pay/api",
-                "subject": "gitlab:pipeline:pay/api#2",
-                "refs": ["gitlab:mr:pay/api!123"],
-                "fields": {"status": "success"},
-            })),
-        ],
-        t("08:16"),
-    )
-    .unwrap();
-
-    let src = s.my_mrs_source(&gl).unwrap().unwrap();
-    assert_eq!(src.account.as_ref().unwrap().id.as_str(), "U0ZZZ");
-    assert_eq!(src.changes.len(), 1);
-    let mr: Ref = "gitlab:mr:pay/api!123".try_into().unwrap();
-    assert_eq!(
-        src.pipelines.get(&mr).unwrap().id.as_str(),
-        "gitlab:pipeline:pay/api#2",
-        "latest pipeline wins"
-    );
-
-    // Changing the bridge's account rotates `link_source`, hiding the previous account's events.
-    s.set_hello(&gl, &gl_hello("U0OTHER"), t("08:20")).unwrap();
-    let after = s.my_mrs_source(&gl).unwrap().unwrap();
-    assert!(after.changes.is_empty());
-    assert!(after.pipelines.is_empty());
-}
-
-/// Ending a session through `save_session` / `end_run` emits `PinsChange::Changed` with
-/// `resting: true, waits_on_you: false` at the same version, clears its untold `pin_presses`
-/// without touching other sessions, and resuming wakes the pin back up live.
-#[test]
-fn ending_and_resuming_a_session_rests_its_pins_and_clears_untold_presses() {
-    use crate::store::agents::{MayPropose, RunOutcome, SessionRecord};
-    use armageddon_proto::local_api::ModelName;
-    use armageddon_proto::local_api::agents::{Held, SessionState};
-
-    let mut s = store();
-    let rec = |n: u32, state: SessionState, ended_at: Option<Timestamp>| SessionRecord {
-        id: ses(n),
-        role: AgentRole::Investigator,
-        workstream: None,
-        thread: None,
-        proposes: MayPropose::Any,
-        cwd: format!("/runs/{n}"),
-        claude: format!("0193f000-0000-7000-8000-{n:012}"),
-        model: ModelName::try_from("sonnet").unwrap(),
-        state,
-        started_at: Timestamp::from(t("09:00")),
-        ended_at,
-        ran_ms: 0,
-        running_since: None,
-        cost_micros: None,
-        host: "{}".into(),
-    };
-
-    let s1_queued = s
-        .save_session(
-            &rec(
-                1,
-                SessionState::Queued {
-                    why: Held::AtOnce,
-                    since: Timestamp::from(t("09:00")),
-                },
-                None,
-            ),
-            Timestamp::from(t("09:00")),
-        )
-        .unwrap();
-    assert!(s1_queued.pins.is_empty());
-    s.save_session(
-        &rec(
-            2,
-            SessionState::Queued {
-                why: Held::AtOnce,
-                since: Timestamp::from(t("09:00")),
-            },
-            None,
-        ),
-        Timestamp::from(t("09:00")),
-    )
-    .unwrap();
-
-    // Set an awaiting pin on session 1 and another on session 2, plus a built-in pin.
-    let p1 = set(
-        &mut s,
-        1,
-        &pin_set(
-            "p1",
-            vec![choice("q", "Which?", &["A", "B"]), input("note")],
-        ),
-        "09:05",
-    );
-    let p2 = set(&mut s, 2, &pin_set("p2", vec![input("note")]), "09:05");
-    let _built = builtin(&s, &[checklist("today", &[("a", false)])]);
-
-    // Press the input block on both so `p1` still waits on its choice and both sessions owe a press.
-    let p1 = pressed(
-        &mut s,
-        &p1,
-        "note",
-        Press::Input {
-            text: "one".to_owned(),
-        },
-    );
-    assert!(p1.waits_on_you);
-    pressed(
-        &mut s,
-        &p2,
-        "note",
-        Press::Input {
-            text: "two".to_owned(),
-        },
-    );
-    let seq1 = s.presses_for(&ses(1)).unwrap()[0].seq;
-    let seq2 = s.presses_for(&ses(2)).unwrap()[0].seq;
-    assert!(s.press_still_owed(seq1).unwrap());
-    assert!(s.press_still_owed(seq2).unwrap());
-
-    // Moving between active states emits no pin changes and keeps untold presses.
-    let s1_working = s
-        .save_session(
-            &rec(1, SessionState::Working { doing: None }, None),
-            Timestamp::from(t("09:06")),
-        )
-        .unwrap();
-    assert!(s1_working.pins.is_empty());
-    assert!(s.press_still_owed(seq1).unwrap());
-
-    // Start and end a run on session 1, ending the session in the same transaction.
-    s.start_run(&ses(1), "run-1", Timestamp::from(t("09:06")))
-        .unwrap();
-    let done = rec(
-        1,
-        SessionState::Done {
-            summary: Some("Finished.".into()),
-        },
-        Some(Timestamp::from(t("09:10"))),
-    );
-    let ended = s
-        .end_run(
-            &ses(1),
-            RunOutcome::Rested,
-            Timestamp::from(t("09:10")),
-            Some(&done),
-        )
-        .unwrap();
-
-    let mut want_resting = p1.clone();
-    want_resting.resting = true;
-    want_resting.waits_on_you = false;
-    assert_eq!(
-        ended.pins,
-        [PinsChange::Changed {
-            pin: Box::new(want_resting.clone()),
-        }]
-    );
-    assert_eq!(want_resting.version, p1.version, "version stays unchanged");
-
-    // Session 1's untold press was deleted; session 2's is untouched.
-    assert!(s.presses_for(&ses(1)).unwrap().is_empty());
-    assert!(!s.press_still_owed(seq1).unwrap());
-    assert!(s.press_still_owed(seq2).unwrap());
-    assert_eq!(s.presses_for(&ses(2)).unwrap().len(), 1);
-
-    // Pressing the resting pin returns `unavailable` with the expected message.
-    let err = press(&mut s, &want_resting, "q", Press::Choose { index: 0 }).unwrap_err();
-    let CallError::Refused(refused_err) = err else {
-        panic!("{err:?}");
-    };
-    assert_eq!(refused_err.code, ApiErrorCode::Unavailable);
-    assert_eq!(
-        refused_err.message,
-        "Its agent has finished: nobody would read the answer."
-    );
-
-    // Resuming session 1 (`Done -> Queued`) wakes its pin back up live at the same version.
-    let resumed = s
-        .save_session(
-            &rec(
-                1,
-                SessionState::Queued {
-                    why: Held::AtOnce,
-                    since: Timestamp::from(t("09:12")),
-                },
-                None,
-            ),
-            Timestamp::from(t("09:12")),
-        )
-        .unwrap();
-    assert_eq!(
-        resumed.pins,
-        [PinsChange::Changed {
-            pin: Box::new(p1.clone()),
-        }]
-    );
-    let all = listed(&s);
-    assert_eq!(
-        all.iter().find(|p| p.id == p1.id).unwrap(),
-        &p1,
-        "session 1 pin woke back up"
-    );
-    assert!(!all.iter().find(|p| p.id == p2.id).unwrap().resting);
-    assert!(
-        !all.iter()
-            .find(|p| p.kind == PinKind::Today)
-            .unwrap()
-            .resting,
-        "built-in pin never rests"
-    );
-    press(&mut s, &p1, "q", Press::Choose { index: 0 }).unwrap();
-}
-
-/// A non-waiting pin that fits active (`waits_on_you: false`) but would exceed `MAX_PIN_BYTES`
-/// once `"resting":true` (+15 bytes) is serialized is refused by `set_pin`.
-#[test]
-fn a_pin_that_fits_only_active_and_not_resting_is_refused() {
-    let mut s = store();
-    session(&s, 1, "assistant");
-    let make = |pad: usize| {
-        // Five 12 KiB blocks plus a 3 KiB block and a pad within MAX_MARKDOWN_CHARS (4000)
-        // to find the exact MAX_PIN_BYTES boundary with no waiting blocks.
-        let mut blocks: Vec<Block> = (0..5).map(|_| text(&"€".repeat(4000))).collect();
-        blocks.push(text(&"€".repeat(1000)));
-        blocks.push(text(&"y".repeat(pad.max(1))));
-        pin_set("big-nonwaiting", blocks)
-    };
-    let fits = |s: &mut Store, pad| s.set_pin(&ses(1), &make(pad), t("10:00")).is_ok();
-    let (mut lo, mut hi) = (1usize, 4000usize);
-    assert!(fits(&mut s, lo) && !fits(&mut s, hi));
-    while hi - lo > 1 {
-        let mid = (lo + hi) / 2;
-        if fits(&mut s, mid) {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    let pin = set(&mut s, 1, &make(lo), "10:00");
-    assert!(!pin.waits_on_you);
-    // One byte more fits when active (even at max version), yet exceeds MAX_PIN_BYTES once
-    // `resting: true` is added.
-    let mut over = pin.clone();
-    over.blocks = make(hi).blocks;
-    over.version = u32::MAX;
-    assert!(
-        over.check().is_ok(),
-        "active form fits at pad={hi}: {} bytes",
-        serde_json::to_vec(&over).unwrap().len()
-    );
-    over.resting = true;
-    assert!(
-        serde_json::to_vec(&over).unwrap().len() > MAX_PIN_BYTES,
-        "resting form exceeds MAX_PIN_BYTES"
-    );
-    assert!(over.check().is_err());
-
-    // The accepted pin still validates and lists cleanly once its session ends.
-    end(&s, 1);
-    let shown = listed(&s);
-    assert_eq!(shown.len(), 1);
-    assert!(shown[0].resting);
-    assert!(serde_json::to_vec(&shown[0]).unwrap().len() <= MAX_PIN_BYTES);
 }

@@ -1,7 +1,7 @@
 use armageddon_proto::local_api::pins::{
     BlockId, Button, Buttons, CheckItem, Checklist, Choice, PinBy, PinKind,
 };
-use armageddon_proto::local_api::proposals::AgentRole;
+use armageddon_proto::local_api::proposals::AgentKind;
 
 use super::*;
 
@@ -15,10 +15,11 @@ fn pin() -> Pin {
         kind: PinKind::Agent,
         title: "Billing: two questions".into(),
         by: PinBy::Agent {
-            role: AgentRole::Investigator,
+            kind: AgentKind::Lead,
             session: "ses_00000000000000000000000001".try_into().unwrap(),
         },
         bridge: None,
+        workstream_id: None,
         workstream: None,
         wide: false,
         version: 3,

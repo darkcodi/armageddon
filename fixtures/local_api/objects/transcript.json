@@ -453,7 +453,6 @@
         "ask": {
           "id": "ask_01JFQ00000000000000SPLUNK1",
           "session": "ses_01JFN0000000000INVESTIGAT1",
-          "role": "investigator",
           "workstream": {
             "id": "ws_01JFW000000000000000CHK231",
             "title": "Checkout latency after v2.31.0"
@@ -484,7 +483,8 @@
           "state": {
             "state": "waiting"
           },
-          "needs_you": true
+          "needs_you": true,
+          "kind": "subagent"
         }
       }
     }

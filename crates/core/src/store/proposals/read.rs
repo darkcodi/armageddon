@@ -2,13 +2,11 @@
 //! brought within its bound by proto's `fit`.
 
 use crate::store::proposals::names_an_item;
-use armageddon_proto::local_api::activity::Lag;
-use armageddon_proto::local_api::inbox::{Counts, MAX_INBOX_ROWS, Watching};
+use armageddon_proto::local_api::inbox::{Counts, Lag, MAX_INBOX_ROWS, Watching};
 use armageddon_proto::local_api::proposals::{
     ActionDetail, Draft, GetProposal, ListProposals, MAX_REVISIONS_SHOWN, Packet,
     PreconditionDisplay, ProposalFilter, ProposalPage, RevisionEntry, page_limit,
 };
-use armageddon_proto::local_api::triage::MAX_INBOX_EVENTS;
 use armageddon_proto::local_api::{
     Behind, Context, Cursor, Inbox, Proposal, ProposalBrief, Summary,
 };
@@ -140,7 +138,7 @@ impl Store {
             names_an_item(
                 &self.conn,
                 NAMED,
-                params![before, params.workstream.as_ref().map(|w| w.as_str())],
+                params![before, params.workstream_id.as_ref().map(|w| w.as_str())],
             )?;
         }
         let rules = at
@@ -160,7 +158,7 @@ impl Store {
         ))?;
         let mut rows = stmt.query(params![
             before,
-            params.workstream.as_ref().map(|w| w.as_str()),
+            params.workstream_id.as_ref().map(|w| w.as_str()),
             i64::from(limit) + 1
         ])?;
         let mut seqs = Vec::new();
@@ -220,21 +218,15 @@ impl Store {
         let total = self.count(&format!("state_name IN {IN_INBOX}"), [])?;
         let shown = u32::try_from(briefs.len()).unwrap_or(u32::MAX);
         let (asks, waiting) = crate::store::agents::asks::inbox(&tx)?;
-        let (events, total_events) =
-            crate::store::agents::triage::inbox_events(&tx, MAX_INBOX_EVENTS)?;
         if let Some(active) = &mut focus {
-            active.held = rules.held(&tx, waiting.saturating_add(total_events))?;
+            active.held = rules.held(&tx, waiting)?;
         }
         let asks_shown = u32::try_from(asks.len()).unwrap_or(u32::MAX);
-        let events_shown = u32::try_from(events.len()).unwrap_or(u32::MAX);
         let mut inbox = Inbox::new(
             briefs,
             total.saturating_sub(shown),
             Summary {
-                needs_you: self
-                    .count("needs_you = 1", [])?
-                    .saturating_add(waiting)
-                    .saturating_add(total_events),
+                needs_you: self.count("needs_you = 1", [])?.saturating_add(waiting),
                 counts: Counts {
                     deferred: self.count("state_name = 'deferred'", [])?,
                     hidden: self.count("state_name = 'hidden'", [])?,
@@ -250,8 +242,6 @@ impl Store {
         );
         inbox.asks = asks;
         inbox.asks_more = waiting.saturating_sub(asks_shown);
-        inbox.events = events;
-        inbox.events_more = total_events.saturating_sub(events_shown);
         tx.commit()?;
         inbox.fit();
         Ok(inbox)
@@ -417,7 +407,6 @@ fn detail(conn: &Connection, row: &super::Row, n: u32) -> Result<ActionDetail, S
         });
     }
     let shown = u32::try_from(revisions.len()).unwrap_or(u32::MAX);
-    let (recheck_count, recheck_requires_ask) = super::recheck_state(conn, id)?;
     let mut precondition_displays = read_precondition_displays(conn, id, n)?;
     if precondition_displays.is_empty()
         && let Kind::Action { bridge, .. } = &row.what
@@ -451,8 +440,6 @@ fn detail(conn: &Connection, row: &super::Row, n: u32) -> Result<ActionDetail, S
         preconditions: current.preconditions,
         precondition_displays,
         depends_on,
-        recheck_count,
-        recheck_requires_ask,
         payload_hash: current.payload_hash,
         draft,
         packet,

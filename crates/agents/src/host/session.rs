@@ -52,7 +52,6 @@ use crate::mcp::{CallKey, Data, Done, DoneWords, RunRecord, RunRef, ToolError};
 use crate::model::{AgentEvent, RunResult};
 use crate::permissions::{DecideError, Ended, Expiry, Permissions, Prompt, PromptId, RunFacts};
 use crate::prompt::{Nonce, PromptError, data_json};
-use crate::roles::{DirKind, RoleSpec};
 use crate::runtime::SessionHandle;
 use crate::spec::{Budget, SessionSpec};
 use armageddon_proto::local_api::agents::transcript::{Entry, EntryWhat, ResumedWhy, ToolCall};
@@ -401,10 +400,11 @@ impl Task {
             session: rec.id.clone(),
             run,
             record: RunRecord {
-                role: rec.setup.role,
+                kind: rec.setup.kind,
+                capability: rec.setup.capability,
+                turn_source: rec.turn_source,
                 live: true,
-                worktree: (RoleSpec::of(rec.setup.role).dir == DirKind::Worktree)
-                    .then(|| rec.setup.cwd.clone()),
+                write_dirs: rec.setup.write_dirs.clone(),
                 proposes: rec.setup.proposes.clone(),
                 workstream: rec.setup.workstream.clone(),
             },
@@ -423,9 +423,12 @@ impl Task {
             .launch(LaunchFor {
                 session: rec.id.clone(),
                 claude: rec.claude.clone(),
-                role: rec.setup.role,
+                kind: rec.setup.kind,
+                capability: rec.setup.capability,
                 workstream: rec.setup.workstream.clone(),
                 cwd: rec.setup.cwd.clone(),
+                write_dirs: rec.setup.write_dirs.clone(),
+                deny_read: rec.setup.deny_read.clone(),
                 resumed,
                 run,
                 tools: Arc::clone(&self.shared.tools) as Arc<dyn crate::mcp::ToolHost>,
@@ -525,31 +528,6 @@ impl Task {
                     }
                 },
             };
-            // The first receipt may have committed before the actor
-            // got its id. Never let a generic command mutate that record.
-            if rec.check_incident_marker(false).is_err() {
-                cmd.reply(Err(HostError::Conflict(
-                    "this investigation cannot be resumed",
-                )));
-                continue;
-            }
-            if rec.setup.first.kind == TurnKind::Review {
-                cmd.reply(Err(HostError::Conflict("this review cannot be resumed")));
-                continue;
-            }
-            if rec.is_coder() {
-                cmd.reply(Err(HostError::Conflict("this fix cannot be resumed")));
-                continue;
-            }
-            if rec.is_panel() || self.shared.panel.owns(&rec.id) {
-                match cmd {
-                    Cmd::Stop(reply) => {
-                        let _ = super::assistant::command(&self.shared, &rec.id, Cmd::Stop(reply));
-                    }
-                    other => other.reply(Err(HostError::Conflict("use Ask for this session"))),
-                }
-                continue;
-            }
             kept = self.at_rest(rec, cmd).await;
         }
     }
@@ -682,6 +660,21 @@ impl Task {
                 self.bridge_at_rest(rec, &key, data.as_ref(), reply).await
             }
             Cmd::Press(told, reply) => self.press_at_rest(rec, &told, reply).await,
+            Cmd::Compact(reply) => {
+                if !matches!(rec.state, SessionState::Idle) {
+                    let _ = reply.send(Err(HostError::Conflict(
+                        "only an idle session can compact now",
+                    )));
+                    return Some(rec);
+                }
+                if !rec.claude_started {
+                    let _ = reply.send(Err(HostError::Conflict("the session has not started yet")));
+                    return Some(rec);
+                }
+                rec.queued_turn = Some(Turn::compact());
+                rec.turn_source = crate::mcp::TurnSource::EventDriven;
+                self.run(rec, Some(reply)).await
+            }
             Cmd::Retry(reply) => {
                 if !matches!(rec.state, SessionState::Failed { retry: true, .. }) {
                     let _ = reply.send(Err(HostError::Conflict(
@@ -790,9 +783,27 @@ impl Task {
             return self.fail(rec, Failure::Error { text }, true).await;
         }
         let resumed = rec.claude_started;
+        // Rebuild mutable session config live on every wake while keeping `cwd` constant.
+        if let Ok(Some(live_cfg)) = self
+            .shared
+            .parts
+            .store
+            .live_session_config(rec.id.clone())
+            .await
+        {
+            rec.setup.write_dirs = live_cfg.write_dirs;
+            rec.setup.deny_read = live_cfg.deny_read;
+            rec.setup.sandbox_dir = live_cfg.sandbox_dir;
+            if live_cfg.model.is_some() {
+                rec.setup.model = live_cfg.model;
+            }
+            if live_cfg.budget_usd.is_some() {
+                rec.setup.budget_usd = live_cfg.budget_usd;
+            }
+        }
         // A permit reserves this budget. A settings change during the wait
         // applies only to the next run, never to this permit's launch.
-        let (model, dollars) = match self.shared.snapshot(rec.setup.role) {
+        let (model, dollars) = match self.shared.snapshot(rec.setup.kind) {
             Some((model, dollars)) => (Some(model), dollars),
             None => (rec.setup.model.clone(), rec.setup.budget_usd),
         };
@@ -801,7 +812,7 @@ impl Task {
             Err(e) => return self.fail(rec, couldnt_start(&e.to_string()), false).await,
         };
         let ticket = Ticket {
-            role: rec.setup.role,
+            kind: rec.setup.kind,
             session: rec.claude.clone(),
             budget,
             resumed,
@@ -931,7 +942,8 @@ impl Task {
             }
         };
         let spec = SessionSpec {
-            role: rec.setup.role,
+            kind: rec.setup.kind,
+            capability: rec.setup.capability,
             id: rec.claude.clone(),
             cwd: rec.setup.cwd.clone(),
             model,
@@ -939,6 +951,9 @@ impl Task {
             budget,
             mcp_config: launch.mcp_config.clone(),
             hook: launch.hook.clone(),
+            write_dirs: launch.write_dirs.clone(),
+            deny_read: launch.deny_read.clone(),
+            sandbox_dir: rec.setup.sandbox_dir.clone(),
         };
         rec.model = spec.model().to_owned();
         let handle = match admitted.start(spec).await {
@@ -965,9 +980,11 @@ impl Task {
             handle,
             RunFacts {
                 session: rec.claude.clone(),
-                role: rec.setup.role,
+                kind: rec.setup.kind,
+                capability: rec.setup.capability,
                 workstream: rec.setup.workstream.clone(),
-                worktree: launch.worktree.clone(),
+                write_dirs: launch.write_dirs.clone(),
+                deny_read: launch.deny_read.clone(),
                 api_socket: launch.api_socket.clone(),
             },
         );
@@ -976,10 +993,13 @@ impl Task {
                 .fail_run(rec, couldnt_start("missing first turn"), true)
                 .await;
         };
+        rec.turn_source = turn.source();
         rec.state = SessionState::Working { doing: None };
         rec.claude_started = true;
         rec.running_since = Some(self.now());
         let began = Instant::now();
+        let mut served = served;
+        served.record.turn_source = rec.turn_source;
         let mut run = Running {
             turns_out: 1,
             closing: false,
@@ -998,24 +1018,7 @@ impl Task {
             served,
         };
         let mut first_failed = false;
-        let guides = std::mem::take(&mut rec.pending_guides);
-        let written = if guides.is_empty() {
-            self.write(&rec).await
-        } else {
-            match self
-                .shared
-                .parts
-                .store
-                .save_with_guides(rec.clone(), guides.clone(), self.now())
-                .await
-            {
-                Ok(changes) => self.ended_asks(&changes.removed).await,
-                Err(e) => {
-                    rec.pending_guides = guides;
-                    Err(e)
-                }
-            }
-        };
+        let written = self.write(&rec).await;
         if let Err(e) = written {
             rec.queued_turn = Some(turn);
             self.broke(&mut run, &handle, e).await;
@@ -1096,10 +1099,23 @@ impl Task {
                         } else {
                             self.message(&mut rec, &mut run, &handle, text, entry).await
                         };
+                        if sent.is_ok() {
+                            rec.turn_source = crate::mcp::TurnSource::UserDriven;
+                            run.served.record.turn_source = rec.turn_source;
+                            self.shared
+                                .tools
+                                .set_turn_source(&run.served.run, rec.turn_source);
+                        }
                         let _ = r.send(sent);
                     }
                     Some(Cmd::More(turn, through, r)) => {
+                        let source = turn.source();
                         let sent = self.more(&mut rec, &mut run, &handle, turn, through).await;
+                        if sent.is_ok() {
+                            rec.turn_source = source;
+                            run.served.record.turn_source = source;
+                            self.shared.tools.set_turn_source(&run.served.run, source);
+                        }
                         let _ = r.send(sent);
                     }
                     Some(Cmd::Answer(ask, Answer::Question(a), at, r)) => {
@@ -1120,6 +1136,13 @@ impl Task {
                     }
                     Some(Cmd::Press(told, r)) => {
                         let sent = self.press_in_run(&mut rec, &mut run, &handle, &told).await;
+                        if sent.is_ok() {
+                            rec.turn_source = crate::mcp::TurnSource::UserDriven;
+                            run.served.record.turn_source = rec.turn_source;
+                            self.shared
+                                .tools
+                                .set_turn_source(&run.served.run, rec.turn_source);
+                        }
                         if let Err(HostError::Store(e)) = &sent {
                             let e = e.clone();
                             let _ = r.send(sent);
@@ -1153,6 +1176,23 @@ impl Task {
                     }
                     Some(Cmd::Retry(r)) => {
                         let _ = r.send(Err(HostError::Conflict("it's working")));
+                    }
+                    Some(Cmd::Compact(r)) => {
+                        let sent = if matches!(rec.state, SessionState::NeedsYou { .. }) {
+                            Err(HostError::Conflict(answer_first(&rec)))
+                        } else if handle.send(crate::host::store::COMPACT_CMD).await.is_err() {
+                            Err(HostError::Gone)
+                        } else {
+                            run.turns_out += 1;
+                            run.closing = false;
+                            rec.turn_source = crate::mcp::TurnSource::EventDriven;
+                            run.served.record.turn_source = rec.turn_source;
+                            self.shared
+                                .tools
+                                .set_turn_source(&run.served.run, rec.turn_source);
+                            Ok(())
+                        };
+                        let _ = r.send(sent);
                     }
                     None => {}
                 },
@@ -2374,11 +2414,26 @@ impl Task {
                     self.write(rec).await?;
                 }
             }
+            AgentEvent::Compacted {
+                trigger,
+                pre_tokens,
+                post_tokens,
+                duration_ms: _,
+            } => {
+                let summary = match (pre_tokens, post_tokens) {
+                    (Some(pre), Some(post)) => {
+                        Some(format!("Compacted ({trigger}): {pre} → {post} tokens"))
+                    }
+                    _ => Some(format!("Compacted ({trigger})")),
+                };
+                self.append(EntryWhat::Compacted { summary }).await?;
+            }
             AgentEvent::Result(r) => {
                 run.turns_out = run.turns_out.saturating_sub(1);
-                // Claude Code's total is the session's so far, across its resumes.
+                // Claude Code's total is cumulative across resumes and `/compact`; guard so it
+                // never decreases.
                 if let Some(c) = r.cost_usd.and_then(micros) {
-                    rec.cost_micros = Some(c);
+                    rec.record_cost_micros(c);
                     self.write(rec).await?;
                 }
                 run.last = Some(r);

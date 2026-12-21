@@ -7,8 +7,9 @@ use armageddon_proto::hello::PreconditionDecl;
 use armageddon_proto::local_api::autonomy::Level;
 use armageddon_proto::local_api::dev::{DevPropose, Proposed, Target};
 use armageddon_proto::local_api::events::FoundEvent;
+use armageddon_proto::local_api::ids::PlaybookId;
 use armageddon_proto::local_api::proposals::{
-    Author, Packet, PreconditionDisplay, check_preview_fields,
+    Author, Packet, PreconditionDisplay, ProposalOrigin, check_preview_fields,
 };
 use armageddon_proto::local_api::{Approver, Context, ProposalId, ProposalState, WorkstreamId};
 use armageddon_proto::text::cleaned;
@@ -23,7 +24,7 @@ use super::approve::reserve;
 use super::autonomy::{never, readable_target, scoped_level};
 use super::{
     CallError, PayloadCheck, checked, countdown, invalid, invalid_all, load_or_not_found,
-    not_found, ns, set_state, state_str, workstreams,
+    not_found, ns, origin_str, set_state, state_str, workstreams,
 };
 use crate::basis;
 use crate::effects::Executed;
@@ -39,11 +40,14 @@ pub struct NewProposalPrecondition {
     pub value: Value,
 }
 
-/// Optional open preconditions and dependent refs passed alongside a proposal.
+/// Optional open preconditions, dependent refs, playbook link, and origin passed alongside a
+/// proposal.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProposalExtras {
     pub preconditions: Vec<NewProposalPrecondition>,
     pub depends_on: Vec<Ref>,
+    pub playbook_id: Option<PlaybookId>,
+    pub origin: Option<ProposalOrigin>,
 }
 
 impl Store {
@@ -146,15 +150,18 @@ impl Store {
         };
         let id = crate::ids::proposal_id(now)?;
         let pending = ProposalState::Pending;
+        let origin = extras.origin.unwrap_or(ProposalOrigin::System);
         tx.prepare_cached(
             "INSERT INTO proposals
-               (id, workstream_id, created_at, about, place, cause, why_now, bridge_id, kind,
-                revision, state, state_name, state_at, needs_you, dev_key, target)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?3, ?12, ?13, ?14)",
+               (id, workstream_id, playbook_id, origin, created_at, about, place, cause, why_now,
+                bridge_id, kind, revision, state, state_name, state_at, needs_you, dev_key, target)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?13, ?5, ?14, ?15, ?16)",
         )?
         .execute(params![
             id.as_str(),
             workstream.as_ref().map(WorkstreamId::as_str),
+            extras.playbook_id.as_ref().map(PlaybookId::as_str),
+            origin_str(origin),
             at,
             json(made.about.as_ref())?,
             json(made.place.as_ref())?,
@@ -235,17 +242,6 @@ impl Made {
 /// - the payload through `check`, then the packet and the context through theirs;
 /// - the preconditions from what the proposal's own bridge holds in the context, and "about
 ///   whom" and "where" from what the store holds of that bridge;
-/// - the level its kind and scope have, *Never* refused;
-/// - your rules: a `never` rule on its target refuses it as *Never* does, naming the rule, and
-///   counts it applied (the one write here: a caller that refuses commits it); a `hide` rule on
-///   its finding, and an `ask` rule that holds it, are for [`go`] to apply.
-pub(super) fn make(
-    tx: &Connection,
-    params: &DevPropose,
-    check: &dyn PayloadCheck,
-) -> Result<Made, CallError> {
-    make_in_scope_with_extras(tx, params, &ProposalExtras::default(), check, None)
-}
 pub(super) fn make_with_extras(
     tx: &Connection,
     params: &DevPropose,
@@ -460,8 +456,7 @@ pub(super) fn add_revision(
 /// Does what `level` says with the pending proposal `id`: at *Ask* nothing; at *Countdown* it
 /// is approved `by: countdown` and counts down; at *Auto* it is approved `by: auto` and sent.
 /// First your rules: one that hides it makes it `hidden` by that rule, and nothing else; one
-/// that holds it at *Ask* counts as applied. Once `recheck_requires_ask` is set on `id`, it
-/// never auto-sends or starts a countdown.
+/// that holds it at *Ask* counts as applied.
 pub(super) fn go(
     tx: &Connection,
     id: &ProposalId,
@@ -482,12 +477,6 @@ pub(super) fn go(
         rules::applied(tx, rule)?;
     }
     if made.tracks_head && super::stale::head::mark_if_needed(tx, id, now, out)? {
-        return Ok(());
-    }
-    let requires_ask: bool = tx
-        .prepare_cached("SELECT recheck_requires_ask FROM proposals WHERE id = ?1")?
-        .query_row([id.as_str()], |row| row.get(0))?;
-    if requires_ask {
         return Ok(());
     }
     match made.level {

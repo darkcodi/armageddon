@@ -156,14 +156,6 @@ async fn a_single_explicit_save_uses_the_whole_form_at_its_revision(cx: &mut Tes
         actions: Show::Banner,
         bridge_health: Show::BannerAndSound,
     };
-    click(cx, "attention-Am");
-    o.edit(Morning, "21:00", cx);
-    click(cx, "morning-on");
-    click(cx, "attention-Pm");
-    o.edit(Evening, "19:07", cx);
-    a.briefings.morning.at = ClockTime::parse("21:00").unwrap();
-    a.briefings.morning.on = false;
-    a.briefings.end_of_day.at = ClockTime::parse("19:07").unwrap();
     o.navigate(Page::General, cx);
     save(cx);
     o.navigate(Page::Attention, cx);
@@ -193,8 +185,6 @@ async fn invalid_edits_cannot_write_and_revert_restores_the_enabled_empty_rule(
         (From, "18:00"),
         (To, "00:00"),
         (To, "24:00"),
-        (Morning, "17:30"),
-        (Evening, "07:00"),
         (Length, "0"),
         (Length, "721"),
         (Length, "+2"),
@@ -222,10 +212,6 @@ async fn invalid_edits_cannot_write_and_revert_restores_the_enabled_empty_rule(
     }
     save(cx);
     click(cx, "attention-revert");
-    click(cx, "morning-on");
-    o.edit(Evening, "09:00", cx);
-    save(cx);
-    click(cx, "evening-on");
     o.edit(Length, "720", cx);
     assert_eq!(o.checked(cx).focus.minutes, 720);
     assert!(o.writes().is_empty());
@@ -323,8 +309,6 @@ async fn keyboard_opens_compact_settings_edits_and_saves(cx: &mut TestAppContext
         (9, Panel::Asks),
         (10, Panel::Actions),
         (11, Panel::Health),
-        (12, Panel::Am),
-        (14, Panel::Pm),
     ];
     for (index, panel) in selectors {
         o.navigate(Page::Attention, cx);
@@ -351,31 +335,6 @@ async fn keyboard_opens_compact_settings_edits_and_saves(cx: &mut TestAppContext
 }
 
 #[gpui::test]
-async fn keyboard_reveals_the_briefing_times_in_a_short_window(cx: &mut TestAppContext) {
-    let (o, cx) = open(cx, accept).await;
-    cx.simulate_resize(size(px(800.), px(680.)));
-    o.navigate(Page::Attention, cx);
-    for _ in 0..19 {
-        cx.simulate_keystrokes("tab");
-    }
-    press(cx, "enter");
-    assert_eq!(o.form.read_with(cx, |f, _| f.panel), Some(Panel::Pm));
-    assert!(cx.debug_bounds("attention-Evening").unwrap().bottom() <= px(680.));
-    cx.simulate_keystrokes("tab tab");
-    o.edit(Evening, "18:04", cx);
-    assert!(
-        cx.debug_bounds("attention-Evening").unwrap().bottom()
-            < cx.debug_bounds("attention-save").unwrap().top()
-    );
-    save(cx);
-    assert!(o.fake.wait_for(SET, 1));
-    assert_eq!(
-        o.writes()[0]["attention"]["briefings"]["end_of_day"]["at"],
-        "18:04"
-    );
-}
-
-#[gpui::test]
 async fn controls_fit_and_save_stays_within_the_window(cx: &mut TestAppContext) {
     let (_o, cx) = open(cx, |_| {}).await;
     click(cx, "promises");
@@ -388,7 +347,6 @@ async fn controls_fit_and_save_stays_within_the_window(cx: &mut TestAppContext) 
             "weekday-6",
             "attention-To",
             "attention-Asks",
-            "attention-Pm",
             "attention-save",
         ] {
             let bounds = cx.debug_bounds(id).unwrap();

@@ -181,10 +181,6 @@ impl Palette {
             ),
             Control::Source => ("palette-source", "Open in source".into()),
             Control::Results => ("palette-results", "Show all results".into()),
-            Control::Ask => (
-                "palette-ask",
-                format!("Ask about “{}”", visible(&self.text)),
-            ),
         };
         let t = cx.theme();
         let generation = self.stamp();
@@ -201,11 +197,6 @@ impl Palette {
             .when(c == Control::Results, |s| {
                 s.flex_none().child(icon("search", 16, t.muted_foreground))
             })
-            .when(c == Control::Ask, |s| {
-                s.min_w_0()
-                    .flex_1()
-                    .child(icon("message-circle", 16, t.muted_foreground))
-            })
             .child(
                 text(13., 400, t.foreground, label)
                     .min_w_0()
@@ -216,24 +207,7 @@ impl Palette {
                 matches!(c, Control::Bridge | Control::Date | Control::Section),
                 |s| s.child(icon("chevron-right", 12, t.muted_foreground)),
             )
-            .when(c == Control::Ask, |s| {
-                let modifier = if cfg!(target_os = "macos") {
-                    "⌘"
-                } else {
-                    "Ctrl"
-                };
-                s.child(
-                    h_flex()
-                        .flex_none()
-                        .ml_auto()
-                        .gap(px(4.))
-                        .child(key(modifier, cx))
-                        .child(key("↩", cx)),
-                )
-            })
-            .when(c != Control::Ask && self.control == Some(c), |s| {
-                s.child(key("↩", cx))
-            })
+            .when(self.control == Some(c), |s| s.child(key("↩", cx)))
             .on_click(cx.listener(move |s, _, w, cx| s.filter_press(c, generation, w, cx)))
             .into_any_element()
     }
@@ -290,22 +264,13 @@ impl Palette {
             .border_1()
             .border_color(t.border)
             .child(head)
-            .capture_key_down(cx.listener(move |s, e: &gpui::KeyDownEvent, w, cx| {
+            .capture_key_down(cx.listener(move |s, e: &gpui::KeyDownEvent, _w, _cx| {
                 if let Some(p) = &mut s.palette {
                     let blocked = generation != p.stamp()
                         || selection != (p.selected, p.control)
                         || e.is_held
                         || e.prefer_character_input;
                     p.held = blocked || e.keystroke.modifiers.modified();
-                    if e.keystroke.key == "enter"
-                        && e.keystroke.modifiers == gpui::Modifiers::secondary_key(cx)
-                    {
-                        w.prevent_default();
-                        cx.stop_propagation();
-                        if !blocked {
-                            s.filter_press(Control::Ask, generation, w, cx);
-                        }
-                    }
                 }
             }))
             .on_action(cx.listener(|s, _: &PreviousRow, _, cx| s.move_search(false, cx)))
@@ -325,8 +290,7 @@ impl Palette {
                 .min_h_0()
                 .overflow_y_scroll()
                 .child(rich(&plain(&item.title), 14., t.foreground, cx))
-                .child(rich(&plain(&item.detail), 13., t.muted_foreground, cx))
-                .children(self.triage_inspector.clone());
+                .child(rich(&plain(&item.detail), 13., t.muted_foreground, cx));
             panel = panel.child(detail);
             if item.link.is_some() {
                 panel = panel.child(
@@ -361,7 +325,7 @@ impl Palette {
                         .map(|(i, r)| self.row(i, r, cx)),
                 );
             panel = panel.child(list);
-            if let Some(message) = self.ask_problem.or(self.message) {
+            if let Some(message) = self.message {
                 panel = panel.child(
                     text(13., 400, t.muted_foreground, message)
                         .debug_selector(|| "palette-message".into())

@@ -34,7 +34,9 @@ pub use armageddon_agents::mcp::{
 };
 pub use armageddon_agents::model::McpTool;
 pub use armageddon_agents::permissions::{EXPIRED, NOT_SHOWN, PermissionConfig, PreAllowed};
-pub use armageddon_agents::{AgentEvent, PermissionAnswer, RequestId, Role, RunResult};
+pub use armageddon_agents::{
+    AgentEvent, AgentKind, PermissionAnswer, RequestId, RunResult, SubagentCapability,
+};
 pub use armageddon_proto::local_api::agents::asks::{
     Answer, AskRow, AskState, AskWhat, Call, PermissionChoice,
 };
@@ -60,7 +62,7 @@ pub struct World {
 pub const HOUR: Duration = Duration::from_secs(3600);
 
 pub fn roomy() -> Limits {
-    Role::ALL
+    [AgentKind::Categorizer, AgentKind::Lead, AgentKind::Subagent]
         .iter()
         .fold(Limits::new(Limit::new(6).per_day(25.0)), |l, r| {
             l.with(*r, Limit::new(2).per_day(10.0))
@@ -216,45 +218,37 @@ pub async fn world_at(
     })
 }
 
-/// The coder's session in the workstream, in its worktree `dir`.
+/// The write-folders subagent session in the workstream, with write folder `dir`.
 pub fn coder_in(dir: &std::path::Path) -> SessionSetup {
+    let wt = std::fs::canonicalize(dir).unwrap();
     SessionSetup {
-        role: Role::Coder,
-        cwd: std::fs::canonicalize(dir).unwrap(),
+        kind: AgentKind::Subagent,
+        capability: SubagentCapability::WriteFolders,
+        cwd: wt.clone(),
+        write_dirs: vec![wt],
+        deny_read: Vec::new(),
+        sandbox_dir: None,
         model: None,
         prompt: None,
         budget_usd: Some(0.5),
         workstream: Some(ws()),
+        parent_session: None,
+        label: None,
+        playbook_id: None,
         first: Turn {
             text: "FIRST".into(),
             kind: TurnKind::First,
         },
         ends: Ends::Idle,
         proposes: Proposes::Any,
-        thread: None,
         nonce: None,
     }
 }
 
 impl World {
-    /// The coder's session in the workstream, in its worktree.
+    /// The write-folders subagent session in the workstream, with write folder `self.dir`.
     pub fn coder(&self) -> SessionSetup {
-        SessionSetup {
-            role: Role::Coder,
-            cwd: std::fs::canonicalize(self.dir.path()).unwrap(),
-            model: None,
-            prompt: None,
-            budget_usd: Some(0.5),
-            workstream: Some(ws()),
-            first: Turn {
-                text: "FIRST".into(),
-                kind: TurnKind::First,
-            },
-            ends: Ends::Idle,
-            proposes: Proposes::Any,
-            thread: None,
-            nonce: None,
-        }
+        coder_in(self.dir.path())
     }
 
     pub async fn start(&self) -> HostSessionId {

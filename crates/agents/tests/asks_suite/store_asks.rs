@@ -11,14 +11,14 @@ use armageddon_agents::host::{
     Turn, TurnKind,
 };
 use armageddon_agents::mcp::{Proposes, RunRef};
-use armageddon_agents::{Role, SessionId};
+use armageddon_agents::{AgentKind, SessionId, SubagentCapability};
 use armageddon_proto::local_api::agents::asks::{
     Answer, AskBrief, AskRow, AskState, AskWhat, PermissionChoice, QuestionAnswer,
 };
 use armageddon_proto::local_api::agents::transcript::EntryWhat;
 use armageddon_proto::local_api::agents::{Failure, Held, SessionState};
 use armageddon_proto::local_api::ids::{AskId, LiveId, WorkstreamId};
-use armageddon_proto::local_api::proposals::AgentRole;
+use armageddon_proto::local_api::proposals::AgentKind as ProtoAgentKind;
 use armageddon_proto::time::Timestamp;
 use serde_json::json;
 
@@ -41,24 +41,34 @@ fn number(r: &SessionRecord) -> u32 {
     r.id.as_str().split_once('_').unwrap().1.parse().unwrap()
 }
 
-fn record(n: u32, role: Role, workstream: Option<&WorkstreamId>) -> SessionRecord {
+fn record(n: u32, kind: AgentKind, workstream: Option<&WorkstreamId>) -> SessionRecord {
     SessionRecord {
         id: sid(n),
         claude: SessionId::random(),
         setup: SessionSetup {
-            role,
+            kind,
+            capability: if kind == AgentKind::Subagent {
+                SubagentCapability::WriteFolders
+            } else {
+                SubagentCapability::ReadOnly
+            },
             cwd: format!("/data/runs/r{n}").into(),
+            write_dirs: Vec::new(),
+            deny_read: Vec::new(),
+            sandbox_dir: None,
             model: None,
             prompt: None,
             budget_usd: None,
             workstream: workstream.cloned(),
+            parent_session: None,
+            label: None,
+            playbook_id: None,
             first: Turn {
                 text: "FIRST".into(),
                 kind: TurnKind::First,
             },
             ends: Ends::Idle,
             proposes: Proposes::Any,
-            thread: None,
             nonce: None,
         },
         model: "claude-haiku-5-5".into(),
@@ -80,7 +90,7 @@ fn record(n: u32, role: Role, workstream: Option<&WorkstreamId>) -> SessionRecor
         open_tools: Vec::new(),
         given_through: None,
         pressed_through: None,
-        pending_guides: Vec::new(),
+        turn_source: armageddon_agents::mcp::TurnSource::EventDriven,
     }
 }
 
@@ -88,7 +98,7 @@ fn record(n: u32, role: Role, workstream: Option<&WorkstreamId>) -> SessionRecor
 async fn working(
     store: &TestStore,
     n: u32,
-    role: Role,
+    role: AgentKind,
     ws: Option<&WorkstreamId>,
 ) -> SessionRecord {
     let r = record(n, role, ws);
@@ -217,8 +227,11 @@ fn refused<T: std::fmt::Debug>(out: Result<T, StoreError>) -> String {
 
 fn invalid_at<T: std::fmt::Debug>(out: Result<T, StoreError>) -> String {
     match out {
-        Err(StoreError::Invalid(words)) => words.split_once(':').unwrap().0.to_owned(),
-        other => panic!("expected invalid, got {other:?}"),
+        Err(StoreError::Failed(words) | StoreError::Conflict(words)) => words
+            .split_once(':')
+            .map_or(words.as_str(), |(k, _)| k)
+            .to_owned(),
+        other => panic!("expected invalid/failed, got {other:?}"),
     }
 }
 
@@ -229,13 +242,13 @@ fn invalid_at<T: std::fmt::Debug>(out: Result<T, StoreError>) -> String {
 async fn an_ask_is_answered_once() {
     let store = TestStore::default();
     let w = ws(1);
-    let r = working(&store, 1, Role::Coder, Some(&w)).await;
+    let r = working(&store, 1, AgentKind::Subagent, Some(&w)).await;
     let ask = new_ask(&r, 1, question(), "09:05");
     let needs = needing(&r, &ask);
     let asked = store.ask(ask.clone(), Some(needs.clone())).await.unwrap();
     assert_eq!(asked.ask.state, AskState::Waiting);
     assert!(asked.ask.needs_you);
-    assert_eq!(asked.ask.role, AgentRole::Coder);
+    assert_eq!(asked.ask.kind, ProtoAgentKind::Subagent);
     assert_eq!(asked.ask.workstream.as_ref().unwrap().id, w);
     assert_eq!(asked.ask.asked_at, t("09:05"));
     assert_eq!(asked.changes.asked, vec![asked.ask.clone()]);
@@ -282,7 +295,7 @@ async fn an_ask_is_answered_once() {
     let unknown = ask_id(&r, 9);
     assert!(matches!(
         store.answer_ask(unknown, choice(0), t("09:09"), next).await,
-        Err(StoreError::NotFound("ask"))
+        Err(StoreError::NotFound(s)) if s == "ask"
     ));
 }
 
@@ -291,7 +304,7 @@ async fn an_ask_is_answered_once() {
 #[tokio::test]
 async fn an_answer_must_be_the_asks_own() {
     let store = TestStore::default();
-    let r = working(&store, 1, Role::Assistant, None).await;
+    let r = working(&store, 1, AgentKind::Lead, None).await;
     let q = new_ask(&r, 1, question(), "09:05");
     store.ask(q.clone(), Some(needing(&r, &q))).await.unwrap();
     let next = back(&r, "09:06");
@@ -315,7 +328,7 @@ async fn an_answer_must_be_the_asks_own() {
         );
     }
     // The session isn't the ask's.
-    let other = record(2, Role::Assistant, None);
+    let other = record(2, AgentKind::Lead, None);
     assert_eq!(
         invalid_at(
             store
@@ -328,7 +341,7 @@ async fn an_answer_must_be_the_asks_own() {
     assert_eq!(state(&store, &r), needing(&r, &q).state);
 
     let store = TestStore::default();
-    let r = working(&store, 1, Role::Assistant, None).await;
+    let r = working(&store, 1, AgentKind::Lead, None).await;
     let p = new_ask(&r, 1, permission("ls", false), "09:05");
     store.ask(p.clone(), Some(needing(&r, &p))).await.unwrap();
     let next = back(&r, "09:06");
@@ -370,7 +383,7 @@ async fn an_answer_must_be_the_asks_own() {
 async fn always_allow_makes_its_rule_with_the_answer() {
     let store = TestStore::default();
     let w = ws(1);
-    let r = working(&store, 1, Role::Coder, Some(&w)).await;
+    let r = working(&store, 1, AgentKind::Subagent, Some(&w)).await;
     let p = new_ask(&r, 1, permission("cargo test -p billing", true), "09:05");
     store.ask(p.clone(), Some(needing(&r, &p))).await.unwrap();
     let always = allow(PermissionChoice::AlwaysAllow);
@@ -385,7 +398,7 @@ async fn always_allow_makes_its_rule_with_the_answer() {
     );
     assert!(
         store
-            .agent_rules(w.clone(), Role::Coder)
+            .agent_rules(w.clone(), AgentKind::Subagent)
             .await
             .unwrap()
             .is_empty()
@@ -397,19 +410,22 @@ async fn always_allow_makes_its_rule_with_the_answer() {
         .await
         .unwrap();
     assert_eq!(
-        store.agent_rules(w.clone(), Role::Coder).await.unwrap(),
+        store
+            .agent_rules(w.clone(), AgentKind::Subagent)
+            .await
+            .unwrap(),
         vec![RULE.to_owned()]
     );
     assert!(
         store
-            .agent_rules(w, Role::Reviewer)
+            .agent_rules(w, AgentKind::Lead)
             .await
             .unwrap()
             .is_empty()
     );
     assert!(
         store
-            .agent_rules(ws(2), Role::Coder)
+            .agent_rules(ws(2), AgentKind::Subagent)
             .await
             .unwrap()
             .is_empty()
@@ -423,13 +439,13 @@ async fn always_allow_makes_its_rule_with_the_answer() {
 #[tokio::test]
 async fn an_ask_is_checked_before_it_is_kept() {
     let store = TestStore::default();
-    let r = working(&store, 1, Role::Assistant, None).await;
+    let r = working(&store, 1, AgentKind::Lead, None).await;
     let good = new_ask(&r, 1, question(), "09:05");
 
     let mut a = good.clone();
     a.key = String::new();
     assert_eq!(invalid_at(store.ask(a.clone(), None).await), "key");
-    a.key = "k".repeat(257);
+    a.key = "k".repeat(armageddon_agents::host::MAX_ASK_KEY_BYTES + 1);
     assert_eq!(invalid_at(store.ask(a, None).await), "key");
 
     let mut a = good.clone();
@@ -448,7 +464,7 @@ async fn an_ask_is_checked_before_it_is_kept() {
 
     // The rule's checks, on a session in a workstream.
     let w = ws(1);
-    let c = working(&store, 3, Role::Coder, Some(&w)).await;
+    let c = working(&store, 3, AgentKind::Subagent, Some(&w)).await;
     let mut a = new_ask(&c, 1, question(), "09:05");
     a.rule = Some(RULE.into());
     let needs = needing(&c, &a);
@@ -483,7 +499,7 @@ async fn an_ask_is_checked_before_it_is_kept() {
     // A waiting ask on a session that doesn't need you, with no record moving it.
     assert!(refused(store.ask(good.clone(), None).await).contains("needs you"));
     // The record isn't this session's.
-    let other = record(2, Role::Assistant, None);
+    let other = record(2, AgentKind::Lead, None);
     assert_eq!(
         invalid_at(store.ask(good.clone(), Some(needing(&other, &good))).await),
         "session"
@@ -493,7 +509,7 @@ async fn an_ask_is_checked_before_it_is_kept() {
     lost.session = sid(7);
     assert!(matches!(
         store.ask(lost, None).await,
-        Err(StoreError::NotFound("session"))
+        Err(StoreError::NotFound(s)) if s == "session"
     ));
     assert!(waiting(&store).is_empty());
 
@@ -524,7 +540,7 @@ async fn an_ask_is_checked_before_it_is_kept() {
 async fn an_ask_answered_by_rule_never_waits() {
     let store = TestStore::default();
     let w = ws(1);
-    let r = working(&store, 1, Role::Coder, Some(&w)).await;
+    let r = working(&store, 1, AgentKind::Subagent, Some(&w)).await;
     let mut a = new_ask(&r, 1, permission("cargo test -p billing", true), "09:05");
     a.by_rule = true;
     let saved = store.ask(a.clone(), None).await.unwrap();
@@ -553,8 +569,8 @@ async fn an_ask_answered_by_rule_never_waits() {
 #[tokio::test]
 async fn a_runs_end_withdraws_its_permission_requests() {
     let store = TestStore::default();
-    let a = working(&store, 1, Role::Assistant, None).await;
-    let b = working(&store, 2, Role::Assistant, None).await;
+    let a = working(&store, 1, AgentKind::Lead, None).await;
+    let b = working(&store, 2, AgentKind::Lead, None).await;
     let p = new_ask(&a, 1, permission("ls", false), "09:05");
     store.ask(p.clone(), Some(needing(&a, &p))).await.unwrap();
     let q = new_ask(&b, 1, question(), "09:06");
@@ -609,7 +625,7 @@ async fn a_runs_end_withdraws_its_permission_requests() {
     assert_eq!(state(&store, &b), needing(&b, &q).state);
 
     // The run's request and, as the session moves on, its question too.
-    let d = working(&store, 4, Role::Assistant, None).await;
+    let d = working(&store, 4, AgentKind::Lead, None).await;
     let pd = new_ask(&d, 1, permission("ls", false), "09:05");
     store.ask(pd.clone(), Some(needing(&d, &pd))).await.unwrap();
     let qd = new_ask(&d, 2, question(), "09:06");
@@ -626,7 +642,7 @@ async fn a_runs_end_withdraws_its_permission_requests() {
     assert_eq!(ids(&ended.removed), [pd.id.to_string(), qd.id.to_string()]);
 
     // A permission request answered in its run isn't withdrawn at the run's end.
-    let c = working(&store, 3, Role::Assistant, None).await;
+    let c = working(&store, 3, AgentKind::Lead, None).await;
     let pc = new_ask(&c, 1, permission("ls", false), "09:05");
     store.ask(pc.clone(), Some(needing(&c, &pc))).await.unwrap();
     store
@@ -653,7 +669,7 @@ async fn a_session_never_needs_you_for_an_ended_ask() {
     let store = TestStore::default();
     let mut asked = Vec::new();
     for n in 1..=3 {
-        let r = working(&store, n, Role::Assistant, None).await;
+        let r = working(&store, n, AgentKind::Lead, None).await;
         let p = new_ask(&r, 1, permission("ls", false), "09:05");
         store.ask(p.clone(), Some(needing(&r, &p))).await.unwrap();
         asked.push((r, p));
@@ -717,8 +733,8 @@ async fn a_session_never_needs_you_for_an_ended_ask() {
 async fn a_restart_withdraws_permission_requests_and_keeps_questions() {
     for host_moves_to in [queued("09:30"), failed()] {
         let store = TestStore::default();
-        let a = working(&store, 1, Role::Assistant, None).await;
-        let b = working(&store, 2, Role::Assistant, None).await;
+        let a = working(&store, 1, AgentKind::Lead, None).await;
+        let b = working(&store, 2, AgentKind::Lead, None).await;
         let p = new_ask(&a, 1, permission("ls", false), "09:05");
         store.ask(p.clone(), Some(needing(&a, &p))).await.unwrap();
         store
@@ -734,7 +750,7 @@ async fn a_restart_withdraws_permission_requests_and_keeps_questions() {
         let q = new_ask(&b, 1, question(), "09:06");
         store.ask(q.clone(), Some(needing(&b, &q))).await.unwrap();
         // A run with no entry: it ended at its start, before the ask.
-        let c = working(&store, 3, Role::Assistant, None).await;
+        let c = working(&store, 3, AgentKind::Lead, None).await;
         let pc = new_ask(&c, 1, permission("ls", false), "09:05");
         store.ask(pc.clone(), Some(needing(&c, &pc))).await.unwrap();
         assert_eq!(waiting(&store).len(), 3);
@@ -771,7 +787,7 @@ async fn a_restart_withdraws_permission_requests_and_keeps_questions() {
 #[tokio::test]
 async fn the_first_end_of_an_ask_wins() {
     let store = TestStore::default();
-    let r = working(&store, 1, Role::Assistant, None).await;
+    let r = working(&store, 1, AgentKind::Lead, None).await;
     let p = new_ask(&r, 1, permission("ls", false), "09:05");
     store.ask(p.clone(), Some(needing(&r, &p))).await.unwrap();
     store
@@ -843,7 +859,7 @@ async fn the_first_end_of_an_ask_wins() {
 #[tokio::test]
 async fn a_session_may_wait_on_two_asks() {
     let store = TestStore::default();
-    let r = working(&store, 1, Role::Assistant, None).await;
+    let r = working(&store, 1, AgentKind::Lead, None).await;
     let p1 = new_ask(&r, 1, permission("ls", false), "09:05");
     let p2 = new_ask(&r, 2, permission("ls -l", false), "09:05");
     store.ask(p1.clone(), Some(needing(&r, &p1))).await.unwrap();
@@ -869,7 +885,7 @@ async fn a_session_may_wait_on_two_asks() {
     // withdrawn in that call.
     for expire in [false, true] {
         let store = TestStore::default();
-        let r = working(&store, 1, Role::Assistant, None).await;
+        let r = working(&store, 1, AgentKind::Lead, None).await;
         store.ask(p1.clone(), Some(needing(&r, &p1))).await.unwrap();
         store.ask(p2.clone(), None).await.unwrap();
         let next = back(&r, "09:06");
@@ -899,7 +915,7 @@ async fn a_session_may_wait_on_two_asks() {
 
     // Both waiting, then stopped: both withdrawn, with the stop.
     let store = TestStore::default();
-    let r = working(&store, 1, Role::Assistant, None).await;
+    let r = working(&store, 1, AgentKind::Lead, None).await;
     store.ask(p1.clone(), Some(needing(&r, &p1))).await.unwrap();
     store.ask(p2.clone(), Some(needing(&r, &p2))).await.unwrap();
     let stopped = moved(&r, SessionState::Stopped, "09:08");
@@ -915,7 +931,7 @@ async fn a_session_may_wait_on_two_asks() {
 #[tokio::test]
 async fn live_from_a_question_withdraws_it() {
     let store = TestStore::default();
-    let r = working(&store, 1, Role::Assistant, None).await;
+    let r = working(&store, 1, AgentKind::Lead, None).await;
     let q = new_ask(&r, 1, question(), "09:05");
     store.ask(q.clone(), Some(needing(&r, &q))).await.unwrap();
     store
@@ -945,8 +961,8 @@ async fn live_from_a_question_withdraws_it() {
 #[tokio::test]
 async fn a_session_names_only_its_own_waiting_ask() {
     let store = TestStore::default();
-    let a = working(&store, 1, Role::Assistant, None).await;
-    let b = working(&store, 2, Role::Assistant, None).await;
+    let a = working(&store, 1, AgentKind::Lead, None).await;
+    let b = working(&store, 2, AgentKind::Lead, None).await;
     let pa = new_ask(&a, 1, permission("ls", false), "09:05");
     store.ask(pa.clone(), Some(needing(&a, &pa))).await.unwrap();
     let pb = new_ask(&b, 1, permission("ls", false), "09:05");
@@ -981,7 +997,7 @@ async fn a_session_names_only_its_own_waiting_ask() {
 #[tokio::test]
 async fn an_ask_and_its_session_are_one_write() {
     let store = TestStore::default();
-    let r = working(&store, 1, Role::Assistant, None).await;
+    let r = working(&store, 1, AgentKind::Lead, None).await;
     let r = moved(&r, SessionState::Idle, "09:04");
     store.save(r.clone(), t("09:04")).await.unwrap();
     let q = new_ask(&r, 1, question(), "09:05");
@@ -999,7 +1015,7 @@ async fn an_ask_and_its_session_are_one_write() {
 #[tokio::test]
 async fn a_session_moves_only_as_core_allows() {
     let store = TestStore::default();
-    let r = working(&store, 1, Role::Assistant, None).await;
+    let r = working(&store, 1, AgentKind::Lead, None).await;
     let p = new_ask(&r, 1, permission("ls", false), "09:05");
     store.ask(p.clone(), Some(needing(&r, &p))).await.unwrap();
     for to in [SessionState::Idle, SessionState::Done { summary: None }] {
@@ -1021,7 +1037,7 @@ async fn a_session_moves_only_as_core_allows() {
         .await
         .unwrap();
     let fresh = moved(
-        &record(2, Role::Assistant, None),
+        &record(2, AgentKind::Lead, None),
         SessionState::Idle,
         "09:00",
     );
@@ -1031,7 +1047,7 @@ async fn a_session_moves_only_as_core_allows() {
 #[tokio::test]
 async fn a_record_cannot_name_a_permission_already_answered_by_rule_as_its_question() {
     let store = TestStore::default();
-    let r = working(&store, 1, Role::Coder, Some(&ws(1))).await;
+    let r = working(&store, 1, AgentKind::Subagent, Some(&ws(1))).await;
     let q = new_ask(&r, 1, question(), "09:05");
     let mut next = needing(&r, &q);
     store.ask(q.clone(), Some(next.clone())).await.unwrap();
@@ -1068,7 +1084,7 @@ fn copy_of(a: &NewAsk) -> armageddon_agents::host::WaitingQuestion {
 #[tokio::test]
 async fn wire_a_waiting_permission_cannot_be_the_question() {
     let store = TestStore::default();
-    let r = working(&store, 1, Role::Coder, Some(&ws(1))).await;
+    let r = working(&store, 1, AgentKind::Subagent, Some(&ws(1))).await;
     let q = new_ask(&r, 1, question(), "09:05");
     let mut next = needing(&r, &q);
     next.question = Some(copy_of(&q));
@@ -1101,7 +1117,7 @@ async fn wire_a_waiting_permission_cannot_be_the_question() {
 #[tokio::test]
 async fn wire_question_matches_its_whole_ask_even_behind_a_permission() {
     let store = TestStore::default();
-    let r = working(&store, 1, Role::Coder, None).await;
+    let r = working(&store, 1, AgentKind::Subagent, None).await;
     let p = new_ask(&r, 1, permission("ls", false), "09:04");
     let mut next = needing(&r, &p);
     store.ask(p.clone(), Some(next.clone())).await.unwrap();

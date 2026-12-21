@@ -27,7 +27,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use armageddon_proto::Timestamp;
-use armageddon_proto::local_api::autonomy::{Level, RemoveOverride, SetAutonomy};
+use armageddon_proto::local_api::autonomy::{ApplyAutonomy, AutonomyChange, Level};
 use armageddon_proto::local_api::proposals::{CancelCountdown, SaveDraft};
 use armageddon_proto::local_api::{ApiErrorCode, Approver, ProposalState, StateName};
 use jiff::SignedDuration;
@@ -387,18 +387,22 @@ impl World {
                     _ => None,
                 };
                 let level = pick.level();
-                let result = self.store.set_autonomy(
-                    &SetAutonomy {
-                        bridge: bridge("slack"),
-                        kind: kind(KINDS[k]),
-                        scope: within.map(|s| scope(SCOPES[s])),
-                        level,
-                        confirmed,
+                let rev = self.store.autonomy().unwrap().revision.unwrap();
+                let result = self.store.apply_autonomy(
+                    &ApplyAutonomy {
+                        revision: rev,
+                        change: AutonomyChange::Set {
+                            bridge: bridge("slack"),
+                            kind: kind(KINDS[k]),
+                            scope: within.map(|s| scope(SCOPES[s])),
+                            level,
+                            confirmed: level == Level::Auto && confirmed,
+                        },
                     },
                     self.now,
                 );
                 if level == Level::Auto && !confirmed {
-                    assert_invalid_at(result, "confirmed");
+                    assert_invalid_at(result, "change.confirmed");
                     self.seen.insert("auto unconfirmed refused");
                     return;
                 }
@@ -418,20 +422,49 @@ impl World {
                 self.rechecked(k);
             }
             Op::Remove { kind: k, scope: s } => {
-                let result = self.store.remove_override(
-                    &RemoveOverride {
-                        bridge: bridge("slack"),
-                        kind: kind(KINDS[k]),
-                        scope: scope(SCOPES[s]),
+                if !self.overrides.contains_key(&(k, s)) {
+                    // Wave 1 `ApplyAutonomy::check_against` rejects removing a missing override
+                    // with InvalidParams (stale form) or NotFound.
+                    let rev = self.store.autonomy().unwrap().revision.unwrap();
+                    let result = self.store.apply_autonomy(
+                        &ApplyAutonomy {
+                            revision: rev,
+                            change: AutonomyChange::Remove {
+                                bridge: bridge("slack"),
+                                kind: kind(KINDS[k]),
+                                scope: scope(SCOPES[s]),
+                                confirmed: false,
+                            },
+                        },
+                        self.now,
+                    );
+                    assert!(matches!(
+                        refused(result).code,
+                        ApiErrorCode::NotFound | ApiErrorCode::InvalidParams
+                    ));
+                    return;
+                }
+                let rev = self.store.autonomy().unwrap().revision.unwrap();
+                let needs_confirm = self.levels.get(&k) == Some(&Level::Auto)
+                    || self
+                        .overrides
+                        .iter()
+                        .any(|((ok, os), lvl)| *ok == k && *os != s && *lvl == Level::Auto);
+                let result = self.store.apply_autonomy(
+                    &ApplyAutonomy {
+                        revision: rev,
+                        change: AutonomyChange::Remove {
+                            bridge: bridge("slack"),
+                            kind: kind(KINDS[k]),
+                            scope: scope(SCOPES[s]),
+                            confirmed: needs_confirm,
+                        },
                     },
                     self.now,
                 );
-                if self.overrides.remove(&(k, s)).is_some() {
-                    result.unwrap();
-                    self.rechecked(k);
-                } else {
-                    assert_eq!(refused(result).code, ApiErrorCode::NotFound);
-                }
+                self.overrides.remove(&(k, s));
+                result.unwrap();
+                self.rechecked(k);
             }
             Op::Report { scope: s } => {
                 dana_under(&mut self.store, SCOPES[s]);

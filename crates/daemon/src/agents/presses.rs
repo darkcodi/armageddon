@@ -197,11 +197,12 @@ async fn tell(host: &impl PinTarget, store: &StoreHandle, o: &OwedPress) -> Told
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use armageddon_core::store::{MayPropose, SessionRecord, Store};
+    use armageddon_core::store::{SessionRecord, Store};
     use armageddon_proto::Timestamp;
+    use armageddon_proto::local_api::ModelName;
     use armageddon_proto::local_api::agents::{Held, SessionState};
     use armageddon_proto::local_api::pins::{Block, BlockId, Press, PressPin, SetPin};
-    use armageddon_proto::local_api::{AgentRole, ModelName};
+    use armageddon_proto::local_api::proposals::{AgentKind, SubagentCapability};
 
     use super::*;
     use crate::store::StoreThread;
@@ -225,12 +226,14 @@ mod tests {
     fn rec(id: &SessionId, state: SessionState, ended_at: Option<Timestamp>) -> SessionRecord {
         SessionRecord {
             id: id.clone(),
-            role: AgentRole::Investigator,
+            kind: AgentKind::Lead,
+            capability: SubagentCapability::ReadOnly,
             workstream: None,
-            thread: None,
-            proposes: MayPropose::Any,
+            parent_session: None,
+            playbook: None,
+            label: None,
             cwd: "/runs/1".into(),
-            claude: "0193f000-0000-7000-8000-000000000001".into(),
+            claude_session_id: "0193f000-0000-7000-8000-000000000001".into(),
             model: ModelName::try_from("sonnet").unwrap(),
             state,
             started_at: Timestamp::from(t("09:00")),
@@ -238,6 +241,9 @@ mod tests {
             ran_ms: 0,
             running_since: None,
             cost_micros: None,
+            queued_turn: None,
+            given_through: 0,
+            pressed_through: 0,
             host: "{}".into(),
         }
     }

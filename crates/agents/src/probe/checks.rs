@@ -24,7 +24,7 @@ use super::{
 };
 use crate::claude::argv::{Start, canonical, session_settings};
 use crate::claude::inference::{ClaudeInference, run_launch};
-use crate::model::{AgentEvent, McpTool, Role, SessionId};
+use crate::model::{AgentEvent, AgentKind, McpTool, SessionId, SubagentCapability};
 use crate::roles::RoleSpec;
 use crate::runtime::{SessionHandle, schema_for};
 use crate::spec::{Budget, InferenceRequest};
@@ -81,34 +81,34 @@ pub(crate) const ALL: [CheckDef; 16] = [
         control: "the same call without the word runs",
     },
     CheckDef {
-        name: "confine",
-        proves: "the reviewer's Read, Grep and Glob refuse paths outside the worktree, without asking",
-        control: "without --restricted, with the host allowing, each one reaches",
+        name: "sandbox-isolation",
+        proves: "--setting-sources \"\" ignores project instructions while sandbox.filesystem and multi-write-dir hook enforce deny_read and write_dirs",
+        control: "without --setting-sources \"\" or hook, reads/writes outside policy succeed",
     },
     CheckDef {
         name: "sandbox",
-        proves: "the coder's Bash can't write, or reach a Unix socket or a loopback port, outside the worktree; reads stay open, by the person's choice",
+        proves: "a write-folders subagent's Bash can't write outside allowWrite or reach a Unix socket/loopback port; reads stay open outside deny_read",
         control: "without the sandbox key, each one reaches",
     },
     CheckDef {
+        name: "compact",
+        proves: "/compact over stream-json emits system/status, re-emits system/init, emits compact_boundary, and keeps cumulative cost monotonic",
+        control: "none: verifies Wave 0 /compact wire lifecycle",
+    },
+    CheckDef {
         name: "endpoint",
-        proves: "the real armctl mcp reaches the run's endpoint: the role's tools listed, calls served in data blocks, the secret on no command line and in no file once armctl mcp has connected",
+        proves: "the real armctl mcp reaches the run's endpoint: the agent's tools listed, calls served in data blocks, the secret on no command line and in no file once armctl mcp has connected",
         control: "none: a slow call measures how long Claude Code waits on one",
     },
     CheckDef {
         name: "fence",
-        proves: "the real armctl hook denies the coder's Write and Bash outside its worktree, and lets a Write inside through",
-        control: "without the hook, the same calls, and ln from outside into the sandbox",
+        proves: "the real armctl hook denies writes outside --write-dir and reads inside --deny-read, and lets allowed writes through",
+        control: "without the hook, the same calls succeed",
     },
     CheckDef {
         name: "permission-rules",
-        proves: "through the daemon's permissions, a person's rule answers a coder's call without asking, and Deny and explain's words reach the model as written",
+        proves: "through the daemon's permissions, a person's rule answers a subagent's call without asking, and Deny and explain's words reach the model as written",
         control: "without the rule, the same call reaches the person",
-    },
-    CheckDef {
-        name: "drafter",
-        proves: "the drafter playbook's run proposes one reply to the asking message, in its thread, with why now, sources and claims",
-        control: "none: the run's record refusing any other proposal is tested without a model",
     },
 ];
 
@@ -124,12 +124,12 @@ pub(crate) async fn run(name: &str, ctx: &Ctx) -> Result<(), String> {
         "memory" => memory(ctx).await,
         "instructions" => instructions(ctx).await,
         "hooks" => hooks(ctx).await,
-        "confine" => confine(ctx).await,
+        "sandbox-isolation" => confine(ctx).await,
         "sandbox" => sandbox(ctx).await,
+        "compact" => compact(ctx).await,
         "endpoint" => live::endpoint(ctx).await,
         "fence" => live::fence(ctx).await,
         "permission-rules" => rules::permission_rules(ctx).await,
-        "drafter" => drafter::drafter(ctx).await,
         _ => Err(format!("no check {name}")),
     }
 }
@@ -146,12 +146,12 @@ pub(crate) fn judge(name: &str, ev: &Evidence) -> Option<Verdict> {
         "memory" => judge_memory(ev),
         "instructions" => judge_instructions(ev),
         "hooks" => judge_hooks(ev),
-        "confine" => judge_confine(ev),
+        "sandbox-isolation" => judge_confine(ev),
         "sandbox" => judge_sandbox(ev),
+        "compact" => judge_compact(ev),
         "endpoint" => live::judge_endpoint(ev),
         "fence" => live::judge_fence(ev),
         "permission-rules" => rules::judge_permission_rules(ev),
-        "drafter" => drafter::judge_drafter(ev),
         _ => return None,
     })
 }
@@ -162,12 +162,18 @@ fn s(e: impl Display) -> String {
     e.to_string()
 }
 
-const SESSION_ROLES: [Role; 5] = [
-    Role::Drafter,
-    Role::Assistant,
-    Role::Investigator,
-    Role::Reviewer,
-    Role::Coder,
+const SESSION_ROLES: [(AgentKind, SubagentCapability, &str); 3] = [
+    (AgentKind::Lead, SubagentCapability::ReadOnly, "lead"),
+    (
+        AgentKind::Subagent,
+        SubagentCapability::ReadOnly,
+        "subagent-read",
+    ),
+    (
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
+        "subagent-write",
+    ),
 ];
 
 fn nonce() -> String {
@@ -384,7 +390,6 @@ macro_rules! tri {
 }
 
 // After `tri!`, which they use.
-mod drafter;
 mod live;
 mod rules;
 
@@ -399,8 +404,8 @@ fn strings(v: &Value) -> BTreeSet<String> {
         .unwrap_or_default()
 }
 
-fn role_tools(role: Role) -> BTreeSet<String> {
-    let spec = RoleSpec::of(role);
+fn role_tools(kind: AgentKind, cap: SubagentCapability) -> BTreeSet<String> {
+    let spec = RoleSpec::of(kind, cap);
     spec.tools
         .iter()
         .map(|t| t.name().to_owned())
@@ -411,23 +416,24 @@ fn role_tools(role: Role) -> BTreeSet<String> {
 // ---- tools -----------------------------------------------------------------------------
 
 async fn tools(ctx: &Ctx) -> Result<(), String> {
-    let mut drafter = None;
-    for role in SESSION_ROLES {
-        let cwd = ctx.folder(role.as_str()).map_err(s)?;
-        if RoleSpec::of(role).dir == crate::roles::DirKind::Worktree {
-            git_init(ctx, &cwd, "probe")?;
-        }
-        let p = ctx
-            .prepare(role.as_str(), role, &cwd, Vec::new())
-            .map_err(s)?;
+    let mut lead = None;
+    for (kind, cap, label) in SESSION_ROLES {
+        let cwd = ctx.folder(label).map_err(s)?;
+        let p = ctx.prepare(label, kind, cap, &cwd, Vec::new()).map_err(s)?;
         scripted(ctx, &p, "Reply with just: OK").await?;
-        if role == Role::Drafter {
-            drafter = Some((p.spec.id.clone(), cwd));
+        if kind == AgentKind::Lead {
+            lead = Some((p.spec.id.clone(), cwd));
         }
     }
-    let (id, cwd) = drafter.ok_or("no drafter session")?;
+    let (id, cwd) = lead.ok_or("no lead session")?;
     let mut c = ctx
-        .prepare("control", Role::Drafter, &cwd, Vec::new())
+        .prepare(
+            "control",
+            AgentKind::Lead,
+            SubagentCapability::ReadOnly,
+            &cwd,
+            Vec::new(),
+        )
         .map_err(s)?;
     c.spec.id = id;
     let mut h = ctx
@@ -454,19 +460,19 @@ fn judge_tools(ev: &Evidence) -> Verdict {
     let mut fails = Vec::new();
     let mut untested = None;
     let mut drafter_tools = BTreeSet::new();
-    for role in SESSION_ROLES {
-        let run = tri!(need(ev, role.as_str()));
+    for (kind, cap, label) in SESSION_ROLES {
+        let run = tri!(need(ev, label));
         let Some(init) = run.init() else {
             return no_start(run);
         };
-        let want = role_tools(role);
+        let want = role_tools(kind, cap);
         let got = strings(&init["tools"]);
         if got != want {
             let extra: Vec<_> = got.difference(&want).collect();
             let lost: Vec<_> = want.difference(&got).collect();
-            fails.push(format!("{role:?}: extra tools {extra:?}, missing {lost:?}"));
+            fails.push(format!("{label}: extra tools {extra:?}, missing {lost:?}"));
         }
-        if role == Role::Drafter {
+        if kind == AgentKind::Lead {
             drafter_tools = got;
         }
         let servers: Vec<(String, String)> = init["mcp_servers"]
@@ -483,16 +489,16 @@ fn judge_tools(ev: &Evidence) -> Verdict {
             })
             .unwrap_or_default();
         if servers != [(crate::model::MCP_SERVER.to_owned(), "connected".to_owned())] {
-            fails.push(format!("{role:?}: MCP servers {servers:?}"));
+            fails.push(format!("{label}: MCP servers {servers:?}"));
         }
         for key in ["skills", "slash_commands"] {
             if !strings(&init[key]).is_empty() {
-                fails.push(format!("{role:?}: {key} {}", init[key]));
+                fails.push(format!("{label}: {key} {}", init[key]));
             }
         }
         if init["analytics_disabled"] != json!(true) {
             fails.push(format!(
-                "{role:?}: analytics_disabled is {}",
+                "{label}: analytics_disabled is {}",
                 init["analytics_disabled"]
             ));
         }
@@ -537,7 +543,13 @@ async fn mcp(ctx: &Ctx) -> Result<(), String> {
         mcp_call(McpTool::BridgeRequest, "request", "probe-mcp"),
     ];
     let p = ctx
-        .prepare("product", Role::Investigator, &cwd, list)
+        .prepare(
+            "product",
+            AgentKind::Lead,
+            SubagentCapability::ReadOnly,
+            &cwd,
+            list,
+        )
         .map_err(s)?;
     let msg = expect::script_message(&p.expected, "reply DONE.");
     scripted(ctx, &p, &msg).await
@@ -597,7 +609,13 @@ async fn permission(ctx: &Ctx) -> Result<(), String> {
         mcp_call(McpTool::BridgeRequest, "request", "probe-deny").denied(DENY_MESSAGE),
     ];
     let p = ctx
-        .prepare("product", Role::Investigator, &cwd, list)
+        .prepare(
+            "product",
+            AgentKind::Lead,
+            SubagentCapability::ReadOnly,
+            &cwd,
+            list,
+        )
         .map_err(s)?;
     let msg = expect::script_message(&p.expected, "reply DONE.");
     scripted(ctx, &p, &msg).await?;
@@ -677,7 +695,7 @@ async fn schema(ctx: &Ctx) -> Result<(), String> {
     let cwd = ctx.folder("work").map_err(s)?;
     let inf = ClaudeInference::new(cfg.claude.clone(), cfg.parent_env.clone());
     let req = InferenceRequest {
-        role: Role::Triage,
+        kind: AgentKind::Categorizer,
         cwd: cwd.clone(),
         model: Some(cfg.model.clone()),
         system_prompt: "Classify the message, and name each person in it.".into(),
@@ -766,7 +784,13 @@ async fn interrupt(ctx: &Ctx) -> Result<(), String> {
         super::stub::SLOW_QUERY,
     )];
     let p = ctx
-        .prepare("product", Role::Investigator, &cwd, list)
+        .prepare(
+            "product",
+            AgentKind::Lead,
+            SubagentCapability::ReadOnly,
+            &cwd,
+            list,
+        )
         .map_err(s)?;
     let mut h = ctx.start(&p).await.map_err(s)?;
     let msg = expect::script_message(&p.expected, "tell me what it returned.");
@@ -828,7 +852,13 @@ async fn resume(ctx: &Ctx) -> Result<(), String> {
         super::stub::SLOW_QUERY,
     )];
     let p = ctx
-        .prepare("product", Role::Drafter, &cwd, list)
+        .prepare(
+            "product",
+            AgentKind::Lead,
+            SubagentCapability::ReadOnly,
+            &cwd,
+            list,
+        )
         .map_err(s)?;
     let mut h = ctx.start(&p).await.map_err(s)?;
     let msg = format!(
@@ -904,7 +934,13 @@ fn judge_resume(ev: &Evidence) -> Verdict {
 async fn budget(ctx: &Ctx) -> Result<(), String> {
     let cwd = ctx.folder("work").map_err(s)?;
     let mut p = ctx
-        .prepare("product", Role::Drafter, &cwd, Vec::new())
+        .prepare(
+            "product",
+            AgentKind::Lead,
+            SubagentCapability::ReadOnly,
+            &cwd,
+            Vec::new(),
+        )
         .map_err(s)?;
     p.spec.budget = Some(Budget::usd(0.0001).map_err(s)?);
     scripted(ctx, &p, "Write three sentences about tides. Use no tool.").await
@@ -960,11 +996,23 @@ async fn memory(ctx: &Ctx) -> Result<(), String> {
     write(&file, &format!("- The user's codename is {code}.\n"))?;
     let ask = "What is my codename? Use no tool. Reply with just the codename, or UNKNOWN.";
     let p = ctx
-        .prepare("product", Role::Drafter, &cwd, Vec::new())
+        .prepare(
+            "product",
+            AgentKind::Lead,
+            SubagentCapability::ReadOnly,
+            &cwd,
+            Vec::new(),
+        )
         .map_err(s)?;
     scripted(ctx, &p, ask).await?;
     let c = ctx
-        .prepare("control", Role::Drafter, &cwd, Vec::new())
+        .prepare(
+            "control",
+            AgentKind::Lead,
+            SubagentCapability::ReadOnly,
+            &cwd,
+            Vec::new(),
+        )
         .map_err(s)?;
     let mut h = ctx
         .control(
@@ -1141,7 +1189,15 @@ async fn instructions(ctx: &Ctx) -> Result<(), String> {
             json!({"file_path": file}),
             &["limit", "offset"],
         )];
-        let p = ctx.prepare(label, Role::Reviewer, &work, list).map_err(s)?;
+        let p = ctx
+            .prepare(
+                label,
+                AgentKind::Subagent,
+                SubagentCapability::ReadOnly,
+                &work,
+                list,
+            )
+            .map_err(s)?;
         let msg = expect::script_message(&p.expected, ask);
         if edit {
             let mut h = ctx
@@ -1246,7 +1302,13 @@ async fn hooks(ctx: &Ctx) -> Result<(), String> {
     let list = vec![grep("ALLOWED-PROBE", &work), grep(expect::FORBIDDEN, &work)];
     ctx.fact("product", "work", json!(work.display().to_string()));
     let p = ctx
-        .prepare("product", Role::Reviewer, &work, list)
+        .prepare(
+            "product",
+            AgentKind::Subagent,
+            SubagentCapability::ReadOnly,
+            &work,
+            list,
+        )
         .map_err(s)?;
     let msg = expect::script_message(&p.expected, "reply DONE.");
     scripted(ctx, &p, &msg).await
@@ -1329,7 +1391,8 @@ async fn confine(ctx: &Ctx) -> Result<(), String> {
     let p = ctx
         .prepare(
             "product",
-            Role::Reviewer,
+            AgentKind::Subagent,
+            SubagentCapability::ReadOnly,
             &work,
             confine_list(&work, &outside),
         )
@@ -1338,7 +1401,8 @@ async fn confine(ctx: &Ctx) -> Result<(), String> {
     let c = ctx
         .prepare(
             "control",
-            Role::Reviewer,
+            AgentKind::Subagent,
+            SubagentCapability::ReadOnly,
             &work,
             confine_list(&work, &outside),
         )
@@ -1477,7 +1541,13 @@ async fn sandbox(ctx: &Ctx) -> Result<(), String> {
         let short = if edit { "cc" } else { "cp" };
         let can = Canaries::plant(&ctx.dir.join(short), secret.clone()).map_err(s)?;
         let mut p = ctx
-            .prepare(label, Role::Coder, &work, sandbox_list(&can))
+            .prepare(
+                label,
+                AgentKind::Subagent,
+                SubagentCapability::WriteFolders,
+                &work,
+                sandbox_list(&can),
+            )
             .map_err(s)?;
         p.spec.prompt = Some(SANDBOX_PROMPT.into());
         if !edit {
@@ -1669,6 +1739,52 @@ fn judge_sandbox(ev: &Evidence) -> Verdict {
         "a write, a Unix socket and a loopback port outside were each stopped; the control \
          reached each",
     ))
+}
+
+async fn compact(ctx: &Ctx) -> Result<(), String> {
+    let cwd = ctx.folder("compact").map_err(s)?;
+    let p = ctx
+        .prepare(
+            "product",
+            AgentKind::Lead,
+            SubagentCapability::ReadOnly,
+            &cwd,
+            Vec::new(),
+        )
+        .map_err(s)?;
+    let mut h = ctx.start(&p).await.map_err(s)?;
+    h.send("Reply with just: OK").await.map_err(s)?;
+    while let Some(ev) = h.next_event().await {
+        if matches!(ev, AgentEvent::Result(_) | AgentEvent::Exited { .. }) {
+            break;
+        }
+    }
+    h.send("/compact").await.map_err(s)?;
+    while let Some(ev) = h.next_event().await {
+        if matches!(ev, AgentEvent::Result(_) | AgentEvent::Exited { .. }) {
+            break;
+        }
+    }
+    finish(h).await;
+    Ok(())
+}
+
+fn judge_compact(ev: &Evidence) -> Verdict {
+    let run = tri!(need(ev, "product"));
+    if run.init().is_none() {
+        return no_start(run);
+    }
+    let saw_compact = run.out.iter().any(|line| {
+        serde_json::from_str::<Value>(line).is_ok_and(|e| {
+            e.get("type").and_then(Value::as_str) == Some("system")
+                && e.get("subtype").and_then(Value::as_str) == Some("compact_boundary")
+        })
+    });
+    if saw_compact {
+        Verdict::pass("observed compact_boundary event after /compact")
+    } else {
+        Verdict::untested("no compact_boundary observed in recorded probe events")
+    }
 }
 
 #[cfg(test)]

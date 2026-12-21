@@ -73,7 +73,7 @@
             "ref": "gitlab:mr:pay/api!123",
             "bridge": "gitlab",
             "label": "pay/api!123",
-            "note": "Pipeline passed · 1 of 2 approvals",
+            "note": "Pipeline passed \u00b7 1 of 2 approvals",
             "url": "https://gitlab.acme.dev/pay/api/-/merge_requests/123"
           }
         ],
@@ -88,8 +88,8 @@
         ],
         "provenance": {
           "by": "agent",
-          "role": "drafter",
-          "session": "ses_01JFN0000000000000DRAFTER1"
+          "session": "ses_01JFN0000000000000DRAFTER1",
+          "kind": "subagent"
         },
         "prepared_at": "2026-12-15T11:18:00Z"
       },
@@ -194,8 +194,9 @@
           },
           "payload_hash": "dca754b6293fadaa22ae4ed28e16e009f5abc5ea55cfa64e28ef08064caed94f",
           "by": {
-            "by": "agent",
-            "role": "drafter"
+            "by": "subagent",
+            "session": "ses_01JFN000000000000000CODER1",
+            "label": "Drafter"
           },
           "at": "2026-12-15T11:18:00Z"
         }
@@ -254,6 +255,7 @@
         ],
         "provenance": {
           "by": "playbook",
+          "id": "pb_01JFW000000000000000REPLY1",
           "name": "move-on-fix"
         },
         "prepared_at": "2026-12-15T11:18:00Z"
@@ -293,8 +295,7 @@
           },
           "payload_hash": "5ecf30d7475c2d384d25f666589f72701f27b2e7c0f1a567688d02b97ef7a6ac",
           "by": {
-            "by": "playbook",
-            "name": "move-on-fix"
+            "by": "categorizer"
           },
           "at": "2026-12-15T11:18:00Z"
         }
@@ -371,7 +372,7 @@
           {
             "ref": "gitlab:mr:pay/api!118",
             "bridge": "gitlab",
-            "label": "src/client.rs:113–121",
+            "label": "src/client.rs:113\u2013121",
             "note": "a41c9e2"
           },
           {
@@ -406,8 +407,8 @@
         ],
         "provenance": {
           "by": "agent",
-          "role": "reviewer",
-          "session": "ses_01JFN000000000000REVIEWER1"
+          "session": "ses_01JFN000000000000REVIEWER1",
+          "kind": "subagent"
         },
         "prepared_at": "2026-12-15T11:20:00Z"
       },
@@ -472,8 +473,9 @@
           },
           "payload_hash": "c51ef4e1b393989427f1b241517b0ffcf4104619018b2e2c93026ae6a6f7dc45",
           "by": {
-            "by": "agent",
-            "role": "reviewer"
+            "by": "subagent",
+            "session": "ses_01JFN000000000000000CODER1",
+            "label": "Reviewer"
           },
           "at": "2026-12-15T11:20:00Z"
         }
@@ -547,8 +549,8 @@
         ],
         "provenance": {
           "by": "agent",
-          "role": "investigator",
-          "session": "ses_01JFN0000000000INVESTIGAT1"
+          "session": "ses_01JFN0000000000INVESTIGAT1",
+          "kind": "subagent"
         },
         "prepared_at": "2026-12-15T11:15:00Z"
       },
@@ -718,8 +720,9 @@
           "preconditions": {},
           "payload_hash": "502d2807a3f9b067226ddec0ee686481d8be504d96b0b8acdd78189c0696da1f",
           "by": {
-            "by": "agent",
-            "role": "investigator"
+            "by": "subagent",
+            "session": "ses_01JFN000000000000000CODER1",
+            "label": "Investigator"
           },
           "at": "2026-12-15T11:15:00Z"
         }
@@ -750,7 +753,7 @@
         "ref": "slack:channel:C0789",
         "url": "https://acme.slack.com/archives/C0789"
       },
-      "why_now": "Priya's deploy message: a 👀 says you're watching",
+      "why_now": "Priya's deploy message: a \ud83d\udc40 says you're watching",
       "state": {
         "state": "counting_down",
         "approval": {
@@ -773,9 +776,10 @@
       },
       "payload_hash": "aa7631ba615bb5fafc056e82825a6dd1fa972b378b30c256b951c85989399123",
       "packet": {
-        "why_now": "Priya's deploy message: a 👀 says you're watching",
+        "why_now": "Priya's deploy message: a \ud83d\udc40 says you're watching",
         "provenance": {
           "by": "playbook",
+          "id": "pb_01JFW000000000000000REPLY1",
           "name": "ack-deploys"
         },
         "prepared_at": "2026-12-15T11:23:48Z"
@@ -829,8 +833,7 @@
           },
           "payload_hash": "aa7631ba615bb5fafc056e82825a6dd1fa972b378b30c256b951c85989399123",
           "by": {
-            "by": "playbook",
-            "name": "ack-deploys"
+            "by": "categorizer"
           },
           "at": "2026-12-15T11:23:48Z"
         }
@@ -843,13 +846,11 @@
       "created_at": "2026-12-15T11:04:00Z",
       "what": {
         "type": "suggestion",
-        "suggestion": "workstream.start",
+        "suggestion": "subagent.launch",
         "title": "PAY-57 Refund webhook retries",
-        "goal": "Retry failed refund webhooks with backoff and a dead-letter queue",
-        "links": [
-          "jira:issue:PAY-57"
-        ],
-        "state": "next"
+        "task": "Retry failed refund webhooks with backoff and a dead-letter queue",
+        "capability": "read_only",
+        "why": "Suggested follow-up for PAY-57 Refund webhook retries"
       },
       "about": {
         "id": "557058:dana",

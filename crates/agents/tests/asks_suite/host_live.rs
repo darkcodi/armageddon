@@ -62,14 +62,13 @@ async fn park_resume_and_hand_back_keep_the_conversation_and_only_one_driver() {
     assert_eq!(Path::new(&hand.cwd), first.setup.cwd);
     assert_eq!(arg(&hand, "--resume"), first.claude.as_str());
     assert_eq!(arg(&hand, "--model"), first.model);
-    assert_eq!(arg(&hand, "--permission-mode"), "default");
+    assert_eq!(arg(&hand, "--permission-mode"), "manual");
     assert!(arg(&hand, "--tools").contains("Bash"));
-    for flag in [
-        "--restricted",
-        "--strict-mcp-config",
-        "--disable-slash-commands",
-    ] {
-        assert!(hand.args.iter().any(|a| a == flag));
+    for flag in ["--setting-sources", "--strict-mcp-config", "--autocompact"] {
+        assert!(hand.args.iter().any(|a| a == flag), "{flag}");
+    }
+    for gone in ["--restricted", "--disable-slash-commands"] {
+        assert!(!hand.args.iter().any(|a| a == gone), "{gone}");
     }
     let wire = serde_json::to_string(&hand).unwrap();
     assert!(!wire.contains(x.launcher.secret()));
@@ -150,7 +149,7 @@ async fn park_resume_and_hand_back_keep_the_conversation_and_only_one_driver() {
         Err(HostError::Conflict(_))
     ));
     let (run, tools) = x.run_tools(1);
-    assert_eq!(tools.run(&run).await.unwrap().role, Role::Coder);
+    assert_eq!(tools.run(&run).await.unwrap().kind, AgentKind::Subagent);
     assert!(
         matches!(x.ask_user(1,"Which?",&[]).await, Err(ToolError::Refused(d)) if d.value().to_string().contains("terminal"))
     );
@@ -165,15 +164,12 @@ async fn park_resume_and_hand_back_keep_the_conversation_and_only_one_driver() {
     }
     assert!(settings.exists());
     end.send(End::Closed).unwrap();
-    assert!(matches!(
-        w(back).await.unwrap().state,
-        SessionState::Queued { .. }
-    ));
+    assert_eq!(w(back).await.unwrap().state, SessionState::Idle);
     let rest = x.at_rest(&id).await;
     assert_eq!(rest.state, SessionState::Idle);
     assert_eq!(first.claude, rest.claude);
     assert_eq!(first.setup, rest.setup);
-    assert_eq!(x.sent(), ["FIRST", GO_ON]);
+    assert_eq!(x.sent(), ["FIRST"]);
     assert!(!settings.exists());
     assert!(tools.run(&run).await.is_none());
     assert!(matches!(
@@ -241,7 +237,7 @@ async fn disconnect_before_pid_waits_for_the_listener_even_when_the_caller_leave
     w(c.wait()).await.unwrap();
     end.send(End::NeverConnected).unwrap();
     assert_eq!(x.at_rest(&id).await.state, SessionState::Idle);
-    assert_eq!(x.sent(), ["FIRST", GO_ON]);
+    assert_eq!(x.sent(), ["FIRST"]);
 }
 
 #[tokio::test]
@@ -311,7 +307,7 @@ async fn abandoning_the_offer_during_commit_returns_ownership_to_the_host() {
     }
     go.notify_one();
     x.no_tasks().await;
-    assert_eq!(x.sent(), ["FIRST", GO_ON]);
+    assert_eq!(x.sent(), ["FIRST"]);
     assert_eq!(x.state(&id), SessionState::Idle);
     assert!(x.store.runs().iter().all(|r| r.ended_at.is_some()));
 }

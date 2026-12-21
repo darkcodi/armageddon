@@ -55,18 +55,17 @@
                 "revised_at": "2026-12-15T11:18:00Z",
                 "revision": 1
               }
-            }
+            },
+            "workstream_id": "ws_01JFW000000000000000000BMN"
           },
           {
             "id": "actv_01JFA000000000000000000008",
             "at": "2026-12-15T11:06:00Z",
             "item": {
-              "type": "source",
-              "bridge": "splunk",
-              "scope": "saved:checkout-p95",
-              "lag": "stale",
-              "from": "2026-12-15T10:59:00Z"
-            }
+              "type": "workstream_change",
+              "summary": "Observed splunk stale"
+            },
+            "workstream_id": "ws_01JFW0000000000000000PAY42"
           },
           {
             "id": "actv_01JFA000000000000000000007",
@@ -111,7 +110,8 @@
                 "revised_at": "2026-12-15T11:02:20Z",
                 "revision": 1
               }
-            }
+            },
+            "workstream_id": "ws_01JFW000000000000000CHK231"
           },
           {
             "id": "actv_01JFA000000000000000000006",
@@ -167,7 +167,8 @@
                 },
                 "at": "2026-12-15T10:52:00Z"
               }
-            }
+            },
+            "workstream_id": "ws_01JFW0000000000000000PAY42"
           },
           {
             "id": "actv_01JFA000000000000000000012",
@@ -213,7 +214,8 @@
                   }
                 }
               }
-            }
+            },
+            "workstream_id": "ws_01JFW0000000000000000RV118"
           },
           {
             "id": "actv_01JFA000000000000000000011",
@@ -259,7 +261,8 @@
                   }
                 }
               }
-            }
+            },
+            "workstream_id": "ws_01JFW0000000000000000RV118"
           },
           {
             "id": "actv_01JFA000000000000000000005",
@@ -303,7 +306,8 @@
                   "at": "2026-12-15T09:40:00Z"
                 }
               }
-            }
+            },
+            "workstream_id": "ws_01JFW0000000000000000RV118"
           },
           {
             "id": "actv_01JFA000000000000000000004",
@@ -345,7 +349,8 @@
                 "revised_at": "2026-12-14T18:20:00Z",
                 "revision": 1
               }
-            }
+            },
+            "workstream_id": "ws_01JFW0000000000000000PAY42"
           },
           {
             "id": "actv_01JFA000000000000000000003",
@@ -394,18 +399,17 @@
                   "confirmed": "bridge"
                 }
               }
-            }
+            },
+            "workstream_id": "ws_01JFW000000000000000000PS7"
           },
           {
             "id": "actv_01JFA000000000000000000002",
             "at": "2026-12-14T16:05:00Z",
             "item": {
-              "type": "source",
-              "bridge": "gitlab",
-              "lag": "degraded",
-              "from": "2026-12-14T16:05:00Z",
-              "until": "2026-12-14T16:40:00Z"
-            }
+              "type": "workstream_change",
+              "summary": "Observed gitlab degraded"
+            },
+            "workstream_id": "ws_01JFW0000000000000000PAY42"
           }
         ],
         "next": "actv-page-2"
@@ -444,7 +448,7 @@
               "ref": "slack:channel:C0789",
               "url": "https://acme.slack.com/archives/C0789"
             },
-            "why_now": "Priya's deploy message: a 👀 says you're watching",
+            "why_now": "Priya's deploy message: a \ud83d\udc40 says you're watching",
             "state": {
               "state": "sent",
               "approval": {
@@ -461,7 +465,8 @@
               "confirmed": "bridge"
             }
           }
-        }
+        },
+        "workstream_id": "ws_01JFW0000000000000000PAY42"
       }
     },
     {
@@ -471,13 +476,10 @@
         "id": "actv_01JFA000000000000000000008",
         "at": "2026-12-15T11:06:00Z",
         "item": {
-          "type": "source",
-          "bridge": "splunk",
-          "scope": "saved:checkout-p95",
-          "lag": "stale",
-          "from": "2026-12-15T10:59:00Z",
-          "until": "2026-12-15T11:23:30Z"
-        }
+          "type": "workstream_change",
+          "summary": "Observed splunk stale"
+        },
+        "workstream_id": "ws_01JFW0000000000000000PAY42"
       }
     },
     {
@@ -493,7 +495,8 @@
             "name": "Hide review findings about formatting"
           },
           "hidden": 2
-        }
+        },
+        "workstream_id": "ws_01JFW0000000000000000PAY42"
       }
     },
     {
@@ -509,7 +512,8 @@
             "name": "Ask before moving OPS tickets"
           },
           "held": 1
-        }
+        },
+        "workstream_id": "ws_01JFW0000000000000000PAY42"
       }
     }
   ]

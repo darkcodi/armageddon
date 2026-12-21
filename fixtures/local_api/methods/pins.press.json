@@ -20,8 +20,8 @@
       "title": "Billing: two questions",
       "by": {
         "by": "agent",
-        "role": "coder",
-        "session": "ses_01JFN000000000000000CODER1"
+        "session": "ses_01JFN000000000000000CODER1",
+        "kind": "subagent"
       },
       "workstream": {
         "id": "ws_01JFW000000000000000000BMN",

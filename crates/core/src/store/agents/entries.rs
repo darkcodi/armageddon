@@ -84,7 +84,6 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let seq = known_session(&tx, session)?;
-        super::assistant::ordinary(&tx, seq)?;
         let n = append_in(&tx, seq, at, what)?;
         tx.commit()?;
         Ok(n)
@@ -102,7 +101,6 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let seq = known_session(&tx, session)?;
-        super::assistant::ordinary(&tx, seq)?;
         let entry = replace_in(&tx, seq, n, what)?;
         tx.commit()?;
         Ok(entry)

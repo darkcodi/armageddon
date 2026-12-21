@@ -50,6 +50,24 @@ pub(super) fn channel_label<'a>(brief: &'a ProposalBrief, to: &str) -> Option<&'
         .then_some(place.label.as_str())
 }
 
+/// Title for a [`ProposalBrief`] row when the full proposal isn't loaded yet.
+pub fn row_title(brief: &ProposalBrief, bridges: &[armageddon_proto::local_api::Bridge]) -> String {
+    let hello = match &brief.what {
+        What::Action(a) => bridges
+            .iter()
+            .find(|b| b.id == a.bridge)
+            .and_then(|b| b.hello.as_ref()),
+        What::Suggestion(_) => None,
+    };
+    title(
+        &Proposal {
+            brief: brief.clone(),
+            action: None,
+        },
+        hello,
+    )
+}
+
 /// `proposal`'s title. `hello` is its bridge's, for the label of a kind the app doesn't know and
 /// for whether an assignee is you.
 pub fn title(proposal: &Proposal, hello: Option<&HelloFacts>) -> String {
@@ -174,11 +192,13 @@ pub fn assigns_you(to: &Assignee, hello: Option<&HelloFacts>) -> bool {
 }
 
 fn suggestion_title(suggestion: &Suggestion) -> String {
+    let v = crate::agents::words::visible;
     match suggestion {
-        Suggestion::WorkstreamStart { links, .. } => match links.first() {
-            Some(link) => format!("Start a workstream for {}?", link.key()),
-            None => "Start a workstream?".to_owned(),
-        },
+        Suggestion::SubagentLaunch { title, .. } => format!("Launch subagent: {}", v(title)),
+        Suggestion::WorkstreamAddFolder { path, .. } => format!("Add folder {}", v(path)),
+        Suggestion::PlaybookCreate { name, .. } => format!("Create playbook “{}”", v(name)),
+        Suggestion::PlaybookUpdate { name, .. } => format!("Update playbook “{}”", v(name)),
+        Suggestion::PromiseAdd { text, .. } => format!("Track promise: {}", v(text)),
         Suggestion::RuleAdd { .. } => "Hide findings like these?".to_owned(),
         Suggestion::BridgeSetup { bridge } => format!(
             "Finish setting up {}",

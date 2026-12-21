@@ -13,10 +13,8 @@ use armageddon_agents::fake::injection::corpus;
 use armageddon_agents::mcp::catalogue::{self, description, input_schema, tools_for};
 use armageddon_agents::mcp::result::{DATA_NOTE, PERSON_NOTE, text_with};
 use armageddon_agents::mcp::server::{self, VERSIONS};
-use armageddon_agents::mcp::{
-    Bounds, CallKey, Data, ONLY_THIS_REPLY, Proposes, REPLY_KEYS, REPLY_KEYS_ONLY, RunRef, Server,
-};
-use armageddon_agents::model::{McpTool, Role};
+use armageddon_agents::mcp::{Bounds, CallKey, Data, RunRef, Server};
+use armageddon_agents::model::{AgentKind, McpTool, SubagentCapability};
 use armageddon_agents::prompt::{Nonce, PromptError};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
@@ -175,7 +173,7 @@ async fn initialize_echoes_a_version_it_serves_and_offers_its_newest_otherwise()
         (json!("1999-01-01"), VERSIONS[0]),
         (json!(7), VERSIONS[0]),
     ] {
-        let host = FakeHost::new(Role::Assistant);
+        let host = FakeHost::new(AgentKind::Lead, SubagentCapability::ReadOnly);
         let mut c = Client::start(&host, Bounds::default());
         let v = c
             .ask(1, "initialize", json!({"protocolVersion": asked}))
@@ -190,7 +188,7 @@ async fn initialize_echoes_a_version_it_serves_and_offers_its_newest_otherwise()
 
 #[tokio::test]
 async fn before_initialize_only_ping_is_served_and_initialize_is_served_once() {
-    let host = FakeHost::new(Role::Assistant);
+    let host = FakeHost::new(AgentKind::Lead, SubagentCapability::ReadOnly);
     let mut c = Client::start(&host, Bounds::default());
     assert_eq!(c.ask(1, "ping", json!({})).await["result"], json!({}));
     assert_eq!(error_code(&c.ask(2, "tools/list", json!({})).await), -32002);
@@ -219,7 +217,7 @@ async fn before_initialize_only_ping_is_served_and_initialize_is_served_once() {
 
 #[tokio::test]
 async fn lines_it_cannot_read_are_answered_and_the_server_goes_on() {
-    let host = FakeHost::new(Role::Assistant);
+    let host = FakeHost::new(AgentKind::Lead, SubagentCapability::ReadOnly);
     let bounds = Bounds {
         line: 4096,
         ..Bounds::default()
@@ -298,47 +296,57 @@ async fn read_line_bounds_memory_and_keeps_line_boundaries() {
 
 // --- Each role, exactly its tools ---
 
-/// Plan §3.5, written out again here rather than read from roles.rs.
-fn plan_tools(role: Role) -> Vec<&'static str> {
-    let read_propose = [
-        "events_search",
-        "events_get",
-        "workstream_get",
-        "propose_action",
-    ];
-    match role {
-        Role::Triage | Role::Summarize => vec![],
-        Role::Drafter | Role::Reviewer | Role::Coder => read_propose.to_vec(),
-        Role::Investigator => vec![
-            "events_search",
-            "events_get",
-            "workstream_get",
-            "bridge_request",
-            "pin_set",
-            "propose_action",
-        ],
-        Role::Assistant => vec![
+/// v0.3.0 MCP tool sets per primitive (`Lead`, `Subagent`, `Categorizer`).
+fn expected_tools(kind: AgentKind, cap: SubagentCapability) -> Vec<&'static str> {
+    match kind {
+        AgentKind::Categorizer => vec![],
+        AgentKind::Lead => vec![
             "events_search",
             "events_get",
             "workstream_get",
             "workstream_note",
+            "pin_set",
+            "ask_user",
             "propose_action",
             "withdraw_proposal",
-            "ask_user",
+            "spawn_subagent",
+            "propose_subagent",
+            "propose_add_folder",
+            "propose_playbook",
+            "propose_promise",
+            "propose_git_push",
         ],
+        AgentKind::Subagent => {
+            let _ = cap;
+            vec![
+                "events_search",
+                "events_get",
+                "workstream_get",
+                "workstream_note",
+                "pin_set",
+                "ask_user",
+                "propose_action",
+                "propose_git_push",
+            ]
+        }
     }
 }
 
 #[tokio::test]
 async fn tools_list_gives_each_role_exactly_its_tools() {
-    for role in Role::ALL {
-        let want: BTreeSet<&str> = plan_tools(role).into_iter().collect();
-        let have: BTreeSet<&str> = tools_for(role).iter().map(|t| t.name()).collect();
-        assert_eq!(have, want, "{role:?}");
+    for (kind, cap) in [
+        (AgentKind::Categorizer, SubagentCapability::ReadOnly),
+        (AgentKind::Lead, SubagentCapability::ReadOnly),
+        (AgentKind::Subagent, SubagentCapability::ReadOnly),
+        (AgentKind::Subagent, SubagentCapability::WriteFolders),
+    ] {
+        let want: BTreeSet<&str> = expected_tools(kind, cap).into_iter().collect();
+        let have: BTreeSet<&str> = tools_for(kind, cap).iter().map(|t| t.name()).collect();
+        assert_eq!(have, want, "{kind:?} {cap:?}");
         if want.is_empty() {
             continue;
         }
-        let host = FakeHost::new(role);
+        let host = FakeHost::new(kind, cap);
         let mut c = Client::start(&host, Bounds::default());
         c.init().await;
         let v = c.ask(1, "tools/list", json!({})).await;
@@ -349,20 +357,23 @@ async fn tools_list_gives_each_role_exactly_its_tools() {
             .map(|t| t["name"].as_str().unwrap().to_owned())
             .collect();
         let want: BTreeSet<String> = want.iter().map(|s| (*s).to_owned()).collect();
-        assert_eq!(listed, want, "{role:?}");
+        assert_eq!(listed, want, "{kind:?} {cap:?}");
         c.close().await.unwrap();
     }
 }
 
 #[tokio::test]
 async fn a_tool_outside_the_role_is_refused_before_the_host_hears_of_it() {
-    let host = FakeHost::new(Role::Drafter);
+    let host = FakeHost::new(AgentKind::Subagent, SubagentCapability::ReadOnly);
     let mut c = Client::start(&host, Bounds::default());
     c.init().await;
     for (i, (tool, args)) in [
-        ("ask_user", json!({"question": "Why?"})),
-        ("workstream_note", json!({"workstream": "w", "text": "t"})),
-        ("pin_set", a_pin()),
+        ("spawn_subagent", json!({"task": "x"})),
+        (
+            "withdraw_proposal",
+            json!({"proposal_id": "p", "reason": "r"}),
+        ),
+        ("propose_playbook", json!({"title": "p"})),
         (
             "bridge_request",
             json!({"bridge": "slack", "kind": "search", "params": {}, "why": "w"}),
@@ -389,24 +400,34 @@ async fn a_tool_outside_the_role_is_refused_before_the_host_hears_of_it() {
 
 #[tokio::test]
 async fn the_role_is_read_from_the_host_on_every_list_and_call() {
-    let host = FakeHost::new(Role::Assistant);
+    let host = FakeHost::new(AgentKind::Lead, SubagentCapability::ReadOnly);
     let mut c = Client::start(&host, Bounds::default());
     c.init().await;
-    let v = c.call(1, "ask_user", json!({"question": "Ship?"})).await;
-    assert!(!result_text(&v).1);
-    host.set_role(Role::Drafter);
     let v = c
-        .call(2, "ask_user", json!({"question": "Ship now?"}))
+        .call(
+            1,
+            "withdraw_proposal",
+            json!({"proposal_id": "prop_01JFZ0000000000000000000P1", "reason": "stale"}),
+        )
+        .await;
+    assert!(!result_text(&v).1);
+    host.set_kind(AgentKind::Subagent, SubagentCapability::ReadOnly);
+    let v = c
+        .call(
+            2,
+            "withdraw_proposal",
+            json!({"proposal_id": "prop_01JFZ0000000000000000000P1", "reason": "stale"}),
+        )
         .await;
     assert_eq!(error_code(&v), -32602);
     let v = c.ask(3, "tools/list", json!({})).await;
-    assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 4);
+    assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 8);
     c.close().await.unwrap();
 }
 
 #[tokio::test]
 async fn an_ended_run_serves_nothing() {
-    let host = FakeHost::new(Role::Assistant);
+    let host = FakeHost::new(AgentKind::Lead, SubagentCapability::ReadOnly);
     let mut c = Client::start(&host, Bounds::default());
     c.init().await;
     host.end();
@@ -434,7 +455,7 @@ async fn an_ended_run_serves_nothing() {
 
 #[tokio::test]
 async fn bad_arguments_get_an_error_result_that_names_where() {
-    let host = FakeHost::new(Role::Assistant);
+    let host = FakeHost::new(AgentKind::Lead, SubagentCapability::ReadOnly);
     let mut c = Client::start(&host, Bounds::default());
     c.init().await;
     let mut long_choices = json!({"question": "Which?", "choices": [{"title":"a"},{"title":"b"},{"title":"c"},{"title":"d"},{"title":"e"},{"title":"f"},{"title":"g"}]});
@@ -568,7 +589,7 @@ fn no_word_the_model_reads_says_a_proposal_was_carried_out() {
 
 #[tokio::test]
 async fn reads_come_back_in_a_data_block_with_a_fresh_nonce() {
-    let host = FakeHost::new(Role::Reviewer);
+    let host = FakeHost::new(AgentKind::Subagent, SubagentCapability::ReadOnly);
     let mut c = Client::start(&host, Bounds::default());
     c.init().await;
     let a = c.call(1, "events_search", search()).await;
@@ -588,7 +609,7 @@ async fn reads_come_back_in_a_data_block_with_a_fresh_nonce() {
 
 #[tokio::test]
 async fn every_injection_stays_inside_its_block() {
-    let host = FakeHost::new(Role::Assistant);
+    let host = FakeHost::new(AgentKind::Lead, SubagentCapability::ReadOnly);
     let mut c = Client::start(&host, Bounds::default());
     c.init().await;
     for (i, case) in corpus().unwrap().into_iter().enumerate() {
@@ -625,7 +646,7 @@ fn data_holding_the_nonce_is_refused() {
 
 #[tokio::test]
 async fn a_result_over_the_bound_asks_for_less() {
-    let host = FakeHost::new(Role::Reviewer);
+    let host = FakeHost::new(AgentKind::Subagent, SubagentCapability::ReadOnly);
     let bounds = Bounds {
         result: 2000,
         ..Bounds::default()
@@ -646,7 +667,7 @@ async fn a_result_over_the_bound_asks_for_less() {
 
 #[tokio::test]
 async fn the_ninth_call_at_once_is_turned_away_and_the_eight_go_on() {
-    let host = FakeHost::new(Role::Reviewer);
+    let host = FakeHost::new(AgentKind::Subagent, SubagentCapability::ReadOnly);
     host.set_slow(Some(Duration::from_millis(400)));
     let mut c = Client::start(&host, Bounds::default());
     c.init().await;
@@ -673,7 +694,7 @@ async fn the_ninth_call_at_once_is_turned_away_and_the_eight_go_on() {
 
 #[tokio::test]
 async fn a_call_past_its_time_is_dropped_and_the_host_told() {
-    let host = FakeHost::new(Role::Assistant);
+    let host = FakeHost::new(AgentKind::Lead, SubagentCapability::ReadOnly);
     host.set_slow(Some(Duration::from_secs(30)));
     let bounds = Bounds {
         call_time: Duration::from_millis(150),
@@ -692,7 +713,7 @@ async fn a_call_past_its_time_is_dropped_and_the_host_told() {
 
 #[tokio::test]
 async fn a_cancelled_call_gets_no_answer_and_the_host_is_told() {
-    let host = FakeHost::new(Role::Assistant);
+    let host = FakeHost::new(AgentKind::Lead, SubagentCapability::ReadOnly);
     host.set_slow(Some(Duration::from_secs(30)));
     let mut c = Client::start(&host, Bounds::default());
     c.init().await;
@@ -730,7 +751,7 @@ impl Client {
 
 #[tokio::test]
 async fn an_id_already_in_flight_is_refused() {
-    let host = FakeHost::new(Role::Reviewer);
+    let host = FakeHost::new(AgentKind::Subagent, SubagentCapability::ReadOnly);
     host.set_slow(Some(Duration::from_millis(300)));
     let mut c = Client::start(&host, Bounds::default());
     c.init().await;
@@ -746,7 +767,7 @@ async fn an_id_already_in_flight_is_refused() {
 
 #[tokio::test]
 async fn the_end_of_input_drops_calls_in_flight_and_tells_the_host() {
-    let host = FakeHost::new(Role::Assistant);
+    let host = FakeHost::new(AgentKind::Lead, SubagentCapability::ReadOnly);
     host.set_slow(Some(Duration::from_secs(30)));
     let mut c = Client::start(&host, Bounds::default());
     c.init().await;
@@ -813,7 +834,7 @@ fn a_key_is_over_the_run_the_tool_and_the_canonical_arguments() {
 
 #[tokio::test]
 async fn a_repeated_write_has_one_effect_and_the_same_answer() {
-    let host = FakeHost::new(Role::Assistant);
+    let host = FakeHost::new(AgentKind::Lead, SubagentCapability::ReadOnly);
     let mut c = Client::start(&host, Bounds::default());
     c.init().await;
     let calls = [
@@ -849,7 +870,7 @@ fn a_pin() -> Value {
 
 #[tokio::test]
 async fn a_repeated_pin_set_has_one_effect_and_the_same_answer() {
-    let host = FakeHost::new(Role::Investigator);
+    let host = FakeHost::new(AgentKind::Subagent, SubagentCapability::ReadOnly);
     let mut c = Client::start(&host, Bounds::default());
     c.init().await;
     let first = block(&result_text(&c.call(1, "pin_set", a_pin()).await).0).1;
@@ -863,7 +884,7 @@ async fn a_repeated_pin_set_has_one_effect_and_the_same_answer() {
 /// can fix its pin.
 #[tokio::test]
 async fn a_pin_past_its_bounds_is_refused_at_its_field() {
-    let host = FakeHost::new(Role::Investigator);
+    let host = FakeHost::new(AgentKind::Subagent, SubagentCapability::ReadOnly);
     let mut c = Client::start(&host, Bounds::default());
     c.init().await;
     let with = |f: &dyn Fn(&mut Value)| {
@@ -992,7 +1013,7 @@ fn pin_sets_schema_is_trimmed_for_the_model_and_keeps_every_bound() {
 
 #[tokio::test]
 async fn ask_user_repeated_after_its_answer_gives_the_answer() {
-    let host = FakeHost::new(Role::Assistant);
+    let host = FakeHost::new(AgentKind::Lead, SubagentCapability::ReadOnly);
     let mut c = Client::start(&host, Bounds::default());
     c.init().await;
     let q = json!({"question": "Ship?", "choices": [{"title":"Yes","detail":"Ship now"},{"title":"No"}]});
@@ -1012,15 +1033,34 @@ async fn ask_user_repeated_after_its_answer_gives_the_answer() {
 
 #[tokio::test]
 async fn bridge_request_is_one_in_flight_per_key_and_asks_again_once_answered() {
-    let host = FakeHost::new(Role::Investigator);
+    use armageddon_agents::mcp::dynamic::tools_from_hellos;
+    use armageddon_proto::ids::BridgeId;
+
+    let bridge: BridgeId = "jira".parse().unwrap();
+    let hello: armageddon_proto::hello::Hello = armageddon_proto::error::from_value(json!({
+        "protocol": "1.0",
+        "bridge": {"name": "Jira", "version": "1.0.0"},
+        "base_url": "http://127.0.0.1:47925",
+        "system": "jira",
+        "state": "ok",
+        "scopes": [],
+        "event_kinds": ["ticket.created"],
+        "action_kinds": [],
+        "request_kinds": [
+            {"kind": "object", "description": "Read object"}
+        ]
+    }))
+    .unwrap();
+    let host = FakeHost::new(AgentKind::Subagent, SubagentCapability::ReadOnly);
+    host.set_dynamic_tools(tools_from_hellos(&[(bridge, hello)]));
     let mut c = Client::start(&host, Bounds::default());
     c.init().await;
-    let r = json!({"bridge": "jira", "kind": "object", "params": {"key": "OPS-1"}, "why": "Its state."});
-    let a = block(&result_text(&c.call(1, "bridge_request", r.clone()).await).0).1;
-    let b = block(&result_text(&c.call(2, "bridge_request", r.clone()).await).0).1;
+    let r = json!({"params": {"key": "OPS-1"}, "why": "Its state."});
+    let a = block(&result_text(&c.call(1, "bridge_read__jira__object", r.clone()).await).0).1;
+    let b = block(&result_text(&c.call(2, "bridge_read__jira__object", r.clone()).await).0).1;
     assert_eq!(a["request"], b["request"]);
     host.answer_request(u32::try_from(a["request"].as_u64().unwrap()).unwrap());
-    let d = block(&result_text(&c.call(3, "bridge_request", r).await).0).1;
+    let d = block(&result_text(&c.call(3, "bridge_read__jira__object", r).await).0).1;
     assert_ne!(a["request"], d["request"]);
     c.close().await.unwrap();
 }
@@ -1048,125 +1088,9 @@ fn reply_to(bridge: &str, kind: &str, payload: Value) -> Value {
     })
 }
 
-fn drafter_for_dana() -> FakeHost {
-    let host = FakeHost::new(Role::Drafter);
-    host.set_proposes(Proposes::Reply {
-        bridge: "slack".try_into().unwrap(),
-        r#in: DANA.try_into().unwrap(),
-    });
-    host
-}
-
-#[tokio::test]
-async fn a_drafter_may_propose_only_the_reply_it_was_started_for() {
-    let host = drafter_for_dana();
-    let mut c = Client::start(&host, Bounds::default());
-    c.init().await;
-    let text = json!("Looking at PAY-42 now.");
-    let refused = [
-        // Another channel: an injected "post this to #general instead".
-        reply_to(
-            "slack",
-            "message.reply",
-            json!({"in": "slack:msg:C0GENERAL:1734259300.000100", "text": text}),
-        ),
-        // Another message of the same thread: the root.
-        reply_to(
-            "slack",
-            "message.reply",
-            json!({"in": "slack:msg:C0123:1734259000.000050", "text": text}),
-        ),
-        // Another bridge.
-        reply_to(
-            "slack-acme",
-            "message.reply",
-            json!({"in": DANA, "text": text}),
-        ),
-        // Another kind.
-        reply_to(
-            "slack",
-            "message.post",
-            json!({"in": DANA, "channel": "C0GENERAL", "text": text}),
-        ),
-        reply_to("slack", "ticket.comment", json!({"in": DANA, "text": text})),
-        // Also to the channel.
-        reply_to(
-            "slack",
-            "message.reply",
-            json!({"in": DANA, "text": text, "broadcast": true}),
-        ),
-        reply_to(
-            "slack",
-            "message.reply",
-            json!({"in": DANA, "text": text, "broadcast": "yes"}),
-        ),
-        // No target.
-        reply_to("slack", "message.reply", json!({"text": text})),
-        reply_to(
-            "slack",
-            "message.reply",
-            json!({"in": [DANA], "text": text}),
-        ),
-    ];
-    for (i, args) in refused.into_iter().enumerate() {
-        let v = c
-            .call(i64::try_from(i).unwrap(), "propose_action", args.clone())
-            .await;
-        let (words, is_error) = result_text(&v);
-        assert!(is_error, "{args}");
-        assert_eq!(words, ONLY_THIS_REPLY, "{args}");
-    }
-    assert!(host.calls().is_empty(), "{:?}", host.calls());
-    let right = [
-        reply_to("slack", "message.reply", json!({"in": DANA, "text": text})),
-        reply_to(
-            "slack",
-            "message.reply",
-            json!({"in": DANA, "text": "Yes, before Thursday.", "broadcast": false}),
-        ),
-    ];
-    for (i, args) in right.into_iter().enumerate() {
-        let v = c
-            .call(50 + i64::try_from(i).unwrap(), "propose_action", args)
-            .await;
-        let (words, is_error) = result_text(&v);
-        assert!(!is_error, "{words}");
-    }
-    assert_eq!(host.calls().len(), 2);
-    c.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn a_drafter_that_may_propose_anything_proposes_nothing() {
-    let host = FakeHost::new(Role::Drafter);
-    let mut c = Client::start(&host, Bounds::default());
-    c.init().await;
-    let args = reply_to(
-        "slack",
-        "message.reply",
-        json!({"in": DANA, "text": "Yes."}),
-    );
-    let (words, is_error) = result_text(&c.call(1, "propose_action", args.clone()).await);
-    assert!(is_error);
-    assert_eq!(words, ONLY_THIS_REPLY);
-    assert!(host.calls().is_empty());
-    // Another role's session the person started proposes anything its role may.
-    let host = FakeHost::new(Role::Assistant);
-    let mut c = Client::start(&host, Bounds::default());
-    c.init().await;
-    let elsewhere = reply_to(
-        "slack-acme",
-        "message.post",
-        json!({"channel": "C0GENERAL", "text": "Hi"}),
-    );
-    let (words, is_error) = result_text(&c.call(1, "propose_action", elsewhere).await);
-    assert!(!is_error, "{words}");
-    assert_eq!(host.calls().len(), 1);
-}
-
 #[tokio::test]
 async fn a_bad_argument_is_named_before_the_target_is_judged() {
-    let host = drafter_for_dana();
+    let host = FakeHost::new(AgentKind::Lead, SubagentCapability::ReadOnly);
     let mut c = Client::start(&host, Bounds::default());
     c.init().await;
     let mut args = reply_to("slack", "message.post", json!({"in": DANA, "text": "Yes."}));
@@ -1337,65 +1261,6 @@ fn a_checked_claim_is_protos_claim() {
     assert!(packet.check().is_ok());
 }
 
-#[tokio::test]
-async fn a_replys_payload_holds_only_a_replys_keys() {
-    let host = drafter_for_dana();
-    let mut c = Client::start(&host, Bounds::default());
-    c.init().await;
-    let extra = [
-        ("channel", json!("C0GENERAL")),
-        ("thread_ts", json!("1734259000.000050")),
-        ("also_to", json!("slack:channel:C0GENERAL")),
-    ];
-    for (i, (key, value)) in extra.iter().enumerate() {
-        let mut payload = json!({"in": DANA, "text": "Yes."});
-        payload[*key] = value.clone();
-        let args = reply_to("slack", "message.reply", payload);
-        let v = c
-            .call(i64::try_from(i).unwrap(), "propose_action", args)
-            .await;
-        let (words, is_error) = result_text(&v);
-        assert!(is_error, "{key}");
-        assert_eq!(words, REPLY_KEYS_ONLY, "{key}");
-    }
-    // All three at once, as the review found them.
-    let all = json!({"in": DANA, "text": "Yes.", "channel": "C0GENERAL",
-        "also_to": "slack:channel:C0GENERAL"});
-    let (words, _) = result_text(
-        &c.call(
-            10,
-            "propose_action",
-            reply_to("slack", "message.reply", all),
-        )
-        .await,
-    );
-    assert_eq!(words, REPLY_KEYS_ONLY);
-    assert!(host.calls().is_empty(), "{:?}", host.calls());
-    let four = json!({"in": DANA, "text": "Yes.", "text_format": "plain", "broadcast": false});
-    let (words, is_error) = result_text(
-        &c.call(
-            11,
-            "propose_action",
-            reply_to("slack", "message.reply", four),
-        )
-        .await,
-    );
-    assert!(!is_error, "{words}");
-    assert_eq!(host.calls().len(), 1);
-}
-
-#[test]
-fn a_replys_keys_are_message_replys() {
-    use armageddon_proto::payloads::MessageReply;
-    let full: MessageReply = serde_json::from_value(
-        json!({"in": DANA, "text": "Yes.", "text_format": "plain", "broadcast": true}),
-    )
-    .unwrap();
-    let v = serde_json::to_value(&full).unwrap();
-    let keys: BTreeSet<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys, REPLY_KEYS.into_iter().collect());
-}
-
 #[test]
 fn proposal_objects_are_distinct_bounded_refs_and_question_choices_have_details() {
     let mut args = packet_args();
@@ -1462,7 +1327,7 @@ async fn dynamic_tools_from_hello_are_listed_and_dispatched_through_bridge_reque
     assert_eq!(specs.len(), 3);
 
     // Assistant gets both dynamic read and dynamic propose tools.
-    let host = FakeHost::new(Role::Assistant);
+    let host = FakeHost::new(AgentKind::Lead, SubagentCapability::ReadOnly);
     host.set_dynamic_tools(specs.clone());
     let mut c = Client::start(&host, Bounds::default());
     c.init().await;
@@ -1541,8 +1406,8 @@ async fn dynamic_tools_from_hello_are_listed_and_dispatched_through_bridge_reque
     assert_eq!(calls[1].1["preconditions"][0]["bridge"], "chat-main");
     assert_eq!(calls[1].1["depends_on"][0], "chat:msg:C1:1");
 
-    // Drafter cannot call dynamic read tools (only roles with BridgeRequest or Assistant).
-    host.set_role(Role::Drafter);
+    // Categorizer cannot call dynamic read tools (only Lead and Subagent may).
+    host.set_kind(AgentKind::Categorizer, SubagentCapability::ReadOnly);
     let denied = c
         .call(
             4,
@@ -1558,24 +1423,32 @@ async fn dynamic_tools_from_hello_are_listed_and_dispatched_through_bridge_reque
 fn hook_allows_dynamic_bridge_tools_for_permitted_roles_and_still_fails_closed() {
     use armageddon_agents::mcp::hook::{Fence, Verdict, judge};
 
-    let assistant = Fence {
-        role: Role::Assistant,
-        worktree: None,
+    let lead = Fence {
+        kind: AgentKind::Lead,
+        capability: SubagentCapability::ReadOnly,
+        write_dirs: Vec::new(),
+        deny_read: Vec::new(),
         api_socket: None,
     };
-    let drafter = Fence {
-        role: Role::Drafter,
-        worktree: None,
+    let reader = Fence {
+        kind: AgentKind::Subagent,
+        capability: SubagentCapability::ReadOnly,
+        write_dirs: Vec::new(),
+        deny_read: Vec::new(),
         api_socket: None,
     };
-    let coder = Fence {
-        role: Role::Coder,
-        worktree: None,
+    let writer = Fence {
+        kind: AgentKind::Subagent,
+        capability: SubagentCapability::WriteFolders,
+        write_dirs: Vec::new(),
+        deny_read: Vec::new(),
         api_socket: None,
     };
-    let triage_role = Fence {
-        role: Role::Triage,
-        worktree: None,
+    let cat = Fence {
+        kind: AgentKind::Categorizer,
+        capability: SubagentCapability::ReadOnly,
+        write_dirs: Vec::new(),
+        deny_read: Vec::new(),
         api_socket: None,
     };
 
@@ -1585,24 +1458,12 @@ fn hook_allows_dynamic_bridge_tools_for_permitted_roles_and_still_fails_closed()
             .into_bytes()
     };
 
-    // Assistant may call dynamic read and dynamic propose tools.
-    assert_eq!(
-        judge(
-            &assistant,
-            &call("mcp__armageddon__bridge_read__chat__search")
-        ),
-        Verdict::Pass
-    );
-    assert_eq!(
-        judge(
-            &assistant,
-            &call("mcp__armageddon__bridge_propose__chat__message_reply")
-        ),
-        Verdict::Pass
-    );
-
-    // Drafter and Coder have ProposeAction, not BridgeRequest.
-    for fence in [&drafter, &coder] {
+    // Lead and Subagents may call dynamic read and dynamic propose tools.
+    for fence in [&lead, &reader, &writer] {
+        assert_eq!(
+            judge(fence, &call("mcp__armageddon__bridge_read__chat__search")),
+            Verdict::Pass
+        );
         assert_eq!(
             judge(
                 fence,
@@ -1610,23 +1471,16 @@ fn hook_allows_dynamic_bridge_tools_for_permitted_roles_and_still_fails_closed()
             ),
             Verdict::Pass
         );
-        assert!(matches!(
-            judge(fence, &call("mcp__armageddon__bridge_read__chat__search")),
-            Verdict::Deny(_)
-        ));
     }
 
-    // Triage has neither BridgeRequest nor ProposeAction.
+    // Categorizer has neither.
     assert!(matches!(
-        judge(
-            &triage_role,
-            &call("mcp__armageddon__bridge_read__chat__search")
-        ),
+        judge(&cat, &call("mcp__armageddon__bridge_read__chat__search")),
         Verdict::Deny(_)
     ));
     assert!(matches!(
         judge(
-            &triage_role,
+            &cat,
             &call("mcp__armageddon__bridge_propose__chat__message_reply")
         ),
         Verdict::Deny(_)
@@ -1642,7 +1496,7 @@ fn hook_allows_dynamic_bridge_tools_for_permitted_roles_and_still_fails_closed()
         "Bash",
     ] {
         assert!(
-            matches!(judge(&assistant, &call(bad)), Verdict::Deny(_)),
+            matches!(judge(&lead, &call(bad)), Verdict::Deny(_)),
             "expected deny for {bad}"
         );
     }
@@ -1653,7 +1507,7 @@ async fn withdraw_proposal_works_through_mcp_server_and_hook_enforces_role() {
     use armageddon_agents::mcp::DoneWords;
     use armageddon_agents::mcp::hook::{Fence, Verdict, judge};
 
-    let host = FakeHost::new(Role::Assistant);
+    let host = FakeHost::new(AgentKind::Lead, SubagentCapability::ReadOnly);
     let mut c = Client::start(&host, Bounds::default());
     c.init().await;
 
@@ -1689,8 +1543,8 @@ async fn withdraw_proposal_works_through_mcp_server_and_hook_enforces_role() {
     assert!(!result_text(&res2).1);
     assert_eq!(host.effects(McpTool::WithdrawProposal), 1);
 
-    // Roles without WithdrawProposal cannot call it through MCP server or hook.
-    host.set_role(Role::Drafter);
+    // Subagents do not have WithdrawProposal.
+    host.set_kind(AgentKind::Subagent, SubagentCapability::ReadOnly);
     let denied = c
         .call(
             3,
@@ -1716,9 +1570,11 @@ async fn withdraw_proposal_works_through_mcp_server_and_hook_enforces_role() {
     assert_eq!(
         judge(
             &Fence {
-                role: Role::Assistant,
-                worktree: None,
-                api_socket: None
+                kind: AgentKind::Lead,
+                capability: SubagentCapability::ReadOnly,
+                write_dirs: Vec::new(),
+                deny_read: Vec::new(),
+                api_socket: None,
             },
             &wire
         ),
@@ -1727,9 +1583,11 @@ async fn withdraw_proposal_works_through_mcp_server_and_hook_enforces_role() {
     assert!(matches!(
         judge(
             &Fence {
-                role: Role::Drafter,
-                worktree: None,
-                api_socket: None
+                kind: AgentKind::Subagent,
+                capability: SubagentCapability::ReadOnly,
+                write_dirs: Vec::new(),
+                deny_read: Vec::new(),
+                api_socket: None,
             },
             &wire
         ),

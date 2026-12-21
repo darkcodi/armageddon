@@ -26,10 +26,7 @@
 //! send to a broadcast never blocks, and a topic holds at most its capacity of lines.
 
 mod agents;
-mod briefings;
 mod health;
-mod my_mrs;
-mod today;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::pending;
@@ -38,11 +35,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use armageddon_proto::local_api::activity::ActivityPage;
 use armageddon_proto::local_api::pins::PinList;
-use armageddon_proto::local_api::topics::Topic;
+use armageddon_proto::local_api::topics::{HomeChange, Topic};
 use armageddon_proto::local_api::wire::encode_line;
+use armageddon_proto::local_api::workstreams::{WorkstreamProposal, WorkstreamProposalList};
 use armageddon_proto::local_api::{
     ApiError, ApiErrorCode, Bridge, BridgeStatus, BridgesChange, CoverageChange, Notice, Push,
-    PushData, ScopeSummary, SessionId, Snapshot,
+    PushData, ScopeSummary, SessionId, Snapshot, WorkstreamProposalId,
 };
 use armageddon_proto::{BridgeId, ScopeId, Timestamp};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -193,7 +191,7 @@ pub enum Which {
     Inbox,
     Workstreams,
     Notifications,
-    Briefings,
+    Home,
     Activity,
     Pins,
 }
@@ -210,7 +208,7 @@ impl Which {
             Topic::Activity => Some(Self::Activity),
             Topic::Agents => Some(Self::Agents),
             Topic::Agent(id) => Some(Self::Agent(id.clone())),
-            Topic::Briefings => Some(Self::Briefings),
+            Topic::Home => Some(Self::Home),
             Topic::Pins => Some(Self::Pins),
             Topic::BridgeLog(_) => None,
         }
@@ -264,6 +262,9 @@ impl Topics {
             workstreams_hub: Arc::new(Hub::new(capacity)),
             notices_hub: Arc::new(Hub::new(capacity)),
             activity_hub: Arc::new(Hub::new(capacity)),
+            home_hub: Arc::new(Hub::new(capacity)),
+            home_proposals: BTreeMap::new(),
+            home_loaded: false,
             pins_hub: Arc::new(Hub::new(capacity)),
             pin_list: None,
             executor,
@@ -274,8 +275,6 @@ impl Topics {
             scopes: BTreeMap::new(),
             stale_at: BTreeMap::new(),
             live: Live::default(),
-            briefings: briefings::Briefings::new(capacity),
-            my_mrs: my_mrs::MyMrs::default(),
             agents: agents::Agents::new(capacity),
             hold,
         };
@@ -330,14 +329,15 @@ struct Task {
     workstreams_hub: Arc<Hub>,
     notices_hub: Arc<Hub>,
     activity_hub: Arc<Hub>,
+    home_hub: Arc<Hub>,
+    home_proposals: BTreeMap<WorkstreamProposalId, WorkstreamProposal>,
+    home_loaded: bool,
     pins_hub: Arc<Hub>,
     /// The pins, read for the subscribes `respond` answers now in the job that drained their
     /// changes; `Err` holds the words to refuse them with.
     pin_list: Option<Result<PinList, String>>,
     /// The Inbox and the workstreams as last pushed.
     live: Live,
-    briefings: briefings::Briefings,
-    my_mrs: my_mrs::MyMrs,
     agents: agents::Agents,
     /// Tells core each bridge's settled status, through the executor.
     executor: Arc<Executor>,
@@ -354,11 +354,10 @@ impl Task {
         for bridge in self.registry.list() {
             self.changes.bridge(&bridge.registration.id);
             self.changes.coverage(&bridge.registration.id);
-            self.changes.my_mrs(&bridge.registration.id);
         }
         self.changes.proposals();
+        self.changes.home();
         self.changes.workstreams();
-        self.changes.briefings();
         // Keep the running-time recheck across requests. Wall time might
         // jump backwards, or the system zone change, before the next edge.
         let mut recheck = self.timer.sleep(RECHECK);
@@ -377,7 +376,6 @@ impl Task {
                 .copied()
                 .into_iter()
                 .chain(self.live.next_attention_wake())
-                .chain(self.briefings.next())
                 .min();
             let timer = self.timer.clone();
             let sleep = async move {
@@ -395,9 +393,6 @@ impl Task {
                 }
                 () = &mut recheck => {
                     recheck = self.timer.sleep(RECHECK);
-                    if self.briefings.missing() {
-                        self.changes.briefings();
-                    }
                 }
                 ask = asks.recv() => match ask {
                     Some(ask) => self.respond(vec![ask]).await,
@@ -489,11 +484,6 @@ impl Task {
                         .bridge_needs_settings(id.clone(), *needs)
                         .await
                 }
-                Tell::Behind(id, lag, since) => {
-                    self.executor
-                        .bridge_behind(id.clone(), *lag, since.as_jiff())
-                        .await
-                }
             };
             match told {
                 Ok(()) => {
@@ -550,9 +540,18 @@ impl Task {
                 // A topic the task holds no good read of is refused, never answered empty. The
                 // words are the daemon's own: nothing of the store's error.
                 let (hub, snapshot) = match which {
-                    Which::Briefings => {
-                        let _ = reply.send(self.briefings.subscribe());
-                        return;
+                    Which::Home => {
+                        if !self.home_loaded {
+                            let _ = reply.send(Err(internal("Home couldn't be read")));
+                            return;
+                        }
+                        let mut proposals: Vec<WorkstreamProposal> =
+                            self.home_proposals.values().cloned().collect();
+                        proposals.sort_by(|a, b| (b.updated_at, &b.id).cmp(&(a.updated_at, &a.id)));
+                        (
+                            &self.home_hub,
+                            Snapshot::Home(WorkstreamProposalList { proposals }),
+                        )
                     }
                     Which::Agents => {
                         let _ = reply.send(self.agents.subscribe());
@@ -647,40 +646,19 @@ impl Task {
                 }
             )
         });
-        // Check before answering a subscribe even when the request wins
-        // the race with a calendar wake. Retry a lost snapshot on demand.
-        let retry = self.briefings.missing()
-            && asks.iter().any(|ask| {
-                matches!(
-                    ask,
-                    Ask::Subscribe {
-                        which: Which::Briefings,
-                        ..
-                    }
-                )
-            });
-        let today = self
-            .briefings
-            .refresh(
-                &self.store,
-                &self.timer,
-                &self.changes,
-                dirty.briefings || dirty.workstreams || retry,
+        let home_asked = asks.iter().any(|a| {
+            matches!(
+                a,
+                Ask::Subscribe {
+                    which: Which::Home,
+                    ..
+                }
             )
-            .await;
-        let mut my_mrs_bridges = std::mem::take(&mut dirty.my_mrs);
-        if dirty.agents {
-            my_mrs_bridges.extend(self.my_mrs.shown().cloned());
+        });
+        if std::mem::take(&mut dirty.home) || (home_asked && !self.home_loaded) {
+            self.refresh_home().await;
         }
-        for removed in &dirty.removed {
-            self.my_mrs.forget(removed);
-            my_mrs_bridges.remove(removed);
-        }
-        let my_mrs = self
-            .my_mrs
-            .refresh(&self.store, &self.timer, &self.changes, my_mrs_bridges)
-            .await;
-        if std::mem::take(&mut dirty.pins) || today || my_mrs || pins_asked {
+        if std::mem::take(&mut dirty.pins) || pins_asked {
             self.pins(pins_asked).await;
         }
         // After a sleep, a bridge read or subscription may run before the
@@ -727,7 +705,7 @@ impl Task {
             match self.bridges.get(&key) {
                 Some(b) if b.enabled && !matches!(b.status, BridgeStatus::Removing { .. }) => {
                     if let Some(status) = self.settled.settled(b) {
-                        let lag = super::settled::lag(status).map(|(lag, _)| lag.into());
+                        let lag = super::settled::lag(status).map(|(lag, _)| lag);
                         health.extend(self.health.runtime(&key, lag, self.timer.now().into()));
                     }
                 }
@@ -840,6 +818,42 @@ impl Task {
     /// the subscribes asked (when `list`) in the same store job: a snapshot answered at the
     /// hub's `seq` holds exactly the changes pushed before it. A failed read, or changes
     /// dropped, tells each subscriber to start again.
+    async fn refresh_home(&mut self) {
+        match self.store.call(|s| s.list_workstream_proposals()).await {
+            Ok(list) => {
+                let next: BTreeMap<WorkstreamProposalId, WorkstreamProposal> = list
+                    .proposals
+                    .into_iter()
+                    .map(|p| (p.id.clone(), p))
+                    .collect();
+                let removed: Vec<WorkstreamProposalId> = self
+                    .home_proposals
+                    .keys()
+                    .filter(|id| !next.contains_key(*id))
+                    .cloned()
+                    .collect();
+                for id in removed {
+                    self.home_hub
+                        .publish(PushData::Home(HomeChange::Removed { id }));
+                }
+                for (id, proposal) in &next {
+                    if self.home_proposals.get(id) != Some(proposal) {
+                        self.home_hub.publish(PushData::Home(HomeChange::Changed {
+                            proposal: Box::new(proposal.clone()),
+                        }));
+                    }
+                }
+                self.home_proposals = next;
+                self.home_loaded = true;
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "couldn't read workstream proposals for Home");
+                self.home_loaded = false;
+                self.home_hub.reset();
+            }
+        }
+    }
+
     async fn pins(&mut self, list: bool) {
         let changes = self.changes.clone();
         let read = self

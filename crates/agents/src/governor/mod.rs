@@ -31,14 +31,14 @@ mod state;
 pub mod wall;
 pub mod wrap;
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use jiff::Timestamp;
 use jiff::civil::Date;
 use tokio::sync::oneshot;
 
-use crate::model::Role;
+use crate::model::AgentKind;
 use crate::spec::Budget;
 pub use day::Micros;
 use day::{day_of, micros, next_day, start_of, usd};
@@ -76,19 +76,19 @@ impl Limit {
 /// total alone.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Limits {
-    pub roles: BTreeMap<Role, Limit>,
+    pub roles: HashMap<AgentKind, Limit>,
     pub total: Limit,
 }
 
 impl Limits {
     pub fn new(total: Limit) -> Self {
         Self {
-            roles: BTreeMap::new(),
+            roles: HashMap::new(),
             total,
         }
     }
 
-    pub fn with(mut self, role: Role, limit: Limit) -> Self {
+    pub fn with(mut self, role: AgentKind, limit: Limit) -> Self {
         self.roles.insert(role, limit);
         self
     }
@@ -98,20 +98,16 @@ impl Limits {
         self
     }
 
-    pub fn of(&self, role: Role) -> Limit {
+    pub fn of(&self, role: AgentKind) -> Limit {
         self.roles.get(&role).copied().unwrap_or(self.total)
     }
 
-    /// The defaults: how many run at once, and no daily cap (the person's choice, 16 Dec).
+    /// The defaults: how many run at once, and no daily cap.
     pub fn proposed() -> Self {
-        Self::new(Limit::new(6))
-            .with(Role::Triage, Limit::new(1))
-            .with(Role::Summarize, Limit::new(1))
-            .with(Role::Drafter, Limit::new(3))
-            .with(Role::Assistant, Limit::new(1))
-            .with(Role::Reviewer, Limit::new(2))
-            .with(Role::Investigator, Limit::new(2))
-            .with(Role::Coder, Limit::new(1))
+        Self::new(Limit::new(8))
+            .with(AgentKind::Categorizer, Limit::new(1))
+            .with(AgentKind::Lead, Limit::new(6))
+            .with(AgentKind::Subagent, Limit::new(4))
     }
 }
 
@@ -171,7 +167,7 @@ pub struct Usage {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Queued {
-    pub role: Role,
+    pub role: AgentKind,
     /// The session it would run, when it is one.
     pub session: Option<String>,
     /// Its most, when it has a budget.
@@ -184,7 +180,7 @@ pub struct Queued {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Status {
     pub day: Date,
-    pub roles: BTreeMap<Role, Usage>,
+    pub roles: HashMap<AgentKind, Usage>,
     pub total: Usage,
     /// In the order they asked.
     pub queue: Vec<Queued>,
@@ -209,7 +205,7 @@ impl Shared {
         s
     }
 
-    fn release(&self, role: Role, most: Option<Micros>, charge: Charge) {
+    fn release(&self, role: AgentKind, most: Option<Micros>, charge: Charge) {
         let (now, tz) = (self.wall.now(), self.wall.tz());
         let mut s = self.lock();
         s.roll(now, &tz);
@@ -282,13 +278,13 @@ impl Governor {
 
     /// Waits for a permit to run `role` with at most `most`, when it has a budget. Dropping
     /// the future at any point leaves nothing reserved and nothing charged.
-    pub async fn permit(&self, role: Role, most: Option<Budget>) -> Result<Permit, Refused> {
+    pub async fn permit(&self, role: AgentKind, most: Option<Budget>) -> Result<Permit, Refused> {
         self.permit_for(role, most, None).await
     }
 
     pub(crate) async fn permit_for(
         &self,
-        role: Role,
+        role: AgentKind,
         most: Option<Budget>,
         session: Option<String>,
     ) -> Result<Permit, Refused> {
@@ -298,7 +294,7 @@ impl Governor {
 
     async fn reserve_for(
         &self,
-        role: Role,
+        role: AgentKind,
         most: Option<Micros>,
         session: Option<String>,
     ) -> Result<Permit, Refused> {
@@ -340,7 +336,7 @@ impl Governor {
 /// drop gives it back.
 async fn queue(
     sh: &Arc<Shared>,
-    role: Role,
+    role: AgentKind,
     most: Option<Micros>,
     session: Option<String>,
 ) -> Result<Pending, Refused> {
@@ -396,7 +392,7 @@ impl Governor {
     /// Checks whether a run of `role` with `most_micros` is currently blocked by a role-off
     /// setting or global daily budget cap. Returns `None` when allowed (including when only
     /// waiting on a concurrency slot), or `Some(reason)` when blocked by budget/role limits.
-    pub fn budget_block(&self, role: Role, most_micros: Option<Micros>) -> Option<String> {
+    pub fn budget_block(&self, role: AgentKind, most_micros: Option<Micros>) -> Option<String> {
         let s = self.shared.today();
         if let Some(refused) = s.never(role, most_micros) {
             return Some(format!(
@@ -459,7 +455,7 @@ impl Governor {
             failed: u.failed,
             queued,
         };
-        let roles = Role::ALL
+        let roles = AgentKind::ALL
             .iter()
             .map(|r| {
                 let q = s.queues.get(r).map_or(0, std::collections::VecDeque::len);
@@ -522,7 +518,7 @@ enum Stage {
 /// Undoes a `permit()` dropped before it returned.
 struct Pending {
     shared: Arc<Shared>,
-    role: Role,
+    role: AgentKind,
     key: u64,
     most: Option<Micros>,
     stage: Stage,
@@ -579,7 +575,7 @@ enum PermitState {
 pub struct Permit {
     shared: Arc<Shared>,
     id: RunId,
-    role: Role,
+    role: AgentKind,
     most: Option<Micros>,
     state: PermitState,
 }
@@ -599,7 +595,7 @@ impl Permit {
         &self.id
     }
 
-    pub fn role(&self) -> Role {
+    pub fn role(&self) -> AgentKind {
         self.role
     }
 

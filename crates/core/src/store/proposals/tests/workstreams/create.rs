@@ -1,6 +1,5 @@
 //! Local creation, guarded selections and replay on private stores.
 use super::*;
-use crate::store::proposals::tests::wire_migration::UNDO_V27;
 use armageddon_proto::local_api::search::{RefHit, SearchQuery, Section};
 use armageddon_proto::local_api::workstreams::{CreateWorkstream, Priority, WorkstreamLink};
 
@@ -22,6 +21,7 @@ fn submit(links: Vec<WorkstreamLink>) -> CreateWorkstream {
         goal: Some("  Recover all  ".into()),
         priority: Priority::High,
         links,
+        folders: vec![],
     }
 }
 fn refs(store: &Store, text: &str) -> Vec<RefHit> {
@@ -65,7 +65,7 @@ fn identical_normalized_replay_uses_the_current_head_after_restart_and_removal()
     );
     assert_eq!(head.title, "Fix refunds");
     assert_eq!(head.state, WorkstreamState::Next);
-    assert_eq!(head.priority, Some(Priority::High));
+    assert_eq!(head.priority, Priority::High);
     let show = page(&store, &head.id);
     assert_eq!(show.head, head);
     assert_eq!(show.goal.as_deref(), Some("Recover all"));
@@ -292,25 +292,6 @@ fn a_replacement_or_changed_sender_cannot_take_over_a_chip() {
         assert!(page(&store, &new.id).links[0].url.is_some());
         assert_eq!(timeline_ids(&store, &head.id), [A]);
     }
-}
-
-#[test]
-fn v26_preserves_prior_links_and_unread_history_without_inventing_a_source() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("v26.db");
-    let mut store = Store::open(&path).unwrap();
-    populate(&mut store);
-    push(&mut store, "jira", vec![issue(A)], t("09:20"));
-    let legacy = new_ws(&mut store, "Older", &[A], t("10:00"));
-    let before = page(&store, &legacy);
-    store.connection().execute_batch(UNDO_V27).unwrap();
-    drop(store);
-    let mut store = Store::open(&path).unwrap();
-    assert_eq!(page(&store, &legacy), before);
-    let p = submit(vec![pick(&store, A)]);
-    let (new, _) = store.create_workstream(&p, t("10:01")).unwrap();
-    assert_ne!(new.id, legacy);
-    assert_eq!(timeline_ids(&store, &legacy), timeline_ids(&store, &new.id));
 }
 
 #[test]

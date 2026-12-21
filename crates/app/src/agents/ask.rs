@@ -30,13 +30,14 @@ enum Access {
 
 /// Validates an automatic investigator's single bridge request ask against the
 /// full row (a brief may have cut JSON at 200 characters).
+#[allow(dead_code)]
 pub(super) fn exact_search<'a>(
     row: &AskRow,
     heads: impl Iterator<Item = &'a SessionBrief>,
 ) -> bool {
     use armageddon_proto::local_api::{
         agents::asks::{AskBrief, MAX_CALL_CHARS},
-        proposals::AgentRole,
+        proposals::AgentKind,
     };
     let AskWhat::Permission(p) = &row.what else {
         return false;
@@ -47,7 +48,7 @@ pub(super) fn exact_search<'a>(
     let Some(stream) = &row.workstream else {
         return false;
     };
-    if row.role != AgentRole::Investigator
+    if row.kind == AgentKind::Categorizer
         || !row.needs_you
         || !row.state.needs_you()
         || p.always_allow.is_some()
@@ -63,18 +64,15 @@ pub(super) fn exact_search<'a>(
     let mut heads = heads.peekable();
     heads.peek().is_some()
         && heads.all(|head| {
-            head.automatic_incident
-                && !head.automatic_review
-                && head.id == row.session
-                && head.role == row.role
+            head.id == row.session
+                && head.kind == row.kind
                 && head.workstream.as_ref().is_some_and(|w| w.id == stream.id)
-                && matches!(&head.state, SessionState::NeedsYou {ask} if **ask == brief)
+                && matches!(&head.state, SessionState::NeedsYou { ask } if **ask == brief)
         })
 }
 
 pub struct AskBar {
     session: Option<gpui::WeakEntity<session::Session>>,
-    inbox: Option<(gpui::WeakEntity<crate::inbox::list::InboxView>, u64)>,
     row: AskRow,
 
     menu: bool,
@@ -158,7 +156,6 @@ impl AskBar {
         Self {
             row,
             session: None,
-            inbox: None,
             menu: false,
             field: None,
             problem: None,
@@ -172,72 +169,24 @@ impl AskBar {
         }
     }
 
-    pub(crate) fn in_inbox(
-        row: AskRow,
-        owner: gpui::WeakEntity<crate::inbox::list::InboxView>,
-        epoch: u64,
-    ) -> Self {
-        Self {
-            inbox: Some((owner, epoch)),
-            ..Self::new(row)
-        }
-    }
-
-    pub(crate) fn menu_open(&self) -> bool {
-        self.menu
-    }
-
-    pub(crate) fn writing(&self) -> bool {
-        self.field.is_some()
-    }
     pub(crate) fn row(&self) -> &AskRow {
         &self.row
     }
-    pub(crate) fn epoch(&self) -> Option<u64> {
-        self.inbox.as_ref().map(|(_, epoch)| *epoch)
-    }
 
-    fn access(&self, cx: &Context<Self>) -> Access {
-        let Some(store) = Store::global(cx) else {
-            return Access::Unavailable;
-        };
-        let sessions = &store.read(cx).client().sessions;
-        let id = &self.row.session;
-        if !sessions.heads(id).any(super::automatic) {
-            return Access::Interactive;
-        }
-        // A list push may precede the detail push or vice versa. Neither
-        // can grant an answer against a contradictory head or an ended ask.
-        if exact_search(&self.row, sessions.heads(id))
-            && sessions
-                .open
-                .as_ref()
-                .is_none_or(|p| p.head.id != *id || sessions.waiting(id, &self.row.id))
-        {
-            Access::Search
-        } else {
-            Access::Unavailable
-        }
+    fn access(&self, _cx: &Context<Self>) -> Access {
+        Access::Interactive
     }
 
     fn current(&self, cx: &Context<Self>) -> bool {
         if super::live::blocked(&self.row.session, cx) {
             return false;
         }
-        match &self.inbox {
-            None => {
-                session::current(&self.row, cx)
-                    && self.session.as_ref().is_none_or(|owner| {
-                        owner
-                            .upgrade()
-                            .is_some_and(|s| s.read(cx).owns_bar(cx.entity_id()))
-                    })
-            }
-            Some((owner, epoch)) => owner.upgrade().is_some_and(|view| {
-                view.read(cx)
-                    .can_answer(cx.entity_id(), *epoch, &self.row, cx)
-            }),
-        }
+        session::current(&self.row, cx)
+            && self.session.as_ref().is_none_or(|owner| {
+                owner
+                    .upgrade()
+                    .is_some_and(|s| s.read(cx).owns_bar(cx.entity_id()))
+            })
     }
 
     fn busy(&self, cx: &Context<Self>) -> bool {
@@ -607,7 +556,7 @@ impl Render for AskBar {
         let enabled = !self.busy(cx) && self.current(cx);
         let theme = cx.theme();
         let tokens = States::current(cx);
-        let role = words::role(self.row.role);
+        let role = words::role(self.row.kind);
         let bridges = Store::global(cx)
             .map(|s| s.read(cx).bridges().to_vec())
             .unwrap_or_default();

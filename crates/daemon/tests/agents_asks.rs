@@ -16,10 +16,10 @@ mod store_under_test {
     use armageddon_agents::host::memory::{Base, Watched};
     use armageddon_agents::host::{
         AskChanges, AskSaved, HostSessionId, HostStore, Interrupted, NewAsk, RunOutcome,
-        SessionRecord, StoreError, ThreadKey,
+        SessionRecord, StoreError,
     };
     use armageddon_agents::mcp::RunRef;
-    use armageddon_agents::model::Role;
+    use armageddon_agents::model::AgentKind;
     use armageddon_agents::runtime::BoxFuture;
     use armageddon_core::store::Store;
     use armageddon_proto::local_api::agents::asks::{Answer, AskRow};
@@ -156,14 +156,6 @@ mod store_under_test {
         ) -> BoxFuture<'_, Result<AskChanges, StoreError>> {
             self.waited(move |s| s.save(record, at))
         }
-        fn save_with_guides(
-            &self,
-            record: SessionRecord,
-            guides: Vec<armageddon_proto::local_api::RuleId>,
-            at: Timestamp,
-        ) -> BoxFuture<'_, Result<AskChanges, StoreError>> {
-            self.waited(move |s| s.save_with_guides(record, guides, at))
-        }
         fn append(
             &self,
             id: HostSessionId,
@@ -182,12 +174,6 @@ mod store_under_test {
         }
         fn open_sessions(&self) -> BoxFuture<'_, Result<Vec<SessionRecord>, StoreError>> {
             self.waited(move |s| s.open_sessions())
-        }
-        fn drafter_of(
-            &self,
-            thread: ThreadKey,
-        ) -> BoxFuture<'_, Result<Option<HostSessionId>, StoreError>> {
-            self.waited(move |s| s.drafter_of(thread))
         }
         fn start_run(
             &self,
@@ -250,9 +236,9 @@ mod store_under_test {
         fn agent_rules(
             &self,
             workstream: WorkstreamId,
-            role: Role,
+            kind: AgentKind,
         ) -> BoxFuture<'_, Result<Vec<String>, StoreError>> {
-            self.waited(move |s| s.agent_rules(workstream, role))
+            self.waited(move |s| s.agent_rules(workstream, kind))
         }
     }
 

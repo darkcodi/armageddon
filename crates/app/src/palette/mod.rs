@@ -6,15 +6,7 @@ mod routes;
 mod rows;
 
 use super::*;
-use crate::{
-    agents::words::visible,
-    clock::Clock,
-    inbox::{
-        list,
-        triage_audit::{AuditEvent, EventTriageInspector},
-        words,
-    },
-};
+use crate::{agents::words::visible, clock::Clock, inbox::words};
 use armageddon_proto::{
     BridgeId,
     local_api::{
@@ -48,10 +40,7 @@ pub(super) struct Palette {
     selected: Option<usize>,
     control: Option<Control>,
     detail: Option<usize>,
-    triage_inspector: Option<Entity<EventTriageInspector>>,
-    _triage_sub: Option<Subscription>,
     message: Option<&'static str>,
-    ask_problem: Option<&'static str>,
     task: Option<Task<()>>,
     next: Option<Cursor>,
     scroll: ScrollHandle,
@@ -66,35 +55,12 @@ enum Control {
     Bridge,
     Date,
     Results,
-    Ask,
     Source,
 }
 
 impl Shell {
     pub(crate) fn palette_open(&self) -> bool {
         self.palette.is_some()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn search_focused(&self, w: &Window) -> bool {
-        self.search.is_focused(w)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn palette_labels(&self) -> Vec<String> {
-        self.palette
-            .iter()
-            .flat_map(|p| p.items.iter().map(|i| i.title.clone()))
-            .collect()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn palette_event_index(&self) -> Option<usize> {
-        self.palette
-            .as_ref()?
-            .items
-            .iter()
-            .position(|i| i.event.is_some())
     }
 
     pub(super) fn watch_palette(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -120,8 +86,6 @@ impl Shell {
 
     pub(super) fn search_button(&self, w: &Window, cx: &Context<Self>) -> AnyElement {
         let t = cx.theme();
-        // With the sidebar hidden, the tools follow the toggle before
-        // the content. Tab from the list then wraps to the toggle.
         let index = if self.sidebar_visible(w) { 5 } else { 2 };
         let focus = self.search.clone().tab_index(index).tab_stop(true);
         h_flex()
@@ -149,7 +113,6 @@ impl Shell {
             || self.overlay_open
             || self.focus_menu_open()
             || focus::modal(w, cx)
-            || self.inbox.read(cx).palette_blocked(cx)
         {
             return;
         }
@@ -186,11 +149,8 @@ impl Shell {
             items: vec![],
             selected: None,
             detail: None,
-            triage_inspector: None,
-            _triage_sub: None,
             control: None,
             message: None,
-            ask_problem: None,
             task: None,
             next: None,
             scroll: ScrollHandle::new(),
@@ -215,8 +175,6 @@ impl Shell {
     fn escape_search(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = &mut self.palette else { return };
         if p.detail.take().is_some() {
-            p.triage_inspector = None;
-            p._triage_sub = None;
             p.control = None;
             p.message = None;
             p.generation += 1;

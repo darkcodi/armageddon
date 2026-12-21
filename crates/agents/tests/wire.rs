@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use armageddon_agents::claude::ClaudeRuntime;
 use armageddon_agents::{
-    AgentEvent, AgentRuntime, PermissionAnswer, RequestId, Role, RunResult, RuntimeError,
+    AgentEvent, AgentKind, AgentRuntime, PermissionAnswer, RequestId, RunResult, RuntimeError,
+    SubagentCapability,
 };
 use common::*;
 use serde_json::{Value, json};
@@ -60,7 +61,7 @@ async fn permission_allow_then_deny_on_the_wire() {
         ]]
     }));
     let mut h = runtime(&d)
-        .start(spec(Role::Assistant, &d.work))
+        .start(spec(AgentKind::Lead, SubagentCapability::ReadOnly, &d.work))
         .await
         .unwrap();
     let init = next(&mut h).await.unwrap();
@@ -132,7 +133,7 @@ async fn an_answer_twice_or_to_no_request_sends_nothing() {
         ]]
     }));
     let mut h = runtime(&d)
-        .start(spec(Role::Assistant, &d.work))
+        .start(spec(AgentKind::Lead, SubagentCapability::ReadOnly, &d.work))
         .await
         .unwrap();
     w(h.send("go")).await.unwrap();
@@ -176,7 +177,7 @@ async fn a_withdrawn_request_cant_be_answered() {
         ]]
     }));
     let mut h = runtime(&d)
-        .start(spec(Role::Assistant, &d.work))
+        .start(spec(AgentKind::Lead, SubagentCapability::ReadOnly, &d.work))
         .await
         .unwrap();
     w(h.send("go")).await.unwrap();
@@ -218,7 +219,7 @@ async fn unknown_types_are_skipped_and_the_session_goes_on() {
         ]]
     }));
     let mut h = runtime(&d)
-        .start(spec(Role::Drafter, &d.work))
+        .start(spec(AgentKind::Lead, SubagentCapability::ReadOnly, &d.work))
         .await
         .unwrap();
     w(h.send("hi")).await.unwrap();
@@ -271,7 +272,11 @@ async fn interrupt_mid_turn() {
         ]
     }));
     let mut h = runtime(&d)
-        .start(spec(Role::Investigator, &d.work))
+        .start(spec(
+            AgentKind::Subagent,
+            SubagentCapability::ReadOnly,
+            &d.work,
+        ))
         .await
         .unwrap();
     w(h.send("look")).await.unwrap();
@@ -306,7 +311,7 @@ async fn interrupt_mid_turn() {
 async fn stop_sends_term() {
     let d = Dirs::new(&json!({"on_start": [init(), "hang"]}));
     let mut h = runtime(&d)
-        .start(spec(Role::Drafter, &d.work))
+        .start(spec(AgentKind::Lead, SubagentCapability::ReadOnly, &d.work))
         .await
         .unwrap();
     next(&mut h).await;
@@ -328,7 +333,7 @@ async fn stop_sends_term() {
 async fn stop_kills_what_ignores_term() {
     let d = Dirs::new(&json!({"ignore_term": true, "on_start": [init(), "spawn_child", "hang"]}));
     let mut h = runtime(&d)
-        .start(spec(Role::Drafter, &d.work))
+        .start(spec(AgentKind::Lead, SubagentCapability::ReadOnly, &d.work))
         .await
         .unwrap();
     next(&mut h).await;
@@ -359,7 +364,7 @@ async fn stop_kills_what_ignores_term() {
 async fn dropping_the_handle_ends_the_group() {
     let d = Dirs::new(&json!({"ignore_term": true, "on_start": [init(), "spawn_child", "hang"]}));
     let mut h = runtime(&d)
-        .start(spec(Role::Drafter, &d.work))
+        .start(spec(AgentKind::Lead, SubagentCapability::ReadOnly, &d.work))
         .await
         .unwrap();
     next(&mut h).await;
@@ -377,7 +382,7 @@ async fn dropping_the_handle_ends_the_group() {
 async fn dropping_the_handle_sends_term_from_drop() {
     let d = Dirs::new(&json!({"on_start": [init(), "hang"]}));
     let mut h = runtime(&d)
-        .start(spec(Role::Drafter, &d.work))
+        .start(spec(AgentKind::Lead, SubagentCapability::ReadOnly, &d.work))
         .await
         .unwrap();
     next(&mut h).await;
@@ -402,7 +407,7 @@ async fn a_crash_mid_turn_gives_its_code() {
         ]]
     }));
     let mut h = runtime(&d)
-        .start(spec(Role::Drafter, &d.work))
+        .start(spec(AgentKind::Lead, SubagentCapability::ReadOnly, &d.work))
         .await
         .unwrap();
     w(h.send("go")).await.unwrap();
@@ -432,7 +437,7 @@ async fn a_spent_budget_is_an_error_result() {
         ]]
     }));
     let mut h = runtime(&d)
-        .start(spec(Role::Drafter, &d.work))
+        .start(spec(AgentKind::Lead, SubagentCapability::ReadOnly, &d.work))
         .await
         .unwrap();
     w(h.send("go")).await.unwrap();
@@ -476,12 +481,26 @@ fn settings(d: &Dirs) -> (Vec<String>, std::path::PathBuf) {
 async fn resume_repeats_every_flag() {
     let d = Dirs::new(&json!({"on_start": [init()]}));
     let rt = runtime(&d);
-    let mut h = rt.start(spec(Role::Reviewer, &d.work)).await.unwrap();
+    let mut h = rt
+        .start(spec(
+            AgentKind::Subagent,
+            SubagentCapability::ReadOnly,
+            &d.work,
+        ))
+        .await
+        .unwrap();
     next(&mut h).await;
     let (started, path) = settings(&d);
     w(h.stop()).await.unwrap();
     assert!(!path.parent().unwrap().exists());
-    let mut h = rt.resume(spec(Role::Reviewer, &d.work)).await.unwrap();
+    let mut h = rt
+        .resume(spec(
+            AgentKind::Subagent,
+            SubagentCapability::ReadOnly,
+            &d.work,
+        ))
+        .await
+        .unwrap();
     next(&mut h).await;
     let (resumed, second) = settings(&d);
     assert_ne!(path, second);
@@ -492,14 +511,23 @@ async fn resume_repeats_every_flag() {
     want[i] = "--resume".into();
     assert_eq!(resumed, want);
     assert_eq!(resumed[i + 1], ID);
-    assert!(resumed.contains(&"--restricted".to_owned()));
+    assert!(!resumed.contains(&"--restricted".to_owned()));
+    assert!(!resumed.contains(&"--disable-slash-commands".to_owned()));
+    assert!(resumed.contains(&"--setting-sources".to_owned()));
 }
 
 #[tokio::test]
 async fn the_child_gets_the_clean_env_the_cwd_and_the_args() {
     let d = Dirs::new(&json!({"on_start": [init()]}));
     let rt = runtime(&d);
-    let mut h = rt.start(spec(Role::Coder, &d.work)).await.unwrap();
+    let mut h = rt
+        .start(spec(
+            AgentKind::Subagent,
+            SubagentCapability::WriteFolders,
+            &d.work,
+        ))
+        .await
+        .unwrap();
     next(&mut h).await;
     let (argv, path) = settings(&d);
     w(h.stop()).await.unwrap();
@@ -537,7 +565,11 @@ async fn the_child_gets_the_clean_env_the_cwd_and_the_args() {
     assert_eq!(
         argv,
         rt.launch(
-            &spec(Role::Coder, &d.work),
+            &spec(
+                AgentKind::Subagent,
+                SubagentCapability::WriteFolders,
+                &d.work,
+            ),
             armageddon_agents::claude::Start::New
         )
         .unwrap()
@@ -557,7 +589,14 @@ async fn the_driver_writes_nothing_into_the_run_folder() {
     std::fs::write(d.work.join("src/lib.rs"), "fn x() {}").unwrap();
     let before = snapshot(&d.work);
     let rt = runtime(&d);
-    let mut h = rt.start(spec(Role::Reviewer, &d.work)).await.unwrap();
+    let mut h = rt
+        .start(spec(
+            AgentKind::Subagent,
+            SubagentCapability::ReadOnly,
+            &d.work,
+        ))
+        .await
+        .unwrap();
     w(h.send("review")).await.unwrap();
     until(&mut h, |e| matches!(e, AgentEvent::PermissionRequest(_))).await;
     w(h.answer(&RequestId("q1".into()), PermissionAnswer::AllowOnce))
@@ -566,7 +605,14 @@ async fn the_driver_writes_nothing_into_the_run_folder() {
     until(&mut h, is_result).await;
     w(h.stop()).await.unwrap();
     drop(h);
-    let mut h = rt.resume(spec(Role::Reviewer, &d.work)).await.unwrap();
+    let mut h = rt
+        .resume(spec(
+            AgentKind::Subagent,
+            SubagentCapability::ReadOnly,
+            &d.work,
+        ))
+        .await
+        .unwrap();
     next(&mut h).await;
     w(h.stop()).await.unwrap();
     assert_eq!(snapshot(&d.work), before);
@@ -584,7 +630,7 @@ async fn a_chatty_stderr_doesnt_stall_the_session() {
         ]]
     }));
     let mut h = runtime(&d)
-        .start(spec(Role::Assistant, &d.work))
+        .start(spec(AgentKind::Lead, SubagentCapability::ReadOnly, &d.work))
         .await
         .unwrap();
     w(h.send("go")).await.unwrap();
@@ -615,7 +661,7 @@ async fn control_requests_we_dont_serve_are_turned_down() {
         ]]
     }));
     let mut h = runtime(&d)
-        .start(spec(Role::Drafter, &d.work))
+        .start(spec(AgentKind::Lead, SubagentCapability::ReadOnly, &d.work))
         .await
         .unwrap();
     w(h.send("go")).await.unwrap();
@@ -641,7 +687,7 @@ async fn a_slow_reader_still_gets_every_event_in_order() {
     turn.push(result_ok());
     let d = Dirs::new(&json!({"on_start": [init()], "turns": [turn]}));
     let mut h = runtime(&d)
-        .start(spec(Role::Assistant, &d.work))
+        .start(spec(AgentKind::Lead, SubagentCapability::ReadOnly, &d.work))
         .await
         .unwrap();
     w(h.send("go")).await.unwrap();

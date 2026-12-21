@@ -162,16 +162,10 @@ pub(super) fn bridge_change(
     id: &ProposalId,
 ) -> Result<Option<armageddon_proto::local_api::wire::BridgeChange>, StoreError> {
     use armageddon_proto::local_api::wire::BridgeChange;
-    let (sender, review): (bool, bool) = conn
-        .prepare_cached("SELECT sender_changed, upgrade_review FROM proposals WHERE id = ?1")?
-        .query_row([id.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    Ok(if sender {
-        Some(BridgeChange::SenderChanged)
-    } else if review {
-        Some(BridgeChange::UpgradeReview)
-    } else {
-        None
-    })
+    let sender: bool = conn
+        .prepare_cached("SELECT sender_changed FROM proposals WHERE id = ?1")?
+        .query_row([id.as_str()], |r| r.get(0))?;
+    Ok(sender.then_some(BridgeChange::SenderChanged))
 }
 
 /// Withdraw an unsendable proposal. Preserve anything that may have gone.

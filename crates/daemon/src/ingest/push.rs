@@ -303,7 +303,6 @@ async fn hello_inner(ingest: &Ingest, request: Request) -> Result<(HelloResponse
                 links.hello_unpublished(&id);
                 return Ok(Err(e));
             }
-            board.changes().my_mrs(&id);
             // What waited for this hello goes now, carried in this job. A failure here doesn't
             // refuse the hello, which is stored: the next hello, or the next start, tries again.
             match s.bridge_hello(&id, now) {
@@ -353,14 +352,6 @@ pub async fn events(State(ingest): State<Ingest>, request: Request) -> Response 
                     // (SPEC §10.2), and `fields` on a duplicate change event.
                     if receipt.through.is_some() || receipt.response.duplicates != 0 {
                         changes.proposals();
-                        if parsed.events.iter().any(|item| {
-                            item.valid().is_some_and(|e| {
-                                let kind = e.kind.as_str();
-                                kind.starts_with("change.") || kind.starts_with("pipeline.")
-                            })
-                        }) {
-                            changes.my_mrs(&id);
-                        }
                     }
                     if let Some(seq) = receipt.through
                         && let Some(intake) =

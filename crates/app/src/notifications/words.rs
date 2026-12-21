@@ -86,7 +86,7 @@ pub(super) fn words(notice: &Notice, bridges: &[Bridge]) -> Words {
                 title,
                 format!(
                     "{} is paused until you answer",
-                    crate::agents::words::role(ask.role)
+                    crate::agents::words::role(ask.kind)
                 ),
                 false,
             )

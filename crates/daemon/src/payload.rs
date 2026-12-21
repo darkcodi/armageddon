@@ -7,7 +7,7 @@
 //! the caller's own, answered only to it.
 //!
 //! The daemon's own kinds (`git.push`, §15.2) are no bridge's, and none is proposed through
-//! this check: a push comes only from a Coder's fix, by core's own path. Each is refused at
+//! this check: a push comes only from `propose_git_push`, by core's own path. Each is refused at
 //! `kind` whatever its payload.
 //!
 //! A vendor kind's schema is known once the daemon holds a hello of its bridge that passes its
@@ -48,7 +48,7 @@ impl PayloadCheck for Payloads {
         if let Some(local) = kind.local() {
             return Err(vec![Problem::new(
                 "kind",
-                format!("{local} comes only from a Coder's fix"),
+                format!("{local} comes only from propose_git_push"),
             )]);
         }
         if let Some(standard) = kind.standard() {

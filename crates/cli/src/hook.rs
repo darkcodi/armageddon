@@ -8,21 +8,27 @@ use std::process::ExitCode;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use armageddon_agents::Role;
 use armageddon_agents::mcp::hook::{self, Fence, MAX_INPUT, Unreadable, Verdict};
+use armageddon_agents::{AgentKind, SubagentCapability, canonical_existing};
 
 /// How long the call may take to arrive on stdin.
 const READ_TIME: Duration = Duration::from_secs(10);
 
 #[derive(Debug, clap::Args)]
 pub struct Args {
-    /// The run's role, as the daemon recorded it.
+    /// The agent's kind (`lead` or `subagent`), as the daemon recorded it.
     #[arg(long)]
-    role: String,
-    /// The coder's worktree, as the daemon made it.
-    #[arg(long)]
-    worktree: Option<PathBuf>,
-    /// The daemon's API socket, which Bash may not name.
+    kind: String,
+    /// The subagent's capability (`read_only` or `write_folders`).
+    #[arg(long, default_value = "read_only")]
+    capability: String,
+    /// A granted writable folder, as the daemon recorded it. Repeatable.
+    #[arg(long = "write-dir")]
+    write_dirs: Vec<PathBuf>,
+    /// A path that may never be read or touched. Repeatable.
+    #[arg(long = "deny-read")]
+    deny_read: Vec<PathBuf>,
+    /// The daemon's API socket, which Bash and read tools may not name.
     #[arg(long)]
     api_socket: Option<PathBuf>,
 }
@@ -47,29 +53,41 @@ fn read_input() -> Result<Vec<u8>, Unreadable> {
 }
 
 fn verdict(args: &Args) -> Verdict {
-    let Ok(role) = serde_json::from_value::<Role>(serde_json::Value::String(args.role.clone()))
-    else {
-        return Verdict::Deny(
-            "Armageddon's hook doesn't know this run's role, so it is refused.".into(),
-        );
+    let kind = match args.kind.as_str() {
+        "lead" => AgentKind::Lead,
+        "subagent" => AgentKind::Subagent,
+        _ => {
+            return Verdict::Deny(
+                "Armageddon's hook doesn't know this agent's kind, so it is refused.".into(),
+            );
+        }
     };
-    let worktree = match &args.worktree {
-        None => None,
-        Some(w) => match std::fs::canonicalize(w) {
-            Ok(w) => Some(w),
-            Err(_) => {
-                return Verdict::Deny(
-                    "The run's worktree can't be found, so this call is refused.".into(),
-                );
-            }
-        },
+    let capability = match args.capability.as_str() {
+        "read_only" => SubagentCapability::ReadOnly,
+        "write_folders" => SubagentCapability::WriteFolders,
+        _ => {
+            return Verdict::Deny(
+                "Armageddon's hook doesn't know this subagent capability, so it is refused.".into(),
+            );
+        }
     };
+    // Only canonicalize existing absolute write directories so a missing or relative
+    // path can never fail open or widen permissions relative to cwd.
+    let abs_write_dirs: Vec<PathBuf> = args
+        .write_dirs
+        .iter()
+        .filter(|p| p.is_absolute())
+        .cloned()
+        .collect();
+    let write_dirs = canonical_existing(&abs_write_dirs);
     match read_input() {
         Err(why) => why.verdict(),
         Ok(input) => hook::judge(
             &Fence {
-                role,
-                worktree,
+                kind,
+                capability,
+                write_dirs,
+                deny_read: args.deny_read.clone(),
                 api_socket: args.api_socket.clone(),
             },
             &input,

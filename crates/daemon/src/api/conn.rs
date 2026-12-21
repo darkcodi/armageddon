@@ -277,12 +277,6 @@ impl Conn {
                     | Method::AgentsSettingsPut => {
                         error.message = "Check the request parameters.".into();
                     }
-                    Method::ProposalsPreviewDeferSuggestions
-                    | Method::ProposalsDeferSuggestions
-                    | Method::ProposalsSuggestionDeferral
-                    | Method::ProposalsUndoDefer => {
-                        error.message = "Check the suggestion deferral parameters.".into();
-                    }
                     _ => {}
                 }
                 self.answer(Response::error(id, error)).await;
@@ -400,17 +394,15 @@ impl Conn {
             };
             // Some params are checked inside the method. A valid call still
             // counts if it found a conflict or the item had already gone.
-            if let Some(at) = action
+            if let Some(_at) = action
                 && result.as_ref().err().is_none_or(|e| {
                     !matches!(
                         e.code,
                         ApiErrorCode::InvalidParams | ApiErrorCode::Forbidden
                     )
                 })
-                && let Err(e) = ctx.store.call(move |s| s.record_app_action(at)).await
             {
-                // Never turn an executed action into a retry.
-                tracing::error!(error=%e, "couldn't record the app action");
+                // Intentionally no-op: briefings/record_app_action removed in v0.3.0.
             }
             let code = result.as_ref().err().map(|e| e.code.to_string());
             tracing::info!(
@@ -433,7 +425,7 @@ impl Conn {
             Topic::Bridges
             | Topic::Coverage
             | Topic::Inbox
-            | Topic::Briefings
+            | Topic::Home
             | Topic::Workstreams
             | Topic::Notifications
             | Topic::Agents
@@ -794,18 +786,14 @@ mod tests {
     }
 
     #[test]
-    fn a_read_grant_can_review_suggestions_and_receipts_but_cannot_defer_or_undo() {
+    fn a_read_grant_can_list_workstream_proposals_but_cannot_set_folders() {
         let read = &[Capability::Read];
-        assert!(authorize(Method::ProposalsPreviewDeferSuggestions, read).is_ok());
-        assert!(authorize(Method::ProposalsSuggestionDeferral, read).is_ok());
-        for method in [
-            Method::ProposalsDeferSuggestions,
-            Method::ProposalsUndoDefer,
-        ] {
-            let denied = authorize(method, read).unwrap_err();
-            assert_eq!(denied.code, ApiErrorCode::Forbidden);
-            assert_eq!(denied.details.capability, Some(Capability::Operate));
-        }
+        let operate = &[Capability::Read, Capability::Operate];
+        assert!(authorize(Method::WorkstreamProposalsList, read).is_ok());
+        assert!(authorize(Method::WorkstreamsCreate, operate).is_ok());
+        let denied = authorize(Method::WorkstreamsSetFolders, operate).unwrap_err();
+        assert_eq!(denied.code, ApiErrorCode::Forbidden);
+        assert_eq!(denied.details.capability, Some(Capability::Decide));
     }
 
     fn holds(bytes: &[u8], what: &[u8]) -> bool {

@@ -19,16 +19,22 @@ fn session(n: u32) -> SessionRecord {
         id: SessionId::try_from(format!("ses_01JFQ{n:021}").as_str()).unwrap(),
         claude: armageddon_agents::SessionId::random(),
         setup: SessionSetup {
-            role: armageddon_agents::Role::Assistant,
+            kind: armageddon_agents::AgentKind::Lead,
+            capability: armageddon_agents::SubagentCapability::ReadOnly,
             cwd: "/unused".into(),
+            write_dirs: Vec::new(),
+            deny_read: Vec::new(),
+            sandbox_dir: None,
             model: None,
             prompt: None,
             budget_usd: None,
             workstream: None,
+            parent_session: None,
+            label: None,
+            playbook_id: None,
             first: Turn::of("start", TurnKind::First),
             ends: Ends::Idle,
             proposes: Proposes::Any,
-            thread: None,
             nonce: None,
         },
         model: "fake".into(),
@@ -36,12 +42,12 @@ fn session(n: u32) -> SessionRecord {
         cut_mid_turn: false,
         resumed_after_restart: false,
         queued_turn: None,
+        turn_source: armageddon_agents::mcp::TurnSource::EventDriven,
         bridge_waits: vec![],
         question: None,
         open_tools: vec![],
         given_through: None,
         pressed_through: None,
-        pending_guides: Vec::new(),
         state: SessionState::Queued {
             why: Held::AtOnce,
             since: at,
@@ -151,7 +157,6 @@ async fn commands_require_a_host_and_only_the_app_can_answer_or_start() {
         "agents.open_live",
         "agents.live_started",
         "agents.hand_back",
-        "agents.investigate",
     ];
     for method in decide.into_iter().chain(["agents.stop"]) {
         let error = app.err(method, params(method)).await;
@@ -763,7 +768,6 @@ async fn only_decide_sees_search_arguments_in_permission_views() {
             check(topic, &reader.ok("subscribe", json!({"topic":topic})).await);
         }
         for (method, p) in [
-            ("briefings.get", json!({"kind":"morning"})),
             ("agents.waiting", json!({"session":r.id,"ask":row.id})),
             ("agents.get", json!({"session":r.id})),
         ] {
@@ -813,11 +817,11 @@ async fn only_decide_sees_search_arguments_in_permission_views() {
 }
 
 #[tokio::test]
-async fn settings_put_updates_triage_timing_and_broadcasts_live_collector_timing() {
+async fn settings_put_updates_categorizer_timing_and_broadcasts_live_collector_timing() {
+    use armageddon_agents::categorizer::CollectorTiming;
     use armageddon_agents::fake::{FakeInference, FakeRuntime};
     use armageddon_agents::governor::{GovernedInference, GovernedRuntime};
     use armageddon_agents::host::memory::FakeLauncher;
-    use armageddon_agents::triage::CollectorTiming;
     use armageddond::agents::{Config, Drivers};
     use armageddond::daemon::Daemon;
     use std::sync::Arc;
@@ -848,7 +852,7 @@ async fn settings_put_updates_triage_timing_and_broadcasts_live_collector_timing
 
     let mut app = h.app().await;
     let mut settings = app.ok("agents.settings_get", json!({})).await;
-    settings["triage_timing"] = json!({
+    settings["categorizer"]["timing"] = json!({
         "debounce_seconds": 5,
         "cooldown_seconds": 60,
         "fast_lane_cooldown_seconds": 10
@@ -857,7 +861,7 @@ async fn settings_put_updates_triage_timing_and_broadcasts_live_collector_timing
         .ok("agents.settings_put", json!({"settings": settings}))
         .await;
     assert_eq!(
-        saved["triage_timing"],
+        saved["categorizer"]["timing"],
         json!({
             "debounce_seconds": 5,
             "cooldown_seconds": 60,
@@ -876,12 +880,12 @@ async fn settings_put_updates_triage_timing_and_broadcasts_live_collector_timing
 
     // Disable fast lane (`null`) and verify broadcast + persistence.
     let mut disable_fast = saved;
-    disable_fast["triage_timing"]["fast_lane_cooldown_seconds"] = Value::Null;
+    disable_fast["categorizer"]["timing"]["fast_lane_cooldown_seconds"] = Value::Null;
     let saved2 = app
         .ok("agents.settings_put", json!({"settings": disable_fast}))
         .await;
     assert_eq!(
-        saved2["triage_timing"]["fast_lane_cooldown_seconds"],
+        saved2["categorizer"]["timing"]["fast_lane_cooldown_seconds"],
         Value::Null
     );
     assert!(timing_rx.has_changed().unwrap());
@@ -896,233 +900,19 @@ async fn settings_put_updates_triage_timing_and_broadcasts_live_collector_timing
 
     // Invalid debounce is rejected with invalid_params.
     let mut bad = saved2.clone();
-    bad["triage_timing"]["debounce_seconds"] = json!(0);
+    bad["categorizer"]["timing"]["debounce_seconds"] = json!(0);
     let err = app
         .err("agents.settings_put", json!({"settings": bad}))
         .await;
     assert_eq!(err["code"], "invalid_params");
-    assert_eq!(err["path"], "settings.triage_timing.debounce_seconds");
+    assert_eq!(err["path"], "settings.categorizer.timing.debounce_seconds");
 
     drop(app);
     h.restart().await;
     assert_eq!(
-        h.app().await.ok("agents.settings_get", json!({})).await["triage_timing"],
-        saved2["triage_timing"]
+        h.app().await.ok("agents.settings_get", json!({})).await["categorizer"]["timing"],
+        saved2["categorizer"]["timing"]
     );
-    h.stop_now().await;
-}
-
-#[tokio::test]
-async fn triage_api_methods_and_live_inbox_events() {
-    use armageddon_agents::host::{IntakeStore, RecordedDecision, TriageWrite};
-    use armageddon_proto::BridgeId;
-    use armageddon_proto::local_api::triage::{TriageOutcome, WorkstreamDecision};
-    use armageddond::agents::CoreStore;
-
-    let h = Harness::start(Options::default()).await;
-    let mut app = h.app().await;
-    let mut reader = h.client("armctl").await;
-
-    let snap = app.ok("subscribe", json!({"topic": "inbox"})).await;
-    assert_eq!(snap["snapshot"]["needs_you"], 0);
-    assert!(
-        snap["snapshot"]
-            .get("events")
-            .and_then(Value::as_array)
-            .is_none_or(Vec::is_empty)
-    );
-
-    let bridge = BridgeId::try_from("slack").unwrap();
-    let at: armageddon_proto::Timestamp = "2026-12-15T11:20:00Z".parse().unwrap();
-    let core = CoreStore::with_changes(
-        h.daemon().store().clone(),
-        h.daemon().registry().links().changes().clone(),
-    );
-    let start = core.begin_intake().await.unwrap();
-
-    // Seed two events and a session linked to the first event.
-    let ses = session(7);
-    let ses_id = ses.id.clone();
-    h.daemon()
-        .store()
-        .call({
-            let bridge = bridge.clone();
-            move |s| {
-                let mut r = armageddond::agents::to_core(&ses).unwrap();
-                s.save_session(&r, r.started_at).unwrap();
-                r.state = SessionState::Stopped;
-                r.ended_at = Some(r.started_at);
-                s.save_session(&r, r.started_at).unwrap();
-                let ev1 = serde_json::from_value(json!({
-                    "id": "slack:msg:C1:1",
-                    "kind": "message.dm",
-                    "occurred_at": at,
-                    "scope": "dms",
-                    "subject": "slack:msg:C1:1",
-                    "title": "Direct question",
-                    "text": "Can you approve the release?"
-                }))
-                .unwrap();
-                let ev2 = serde_json::from_value(json!({
-                    "id": "slack:msg:C1:2",
-                    "kind": "message.channel",
-                    "occurred_at": at,
-                    "scope": "general",
-                    "subject": "slack:msg:C1:2",
-                    "title": "Bot status",
-                    "text": "Build green"
-                }))
-                .unwrap();
-                s.ingest_events(&bridge, &[ev1, ev2], at.into()).unwrap();
-                Ok(())
-            }
-        })
-        .await
-        .unwrap();
-
-    let after = core.events_after(start, 10).await.unwrap();
-    assert_eq!(after.len(), 2);
-    let through = after[1].0;
-    let seqs: Vec<i64> = after.iter().map(|(s, _)| *s).collect();
-    core.record_triage(TriageWrite {
-        at,
-        through,
-        events: seqs,
-        record: "{}".into(),
-        decisions: vec![
-            RecordedDecision {
-                bridge: bridge.clone(),
-                event_id: "slack:msg:C1:1".parse().unwrap(),
-                event_revision: after[0].1.revision,
-                outcome: TriageOutcome::Decided,
-                playbook: None,
-                workstream: WorkstreamDecision::None,
-                needs_you: true,
-                reason: "Direct question needs your call".into(),
-                runs: vec![ses_id.clone()],
-            },
-            RecordedDecision {
-                bridge: bridge.clone(),
-                event_id: "slack:msg:C1:2".parse().unwrap(),
-                event_revision: after[1].1.revision,
-                outcome: TriageOutcome::Skipped {
-                    reason: "noise".into(),
-                },
-                playbook: None,
-                workstream: WorkstreamDecision::None,
-                needs_you: false,
-                reason: "Automated status".into(),
-                runs: Vec::new(),
-            },
-        ],
-    })
-    .await
-    .unwrap();
-
-    // Live Inbox pushes InboxChange::Event and InboxChange::Summary with needs_you == 1.
-    let mut saw_event = false;
-    let mut saw_summary_one = false;
-    for _ in 0..4 {
-        let p = app.push().await;
-        assert_eq!(p["topic"], "inbox");
-        match p["data"]["change"].as_str() {
-            Some("event") => {
-                assert_eq!(p["data"]["event"]["event_id"], "slack:msg:C1:1");
-                assert_eq!(p["data"]["event"]["event_revision"], 1);
-                saw_event = true;
-            }
-            Some("summary") if p["data"]["summary"]["needs_you"] == 1 => {
-                saw_summary_one = true;
-            }
-            other => panic!("unexpected inbox push: {other:?} ({p})"),
-        }
-        if saw_event && saw_summary_one {
-            break;
-        }
-    }
-    assert!(saw_event && saw_summary_one);
-
-    // events.triage returns event, decision history, and linked session brief.
-    let detail = reader
-        .ok(
-            "events.triage",
-            json!({"bridge": "slack", "id": "slack:msg:C1:1"}),
-        )
-        .await;
-    assert_eq!(detail["event"]["event"]["id"], "slack:msg:C1:1");
-    assert_eq!(detail["decisions"].as_array().unwrap().len(), 1);
-    assert_eq!(detail["decisions"][0]["needs_you"], true);
-    assert_eq!(detail["decisions"][0]["runs"], json!([ses_id.as_str()]));
-    assert_eq!(detail["runs"].as_array().unwrap().len(), 1);
-    assert_eq!(detail["runs"][0]["id"], ses_id.as_str());
-
-    // triage.list returns all non-dismissed by default, and supports needs_you_only.
-    let all = reader.ok("triage.list", json!({})).await;
-    assert_eq!(all["items"].as_array().unwrap().len(), 2);
-    let only_needs_you = reader
-        .ok("triage.list", json!({"needs_you_only": true}))
-        .await;
-    assert_eq!(only_needs_you["items"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        only_needs_you["items"][0]["decision"]["event_id"],
-        "slack:msg:C1:1"
-    );
-
-    // triage.dismiss_event requires Operate capability (app/armctl has Operate) and emits EventRemoved + Summary(0).
-    let dismissed = app
-        .ok(
-            "triage.dismiss_event",
-            json!({"bridge": "slack", "id": "slack:msg:C1:1"}),
-        )
-        .await;
-    assert_eq!(dismissed, json!({}));
-
-    let mut saw_removed = false;
-    let mut saw_summary_zero = false;
-    for _ in 0..4 {
-        let p = app.push().await;
-        assert_eq!(p["topic"], "inbox");
-        match p["data"]["change"].as_str() {
-            Some("event_removed") => {
-                assert_eq!(p["data"]["event"]["event_id"], "slack:msg:C1:1");
-                saw_removed = true;
-            }
-            Some("summary") if p["data"]["summary"]["needs_you"] == 0 => {
-                saw_summary_zero = true;
-            }
-            other => panic!("unexpected inbox push after dismiss: {other:?} ({p})"),
-        }
-        if saw_removed && saw_summary_zero {
-            break;
-        }
-    }
-    assert!(saw_removed && saw_summary_zero);
-
-    // Dismissed event is excluded by default and included with include_dismissed: true.
-    let after_dismiss = reader
-        .ok("triage.list", json!({"needs_you_only": true}))
-        .await;
-    assert!(after_dismiss["items"].as_array().unwrap().is_empty());
-    let with_dismissed = reader
-        .ok(
-            "triage.list",
-            json!({"needs_you_only": true, "include_dismissed": true}),
-        )
-        .await;
-    assert_eq!(with_dismissed["items"].as_array().unwrap().len(), 1);
-    assert_eq!(with_dismissed["items"][0]["decision"]["dismissed"], true);
-
-    // Second dismiss is idempotent.
-    assert_eq!(
-        app.ok(
-            "triage.dismiss_event",
-            json!({"bridge": "slack", "id": "slack:msg:C1:1"}),
-        )
-        .await,
-        json!({})
-    );
-
-    drop((app, reader, core));
     h.stop_now().await;
 }
 
@@ -1144,8 +934,7 @@ async fn playbooks_crud_and_presets() {
             "playbooks.create",
             json!({
                 "name": "   ",
-                "when": "",
-                "model": "sonnet"
+                "prompt": ""
             }),
         )
         .await;
@@ -1158,8 +947,8 @@ async fn playbooks_crud_and_presets() {
             json!({
                 "name": "Reply helper",
                 "enabled": true,
-                "when": "A direct question asks for my input.",
-                "do_instructions": "Draft a concise reply.",
+                "prompt": "When a direct question asks for my input, draft a concise reply.",
+                "autonomy": "autonomous_read_subagents",
                 "model": "sonnet",
                 "budget": {
                     "max_runs_per_hour": 5,
@@ -1173,6 +962,7 @@ async fn playbooks_crud_and_presets() {
     let id = created["id"].as_str().unwrap().to_owned();
     assert!(id.starts_with("pb_"));
     assert_eq!(created["name"], "Reply helper");
+    assert_eq!(created["autonomy"], "autonomous_read_subagents");
     assert_eq!(created["budget"]["max_runs_per_hour"], 5);
 
     // Duplicate name is rejected with conflict.
@@ -1181,8 +971,7 @@ async fn playbooks_crud_and_presets() {
             "playbooks.create",
             json!({
                 "name": "Reply helper",
-                "when": "Another trigger",
-                "model": "haiku"
+                "prompt": "Another trigger"
             }),
         )
         .await;
@@ -1202,8 +991,8 @@ async fn playbooks_crud_and_presets() {
                 "id": id,
                 "name": "Reply helper v2",
                 "enabled": false,
-                "when": "Updated trigger criteria.",
-                "do_instructions": "",
+                "prompt": "Updated unified prompt.",
+                "autonomy": "propose_only",
                 "model": "haiku",
                 "budget": {
                     "max_runs_per_hour": 10,
@@ -1214,6 +1003,7 @@ async fn playbooks_crud_and_presets() {
         .await;
     assert_eq!(updated["name"], "Reply helper v2");
     assert_eq!(updated["enabled"], false);
+    assert_eq!(updated["autonomy"], "propose_only");
     assert_eq!(updated["model"], "haiku");
     assert_eq!(reader.ok("playbooks.get", json!({"id": id})).await, updated);
 
@@ -1228,202 +1018,5 @@ async fn playbooks_crud_and_presets() {
     );
 
     drop((app, reader));
-    h.stop_now().await;
-}
-
-#[tokio::test]
-async fn triage_replay_dry_run_and_execute() {
-    use armageddon_agents::fake::{FakeInference, FakeRuntime, Script, Step};
-    use armageddon_agents::governor::{GovernedInference, GovernedRuntime};
-    use armageddon_agents::host::memory::FakeLauncher;
-    use armageddon_agents::host::{IntakeStore, RecordedDecision, TriageWrite};
-    use armageddon_proto::BridgeId;
-    use armageddon_proto::local_api::triage::{TriageOutcome, WorkstreamDecision};
-    use armageddond::agents::{Config, CoreStore, Drivers};
-    use armageddond::daemon::Daemon;
-    use std::sync::Arc;
-
-    // Seed playbook, event, and an old triage decision before starting the injected host.
-    let mut h = Harness::start(Options::default()).await;
-    let mut app = h.app().await;
-    let pb = app
-        .ok(
-            "playbooks.create",
-            json!({
-                "name": "Direct questions",
-                "enabled": true,
-                "when": "Someone asks a direct question.",
-                "do_instructions": "Draft a clear reply.",
-                "model": "sonnet"
-            }),
-        )
-        .await;
-    let pb_id = pb["id"].as_str().unwrap().to_owned();
-
-    let bridge = BridgeId::try_from("chat").unwrap();
-    let ev_time: armageddon_proto::Timestamp = "2026-12-15T10:00:00Z".parse().unwrap();
-    let core = CoreStore::new(h.daemon().store().clone());
-    let start = core.begin_intake().await.unwrap();
-    h.daemon()
-        .store()
-        .call({
-            let bridge = bridge.clone();
-            move |s| {
-                let ev = serde_json::from_value(json!({
-                    "id": "chat:msg:C1:1",
-                    "kind": "message.dm",
-                    "occurred_at": ev_time,
-                    "scope": "dms",
-                    "subject": "chat:msg:C1:1",
-                    "title": "Release question",
-                    "text": "Can we ship today?"
-                }))
-                .unwrap();
-                s.ingest_events(&bridge, &[ev], ev_time.into()).unwrap();
-                Ok(())
-            }
-        })
-        .await
-        .unwrap();
-    let after = core.events_after(start, 10).await.unwrap();
-    let seq = after[0].0;
-    core.record_triage(TriageWrite {
-        at: ev_time,
-        through: seq,
-        events: vec![seq],
-        record: "{}".into(),
-        decisions: vec![RecordedDecision {
-            bridge: bridge.clone(),
-            event_id: "chat:msg:C1:1".parse().unwrap(),
-            event_revision: 1,
-            outcome: TriageOutcome::Decided,
-            playbook: None,
-            workstream: WorkstreamDecision::None,
-            needs_you: false,
-            reason: "Old decision before playbook".into(),
-            runs: Vec::new(),
-        }],
-    })
-    .await
-    .unwrap();
-    drop((core, app));
-    h.stop().await;
-
-    let verdict = || {
-        FakeInference::value(json!({
-            "verdicts": [{
-                "event": "e1",
-                "playbook": pb_id,
-                "workstream_action": "none",
-                "workstream_id": null,
-                "workstream_title": null,
-                "workstream_state": null,
-                "needs_you": true,
-                "why": "Matches Direct questions playbook."
-            }]
-        }))
-    };
-    let launcher = Arc::new(FakeLauncher::new(h.root.path()));
-    let model = FakeInference::new([verdict(), verdict(), verdict()]);
-    let runtime = FakeRuntime::new([Script {
-        on_start: vec![],
-        turns: vec![vec![Step::Hang]],
-    }]);
-    let mut config = h.config();
-    let launch_clone = launcher.clone();
-    config.tuning.agents = Some(Config::Injected(Box::new(move |gov| Drivers {
-        runtime: Arc::new(GovernedRuntime::new(runtime, gov.clone())),
-        inference: Arc::new(GovernedInference::new(model, gov)),
-        launcher: launch_clone,
-    })));
-    h.running = Some(Daemon::start(config).await.unwrap());
-    h.base = format!("http://{}", h.daemon().local_addr());
-
-    let mut app = h.app().await;
-
-    // Invalid selection is rejected with invalid_params.
-    let bad = app
-        .err(
-            "triage.replay",
-            json!({
-                "selection": {"kind": "events", "events": []},
-                "dry_run": true
-            }),
-        )
-        .await;
-    assert_eq!(bad["code"], "invalid_params");
-
-    // Dry run with AtThatTime: side-by-side Old vs New comparison, zero runs launched.
-    let dry_hist = app
-        .ok(
-            "triage.replay",
-            json!({
-                "selection": {
-                    "kind": "events",
-                    "events": [{"bridge": "chat", "id": "chat:msg:C1:1"}]
-                },
-                "context": "at_that_time",
-                "dry_run": true
-            }),
-        )
-        .await;
-    assert_eq!(dry_hist["dry_run"], true);
-    assert!(
-        dry_hist
-            .get("executed_runs")
-            .and_then(Value::as_array)
-            .is_none_or(Vec::is_empty)
-    );
-    assert!(launcher.launched().is_empty());
-    let items = dry_hist["items"].as_array().unwrap();
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0]["changed"], true);
-    assert!(!items[0]["old"]["needs_you"].as_bool().unwrap_or(false));
-    assert_eq!(items[0]["new"]["needs_you"], true);
-    assert_eq!(items[0]["new"]["playbook"], pb_id);
-
-    // Dry run with Now context also launches zero runs.
-    let dry_now = app
-        .ok(
-            "triage.replay",
-            json!({
-                "selection": {
-                    "kind": "range",
-                    "from": "2026-12-15T09:00:00Z",
-                    "to": "2026-12-15T11:00:00Z",
-                    "bridge": "chat"
-                },
-                "context": "now",
-                "dry_run": true
-            }),
-        )
-        .await;
-    assert_eq!(dry_now["items"].as_array().unwrap().len(), 1);
-    assert!(launcher.launched().is_empty());
-
-    // Run for real (`dry_run: false`): launches the playbook run and returns executed_runs.
-    let live = app
-        .ok(
-            "triage.replay",
-            json!({
-                "selection": {
-                    "kind": "events",
-                    "events": [{"bridge": "chat", "id": "chat:msg:C1:1"}]
-                },
-                "context": "now",
-                "dry_run": false
-            }),
-        )
-        .await;
-    assert_eq!(live["dry_run"], false);
-    let runs = live["executed_runs"].as_array().unwrap();
-    assert_eq!(runs.len(), 1);
-    assert_eq!(live["items"][0]["new"]["runs"], json!(runs));
-    common::api::until("replayed playbook run launched", async || {
-        launcher.launched().len() == 1
-    })
-    .await;
-
-    drop((app, launcher));
     h.stop_now().await;
 }

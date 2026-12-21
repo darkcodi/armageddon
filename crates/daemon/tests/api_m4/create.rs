@@ -53,7 +53,7 @@ async fn create_needs_hello_and_operate_but_neither_decide_nor_a_bridge() {
     let head: WorkstreamHead = read(CREATE, a);
     assert_eq!(head.title, "Plan release");
     assert_eq!(head.state, WorkstreamState::Next);
-    assert_eq!(head.priority, Some(Priority::Normal));
+    assert_eq!(head.priority, Priority::Normal);
     assert_eq!(head.needs_you, 0);
     assert_eq!(list(&mut cli).await, std::slice::from_ref(&head));
     let id = json!({"id":head.id});
@@ -122,7 +122,7 @@ async fn create_checks_the_selected_local_revision_and_returns_the_published_hea
         app.ok("workstreams.get", json!({"id":head.id})).await,
     );
     assert_eq!(page.head, head);
-    assert_eq!(page.head.priority, Some(Priority::High));
+    assert_eq!(page.head.priority, Priority::High);
     assert_eq!(page.goal.as_deref(), Some("Check QA\nShip"));
     assert!(page.decisions.is_empty());
     let [chip] = page.links.as_slice() else {

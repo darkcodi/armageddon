@@ -13,9 +13,8 @@ mod tests;
 
 use std::collections::HashMap;
 
-use armageddon_proto::local_api::PinId;
 use armageddon_proto::local_api::pins::{Pin, PinBy, Press, PressPin, UnpinPin};
-use armageddon_proto::local_api::{ApiErrorCode, Topic};
+use armageddon_proto::local_api::{ApiErrorCode, PinId, Topic, WorkstreamId};
 use gpui::{
     AnyElement, App, Context, FocusHandle, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
@@ -44,6 +43,7 @@ const GAP: f32 = 16.;
 const NARROW: f32 = 1200.;
 
 pub(crate) struct Pins {
+    workstream_id: Option<WorkstreamId>,
     focus: FocusHandle,
     scroll: gpui::ScrollHandle,
     local: HashMap<PinId, data::Local>,
@@ -63,7 +63,16 @@ pub(crate) struct Pins {
 }
 
 impl Pins {
+    #[cfg(test)]
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
+        Self::with_workstream(None, cx)
+    }
+
+    pub(crate) fn for_workstream(workstream_id: WorkstreamId, cx: &mut Context<Self>) -> Self {
+        Self::with_workstream(Some(workstream_id), cx)
+    }
+
+    fn with_workstream(workstream_id: Option<WorkstreamId>, cx: &mut Context<Self>) -> Self {
         // "12 min ago" and a pin's `until` move without a push.
         let timer = cx.spawn(async move |this, cx| {
             loop {
@@ -86,6 +95,7 @@ impl Pins {
             .detach();
         }
         Self {
+            workstream_id,
             focus: cx.focus_handle(),
             scroll: gpui::ScrollHandle::new(),
             local: HashMap::new(),
@@ -237,7 +247,7 @@ impl Pins {
         let by = match &pin.by {
             PinBy::You => "You".to_owned(),
             PinBy::Bridge { bridge } => crate::identity::source_display_name(bridge.as_str()),
-            PinBy::Agent { role, .. } => crate::agents::words::role(*role).to_owned(),
+            PinBy::Agent { kind, .. } => crate::agents::words::role(*kind).to_owned(),
         };
         // A bridge behind says so in place of its name: "GitLab is rate-limited".
         let behind = pin.bridge.as_ref().and_then(|b| {
@@ -566,7 +576,14 @@ impl Render for Pins {
             None => (None, false),
         };
         let now = Clock::current(cx);
-        let columns: u16 = if f32::from(window.viewport_size().width) < NARROW {
+        let embedded = self.workstream_id.is_some();
+        let columns: u16 = if embedded {
+            if f32::from(window.viewport_size().width) < 1360. {
+                1
+            } else {
+                2
+            }
+        } else if f32::from(window.viewport_size().width) < NARROW {
             2
         } else {
             4
@@ -578,6 +595,10 @@ impl Render for Pins {
                     .pins
                     .into_iter()
                     .filter(|p| p.until.is_none_or(|u| u.as_jiff() > now))
+                    .filter(|p| match &self.workstream_id {
+                        Some(ws) => p.workstream_id.as_ref() == Some(ws),
+                        None => true,
+                    })
                     .collect();
                 if pins.is_empty() {
                     t(13., 400, muted, EMPTY).into_any_element()
@@ -602,14 +623,16 @@ impl Render for Pins {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .child(
+            .child(if embedded {
+                v_flex().w_full().p(px(16.)).child(body)
+            } else {
                 v_flex()
                     .w_full()
                     .pt(px(crate::shell::BAR_HEIGHT + 12.))
                     .px(px(40.))
                     .pb(px(40.))
                     .child(div().mb(px(24.)).child(t(22., 600, fg, "Pins")))
-                    .child(body),
-            )
+                    .child(body)
+            })
     }
 }

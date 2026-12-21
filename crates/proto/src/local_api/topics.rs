@@ -1,4 +1,4 @@
-//! Subscriptions (plan §3.3): `subscribe` answers a snapshot and the `seq` it reflects; then
+//! Subscriptions: `subscribe` answers a snapshot and the `seq` it reflects; then
 //! the daemon pushes each change, `seq` rising by one per push on the topic.
 //!
 //! | Topic | Snapshot | Push |
@@ -12,16 +12,11 @@
 //! | `notifications` | `[]`: notices are moments | a [`Notice`] per toast or system banner |
 //! | `agents` | an [`AgentList`]: the sessions not ended, and the newest ended page | [`AgentsChange`]: a session came or changed, or was removed |
 //! | `agent:<id>` | an [`AgentSession`]: its head and newest entries | [`SessionChange`]: its head changed, or an entry came or changed |
-//! | `briefings` | [`BriefingsDue`]: the briefing due, if one is | [`BriefingsDue`], whole: one came due, was seen, or the settings changed it |
+//! | `home` | [`WorkstreamProposalList`]: pending workstream proposals | [`HomeChange`]: a workstream proposal came/changed or was removed |
 //! | `pins` | every [`Pin`](super::pins::Pin), as a [`PinList`] | [`PinsChange`]: a pin came or changed, whole, or was removed |
 //!
 //! Every snapshot and push is brought within its bounds by its type's `fit` first
-//! ([`bounds`](super::bounds)). A workstream's page asks `workstreams.get` again when a push for it comes on `workstreams`, as
-//! a card asks `proposals.get` again when its row is pushed and it needs more than the row.
-//!
-//! Timelines aren't pushed: a page that shows one asks `coverage` again for its range when a
-//! push for that bridge comes. A removed bridge's log topic simply stops; its removal comes on
-//! `bridges`.
+//! ([`bounds`](super::bounds)).
 
 use std::fmt;
 use std::str::FromStr;
@@ -36,13 +31,14 @@ use crate::limits::InvalidValue;
 use super::activity::{ActivityItem, ActivityPage};
 use super::agents::{AgentList, AgentSession, AgentsChange, SessionChange};
 use super::bridges::{Bridge, LogLine, LogPage};
-use super::briefings::BriefingsDue;
 use super::coverage::ScopeSummary;
-use super::ids::{SessionId, WorkstreamId};
+use super::ids::{SessionId, WorkstreamId, WorkstreamProposalId};
 use super::inbox::{Inbox, InboxChange, Notice};
 use super::pins::{PinList, PinsChange};
 use super::wire::{LAGGED, Push};
-use super::workstreams::{DoneCount, WorkstreamHead, WorkstreamList};
+use super::workstreams::{
+    DoneCount, WorkstreamHead, WorkstreamList, WorkstreamProposal, WorkstreamProposalList,
+};
 
 /// What a client can subscribe to.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -58,7 +54,7 @@ pub enum Topic {
     Agents,
     /// `agent:<id>`: one session's head and transcript.
     Agent(SessionId),
-    Briefings,
+    Home,
     Pins,
 }
 
@@ -77,7 +73,7 @@ impl fmt::Display for Topic {
             Self::Notifications => f.write_str("notifications"),
             Self::Agents => f.write_str("agents"),
             Self::Agent(id) => write!(f, "{AGENT}{id}"),
-            Self::Briefings => f.write_str("briefings"),
+            Self::Home => f.write_str("home"),
             Self::Pins => f.write_str("pins"),
         }
     }
@@ -95,7 +91,7 @@ impl FromStr for Topic {
             "activity" => Ok(Self::Activity),
             "notifications" => Ok(Self::Notifications),
             "agents" => Ok(Self::Agents),
-            "briefings" => Ok(Self::Briefings),
+            "home" => Ok(Self::Home),
             "pins" => Ok(Self::Pins),
             _ => {
                 if let Some(id) = text.strip_prefix(BRIDGE_LOG) {
@@ -173,7 +169,7 @@ impl Subscribed {
             Snapshot::Agent(id, session) => {
                 (Topic::Agent(id.clone()), serde_json::to_value(session)?)
             }
-            Snapshot::Briefings(due) => (Topic::Briefings, serde_json::to_value(due)?),
+            Snapshot::Home(list) => (Topic::Home, serde_json::to_value(list)?),
             Snapshot::Pins(list) => (Topic::Pins, serde_json::to_value(list)?),
         };
         Ok(Self {
@@ -196,7 +192,7 @@ impl Subscribed {
             Topic::Notifications => Snapshot::Notifications(from_value(value)?),
             Topic::Agents => Snapshot::Agents(Box::new(from_value(value)?)),
             Topic::Agent(id) => Snapshot::Agent(id.clone(), Box::new(from_value(value)?)),
-            Topic::Briefings => Snapshot::Briefings(from_value(value)?),
+            Topic::Home => Snapshot::Home(from_value(value)?),
             Topic::Pins => Snapshot::Pins(Box::new(from_value(value)?)),
         })
     }
@@ -215,7 +211,7 @@ pub enum Snapshot {
     Notifications(Vec<Notice>),
     Agents(Box<AgentList>),
     Agent(SessionId, Box<AgentSession>),
-    Briefings(BriefingsDue),
+    Home(WorkstreamProposalList),
     Pins(Box<PinList>),
 }
 
@@ -224,14 +220,8 @@ pub enum Snapshot {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "change", rename_all = "snake_case")]
 pub enum BridgesChange {
-    /// Anything of it changed: state, hello, enabled, coverage counts, revision,
-    /// restart_required. The whole bridge, to replace the one held.
-    Changed {
-        bridge: Box<Bridge>,
-    },
-    Removed {
-        id: BridgeId,
-    },
+    Changed { bridge: Box<Bridge> },
+    Removed { id: BridgeId },
 }
 
 /// A push's `data` on `coverage`: `{"change": "changed", "scope": {...}}` or
@@ -239,30 +229,26 @@ pub enum BridgesChange {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "change", rename_all = "snake_case")]
 pub enum CoverageChange {
-    Changed {
-        scope: ScopeSummary,
-    },
-    /// Every scope of that bridge is gone.
-    BridgeRemoved {
-        bridge: BridgeId,
-    },
+    Changed { scope: ScopeSummary },
+    BridgeRemoved { bridge: BridgeId },
 }
 
 /// A push's `data` on `workstreams`: `{"change": "changed", "workstream": {...}}` or
-/// `{"change": "removed", "id": "ws_…"}` (done, archived), or `{"change": "done", "done": {...}}`.
+/// `{"change": "removed", "id": "ws_…"}` (done, archived, deleted), or `{"change": "done", "done": {...}}`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "change", rename_all = "snake_case")]
 pub enum WorkstreamsChange {
-    Changed {
-        workstream: WorkstreamHead,
-    },
-    Removed {
-        id: WorkstreamId,
-    },
-    /// The board's "done this week": when it changes, and when a week begins.
-    Done {
-        done: DoneCount,
-    },
+    Changed { workstream: Box<WorkstreamHead> },
+    Removed { id: WorkstreamId },
+    Done { done: DoneCount },
+}
+
+/// A push's `data` on `home`: pending workstream proposal updates.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "change", rename_all = "snake_case")]
+pub enum HomeChange {
+    Changed { proposal: Box<WorkstreamProposal> },
+    Removed { id: WorkstreamProposalId },
 }
 
 /// A push's `data`, as its topic's type.
@@ -277,7 +263,7 @@ pub enum PushData {
     Notifications(Box<Notice>),
     Agents(AgentsChange),
     Agent(SessionId, SessionChange),
-    Briefings(BriefingsDue),
+    Home(HomeChange),
     Pins(PinsChange),
 }
 
@@ -300,7 +286,7 @@ impl Push {
             PushData::Agent(id, change) => {
                 (Topic::Agent(id.clone()), serde_json::to_value(change)?)
             }
-            PushData::Briefings(due) => (Topic::Briefings, serde_json::to_value(due)?),
+            PushData::Home(change) => (Topic::Home, serde_json::to_value(change)?),
             PushData::Pins(change) => (Topic::Pins, serde_json::to_value(change)?),
         };
         Ok(Self {
@@ -323,7 +309,7 @@ impl Push {
             Topic::Notifications => PushData::Notifications(Box::new(from_value(value)?)),
             Topic::Agents => PushData::Agents(from_value(value)?),
             Topic::Agent(id) => PushData::Agent(id.clone(), from_value(value)?),
-            Topic::Briefings => PushData::Briefings(from_value(value)?),
+            Topic::Home => PushData::Home(from_value(value)?),
             Topic::Pins => PushData::Pins(from_value(value)?),
         })
     }

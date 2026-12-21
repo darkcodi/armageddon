@@ -5,8 +5,8 @@ use armageddon_proto::local_api::PlaybookId;
 use armageddon_proto::local_api::agents::settings::{MAX_RUN_BUDGET_MICROS, MIN_BUDGET_MICROS};
 use armageddon_proto::local_api::playbooks::{
     CreatePlaybook, DEFAULT_MAX_OPEN_PER_SUBJECT, DEFAULT_MAX_RUNS_PER_HOUR, MAX_OPEN_PER_SUBJECT,
-    MAX_PLAYBOOK_DO_CHARS, MAX_PLAYBOOK_NAME_CHARS, MAX_PLAYBOOK_WHEN_CHARS, MAX_RUNS_PER_HOUR,
-    Playbook, PlaybookBudget, PlaybookPreset, UpdatePlaybook,
+    MAX_PLAYBOOK_NAME_CHARS, MAX_PLAYBOOK_PROMPT_CHARS, MAX_RUNS_PER_HOUR, Playbook,
+    PlaybookAutonomy, PlaybookBudget, PlaybookPreset, UpdatePlaybook,
 };
 use armageddon_proto::text::short_text_problem;
 
@@ -15,8 +15,7 @@ const DOLLAR: u64 = 1_000_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Field {
     Name,
-    When,
-    Do,
+    Prompt,
     Model,
     MaxRunsPerHour,
     MaxOpenPerSubject,
@@ -32,8 +31,8 @@ pub(super) struct FormProblem {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DraftValues {
     pub name: String,
-    pub when: String,
-    pub do_instructions: String,
+    pub prompt: String,
+    pub autonomy: PlaybookAutonomy,
     pub model: String,
     pub max_runs_per_hour: String,
     pub max_open_per_subject: String,
@@ -46,9 +45,9 @@ impl Default for DraftValues {
     fn default() -> Self {
         Self {
             name: String::new(),
-            when: String::new(),
-            do_instructions: String::new(),
-            model: "sonnet".into(),
+            prompt: String::new(),
+            autonomy: PlaybookAutonomy::ProposeOnly,
+            model: String::new(),
             max_runs_per_hour: DEFAULT_MAX_RUNS_PER_HOUR.to_string(),
             max_open_per_subject: DEFAULT_MAX_OPEN_PER_SUBJECT.to_string(),
             per_run_dollars: String::new(),
@@ -62,9 +61,12 @@ impl DraftValues {
     pub(super) fn from_playbook(pb: &Playbook) -> Self {
         Self {
             name: pb.name.clone(),
-            when: pb.when.clone(),
-            do_instructions: pb.do_instructions.clone(),
-            model: pb.model.to_string(),
+            prompt: pb.prompt.clone(),
+            autonomy: pb.autonomy,
+            model: pb
+                .model
+                .as_ref()
+                .map_or_else(String::new, ToString::to_string),
             max_runs_per_hour: pb.budget.max_runs_per_hour.to_string(),
             max_open_per_subject: pb.budget.max_open_per_subject.to_string(),
             per_run_dollars: format_dollars(pb.budget.per_run_micros),
@@ -76,15 +78,26 @@ impl DraftValues {
     pub(super) fn from_preset(preset: &PlaybookPreset) -> Self {
         Self {
             name: preset.name.clone(),
-            when: preset.when.clone(),
-            do_instructions: preset.do_instructions.clone(),
-            model: preset.model.to_string(),
+            prompt: preset.prompt.clone(),
+            autonomy: preset.autonomy,
+            model: preset
+                .model
+                .as_ref()
+                .map_or_else(String::new, ToString::to_string),
             max_runs_per_hour: preset.budget.max_runs_per_hour.to_string(),
             max_open_per_subject: preset.budget.max_open_per_subject.to_string(),
             per_run_dollars: format_dollars(preset.budget.per_run_micros),
             enabled: true,
             preset: Some(preset.slug.clone()),
         }
+    }
+}
+
+pub(super) fn autonomy_label(autonomy: PlaybookAutonomy) -> &'static str {
+    match autonomy {
+        PlaybookAutonomy::ProposeOnly => "Propose only",
+        PlaybookAutonomy::AutonomousReadSubagents => "Auto read subagents",
+        PlaybookAutonomy::AutonomousWriteSubagents => "Auto write subagents",
     }
 }
 
@@ -159,7 +172,16 @@ fn parse_dollars(raw: &str) -> Result<Option<u64>, FormProblem> {
 
 fn parse_common(
     v: &DraftValues,
-) -> Result<(String, String, String, ModelName, PlaybookBudget), FormProblem> {
+) -> Result<
+    (
+        String,
+        String,
+        PlaybookAutonomy,
+        Option<ModelName>,
+        PlaybookBudget,
+    ),
+    FormProblem,
+> {
     let name = v.name.trim().to_owned();
     if name.is_empty() {
         return Err(FormProblem {
@@ -174,32 +196,28 @@ fn parse_common(
         });
     }
 
-    let when = v.when.trim().to_owned();
-    if when.is_empty() {
+    let prompt = v.prompt.trim().to_owned();
+    if prompt.is_empty() {
         return Err(FormProblem {
-            field: Field::When,
-            message: "When: describe when this playbook should match.".into(),
+            field: Field::Prompt,
+            message: "Prompt: describe when to act and what to do.".into(),
         });
     }
-    if when.chars().nth(MAX_PLAYBOOK_WHEN_CHARS).is_some() {
+    if prompt.chars().nth(MAX_PLAYBOOK_PROMPT_CHARS).is_some() {
         return Err(FormProblem {
-            field: Field::When,
-            message: format!("When: at most {MAX_PLAYBOOK_WHEN_CHARS} characters."),
-        });
-    }
-
-    let do_instructions = v.do_instructions.trim().to_owned();
-    if do_instructions.chars().nth(MAX_PLAYBOOK_DO_CHARS).is_some() {
-        return Err(FormProblem {
-            field: Field::Do,
-            message: format!("Do: at most {MAX_PLAYBOOK_DO_CHARS} characters."),
+            field: Field::Prompt,
+            message: format!("Prompt: at most {MAX_PLAYBOOK_PROMPT_CHARS} characters."),
         });
     }
 
-    let model: ModelName = v.model.trim().parse().map_err(|_| FormProblem {
-        field: Field::Model,
-        message: "Model: enter a model ID or alias such as opus, sonnet, or haiku.".into(),
-    })?;
+    let model = if v.model.trim().is_empty() {
+        None
+    } else {
+        Some(v.model.trim().parse().map_err(|_| FormProblem {
+            field: Field::Model,
+            message: "Model: enter a model ID or alias such as opus, sonnet, or haiku, or leave blank.".into(),
+        })?)
+    };
 
     let max_runs_per_hour = parse_u32(
         &v.max_runs_per_hour,
@@ -219,8 +237,8 @@ fn parse_common(
 
     Ok((
         name,
-        when,
-        do_instructions,
+        prompt,
+        v.autonomy,
         model,
         PlaybookBudget {
             max_runs_per_hour,
@@ -231,12 +249,12 @@ fn parse_common(
 }
 
 pub(super) fn to_create(v: &DraftValues) -> Result<CreatePlaybook, FormProblem> {
-    let (name, when, do_instructions, model, budget) = parse_common(v)?;
+    let (name, prompt, autonomy, model, budget) = parse_common(v)?;
     let req = CreatePlaybook {
         name,
         enabled: v.enabled,
-        when,
-        do_instructions,
+        prompt,
+        autonomy,
         model,
         budget,
         preset: v.preset.clone(),
@@ -252,13 +270,13 @@ pub(super) fn to_create(v: &DraftValues) -> Result<CreatePlaybook, FormProblem> 
 }
 
 pub(super) fn to_update(id: PlaybookId, v: &DraftValues) -> Result<UpdatePlaybook, FormProblem> {
-    let (name, when, do_instructions, model, budget) = parse_common(v)?;
+    let (name, prompt, autonomy, model, budget) = parse_common(v)?;
     let req = UpdatePlaybook {
         id,
         name,
         enabled: v.enabled,
-        when,
-        do_instructions,
+        prompt,
+        autonomy,
         model,
         budget,
     };

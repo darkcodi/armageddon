@@ -115,7 +115,8 @@ impl Search<'_> {
                  UNION SELECT l.workstream_id FROM workstream_links l
                    JOIN sources s ON l.ref = s.ref WHERE s.bridge = ?1
                  UNION SELECT we.workstream_id FROM workstream_events we
-                   JOIN events e ON e.rowid = we.event WHERE e.bridge_id = ?1 AND e.deleted = 0))
+                   JOIN events e ON e.bridge_id = we.bridge_id AND e.id = we.event_id
+                   WHERE e.bridge_id = ?1 AND e.deleted = 0))
              ORDER BY w.updated_at DESC, w.id, link.n",
             references::SOURCES
         );

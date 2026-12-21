@@ -4,7 +4,8 @@
     "method": "activity.list",
     "params": {
       "filter": "as_you",
-      "limit": 50
+      "limit": 50,
+      "workstream_id": "ws_01JFW0000000000000000PAY42"
     }
   },
   "response": {
@@ -65,7 +66,8 @@
               },
               "at": "2026-12-15T10:52:00Z"
             }
-          }
+          },
+          "workstream_id": "ws_01JFW0000000000000000PAY42"
         },
         {
           "id": "actv_01JFA000000000000000000012",
@@ -111,7 +113,8 @@
                 }
               }
             }
-          }
+          },
+          "workstream_id": "ws_01JFW0000000000000000RV118"
         },
         {
           "id": "actv_01JFA000000000000000000005",
@@ -155,7 +158,8 @@
                 "at": "2026-12-15T09:40:00Z"
               }
             }
-          }
+          },
+          "workstream_id": "ws_01JFW0000000000000000RV118"
         }
       ],
       "next": "actv-page-2"

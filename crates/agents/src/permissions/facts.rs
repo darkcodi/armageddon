@@ -20,7 +20,7 @@ use armageddon_proto::local_api::agents::asks::{AlwaysAllow, AskWhat, Call, Perm
 
 use super::rule::{Matcher, Rule, bridge_request};
 use super::{PromptId, RunFacts};
-use crate::model::{BuiltinTool, McpTool, PermissionRequest, Role};
+use crate::model::{AgentKind, BuiltinTool, McpTool, PermissionRequest};
 
 /// The longest command, request params or other tool input that is shown to the person, in
 /// characters. Shown whole, up to this; a longer call is denied, never shown.
@@ -191,7 +191,7 @@ impl Facts {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Prompt {
     pub id: PromptId,
-    pub role: Role,
+    pub role: AgentKind,
     /// `None` for a loose run: its card offers no "Always allow".
     pub workstream: Option<WorkstreamId>,
     /// The tool's name on the wire (`Bash`, `mcp__armageddon__bridge_request`).
@@ -212,7 +212,7 @@ impl Prompt {
                 session: run.session.clone(),
                 request: req.request_id.clone(),
             },
-            role: run.role,
+            role: run.kind,
             workstream: run.workstream.clone(),
             tool: Cut::new(&req.tool_name, SHORT),
             display_name: req.display_name.as_deref().map(|d| Cut::new(d, SHORT)),

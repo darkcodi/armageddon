@@ -502,6 +502,186 @@ impl Store {
         matches!(self.mode, Mode::Fixture) || self.client.has_snapshot(&Topic::Inbox)
     }
 
+    pub(crate) fn has_home_snapshot(&self) -> bool {
+        matches!(self.mode, Mode::Fixture) || self.client.has_snapshot(&Topic::Home)
+    }
+
+    pub(crate) fn home_proposals(
+        &self,
+    ) -> &[armageddon_proto::local_api::workstreams::WorkstreamProposal] {
+        self.client.home_proposals()
+    }
+
+    pub(crate) fn home_proposals_count(&self) -> usize {
+        self.client.home_proposals().len()
+    }
+
+    pub(crate) fn workstream_heads(
+        &self,
+    ) -> &[armageddon_proto::local_api::workstreams::WorkstreamHead] {
+        self.client
+            .data()
+            .workstreams
+            .as_ref()
+            .map_or(&[], |l| l.workstreams.as_slice())
+    }
+
+    /// `workstreams.create`: create a new local workstream.
+    pub fn create_workstream(
+        &mut self,
+        params: &armageddon_proto::local_api::workstreams::CreateWorkstream,
+    ) -> impl Future<
+        Output = Result<armageddon_proto::local_api::workstreams::WorkstreamHead, CallError>,
+    >
+    + 'static
+    + use<> {
+        self.call(params)
+    }
+
+    /// `workstreams.update`: update a workstream's title, goal, state, or priority.
+    pub fn update_workstream(
+        &mut self,
+        params: &armageddon_proto::local_api::workstreams::UpdateWorkstream,
+    ) -> impl Future<
+        Output = Result<armageddon_proto::local_api::workstreams::WorkstreamHead, CallError>,
+    >
+    + 'static
+    + use<> {
+        self.call(params)
+    }
+
+    /// `workstreams.delete`: delete a workstream.
+    pub fn delete_workstream(
+        &mut self,
+        params: &armageddon_proto::local_api::workstreams::DeleteWorkstream,
+    ) -> impl Future<Output = Result<armageddon_proto::local_api::Empty, CallError>> + 'static + use<>
+    {
+        self.call(params)
+    }
+
+    /// `workstreams.set_folders`: replace the local write folders granted to a workstream.
+    pub fn set_workstream_folders(
+        &mut self,
+        params: &armageddon_proto::local_api::workstreams::SetWorkstreamFolders,
+    ) -> impl Future<
+        Output = Result<armageddon_proto::local_api::workstreams::WorkstreamHead, CallError>,
+    >
+    + 'static
+    + use<> {
+        self.call(params)
+    }
+
+    /// `commitments.add`: add a promise to a workstream.
+    pub fn add_commitment(
+        &mut self,
+        params: &armageddon_proto::local_api::workstreams::AddCommitment,
+    ) -> impl Future<
+        Output = Result<armageddon_proto::local_api::workstreams::Commitment, CallError>,
+    >
+    + 'static
+    + use<> {
+        self.call(params)
+    }
+
+    /// `commitments.update`: edit a promise or mark it done.
+    pub fn update_commitment(
+        &mut self,
+        params: &armageddon_proto::local_api::workstreams::UpdateCommitment,
+    ) -> impl Future<
+        Output = Result<armageddon_proto::local_api::workstreams::Commitment, CallError>,
+    >
+    + 'static
+    + use<> {
+        self.call(params)
+    }
+
+    /// `commitments.delete`: delete a promise.
+    pub fn delete_commitment(
+        &mut self,
+        params: &armageddon_proto::local_api::workstreams::DeleteCommitment,
+    ) -> impl Future<Output = Result<armageddon_proto::local_api::Empty, CallError>> + 'static + use<>
+    {
+        self.call(params)
+    }
+
+    /// `workstream_proposals.list`: fetch pending categorizer proposals.
+    pub fn list_workstream_proposals(
+        &mut self,
+        params: &armageddon_proto::local_api::workstreams::ListWorkstreamProposals,
+    ) -> impl Future<
+        Output = Result<
+            armageddon_proto::local_api::workstreams::WorkstreamProposalList,
+            CallError,
+        >,
+    >
+    + 'static
+    + use<> {
+        self.call(params)
+    }
+
+    /// `workstream_proposals.approve`: accept a proposed workstream.
+    pub fn approve_workstream_proposal(
+        &mut self,
+        params: &armageddon_proto::local_api::workstreams::ApproveWorkstreamProposal,
+    ) -> impl Future<
+        Output = Result<armageddon_proto::local_api::workstreams::WorkstreamHead, CallError>,
+    >
+    + 'static
+    + use<> {
+        self.call(params)
+    }
+
+    /// `workstream_proposals.merge`: fold a proposal's events into an existing workstream.
+    pub fn merge_workstream_proposal(
+        &mut self,
+        params: &armageddon_proto::local_api::workstreams::MergeWorkstreamProposal,
+    ) -> impl Future<
+        Output = Result<armageddon_proto::local_api::workstreams::WorkstreamHead, CallError>,
+    >
+    + 'static
+    + use<> {
+        self.call(params)
+    }
+
+    /// `workstream_proposals.discard`: discard a proposed workstream.
+    pub fn discard_workstream_proposal(
+        &mut self,
+        params: &armageddon_proto::local_api::workstreams::DiscardWorkstreamProposal,
+    ) -> impl Future<Output = Result<armageddon_proto::local_api::Empty, CallError>> + 'static + use<>
+    {
+        self.call(params)
+    }
+
+    /// `events.list`: list stored bridge events with optional filters.
+    pub fn list_events(
+        &mut self,
+        params: &armageddon_proto::local_api::events::ListEvents,
+    ) -> impl Future<Output = Result<armageddon_proto::local_api::events::EventListPage, CallError>>
+    + 'static
+    + use<> {
+        self.call(params)
+    }
+
+    /// `events.relink`: replace workstream links for one event.
+    pub fn relink_event(
+        &mut self,
+        params: &armageddon_proto::local_api::events::RelinkEvent,
+    ) -> impl Future<Output = Result<armageddon_proto::local_api::events::EventRow, CallError>>
+    + 'static
+    + use<> {
+        self.call(params)
+    }
+
+    /// `agents.compact`: compact an agent session's context.
+    pub fn compact_agent(
+        &mut self,
+        params: &armageddon_proto::local_api::agents::CompactAgent,
+    ) -> impl Future<Output = Result<armageddon_proto::local_api::agents::SessionBrief, CallError>>
+    + 'static
+    + use<> {
+        self.call(params)
+    }
+
     /// A proposal whole: `proposals.get`, or the fixture's.
     pub fn get_proposal(
         &mut self,
@@ -775,8 +955,8 @@ impl Store {
                 || client
                     .sessions
                     .open
-                    .as_ref()
-                    .is_some_and(|s| client.sessions.waiting(&s.head.id, id)))
+                    .values()
+                    .any(|s| client.sessions.waiting(&s.head.id, id)))
         });
         if live || self.client.updated().is_some() {
             self.start = Starting::Idle;
@@ -1648,13 +1828,12 @@ pub(crate) mod tests {
         );
     }
 
-    /// A failed read shows an Inbox error without the daemon's diagnostic. The next
+    /// A failed read records the Inbox refusal without exposing the daemon's diagnostic. The next
     /// snapshot after backoff fills the list.
     #[gpui::test]
     async fn a_refused_inbox_shows_its_words_then_the_list_once_it_answers(
         cx: &mut TestAppContext,
     ) {
-        use crate::inbox::list::{Shows, shows};
         let dir = tempfile::tempdir().unwrap();
         let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
         let refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1670,33 +1849,28 @@ pub(crate) mod tests {
         let store = open(config(dir.path(), never()), cx);
         until(&store, cx, |s| s.inbox_refused().is_some()).await;
         store.read_with(cx, |s, _| {
-            assert_eq!(
-                shows(s),
-                Shows::Unreadable("The Inbox couldn't be read".to_owned())
-            );
+            assert_eq!(s.inbox_refused().unwrap().code, ApiErrorCode::Internal);
             assert!(s.inbox().is_none());
         });
         cx.executor().advance_clock(Duration::from_millis(250));
         until(&store, cx, |s| s.inbox().is_some()).await;
         store.read_with(cx, |s, _| {
-            assert_eq!(shows(s), Shows::List);
             assert_eq!(s.inbox().unwrap().rows.len(), 8);
             assert!(s.inbox_refused().is_none());
         });
     }
 
-    /// A cold start with no daemon: the Inbox isn't known, and says so; it is not an empty
-    /// Inbox (I3), however warm the cache of bridges.
+    /// A cold start with no daemon: the Inbox isn't known (I3), however warm the cache of bridges.
     #[gpui::test]
     async fn no_daemon_and_no_inbox_says_the_inbox_shows_once_running(cx: &mut TestAppContext) {
-        use crate::inbox::list::{Shows, shows};
         let dir = tempfile::tempdir().unwrap();
         cached(dir.path(), now());
         let store = open(config(dir.path(), never()), cx);
         until(&store, cx, |s| s.client().offline()).await;
         store.read_with(cx, |s, _| {
             assert_eq!(s.client().data().bridges.len(), 5, "the cache shows");
-            assert_eq!(shows(s), Shows::Offline);
+            assert!(s.inbox().is_none());
+            assert!(s.client().offline());
         });
     }
 

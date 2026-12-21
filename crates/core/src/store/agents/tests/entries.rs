@@ -28,7 +28,7 @@ fn page(
 }
 
 fn session(store: &mut Store) -> SessionId {
-    let r = record(1, AgentRole::Coder, "09:00");
+    let r = record(1, AgentKind::Subagent, "09:00");
     store.save_session(&r, t("12:00")).unwrap();
     r.id
 }

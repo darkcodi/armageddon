@@ -9,9 +9,10 @@ use std::os::unix::fs::{
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::model::{Role, SessionId};
-use crate::roles::{RoleKind, RoleSpec};
 use armageddon_proto::local_api::ids::LiveId;
+
+use crate::model::{AgentKind, SessionId, SubagentCapability};
+use crate::roles::{RoleKind, RoleSpec};
 
 /// A run's budget in US dollars: positive and finite (`--max-budget-usd`).
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
@@ -47,8 +48,7 @@ impl Budget {
 
 /// How Claude Code starts `armctl mcp` (stdio): `armctl mcp --socket PATH`, with the run's
 /// endpoint secret in `env` ([`crate::mcp::endpoint`]). It goes to `claude` in an
-/// [`McpConfigFile`], never on its command line: any local process can read a command line
-/// (`/proc/PID/cmdline`).
+/// [`McpConfigFile`], never on its command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpServer {
     pub command: String,
@@ -60,8 +60,7 @@ pub struct McpServer {
 
 /// The `--mcp-config` file: our server alone ([`crate::claude::argv::mcp_config`]), 0600 in a
 /// fresh 0700 folder of its own. Dropped, or [`remove`](Self::remove)d, the file and its folder
-/// go: the run's endpoint removes it once `armctl mcp` connects, or at its deadline, so the
-/// secret lies on disk only while claude starts.
+/// go.
 #[derive(Debug)]
 pub struct McpConfigFile {
     dir: PathBuf,
@@ -104,12 +103,8 @@ impl McpConfigFile {
         Ok(made)
     }
 
-    /// A separate read-only settings file (`0400` in a `0500` folder) for the driver to keep
-    /// after the endpoint accepts MCP. When `parent` is `Some`, it is created under that private
-    /// directory (owned by us, `0700`, outside `claude-tmp` and worktree); otherwise under
-    /// `std::env::temp_dir()`.
-    pub(crate) fn settings_in(parent: Option<&Path>, json: &str) -> io::Result<Self> {
-        let base = match parent {
+    fn checked_base(parent: Option<&Path>) -> io::Result<PathBuf> {
+        match parent {
             Some(base) => {
                 if !base.is_absolute() {
                     return Err(io::ErrorKind::InvalidInput.into());
@@ -123,10 +118,17 @@ impl McpConfigFile {
                 if !m.is_dir() || m.uid() != euid() || m.mode() & 0o077 != 0 {
                     return Err(io::ErrorKind::InvalidInput.into());
                 }
-                base.to_path_buf()
+                Ok(base.to_path_buf())
             }
-            None => std::env::temp_dir(),
-        };
+            None => Ok(std::env::temp_dir()),
+        }
+    }
+
+    /// A separate read-only settings file (`0400` in a `0500` folder) for the driver to keep
+    /// after the endpoint accepts MCP. When `parent` is `Some`, it is created under that private
+    /// directory (owned by us, `0700`); otherwise under `std::env::temp_dir()`.
+    pub(crate) fn settings_in(parent: Option<&Path>, json: &str) -> io::Result<Self> {
+        let base = Self::checked_base(parent)?;
         let dir = base.join(format!("arm-{}", uuid::Uuid::now_v7()));
         if !dir.is_absolute() {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -157,35 +159,45 @@ fn euid() -> u32 {
 
 /// Claude can reread the hooks after connecting. Put them in a separate
 /// private directory so removal of the endpoint's secret cannot remove them.
-pub(crate) struct LiveSettings(McpConfigFile);
+pub(crate) struct LiveSettings {
+    file: McpConfigFile,
+}
 
 impl LiveSettings {
     // Both ids are fixed-format and unique to this conversation and
     // handover. Reconstruct the name across a daemon restart without
     // trusting a stored path or needing to start a fresh endpoint.
-    fn dir(claude: &SessionId, live: &LiveId) -> PathBuf {
-        std::env::temp_dir().join(format!("arm-{claude}-{live}"))
+    fn dir(parent: Option<&Path>, claude: &SessionId, live: &LiveId) -> io::Result<PathBuf> {
+        let base = McpConfigFile::checked_base(parent)?;
+        Ok(base.join(format!("arm-{claude}-{live}")))
     }
 
-    pub(crate) fn write(claude: &SessionId, live: &LiveId, json: &str) -> io::Result<Self> {
-        let dir = Self::dir(claude, live);
+    pub(crate) fn write_in(
+        parent: Option<&Path>,
+        claude: &SessionId,
+        live: &LiveId,
+        json: &str,
+    ) -> io::Result<Self> {
+        let dir = Self::dir(parent, claude, live)?;
         if !dir.is_absolute() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        McpConfigFile::private_readonly(dir, "settings.json", json).map(Self)
+        McpConfigFile::private_readonly(dir, "settings.json", json).map(|file| Self { file })
     }
 
     pub(crate) fn path(&self) -> &Path {
-        self.0.path()
+        self.file.path()
     }
 
     /// An accepted offer outlives the daemon. Hand-back now owns cleanup.
     pub(crate) fn accepted(&mut self) {
-        self.0.cleanup = false;
+        self.file.cleanup = false;
     }
 
-    pub(crate) fn finish(claude: &SessionId, live: &LiveId) {
-        let dir = Self::dir(claude, live);
+    pub(crate) fn finish_in(parent: Option<&Path>, claude: &SessionId, live: &LiveId) {
+        let Ok(dir) = Self::dir(parent, claude, live) else {
+            return;
+        };
         if dir.is_absolute() && dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
             let _ = fs::remove_file(dir.join("settings.json"));
@@ -210,25 +222,32 @@ pub struct HookCommand {
 /// A session to start or resume.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionSpec {
-    pub role: Role,
+    pub kind: AgentKind,
+    pub capability: SubagentCapability,
     pub id: SessionId,
-    /// The folder it runs in, which the daemon has made (an empty folder or a worktree).
+    /// Constant daemon-owned empty folder this session runs in (never a user write folder).
     pub cwd: PathBuf,
-    /// The model, when the person's settings name one; the role's default otherwise.
+    /// The model, when the person's settings name one; the primitive's default otherwise.
     pub model: Option<String>,
-    /// The role's prompt, appended to Claude Code's own (`--append-system-prompt`).
+    /// Static constitution appended to Claude Code's own (`--append-system-prompt`).
     pub prompt: Option<String>,
-    /// The most it may spend (`--max-budget-usd`), when one is set. None by default: no
-    /// budget stops a run (the person's choice, 16 Dec).
+    /// The most it may spend (`--max-budget-usd`), when one is set.
     pub budget: Option<Budget>,
     /// The `--mcp-config` file ([`McpConfigFile`]): an absolute path.
     pub mcp_config: PathBuf,
     pub hook: Option<HookCommand>,
+    /// Local folders granted for writes to a `WriteFolders` subagent.
+    pub write_dirs: Vec<PathBuf>,
+    /// Hard credential denylist enforced by both OS sandbox and `armctl hook`.
+    pub deny_read: Vec<PathBuf>,
+    /// Optional private `0700` directory (e.g. `<data_dir>/run/`) for per-run `--settings`
+    /// and live settings files instead of global `/tmp`.
+    pub sandbox_dir: Option<PathBuf>,
 }
 
 impl SessionSpec {
     pub fn role_spec(&self) -> RoleSpec {
-        RoleSpec::of(self.role)
+        RoleSpec::of(self.kind, self.capability)
     }
 
     pub fn model(&self) -> &str {
@@ -239,14 +258,13 @@ impl SessionSpec {
 
     /// Whether the spec is one a session can run from.
     pub fn check(&self) -> Result<(), SpecError> {
-        let role = self.role_spec();
-        if role.kind != RoleKind::Session {
-            return Err(SpecError::NotASession(self.role));
+        let spec = self.role_spec();
+        if spec.kind != RoleKind::Session {
+            return Err(SpecError::NotASession(self.kind));
         }
-        // Every session role has the hook: it refuses a tool the role lacks, and fences the
-        // coder to its worktree.
+        // Every session has the hook: it enforces deny_read, write_dirs, and allowed tools.
         if self.hook.as_ref().is_none_or(|h| h.argv.is_empty()) {
-            return Err(SpecError::HookRequired(self.role));
+            return Err(SpecError::HookRequired(self.kind));
         }
         // Passed to claude as text: a path that isn't UTF-8 would become another path.
         if !self.mcp_config.is_absolute() || self.mcp_config.to_str().is_none() {
@@ -258,18 +276,18 @@ impl SessionSpec {
     }
 }
 
-/// One structured call (triage or summarize).
+/// One structured call (Categorizer).
 #[derive(Debug, Clone, PartialEq)]
 pub struct InferenceRequest {
-    pub role: Role,
+    pub kind: AgentKind,
     /// An empty folder of the daemon's.
     pub cwd: PathBuf,
     pub model: Option<String>,
-    /// The role's prompt, in place of Claude Code's own (`--system-prompt`).
+    /// The static system prompt, in place of Claude Code's own (`--system-prompt`).
     pub system_prompt: String,
     /// What to work on; it goes on stdin.
     pub prompt: String,
-    /// The most it may spend, when one is set (as [`SessionSpec::budget`]).
+    /// The most it may spend, when one is set.
     pub budget: Option<Budget>,
     /// How long the call may take before it is ended.
     pub timeout: Duration,
@@ -279,12 +297,12 @@ impl InferenceRequest {
     pub fn model(&self) -> &str {
         self.model
             .as_deref()
-            .unwrap_or(RoleSpec::of(self.role).default_model)
+            .unwrap_or(RoleSpec::of(self.kind, SubagentCapability::ReadOnly).default_model)
     }
 
     pub fn check(&self) -> Result<(), SpecError> {
-        if RoleSpec::of(self.role).kind != RoleKind::Inference {
-            return Err(SpecError::NotInference(self.role));
+        if RoleSpec::of(self.kind, SubagentCapability::ReadOnly).kind != RoleKind::Inference {
+            return Err(SpecError::NotInference(self.kind));
         }
         Ok(())
     }
@@ -295,11 +313,11 @@ pub enum SpecError {
     #[error("a budget must be a positive number of dollars, not {0}")]
     Budget(f64),
     #[error("{0:?} doesn't run as a session")]
-    NotASession(Role),
+    NotASession(AgentKind),
     #[error("{0:?} doesn't run as a single call")]
-    NotInference(Role),
+    NotInference(AgentKind),
     #[error("{0:?} must run with the armctl hook")]
-    HookRequired(Role),
+    HookRequired(AgentKind),
     #[error("the MCP config {0:?} isn't an absolute path in UTF-8")]
     McpConfig(String),
     /// A JSON argument with no canonical form: an integer outside ±2⁵³ in a schema.
@@ -344,18 +362,20 @@ mod tests {
         fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(McpConfigFile::settings_in(Some(&open), "{}").is_err());
 
-        // LiveSettings also writes 0400 in 0500 and finish() removes it after accepted().
+        // LiveSettings also writes 0400 in 0500 inside private dir and finish_in() removes it.
         let claude = SessionId::parse("11111111-1111-4111-8111-111111111111").unwrap();
         let live = LiveId::try_from("live_01JFQ0000000000000000LIVE1").unwrap();
-        let mut ls = LiveSettings::write(&claude, &live, r#"{"live":true}"#).unwrap();
+        let mut ls =
+            LiveSettings::write_in(Some(&parent), &claude, &live, r#"{"live":true}"#).unwrap();
         let lp = ls.path().to_path_buf();
         let ldir = lp.parent().unwrap().to_path_buf();
+        assert_eq!(ldir.parent().unwrap(), parent.as_path());
         assert_eq!(fs::symlink_metadata(&lp).unwrap().mode() & 0o777, 0o400);
         assert_eq!(fs::symlink_metadata(&ldir).unwrap().mode() & 0o777, 0o500);
         ls.accepted();
         drop(ls);
         assert!(lp.exists(), "accepted settings outlive drop");
-        LiveSettings::finish(&claude, &live);
+        LiveSettings::finish_in(Some(&parent), &claude, &live);
         assert!(!lp.exists());
         assert!(!ldir.exists());
     }

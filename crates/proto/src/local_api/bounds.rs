@@ -22,11 +22,10 @@
 //! | [`ProposalBrief`] | [`MAX_BRIEF_BYTES`] | nothing: its texts are cut, its payload is a [`gist`] |
 //! | [`Proposal`] | [`MAX_PROPOSAL_BYTES`] | the oldest context events, revisions older than the current one, charts, objects, the diff; never a push's diff (`context.push`), which is the whole change approved |
 //! | [`Workstream`] | [`MAX_WORKSTREAM_BYTES`] | the oldest timeline items, the oldest events since you looked, the oldest notes |
-//! | [`Inbox`] | [`MAX_INBOX_BYTES`] | the oldest rows, counted in `more`; then the oldest asks, counted in `asks_more`; then the oldest needs-you events, counted in `events_more` |
+//! | [`Inbox`] | [`MAX_INBOX_BYTES`] | the oldest rows, counted in `more`; then the oldest asks, counted in `asks_more` |
 //! | An agents' list, a session: [`AgentList`](super::agents::AgentList), [`AgentSession`](super::agents::AgentSession) | [`MAX_PAGE_BYTES`] | the oldest ended sessions, then the oldest current ones (`current_more`); a session's oldest entries |
 //! | [`SearchHits`] | [`MAX_SEARCH_BYTES`] for the palette, [`MAX_PAGE_BYTES`] for a section's page | its texts are cut, each event's text to a [`snippet`] around its match; then the largest section's last hit, named in `more` |
-//! | [`Briefing`] | [`MAX_PAGE_BYTES`] | past [`MAX_BRIEFING_ROWS`] a list, then the largest list's last row, each counted in its list's `more` |
-//! | A page: [`TimelinePage`], [`ActivityPage`], [`ProposalPage`], [`RecentPage`], [`AgentPage`](super::agents::AgentPage), [`TranscriptPage`](super::agents::transcript::TranscriptPage) | [`MAX_PAGE_BYTES`] | its oldest items, never its first: the daemon makes `next` from the last item kept |
+//! | A page: [`TimelinePage`], [`ActivityPage`], [`ProposalPage`], [`RecentPage`], [`EventListPage`], [`AgentPage`](super::agents::AgentPage), [`TranscriptPage`](super::agents::transcript::TranscriptPage) | [`MAX_PAGE_BYTES`] | its oldest items, never its first: the daemon makes `next` from the last item kept |
 //!
 //! What a proposal never loses is its current payload, preconditions and hash, its draft and
 //! its packet: all bounded where they're made, so a fit always exists.
@@ -43,21 +42,21 @@ use crate::text::Text;
 use super::activity::{ActivityItem, ActivityPage, Happened};
 use super::agents::asks::AskRow;
 use super::attention::BreakThrough;
-use super::briefings::{Briefing, Listed, MAX_BRIEFING_ROWS, NeedsYou};
-use super::events::FoundEvent;
+use super::events::{EventListPage, EventRow, FoundEvent};
 use super::inbox::{Inbox, InboxChange, Notice, Summary};
+use super::playbooks::MAX_PLAYBOOK_NAME_CHARS;
 use super::proposals::{
     Cause, Defer, MAX_REASON_CHARS, MAX_REVISIONS_SHOWN, MAX_WATCH_KINDS, MAX_WHY_NOW_CHARS,
     Proposal, ProposalBrief, ProposalPage, ProposalState, Suggestion, WatchFor, What,
 };
 use super::recent::{RecentCall, RecentItem, RecentPage};
 use super::search::{MAX_MATCHED, MAX_SEARCH_BYTES, MAX_SNIPPET_CHARS, SearchHits, Section};
-use super::triage::{MAX_INBOX_EVENTS, NeedsYouEvent};
 use super::wire::MAX_LINE;
 use super::workstreams::{
-    Line, Linked, MAX_COMMITMENT_CHARS, MAX_COMMITMENTS, MAX_DECISIONS, MAX_FAILED_CHARS,
-    MAX_LINKS, MAX_NOTE_CHARS, MAX_NOTES, MAX_SINCE_LOOKED, MAX_TIMELINE_SHOWN, MAX_WAITING_ON,
-    MAX_WORKSTREAMS, TimelineItem, TimelinePage, Workstream, WorkstreamHead, WorkstreamList,
+    Line, Linked, MAX_COMMITMENT_CHARS, MAX_COMMITMENTS, MAX_DECISIONS, MAX_LINKS, MAX_NOTE_CHARS,
+    MAX_NOTES, MAX_PROPOSAL_EVENTS, MAX_PROPOSAL_WHY_CHARS, MAX_SINCE_LOOKED, MAX_TIMELINE_SHOWN,
+    MAX_WAITING_ON, MAX_WORKSTREAM_FOLDERS, MAX_WORKSTREAMS, TimelineItem, TimelinePage,
+    Workstream, WorkstreamHead, WorkstreamList, WorkstreamProposal, WorkstreamProposalList,
 };
 
 /// A title, label or name, in characters: a workstream's title, a source's label, an actor's
@@ -67,8 +66,6 @@ pub const MAX_LABEL_CHARS: usize = 200;
 pub const MAX_UNIT_CHARS: usize = 20;
 /// A workstream or suggestion's goal, in characters.
 pub const MAX_GOAL_CHARS: usize = 500;
-/// The links a suggestion to start a workstream names.
-pub const MAX_SUGGESTION_LINKS: usize = 10;
 /// An outcome's error message in a row, in characters, and its problems.
 pub const MAX_ERROR_CHARS: usize = 500;
 pub const MAX_ERROR_PROBLEMS: usize = 5;
@@ -382,18 +379,46 @@ impl ProposalBrief {
         if let Some(workstream) = &mut self.workstream {
             cut_text(&mut workstream.title, MAX_LABEL_CHARS);
         }
+        if let Some(playbook) = &mut self.playbook {
+            cut_text(&mut playbook.name, MAX_PLAYBOOK_NAME_CHARS);
+        }
         match &mut self.what {
             What::Action(action) => {
                 let (gist, cut) = gist(&action.gist);
                 action.gist = gist;
                 action.gist_cut |= cut;
             }
-            What::Suggestion(Suggestion::WorkstreamStart {
-                title, goal, links, ..
+            What::Suggestion(Suggestion::SubagentLaunch {
+                title, task, why, ..
             }) => {
                 cut_text(title, MAX_LABEL_CHARS);
-                cut_opt(goal, MAX_GOAL_CHARS);
-                links.truncate(MAX_SUGGESTION_LINKS);
+                cut_text(task, MAX_GOAL_CHARS);
+                cut_text(why, MAX_GOAL_CHARS);
+            }
+            What::Suggestion(Suggestion::WorkstreamAddFolder { reason, .. }) => {
+                cut_text(reason, MAX_GOAL_CHARS);
+            }
+            What::Suggestion(Suggestion::PlaybookCreate {
+                name,
+                prompt,
+                reason,
+                ..
+            })
+            | What::Suggestion(Suggestion::PlaybookUpdate {
+                name,
+                prompt,
+                reason,
+                ..
+            }) => {
+                cut_text(name, MAX_PLAYBOOK_NAME_CHARS);
+                cut_text(prompt, MAX_GOAL_CHARS);
+                cut_text(reason, MAX_GOAL_CHARS);
+            }
+            What::Suggestion(Suggestion::PromiseAdd { to, text, .. }) => {
+                if let Some(to) = to {
+                    cut_actor(to);
+                }
+                cut_text(text, MAX_COMMITMENT_CHARS);
             }
             What::Suggestion(Suggestion::RuleAdd { name, .. }) => {
                 cut_text(name, MAX_LABEL_CHARS);
@@ -494,14 +519,60 @@ impl Proposal {
 impl WorkstreamHead {
     pub fn fit(&mut self) {
         cut_text(&mut self.title, MAX_LABEL_CHARS);
+        if let Some(agent) = &mut self.agent
+            && let Some(label) = &mut agent.label
+        {
+            cut_text(label, MAX_LABEL_CHARS);
+        }
+        self.folders.truncate(MAX_WORKSTREAM_FOLDERS);
         match &mut self.line {
             Some(Line::Decision { cause } | Line::Started { cause }) => cut_cause(cause),
-            Some(Line::Fixing { failed, .. }) => {
-                cut_text(failed, MAX_FAILED_CHARS);
-            }
             Some(Line::WaitingOn { watch, .. }) => cut_watch(watch),
             Some(Line::Asks { .. } | Line::Other) | None => {}
         }
+    }
+}
+
+impl WorkstreamProposal {
+    pub fn fit(&mut self) {
+        cut_text(&mut self.title, MAX_LABEL_CHARS);
+        cut_opt(&mut self.goal, MAX_GOAL_CHARS);
+        self.folders.truncate(MAX_WORKSTREAM_FOLDERS);
+        self.events.truncate(MAX_PROPOSAL_EVENTS);
+        self.events.iter_mut().for_each(strip);
+        cut_text(&mut self.why, MAX_PROPOSAL_WHY_CHARS);
+    }
+}
+
+impl WorkstreamProposalList {
+    pub fn fit(&mut self) {
+        self.proposals.iter_mut().for_each(WorkstreamProposal::fit);
+        shed(self, MAX_PAGE_BYTES, 0, |list| &mut list.proposals);
+    }
+}
+
+impl EventRow {
+    pub fn fit(&mut self) {
+        strip(&mut self.event);
+        cut_opt(&mut self.why, MAX_PROPOSAL_WHY_CHARS);
+        match &mut self.status {
+            super::events::EventCatStatus::Linked { workstreams } => {
+                for ws in workstreams {
+                    cut_text(&mut ws.title, MAX_LABEL_CHARS);
+                }
+            }
+            super::events::EventCatStatus::Proposed { title, .. } => {
+                cut_text(title, MAX_LABEL_CHARS);
+            }
+            super::events::EventCatStatus::Pending | super::events::EventCatStatus::Discarded => {}
+        }
+    }
+}
+
+impl EventListPage {
+    pub fn fit(&mut self) -> u32 {
+        self.items.iter_mut().for_each(EventRow::fit);
+        shed(self, MAX_PAGE_BYTES, 1, |page| &mut page.items)
     }
 }
 
@@ -697,7 +768,17 @@ impl ActivityItem {
             }
             Happened::Disposition { proposal } => proposal.fit(),
             Happened::Event { event } => strip(event),
-            Happened::Source { .. } => {}
+            Happened::Subagent {
+                label, playbook, ..
+            } => {
+                cut_text(label, MAX_LABEL_CHARS);
+                if let Some(playbook) = playbook {
+                    cut_text(&mut playbook.name, MAX_PLAYBOOK_NAME_CHARS);
+                }
+            }
+            Happened::WorkstreamChange { summary } => {
+                cut_text(summary, MAX_GOAL_CHARS);
+            }
             Happened::Rule { rule, .. } => {
                 cut_text(&mut rule.name, MAX_LABEL_CHARS);
             }
@@ -769,24 +850,12 @@ impl Summary {
     }
 }
 
-impl NeedsYouEvent {
-    pub fn fit(&mut self) {
-        cut_text(&mut self.title, MAX_LABEL_CHARS);
-        cut_text(&mut self.summary, MAX_GOAL_CHARS);
-        cut_text(&mut self.reason, MAX_REASON_CHARS);
-        cut_opt(&mut self.playbook, MAX_LABEL_CHARS);
-    }
-}
-
 impl Inbox {
     /// At most [`MAX_INBOX_ROWS`](super::inbox::MAX_INBOX_ROWS) rows, each fit, then within
     /// [`MAX_INBOX_BYTES`]; the rows left out are the oldest, counted in `more`.
     ///
     /// Then its asks: at most [`MAX_INBOX_ASKS`](super::inbox::MAX_INBOX_ASKS), each fit, and
     /// past the budget still, the oldest left out and counted in `asks_more`.
-    ///
-    /// Then its needs-you events: at most [`MAX_INBOX_EVENTS`], each fit, and past the budget
-    /// still, the oldest left out and counted in `events_more`.
     pub fn fit(&mut self) {
         self.fit_with_budget(MAX_INBOX_BYTES)
     }
@@ -801,11 +870,8 @@ impl Inbox {
             &mut self.asks_more,
         );
         self.asks.iter_mut().for_each(AskRow::fit);
-        keep_counted(&mut self.events, MAX_INBOX_EVENTS, &mut self.events_more);
-        self.events.iter_mut().for_each(NeedsYouEvent::fit);
         shed_counted(self, budget, |i| (&mut i.rows, &mut i.more));
         shed_counted(self, budget, |i| (&mut i.asks, &mut i.asks_more));
-        shed_counted(self, budget, |i| (&mut i.events, &mut i.events_more));
     }
 }
 
@@ -815,7 +881,6 @@ impl InboxChange {
             Self::Row { row } | Self::Removed { row } => row.fit(),
             Self::Summary { summary } => summary.fit(),
             Self::Ask { ask } | Self::AskRemoved { ask } => ask.fit(),
-            Self::Event { event } | Self::EventRemoved { event } => event.fit(),
         }
     }
 }
@@ -1008,82 +1073,6 @@ fn shed_largest<W: Serialize>(
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Briefings.
-
-impl Briefing {
-    /// At most [`MAX_BRIEFING_ROWS`] rows a list, each fit; then, while it is over
-    /// [`MAX_PAGE_BYTES`], the last row of the largest list left out. Each list counts what it
-    /// left out in its `more`, up to [`u32::MAX`].
-    pub fn fit(&mut self) {
-        limit_rows(&mut self.needs_you);
-        for row in &mut self.needs_you.rows {
-            match row {
-                NeedsYou::Proposal { proposal } => proposal.fit(),
-                NeedsYou::Ask { ask } => ask.fit(),
-            }
-        }
-        limit_rows(&mut self.changed);
-        for row in &mut self.changed.rows {
-            cut_text(&mut row.workstream.title, MAX_LABEL_CHARS);
-            strip(&mut row.event);
-        }
-        limit_rows(&mut self.promises);
-        for row in &mut self.promises.rows {
-            if let Some(workstream) = &mut row.workstream {
-                cut_text(&mut workstream.title, MAX_LABEL_CHARS);
-            }
-            cut_text(&mut row.commitment.text, MAX_COMMITMENT_CHARS);
-            if let Some(to) = &mut row.commitment.to {
-                cut_actor(to);
-            }
-        }
-        limit_rows(&mut self.waiting_on);
-        for row in &mut self.waiting_on.rows {
-            cut_text(&mut row.workstream.title, MAX_LABEL_CHARS);
-            cut_watch(&mut row.watch.watch);
-        }
-        limit_rows(&mut self.gaps);
-        limit_rows(&mut self.done);
-        self.done.rows.iter_mut().for_each(ProposalBrief::fit);
-        shed_largest(
-            self,
-            MAX_PAGE_BYTES,
-            6,
-            |b, i| match i {
-                0 => drop_last(&mut b.needs_you),
-                1 => drop_last(&mut b.changed),
-                2 => drop_last(&mut b.promises),
-                3 => drop_last(&mut b.waiting_on),
-                4 => drop_last(&mut b.gaps),
-                _ => drop_last(&mut b.done),
-            },
-            |b| {
-                vec![
-                    json_len(&b.needs_you.rows),
-                    json_len(&b.changed.rows),
-                    json_len(&b.promises.rows),
-                    json_len(&b.waiting_on.rows),
-                    json_len(&b.gaps.rows),
-                    json_len(&b.done.rows),
-                ]
-            },
-        );
-    }
-}
-
-fn limit_rows<T>(list: &mut Listed<T>) {
-    let dropped = keep(&mut list.rows, MAX_BRIEFING_ROWS);
-    list.more = list.more.saturating_add(dropped);
-}
-
-/// Leaves out a list's last row and counts it; answers its size, `None` when it has none.
-fn drop_last<T: Serialize>(list: &mut Listed<T>) -> Option<usize> {
-    let gone = list.rows.pop()?;
-    list.more = list.more.saturating_add(1);
-    Some(json_len(&gone))
-}
-
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -1091,7 +1080,6 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::local_api::briefings::BriefingsDue;
     use crate::local_api::proposals::{MAX_PAYLOAD_BYTES, MAX_PUSH_DIFF_BYTES, PushDiff};
     use crate::local_api::search::RefHit;
     use crate::local_api::topics::{Snapshot, Subscribed};
@@ -1163,13 +1151,12 @@ mod tests {
     }
 
     fn whats(payload: &Value) -> Vec<Value> {
-        let links: Vec<String> = (0..30).map(long_ref).collect();
         vec![
             json!({"type": "action", "bridge": "b".repeat(40), "kind":
                 format!("{}.{}", "a".repeat(60), "b".repeat(67)), "revision": 4_000_000_000u32,
                 "gist": payload}),
-            json!({"type": "suggestion", "suggestion": "workstream.start", "title": worst(5_000),
-                "goal": worst(50_000), "links": links, "state": "next"}),
+            json!({"type": "suggestion", "suggestion": "subagent.launch", "title": worst(5_000),
+                "task": worst(20_000), "capability": "read_only", "why": worst(5_000)}),
             json!({"type": "suggestion", "suggestion": "rule.add", "name": worst(5_000),
                 "dismissed": 4_000_000_000u32, "since": T}),
         ]
@@ -1374,7 +1361,7 @@ mod tests {
             "why_now": worst(200), "summary": worst(2_000), "sources": vec![source; 20],
             "checked": vec![json!({"text": worst(2_000)}); 20], "risk": worst(2_000),
             "alternatives": vec![worst(2_000); 5],
-            "provenance": {"by": "agent", "role": "drafter", "session": "ses_01JFN0000000000000DRAFTER1"},
+            "provenance": {"by": "agent", "kind": "lead", "session": "ses_01JFN0000000000000DRAFTER1"},
             "prepared_at": T
         })
     }
@@ -1576,13 +1563,13 @@ mod tests {
     fn pages_end_sooner_within_their_bytes() {
         let items: Vec<Value> = (0..200)
             .map(|n| match n % 3 {
-                0 => json!({"id": format!("actv_{ULID}"), "at": T,
+                0 => json!({"id": format!("actv_{ULID}"), "at": T, "workstream_id": format!("ws_{ULID}"),
                     "item": {"type": "event", "event": event(n, 512)}}),
-                1 => json!({"id": format!("actv_{ULID}"), "at": T, "workstream":
-                    {"id": format!("ws_{ULID}"), "title": worst(5_000)}, "item": {"type": "action",
-                    "proposal": largest_brief(), "answered": {"by": actor(), "at": T}}}),
-                _ => json!({"id": format!("actv_{ULID}"), "at": T, "item": {"type": "source",
-                    "bridge": "gitlab", "lag": "degraded", "from": T}}),
+                1 => json!({"id": format!("actv_{ULID}"), "at": T, "workstream_id": format!("ws_{ULID}"),
+                    "workstream": {"id": format!("ws_{ULID}"), "title": worst(5_000)},
+                    "item": {"type": "action", "proposal": largest_brief(), "answered": {"by": actor(), "at": T}}}),
+                _ => json!({"id": format!("actv_{ULID}"), "at": T, "workstream_id": format!("ws_{ULID}"),
+                    "item": {"type": "workstream_change", "summary": worst(5_000)}}),
             })
             .collect();
         let mut activity: ActivityPage = of(json!({"items": items}));
@@ -1607,7 +1594,7 @@ mod tests {
         assert_eq!(proposals.fit(), 0, "200 briefs always fit");
         assert!(json_len(&proposals) <= MAX_PAGE_BYTES);
 
-        let recent = json!({"at": T, "by": {"by": "agent", "role": "reviewer"}, "call": {"type":
+        let recent = json!({"at": T, "by": {"by": "agent", "kind": "subagent"}, "call": {"type":
             "action", "idempotency_key": format!("act_{ULID}"), "proposal": format!("prop_{ULID}"),
             "kind": "change.comment", "gist": {"text": "x".repeat(900_000)},
             "place": {"label": worst(5_000), "url": link()}, "status": "failed", "error": error()}});
@@ -1648,22 +1635,22 @@ mod tests {
         assert!(json_len(&line) + 64 <= MAX_LINE);
     }
 
-    /// A head's line, the longest of each kind, cut as a title is: its names, its failed job.
+    /// A head's line, the longest of each kind, cut as a title is: its names, its agent label.
     #[test]
     fn a_heads_line_is_cut_to_its_bounds() {
         let actor = json!({"id": "U1", "name": worst(5_000), "display_name": worst(5_000)});
         let with = |line: Value| -> WorkstreamHead {
             let mut head: WorkstreamHead = of(json!({"id": format!("ws_{ULID}"), "title": "t",
                 "state": "doing", "updated_at": T, "line": line,
-                "agent": {"role": "coder", "state": "working"}}));
+                "agent": {"kind": "subagent", "label": worst(5_000), "state": "working"}}));
             head.fit();
             head
         };
-        let fixing = with(json!({"line": "fixing", "role": "coder", "failed": worst(5_000)}));
-        let Some(Line::Fixing { failed, .. }) = &fixing.line else {
-            panic!("{fixing:?}")
-        };
-        assert_eq!(failed.chars().count(), MAX_FAILED_CHARS);
+        let asks = with(json!({"line": "asks", "kind": "subagent", "of": {"ask": "command"}}));
+        assert_eq!(
+            asks.agent.unwrap().label.unwrap().chars().count(),
+            MAX_LABEL_CHARS
+        );
         for line in [
             json!({"line": "decision", "cause": {"cause": "asked", "by": actor, "at": T}}),
             json!({"line": "started", "cause": {"cause": "assigned", "by": actor, "at": T}}),
@@ -1693,7 +1680,7 @@ mod tests {
             "line": {"line": "waiting_on", "since": T, "watch": {"subject": format!("jira:issue:{}", "K".repeat(480)),
                 "kinds": vec!["ticket.transitioned"; MAX_WATCH_KINDS],
                 "by": {"id": "U1", "name": worst(5_000), "display_name": worst(5_000)}}},
-            "agent": {"role": "investigator", "state": "needs_you"}}));
+            "agent": {"kind": "lead", "state": "needs_you"}}));
         let mut list = WorkstreamList {
             workstreams: vec![head; 1_100],
             more: 0,
@@ -1928,7 +1915,7 @@ mod tests {
         let mut inbox = Inbox::new(vec![small_row()], 0, Summary::default());
         inbox.asks.push(of(
             json!({"id": format!("ask_{ULID}"), "session": format!("ses_{ULID}"),
-            "role": "coder", "asked_at": T, "what": {"ask": "question", "question": "go?"},
+            "kind": "subagent", "asked_at": T, "what": {"ask": "question", "question": "go?"},
             "state": {"state": "waiting"}}),
         ));
         inbox
@@ -2024,73 +2011,6 @@ mod tests {
         assert_eq!(inbox.more, expected.more);
         assert_eq!(inbox.rows.len(), expected.rows.len());
         assert_eq!(inbox.asks, expected.asks);
-    }
-
-    fn small_needs_you_event() -> NeedsYouEvent {
-        of(json!({
-            "bridge": "slack",
-            "event_id": "slack:msg:C0123:1",
-            "event_revision": 1,
-            "occurred_at": T,
-            "triaged_at": T,
-            "subject": "slack:msg:C0123:1",
-            "title": "Direct question",
-            "summary": "Can you check PAY-42?",
-            "reason": "Needs your decision"
-        }))
-    }
-
-    #[test]
-    fn omitted_inbox_events_at_the_cap() {
-        let mut inbox = small_inbox();
-        inbox.events.push(small_needs_you_event());
-        check_cap(
-            inbox,
-            MAX_INBOX_EVENTS,
-            |i| (&mut i.events, &mut i.events_more),
-            Inbox::fit,
-        );
-    }
-
-    #[test]
-    fn omitted_inbox_events_at_the_byte_budget() {
-        for (before, after) in TWO_DROPS {
-            let mut inbox = small_inbox();
-            inbox.events.push(small_needs_you_event());
-            let mut expected = inbox.clone();
-            expected.rows.clear();
-            expected.more = 1;
-            expected.asks.clear();
-            expected.asks_more = 1;
-            expected.events_more = after;
-            inbox.events_more = before;
-            inbox.events.resize(3, small_needs_you_event());
-            inbox.fit_with_budget(json_len(&expected));
-            assert_eq!(inbox, expected);
-        }
-    }
-
-    #[test]
-    fn needs_you_event_fit_cuts_overlong_text_fields() {
-        let mut event = small_needs_you_event();
-        event.title = "t".repeat(MAX_LABEL_CHARS + 10);
-        event.summary = "s".repeat(MAX_GOAL_CHARS + 10);
-        event.reason = "r".repeat(MAX_REASON_CHARS + 10);
-        event.playbook = Some("p".repeat(MAX_LABEL_CHARS + 10));
-        let mut change = InboxChange::Event {
-            event: Box::new(event),
-        };
-        change.fit();
-        let InboxChange::Event { event } = change else {
-            panic!();
-        };
-        assert_eq!(event.title.chars().count(), MAX_LABEL_CHARS);
-        assert_eq!(event.summary.chars().count(), MAX_GOAL_CHARS);
-        assert_eq!(event.reason.chars().count(), MAX_REASON_CHARS);
-        assert_eq!(
-            event.playbook.as_deref().map(|p| p.chars().count()),
-            Some(MAX_LABEL_CHARS)
-        );
     }
 
     // M5.
@@ -2368,101 +2288,6 @@ mod tests {
         assert!(json_len(&hits) <= MAX_SEARCH_BYTES, "{}", json_len(&hits));
         assert_eq!(hits.refs.len(), refs.len() - 1, "two shed");
         assert_eq!(hits.more, [Section::Refs]);
-    }
-
-    fn morning(rows: usize, event_kib: usize) -> Briefing {
-        let gap = json!({"bridge": "splunk", "from": T, "to": T});
-        let changed: Vec<Value> = (0..rows)
-            .map(|n| {
-                json!({"workstream": {"id": format!("ws_{ULID}"), "title": worst(5_000)},
-                "event": event(n, event_kib), "agent": "coder"})
-            })
-            .collect();
-        of(json!({
-            "kind": "morning", "at": T, "since": T,
-            "needs_you": {"rows": vec![json!({"type": "proposal",
-                "proposal": largest_brief()}); rows]},
-            "changed": {"rows": changed},
-            "promises": {"rows": vec![json!({"commitment": {"id": format!("cmt_{ULID}"),
-                "to": actor(), "text": worst(5_000), "due": "2026-12-16", "created_at": T}});
-                rows]},
-            "waiting_on": {"rows": vec![json!({"workstream": {"id": format!("ws_{ULID}"),
-                "title": worst(5_000)}, "watch": {"id": format!("watch_{ULID}"),
-                "watch": {"subject": long_ref(5), "kinds": vec!["a.b"; 40], "by": actor()},
-                "created_at": T}}); rows]},
-            "gaps": {"rows": vec![gap; rows]},
-            "done": {"rows": vec![largest_brief(); rows]},
-        }))
-    }
-
-    #[test]
-    fn a_briefing_keeps_a_hundred_rows_a_list_and_counts_the_rest() {
-        let mut at = morning(MAX_BRIEFING_ROWS, 0);
-        at.fit();
-        assert_eq!(at.gaps.rows.len(), MAX_BRIEFING_ROWS);
-        assert_eq!(at.gaps.more, 0);
-        let mut over = morning(MAX_BRIEFING_ROWS + 1, 0);
-        over.fit();
-        for (rows, more) in [
-            (over.needs_you.rows.len(), over.needs_you.more),
-            (over.changed.rows.len(), over.changed.more),
-            (over.promises.rows.len(), over.promises.more),
-            (over.waiting_on.rows.len(), over.waiting_on.more),
-            (over.gaps.rows.len(), over.gaps.more),
-            (over.done.rows.len(), over.done.more),
-        ] {
-            assert_eq!((rows, more), (MAX_BRIEFING_ROWS, 1));
-        }
-        // Each row cut to its bounds.
-        let promise = &over.promises.rows[0].commitment;
-        assert_eq!(promise.text.chars().count(), MAX_COMMITMENT_CHARS);
-        let watch = &over.waiting_on.rows[0].watch.watch;
-        assert_eq!(watch.kinds.len(), MAX_WATCH_KINDS);
-        assert_eq!(
-            over.waiting_on.rows[0].workstream.title.chars().count(),
-            MAX_LABEL_CHARS
-        );
-        assert_eq!(over.changed.rows[0].event.event.raw, None);
-        let before = over.clone();
-        over.fit();
-        assert_eq!(over, before);
-    }
-
-    #[test]
-    fn a_briefing_saturates_the_count_of_rows_left_out() {
-        let mut b = morning(MAX_BRIEFING_ROWS + 2, 0);
-        b.gaps.rows.pop();
-        b.gaps.more = u32::MAX;
-        b.needs_you.more = u32::MAX - 1;
-        b.changed.more = u32::MAX;
-        b.promises.more = u32::MAX - 1;
-        b.waiting_on.more = u32::MAX;
-        b.done.more = u32::MAX - 3;
-        b.fit();
-        assert_eq!(b.gaps.rows.len(), MAX_BRIEFING_ROWS);
-        assert_eq!(b.gaps.more, u32::MAX);
-        assert_eq!(b.needs_you.more, u32::MAX);
-        assert_eq!(b.changed.more, u32::MAX);
-        assert_eq!(b.promises.more, u32::MAX);
-        assert_eq!(b.waiting_on.more, u32::MAX);
-        assert_eq!(b.done.more, u32::MAX - 1);
-    }
-
-    #[test]
-    fn a_briefing_over_its_bytes_sheds_its_largest_lists_last_rows() {
-        let mut briefing = morning(MAX_BRIEFING_ROWS, 200);
-        let before = briefing.changed.total() + briefing.done.total();
-        briefing.fit();
-        assert!(
-            json_len(&briefing) <= MAX_PAGE_BYTES,
-            "{}",
-            json_len(&briefing)
-        );
-        assert!(briefing.changed.more > 0);
-        assert_eq!(briefing.changed.total() + briefing.done.total(), before);
-        let line =
-            Subscribed::new(u64::MAX, &Snapshot::Briefings(BriefingsDue::default())).unwrap();
-        assert!(json_len(&line) < MAX_LINE);
     }
 
     #[test]

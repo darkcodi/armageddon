@@ -1,11 +1,5 @@
-//! The agents' half of the store (M6): their sessions and runs, their transcripts, what they
-//! ask of you and the rules you made, the governor's ledger, what each run fetched, triage's
-//! records and the intake's cursor. All of it is here so a restart loses nothing but the
-//! processes (I5).
-//!
-//! Core doesn't depend on crates/agents: it keeps proto's types (a session's state, its
-//! entries) and rows of its own, and the host's record beside them as JSON it never reads. The
-//! daemon maps between them.
+//! The agents' half of the store: Categorizer intake & workstream proposals, Lead and Subagent
+//! sessions and runs, transcripts, asks and permission rules, and the governor's ledger (I5).
 //!
 //! **Agent text is data (I4).** Entries, a state's summary and the host's JSON are stored as
 //! given and read back as given; nothing here parses agent text.
@@ -13,15 +7,13 @@
 //! Each method is one transaction, IMMEDIATE when it writes.
 
 pub(super) mod asks;
-pub(super) mod assistant;
+pub(super) mod categorizer;
 mod entries;
 pub(super) mod fetched;
-mod investigate;
 mod ledger;
 mod runs;
 mod sessions;
 mod settings;
-pub(super) mod triage;
 
 #[cfg(test)]
 mod tests;
@@ -35,35 +27,24 @@ use super::StoreError;
 use super::time::to_ns;
 
 pub use asks::{AskChanges, AskSaved, MAX_ASK_KEY_BYTES, MAX_RULE_BYTES, NewAsk};
-pub use assistant::{
-    AssistantFinish, AssistantFinished, AssistantInput, AssistantOutcome, AssistantPending,
-    AssistantPreview, AssistantSubmit,
+pub use categorizer::{
+    CategorizationBatch, CategorizeAction, CategorizeItem, CategorizerBatchResult, IntakeEvent,
+    MAX_INTAKE_BATCH, MAX_INTAKE_BYTES, NewWorkstreamProposal,
 };
 pub use entries::MAX_ENTRIES;
 pub use fetched::{FETCH_AGAIN, Fetched, MAX_FETCHED, MAX_FETCHED_BYTES, MAX_REF_BYTES, Missing};
 pub use ledger::{LedgerCharge, LedgerEntry, LedgerReservation, MAX_LEDGER_SESSION_BYTES};
 pub use runs::{Interrupted, RunEnded, RunOf, RunOutcome};
-pub(crate) use sessions::role_of;
-pub use sessions::{
-    MAX_HOST_BYTES, MAX_THREAD_BYTES, MayPropose, Saved, SessionRecord, StoredSession,
-};
-pub use triage::{
-    IntakeEvent, MAX_INTAKE_BATCH, MAX_INTAKE_BYTES, NewEventDecision, StoredTriage,
-    TRIAGE_KEPT_NS, TriageWrite,
-};
+pub(crate) use sessions::kind_of;
+pub use sessions::{MAX_HOST_BYTES, MayPropose, Saved, SessionRecord, StoredSession};
 
 /// Why an agents' call did nothing. Each maps to one answer of the local API.
 #[derive(Debug, thiserror::Error)]
 pub enum AgentsError {
-    /// `not_found`: no such session, entry or run.
+    /// `not_found`: no such session, entry, run or workstream.
     #[error("no such {0}")]
     NotFound(&'static str),
-    /// `conflict`: another drafter has this thread: one not ended, or a Done one whose card
-    /// is still open ([`Store::drafter_of`](crate::store::Store::drafter_of)).
-    #[error("{current} drafts in this thread")]
-    DrafterBusy { current: SessionId },
-    /// `conflict`: the ask no longer waits; `state` says how it ended and when, for the
-    /// daemon to word ("the ask was answered at 11:24").
+    /// `conflict`: the ask no longer waits; `state` says how it ended and when.
     #[error("the ask no longer waits")]
     AskEnded { state: AskState },
     /// `conflict`: the call doesn't fit where the session is.

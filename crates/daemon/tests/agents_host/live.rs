@@ -41,7 +41,7 @@ async fn seeded(limit: usize) -> (Harness, Arc<FakeLauncher>, Record, HostSessio
         ..Options::default()
     })
     .await;
-    queue(&h, Role::Assistant).await;
+    queue(&h, AgentKind::Lead).await;
     let (launcher, record) =
         start_with_limit(&mut h, vec![working(), working(), working()], limit).await;
     until("initial driver", async || !turns(&record).is_empty()).await;
@@ -79,17 +79,12 @@ async fn saved_pid(h: &Harness, id: &HostSessionId) -> Option<u32> {
         .unwrap()
 }
 
-async fn resumed(record: &Record) {
-    until("one headless resume", async || turns(record).len() >= 2).await;
-    assert_eq!(turns(record).len(), 2);
-    assert_eq!(
-        record
-            .actions()
-            .iter()
-            .filter(|a| matches!(a, HostAction::Started { resumed: true, .. }))
-            .count(),
-        1
-    );
+async fn resumed(h: &Harness, id: &HostSessionId, record: &Record) {
+    until("returned to idle", async || {
+        matches!(stored(h, id).await.state, SessionState::Idle)
+    })
+    .await;
+    assert_eq!(turns(record).len(), 1);
 }
 
 #[tokio::test]
@@ -173,7 +168,7 @@ async fn live_only_the_owning_socket_can_register_its_child_and_return_after_bot
     end.send(End::Closed).unwrap();
     let accepted = app.reply(if refused["id"] == a { b } else { a }).await;
     assert_eq!(accepted["result"]["id"], json!(id));
-    resumed(&record).await;
+    resumed(&h, &id, &record).await;
     assert_eq!(saved_pid(&h, &id).await, None);
     assert_eq!(app.err(BACK, p).await["code"], "conflict");
     drop((app, other, launcher));
@@ -204,13 +199,16 @@ async fn live_disconnect_waits_for_a_child_even_when_saving_its_pid_failed() {
     drop(app);
     assert!(
         timeout(Duration::from_millis(150), async {
-            until("premature resume", async || turns(&record).len() > 1).await
+            until("premature return", async || {
+                !matches!(stored(&h, &id).await.state, SessionState::Live { .. })
+            })
+            .await
         })
         .await
         .is_err()
     );
     reap(process).await;
-    resumed(&record).await;
+    resumed(&h, &id, &record).await;
     drop(launcher);
     h.stop().await;
 }
@@ -244,11 +242,12 @@ async fn live_restart_first_app_adopts_the_terminal_and_must_wait_for_its_child(
     reap(process).await;
     assert_eq!(other.err(BACK, p.clone()).await["code"], "conflict");
     assert_eq!(owner.ok(BACK, p).await["id"], json!(id));
-    until("resumed after adoption", async || {
-        !turns(&record).is_empty()
+    until("returned to idle after adoption", async || {
+        matches!(stored(&h, &id).await.state, SessionState::Idle)
     })
     .await;
-    assert_eq!(launcher.launched().len(), 1);
+    assert!(turns(&record).is_empty());
+    assert!(launcher.launched().is_empty());
     drop((owner, other, cli, launcher));
     h.stop().await;
 }
@@ -287,7 +286,7 @@ async fn live_half_close_drains_the_offer_then_returns_the_unstarted_session() {
     assert!(response["result"]["live"].is_string());
     assert_eq!(turns(&record).len(), 1);
     end.send(End::NeverConnected).unwrap();
-    resumed(&record).await;
+    resumed(&h, &id, &record).await;
     drop((app, launcher));
     h.stop().await;
 }
@@ -311,7 +310,7 @@ async fn live_writer_failure_returns_the_session_even_when_the_reader_remains_op
     })
     .await;
     end.send(End::NeverConnected).unwrap();
-    resumed(&record).await;
+    resumed(&h, &id, &record).await;
     drop((writer, launcher));
     h.stop().await;
 }
@@ -324,7 +323,7 @@ async fn live_over_limit_reply_is_reclaimed_without_a_disconnect() {
     let answer = app.call(OPEN, json!({"session":id})).await;
     assert_eq!(answer["error"]["code"], "internal");
     end.send(End::NeverConnected).unwrap();
-    resumed(&record).await;
+    resumed(&h, &id, &record).await;
     assert!(app.hello("app").await["result"].is_object());
     drop((app, launcher));
     h.stop().await;
@@ -349,8 +348,12 @@ async fn live_shutdown_during_hand_back_is_bounded_and_the_next_app_disconnect_r
     ));
     let owner = h.app().await;
     drop(owner);
-    until("abandoned restart", async || !turns(&record).is_empty()).await;
-    assert_eq!(launcher.launched().len(), 1);
+    until("abandoned restart", async || {
+        matches!(stored(&h, &id).await.state, SessionState::Idle)
+    })
+    .await;
+    assert!(turns(&record).is_empty());
+    assert!(launcher.launched().is_empty());
     drop(launcher);
     h.stop().await;
 }
@@ -386,7 +389,7 @@ async fn live_failed_launch_returns_safe_words_and_armctl_never_gets_decide() {
 #[tokio::test]
 async fn live_disconnect_while_parking_does_not_let_a_new_socket_claim_the_offer() {
     let mut h = Harness::start(Options::default()).await;
-    queue(&h, Role::Assistant).await;
+    queue(&h, AgentKind::Lead).await;
     let gate = Gate::new();
     let delayed = Script {
         on_start: vec![],
@@ -415,7 +418,7 @@ async fn live_disconnect_while_parking_does_not_let_a_new_socket_claim_the_offer
         "conflict"
     );
     end.send(End::NeverConnected).unwrap();
-    resumed(&record).await;
+    resumed(&h, &id, &record).await;
     drop((other, launcher));
     h.stop().await;
 }

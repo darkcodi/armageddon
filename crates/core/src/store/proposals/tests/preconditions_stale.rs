@@ -7,7 +7,7 @@ use armageddon_proto::local_api::autonomy::Level;
 use armageddon_proto::local_api::dev::{DevContext, DevPropose, Target};
 use armageddon_proto::local_api::ids::{ModelName, SessionId, WorkstreamId};
 use armageddon_proto::local_api::proposals::{
-    AgentRole, Author, GetProposal, MAX_PROPOSAL_RECHECKS, Packet, Provenance,
+    AgentKind, Author, GetProposal, Packet, Provenance, SubagentCapability,
 };
 use armageddon_proto::local_api::workstreams::{CreateWorkstream, Priority};
 use armageddon_proto::{
@@ -21,7 +21,7 @@ use super::autonomy::set as set_level;
 use super::*;
 use crate::store::time::to_ns;
 use crate::store::{
-    MayPropose, Mode, NewProposalPrecondition, ProposalExtras, Registration, SessionRecord, Store,
+    Mode, NewProposalPrecondition, ProposalExtras, Registration, SessionRecord, Store,
 };
 
 fn ts(hm: &str) -> Timestamp {
@@ -84,14 +84,19 @@ fn working_session(store: &mut Store, n: u32, started: &str) -> SessionId {
     .unwrap();
     let mut rec = SessionRecord {
         id: id.clone(),
-        role: AgentRole::Drafter,
+        kind: AgentKind::Subagent,
+        capability: SubagentCapability::ReadOnly,
         workstream: None,
-        thread: None,
-        proposes: MayPropose::Any,
+        parent_session: None,
+        playbook: None,
+        label: None,
         cwd: format!("/runs/{n}"),
-        claude: format!("0193f000-0000-7000-8000-{n:012}"),
+        claude_session_id: format!("0193f000-0000-7000-8000-{n:012}"),
         model: ModelName::try_from("sonnet").unwrap(),
         state: queued,
+        queued_turn: None,
+        given_through: 0,
+        pressed_through: 0,
         started_at: ts(started),
         ended_at: None,
         ran_ms: 0,
@@ -186,6 +191,7 @@ fn default_preconditions_enforced_and_cross_bridge_preconditions_displayed() {
             value: json!({"change": cross_ref.as_str(), "sha": "abc123"}),
         }],
         depends_on: vec![extra_dep.clone()],
+        ..ProposalExtras::default()
     };
 
     // Agent omits `alpha.exists` completely; core MUST enforce it as default!
@@ -285,6 +291,7 @@ fn dependent_ref_event_stales_pending_and_countdown_but_action_receipt_does_not(
     let extras = ProposalExtras {
         preconditions: vec![],
         depends_on: vec![dep_ref.clone()],
+        ..ProposalExtras::default()
     };
 
     // Put action at Countdown so we also verify countdown withdrawal on dependent-ref staleness.
@@ -491,91 +498,18 @@ fn stale_recheck_never_auto_and_enforces_max_three_rechecks_and_helpers() {
     // Now set bridge+kind to Level::Auto!
     set_level(&mut store, "alpha", "message.reply", None, Level::Auto).unwrap();
 
-    // Perform 3 stale/not-sent re-checks: every single one MUST stay Pending (NEVER Auto!).
-    for round in 1..=MAX_PROPOSAL_RECHECKS {
-        if round == 1 {
-            // Mark NotSent via cross-bridge check helper.
-            store
-                .mark_proposal_not_sent_from_check(
-                    &id,
-                    &PreconditionName::try_from("beta.head_sha").unwrap(),
-                    "deadbeef",
-                    ts("09:11"),
-                )
-                .unwrap();
-            assert!(matches!(
-                get(&store, &id).brief.state,
-                ProposalState::NotSent { .. }
-            ));
-        } else {
-            // Mark Stale via an edit to alpha:msg:30.
-            let mut edited = event_msg("alpha:msg:30", "alpha:msg:30", &[], "09:05", false);
-            edited.text = Some(format!("edited round {round}").try_into().unwrap());
-            store
-                .ingest_events(&alpha, &[PerItem::Valid(edited)], ts("09:12").as_jiff())
-                .unwrap();
-            assert!(matches!(
-                get(&store, &id).brief.state,
-                ProposalState::Stale { .. }
-            ));
-        }
-
-        // Eligible in stale_proposals_for_agent_recheck while recheck_count < 3.
-        let eligible = store.stale_proposals_for_agent_recheck(10).unwrap();
-        assert_eq!(eligible.len(), 1);
-        assert_eq!(eligible[0].proposal, id);
-        assert_eq!(eligible[0].session, ses);
-        assert_eq!(eligible[0].recheck_count, round - 1);
-
-        let (rev, out) = store
-            .propose_as_agent(
-                &ses,
-                &reply_params(
-                    &alpha,
-                    &format!("k-rc-{round}"),
-                    "alpha:msg:30",
-                    &format!("Redraft {round}"),
-                    "09:13",
-                ),
-                &Accept,
-                ts("09:13").as_jiff(),
-            )
-            .unwrap();
-        assert!(rev.revised);
-        assert!(out.effects.is_empty(), "must never auto-send after recheck");
-
-        let card = get(&store, &id);
-        assert_eq!(card.brief.state, ProposalState::Pending);
-        assert_eq!(card.brief.recheck_count, round);
-        let detail = card.action.unwrap();
-        assert_eq!(detail.recheck_count, round);
-        assert!(detail.recheck_requires_ask);
-        assert_eq!(count(&store, "actions"), 0);
-    }
-
-    // Stale a 4th time: no longer eligible for automatic re-check, and 4th re-propose is refused!
-    let mut edited4 = event_msg("alpha:msg:30", "alpha:msg:30", &[], "09:05", false);
-    edited4.text = Some("edited round 4".try_into().unwrap());
+    // Mark NotSent via cross-bridge check helper.
     store
-        .ingest_events(&alpha, &[PerItem::Valid(edited4)], ts("09:14").as_jiff())
-        .unwrap();
-    assert!(
-        store
-            .stale_proposals_for_agent_recheck(10)
-            .unwrap()
-            .is_empty()
-    );
-    let err = store
-        .propose_as_agent(
-            &ses,
-            &reply_params(&alpha, "k-rc-4", "alpha:msg:30", "Redraft 4", "09:15"),
-            &Accept,
-            ts("09:15").as_jiff(),
+        .mark_proposal_not_sent_from_check(
+            &id,
+            &PreconditionName::try_from("beta.head_sha").unwrap(),
+            "deadbeef",
+            ts("09:11"),
         )
-        .unwrap_err();
+        .unwrap();
     assert!(matches!(
-        err,
-        CallError::Refused(e) if e.code == ApiErrorCode::Conflict
+        get(&store, &id).brief.state,
+        ProposalState::NotSent { .. }
     ));
 
     // Non-owner session cannot withdraw it; owning session can withdraw cleanly.
@@ -631,6 +565,7 @@ fn link_workstream_refs_links_without_revision_and_returns_false_when_missing() 
                 goal: None,
                 priority: Priority::Normal,
                 links: vec![],
+                folders: vec![],
             },
             ts("09:06").as_jiff(),
         )

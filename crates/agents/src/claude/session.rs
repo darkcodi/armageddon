@@ -52,6 +52,8 @@ pub struct ClaudeRuntime {
     program: PathBuf,
     parent_env: Vec<(OsString, OsString)>,
     grace: Duration,
+    /// Optional private `0700` directory for per-run `--settings` files instead of `/tmp`.
+    settings_dir: Option<PathBuf>,
     /// Where each session's raw wire goes, for the probe's evidence. Never the run's cwd.
     wire_log: Option<PathBuf>,
     /// Where each session's group is listed until the session sees it end (the probe's).
@@ -69,6 +71,7 @@ impl ClaudeRuntime {
             program: program.into(),
             parent_env: parent_env.into_iter().collect(),
             grace: DEFAULT_GRACE,
+            settings_dir: None,
             wire_log: None,
             started: None,
         }
@@ -76,6 +79,12 @@ impl ClaudeRuntime {
 
     pub fn with_grace(mut self, grace: Duration) -> Self {
         self.grace = grace;
+        self
+    }
+
+    /// Sets a private `0700` directory for per-run `--settings` files instead of `/tmp`.
+    pub fn with_settings_dir(mut self, dir: PathBuf) -> Self {
+        self.settings_dir = Some(dir);
         self
     }
 
@@ -118,7 +127,14 @@ impl ClaudeRuntime {
             Some(dir) => Some(WireTap::open(dir, spec.id.as_str()).map_err(RuntimeError::Spawn)?),
             None => None,
         };
-        spawn(&launch, self.grace, tap, self.started.as_ref())
+        let settings_dir = spec.sandbox_dir.as_deref().or(self.settings_dir.as_deref());
+        spawn_in(
+            &launch,
+            self.grace,
+            settings_dir,
+            tap,
+            self.started.as_ref(),
+        )
     }
 }
 
@@ -136,21 +152,6 @@ impl AgentRuntime for ClaudeRuntime {
                 .map(|(k, v)| (k.as_os_str(), v.as_os_str())),
         );
         leftovers::remove(config.as_deref(), run, step)
-    }
-
-    fn admitted_assistant(
-        &self,
-        spec: crate::runtime::AdmittedAssistant,
-    ) -> BoxFuture<'_, Result<SessionHandle, RuntimeError>> {
-        Box::pin(async move {
-            let launch = LaunchSpec {
-                program: self.program.clone(),
-                args: argv::assistant_args(&spec)?,
-                env: clean_env(self.parent_env.iter().cloned()),
-                cwd: spec.cwd,
-            };
-            spawn(&launch, self.grace, None, None)
-        })
     }
 
     fn live_launch(&self, spec: &SessionSpec) -> Result<crate::claude::LaunchSpec, RuntimeError> {
@@ -186,6 +187,16 @@ pub(crate) fn spawn(
     tap: Option<WireTap>,
     started: Option<&group::Started>,
 ) -> Result<SessionHandle, RuntimeError> {
+    spawn_in(launch, grace, None, tap, started)
+}
+
+pub(crate) fn spawn_in(
+    launch: &LaunchSpec,
+    grace: Duration,
+    settings_dir: Option<&std::path::Path>,
+    tap: Option<WireTap>,
+    started: Option<&group::Started>,
+) -> Result<SessionHandle, RuntimeError> {
     // Keep the file until the group exits, independent of the MCP handshake.
     let mut args = launch.args.clone();
     let json = args
@@ -193,7 +204,8 @@ pub(crate) fn spawn(
         .position(|pair| pair[0] == "--settings")
         .map(|i| i + 1)
         .ok_or_else(|| RuntimeError::Other("session settings missing".into()))?;
-    let settings = McpConfigFile::settings_in(None, &args[json]).map_err(RuntimeError::Spawn)?;
+    let settings =
+        McpConfigFile::settings_in(settings_dir, &args[json]).map_err(RuntimeError::Spawn)?;
     args[json] = settings
         .path()
         .to_str()

@@ -99,6 +99,7 @@ struct Create {
     dialog: Option<DialogId>,
     title: Entity<InputState>,
     goal: Entity<TextareaState>,
+    folders: Entity<TextareaState>,
     query: Entity<InputState>,
     priority: Priority,
     segment: FocusHandle,
@@ -149,6 +150,11 @@ impl Create {
                 TextareaState::new(w, cx)
                     .auto_grow(2, 3)
                     .placeholder("What does done look like?")
+            }),
+            folders: cx.new(|cx| {
+                TextareaState::new(w, cx)
+                    .auto_grow(1, 3)
+                    .placeholder("/abs/path/to/repo (one per line, optional)")
             }),
             query,
             priority: Priority::Normal,
@@ -283,6 +289,15 @@ impl Create {
         const RANDOM: &str = "Couldn’t prepare this workstream. Try again.";
         getrandom::fill(&mut bytes).map_err(|_| RANDOM)?;
         let goal = self.goal.read(cx).value().to_string();
+        let folders: Vec<String> = self
+            .folders
+            .read(cx)
+            .value()
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
         let req = CreateWorkstream {
             key: format!("{:032x}", u128::from_be_bytes(bytes))
                 .try_into()
@@ -290,12 +305,16 @@ impl Create {
             title: self.title.read(cx).value().to_string(),
             goal: (!goal.is_empty()).then_some(goal),
             priority: self.priority,
+            folders,
             links: self.links.iter().map(|l| l.link.clone()).collect(),
         };
         req.check()
             .map_err(|problems| match problems.first().map(|p| p.path.as_str()) {
                 Some("title") => "Enter a title on one line, up to 200 characters.",
                 Some("goal") => "Use plain text for the goal, up to 500 characters.",
+                Some(p) if p.starts_with("folders") => {
+                    "Each write folder must be a unique absolute path."
+                }
                 _ => "Check the selected links.",
             })?;
         Ok(req)
@@ -414,6 +433,8 @@ impl Create {
             input.update(cx, |s, cx| s.set_disabled(disabled, cx));
         }
         self.goal.update(cx, |s, cx| s.set_disabled(disabled, cx));
+        self.folders
+            .update(cx, |s, cx| s.set_disabled(disabled, cx));
     }
 }
 

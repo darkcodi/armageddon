@@ -197,13 +197,11 @@
         "created_at": "2026-12-15T11:04:00Z",
         "what": {
           "type": "suggestion",
-          "suggestion": "workstream.start",
+          "suggestion": "subagent.launch",
           "title": "PAY-57 Refund webhook retries",
-          "goal": "Retry failed refund webhooks with backoff and a dead-letter queue",
-          "links": [
-            "jira:issue:PAY-57"
-          ],
-          "state": "next"
+          "task": "Retry failed refund webhooks with backoff and a dead-letter queue",
+          "capability": "read_only",
+          "why": "Suggested follow-up for PAY-57 Refund webhook retries"
         },
         "about": {
           "id": "557058:dana",
@@ -277,7 +275,6 @@
       {
         "id": "ask_01JFQ00000000000000SPLUNK1",
         "session": "ses_01JFN0000000000INVESTIGAT1",
-        "role": "investigator",
         "workstream": {
           "id": "ws_01JFW000000000000000CHK231",
           "title": "Checkout latency after v2.31.0"
@@ -308,7 +305,8 @@
         "state": {
           "state": "waiting"
         },
-        "needs_you": true
+        "needs_you": true,
+        "kind": "subagent"
       }
     ],
     "needs_you": 8,
@@ -347,16 +345,16 @@
         "updated_at": "2026-12-15T11:15:00Z",
         "line": {
           "line": "asks",
-          "role": "investigator",
           "of": {
             "ask": "request",
             "bridge": "splunk",
             "kind": "search"
-          }
+          },
+          "kind": "subagent"
         },
         "agent": {
-          "role": "investigator",
-          "state": "needs_you"
+          "state": "needs_you",
+          "kind": "subagent"
         }
       },
       {
@@ -364,15 +362,11 @@
         "title": "Billing: move to minor units",
         "state": "doing",
         "updated_at": "2026-12-15T11:18:00Z",
-        "line": {
-          "line": "fixing",
-          "role": "coder",
-          "failed": "test_proration"
-        },
         "agent": {
-          "role": "coder",
-          "state": "working"
-        }
+          "state": "working",
+          "kind": "subagent"
+        },
+        "priority": "normal"
       },
       {
         "id": "ws_01JFW0000000000000000PAY42",
@@ -411,7 +405,8 @@
             },
             "at": "2026-12-14T09:24:00Z"
           }
-        }
+        },
+        "priority": "normal"
       },
       {
         "id": "ws_01JFW000000000000000000PS7",
@@ -1065,8 +1060,8 @@
           ],
           "provenance": {
             "by": "agent",
-            "role": "drafter",
-            "session": "ses_01JFN0000000000000DRAFTER1"
+            "session": "ses_01JFN0000000000000DRAFTER1",
+            "kind": "subagent"
           },
           "prepared_at": "2026-12-15T11:18:00Z"
         },
@@ -1171,8 +1166,9 @@
             },
             "payload_hash": "dca754b6293fadaa22ae4ed28e16e009f5abc5ea55cfa64e28ef08064caed94f",
             "by": {
-              "by": "agent",
-              "role": "drafter"
+              "by": "subagent",
+              "session": "ses_01JFN0000000000000000SUB01",
+              "label": "Subagent"
             },
             "at": "2026-12-15T11:18:00Z"
           }
@@ -1276,8 +1272,8 @@
           ],
           "provenance": {
             "by": "agent",
-            "role": "drafter",
-            "session": "ses_01JFN0000000000000DRAFTER1"
+            "session": "ses_01JFN0000000000000DRAFTER1",
+            "kind": "subagent"
           },
           "prepared_at": "2026-12-15T11:18:00Z"
         },
@@ -1382,8 +1378,9 @@
             },
             "payload_hash": "dca754b6293fadaa22ae4ed28e16e009f5abc5ea55cfa64e28ef08064caed94f",
             "by": {
-              "by": "agent",
-              "role": "drafter"
+              "by": "subagent",
+              "session": "ses_01JFN0000000000000000SUB01",
+              "label": "Subagent"
             },
             "at": "2026-12-15T11:18:00Z"
           }
@@ -1487,8 +1484,8 @@
           ],
           "provenance": {
             "by": "agent",
-            "role": "drafter",
-            "session": "ses_01JFN0000000000000DRAFTER1"
+            "session": "ses_01JFN0000000000000DRAFTER1",
+            "kind": "subagent"
           },
           "prepared_at": "2026-12-15T11:18:00Z"
         },
@@ -1593,8 +1590,9 @@
             },
             "payload_hash": "dca754b6293fadaa22ae4ed28e16e009f5abc5ea55cfa64e28ef08064caed94f",
             "by": {
-              "by": "agent",
-              "role": "drafter"
+              "by": "subagent",
+              "session": "ses_01JFN0000000000000000SUB01",
+              "label": "Subagent"
             },
             "at": "2026-12-15T11:18:00Z"
           }
@@ -1703,8 +1701,8 @@
           ],
           "provenance": {
             "by": "agent",
-            "role": "drafter",
-            "session": "ses_01JFN0000000000000DRAFTER1"
+            "session": "ses_01JFN0000000000000DRAFTER1",
+            "kind": "subagent"
           },
           "prepared_at": "2026-12-15T11:18:00Z"
         },
@@ -1809,8 +1807,9 @@
             },
             "payload_hash": "dca754b6293fadaa22ae4ed28e16e009f5abc5ea55cfa64e28ef08064caed94f",
             "by": {
-              "by": "agent",
-              "role": "drafter"
+              "by": "subagent",
+              "session": "ses_01JFN0000000000000000SUB01",
+              "label": "Subagent"
             },
             "at": "2026-12-15T11:18:00Z"
           }
@@ -1919,8 +1918,8 @@
           ],
           "provenance": {
             "by": "agent",
-            "role": "drafter",
-            "session": "ses_01JFN0000000000000DRAFTER1"
+            "session": "ses_01JFN0000000000000DRAFTER1",
+            "kind": "subagent"
           },
           "prepared_at": "2026-12-15T11:18:00Z"
         },
@@ -2025,8 +2024,9 @@
             },
             "payload_hash": "dca754b6293fadaa22ae4ed28e16e009f5abc5ea55cfa64e28ef08064caed94f",
             "by": {
-              "by": "agent",
-              "role": "drafter"
+              "by": "subagent",
+              "session": "ses_01JFN0000000000000000SUB01",
+              "label": "Subagent"
             },
             "at": "2026-12-15T11:18:00Z"
           }
@@ -2133,8 +2133,8 @@
           ],
           "provenance": {
             "by": "agent",
-            "role": "drafter",
-            "session": "ses_01JFN0000000000000DRAFTER1"
+            "session": "ses_01JFN0000000000000DRAFTER1",
+            "kind": "subagent"
           },
           "prepared_at": "2026-12-15T11:18:00Z"
         },
@@ -2239,8 +2239,9 @@
             },
             "payload_hash": "dca754b6293fadaa22ae4ed28e16e009f5abc5ea55cfa64e28ef08064caed94f",
             "by": {
-              "by": "agent",
-              "role": "drafter"
+              "by": "subagent",
+              "session": "ses_01JFN0000000000000000SUB01",
+              "label": "Subagent"
             },
             "at": "2026-12-15T11:18:00Z"
           }
@@ -2344,8 +2345,8 @@
           ],
           "provenance": {
             "by": "agent",
-            "role": "drafter",
-            "session": "ses_01JFN0000000000000DRAFTER1"
+            "session": "ses_01JFN0000000000000DRAFTER1",
+            "kind": "subagent"
           },
           "prepared_at": "2026-12-15T11:18:00Z"
         },
@@ -2450,8 +2451,9 @@
             },
             "payload_hash": "dca754b6293fadaa22ae4ed28e16e009f5abc5ea55cfa64e28ef08064caed94f",
             "by": {
-              "by": "agent",
-              "role": "drafter"
+              "by": "subagent",
+              "session": "ses_01JFN0000000000000000SUB01",
+              "label": "Subagent"
             },
             "at": "2026-12-15T11:18:00Z"
           }
@@ -2555,8 +2557,8 @@
           ],
           "provenance": {
             "by": "agent",
-            "role": "drafter",
-            "session": "ses_01JFN0000000000000DRAFTER1"
+            "session": "ses_01JFN0000000000000DRAFTER1",
+            "kind": "subagent"
           },
           "prepared_at": "2026-12-15T11:18:00Z"
         },
@@ -2661,8 +2663,9 @@
             },
             "payload_hash": "dca754b6293fadaa22ae4ed28e16e009f5abc5ea55cfa64e28ef08064caed94f",
             "by": {
-              "by": "agent",
-              "role": "drafter"
+              "by": "subagent",
+              "session": "ses_01JFN0000000000000000SUB01",
+              "label": "Subagent"
             },
             "at": "2026-12-15T11:18:00Z"
           }
@@ -2762,8 +2765,8 @@
           ],
           "provenance": {
             "by": "agent",
-            "role": "drafter",
-            "session": "ses_01JFN0000000000000DRAFTER1"
+            "session": "ses_01JFN0000000000000DRAFTER1",
+            "kind": "subagent"
           },
           "prepared_at": "2026-12-15T11:18:00Z"
         },
@@ -2868,8 +2871,9 @@
             },
             "payload_hash": "dca754b6293fadaa22ae4ed28e16e009f5abc5ea55cfa64e28ef08064caed94f",
             "by": {
-              "by": "agent",
-              "role": "drafter"
+              "by": "subagent",
+              "session": "ses_01JFN0000000000000000SUB01",
+              "label": "Subagent"
             },
             "at": "2026-12-15T11:18:00Z"
           }
@@ -2966,8 +2970,8 @@
           ],
           "provenance": {
             "by": "agent",
-            "role": "drafter",
-            "session": "ses_01JFN0000000000000DRAFTER1"
+            "session": "ses_01JFN0000000000000DRAFTER1",
+            "kind": "subagent"
           },
           "prepared_at": "2026-12-15T11:18:00Z"
         },
@@ -3072,8 +3076,9 @@
             },
             "payload_hash": "dca754b6293fadaa22ae4ed28e16e009f5abc5ea55cfa64e28ef08064caed94f",
             "by": {
-              "by": "agent",
-              "role": "drafter"
+              "by": "subagent",
+              "session": "ses_01JFN0000000000000000SUB01",
+              "label": "Subagent"
             },
             "at": "2026-12-15T11:18:00Z"
           }
@@ -3170,8 +3175,8 @@
           ],
           "provenance": {
             "by": "agent",
-            "role": "drafter",
-            "session": "ses_01JFN0000000000000DRAFTER1"
+            "session": "ses_01JFN0000000000000DRAFTER1",
+            "kind": "subagent"
           },
           "prepared_at": "2026-12-15T11:18:00Z"
         },
@@ -3276,8 +3281,9 @@
             },
             "payload_hash": "dca754b6293fadaa22ae4ed28e16e009f5abc5ea55cfa64e28ef08064caed94f",
             "by": {
-              "by": "agent",
-              "role": "drafter"
+              "by": "subagent",
+              "session": "ses_01JFN0000000000000000SUB01",
+              "label": "Subagent"
             },
             "at": "2026-12-15T11:18:00Z"
           }
@@ -3391,8 +3397,8 @@
           ],
           "provenance": {
             "by": "agent",
-            "role": "reviewer",
-            "session": "ses_01JFN000000000000REVIEWER1"
+            "session": "ses_01JFN000000000000REVIEWER1",
+            "kind": "subagent"
           },
           "prepared_at": "2026-12-15T11:20:00Z"
         },
@@ -3457,8 +3463,9 @@
             },
             "payload_hash": "92b7a153e9572f97806d89f121fb7ec6116848ebe2405d0e952030f806cc76e1",
             "by": {
-              "by": "agent",
-              "role": "reviewer"
+              "by": "subagent",
+              "session": "ses_01JFN0000000000000000SUB01",
+              "label": "Subagent"
             },
             "at": "2026-12-15T11:20:00Z"
           }
@@ -3573,8 +3580,8 @@
           ],
           "provenance": {
             "by": "agent",
-            "role": "reviewer",
-            "session": "ses_01JFN000000000000REVIEWER1"
+            "session": "ses_01JFN000000000000REVIEWER1",
+            "kind": "subagent"
           },
           "prepared_at": "2026-12-15T11:20:00Z"
         },
@@ -3638,8 +3645,9 @@
             },
             "payload_hash": "f14969b3518aa00f01ee84f4b85967d21879ca7021165b67ad60756dedb92a5c",
             "by": {
-              "by": "agent",
-              "role": "reviewer"
+              "by": "subagent",
+              "session": "ses_01JFN0000000000000000SUB01",
+              "label": "Subagent"
             },
             "at": "2026-12-15T11:20:00Z"
           }

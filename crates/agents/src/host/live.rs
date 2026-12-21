@@ -183,6 +183,7 @@ pub(super) fn prepare(
     mut spec: crate::claude::LaunchSpec,
     live: LiveId,
     claude: &crate::model::SessionId,
+    settings_dir: Option<&std::path::Path>,
 ) -> Result<(LiveHandover, LiveSettings), HostError> {
     let json = spec
         .args
@@ -190,8 +191,8 @@ pub(super) fn prepare(
         .position(|p| p[0] == "--settings")
         .ok_or(HostError::Gone)?
         + 1;
-    let settings =
-        LiveSettings::write(claude, &live, &spec.args[json]).map_err(|_| HostError::Gone)?;
+    let settings = LiveSettings::write_in(settings_dir, claude, &live, &spec.args[json])
+        .map_err(|_| HostError::Gone)?;
     spec.args[json] = settings.path().to_str().ok_or(HostError::Gone)?.to_owned();
     let text = |s: std::ffi::OsString| s.into_string().map_err(|_| HostError::Gone);
     let handover = LiveHandover {

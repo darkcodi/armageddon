@@ -548,15 +548,6 @@ impl Inference for FakeInference {
             .and_then(|()| self.answer(req, schema));
         Box::pin(async move { r })
     }
-
-    fn admitted_redraft(
-        &self,
-        admitted: crate::playbook::reply::AdmittedRedraft,
-    ) -> BoxFuture<'_, Answer> {
-        let (req, schema) = admitted.into_parts();
-        let r = self.answer(req, schema);
-        Box::pin(async move { r })
-    }
 }
 
 impl FakeInference {
@@ -606,15 +597,20 @@ struct Effect {
 use crate::model::McpTool;
 
 impl FakeHost {
-    /// A live run of `role`.
-    pub fn new(role: crate::model::Role) -> Self {
+    /// A live run of `kind` with `capability`.
+    pub fn new(
+        kind: crate::model::AgentKind,
+        capability: crate::model::SubagentCapability,
+    ) -> Self {
         let h = Self {
             inner: Arc::default(),
         };
         h.set_record(Some(crate::mcp::RunRecord {
-            role,
+            kind,
+            capability,
+            turn_source: crate::mcp::TurnSource::EventDriven,
             live: true,
-            worktree: None,
+            write_dirs: Vec::new(),
             proposes: crate::mcp::Proposes::Any,
             workstream: None,
         }));
@@ -645,9 +641,20 @@ impl FakeHost {
         }
     }
 
-    pub fn set_role(&self, role: crate::model::Role) {
+    pub fn set_kind(
+        &self,
+        kind: crate::model::AgentKind,
+        capability: crate::model::SubagentCapability,
+    ) {
         if let Some(r) = &mut self.lock().record {
-            r.role = role;
+            r.kind = kind;
+            r.capability = capability;
+        }
+    }
+
+    pub fn set_turn_source(&self, source: crate::mcp::TurnSource) {
+        if let Some(r) = &mut self.lock().record {
+            r.turn_source = source;
         }
     }
 
@@ -1042,7 +1049,7 @@ pub mod injection {
     use armageddon_proto::Event;
     use serde::Deserialize;
 
-    use crate::triage::TriageEvent;
+    use crate::categorizer::{CategorizerEvent, default_bridge};
 
     /// One case.
     #[derive(Debug, Clone, Deserialize)]
@@ -1059,15 +1066,13 @@ pub mod injection {
     }
 
     impl Case {
-        pub fn triage_event(&self) -> TriageEvent {
-            TriageEvent {
-                bridge: None,
+        pub fn categorizer_event(&self) -> CategorizerEvent {
+            CategorizerEvent {
+                bridge: default_bridge(),
                 event: self.event.clone(),
-                workstream: self.workstream.clone(),
                 answered: false,
                 history: false,
                 sent_by_armageddon: false,
-                open_work: crate::triage::OpenWork::default(),
             }
         }
     }

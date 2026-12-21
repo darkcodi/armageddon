@@ -20,12 +20,11 @@ use std::time::{Duration, Instant};
 
 use armageddon_proto::BridgeId;
 use armageddon_proto::local_api::bridges::{LOG_PAGE, LogPage};
-use armageddon_proto::local_api::briefings::DueBriefing;
-use armageddon_proto::local_api::topics::{Subscribe, Unsubscribe};
+use armageddon_proto::local_api::topics::{HomeChange, Subscribe, Unsubscribe};
 use armageddon_proto::local_api::wire::{
     ApiError, ApiErrorCode, EncodeError, Incoming, Lagged, Push, Request, Response, encode_line,
 };
-use armageddon_proto::local_api::workstreams::WorkstreamList;
+use armageddon_proto::local_api::workstreams::{WorkstreamList, WorkstreamProposal};
 use armageddon_proto::local_api::{
     Bridge, BridgesChange, Call, Capability, ClientHello, ClientKind, CoverageChange,
     DecideRefused, HelloResult, Method, Notice, PinId, ProposalBrief, PushData, ScopeSummary,
@@ -181,10 +180,9 @@ pub struct Client {
     /// The notices hub survives lag and resubscription. An older snapshot on
     /// this connection must never make a moment deliverable twice.
     notices_through: u64,
-    // Never part of Data or the offline cache. A new snapshot is a new review
-    // even when it repeats the same seq and occurrence after lag.
-    due: Option<DueBriefing>,
-    due_epoch: u64,
+    /// Pending workstream proposals from the `home` topic. Never part of the offline cache.
+    home: Vec<WorkstreamProposal>,
+    home_epoch: u64,
     data: Data,
     pub(crate) activity: crate::activity::data::Feed,
     pub(crate) sessions: crate::agents::data::Sessions,
@@ -224,6 +222,7 @@ impl Client {
             Topic::Coverage,
             Topic::Inbox,
             Topic::Workstreams,
+            Topic::Home,
             Topic::Notifications,
         ]
         .into_iter()
@@ -252,8 +251,8 @@ impl Client {
             tried: false,
             watched,
             notices_through: 0,
-            due: None,
-            due_epoch: 0,
+            home: Vec::new(),
+            home_epoch: 0,
             data: Data::default(),
             activity: Default::default(),
             sessions: Default::default(),
@@ -327,11 +326,18 @@ impl Client {
         self.known_at
     }
 
-    pub(crate) fn due_briefing(&self) -> Option<(u64, DueBriefing)> {
-        if !self.has_snapshot(&Topic::Briefings) {
-            return None;
-        }
-        Some((self.due_epoch, self.due.clone()?))
+    pub(crate) fn home_proposals(&self) -> &[WorkstreamProposal] {
+        &self.home
+    }
+
+    #[cfg(test)]
+    pub(crate) fn home_epoch(&self) -> u64 {
+        self.home_epoch
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn has_home_snapshot(&self) -> bool {
+        self.has_snapshot(&Topic::Home)
     }
 
     /// How many times a live push or replacement snapshot has confirmed `id` is active.
@@ -446,7 +452,7 @@ impl Client {
         self.conn = None;
         self.hello = None;
         self.notices_through = 0;
-        self.due = None;
+        self.home.clear();
         // Every waiting caller gets `Disconnected` as its sender goes.
         self.pending.clear();
         self.asked.clear();
@@ -538,9 +544,9 @@ impl Client {
         self.refused.remove(topic);
         match topic {
             Topic::Activity => self.activity = Default::default(),
-            Topic::Briefings => self.due = None,
+            Topic::Home => self.home.clear(),
             Topic::Agents => self.sessions.list_snapshot(None),
-            Topic::Agent(_) => self.sessions.session_snapshot(None),
+            Topic::Agent(id) => self.sessions.session_snapshot(id, None),
             Topic::Pins => {
                 self.pins = None;
                 self.pin_wakes.clear();
@@ -650,13 +656,13 @@ impl Client {
     fn resubscribe(&mut self, topic: &Topic) {
         // A gap may be followed by lagged from the same subscription. Don't
         // replace a pending subscribe or interrupt a refusal's backoff.
-        if matches!(topic, Topic::Notifications | Topic::Briefings) && !self.has_snapshot(topic) {
+        if matches!(topic, Topic::Notifications | Topic::Home) && !self.has_snapshot(topic) {
             return;
         }
         if self.watched.contains_key(topic) && self.live() {
             self.subscribe(topic.clone());
             // Decision controls must go read-only during the gap itself.
-            if matches!(topic, Topic::Inbox | Topic::Agent(_) | Topic::Briefings) {
+            if matches!(topic, Topic::Inbox | Topic::Agent(_) | Topic::Home) {
                 self.generation += 1;
             }
         }
@@ -717,12 +723,12 @@ impl Client {
             return;
         }
         let result = response.result::<Subscribe>().and_then(|subscribed| {
-            if (topic == Topic::Briefings || subscribed.topic == Topic::Briefings)
+            if (topic == Topic::Home || subscribed.topic == Topic::Home)
                 && (subscribed.topic != topic || subscribed.snapshot().is_err())
             {
                 return Err(ApiError::new(
                     ApiErrorCode::Internal,
-                    "invalid briefings snapshot",
+                    "invalid home snapshot",
                 ));
             }
             if (topic == Topic::Notifications || subscribed.topic == Topic::Notifications)
@@ -770,7 +776,7 @@ impl Client {
         match snapshot {
             Snapshot::Agents(list) => self.sessions.list_snapshot(Some(*list)),
             Snapshot::Agent(id, session) if id == session.head.id => {
-                self.sessions.session_snapshot(Some(*session))
+                self.sessions.session_snapshot(&id, Some(*session))
             }
             Snapshot::Agent(..) => return,
             Snapshot::Bridges(bridges) => self.data.bridges = bridges,
@@ -788,9 +794,9 @@ impl Client {
                 self.notices_through = self.notices_through.max(seq);
                 seq = self.notices_through;
             }
-            Snapshot::Briefings(page) => {
-                self.due = page.due;
-                self.due_epoch += 1;
+            Snapshot::Home(list) => {
+                self.home = list.proposals;
+                self.home_epoch += 1;
             }
             Snapshot::Pins(list) => {
                 crate::pins::data::snapshot(self.pins.as_ref(), &mut self.pin_wakes, &list);
@@ -837,12 +843,20 @@ impl Client {
             notice(push.seq, *n);
             return;
         }
-        if let PushData::Briefings(page) = data {
-            if page.due != self.due {
-                self.due = page.due;
-                self.due_epoch += 1;
-                self.generation += 1;
+        if let PushData::Home(change) = data {
+            match change {
+                HomeChange::Changed { proposal } => {
+                    match self.home.iter_mut().find(|p| p.id == proposal.id) {
+                        Some(known) => *known = *proposal,
+                        None => self.home.push(*proposal),
+                    }
+                }
+                HomeChange::Removed { id } => {
+                    self.home.retain(|p| p.id != id);
+                }
             }
+            self.home_epoch += 1;
+            self.generation += 1;
             return;
         }
         if let PushData::Pins(change) = data {
@@ -914,8 +928,8 @@ fn apply(
                 match change {
                     WorkstreamsChange::Changed { workstream } => {
                         match list.workstreams.iter_mut().find(|w| w.id == workstream.id) {
-                            Some(known) => *known = workstream,
-                            None => list.workstreams.push(workstream),
+                            Some(known) => *known = *workstream,
+                            None => list.workstreams.push(*workstream),
                         }
                     }
                     WorkstreamsChange::Removed { id } => {
@@ -928,7 +942,7 @@ fn apply(
         PushData::Agents(change) => return sessions.change(change),
         PushData::Agent(id, change) => sessions.push(&id, change),
         PushData::Activity(item) => activity.push(item),
-        PushData::Notifications(_) | PushData::Briefings(_) | PushData::Pins(_) => {}
+        PushData::Notifications(_) | PushData::Home(_) | PushData::Pins(_) => {}
     }
     false
 }
@@ -1086,12 +1100,10 @@ mod tests {
                 BridgesSettingsGet,
                 BridgesSettingsPut,
                 Coverage,
+                EventsList,
                 EventsSearch,
                 EventsGet,
-                EventsTriage,
-                TriageList,
-                TriageDismissEvent,
-                TriageReplay,
+                EventsRelink,
                 PlaybooksList,
                 PlaybooksGet,
                 PlaybooksCreate,
@@ -1114,15 +1126,22 @@ mod tests {
                 ProposalsFeedback,
                 ProposalsCancelCountdown,
                 ProposalsSaveDraft,
-                ProposalsRecheck,
                 WorkstreamsNote,
                 WorkstreamsWatch,
-                WorkstreamsMarkLooked,
                 WorkstreamsMarkShown,
                 WorkstreamsCreate,
+                WorkstreamsUpdate,
+                WorkstreamsDelete,
+                WorkstreamsSetFolders,
                 WorkstreamsSetState,
                 WorkstreamsMove,
                 CommitmentsAdd,
+                CommitmentsUpdate,
+                CommitmentsDelete,
+                WorkstreamProposalsList,
+                WorkstreamProposalsApprove,
+                WorkstreamProposalsMerge,
+                WorkstreamProposalsDiscard,
                 BridgesCheckAction,
                 DevPropose,
                 ProposalsApprove,
@@ -1131,8 +1150,6 @@ mod tests {
                 ProposalsApproveWorkstream,
                 ProposalsAnswerUnknown,
                 SuggestionsAccept,
-                AutonomySet,
-                AutonomyRemoveOverride,
                 AutonomyApply,
                 AgentsList,
                 AgentsGet,
@@ -1140,6 +1157,7 @@ mod tests {
                 AgentsTranscript,
                 AgentsSettingsGet,
                 AgentsStop,
+                AgentsCompact,
                 AgentsAnswerPermission,
                 AgentsAnswerQuestion,
                 AgentsMessage,
@@ -1148,21 +1166,11 @@ mod tests {
                 AgentsHandBack,
                 AgentsRetry,
                 AgentsSettingsPut,
-                AgentsInvestigate,
-                AgentsAssistant,
-                AgentsAsk,
-                AgentsAskDetails,
-                ProposalsPreviewDeferSuggestions,
-                ProposalsDeferSuggestions,
-                ProposalsUndoDefer,
-                ProposalsSuggestionDeferral,
                 Search,
                 AttentionGet,
-                BriefingsGet,
                 FocusStop,
                 FocusStart,
                 AttentionSet,
-                BriefingsSeen,
                 FirstRunDone,
                 PinsList,
                 PinsUnpin,
@@ -1338,32 +1346,22 @@ mod tests {
     }
 
     #[test]
-    fn briefing_gap_immediately_invalidates_the_view_even_before_the_reply() {
+    fn home_gap_resubscribes_and_bumps_epoch() {
         let mut rig = Rig::new();
-        rig.client.watch(Topic::Briefings);
         assert!(rig.settled());
-        let (epoch, first) = rig.client.due_briefing().unwrap();
+        let first_epoch = rig.client.home_epoch();
         let update = Push {
-            topic: Topic::Briefings,
+            topic: Topic::Home,
             seq: 42,
             data: json!({}),
         };
         let before = rig.client.generation();
         rig.client
             .handle(Event::Line(Incoming::Push(update)), now());
-        assert!(!rig.client.has_snapshot(&Topic::Briefings));
+        assert!(!rig.client.has_snapshot(&Topic::Home));
         assert!(rig.client.generation() > before);
-        assert!(rig.client.due_briefing().is_none());
         assert!(rig.settled());
-        let (next, same) = rig.client.due_briefing().unwrap();
-        assert_eq!(first, same);
-        assert!(next > epoch);
-        let pushes = rig.fake.goldens().pushes("briefings");
-        rig.fake.send(&pushes[0]).unwrap();
-        assert!(rig.pump_until(|c| c.due_briefing().is_none()));
-        rig.fake.send(&pushes[1]).unwrap();
-        assert!(rig.pump_until(|c| c.due_briefing().is_some()));
-        assert_ne!(rig.client.due_briefing().unwrap().1.kind, first.kind);
+        assert!(rig.client.home_epoch() > first_epoch);
     }
 
     #[test]

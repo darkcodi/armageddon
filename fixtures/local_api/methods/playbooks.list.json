@@ -11,8 +11,6 @@
           "id": "pb_01JFW000000000000000REPLY1",
           "name": "Reply drafting",
           "enabled": true,
-          "when": "A direct message or mention asks a question directed at me.",
-          "do_instructions": "Read the thread and draft a concise reply in my voice.",
           "model": "sonnet",
           "budget": {
             "max_runs_per_hour": 3,
@@ -20,7 +18,9 @@
           },
           "preset": "reply",
           "created_at": "2026-12-15T09:00:00Z",
-          "updated_at": "2026-12-15T09:00:00Z"
+          "updated_at": "2026-12-15T09:00:00Z",
+          "prompt": "A direct message or mention asks a question directed at me. Read the thread and draft a concise reply in my voice.",
+          "autonomy": "propose_only"
         }
       ],
       "presets": [
@@ -28,12 +28,13 @@
           "slug": "commitments",
           "name": "Track my commitments",
           "description": "Surface promises or follow-ups you made so they are tracked without running an agent.",
-          "when": "I send a message or comment promising to follow up.",
           "model": "haiku",
           "budget": {
             "max_runs_per_hour": 3,
             "max_open_per_subject": 1
-          }
+          },
+          "prompt": "I send a message or comment promising to follow up.",
+          "autonomy": "propose_only"
         }
       ]
     }

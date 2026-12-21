@@ -1,5 +1,4 @@
 //! Putting away a card never erases the result of its latest attempt.
-use armageddon_proto::local_api::activity::{Happened, ListActivity};
 use armageddon_proto::local_api::proposals::{
     AnswerUnknown, ApproveGroup, CheckedBy, Defer, DeferProposal, DismissProposal, ListProposals,
     ProposalFilter, RejectProposal, RestoreProposal,
@@ -88,7 +87,7 @@ fn a_ticket_keeps_the_bridges_finding_across_restart_and_restore() {
     let page = store
         .proposal_page(&ListProposals {
             filter: ProposalFilter::NeedsYou,
-            workstream: None,
+            workstream_id: None,
             before: None,
             limit: None,
         })
@@ -97,14 +96,7 @@ fn a_ticket_keeps_the_bridges_finding_across_restart_and_restore() {
     let inbox = store.inbox(t("11:45"), t("00:00").into()).unwrap();
     assert!(inbox.rows.contains(&before.brief));
     assert_eq!(inbox.summary.counts.decided_today, 0);
-    let items = store.activity(&ListActivity::default()).unwrap().items;
-    assert_eq!(items.len(), 2);
-    assert!(
-        matches!(&items[0].item, Happened::Disposition { proposal } if proposal == &before.brief)
-    );
-    assert!(
-        matches!(&items[1].item, Happened::Action { proposal, .. } if proposal == &before.brief)
-    );
+    assert_eq!(count(&store, "activity"), 0);
     assert_eq!(store.next_wake().unwrap(), None);
     assert_eq!(store.wake(t("12:00")).unwrap(), Executed::default());
     assert_eq!(calls(&store, key), history);
@@ -161,7 +153,7 @@ fn rejection_and_deferral_keep_the_attempt_and_require_a_new_approval_to_retry()
         assert_eq!(card(&store, &id), before);
         assert_eq!(count(&store, "actions"), 1);
         assert_eq!(count(&store, "approvals"), 1);
-        assert_eq!(count(&store, "activity"), 3);
+        assert_eq!(count(&store, "activity"), 0);
         assert_eq!(store.next_wake().unwrap(), None);
         let retry = store
             .approve(&approve_params(&store, &id), t("12:01"))
@@ -185,7 +177,7 @@ fn last_reservation_uses_the_activity_index_in_sequence_order() {
         .unwrap();
     assert_eq!(
         steps,
-        ["SEARCH activity USING INDEX activity_by_proposal (proposal_id=?)"]
+        ["SEARCH actions USING INDEX actions_by_proposal (proposal_id=?)"]
     );
 }
 
@@ -237,18 +229,22 @@ fn a_late_answer_to_the_latest_attempt_is_visible_on_return() {
 
 #[test]
 fn a_canceled_retry_countdown_was_never_an_attempt() {
-    use armageddon_proto::local_api::autonomy::{Level, SetAutonomy};
+    use armageddon_proto::local_api::autonomy::{ApplyAutonomy, AutonomyChange, Level};
     use armageddon_proto::local_api::proposals::CancelCountdown;
     let (mut store, id, key, _) = set_up(Setup::Failed);
     let original = card(&store, &id);
+    let rev = store.autonomy().unwrap().revision.unwrap();
     store
-        .set_autonomy(
-            &SetAutonomy {
-                bridge: bridge("slack"),
-                kind: "message.reply".parse().unwrap(),
-                scope: None,
-                level: Level::Countdown { seconds: 120 },
-                confirmed: false,
+        .apply_autonomy(
+            &ApplyAutonomy {
+                revision: rev,
+                change: AutonomyChange::Set {
+                    bridge: bridge("slack"),
+                    kind: "message.reply".parse().unwrap(),
+                    scope: None,
+                    level: Level::Countdown { seconds: 120 },
+                    confirmed: false,
+                },
             },
             t("11:29"),
         )

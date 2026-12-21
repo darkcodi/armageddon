@@ -1,7 +1,8 @@
-//! The types every runtime shares: ids, roles' tools, events, answers and results.
+//! The types every runtime shares: ids, agent kinds, tools, events, answers and results.
 
 use std::fmt;
 
+pub use armageddon_proto::local_api::proposals::{AgentKind, SubagentCapability};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -63,44 +64,7 @@ impl fmt::Display for RequestId {
     }
 }
 
-/// The roles of plan §3.5.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Role {
-    Triage,
-    Summarize,
-    Drafter,
-    Assistant,
-    Investigator,
-    Reviewer,
-    Coder,
-}
-
-impl Role {
-    pub const ALL: [Role; 7] = [
-        Role::Triage,
-        Role::Summarize,
-        Role::Drafter,
-        Role::Assistant,
-        Role::Investigator,
-        Role::Reviewer,
-        Role::Coder,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Role::Triage => "triage",
-            Role::Summarize => "summarize",
-            Role::Drafter => "drafter",
-            Role::Assistant => "assistant",
-            Role::Investigator => "investigator",
-            Role::Reviewer => "reviewer",
-            Role::Coder => "coder",
-        }
-    }
-}
-
-/// Claude Code's built-in tools that a role may be given (`--tools`).
+/// Claude Code's built-in tools that an agent may be given (`--tools`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BuiltinTool {
     Read,
@@ -137,9 +101,8 @@ impl BuiltinTool {
 /// The name our MCP server has in `--mcp-config`, and so in every tool's rule.
 pub const MCP_SERVER: &str = "armageddon";
 
-/// The tools `armctl mcp` serves (plan §3.5). Their names use underscores: Claude Code
-/// turns a dot into `_`, and permission rules match the turned name (S3). None of them
-/// approves anything (I1, I6).
+/// The tools `armctl mcp` serves. Their names use underscores: Claude Code turns a dot into `_`,
+/// and permission rules match the turned name. None of them approves anything (I1, I6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum McpTool {
@@ -152,10 +115,16 @@ pub enum McpTool {
     ProposeAction,
     WithdrawProposal,
     AskUser,
+    SpawnSubagent,
+    ProposeSubagent,
+    ProposeAddFolder,
+    ProposePlaybook,
+    ProposePromise,
+    ProposeGitPush,
 }
 
 impl McpTool {
-    pub const ALL: [McpTool; 9] = [
+    pub const ALL: [McpTool; 15] = [
         McpTool::EventsSearch,
         McpTool::EventsGet,
         McpTool::WorkstreamGet,
@@ -165,6 +134,12 @@ impl McpTool {
         McpTool::ProposeAction,
         McpTool::WithdrawProposal,
         McpTool::AskUser,
+        McpTool::SpawnSubagent,
+        McpTool::ProposeSubagent,
+        McpTool::ProposeAddFolder,
+        McpTool::ProposePlaybook,
+        McpTool::ProposePromise,
+        McpTool::ProposeGitPush,
     ];
 
     /// The name `armctl mcp` gives the tool.
@@ -179,6 +154,12 @@ impl McpTool {
             McpTool::ProposeAction => "propose_action",
             McpTool::WithdrawProposal => "withdraw_proposal",
             McpTool::AskUser => "ask_user",
+            McpTool::SpawnSubagent => "spawn_subagent",
+            McpTool::ProposeSubagent => "propose_subagent",
+            McpTool::ProposeAddFolder => "propose_add_folder",
+            McpTool::ProposePlaybook => "propose_playbook",
+            McpTool::ProposePromise => "propose_promise",
+            McpTool::ProposeGitPush => "propose_git_push",
         }
     }
 
@@ -213,8 +194,8 @@ pub struct RunResult {
     /// The final text, when there is one.
     pub result: Option<String>,
     pub permission_denials: Vec<Value>,
-    /// Why the session couldn't start (`sandbox_required_unavailable` for a coder on a
-    /// host without the sandbox).
+    /// Why the session couldn't start (`sandbox_required_unavailable` on a host without the
+    /// sandbox).
     pub startup_failure_reason: Option<String>,
     /// The models it used, as `modelUsage` names them (`claude-haiku-5-5`).
     #[serde(default)]
@@ -229,12 +210,10 @@ pub struct PermissionRequest {
     pub tool_name: String,
     pub display_name: Option<String>,
     pub input: Value,
-    /// The path Claude Code asks about, if any: for Bash, a file the command writes (inside
-    /// the cwd too) or reads outside it (measured on 2.1.348).
+    /// The path Claude Code asks about, if any.
     pub blocked_path: Option<String>,
     pub reason: Option<String>,
-    /// What kind of reason Claude Code gives (`decision_reason_type`): `subcommandResults`
-    /// for a compound command, `other`, … (measured on 2.1.348).
+    /// What kind of reason Claude Code gives (`decision_reason_type`).
     #[serde(default)]
     pub reason_type: Option<String>,
 }
@@ -291,6 +270,13 @@ pub enum AgentEvent {
     /// longer be answered.
     PermissionCancelled {
         request_id: RequestId,
+    },
+    /// Claude Code compacted the session context (`/compact` or auto-compact).
+    Compacted {
+        trigger: String,
+        pre_tokens: Option<u64>,
+        post_tokens: Option<u64>,
+        duration_ms: Option<u64>,
     },
     /// One assistant message's usage, for live cost.
     Usage(Usage),

@@ -13,10 +13,8 @@
 //! | `agents.message` | decide | your message to a session |
 //! | `agents.open_live`, `agents.live_started`, `agents.hand_back` | decide | you drive it ([`live`]) |
 //! | `agents.retry` | decide | runs a failed session again |
+//! | `agents.compact` | operate | compacts a session's context |
 //! | `agents.settings_put` | decide | Settings → Agents |
-//! | `agents.investigate` | decide | starts an investigator on a card's proposal or event |
-//! | `agents.assistant`, `agents.ask_details` | read | the assistant and metadata for its transcript |
-//! | `agents.ask` | decide | explicit questions, follow-ups and Walk me through |
 //!
 //! | Topic | Snapshot | Push |
 //! | --- | --- | --- |
@@ -30,7 +28,6 @@
 //! The app draws them as text, attributed, never as markup and never in its own voice.
 
 pub mod asks;
-pub mod assistant;
 pub mod live;
 pub mod settings;
 pub mod transcript;
@@ -40,14 +37,13 @@ pub(crate) mod tests;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{BridgeId, EventId};
 use crate::time::Timestamp;
 
 use crate::local_api::bounds::{
     MAX_LABEL_CHARS, MAX_PAGE_BYTES, cut_text, gist, keep, keep_counted, shed, shed_counted,
 };
-use crate::local_api::ids::{Cursor, LiveId, ModelName, ProposalId, SessionId};
-use crate::local_api::proposals::AgentRole;
+use crate::local_api::ids::{Cursor, LiveId, ModelName, SessionId, WorkstreamId};
+use crate::local_api::proposals::{AgentKind, PlaybookRef, SubagentCapability};
 use crate::local_api::workstreams::WorkstreamTitle;
 
 use asks::{AskBrief, AskRow, AskWhat, Call, Cut, MAX_PATH_CHARS, MAX_SHORT_CHARS};
@@ -69,18 +65,25 @@ pub const MAX_FAILURE_CHARS: usize = 500;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionBrief {
     pub id: SessionId,
-    pub role: AgentRole,
-    /// A single automatic review can be inspected or stopped. It cannot accept
-    /// messages, retry or go live. The reviewer role alone does not imply this.
-    #[serde(default, skip_serializing_if = "crate::serde_util::is_default")]
-    pub automatic_review: bool,
-    /// A single automatic alert investigation supports Stop and a pending search
-    /// permission. Ordinary Investigator sessions still accept follow-ups.
-    #[serde(default, skip_serializing_if = "crate::serde_util::is_default")]
-    pub automatic_incident: bool,
-    /// "Checkout latency after v2.31.0"; `None` for a session in no workstream (the assistant).
+    pub kind: AgentKind,
+    /// For subagents: whether it is read-only or allowed to write granted workstream folders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability: Option<SubagentCapability>,
+    /// For subagents spawned by a Lead session, the parent Lead session id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session: Option<SessionId>,
+    /// The workstream this session belongs to, if any (`None` for the Categorizer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workstream_id: Option<WorkstreamId>,
+    /// Display id + title for the workstream, when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workstream: Option<WorkstreamTitle>,
+    /// Playbook that triggered this session, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playbook: Option<PlaybookRef>,
+    /// Short human-readable label (e.g. a subagent's task title).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     /// The model Claude Code reported, or the one asked for until it does.
     pub model: ModelName,
     pub state: SessionState,
@@ -199,6 +202,8 @@ pub struct AgentList {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListAgents {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workstream_id: Option<WorkstreamId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<Cursor>,
     /// See [`page_limit`](crate::local_api::proposals::page_limit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -243,19 +248,10 @@ pub struct RetryAgent {
     pub session: SessionId,
 }
 
-/// `agents.investigate`: *Investigate* from a card's ⋯ menu. An investigator starts on the
-/// proposal or the event, in its workstream if it has one. Answers the new session.
+/// `agents.compact`: compact a session's conversation history.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Investigate {
-    pub on: InvestigateOn,
-}
-
-/// `{"on": "proposal", "id": "prop_…"}` or `{"on": "event", "bridge": "splunk", "id": "…"}`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "on", rename_all = "snake_case")]
-pub enum InvestigateOn {
-    Proposal { id: ProposalId },
-    Event { bridge: BridgeId, id: EventId },
+pub struct CompactAgent {
+    pub session: SessionId,
 }
 
 /// A push on `agents`. `{"change": "changed", "session": {...}}`.
@@ -415,6 +411,9 @@ impl ToolCall {
             }
             Self::Bridge {
                 params, params_cut, ..
+            }
+            | Self::BridgeRead {
+                params, params_cut, ..
             } => {
                 let (cut, was_cut) = gist(params);
                 *params = cut;
@@ -422,6 +421,9 @@ impl ToolCall {
             }
             Self::EventsSearch { query, .. } => cut_str(query, MAX_TOOL_TEXT_CHARS),
             Self::WorkstreamNote { text } => cut_str(text, MAX_TOOL_TEXT_CHARS),
+            Self::SpawnSubagent { label, .. } => cut_str(label, MAX_LABEL_CHARS),
+            Self::ProposeAddFolder { path, .. } => cut_str(path, MAX_TOOL_PATH_CHARS),
+            Self::ProposeGitPush { branch, .. } => cut_str(branch, MAX_TOOL_TEXT_CHARS),
             Self::Other {
                 name,
                 input,
@@ -435,7 +437,11 @@ impl ToolCall {
             Self::EventsGet { .. }
             | Self::WorkstreamGet
             | Self::PinSet
-            | Self::ProposeAction { .. } => {}
+            | Self::ProposeAction { .. }
+            | Self::BridgePropose { .. }
+            | Self::ProposeSubagent { .. }
+            | Self::ProposePlaybook { .. }
+            | Self::ProposePromise { .. } => {}
         }
     }
 }
@@ -448,6 +454,18 @@ impl Entry {
             EntryWhat::Tool { call, .. } => call.fit(),
             EntryWhat::Ask { ask } => ask.fit(),
             EntryWhat::Resumed { .. } => {}
+            EntryWhat::EventBatch { events } => {
+                for event in events {
+                    event.event.raw = None;
+                }
+            }
+            EntryWhat::Compacted { summary } => {
+                if let Some(summary) = summary {
+                    cut_str(summary, MAX_SUMMARY_CHARS);
+                }
+            }
+            EntryWhat::ProposalCreated { proposal } => proposal.fit(),
+            EntryWhat::SubagentSpawned { label, .. } => cut_str(label, MAX_LABEL_CHARS),
             EntryWhat::Diff(diff) => {
                 cut_str(&mut diff.path, MAX_TOOL_PATH_CHARS);
                 if let DiffSource::Change { label } = &mut diff.source {
@@ -474,6 +492,12 @@ impl SessionBrief {
     pub fn fit(&mut self) {
         if let Some(workstream) = &mut self.workstream {
             cut_str(&mut workstream.title, MAX_LABEL_CHARS);
+        }
+        if let Some(playbook) = &mut self.playbook {
+            cut_str(&mut playbook.name, MAX_LABEL_CHARS);
+        }
+        if let Some(label) = &mut self.label {
+            cut_str(label, MAX_LABEL_CHARS);
         }
         match &mut self.state {
             SessionState::Working { doing: Some(call) } => call.fit(),

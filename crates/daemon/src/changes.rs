@@ -39,8 +39,9 @@ pub(crate) mod agents;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use armageddon_core::effects::SubagentLaunchRequest;
 use armageddon_proto::local_api::{
-    ActivityId, NoticeKind, ProposalId, WorkstreamId, workstreams::MAX_WORKSTREAMS,
+    ActivityId, NoticeKind, ProposalId, SessionId, WorkstreamId, workstreams::MAX_WORKSTREAMS,
 };
 use armageddon_proto::{BridgeId, ScopeId, Timestamp};
 use tokio::sync::Notify;
@@ -63,8 +64,8 @@ pub struct Dirty {
     pub(crate) kept: BTreeMap<BridgeId, BTreeSet<ScopeId>>,
     /// A proposal changed: the Inbox is read again.
     pub proposals: bool,
-    /// First run, a schedule or a sheet's seen state changed.
-    pub briefings: bool,
+    /// Workstream proposals changed: Home is read again.
+    pub home: bool,
     /// A workstream changed: the list is read again.
     pub workstreams: bool,
     /// Activity items were queued: the task drains them.
@@ -73,9 +74,6 @@ pub struct Dirty {
     pub activity_reset: bool,
     /// Pin changes were queued: the task drains them.
     pub pins: bool,
-    /// Bridges whose built-in My MRs pin may have changed (a `change.*` or `pipeline.*`
-    /// event, or a new hello).
-    pub my_mrs: BTreeSet<BridgeId>,
 }
 
 impl Dirty {
@@ -84,13 +82,12 @@ impl Dirty {
             && self.coverage.is_empty()
             && self.removed.is_empty()
             && !self.proposals
-            && !self.briefings
+            && !self.home
             && !self.agents
             && !self.workstreams
             && !self.activity
             && !self.activity_reset
             && !self.pins
-            && self.my_mrs.is_empty()
     }
 }
 
@@ -173,6 +170,31 @@ struct ActivityQueue {
     named: Unique<ActivityId>,
 }
 
+/// A wake event delivered to a workstream's persistent Lead agent.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum LeadWake {
+    /// One or more undelivered events exist for `workstream` (coalesced by the worker).
+    Events(WorkstreamId),
+    /// A write folder was granted to `workstream`.
+    FolderAdded {
+        workstream: WorkstreamId,
+        path: String,
+    },
+    /// A proposal belonging to `workstream` became stale (`NotSent` / `depends_on`).
+    StaleProposal {
+        proposal: ProposalId,
+        reason: String,
+    },
+    /// A spawned subagent finished, failed, or needs attention.
+    SubagentEnded {
+        workstream: WorkstreamId,
+        session: SessionId,
+        label: String,
+        status: String,
+        summary: Option<String>,
+    },
+}
+
 #[derive(Debug, Default)]
 pub struct Changes {
     /// A press on an agent's pin was kept for its owner.
@@ -180,7 +202,9 @@ pub struct Changes {
     pub(crate) answers:
         std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<crate::agents::Pending>>,
     pub(crate) intake: std::sync::OnceLock<std::sync::Weak<armageddon_agents::host::Intake>>,
-    pub(crate) rechecks: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<ProposalId>>,
+    pub(crate) lead_wakes: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<LeadWake>>,
+    pub(crate) subagent_launches:
+        std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<SubagentLaunchRequest>>,
     agents: Mutex<agents::Feed>,
     dirty: Mutex<Dirty>,
     touched: Mutex<HashSet<WorkstreamId>>,
@@ -201,10 +225,17 @@ impl Changes {
         }
     }
 
-    /// Queues an eligible stale/not-sent proposal for non-blocking agent re-check.
-    pub(crate) fn trigger_recheck(&self, id: ProposalId) {
-        if let Some(tx) = self.rechecks.get() {
-            let _ = tx.send(id);
+    /// Queues a wake for a workstream's persistent Lead agent.
+    pub(crate) fn lead_wake(&self, wake: LeadWake) {
+        if let Some(tx) = self.lead_wakes.get() {
+            let _ = tx.send(wake);
+        }
+    }
+
+    /// Queues an accepted `subagent.launch` request for immediate spawning.
+    pub(crate) fn launch_subagent(&self, req: SubagentLaunchRequest) {
+        if let Some(tx) = self.subagent_launches.get() {
+            let _ = tx.send(req);
         }
     }
 
@@ -219,12 +250,6 @@ impl Changes {
     /// The bridge's state or facts changed.
     pub fn bridge(&self, id: &BridgeId) {
         self.dirty().bridges.insert(id.clone());
-        self.wake.notify_one();
-    }
-
-    /// A `change.*` or `pipeline.*` event, or a new hello, arrived for `id`: rebuild its My MRs pin.
-    pub fn my_mrs(&self, id: &BridgeId) {
-        self.dirty().my_mrs.insert(id.clone());
         self.wake.notify_one();
     }
 
@@ -287,8 +312,9 @@ impl Changes {
         self.wake.notify_one();
     }
 
-    pub(crate) fn briefings(&self) {
-        self.dirty().briefings = true;
+    /// Workstream proposals changed (Home topic).
+    pub fn home(&self) {
+        self.dirty().home = true;
         self.wake.notify_one();
     }
 

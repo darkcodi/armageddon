@@ -13,9 +13,7 @@
 mod agents;
 mod attention;
 mod bridges;
-mod briefings;
 mod events;
-mod lapses;
 mod open_work;
 mod pins;
 mod playbooks;
@@ -35,13 +33,12 @@ use armageddon_proto::Timestamp;
 use rusqlite::{Connection, TransactionBehavior};
 
 pub use agents::{
-    AgentsError, AskChanges, AskSaved, AssistantFinish, AssistantFinished, AssistantInput,
-    AssistantOutcome, AssistantPending, AssistantPreview, AssistantSubmit, FETCH_AGAIN, Fetched,
-    IntakeEvent, Interrupted, LedgerCharge, LedgerEntry, LedgerReservation, MAX_ASK_KEY_BYTES,
-    MAX_ENTRIES, MAX_FETCHED, MAX_FETCHED_BYTES, MAX_HOST_BYTES, MAX_INTAKE_BATCH,
-    MAX_INTAKE_BYTES, MAX_LEDGER_SESSION_BYTES, MAX_REF_BYTES, MAX_RULE_BYTES, MAX_THREAD_BYTES,
-    MayPropose, Missing, NewAsk, NewEventDecision, RunEnded, RunOf, RunOutcome, Saved,
-    SessionRecord, StoredSession, StoredTriage, TRIAGE_KEPT_NS, TriageWrite,
+    AgentsError, AskChanges, AskSaved, CategorizationBatch, CategorizeAction, CategorizeItem,
+    CategorizerBatchResult, FETCH_AGAIN, Fetched, IntakeEvent, Interrupted, LedgerCharge,
+    LedgerEntry, LedgerReservation, MAX_ASK_KEY_BYTES, MAX_ENTRIES, MAX_FETCHED, MAX_FETCHED_BYTES,
+    MAX_HOST_BYTES, MAX_INTAKE_BATCH, MAX_INTAKE_BYTES, MAX_LEDGER_SESSION_BYTES, MAX_REF_BYTES,
+    MAX_RULE_BYTES, MayPropose, Missing, NewAsk, NewWorkstreamProposal, RunEnded, RunOf,
+    RunOutcome, Saved, SessionRecord, StoredSession,
 };
 pub use attention::NoticeAttention;
 pub use bridges::keyring::{
@@ -49,17 +46,12 @@ pub use bridges::keyring::{
 };
 pub use bridges::{CommandSpec, EnvValue, EnvVar, Mode, Registration};
 pub use events::{EventsReceipt, Revision, StoredEvent};
-pub use lapses::{BridgeLag, FLAP_NS};
 pub use open_work::{OpenProposalSummary, OpenRunSummary, OpenWorkContext, OpenWorkstreamSummary};
-pub use pins::{
-    AGENT_ROOM, BuiltinKind, BuiltinPin, MyMrsSource, OwedPress, PendingPress, PinPress, PinSet,
-    PinTold, TodaysPromise,
-};
+pub use pins::{AGENT_ROOM, OwedPress, PendingPress, PinPress, PinSet, PinTold};
 pub use playbooks::PlaybookBudgetCheck;
 pub use proposals::{
-    AgentProposed, Approved, AskContext, CallError, MAX_ASK_CONTEXT_BYTES, NewProposalPrecondition,
-    PayloadCheck, ProposalExtras, PushDraft, RecheckBasis, RecheckReply, StaleForRecheck,
-    WATCH_GRACE, WATCH_LIFE,
+    AgentProposed, Approved, CallError, NewProposalPrecondition, PayloadCheck, ProposalExtras,
+    PushDraft, WATCH_GRACE, WATCH_LIFE,
 };
 pub use report::ScopeNow;
 pub use requests::{
@@ -85,6 +77,11 @@ pub enum StoreError {
         "the database is from a newer Armageddon (schema version {found}; this build knows up to {known})"
     )]
     TooNew { found: i64, known: i64 },
+    /// Existing database has tables from an older/incompatible schema (not ARM3).
+    #[error(
+        "incompatible database schema (application_id 0x{found:08x}; expected 0x{expected:08x} for Armageddon v0.3.0)"
+    )]
+    IncompatibleSchema { found: i32, expected: i32 },
     /// A stored value didn't read back: the file was changed by something else.
     #[error("a stored {what} doesn't read back: {message}")]
     Decode { what: &'static str, message: String },
@@ -175,24 +172,40 @@ impl Store {
 /// `foreign_keys` off, set before it begins, and commits only if `foreign_key_check` finds
 /// nothing; they are on again after, whatever happened.
 fn migrate(conn: &mut Connection, known: i64) -> Result<(), StoreError> {
+    let app_id: i32 = conn.pragma_query_value(None, "application_id", |row| row.get(0))?;
+    let has_tables: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view', 'trigger'))",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_tables && app_id != schema::APPLICATION_ID {
+        return Err(StoreError::IncompatibleSchema {
+            found: app_id,
+            expected: schema::APPLICATION_ID,
+        });
+    }
     let found: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if !(0..=known).contains(&found) {
         return Err(StoreError::TooNew { found, known });
     }
-    let rebuilds = schema::REBUILDS.iter().any(|v| *v > found && *v <= known);
-    if rebuilds {
-        conn.pragma_update(None, "foreign_keys", false)?;
-    }
-    let done = run_steps(conn, rebuilds, known);
-    if rebuilds {
-        conn.pragma_update(None, "foreign_keys", true)?;
-    }
-    done
+    run_steps(conn, known)
 }
 
-fn run_steps(conn: &mut Connection, check: bool, known: i64) -> Result<(), StoreError> {
+fn run_steps(conn: &mut Connection, known: i64) -> Result<(), StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    // Read again inside the transaction: another process may have migrated meanwhile.
+    // Re-check inside the transaction in case another process initialized concurrently.
+    let app_id: i32 = tx.pragma_query_value(None, "application_id", |row| row.get(0))?;
+    let has_tables: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view', 'trigger'))",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_tables && app_id != schema::APPLICATION_ID {
+        return Err(StoreError::IncompatibleSchema {
+            found: app_id,
+            expected: schema::APPLICATION_ID,
+        });
+    }
     let found: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if !(0..=known).contains(&found) {
         return Err(StoreError::TooNew { found, known });
@@ -202,28 +215,10 @@ fn run_steps(conn: &mut Connection, check: bool, known: i64) -> Result<(), Store
         .skip_while(|(n, _)| *n <= found)
     {
         tx.execute_batch(step)?;
-        if done == 20 {
-            proposals::upgrade_targets(&tx)?;
-        } else if done == 21 {
-            proposals::upgrade_countdowns(&tx)?;
-        } else if done == 25 && (1..24).contains(&found) {
-            proposals::review_legacy_approvals(&tx)?;
-        } else if done == 30 {
-            proposals::upgrade_heads(&tx)?;
-        }
         tx.pragma_update(None, "user_version", done)?;
     }
-    if check {
-        let broken: i64 =
-            tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
-                row.get(0)
-            })?;
-        if broken != 0 {
-            return Err(StoreError::decode(
-                "schema",
-                format!("{broken} rows refer to nothing after the migration"),
-            ));
-        }
+    if found == 0 {
+        tx.pragma_update(None, "application_id", schema::APPLICATION_ID)?;
     }
     tx.commit()?;
     Ok(())

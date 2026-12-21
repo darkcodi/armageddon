@@ -96,18 +96,8 @@ impl Palette {
             return;
         }
         let mut commands = vec![
-            Item::new(Target::Go(Place::Inbox), "inbox", "Go to Inbox"),
-            Item::new(Target::Go(Place::Agents), "terminal", "Go to Agents"),
-            Item::new(
-                Target::Go(Place::Activity),
-                "rotate-ccw-clock",
-                "Go to Activity",
-            ),
-            Item::new(
-                Target::Go(Place::Workstreams),
-                "list-checks",
-                "Go to Workstreams",
-            ),
+            Item::new(Target::Go(Place::Home), "house", "Go to Home"),
+            Item::new(Target::Go(Place::Events), "activity", "Go to Events"),
         ];
         if self.source.create {
             commands.push(Item::new(Target::NewWorkstream, "plus", "New workstream"));
@@ -174,13 +164,13 @@ impl Palette {
             let mut row = Item::new(
                 Target::Decision(Box::new(p.clone())),
                 glyph,
-                visible(&list::row_title(&p, bridges)),
+                visible(&crate::inbox::title::row_title(&p, bridges)),
             );
-            let state = list::state_words(p.state.name());
+            let state = format!("{:?}", p.state.name());
             row.end = if p.needs_you {
                 place.clone()
             } else {
-                state.into()
+                state.clone()
             };
             row.detail = format!("{state} · {place}\n{}", p.id);
             self.push_hit(Decisions, p.id.to_string(), hit.matched, row);

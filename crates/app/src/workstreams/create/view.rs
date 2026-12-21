@@ -216,15 +216,41 @@ impl Render for Create {
                     .line_height(px(20.)),
             ),
         );
-        let choices = [Priority::Low, Priority::Normal, Priority::High];
+        let folders = ui::field_box(
+            ui::FieldLook {
+                focused: self.folders.focus_handle(cx).is_focused(w),
+                ..look
+            },
+            cx,
+        )
+        .debug_selector(|| "new-folders".into())
+        .h(px(60.))
+        .items_start()
+        .child(
+            div().typed().min_w_0().flex_1().child(
+                Textarea::new(&self.folders)
+                    .appearance(false)
+                    .disabled(look.disabled)
+                    .px_0()
+                    .py_0()
+                    .text_size(px(13.))
+                    .line_height(px(20.)),
+            ),
+        );
+        let choices = [
+            Priority::Urgent,
+            Priority::High,
+            Priority::Normal,
+            Priority::Low,
+        ];
         let this = cx.weak_entity();
         let priority = ui::segmented(
             "new-priority",
-            &["Low", "Normal", "High"],
+            &["Urgent", "High", "Normal", "Low"],
             choices
                 .iter()
                 .position(|p| *p == self.priority)
-                .unwrap_or(1),
+                .unwrap_or(2),
             &self.segment,
             move |i, _, cx| {
                 this.update(cx, |v, cx| {
@@ -245,8 +271,9 @@ impl Render for Create {
             .flex_none()
             .child(field("Title", title, cx))
             .child(field("Goal", goal, cx))
-            .child(field("Links", self.links(w, cx), cx))
-            .child(field("Priority", h_flex().child(priority), cx));
+            .child(field("Priority", h_flex().child(priority), cx))
+            .child(field("Write folders", folders, cx))
+            .child(field("Links (optional)", self.links(w, cx), cx));
         let disabled = !can_create(cx);
         let epoch = self.picker.epoch;
         let cancel = button(

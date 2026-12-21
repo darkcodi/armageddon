@@ -125,32 +125,6 @@ pub(in crate::store::proposals) fn bind(
     Ok(())
 }
 
-/// A git.push rests on its merge request's head being `sha`, its commit's parent, as read at
-/// `fetched` with the rest of its evidence: bound and checked as a review card's head.
-pub(in crate::store::proposals) fn bind_at(
-    conn: &Connection,
-    id: &ProposalId,
-    n: u32,
-    sha: &str,
-    fetched: Timestamp,
-) -> Result<(), StoreError> {
-    conn.prepare_cached(
-        "INSERT INTO proposal_heads(proposal_id,n,sha,fetched_at) VALUES (?1,?2,?3,?4)",
-    )?
-    .execute(params![id.as_str(), n, sha, ns(fetched)?])?;
-    invalidate(conn, id.as_str(), n)?;
-    Ok(())
-}
-
-/// Checks revision `n` of `id` against its merge request's latest head: `true` if it went stale.
-pub(in crate::store::proposals) fn invalidate(
-    conn: &Connection,
-    id: &str,
-    n: u32,
-) -> Result<bool, StoreError> {
-    Ok(conn.prepare_cached(INVALIDATE)?.execute(params![id, n])? != 0)
-}
-
 pub(in crate::store::proposals) fn finding(
     conn: &Connection,
     id: &ProposalId,
@@ -212,45 +186,6 @@ pub(in crate::store::proposals) fn mark_if_needed(
         return Ok(true);
     }
     Ok(false)
-}
-
-/// V29 kept the last metadata for each event, not its old SHA values.
-/// Replay only evidence still attributable to the current sender.
-/// No synthetic event, watch, approval or executor call during migration.
-pub(in crate::store) fn upgrade_heads(conn: &Connection) -> Result<(), StoreError> {
-    let mut cards = conn.prepare(
-        "SELECT id,revision FROM proposals
-         WHERE kind IN ('change.comment','change.approve') AND orphaned=0",
-    )?;
-    let mut rows = cards.query([])?;
-    while let Some(r) = rows.next()? {
-        bind(
-            conn,
-            &checked("proposal id", r.get::<_, String>(0)?)?,
-            r.get(1)?,
-        )?;
-    }
-    let mut events = conn.prepare(
-        "SELECT e.bridge_id,e.event,e.seen_at FROM events e JOIN bridges b USING(bridge_id)
-        WHERE e.kind GLOB 'change.*' AND e.deleted=0 AND e.link_source=b.link_source
-          AND json_type(e.event,'$.fields.head_sha')='text'
-          AND (e.change_seq>coalesce((SELECT last_change FROM attention_detached WHERE bridge_id=e.bridge_id),0)
-            OR EXISTS(SELECT 1 FROM attention_refreshed WHERE bridge_id=e.bridge_id AND event_id=e.id))
-        ORDER BY e.change_seq",
-    )?;
-    let mut rows = events.query([])?;
-    while let Some(r) = rows.next()? {
-        let event: Event = serde_json::from_str(&r.get::<_, String>(1)?)
-            .map_err(|e| StoreError::decode("event", e))?;
-        ingested(
-            conn,
-            &checked("bridge", r.get::<_, String>(0)?)?,
-            &event,
-            from_ns(r.get(2)?).into(),
-            &mut Executed::default(),
-        )?;
-    }
-    Ok(())
 }
 
 #[test]

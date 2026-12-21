@@ -34,13 +34,14 @@
 
 use std::collections::HashSet;
 
+use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
 
 use crate::actions::{Preconditions, Receipt};
 use crate::error::{ErrorDetail, Problem};
 use crate::events::{Actor, Location};
-use crate::ids::{BridgeId, IdempotencyKey, Link, Name, Ref};
+use crate::ids::{BridgeId, IdempotencyKey, Link, Ref};
 use crate::jcs::{JcsError, PayloadHash};
 use crate::limits::MAX_CALL_BODY_BYTES;
 use crate::requests::{ChangeDiffResult, ObjectResult};
@@ -52,14 +53,15 @@ use super::attention::BreakThrough;
 use super::autonomy::AutonomyRevision;
 use super::bounds::{MAX_LABEL_CHARS, json_len, too_long};
 use super::events::FoundEvent;
-use super::ids::{Cursor, ProposalId, RuleId, SessionId, WatchId, WorkstreamId};
+use super::ids::{
+    Cursor, ModelName, PlaybookId, ProposalId, RuleId, SessionId, WatchId, WorkstreamId,
+};
+use super::playbooks::PlaybookAutonomy;
 use super::rules::{FindingCategory, NewRule};
-use super::workstreams::{WorkstreamState, WorkstreamTitle};
+use super::workstreams::WorkstreamTitle;
 
-mod deferrals;
 mod preview;
 mod push;
-pub use deferrals::*;
 pub use preview::check_preview_fields;
 pub use push::*;
 
@@ -92,8 +94,24 @@ pub const MAX_WATCH_KINDS: usize = 20;
 /// A page unless asked for another number, and the most a page gives.
 pub const PAGE: u32 = 50;
 pub const MAX_PAGE: u32 = 200;
-/// Maximum automatic agent re-checks for a stale proposal before leaving it for the person.
-pub const MAX_PROPOSAL_RECHECKS: u32 = 3;
+
+/// Playbook attribution carried on proposals, sessions, and activity items.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaybookRef {
+    pub id: PlaybookId,
+    pub name: String,
+}
+
+/// Where a proposal originated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalOrigin {
+    Playbook,
+    Proactive,
+    UserChat,
+    #[default]
+    System,
+}
 
 /// The page size asked for, within 1 to [`MAX_PAGE`]; [`PAGE`] when `None`.
 pub fn page_limit(limit: Option<u32>) -> u32 {
@@ -137,9 +155,12 @@ pub struct ProposalBrief {
     /// Set whether focus is on or not ([`FocusOn`](super::attention::FocusOn)).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub breaks_through: Option<BreakThrough>,
-    /// How many times a stale proposal has been sent back to an agent for re-check.
+    /// The playbook that triggered this proposal, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playbook: Option<PlaybookRef>,
+    /// Where this proposal came from.
     #[serde(default, skip_serializing_if = "is_default")]
-    pub recheck_count: u32,
+    pub origin: ProposalOrigin,
 }
 
 /// An action, or a suggestion. `{"type": "action", ...}` or `{"type": "suggestion", ...}`.
@@ -167,25 +188,52 @@ pub struct ActionBrief {
     pub gist_cut: bool,
 }
 
-/// What a suggestion would do. `{"suggestion": "workstream.start", ...}`.
+/// What a suggestion would do. `{"suggestion": "subagent.launch", ...}`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "suggestion")]
 pub enum Suggestion {
-    /// "Start a workstream for PAY-57?"
-    #[serde(rename = "workstream.start")]
-    WorkstreamStart {
-        /// The source's words: "PAY-57 Refund webhook retries".
+    /// Propose launching a subagent inside the workstream.
+    #[serde(rename = "subagent.launch")]
+    SubagentLaunch {
         title: String,
-        /// Agent or source text: "Retry failed refund webhooks with backoff…".
+        task: String,
+        capability: SubagentCapability,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        goal: Option<String>,
-        #[serde(
-            default,
-            deserialize_with = "or_default",
-            skip_serializing_if = "Vec::is_empty"
-        )]
-        links: Vec<Ref>,
-        state: WorkstreamState,
+        model: Option<ModelName>,
+        why: String,
+    },
+    /// Propose granting a local write folder to the workstream.
+    #[serde(rename = "workstream.add_folder")]
+    WorkstreamAddFolder { path: String, reason: String },
+    /// Propose creating a new plain-English playbook.
+    #[serde(rename = "playbook.create")]
+    PlaybookCreate {
+        name: String,
+        prompt: String,
+        autonomy: PlaybookAutonomy,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<ModelName>,
+        reason: String,
+    },
+    /// Propose updating an existing plain-English playbook.
+    #[serde(rename = "playbook.update")]
+    PlaybookUpdate {
+        playbook_id: PlaybookId,
+        name: String,
+        prompt: String,
+        autonomy: PlaybookAutonomy,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<ModelName>,
+        reason: String,
+    },
+    /// Propose adding a promise (commitment) to the workstream.
+    #[serde(rename = "promise.add")]
+    PromiseAdd {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<Actor>,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        due: Option<Date>,
     },
     /// "Finish setting up Confluence": the bridge needs settings. Accepting opens them.
     #[serde(rename = "bridge.setup")]
@@ -284,13 +332,6 @@ pub struct ActionDetail {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub depends_on: Vec<Ref>,
-    /// How many times a stale proposal has been sent back to an agent for re-check.
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub recheck_count: u32,
-    /// Once a precondition check fails, the proposal can never auto-send and requires explicit
-    /// approval (`Ask`).
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub recheck_requires_ask: bool,
     /// [`PayloadHash::of`] the kind, `payload` and `preconditions`.
     pub payload_hash: PayloadHash,
     /// An edit you left without approving.
@@ -326,56 +367,58 @@ pub struct RevisionEntry {
     pub at: Timestamp,
 }
 
-/// Who wrote something: a revision, a note. `{"by": "agent", "role": "drafter"}`.
+/// Who wrote something: a revision, a note. `{"by": "lead", "session": "ses_…"}`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "by", rename_all = "snake_case")]
 pub enum Author {
     You,
-    Agent {
-        role: AgentRole,
+    Lead {
+        session: SessionId,
     },
-    Playbook {
-        name: Name,
+    Subagent {
+        session: SessionId,
+        label: String,
     },
+    Categorizer,
     /// `dev.propose`.
     Dev,
 }
 
-/// The roles of plan §3.5, as the agents name them.
+/// The three primitive agent kinds in Armageddon v0.3.0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum AgentRole {
-    Triage,
-    Summarize,
-    Drafter,
-    Assistant,
-    Investigator,
-    Reviewer,
-    Coder,
+pub enum AgentKind {
+    Categorizer,
+    Lead,
+    Subagent,
 }
 
-impl AgentRole {
-    /// Every role, in plan §3.5's order.
-    pub const ALL: [AgentRole; 7] = [
-        AgentRole::Triage,
-        AgentRole::Summarize,
-        AgentRole::Drafter,
-        AgentRole::Assistant,
-        AgentRole::Investigator,
-        AgentRole::Reviewer,
-        AgentRole::Coder,
-    ];
+impl AgentKind {
+    pub const ALL: [AgentKind; 3] = [AgentKind::Categorizer, AgentKind::Lead, AgentKind::Subagent];
 
     /// Its name on the wire.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Triage => "triage",
-            Self::Summarize => "summarize",
-            Self::Drafter => "drafter",
-            Self::Assistant => "assistant",
-            Self::Investigator => "investigator",
-            Self::Reviewer => "reviewer",
-            Self::Coder => "coder",
+            Self::Categorizer => "categorizer",
+            Self::Lead => "lead",
+            Self::Subagent => "subagent",
+        }
+    }
+}
+
+/// What a subagent is allowed to modify.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentCapability {
+    ReadOnly,
+    WriteFolders,
+}
+
+impl SubagentCapability {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::WriteFolders => "write_folders",
         }
     }
 }
@@ -443,15 +486,15 @@ pub struct Claim {
     pub verified: bool,
 }
 
-/// Who prepared a proposal. `{"by": "agent", "role": "reviewer", "session": "…"}`.
+/// Who prepared a proposal. `{"by": "agent", "kind": "lead", "session": "…"}`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "by", rename_all = "snake_case")]
 pub enum Provenance {
-    /// A named playbook. A drafter reply recheck can use a single model call without a session.
-    Playbook { name: Name },
-    /// An agent's session: *View session*.
-    Agent { role: AgentRole, session: SessionId },
-    /// `dev.propose`, standing in for an agent until M6.
+    /// A playbook-attributed run.
+    Playbook { id: PlaybookId, name: String },
+    /// A lead or subagent session: *View session*.
+    Agent { kind: AgentKind, session: SessionId },
+    /// `dev.propose`.
     Dev,
 }
 
@@ -1030,7 +1073,7 @@ pub struct GetProposal {
 pub struct ListProposals {
     pub filter: ProposalFilter,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workstream: Option<WorkstreamId>,
+    pub workstream_id: Option<WorkstreamId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<Cursor>,
     /// See [`page_limit`].
@@ -1283,17 +1326,10 @@ impl SaveDraft {
     }
 }
 
-/// `proposals.recheck` revisits a stale reply using current thread evidence.
-/// A successful call leaves a new revision pending for approval, even under Auto.
-/// Only an unsent, non-broadcast reply from its original, finished reply-only drafter qualifies.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Recheck {
-    pub id: ProposalId,
-}
-
-/// `suggestions.accept`: run a suggestion. Starting a workstream answers with the workstream in
-/// `accepted`; a rule card adds exactly its rule ([`rules`](super::rules)); a bridge's setup is accepted as seen. On
-/// an action it is `invalid_params` at `id`.
+/// `suggestions.accept`: run a suggestion. A rule card adds exactly its rule
+/// ([`rules`](super::rules)); a bridge's setup is accepted as seen; subagent launches, folder
+/// additions, playbook creates/updates, and promises run inside the workstream. On an action it
+/// is `invalid_params` at `id`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcceptSuggestion {
     pub id: ProposalId,
@@ -1337,8 +1373,9 @@ mod tests {
     /// a deferral by time or by watch.
     #[test]
     fn the_wire_shapes_are_as_documented() {
-        let suggestion = json!({"type": "suggestion", "suggestion": "workstream.start",
-            "title": "PAY-57 Refund webhook retries", "links": ["jira:issue:PAY-57"], "state": "next"});
+        let suggestion = json!({"type": "suggestion", "suggestion": "subagent.launch",
+            "title": "Investigate p95", "task": "Check latency logs", "capability": "read_only",
+            "why": "Alert fired 20 min ago"});
         assert_eq!(again::<What>(suggestion.clone()), suggestion);
         let action = json!({"type": "action", "bridge": "slack", "kind": "message.reply",
             "revision": 2, "gist": {"text": "hi"}});
@@ -1357,11 +1394,11 @@ mod tests {
                 "a key it doesn't know is ignored"
             );
         }
-        let set = json!({"bridge": "slack", "kind": "message.react", "level": "countdown",
-            "seconds": 30});
+        let apply = json!({"revision": "r1", "change": {"op": "set", "bridge": "slack",
+            "kind": "message.react", "level": "countdown", "seconds": 30}});
         assert_eq!(
-            again::<super::super::autonomy::SetAutonomy>(set.clone()),
-            set
+            again::<super::super::autonomy::ApplyAutonomy>(apply.clone()),
+            apply
         );
         let pending = json!({"state": "pending"});
         assert_eq!(again::<ProposalState>(pending.clone()), pending);
@@ -1370,7 +1407,7 @@ mod tests {
     fn packet() -> Packet {
         serde_json::from_value(json!({
             "why_now": "Dana asked 2 h ago, and the release is Thursday",
-            "provenance": {"by": "agent", "role": "drafter", "session": "ses_01JFN0000000000000DRAFTER1"},
+            "provenance": {"by": "agent", "kind": "lead", "session": "ses_01JFN0000000000000DRAFTER1"},
             "prepared_at": "2026-12-15T11:18:00Z"
         }))
         .unwrap()
@@ -1651,8 +1688,7 @@ mod tests {
     }
 
     #[test]
-    fn precondition_displays_depends_on_and_recheck_fields_round_trip() {
-        assert_eq!(MAX_PROPOSAL_RECHECKS, 3);
+    fn precondition_displays_round_trip() {
         let display = PreconditionDisplay {
             bridge: "slack".parse().unwrap(),
             name: "slack.thread_quiet_since".try_into().unwrap(),

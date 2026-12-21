@@ -77,7 +77,6 @@
       "remote": "ssh://git@gitlab.acme.dev/pay/api.git",
       "branch": "billing-minor-units",
       "new": "e7a2c94f1d0b38e65a9f2c7d4b1e08a3f6c5d927",
-      "project": "gitlab:project:pay/api",
       "change": "gitlab:mr:pay/api!120",
       "base": "c81e4f0a9b27d36e5f1c0a8b4d92e7f3a6c5b018",
       "author": {
@@ -88,13 +87,14 @@
         "name": "Zed Ward",
         "email": "zed@acme.dev"
       },
-      "message": "Round prorated amounts half up\n\nInteger division truncated 1666.5 to 1666; test_proration expects 1667.\n"
+      "message": "Round prorated amounts half up\n\nInteger division truncated 1666.5 to 1666; test_proration expects 1667.\n",
+      "folder": "/home/ana/src/pay/api"
     },
     "preconditions": {
       "remote_ref_at": "c81e4f0a9b27d36e5f1c0a8b4d92e7f3a6c5b018"
     },
-    "canonical": "{\"kind\":\"git.push\",\"payload\":{\"author\":{\"email\":\"zed@acme.dev\",\"name\":\"Zed Ward\"},\"base\":\"c81e4f0a9b27d36e5f1c0a8b4d92e7f3a6c5b018\",\"branch\":\"billing-minor-units\",\"change\":\"gitlab:mr:pay/api!120\",\"committer\":{\"email\":\"zed@acme.dev\",\"name\":\"Zed Ward\"},\"message\":\"Round prorated amounts half up\\n\\nInteger division truncated 1666.5 to 1666; test_proration expects 1667.\\n\",\"new\":\"e7a2c94f1d0b38e65a9f2c7d4b1e08a3f6c5d927\",\"project\":\"gitlab:project:pay/api\",\"remote\":\"ssh://git@gitlab.acme.dev/pay/api.git\"},\"preconditions\":{\"remote_ref_at\":\"c81e4f0a9b27d36e5f1c0a8b4d92e7f3a6c5b018\"}}",
-    "payload_hash": "d5d0457461ca1d6bf21cbb795e2cf5ec54761e9485e1fc367260d4cba2a32ac5"
+    "canonical": "{\"kind\":\"git.push\",\"payload\":{\"author\":{\"email\":\"zed@acme.dev\",\"name\":\"Zed Ward\"},\"base\":\"c81e4f0a9b27d36e5f1c0a8b4d92e7f3a6c5b018\",\"branch\":\"billing-minor-units\",\"change\":\"gitlab:mr:pay/api!120\",\"committer\":{\"email\":\"zed@acme.dev\",\"name\":\"Zed Ward\"},\"folder\":\"/home/ana/src/pay/api\",\"message\":\"Round prorated amounts half up\\n\\nInteger division truncated 1666.5 to 1666; test_proration expects 1667.\\n\",\"new\":\"e7a2c94f1d0b38e65a9f2c7d4b1e08a3f6c5d927\",\"remote\":\"ssh://git@gitlab.acme.dev/pay/api.git\"},\"preconditions\":{\"remote_ref_at\":\"c81e4f0a9b27d36e5f1c0a8b4d92e7f3a6c5b018\"}}",
+    "payload_hash": "17b89d0446cb429c973f943c6181743561fd37a8bbd25ce11c3bd5a8d53922e8"
   },
   {
     "note": "The vector jcs.rs and actions.rs check too",

@@ -8,8 +8,8 @@ use std::path::Path;
 
 use armageddon_agents::fake::{FakeInference, FakeRuntime, HostAction, Script, Step};
 use armageddon_agents::{
-    AgentEvent, AgentRuntime, Budget, InferenceError, InferenceRequest, PermissionAnswer,
-    RequestId, Role, RunResult, RuntimeError, generate,
+    AgentEvent, AgentKind, AgentRuntime, Budget, InferenceError, InferenceRequest,
+    PermissionAnswer, RequestId, RunResult, RuntimeError, SubagentCapability, generate,
 };
 use common::*;
 use serde::Deserialize;
@@ -50,7 +50,11 @@ fn script() -> Script {
 /// Plays the script as a daemon would, and returns what each side saw.
 async fn play(rt: &FakeRuntime) -> Vec<AgentEvent> {
     let mut h = rt
-        .start(spec(Role::Investigator, Path::new("/data/runs/r1")))
+        .start(spec(
+            AgentKind::Lead,
+            SubagentCapability::ReadOnly,
+            Path::new("/data/runs/r1"),
+        ))
         .await
         .unwrap();
     let mut seen = Vec::new();
@@ -149,7 +153,11 @@ async fn stop_and_resume_are_recorded() {
         },
         Script::default(),
     ]);
-    let s = spec(Role::Reviewer, Path::new("/data/runs/r1"));
+    let s = spec(
+        AgentKind::Subagent,
+        SubagentCapability::ReadOnly,
+        Path::new("/data/runs/r1"),
+    );
     let mut h = rt.start(s.clone()).await.unwrap();
     assert!(matches!(next(&mut h).await, Some(AgentEvent::Init { .. })));
     w(h.stop()).await.unwrap();
@@ -192,7 +200,7 @@ async fn fake_inference_answers_in_order_and_records() {
         FakeInference::value(json!({"wrong": 1})),
     ]);
     let req = InferenceRequest {
-        role: Role::Summarize,
+        kind: AgentKind::Categorizer,
         cwd: "/data/runs/s".into(),
         model: None,
         system_prompt: "Summarise.".into(),
@@ -224,7 +232,11 @@ async fn a_resumed_session_plays_nothing_before_its_message() {
         on_start: vec![Step::Hang],
         turns: vec![],
     }]);
-    let s = spec(Role::Reviewer, Path::new("/data/runs/r1"));
+    let s = spec(
+        AgentKind::Subagent,
+        SubagentCapability::ReadOnly,
+        Path::new("/data/runs/r1"),
+    );
     let r = rt.resume(s).await;
     assert!(matches!(r, Err(RuntimeError::Other(_))), "{r:?}");
     assert!(rt.record().actions().is_empty());

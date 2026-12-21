@@ -40,19 +40,15 @@ pub(super) struct Row {
 }
 
 fn who(by: Asker) -> &'static str {
-    use armageddon_proto::local_api::proposals::AgentRole::*;
+    use armageddon_proto::local_api::proposals::AgentKind::*;
     match by {
         Asker::You => "You",
         Asker::Daemon => "Daemon",
         Asker::Policy => "Autonomy",
-        Asker::Agent { role } => match role {
-            Triage => "Triage",
-            Summarize => "Summarize",
-            Drafter => "Drafter",
-            Assistant => "Assistant",
-            Investigator => "Investigator",
-            Reviewer => "Reviewer",
-            Coder => "Coder",
+        Asker::Agent { kind } => match kind {
+            Categorizer => "Categorizer",
+            Lead => "Lead",
+            Subagent => "Subagent",
         },
     }
 }

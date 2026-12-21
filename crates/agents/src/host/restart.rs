@@ -56,7 +56,6 @@ fn order(r: &SessionRecord) -> armageddon_proto::time::Timestamp {
 pub(super) async fn run(shared: &Arc<Shared>) -> Result<(), HostError> {
     let p = &shared.parts;
     let now: armageddon_proto::time::Timestamp = p.wall.now().into();
-    let panel = super::assistant::recover(shared).await?;
     let interrupted = p.store.interrupt_runs().await?;
     for row in interrupted.asks.removed {
         let session: HostSessionId = row.session.clone();
@@ -65,19 +64,8 @@ pub(super) async fn run(shared: &Arc<Shared>) -> Result<(), HostError> {
             .await?;
     }
     let mut open = p.store.open_sessions().await?;
-    for rec in &open {
-        rec.check_incident_marker(false)?;
-    }
     open.sort_by_key(order);
     for mut rec in open {
-        if shared.panel.owns(&rec.id) != rec.is_panel() {
-            return Err(super::StoreError::Failed("Inconsistent Ask session".into()).into());
-        }
-        // The Coder host's own recover() closes a fix a restart cut.
-        if rec.is_panel() || rec.setup.first.kind == super::TurnKind::Review || rec.is_coder() {
-            continue;
-        }
-
         // Each wait asked again; one that can't be is out, and the session told.
         let mut lost = false;
         for wait in std::mem::take(&mut rec.bridge_waits) {
@@ -186,9 +174,6 @@ pub(super) async fn run(shared: &Arc<Shared>) -> Result<(), HostError> {
             }
             _ => {}
         }
-    }
-    if let Some(p) = panel {
-        super::assistant::resume(shared, p)?;
     }
     Ok(())
 }

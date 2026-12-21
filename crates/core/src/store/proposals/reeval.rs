@@ -15,13 +15,16 @@
 //! Each change that moves at least one card writes one `Happened::Rule` Activity row with its
 //! counts and names it in [`Executed::activity`]; a no-op writes none.
 
+use std::collections::BTreeMap;
+
+use armageddon_proto::IdempotencyKey;
 use armageddon_proto::local_api::proposals::Packet;
 use armageddon_proto::local_api::rules::RulePart;
-use armageddon_proto::local_api::{ProposalId, ProposalState};
-use armageddon_proto::{IdempotencyKey, LocalActionKind};
+use armageddon_proto::local_api::{ProposalId, ProposalState, WorkstreamId};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::activity::add_rule_activity;
+
 use super::dispositions::restore_target;
 use super::{Kind, Row, StoreError, checked, countdown, load, revision, set_state};
 use crate::effects::Executed;
@@ -51,14 +54,14 @@ pub(super) const NEVER_CANDIDATES: &str = "SELECT p.id
    AND p.state_name IN ('pending', 'counting_down')
  ORDER BY p.seq";
 
-/// Still-current pending `git.push` proposals whose `pushes.project` matches a `never` rule's
+/// Still-current pending `git.push` proposals whose `pushes.branch` matches a `never` rule's
 /// target (since `proposals.target` holds `change` for `git.push`).
 const NEVER_PUSH_PROJECT_CANDIDATES: &str = "SELECT p.id
  FROM pushes s
  JOIN proposals p ON p.id = s.proposal_id
  JOIN bridges b ON b.bridge_id = p.bridge_id AND b.removing = 0
- WHERE s.bridge_id = ?1
-   AND s.project = ?2
+ WHERE p.bridge_id = ?1
+   AND s.branch = ?2
    AND p.state_name = 'pending'
  ORDER BY p.seq";
 
@@ -90,8 +93,7 @@ pub(in crate::store) fn on(
     now: jiff::Timestamp,
     out: &mut Executed,
 ) -> Result<(), StoreError> {
-    let mut hidden: u32 = 0;
-    let mut held: u32 = 0;
+    let mut per_ws: BTreeMap<WorkstreamId, (u32, u32)> = BTreeMap::new();
     match does {
         RulePart::Hide {
             kind,
@@ -127,8 +129,9 @@ pub(in crate::store) fn on(
                 out.withdrawn.push(row.id.clone());
                 if let Some(ws) = &row.workstream {
                     out.touched(ws);
+                    let entry = per_ws.entry(ws.clone()).or_default();
+                    entry.0 = entry.0.saturating_add(1);
                 }
-                hidden = hidden.saturating_add(1);
             }
             super::suggest::withdraw_covered_rule_suggestions(
                 tx,
@@ -186,8 +189,9 @@ pub(in crate::store) fn on(
                 rules::applied(tx, hit)?;
                 if let Some(ws) = &row.workstream {
                     out.touched(ws);
+                    let entry = per_ws.entry(ws.clone()).or_default();
+                    entry.0 = entry.0.saturating_add(1);
                 }
-                hidden = hidden.saturating_add(1);
             }
         }
         RulePart::Ask { bridge, kind, .. } => {
@@ -214,16 +218,17 @@ pub(in crate::store) fn on(
                     rules::applied(tx, hit)?;
                     if let Some(ws) = &row.workstream {
                         out.touched(ws);
+                        let entry = per_ws.entry(ws.clone()).or_default();
+                        entry.1 = entry.1.saturating_add(1);
                     }
-                    held = held.saturating_add(1);
                 }
             }
         }
         RulePart::Guide { .. } | RulePart::Other => {}
     }
-    if hidden > 0 || held > 0 {
+    for (ws, (hidden, held)) in per_ws {
         out.activity
-            .push(add_rule_activity(tx, hit.seq, hidden, held, 0, now)?);
+            .push(add_rule_activity(tx, &ws, hit.seq, hidden, held, 0, now)?);
     }
     Ok(())
 }
@@ -242,7 +247,7 @@ pub(in crate::store) fn off(
         })?
         .collect::<Result<_, _>>()?
     };
-    let mut shown: u32 = 0;
+    let mut shown_per_ws: BTreeMap<WorkstreamId, u32> = BTreeMap::new();
     for (id, target, packet_json) in rows {
         let id: ProposalId = checked("proposal id", id)?;
         let Some(row) = load(tx, &id)? else {
@@ -275,12 +280,13 @@ pub(in crate::store) fn off(
         out.returned.push(row.id.clone());
         if let Some(ws) = &row.workstream {
             out.touched(ws);
+            let entry = shown_per_ws.entry(ws.clone()).or_default();
+            *entry = entry.saturating_add(1);
         }
-        shown = shown.saturating_add(1);
     }
-    if shown > 0 {
+    for (ws, shown) in shown_per_ws {
         out.activity
-            .push(add_rule_activity(tx, hit.seq, 0, 0, shown, now)?);
+            .push(add_rule_activity(tx, &ws, hit.seq, 0, 0, shown, now)?);
     }
     Ok(())
 }
@@ -297,12 +303,6 @@ fn covering_rule(
     };
     if let Some(target) = target
         && let Some(rule) = rules::never_to(tx, bridge, target)?
-    {
-        return Ok(Some(rule));
-    }
-    if kind.local() == Some(LocalActionKind::GitPush)
-        && let Some(project) = super::push::project_of(tx, &row.id)?
-        && let Some(rule) = rules::never_to(tx, bridge, &project)?
     {
         return Ok(Some(rule));
     }

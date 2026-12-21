@@ -26,6 +26,8 @@
 //! [`Store::outcome_pushed`](crate::store::Store::outcome_pushed), whose [`Pushed`] says how to
 //! answer the bridge for that item.
 
+use armageddon_proto::local_api::ids::ModelName;
+use armageddon_proto::local_api::proposals::SubagentCapability;
 use armageddon_proto::local_api::{ActivityId, ProposalId, StateName, WatchId, WorkstreamId};
 use armageddon_proto::{
     ActionReply, BridgeId, CommitSha, ErrorDetail, EventId, IdempotencyKey, Timestamp,
@@ -49,7 +51,7 @@ pub enum Effect {
         key: IdempotencyKey,
         call: u32,
     },
-    /// `git.push` (SPEC §15.2): run locally in `session`'s checkout with exactly `body`, the
+    /// `git.push` (SPEC §15.2): run locally in `folder` with exactly `body`, the
     /// payload's JCS bytes stored at approval. Never sent to a bridge, and started once per
     /// approval. Just before git starts, ask
     /// [`Store::push_call_current`](crate::store::Store::push_call_current); answer with
@@ -58,16 +60,18 @@ pub enum Effect {
     /// leave git running, and its push may still land: the restart only ever reads the branch.
     Push {
         key: IdempotencyKey,
-        session: String,
+        workstream: Option<WorkstreamId>,
+        folder: String,
         body: Vec<u8>,
         call: u32,
     },
-    /// Read `refs/heads/<branch>` at `remote` (`git ls-remote`), read only, with the transport
-    /// setup of `session`'s job. Answer with
-    /// [`Store::remote_ref_answered`](crate::store::Store::remote_ref_answered) and this `call`.
+    /// Read `refs/heads/<branch>` at `remote` (`git ls-remote`), read only, inside `folder`.
+    /// Answer with [`Store::remote_ref_answered`](crate::store::Store::remote_ref_answered) and
+    /// this `call`.
     RemoteRef {
         key: IdempotencyKey,
-        session: String,
+        workstream: Option<WorkstreamId>,
+        folder: String,
         remote: String,
         branch: String,
         call: u32,
@@ -119,19 +123,30 @@ pub struct Executed {
     /// Activity items whose current state changed past their proposal's: a result matched to
     /// their action, or the first answer after it. The daemon pushes each on `activity`.
     pub activity: Vec<ActivityId>,
-    /// Sources whose lapse couldn't be read, so a turn-on kept no health for them: one line
-    /// each, `lapses: BRIDGE/SCOPE: why`, for the daemon's log. The rest of the call stands.
-    pub unread: Vec<String>,
     /// Suggestions made: new Inbox rows that need you.
     pub suggested: Vec<ProposalId>,
     /// Proposals withdrawn before you decided, gone from the Inbox or from *Deferred*: a
     /// suggestion whose facts went away, or an action whose bridge was removed or changed senders.
     pub withdrawn: Vec<ProposalId>,
+    /// Accepted `subagent.launch` suggestions the daemon should spawn inside their workstream.
+    pub subagent_launches: Vec<SubagentLaunchRequest>,
     /// A new week began for the board's done count: the workstreams list reads again, though
     /// no workstream changed.
     pub board: bool,
     /// Pins that left the page at their `until`, as the `pins` topic pushes them.
     pub pins: Vec<armageddon_proto::local_api::pins::PinsChange>,
+}
+
+/// An accepted `subagent.launch` suggestion handed back to the daemon to spawn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubagentLaunchRequest {
+    pub workstream: Option<WorkstreamId>,
+    pub proposal: ProposalId,
+    pub title: String,
+    pub task: String,
+    pub capability: SubagentCapability,
+    pub model: Option<ModelName>,
+    pub why: String,
 }
 
 impl Executed {

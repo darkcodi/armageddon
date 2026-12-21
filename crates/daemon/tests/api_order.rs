@@ -60,14 +60,21 @@ async fn a_method_not_served_is_unknown_whatever_its_params_and_whoever_asks() {
         .map(|m| m.as_str())
         .collect();
     for (method, capability) in [
-        (Method::AgentsAssistant, Capability::Read),
-        (Method::AgentsAsk, Capability::Decide),
-        (Method::AgentsAskDetails, Capability::Read),
-        (Method::ProposalsPreviewDeferSuggestions, Capability::Read),
-        (Method::ProposalsSuggestionDeferral, Capability::Read),
-        (Method::ProposalsDeferSuggestions, Capability::Operate),
-        (Method::ProposalsUndoDefer, Capability::Operate),
+        (Method::WorkstreamsCreate, Capability::Operate),
+        (Method::WorkstreamsUpdate, Capability::Operate),
+        (Method::WorkstreamsDelete, Capability::Operate),
+        (Method::WorkstreamsSetFolders, Capability::Decide),
         (Method::WorkstreamsMove, Capability::Operate),
+        (Method::WorkstreamProposalsList, Capability::Read),
+        (Method::WorkstreamProposalsApprove, Capability::Operate),
+        (Method::WorkstreamProposalsMerge, Capability::Operate),
+        (Method::WorkstreamProposalsDiscard, Capability::Operate),
+        (Method::CommitmentsAdd, Capability::Operate),
+        (Method::CommitmentsUpdate, Capability::Operate),
+        (Method::CommitmentsDelete, Capability::Operate),
+        (Method::EventsList, Capability::Read),
+        (Method::EventsRelink, Capability::Operate),
+        (Method::AgentsCompact, Capability::Operate),
         (Method::PinsList, Capability::Read),
         (Method::PinsUnpin, Capability::Operate),
         (Method::PinsPress, Capability::Decide),
@@ -83,10 +90,6 @@ async fn a_method_not_served_is_unknown_whatever_its_params_and_whoever_asks() {
         (Method::MemoriesEdit, Capability::Decide),
         (Method::MemoriesRemove, Capability::Decide),
         (Method::MemoriesUndo, Capability::Decide),
-        (Method::EventsTriage, Capability::Read),
-        (Method::TriageList, Capability::Read),
-        (Method::TriageDismissEvent, Capability::Operate),
-        (Method::TriageReplay, Capability::Decide),
         (Method::PlaybooksList, Capability::Read),
         (Method::PlaybooksGet, Capability::Read),
         (Method::PlaybooksCreate, Capability::Decide),
@@ -96,8 +99,7 @@ async fn a_method_not_served_is_unknown_whatever_its_params_and_whoever_asks() {
         assert_eq!(method.capability(), capability);
         assert!(serves(method, true) && serves(method, false));
     }
-    assert_eq!(not_served, ["workstreams.mark_looked", "dev.propose"]);
-    assert!(!serves(Method::WorkstreamsMarkLooked, true));
+    assert_eq!(not_served, ["dev.propose"]);
     assert!(serves(Method::WorkstreamsCreate, false));
     assert_eq!(Method::WorkstreamsCreate.capability(), Capability::Operate);
     assert!(serves(Method::WorkstreamsMarkShown, false));

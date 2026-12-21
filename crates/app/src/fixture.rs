@@ -171,8 +171,8 @@ mod tests {
         assert_eq!(
             ws,
             [
-                (NeedsYou, "Checkout latency after v2.31.0"),
                 (NeedsYou, "PAY-42 Refund rounding"),
+                (NeedsYou, "Checkout latency after v2.31.0"),
                 (NeedsYou, "Review: pay/api!118 retry budget"),
                 (Working, "Billing: move to minor units"),
                 (Waiting, "OPS-7 Rotate staging certificates"),

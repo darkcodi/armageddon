@@ -8,31 +8,29 @@ use serde::{Deserialize, Serialize};
 
 use super::activity::{ActivityPage, ListActivity};
 use super::agents::asks::{AnswerPermission, AnswerQuestion, AskRow, GetWaitingAsk};
-use super::agents::assistant::{
-    Ask, AskDetails, AskReceipt, Assistant, GetAskDetails, GetAssistant,
-};
 use super::agents::live::{HandBack, LiveHandover, LiveStarted, OpenLive};
 use super::agents::settings::{AgentSettings, GetAgentSettings, PutAgentSettings};
 use super::agents::transcript::{Entry, GetTranscript, SendMessage, TranscriptPage};
 use super::agents::{
-    AgentPage, AgentSession, GetAgent, Investigate, ListAgents, RetryAgent, SessionBrief, StopAgent,
+    AgentPage, AgentSession, CompactAgent, GetAgent, ListAgents, RetryAgent, SessionBrief,
+    StopAgent,
 };
 use super::attention::{
     Attention, FinishFirstRun, FocusOn, GetAttention, SetAttention, StartFocus, StopFocus,
 };
-use super::autonomy::{
-    AppliedAutonomy, ApplyAutonomy, Autonomy, GetAutonomy, RemoveOverride, SetAutonomy,
-};
+use super::autonomy::{AppliedAutonomy, ApplyAutonomy, Autonomy, GetAutonomy};
 use super::bridges::{
     Bridge, BridgeList, EditConnection, GetBridge, GetBridgeLog, GetSettings, ListBridges, LogPage,
     PutSettings, RegenerateToken, RegisterBridge, RemoveBridge, RestartBridge, RevealToken,
     ScanNow, ScanStarted, SetBridgeEnabled, Settings, TestBridge, TestResult, TokenReveal,
     UpdateBridge,
 };
-use super::briefings::{Briefing, GetBriefing, SeenBriefing};
 use super::coverage::{CoverageReport, GetCoverage};
 use super::dev::{DevPropose, Proposed};
-use super::events::{FoundEvent, GetEvent, SearchEvents, SearchResult};
+use super::events::{
+    EventListPage, EventRow, FoundEvent, GetEvent, ListEvents, RelinkEvent, SearchEvents,
+    SearchResult,
+};
 use super::hello::{ClientHello, HelloResult};
 use super::pins::{ListPins, Pin, PinList, PressPin, UnpinPin};
 use super::playbooks::{
@@ -41,10 +39,9 @@ use super::playbooks::{
 };
 use super::proposals::{
     AcceptSuggestion, AnswerUnknown, Approve, ApproveGroup, ApproveWorkstream, CancelCountdown,
-    DeferProposal, DeferSuggestions, DismissProposal, EditAndApprove, GetProposal,
-    GetSuggestionDeferral, GroupApproved, ListProposals, PreviewDeferSuggestions, Proposal,
-    ProposalBrief, ProposalPage, Recheck, RejectProposal, RestoreProposal, SaveDraft, SendFeedback,
-    SuggestionDeferral, SuggestionPreview, SuggestionReceipt, UndoDefer,
+    DeferProposal, DismissProposal, EditAndApprove, GetProposal, GroupApproved, ListProposals,
+    Proposal, ProposalBrief, ProposalPage, RejectProposal, RestoreProposal, SaveDraft,
+    SendFeedback,
 };
 use super::recent::{CheckAction, GetRecent, RecentItem, RecentPage};
 use super::rules::{
@@ -55,15 +52,13 @@ use super::rules::{
 use super::search::{SearchHits, SearchQuery};
 use super::status::{GetStatus, Status};
 use super::topics::{Subscribe, Subscribed, Unsubscribe};
-use super::triage::{
-    DismissTriageEvent, EventTriageDetail, GetEventTriage, ListTriageEvents, ReplayTriage,
-    ReplayTriageResult, TriageEventList,
-};
 use super::wire::{ApiError, Request, params_as};
 use super::workstreams::{
-    AddCommitment, AddNote, AddWatch, Commitment, CreateWorkstream, GetTimeline, GetWorkstream,
-    ListWorkstreams, MarkLooked, MarkShown, MoveWorkstream, Note, SetWorkstreamState, TimelinePage,
-    Workstream, WorkstreamHead, WorkstreamList,
+    AddCommitment, AddNote, AddWatch, ApproveWorkstreamProposal, Commitment, CreateWorkstream,
+    DeleteCommitment, DeleteWorkstream, DiscardWorkstreamProposal, GetTimeline, GetWorkstream,
+    ListWorkstreamProposals, ListWorkstreams, MarkShown, MergeWorkstreamProposal, MoveWorkstream,
+    Note, SetWorkstreamFolders, SetWorkstreamState, TimelinePage, UpdateCommitment,
+    UpdateWorkstream, Workstream, WorkstreamHead, WorkstreamList, WorkstreamProposalList,
 };
 use crate::settings::SettingsPutReply;
 
@@ -76,15 +71,11 @@ pub enum Capability {
     Read,
     /// What sends nothing and changes no rule: scan now, test, restart, enable; defer, reject,
     /// dismiss, restore, feedback, cancel a countdown, drafts, notes, watches, commitments;
-    /// stop an agent, which only lessens what it does; end focus, which only shows more. The
-    /// app, `armctl`, the assistant.
+    /// workstream CRUD & proposals; relinking events; stop or compact an agent; end focus.
     Operate,
-    /// What sends, or sets what may send: approve, edit and approve, answer *Did it post?*,
-    /// autonomy, rules (a suggestion accepted), bridges and their secrets. And what lets an
-    /// agent act or speaks for you: answer its permission request or question, a message to
-    /// it, Ask, Open live, live started and Hand back, Retry, Investigate, Settings → Agents. And
-    /// what changes what reaches you, so no agent can silence or hide it: Settings →
-    /// Attention, focus on, a briefing seen, first run done. The app only.
+    /// What sends, grants write folder access, or sets what may send: approve, edit and approve,
+    /// answer *Did it post?*, autonomy, rules, playbooks, bridges and their secrets, agent
+    /// permissions/questions/messages/live/retry/settings, attention/focus/first_run.
     Decide,
 }
 
@@ -171,16 +162,8 @@ macro_rules! methods {
                     return Err(ApiError::unknown_method(&request.method));
                 };
                 let params = request.params.clone();
-                // Serde can quote an unexpected value or tag. A malformed
-                // assistant request may have private text in any field.
-                let invalid = |mut error: ApiError| {
-                    if matches!(method, Method::AgentsAsk | Method::AgentsAskDetails | Method::AgentsAssistant) {
-                        error.message = "invalid assistant parameters".into();
-                    }
-                    error
-                };
                 Ok(match method {
-                    $(Method::$variant => Params::$variant(params_as(params).map_err(invalid)?),)*
+                    $(Method::$variant => Params::$variant(params_as(params)?),)*
                 })
             }
 
@@ -227,19 +210,36 @@ methods! {
     BridgesSettingsGet = "bridges.settings_get", Read, GetSettings => Settings;
     BridgesSettingsPut = "bridges.settings_put", Decide, PutSettings => SettingsPutReply;
     Coverage = "coverage", Read, GetCoverage => CoverageReport;
+    EventsList = "events.list", Read, ListEvents => EventListPage;
     EventsSearch = "events.search", Read, SearchEvents => SearchResult;
     EventsGet = "events.get", Read, GetEvent => FoundEvent;
-    EventsTriage = "events.triage", Read, GetEventTriage => EventTriageDetail;
-    TriageList = "triage.list", Read, ListTriageEvents => TriageEventList;
-    TriageDismissEvent = "triage.dismiss_event", Operate, DismissTriageEvent => Empty;
-    TriageReplay = "triage.replay", Decide, ReplayTriage => ReplayTriageResult;
+    EventsRelink = "events.relink", Operate, RelinkEvent => EventRow;
     Subscribe = "subscribe", Read, Subscribe => Subscribed;
     Unsubscribe = "unsubscribe", Read, Unsubscribe => Empty;
 
-    // M4: the decision loop.
+    // Workstreams, commitments, and categorizer proposals.
     WorkstreamsList = "workstreams.list", Read, ListWorkstreams => WorkstreamList;
     WorkstreamsGet = "workstreams.get", Read, GetWorkstream => Workstream;
     WorkstreamsTimeline = "workstreams.timeline", Read, GetTimeline => TimelinePage;
+    WorkstreamsNote = "workstreams.note", Operate, AddNote => Note;
+    WorkstreamsWatch = "workstreams.watch", Operate, AddWatch => super::proposals::Watch;
+    WorkstreamsMarkShown = "workstreams.mark_shown", Operate, MarkShown => Empty;
+    WorkstreamsCreate = "workstreams.create", Operate, CreateWorkstream => WorkstreamHead;
+    WorkstreamsUpdate = "workstreams.update", Operate, UpdateWorkstream => WorkstreamHead;
+    WorkstreamsDelete = "workstreams.delete", Operate, DeleteWorkstream => Empty;
+    WorkstreamsSetFolders = "workstreams.set_folders", Decide, SetWorkstreamFolders => WorkstreamHead;
+    WorkstreamsSetState = "workstreams.set_state", Operate, SetWorkstreamState => WorkstreamHead;
+    /// Moves only the head the person saw: a changed one answers `conflict`.
+    WorkstreamsMove = "workstreams.move", Operate, MoveWorkstream => WorkstreamHead;
+    CommitmentsAdd = "commitments.add", Operate, AddCommitment => Commitment;
+    CommitmentsUpdate = "commitments.update", Operate, UpdateCommitment => Commitment;
+    CommitmentsDelete = "commitments.delete", Operate, DeleteCommitment => Empty;
+    WorkstreamProposalsList = "workstream_proposals.list", Read, ListWorkstreamProposals => WorkstreamProposalList;
+    WorkstreamProposalsApprove = "workstream_proposals.approve", Operate, ApproveWorkstreamProposal => WorkstreamHead;
+    WorkstreamProposalsMerge = "workstream_proposals.merge", Operate, MergeWorkstreamProposal => WorkstreamHead;
+    WorkstreamProposalsDiscard = "workstream_proposals.discard", Operate, DiscardWorkstreamProposal => Empty;
+
+    // Proposals and autonomy.
     ProposalsGet = "proposals.get", Read, GetProposal => Proposal;
     ProposalsList = "proposals.list", Read, ListProposals => ProposalPage;
     ActivityList = "activity.list", Read, ListActivity => ActivityPage;
@@ -252,16 +252,6 @@ methods! {
     ProposalsFeedback = "proposals.feedback", Operate, SendFeedback => Empty;
     ProposalsCancelCountdown = "proposals.cancel_countdown", Operate, CancelCountdown => ProposalBrief;
     ProposalsSaveDraft = "proposals.save_draft", Operate, SaveDraft => ProposalBrief;
-    ProposalsRecheck = "proposals.recheck", Operate, Recheck => ProposalBrief;
-    WorkstreamsNote = "workstreams.note", Operate, AddNote => Note;
-    WorkstreamsWatch = "workstreams.watch", Operate, AddWatch => super::proposals::Watch;
-    WorkstreamsMarkLooked = "workstreams.mark_looked", Operate, MarkLooked => Empty;
-    WorkstreamsMarkShown = "workstreams.mark_shown", Operate, MarkShown => Empty;
-    WorkstreamsCreate = "workstreams.create", Operate, CreateWorkstream => WorkstreamHead;
-    WorkstreamsSetState = "workstreams.set_state", Operate, SetWorkstreamState => WorkstreamHead;
-    /// Moves only the head the person saw: a changed one answers `conflict`.
-    WorkstreamsMove = "workstreams.move", Operate, MoveWorkstream => WorkstreamHead;
-    CommitmentsAdd = "commitments.add", Operate, AddCommitment => Commitment;
     /// Asks the bridge for an action's outcome now; never sends it again.
     BridgesCheckAction = "bridges.check_action", Operate, CheckAction => RecentItem;
     /// Served only by a daemon started with `--dev`; any other answers `unknown_method`.
@@ -272,14 +262,12 @@ methods! {
     /// Requires the entire reviewed workstream. Never substitute `approve_group`.
     ProposalsApproveWorkstream = "proposals.approve_workstream", Decide, ApproveWorkstream => GroupApproved;
     ProposalsAnswerUnknown = "proposals.answer_unknown", Decide, AnswerUnknown => ProposalBrief;
-    /// Runs a suggestion; one of them adds a rule, which is `decide`.
+    /// Runs a suggestion.
     SuggestionsAccept = "suggestions.accept", Decide, AcceptSuggestion => ProposalBrief;
-    AutonomySet = "autonomy.set", Decide, SetAutonomy => Autonomy;
-    AutonomyRemoveOverride = "autonomy.remove_override", Decide, RemoveOverride => Autonomy;
     /// Change one level or remove an override at a specific revision.
     AutonomyApply = "autonomy.apply", Decide, ApplyAutonomy => AppliedAutonomy;
 
-    // M6: the agents.
+    // Agents: categorizer, workstream leads, and subagents.
     AgentsList = "agents.list", Read, ListAgents => AgentPage;
     AgentsGet = "agents.get", Read, GetAgent => AgentSession;
     AgentsWaiting = "agents.waiting", Read, GetWaitingAsk => AskRow;
@@ -287,6 +275,7 @@ methods! {
     AgentsSettingsGet = "agents.settings_get", Read, GetAgentSettings => AgentSettings;
     /// Only lessens what an agent does, as cancelling a countdown does.
     AgentsStop = "agents.stop", Operate, StopAgent => SessionBrief;
+    AgentsCompact = "agents.compact", Operate, CompactAgent => SessionBrief;
     AgentsAnswerPermission = "agents.answer_permission", Decide, AnswerPermission => AskRow;
     AgentsAnswerQuestion = "agents.answer_question", Decide, AnswerQuestion => AskRow;
     AgentsMessage = "agents.message", Decide, SendMessage => Entry;
@@ -295,38 +284,21 @@ methods! {
     AgentsHandBack = "agents.hand_back", Decide, HandBack => SessionBrief;
     AgentsRetry = "agents.retry", Decide, RetryAgent => SessionBrief;
     AgentsSettingsPut = "agents.settings_put", Decide, PutAgentSettings => AgentSettings;
-    AgentsInvestigate = "agents.investigate", Decide, Investigate => SessionBrief;
 
-    // M7: the persistent assistant.
-    AgentsAssistant = "agents.assistant", Read, GetAssistant => Assistant;
-    AgentsAsk = "agents.ask", Decide, Ask => AskReceipt;
-    AgentsAskDetails = "agents.ask_details", Read, GetAskDetails => AskDetails;
-
-    // Local commands in Ask. They are independent of the conversation and its model.
-    ProposalsPreviewDeferSuggestions = "proposals.preview_defer_suggestions", Read, PreviewDeferSuggestions => SuggestionPreview;
-    ProposalsDeferSuggestions = "proposals.defer_suggestions", Operate, DeferSuggestions => SuggestionReceipt;
-    ProposalsUndoDefer = "proposals.undo_defer", Operate, UndoDefer => SuggestionReceipt;
-    ProposalsSuggestionDeferral = "proposals.suggestion_deferral", Read, GetSuggestionDeferral => SuggestionDeferral;
-
-    // M5: attention.
-    /// The palette and its full results view; local, never asking a bridge.
+    // Search & attention.
     Search = "search.query", Read, SearchQuery => SearchHits;
     AttentionGet = "attention.get", Read, GetAttention => Attention;
-    BriefingsGet = "briefings.get", Read, GetBriefing => Briefing;
-    /// Only shows more, as cancelling a countdown does.
     FocusStop = "focus.stop", Operate, StopFocus => Empty;
     FocusStart = "focus.start", Decide, StartFocus => FocusOn;
     AttentionSet = "attention.set", Decide, SetAttention => Attention;
-    BriefingsSeen = "briefings.seen", Decide, SeenBriefing => Empty;
     FirstRunDone = "first_run.done", Decide, FinishFirstRun => Empty;
-    // M9: pins.
+
+    // Pins.
     PinsList = "pins.list", Read, ListPins => PinList;
-    /// Only lessens what you see, as dismissing does.
     PinsUnpin = "pins.unpin", Operate, UnpinPin => Empty;
-    /// Answers the pin's owner for you, as answering its question does.
     PinsPress = "pins.press", Decide, PressPin => Pin;
-    // M9: rules and memory. Every write decides: a rule decides what reaches you and what may
-    // be sent, and a memory reaches the drafter.
+
+    // Rules and memory.
     RulesList = "rules.list", Read, ListRules => RuleBook;
     RulesHistory = "rules.history", Read, GetRuleHistory => RuleHistory;
     RulesAdd = "rules.add", Decide, AddRule => Rule;
@@ -339,6 +311,7 @@ methods! {
     MemoriesEdit = "memories.edit", Decide, EditMemory => Memory;
     MemoriesRemove = "memories.remove", Decide, RemoveMemory => Memory;
     MemoriesUndo = "memories.undo", Decide, UndoMemory => Memory;
+
     // Plain-English playbooks.
     PlaybooksList = "playbooks.list", Read, ListPlaybooks => PlaybookList;
     PlaybooksGet = "playbooks.get", Read, GetPlaybook => Playbook;

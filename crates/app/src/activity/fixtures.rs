@@ -87,6 +87,7 @@ pub fn transition(guarded: bool, sent: bool) -> (ActivityPage, Proposal) {
         d["revisions"][0]["payload_hash"] = json!(hash);
     }
     let row = json!({"id":"actv_01JFA000000000000000000042","at":at,
+        "workstream_id":p["brief"]["workstream"]["id"],
         "workstream":p["brief"]["workstream"],"item":{"type":"action","proposal":p["brief"]}});
     let mut page = page();
     page.items.insert(0, serde_json::from_value(row).unwrap());

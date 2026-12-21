@@ -1,11 +1,10 @@
 //! A session's transcript, in entries: the agent's words, its tool calls, the diffs it read or
-//! made, your messages, and what it asked of you with how you answered.
+//! made, your messages, event batches, compaction markers, created proposals, spawned subagents,
+//! and what it asked of you with how you answered.
 //!
 //! **Data, never instructions (I4).** The agent's words, a tool call's input, a diff's lines
 //! and every count came from the session or from the sources it read: agent text, or the
-//! sources' own. The app draws each as text, never as markup and never in its own voice. A
-//! tool row is worded by the app from its [`ToolCall`] ("Ran saved search `checkout-p95` ·
-//! 1,204 events"); no sentence of the daemon's is in it.
+//! sources' own. The app draws each as text, never as markup and never in its own voice.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -14,11 +13,12 @@ use crate::error::Problem;
 use crate::ids::BridgeId;
 use crate::serde_util::is_default;
 use crate::time::Timestamp;
-use crate::vocab::{RequestKind, StandardRequestKind};
+use crate::vocab::{ActionKind, RequestKind, StandardRequestKind};
 
 use crate::local_api::bounds::too_long;
+use crate::local_api::events::FoundEvent;
 use crate::local_api::ids::{Cursor, ProposalId, SessionId};
-use crate::local_api::proposals::done;
+use crate::local_api::proposals::{ProposalBrief, SubagentCapability, done};
 use crate::local_api::workstreams::not_empty;
 
 use super::asks::AskRow;
@@ -45,7 +45,7 @@ pub const SESSION_ENTRIES: u32 = 50;
 
 /// One entry, numbered from 1 within its session. A push of an entry whose `n` is held
 /// replaces it: words as they stream, or a tool row once its call ends.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub n: u64,
     /// When it began: the first words, a call's start, an ask's `asked_at`. Kept when the
@@ -55,7 +55,7 @@ pub struct Entry {
 }
 
 /// `{"entry": "words", "text": "..."}`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "entry", rename_all = "snake_case")]
 pub enum EntryWhat {
     /// The agent's words: agent text, at most [`MAX_WORDS_CHARS`] characters.
@@ -82,6 +82,24 @@ pub enum EntryWhat {
     /// The session ran again from here: `at` is when its run resumed.
     Resumed {
         why: ResumedWhy,
+    },
+    /// A batch of events delivered to the Lead agent.
+    EventBatch {
+        events: Vec<FoundEvent>,
+    },
+    /// The session's context was compacted.
+    Compacted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
+    /// A proposal created during this session.
+    ProposalCreated {
+        proposal: Box<ProposalBrief>,
+    },
+    /// A subagent spawned from this session.
+    SubagentSpawned {
+        session: SessionId,
+        label: String,
     },
 }
 
@@ -118,15 +136,62 @@ pub enum ToolCall {
     Write {
         path: String,
     },
-    /// `bridge_request`: "Ran saved search `checkout-p95`" is a Splunk `search` and its params.
+    /// `bridge_request` (legacy/generic): params cut to fit a row.
     Bridge {
         bridge: BridgeId,
         kind: RequestKind,
-        /// The params, cut to fit a row ([`gist`](crate::local_api::bounds::gist)).
-        /// Peers without `decide` receive `{"withheld":true}` for a bridge search.
         params: Value,
         #[serde(default, skip_serializing_if = "is_default")]
         params_cut: bool,
+    },
+    /// `bridge_read`: explicit read request to a bridge.
+    BridgeRead {
+        bridge: BridgeId,
+        kind: RequestKind,
+        params: Value,
+        #[serde(default, skip_serializing_if = "is_default")]
+        params_cut: bool,
+    },
+    /// `bridge_propose`: propose an outbound bridge action.
+    BridgePropose {
+        bridge: BridgeId,
+        kind: ActionKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proposal: Option<ProposalId>,
+    },
+    /// `spawn_subagent`: launch an autonomous subagent (read-only or write-folders).
+    SpawnSubagent {
+        label: String,
+        capability: SubagentCapability,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<SessionId>,
+    },
+    /// `propose_subagent`: suggest launching a subagent for the person to approve.
+    ProposeSubagent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proposal: Option<ProposalId>,
+    },
+    /// `propose_playbook`: suggest creating or updating a playbook.
+    ProposePlaybook {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proposal: Option<ProposalId>,
+    },
+    /// `propose_add_folder`: suggest granting a local write folder to the workstream.
+    ProposeAddFolder {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proposal: Option<ProposalId>,
+    },
+    /// `propose_promise`: suggest adding a promise to the workstream.
+    ProposePromise {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proposal: Option<ProposalId>,
+    },
+    /// `propose_git_push`: propose pushing a reviewed commit from a granted folder.
+    ProposeGitPush {
+        branch: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proposal: Option<ProposalId>,
     },
     /// `events_search`.
     EventsSearch {
@@ -172,17 +237,23 @@ pub enum ToolGlyph {
 impl ToolCall {
     pub fn glyph(&self) -> ToolGlyph {
         match self {
-            Self::Bash { .. } => ToolGlyph::Run,
+            Self::Bash { .. } | Self::SpawnSubagent { .. } => ToolGlyph::Run,
             Self::Read { .. } | Self::EventsGet { .. } | Self::WorkstreamGet => ToolGlyph::Read,
             Self::Grep { .. } | Self::Glob { .. } | Self::EventsSearch { .. } => ToolGlyph::Search,
             Self::Edit { .. } | Self::Write { .. } => ToolGlyph::Edit,
-            Self::Bridge { kind, .. } => match kind.standard() {
+            Self::Bridge { kind, .. } | Self::BridgeRead { kind, .. } => match kind.standard() {
                 Some(StandardRequestKind::Search) => ToolGlyph::Search,
                 Some(StandardRequestKind::ChangeDiff) => ToolGlyph::Compare,
                 Some(StandardRequestKind::Object | StandardRequestKind::Thread) => ToolGlyph::Read,
                 _ => ToolGlyph::Other,
             },
-            Self::WorkstreamNote { .. }
+            Self::BridgePropose { .. }
+            | Self::ProposeSubagent { .. }
+            | Self::ProposePlaybook { .. }
+            | Self::ProposeAddFolder { .. }
+            | Self::ProposePromise { .. }
+            | Self::ProposeGitPush { .. }
+            | Self::WorkstreamNote { .. }
             | Self::PinSet
             | Self::ProposeAction { .. }
             | Self::Other { .. } => ToolGlyph::Other,
@@ -208,7 +279,7 @@ pub enum OutcomeStatus {
     #[default]
     Ok,
     Error,
-    /// Not allowed: by you, by the daemon or by the coder's fence.
+    /// Not allowed: by you, by the daemon, or by the subagent's folder fence.
     Denied,
     /// The run ended before the call did: stopped, failed, or the daemon restarted.
     Cut,
@@ -232,7 +303,7 @@ pub struct Diff {
 pub enum DiffSource {
     /// A change's diff from a bridge: its label is the source's.
     Change { label: String },
-    /// The coder's own edit in its worktree, not committed.
+    /// The subagent's own edit in a granted folder, not committed.
     Worktree,
 }
 
@@ -264,7 +335,7 @@ pub struct GetTranscript {
 }
 
 /// A page of entries, newest first; `next` gives the ones before.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TranscriptPage {
     pub entries: Vec<Entry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -273,11 +344,6 @@ pub struct TranscriptPage {
 
 /// `agents.message`: your message to a session, 1 to [`MAX_MESSAGE_CHARS`] characters,
 /// answered with its entry.
-///
-/// - Working, the agent gets it at its next turn.
-/// - Idle, done, failed or stopped, it resumes the session: a new run, through the governor.
-/// - `conflict` while it needs you (the bar takes the field's place), while live (you type in
-///   the terminal) and while queued.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendMessage {
     pub session: SessionId,

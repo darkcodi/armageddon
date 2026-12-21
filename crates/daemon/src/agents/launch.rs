@@ -13,7 +13,6 @@ use armageddon_agents::host::{Launch, LaunchFor, Launcher};
 use armageddon_agents::mcp::endpoint::{End, Endpoint};
 use armageddon_agents::mcp::{Bounds, Server, hook};
 use armageddon_agents::runtime::BoxFuture;
-use armageddon_agents::{DirKind, RoleSpec};
 
 use super::Drivers;
 
@@ -109,11 +108,14 @@ impl Launcher for Endpoints {
                 .filter(|p| executable(p))
                 .and_then(Path::to_str)
                 .ok_or("no executable armctl beside armageddond")?;
-            let worktree = (RoleSpec::of(run.role).dir == DirKind::Worktree)
-                .then(|| run.cwd.canonicalize())
-                .transpose()
-                .map_err(|e| e.to_string())?;
-            let hook = hook::command(armctl, run.role, worktree.as_deref(), Some(&self.socket));
+            let hook = hook::command(
+                armctl,
+                run.kind,
+                run.capability,
+                &run.write_dirs,
+                &run.deny_read,
+                Some(&self.socket),
+            );
             let mut endpoint = Endpoint::bind(&self.dir).map_err(|e| e.to_string())?;
             let parent = endpoint.parent();
             let mcp_config = endpoint.write_config(armctl).map_err(|e| e.to_string())?;
@@ -123,7 +125,8 @@ impl Launcher for Endpoints {
             Ok(Launch {
                 mcp_config,
                 hook: Some(hook),
-                worktree,
+                write_dirs: run.write_dirs,
+                deny_read: run.deny_read,
                 api_socket: Some(self.socket.clone()),
                 parent: Some(parent),
                 ended: Box::pin(async move { task.await.unwrap_or(End::Closed) }),
@@ -171,7 +174,7 @@ mod tests {
             RunRef,
             endpoint::{SECRET_ENV, parent_of},
         };
-        use armageddon_agents::{Role, SessionId};
+        use armageddon_agents::{AgentKind, SessionId, SubagentCapability};
         use serde_json::Value;
         use tokio::io::AsyncWriteExt;
         let dir = tempfile::tempdir().unwrap();
@@ -186,12 +189,15 @@ mod tests {
         let run = LaunchFor {
             session: "ses_00000000000000000000000001".parse().unwrap(),
             claude: SessionId::random(),
-            role: Role::Drafter,
+            kind: AgentKind::Lead,
+            capability: SubagentCapability::ReadOnly,
             workstream: None,
             cwd: dir.path().to_owned(),
+            write_dirs: Vec::new(),
+            deny_read: Vec::new(),
             resumed: false,
             run: RunRef("test".into()),
-            tools: Arc::new(FakeHost::new(Role::Drafter)),
+            tools: Arc::new(FakeHost::new(AgentKind::Lead, SubagentCapability::ReadOnly)),
         };
         let launch = endpoints.launch(run).await.unwrap();
         let file: Value =

@@ -1,15 +1,4 @@
-//! A workstream's timeline: its linked events and its decided proposals, newest first, a page at
-//! a time (`workstreams.timeline`, and the first page on `workstreams.get`).
-//!
-//! The two are merged by one order: the time (an event's `occurred_at`, a proposal's decision),
-//! then events before decisions at the same time, then the newest row first. A cursor names
-//! the last line given in that order, `{ns}.{e|a}.{rowid|seq}`, and the next page starts strictly
-//! after it. A run of bots' messages in a row is one line, *Hidden*; a bot's pipeline or other
-//! event is a line of its own.
-//!
-//! The filters: *Messages* is `message.*` events; *As you* is what was sent as you and your own
-//! events; *Agents* is the decisions on what an agent drafted; *Pipelines* is `pipeline.*` and
-//! `deployment.*` events.
+//! A workstream's timeline: its linked events and its decided proposals, newest first.
 
 use crate::store::proposals::names_an_item;
 use armageddon_proto::local_api::proposals::page_limit;
@@ -24,11 +13,9 @@ use super::read::found;
 use super::{at, exists};
 use crate::store::{Store, StoreError};
 
-/// Events come before decisions at the same time.
 const EVENT: u8 = 1;
 const ACTION: u8 = 0;
 
-/// A line's place in the order: compared as a tuple, the greatest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::store::proposals) struct Key {
     at: i64,
@@ -55,26 +42,21 @@ impl Key {
         Some(Self { at, rank, id })
     }
 
-    /// Where the events' stream continues: `(occurred_at, rowid) < (at, id)`.
     fn events_before(self) -> (i64, i64) {
         match self.rank {
             EVENT => (self.at, self.id),
-            // After a decision at `at`, every event at `at` was already given.
             _ => (self.at, i64::MIN),
         }
     }
 
-    /// Where the decisions' stream continues: `(state_at, seq) < (at, id)`.
     fn actions_before(self) -> (i64, i64) {
         match self.rank {
             ACTION => (self.at, self.id),
-            // After an event at `at`, every decision at `at` is still to come.
             _ => (self.at, i64::MAX),
         }
     }
 }
 
-/// One row of either stream.
 enum Row {
     Event {
         key: Key,
@@ -95,40 +77,32 @@ impl Row {
     }
 }
 
-/// Whether a cursor names an event linked to workstream `?1`, by its link, which is never
-/// removed. Not by its time: a revision moves an event's `occurred_at` between pages, and the
-/// page goes on from the cursor's position as it was given.
-pub(in crate::store::proposals) const NAMED_EVENT: &str =
-    "SELECT 1 FROM workstream_events WHERE workstream_id = ?1 AND event = ?2";
+pub(in crate::store::proposals) const NAMED_EVENT: &str = "SELECT 1 FROM workstream_events w
+     JOIN events e ON e.bridge_id = w.bridge_id AND e.id = w.event_id
+     WHERE w.workstream_id = ?1 AND e.rowid = ?2";
 
-/// Whether a cursor names a proposal of workstream `?1`, by its seq, in any state: a proposal
-/// never moves to another workstream, and every move of its state rewrites its `state_at` (a
-/// restore between pages, say), so the time isn't what names it.
 pub(in crate::store::proposals) const NAMED_ACTION: &str =
     "SELECT 1 FROM proposals WHERE seq = ?2 AND workstream_id = ?1";
 
-/// The linked events after `before`, newest first: one range of `workstream_events_by_time`.
 pub(in crate::store::proposals) const EVENTS: &str =
     "SELECT e.bridge_id, e.event, e.received_at, e.revised_at,
-                                   e.seen_at, e.observed_at, e.revision, e.late,
-                                   w.occurred_at, w.event,
-                                   e.kind LIKE 'message.%'
-                                     AND coalesce(json_extract(e.event, '$.actor.is_bot'), 0)
-                                 FROM workstream_events w JOIN events e ON e.rowid = w.event
-                                 WHERE w.workstream_id = ?1 AND (w.occurred_at, w.event) < (?2, ?3)
-                                   AND {filter}
-                                   AND NOT EXISTS (SELECT 1 FROM action_results r
-                                                   WHERE r.event = w.event)
-                                 ORDER BY w.occurred_at DESC, w.event DESC LIMIT ?4";
+            e.seen_at, e.observed_at, e.revision, e.late,
+            e.occurred_at, e.rowid,
+            e.kind LIKE 'message.%'
+              AND coalesce(json_extract(e.event, '$.actor.is_bot'), 0)
+     FROM workstream_events w
+     JOIN events e ON e.bridge_id = w.bridge_id AND e.id = w.event_id
+     WHERE w.workstream_id = ?1 AND (e.occurred_at, e.rowid) < (?2, ?3)
+       AND {filter}
+       AND NOT EXISTS (SELECT 1 FROM action_results r WHERE r.event = e.rowid)
+     ORDER BY e.occurred_at DESC, e.rowid DESC LIMIT ?4";
 
-/// The decided proposals after `before`, newest first: one range of
-/// `proposals_decided_by_workstream`.
 pub(in crate::store::proposals) const ACTIONS: &str =
     "SELECT {ROW_COLUMNS}, state_at FROM proposals p
-                                  WHERE workstream_id = ?1
-                                    AND state_name IN ('sent', 'rejected', 'dismissed', 'accepted')
-                                    AND (state_at, seq) < (?2, ?3) AND {filter}
-                                  ORDER BY state_at DESC, seq DESC LIMIT ?4";
+     WHERE workstream_id = ?1
+       AND state_name IN ('sent', 'rejected', 'dismissed', 'accepted')
+       AND (state_at, seq) < (?2, ?3) AND {filter}
+     ORDER BY state_at DESC, seq DESC LIMIT ?4";
 
 pub(in crate::store::proposals) fn event_filter(filter: TimelineFilter) -> &'static str {
     match filter {
@@ -146,14 +120,12 @@ pub(in crate::store::proposals) fn action_filter(filter: TimelineFilter) -> &'st
         TimelineFilter::AsYou => "state_name = 'sent'",
         TimelineFilter::Agents => {
             "EXISTS (SELECT 1 FROM revisions r WHERE r.proposal_id = p.id AND r.n = 1
-                       AND json_extract(r.author, '$.by') = 'agent')"
+                       AND json_extract(r.author, '$.by') IN ('lead', 'subagent'))"
         }
         TimelineFilter::Messages | TimelineFilter::Pipelines => "0",
     }
 }
 
-/// A page of at most `lines` lines after `before`, the key of each line's last row, and
-/// whether more follow.
 pub(super) struct Page {
     pub items: Vec<TimelineItem>,
     keys: Vec<Key>,
@@ -194,8 +166,6 @@ pub(super) fn page(
         };
         match row {
             Row::Event { key, bot: true, .. } => {
-                // The whole run is one line, however many rows it takes: a run is never split
-                // where a fetch ended.
                 let mut count: u32 = 1;
                 let mut last = key;
                 loop {
@@ -227,10 +197,8 @@ pub(super) fn page(
     Ok(Page { items, keys, more })
 }
 
-/// One of the two streams, read a batch at a time as the page needs it.
 struct Stream {
     rank: u8,
-    /// Where the next batch starts: strictly before this `(time, id)`.
     before: (i64, i64),
     batch: i64,
     rows: std::collections::VecDeque<Row>,
@@ -286,7 +254,9 @@ impl Stream {
                 self.rows.push_back(Row::Event {
                     key,
                     bot,
-                    item: TimelineItem::Event { event: found(row)? },
+                    item: TimelineItem::Event {
+                        event: Box::new(found(row)?),
+                    },
                 });
                 read += 1;
             }
@@ -306,7 +276,7 @@ impl Stream {
                 self.rows.push_back(Row::Action {
                     key,
                     item: TimelineItem::Action {
-                        proposal: brief(conn, &proposal)?,
+                        proposal: Box::new(brief(conn, &proposal)?),
                     },
                 });
                 read += 1;
@@ -322,11 +292,6 @@ impl Stream {
 }
 
 impl Store {
-    /// `workstreams.timeline`: older lines, newest first, by a filter. `before` is the `next` of
-    /// the page before; one this store didn't make, or that names no line of this workstream
-    /// (an event linked to it, or a proposal of it, whatever its time now), is `invalid_params`
-    /// at `before`. A line that moved since pages on from where the cursor put it. `not_found`
-    /// for an unknown id.
     pub fn timeline(&self, params: &GetTimeline) -> Result<TimelinePage, CallError> {
         let before = match &params.before {
             Some(cursor) => Some(

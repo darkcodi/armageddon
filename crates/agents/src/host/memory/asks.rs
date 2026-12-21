@@ -19,11 +19,11 @@ use armageddon_proto::time::Timestamp;
 
 use super::super::store::{
     AskChanges, AskSaved, HostSessionId, Interrupted, MAX_ASK_KEY_BYTES, MAX_RULE_BYTES, NewAsk,
-    RunOutcome, SessionRecord, StoreError, agent_role,
+    RunOutcome, SessionRecord, StoreError,
 };
 use super::{Inner, Write};
 use crate::mcp::RunRef;
-use crate::model::Role;
+use crate::model::AgentKind;
 
 impl super::MemoryStore {
     /// Private provenance for a writer double, absent from the public row.
@@ -75,14 +75,14 @@ impl AskRec {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RuleRow {
     pub workstream: WorkstreamId,
-    pub role: Role,
+    pub role: AgentKind,
     pub rule: String,
     pub made_at: Timestamp,
     pub ask: AskId,
 }
 
 fn invalid(what: &str, why: impl std::fmt::Display) -> StoreError {
-    StoreError::Invalid(format!("{what}: {why}"))
+    StoreError::Failed(format!("{what}: {why}"))
 }
 
 fn conflict(why: impl Into<String>) -> StoreError {
@@ -96,7 +96,7 @@ impl Inner {
         let mut row = AskRow {
             id: a.id.clone(),
             session: a.session.clone(),
-            role: agent_role(session.map_or(Role::Assistant, |s| s.setup.role)),
+            kind: session.map_or(AgentKind::Lead, |s| s.setup.kind),
             workstream: session.and_then(|s| s.setup.workstream.clone()).map(|id| {
                 WorkstreamTitle {
                     title: id.as_str().to_owned(),
@@ -161,12 +161,22 @@ impl Inner {
 
     /// Writes `r`, checked as core's `save_in`: NeedsYou names a waiting ask of its own, and
     /// moving off NeedsYou withdraws every waiting ask of the session. Answers those.
+    pub(super) fn save(
+        &mut self,
+        r: SessionRecord,
+        at: Timestamp,
+    ) -> Result<AskChanges, StoreError> {
+        self.save_in(&r, at).map(|removed| AskChanges {
+            asked: Vec::new(),
+            removed,
+        })
+    }
+
     pub(super) fn save_in(
         &mut self,
         r: &SessionRecord,
         at: Timestamp,
     ) -> Result<Vec<AskRow>, StoreError> {
-        r.check_incident_marker(self.incidents.contains(&r.id))?;
         if r.ended_at.is_some() != r.state.ended() {
             return Err(invalid("ended_at", "set exactly when the state has ended"));
         }
@@ -191,9 +201,8 @@ impl Inner {
         }
         if let Some(w) = before {
             let fixed = [
-                ("role", w.setup.role == r.setup.role),
+                ("kind", w.setup.kind == r.setup.kind),
                 ("workstream", w.setup.workstream == r.setup.workstream),
-                ("thread", w.setup.thread == r.setup.thread),
                 ("proposes", w.setup.proposes == r.setup.proposes),
                 ("cwd", w.setup.cwd == r.setup.cwd),
                 ("claude", w.claude == r.claude),
@@ -227,15 +236,6 @@ impl Inner {
                 "the record's question {} isn't a waiting ask of a session that needs you",
                 q.id
             )));
-        }
-        if let Some(thread) = &r.setup.thread {
-            // One current drafter per thread, as core's unique index keeps it.
-            if self.current(r)
-                && let Some(current) = self.drafter_of(thread)
-                && current != r.id
-            {
-                return Err(StoreError::DrafterBusy { current });
-            }
         }
         self.log.push(Write::Saved(Box::new(r.clone())));
         self.sessions.insert(r.id.clone(), r.clone());
@@ -289,7 +289,7 @@ impl Inner {
             return Err(invalid("run", format!("1 to {MAX_RUN_BYTES} bytes")));
         }
         if !self.sessions.contains_key(session) {
-            return Err(StoreError::NotFound("session"));
+            return Err(StoreError::NotFound("session".into()));
         }
         if self.open_run(session).is_some() {
             return Err(conflict("a run of this session is under way"));
@@ -377,7 +377,7 @@ impl Inner {
             return Err(invalid("session", "the ask's own session"));
         }
         let Some(stored) = self.sessions.get(&a.session) else {
-            return Err(StoreError::NotFound("session"));
+            return Err(StoreError::NotFound("session".into()));
         };
         let workstream = stored.setup.workstream.clone();
         if let Some(first) = self
@@ -439,7 +439,7 @@ impl Inner {
         at: Timestamp,
         next: &SessionRecord,
     ) -> Result<AskSaved, StoreError> {
-        let i = self.ask_at(id).ok_or(StoreError::NotFound("ask"))?;
+        let i = self.ask_at(id).ok_or(StoreError::NotFound("ask".into()))?;
         let held = self.asks[i].clone();
         if !held.waits() {
             return Err(StoreError::AskEnded { state: held.state });
@@ -460,13 +460,13 @@ impl Inner {
             let session = self
                 .sessions
                 .get(&held.session)
-                .ok_or(StoreError::NotFound("session"))?;
+                .ok_or(StoreError::NotFound("session".into()))?;
             let workstream = session
                 .setup
                 .workstream
                 .clone()
                 .ok_or_else(|| conflict("a rule needs its session's workstream"))?;
-            let role = session.setup.role;
+            let role = session.setup.kind;
             self.rules.push(RuleRow {
                 workstream,
                 role,
@@ -494,7 +494,7 @@ impl Inner {
         at: Timestamp,
         next: Option<&SessionRecord>,
     ) -> Result<AskSaved, StoreError> {
-        let i = self.ask_at(id).ok_or(StoreError::NotFound("ask"))?;
+        let i = self.ask_at(id).ok_or(StoreError::NotFound("ask".into()))?;
         let held = self.asks[i].clone();
         if expire && !held.is_permission() {
             return Err(conflict("a question doesn't expire"));
@@ -529,7 +529,7 @@ impl Inner {
         self.ask_at(id).map(|i| self.row(&self.asks[i]))
     }
 
-    pub(super) fn agent_rules(&self, workstream: &WorkstreamId, role: Role) -> Vec<String> {
+    pub(super) fn agent_rules(&self, workstream: &WorkstreamId, role: AgentKind) -> Vec<String> {
         self.rules
             .iter()
             .filter(|r| &r.workstream == workstream && r.role == role)
@@ -573,7 +573,10 @@ fn allowed(from: Option<&SessionState>, to: &SessionState) -> bool {
                 | S::Live { .. }
         ),
         S::Idle => matches!(to, S::Idle | S::Queued { .. } | S::Live { .. } | S::Stopped),
-        S::Live { .. } => matches!(to, S::Live { .. } | S::Queued { .. } | S::Working { .. }),
+        S::Live { .. } => matches!(
+            to,
+            S::Live { .. } | S::Queued { .. } | S::Working { .. } | S::Idle
+        ),
         S::Done { .. } | S::Failed { .. } | S::Stopped => {
             matches!(to, S::Queued { .. } | S::Live { .. })
         }
@@ -588,7 +591,7 @@ fn check(a: &NewAsk) -> Result<(), StoreError> {
     let mut whole = AskRow {
         id: a.id.clone(),
         session: a.session.clone(),
-        role: agent_role(Role::Assistant),
+        kind: AgentKind::Lead,
         workstream: None,
         asked_at: a.asked_at,
         what: a.what.clone(),

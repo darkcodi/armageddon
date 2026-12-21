@@ -31,7 +31,7 @@ use crate::claude::argv::{canonical, mcp_config};
 use crate::claude::env::clean_env;
 use crate::claude::group;
 use crate::claude::session::{self, ClaudeRuntime, WireTap};
-use crate::model::{AgentEvent, PermissionAnswer, Role, SessionId};
+use crate::model::{AgentEvent, AgentKind, PermissionAnswer, SessionId, SubagentCapability};
 use crate::runtime::{AgentRuntime, RuntimeError, SessionHandle};
 use crate::spec::{Budget, HookCommand, McpServer, SessionSpec};
 
@@ -707,11 +707,12 @@ impl Ctx {
         Ok(fs::canonicalize(&d).unwrap_or(d))
     }
 
-    /// A session of `role` in `cwd`, allowed exactly `expected`.
+    /// A session of `kind` with `capability` in `cwd`, allowed exactly `expected`.
     pub fn prepare(
         &self,
         label: &str,
-        role: Role,
+        kind: AgentKind,
+        capability: SubagentCapability,
         cwd: &Path,
         expected: Vec<Expected>,
     ) -> std::io::Result<Prepared> {
@@ -731,7 +732,7 @@ impl Ctx {
         mcp_args.extend([
             "mcp".into(),
             "--role".into(),
-            role.as_str().into(),
+            kind.as_str().into(),
             "--log".into(),
             mcp_log.display().to_string(),
         ]);
@@ -758,7 +759,8 @@ impl Ctx {
         Ok(Prepared {
             label: label.into(),
             spec: SessionSpec {
-                role,
+                kind,
+                capability,
                 id: SessionId::random(),
                 cwd: cwd.to_owned(),
                 model: Some(self.cfg.model.clone()),
@@ -766,6 +768,9 @@ impl Ctx {
                 budget: Some(budget),
                 mcp_config: std::path::absolute(&config)?,
                 hook: Some(HookCommand { argv: hook }),
+                write_dirs: Vec::new(),
+                deny_read: Vec::new(),
+                sandbox_dir: None,
             },
             expected,
         })

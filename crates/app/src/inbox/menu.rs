@@ -149,6 +149,7 @@ impl Card {
         }
     }
 
+    #[allow(dead_code)]
     pub(in crate::inbox) fn dismiss_menu(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.defer_open
             && !matches!(self.proposal.brief.what, What::Suggestion(_))
@@ -170,6 +171,7 @@ impl Card {
         cx.notify();
     }
 
+    #[allow(dead_code)]
     pub(in crate::inbox) fn defer_tomorrow(&mut self, cx: &mut Context<Self>) {
         self.preset(Choice::Tomorrow, cx);
     }
@@ -489,6 +491,7 @@ impl Card {
 #[cfg(test)]
 impl Card {
     /// The menu item with the focus, if one has it.
+    #[allow(dead_code)]
     pub(in crate::inbox) fn menu_focused(&self, w: &Window) -> Option<&'static str> {
         ITEMS
             .into_iter()

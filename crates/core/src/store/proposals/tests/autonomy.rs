@@ -2,7 +2,7 @@
 //! gets: its target's scopes, by kind, and the most cautious override.
 
 use armageddon_proto::local_api::autonomy::{
-    Autonomy, KindLevel, Level, Override, RemoveOverride, SetAutonomy,
+    ApplyAutonomy, Autonomy, AutonomyChange, KindLevel, Level, Override,
 };
 use armageddon_proto::local_api::{ApiErrorCode, ProposalState};
 use armageddon_proto::{ActionKind, PerItem, ScopeId};
@@ -26,16 +26,44 @@ pub(super) fn set(
     within: Option<&str>,
     level: Level,
 ) -> Result<(Autonomy, Executed), CallError> {
-    store.set_autonomy(
-        &SetAutonomy {
-            bridge: bridge(on),
-            kind: kind(what),
-            scope: within.map(scope),
-            level,
-            confirmed: level == Level::Auto,
+    let rev = store.autonomy()?.revision.unwrap();
+    let (applied, out) = store.apply_autonomy(
+        &ApplyAutonomy {
+            revision: rev,
+            change: AutonomyChange::Set {
+                bridge: bridge(on),
+                kind: kind(what),
+                scope: within.map(scope),
+                level,
+                confirmed: level == Level::Auto,
+            },
         },
         t("11:00"),
-    )
+    )?;
+    Ok((applied.into(), out))
+}
+
+pub(super) fn remove_override(
+    store: &mut Store,
+    on: &str,
+    what: &str,
+    within: &str,
+    at: jiff::Timestamp,
+) -> Result<(Autonomy, Executed), CallError> {
+    let rev = store.autonomy()?.revision.unwrap();
+    let (applied, out) = store.apply_autonomy(
+        &ApplyAutonomy {
+            revision: rev,
+            change: AutonomyChange::Remove {
+                bridge: bridge(on),
+                kind: kind(what),
+                scope: scope(within),
+                confirmed: false,
+            },
+        },
+        at,
+    )?;
+    Ok((applied.into(), out))
 }
 
 /// The scopes the story's events were found through, declared with their labels.
@@ -215,16 +243,8 @@ fn a_level_and_an_override_are_kept_and_answered_whole() {
         kind: kind("message.react"),
         level: Level::Ask,
     }));
-    let (answer, _) = store
-        .remove_override(
-            &RemoveOverride {
-                bridge: bridge("slack"),
-                kind: kind("message.reply"),
-                scope: scope("mentions"),
-            },
-            t("11:05"),
-        )
-        .unwrap();
+    let (answer, _) =
+        remove_override(&mut store, "slack", "message.reply", "mentions", t("11:05")).unwrap();
     assert_eq!(answer.overrides.len(), 1);
     assert_eq!(answer, store.autonomy().unwrap());
 }
@@ -234,72 +254,93 @@ fn what_set_refuses_is_refused_at_its_path_and_writes_nothing() {
     let mut store = world();
     declare_scopes(&mut store);
     let before = dump(&store);
-    let mut params = SetAutonomy {
+    let rev = store.autonomy().unwrap().revision.unwrap();
+    let base = AutonomyChange::Set {
         bridge: bridge("slack"),
         kind: kind("message.reply"),
         scope: None,
         level: Level::Auto,
         confirmed: false,
     };
-    let cases: Vec<(SetAutonomy, Option<&str>)> = vec![
-        (params.clone(), Some("confirmed")),
+    let cases: Vec<(AutonomyChange, Option<&str>)> = vec![
+        (base.clone(), Some("change.confirmed")),
         (
-            SetAutonomy {
+            AutonomyChange::Set {
+                bridge: bridge("slack"),
+                kind: kind("message.reply"),
+                scope: None,
                 level: Level::Countdown { seconds: 0 },
-                ..params.clone()
+                confirmed: false,
             },
-            Some("seconds"),
+            Some("change.seconds"),
         ),
         (
-            SetAutonomy {
+            AutonomyChange::Set {
+                bridge: bridge("slack"),
+                kind: kind("message.reply"),
+                scope: None,
                 level: Level::Countdown { seconds: 3601 },
-                ..params.clone()
+                confirmed: false,
             },
-            Some("seconds"),
+            Some("change.seconds"),
         ),
         (
-            SetAutonomy {
+            AutonomyChange::Set {
+                bridge: bridge("slack"),
                 kind: kind("ticket.comment"),
+                scope: None,
                 level: Level::Ask,
-                ..params.clone()
+                confirmed: false,
             },
-            Some("kind"),
+            Some("change.kind"),
         ),
         (
-            SetAutonomy {
+            AutonomyChange::Set {
+                bridge: bridge("slack"),
                 kind: kind("test.echo"),
+                scope: None,
                 level: Level::Ask,
-                ..params.clone()
+                confirmed: false,
             },
-            Some("kind"),
+            Some("change.kind"),
         ),
         (
-            SetAutonomy {
+            AutonomyChange::Set {
+                bridge: bridge("slack"),
+                kind: kind("message.reply"),
                 scope: Some(scope("channel:C9999")),
                 level: Level::Ask,
-                ..params.clone()
+                confirmed: false,
             },
-            Some("scope"),
+            Some("change.scope"),
         ),
         (
-            SetAutonomy {
+            AutonomyChange::Set {
                 bridge: bridge("confluence"),
+                kind: kind("message.reply"),
+                scope: None,
                 level: Level::Ask,
-                ..params.clone()
+                confirmed: false,
             },
             None,
         ),
     ];
-    for (case, path) in cases {
-        let error = refused(store.set_autonomy(&case, t("11:00")));
+    for (change, path) in cases {
+        let error = refused(store.apply_autonomy(
+            &ApplyAutonomy {
+                revision: rev.clone(),
+                change: change.clone(),
+            },
+            t("11:00"),
+        ));
         match path {
             Some(path) => {
-                assert_eq!(error.code, ApiErrorCode::InvalidParams, "{case:?}");
-                assert_eq!(error.details.path.as_deref(), Some(path), "{case:?}");
+                assert_eq!(error.code, ApiErrorCode::InvalidParams, "{change:?}");
+                assert_eq!(error.details.path.as_deref(), Some(path), "{change:?}");
             }
-            None => assert_eq!(error.code, ApiErrorCode::NotFound, "{case:?}"),
+            None => assert_eq!(error.code, ApiErrorCode::NotFound, "{change:?}"),
         }
-        assert_eq!(dump(&store), before, "{case:?}: a refusal writes nothing");
+        assert_eq!(dump(&store), before, "{change:?}: a refusal writes nothing");
     }
     // A bridge being removed is not there.
     store
@@ -318,13 +359,23 @@ fn what_set_refuses_is_refused_at_its_path_and_writes_nothing() {
     ));
     assert_eq!(error.code, ApiErrorCode::NotFound);
     // The bounds themselves are taken.
-    params.level = Level::Countdown { seconds: 3600 };
-    store.set_autonomy(&params, t("11:00")).unwrap();
-    params.level = Level::Countdown { seconds: 1 };
-    store.set_autonomy(&params, t("11:00")).unwrap();
-    params.level = Level::Auto;
-    params.confirmed = true;
-    store.set_autonomy(&params, t("11:00")).unwrap();
+    set(
+        &mut store,
+        "slack",
+        "message.reply",
+        None,
+        Level::Countdown { seconds: 3600 },
+    )
+    .unwrap();
+    set(
+        &mut store,
+        "slack",
+        "message.reply",
+        None,
+        Level::Countdown { seconds: 1 },
+    )
+    .unwrap();
+    set(&mut store, "slack", "message.reply", None, Level::Auto).unwrap();
 }
 
 /// *Auto* is reached by nothing but a confirmed set: the database refuses it unconfirmed, and a
@@ -430,16 +481,14 @@ fn an_override_whose_scope_is_no_longer_declared_stays_and_applies() {
         "The person set this kind to Never in channel:C0789"
     );
     assert_eq!(dump(&store), before);
-    store
-        .remove_override(
-            &RemoveOverride {
-                bridge: bridge("slack"),
-                kind: kind("message.react"),
-                scope: scope("channel:C0789"),
-            },
-            t("11:20"),
-        )
-        .unwrap();
+    remove_override(
+        &mut store,
+        "slack",
+        "message.react",
+        "channel:C0789",
+        t("11:20"),
+    )
+    .unwrap();
     assert!(store.autonomy().unwrap().overrides.is_empty());
 }
 
@@ -447,12 +496,11 @@ fn an_override_whose_scope_is_no_longer_declared_stays_and_applies() {
 fn removing_an_override_that_isnt_there_is_not_found() {
     let mut store = world();
     let before = dump(&store);
-    let error = refused(store.remove_override(
-        &RemoveOverride {
-            bridge: bridge("slack"),
-            kind: kind("message.reply"),
-            scope: scope("mentions"),
-        },
+    let error = refused(remove_override(
+        &mut store,
+        "slack",
+        "message.reply",
+        "mentions",
         t("11:00"),
     ));
     assert_eq!(error.code, ApiErrorCode::NotFound);
@@ -593,18 +641,14 @@ fn overridden(card: usize, payload: Option<Value>, within: &str) -> bool {
         panic!("a suggestion")
     };
     let payload = payload.unwrap_or_else(|| card.action.as_ref().unwrap().payload.clone());
-    store
-        .set_autonomy(
-            &SetAutonomy {
-                bridge: brief.bridge.clone(),
-                kind: brief.kind.clone(),
-                scope: Some(scope(within)),
-                level: Level::Never,
-                confirmed: false,
-            },
-            t("11:00"),
-        )
-        .unwrap();
+    set(
+        &mut store,
+        brief.bridge.as_str(),
+        brief.kind.as_str(),
+        Some(within),
+        Level::Never,
+    )
+    .unwrap();
     let decided = level_of(store.connection(), &brief.bridge, &brief.kind, &payload).unwrap();
     decided.level == Level::Never
 }
@@ -736,57 +780,6 @@ fn each_lookup_uses_its_index() {
             "{sql}: {plan:?}"
         );
     }
-}
-
-/// V7 on a database version 6 left: every event's scope is kept against its refs, as ingest
-/// keeps them from then on.
-#[test]
-fn a_version_6_database_gains_its_events_scopes() {
-    let dir = tempfile::tempdir().unwrap();
-    let today = dir.path().join("today.db");
-    {
-        let mut store = Store::open(&today).unwrap();
-        populate(&mut store);
-    }
-    let old = dir.path().join("old.db");
-    {
-        let conn = rusqlite::Connection::open(&old).unwrap();
-        for step in &crate::store::schema::MIGRATIONS[..6] {
-            conn.execute_batch(step).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 6).unwrap();
-        conn.execute("ATTACH DATABASE ?1 AS today", [today.to_str().unwrap()])
-            .unwrap();
-        let cols = "rowid, bridge_id, id, kind, scope, subject, occurred_at, observed_at, \
-                    received_at, revised_at, seen_at, deleted, request_id, scan_id, revision, \
-                    late, event";
-        conn.execute_batch(&format!(
-            "INSERT INTO main.events ({cols}) SELECT {cols} FROM today.events; DETACH today;"
-        ))
-        .unwrap();
-    }
-    let rows = |store: &Store| -> Vec<String> {
-        let conn = store.connection();
-        let mut stmt = conn
-            .prepare(
-                "SELECT bridge_id || ' ' || ref || ' ' || role || ' ' || scope FROM target_scopes
-                 ORDER BY 1",
-            )
-            .unwrap();
-        stmt.query_map([], |r| r.get(0))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect()
-    };
-    let migrated = Store::open(&old).unwrap();
-    assert_eq!(migrated.schema_version().unwrap(), Store::known_version());
-    let ingested = Store::open(&today).unwrap();
-    let want = rows(&ingested);
-    assert!(
-        want.contains(&"slack slack:channel:C0456 place channel:C0456".to_owned()),
-        "{want:?}"
-    );
-    assert_eq!(rows(&migrated), want);
 }
 
 /// A proposal pending when its kind goes to *Countdown* or *Auto* stays pending: a level

@@ -4,6 +4,8 @@
 //!
 //! The daemon sends facts, never wording: the health line and display names are the app's.
 
+use armageddon_proto::local_api::ids::SessionId;
+use armageddon_proto::local_api::workstreams::{AgentState, Priority, WorkstreamHead};
 use serde::Deserialize;
 
 use crate::identity;
@@ -31,29 +33,42 @@ pub struct Inbox {
     pub needs_you: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Workstream {
     pub id: String,
     pub title: String,
     pub state: WorkstreamState,
+    pub priority: Priority,
+    pub needs_you: u32,
+    pub promises_due: u32,
+    pub folders: Vec<String>,
+    pub lead_session: Option<SessionId>,
+    pub agent_state: Option<AgentState>,
+}
+
+/// Sort key for [`Priority`]: `Urgent` first, `Low` last.
+pub fn priority_rank(priority: Priority) -> u8 {
+    match priority {
+        Priority::Urgent => 0,
+        Priority::High => 1,
+        Priority::Normal => 2,
+        Priority::Low => 3,
+    }
 }
 
 impl Workstream {
-    /// The sidebar's rows from the daemon's heads: those needing you first, most decisions
-    /// first, then the one waiting longest; then working, waiting, next and done. Archived ones
-    /// aren't shown.
-    pub fn sidebar(
-        heads: &[armageddon_proto::local_api::workstreams::WorkstreamHead],
-    ) -> Vec<Self> {
+    /// The sidebar's rows from the daemon's heads: needing you first (most decisions first),
+    /// then priority (`Urgent` → `High` → `Normal` → `Low`), then state (`Working` → `Waiting`
+    /// → `Next` → `Done`), then `updated_at` (most recently updated first). Archived ones are
+    /// hidden.
+    pub fn sidebar(heads: &[WorkstreamHead]) -> Vec<Self> {
         use armageddon_proto::local_api::workstreams::WorkstreamState as S;
-        let mut rows: Vec<(
-            u32,
-            &armageddon_proto::local_api::workstreams::WorkstreamHead,
-            WorkstreamState,
-        )> = heads
+        let mut rows: Vec<(u8, u8, u8, &WorkstreamHead, WorkstreamState)> = heads
             .iter()
             .filter_map(|head| {
+                if head.state == S::Archived {
+                    return None;
+                }
                 let state = if head.needs_you > 0 {
                     WorkstreamState::NeedsYou
                 } else {
@@ -65,26 +80,41 @@ impl Workstream {
                         S::Archived => return None,
                     }
                 };
-                let rank = match state {
+                let needs_rank = if head.needs_you > 0 { 0 } else { 1 };
+                let state_rank = match state {
                     WorkstreamState::NeedsYou => 0,
                     WorkstreamState::Working => 1,
                     WorkstreamState::Waiting => 2,
                     WorkstreamState::Next => 3,
                     WorkstreamState::Done => 4,
                 };
-                Some((rank, head, state))
+                Some((
+                    needs_rank,
+                    priority_rank(head.priority),
+                    state_rank,
+                    head,
+                    state,
+                ))
             })
             .collect();
-        rows.sort_by(|(ra, a, _), (rb, b, _)| {
-            ra.cmp(rb)
+        rows.sort_by(|(na, pa, sa, a, _), (nb, pb, sb, b, _)| {
+            na.cmp(nb)
                 .then(b.needs_you.cmp(&a.needs_you))
-                .then(a.updated_at.cmp(&b.updated_at))
+                .then(pa.cmp(pb))
+                .then(sa.cmp(sb))
+                .then(b.updated_at.cmp(&a.updated_at))
         });
         rows.into_iter()
-            .map(|(_, head, state)| Self {
+            .map(|(_, _, _, head, state)| Self {
                 id: head.id.to_string(),
                 title: head.title.clone(),
                 state,
+                priority: head.priority,
+                needs_you: head.needs_you,
+                promises_due: head.promises_due,
+                folders: head.folders.clone(),
+                lead_session: head.lead_session.clone(),
+                agent_state: head.agent.as_ref().map(|a| a.state),
             })
             .collect()
     }
@@ -317,8 +347,6 @@ mod tests {
 
 #[cfg(test)]
 mod sidebar_tests {
-    use std::path::Path;
-
     use super::*;
 
     /// The daemon's heads as the sidebar shows them: needing you first, most decisions first,
@@ -326,27 +354,98 @@ mod sidebar_tests {
     /// proposal and the Splunk ask), as PAY-42 does, and has waited since 11:15, PAY-42 since
     /// 11:18: Checkout first.
     #[test]
-    fn the_sidebar_orders_the_workstreams_needing_you_first() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/local_api/topics/workstreams.json");
-        let golden: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        let list: armageddon_proto::local_api::workstreams::WorkstreamList =
-            serde_json::from_value(golden["response"]["result"]["snapshot"].clone()).unwrap();
-        let rows = Workstream::sidebar(&list.workstreams);
+    fn the_sidebar_orders_by_needs_you_then_priority_then_state_then_updated_at() {
+        use armageddon_proto::local_api::workstreams::WorkstreamState as S;
+        let head =
+            |id: &str, title: &str, state: S, priority: Priority, needs_you: u32, ts: &str| {
+                WorkstreamHead {
+                    id: id.parse().unwrap(),
+                    title: title.into(),
+                    state,
+                    needs_you,
+                    priority,
+                    updated_at: ts.parse().unwrap(),
+                    line: None,
+                    agent: None,
+                    lead_session: None,
+                    folders: Vec::new(),
+                    promises_due: 0,
+                }
+            };
+        let heads = vec![
+            head(
+                "ws_01JFAX3K6Q0W8M9V2B7N4C5D01",
+                "Done urgent",
+                S::Done,
+                Priority::Urgent,
+                0,
+                "2026-12-15T12:00:00Z",
+            ),
+            head(
+                "ws_01JFAX3K6Q0W8M9V2B7N4C5D02",
+                "Archived",
+                S::Archived,
+                Priority::Urgent,
+                5,
+                "2026-12-15T12:00:00Z",
+            ),
+            head(
+                "ws_01JFAX3K6Q0W8M9V2B7N4C5D03",
+                "Doing normal older",
+                S::Doing,
+                Priority::Normal,
+                0,
+                "2026-12-15T10:00:00Z",
+            ),
+            head(
+                "ws_01JFAX3K6Q0W8M9V2B7N4C5D04",
+                "Doing normal newer",
+                S::Doing,
+                Priority::Normal,
+                0,
+                "2026-12-15T11:00:00Z",
+            ),
+            head(
+                "ws_01JFAX3K6Q0W8M9V2B7N4C5D05",
+                "Waiting urgent",
+                S::Waiting,
+                Priority::Urgent,
+                0,
+                "2026-12-15T09:00:00Z",
+            ),
+            head(
+                "ws_01JFAX3K6Q0W8M9V2B7N4C5D06",
+                "Needs 1 urgent",
+                S::Doing,
+                Priority::Urgent,
+                1,
+                "2026-12-15T08:00:00Z",
+            ),
+            head(
+                "ws_01JFAX3K6Q0W8M9V2B7N4C5D07",
+                "Needs 2 low",
+                S::Next,
+                Priority::Low,
+                2,
+                "2026-12-15T08:00:00Z",
+            ),
+        ];
+        let rows = Workstream::sidebar(&heads);
         let titles: Vec<&str> = rows.iter().map(|w| w.title.as_str()).collect();
         assert_eq!(
             titles,
             [
-                "Checkout latency after v2.31.0",
-                "PAY-42 Refund rounding",
-                "Review: pay/api!118 retry budget",
-                "Billing: move to minor units",
-                "OPS-7 Rotate staging certificates",
+                "Needs 2 low",
+                "Needs 1 urgent",
+                "Waiting urgent",
+                "Done urgent",
+                "Doing normal newer",
+                "Doing normal older",
             ]
         );
         assert_eq!(rows[0].state, WorkstreamState::NeedsYou);
-        assert_eq!(rows[3].state, WorkstreamState::Working);
-        assert_eq!(rows[4].state, WorkstreamState::Waiting);
+        assert_eq!(rows[0].needs_you, 2);
+        assert_eq!(rows[2].priority, Priority::Urgent);
+        assert_eq!(rows[4].state, WorkstreamState::Working);
     }
 }

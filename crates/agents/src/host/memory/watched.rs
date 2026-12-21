@@ -13,11 +13,11 @@ use armageddon_proto::time::Timestamp;
 
 use super::{Hold, MemoryStore, RunRow, Write};
 use crate::host::store::{
-    AskChanges, AskSaved, HostSessionId, HostStore, Interrupted, NewAsk, RunOutcome, SessionRecord,
-    StoreError, ThreadKey,
+    AskChanges, AskSaved, HostSessionId, HostStore, Interrupted, LiveSessionConfig, NewAsk,
+    RunOutcome, SessionRecord, StoreError,
 };
 use crate::mcp::RunRef;
-use crate::model::Role;
+use crate::model::AgentKind;
 use crate::runtime::BoxFuture;
 
 /// A store a test can copy: what a daemon that died here would find when it starts again.
@@ -161,9 +161,9 @@ impl<S> Watched<S> {
             }
             g.holds.remove(call)
         };
-        if let Some((reached, go)) = hold {
-            reached.notify_one();
-            go.notified().await;
+        if let Some(h) = hold {
+            h.0.notify_one();
+            h.1.notified().await;
         }
         Ok(())
     }
@@ -248,19 +248,10 @@ impl<S: Base> HostStore for Watched<S> {
         record: SessionRecord,
         at: Timestamp,
     ) -> BoxFuture<'_, Result<AskChanges, StoreError>> {
-        self.save_with_guides(record, Vec::new(), at)
-    }
-
-    fn save_with_guides(
-        &self,
-        record: SessionRecord,
-        guides: Vec<armageddon_proto::local_api::RuleId>,
-        at: Timestamp,
-    ) -> BoxFuture<'_, Result<AskChanges, StoreError>> {
         Box::pin(async move {
             self.enter("save").await?;
             let id = record.id.clone();
-            let r = self.inner.save_with_guides(record, guides, at).await;
+            let r = self.inner.save(record, at).await;
             if let Ok(c) = &r {
                 self.reread_session(&id).await;
                 self.changes(c);
@@ -314,11 +305,11 @@ impl<S: Base> HostStore for Watched<S> {
         })
     }
 
-    fn drafter_of(
+    fn live_session_config(
         &self,
-        thread: ThreadKey,
-    ) -> BoxFuture<'_, Result<Option<HostSessionId>, StoreError>> {
-        self.inner.drafter_of(thread)
+        id: HostSessionId,
+    ) -> BoxFuture<'_, Result<Option<LiveSessionConfig>, StoreError>> {
+        self.inner.live_session_config(id)
     }
 
     fn start_run(
@@ -464,7 +455,7 @@ impl<S: Base> HostStore for Watched<S> {
     fn agent_rules(
         &self,
         workstream: WorkstreamId,
-        role: Role,
+        role: AgentKind,
     ) -> BoxFuture<'_, Result<Vec<String>, StoreError>> {
         self.inner.agent_rules(workstream, role)
     }

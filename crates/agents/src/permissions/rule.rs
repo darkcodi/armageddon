@@ -20,7 +20,9 @@ use serde_json::Value;
 use super::RunFacts;
 use crate::mcp::catalogue::BridgeRequest;
 use crate::mcp::hook;
-use crate::model::{BuiltinTool, McpTool, PermissionAnswer, PermissionRequest, Role};
+use crate::model::{
+    AgentKind, BuiltinTool, McpTool, PermissionAnswer, PermissionRequest, SubagentCapability,
+};
 use crate::roles::RoleSpec;
 
 /// Commands that run another command or code given in their arguments (or, for the shell's
@@ -231,15 +233,35 @@ pub fn bridge_request(input: &Value) -> Option<BridgeRequest> {
     serde_json::from_value(input.clone()).ok()
 }
 
-/// Whether `path` is inside the run's worktree and not in its `.git`, with `..` and symlinks
-/// followed.
+/// Whether `path` is inside any granted write folder, not in `deny_read`, and not in
+/// `.git/hooks` or `.git/config`, with `..` and symlinks followed.
 fn inside(run: &RunFacts, path: &str) -> bool {
-    let Some(w) = &run.worktree else {
+    if run.write_dirs.is_empty() {
+        return false;
+    }
+    let p = Path::new(path);
+    if !p.is_absolute() {
+        return false;
+    }
+    let Some(r) = hook::resolve(p) else {
         return false;
     };
-    let p = Path::new(path);
-    p.is_absolute()
-        && hook::resolve(p).is_some_and(|r| r.starts_with(w) && !hook::in_git_dir(&r, w))
+    let denied = run
+        .deny_read
+        .iter()
+        .any(|d| r.starts_with(d) || hook::resolve(d).is_some_and(|rd| r.starts_with(rd)));
+    if denied {
+        return false;
+    }
+    let resolved_writes: Vec<std::path::PathBuf> = run
+        .write_dirs
+        .iter()
+        .filter_map(|w| hook::resolve(w))
+        .collect();
+    if hook::in_protected_git(&r, &resolved_writes) {
+        return false;
+    }
+    resolved_writes.iter().any(|w| r.starts_with(w))
 }
 
 /// Whether the call's `file_path` is [`inside`] the worktree.
@@ -269,14 +291,19 @@ impl Matcher {
     }
 
     /// Whether `role` asks for this tool at all: only then can a rule for it exist.
-    pub fn in_role(&self, role: Role) -> bool {
-        let spec = RoleSpec::of(role);
+    pub fn in_role(&self, role: AgentKind) -> bool {
+        let cap = if role == AgentKind::Subagent {
+            SubagentCapability::WriteFolders
+        } else {
+            SubagentCapability::ReadOnly
+        };
+        let spec = RoleSpec::of(role, cap);
         let builtin = |b: BuiltinTool| spec.tools.contains(&b);
         match self {
             Self::BashPrefix { .. } => builtin(BuiltinTool::Bash),
             Self::Edit {} => builtin(BuiltinTool::Edit),
             Self::Write {} => builtin(BuiltinTool::Write),
-            Self::BridgeRequest { .. } => spec.mcp_asks.contains(&McpTool::BridgeRequest),
+            Self::BridgeRequest { .. } => spec.allows_dynamic_tools(),
         }
     }
 
@@ -307,7 +334,7 @@ pub enum NoRule {
     #[error("no rule can be made for {0}")]
     NoMatcher(String),
     #[error("the {role} role has no {tool}", role = .role.as_str())]
-    NotInRole { role: Role, tool: String },
+    NotInRole { role: AgentKind, tool: String },
     #[error("no rule could cover this call")]
     Uncoverable,
     #[error("a run in no workstream has no rules")]
@@ -321,7 +348,7 @@ pub enum NoRule {
 #[serde(try_from = "RuleRecord", into = "RuleRecord")]
 pub struct Rule {
     workstream: WorkstreamId,
-    role: Role,
+    role: AgentKind,
     matcher: Matcher,
     made_at: Timestamp,
 }
@@ -331,7 +358,7 @@ pub struct Rule {
 #[serde(deny_unknown_fields)]
 struct RuleRecord {
     workstream: WorkstreamId,
-    role: Role,
+    role: AgentKind,
     matcher: Matcher,
     made_at: Timestamp,
 }
@@ -357,7 +384,7 @@ impl From<Rule> for RuleRecord {
 impl Rule {
     fn new(
         workstream: WorkstreamId,
-        role: Role,
+        role: AgentKind,
         matcher: Matcher,
         made_at: Timestamp,
     ) -> Result<Self, NoRule> {
@@ -406,7 +433,7 @@ impl Rule {
         } else {
             return Err(NoRule::NoMatcher(tool.to_owned()));
         };
-        let rule = Self::new(workstream, run.role, matcher, made_at)?;
+        let rule = Self::new(workstream, run.kind, matcher, made_at)?;
         if !rule.covers(run, req) {
             return Err(NoRule::Uncoverable);
         }
@@ -417,7 +444,7 @@ impl Rule {
         &self.workstream
     }
 
-    pub fn role(&self) -> Role {
+    pub fn role(&self) -> AgentKind {
         self.role
     }
 
@@ -433,7 +460,7 @@ impl Rule {
     /// matcher that covers it.
     pub fn covers(&self, run: &RunFacts, req: &PermissionRequest) -> bool {
         run.workstream.as_ref() == Some(&self.workstream)
-            && self.role == run.role
+            && self.role == run.kind
             && self.matcher.covers(run, req)
     }
 }

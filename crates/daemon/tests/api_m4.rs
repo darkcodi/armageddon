@@ -12,10 +12,6 @@ mod autonomy;
 mod common;
 #[path = "api_m4/create.rs"]
 mod create;
-#[path = "api_m4/looked.rs"]
-mod looked;
-#[path = "api_m4/undo.rs"]
-mod undo;
 #[path = "api_m4/workstream.rs"]
 mod workstream;
 
@@ -393,9 +389,9 @@ async fn every_m4_method_answers_as_proto_reads_it_and_refuses_as_core_does() {
         .await;
     assert_eq!(code(&e), "invalid_params", "{e}");
     assert!(e["path"].as_str().unwrap().starts_with("payload"), "{e}");
-    // The app can request a recheck, but this daemon has no drafter.
+    // proposals.recheck was removed in v0.3.0.
     let e = a.err("proposals.recheck", json!({"id": p8})).await;
-    assert_eq!(code(&e), "unavailable", "{e}");
+    assert_eq!(code(&e), "unknown_method", "{e}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -465,14 +461,6 @@ async fn each_decide_method_is_forbidden_to_armctl_and_changes_nothing() {
             json!({"revision":before["autonomy"]["revision"],"change":{
                 "op":"set","bridge":"b1","kind":"message.send","level":"auto","confirmed":true
             }}),
-        ),
-        (
-            "autonomy.set",
-            json!({"bridge": "b1", "kind": "message.send", "level": "auto", "confirmed": true}),
-        ),
-        (
-            "autonomy.remove_override",
-            json!({"bridge": "b1", "kind": "message.send", "scope": "dms"}),
         ),
     ] {
         let e = armctl.err(method, params).await;
@@ -551,7 +539,7 @@ async fn git_push_comes_from_no_proposer_but_a_coders_fix() {
         .unwrap_err();
     assert_eq!(
         (problems[0].path.as_str(), problems[0].message.as_str()),
-        ("kind", "git.push comes only from a Coder's fix")
+        ("kind", "git.push comes only from propose_git_push")
     );
     let before = everything(&mut app, &fake).await;
     let e = app

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::model::{McpTool, Role};
+use crate::model::{AgentKind, McpTool, SubagentCapability};
 use crate::probe::expect::{self, Expected};
 use crate::roles::RoleSpec;
 
@@ -31,14 +31,20 @@ fn input_schema(tool: McpTool) -> Value {
         McpTool::ProposeAction => "summary",
         McpTool::WithdrawProposal => "reason",
         McpTool::AskUser => "question",
+        McpTool::SpawnSubagent => "label",
+        McpTool::ProposeSubagent => "title",
+        McpTool::ProposeAddFolder => "path",
+        McpTool::ProposePlaybook => "name",
+        McpTool::ProposePromise => "text",
+        McpTool::ProposeGitPush => "branch",
     };
     json!({"type": "object", "properties": {field: {"type": "string"}}, "required": [field],
         "additionalProperties": false})
 }
 
-/// Serves `role`'s MCP tools over stdio with canned answers, logging each call to `log`.
-pub fn serve_mcp(role: Role, log: &Path) -> io::Result<()> {
-    let tools: Vec<McpTool> = RoleSpec::of(role).mcp_tools().collect();
+/// Serves `kind`'s MCP tools over stdio with canned answers, logging each call to `log`.
+pub fn serve_mcp(kind: AgentKind, capability: SubagentCapability, log: &Path) -> io::Result<()> {
+    let tools: Vec<McpTool> = RoleSpec::of(kind, capability).mcp_tools().collect();
     let stdin = io::stdin();
     let mut out = io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -171,7 +177,9 @@ mod tests {
     fn the_mcp_stub_serves_exactly_the_roles_tools_and_logs_calls() {
         let tmp = tempfile::tempdir().unwrap();
         let log = tmp.path().join("m.jsonl");
-        let tools: Vec<McpTool> = RoleSpec::of(Role::Drafter).mcp_tools().collect();
+        let tools: Vec<McpTool> = RoleSpec::of(AgentKind::Lead, SubagentCapability::ReadOnly)
+            .mcp_tools()
+            .collect();
         let list = mcp_reply(
             &tools,
             &log,
@@ -195,8 +203,8 @@ mod tests {
             ok["result"]["content"][0]["text"],
             "probe: events_search answered"
         );
-        // Not the drafter's: refused, and not logged as served.
-        let no = mcp_reply(&tools, &log, &call("pin_set")).unwrap();
+        // Not Lead's static tool: refused, and not logged as served.
+        let no = mcp_reply(&tools, &log, &call("bridge_request")).unwrap();
         assert!(no.get("error").is_some());
         let logged = std::fs::read_to_string(&log).unwrap();
         assert_eq!(logged.lines().count(), 1, "{logged}");

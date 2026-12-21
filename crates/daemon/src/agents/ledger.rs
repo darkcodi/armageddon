@@ -5,11 +5,8 @@
 //! dropped while it reserves leaves the row whole, so the run's $0 close finds it.
 
 use armageddon_agents::governor::{Charge, Entry, Ledger, LedgerError, Micros, Reservation, RunId};
-use armageddon_agents::host::agent_role;
-use armageddon_agents::model::Role;
 use armageddon_agents::runtime::BoxFuture;
 use armageddon_core::store::{AgentsError, LedgerCharge, LedgerEntry, LedgerReservation, Store};
-use armageddon_proto::local_api::proposals::AgentRole;
 
 use super::errors;
 use crate::store::StoreHandle;
@@ -36,19 +33,6 @@ impl CoreLedger {
     }
 }
 
-/// The role a ledger row names, as the governor knows it.
-fn role(r: AgentRole) -> Role {
-    match r {
-        AgentRole::Triage => Role::Triage,
-        AgentRole::Summarize => Role::Summarize,
-        AgentRole::Drafter => Role::Drafter,
-        AgentRole::Assistant => Role::Assistant,
-        AgentRole::Investigator => Role::Investigator,
-        AgentRole::Reviewer => Role::Reviewer,
-        AgentRole::Coder => Role::Coder,
-    }
-}
-
 fn charge_of(c: LedgerCharge) -> Charge {
     Charge {
         usd: c.usd,
@@ -63,7 +47,7 @@ fn entry(e: LedgerEntry) -> Entry {
     Entry {
         reservation: Reservation {
             id: RunId::kept(e.reservation.run),
-            role: role(e.reservation.role),
+            role: e.reservation.kind,
             most: e.reservation.most,
             at: e.reservation.at.into(),
             session: e.reservation.session,
@@ -77,7 +61,7 @@ impl Ledger for CoreLedger {
         Box::pin(async move {
             let row = LedgerReservation {
                 run: r.id.as_str().to_owned(),
-                role: agent_role(r.role),
+                kind: r.role,
                 most: r.most,
                 at: r.at.into(),
                 session: r.session,

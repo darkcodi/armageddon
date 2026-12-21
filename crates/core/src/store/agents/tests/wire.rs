@@ -11,7 +11,7 @@ const KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abc
 const REF: &str = "jira:issue:PAY-1";
 
 fn start(store: &mut Store, n: u32) -> SessionId {
-    let r = record(n, AgentRole::Investigator, "09:00");
+    let r = record(n, AgentKind::Subagent, "09:00");
     store.save_session(&r, t("09:00")).unwrap();
     store
         .start_run(&r.id, &format!("run-{n}"), t("09:00"))

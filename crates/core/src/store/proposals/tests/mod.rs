@@ -2,59 +2,35 @@
 //! comment on pay/api!118, the post in #checkout-oncall and the reaction to Priya's message.
 
 mod activity;
-mod activity_migration;
 mod agent;
-mod ask;
-mod asks_migration;
 mod attention;
-mod attention_migration;
 mod autonomy;
 mod autonomy_model;
 mod autonomy_store;
-mod briefings;
-mod briefings_migration;
 mod bytes;
 mod countdowns;
 mod db;
-mod deferrals;
 mod edits;
 mod groups;
 mod head;
 mod inbox;
 mod invariants;
-mod lapse_watch;
-mod lapses;
-mod migration;
-mod pin_presses;
-mod pins_builtin;
-mod pins_migration;
 mod preconditions_stale;
 mod preview;
 mod propose;
-mod propose_migration;
 mod push;
 mod recent_action;
-mod recheck;
-mod removal_migration;
 mod removed;
 mod results;
 mod rules_apply;
 mod rules_learn;
-mod rules_migration;
 mod rules_reeval;
-mod runs_migration;
-mod scope_migration;
-mod sources_migration;
 mod stale;
-mod stale_migration;
 mod suggest;
-mod suggest_migration;
 mod table;
-mod upgrade;
-pub(in crate::store) mod wire_migration;
+mod v3_core;
 pub(in crate::store) mod workstream_group;
 mod workstreams;
-mod workstreams_migration;
 
 use std::collections::BTreeMap;
 
@@ -182,7 +158,57 @@ fn decl(kind: &str, preconditions: &[&str]) -> Value {
 
 #[test]
 fn blank_copies_match_a_new_store_and_own_their_writes() {
-    use workstreams_migration::{columns, rows, schema, tables};
+    fn tables(conn: &rusqlite::Connection) -> Vec<String> {
+        conn.prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+             ORDER BY name",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    }
+    fn columns(conn: &rusqlite::Connection, table: &str) -> Vec<String> {
+        conn.prepare(&format!("PRAGMA table_info(\"{table}\")"))
+            .unwrap()
+            .query_map([], |r| r.get(1))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+    fn rows(
+        conn: &rusqlite::Connection,
+        table: &str,
+        cols: &[String],
+    ) -> Vec<Vec<rusqlite::types::Value>> {
+        let list = cols
+            .iter()
+            .map(|c| format!("\"{c}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        conn.prepare(&format!("SELECT {list} FROM \"{table}\""))
+            .unwrap()
+            .query_map([], |row| {
+                (0..cols.len())
+                    .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+    fn schema(conn: &rusqlite::Connection) -> Vec<(String, String, String)> {
+        conn.prepare(
+            "SELECT type, name, coalesce(sql, '') FROM sqlite_master
+             WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    }
 
     let fresh = Store::open_in_memory().unwrap();
     let original = fresh.connection();
@@ -191,7 +217,7 @@ fn blank_copies_match_a_new_store_and_own_their_writes() {
     let copy = a.connection();
     assert_eq!(schema(copy), schema(original));
     for table in tables(original) {
-        let mut cols = columns(original, &table, "main");
+        let mut cols = columns(original, &table);
         if table == "autonomy_revision" {
             assert_ne!(
                 a.autonomy().unwrap().revision,
@@ -346,6 +372,22 @@ pub(in crate::store) fn dev(card: &Proposal, key: &str) -> DevPropose {
     }
 }
 
+/// Returns (creating if absent) a shared default workstream for tests that verify
+/// workstream-scoped `activity` rows.
+pub(super) fn default_ws(store: &Store) -> armageddon_proto::local_api::WorkstreamId {
+    let ws = armageddon_proto::local_api::WorkstreamId::try_from("ws_01JFTEST000000000000000000")
+        .unwrap();
+    store
+        .connection()
+        .execute(
+            "INSERT OR IGNORE INTO workstreams (id, title, state, priority, created_at, updated_at)
+             VALUES (?1, 'Test Workstream', 'doing', 'normal', 0, 0)",
+            rusqlite::params![ws.as_str()],
+        )
+        .unwrap();
+    ws
+}
+
 /// Dana's reply, proposed under `key`: preconditions `exists` and `not_replied_since`.
 pub(super) fn reply(store: &mut Store, key: &str) -> ProposalId {
     let card = &previews()[0];
@@ -401,18 +443,30 @@ pub(super) fn force(
     set_state(store.connection(), id, state, now).unwrap();
 }
 
-/// A pending suggestion: "Start a workstream for PAY-57?"
+/// A pending suggestion: add a folder to a workstream.
 pub(super) fn suggestion(store: &mut Store, n: u32) -> ProposalId {
     let id = ProposalId::try_from(format!("prop_01JFS0000000000000000000{n:02}").as_str()).unwrap();
-    let suggestion = json!({"suggestion": "workstream.start", "title": "PAY-57 Refund webhook retries",
-        "state": "next"});
+    let ws = crate::ids::workstream_id(t("08:00")).unwrap();
     store
         .connection()
         .execute(
-            "INSERT INTO proposals (id, created_at, suggestion, state, state_name, state_at,
+            "INSERT INTO workstreams (id, title, state, priority, created_at, updated_at)
+             VALUES (?1, 'Test', 'next', 'normal', 0, 0)",
+            rusqlite::params![ws.as_str()],
+        )
+        .unwrap();
+    let suggestion = json!({
+        "suggestion": "workstream.add_folder",
+        "path": format!("/tmp/folder-{n}"),
+        "reason": "Needs write access"
+    });
+    store
+        .connection()
+        .execute(
+            "INSERT INTO proposals (id, workstream_id, created_at, suggestion, state, state_name, state_at,
                needs_you)
-             VALUES (?1, 0, ?2, '{\"state\":\"pending\"}', 'pending', 0, 1)",
-            rusqlite::params![id.as_str(), suggestion.to_string()],
+             VALUES (?1, ?2, 0, ?3, '{\"state\":\"pending\"}', 'pending', 0, 1)",
+            rusqlite::params![id.as_str(), ws.as_str(), suggestion.to_string()],
         )
         .unwrap();
     id
@@ -450,7 +504,7 @@ pub(super) fn dump(store: &Store) -> Vec<String> {
                     "proposal_targets" => "proposal_id, n",
                     "target_scopes" => "bridge_id, ref, role, scope",
                     "workstream_links" => "ref, workstream_id",
-                    "workstream_events" => "workstream_id, event",
+                    "workstream_events" => "workstream_id, bridge_id, event_id",
                     "event_refs" => "ref, event",
                     _ => "rowid",
                 }

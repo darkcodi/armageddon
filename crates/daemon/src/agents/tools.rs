@@ -2,32 +2,38 @@
 //! same store job as the effect. Only the executor carries a proposal.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use armageddon_agents::McpTool;
-use armageddon_agents::host::agent_role;
-use armageddon_agents::host::{DaemonTools, HostRun, SessionRecord};
+use armageddon_agents::host::{DaemonTools, Host, HostRun, SessionRecord};
 use armageddon_agents::mcp::catalogue::{
-    BridgeRequest, Check, EventsGet, EventsSearch, PinSet, ProposeAction, WithdrawProposal,
-    WorkstreamGet, WorkstreamNote, tools_for,
+    BridgeRequest, Check, EventsGet, EventsSearch, PinSet, ProposeAction, ProposeAddFolder,
+    ProposeGitPush, ProposePlaybook, ProposePromise, ProposeSubagent, SpawnSubagent,
+    WithdrawProposal, WorkstreamGet, WorkstreamNote, tools_for,
 };
-use armageddon_agents::mcp::host::ToolResult;
+use armageddon_agents::mcp::host::{
+    PlaybookPermission, SPAWN_PLAYBOOK_NOT_PERMITTED, SPAWN_PLAYBOOK_REQUIRED, ToolResult,
+    TurnSource,
+};
 use armageddon_agents::mcp::{
-    CallKey, Data, Done, DoneWords, Proposes, ProvenanceCheck, RunDataProvenance, ToolError,
+    CallKey, Data, Done, DoneWords, ProvenanceCheck, RunDataProvenance, ToolError,
 };
-use armageddon_agents::playbook::reply::REPLY_KINDS;
+use armageddon_agents::model::AgentKind;
 use armageddon_agents::runtime::BoxFuture;
 use armageddon_core::clock::Clock;
 use armageddon_core::store::{
     AgentsError, CallError, FETCH_AGAIN, Fetched, Missing, NewProposalPrecondition, ProposalExtras,
-    SearchQuery, Store, StoredEvent,
+    PushDraft, SearchQuery, Store, StoredEvent,
 };
 use armageddon_core::token::mask_all;
-use armageddon_proto::ids::OpaqueId;
+use armageddon_proto::ids::{BranchName, CommitSha, OpaqueId};
+use armageddon_proto::local_action::{GitPush, RemoteUrl, Signature};
 use armageddon_proto::local_api::dev::{DevContext, DevPropose, Target};
-use armageddon_proto::local_api::ids::SessionId;
-use armageddon_proto::local_api::proposals::Author;
-use armageddon_proto::local_api::proposals::{GetProposal, Provenance, Source};
+use armageddon_proto::local_api::ids::{PlaybookId, SessionId, WorkstreamId};
+use armageddon_proto::local_api::proposals::{
+    Author, GetProposal, ProposalOrigin, Provenance, Source, Suggestion,
+};
 use armageddon_proto::local_api::workstreams::{AddNote, GetWorkstream};
 use armageddon_proto::local_api::{ApiError, ApiErrorCode, NoticeKind, StateName};
 use armageddon_proto::{
@@ -35,8 +41,10 @@ use armageddon_proto::{
 };
 use serde_json::{Map, Value, json};
 
+use super::lead_ops::{SpawnSubagentParams, spawn_subagent_session};
+use super::store::SandboxPaths;
 use crate::changes::Queued;
-use crate::executor::Executor;
+use crate::executor::{Executor, compute_push_diff};
 use crate::links::Links;
 use crate::payload::Payloads;
 use crate::store::StoreHandle;
@@ -133,6 +141,9 @@ pub(super) struct Tools {
     pub executor: Arc<Executor>,
     pub clock: Arc<dyn Clock>,
     pub provenance: ProvenanceStore,
+    pub data_dir: PathBuf,
+    pub sandbox: SandboxPaths,
+    pub host: Arc<Mutex<Option<Host>>>,
 }
 
 fn unavailable<T>(_: T) -> ToolError {
@@ -154,15 +165,12 @@ fn call_error(e: CallError) -> ToolError {
     }
 }
 
-/// Core's refusal of a pin, in the tool's words: a problem keeps its field and reason, so the
-/// model can fix its pin; a full page and an ended session say so; the rest is unavailable.
 fn pin_refused(e: CallError) -> ToolError {
     let CallError::Refused(e) = e else {
         return ToolError::Unavailable;
     };
     match e.code {
         ApiErrorCode::InvalidParams => data(&e).map_or(ToolError::Unavailable, ToolError::Invalid),
-        // The session was read in this job: only the workstream can be missing.
         ApiErrorCode::NotFound => {
             let at = ApiError::invalid_params(Some("workstream".into()), e.message);
             data(&at).map_or(ToolError::Unavailable, ToolError::Invalid)
@@ -185,18 +193,50 @@ fn live(s: &Store, run: &HostRun, tool: McpTool) -> ToolResult<SessionRecord> {
         .map_err(unavailable)?
         .ok_or(ToolError::Unavailable)?;
     let rec = super::from_core(stored).map_err(unavailable)?;
-    if rec.is_panel()
-        || s.assistant().map_err(unavailable)?.session.as_ref() == Some(&run.session)
-        || rec.ended_at.is_some()
+    let allowed = match tool {
+        McpTool::BridgeRequest => {
+            armageddon_agents::RoleSpec::of(rec.setup.kind, rec.setup.capability)
+                .allows_dynamic_tools()
+        }
+        _ => tools_for(rec.setup.kind, rec.setup.capability).contains(&tool),
+    };
+    if rec.ended_at.is_some()
         || !run.record.live
-        || rec.setup.role != run.record.role
-        || rec.setup.proposes != run.record.proposes
+        || rec.setup.kind != run.record.kind
+        || rec.setup.capability != run.record.capability
         || rec.setup.workstream != run.record.workstream
-        || !tools_for(rec.setup.role).contains(&tool)
+        || !allowed
     {
         return Err(refused("This run may not use this tool."));
     }
     Ok(rec)
+}
+
+fn author_of(rec: &SessionRecord) -> Author {
+    match rec.setup.kind {
+        AgentKind::Lead => Author::Lead {
+            session: rec.id.clone(),
+        },
+        AgentKind::Subagent => Author::Subagent {
+            session: rec.id.clone(),
+            label: rec
+                .setup
+                .label
+                .clone()
+                .unwrap_or_else(|| "Subagent".to_owned()),
+        },
+        AgentKind::Categorizer => Author::Categorizer,
+    }
+}
+
+fn origin_of(run: &HostRun, playbook_id: Option<&PlaybookId>) -> ProposalOrigin {
+    if playbook_id.is_some() {
+        ProposalOrigin::Playbook
+    } else if run.record.turn_source == TurnSource::UserDriven {
+        ProposalOrigin::UserChat
+    } else {
+        ProposalOrigin::Proactive
+    }
 }
 
 impl Tools {
@@ -232,6 +272,7 @@ impl Tools {
     fn propose(
         &self,
         s: &mut Store,
+        run: &HostRun,
         rec: SessionRecord,
         key: CallKey,
         a: ProposeAction,
@@ -240,15 +281,11 @@ impl Tools {
         a.check().map_err(invalid)?;
         rec.setup
             .proposes
-            .allows(rec.setup.role, &a)
+            .allows(rec.setup.kind, &a)
             .map_err(refused)?;
         let now = self.clock.now();
         let mut packet = a.packet(Provenance::Dev, now.into());
         let mut context = DevContext::default();
-        let target = match &rec.setup.proposes {
-            Proposes::Any => None,
-            Proposes::Reply { r#in, .. } => Some(r#in),
-        };
         for source in &a.sources {
             if source.bridge != a.bridge {
                 return Err(invalid("The source must name an event on this bridge."));
@@ -259,21 +296,6 @@ impl Tools {
                 .filter(|row| !row.event.deleted)
                 .ok_or_else(|| invalid("No such live source event."))?
                 .event;
-            if target.is_some()
-                && rec
-                    .setup
-                    .thread
-                    .as_ref()
-                    .is_none_or(|t| t.bridge != source.bridge || t.subject != e.subject)
-            {
-                return Err(refused("The source belongs to another thread."));
-            }
-            if target == Some(&e.id)
-                && (!REPLY_KINDS.contains(&e.kind.as_str())
-                    || e.actor.as_ref().is_some_and(|a| a.is_me))
-            {
-                return Err(refused("This message cannot be answered."));
-            }
             packet.sources.push(Source {
                 r#ref: Some(e.subject),
                 bridge: Some(source.bridge.clone()),
@@ -283,9 +305,6 @@ impl Tools {
                 url: e.url,
             });
             context.events.push(e.id);
-        }
-        if target.is_some_and(|id| !context.events.contains(id)) {
-            return Err(invalid("Include the message being answered in sources."));
         }
         for name in &a.objects {
             let object = match s.fetched_object(&rec.id, &a.bridge, name.as_str()) {
@@ -304,9 +323,16 @@ impl Tools {
             }
             context.objects.push(object);
         }
+        let pb = a
+            .playbook_id
+            .clone()
+            .or_else(|| rec.setup.playbook_id.clone());
+        let origin = origin_of(run, pb.as_ref());
         let extras = ProposalExtras {
             preconditions: verified_preconditions,
             depends_on: a.depends_on,
+            playbook_id: pb,
+            origin: Some(origin),
         };
         let params = DevPropose {
             key: OpaqueId::try_from(key.as_str()).map_err(unavailable)?,
@@ -348,6 +374,45 @@ impl Tools {
             data: data(&json!({"proposal":made.proposal,"revision":made.revision}))?,
         })
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn save_suggestion(
+        &self,
+        run: &HostRun,
+        tool: McpTool,
+        key: CallKey,
+        words: DoneWords,
+        suggestion: Suggestion,
+        playbook_id: Option<PlaybookId>,
+        require_workstream: bool,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        let owner = run.clone();
+        let owner_origin = run.clone();
+        self.job(run, tool, move |this, s, rec| {
+            let ws: Option<WorkstreamId> = rec.setup.workstream.clone();
+            if require_workstream && ws.is_none() {
+                return Err(refused("This suggestion requires a workstream."));
+            }
+            owner.once(key, || {
+                let pb = playbook_id.or_else(|| rec.setup.playbook_id.clone());
+                let origin = origin_of(&owner_origin, pb.as_ref());
+                let now = this.clock.now();
+                let (id, executed) = s
+                    .propose_suggestion(ws.as_ref(), &suggestion, origin, pb.as_ref(), None, now)
+                    .map_err(call_error)?;
+                this.executor.carry(executed);
+                this.links.changes().proposals();
+                if ws.is_some() {
+                    this.links.changes().workstreams();
+                }
+                Ok(Done {
+                    words,
+                    data: data(&json!({ "proposal": id }))?,
+                })
+            })
+        })
+    }
+
     async fn verify_preconditions(
         &self,
         run: &HostRun,
@@ -375,7 +440,7 @@ impl Tools {
                     Ok(rec) => rec,
                     Err(e) => return Ok(Err(e)),
                 };
-                if let Err(msg) = rec.setup.proposes.allows(rec.setup.role, &action_check) {
+                if let Err(msg) = rec.setup.proposes.allows(rec.setup.kind, &action_check) {
                     return Ok(Err(refused(msg)));
                 }
                 let mut source_events = Vec::with_capacity(action_check.sources.len());
@@ -424,7 +489,7 @@ impl Tools {
                 ProvenanceCheck::NeedsLiveLookup { ungrounded } => {
                     let caller = self.links.action_caller(&target_bridge).map_err(|_| {
                         refused(&format!(
-                            "Precondition `{}` on `{target_bridge}` uses ungrounded value(s) ({}) not observed in tool data from this run, and `{target_bridge}` is currently unavailable for live verification. Read the live object from `{target_bridge}` first.",
+                            "Precondition `{}` on `{target_bridge}` uses ungrounded value(s) ({}) not observed in tool data from this run, and `{target_bridge}` is currently unavailable for live verification.",
                             pre.name,
                             ungrounded.join(", ")
                         ))
@@ -456,13 +521,13 @@ impl Tools {
                                 _ => found,
                             };
                             return Err(refused(&format!(
-                                "Precondition `{}` on `{target_bridge}` was not grounded in tool data from this run, and the bridge currently reports `{detail}`. Read the live object and re-propose grounded in real data.",
+                                "Precondition `{}` on `{target_bridge}` was not grounded in tool data from this run, and the bridge currently reports `{detail}`.",
                                 pre.name
                             )));
                         }
                         Ok(CheckResponse::Unsupported { .. }) | Err(_) => {
                             return Err(refused(&format!(
-                                "Precondition `{}` on `{target_bridge}` contains ungrounded value(s) ({}) not seen in tool results from this run, and could not be confirmed live. Read the live object from `{target_bridge}` first.",
+                                "Precondition `{}` on `{target_bridge}` contains ungrounded value(s) ({}) not seen in tool results from this run, and could not be confirmed live.",
                                 pre.name,
                                 ungrounded.join(", ")
                             )));
@@ -475,7 +540,6 @@ impl Tools {
     }
 }
 
-/// Recursively masks any `armb_*` bridge tokens in untrusted JSON tool output strings and keys.
 fn mask_value(value: &mut Value) {
     match value {
         Value::String(text) => {
@@ -509,6 +573,361 @@ fn mask_value(value: &mut Value) {
 }
 
 impl DaemonTools for Tools {
+    fn playbook_permission(
+        &self,
+        playbook_id: PlaybookId,
+    ) -> BoxFuture<'_, Option<PlaybookPermission>> {
+        let store = self.store.clone();
+        Box::pin(async move {
+            store
+                .call(move |s| {
+                    Ok(s.get_playbook(&playbook_id)
+                        .ok()
+                        .map(|pb| PlaybookPermission {
+                            enabled: pb.enabled,
+                            autonomy: pb.autonomy,
+                        }))
+                })
+                .await
+                .ok()
+                .flatten()
+        })
+    }
+
+    fn spawn_subagent(
+        &self,
+        run: &HostRun,
+        key: CallKey,
+        a: SpawnSubagent,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        let this = self.clone();
+        let owner = run.clone();
+        Box::pin(async move {
+            a.check().map_err(invalid)?;
+            // Deterministic playbook enforcement double-check on daemon side too!
+            if owner.record.turn_source == TurnSource::EventDriven {
+                let Some(pb_id) = a.playbook_id.clone() else {
+                    return Err(refused(SPAWN_PLAYBOOK_REQUIRED));
+                };
+                let perm = this.playbook_permission(pb_id).await;
+                if !perm.is_some_and(|p| p.permits(a.capability)) {
+                    return Err(refused(SPAWN_PLAYBOOK_NOT_PERMITTED));
+                }
+            }
+            let (ws_id, parent_session) = this
+                .job(&owner, McpTool::SpawnSubagent, move |_, _, rec| {
+                    let Some(ws) = rec.setup.workstream.clone() else {
+                        return Err(refused("spawn_subagent requires a workstream."));
+                    };
+                    Ok((ws, rec.id))
+                })
+                .await?;
+            let Some(host) = this
+                .host
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+            else {
+                return Err(ToolError::Unavailable);
+            };
+            let spawned = spawn_subagent_session(
+                &host,
+                &this.store,
+                &this.data_dir,
+                &this.sandbox,
+                SpawnSubagentParams {
+                    workstream: ws_id,
+                    parent_session: Some(parent_session),
+                    label: a.label,
+                    task: a.task,
+                    capability: a.capability,
+                    playbook_id: a.playbook_id,
+                    model: a.model,
+                },
+            )
+            .await
+            .map_err(|e| refused(e.as_str()))?;
+            let _ = key;
+            Ok(Done {
+                words: DoneWords::SubagentSpawned,
+                data: data(&json!({ "session": spawned }))?,
+            })
+        })
+    }
+
+    fn propose_subagent(
+        &self,
+        run: &HostRun,
+        key: CallKey,
+        a: ProposeSubagent,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        if let Err(e) = a.check() {
+            return Box::pin(async move { Err(invalid(e)) });
+        }
+        let pb = a.playbook_id;
+        let suggestion = Suggestion::SubagentLaunch {
+            title: a.title,
+            task: a.task,
+            capability: a.capability,
+            model: a.model,
+            why: a.why,
+        };
+        self.save_suggestion(
+            run,
+            McpTool::ProposeSubagent,
+            key,
+            DoneWords::SubagentProposed,
+            suggestion,
+            pb,
+            true,
+        )
+    }
+
+    fn propose_add_folder(
+        &self,
+        run: &HostRun,
+        key: CallKey,
+        a: ProposeAddFolder,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        if let Err(e) = a.check() {
+            return Box::pin(async move { Err(invalid(e)) });
+        }
+        let pb = a.playbook_id;
+        let suggestion = Suggestion::WorkstreamAddFolder {
+            path: a.path,
+            reason: a.reason,
+        };
+        self.save_suggestion(
+            run,
+            McpTool::ProposeAddFolder,
+            key,
+            DoneWords::FolderProposed,
+            suggestion,
+            pb,
+            true,
+        )
+    }
+
+    fn propose_playbook(
+        &self,
+        run: &HostRun,
+        key: CallKey,
+        a: ProposePlaybook,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        if let Err(e) = a.check() {
+            return Box::pin(async move { Err(invalid(e)) });
+        }
+        let suggestion = match a.playbook_id {
+            Some(playbook_id) => Suggestion::PlaybookUpdate {
+                playbook_id,
+                name: a.name,
+                prompt: a.prompt,
+                autonomy: a.autonomy,
+                model: a.model,
+                reason: a.reason,
+            },
+            None => Suggestion::PlaybookCreate {
+                name: a.name,
+                prompt: a.prompt,
+                autonomy: a.autonomy,
+                model: a.model,
+                reason: a.reason,
+            },
+        };
+        self.save_suggestion(
+            run,
+            McpTool::ProposePlaybook,
+            key,
+            DoneWords::PlaybookProposed,
+            suggestion,
+            None,
+            false,
+        )
+    }
+
+    fn propose_promise(
+        &self,
+        run: &HostRun,
+        key: CallKey,
+        a: ProposePromise,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        if let Err(e) = a.check() {
+            return Box::pin(async move { Err(invalid(e)) });
+        }
+        let due = match a.due.as_deref() {
+            Some(raw) => match raw.parse::<jiff::civil::Date>() {
+                Ok(d) => Some(d),
+                Err(_) => return Box::pin(async move { Err(invalid("due must be YYYY-MM-DD")) }),
+            },
+            None => None,
+        };
+        let to = match a.to {
+            Some(name) => {
+                let id = OpaqueId::try_from(name.as_str()).map_err(|e| invalid(format!("to: {e}")));
+                let id = match id {
+                    Ok(id) => id,
+                    Err(e) => return Box::pin(async move { Err(e) }),
+                };
+                Some(armageddon_proto::Actor {
+                    id,
+                    name,
+                    display_name: None,
+                    is_me: false,
+                    is_bot: false,
+                })
+            }
+            None => None,
+        };
+        let pb = a.playbook_id;
+        let suggestion = Suggestion::PromiseAdd {
+            to,
+            text: a.text,
+            due,
+        };
+        self.save_suggestion(
+            run,
+            McpTool::ProposePromise,
+            key,
+            DoneWords::PromiseProposed,
+            suggestion,
+            pb,
+            true,
+        )
+    }
+
+    fn propose_git_push(
+        &self,
+        run: &HostRun,
+        key: CallKey,
+        a: ProposeGitPush,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        let this = self.clone();
+        let owner = run.clone();
+        Box::pin(async move {
+            a.check().map_err(invalid)?;
+            let remote = RemoteUrl::try_from(a.remote.as_str())
+                .map_err(|e| invalid(format!("remote: {e}")))?;
+            let branch = BranchName::try_from(a.branch.as_str())
+                .map_err(|e| invalid(format!("branch: {e}")))?;
+            let base = a
+                .base
+                .as_deref()
+                .map(|s| CommitSha::try_from(s).map_err(|e| invalid(format!("base: {e}"))))
+                .transpose()?;
+            let new =
+                CommitSha::try_from(a.new.as_str()).map_err(|e| invalid(format!("new: {e}")))?;
+            let payload = GitPush {
+                folder: a.folder.clone(),
+                remote,
+                branch,
+                base: base.clone(),
+                new: new.clone(),
+                author: Signature {
+                    name: a.author_name,
+                    email: a.author_email,
+                },
+                committer: Signature {
+                    name: a.committer_name,
+                    email: a.committer_email,
+                },
+                message: a.message,
+                change: a.change,
+            };
+            payload.check().map_err(|ps| {
+                invalid(
+                    ps.into_iter()
+                        .map(|p| format!("{}: {}", p.path, p.message))
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                )
+            })?;
+
+            // Validate folder belongs to workstream first.
+            let folder_check = a.folder.clone();
+            let ws_id = this
+                .job(&owner, McpTool::ProposeGitPush, move |_, s, rec| {
+                    let Some(ws_id) = rec.setup.workstream.clone() else {
+                        return Err(refused("propose_git_push requires a workstream."));
+                    };
+                    let ws = s
+                        .workstream(&GetWorkstream { id: ws_id.clone() })
+                        .map_err(call_error)?;
+                    let canon_target = std::fs::canonicalize(&folder_check).ok();
+                    let allowed = ws.head.folders.iter().any(|f| {
+                        f == &folder_check
+                            || (canon_target.is_some()
+                                && std::fs::canonicalize(f).ok() == canon_target)
+                    });
+                    if !allowed {
+                        return Err(refused(
+                            "folder is not a granted write folder of this workstream.",
+                        ));
+                    }
+                    Ok(ws_id)
+                })
+                .await?;
+
+            // Compute diff directly from git objects (isolated ephemeral bare dir).
+            let push_diff = compute_push_diff(&this.data_dir, &a.folder, base.as_ref(), &new)
+                .await
+                .map_err(invalid)?;
+
+            let owner_inner = owner.clone();
+            let pb_arg = a.playbook_id;
+            let why_now = a.why_now;
+            this.job(&owner, McpTool::ProposeGitPush, move |this, s, rec| {
+                owner_inner.once(key, || {
+                    let bridges = s.bridges().map_err(unavailable)?;
+                    let bridge = payload
+                        .change
+                        .as_ref()
+                        .and_then(|c| {
+                            let sys = c.system();
+                            bridges.iter().find(|b| b.id.as_str() == sys)
+                        })
+                        .or_else(|| bridges.first())
+                        .map(|b| b.id.clone())
+                        .ok_or_else(|| {
+                            refused("No bridge registered to record git.push proposal.")
+                        })?;
+                    let pb = pb_arg.or_else(|| rec.setup.playbook_id.clone());
+                    let origin = origin_of(&owner_inner, pb.as_ref());
+                    let now = this.clock.now();
+                    let packet = armageddon_proto::local_api::proposals::Packet {
+                        why_now,
+                        summary: None,
+                        sources: Vec::new(),
+                        checked: Vec::new(),
+                        risk: None,
+                        alternatives: Vec::new(),
+                        finding: None,
+                        provenance: Provenance::Dev,
+                        prepared_at: now.into(),
+                    };
+                    let draft = PushDraft {
+                        bridge,
+                        workstream: ws_id,
+                        session: Some(rec.id),
+                        playbook: pb,
+                        origin,
+                        payload,
+                        push: push_diff,
+                        packet,
+                    };
+                    let (id, executed) = s.propose_push(&draft, now).map_err(call_error)?;
+                    this.executor.carry(executed);
+                    this.links.changes().proposals();
+                    this.links.changes().workstreams();
+                    Ok(Done {
+                        words: DoneWords::GitPushProposed,
+                        data: data(&json!({ "proposal": id }))?,
+                    })
+                })
+            })
+            .await
+        })
+    }
+
     fn propose_action(
         &self,
         run: &HostRun,
@@ -522,7 +941,9 @@ impl DaemonTools for Tools {
             let verified = this.verify_preconditions(&owner, &a).await?;
             let owner_inner = owner.clone();
             this.job(&owner, McpTool::ProposeAction, move |this, s, rec| {
-                owner_inner.once(key.clone(), || this.propose(s, rec, key, a, verified))
+                owner_inner.once(key.clone(), || {
+                    this.propose(s, &owner_inner, rec, key, a, verified)
+                })
             })
             .await
         })
@@ -579,7 +1000,6 @@ impl DaemonTools for Tools {
             for row in found {
                 this.fetched(s, &id, &row)?;
                 let e = row.event;
-                // Mask before cutting to 300 chars so a token straddling the cut is redacted whole.
                 let excerpt = e
                     .text
                     .as_ref()
@@ -640,8 +1060,12 @@ impl DaemonTools for Tools {
                     "id": w.head.id,
                     "title": w.head.title,
                     "status": w.head.state,
+                    "priority": w.head.priority,
+                    "goal": w.goal,
+                    "write_folders": w.head.folders,
                     "subjects": w.links,
                     "events": w.since_looked,
+                    "promises": w.commitments,
                     "notes": w.notes,
                     "pins": [],
                     "proposals": w.decisions
@@ -667,9 +1091,7 @@ impl DaemonTools for Tools {
                 .parse()
                 .map_err(|_| invalid("Invalid workstream id."))?;
             owner.once(key, || {
-                let by = Author::Agent {
-                    role: agent_role(rec.setup.role),
-                };
+                let by = author_of(&rec);
                 let note = s
                     .add_note_as(&AddNote { id, text: a.text }, by, this.clock.now())
                     .map_err(call_error)?;
@@ -681,9 +1103,11 @@ impl DaemonTools for Tools {
             })
         })
     }
+
     fn new_request(&self) -> ToolResult<armageddon_proto::RequestId> {
         armageddon_core::ids::request_id(self.clock.now()).map_err(unavailable)
     }
+
     fn bridge_request(
         &self,
         run: &HostRun,
@@ -714,9 +1138,9 @@ impl DaemonTools for Tools {
             })
         })
     }
+
     fn pin_set(&self, run: &HostRun, key: CallKey, a: PinSet) -> BoxFuture<'_, ToolResult<Done>> {
         let owner = run.clone();
-        // Core checks the pin's bounds: its problems keep their fields.
         self.job(run, McpTool::PinSet, move |this, s, rec| {
             owner.once(key, || {
                 let (pin, version) = this
@@ -730,9 +1154,11 @@ impl DaemonTools for Tools {
             })
         })
     }
+
     fn dropped(&self, _: &HostRun, tool: McpTool, _: Option<CallKey>) {
         tracing::debug!(?tool, "agent tool call interrupted");
     }
+
     fn dynamic_tools(&self) -> Vec<armageddon_agents::mcp::DynamicToolSpec> {
         armageddon_agents::mcp::dynamic::tools_from_hellos(&self.links.live_hellos())
     }
@@ -745,9 +1171,6 @@ pub(crate) struct Submission {
 }
 
 impl Submission {
-    /// In Links' writer job. Check the actual run and reservation after
-    /// potentially slow parameter validation. Old retries cannot submit
-    /// against a later run, or against a reused key.
     pub(crate) fn start(
         &self,
         s: &mut Store,

@@ -1,7 +1,6 @@
-use armageddon_proto::EventId;
 use armageddon_proto::local_api::agents::{ListAgents, MAX_CURRENT, SessionState};
 use armageddon_proto::local_api::ids::{Cursor, LiveId};
-use armageddon_proto::local_api::proposals::AgentRole;
+use armageddon_proto::local_api::proposals::AgentKind;
 use armageddon_proto::local_api::workstreams::WorkstreamTitle;
 
 use super::super::sessions::{Name, allowed};
@@ -41,7 +40,7 @@ fn invalid_at<T: std::fmt::Debug>(r: Result<T, AgentsError>) -> &'static str {
 #[test]
 fn a_session_lives_from_queued_to_done() {
     let mut store = Store::open_in_memory().unwrap();
-    let mut r = record(1, AgentRole::Assistant, "09:00");
+    let mut r = record(1, AgentKind::Lead, "09:00");
     let brief = store.save_session(&r, t("12:00")).unwrap().brief;
     assert_eq!(brief.state, state(Name::Queued, "09:00"));
     assert_eq!(brief.ended_at, None);
@@ -76,7 +75,7 @@ fn a_session_lives_from_queued_to_done() {
 #[test]
 fn a_failed_session_retries() {
     let mut store = Store::open_in_memory().unwrap();
-    let mut r = record(1, AgentRole::Investigator, "09:00");
+    let mut r = record(1, AgentKind::Subagent, "09:00");
     store.save_session(&r, t("12:00")).unwrap();
     go(&mut store, &mut r, Name::Working, "09:01").unwrap();
     go(&mut store, &mut r, Name::Failed, "09:02").unwrap();
@@ -97,10 +96,10 @@ fn a_failed_session_retries() {
 #[test]
 fn a_session_is_stopped() {
     let mut store = Store::open_in_memory().unwrap();
-    let mut a = record(1, AgentRole::Assistant, "09:00");
+    let mut a = record(1, AgentKind::Lead, "09:00");
     store.save_session(&a, t("12:00")).unwrap();
     go(&mut store, &mut a, Name::Stopped, "09:01").unwrap();
-    let mut b = record(2, AgentRole::Assistant, "09:00");
+    let mut b = record(2, AgentKind::Lead, "09:00");
     store.save_session(&b, t("12:00")).unwrap();
     go(&mut store, &mut b, Name::Working, "09:01").unwrap();
     go(&mut store, &mut b, Name::Stopped, "09:02").unwrap();
@@ -109,6 +108,34 @@ fn a_session_is_stopped() {
         Some(t("09:02"))
     );
     go(&mut store, &mut b, Name::Queued, "09:03").unwrap();
+}
+
+#[test]
+fn live_to_idle_requires_no_queued_turn() {
+    let mut store = Store::open_in_memory().unwrap();
+    let mut r = record(1, AgentKind::Lead, "09:00");
+    store.save_session(&r, t("09:00")).unwrap();
+    go(&mut store, &mut r, Name::Working, "09:01").unwrap();
+    go(&mut store, &mut r, Name::Live, "09:02").unwrap();
+
+    let mut blocked = moved(&r, Name::Idle, "09:03");
+    blocked.queued_turn = Some("follow-up".into());
+    assert_eq!(
+        refused(store.save_session(&blocked, t("09:03"))),
+        "a live session with a queued turn must return to queued, not idle"
+    );
+
+    let ok = moved(&r, Name::Idle, "09:03");
+    store.save_session(&ok, t("09:03")).unwrap();
+    assert_eq!(
+        store
+            .agent_session_record(&r.id)
+            .unwrap()
+            .unwrap()
+            .record
+            .state,
+        SessionState::Idle
+    );
 }
 
 /// Where each state may go, written out: everything else is refused, through the store as
@@ -141,6 +168,7 @@ fn each_transition_proto_refuses_is_refused() {
         "idle>stopped",
         "live>queued",
         "live>working",
+        "live>idle",
         "live>live",
         "done>queued",
         "done>live",
@@ -167,7 +195,7 @@ fn each_transition_proto_refuses_is_refused() {
         let key = format!("new>{}", to.as_str());
         assert_eq!(allowed(None, to), table.contains(&key.as_str()), "{key}");
         let mut store = Store::open_in_memory().unwrap();
-        let r = moved(&record(1, AgentRole::Assistant, "09:00"), to, "09:00");
+        let r = moved(&record(1, AgentKind::Lead, "09:00"), to, "09:00");
         assert_eq!(
             store.save_session(&r, t("12:00")).is_ok(),
             table.contains(&key.as_str()),
@@ -181,7 +209,7 @@ fn each_transition_proto_refuses_is_refused() {
             let yes = table.contains(&key.as_str());
             assert_eq!(allowed(Some(from), to), yes, "{key}");
             let mut store = Store::open_in_memory().unwrap();
-            let mut r = record(n, AgentRole::Assistant, "09:00");
+            let mut r = record(n, AgentKind::Lead, "09:00");
             store.save_session(&r, t("12:00")).unwrap();
             for step in path(from) {
                 go(&mut store, &mut r, step, "09:01").unwrap();
@@ -201,7 +229,7 @@ fn each_transition_proto_refuses_is_refused() {
 #[test]
 fn a_live_session_is_one_live_until_handed_back() {
     let mut store = Store::open_in_memory().unwrap();
-    let mut r = record(1, AgentRole::Coder, "09:00");
+    let mut r = record(1, AgentKind::Subagent, "09:00");
     store.save_session(&r, t("12:00")).unwrap();
     go(&mut store, &mut r, Name::Working, "09:01").unwrap();
     go(&mut store, &mut r, Name::Live, "09:02").unwrap();
@@ -239,7 +267,7 @@ fn a_live_session_is_one_live_until_handed_back() {
 #[test]
 fn live_started_takes_one_pid_for_the_current_live() {
     let mut store = Store::open_in_memory().unwrap();
-    let mut r = record(1, AgentRole::Coder, "09:00");
+    let mut r = record(1, AgentKind::Subagent, "09:00");
     store.save_session(&r, t("12:00")).unwrap();
     let live = LiveId::try_from("live_01JFQ0000000000000000LIVE1").unwrap();
     let other = LiveId::try_from("live_01JFQ0000000000000000LIVE2").unwrap();
@@ -267,7 +295,7 @@ fn live_started_takes_one_pid_for_the_current_live() {
 fn a_live_session_stays_live_across_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("armageddon.db");
-    let mut r = record(1, AgentRole::Coder, "09:00");
+    let mut r = record(1, AgentKind::Subagent, "09:00");
     let live = LiveId::try_from("live_01JFQ0000000000000000LIVE1").unwrap();
     let before = {
         let mut store = Store::open(&path).unwrap();
@@ -298,21 +326,12 @@ fn a_live_session_stays_live_across_a_restart() {
 fn what_a_session_is_never_changes() {
     let mut store = Store::open_in_memory().unwrap();
     let ws = workstream(&store, 1, "Checkout latency", "doing");
-    let r = record(1, AgentRole::Drafter, "09:00");
+    let r = record(1, AgentKind::Subagent, "09:00");
     store.save_session(&r, t("12:00")).unwrap();
     type Change = fn(&mut SessionRecord, &WorkstreamId);
-    let changes: [(&str, Change); 7] = [
-        ("role", |r, _| r.role = AgentRole::Coder),
-        ("workstream", |r, ws| r.workstream = Some(ws.clone())),
-        ("thread", |r, _| r.thread = Some("slack:c:2".into())),
-        ("proposes", |r, _| {
-            r.proposes = MayPropose::Reply {
-                bridge: BridgeId::try_from("slack").unwrap(),
-                r#in: EventId::try_from("slack:msg:c:1").unwrap(),
-            }
-        }),
+    let changes: [(&str, Change); 3] = [
+        ("kind", |r, _| r.kind = AgentKind::Lead),
         ("cwd", |r, _| r.cwd = "/elsewhere".into()),
-        ("claude", |r, _| r.claude = "another".into()),
         ("started_at", |r, _| r.started_at = t("08:00")),
     ];
     for (field, change) in changes {
@@ -322,12 +341,8 @@ fn what_a_session_is_never_changes() {
         assert_eq!(words, format!("a session's {field} never changes"));
     }
     for column in [
-        "role = 'assistant'",
-        "workstream_id = 'ws_01JFQ000000000000000000001'",
-        "thread = 'x'",
-        "proposes_bridge = 'slack', proposes_in = 'm'",
+        "kind = 'lead'",
         "cwd = '/x'",
-        "claude = 'x'",
         "started_at = 1",
         "id = 'ses_01JFQ000000000000000000009'",
     ] {
@@ -351,7 +366,7 @@ fn what_a_session_is_never_changes() {
 #[test]
 fn a_session_agrees_with_itself() {
     let mut store = Store::open_in_memory().unwrap();
-    let r = record(1, AgentRole::Assistant, "09:00");
+    let r = record(1, AgentKind::Lead, "09:00");
 
     let mut ended = r.clone();
     ended.ended_at = Some(t("09:00"));
@@ -388,20 +403,9 @@ fn a_session_agrees_with_itself() {
         MAX_HOST_BYTES
     );
 
-    for role in [AgentRole::Triage, AgentRole::Summarize] {
-        let mut no = record(2, role, "09:00");
-        no.id = sid(2);
-        assert_eq!(invalid_at(store.save_session(&no, t("12:00"))), "role");
-    }
-    let mut thread = record(3, AgentRole::Assistant, "09:00");
-    thread.thread = Some("slack:c:1".into());
-    assert_eq!(
-        invalid_at(store.save_session(&thread, t("12:00"))),
-        "thread"
-    );
-    let mut empty = record(4, AgentRole::Drafter, "09:00");
-    empty.thread = Some(String::new());
-    assert_eq!(invalid_at(store.save_session(&empty, t("12:00"))), "thread");
+    let mut no = record(2, AgentKind::Categorizer, "09:00");
+    no.id = sid(2);
+    assert_eq!(invalid_at(store.save_session(&no, t("12:00"))), "kind");
 
     // The database holds the same agreements.
     let conn = store.connection();
@@ -418,26 +422,31 @@ fn a_session_agrees_with_itself() {
             .unwrap_err();
         assert!(err.to_string().contains("CHECK"), "{set}: {err}");
     }
-    // What it may propose is a bridge and a message, or neither.
-    let insert = |bridge: Option<&str>| {
-        conn.execute(
-            "INSERT INTO agent_sessions (id, role, proposes_bridge, cwd, claude, model, state,
+    let err = conn
+        .execute(
+            "INSERT INTO agent_sessions (id, kind, capability, cwd, claude_session_id, model, state,
                state_name, started_at, ran_ms, host)
-             VALUES ('ses_01JFQ000000000000000000077', 'drafter', ?1, '/r', 'c', 'm',
+             VALUES ('ses_01JFQ000000000000000000077', 'invalid_kind', 'read_only', '/r', 'c', 'm',
                '{\"state\":\"idle\"}', 'idle', 0, 0, '')",
-            [bridge],
+            [],
         )
-    };
-    let err = insert(Some("slack")).unwrap_err();
+        .unwrap_err();
     assert!(err.to_string().contains("CHECK"), "{err}");
-    insert(None).unwrap();
+    conn.execute(
+        "INSERT INTO agent_sessions (id, kind, capability, cwd, claude_session_id, model, state,
+           state_name, started_at, ran_ms, host)
+         VALUES ('ses_01JFQ000000000000000000077', 'subagent', 'read_only', '/r', 'c', 'm',
+           '{\"state\":\"idle\"}', 'idle', 0, 0, '')",
+        [],
+    )
+    .unwrap();
 }
 
 /// A session's state is kept as its brief fits it: a summary past its bound is cut.
 #[test]
 fn a_state_is_kept_fit() {
     let mut store = Store::open_in_memory().unwrap();
-    let mut r = record(1, AgentRole::Drafter, "09:00");
+    let mut r = record(1, AgentKind::Subagent, "09:00");
     store.save_session(&r, t("12:00")).unwrap();
     go(&mut store, &mut r, Name::Working, "09:01").unwrap();
     r.state = SessionState::Done {
@@ -458,67 +467,12 @@ fn a_state_is_kept_fit() {
     assert_eq!(s.chars().count(), 200);
 }
 
-/// One drafter per thread: a second, not ended, is refused naming the first; once it has
-/// ended, a new one may start; a resume of the first is then refused, naming the new one. The
-/// database holds it too.
-#[test]
-fn one_drafter_works_a_thread() {
-    let mut store = Store::open_in_memory().unwrap();
-    let drafter = |n| {
-        let mut r = record(n, AgentRole::Drafter, "09:00");
-        r.thread = Some("slack:c:1".into());
-        r.proposes = MayPropose::Reply {
-            bridge: BridgeId::try_from("slack").unwrap(),
-            r#in: EventId::try_from("slack:msg:c:1").unwrap(),
-        };
-        r
-    };
-    let mut a = drafter(1);
-    let mut b = drafter(2);
-    store.save_session(&a, t("12:00")).unwrap();
-    assert_eq!(store.drafter_of("slack:c:1").unwrap(), Some(a.id.clone()));
-    assert_eq!(store.drafter_of("slack:c:2").unwrap(), None);
-    match store.save_session(&b, t("12:00")) {
-        Err(AgentsError::DrafterBusy { current }) => assert_eq!(current, a.id),
-        other => panic!("{other:?}"),
-    }
-    go(&mut store, &mut a, Name::Working, "09:01").unwrap();
-    go(&mut store, &mut a, Name::Done, "09:02").unwrap();
-    assert_eq!(store.drafter_of("slack:c:1").unwrap(), None);
-    store.save_session(&b, t("12:00")).unwrap();
-    assert_eq!(store.drafter_of("slack:c:1").unwrap(), Some(b.id.clone()));
-    match go(&mut store, &mut a, Name::Queued, "09:03") {
-        Err(AgentsError::DrafterBusy { current }) => assert_eq!(current, b.id),
-        other => panic!("{other:?}"),
-    }
-    // A drafter's own writes go on while it works the thread.
-    go(&mut store, &mut b, Name::Working, "09:04").unwrap();
-    // The database refuses a second current drafter on its own.
-    let err = store
-        .connection()
-        .execute(
-            "UPDATE agent_sessions SET state = '{\"state\":\"idle\"}', state_name = 'idle',
-               ended_at = NULL WHERE id = ?1",
-            [a.id.as_str()],
-        )
-        .unwrap_err();
-    assert!(err.to_string().contains("UNIQUE"), "{err}");
-    // A drafter run loose, in no workstream, is a drafter like any other.
-    let mut loose = drafter(3);
-    loose.thread = Some("slack:c:9".into());
-    store.save_session(&loose, t("12:00")).unwrap();
-    assert_eq!(
-        store.session_brief(&loose.id).unwrap().unwrap().workstream,
-        None
-    );
-}
-
 /// A session's workstream is named by its title, archived or not; an unknown one is refused.
 #[test]
 fn a_session_names_its_workstream() {
     let mut store = Store::open_in_memory().unwrap();
     let ws = workstream(&store, 1, "Checkout latency after v2.31.0", "archived");
-    let mut r = record(1, AgentRole::Investigator, "09:00");
+    let mut r = record(1, AgentKind::Subagent, "09:00");
     r.workstream = Some(ws.clone());
     assert_eq!(
         store.save_session(&r, t("12:00")).unwrap().brief.workstream,
@@ -527,7 +481,7 @@ fn a_session_names_its_workstream() {
             title: "Checkout latency after v2.31.0".into()
         })
     );
-    let mut lost = record(2, AgentRole::Investigator, "09:00");
+    let mut lost = record(2, AgentKind::Subagent, "09:00");
     lost.workstream = Some(WorkstreamId::try_from("ws_01JFQ000000000000000000099").unwrap());
     assert!(matches!(
         store.save_session(&lost, t("12:00")),
@@ -553,7 +507,7 @@ fn the_agents_snapshot_puts_you_first() {
         (10, "09:10", vec![Name::Failed]),
     ];
     for (n, at, steps) in plan {
-        let mut r = record(n, AgentRole::Assistant, at);
+        let mut r = record(n, AgentKind::Lead, at);
         store.save_session(&r, t("12:00")).unwrap();
         // Each ends in the reverse order it started: 10 first.
         let end = format!("10:{:02}", 20 - n);
@@ -582,7 +536,7 @@ fn the_snapshot_counts_the_current_past_its_bound() {
     let mut store = Store::open_in_memory().unwrap();
     let extra = 3;
     for n in 0..u32::try_from(MAX_CURRENT).unwrap() + extra {
-        let mut r = record(n, AgentRole::Assistant, "09:00");
+        let mut r = record(n, AgentKind::Lead, "09:00");
         r.started_at = (j("09:00") + jiff::SignedDuration::from_secs(i64::from(n))).into();
         r.state = state(Name::Queued, "09:00");
         store.save_session(&r, t("12:00")).unwrap();
@@ -605,7 +559,7 @@ fn earlier_pages_go_back_to_the_first_session() {
     let mut store = Store::open_in_memory().unwrap();
     let total = 120;
     for n in 0..total {
-        let r = record(n, AgentRole::Assistant, "09:00");
+        let r = record(n, AgentKind::Lead, "09:00");
         store.save_session(&r, t("12:00")).unwrap();
         let mut done = moved(&r, Name::Stopped, "09:00");
         // Two at each time, so the seq breaks ties.
@@ -620,6 +574,7 @@ fn earlier_pages_go_back_to_the_first_session() {
     while let Some(before) = next {
         let page = store
             .agents_page(&ListAgents {
+                workstream_id: None,
                 before: Some(before),
                 limit: Some(30),
             })
@@ -633,13 +588,14 @@ fn earlier_pages_go_back_to_the_first_session() {
 
     for bad in ["x", "1.2.3", "5.99999", "0.1"] {
         let r = store.agents_page(&ListAgents {
+            workstream_id: None,
             before: Some(Cursor::try_from(bad).unwrap()),
             limit: None,
         });
         assert_eq!(invalid_at(r), "before", "{bad}");
     }
     // A current session's seq is no cursor either.
-    let r = record(999, AgentRole::Assistant, "09:00");
+    let r = record(999, AgentKind::Lead, "09:00");
     store.save_session(&r, t("12:00")).unwrap();
     let seq: i64 = store
         .connection()
@@ -650,6 +606,7 @@ fn earlier_pages_go_back_to_the_first_session() {
         )
         .unwrap();
     let r = store.agents_page(&ListAgents {
+        workstream_id: None,
         before: Some(Cursor::try_from(format!("0.{seq}").as_str()).unwrap()),
         limit: None,
     });
@@ -699,8 +656,7 @@ fn save_session_with_guides_counts_applied_atomically_and_rolls_back_on_error() 
         (r.applied, r.version)
     };
 
-    let mut a = record(1, AgentRole::Drafter, "09:00");
-    a.thread = Some("slack:c:1".into());
+    let a = record(1, AgentKind::Subagent, "09:00");
     store.save_session(&a, t("09:00")).unwrap();
     assert_eq!(applied_of(&store, &r1.id), (0, 1));
 
@@ -716,11 +672,11 @@ fn save_session_with_guides_counts_applied_atomically_and_rolls_back_on_error() 
     assert_eq!(applied_of(&store, &r1.id), (1, 1));
     assert_eq!(applied_of(&store, &r2.id), (1, 1));
 
-    // Conflicting save (DrafterBusy on the same thread) rolls back applied cleanly.
-    let mut b = record(2, AgentRole::Drafter, "09:02");
-    b.thread = Some("slack:c:1".into());
+    // Conflicting save (immutable field changed) rolls back applied cleanly.
+    let mut b = a.clone();
+    b.cwd = "/changed".into();
     let err = store.save_session_with_guides(&b, &[r1.id.clone(), r2.id.clone()], t("09:02"));
-    assert!(matches!(err, Err(AgentsError::DrafterBusy { current }) if current == a.id));
+    assert!(matches!(err, Err(AgentsError::Conflict(_))));
     assert_eq!(applied_of(&store, &r1.id), (1, 1));
     assert_eq!(applied_of(&store, &r2.id), (1, 1));
 
@@ -732,8 +688,7 @@ fn save_session_with_guides_counts_applied_atomically_and_rolls_back_on_error() 
             [r1.id.as_str()],
         )
         .unwrap();
-    let mut c = record(3, AgentRole::Drafter, "09:03");
-    c.thread = Some("slack:c:2".into());
+    let c = record(3, AgentKind::Subagent, "09:03");
     store
         .save_session_with_guides(&c, std::slice::from_ref(&r1.id), t("09:03"))
         .unwrap();

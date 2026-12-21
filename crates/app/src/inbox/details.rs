@@ -1,7 +1,7 @@
 //! What a card's Details hold (DESIGN §Behaviour, Details), worded: how many claims weren't
 //! checked, who prepared it, whether the summary says anything the preview doesn't.
 
-use armageddon_proto::local_api::proposals::{AgentRole, Packet, Provenance};
+use armageddon_proto::local_api::proposals::{AgentKind, Packet, Provenance};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
@@ -20,19 +20,15 @@ pub fn hint(packet: &Packet) -> Option<String> {
 pub fn origin(packet: &Packet, now: Timestamp, tz: &TimeZone) -> String {
     let when = ago(packet.prepared_at.as_jiff(), now, tz);
     match &packet.provenance {
-        Provenance::Agent { role, .. } => {
-            let (verb, name) = match role {
-                AgentRole::Drafter => ("Drafted", "Drafter"),
-                AgentRole::Reviewer => ("Found", "Reviewer"),
-                AgentRole::Investigator => ("Found", "Investigator"),
-                AgentRole::Triage => ("Sorted", "Triage"),
-                AgentRole::Summarize => ("Written", "Summarizer"),
-                AgentRole::Assistant => ("Prepared", "Assistant"),
-                AgentRole::Coder => ("Written", "Coder"),
+        Provenance::Agent { kind, .. } => {
+            let (verb, name) = match kind {
+                AgentKind::Categorizer => ("Sorted", "Categorizer"),
+                AgentKind::Lead => ("Prepared", "Lead"),
+                AgentKind::Subagent => ("Prepared", "Subagent"),
             };
             format!("{verb} by {name} {when}")
         }
-        Provenance::Playbook { name } => {
+        Provenance::Playbook { name, .. } => {
             format!("Prepared by the playbook {} {when}", name.as_str())
         }
         Provenance::Dev => format!("Proposed with dev.propose {when}"),
@@ -57,7 +53,7 @@ mod tests {
             "why_now": "Sam asked for your review 26 h ago",
             "summary": "One real issue.",
             "checked": checked,
-            "provenance": {"by": "agent", "role": "reviewer", "session": "ses_01JFN000000000000REVIEWER1"},
+            "provenance": {"by": "agent", "kind": "subagent", "session": "ses_01JFN000000000000REVIEWER1"},
             "prepared_at": "2026-12-15T11:20:00Z",
         }))
         .unwrap()
@@ -77,7 +73,7 @@ mod tests {
         let now: Timestamp = "2026-12-15T11:24:00Z".parse().unwrap();
         assert_eq!(
             origin(&p, now, &TimeZone::UTC),
-            "Found by Reviewer 4 min ago"
+            "Prepared by Subagent 4 min ago"
         );
         assert_eq!(summary(&p, Some("Other words")), Some("One real issue."));
         assert_eq!(

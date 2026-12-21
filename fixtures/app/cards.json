@@ -197,13 +197,11 @@
         "created_at": "2026-12-15T11:04:00Z",
         "what": {
           "type": "suggestion",
-          "suggestion": "workstream.start",
+          "suggestion": "subagent.launch",
           "title": "PAY-57 Refund webhook retries",
-          "goal": "Retry failed refund webhooks with backoff and a dead-letter queue",
-          "links": [
-            "jira:issue:PAY-57"
-          ],
-          "state": "next"
+          "task": "Retry failed refund webhooks with backoff and a dead-letter queue",
+          "capability": "read_only",
+          "why": "Suggested follow-up for PAY-57 Refund webhook retries"
         },
         "about": {
           "id": "557058:dana",
@@ -277,7 +275,6 @@
       {
         "id": "ask_01JFQ00000000000000SPLUNK1",
         "session": "ses_01JFN0000000000INVESTIGAT1",
-        "role": "investigator",
         "workstream": {
           "id": "ws_01JFW000000000000000CHK231",
           "title": "Checkout latency after v2.31.0"
@@ -308,7 +305,8 @@
         "state": {
           "state": "waiting"
         },
-        "needs_you": true
+        "needs_you": true,
+        "kind": "subagent"
       }
     ],
     "needs_you": 8,
@@ -347,16 +345,16 @@
         "updated_at": "2026-12-15T11:15:00Z",
         "line": {
           "line": "asks",
-          "role": "investigator",
           "of": {
             "ask": "request",
             "bridge": "splunk",
             "kind": "search"
-          }
+          },
+          "kind": "subagent"
         },
         "agent": {
-          "role": "investigator",
-          "state": "needs_you"
+          "state": "needs_you",
+          "kind": "subagent"
         }
       },
       {
@@ -364,15 +362,11 @@
         "title": "Billing: move to minor units",
         "state": "doing",
         "updated_at": "2026-12-15T11:18:00Z",
-        "line": {
-          "line": "fixing",
-          "role": "coder",
-          "failed": "test_proration"
-        },
         "agent": {
-          "role": "coder",
-          "state": "working"
-        }
+          "state": "working",
+          "kind": "subagent"
+        },
+        "priority": "normal"
       },
       {
         "id": "ws_01JFW0000000000000000PAY42",
@@ -411,7 +405,8 @@
             },
             "at": "2026-12-14T09:24:00Z"
           }
-        }
+        },
+        "priority": "normal"
       },
       {
         "id": "ws_01JFW000000000000000000PS7",
@@ -1065,8 +1060,8 @@
           ],
           "provenance": {
             "by": "agent",
-            "role": "drafter",
-            "session": "ses_01JFN0000000000000DRAFTER1"
+            "session": "ses_01JFN0000000000000DRAFTER1",
+            "kind": "subagent"
           },
           "prepared_at": "2026-12-15T11:18:00Z"
         },
@@ -1171,8 +1166,9 @@
             },
             "payload_hash": "dca754b6293fadaa22ae4ed28e16e009f5abc5ea55cfa64e28ef08064caed94f",
             "by": {
-              "by": "agent",
-              "role": "drafter"
+              "by": "subagent",
+              "session": "ses_01JFN000000000000000CODER1",
+              "label": "Drafter"
             },
             "at": "2026-12-15T11:18:00Z"
           }
@@ -1250,8 +1246,8 @@
           ],
           "provenance": {
             "by": "agent",
-            "role": "investigator",
-            "session": "ses_01JFN0000000000INVESTIGAT1"
+            "session": "ses_01JFN0000000000INVESTIGAT1",
+            "kind": "subagent"
           },
           "prepared_at": "2026-12-15T11:15:00Z"
         },
@@ -1421,8 +1417,9 @@
             "preconditions": {},
             "payload_hash": "502d2807a3f9b067226ddec0ee686481d8be504d96b0b8acdd78189c0696da1f",
             "by": {
-              "by": "agent",
-              "role": "investigator"
+              "by": "subagent",
+              "session": "ses_01JFN000000000000000CODER1",
+              "label": "Investigator"
             },
             "at": "2026-12-15T11:15:00Z"
           }
@@ -1464,8 +1461,7 @@
             "deadline": "2026-12-15T11:39:18Z"
           },
           "sends_at": "2026-12-15T11:24:18Z"
-        },
-        "needs_you": false
+        }
       },
       "action": {
         "payload": {
@@ -1480,6 +1476,7 @@
           "why_now": "Priya's deploy message: a 👀 says you're watching",
           "provenance": {
             "by": "playbook",
+            "id": "pb_01JFW000000000000000REPLY1",
             "name": "ack-deploys"
           },
           "prepared_at": "2026-12-15T11:23:48Z"
@@ -1533,8 +1530,7 @@
             },
             "payload_hash": "aa7631ba615bb5fafc056e82825a6dd1fa972b378b30c256b951c85989399123",
             "by": {
-              "by": "playbook",
-              "name": "ack-deploys"
+              "by": "categorizer"
             },
             "at": "2026-12-15T11:23:48Z"
           }
@@ -1740,6 +1736,7 @@
           ],
           "provenance": {
             "by": "playbook",
+            "id": "pb_01JFW000000000000000REPLY1",
             "name": "move-on-fix"
           },
           "prepared_at": "2026-12-15T11:18:00Z"
@@ -1779,8 +1776,7 @@
             },
             "payload_hash": "5ecf30d7475c2d384d25f666589f72701f27b2e7c0f1a567688d02b97ef7a6ac",
             "by": {
-              "by": "playbook",
-              "name": "move-on-fix"
+              "by": "categorizer"
             },
             "at": "2026-12-15T11:18:00Z"
           }
@@ -1981,8 +1977,8 @@
           ],
           "provenance": {
             "by": "agent",
-            "role": "reviewer",
-            "session": "ses_01JFN000000000000REVIEWER1"
+            "session": "ses_01JFN000000000000REVIEWER1",
+            "kind": "subagent"
           },
           "prepared_at": "2026-12-15T11:20:00Z"
         },
@@ -2047,8 +2043,9 @@
             },
             "payload_hash": "c51ef4e1b393989427f1b241517b0ffcf4104619018b2e2c93026ae6a6f7dc45",
             "by": {
-              "by": "agent",
-              "role": "reviewer"
+              "by": "subagent",
+              "session": "ses_01JFN000000000000000CODER1",
+              "label": "Reviewer"
             },
             "at": "2026-12-15T11:20:00Z"
           }
@@ -2416,7 +2413,8 @@
           "why_now": "The checkout incident is open and unacknowledged",
           "provenance": {
             "by": "playbook",
-            "name": "ack-incidents"
+            "name": "ack-incidents",
+            "id": "pb_01JFP000000000000000000001"
           },
           "prepared_at": "2026-12-15T11:21:00Z"
         },
@@ -2432,8 +2430,8 @@
             "preconditions": {},
             "payload_hash": "7a03179127a44044f7a0838155710e246c8f6fe0a78dfdc9bbc504e2571ec7bf",
             "by": {
-              "by": "playbook",
-              "name": "ack-incidents"
+              "by": "lead",
+              "session": "ses_01JFN0000000000000000LEAD1"
             },
             "at": "2026-12-15T11:21:00Z"
           }
@@ -2480,8 +2478,8 @@
           "why_now": "The incident is over and the channel is waiting for a write-up",
           "provenance": {
             "by": "agent",
-            "role": "summarize",
-            "session": "ses_01JFN00000000000SUMMARIZE1"
+            "kind": "categorizer",
+            "session": "ses_01JFN0000000000000000SUB01"
           },
           "prepared_at": "2026-12-15T11:22:00Z"
         },
@@ -2496,8 +2494,7 @@
             "preconditions": {},
             "payload_hash": "350e8750ea0218b847100748da3928af2af3ca0ca456e692d464c014e2d0a8ed",
             "by": {
-              "by": "agent",
-              "role": "summarize"
+              "by": "categorizer"
             },
             "at": "2026-12-15T11:22:00Z"
           }
@@ -2510,13 +2507,11 @@
         "created_at": "2026-12-15T11:04:00Z",
         "what": {
           "type": "suggestion",
-          "suggestion": "workstream.start",
+          "suggestion": "subagent.launch",
           "title": "PAY-57 Refund webhook retries",
-          "goal": "Retry failed refund webhooks with backoff and a dead-letter queue",
-          "links": [
-            "jira:issue:PAY-57"
-          ],
-          "state": "next"
+          "task": "Retry failed refund webhooks with backoff and a dead-letter queue",
+          "capability": "read_only",
+          "why": "Suggested follow-up for PAY-57 Refund webhook retries"
         },
         "about": {
           "id": "557058:dana",
@@ -2695,8 +2690,8 @@
           ],
           "provenance": {
             "by": "agent",
-            "role": "reviewer",
-            "session": "ses_01JFN000000000000REVIEWER1"
+            "session": "ses_01JFN000000000000REVIEWER1",
+            "kind": "subagent"
           },
           "prepared_at": "2026-12-15T11:20:00Z"
         },
@@ -2761,8 +2756,9 @@
             },
             "payload_hash": "92b7a153e9572f97806d89f121fb7ec6116848ebe2405d0e952030f806cc76e1",
             "by": {
-              "by": "agent",
-              "role": "reviewer"
+              "by": "subagent",
+              "session": "ses_01JFN0000000000000000SUB01",
+              "label": "Subagent"
             },
             "at": "2026-12-15T11:20:00Z"
           }

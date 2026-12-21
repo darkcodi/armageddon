@@ -317,7 +317,7 @@ impl Driver {
         // Rules that can't be read answer nothing: the person is asked. A loose run has
         // none to read.
         if let Some(ws) = &self.run.workstream {
-            let rules = self.host().rules(ws, self.run.role).await;
+            let rules = self.host().rules(ws, self.run.kind).await;
             if let Some(a) = rules
                 .ok()
                 .and_then(|r| Rules::new(r).answer(&self.run, &req))

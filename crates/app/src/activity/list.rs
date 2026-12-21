@@ -14,11 +14,10 @@ use jiff::tz::TimeZone;
 /// The filter menu's items: each filter, and Include archived.
 pub(super) const MENU_ITEMS: usize = FILTERS.len() + 1;
 
-const FILTERS: [(ActivityFilter, &str); 5] = [
+const FILTERS: [(ActivityFilter, &str); 4] = [
     (ActivityFilter::All, "All"),
     (ActivityFilter::AsYou, "Sent as you"),
     (ActivityFilter::Agents, "Agents"),
-    (ActivityFilter::Bridges, "Bridges"),
     (ActivityFilter::Rules, "Rules"),
 ];
 
@@ -227,12 +226,23 @@ impl Render for Activity {
             format!("Activity · {active}")
         };
         let bar = h_flex()
-            .h(px(BAR_HEIGHT))
+            .h(px(if self.embedded { 40. } else { BAR_HEIGHT }))
             .flex_none()
             .justify_between()
-            .pl(px(if self.after_toggle { PAST_TOGGLE } else { 20. }))
+            .pl(px(if self.embedded {
+                16.
+            } else if self.after_toggle {
+                PAST_TOGGLE
+            } else {
+                20.
+            }))
             .pr(px(12.))
-            .child(cut(15., 600, t.foreground, heading))
+            .child(cut(
+                if self.embedded { 13. } else { 15. },
+                600,
+                t.foreground,
+                heading,
+            ))
             .when(self.online, |v| {
                 v.child(
                     ui::icon_button(
@@ -277,10 +287,11 @@ impl Render for Activity {
         let pane = v_flex()
             .relative()
             .h_full()
-            .flex_none()
-            .w(px(if narrow { 320. } else { 420. }))
-            .border_r_1()
-            .border_color(t.border)
+            .when(self.embedded, |v| v.flex_1().min_w_0())
+            .when(!self.embedded, |v| {
+                v.flex_none().w(px(if narrow { 320. } else { 420. }))
+            })
+            .when(!self.embedded, |v| v.border_r_1().border_color(t.border))
             .child(bar)
             .when(self.page.items.is_empty() && self.error.is_none(), |v| {
                 v.child(text(13., 400, t.muted_foreground, empty).p(px(20.)))
@@ -325,6 +336,7 @@ impl Render for Activity {
                 )
             })
             .when(self.menu, |v| v.child(self.options(cx)));
+        let show_detail = !self.embedded;
         h_flex()
             .size_full()
             .on_action(cx.listener(|a, _: &keys::Dismiss, w, cx| {
@@ -338,6 +350,6 @@ impl Render for Activity {
                 cx.notify();
             }))
             .child(pane)
-            .child(self.detail(w, cx))
+            .when(show_detail, |h| h.child(self.detail(w, cx)))
     }
 }

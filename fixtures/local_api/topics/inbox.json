@@ -36,7 +36,7 @@
               "ref": "slack:channel:C0789",
               "url": "https://acme.slack.com/archives/C0789"
             },
-            "why_now": "Priya's deploy message: a 👀 says you're watching",
+            "why_now": "Priya's deploy message: a \ud83d\udc40 says you're watching",
             "state": {
               "state": "counting_down",
               "approval": {
@@ -208,13 +208,11 @@
             "created_at": "2026-12-15T11:04:00Z",
             "what": {
               "type": "suggestion",
-              "suggestion": "workstream.start",
+              "suggestion": "subagent.launch",
               "title": "PAY-57 Refund webhook retries",
-              "goal": "Retry failed refund webhooks with backoff and a dead-letter queue",
-              "links": [
-                "jira:issue:PAY-57"
-              ],
-              "state": "next"
+              "task": "Retry failed refund webhooks with backoff and a dead-letter queue",
+              "capability": "read_only",
+              "why": "Suggested follow-up for PAY-57 Refund webhook retries"
             },
             "about": {
               "id": "557058:dana",
@@ -288,7 +286,6 @@
           {
             "id": "ask_01JFQ00000000000000SPLUNK1",
             "session": "ses_01JFN0000000000INVESTIGAT1",
-            "role": "investigator",
             "workstream": {
               "id": "ws_01JFW000000000000000CHK231",
               "title": "Checkout latency after v2.31.0"
@@ -319,7 +316,8 @@
             "state": {
               "state": "waiting"
             },
-            "needs_you": true
+            "needs_you": true,
+            "kind": "subagent"
           }
         ],
         "needs_you": 8,
@@ -378,7 +376,7 @@
             "ref": "slack:channel:C0789",
             "url": "https://acme.slack.com/archives/C0789"
           },
-          "why_now": "Priya's deploy message: a 👀 says you're watching",
+          "why_now": "Priya's deploy message: a \ud83d\udc40 says you're watching",
           "state": {
             "state": "sending",
             "approval": {
@@ -421,7 +419,7 @@
             "ref": "slack:channel:C0789",
             "url": "https://acme.slack.com/archives/C0789"
           },
-          "why_now": "Priya's deploy message: a 👀 says you're watching",
+          "why_now": "Priya's deploy message: a \ud83d\udc40 says you're watching",
           "state": {
             "state": "sent",
             "approval": {
@@ -570,7 +568,6 @@
         "ask": {
           "id": "ask_01JFQ00000000000000SPLUNK1",
           "session": "ses_01JFN0000000000INVESTIGAT1",
-          "role": "investigator",
           "workstream": {
             "id": "ws_01JFW000000000000000CHK231",
             "title": "Checkout latency after v2.31.0"
@@ -604,7 +601,8 @@
               "choice": "always_allow"
             },
             "at": "2026-12-15T11:24:00Z"
-          }
+          },
+          "kind": "subagent"
         }
       }
     },
@@ -649,7 +647,6 @@
         "ask": {
           "id": "ask_01JFQ000000000000ROUNDING1",
           "session": "ses_01JFN000000000000000CODER2",
-          "role": "coder",
           "workstream": {
             "id": "ws_01JFW000000000000000000BMN",
             "title": "Billing: move to minor units"
@@ -672,7 +669,8 @@
           "state": {
             "state": "waiting"
           },
-          "needs_you": true
+          "needs_you": true,
+          "kind": "subagent"
         }
       }
     },

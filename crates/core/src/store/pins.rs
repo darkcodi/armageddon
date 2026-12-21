@@ -21,19 +21,14 @@
 //! - Each pin is checked as it would be with every answer given, so no press can take it past
 //!   `MAX_PIN_BYTES` and a [`PinList`] is never cut.
 
-use std::collections::{BTreeMap, BTreeSet};
-
-use armageddon_proto::hello::Account;
+use armageddon_proto::Timestamp;
 use armageddon_proto::local_api::pins::{
-    Block, BlockId, MAX_AGENT_PINS, MAX_PINS, Pin, PinBy, PinKind, PinList, PinPressed, PinsChange,
-    Press, PressError, PressPin, SetPin, UnpinPin,
+    Block, BlockId, ListPins, MAX_AGENT_PINS, MAX_PINS, Pin, PinBy, PinKind, PinList, PinPressed,
+    PinsChange, Press, PressError, PressPin, SetPin, UnpinPin,
 };
-use armageddon_proto::local_api::proposals::AgentRole;
-use armageddon_proto::local_api::workstreams::{Commitment, WorkstreamTitle};
-use armageddon_proto::local_api::{
-    ApiError, ApiErrorCode, CommitmentId, PinId, SessionId, WorkstreamId,
-};
-use armageddon_proto::{BridgeId, Event, Hello, Ref, Timestamp};
+use armageddon_proto::local_api::proposals::AgentKind;
+use armageddon_proto::local_api::workstreams::WorkstreamTitle;
+use armageddon_proto::local_api::{ApiError, ApiErrorCode, PinId, SessionId, WorkstreamId};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -91,65 +86,9 @@ pub struct OwedPress {
     pub press: PendingPress,
 }
 
-/// Which built-in pin a set or a rest names: Today, yours alone, or a bridge's My MRs.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BuiltinKind {
-    Today,
-    MyMrs(BridgeId),
-}
-
-/// What the daemon sets a built-in pin from ([`Store::set_builtin_pin`]).
-#[derive(Clone, Debug)]
-pub struct BuiltinPin {
-    pub kind: BuiltinKind,
-    pub title: String,
-    pub wide: bool,
-    pub blocks: Vec<Block>,
-}
-
-/// What Today shows of a promise ([`Store::todays_promises`]): the commitment, and whether
-/// you kept it today.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TodaysPromise {
-    pub commitment: Commitment,
-    pub kept: bool,
-}
-
-/// What a bridge holds for its built-in My MRs pin ([`Store::my_mrs_source`]): its account
-/// from hello, its live `change.*` events for the current registration, and the latest live
-/// `pipeline.*` event referencing each subject.
-#[derive(Clone, Debug)]
-pub struct MyMrsSource {
-    pub account: Option<Account>,
-    /// Live `change.*` events for the bridge's current `link_source`, ordered by
-    /// `(subject, occurred_at, id)`.
-    pub changes: Vec<Event>,
-    /// Latest live `pipeline.*` event referencing each `subject`.
-    pub pipelines: BTreeMap<Ref, Event>,
-}
-
-const MY_MRS_HELLO: &str = "SELECT h.hello
- FROM bridges b JOIN hellos h ON h.bridge_id = b.bridge_id
- WHERE b.bridge_id = ?1";
-
-const MY_MRS_CHANGES: &str = "SELECT e.event
- FROM bridges b
- JOIN events e INDEXED BY events_by_thread
-   ON e.bridge_id = b.bridge_id AND e.link_source = b.link_source
- WHERE b.bridge_id = ?1 AND e.bridge_id = ?1 AND e.deleted = 0 AND e.kind GLOB 'change.*'
- ORDER BY e.subject, e.occurred_at, e.id";
-
-const MY_MRS_PIPELINE: &str = "SELECT e.event
- FROM event_refs r
- CROSS JOIN events e ON e.rowid = r.event
- CROSS JOIN bridges b ON b.bridge_id = e.bridge_id AND e.link_source = b.link_source
- WHERE r.ref = ?1 AND e.bridge_id = ?2 AND e.deleted = 0 AND e.kind GLOB 'pipeline.*'
- ORDER BY e.occurred_at DESC, e.rowid DESC
- LIMIT 1";
-
 const ROW: &str = "SELECT p.seq, p.id, p.kind, p.session, p.key, p.by, p.title,
   p.workstream_id, p.workstream, p.bridge_id, p.wide, p.version, p.updated_at, p.until,
-  p.blocks, p.ticked, p.gone, s.role, s.ended_at IS NOT NULL
+  p.blocks, p.ticked, p.gone, s.kind, s.ended_at IS NOT NULL
  FROM pins p LEFT JOIN agent_sessions s ON s.id = p.session";
 
 /// A pin as its row holds it.
@@ -219,14 +158,21 @@ impl Row {
         let kind: PinKind = serde_json::from_value(serde_json::Value::String(self.kind.clone()))
             .map_err(|e| decode("pin kind", &e))?;
         let by = match (self.owner()?, &self.role, &self.by) {
-            (Some(session), Some(role), _) => PinBy::Agent {
-                role: serde_json::from_value::<AgentRole>(serde_json::Value::String(role.clone()))
-                    .map_err(|e| decode("pin owner's role", &e))?,
+            (Some(session), Some(kind), _) => PinBy::Agent {
+                kind: serde_json::from_value::<AgentKind>(serde_json::Value::String(kind.clone()))
+                    .map_err(|e| decode("pin owner's kind", &e))?,
                 session,
             },
             (None, _, Some(by)) => serde_json::from_str(by).map_err(|e| decode("pin by", &e))?,
             _ => return Err(StoreError::decode("pin by", "no owner and no byline")),
         };
+        let workstream_id = self
+            .workstream
+            .as_ref()
+            .map(|(id, _)| {
+                WorkstreamId::try_from(id.as_str()).map_err(|e| decode("pin workstream", &e))
+            })
+            .transpose()?;
         let workstream = self
             .workstream
             .as_ref()
@@ -249,6 +195,7 @@ impl Row {
             title: self.title.clone(),
             by,
             bridge,
+            workstream_id,
             workstream,
             wide: self.wide,
             version: u32::try_from(self.version).map_err(|e| decode("pin version", &e))?,
@@ -383,7 +330,7 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let owner: Option<(String, bool)> = tx
-            .prepare_cached("SELECT role, ended_at IS NOT NULL FROM agent_sessions WHERE id = ?1")?
+            .prepare_cached("SELECT kind, ended_at IS NOT NULL FROM agent_sessions WHERE id = ?1")?
             .query_row([session.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
         let Some((role, ended)) = owner else {
@@ -486,11 +433,12 @@ impl Store {
             kind: PinKind::Agent,
             title: set.title.clone(),
             by: PinBy::Agent {
-                role: serde_json::from_value(serde_json::Value::String(role))
-                    .map_err(|e| StoreError::decode("session role", e))?,
+                kind: serde_json::from_value(serde_json::Value::String(role))
+                    .map_err(|e| StoreError::decode("session kind", e))?,
                 session: session.clone(),
             },
             bridge: None,
+            workstream_id: workstream.as_ref().map(|(id, _)| id.clone()),
             workstream: workstream.as_ref().map(|(id, title)| WorkstreamTitle {
                 id: id.clone(),
                 title: title.clone(),
@@ -561,306 +509,29 @@ impl Store {
         Ok(PinSet { pin: id, changes })
     }
 
-    /// Sets a built-in pin ([`BuiltinPin`]): Today, yours alone, or a bridge's My MRs. New, or
-    /// the next version of one shown or rested (a rested one comes back as its own next
-    /// version), and your ticks are kept as a set keeps them. A set that needs room on the
-    /// page evicts the resting agent pin set longest ago, its `Removed` first.
-    ///
-    /// Ok(None), nothing written, when you unpinned it (never set again) or the page is full
-    /// with nothing resting to evict: the builder logs each once. `not_found` for a My MRs
-    /// bridge that isn't registered, `invalid_params` for a pin that, with every answer
-    /// given, would be past its bounds.
-    pub fn set_builtin_pin(
-        &mut self,
-        built: &BuiltinPin,
-        now: jiff::Timestamp,
-    ) -> Result<Option<Vec<PinsChange>>, CallError> {
-        let at = now_ns(now)?;
-        let (kind, pin_kind, pin_by, bridge) = match &built.kind {
-            BuiltinKind::Today => ("today", PinKind::Today, PinBy::You, None),
-            BuiltinKind::MyMrs(id) => (
-                "my_mrs",
-                PinKind::MyMrs,
-                PinBy::Bridge { bridge: id.clone() },
-                Some(id.clone()),
-            ),
-        };
-        let by = json(&pin_by)?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let BuiltinKind::MyMrs(id) = &built.kind
-            && tx
-                .prepare_cached("SELECT 1 FROM bridges WHERE bridge_id = ?1")?
-                .query_row([id.as_str()], |_| Ok(()))
-                .optional()?
-                .is_none()
-        {
-            return Err(refused(ApiErrorCode::NotFound, "No such bridge."));
-        }
-        let old = tx
-            .prepare_cached(&format!(
-                "{ROW} WHERE p.session IS NULL AND p.kind = ?1 AND p.bridge_id IS ?2"
-            ))?
-            .query_row(
-                params![kind, bridge.as_ref().map(|b| b.as_str())],
-                Row::read,
-            )
-            .optional()?;
-        if old.as_ref().map(|o| o.gone.as_deref()) == Some(Some("unpinned")) {
-            return Ok(None);
-        }
-        let mut changes = Vec::new();
-        if old.as_ref().is_none_or(|o| o.gone.is_some()) {
-            // New, or back after it expired or was evicted: it needs room.
-            let all: i64 =
-                tx.query_row("SELECT count(*) FROM pins WHERE gone IS NULL", [], |r| {
-                    r.get(0)
-                })?;
-            if usize::try_from(all).unwrap_or(usize::MAX) >= MAX_PINS {
-                let resting: Option<String> = tx
-                    .prepare_cached(
-                        "SELECT p.id FROM pins p JOIN agent_sessions s ON s.id = p.session
-                         WHERE p.gone IS NULL AND s.ended_at IS NOT NULL
-                         ORDER BY p.updated_at, p.seq LIMIT 1",
-                    )?
-                    .query_row([], |r| r.get(0))
-                    .optional()?;
-                let Some(resting) = resting else {
-                    return Ok(None);
-                };
-                tx.prepare_cached(
-                    "UPDATE pins SET gone = 'evicted', gone_at = ?2, blocks = '[]',
-                     ticked = '[]' WHERE id = ?1",
-                )?
-                .execute(params![resting, at])?;
-                changes.push(PinsChange::Removed {
-                    id: PinId::try_from(resting.as_str())
-                        .map_err(|e| StoreError::decode("pin id", e))?,
-                });
-            }
-        }
-        let mut blocks = built.blocks.clone();
-        if let Some(old) = &old {
-            keep_answers(&mut blocks, &old.blocks()?, &old.ticked()?);
-        }
-        let version = old.as_ref().map_or(1, |o| o.version + 1);
-        let id = match &old {
-            Some(o) => {
-                PinId::try_from(o.id.as_str()).map_err(|e| StoreError::decode("pin id", e))?
-            }
-            None => crate::ids::pin_id(now)?,
-        };
-        let mut pin = Pin {
-            id: id.clone(),
-            kind: pin_kind,
-            title: built.title.clone(),
-            by: pin_by,
-            bridge: bridge.clone(),
-            workstream: None,
-            wide: built.wide,
-            version: u32::try_from(version).map_err(|e| StoreError::decode("pin version", e))?,
-            updated_at: Timestamp::from(now),
-            until: None,
-            waits_on_you: false,
-            resting: false,
-            blocks,
-        };
-        pin.waits_on_you = pin.waiting();
-        answered(&pin).check().map_err(invalid_all)?;
-        let blocks = json(&pin.blocks)?;
-        if old.is_some() {
-            tx.prepare_cached(
-                "UPDATE pins SET title = ?2, wide = ?3, version = ?4, updated_at = ?5,
-                 blocks = ?6, ticked = '[]', gone = NULL, gone_at = NULL WHERE id = ?1",
-            )?
-            .execute(params![
-                id.as_str(),
-                built.title,
-                built.wide,
-                version,
-                at,
-                blocks
-            ])?;
-        } else {
-            tx.prepare_cached(
-                "INSERT INTO pins (id, kind, by, bridge_id, title, wide, version, updated_at,
-                 blocks) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8)",
-            )?
-            .execute(params![
-                id.as_str(),
-                kind,
-                by,
-                bridge.as_ref().map(|b| b.as_str()),
-                built.title,
-                built.wide,
-                at,
-                blocks
-            ])?;
-        }
-        let row = shown(&tx, id.as_str())?.ok_or_else(not_found)?;
-        changes.push(PinsChange::Changed {
-            pin: Box::new(row.pin()?),
-        });
-        tx.commit()?;
-        Ok(Some(changes))
-    }
-
-    /// Puts a built-in pin to rest: it leaves the page, its blocks emptied, and comes back by
-    /// a set as its own next version. Ok(None) when it isn't shown.
-    pub fn rest_builtin_pin(
-        &mut self,
-        kind: &BuiltinKind,
-        now: jiff::Timestamp,
-    ) -> Result<Option<PinsChange>, StoreError> {
-        let (kind, bridge) = match kind {
-            BuiltinKind::Today => ("today", None),
-            BuiltinKind::MyMrs(id) => ("my_mrs", Some(id.as_str())),
-        };
-        let id = self
-            .conn
-            .prepare_cached(
-                "UPDATE pins SET gone = 'expired', gone_at = ?3, blocks = '[]', ticked = '[]'
-                 WHERE session IS NULL AND kind = ?1 AND bridge_id IS ?2 AND gone IS NULL
-                 RETURNING id",
-            )?
-            .query_row(params![kind, bridge, now_ns(now)?], |r| {
-                r.get::<_, String>(0)
-            })
-            .optional()?;
-        Ok(match id {
-            Some(id) => Some(PinsChange::Removed {
-                id: PinId::try_from(id.as_str()).map_err(|e| StoreError::decode("pin id", e))?,
-            }),
-            None => None,
-        })
-    }
-
-    /// `pins.list`: every pin on the page, in the order each was first set.
-    pub fn pins(&self) -> Result<PinList, StoreError> {
+    /// `pins.list`: pins on the page, optionally filtered by `workstream_id`.
+    pub fn list_pins(&self, params: &ListPins) -> Result<PinList, StoreError> {
+        let ws = params.workstream_id.as_ref().map(WorkstreamId::as_str);
         let rows = self
             .conn
-            .prepare_cached(&format!("{ROW} WHERE p.gone IS NULL ORDER BY p.seq"))?
-            .query_map([], Row::read)?
+            .prepare_cached(&format!(
+                "{ROW} WHERE p.gone IS NULL AND (?1 IS NULL OR p.workstream_id = ?1) ORDER BY p.seq"
+            ))?
+            .query_map([ws], Row::read)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(PinList {
             pins: rows.iter().map(Row::pin).collect::<Result<_, _>>()?,
         })
     }
 
-    /// The pins `session` shows, each as a change: what its end or its start again changes
-    /// once a pin shows that its owner rests.
+    /// Every pin on the page, in the order each was first set.
+    pub fn pins(&self) -> Result<PinList, StoreError> {
+        self.list_pins(&ListPins::default())
+    }
+
+    /// The pins `session` shows, each as a change.
     pub fn pins_of_session(&self, session: &SessionId) -> Result<Vec<PinsChange>, StoreError> {
         of_session(&self.conn, session)
-    }
-
-    /// What Today shows ([`TodaysPromise`]): each promise still owed on or before `day`, and
-    /// those kept since `since`, the day's start (kept, until the day ends, so an untick can
-    /// owe one again). In the briefing's order, at most a hundred: the builder caps to its
-    /// checklist's own bound.
-    pub fn todays_promises(
-        &self,
-        day: jiff::civil::Date,
-        since: jiff::Timestamp,
-    ) -> Result<Vec<TodaysPromise>, StoreError> {
-        let rows = self
-            .conn
-            .prepare_cached(
-                "SELECT id, to_actor, text, due, created_at, done_at IS NOT NULL
-                 FROM commitments
-                 WHERE (due <= ?1 AND done_at IS NULL) OR done_at >= ?2
-                 ORDER BY due IS NULL, due, created_at, id LIMIT 100",
-            )?
-            .query_map(params![day.to_string(), now_ns(since)?], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, bool>(5)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows.into_iter()
-            .map(|(id, to, text, due, created, kept)| {
-                Ok(TodaysPromise {
-                    commitment: Commitment {
-                        id: CommitmentId::try_from(id.as_str())
-                            .map_err(|e| StoreError::decode("commitment id", e))?,
-                        to: to
-                            .map(|a| serde_json::from_str(&a))
-                            .transpose()
-                            .map_err(|e| StoreError::decode("commitment actor", e))?,
-                        text,
-                        due: due
-                            .map(|d| d.parse())
-                            .transpose()
-                            .map_err(|e| StoreError::decode("commitment due", e))?,
-                        created_at: from_ns(created),
-                    },
-                    kept,
-                })
-            })
-            .collect()
-    }
-
-    /// What a bridge holds for its built-in My MRs pin ([`MyMrsSource`]): `None` when the
-    /// bridge isn't registered, has no hello, or its hello declares no `change.*` event kind.
-    /// Scoped to the bridge's current `link_source` in one snapshot; no object reads.
-    pub fn my_mrs_source(&self, bridge: &BridgeId) -> Result<Option<MyMrsSource>, StoreError> {
-        let tx = self.conn.unchecked_transaction()?;
-        let Some(hello_json): Option<String> = tx
-            .prepare_cached(MY_MRS_HELLO)?
-            .query_row([bridge.as_str()], |r| r.get(0))
-            .optional()?
-        else {
-            tx.commit()?;
-            return Ok(None);
-        };
-        let hello: Hello =
-            serde_json::from_str(&hello_json).map_err(|e| StoreError::decode("hello", e))?;
-        if !hello
-            .event_kinds
-            .iter()
-            .any(|k| k.as_str().starts_with("change."))
-        {
-            tx.commit()?;
-            return Ok(None);
-        }
-        let raw_changes: Vec<String> = tx
-            .prepare_cached(MY_MRS_CHANGES)?
-            .query_map([bridge.as_str()], |r| r.get(0))?
-            .collect::<Result<_, _>>()?;
-        let mut changes = Vec::with_capacity(raw_changes.len());
-        let mut subjects = BTreeSet::new();
-        for raw in raw_changes {
-            let event: Event =
-                serde_json::from_str(&raw).map_err(|e| StoreError::decode("change event", e))?;
-            subjects.insert(event.subject.clone());
-            changes.push(event);
-        }
-        let mut pipelines = BTreeMap::new();
-        let mut pipe_stmt = tx.prepare_cached(MY_MRS_PIPELINE)?;
-        for subject in subjects {
-            if let Some(raw) = pipe_stmt
-                .query_row(params![subject.as_str(), bridge.as_str()], |r| {
-                    r.get::<_, String>(0)
-                })
-                .optional()?
-            {
-                let event: Event = serde_json::from_str(&raw)
-                    .map_err(|e| StoreError::decode("pipeline event", e))?;
-                pipelines.insert(subject, event);
-            }
-        }
-        drop(pipe_stmt);
-        tx.commit()?;
-        Ok(Some(MyMrsSource {
-            account: hello.account,
-            changes,
-            pipelines,
-        }))
     }
 
     /// `pins.unpin`: the pin leaves the page, and its agent never sets it again. `not_found`
@@ -1081,30 +752,6 @@ fn pending((seq, pin, pressed): (i64, String, String)) -> Result<PendingPress, S
         pin: PinId::try_from(pin.as_str()).map_err(|e| StoreError::decode("pressed pin", e))?,
         pressed: serde_json::from_str(&pressed).map_err(|e| StoreError::decode("pin press", e))?,
     })
-}
-
-/// The bridge's built-in pins leave with it ([`Store::forget_bridge`]): each `Removed`, kept
-/// as a rested marker, so its My MRs comes back by a set if the bridge registers again.
-pub(in crate::store) fn rest_bridge(
-    conn: &Connection,
-    bridge: &BridgeId,
-    now: jiff::Timestamp,
-    out: &mut Executed,
-) -> Result<(), StoreError> {
-    let at = now_ns(now)?;
-    let ids = conn
-        .prepare_cached(
-            "UPDATE pins SET gone = 'expired', gone_at = ?2, blocks = '[]', ticked = '[]'
-             WHERE session IS NULL AND bridge_id = ?1 AND gone IS NULL RETURNING id",
-        )?
-        .query_map(params![bridge.as_str(), at], |r| r.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    for id in ids {
-        out.pins.push(PinsChange::Removed {
-            id: PinId::try_from(id.as_str()).map_err(|e| StoreError::decode("pin id", e))?,
-        });
-    }
-    Ok(())
 }
 
 /// When the next pin's `until` comes.

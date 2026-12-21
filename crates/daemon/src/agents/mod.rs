@@ -1,19 +1,16 @@
-//! The daemon's half of the agent host (M6-host-wire): the host's traits over core's store, the
-//! bridges and the local API. One host per daemon, with a single intake cursor.
+//! The daemon's half of the agent host (v0.3.0): Categorizer intake, persistent Workstream
+//! Leads, ephemeral Subagents, and MCP tools over core's store.
 
-mod assistant;
 mod errors;
 pub(crate) mod handovers;
-pub(crate) mod investigate;
+pub(crate) mod lead_ops;
 mod ledger;
-pub(crate) mod recheck;
 mod record;
 mod store;
 
 pub use ledger::CoreLedger;
-pub use record::{from_core, thread_key, to_core};
-pub use store::CoreStore;
-pub(crate) use store::open_work_from_core;
+pub use record::{from_core, to_core};
+pub use store::{CoreStore, SandboxPaths};
 
 #[cfg(test)]
 mod tests;
@@ -37,10 +34,10 @@ use crate::registry::Registry;
 use crate::store::StoreHandle;
 use crate::timer::Timer;
 use armageddon_agents::Inference;
+use armageddon_agents::categorizer::CategorizerConfig;
 use armageddon_agents::governor::{Admit, Governor, SystemWall, Wall};
 use armageddon_agents::host::{
-    DrafterConfig, Host, Intake, IntakeParts, IntakeStore, Launcher, Parts, PermissionParts,
-    agent_role,
+    Host, Intake, IntakeParts, IntakeStore, Launcher, Parts, PermissionParts,
 };
 use armageddon_agents::permissions::{PermissionConfig, PreAllowed};
 
@@ -60,11 +57,12 @@ pub struct Drivers {
 pub(crate) struct Commands {
     pub host: Host,
     pub handovers: handovers::Handovers,
-    pub rechecks: Arc<recheck::Rechecks>,
-    pub cwd: PathBuf,
+    pub data_dir: PathBuf,
+    pub sandbox: SandboxPaths,
     pub settings: settings::Running,
+    #[allow(dead_code)]
     pub inference: Arc<dyn Inference>,
-    pub triage: armageddon_agents::triage::TriageConfig,
+    #[allow(dead_code)]
     pub intake_store: Arc<CoreStore>,
 }
 
@@ -72,8 +70,25 @@ pub(crate) struct Agents {
     pub commands: Commands,
     answers: tokio::task::JoinHandle<()>,
     presses: tokio::task::JoinHandle<()>,
-    recheck_worker: tokio::task::JoinHandle<()>,
+    wakes: tokio::task::JoinHandle<()>,
+    launches: tokio::task::JoinHandle<()>,
+    host_slot: Arc<std::sync::Mutex<Option<Host>>>,
     intake: Arc<Intake>,
+}
+
+fn sandbox_paths(data_dir: &Path, socket: &Path) -> SandboxPaths {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let runtime_dir = if cfg!(target_os = "macos") {
+        std::env::var_os("TMPDIR").map(PathBuf::from)
+    } else {
+        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
+    };
+    SandboxPaths {
+        home,
+        data_dir: Some(data_dir.to_owned()),
+        runtime_dir,
+        api_socket: Some(socket.to_owned()),
+    }
 }
 
 impl Agents {
@@ -101,29 +116,38 @@ impl Agents {
             }
             Config::Injected(make) => make,
         };
-        let cwd = data.join("agents");
-        std::fs::create_dir_all(&cwd).map_err(|e| format!("agents folder: {e}"))?;
-        let cwd = cwd.canonicalize().map_err(|e| e.to_string())?;
+        let data_dir = data.canonicalize().map_err(|e| e.to_string())?;
+        let cwd = data_dir.join("agents");
+        let run_dir = data_dir.join("run");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&cwd)
+                .map_err(|e| format!("agents folder: {e}"))?;
+            let _ = std::fs::set_permissions(&cwd, std::fs::Permissions::from_mode(0o700));
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&run_dir)
+                .map_err(|e| format!("run folder: {e}"))?;
+            let _ = std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(&cwd).map_err(|e| format!("agents folder: {e}"))?;
+            std::fs::create_dir_all(&run_dir).map_err(|e| format!("run folder: {e}"))?;
+        }
+        let sandbox = sandbox_paths(&data_dir, socket);
+
         let settings = store
             .call(|s| Ok(s.agent_settings()))
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
         let limits = settings::limits(&settings)?;
-        let (roles, current) = tokio::sync::watch::channel(settings.roles);
-        let source = Arc::new(move |role| {
-            current
-                .borrow()
-                .iter()
-                .find(|r| r.role == agent_role(role))
-                .cloned()
-        });
-        let triage = armageddon_agents::triage::TriageConfig::new(cwd.clone());
-        let drafter = DrafterConfig {
-            cwd: cwd.clone(),
-            model: None,
-            budget_usd: None,
-        };
         let wall: Arc<dyn Wall> = Arc::new(SystemWall::new(jiff::tz::TimeZone::system()));
         let governor = Governor::open(
             limits,
@@ -132,40 +156,60 @@ impl Agents {
         )
         .await
         .map_err(|e| e.to_string())?;
-        let running = settings::Running::new(governor.clone(), roles, &settings.triage_timing);
+        let running = settings::Running::new(governor.clone(), settings.clone());
+        let current = running.settings.subscribe();
+        let source = Arc::new(move |kind| {
+            let s = current.borrow();
+            Some(settings::kind_settings(&s, kind))
+        });
+
+        let categorizer = CategorizerConfig {
+            cwd: cwd.clone(),
+            model: Some(settings.categorizer.model.as_str().to_owned()),
+            budget_usd: None,
+            timeout: armageddon_agents::categorizer::DEFAULT_TIMEOUT,
+        };
         let drivers = make(governor.clone());
-        let core = Arc::new(CoreStore::with_changes(
-            store.clone(),
-            links.changes().clone(),
-        ));
-        // The listener is bound but no bridge push can commit yet. The first
-        // start skips an existing archive. Every later start keeps its cursor.
+        let core = Arc::new(
+            CoreStore::with_changes(store.clone(), links.changes().clone())
+                .with_sandbox(sandbox.clone()),
+        );
         core.begin_intake().await.map_err(|e| e.to_string())?;
-        // Attach before recovering waits, since the deadline sweeper
-        // can already run. Delivery starts after restart writes finish.
+
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         links
             .changes()
             .answers
             .set(tx)
             .map_err(|_| "Agents already started")?;
-        let (recheck_tx, recheck_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (wake_tx, wake_rx) = tokio::sync::mpsc::unbounded_channel();
         links
             .changes()
-            .rechecks
-            .set(recheck_tx)
+            .lead_wakes
+            .set(wake_tx)
             .map_err(|_| "Agents already started")?;
+        let (launch_tx, launch_rx) = tokio::sync::mpsc::unbounded_channel();
+        links
+            .changes()
+            .subagent_launches
+            .set(launch_tx)
+            .map_err(|_| "Agents already started")?;
+
         let delivery = store.clone();
         let permissions = store.clone();
         let pre_links = links.clone();
         let handovers = handovers::Handovers::recover(&store).await?;
         let provenance = tools::ProvenanceStore::default();
+        let host_slot = Arc::new(std::sync::Mutex::new(None));
         let tools = Arc::new(tools::Tools {
-            store,
+            store: store.clone(),
             links: links.clone(),
             executor,
             clock: timer,
             provenance: provenance.clone(),
+            data_dir: data_dir.clone(),
+            sandbox: sandbox.clone(),
+            host: host_slot.clone(),
         });
         let parts = Parts {
             store: core.clone(),
@@ -205,62 +249,79 @@ impl Agents {
         let host = Host::open_with_settings(parts, source)
             .await
             .map_err(|e| e.to_string())?;
+        *host_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(host.clone());
+
         let intake = Arc::new(Intake::start_with_timing(
-            host.clone(),
             IntakeParts {
                 store: core.clone(),
                 inference: drivers.inference.clone(),
-                triage: triage.clone(),
-                drafter,
+                categorizer,
                 wall,
             },
             Some(running.timing()),
         ));
         let _ = links.changes().intake.set(Arc::downgrade(&intake));
-        let rechecks = Arc::new(recheck::Rechecks::new(drivers.inference.clone()));
+
         let presses = tokio::spawn(presses::deliver(
             host.clone(),
             delivery.clone(),
             links.changes().clone(),
         ));
-        let recheck_worker = tokio::spawn(recheck::deliver(
-            rechecks.clone(),
+        let wakes = tokio::spawn(lead_ops::deliver_wakes(
             host.clone(),
-            delivery.clone(),
-            recheck_rx,
+            store.clone(),
+            links.clone(),
+            links.changes().clone(),
+            data_dir.clone(),
+            sandbox.clone(),
+            wake_rx,
+        ));
+        let launches = tokio::spawn(lead_ops::deliver_subagent_launches(
+            host.clone(),
+            store,
+            data_dir.clone(),
+            sandbox.clone(),
+            launch_rx,
         ));
         let answers = tokio::spawn(answers::deliver(host.clone(), delivery, provenance, rx));
+
         Ok(Some(Self {
             commands: Commands {
                 host,
                 handovers,
-                rechecks,
-                cwd,
+                data_dir,
+                sandbox,
                 settings: running,
                 inference: drivers.inference,
-                triage,
                 intake_store: core,
             },
+            host_slot,
             intake,
             answers,
             presses,
-            recheck_worker,
+            wakes,
+            launches,
         }))
     }
 
-    pub(crate) fn stop(&self) {
-        self.commands.rechecks.stop();
-    }
+    pub(crate) fn stop(&self) {}
 
     pub(crate) async fn close(self) {
-        self.commands.rechecks.stop();
-        self.recheck_worker.abort();
-        let _ = self.recheck_worker.await;
+        self.launches.abort();
+        let _ = self.launches.await;
+        self.wakes.abort();
+        let _ = self.wakes.await;
         self.answers.abort();
         let _ = self.answers.await;
         self.presses.abort();
         let _ = self.presses.await;
         self.intake.close().await;
+        *self
+            .host_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.commands.host.close().await;
     }
 }

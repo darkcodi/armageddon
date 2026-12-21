@@ -17,16 +17,16 @@
           "updated_at": "2026-12-15T11:15:00Z",
           "line": {
             "line": "asks",
-            "role": "investigator",
             "of": {
               "ask": "request",
               "bridge": "splunk",
               "kind": "search"
-            }
+            },
+            "kind": "subagent"
           },
           "agent": {
-            "role": "investigator",
-            "state": "needs_you"
+            "state": "needs_you",
+            "kind": "subagent"
           }
         },
         {
@@ -34,15 +34,11 @@
           "title": "Billing: move to minor units",
           "state": "doing",
           "updated_at": "2026-12-15T11:18:00Z",
-          "line": {
-            "line": "fixing",
-            "role": "coder",
-            "failed": "test_proration"
-          },
           "agent": {
-            "role": "coder",
-            "state": "working"
-          }
+            "state": "working",
+            "kind": "subagent"
+          },
+          "priority": "normal"
         },
         {
           "id": "ws_01JFW0000000000000000PAY42",
@@ -81,7 +77,8 @@
               },
               "at": "2026-12-14T09:24:00Z"
             }
-          }
+          },
+          "priority": "normal"
         },
         {
           "id": "ws_01JFW000000000000000000PS7",

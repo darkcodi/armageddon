@@ -13,7 +13,6 @@
       "sessions": [
         {
           "id": "ses_01JFN0000000000000DRAFTER0",
-          "role": "drafter",
           "workstream": {
             "id": "ws_01JFW0000000000000000PAY42",
             "title": "PAY-42 Refund rounding"
@@ -26,11 +25,11 @@
           "started_at": "2026-12-14T15:42:00Z",
           "ended_at": "2026-12-14T15:43:00Z",
           "ran_ms": 60000,
-          "cost_micros": 20000
+          "cost_micros": 20000,
+          "kind": "subagent"
         },
         {
           "id": "ses_01JFN0000000000000SUMMARY0",
-          "role": "summarize",
           "model": "claude-haiku-5-5",
           "state": {
             "state": "failed",
@@ -42,7 +41,8 @@
           "started_at": "2026-12-14T12:00:00Z",
           "ended_at": "2026-12-14T12:00:30Z",
           "ran_ms": 30000,
-          "cost_micros": 50000
+          "cost_micros": 50000,
+          "kind": "subagent"
         }
       ]
     }

@@ -24,7 +24,6 @@
         "ask": {
           "id": "ask_01JFQ00000000000000SPLUNK1",
           "session": "ses_01JFN0000000000INVESTIGAT1",
-          "role": "investigator",
           "workstream": {
             "id": "ws_01JFW000000000000000CHK231",
             "title": "Checkout latency after v2.31.0"
@@ -55,7 +54,8 @@
           "state": {
             "state": "waiting"
           },
-          "needs_you": true
+          "needs_you": true,
+          "kind": "subagent"
         },
         "show": "banner_and_sound"
       }
@@ -89,7 +89,7 @@
             "ref": "slack:channel:C0789",
             "url": "https://acme.slack.com/archives/C0789"
           },
-          "why_now": "Priya's deploy message: a 👀 says you're watching",
+          "why_now": "Priya's deploy message: a \ud83d\udc40 says you're watching",
           "state": {
             "state": "counting_down",
             "approval": {
@@ -134,7 +134,7 @@
             "ref": "slack:channel:C0789",
             "url": "https://acme.slack.com/archives/C0789"
           },
-          "why_now": "Priya's deploy message: a 👀 says you're watching",
+          "why_now": "Priya's deploy message: a \ud83d\udc40 says you're watching",
           "state": {
             "state": "sent",
             "approval": {

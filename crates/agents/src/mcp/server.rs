@@ -16,10 +16,14 @@ use tokio::task::AbortHandle;
 
 use super::catalogue::{self, Check, EventRef, MAX_OBJECT_BYTES, by_name, parse, tools_for};
 use super::dynamic::{DynamicToolKind, DynamicToolSpec};
-use super::host::{CallKey, Data, Done, RunRecord, RunRef, ToolError, ToolHost, ToolResult};
+use super::host::{
+    CallKey, Data, Done, RunRecord, RunRef, SPAWN_PLAYBOOK_NOT_PERMITTED, SPAWN_PLAYBOOK_REQUIRED,
+    ToolError, ToolHost, ToolResult, TurnSource,
+};
 use super::result::{DATA_NOTE, PERSON_NOTE, call_result, text};
 use super::rpc::{self, Line, id_key};
-use crate::model::{McpTool, Role};
+use crate::model::{AgentKind, McpTool, SubagentCapability};
+use crate::roles::RoleSpec;
 
 /// The protocol versions served, newest first. 2.1.348 asks for 2025-11-25 (measured).
 pub const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -224,9 +228,9 @@ impl<H: ToolHost + ?Sized + 'static> Server<H> {
             "tools/list" => Some(match self.record().await {
                 None => rpc::error(id, rpc::RUN_ENDED, "this run has ended"),
                 Some(r) => {
-                    let mut tools = catalogue::list(r.role);
+                    let mut tools = catalogue::list(r.kind, r.capability);
                     tools.extend(
-                        role_dynamic_tools(self.host.as_ref(), r.role)
+                        role_dynamic_tools(self.host.as_ref(), r.kind, r.capability)
                             .into_iter()
                             .map(|spec| spec.to_mcp_tool()),
                     );
@@ -277,22 +281,24 @@ impl<H: ToolHost + ?Sized + 'static> Server<H> {
             return Some(rpc::error(id, rpc::RUN_ENDED, "this run has ended"));
         };
         // The role's list, from the daemon's record: whatever tools/list showed.
-        let resolved =
-            if let Some(tool) = by_name(name).filter(|t| tools_for(record.role).contains(t)) {
-                ResolvedTool::Core(tool)
-            } else if let Some(spec) = role_dynamic_tools(self.host.as_ref(), record.role)
+        let resolved = if let Some(tool) =
+            by_name(name).filter(|t| tools_for(record.kind, record.capability).contains(t))
+        {
+            ResolvedTool::Core(tool)
+        } else if let Some(spec) =
+            role_dynamic_tools(self.host.as_ref(), record.kind, record.capability)
                 .into_iter()
                 .find(|spec| spec.mcp_name == name)
-            {
-                ResolvedTool::Dynamic(spec)
-            } else {
-                let shown: String = name.chars().take(64).collect();
-                return Some(rpc::error(
-                    id,
-                    rpc::INVALID_PARAMS,
-                    &format!("no tool {shown:?} for this role"),
-                ));
-            };
+        {
+            ResolvedTool::Dynamic(spec)
+        } else {
+            let shown: String = name.chars().take(64).collect();
+            return Some(rpc::error(
+                id,
+                rpc::INVALID_PARAMS,
+                &format!("no tool {shown:?} for this role"),
+            ));
+        };
         let idk = id_key(&id);
         let key = CallKey::of_named(&self.run, resolved.name(), &args);
         let backing_tool = resolved.backing_tool();
@@ -436,22 +442,15 @@ impl ResolvedTool {
     }
 }
 
-fn allows_dynamic_read(role: Role) -> bool {
-    tools_for(role).contains(&McpTool::BridgeRequest) || role == Role::Assistant
-}
-
-fn allows_dynamic_propose(role: Role) -> bool {
-    tools_for(role).contains(&McpTool::ProposeAction)
-}
-
-fn role_dynamic_tools<H: ToolHost + ?Sized>(host: &H, role: Role) -> Vec<DynamicToolSpec> {
+fn role_dynamic_tools<H: ToolHost + ?Sized>(
+    host: &H,
+    kind: AgentKind,
+    capability: SubagentCapability,
+) -> Vec<DynamicToolSpec> {
+    if !RoleSpec::of(kind, capability).allows_dynamic_tools() {
+        return Vec::new();
+    }
     host.dynamic_tools()
-        .into_iter()
-        .filter(|spec| match spec.kind {
-            DynamicToolKind::Read(_) => allows_dynamic_read(role),
-            DynamicToolKind::Write(_) => allows_dynamic_propose(role),
-        })
-        .collect()
 }
 
 #[derive(Deserialize)]
@@ -477,6 +476,8 @@ struct DynamicProposeArgs {
     preconditions: Vec<catalogue::AgentPrecondition>,
     #[serde(default)]
     depends_on: Vec<armageddon_proto::ids::Ref>,
+    #[serde(default)]
+    playbook_id: Option<armageddon_proto::local_api::ids::PlaybookId>,
 }
 
 async fn dispatch_resolved<H: ToolHost + ?Sized>(
@@ -601,6 +602,7 @@ async fn dispatch_dynamic<H: ToolHost + ?Sized>(
                 workstream: record.workstream.as_ref().map(|w| w.as_str().to_owned()),
                 preconditions: parsed.preconditions,
                 depends_on: parsed.depends_on,
+                playbook_id: parsed.playbook_id,
             };
             let packet = action.packet(
                 Provenance::Dev,
@@ -617,7 +619,7 @@ async fn dispatch_dynamic<H: ToolHost + ?Sized>(
                     .join("; ");
                 return bad(msg, max);
             }
-            match (record.proposes.allows(record.role, &action), key) {
+            match (record.proposes.allows(record.kind, &action), key) {
                 (Err(words), _) => shown(words, None, true, max),
                 (Ok(()), None) => bad("the arguments have no canonical form".into(), max),
                 (Ok(()), Some(k)) => wrote(host.propose_action(run, k, action).await, max),
@@ -665,7 +667,7 @@ async fn dispatch<H: ToolHost + ?Sized>(
         McpTool::BridgeRequest => writing!(catalogue::BridgeRequest, bridge_request),
         McpTool::PinSet => writing!(catalogue::PinSet, pin_set),
         McpTool::ProposeAction => match args_of::<catalogue::ProposeAction>(args) {
-            Ok(a) => match (record.proposes.allows(record.role, &a), key) {
+            Ok(a) => match (record.proposes.allows(record.kind, &a), key) {
                 (Err(words), _) => shown(words, None, true, max),
                 (Ok(()), None) => bad("the arguments have no canonical form".into(), max),
                 (Ok(()), Some(k)) => wrote(host.propose_action(run, k, a).await, max),
@@ -674,6 +676,32 @@ async fn dispatch<H: ToolHost + ?Sized>(
         },
         McpTool::WithdrawProposal => writing!(catalogue::WithdrawProposal, withdraw_proposal),
         McpTool::AskUser => writing!(catalogue::AskUser, ask_user),
+        McpTool::SpawnSubagent => match args_of::<catalogue::SpawnSubagent>(args) {
+            Err(e) => bad(e, max),
+            Ok(a) => {
+                if record.turn_source == TurnSource::EventDriven {
+                    let Some(pb_id) = a.playbook_id.clone() else {
+                        return shown(SPAWN_PLAYBOOK_REQUIRED, None, true, max);
+                    };
+                    let permitted = host
+                        .playbook_permission(pb_id)
+                        .await
+                        .is_some_and(|p| p.permits(a.capability));
+                    if !permitted {
+                        return shown(SPAWN_PLAYBOOK_NOT_PERMITTED, None, true, max);
+                    }
+                }
+                match key {
+                    None => bad("the arguments have no canonical form".into(), max),
+                    Some(k) => wrote(host.spawn_subagent(run, k, a).await, max),
+                }
+            }
+        },
+        McpTool::ProposeSubagent => writing!(catalogue::ProposeSubagent, propose_subagent),
+        McpTool::ProposeAddFolder => writing!(catalogue::ProposeAddFolder, propose_add_folder),
+        McpTool::ProposePlaybook => writing!(catalogue::ProposePlaybook, propose_playbook),
+        McpTool::ProposePromise => writing!(catalogue::ProposePromise, propose_promise),
+        McpTool::ProposeGitPush => writing!(catalogue::ProposeGitPush, propose_git_push),
     }
 }
 
@@ -691,8 +719,8 @@ pub fn sentences() -> Vec<&'static str> {
         WORKSTREAM,
         DATA_NOTE,
         PERSON_NOTE,
-        super::host::ONLY_THIS_REPLY,
-        super::host::REPLY_KEYS_ONLY,
+        SPAWN_PLAYBOOK_REQUIRED,
+        SPAWN_PLAYBOOK_NOT_PERMITTED,
     ];
     v.extend(
         [
@@ -704,6 +732,12 @@ pub fn sentences() -> Vec<&'static str> {
             W::Asked,
             W::AnswerCame,
             W::RequestSent,
+            W::SubagentSpawned,
+            W::SubagentProposed,
+            W::FolderProposed,
+            W::PlaybookProposed,
+            W::PromiseProposed,
+            W::GitPushProposed,
         ]
         .map(W::text),
     );
@@ -719,4 +753,266 @@ pub fn sentences() -> Vec<&'static str> {
         .map(ToolError::words),
     );
     v
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use super::*;
+    use crate::mcp::catalogue::{
+        AskUser, BridgeRequest, EventsGet, EventsSearch, PinSet, ProposeAction, SpawnSubagent,
+        WorkstreamGet, WorkstreamNote,
+    };
+    use crate::mcp::host::PlaybookPermission;
+    use armageddon_proto::local_api::ids::PlaybookId;
+    use armageddon_proto::local_api::playbooks::PlaybookAutonomy;
+    use std::collections::BTreeMap;
+
+    struct StubHost {
+        record: RunRecord,
+        playbooks: BTreeMap<PlaybookId, PlaybookPermission>,
+    }
+
+    impl ToolHost for StubHost {
+        fn run(&self, _run: &RunRef) -> crate::runtime::BoxFuture<'_, Option<RunRecord>> {
+            let r = self.record.clone();
+            Box::pin(async move { Some(r) })
+        }
+        fn playbook_permission(
+            &self,
+            id: PlaybookId,
+        ) -> crate::runtime::BoxFuture<'_, Option<PlaybookPermission>> {
+            let p = self.playbooks.get(&id).copied();
+            Box::pin(async move { p })
+        }
+        fn events_search(
+            &self,
+            _run: &RunRef,
+            _a: EventsSearch,
+        ) -> crate::runtime::BoxFuture<'_, ToolResult<Data>> {
+            Box::pin(async { Err(ToolError::Unavailable) })
+        }
+        fn events_get(
+            &self,
+            _run: &RunRef,
+            _a: EventsGet,
+        ) -> crate::runtime::BoxFuture<'_, ToolResult<Data>> {
+            Box::pin(async { Err(ToolError::Unavailable) })
+        }
+        fn workstream_get(
+            &self,
+            _run: &RunRef,
+            _a: WorkstreamGet,
+        ) -> crate::runtime::BoxFuture<'_, ToolResult<Data>> {
+            Box::pin(async { Err(ToolError::Unavailable) })
+        }
+        fn workstream_note(
+            &self,
+            _run: &RunRef,
+            _key: CallKey,
+            _a: WorkstreamNote,
+        ) -> crate::runtime::BoxFuture<'_, ToolResult<Done>> {
+            Box::pin(async { Err(ToolError::Unavailable) })
+        }
+        fn bridge_request(
+            &self,
+            _run: &RunRef,
+            _key: CallKey,
+            _a: BridgeRequest,
+        ) -> crate::runtime::BoxFuture<'_, ToolResult<Done>> {
+            Box::pin(async { Err(ToolError::Unavailable) })
+        }
+        fn pin_set(
+            &self,
+            _run: &RunRef,
+            _key: CallKey,
+            _a: PinSet,
+        ) -> crate::runtime::BoxFuture<'_, ToolResult<Done>> {
+            Box::pin(async { Err(ToolError::Unavailable) })
+        }
+        fn propose_action(
+            &self,
+            _run: &RunRef,
+            _key: CallKey,
+            _a: ProposeAction,
+        ) -> crate::runtime::BoxFuture<'_, ToolResult<Done>> {
+            Box::pin(async { Err(ToolError::Unavailable) })
+        }
+        fn ask_user(
+            &self,
+            _run: &RunRef,
+            _key: CallKey,
+            _a: AskUser,
+        ) -> crate::runtime::BoxFuture<'_, ToolResult<Done>> {
+            Box::pin(async { Err(ToolError::Unavailable) })
+        }
+        fn spawn_subagent(
+            &self,
+            _run: &RunRef,
+            _key: CallKey,
+            a: SpawnSubagent,
+        ) -> crate::runtime::BoxFuture<'_, ToolResult<Done>> {
+            Box::pin(async move {
+                Ok(Done {
+                    words: super::super::host::DoneWords::SubagentSpawned,
+                    data: Data::from(json!({"label": a.label})),
+                })
+            })
+        }
+        fn dropped(&self, _run: &RunRef, _tool: McpTool, _key: Option<CallKey>) {}
+    }
+
+    fn record(turn_source: TurnSource) -> RunRecord {
+        RunRecord {
+            kind: AgentKind::Lead,
+            capability: SubagentCapability::ReadOnly,
+            turn_source,
+            live: true,
+            write_dirs: Vec::new(),
+            proposes: super::super::host::Proposes::Any,
+            workstream: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn spawn_subagent_enforces_playbook_autonomy_on_event_driven_turns() {
+        let pb_read: PlaybookId = "pb_01JFW000000000000000READ01".parse().unwrap();
+        let pb_write: PlaybookId = "pb_01JFW000000000000000WRITE1".parse().unwrap();
+        let pb_propose: PlaybookId = "pb_01JFW000000000000000PROP01".parse().unwrap();
+        let pb_off: PlaybookId = "pb_01JFW000000000000000OFF001".parse().unwrap();
+
+        let mut playbooks = BTreeMap::new();
+        playbooks.insert(
+            pb_read.clone(),
+            PlaybookPermission {
+                enabled: true,
+                autonomy: PlaybookAutonomy::AutonomousReadSubagents,
+            },
+        );
+        playbooks.insert(
+            pb_write.clone(),
+            PlaybookPermission {
+                enabled: true,
+                autonomy: PlaybookAutonomy::AutonomousWriteSubagents,
+            },
+        );
+        playbooks.insert(
+            pb_propose.clone(),
+            PlaybookPermission {
+                enabled: true,
+                autonomy: PlaybookAutonomy::ProposeOnly,
+            },
+        );
+        playbooks.insert(
+            pb_off.clone(),
+            PlaybookPermission {
+                enabled: false,
+                autonomy: PlaybookAutonomy::AutonomousWriteSubagents,
+            },
+        );
+
+        let host = StubHost {
+            record: record(TurnSource::EventDriven),
+            playbooks: playbooks.clone(),
+        };
+        let run = RunRef("r1".into());
+        let key = CallKey::of(&run, McpTool::SpawnSubagent, &json!({})).unwrap();
+
+        // 1. EventDriven without playbook_id -> REFUSED (directs to propose_subagent)
+        let r = dispatch(
+            &host,
+            &run,
+            &host.record,
+            McpTool::SpawnSubagent,
+            &json!({"label": "Check logs", "task": "Inspect", "capability": "read_only"}),
+            Some(key.clone()),
+            16 * 1024,
+        )
+        .await;
+        assert_eq!(r["isError"], true);
+        let text = r["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("propose_subagent"), "{text}");
+
+        // 2. EventDriven with propose_only playbook -> REFUSED
+        let r = dispatch(
+            &host,
+            &run,
+            &host.record,
+            McpTool::SpawnSubagent,
+            &json!({"label": "Check logs", "task": "Inspect", "capability": "read_only", "playbook_id": pb_propose}),
+            Some(key.clone()),
+            16 * 1024,
+        )
+        .await;
+        assert_eq!(r["isError"], true);
+
+        // 3. EventDriven with disabled playbook -> REFUSED
+        let r = dispatch(
+            &host,
+            &run,
+            &host.record,
+            McpTool::SpawnSubagent,
+            &json!({"label": "Fix", "task": "Edit", "capability": "write_folders", "playbook_id": pb_off}),
+            Some(key.clone()),
+            16 * 1024,
+        )
+        .await;
+        assert_eq!(r["isError"], true);
+
+        // 4. EventDriven with read-only playbook asking for write_folders -> REFUSED
+        let r = dispatch(
+            &host,
+            &run,
+            &host.record,
+            McpTool::SpawnSubagent,
+            &json!({"label": "Fix", "task": "Edit", "capability": "write_folders", "playbook_id": pb_read}),
+            Some(key.clone()),
+            16 * 1024,
+        )
+        .await;
+        assert_eq!(r["isError"], true);
+
+        // 5. EventDriven with read-only playbook asking for read_only -> ALLOWED
+        let r = dispatch(
+            &host,
+            &run,
+            &host.record,
+            McpTool::SpawnSubagent,
+            &json!({"label": "Check logs", "task": "Inspect", "capability": "read_only", "playbook_id": pb_read}),
+            Some(key.clone()),
+            16 * 1024,
+        )
+        .await;
+        assert_eq!(r["isError"], false, "{r}");
+
+        // 6. EventDriven with write playbook asking for write_folders -> ALLOWED
+        let r = dispatch(
+            &host,
+            &run,
+            &host.record,
+            McpTool::SpawnSubagent,
+            &json!({"label": "Fix", "task": "Edit", "capability": "write_folders", "playbook_id": pb_write}),
+            Some(key.clone()),
+            16 * 1024,
+        )
+        .await;
+        assert_eq!(r["isError"], false, "{r}");
+
+        // 7. UserDriven without playbook_id -> ALLOWED even for write_folders
+        let user_host = StubHost {
+            record: record(TurnSource::UserDriven),
+            playbooks,
+        };
+        let r = dispatch(
+            &user_host,
+            &run,
+            &user_host.record,
+            McpTool::SpawnSubagent,
+            &json!({"label": "Fix", "task": "Edit", "capability": "write_folders"}),
+            Some(key),
+            16 * 1024,
+        )
+        .await;
+        assert_eq!(r["isError"], false, "{r}");
+    }
 }

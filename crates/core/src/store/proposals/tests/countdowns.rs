@@ -23,8 +23,11 @@ fn ts(hms: &str) -> jiff::Timestamp {
 
 /// Dana's reply, proposed at 11:18 under `key`, with what propose returned.
 fn propose_reply(store: &mut Store, key: &str) -> (ProposalId, Executed) {
+    let ws = default_ws(store);
+    let mut params = dev(&previews()[0], key);
+    params.workstream = Target::Existing { id: ws };
     let (proposed, out) = store
-        .propose(&dev(&previews()[0], key), &Author::Dev, &Accept, t("11:18"))
+        .propose(&params, &Author::Dev, &Accept, t("11:18"))
         .unwrap();
     (proposed.proposal, out)
 }
@@ -568,12 +571,17 @@ fn removing_an_override_withdraws_what_it_no_longer_allows() {
     .unwrap();
     let (id, _) = propose_reply(&mut store, "c");
     counting(&store, &id);
+    let rev = store.autonomy().unwrap().revision.unwrap();
     let (_, out) = store
-        .remove_override(
-            &armageddon_proto::local_api::autonomy::RemoveOverride {
-                bridge: bridge("slack"),
-                kind: super::autonomy::kind("message.reply"),
-                scope: super::autonomy::scope("mentions"),
+        .apply_autonomy(
+            &armageddon_proto::local_api::autonomy::ApplyAutonomy {
+                revision: rev,
+                change: armageddon_proto::local_api::autonomy::AutonomyChange::Remove {
+                    bridge: bridge("slack"),
+                    kind: super::autonomy::kind("message.reply"),
+                    scope: super::autonomy::scope("mentions"),
+                    confirmed: false,
+                },
             },
             t("11:19"),
         )

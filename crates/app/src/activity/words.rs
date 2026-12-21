@@ -1,12 +1,8 @@
 //! Only the state of an action is historical. The other fields of its
 //! brief, including the gist and destination, can belong to a later edit.
-use crate::{
-    agents::words::visible,
-    identity::source_display_name,
-    inbox::{title::first_name, words::span},
-};
+use crate::{agents::words::visible, identity::source_display_name, inbox::title::first_name};
 use armageddon_proto::local_api::{
-    activity::{ActivityItem, Happened, Lag},
+    activity::{ActivityItem, Happened},
     proposals::{Approval, Approver, ConfirmedBy, ProposalState as State, What},
 };
 
@@ -103,7 +99,7 @@ pub(super) struct Line {
     pub state: String,
 }
 
-pub(super) fn line(row: &ActivityItem, now: jiff::Timestamp) -> Line {
+pub(super) fn line(row: &ActivityItem, _now: jiff::Timestamp) -> Line {
     match &row.item {
         Happened::Action { proposal, answered } => {
             let state = &proposal.state;
@@ -200,48 +196,18 @@ pub(super) fn line(row: &ActivityItem, now: jiff::Timestamp) -> Line {
                 state: String::new(),
             }
         }
-        Happened::Source {
-            bridge,
-            lag,
-            from,
-            until,
-            unwatched,
-            scope,
-        } => {
-            let source = source_display_name(bridge.as_str());
-            let description = match lag {
-                Lag::Stale => "stale",
-                Lag::Degraded => "degraded",
-                Lag::Failing => "failing",
-                Lag::Failed => "failed",
-            };
-            let duration = span(
-                until
-                    .as_ref()
-                    .map_or(now, |t| t.as_jiff())
-                    .as_second()
-                    .saturating_sub(from.as_jiff().as_second())
-                    .max(0),
-            );
-            let ended = until.is_some();
-            Line {
-                icon: "circle-dashed",
-                title: format!(
-                    "{source} {} {description}",
-                    if ended { "was" } else { "is" }
-                ),
-                meta: scope.as_ref().map_or(duration.clone(), |s| {
-                    format!("{} · {duration}", visible(s.as_str()))
-                }),
-                state: if *unwatched {
-                    "No longer watched".into()
-                } else if ended {
-                    "Recovered".into()
-                } else {
-                    format!("Still {description}")
-                },
-            }
-        }
+        Happened::Subagent { label, .. } => Line {
+            icon: "square-terminal",
+            title: visible(label),
+            meta: "Subagent".into(),
+            state: String::new(),
+        },
+        Happened::WorkstreamChange { summary } => Line {
+            icon: "layers",
+            title: visible(summary),
+            meta: "Workstream".into(),
+            state: String::new(),
+        },
         // BRIEF's "Rule applied: 2 findings hidden". The Rules page's item words it finally.
         Happened::Rule {
             rule,

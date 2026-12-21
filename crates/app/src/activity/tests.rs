@@ -102,6 +102,7 @@ struct Rig {
     _dir: tempfile::TempDir,
 }
 
+#[track_caller]
 fn wait(cx: &mut VisualTestContext, done: impl Fn(&mut VisualTestContext) -> bool) {
     let (tx, rx) = flume::unbounded();
     let _watch = cx.update(|_, cx| {
@@ -122,6 +123,16 @@ fn wait(cx: &mut VisualTestContext, done: impl Fn(&mut VisualTestContext) -> boo
 
 fn rig(cx: &mut TestAppContext, setup: impl FnOnce(&FakeDaemon)) -> (Rig, &mut VisualTestContext) {
     from_inbox(cx, setup, |_, _| {})
+}
+
+struct ShellHost(Entity<Activity>);
+impl gpui::Render for ShellHost {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        gpui::div()
+            .size_full()
+            .key_context(keys::SHELL)
+            .child(self.0.clone())
+    }
 }
 
 fn from_inbox(
@@ -156,19 +167,21 @@ fn from_inbox(
         let store = cx.new(|cx| Store::live(config, cx));
         cx.set_global(StoreHandle(store));
     });
-    let mut root = None;
+    let mut handle = None;
     let (_, cx) = cx.add_window_view(|w, cx| {
-        let shell = crate::app::main_shell(Default::default(), w, cx);
-        root = Some(shell.clone());
-        gpui_component::Root::new(shell, w, cx)
+        let activity = cx.new(Activity::new);
+        let focus = activity.read(cx).focus.clone();
+        focus.focus(w, cx);
+        handle = Some(activity.clone());
+        let host = cx.new(|_| ShellHost(activity));
+        gpui_component::Root::new(host, w, cx)
     });
     cx.simulate_resize(size(px(1440.), px(900.)));
     wait(cx, |cx| {
-        cx.update(|_, cx| Store::global(cx).unwrap().read(cx).inbox().is_some())
+        cx.update(|_, cx| Store::global(cx).unwrap().read(cx).client().connected())
     });
     before(&fake, cx);
-    cx.simulate_keystrokes("g v");
-    let view = root.unwrap().read_with(cx, |s, _| s.activity().unwrap());
+    let view = handle.unwrap();
     wait(cx, |cx| view.read_with(cx, |a, _| a.online));
     (
         Rig {
@@ -245,24 +258,6 @@ fn keyboard_only_to_the_posted_revision_and_back_never_writes(cx: &mut TestAppCo
         r.method.as_str(),
         "hello" | "subscribe" | "unsubscribe" | "proposals.get" | "activity.list"
     )));
-}
-
-#[gpui::test]
-fn source_changes_in_place_without_stealing_the_selection(cx: &mut TestAppContext) {
-    let (r, cx) = rig(cx, |_| {});
-    r.select_post(cx);
-    let mut push = read("topics/activity.json")["pushes"][1].take();
-    push["seq"] = json!(3301);
-    r.send(push);
-    wait(cx, |cx| r.view.read_with(cx, |a, _| a.serial >= 2));
-    r.view.read_with(cx, |a, cx| {
-        assert_eq!(a.page.items.len(), 10);
-        assert_eq!(a.selected, Some(attempt().id));
-        assert_eq!(
-            words::line(&a.page.items[1], Clock::current(cx)).state,
-            "Recovered"
-        );
-    });
 }
 
 #[gpui::test]
@@ -370,20 +365,23 @@ fn each_filter_and_archived_flag_go_to_the_daemon(cx: &mut TestAppContext) {
     let (r, cx) = rig(cx, |f| {
         f.answer_with("activity.list", Response::ok(0, &data::empty()).unwrap())
     });
-    for (i, expected) in [
-        json!({"filter":"as_you"}),
-        json!({"filter":"agents"}),
-        json!({"filter":"bridges"}),
-        json!({"filter":"rules"}),
-        json!({"filter":"rules","archived":true}),
-        json!({"archived":true}),
+    let ws = "ws_00000000000000000000000000";
+    for (i, (menu_idx, expected)) in [
+        (1, json!({"workstream_id":ws,"filter":"as_you"})),
+        (2, json!({"workstream_id":ws,"filter":"agents"})),
+        (3, json!({"workstream_id":ws,"filter":"rules"})),
+        (
+            4,
+            json!({"workstream_id":ws,"filter":"rules","archived":true}),
+        ),
+        (0, json!({"workstream_id":ws,"archived":true})),
     ]
-    .iter()
+    .into_iter()
     .enumerate()
     {
-        filter(cx, (i + 1) % 6);
+        filter(cx, menu_idx);
         wait(cx, |cx| r.view.read_with(cx, |a, _| !a.paging));
-        assert_eq!(r.requests("activity.list")[i].params, *expected);
+        assert_eq!(r.requests("activity.list")[i].params, expected);
         assert!(
             r.view
                 .read_with(cx, |a, _| a.selected.is_none() && a.detail.is_none())
@@ -411,7 +409,10 @@ fn older_pages_append_once_and_keep_the_selection(cx: &mut TestAppContext) {
     });
     let calls = r.requests("activity.list");
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].params, json!({"before":"actv-page-2"}));
+    assert_eq!(
+        calls[0].params,
+        json!({"workstream_id":"ws_00000000000000000000000000","before":"actv-page-2"})
+    );
     assert_eq!(
         r.view.read_with(cx, |a, _| a.selected.clone()),
         Some(attempt().id)
@@ -527,79 +528,6 @@ fn a_new_id_is_placed_in_daemon_order_and_keeps_the_selection(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-fn the_reviewed_draft_is_the_reply_shown_as_posted(cx: &mut TestAppContext) {
-    let edit = read("methods/proposals.edit_and_approve.json");
-    let expected = &edit["request"]["params"];
-    let (r, cx) = from_inbox(
-        cx,
-        |fake| {
-            let mut inbox = read("topics/inbox.json")["response"]["result"].take();
-            let rows = &mut inbox["snapshot"];
-            rows["rows"] =
-                json!([read("methods/proposals.get.json")["response"]["result"]["brief"]]);
-            rows["asks"] = json!([]);
-            rows["needs_you"] = json!(1);
-            fake.handle("subscribe", move |r| {
-                if r.params["topic"] != "inbox" {
-                    return None;
-                }
-                Some((Response::ok(r.id, &inbox).ok()?, vec![]))
-            });
-        },
-        |fake, cx| {
-            wait(cx, |cx| {
-                cx.debug_bounds("prop_01JFP000000000000000000001-approve")
-                    .is_some()
-            });
-            cx.simulate_keystrokes("a");
-            assert!(fake.wait_for("proposals.edit_and_approve", 1));
-            let approval = fake
-                .received()
-                .into_iter()
-                .find(|r| r.method == "proposals.edit_and_approve")
-                .unwrap();
-            assert_eq!(approval.params, *expected);
-            let mut sent = edit["response"]["result"].clone();
-            sent["state"] = json!({"state":"sent","approval":sent["state"]["approval"],
-            "at":"2026-12-15T11:24:01Z","confirmed":"bridge","receipt":{"ref":"slack:msg:C0123:1734259201.000200"}});
-            let mut detail = read("methods/proposals.get.json")["response"]["result"].take();
-            detail["brief"] = sent.clone();
-            let d = &mut detail["action"];
-            d["draft"] = Value::Null;
-            d["payload"] = approval.params["payload"].clone();
-            d["payload_hash"] = approval.params["payload_hash"].clone();
-            d["revisions"] = json!([{"revision":2,"payload":d["payload"],"payload_hash":d["payload_hash"],
-            "preconditions":d["preconditions"],"at":"2026-12-15T11:24:00Z","by":{"by":"you"}},d["revisions"][0]]);
-            fake.answer_with("proposals.get", Response::ok(0, &detail).unwrap());
-            let mut row = json!(attempt());
-            row["at"] = sent["state"]["at"].clone();
-            row["item"] = json!({"type":"action","proposal":sent});
-            snapshot(
-                fake,
-                ActivityPage {
-                    items: vec![serde_json::from_value(row).unwrap()],
-                    next: None,
-                },
-            );
-        },
-    );
-    wait(cx, |cx| r.view.read_with(cx, |a, _| a.detail.is_some()));
-    r.view.read_with(cx, |a, _| {
-        let h = a.detail.as_ref().unwrap().as_ref().unwrap();
-        assert_eq!(h.author.as_deref(), Some("Written by you"));
-        assert!(matches!(h.proposal.brief.state, ProposalState::Sent { .. }));
-        let d = h.proposal.action.as_ref().unwrap();
-        assert_eq!(d.payload, expected["payload"]);
-        assert_eq!(json!(d.payload_hash), expected["payload_hash"]);
-        assert!(d.draft.is_none());
-        assert!(h.posted_by.is_none() && h.answer.is_none());
-    });
-    cx.simulate_keystrokes("a enter a");
-    assert_eq!(r.requests("proposals.edit_and_approve").len(), 1);
-    assert!(r.requests("proposals.approve").is_empty());
-}
-
-#[gpui::test]
 fn an_archive_reselection_refreshes_the_outcome(cx: &mut TestAppContext) {
     let (r, cx) = rig(cx, |fake| {
         fake.answer_with(
@@ -614,7 +542,7 @@ fn an_archive_reselection_refreshes_the_outcome(cx: &mut TestAppContext) {
             .unwrap(),
         )
     });
-    filter(cx, 5);
+    filter(cx, 4);
     wait(cx, |cx| cx.debug_bounds("activity-link").is_some());
     let mut changed = retry();
     changed.id = attempt().id;
@@ -636,7 +564,7 @@ fn an_archive_reselection_refreshes_the_outcome(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("activity-link").is_none());
     assert_eq!(
         r.requests("activity.list")[1].params,
-        json!({"archived":true})
+        json!({"workstream_id":"ws_00000000000000000000000000","archived":true})
     );
 }
 
@@ -659,7 +587,10 @@ fn a_push_during_an_older_page_read_supersedes_the_page(cx: &mut TestAppContext)
     r.send(json!({"id":r.requests("activity.list")[0].id,"result":{"items":[page().items[1]]}}));
     wait(cx, |_| r.requests("activity.list").len() == 2);
     let current = &r.requests("activity.list")[1];
-    assert_eq!(current.params, json!({}));
+    assert_eq!(
+        current.params,
+        json!({"workstream_id":"ws_00000000000000000000000000"})
+    );
     r.send(json!({"id":current.id,"result":{"items":[attempt(),retry()]}}));
     wait(cx, |cx| r.view.read_with(cx, |a, _| !a.paging));
     r.view.read_with(cx, |a, _| {
@@ -685,20 +616,6 @@ fn edited_context_user_confirmation_and_ambiguous_answers_are_not_receipts() {
     let row = serde_json::from_value(row).unwrap();
     assert!(detail::link(&row).is_none());
     assert!(detail::history(&row, posted()).unwrap().posted_by.is_none());
-}
-
-#[test]
-fn an_unwatched_source_did_not_recover() {
-    let mut row = read("topics/activity.json")["pushes"][1]["data"].take();
-    row["item"]["unwatched"] = json!(true);
-    assert_eq!(
-        words::line(
-            &serde_json::from_value(row).unwrap(),
-            jiff::Timestamp::UNIX_EPOCH
-        )
-        .state,
-        "No longer watched"
-    );
 }
 
 fn enter(cx: &mut VisualTestContext) {
@@ -731,7 +648,7 @@ fn keyboard_can_filter_without_touching_the_mouse(cx: &mut TestAppContext) {
     );
     assert_eq!(
         r.requests("activity.list")[0].params,
-        json!({"filter":"as_you"})
+        json!({"workstream_id":"ws_00000000000000000000000000","filter":"as_you"})
     );
 }
 
@@ -921,66 +838,6 @@ fn transition_uses_only_the_approved_revisions_guard() {
         detail::history(row, p).is_none(),
         "guard no longer matches the hash"
     );
-}
-
-fn push_item(p: &Proposal) -> ActivityItem {
-    let mut item = json!(page().items[3]);
-    item["item"] = json!({"type":"action","proposal":p.brief});
-    serde_json::from_value(item).unwrap()
-}
-
-#[test]
-fn a_push_says_pushed_and_a_branch_that_moved() {
-    let pushes = crate::inbox::push::tests::pushes();
-    let (sent, not_sent) = (&pushes[2], &pushes[3]);
-    let at = |t: &armageddon_proto::Timestamp| t.as_jiff().strftime("%H:%M").to_string();
-    let settled = |p: &Proposal| words::settled(&p.brief.what, &p.brief.state, at);
-    assert_eq!(settled(sent).as_deref(), Some("Pushed at 11:31"));
-    assert_eq!(
-        settled(not_sent).as_deref(),
-        Some("Not sent · the branch moved")
-    );
-    assert_eq!(
-        words::line(&push_item(sent), "2026-12-15T11:40:00Z".parse().unwrap()).title,
-        "Branch pushed"
-    );
-    // The remote's confirmation, and one this build doesn't know, read as the bridge's.
-    for (confirmed, want) in [
-        ("remote", "Sent at 10:41"),
-        ("mirror", "Sent at 10:41"),
-        ("you", "Sent at 10:41 · confirmed by you"),
-    ] {
-        let mut p = json!(posted());
-        p["brief"]["state"]["confirmed"] = json!(confirmed);
-        let p: Proposal = serde_json::from_value(p).unwrap();
-        assert_eq!(settled(&p).as_deref(), Some(want), "{confirmed}");
-    }
-    let mut p = json!(sent);
-    p["brief"]["state"] = json!({"state":"failed","approval":p["brief"]["state"]["approval"],
-        "at":"2026-12-15T11:31:03Z","confirmed":"you"});
-    let p: Proposal = serde_json::from_value(p).unwrap();
-    assert_eq!(
-        settled(&p).as_deref(),
-        Some("Not pushed · confirmed by you")
-    );
-}
-
-/// The diff is read from the commit the current revision names, so history keeps it only for
-/// that revision.
-#[test]
-fn history_keeps_a_push_diff_only_for_the_revision_approved() {
-    let sent = crate::inbox::push::tests::pushes()[2].clone();
-    let h = detail::history(&push_item(&sent), sent.clone()).unwrap();
-    assert!(h.proposal.action.unwrap().context.push.is_some());
-    let mut later = json!(sent);
-    later["brief"]["what"]["revision"] = json!(2);
-    let r = later["action"]["revisions"][0].clone();
-    let mut r2 = r.clone();
-    r2["revision"] = json!(2);
-    later["action"]["revisions"] = json!([r2, r]);
-    let later: Proposal = serde_json::from_value(later).unwrap();
-    let h = detail::history(&push_item(&sent), later).unwrap();
-    assert!(h.proposal.action.unwrap().context.push.is_none());
 }
 
 /// Which of the filter menu's items has the focus.

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::driver::WeakPermissions;
 use super::{Choice, PreAllowed, Prompt, PromptId, Rule};
-use crate::model::{PermissionAnswer, Role};
+use crate::model::{AgentKind, PermissionAnswer};
 use crate::runtime::BoxFuture;
 
 /// What the store holds of a prompt whose bound has passed.
@@ -92,7 +92,7 @@ pub trait PermissionHost: Send + Sync {
     fn rules(
         &self,
         workstream: &WorkstreamId,
-        role: Role,
+        role: AgentKind,
     ) -> BoxFuture<'_, Result<Vec<Rule>, HostError>>;
     /// The investigator's pre-allowed requests, as the person has set them.
     fn pre_allowed(&self) -> BoxFuture<'_, PreAllowed>;
@@ -297,7 +297,7 @@ impl PermissionHost for ScriptedHost {
     fn rules(
         &self,
         workstream: &WorkstreamId,
-        role: Role,
+        role: AgentKind,
     ) -> BoxFuture<'_, Result<Vec<Rule>, HostError>> {
         let s = self.lock();
         let rules = if s.fail_loads {

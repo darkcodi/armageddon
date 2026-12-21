@@ -109,8 +109,8 @@ async fn only_the_visible_unknown_can_be_checked_and_only_once(cx: &mut TestAppC
                 .map(|r| (r.who, r.outcome.as_str()))
                 .collect::<Vec<_>>(),
             [
-                ("Reviewer", "180 ms"),
-                ("Coder", "Rate-limited"),
+                ("Subagent", "180 ms"),
+                ("Subagent", "Rate-limited"),
                 ("You", "Sent"),
                 ("You", "Unknown"),
                 ("You", "Failed")
@@ -170,7 +170,7 @@ async fn opaque_pages_replace_the_rows_and_keep_the_server_tie_order(cx: &mut Te
     o.view.read_with(cx, |v, _| {
         assert_eq!(v.recent.rows.len(), 2);
         assert_eq!(v.recent.rows[0].who, "You");
-        assert_eq!(v.recent.rows[1].who, "Reviewer");
+        assert_eq!(v.recent.rows[1].who, "Subagent");
     });
     cx.update(|_, cx| o.view.update(cx, |v, cx| v.sync_recent(true, cx)));
     assert!(!o.view.read_with(cx, |v, _| v.recent.busy));

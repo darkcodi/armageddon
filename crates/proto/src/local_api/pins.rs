@@ -45,7 +45,7 @@ pub use blocks::*;
 
 use super::bounds::json_len;
 use super::ids::{PinId, SessionId, WorkstreamId};
-use super::proposals::AgentRole;
+use super::proposals::AgentKind;
 use super::workstreams::WorkstreamTitle;
 
 /// Pins on the page, every kind.
@@ -76,16 +76,13 @@ checked_string! {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PinKind {
-    MyMrs,
-    OnCall,
-    Today,
     /// Set by an agent with `pin_set`.
     Agent,
     #[serde(untagged)]
     Other(String),
 }
 
-/// Who a pin is by, its byline: "Investigator", "Jira", "You".
+/// Who a pin is by, its byline: "Lead", "Jira", "You".
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "by", rename_all = "snake_case")]
 pub enum PinBy {
@@ -95,7 +92,7 @@ pub enum PinBy {
     },
     /// The owner its presses answer.
     Agent {
-        role: AgentRole,
+        kind: AgentKind,
         session: SessionId,
     },
 }
@@ -111,6 +108,8 @@ pub struct Pin {
     /// The bridge whose health its byline shows ("GitLab is rate-limited"), from `bridges`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bridge: Option<BridgeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workstream_id: Option<WorkstreamId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workstream: Option<WorkstreamTitle>,
     /// Two of the grid's four columns.
@@ -246,7 +245,10 @@ impl PinList {
 
 /// `pins.list`'s params.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ListPins {}
+pub struct ListPins {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workstream_id: Option<WorkstreamId>,
+}
 
 /// `pins.unpin`: the pin leaves the page. It only lessens what you see; `not_found` for a pin
 /// that isn't there.

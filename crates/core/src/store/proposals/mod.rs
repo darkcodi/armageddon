@@ -39,10 +39,8 @@
 mod activity;
 mod agent;
 mod approve;
-pub(super) mod ask;
 mod autonomy;
 mod countdown;
-mod deferrals;
 mod dispositions;
 mod executor;
 mod propose;
@@ -50,7 +48,6 @@ mod push;
 pub use push::PushDraft;
 mod read;
 mod recent;
-mod recheck;
 pub(in crate::store) mod reeval;
 mod removed;
 mod results;
@@ -58,34 +55,29 @@ mod stale;
 mod suggest;
 #[cfg(test)]
 pub(super) mod tests;
-mod upgrade;
 mod workstreams;
 
 pub(in crate::store) use activity::flush_run_hides;
-pub(crate) use agent::OPEN;
-pub use agent::{AgentProposed, StaleForRecheck};
-pub use ask::{AskContext, MAX_ASK_CONTEXT_BYTES};
+pub use agent::AgentProposed;
 pub(super) use autonomy::revision as autonomy_revision;
-pub(super) use countdown::upgrade_countdowns;
 pub use propose::{NewProposalPrecondition, ProposalExtras};
 pub(super) use read::IN_INBOX;
-pub use recheck::{RecheckBasis, RecheckReply};
 pub(in crate::store) use removed::{
     forget as forget_actions, orphans, sender_changed, withdraw_marked,
 };
 pub(in crate::store) use results::is_result as is_action_result;
 pub(in crate::store) use stale::action_kinds_removed;
-pub(super) use stale::head::upgrade_heads;
-pub(super) use stale::upgrade_targets;
 pub(in crate::store) use suggest::needs_settings;
-pub(super) use upgrade::review_legacy_approvals;
 pub(in crate::store) use workstreams::Arrived;
 pub(super) use workstreams::create::subject as link_subject;
 pub(super) use workstreams::read::{found, head as search_head};
 pub use workstreams::{WATCH_GRACE, WATCH_LIFE};
 
 use armageddon_proto::error::Problem;
-use armageddon_proto::local_api::proposals::{ActionBrief, Author, Defer, Suggestion, What};
+use armageddon_proto::local_api::ids::PlaybookId;
+use armageddon_proto::local_api::proposals::{
+    ActionBrief, Author, Defer, PlaybookRef, ProposalOrigin, Suggestion, What,
+};
 use armageddon_proto::local_api::workstreams::WorkstreamTitle;
 use armageddon_proto::local_api::{
     ActivityId, ApiError, ApiErrorCode, Approver, Cause, ErrorDetails, ProposalBrief,
@@ -149,7 +141,7 @@ pub struct Approved<T> {
 // ---------------------------------------------------------------------------------------------
 // Refusals.
 
-fn invalid(path: &str, message: impl Into<String>) -> CallError {
+pub(in crate::store) fn invalid(path: &str, message: impl Into<String>) -> CallError {
     CallError::Refused(ApiError::invalid_params(Some(path.to_owned()), message))
 }
 
@@ -174,7 +166,7 @@ pub(super) fn invalid_all(problems: Vec<Problem>) -> CallError {
 
 /// A page's cursor that parsed but names no item of its list: `invalid_params` at `before`,
 /// unless `query` (taking `params`) finds the item it names.
-fn names_an_item<P: rusqlite::Params>(
+pub(in crate::store) fn names_an_item<P: rusqlite::Params>(
     conn: &Connection,
     query: &str,
     params: P,
@@ -237,6 +229,8 @@ struct Row {
     seq: i64,
     id: ProposalId,
     workstream: Option<WorkstreamId>,
+    playbook: Option<PlaybookId>,
+    origin: ProposalOrigin,
     created_at: Timestamp,
     about: Option<Actor>,
     place: Option<Location>,
@@ -265,7 +259,8 @@ impl Row {
 }
 
 const ROW_COLUMNS: &str = "seq, id, workstream_id, created_at, about, place, cause, why_now, \
-                           bridge_id, kind, suggestion, revision, state, orphaned";
+                           bridge_id, kind, suggestion, revision, state, orphaned, \
+                           playbook_id, origin";
 
 fn decode<T>(what: &'static str, text: Option<String>) -> Result<Option<T>, StoreError>
 where
@@ -300,12 +295,16 @@ fn read_row(row: &rusqlite::Row<'_>) -> Result<Row, StoreError> {
     };
     let workstream: Option<String> = row.get(2)?;
     let state: String = row.get(12)?;
+    let playbook: Option<String> = row.get(14)?;
+    let origin: String = row.get(15)?;
     Ok(Row {
         seq: row.get(0)?,
         id: checked("proposal id", row.get(1)?)?,
         workstream: workstream
             .map(|w| checked("workstream id", w))
             .transpose()?,
+        playbook: playbook.map(|p| checked("playbook id", p)).transpose()?,
+        origin: parse_origin(&origin)?,
         created_at: from_ns(row.get(3)?),
         about: decode("about", row.get(4)?)?,
         place: decode("place", row.get(5)?)?,
@@ -317,10 +316,38 @@ fn read_row(row: &rusqlite::Row<'_>) -> Result<Row, StoreError> {
     })
 }
 
-pub(super) fn recheck_state(conn: &Connection, id: &ProposalId) -> Result<(u32, bool), StoreError> {
-    Ok(conn
-        .prepare_cached("SELECT recheck_count, recheck_requires_ask FROM proposals WHERE id = ?1")?
-        .query_row([id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))?)
+pub(super) fn origin_str(origin: ProposalOrigin) -> &'static str {
+    match origin {
+        ProposalOrigin::Playbook => "playbook",
+        ProposalOrigin::Proactive => "proactive",
+        ProposalOrigin::UserChat => "user_chat",
+        ProposalOrigin::System => "system",
+    }
+}
+
+pub(super) fn parse_origin(text: &str) -> Result<ProposalOrigin, StoreError> {
+    match text {
+        "playbook" => Ok(ProposalOrigin::Playbook),
+        "proactive" => Ok(ProposalOrigin::Proactive),
+        "user_chat" => Ok(ProposalOrigin::UserChat),
+        "system" => Ok(ProposalOrigin::System),
+        other => Err(StoreError::decode("proposal origin", other)),
+    }
+}
+
+pub(super) fn playbook_ref(
+    conn: &Connection,
+    id: Option<&PlaybookId>,
+) -> Result<Option<PlaybookRef>, StoreError> {
+    let Some(id) = id else { return Ok(None) };
+    let name: Option<String> = conn
+        .prepare_cached("SELECT name FROM playbooks WHERE id = ?1")?
+        .query_row([id.as_str()], |r| r.get(0))
+        .optional()?;
+    Ok(name.map(|name| PlaybookRef {
+        id: id.clone(),
+        name,
+    }))
 }
 
 fn load(conn: &Connection, id: &ProposalId) -> Result<Option<Row>, StoreError> {
@@ -426,7 +453,6 @@ fn brief(conn: &Connection, row: &Row) -> Result<ProposalBrief, StoreError> {
         }
         Kind::Suggestion(suggestion) => What::Suggestion((**suggestion).clone()),
     };
-    let (recheck_count, _) = recheck_state(conn, &row.id)?;
     Ok(ProposalBrief {
         id: row.id.clone(),
         workstream: workstream_title(conn, row.workstream.as_ref())?,
@@ -440,7 +466,8 @@ fn brief(conn: &Connection, row: &Row) -> Result<ProposalBrief, StoreError> {
         state: row.state.clone(),
         // The Inbox adds the reason using its clock and time zone.
         breaks_through: None,
-        recheck_count,
+        playbook: playbook_ref(conn, row.playbook.as_ref())?,
+        origin: row.origin,
     })
 }
 
@@ -471,7 +498,6 @@ pub(in crate::store) fn ingested(
 ) -> Result<(), StoreError> {
     results::ingested(conn, bridge, rowid, event, arrived, out)?;
     workstreams::ingested(conn, bridge, rowid, event, arrived, now, out)?;
-    suggest::ingested(conn, bridge, event, arrived, now, out)?;
     stale::ingested(conn, bridge, rowid, event, arrived, now, out)
 }
 
@@ -504,10 +530,6 @@ fn set_state(
         now_ns(now)?,
         deferred_until,
     ])?;
-    if matches!(state, ProposalState::NotSent { .. }) {
-        conn.prepare_cached("UPDATE proposals SET recheck_requires_ask = 1 WHERE id = ?1")?
-            .execute([id.as_str()])?;
-    }
     workstreams::withdraw_watch(conn, id, now)?;
     Ok(())
 }
@@ -518,31 +540,34 @@ enum Happened<'a> {
     Disposition,
 }
 
-/// Appends the Activity row of a decision on `row`.
+/// Appends the Activity row of a decision on `row` if it belongs to a workstream.
 fn add_activity(
     conn: &Connection,
     row: &Row,
     happened: Happened<'_>,
     now: jiff::Timestamp,
-) -> Result<ActivityId, CallError> {
+) -> Result<Option<ActivityId>, CallError> {
+    let Some(ws) = &row.workstream else {
+        return Ok(None);
+    };
     let id = crate::ids::activity_id(now)?;
     let (kind, key) = match happened {
         Happened::Action(key) => ("action", Some(key.as_str())),
         Happened::Disposition => ("disposition", None),
     };
     conn.prepare_cached(
-        "INSERT INTO activity (id, at, type, proposal_id, workstream_id, idempotency_key)
+        "INSERT INTO activity (id, at, workstream_id, type, proposal_id, idempotency_key)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?
     .execute(params![
         id.as_str(),
         now_ns(now)?,
+        ws.as_str(),
         kind,
         row.id.as_str(),
-        row.workstream.as_ref().map(WorkstreamId::as_str),
         key
     ])?;
-    Ok(id)
+    Ok(Some(id))
 }
 
 // ---------------------------------------------------------------------------------------------

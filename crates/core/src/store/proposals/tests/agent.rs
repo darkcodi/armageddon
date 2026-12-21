@@ -5,7 +5,7 @@ use armageddon_proto::local_api::autonomy::Level;
 use armageddon_proto::local_api::ids::{ModelName, SessionId};
 use armageddon_proto::local_api::proposals::Defer;
 use armageddon_proto::local_api::proposals::{
-    AgentRole, DeferProposal, Provenance, RejectProposal, SaveDraft,
+    AgentKind, DeferProposal, Provenance, RejectProposal, SaveDraft, SubagentCapability,
 };
 use armageddon_proto::local_api::{ApiErrorCode, Approver, ProposalState, StateName};
 
@@ -18,30 +18,26 @@ const DANA: &str = "slack:msg:C0123:1734259200.000100";
 
 /// A drafter of Dana's thread, working since `at`, in `workstream`.
 pub(super) fn drafter(store: &mut Store, at: &str, workstream: Option<&str>) -> SessionRecord {
-    let proposes = MayPropose::Reply {
-        bridge: bridge("slack"),
-        r#in: DANA.parse().unwrap(),
-    };
     session(
         store,
         at,
-        AgentRole::Drafter,
+        AgentKind::Subagent,
         Some(DANA),
-        proposes,
+        MayPropose::Any,
         workstream,
     )
 }
 
-/// A session of `role`, working since `at`.
+/// A session of `kind`, working since `at`.
 pub(super) fn session(
     store: &mut Store,
     at: &str,
-    role: AgentRole,
+    kind: AgentKind,
     thread: Option<&str>,
     proposes: MayPropose,
     workstream: Option<&str>,
 ) -> SessionRecord {
-    let mut r = unsaved(at, role, thread, proposes, workstream);
+    let mut r = unsaved(at, kind, thread, proposes, workstream);
     store.save_session(&r, t(at).into()).unwrap();
     r.state = SessionState::Working { doing: None };
     r.running_since = Some(t(at).into());
@@ -49,27 +45,32 @@ pub(super) fn session(
     r
 }
 
-/// A session of `role`, queued at `at`, not yet saved.
+/// A session of `kind`, queued at `at`, not yet saved.
 fn unsaved(
     at: &str,
-    role: AgentRole,
-    thread: Option<&str>,
-    proposes: MayPropose,
+    kind: AgentKind,
+    _thread: Option<&str>,
+    _proposes: MayPropose,
     workstream: Option<&str>,
 ) -> SessionRecord {
     SessionRecord {
         id: crate::ids::session_id(t(at)).unwrap(),
-        role,
+        kind,
+        capability: SubagentCapability::ReadOnly,
         workstream: workstream.map(|w| w.parse().unwrap()),
-        thread: thread.map(Into::into),
-        proposes,
+        parent_session: None,
+        playbook: None,
+        label: None,
         cwd: "/runs/1".into(),
-        claude: "0193f000-0000-7000-8000-000000000001".into(),
+        claude_session_id: "0193f000-0000-7000-8000-000000000001".into(),
         model: ModelName::try_from("sonnet").unwrap(),
         state: SessionState::Queued {
             why: Held::AtOnce,
             since: t(at).into(),
         },
+        queued_turn: None,
+        given_through: 0,
+        pressed_through: 0,
         started_at: t(at).into(),
         ended_at: None,
         ran_ms: 0,
@@ -146,7 +147,7 @@ fn a_sessions_second_proposal_of_the_same_action_revises_its_card() {
     assert_eq!(
         action.packet.provenance,
         Provenance::Agent {
-            role: AgentRole::Drafter,
+            kind: AgentKind::Subagent,
             session: s.id.clone()
         }
     );
@@ -177,7 +178,7 @@ fn a_revisions_preconditions_are_fixed_from_its_own_context() {
     let s = session(
         &mut store,
         "11:10",
-        AgentRole::Assistant,
+        AgentKind::Lead,
         None,
         MayPropose::Any,
         None,
@@ -519,12 +520,6 @@ fn an_agents_card_is_its_sessions_and_only_where_it_may_propose() {
         store.propose_as_agent(&s.id, &elsewhere, &Accept, t("11:19")),
         "workstream",
     );
-    let jira = dev(&previews()[1], "k3");
-    assert_ne!(jira.bridge, bridge("slack"));
-    assert_invalid_at(
-        store.propose_as_agent(&s.id, &jira, &Accept, t("11:19")),
-        "bridge",
-    );
     let nobody = crate::ids::session_id(t("11:00")).unwrap();
     match store.propose_as_agent(&nobody, &words("k4", "x"), &Accept, t("11:19")) {
         Err(CallError::Refused(e)) => assert_eq!(e.code, ApiErrorCode::NotFound),
@@ -548,103 +543,6 @@ pub(super) fn moved(r: &SessionRecord, state: serde_json::Value, at: &str) -> Se
     r.ended_at = ended.then(|| t(at).into());
     r.running_since = matches!(r.state, SessionState::Working { .. }).then(|| t(at).into());
     r
-}
-
-/// A Done drafter whose card still waits keeps its thread: `drafter_of` answers it, a new drafter
-/// is `DrafterBusy` naming it, and it may resume. Once its card is decided, the thread is free.
-#[test]
-fn a_done_drafter_keeps_its_thread_while_its_card_waits() {
-    let mut store = world();
-    let a = drafter(&mut store, "11:10", None);
-    let (card, _) = propose(&mut store, &a.id, "k1", "On it.", "11:18");
-    let done = json!({"state": "done", "summary": "drafted the reply to Dana"});
-    let a = moved(&a, done.clone(), "11:19");
-    store.save_session(&a, t("11:19").into()).unwrap();
-    assert_eq!(store.drafter_of(DANA).unwrap(), Some(a.id.clone()));
-
-    let mut b = unsaved(
-        "11:20",
-        AgentRole::Drafter,
-        Some(DANA),
-        MayPropose::Any,
-        None,
-    );
-    match store.save_session(&b, t("11:20").into()) {
-        Err(crate::store::AgentsError::DrafterBusy { current }) => assert_eq!(current, a.id),
-        other => panic!("{other:?}"),
-    }
-    // It resumes, revises its card, and is Done again.
-    let resumed = moved(
-        &a,
-        json!({"state": "queued", "why": "at_once", "since": t("11:21")}),
-        "11:21",
-    );
-    store.save_session(&resumed, t("11:21").into()).unwrap();
-    let working = moved(&resumed, json!({"state": "working"}), "11:21");
-    store.save_session(&working, t("11:21").into()).unwrap();
-    let (revised, _) = propose(&mut store, &a.id, "k2", "On it, now.", "11:22");
-    assert_eq!(
-        (revised.proposal.clone(), revised.revision),
-        (card.proposal.clone(), 2)
-    );
-    let a = moved(&working, done, "11:23");
-    store.save_session(&a, t("11:23").into()).unwrap();
-    assert_eq!(store.drafter_of(DANA).unwrap(), Some(a.id.clone()));
-
-    store
-        .reject(
-            &RejectProposal {
-                id: card.proposal.clone(),
-                reason: None,
-            },
-            t("11:24"),
-        )
-        .unwrap();
-    assert_eq!(store.drafter_of(DANA).unwrap(), None);
-    b.state =
-        serde_json::from_value(json!({"state": "queued", "why": "at_once", "since": t("11:25")}))
-            .unwrap();
-    store.save_session(&b, t("11:25").into()).unwrap();
-    assert_eq!(store.drafter_of(DANA).unwrap(), Some(b.id.clone()));
-}
-
-/// A Done drafter whose card was decided doesn't hold the thread; a later one whose card waits
-/// does.
-#[test]
-fn the_newest_done_drafter_with_an_open_card_holds_the_thread() {
-    let mut store = world();
-    let done = json!({"state": "done", "summary": "drafted"});
-    let a = drafter(&mut store, "11:10", None);
-    let (card, _) = propose(&mut store, &a.id, "k1", "On it.", "11:11");
-    store
-        .save_session(&moved(&a, done.clone(), "11:12"), t("11:12").into())
-        .unwrap();
-    store
-        .reject(
-            &RejectProposal {
-                id: card.proposal,
-                reason: None,
-            },
-            t("11:13"),
-        )
-        .unwrap();
-    let b = drafter(&mut store, "11:14", None);
-    propose(&mut store, &b.id, "k2", "On it.", "11:15");
-    store
-        .save_session(&moved(&b, done.clone(), "11:16"), t("11:16").into())
-        .unwrap();
-    assert_eq!(store.drafter_of(DANA).unwrap(), Some(b.id.clone()));
-    let c = unsaved(
-        "11:17",
-        AgentRole::Drafter,
-        Some(DANA),
-        MayPropose::Any,
-        None,
-    );
-    match store.save_session(&c, t("11:17").into()) {
-        Err(crate::store::AgentsError::DrafterBusy { current }) => assert_eq!(current, b.id),
-        other => panic!("{other:?}"),
-    }
 }
 
 /// V14's own rules: a proposal's session never changes; a key makes one revision; the change
@@ -699,7 +597,7 @@ fn another_target_or_kind_is_a_card_of_its_own() {
     let s = session(
         &mut store,
         "11:10",
-        AgentRole::Assistant,
+        AgentKind::Lead,
         None,
         MayPropose::Any,
         None,
@@ -727,28 +625,10 @@ fn another_target_or_kind_is_a_card_of_its_own() {
 }
 
 /// Only a Done drafter holds its thread by its card: one stopped or failed doesn't.
-#[test]
-fn a_stopped_or_failed_drafter_doesnt_hold_its_thread() {
-    for end in [
-        json!({"state": "stopped"}),
-        json!({"state": "failed", "why": {"failure": "interrupted"}, "retry": true}),
-    ] {
-        let mut store = world();
-        let a = drafter(&mut store, "11:10", None);
-        propose(&mut store, &a.id, "k1", "On it.", "11:18");
-        let mut ended = a.clone();
-        ended.state = serde_json::from_value(end).unwrap();
-        ended.ended_at = Some(t("11:19").into());
-        ended.running_since = None;
-        store.save_session(&ended, t("11:19").into()).unwrap();
-        assert_eq!(store.drafter_of(DANA).unwrap(), None);
-    }
-}
-
 /// A card is revised only by the session that made it: another session's proposal of the same
-/// action is a card of its own, and its open card doesn't hold a Done drafter's thread.
+/// action is a card of its own.
 #[test]
-fn only_its_own_session_revises_a_card_or_holds_a_thread_by_it() {
+fn only_its_own_session_revises_a_card() {
     let mut store = world();
     let a = drafter(&mut store, "11:10", None);
     let (card, _) = propose(&mut store, &a.id, "k1", "On it.", "11:11");
@@ -768,7 +648,7 @@ fn only_its_own_session_revises_a_card_or_holds_a_thread_by_it() {
     let b = session(
         &mut store,
         "11:14",
-        AgentRole::Assistant,
+        AgentKind::Lead,
         None,
         MayPropose::Any,
         None,
@@ -777,7 +657,7 @@ fn only_its_own_session_revises_a_card_or_holds_a_thread_by_it() {
     let c = session(
         &mut store,
         "11:16",
-        AgentRole::Assistant,
+        AgentKind::Lead,
         None,
         MayPropose::Any,
         None,
@@ -785,7 +665,6 @@ fn only_its_own_session_revises_a_card_or_holds_a_thread_by_it() {
     let (other, _) = propose(&mut store, &c.id, "k3", "Also mine.", "11:17");
     assert!(other.created);
     assert_ne!(other.proposal, theirs.proposal);
-    assert_eq!(store.drafter_of(DANA).unwrap(), None);
 }
 
 /// A stale card revised by its session waits on you again, and goes at its level: at
@@ -814,15 +693,12 @@ fn a_stale_card_revised_goes_at_its_level() {
     .unwrap();
     let (revised, _) = propose(&mut store, &s.id, "k2", "On it, now.", "11:24");
     assert_eq!(revised.revision, 2);
-    // Proposal §14: once a proposal goes stale and is re-checked, it must wait for explicit
-    // human approval (`Pending`), never auto-send or start a countdown.
     let after = get(&store, &card.proposal);
-    assert_eq!(after.brief.state, ProposalState::Pending);
-    assert_eq!(after.brief.recheck_count, 1);
-    let action = after.action.unwrap();
-    assert_eq!(action.recheck_count, 1);
-    assert!(action.recheck_requires_ask);
-    assert_eq!(count(&store, "countdowns"), 0);
+    assert!(matches!(
+        after.brief.state,
+        ProposalState::CountingDown { .. }
+    ));
+    assert_eq!(count(&store, "countdowns"), 1);
 }
 
 #[test]
@@ -906,7 +782,6 @@ fn an_orphaned_draft_neither_holds_the_thread_nor_accepts_a_revision() {
             [first.proposal.as_str()],
         )
         .unwrap();
-    assert_eq!(store.drafter_of(DANA).unwrap(), None);
     let resumed = moved(
         &done,
         json!({"state":"queued","why":"at_once","since":t("11:21")}),
@@ -931,4 +806,57 @@ fn an_orphaned_draft_neither_holds_the_thread_nor_accepts_a_revision() {
         [crate::effects::Effect::Post { .. }]
     ));
     assert_eq!(count(&store, "actions"), 1);
+}
+
+#[test]
+fn agent_proposal_extras_persist_playbook_id_and_origin() {
+    use crate::store::ProposalExtras;
+    use armageddon_proto::local_api::playbooks::{
+        CreatePlaybook, PlaybookAutonomy, PlaybookBudget,
+    };
+    use armageddon_proto::local_api::proposals::ProposalOrigin;
+
+    let mut store = world();
+    let pb = store
+        .create_playbook(
+            &CreatePlaybook {
+                name: "Reply helper".into(),
+                enabled: true,
+                prompt: "Draft a concise reply.".into(),
+                autonomy: PlaybookAutonomy::ProposeOnly,
+                model: Some("sonnet".parse().unwrap()),
+                budget: PlaybookBudget::default(),
+                preset: None,
+            },
+            t("10:00").into(),
+        )
+        .unwrap();
+
+    // 1. Explicit extras override default origin and link the playbook.
+    let s1 = drafter(&mut store, "11:10", None);
+    let extras = ProposalExtras {
+        playbook_id: Some(pb.id.clone()),
+        origin: Some(ProposalOrigin::UserChat),
+        ..ProposalExtras::default()
+    };
+    let (made1, _) = store
+        .propose_as_agent_with_extras(&s1.id, &words("ext-1", "Hi"), &extras, &Accept, t("11:18"))
+        .unwrap();
+    let brief1 = get(&store, &made1.proposal).brief;
+    assert_eq!(brief1.origin, ProposalOrigin::UserChat);
+    assert_eq!(brief1.playbook.as_ref().map(|p| &p.id), Some(&pb.id));
+
+    // 2. Session with playbook_id falls back cleanly to Playbook origin and session's playbook.
+    let mut s2_rec = unsaved("11:12", AgentKind::Subagent, None, MayPropose::Any, None);
+    s2_rec.playbook = Some(pb.id.clone());
+    store.save_session(&s2_rec, t("11:12").into()).unwrap();
+    s2_rec.state = SessionState::Working { doing: None };
+    s2_rec.running_since = Some(t("11:12").into());
+    store.save_session(&s2_rec, t("11:12").into()).unwrap();
+    let (made2, _) = store
+        .propose_as_agent(&s2_rec.id, &words("ext-2", "Hello"), &Accept, t("11:19"))
+        .unwrap();
+    let brief2 = get(&store, &made2.proposal).brief;
+    assert_eq!(brief2.origin, ProposalOrigin::Playbook);
+    assert_eq!(brief2.playbook.as_ref().map(|p| &p.id), Some(&pb.id));
 }

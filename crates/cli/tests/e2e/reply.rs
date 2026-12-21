@@ -154,7 +154,12 @@ async fn a_reply_approved_is_posted_once_and_comes_back_as_yours() {
     );
 
     // Activity: the action, sent.
-    let activity = api.ok("activity.list", json!({"limit": 50})).await;
+    let activity = api
+        .ok(
+            "activity.list",
+            json!({"workstream_id": workstream, "limit": 50}),
+        )
+        .await;
     let item = activity["items"]
         .as_array()
         .unwrap()

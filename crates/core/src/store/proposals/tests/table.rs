@@ -2,7 +2,7 @@
 //! rules: the outcome, or the exact refusal, and that a refusal writes nothing. The proposal in
 //! `counting_down` is a real countdown, its kind at *Countdown*; every other at *Ask*.
 
-use armageddon_proto::local_api::autonomy::{Level, SetAutonomy};
+use armageddon_proto::local_api::autonomy::{ApplyAutonomy, AutonomyChange, Level};
 use armageddon_proto::local_api::proposals::{
     AcceptSuggestion, ApproveGroup, CancelCountdown, CheckedBy, ConfirmedBy, Defer, DeferProposal,
     DismissProposal, RejectProposal, RestoreProposal, RuleTitle, SaveDraft, SendFeedback, SendStep,
@@ -331,14 +331,18 @@ fn action_in(name: StateName) -> (Store, ProposalId, Option<Approval>) {
 
 /// Slack's `message.reply` at a countdown of `seconds`.
 pub(super) fn countdown_level(store: &mut Store, seconds: u32) {
+    let rev = store.autonomy().unwrap().revision.unwrap();
     store
-        .set_autonomy(
-            &SetAutonomy {
-                bridge: bridge("slack"),
-                kind: ActionKind::try_from("message.reply").unwrap(),
-                scope: None,
-                level: Level::Countdown { seconds },
-                confirmed: false,
+        .apply_autonomy(
+            &ApplyAutonomy {
+                revision: rev,
+                change: AutonomyChange::Set {
+                    bridge: bridge("slack"),
+                    kind: ActionKind::try_from("message.reply").unwrap(),
+                    scope: None,
+                    level: Level::Countdown { seconds },
+                    confirmed: false,
+                },
             },
             t("11:00"),
         )
@@ -559,11 +563,13 @@ fn check(
                     .unwrap();
                 assert!(withdrawn.is_some(), "{case}: the countdown is withdrawn");
             }
-            assert_eq!(
-                count(&store, "activity"),
-                activity + i64::from(decided),
-                "{case}"
-            );
+            let is_suggestion = matches!(get(&store, id).brief.what, What::Suggestion(_));
+            let expected_activity = if is_suggestion && decided {
+                activity + if call == Call::Accept { 2 } else { 1 }
+            } else {
+                activity
+            };
+            assert_eq!(count(&store, "activity"), expected_activity, "{case}");
             assert_eq!(
                 count(&store, "revisions"),
                 revisions + i64::from(call == Call::Edit),

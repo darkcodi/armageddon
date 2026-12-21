@@ -11,7 +11,7 @@ Implementation is in progress. The [milestone table](#4-milestones) tracks what 
 Contents: [Constraints](#1-constraints-and-invariants) · [Fixes before code](#2-fixes-before-code) ·
 [Architecture](#3-architecture) · [Milestones](#4-milestones) ·
 [Order](#5-order-and-parallel-tracks) · [Testing](#6-testing) · [Risks](#7-risks) ·
-[Decisions](#8-decisions-for-you) · [Not building](#9-not-building)
+[Decisions](#8-decisions-for-you) · [Not building](#9-not-building) · [v0.3.0](#10-v030)
 
 ---
 
@@ -1225,3 +1225,48 @@ From vision's cut list and BRIEF §12:
 - mobile or web versions;
 - any JavaScript runtime, gpui-kit's included;
 - a self-modifying observer loop.
+
+## 10. v0.3.0
+
+The **v0.3.0** clean-state rewrite keeps all five built-in bridges (`gitlab`, `jira`, `sentry`,
+`slack`, `splunk`), Bridge Protocol v1, and invariants I1–I6 intact, while simplifying the runtime,
+schema, and UI around zero hardcoded roles or starter playbooks:
+
+- **Clean-state SQLite `V1` schema:** single `V1` DDL stamped with
+  `PRAGMA application_id = 0x41524D33` (`"ARM3"`). Non-empty databases with any other
+  `application_id` are refused with `StoreError::IncompatibleSchema`.
+- **Quiet-window Categorizer:** replaces two-stage triage/playbooks with a quiet-window router
+  steered only by **Categorization Notes** in Settings. Outputs M:N links to existing workstreams,
+  creates or appends to **Proposed Workstreams** on **Home** (never auto-creating workstreams),
+  or discards events; all remain visible and manually relinkable on the **Events** tab.
+- **User-managed Workstreams:** 0-event creation, deletion, priorities
+  (`Urgent` / `High` / `Normal` / `Low`), **promises** CRUD with due dates, and **write folders**.
+- **Three runtime primitives:** **Categorizer**, persistent **Workstream Lead** (sleeps at 0
+  processes when idle, wakes via `--resume`, manual `/compact` button), and ephemeral **Subagents**
+  (`read_only` / `write_folders`: readable everywhere except the hard credential denylist,
+  write-fenced by OS sandbox `allowWrite` plus `armctl hook --write-dir`).
+- **Simplified Playbooks:** `Name`, `Enabled`, unified `Prompt`, and a structured
+  Permissions/Autonomy strip, with playbook attribution on decisions and deterministic
+  playbook-gated autonomous `spawn_subagent`. Zero hardcoded agent roles or starter playbooks.
+- **Option B Workstream Split View:** persistent **Lead Chat** alongside a right pane with
+  **Inbox**, **Agents**, **Pins**, and **Activity** (zero bridge staleness noise in Activity).
+- **Hardened local `git.push`:** executes against an ephemeral bare directory (`0700`) under
+  `<data_dir>/run/git-push-<id>/` with `objects/info/alternates` pointing at the checkout's
+  objects dir, so untrusted `.git/config` and hooks never run.
+
+### Wave 0 empirical findings (Claude Code `2.1.352`)
+
+Verified via `armctl doctor --probe` and locked in `crates/agents/src/claude/argv.rs` /
+`crates/agents/src/mcp/hook.rs`:
+
+- `--setting-sources ""` (with `--strict-mcp-config`, without `--restricted`) ignores user/project
+  config and `CLAUDE.md`.
+- `--autocompact auto` is always passed for agent sessions.
+- `sandbox.filesystem.{allowWrite,denyRead}` enforces OS-level read/write fencing, backed up by
+  `armctl hook --write-dir` / `--deny-read` (needed because `bwrap` mounts `cwd` writable by
+  default even when omitted from `allowWrite`).
+- `--permission-mode manual` is passed for interactive `Open live` sessions, which otherwise start
+  in auto mode.
+- `/compact` over `-p --input-format stream-json` (enabled by dropping
+  `--disable-slash-commands`) emits `system/status`, re-emits `system/init`, emits
+  `compact_boundary`, and keeps cumulative cost monotonic.

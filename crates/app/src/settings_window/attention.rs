@@ -41,7 +41,9 @@ enum Panel {
     Asks,
     Actions,
     Health,
+    #[allow(dead_code)]
     Am,
+    #[allow(dead_code)]
     Pm,
 }
 
@@ -277,7 +279,7 @@ impl Page {
         self.error = None;
         self.subscriptions.clear();
         self.inputs.clear();
-        for key in [From, To, Length, Morning, Evening, Query] {
+        for key in [From, To, Length, Query] {
             let field = cx.new(|cx| {
                 let mut input = InputState::new(window, cx);
                 if key == Query {
@@ -680,42 +682,6 @@ impl Page {
         rows
     }
 
-    fn briefings(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
-        let mut rows = group(cx);
-        for (panel, title, key) in [
-            (Panel::Am, "Morning", Morning),
-            (Panel::Pm, "End of day", Evening),
-        ] {
-            let time = text(
-                13.,
-                400,
-                cx.theme().muted_foreground,
-                summary(&self.value(key, cx)),
-            )
-            .rounded(px(4.));
-            let toggle = if key == Morning {
-                self.switch("morning-on", |a| &mut a.briefings.morning.on, window, cx)
-            } else {
-                self.switch("evening-on", |a| &mut a.briefings.end_of_day.on, window, cx)
-            };
-            rows = rows.child(
-                group_row(key == Morning, cx)
-                    .child(label(title, cx))
-                    .child(self.trigger(panel, time, cx))
-                    .child(toggle),
-            );
-            if self.panel == Some(panel) {
-                rows = rows.child(
-                    options()
-                        .justify_end()
-                        .child(caption("Time", cx))
-                        .child(self.input(key, window, cx)),
-                );
-            }
-        }
-        rows
-    }
-
     fn footer(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
         let checked = self.checked(cx);
         let dirty = checked.as_ref().ok() != self.saved.as_ref();
@@ -843,7 +809,6 @@ impl Render for Page {
             ("Working hours", self.hours(window, cx)),
             ("Focus", self.focus_group(window, cx)),
             ("Notifications", self.notifications(cx)),
-            ("Briefing", self.briefings(window, cx)),
         ] {
             body = body
                 .child(

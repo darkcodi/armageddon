@@ -23,14 +23,15 @@
 use std::sync::Arc;
 
 use armageddon_core::store::{CallError, PayloadCheck, Store};
-use armageddon_proto::local_api::proposals::{SuggestionDeferral, SuggestionReceipt};
+use armageddon_proto::local_api::proposals::Suggestion;
 use armageddon_proto::local_api::workstreams::{GetWorkstream, WorkstreamState};
-use armageddon_proto::local_api::{ApiError, ApiErrorCode, DeferralId, Empty, Params, ProposalId};
+use armageddon_proto::local_api::{ApiError, ApiErrorCode, Empty, Params, ProposalId};
 use jiff::tz::TimeZone;
 use serde::Serialize;
 use serde_json::Value;
 
 use super::Ctx;
+use crate::changes::LeadWake;
 use crate::executor::ExecutorError;
 use crate::store::StoreCallError;
 
@@ -55,28 +56,6 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
                 s.proposal_page_in(&p, timer.now(), &TimeZone::system())
             })
             .await?)
-        }
-        Params::ProposalsPreviewDeferSuggestions(_) => {
-            let timer = ctx.timer.clone();
-            let review = read(ctx, move |s| {
-                s.preview_defer_suggestions(timer.now(), &TimeZone::system())
-            })
-            .await
-            .map_err(deferral_error)?;
-            review.check().map_err(|_| invalid_deferral())?;
-            ok(&review)
-        }
-        Params::ProposalsSuggestionDeferral(p) => {
-            // Reading the receipt can latch expiry. Keep it on the writer.
-            let timer = ctx.timer.clone();
-            let id = p.id.clone();
-            let receipt = read(ctx, move |s| s.suggestion_deferral(&p, timer.now()))
-                .await
-                .map_err(deferral_error)?;
-            if let Some(r) = &receipt {
-                check_receipt(r, id.as_ref())?;
-            }
-            ok(&SuggestionDeferral { receipt })
         }
         Params::AutonomyGet(_) => {
             let registry = ctx.registry.clone();
@@ -103,48 +82,6 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
         Params::ActivityList(p) => ok(&read(ctx, move |s| s.activity(&p)).await?),
         Params::BridgesRecent(p) => ok(&read(ctx, move |s| s.recent(&p)).await?),
         // Operate.
-        Params::ProposalsRecheck(p) => {
-            let commands = super::agents::commands(ctx)?.clone();
-            match commands
-                .rechecks
-                .recheck_or_draft(ctx, &commands, p.id.clone())
-                .await?
-            {
-                crate::agents::recheck::Outcome::Draft(draft) => {
-                    let check = check();
-                    ok(&change(ctx, Some(p.id), move |s, now| {
-                        draft.finish(s, check.as_ref(), now)
-                    })
-                    .await?)
-                }
-                crate::agents::recheck::Outcome::Sent(brief) => ok(&*brief),
-            }
-        }
-        Params::ProposalsDeferSuggestions(p) => {
-            let until = p.until;
-            let r = ctx
-                .executor
-                .defer_suggestions(p)
-                .await
-                .map_err(executor_error)
-                .map_err(deferral_error)?;
-            check_receipt(&r, None)?;
-            if r.until != until {
-                return Err(invalid_deferral());
-            }
-            ok(&r)
-        }
-        Params::ProposalsUndoDefer(p) => {
-            let id = p.id.clone();
-            let r = ctx
-                .executor
-                .undo_defer(p)
-                .await
-                .map_err(executor_error)
-                .map_err(deferral_error)?;
-            check_receipt(&r, Some(&id))?;
-            ok(&r)
-        }
         Params::ProposalsDefer(p) => ok(&ctx.executor.defer(p).await.map_err(executor_error)?),
         Params::ProposalsReject(p) => {
             let of = Some(p.id.clone());
@@ -170,11 +107,121 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
             let of = Some(p.id.clone());
             ok(&change(ctx, of, move |s, now| s.save_draft(&p, now)).await?)
         }
-        Params::WorkstreamsCreate(p) => ok(&ctx
-            .executor
-            .create_workstream(p)
-            .await
-            .map_err(executor_error)?),
+        Params::WorkstreamsCreate(p) => {
+            let mut head = ctx
+                .executor
+                .create_workstream(p)
+                .await
+                .map_err(executor_error)?;
+            if let Some(agents) = &ctx.agents
+                && head.lead_session.is_none()
+            {
+                match crate::agents::lead_ops::ensure_lead_session(
+                    &ctx.store,
+                    &ctx.changes,
+                    &agents.data_dir,
+                    &agents.sandbox,
+                    head.id.clone(),
+                    ctx.timer.now(),
+                )
+                .await
+                {
+                    Ok(sid) => head.lead_session = Some(sid),
+                    Err(e) => {
+                        tracing::warn!(workstream = head.id.as_str(), error = %e, "could not create initial Lead session")
+                    }
+                }
+            }
+            ok(&head)
+        }
+        Params::WorkstreamsUpdate(p) => {
+            ok(&change(ctx, None, move |s, now| s.update_workstream(&p, now)).await?)
+        }
+        Params::WorkstreamsDelete(p) => {
+            let ws_id = p.id.clone();
+            let changes = ctx.changes.clone();
+            let sessions = change(ctx, None, move |s, now| {
+                let sessions = s.delete_workstream(&p, now)?;
+                changes.activity_reset();
+                changes.agents();
+                Ok(sessions)
+            })
+            .await?;
+            if let Some(agents) = &ctx.agents {
+                for sid in &sessions {
+                    let _ = agents.host.stop(sid).await;
+                }
+                crate::agents::lead_ops::cleanup_deleted_session_dirs(
+                    &agents.data_dir,
+                    &ws_id,
+                    &sessions,
+                );
+            }
+            ok(&Empty {})
+        }
+        Params::WorkstreamsSetFolders(p) => {
+            ok(&change(ctx, None, move |s, now| s.set_workstream_folders(&p, now)).await?)
+        }
+        Params::WorkstreamProposalsList(_) => {
+            ok(&read(ctx, |s| Ok(s.list_workstream_proposals()?)).await?)
+        }
+        Params::WorkstreamProposalsApprove(p) => {
+            let changes = ctx.changes.clone();
+            let executor = ctx.executor.clone();
+            let (mut head, moved_events) = change(ctx, None, move |s, now| {
+                let (head, events, executed) = s.approve_workstream_proposal(&p, now)?;
+                executor.carry(executed);
+                changes.home();
+                Ok((head, events))
+            })
+            .await?;
+            if let Some(agents) = &ctx.agents
+                && head.lead_session.is_none()
+            {
+                match crate::agents::lead_ops::ensure_lead_session(
+                    &ctx.store,
+                    &ctx.changes,
+                    &agents.data_dir,
+                    &agents.sandbox,
+                    head.id.clone(),
+                    ctx.timer.now(),
+                )
+                .await
+                {
+                    Ok(sid) => head.lead_session = Some(sid),
+                    Err(e) => {
+                        tracing::warn!(workstream = head.id.as_str(), error = %e, "could not create Lead session on approve")
+                    }
+                }
+            }
+            if !moved_events.is_empty() {
+                ctx.changes.lead_wake(LeadWake::Events(head.id.clone()));
+            }
+            ok(&head)
+        }
+        Params::WorkstreamProposalsMerge(p) => {
+            let changes = ctx.changes.clone();
+            let executor = ctx.executor.clone();
+            let head = change(ctx, None, move |s, now| {
+                let (head, executed) = s.merge_workstream_proposal(&p, now)?;
+                executor.carry(executed);
+                changes.home();
+                Ok(head)
+            })
+            .await?;
+            ctx.changes.lead_wake(LeadWake::Events(head.id.clone()));
+            ok(&head)
+        }
+        Params::WorkstreamProposalsDiscard(p) => {
+            let changes = ctx.changes.clone();
+            change(ctx, None, move |s, now| {
+                s.discard_workstream_proposal(&p, now)?;
+                changes.home();
+                Ok(())
+            })
+            .await?;
+            ok(&Empty {})
+        }
         Params::WorkstreamsNote(p) => {
             ok(&change(ctx, None, move |s, now| s.add_note(&p, now)).await?)
         }
@@ -222,6 +269,13 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
         Params::CommitmentsAdd(p) => {
             ok(&change(ctx, None, move |s, now| s.add_commitment(&p, now)).await?)
         }
+        Params::CommitmentsUpdate(p) => {
+            ok(&change(ctx, None, move |s, now| s.update_commitment(&p, now)).await?)
+        }
+        Params::CommitmentsDelete(p) => {
+            change(ctx, None, move |s, now| s.delete_commitment(&p, now)).await?;
+            ok(&Empty {})
+        }
         Params::DevPropose(p) if ctx.dev => ok(&ctx
             .executor
             .propose(p, check())
@@ -260,44 +314,43 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
             .apply_autonomy(p)
             .await
             .map_err(executor_error)?),
-        // Legacy writes have no revision. The server cannot establish what the
-        // person saw, even if this connection made a recent read.
-        Params::AutonomySet(_) | Params::AutonomyRemoveOverride(_) => Err(ApiError::new(
-            ApiErrorCode::Unavailable,
-            "Update the app and review Autonomy again before changing it.",
-        )),
-        Params::SuggestionsAccept(p) => ok(&ctx
-            .executor
-            .accept_suggestion(p)
+        Params::SuggestionsAccept(p) => {
+            let pid = p.id.clone();
+            let folder_notice = read(ctx, move |s| {
+                let Ok(prop) = s.proposal_in(
+                    &armageddon_proto::local_api::proposals::GetProposal { id: pid },
+                    jiff::Timestamp::now(),
+                    &TimeZone::system(),
+                ) else {
+                    return Ok(None);
+                };
+                Ok(match prop.brief.what {
+                    armageddon_proto::local_api::What::Suggestion(
+                        Suggestion::WorkstreamAddFolder { path, .. },
+                    ) => prop.brief.workstream.map(|w| (w.id, path)),
+                    _ => None,
+                })
+            })
             .await
-            .map_err(executor_error)?),
+            .ok()
+            .flatten();
+            let brief = ctx
+                .executor
+                .accept_suggestion(p)
+                .await
+                .map_err(executor_error)?;
+            if let Some((ws, path)) = folder_notice {
+                ctx.changes.lead_wake(LeadWake::FolderAdded {
+                    workstream: ws,
+                    path,
+                });
+            }
+            ok(&brief)
+        }
         // `dev.propose` without `--dev`, which `methods::serves` refuses first (this guard is
         // a second wall: a dev-only method that makes proposals); and any other call, which
         // `methods::call` never sends here.
         params => Err(super::methods::not_served(params.method())),
-    }
-}
-
-fn check_receipt(r: &SuggestionReceipt, id: Option<&DeferralId>) -> Result<(), ApiError> {
-    if id.is_some_and(|id| id != &r.id) {
-        return Err(invalid_deferral());
-    }
-    r.check().map_err(|_| invalid_deferral())
-}
-
-fn invalid_deferral() -> ApiError {
-    ApiError::new(
-        ApiErrorCode::Internal,
-        "Could not verify the suggestion deferral.",
-    )
-}
-
-// A decoder diagnostic can include stored data. Keep typed refusals intact.
-fn deferral_error(error: ApiError) -> ApiError {
-    if error.code == ApiErrorCode::Internal {
-        invalid_deferral()
-    } else {
-        error
     }
 }
 
@@ -361,31 +414,4 @@ fn executor_error(e: ExecutorError) -> ApiError {
 
 fn store_error(e: StoreCallError) -> ApiError {
     super::methods::store_error(e)
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_deferral_receipt_must_match_the_selector_and_pass_the_wire_checks() {
-        let fixture: Value = serde_json::from_str(include_str!(
-            "../../../../fixtures/local_api/methods/proposals.defer_suggestions.json"
-        ))
-        .unwrap();
-        let mut receipt: SuggestionReceipt =
-            serde_json::from_value(fixture["response"]["result"].clone()).unwrap();
-        check_receipt(&receipt, Some(&receipt.id)).unwrap();
-        let other = "def_01JFP000000000000000000002".try_into().unwrap();
-        assert_eq!(
-            check_receipt(&receipt, Some(&other)).unwrap_err().code,
-            ApiErrorCode::Internal
-        );
-        receipt.items.clear();
-        assert_eq!(
-            check_receipt(&receipt, None).unwrap_err().code,
-            ApiErrorCode::Internal
-        );
-    }
 }

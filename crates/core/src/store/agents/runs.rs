@@ -118,7 +118,6 @@ impl Store {
             "INSERT INTO agent_runs (session_seq, n, run_id, started_at) VALUES (?1, ?2, ?3, ?4)",
         )?
         .execute(params![seq, n, run_id, ns(at)?])?;
-        super::assistant::bind_run(&tx, seq, tx.last_insert_rowid())?;
         let n = u32::try_from(n).map_err(|e| StoreError::decode("a run's n", e))?;
         tx.commit()?;
         Ok(n)
@@ -143,7 +142,6 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let seq = known_session(&tx, session)?;
-        super::assistant::ordinary(&tx, seq)?;
         let ended = end_in(&tx, seq, outcome, at, next)?;
         tx.commit()?;
         Ok(ended)
@@ -191,7 +189,7 @@ impl Store {
                    coalesce((SELECT e.at FROM agent_entries e
                              WHERE e.session_seq = agent_runs.session_seq
                              ORDER BY e.n DESC LIMIT 1), started_at))
-                 WHERE ended_at IS NULL AND session_seq NOT IN (SELECT session_seq FROM assistant_panel)
+                 WHERE ended_at IS NULL
                  RETURNING seq, ended_at",
             )?
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?

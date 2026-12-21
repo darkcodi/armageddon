@@ -6,8 +6,6 @@ pub(super) enum Field {
     From,
     To,
     Length,
-    Morning,
-    Evening,
     Query,
 }
 
@@ -19,8 +17,6 @@ impl Field {
             From => a.working_hours.from.to_string(),
             To => a.working_hours.to.to_string(),
             Length => a.focus.minutes.to_string(),
-            Morning => a.briefings.morning.at.to_string(),
-            Evening => a.briefings.end_of_day.at.to_string(),
             Query => String::new(),
         }
     }
@@ -33,8 +29,6 @@ pub(super) fn checked(
     let clock = |key| ClockTime::parse(&value(key));
     a.working_hours.from = clock(From).ok_or("Enter the start of work as HH:MM.")?;
     a.working_hours.to = clock(To).ok_or("Enter the end of work as HH:MM.")?;
-    a.briefings.morning.at = clock(Morning).ok_or("Enter the morning time as HH:MM.")?;
-    a.briefings.end_of_day.at = clock(Evening).ok_or("Enter the end-of-day time as HH:MM.")?;
     let length = value(Length);
     a.focus.minutes = length
         .parse()
@@ -47,12 +41,6 @@ pub(super) fn checked(
             Some("attention.working_hours.days") => "Choose at least one working day.",
             Some("attention.working_hours.to") => "Work must end after it starts on the same day.",
             Some("attention.focus.minutes") => "Enter a Focus length of 1 to 720 minutes.",
-            Some("attention.briefings.end_of_day.at") if set.attention.briefings.morning.on => {
-                "End of day must follow the morning briefing."
-            }
-            Some("attention.briefings.end_of_day.at") => {
-                "End of day must follow the start of work."
-            }
             _ => "Check the people and alert severities selected.",
         });
     }

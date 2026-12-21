@@ -8,12 +8,15 @@
 //! [`Workstream::fit`](super::bounds) brings a workstream's page within
 //! [`MAX_WORKSTREAM_BYTES`](super::bounds::MAX_WORKSTREAM_BYTES).
 
+use std::collections::BTreeSet;
+
 use jiff::civil::Date;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::Problem;
 use crate::events::{Actor, Fields};
 use crate::ids::{BridgeId, EventId, Link, OpaqueId, Ref, ascii_grammar};
+use crate::local_action::folder_path_problem;
 use crate::macros::checked_string;
 use crate::serde_util::{is_default, or_default};
 use crate::time::Timestamp;
@@ -21,13 +24,19 @@ use crate::vocab::RequestKind;
 
 use super::bounds::{MAX_GOAL_CHARS, MAX_LABEL_CHARS, too_long};
 use super::events::FoundEvent;
-use super::ids::{CommitmentId, Cursor, NoteId, WorkstreamId};
+use super::ids::{CommitmentId, Cursor, NoteId, SessionId, WorkstreamId, WorkstreamProposalId};
 use super::proposals::{
-    AgentRole, Author, Cause, ProposalBrief, Watch, WatchFor, check_actor, done, too_many,
+    AgentKind, Author, Cause, ProposalBrief, Watch, WatchFor, check_actor, done, too_many,
 };
 
 /// A workstream's links shown at the top of its page.
 pub const MAX_LINKS: usize = 20;
+/// Maximum local write folders attached to a workstream.
+pub const MAX_WORKSTREAM_FOLDERS: usize = 20;
+/// Maximum events carried inline on a workstream proposal card.
+pub const MAX_PROPOSAL_EVENTS: usize = 20;
+/// Maximum length of a workstream proposal's `why` explanation, in characters.
+pub const MAX_PROPOSAL_WHY_CHARS: usize = 500;
 /// The newest events since you last looked that a workstream carries.
 pub const MAX_SINCE_LOOKED: usize = 20;
 /// The newest notes a workstream carries.
@@ -38,8 +47,6 @@ pub const MAX_TIMELINE_SHOWN: usize = 10;
 pub const MAX_DECISIONS: usize = 100;
 /// The watches a workstream carries; the rest are counted.
 pub const MAX_WAITING_ON: usize = 50;
-/// A [`Line::Fixing`]'s failed job, in characters.
-pub const MAX_FAILED_CHARS: usize = 120;
 /// The commitments a workstream carries; the rest are counted.
 pub const MAX_COMMITMENTS: usize = 50;
 /// The workstreams `workstreams.list` and the `workstreams` topic carry; the rest are counted.
@@ -48,6 +55,14 @@ pub const MAX_WORKSTREAMS: usize = 1_000;
 pub const MAX_NOTE_CHARS: usize = 4_000;
 /// A commitment's text, in characters: the person's.
 pub const MAX_COMMITMENT_CHARS: usize = 500;
+
+/// Deserializes an omitted field as `None`, an explicit `null` as `Some(None)`, and a value as
+/// `Some(Some(value))`.
+pub(crate) fn some_option<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(d).map(Some)
+}
 
 /// The column you put it in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -63,6 +78,7 @@ pub enum WorkstreamState {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Priority {
+    Urgent,
     High,
     #[default]
     Normal,
@@ -88,40 +104,38 @@ pub struct WorkstreamHead {
     /// Its decisions that need you; above 0, it shows amber.
     #[serde(default, skip_serializing_if = "is_default")]
     pub needs_you: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub priority: Option<Priority>,
+    #[serde(default)]
+    pub priority: Priority,
     pub updated_at: Timestamp,
     /// The card's second line: one fact about where it is now ([`Line`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<Line>,
-    /// Its agent now, for the card's foot: "Coder working".
+    /// Its agent now, for the card's foot: "Lead working".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentNow>,
+    /// The persistent Lead session owning this workstream, if created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_session: Option<SessionId>,
+    /// Local folders granted to write-capable subagents in this workstream.
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub folders: Vec<String>,
+    /// Unfinished promises with a due date today or overdue.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub promises_due: u32,
 }
 
-/// A board card's second line, as facts the app words: never an agent's own text. The daemon
-/// gives the first that holds, in this order:
-///
-/// 1. [`Line::Asks`]: an agent of the workstream waits on your answer. The oldest waiting ask.
-/// 2. [`Line::Decision`]: the cause of its oldest pending or stale proposal that needs you and
-///    has one.
-/// 3. [`Line::Fixing`]: a Coder of the workstream, queued or working, fixes a failed pipeline.
-/// 4. [`Line::WaitingOn`]: its oldest live watch.
-/// 5. [`Line::Started`]: the cause of the suggestion accepted into it.
-///
-/// None holding, no line. A head is pushed again on `workstreams` whenever its line or its
-/// [`agent`](WorkstreamHead::agent) would change. A newer line reads as `Other`, drawn as none.
+/// A board card's second line, as facts the app words: never an agent's own text.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "line", rename_all = "snake_case")]
 pub enum Line {
-    /// "Investigator asks to run a search".
-    Asks { role: AgentRole, of: AskOf },
+    /// "Lead asks to run a search".
+    Asks { kind: AgentKind, of: AskOf },
     /// "Dana is waiting on your reply", "Sam asked 26 h ago".
     Decision { cause: Cause },
-    /// "Coder is fixing test_proration": `failed` is the first of the failed pipeline event's
-    /// `failed_jobs` (SPEC §15.1), a bridge's text the app shows as such, 1 to
-    /// [`MAX_FAILED_CHARS`] characters. Never the agent's words.
-    Fixing { role: AgentRole, failed: String },
     /// "On Priya's reply since yesterday": the watch, and when it was set.
     WaitingOn { watch: WatchFor, since: Timestamp },
     /// "Assigned by Dana · 20 min ago".
@@ -152,7 +166,9 @@ pub enum AskOf {
 /// working, then the newest. Its state as the session has it; the app words it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentNow {
-    pub role: AgentRole,
+    pub kind: AgentKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub state: AgentState,
 }
 
@@ -253,6 +269,16 @@ pub struct Workstream {
     pub timeline: Vec<TimelineItem>,
     #[serde(default, skip_serializing_if = "is_default")]
     pub timeline_more: bool,
+    /// Local folders granted to write-capable subagents in this workstream.
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub folders: Vec<String>,
+    /// The persistent Lead session owning this workstream, if created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_session: Option<SessionId>,
 }
 
 /// A thing a workstream is about, as last seen. Explicit selections retain
@@ -292,6 +318,9 @@ pub struct Commitment {
     /// A day: "by Wed 16 Dec". The daemon and the app share the machine's calendar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<Date>,
+    /// When the promise was marked done; `None` while still open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_at: Option<Timestamp>,
     pub created_at: Timestamp,
 }
 
@@ -310,9 +339,9 @@ pub struct Note {
 #[serde(tag = "item", rename_all = "snake_case")]
 pub enum TimelineItem {
     /// Something that happened outside: "Dana in #team-payments". Without `raw`.
-    Event { event: FoundEvent },
+    Event { event: Box<FoundEvent> },
     /// A proposal decided or sent: "You moved PAY-42 to In Progress · as you".
-    Action { proposal: ProposalBrief },
+    Action { proposal: Box<ProposalBrief> },
     /// Bot messages and other noise left out: "4 bot messages hidden".
     Hidden { count: u32, at: Timestamp },
 }
@@ -357,6 +386,9 @@ pub struct CreateWorkstream {
     /// Normal if omitted.
     #[serde(default)]
     pub priority: Priority,
+    /// Zero to [`MAX_WORKSTREAM_FOLDERS`] distinct absolute local paths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<String>,
     /// Zero to [`MAX_LINKS`] distinct refs, in display order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<WorkstreamLink>,
@@ -380,6 +412,7 @@ impl CreateWorkstream {
                 problems.push(Problem::new("goal", "use plain text and line breaks"));
             }
         }
+        check_folders(&mut problems, "folders", &self.folders);
         too_many(&mut problems, "links", self.links.len(), MAX_LINKS);
         if self.links.len() <= MAX_LINKS {
             for (i, link) in self.links.iter().enumerate() {
@@ -396,6 +429,83 @@ impl CreateWorkstream {
                 }
             }
         }
+        done(problems)
+    }
+}
+
+/// Validates a bounded list of unique, absolute local folder paths with no traversal or control
+/// characters.
+pub(crate) fn check_folders(problems: &mut Vec<Problem>, path: &str, folders: &[String]) {
+    too_many(problems, path, folders.len(), MAX_WORKSTREAM_FOLDERS);
+    let mut seen = BTreeSet::new();
+    for (i, folder) in folders.iter().enumerate() {
+        let at = format!("{path}[{i}]");
+        if let Some(why) = folder_path_problem(folder) {
+            problems.push(Problem::new(at, why));
+        } else if !seen.insert(folder.as_str()) {
+            problems.push(Problem::new(at, "duplicate folder path"));
+        }
+    }
+}
+
+/// `workstreams.update`: update a workstream's title, goal, state, or priority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateWorkstream {
+    pub id: WorkstreamId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Omitted leaves unchanged, `null` clears, string sets.
+    #[serde(
+        default,
+        deserialize_with = "some_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub goal: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<WorkstreamState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>,
+}
+
+impl UpdateWorkstream {
+    pub fn check(&self) -> Result<(), Vec<Problem>> {
+        let mut problems = Vec::new();
+        if let Some(title) = &self.title {
+            check_title(&mut problems, "title", title);
+            if title.chars().any(crate::text::is_escaped) {
+                problems.push(Problem::new("title", "use one line of plain text"));
+            }
+        }
+        if let Some(Some(goal)) = &self.goal {
+            too_long(&mut problems, "goal", goal, MAX_GOAL_CHARS);
+            if goal
+                .chars()
+                .any(|c| c != '\n' && crate::text::is_escaped(c))
+            {
+                problems.push(Problem::new("goal", "use plain text and line breaks"));
+            }
+        }
+        done(problems)
+    }
+}
+
+/// `workstreams.delete`: remove a workstream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteWorkstream {
+    pub id: WorkstreamId,
+}
+
+/// `workstreams.set_folders`: replace the local write folders granted to a workstream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetWorkstreamFolders {
+    pub id: WorkstreamId,
+    pub folders: Vec<String>,
+}
+
+impl SetWorkstreamFolders {
+    pub fn check(&self) -> Result<(), Vec<Problem>> {
+        let mut problems = Vec::new();
+        check_folders(&mut problems, "folders", &self.folders);
         done(problems)
     }
 }
@@ -488,13 +598,6 @@ impl AddWatch {
         self.watch.check_at(&mut problems, "watch");
         done(problems)
     }
-}
-
-/// Legacy `workstreams.mark_looked`. An id alone cannot acknowledge a page safely.
-/// Use [`MarkShown`] and never fall back to this method.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MarkLooked {
-    pub id: WorkstreamId,
 }
 
 /// One displayed row of [`Workstream::since_looked`], copied from the same read.
@@ -617,6 +720,141 @@ impl AddCommitment {
     }
 }
 
+/// `commitments.update`: edit a promise's recipient, text, due date, or done status.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateCommitment {
+    pub id: CommitmentId,
+    #[serde(
+        default,
+        deserialize_with = "some_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub to: Option<Option<Actor>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "some_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub due: Option<Option<Date>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done: Option<bool>,
+}
+
+impl UpdateCommitment {
+    pub fn check(&self) -> Result<(), Vec<Problem>> {
+        let mut problems = Vec::new();
+        if let Some(Some(to)) = &self.to {
+            check_actor(&mut problems, "to", to);
+        }
+        if let Some(text) = &self.text {
+            not_empty(&mut problems, "text", text);
+            too_long(&mut problems, "text", text, MAX_COMMITMENT_CHARS);
+        }
+        done(problems)
+    }
+}
+
+/// `commitments.delete`: delete a promise.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteCommitment {
+    pub id: CommitmentId,
+}
+
+/// A workstream proposed by the categorizer, shown on Home until approved, merged, or discarded.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorkstreamProposal {
+    pub id: WorkstreamProposalId,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    #[serde(default)]
+    pub priority: Priority,
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub folders: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub events: Vec<FoundEvent>,
+    pub event_count: u32,
+    pub why: String,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+/// `workstream_proposals.list`'s answer and the `home` topic's snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WorkstreamProposalList {
+    pub proposals: Vec<WorkstreamProposal>,
+}
+
+/// `workstream_proposals.list`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListWorkstreamProposals {}
+
+/// `workstream_proposals.approve`: accept a proposed workstream, optionally editing fields first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApproveWorkstreamProposal {
+    pub id: WorkstreamProposalId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "some_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub goal: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folders: Option<Vec<String>>,
+}
+
+impl ApproveWorkstreamProposal {
+    pub fn check(&self) -> Result<(), Vec<Problem>> {
+        let mut problems = Vec::new();
+        if let Some(title) = &self.title {
+            check_title(&mut problems, "title", title);
+            if title.chars().any(crate::text::is_escaped) {
+                problems.push(Problem::new("title", "use one line of plain text"));
+            }
+        }
+        if let Some(Some(goal)) = &self.goal {
+            too_long(&mut problems, "goal", goal, MAX_GOAL_CHARS);
+            if goal
+                .chars()
+                .any(|c| c != '\n' && crate::text::is_escaped(c))
+            {
+                problems.push(Problem::new("goal", "use plain text and line breaks"));
+            }
+        }
+        if let Some(folders) = &self.folders {
+            check_folders(&mut problems, "folders", folders);
+        }
+        done(problems)
+    }
+}
+
+/// `workstream_proposals.merge`: fold a proposed workstream's events into an existing one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeWorkstreamProposal {
+    pub id: WorkstreamProposalId,
+    pub workstream_id: WorkstreamId,
+}
+
+/// `workstream_proposals.discard`: discard a proposed workstream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscardWorkstreamProposal {
+    pub id: WorkstreamProposalId,
+}
+
 pub(crate) fn not_empty(problems: &mut Vec<Problem>, path: &str, text: &str) {
     if text.trim().is_empty() {
         problems.push(Problem::new(path, "at least 1 character"));
@@ -651,12 +889,14 @@ mod tests {
         assert!(back.get("line").is_none() && back.get("agent").is_none());
         let newer = head(
             serde_json::json!({"line": {"line": "deploying", "env": "prod"},
-            "agent": {"role": "coder", "state": "sleeping"}}),
+            "agent": {"kind": "subagent", "state": "sleeping"}}),
         );
         assert_eq!(newer.line, Some(Line::Other));
         assert_eq!(newer.agent.unwrap().state, AgentState::Other);
-        let ask = head(serde_json::json!({"line": {"line": "asks", "role": "coder",
-            "of": {"ask": "telepathy"}}}));
+        let ask = head(
+            serde_json::json!({"line": {"line": "asks", "kind": "subagent",
+            "of": {"ask": "telepathy"}}}),
+        );
         assert!(matches!(
             ask.line,
             Some(Line::Asks {
@@ -665,7 +905,7 @@ mod tests {
             })
         ));
         for state in ["queued", "working", "needs_you", "idle", "live"] {
-            let h = head(serde_json::json!({"agent": {"role": "coder", "state": state}}));
+            let h = head(serde_json::json!({"agent": {"kind": "lead", "state": state}}));
             assert_ne!(h.agent.unwrap().state, AgentState::Other, "{state}");
         }
         let list: WorkstreamList =

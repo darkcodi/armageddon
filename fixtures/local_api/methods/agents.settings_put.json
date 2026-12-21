@@ -5,47 +5,21 @@
     "params": {
       "settings": {
         "revision": 4,
-        "roles": [
-          {
-            "role": "triage",
-            "model": "haiku",
-            "at_once": 1
-          },
-          {
-            "role": "summarize",
-            "model": "haiku",
-            "at_once": 1
-          },
-          {
-            "role": "drafter",
-            "model": "opus",
-            "at_once": 3
-          },
-          {
-            "role": "assistant",
-            "model": "opus",
-            "at_once": 1
-          },
-          {
-            "role": "investigator",
-            "model": "opus",
-            "at_once": 2
-          },
-          {
-            "role": "reviewer",
-            "model": "opus",
-            "at_once": 2
-          },
-          {
-            "role": "coder",
-            "model": "opus",
-            "at_once": 2,
-            "per_run_micros": 5000000
-          }
-        ],
+        "categorizer": {
+          "model": "haiku",
+          "notes": "Group PRs with their linked tickets."
+        },
+        "lead": {
+          "default_model": "opus",
+          "per_run_micros": 2000000
+        },
+        "subagent": {
+          "default_model": "sonnet",
+          "at_once": 3,
+          "per_day_micros": 10000000
+        },
         "total": {
-          "at_once": 6,
-          "per_day_micros": 20000000
+          "at_once": 6
         }
       }
     }
@@ -54,47 +28,21 @@
     "id": 204,
     "result": {
       "revision": 5,
-      "roles": [
-        {
-          "role": "triage",
-          "model": "haiku",
-          "at_once": 1
-        },
-        {
-          "role": "summarize",
-          "model": "haiku",
-          "at_once": 1
-        },
-        {
-          "role": "drafter",
-          "model": "opus",
-          "at_once": 3
-        },
-        {
-          "role": "assistant",
-          "model": "opus",
-          "at_once": 1
-        },
-        {
-          "role": "investigator",
-          "model": "opus",
-          "at_once": 2
-        },
-        {
-          "role": "reviewer",
-          "model": "opus",
-          "at_once": 2
-        },
-        {
-          "role": "coder",
-          "model": "opus",
-          "at_once": 2,
-          "per_run_micros": 5000000
-        }
-      ],
+      "categorizer": {
+        "model": "haiku",
+        "notes": "Group PRs with their linked tickets."
+      },
+      "lead": {
+        "default_model": "opus",
+        "per_run_micros": 2000000
+      },
+      "subagent": {
+        "default_model": "sonnet",
+        "at_once": 3,
+        "per_day_micros": 10000000
+      },
       "total": {
-        "at_once": 6,
-        "per_day_micros": 20000000
+        "at_once": 6
       }
     }
   }

@@ -7,9 +7,10 @@ use std::rc::Rc;
 use armageddon_proto::local_api::Bridge;
 use armageddon_proto::local_api::Method;
 use armageddon_proto::local_api::bridges::HelloFacts;
+use armageddon_proto::local_api::playbooks::PlaybookAutonomy;
 use armageddon_proto::local_api::proposals::{
-    Approve, Author, Defer, Draft, EditAndApprove, MAX_PROPOSAL_RECHECKS, PreconditionDisplay,
-    Proposal, ProposalBrief, ProposalState, SaveDraft, Suggestion, WatchFor, What,
+    Approve, Author, Defer, Draft, EditAndApprove, PreconditionDisplay, Proposal, ProposalBrief,
+    ProposalOrigin, ProposalState, SaveDraft, SubagentCapability, Suggestion, WatchFor, What,
 };
 use armageddon_proto::{BridgeId, EventKind, PayloadHash};
 use gpui::prelude::FluentBuilder as _;
@@ -137,7 +138,7 @@ pub(super) use preferences::PreferenceTarget;
 pub(super) const CHANGED: &str = "This proposal changed. Select it again to refresh.";
 
 pub struct Card {
-    pub(super) owner: Option<gpui::WeakEntity<super::list::InboxView>>,
+    pub(super) owner: Option<gpui::EntityId>,
     menu_focus: menu::Controls,
     feedback_saved: bool,
     sender: Option<draft::Sender>,
@@ -303,6 +304,7 @@ impl Card {
         &self.proposal
     }
 
+    #[allow(dead_code)]
     pub(super) fn set_triage(&mut self, on: bool, cx: &mut Context<Self>) {
         self.triage = on;
         cx.notify();
@@ -380,13 +382,13 @@ impl Card {
         }
         self.proposal.brief.state = brief.state.clone();
         self.proposal.brief.needs_you = brief.needs_you;
-        self.proposal.brief.recheck_count = brief.recheck_count;
         if revision_of(brief) != self.revision() {
             self.outdated = true;
         }
         cx.notify();
     }
 
+    #[allow(dead_code)]
     pub(super) fn detail_changed(&mut self, cx: &mut Context<Self>) {
         self.outdated = true;
         self.end_visit();
@@ -490,11 +492,9 @@ impl Card {
         detached(&self.proposal)
     }
 
+    #[allow(dead_code)]
     pub(super) fn recheck_count(&self) -> u32 {
-        self.proposal
-            .brief
-            .recheck_count
-            .max(self.proposal.action.as_ref().map_or(0, |d| d.recheck_count))
+        0
     }
 
     pub fn draft(&self) -> Option<&Draft> {
@@ -510,7 +510,6 @@ impl Card {
             return None;
         }
         let stale_manual_edit = matches!(self.proposal.brief.state, ProposalState::Stale { .. })
-            && self.recheck_count() >= MAX_PROPOSAL_RECHECKS
             && (self.edit.is_some() || self.draft.is_some());
         if !matches!(self.proposal.brief.state, ProposalState::Pending) && !stale_manual_edit {
             return None;
@@ -602,6 +601,7 @@ impl Card {
     }
 
     /// ⋯'s menu is open.
+    #[allow(dead_code)]
     pub(crate) fn menu_open(&self) -> bool {
         self.menu
     }
@@ -631,8 +631,7 @@ impl Card {
             now: jiff::Timestamp::UNIX_EPOCH,
             tz: &tz,
         };
-        let stale_manual = matches!(self.proposal.brief.state, ProposalState::Stale { .. })
-            && self.recheck_count() >= MAX_PROPOSAL_RECHECKS;
+        let stale_manual = matches!(self.proposal.brief.state, ProposalState::Stale { .. });
         (matches!(self.proposal.brief.state, ProposalState::Pending) || stale_manual)
             && !self.detached()
             && f.payload().as_ref().and_then(preview::text_field).is_some()
@@ -857,7 +856,11 @@ impl Card {
         if let What::Suggestion(s) = &self.proposal.brief.what {
             let take = !self.outdated && self.ready(Method::SuggestionsAccept, cx);
             let accept = match s {
-                Suggestion::WorkstreamStart { .. } => "Start workstream",
+                Suggestion::SubagentLaunch { .. } => "Launch",
+                Suggestion::WorkstreamAddFolder { .. } => "Add folder",
+                Suggestion::PlaybookCreate { .. } => "Create playbook",
+                Suggestion::PlaybookUpdate { .. } => "Update playbook",
+                Suggestion::PromiseAdd { .. } => "Add promise",
                 Suggestion::RuleAdd { .. } => "Add rule",
                 Suggestion::BridgeSetup { .. } => "Open settings",
             };
@@ -922,6 +925,7 @@ impl Card {
         self.defer_open = false;
     }
 
+    #[allow(dead_code)]
     pub(super) fn start_investigation(
         &mut self,
         mut target: Investigation,
@@ -935,50 +939,31 @@ impl Card {
         target
     }
 
+    #[allow(dead_code)]
     pub(super) fn same_visit(&self, target: Investigation) -> bool {
         self.visit == target.visit
     }
 
     /// Version of the waiting row behind this full card. A cached card alone
     /// cannot start an agent, even when its revision still looks current.
-    pub(super) fn investigation(&self, card: gpui::EntityId, cx: &App) -> Option<Investigation> {
-        self.agent_target(card, Method::AgentsInvestigate, cx)
+    pub(super) fn investigation(&self, _card: gpui::EntityId, _cx: &App) -> Option<Investigation> {
+        None
     }
 
-    pub(super) fn walkthrough(&self, card: gpui::EntityId, cx: &App) -> Option<Investigation> {
-        // The assistant sees the stored revision, never a local edit.
-        if self.triage || self.draft.is_some() || self.revision() == 0 {
-            return None;
-        }
-        self.agent_target(card, Method::AgentsAsk, cx)
+    pub(super) fn walkthrough(&self, _card: gpui::EntityId, _cx: &App) -> Option<Investigation> {
+        None
     }
 
+    #[allow(dead_code)]
     pub(super) fn session_link(
         &self,
-        card: gpui::EntityId,
-        cx: &App,
-    ) -> Option<(Investigation, crate::agents::links::Target)> {
-        if !self.details
-            || self.needs_review()
-            || !matches!(self.proposal.brief.state, ProposalState::Pending)
-        {
-            return None;
-        }
-        let stamp = self.agent_target(card, Method::ProposalsGet, cx)?;
-        let store = Store::global(cx)?;
-        let inbox = store.read(cx).inbox()?;
-        let brief = &self.proposal.brief;
-        if !inbox.rows.contains(brief)
-            || (inbox.summary.focus.is_some() && !super::list::through(brief))
-        {
-            return None;
-        }
-        Some((
-            stamp,
-            crate::agents::links::Target::packet(&self.proposal, cx)?,
-        ))
+        _card: gpui::EntityId,
+        _cx: &App,
+    ) -> Option<(Investigation, ())> {
+        None
     }
 
+    #[allow(dead_code)]
     fn agent_target(
         &self,
         card: gpui::EntityId,
@@ -993,7 +978,10 @@ impl Card {
             || self.detached()
             || self.proposal.action.is_none()
             || !matches!(brief.what, What::Action(_))
-            || !super::list::open_to_triage(&brief.state)
+            || !matches!(
+                brief.state,
+                ProposalState::Pending | ProposalState::Stale { .. }
+            )
         {
             return None;
         }
@@ -1177,24 +1165,7 @@ impl Card {
                 .text_size(px(12.))
                 .line_height(px(16.))
                 .text_color(muted)
-                .child(who)
-                .when_some(self.session_link(cx.entity_id(), cx), |s, (stamp, link)| {
-                    s.child("·").child(
-                        crate::agents::links::link(
-                            div().text_color(theme.link).child("View session"),
-                            "view-session".into(),
-                            stamp.version,
-                            cx,
-                            move |c, cx| {
-                                if c.session_link(cx.entity_id(), cx) == Some((stamp, link.clone()))
-                                {
-                                    cx.emit(Act::ViewSession(stamp));
-                                }
-                            },
-                        )
-                        .track_focus(&self.session_focus),
-                    )
-                }),
+                .child(who),
         );
         column = column.child(det);
         Some(column.into_any_element())
@@ -1413,42 +1384,23 @@ impl Render for Card {
         // The small card's meta is one line of text (`.mini-m`); the full card's, a row of its
         // parts 6 apart with quieter dots between.
         let joined_meta = meta.join(" · ");
-        let meta_line =
-            h_flex()
-                .gap(px(6.))
-                .flex_wrap()
-                .children(meta.into_iter().enumerate().flat_map(|(i, m)| {
-                    let sep =
-                        (i > 0).then(|| div().text_color(subtle).child("·").into_any_element());
-                    sep.into_iter()
-                        .chain(std::iter::once(div().child(m).into_any_element()))
-                }));
+        let pill = attribution_pill(&self.proposal.brief);
+        let meta_line = h_flex()
+            .gap(px(6.))
+            .flex_wrap()
+            .items_center()
+            .children(meta.into_iter().enumerate().flat_map(|(i, m)| {
+                let sep = (i > 0).then(|| div().text_color(subtle).child("·").into_any_element());
+                sep.into_iter()
+                    .chain(std::iter::once(div().child(m).into_any_element()))
+            }))
+            .when_some(pill.clone(), |row, label| {
+                row.child(neutral_pill(label, cx))
+            });
         let preconditions = if compact {
             None
         } else {
             self.preconditions_block(&tz, cx)
-        };
-        let recheck_note = if !compact
-            && matches!(self.proposal.brief.state, ProposalState::Pending)
-            && self
-                .proposal
-                .action
-                .as_ref()
-                .is_some_and(|d| d.recheck_requires_ask)
-        {
-            Some(
-                div()
-                    .debug_selector(|| "recheck-requires-ask".into())
-                    .mt(px(8.))
-                    .child(text(
-                        12.,
-                        400,
-                        theme.muted_foreground,
-                        "Revised after a failed check — requires your approval",
-                    )),
-            )
-        } else {
-            None
         };
         let acts = match &line {
             Some(_) if self.edit.is_some() => self.acts(cx, window),
@@ -1496,13 +1448,7 @@ impl Render for Card {
                     ProposalState::CountingDown { .. } => Some(Method::ProposalsCancelCountdown),
                     ProposalState::Unknown { .. } => Some(Method::ProposalsAnswerUnknown),
                     ProposalState::NotSent { .. } => Some(Method::ProposalsDismiss),
-                    ProposalState::Stale { .. } => {
-                        if self.recheck_count() < MAX_PROPOSAL_RECHECKS {
-                            Some(Method::ProposalsRecheck)
-                        } else {
-                            Some(Method::ProposalsDismiss)
-                        }
-                    }
+                    ProposalState::Stale { .. } => Some(Method::ProposalsDismiss),
                     ProposalState::Deferred { .. }
                     | ProposalState::Hidden { .. }
                     | ProposalState::Rejected { .. }
@@ -1568,7 +1514,17 @@ impl Render for Card {
             v_flex()
                 .w_full()
                 .child(text(15., 600, theme.foreground, card_title))
-                .child(text(12., 400, theme.muted_foreground, joined_meta).mb(px(12.)))
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .flex_wrap()
+                        .items_center()
+                        .mb(px(12.))
+                        .child(text(12., 400, theme.muted_foreground, joined_meta))
+                        .when_some(pill.clone(), |row, label| {
+                            row.child(neutral_pill(label, cx))
+                        }),
+                )
                 .child(shown)
                 .child(acts)
                 .children(refusal)
@@ -1640,7 +1596,6 @@ impl Render for Card {
                             .child(shown),
                     )
                     .children(preconditions)
-                    .children(recheck_note)
                     .child(acts)
                     .children(refusal)
                     .children(details)
@@ -1651,10 +1606,19 @@ impl Render for Card {
                 column
                     .h_full()
                     .child(
-                        text(13., 400, theme.muted_foreground, joined_meta)
-                            .debug_selector(|| "reply-destination".to_owned())
+                        h_flex()
+                            .w_full()
+                            .gap(px(8.))
+                            .flex_wrap()
+                            .items_center()
                             .flex_none()
-                            .mb(px(8.)),
+                            .mb(px(8.))
+                            .child(
+                                text(13., 400, theme.muted_foreground, joined_meta)
+                                    .debug_selector(|| "reply-destination".to_owned())
+                                    .min_w_0(),
+                            )
+                            .when_some(pill, |row, label| row.child(neutral_pill(label, cx))),
                     )
                     .child(
                         div()
@@ -1701,6 +1665,52 @@ impl Render for Card {
     }
 }
 
+/// Playbook / origin attribution pill for a proposal brief.
+///
+/// Neutral graphite tone only (amber is reserved for items needing you).
+pub(crate) fn attribution_pill(brief: &ProposalBrief) -> Option<String> {
+    if let Some(pb) = &brief.playbook {
+        Some(format!(
+            "via \"{}\"",
+            crate::agents::words::visible(&pb.name)
+        ))
+    } else {
+        match brief.origin {
+            ProposalOrigin::Proactive => Some("Proactive".to_owned()),
+            ProposalOrigin::UserChat => Some("From chat".to_owned()),
+            ProposalOrigin::Playbook | ProposalOrigin::System => None,
+        }
+    }
+}
+
+pub(crate) fn capability_label(capability: SubagentCapability) -> &'static str {
+    match capability {
+        SubagentCapability::ReadOnly => "Read-only",
+        SubagentCapability::WriteFolders => "Write folders",
+    }
+}
+
+pub(crate) fn autonomy_label(autonomy: PlaybookAutonomy) -> &'static str {
+    match autonomy {
+        PlaybookAutonomy::ProposeOnly => "Propose only",
+        PlaybookAutonomy::AutonomousReadSubagents => "Auto read",
+        PlaybookAutonomy::AutonomousWriteSubagents => "Auto write",
+    }
+}
+
+fn neutral_pill(label: String, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    div()
+        .px(px(7.))
+        .py(px(1.))
+        .rounded(px(999.))
+        .bg(theme.secondary)
+        .border_1()
+        .border_color(theme.border)
+        .child(text(11., 500, theme.muted_foreground, label))
+        .into_any_element()
+}
+
 /// A suggestion: what accepting it starts, on this machine.
 fn suggestion(
     proposal: &Proposal,
@@ -1713,6 +1723,7 @@ fn suggestion(
     let theme = cx.theme();
     let states = States::current(cx);
     let muted = theme.muted_foreground;
+    let vis = crate::agents::words::visible;
     let kv = |k: &str, v: AnyElement| {
         h_flex()
             .w_full()
@@ -1720,7 +1731,8 @@ fn suggestion(
             .gap(px(24.))
             .child(
                 text(13., 400, muted, k.to_owned())
-                    .w(px(crate::inbox::look::width_of("Goal", 13., cx)
+                    .w(px(crate::inbox::look::width_of("Folder", 13., cx)
+                        .max(crate::inbox::look::width_of("Reason", 13., cx))
                         .max(crate::inbox::look::width_of("Links", 13., cx))
                         .max(crate::inbox::look::width_of("State", 13., cx))
                         .ceil()))
@@ -1728,73 +1740,126 @@ fn suggestion(
             )
             .child(div().flex_1().min_w_0().child(v))
     };
+    let excerpt_box = |content: String| {
+        div()
+            .w_full()
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(8.))
+            .bg(states.code_background.0)
+            .border_1()
+            .border_color(states.border_subtle.0)
+            .child(text(13., 400, theme.foreground, vis(&content)).whitespace_normal())
+    };
+    let _ = (proposal, now, tz);
     let body = match s {
-        Suggestion::WorkstreamStart {
+        Suggestion::SubagentLaunch {
             title: name,
-            goal,
-            links,
-            state,
-        } => {
-            let cause = match &proposal.brief.cause {
-                Some(armageddon_proto::local_api::proposals::Cause::Assigned { by, at }) => {
-                    Some(format!(
-                        "· assigned to you by {} {}",
-                        crate::inbox::title::first_name(by),
-                        crate::inbox::look::ago(at.as_jiff(), now, tz)
-                    ))
-                }
-                _ => None,
-            };
-            use crate::model::WorkstreamState as Glyph;
-            use armageddon_proto::local_api::workstreams::WorkstreamState as Proto;
-            let (glyph, state_words) = match state {
-                Proto::Next => (Glyph::Next, "Next"),
-                Proto::Doing => (Glyph::Working, "Doing"),
-                Proto::Waiting => (Glyph::Waiting, "Waiting"),
-                Proto::Done => (Glyph::Done, "Done"),
-                Proto::Archived => (Glyph::Done, "Archived"),
-            };
-            v_flex()
-                .w_full()
-                .child(
-                    h_flex()
-                        .gap(px(8.))
-                        .mb(px(16.))
-                        .child(ui::state_glyph(glyph, cx))
-                        .child(text(15., 500, theme.foreground, name.clone())),
-                )
-                .child(
-                    v_flex()
-                        .w_full()
-                        .gap(px(8.))
-                        .children(goal.as_ref().map(|g| {
-                            kv(
-                                "Goal",
-                                text(13., 400, theme.foreground, g.clone()).into_any_element(),
-                            )
-                        }))
-                        .children(links.first().map(|l| {
-                            kv(
-                                "Links",
-                                h_flex()
-                                    .gap(px(8.))
-                                    .child(ui::source_badge(l.system(), 16., cx))
-                                    .child(text(13., 400, theme.foreground, l.key().to_owned()))
-                                    .children(
-                                        cause
-                                            .clone()
-                                            .map(|c| text(13., 400, states.foreground_subtle.0, c)),
-                                    )
-                                    .into_any_element(),
-                            )
-                        }))
-                        .child(kv(
-                            "State",
-                            text(13., 400, theme.foreground, state_words).into_any_element(),
-                        )),
-                )
-                .into_any_element()
+            task,
+            capability,
+            model,
+            why,
+        } => v_flex()
+            .w_full()
+            .gap(px(10.))
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .flex_wrap()
+                    .items_center()
+                    .child(text(15., 500, theme.foreground, vis(name)))
+                    .child(neutral_pill(capability_label(*capability).to_owned(), cx))
+                    .when_some(model.as_ref(), |row, m| {
+                        row.child(neutral_pill(crate::agents::words::model(m.as_str()), cx))
+                    }),
+            )
+            .child(excerpt_box(task.clone()))
+            .child(kv(
+                "Why",
+                text(13., 400, muted, vis(why))
+                    .whitespace_normal()
+                    .into_any_element(),
+            ))
+            .into_any_element(),
+        Suggestion::WorkstreamAddFolder { path, reason } => v_flex()
+            .w_full()
+            .gap(px(8.))
+            .child(kv(
+                "Folder",
+                div()
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(6.))
+                    .bg(states.code_background.0)
+                    .child(text(12., 400, theme.foreground, vis(path)).mono())
+                    .into_any_element(),
+            ))
+            .child(kv(
+                "Reason",
+                text(13., 400, theme.foreground, vis(reason))
+                    .whitespace_normal()
+                    .into_any_element(),
+            ))
+            .into_any_element(),
+        Suggestion::PlaybookCreate {
+            name,
+            prompt,
+            autonomy,
+            model,
+            reason,
+            ..
         }
+        | Suggestion::PlaybookUpdate {
+            name,
+            prompt,
+            autonomy,
+            model,
+            reason,
+            ..
+        } => v_flex()
+            .w_full()
+            .gap(px(10.))
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .flex_wrap()
+                    .items_center()
+                    .child(text(15., 500, theme.foreground, vis(name)))
+                    .child(neutral_pill(autonomy_label(*autonomy).to_owned(), cx))
+                    .when_some(model.as_ref(), |row, m| {
+                        row.child(neutral_pill(crate::agents::words::model(m.as_str()), cx))
+                    }),
+            )
+            .child(excerpt_box(prompt.clone()))
+            .child(kv(
+                "Reason",
+                text(13., 400, muted, vis(reason))
+                    .whitespace_normal()
+                    .into_any_element(),
+            ))
+            .into_any_element(),
+        Suggestion::PromiseAdd {
+            to,
+            text: promise,
+            due,
+        } => v_flex()
+            .w_full()
+            .gap(px(8.))
+            .child(text(14., 500, theme.foreground, vis(promise)).whitespace_normal())
+            .when_some(to.as_ref(), |v, actor| {
+                let who = actor.display_name.as_deref().unwrap_or(&actor.name);
+                v.child(kv(
+                    "To",
+                    text(13., 400, theme.foreground, vis(who)).into_any_element(),
+                ))
+            })
+            .when_some(*due, |v, date| {
+                v.child(kv(
+                    "Due",
+                    text(13., 400, theme.foreground, date.to_string()).into_any_element(),
+                ))
+            })
+            .into_any_element(),
         Suggestion::RuleAdd {
             name, dismissed, ..
         } => v_flex()
@@ -1802,7 +1867,7 @@ fn suggestion(
             .gap(px(8.))
             .child(kv(
                 "Rule",
-                text(13., 400, theme.foreground, name.clone()).into_any_element(),
+                text(13., 400, theme.foreground, vis(name)).into_any_element(),
             ))
             .child(kv(
                 "Dismissed",
@@ -2321,7 +2386,7 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
-    fn card_renders_precondition_displays_and_recheck_requires_ask(cx: &mut TestAppContext) {
+    fn card_renders_precondition_displays(cx: &mut TestAppContext) {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/app");
         let fixture = crate::fixture::load(&dir.join("cards.json")).unwrap();
         cx.update(|cx| {
@@ -2330,7 +2395,6 @@ pub(super) mod tests {
             cx.set_global(Clock::Fixed(fixture.now));
         });
         let mut v = serde_json::to_value(&fixture.api.proposals[0]).unwrap();
-        v["action"]["recheck_requires_ask"] = Value::Bool(true);
         v["action"]["precondition_displays"] = serde_json::json!([
             {
                 "bridge": "slack",
@@ -2364,9 +2428,8 @@ pub(super) mod tests {
                 .is_some(),
             "cross-bridge precondition should show evaluating bridge display name"
         );
-        assert!(cx.debug_bounds("recheck-requires-ask").is_some());
 
-        // Switching away from Pending hides the Pending-only recheck_requires_ask notice.
+        // Switching away from Pending keeps card valid without panicking.
         let card = card.unwrap();
         card.update(cx, |c, cx| {
             let mut row = c.proposal().brief.clone();
@@ -2374,71 +2437,5 @@ pub(super) mod tests {
             c.set_state(&row, cx);
         });
         redrawn(cx);
-        assert!(cx.debug_bounds("recheck-requires-ask").is_none());
-    }
-
-    #[gpui::test]
-    fn stale_card_recheck_button_and_max_recheck_review(cx: &mut TestAppContext) {
-        // recheck_count < 3: shows Needs re-check + Re-check button emitting Act::Recheck.
-        let (card, cx) = opened_with(cx, 0, |v| {
-            v["brief"]["state"] = serde_json::json!({
-                "state": "stale",
-                "changed": "gitlab:mr:pay/api!118",
-                "since": "2026-12-15T11:20:00Z"
-            });
-            v["brief"]["recheck_count"] = serde_json::json!(1);
-            v["action"]["recheck_count"] = serde_json::json!(1);
-        });
-        let emitted = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Act>::new()));
-        let seen = emitted.clone();
-        cx.update(|_, cx| {
-            cx.subscribe(&card, move |_, act: &Act, _| {
-                seen.borrow_mut().push(act.clone());
-            })
-            .detach();
-        });
-        redrawn(cx);
-        let id = card.read_with(cx, |c, _| c.proposal().brief.id.as_str().to_owned());
-        assert_eq!(
-            card.read_with(cx, |c, cx| c.state_words(&TimeZone::UTC, cx)),
-            Some("Needs re-check · pay/api!118 changed since this was prepared".to_owned())
-        );
-        let act0: &'static str = format!("{id}-act-0").leak();
-        let act1: &'static str = format!("{id}-act-1").leak();
-        let act2: &'static str = format!("{id}-act-2").leak();
-        let recheck_btn = cx
-            .debug_bounds(act0)
-            .expect("Re-check (1/3) button should render");
-        cx.simulate_click(recheck_btn.center(), gpui::Modifiers::none());
-        cx.run_until_parked();
-        assert_eq!(&*emitted.borrow(), &[Act::Recheck]);
-
-        // recheck_count >= 3: shows Needs your review — changed 3 times with Edit / Dismiss (no Re-check).
-        card.update(cx, |c, cx| {
-            let mut row = c.proposal().brief.clone();
-            row.recheck_count = MAX_PROPOSAL_RECHECKS;
-            c.set_state(&row, cx);
-        });
-        redrawn(cx);
-        assert_eq!(
-            card.read_with(cx, |c, cx| c.state_words(&TimeZone::UTC, cx)),
-            Some("Needs your review — changed 3 times".to_owned())
-        );
-        let edit_btn = cx
-            .debug_bounds(act0)
-            .expect("Edit button should render at max recheck count");
-        let dismiss_btn = cx
-            .debug_bounds(act1)
-            .expect("Dismiss button should render at max recheck count");
-        assert!(cx.debug_bounds(act2).is_none());
-
-        emitted.borrow_mut().clear();
-        cx.simulate_click(dismiss_btn.center(), gpui::Modifiers::none());
-        cx.run_until_parked();
-        assert_eq!(&*emitted.borrow(), &[Act::Dismiss]);
-
-        cx.simulate_click(edit_btn.center(), gpui::Modifiers::none());
-        cx.run_until_parked();
-        assert!(card.read_with(cx, |c, _| c.editing()));
     }
 }

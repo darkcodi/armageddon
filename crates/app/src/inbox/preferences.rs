@@ -69,17 +69,6 @@ impl Card {
 
     pub(super) fn current_preference(&self, t: PreferenceTarget, cx: &App) -> bool {
         self.preference_target(t.card, cx) == Some(t)
-            && self
-                .owner
-                .as_ref()
-                .and_then(|v| v.upgrade())
-                .is_some_and(|v| {
-                    Store::global(cx).is_some_and(|s| {
-                        s.read(cx)
-                            .inbox()
-                            .is_some_and(|i| v.read(cx).allows_preference(t.card, i))
-                    })
-                })
     }
 
     pub(super) fn send_preference(
@@ -137,8 +126,8 @@ impl Card {
             };
             card.update_in(cx, |c, _, cx| {
                 c.set_busy(false, cx);
-                if let Some(view) = &c.owner {
-                    gpui::App::notify(cx, view.entity_id());
+                if let Some(view_id) = c.owner {
+                    gpui::App::notify(cx, view_id);
                 }
                 if feedback && result.is_ok() && c.current_preference(issued, cx) {
                     c.feedback_saved = true;
@@ -241,6 +230,7 @@ impl gpui::Global for PickerZone {}
 
 #[cfg(test)]
 impl Card {
+    #[allow(dead_code)]
     pub(in crate::inbox) fn set_picker_zone(zone: TimeZone, cx: &mut App) {
         cx.set_global(PickerZone(zone));
     }

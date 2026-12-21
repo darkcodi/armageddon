@@ -54,16 +54,6 @@
           "asks": "banner_and_sound",
           "actions": "in_app",
           "bridge_health": "in_app"
-        },
-        "briefings": {
-          "morning": {
-            "on": true,
-            "at": "08:45"
-          },
-          "end_of_day": {
-            "on": true,
-            "at": "17:30"
-          }
         }
       }
     }
@@ -121,16 +111,6 @@
         "asks": "banner_and_sound",
         "actions": "in_app",
         "bridge_health": "in_app"
-      },
-      "briefings": {
-        "morning": {
-          "on": true,
-          "at": "08:45"
-        },
-        "end_of_day": {
-          "on": true,
-          "at": "17:30"
-        }
       }
     }
   }

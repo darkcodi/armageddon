@@ -1,8 +1,6 @@
 use super::{
     ask::AskBar,
-    error,
-    links::{Destination, Route, link},
-    live, ready, state, transcript,
+    error, live, ready, state, transcript,
     words::{self, Tone},
 };
 use crate::{
@@ -66,9 +64,6 @@ fn stoppable(head: &super::SessionBrief, cx: &App) -> bool {
 }
 
 fn ask_id(s: &AgentSession) -> Option<&AskId> {
-    if s.head.automatic_review {
-        return None;
-    }
     match &s.head.state {
         SessionState::NeedsYou { ask } => Some(&ask.id),
         _ => None,
@@ -84,9 +79,7 @@ pub(super) fn get<'a>(id: &SessionId, cx: &'a App) -> Option<&'a AgentSession> {
         .read(cx)
         .client()
         .sessions
-        .open
-        .as_ref()
-        .filter(|s| s.head.id == *id)
+        .open_session(id)
 }
 
 pub fn current(row: &AskRow, cx: &App) -> bool {
@@ -147,7 +140,8 @@ impl Session {
                     store.update(cx, |s, cx| {
                         match got {
                             Ok(page) if page.head.id == this.id => {
-                                s.sessions_mut().session_snapshot(Some(page))
+                                let id = this.id.clone();
+                                s.sessions_mut().session_snapshot(&id, Some(page))
                             }
                             Ok(_) => this.error = Some("Couldn't read this session".into()),
                             Err(e) => this.error = Some(error(&e)),
@@ -200,34 +194,6 @@ impl Session {
             busy: false,
             message,
         }
-    }
-
-    pub fn workstream<'a>(&self, cx: &'a App) -> Option<&'a str> {
-        Some(get(&self.id, cx)?.head.workstream.as_ref()?.id.as_str())
-    }
-
-    pub(super) fn can_follow(&self, cx: &App) -> bool {
-        !self.menu
-            && !self.busy
-            && !self.in_terminal
-            && self.message.read(cx).value().is_empty()
-            && !self
-                .waiting
-                .as_ref()
-                .and_then(|w| w.bar.as_ref())
-                .is_some_and(|b| b.read(cx).writing() || b.read(cx).menu_open())
-    }
-
-    pub fn dismiss(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.menu {
-            self.menu = false;
-            cx.notify();
-            return true;
-        }
-        self.waiting
-            .as_ref()
-            .and_then(|w| w.bar.as_ref())
-            .is_some_and(|bar| bar.update(cx, |b, cx| b.dismiss(cx)))
     }
 
     fn sync(&mut self, cx: &mut Context<Self>) {
@@ -295,7 +261,7 @@ impl Session {
             self.waiting = None;
             return;
         };
-        let epoch = client.sessions.session_epoch;
+        let epoch = client.sessions.session_epoch(&self.id);
         if self
             .waiting
             .as_ref()
@@ -349,7 +315,7 @@ impl Session {
                     || wait.epoch != epoch
                     || wait.bar.is_some()
                     || !store.read(cx).client().sessions.waiting(&this.id, &id)
-                    || store.read(cx).client().sessions.session_epoch != epoch
+                    || store.read(cx).client().sessions.session_epoch(&this.id) != epoch
                 {
                     return;
                 }
@@ -377,7 +343,7 @@ impl Session {
         let Some(store) = Store::global(cx) else {
             return;
         };
-        let epoch = store.read(cx).client().sessions.session_epoch;
+        let epoch = store.read(cx).client().sessions.session_epoch(&self.id);
         self.paging = true;
         self.error = None;
         let result = store.update(cx, |s, _| {
@@ -391,9 +357,12 @@ impl Session {
             let result = result.await;
             let _ = this.update(cx, |this, cx| {
                 this.paging = false;
-                if store.read(cx).client().sessions.session_epoch == epoch {
+                if store.read(cx).client().sessions.session_epoch(&this.id) == epoch {
                     match result {
-                        Ok(page) => store.update(cx, |s, _| s.sessions_mut().older(page)),
+                        Ok(page) => {
+                            let id = this.id.clone();
+                            store.update(cx, |s, _| s.sessions_mut().older(&id, page))
+                        }
                         Err(e) => this.error = Some(error(&e)),
                     }
                 }
@@ -586,7 +555,7 @@ impl Session {
             .flex_1()
             .min_w_0()
             .gap(px(4.))
-            .child(text(22., 600, theme.foreground, words::role(head.role)))
+            .child(text(22., 600, theme.foreground, words::role(head.kind)))
             .child(
                 h_flex()
                     .gap(px(6.))
@@ -600,20 +569,7 @@ impl Session {
                             words::visible(&ws.title),
                         )
                         .max_w_full();
-                        let title = if !paused
-                            && let Some(route) = Route::from_session(cx.entity_id(), head, None, cx)
-                        {
-                            link(
-                                body,
-                                "session-workstream".into(),
-                                route.version(),
-                                cx,
-                                move |_, cx| cx.emit(route.clone()),
-                            )
-                            .into_any_element()
-                        } else {
-                            body.into_any_element()
-                        };
+                        let title = body.into_any_element();
                         l.child(title).child(text(13., 400, muted, "·"))
                     })
                     .child(
@@ -841,31 +797,7 @@ impl Session {
         if matches!(&e.what, EntryWhat::Ask { ask } if ask.state.needs_you()) {
             return div().into_any_element();
         }
-        let finding = if let Some(route) =
-            Route::from_session(cx.entity_id(), &page.head, Some(e), cx)
-            && let Destination::Finding { row, .. } = &route.destination
-            && let Some(store) = Store::global(cx)
-        {
-            let title = crate::inbox::list::row_title(row, store.read(cx).bridges());
-            let label = crate::inbox::look::cut(13., 400, cx.theme().link, words::visible(&title));
-            Some(
-                link(
-                    h_flex()
-                        .mx(px(ui::RING_OUTSET))
-                        .min_w(px(28.))
-                        .h(px(28.))
-                        .px(px(2.))
-                        .child(label),
-                    format!("finding-{}", e.n),
-                    route.version(),
-                    cx,
-                    move |_, cx| cx.emit(route.clone()),
-                )
-                .into_any_element(),
-            )
-        } else {
-            None
-        };
+        let finding: Option<AnyElement> = None;
         let body = transcript::entry(e, prev, finding, cx);
         if i == 0 && page.next.is_none() && e.n > 1 {
             v_flex()

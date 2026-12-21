@@ -149,12 +149,13 @@ impl Store {
                  UNION
                  SELECT DISTINCT we.workstream_id
                  FROM workstream_events we
-                 JOIN events e ON e.rowid = we.event
+                 JOIN events e ON e.bridge_id = we.bridge_id AND e.id = we.event_id
                  WHERE e.subject IN (SELECT value FROM json_each(?1))
                  UNION
                  SELECT DISTINCT we.workstream_id
                  FROM workstream_events we
-                 JOIN event_refs er ON er.event = we.event
+                 JOIN events e ON e.bridge_id = we.bridge_id AND e.id = we.event_id
+                 JOIN event_refs er ON er.event = e.rowid
                  WHERE er.ref IN (SELECT value FROM json_each(?1))",
             )?;
             let mut rows = stmt.query([&refs_json])?;
@@ -359,8 +360,10 @@ impl Store {
 mod tests {
     use armageddon_proto::local_api::agents::SessionState;
     use armageddon_proto::local_api::ids::ModelName;
-    use armageddon_proto::local_api::playbooks::{CreatePlaybook, PlaybookBudget};
-    use armageddon_proto::local_api::proposals::AgentRole;
+    use armageddon_proto::local_api::playbooks::{
+        CreatePlaybook, PlaybookAutonomy, PlaybookBudget,
+    };
+    use armageddon_proto::local_api::proposals::{AgentKind, SubagentCapability};
     use armageddon_proto::local_api::workstreams::{
         AddNote, CreateWorkstream, Priority, SetWorkstreamState, WorkstreamState,
     };
@@ -370,7 +373,7 @@ mod tests {
 
     use super::*;
     use crate::store::time::to_ns;
-    use crate::store::{MayPropose, Mode, Registration, SessionRecord, Store};
+    use crate::store::{Mode, Registration, SessionRecord, Store};
 
     fn ts(hm: &str) -> Timestamp {
         format!("2026-12-15T{hm}:00Z").parse().unwrap()
@@ -395,14 +398,19 @@ mod tests {
         .unwrap();
         let mut rec = SessionRecord {
             id: sid(n),
-            role: AgentRole::Drafter,
+            kind: AgentKind::Subagent,
+            capability: SubagentCapability::ReadOnly,
             workstream,
-            thread: None,
-            proposes: MayPropose::Any,
+            parent_session: None,
+            playbook: None,
+            label: None,
             cwd: format!("/runs/{n}"),
-            claude: format!("0193f000-0000-7000-8000-{n:012}"),
+            claude_session_id: format!("0193f000-0000-7000-8000-{n:012}"),
             model: ModelName::try_from("sonnet").unwrap(),
             state: queued,
+            queued_turn: None,
+            given_through: 0,
+            pressed_through: 0,
             started_at: ts(started),
             ended_at: None,
             ran_ms: 0,
@@ -502,6 +510,7 @@ mod tests {
                         goal: Some("Goal".into()),
                         priority: Priority::Normal,
                         links: vec![],
+                        folders: vec![],
                     },
                     ts(created).as_jiff(),
                 )
@@ -556,9 +565,9 @@ mod tests {
                 &CreatePlaybook {
                     name: "Follow up".into(),
                     enabled: true,
-                    when: "When a message asks a question".into(),
-                    do_instructions: "Draft a reply".into(),
-                    model: ModelName::try_from("sonnet").unwrap(),
+                    prompt: "When a message asks a question, draft a reply.".into(),
+                    autonomy: PlaybookAutonomy::ProposeOnly,
+                    model: Some(ModelName::try_from("sonnet").unwrap()),
                     budget: PlaybookBudget::default(),
                     preset: None,
                 },

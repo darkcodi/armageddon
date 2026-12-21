@@ -2,7 +2,6 @@
 //! revision have distinct Activity IDs and can have different outcomes.
 pub(crate) mod data;
 mod detail;
-pub(crate) use detail::sent;
 #[cfg(test)]
 mod fixtures;
 mod list;
@@ -11,7 +10,7 @@ mod tests;
 mod words;
 
 use armageddon_proto::local_api::{
-    ActivityId, Topic,
+    ActivityId, Topic, WorkstreamId,
     activity::{ActivityFilter, ActivityItem, ActivityPage, Happened, ListActivity},
     proposals::GetProposal,
 };
@@ -28,6 +27,7 @@ pub(crate) struct Activity {
     menu_items: Vec<FocusHandle>,
     _timer: gpui::Task<()>,
     menu: bool,
+    pub(crate) embedded: bool,
     pub(crate) after_toggle: bool,
     query: ListActivity,
     page: ActivityPage,
@@ -43,11 +43,26 @@ pub(crate) struct Activity {
 }
 
 impl Activity {
-    pub(crate) fn menu_open(&self) -> bool {
-        self.menu
+    #[cfg(test)]
+    pub(crate) fn new(cx: &mut Context<Self>) -> Self {
+        Self::with_workstream(
+            "ws_00000000000000000000000000"
+                .parse()
+                .expect("valid sentinel workstream id"),
+            false,
+            cx,
+        )
     }
 
-    pub(crate) fn new(cx: &mut Context<Self>) -> Self {
+    pub(crate) fn for_workstream(workstream_id: WorkstreamId, cx: &mut Context<Self>) -> Self {
+        Self::with_workstream(workstream_id, true, cx)
+    }
+
+    fn with_workstream(
+        workstream_id: WorkstreamId,
+        embedded: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let rows = ListState::new(0, ListAlignment::Top, px(160.));
         let view = cx.weak_entity();
         rows.set_scroll_handler(move |_, _, cx| {
@@ -83,8 +98,15 @@ impl Activity {
             filter_focus: cx.focus_handle().tab_stop(true),
             menu_items: crate::ui::menu_items(list::MENU_ITEMS, cx),
             menu: false,
+            embedded,
             after_toggle: false,
-            query: ListActivity::default(),
+            query: ListActivity {
+                workstream_id,
+                filter: ActivityFilter::All,
+                archived: false,
+                before: None,
+                limit: None,
+            },
             page: data::empty(),
             rows,
             selected: None,
@@ -155,8 +177,11 @@ impl Activity {
             self.detail = None;
         }
         if fresh
+            && !self.embedded
             && feed.epoch == feed.serial
-            && self.query == ListActivity::default()
+            && self.query.filter == ActivityFilter::All
+            && !self.query.archived
+            && self.query.before.is_none()
             && (feed.first.next.is_none()
                 || (self.page.items.len() <= feed.first.items.len()
                     && self
@@ -165,9 +190,28 @@ impl Activity {
                         .is_none_or(|id| feed.first.items.iter().any(|row| &row.id == id))))
         {
             self.replace(feed.first.clone(), cx);
+        } else if fresh
+            && self.embedded
+            && self.query.filter == ActivityFilter::All
+            && !self.query.archived
+            && self.query.before.is_none()
+            && feed.first.next.is_none()
+        {
+            let filtered = ActivityPage {
+                items: feed
+                    .first
+                    .items
+                    .iter()
+                    .filter(|item| item.workstream_id == self.query.workstream_id)
+                    .cloned()
+                    .collect(),
+                next: None,
+            };
+            self.replace(filtered, cx);
         } else if !fresh
             && before + 1 == feed.serial
             && let Some(item) = &feed.last
+            && (!self.embedded || item.workstream_id == self.query.workstream_id)
             && let Some(row) = self.page.items.iter_mut().find(|r| r.id == item.id)
         {
             // Filters depend on kind and original authorship, never on outcome.

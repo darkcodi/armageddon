@@ -215,8 +215,8 @@ async fn cleanup_removes_the_run_and_its_transcripts_and_nothing_else() {
     }
     let r = run(p.config(&["mcp", "tools"])).await;
     assert!(r.cleanup.ok(), "{:?}", r.cleanup);
-    // mcp: one session; tools: five roles and a control that resumes the drafter.
-    assert_eq!(r.cleanup.transcripts_removed, 6, "{:?}", r.cleanup);
+    // mcp: one session; tools: lead, subagent-read, and subagent-write.
+    assert_eq!(r.cleanup.transcripts_removed, 4, "{:?}", r.cleanup);
     assert!(!p.root.join("run").exists(), "the run folder is gone");
     assert_eq!(fs::read_to_string(&theirs).unwrap(), "their bytes\n");
     assert_eq!(fs::read_to_string(&other).unwrap(), "their bytes\n");

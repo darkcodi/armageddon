@@ -28,7 +28,6 @@
             "ask": {
               "id": "ask_01JFQ00000000000000COLUMN1",
               "session": "ses_01JFN000000000000000CODER2",
-              "role": "coder",
               "workstream": {
                 "id": "ws_01JFW000000000000000000BMN",
                 "title": "Billing: move to minor units"
@@ -55,7 +54,8 @@
                   "index": 0
                 },
                 "at": "2026-12-15T11:19:00Z"
-              }
+              },
+              "kind": "subagent"
             }
           }
         }

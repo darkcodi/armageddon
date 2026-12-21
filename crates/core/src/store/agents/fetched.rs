@@ -147,7 +147,6 @@ impl Store {
         if !open {
             return Err(conflict("the run has ended"));
         }
-        super::assistant::ordinary(&tx, session_seq)?;
         Self::keep_fetched(&tx, session_seq, run_seq, r#ref, what, at)?;
         tx.commit()?;
         Ok(())

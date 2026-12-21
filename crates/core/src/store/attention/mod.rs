@@ -5,8 +5,7 @@ mod rules;
 pub(super) use rules::{Rules, sources};
 
 use armageddon_proto::local_api::attention::{
-    Attention, BriefingTime, FocusOn, NotificationSettings, OutsideHours, Person, SetAttention,
-    StartFocus,
+    Attention, FocusOn, NotificationSettings, OutsideHours, Person, SetAttention, StartFocus,
 };
 use armageddon_proto::local_api::{ApiError, ApiErrorCode, BreakThrough, ProposalId};
 use armageddon_proto::{Actor, Timestamp};
@@ -69,24 +68,6 @@ pub(super) fn read(conn: &Connection) -> Result<Attention, StoreError> {
     Ok(set.attention)
 }
 
-// Keep the anchor when a form changes only the order of the days or unrelated
-// settings. A disabled slot or an unfinished first run has no eligible time.
-fn anchor(
-    old: &BriefingTime,
-    new: &BriefingTime,
-    days_changed: bool,
-    since: Option<i64>,
-    at: i64,
-) -> Option<i64> {
-    if !new.on {
-        None
-    } else if days_changed || old != new {
-        Some(at)
-    } else {
-        since
-    }
-}
-
 impl Store {
     pub fn attention(&self) -> Result<Attention, StoreError> {
         let tx = self.conn.unchecked_transaction()?;
@@ -109,7 +90,7 @@ impl Store {
         &mut self,
         set: &SetAttention,
         at: jiff::Timestamp,
-        zone: &TimeZone,
+        _zone: &TimeZone,
     ) -> Result<Attention, CallError> {
         set.check().map_err(invalid_all)?;
         let now = ns(at)?;
@@ -123,31 +104,6 @@ impl Store {
                 "Attention settings changed or the revision is exhausted",
             ));
         }
-        super::briefings::sync(&tx, &old, at, zone)?;
-        let days_changed = armageddon_proto::local_api::attention::Weekday::ALL
-            .iter()
-            .any(|day| {
-                new.working_hours.days.contains(day) != old.working_hours.days.contains(day)
-            });
-        let (done, morning, evening): (bool, Option<i64>, Option<i64>) = tx.query_row(
-            "SELECT first_run_done_at IS NOT NULL, morning_since, evening_since
-             FROM attention WHERE singleton = 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        let since = |before, after, previous| {
-            if done {
-                anchor(before, after, days_changed, previous, now)
-            } else {
-                None
-            }
-        };
-        let morning = since(&old.briefings.morning, &new.briefings.morning, morning);
-        let evening = since(
-            &old.briefings.end_of_day,
-            &new.briefings.end_of_day,
-            evening,
-        );
         tx.execute("DELETE FROM attention_people", [])?;
         for (pos, person) in std::mem::take(&mut new.focus.people.people)
             .into_iter()
@@ -176,9 +132,9 @@ impl Store {
         new.revision = 0;
         let json = serde_json::to_string(&new).map_err(|e| StoreError::decode("attention", e))?;
         tx.execute(
-            "UPDATE attention SET revision = revision + 1, settings = ?1, settings_changed_at = ?2,
-             morning_since = ?3, evening_since = ?4 WHERE singleton = 1",
-            params![json, now, morning, evening],
+            "UPDATE attention SET revision = revision + 1, settings = ?1, settings_changed_at = ?2
+             WHERE singleton = 1",
+            params![json, now],
         )?;
         let answer = read(&tx)?;
         tx.commit()?;
@@ -198,15 +154,9 @@ impl Store {
             return Ok(done);
         }
         let at = ns(now)?;
-        let slots = read(&tx)?.briefings;
         tx.execute(
-            "UPDATE attention SET first_run_done_at = ?1, morning_since = ?2, evening_since = ?3
-                    WHERE singleton = 1",
-            params![
-                at,
-                slots.morning.on.then_some(at),
-                slots.end_of_day.on.then_some(at)
-            ],
+            "UPDATE attention SET first_run_done_at = ?1 WHERE singleton = 1",
+            params![at],
         )?;
         tx.commit()?;
         Ok(now.into())
@@ -234,8 +184,7 @@ impl Store {
         )?;
         let rules = Rules::new(&settings, Calendar::new(&settings, zone).date(now))?;
         let (_, asks) = super::agents::asks::waiting(&tx, 0)?;
-        let events = super::agents::triage::inbox_events_count(&tx)?;
-        let held = rules.held(&tx, asks.saturating_add(events))?;
+        let held = rules.held(&tx, asks)?;
         tx.commit()?;
         Ok(FocusOn {
             started_at: now.into(),

@@ -12,7 +12,7 @@ use std::time::Duration;
 use armageddon_agents::fake::FakeHost;
 use armageddon_agents::mcp::endpoint::{End, Endpoint, SECRET_ENV};
 use armageddon_agents::mcp::{Bounds, RunRef, Server};
-use armageddon_agents::model::{McpTool, Role};
+use armageddon_agents::model::{AgentKind, McpTool, SubagentCapability};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -108,7 +108,7 @@ async fn it_relays_a_whole_session_and_exits_when_claude_closes() {
     let d = dir();
     let e = endpoint(d.path());
     let (socket, secret) = (e.path().to_owned(), e.secret().to_owned());
-    let host = FakeHost::new(Role::Assistant);
+    let host = FakeHost::new(AgentKind::Lead, SubagentCapability::ReadOnly);
     let server = Server::new(
         Arc::new(host.clone()),
         RunRef("r".into()),
@@ -124,9 +124,11 @@ async fn it_relays_a_whole_session_and_exits_when_claude_closes() {
         .await;
     let v = r.ask(1, "tools/list", json!({})).await;
     let tools = v["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 14);
     assert!(tools.iter().any(|t| t["name"] == "withdraw_proposal"));
-    assert!(tools.iter().all(|t| t["name"] != "pin_set"));
+    assert!(tools.iter().any(|t| t["name"] == "spawn_subagent"));
+    assert!(tools.iter().any(|t| t["name"] == "pin_set"));
+    assert!(tools.iter().all(|t| t["name"] != "bridge_request"));
     let v = r
         .ask(
             2,
@@ -204,7 +206,7 @@ async fn a_line_over_the_bound_is_answered_by_the_relay_and_it_goes_on() {
     let d = dir();
     let e = endpoint(d.path());
     let (socket, secret) = (e.path().to_owned(), e.secret().to_owned());
-    let host = FakeHost::new(Role::Drafter);
+    let host = FakeHost::new(AgentKind::Subagent, SubagentCapability::ReadOnly);
     let server = Server::new(Arc::new(host), RunRef("r".into()), Bounds::default());
     let served = tokio::spawn(e.serve(server));
     let mut r = relay(&socket, Some(&secret));

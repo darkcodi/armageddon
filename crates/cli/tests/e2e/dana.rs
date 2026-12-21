@@ -1,5 +1,6 @@
-//! Dana's fresh mention from fixtures/scenarios/slack.toml. Both paths stop
-//! with a pending draft. Only the scripted test continues through approval.
+//! Dana's fresh mention from fixtures/scenarios/slack.toml through the v0.3.0 flow:
+//! Categorizer → Workstream Proposal → Approve → Lead → Propose Action → Approve → Execute.
+//! Only the model and the Slack server are scripted; the real `armctl mcp` relay and hook run.
 
 use std::ffi::OsString;
 use std::fs;
@@ -19,7 +20,6 @@ use crate::harness::{Api, E2e, Played, armctl};
 use crate::m4::{get, key_of};
 use crate::relay::Relay;
 
-mod ask;
 mod permission;
 
 const MESSAGE: &str = "slack:msg:C0123:1734259200.000100";
@@ -80,7 +80,17 @@ async fn dana_scripted() {
     let script_json = json!({
         "inference":[{"emit":{"type":"result","subtype":"success","is_error":false,
             "total_cost_usd":0.001,"structured_output":{"verdicts":[
-                {"event":"e1","playbook":"$PLAYBOOK_ID","workstream_action":"none","needs_you":true,"why":"Dana asked."}
+                {
+                    "event":"e1",
+                    "action":"propose_workstream",
+                    "workstream_ids":[],
+                    "proposal_key":"new_1",
+                    "proposal_title":"PAY-42 mention from Dana",
+                    "proposal_goal":"Reply to Dana about PAY-42",
+                    "proposal_priority":"high",
+                    "proposal_folders":[],
+                    "why":"Dana asked."
+                }
             ]}}}],
         "on_start":[{"emit":{"type":"system","subtype":"init","session_id":"$SESSION",
             "tools":["mcp__armageddon__propose_action"],"model":"claude-haiku",
@@ -90,24 +100,25 @@ async fn dana_scripted() {
     });
     let (program, env) = scripted(&e, &script_json);
     let (bridge, calls) = recorded_bridge();
-    let reply = check(&mut e, &bridge, program, env, Duration::from_secs(45)).await;
+    let (reply, ws_id) = check(&mut e, &bridge, program, env, Duration::from_secs(45)).await;
     assert_eq!(reply["action"]["payload"], draft["payload"]);
     assert!(
         fs::read_to_string(log.join("stdin.txt"))
             .unwrap()
             .contains(TEXT)
     );
-    assert!(
-        fs::read_to_string(log.join("stdin.jsonl"))
-            .unwrap()
-            .contains(MESSAGE)
-    );
+    let lead_stdin = fs::read_to_string(log.join("stdin.jsonl")).unwrap();
+    assert!(lead_stdin.contains(MESSAGE), "{lead_stdin}");
+    assert!(lead_stdin.contains("<<<DATA "), "{lead_stdin}");
     let settings = PathBuf::from(fs::read_to_string(log.join("checked")).unwrap());
     assert!(!settings.parent().unwrap().exists());
 
     // No new intake or model on either restart. The app peer alone decides.
     e.boot().await;
     let mut app = e.api().await;
+    // Event is linked to the approved workstream.
+    let ev_list = app.ok("events.list", json!({"workstream_id": ws_id})).await;
+    assert_eq!(ev_list["items"].as_array().unwrap().len(), 1);
     let id = reply["brief"]["id"].as_str().unwrap();
     let approved = review(&mut app, &e, &bridge, &calls, &reply).await;
     let key = key_of(&approved);
@@ -141,14 +152,14 @@ async fn dana_scripted() {
         .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["accepted"], 1);
-    let sent = activity(&mut app, &approved).await;
+    let sent = activity(&mut app, &ws_id, &approved).await;
     drop(app);
     e.restart().await;
     let mut app = e.api().await;
     // Replaying the original approval cannot reserve a second key.
     let replay = app.call("proposals.approve", approval(&reply)).await;
     assert_eq!(replay["error"]["code"], "conflict", "{replay}");
-    assert_eq!(activity(&mut app, &approved).await, sent);
+    assert_eq!(activity(&mut app, &ws_id, &approved).await, sent);
     assert_eq!(
         get(&mut app, id).await["action"]["payload"],
         draft["payload"]
@@ -203,8 +214,13 @@ async fn review(app: &mut Api, e: &E2e, bridge: &Played, calls: &Relay, reply: &
     approved
 }
 
-async fn activity(app: &mut Api, approved: &Value) -> Value {
-    let page = app.ok("activity.list", json!({"limit":50})).await;
+async fn activity(app: &mut Api, ws_id: &str, approved: &Value) -> Value {
+    let page = app
+        .ok(
+            "activity.list",
+            json!({"workstream_id": ws_id, "limit": 50}),
+        )
+        .await;
     let mut actions = page["items"]
         .as_array()
         .unwrap()
@@ -314,11 +330,7 @@ async fn check(
     program: PathBuf,
     env: Env,
     timeout: Duration,
-) -> Value {
-    let script_path = env
-        .iter()
-        .find(|(k, _)| k == "FAKE_CLAUDE_SCRIPT")
-        .map(|(_, v)| PathBuf::from(v));
+) -> (Value, String) {
     boot(e, program, env).await;
     let mut api = e.api().await;
     api.ok(
@@ -341,45 +353,75 @@ async fn check(
         json!([{"bridge":"slack","kind":"message.reply","level":"ask"}])
     );
     let mut settings = api.ok("agents.settings_get", json!({})).await;
-    settings["triage_timing"] = json!({
+    settings["categorizer"]["timing"] = json!({
         "debounce_seconds": 1,
         "cooldown_seconds": 0,
-        "fast_lane_cooldown_seconds": 0
+        "fast_lane_cooldown_seconds": null
     });
     api.ok("agents.settings_put", json!({"settings": settings}))
         .await;
+    // Playbook exists in v0.3.0; Categorizer never sees it.
     let pb = api
         .ok(
             "playbooks.create",
             json!({
                 "name": "Reply to questions",
                 "enabled": true,
-                "when": "Someone mentions me directly with a question.",
-                "do_instructions": "Draft a concise reply proposal.",
-                "model": "sonnet",
-                "budget": {
-                    "max_runs_per_hour": 3,
-                    "max_open_per_subject": 1
-                }
+                "prompt": "Draft a concise reply proposal.",
+                "autonomy": "propose_only"
             }),
         )
         .await;
-    let pb_id = pb["id"].as_str().unwrap();
-    if let Some(script_path) = script_path {
-        let body = fs::read_to_string(&script_path).unwrap();
-        fs::write(&script_path, body.replace("$PLAYBOOK_ID", pb_id)).unwrap();
-    }
+    assert!(pb["id"].as_str().unwrap().starts_with("pb_"));
+
+    let mut home = e.api().await;
+    home.ok("subscribe", json!({"topic":"home"})).await;
     let mut inbox = e.api().await;
     inbox.ok("subscribe", json!({"topic":"inbox"})).await;
+
     let (status, body) = e
         .push(token, "/v1/events", &json!({"events":[mention()]}))
         .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["accepted"], 1);
+
+    // 1. Wait for Categorizer to propose a workstream (no Lead launched yet).
+    let wsp_id = tokio::time::timeout(timeout, async {
+        loop {
+            let props = api.ok("workstream_proposals.list", json!({})).await;
+            let list = props["proposals"].as_array().unwrap();
+            if let Some(p) = list.first() {
+                assert_eq!(list.len(), 1);
+                break p["id"].as_str().unwrap().to_owned();
+            }
+            let _ = home.push(Duration::from_secs(1)).await;
+        }
+    })
+    .await
+    .expect("no workstream proposal before deadline");
+    assert!(
+        api.ok("agents.list", json!({})).await["sessions"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "Lead must not launch before workstream proposal is approved"
+    );
+
+    // 2. Approve the workstream proposal -> binds Lead session & wakes it with Dana's event.
+    let approved_ws = api
+        .ok("workstream_proposals.approve", json!({"id": wsp_id}))
+        .await;
+    let ws_id = approved_ws["id"].as_str().unwrap().to_owned();
+    let lead_id = approved_ws["lead_session"]
+        .as_str()
+        .expect("lead_session bound on approve")
+        .to_owned();
+
+    // 3. Wait for Lead to propose the reply and return to idle.
     let draft = tokio::time::timeout(timeout, async {
         loop {
-            let sessions = api.ok("agents.list", json!({})).await;
-            let state = &sessions["sessions"][0]["state"]["state"];
+            let lead = api.ok("agents.get", json!({"session": lead_id})).await;
+            let state = &lead["head"]["state"]["state"];
             if state == "failed" {
                 break None;
             }
@@ -392,8 +434,7 @@ async fn check(
                 assert_eq!(row["state"]["state"], "pending");
                 assert_eq!(row["what"]["kind"], "message.reply");
                 assert_eq!(row["what"]["bridge"], "slack");
-                if state == "done" {
-                    assert_eq!(sessions["sessions"].as_array().unwrap().len(), 1);
+                if state == "idle" || state == "done" {
                     break Some(api.ok("proposals.get", json!({"id":row["id"]})).await);
                 }
             }
@@ -401,11 +442,11 @@ async fn check(
         }
     })
     .await;
-    drop((inbox, api));
+    drop((home, inbox, api));
     e.stop().await;
     let proposal = draft
         .expect("no pending draft before deadline")
-        .expect("drafter failed");
+        .expect("lead failed");
     let action = &proposal["action"];
     assert_eq!(action["payload"]["in"], MESSAGE);
     assert!(
@@ -428,7 +469,7 @@ async fn check(
             .any(|found| found["bridge"] == "slack" && found["event"]["id"] == MESSAGE)
     );
     nothing_sent(e, bridge);
-    proposal
+    (proposal, ws_id)
 }
 
 fn action_posts(bridge: &Played) -> usize {

@@ -1,62 +1,60 @@
 //! The agent host's stores over core's: [`CoreStore`] is the host's [`HostStore`] and the
 //! intake's [`IntakeStore`]. Each call is one job on the store's thread, so a write is one of
 //! core's transactions; once queued, it runs to its end whether or not its caller still waits.
-//!
-//! Core keeps the host's record as JSON it never reads, so one rule of the host's is kept here,
-//! in the job that writes: a record's question is a waiting ask of its own session, named only
-//! while the session needs you. The store's thread runs one job at a time, so nothing comes
-//! between the check and the write.
 
-use armageddon_agents::host::store::Current;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use armageddon_agents::categorizer::{ActiveWorkstream, PendingProposal};
+use armageddon_agents::host::store::Current;
 use armageddon_agents::host::{
-    AskAdapter, AskChanges, AskSaved, AssistantFinish, AssistantPending, AssistantPreview,
-    BudgetVerdict, DrafterGuidance, EventWorkstream, HostSessionId, HostStore, IntakeStore,
-    Interrupted, NewAsk, RunOutcome, SessionRecord, StoreError, StoredEvent, Submitted, ThreadKey,
-    TriageWrite, WaitingQuestion, agent_role,
+    AskChanges, AskSaved, CategorizeWrite, EventWorkstream, HostSessionId, HostStore, IntakeStore,
+    Interrupted, LiveSessionConfig, MAX_EVENTS_AFTER, NewAsk, RunOutcome, SessionRecord,
+    StoreError, StoredEvent, WaitingQuestion,
 };
 use armageddon_agents::mcp::RunRef;
-use armageddon_agents::model::Role;
-use armageddon_agents::prompt::Guidance;
+use armageddon_agents::model::{AgentKind, SubagentCapability};
 use armageddon_agents::runtime::BoxFuture;
-use armageddon_agents::triage::{OpenProposal, OpenRun, OpenWork, OpenWorkstream, WorkstreamOp};
+use armageddon_agents::sandbox::{canonical_existing, default_deny_read_with_socket};
 use armageddon_core::store::{
-    AgentsError, AskChanges as CoreChanges, AskSaved as CoreSaved, NewAsk as CoreAsk,
-    NewEventDecision, OpenWorkContext, PlaybookBudgetCheck, RunOutcome as CoreOutcome,
-    SessionRecord as CoreRecord, Store, StoreError as CoreError, TriageWrite as CoreTriage,
+    AgentsError, AskChanges as CoreChanges, AskSaved as CoreSaved, CategorizationBatch,
+    CategorizeAction as CoreCatAction, CategorizeItem, NewAsk as CoreAsk, NewWorkstreamProposal,
+    OpenWorkContext, RunOutcome as CoreOutcome, SessionRecord as CoreRecord, Store,
+    StoreError as CoreError,
 };
-use armageddon_proto::Event;
-use armageddon_proto::hello::Account;
-use armageddon_proto::ids::{BridgeId, EventId, OpaqueId, Ref};
+use armageddon_proto::ids::{BridgeId, EventId, Ref};
 use armageddon_proto::local_api::agents::SessionState;
 use armageddon_proto::local_api::agents::asks::{Answer, AskRow, AskState};
-use armageddon_proto::local_api::agents::assistant::Ask;
 use armageddon_proto::local_api::agents::transcript::{Entry, EntryWhat};
-use armageddon_proto::local_api::bounds::MAX_LABEL_CHARS;
-use armageddon_proto::local_api::ids::{AskId, PlaybookId, RuleId, WorkstreamId};
-use armageddon_proto::local_api::playbooks::Playbook;
-use armageddon_proto::local_api::triage::WorkstreamDecision;
+use armageddon_proto::local_api::ids::{AskId, WorkstreamId, WorkstreamProposalId};
 use armageddon_proto::local_api::workstreams::{
-    CreateWorkstream, Priority, SetWorkstreamState, WorkstreamState,
+    GetWorkstream, ListWorkstreams, Priority, WorkstreamState,
 };
-use armageddon_proto::text::cleaned;
 use armageddon_proto::time::Timestamp;
-use armageddon_proto::{ActionKind, StandardActionKind};
 
-use super::record::{from_core, thread_key, to_core};
-use super::{assistant, errors};
-use crate::changes::Changes;
+use super::errors;
+use super::record::{from_core, to_core};
+use crate::changes::{Changes, LeadWake};
 use crate::store::StoreHandle;
 
-/// Core's store, for the host and its intake.
+/// Runtime paths used by [`CoreStore::live_session_config`] to build dynamic sandboxes.
+#[derive(Clone, Debug, Default)]
+pub struct SandboxPaths {
+    pub home: Option<PathBuf>,
+    pub data_dir: Option<PathBuf>,
+    pub runtime_dir: Option<PathBuf>,
+    pub api_socket: Option<PathBuf>,
+}
+
+/// Core's store, for the host and its Categorizer intake.
 #[derive(Clone)]
 pub struct CoreStore {
     store: StoreHandle,
     changes: Arc<Changes>,
+    sandbox: SandboxPaths,
 }
 
-/// Why a write's job refused: core's refusal, or the host's rule.
 enum Refused {
     Core(AgentsError),
     Host(StoreError),
@@ -79,12 +77,19 @@ impl CoreStore {
         Self::with_changes(store, Arc::default())
     }
 
-    /// Mark commits on the store thread, even if the host drops the waiting future.
     pub fn with_changes(store: StoreHandle, changes: Arc<Changes>) -> Self {
-        Self { store, changes }
+        Self {
+            store,
+            changes,
+            sandbox: SandboxPaths::default(),
+        }
     }
 
-    /// One read: core's own error, as the host's.
+    pub fn with_sandbox(mut self, sandbox: SandboxPaths) -> Self {
+        self.sandbox = sandbox;
+        self
+    }
+
     async fn read<T, F>(&self, f: F) -> Result<T, StoreError>
     where
         T: Send + 'static,
@@ -93,8 +98,6 @@ impl CoreStore {
         self.store.call(f).await.map_err(errors::call)
     }
 
-    /// One write: its refusal carried out of the job inside its answer, since the job's own
-    /// error is the store's.
     async fn write<T, F>(&self, f: F) -> Result<T, StoreError>
     where
         T: Send + 'static,
@@ -110,24 +113,10 @@ impl CoreStore {
     }
 }
 
-/// Automatic review and Coder records are created by claim_review and claim_coder only. A
-/// marker in host JSON alone cannot turn an ordinary session into a private job.
-fn ordinary(record: &SessionRecord) -> Result<(), StoreError> {
-    record.check_incident_marker(false)?;
-    if record.setup.first.kind == armageddon_agents::host::TurnKind::Review {
-        return Err(StoreError::Conflict("Reserved review session.".into()));
-    }
-    if record.is_coder() {
-        return Err(StoreError::Conflict("Reserved coder session.".into()));
-    }
-    Ok(())
-}
-
 fn conflict(why: String) -> Refused {
     Refused::Host(StoreError::Conflict(why))
 }
 
-/// A record on its way to core, with what the host's rule reads of it.
 struct Next {
     core: CoreRecord,
     question: Option<WaitingQuestion>,
@@ -136,7 +125,6 @@ struct Next {
 
 impl Next {
     fn of(r: &SessionRecord) -> Result<Self, StoreError> {
-        ordinary(r)?;
         Ok(Self {
             core: to_core(r)?,
             question: r.question.clone(),
@@ -148,8 +136,6 @@ impl Next {
         r.as_ref().map(Self::of).transpose()
     }
 
-    /// A question must match its whole ask, including the call key. A permission can be
-    /// first in the brief and will be withdrawn at run end, so never use the brief here.
     fn check(
         &self,
         s: &Store,
@@ -178,8 +164,6 @@ impl Next {
     }
 }
 
-/// Before a call that ends `ask` with no next record: the session's record doesn't name it
-/// as its question.
 fn not_its_question(s: &Store, ask: &AskId) -> Result<(), Refused> {
     let Some(row) = s.ask_row(ask)? else {
         return Ok(());
@@ -239,35 +223,11 @@ fn now() -> jiff::Timestamp {
     jiff::Timestamp::now()
 }
 
+fn usd(micros: u64) -> f64 {
+    armageddon_agents::governor::day::usd(micros)
+}
+
 impl HostStore for CoreStore {
-    fn assistant(&self) -> BoxFuture<'_, Result<Option<HostSessionId>, StoreError>> {
-        Box::pin(self.read(|s| Ok(s.assistant()?.session)))
-    }
-
-    fn pending_assistant(&self) -> BoxFuture<'_, Result<Option<AssistantPending>, StoreError>> {
-        Box::pin(self.write(|s, _| Ok(assistant::pending(s)?)))
-    }
-
-    fn submit_assistant(
-        &self,
-        request: Ask,
-        adapter: AskAdapter,
-        at: Timestamp,
-    ) -> BoxFuture<'_, Result<Submitted, StoreError>> {
-        Box::pin(self.write(move |s, c| Ok(assistant::submit(s, c, request, adapter, at)?)))
-    }
-
-    fn preview_assistant(
-        &self,
-        preview: AssistantPreview,
-    ) -> BoxFuture<'_, Result<u64, StoreError>> {
-        Box::pin(self.write(move |s, c| Ok(assistant::preview(s, c, preview)?)))
-    }
-
-    fn finish_assistant(&self, finish: AssistantFinish) -> BoxFuture<'_, Result<(), StoreError>> {
-        Box::pin(self.write(move |s, c| Ok(assistant::finish(s, c, finish)?)))
-    }
-
     fn new_id(&self) -> Result<HostSessionId, StoreError> {
         armageddon_core::ids::session_id(now()).map_err(|e| StoreError::Failed(e.to_string()))
     }
@@ -280,10 +240,7 @@ impl HostStore for CoreStore {
             let Some(stored) = s.agent_session_record(&id)? else {
                 return Ok(None);
             };
-            let record = from_core(stored).map_err(Refused::Host)?;
-            assistant::check_marker(&record, s.assistant()?.session.as_ref() == Some(&id))?;
-            ordinary(&record).map_err(Refused::Host)?;
-            Ok(Some(record))
+            Ok(Some(from_core(stored).map_err(Refused::Host)?))
         }))
     }
 
@@ -292,33 +249,15 @@ impl HostStore for CoreStore {
         record: SessionRecord,
         at: Timestamp,
     ) -> BoxFuture<'_, Result<AskChanges, StoreError>> {
-        self.save_with_guides(record, Vec::new(), at)
-    }
-
-    fn save_with_guides(
-        &self,
-        record: SessionRecord,
-        guides: Vec<RuleId>,
-        at: Timestamp,
-    ) -> BoxFuture<'_, Result<AskChanges, StoreError>> {
         Box::pin(async move {
             let next = Next::of(&record)?;
-            let panel = record.is_panel();
-            let check = super::investigate::first_save().map(|check| (check, record.setup));
             let saved = self
                 .write(move |s, c| {
-                    if panel != (s.assistant()?.session.as_ref() == Some(&next.core.id)) {
-                        return Err(conflict("inconsistent panel identity".into()));
-                    }
-                    if let Some((check, setup)) = check {
-                        check.validate(s, &setup)?;
-                    }
                     next.check(s, None, None)?;
-                    Ok(s.save_session_with_guides(&next.core, &guides, at)
-                        .inspect(|r| {
-                            c.session(&r.asks);
-                            c.pins(r.pins.iter().cloned());
-                        })?)
+                    Ok(s.save_session(&next.core, at).inspect(|r| {
+                        c.session(&r.asks);
+                        c.pins(r.pins.iter().cloned());
+                    })?)
                 })
                 .await?;
             Ok(changes(saved.asks))
@@ -361,22 +300,86 @@ impl HostStore for CoreStore {
             self.read(|s| s.open_agent_sessions())
                 .await?
                 .into_iter()
-                .map(|row| {
-                    let record = from_core(row)?;
-                    ordinary(&record)?;
-                    Ok(record)
-                })
+                .map(from_core)
                 .collect()
         })
     }
 
-    fn drafter_of(
+    fn live_session_config(
         &self,
-        thread: ThreadKey,
-    ) -> BoxFuture<'_, Result<Option<HostSessionId>, StoreError>> {
+        id: HostSessionId,
+    ) -> BoxFuture<'_, Result<Option<LiveSessionConfig>, StoreError>> {
+        let sandbox = self.sandbox.clone();
         Box::pin(async move {
-            let key = thread_key(&thread);
-            self.read(move |s| s.drafter_of(&key)).await
+            self.read(move |s| {
+                let Some(stored) = s.agent_session_record(&id)? else {
+                    return Ok(None);
+                };
+                let rec = stored.record;
+                let write_dirs = match (rec.kind, rec.capability, rec.workstream.as_ref()) {
+                    (AgentKind::Subagent, SubagentCapability::WriteFolders, Some(ws_id)) => {
+                        match s.workstream(&GetWorkstream { id: ws_id.clone() }) {
+                            Ok(ws) => {
+                                let raw: Vec<PathBuf> =
+                                    ws.head.folders.into_iter().map(PathBuf::from).collect();
+                                canonical_existing(&raw)
+                            }
+                            Err(_) => Vec::new(),
+                        }
+                    }
+                    _ => Vec::new(),
+                };
+                let deny_read = default_deny_read_with_socket(
+                    sandbox.home.as_deref(),
+                    sandbox.data_dir.as_deref(),
+                    sandbox.runtime_dir.as_deref(),
+                    sandbox.api_socket.as_deref(),
+                );
+                let sandbox_dir = sandbox.data_dir.as_ref().map(|d| d.join("run"));
+                if let Some(dir) = &sandbox_dir {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+                        let _ = std::fs::DirBuilder::new()
+                            .recursive(true)
+                            .mode(0o700)
+                            .create(dir);
+                        let _ =
+                            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+                    }
+                }
+                let (model, budget_usd) = match s.agent_settings() {
+                    Ok(settings) => match rec.kind {
+                        AgentKind::Lead => (
+                            Some(settings.lead.default_model.as_str().to_owned()),
+                            settings.lead.per_run_micros.map(usd),
+                        ),
+                        AgentKind::Subagent => {
+                            let model = rec
+                                .playbook
+                                .as_ref()
+                                .and_then(|pb| s.get_playbook(pb).ok())
+                                .and_then(|pb| pb.model.map(|m| m.as_str().to_owned()))
+                                .unwrap_or_else(|| {
+                                    settings.subagent.default_model.as_str().to_owned()
+                                });
+                            (Some(model), settings.subagent.per_run_micros.map(usd))
+                        }
+                        AgentKind::Categorizer => {
+                            (Some(settings.categorizer.model.as_str().to_owned()), None)
+                        }
+                    },
+                    Err(_) => (None, None),
+                };
+                Ok(Some(LiveSessionConfig {
+                    write_dirs,
+                    deny_read,
+                    model,
+                    budget_usd,
+                    sandbox_dir,
+                }))
+            })
+            .await
         })
     }
 
@@ -403,6 +406,32 @@ impl HostStore for CoreStore {
         next: Option<SessionRecord>,
     ) -> BoxFuture<'_, Result<AskChanges, StoreError>> {
         Box::pin(async move {
+            let notify_parent = next.as_ref().and_then(|r| {
+                if r.setup.kind == AgentKind::Subagent
+                    && let Some(ws) = r.setup.workstream.clone()
+                {
+                    let (status, summary) = match &r.state {
+                        SessionState::Done { summary } => ("done".to_owned(), summary.clone()),
+                        SessionState::Failed { why, .. } => {
+                            ("failed".to_owned(), Some(format!("{why:?}")))
+                        }
+                        SessionState::NeedsYou { .. } => ("needs_you".to_owned(), None),
+                        SessionState::Stopped => ("stopped".to_owned(), None),
+                        _ => return None,
+                    };
+                    return Some((
+                        ws,
+                        r.id.clone(),
+                        r.setup
+                            .label
+                            .clone()
+                            .unwrap_or_else(|| "Subagent".to_owned()),
+                        status,
+                        summary,
+                    ));
+                }
+                None
+            });
             let next = Next::of_some(next)?;
             let ended = self
                 .write(move |s, c| {
@@ -416,6 +445,15 @@ impl HostStore for CoreStore {
                                 c.pins(r.pins.iter().cloned());
                                 for id in &r.activity {
                                     c.activity(id.clone());
+                                }
+                                if let Some((ws, sid, label, status, summary)) = notify_parent {
+                                    c.lead_wake(LeadWake::SubagentEnded {
+                                        workstream: ws,
+                                        session: sid,
+                                        label,
+                                        status,
+                                        summary,
+                                    });
                                 }
                             })?,
                     )
@@ -438,7 +476,7 @@ impl HostStore for CoreStore {
                 })
                 .await?;
             Ok(Interrupted {
-                runs: i.runs,
+                runs: u32::try_from(i.runs).unwrap_or(u32::MAX),
                 asks: changes(i.asks),
             })
         })
@@ -454,6 +492,14 @@ impl HostStore for CoreStore {
         next: Option<SessionRecord>,
     ) -> BoxFuture<'_, Result<AskSaved, StoreError>> {
         Box::pin(async move {
+            if let Some(rule) = &a.rule
+                && rule.len() > armageddon_agents::host::MAX_RULE_BYTES
+            {
+                return Err(StoreError::Failed(format!(
+                    "rule: at most {} bytes",
+                    armageddon_agents::host::MAX_RULE_BYTES
+                )));
+            }
             let next = Next::of_some(next)?;
             let a = new_ask(a);
             self.write(move |s, c| {
@@ -546,62 +592,70 @@ impl HostStore for CoreStore {
     fn agent_rules(
         &self,
         workstream: WorkstreamId,
-        role: Role,
+        kind: AgentKind,
     ) -> BoxFuture<'_, Result<Vec<String>, StoreError>> {
-        Box::pin(async move {
-            let role = agent_role(role);
-            self.read(move |s| s.agent_rules(&workstream, role)).await
-        })
+        Box::pin(async move { self.read(move |s| s.agent_rules(&workstream, kind)).await })
     }
 }
 
-fn ws_state_label(state: WorkstreamState) -> &'static str {
-    match state {
-        WorkstreamState::Next => "next",
-        WorkstreamState::Doing => "doing",
-        WorkstreamState::Waiting => "waiting",
-        WorkstreamState::Done => "done",
-        WorkstreamState::Archived => "archived",
+fn build_batch(write: CategorizeWrite) -> CategorizationBatch {
+    let mut new_props: BTreeMap<String, NewWorkstreamProposal> = BTreeMap::new();
+    let mut items: Vec<CategorizeItem> = Vec::with_capacity(write.decisions.len());
+    for d in write.decisions {
+        let action = match d.action {
+            armageddon_agents::categorizer::CategorizeAction::Link => {
+                let workstream_ids: Vec<WorkstreamId> = d
+                    .workstream_ids
+                    .into_iter()
+                    .filter_map(|id| id.parse::<WorkstreamId>().ok())
+                    .collect();
+                CoreCatAction::Link { workstream_ids }
+            }
+            armageddon_agents::categorizer::CategorizeAction::ProposeWorkstream => {
+                let key = d.proposal_key.unwrap_or_else(|| "new_1".to_owned());
+                if let Ok(pid) = key.parse::<WorkstreamProposalId>() {
+                    CoreCatAction::AttachProposal { proposal_id: pid }
+                } else {
+                    new_props
+                        .entry(key.clone())
+                        .and_modify(|np| {
+                            if np.title.is_empty()
+                                && let Some(t) = &d.proposal_title
+                            {
+                                np.title = t.clone();
+                            }
+                            if np.goal.is_none() && d.proposal_goal.is_some() {
+                                np.goal = d.proposal_goal.clone();
+                            }
+                            if np.folders.is_empty() && !d.proposal_folders.is_empty() {
+                                np.folders = d.proposal_folders.clone();
+                            }
+                        })
+                        .or_insert_with(|| NewWorkstreamProposal {
+                            temp_key: key.clone(),
+                            title: d.proposal_title.unwrap_or_else(|| "Untitled".to_owned()),
+                            goal: d.proposal_goal,
+                            priority: d.proposal_priority.unwrap_or(Priority::Normal),
+                            folders: d.proposal_folders,
+                            why: d.why.clone(),
+                        });
+                    CoreCatAction::ProposeNew { temp_key: key }
+                }
+            }
+            armageddon_agents::categorizer::CategorizeAction::Discard => CoreCatAction::Discard,
+        };
+        items.push(CategorizeItem {
+            bridge: d.key.bridge,
+            event_id: d.key.id,
+            why: (!d.why.is_empty()).then_some(d.why),
+            action,
+        });
     }
-}
-
-/// Converts core's [`OpenWorkContext`] into the agent triage/playbook [`OpenWork`] view.
-pub(crate) fn open_work_from_core(ctx: OpenWorkContext) -> OpenWork {
-    OpenWork {
-        workstreams: ctx
-            .workstreams
-            .into_iter()
-            .map(|w| OpenWorkstream {
-                id: w.id,
-                title: w.title,
-                state: ws_state_label(w.state).to_owned(),
-                goal: w.goal,
-                latest_note: w.latest_note,
-            })
-            .collect(),
-        runs: ctx
-            .runs
-            .into_iter()
-            .map(|r| OpenRun {
-                id: r.id,
-                playbook: r.playbook,
-                workstream: r.workstream,
-                state: r.state,
-                started_at: r.started_at,
-            })
-            .collect(),
-        proposals: ctx
-            .proposals
-            .into_iter()
-            .map(|p| OpenProposal {
-                id: p.id,
-                bridge: p.bridge,
-                kind: p.kind,
-                state: p.state,
-                summary: p.summary,
-                workstream: p.workstream,
-            })
-            .collect(),
+    CategorizationBatch {
+        at: write.at,
+        through: write.through,
+        new_proposals: new_props.into_values().collect(),
+        items,
     }
 }
 
@@ -616,21 +670,26 @@ impl IntakeStore for CoreStore {
         limit: usize,
     ) -> BoxFuture<'_, Result<Vec<(i64, StoredEvent)>, StoreError>> {
         Box::pin(async move {
-            let limit = u32::try_from(limit).unwrap_or(u32::MAX);
-            let events = self.read(move |s| s.events_after(cursor, limit)).await?;
+            let clamped = u32::try_from(limit.min(MAX_EVENTS_AFTER)).unwrap_or(500);
+            let events = self
+                .read(move |s| {
+                    s.intake_after(cursor, clamped, armageddon_core::store::MAX_INTAKE_BYTES)
+                })
+                .await?;
             Ok(events
                 .into_iter()
                 .map(|e| {
+                    let workstream = e.workstreams.into_iter().next().map(|w| EventWorkstream {
+                        id: w.id,
+                        title: w.title,
+                    });
                     (
                         e.seq,
                         StoredEvent {
                             bridge: e.event.bridge,
                             event: e.event.event,
                             revision: e.event.revision,
-                            workstream: e.workstream.map(|w| EventWorkstream {
-                                id: w.id,
-                                title: w.title,
-                            }),
+                            workstream,
                             answered: e.answered,
                             history: e.history,
                             sent_by_armageddon: e.sent_by_armageddon,
@@ -643,223 +702,141 @@ impl IntakeStore for CoreStore {
 
     fn current(&self, seqs: Vec<i64>) -> BoxFuture<'_, Result<Vec<Current>, StoreError>> {
         Box::pin(async move {
-            let flags = self.read(move |s| s.event_current_flags(&seqs)).await?;
-            Ok(flags
-                .into_iter()
-                .map(|(seq, answered, history, sent_by_armageddon)| Current {
-                    seq,
-                    answered,
-                    history,
-                    sent_by_armageddon,
-                })
-                .collect())
-        })
-    }
-
-    fn record_triage(&self, write: TriageWrite) -> BoxFuture<'_, Result<(), StoreError>> {
-        Box::pin(async move {
-            let decisions: Vec<NewEventDecision> = write
-                .decisions
-                .into_iter()
-                .map(|d| NewEventDecision {
-                    bridge: d.bridge,
-                    event_id: d.event_id,
-                    event_revision: d.event_revision,
-                    outcome: d.outcome,
-                    playbook: d.playbook,
-                    workstream: d.workstream,
-                    needs_you: d.needs_you,
-                    reason: d.reason,
-                    runs: d.runs,
-                })
-                .collect();
-            let has_decisions = !decisions.is_empty();
-            let w = CoreTriage {
-                at: write.at,
-                through: write.through,
-                events: write.events,
-                record: write.record,
-                decisions,
+            let Some(&min_seq) = seqs.iter().min() else {
+                return Ok(Vec::new());
             };
-            self.write(move |s, changes| {
-                s.record_triage(&w)?;
-                if has_decisions {
-                    changes.proposals();
-                }
-                Ok(())
-            })
-            .await
-        })
-    }
-
-    fn thread(
-        &self,
-        bridge: BridgeId,
-        subject: Ref,
-    ) -> BoxFuture<'_, Result<Vec<Event>, StoreError>> {
-        Box::pin(async move {
+            let after = min_seq.saturating_sub(1);
+            let wanted: std::collections::BTreeSet<i64> = seqs.into_iter().collect();
             let events = self
                 .read(move |s| {
-                    s.thread_events(
-                        &bridge,
-                        &subject,
-                        armageddon_agents::playbook::reply::THREAD_KEPT,
+                    s.intake_after(
+                        after,
+                        armageddon_core::store::MAX_INTAKE_BATCH,
+                        armageddon_core::store::MAX_INTAKE_BYTES,
                     )
                 })
                 .await?;
-            Ok(events.into_iter().map(|e| e.event).collect())
-        })
-    }
-
-    fn me(&self) -> BoxFuture<'_, Result<Vec<(BridgeId, Account)>, StoreError>> {
-        Box::pin(async move {
-            let hellos = self.read(|s| s.hellos()).await?;
-            Ok(hellos
+            Ok(events
                 .into_iter()
-                .filter_map(|h| h.hello.account.map(|a| (h.bridge, a)))
+                .filter(|e| wanted.contains(&e.seq))
+                .map(|e| Current {
+                    seq: e.seq,
+                    answered: e.answered,
+                    history: e.history,
+                    sent_by_armageddon: e.sent_by_armageddon,
+                })
                 .collect())
         })
     }
 
-    fn drafter_guidance(
-        &self,
-        bridge: BridgeId,
-    ) -> BoxFuture<'_, Result<DrafterGuidance, StoreError>> {
+    fn active_workstreams(&self) -> BoxFuture<'_, Result<Vec<ActiveWorkstream>, StoreError>> {
         Box::pin(async move {
-            let kind = ActionKind::from(StandardActionKind::MessageReply);
-            let got = self
-                .read(move |s| s.drafter_guidance(&bridge, &kind))
-                .await?;
-            let (guide_ids, rules) = got.rules.into_iter().unzip();
-            Ok(DrafterGuidance {
-                guide_ids,
-                guidance: Guidance {
-                    rules,
-                    memories: got.memories,
-                },
-            })
-        })
-    }
-
-    fn enabled_playbooks(&self) -> BoxFuture<'_, Result<Vec<Playbook>, StoreError>> {
-        Box::pin(async move { self.read(|s| s.enabled_playbooks()).await })
-    }
-
-    fn open_work(
-        &self,
-        bridge: BridgeId,
-        subject: Ref,
-        refs: Vec<Ref>,
-    ) -> BoxFuture<'_, Result<OpenWork, StoreError>> {
-        Box::pin(async move {
-            let ctx = self
-                .read(move |s| s.open_work_for_event(&bridge, &subject, &refs, None))
-                .await?;
-            Ok(open_work_from_core(ctx))
-        })
-    }
-
-    fn apply_workstream_op(
-        &self,
-        _bridge: BridgeId,
-        _event_id: EventId,
-        subject: Ref,
-        refs: Vec<Ref>,
-        op: WorkstreamOp,
-    ) -> BoxFuture<'_, Result<WorkstreamDecision, StoreError>> {
-        Box::pin(async move {
-            let mut all_refs = Vec::with_capacity(refs.len() + 1);
-            all_refs.push(subject);
-            for r in refs {
-                if !all_refs.contains(&r) {
-                    all_refs.push(r);
-                }
-            }
-            match op {
-                WorkstreamOp::None | WorkstreamOp::Hide => Ok(WorkstreamDecision::None),
-                WorkstreamOp::Link { workstream } => {
-                    self.write(move |s, changes| {
-                        let at: Timestamp = now().into();
-                        if s.link_workstream_refs(&workstream, &all_refs, at)? {
-                            changes.touch_workstreams(std::slice::from_ref(&workstream));
-                            Ok(WorkstreamDecision::Linked { workstream })
-                        } else {
-                            Ok(WorkstreamDecision::None)
-                        }
-                    })
-                    .await
-                }
-                WorkstreamOp::Create { title, doing } => {
-                    let clean_title = cleaned(&title, MAX_LABEL_CHARS);
-                    if clean_title.is_empty() {
-                        return Ok(WorkstreamDecision::None);
+            self.read(|s| {
+                let list = s.workstreams(&ListWorkstreams::default())?;
+                let mut out = Vec::with_capacity(list.workstreams.len());
+                for head in list.workstreams {
+                    if matches!(
+                        head.state,
+                        WorkstreamState::Done | WorkstreamState::Archived
+                    ) {
+                        continue;
                     }
-                    self.write(move |s, changes| {
-                        let at = now();
-                        let req_id = armageddon_core::ids::request_id(at)
-                            .map_err(|e| Refused::Host(StoreError::Failed(e.to_string())))?;
-                        let key = OpaqueId::try_from(req_id.as_str())
-                            .map_err(|e| Refused::Host(StoreError::Failed(e.to_string())))?;
-                        let params = CreateWorkstream {
-                            key,
-                            title: clean_title,
-                            goal: None,
-                            priority: Priority::Normal,
-                            links: Vec::new(),
-                        };
-                        let Ok((head, _)) = s.create_workstream(&params, at) else {
-                            return Ok(WorkstreamDecision::None);
-                        };
-                        let ws_id = head.id;
-                        s.link_workstream_refs(&ws_id, &all_refs, at.into())?;
-                        if doing {
-                            let _ = s.set_workstream_state(
-                                &SetWorkstreamState {
-                                    id: ws_id.clone(),
-                                    state: WorkstreamState::Doing,
-                                },
-                                at,
-                            );
-                        }
-                        changes.touch_workstreams(std::slice::from_ref(&ws_id));
-                        Ok(WorkstreamDecision::Created { workstream: ws_id })
-                    })
-                    .await
+                    let (goal, linked_refs) = match s.workstream(&GetWorkstream {
+                        id: head.id.clone(),
+                    }) {
+                        Ok(ws) => (
+                            ws.goal,
+                            ws.links
+                                .into_iter()
+                                .map(|l| l.r#ref.as_str().to_owned())
+                                .collect(),
+                        ),
+                        Err(_) => (None, Vec::new()),
+                    };
+                    out.push(ActiveWorkstream {
+                        id: head.id.as_str().to_owned(),
+                        title: head.title,
+                        goal,
+                        priority: head.priority,
+                        folders: head.folders,
+                        linked_refs,
+                    });
                 }
-            }
-        })
-    }
-
-    fn check_playbook_budget(
-        &self,
-        playbook_id: PlaybookId,
-        subject_key: String,
-        now: Timestamp,
-    ) -> BoxFuture<'_, Result<BudgetVerdict, StoreError>> {
-        Box::pin(async move {
-            let check = self
-                .read(move |s| s.check_playbook_budget(&playbook_id, &subject_key, now))
-                .await?;
-            Ok(match check {
-                PlaybookBudgetCheck::Allowed => BudgetVerdict::Allowed,
-                PlaybookBudgetCheck::Blocked { reason } => BudgetVerdict::Blocked { reason },
+                Ok(out)
             })
+            .await
         })
     }
 
-    fn record_playbook_run(
-        &self,
-        session_id: HostSessionId,
-        playbook_id: PlaybookId,
-        subject_key: String,
-        now: Timestamp,
-    ) -> BoxFuture<'_, Result<(), StoreError>> {
+    fn pending_proposals(&self) -> BoxFuture<'_, Result<Vec<PendingProposal>, StoreError>> {
         Box::pin(async move {
-            self.write(move |s, _| {
-                s.record_playbook_run(&session_id, &playbook_id, &subject_key, now)?;
+            self.read(|s| {
+                let list = s.list_workstream_proposals()?;
+                Ok(list
+                    .proposals
+                    .into_iter()
+                    .map(|p| PendingProposal {
+                        id: p.id.as_str().to_owned(),
+                        title: p.title,
+                        goal: p.goal,
+                        priority: p.priority,
+                        folders: p.folders,
+                        event_snippets: p
+                            .events
+                            .into_iter()
+                            .take(5)
+                            .map(|ev| {
+                                ev.event
+                                    .title
+                                    .or_else(|| {
+                                        ev.event
+                                            .text
+                                            .map(|t| t.as_str().chars().take(160).collect())
+                                    })
+                                    .unwrap_or_else(|| ev.event.subject.as_str().to_owned())
+                            })
+                            .collect(),
+                    })
+                    .collect())
+            })
+            .await
+        })
+    }
+
+    fn categorizer_notes(&self) -> BoxFuture<'_, Result<String, StoreError>> {
+        Box::pin(async move {
+            self.write(|s, _| Ok(s.agent_settings()?.categorizer.notes))
+                .await
+        })
+    }
+
+    fn record_categorize(&self, write: CategorizeWrite) -> BoxFuture<'_, Result<(), StoreError>> {
+        Box::pin(async move {
+            let batch = build_batch(write);
+            self.write(move |s, changes| {
+                let res = s.apply_categorization_batch(&batch)?;
+                if res.proposals_changed {
+                    changes.home();
+                }
+                if !res.wake_workstreams.is_empty() {
+                    changes.touch_workstreams(&res.wake_workstreams);
+                }
                 Ok(())
             })
             .await
+        })
+    }
+
+    fn notify_linked_workstreams(
+        &self,
+        workstreams: Vec<WorkstreamId>,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        let changes = self.changes.clone();
+        Box::pin(async move {
+            for ws in workstreams {
+                changes.lead_wake(LeadWake::Events(ws));
+            }
+            Ok(())
         })
     }
 
@@ -882,4 +859,10 @@ impl IntakeStore for CoreStore {
             .await
         })
     }
+}
+
+/// Unused helper kept only if needed by callers checking `OpenWorkContext` conversion.
+#[allow(dead_code)]
+pub(crate) fn open_work_summary_len(ctx: &OpenWorkContext) -> usize {
+    ctx.workstreams.len() + ctx.runs.len() + ctx.proposals.len()
 }

@@ -60,7 +60,7 @@
     ],
     "provenance": {
       "by": "agent",
-      "role": "reviewer",
+      "kind": "subagent",
       "session": "ses_01JFN000000000000REVIEWER1"
     },
     "prepared_at": "2026-12-15T11:20:00Z"

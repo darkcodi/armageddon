@@ -50,6 +50,7 @@ mod rules;
 mod wire;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
@@ -58,15 +59,12 @@ use armageddon_bridge::PreparedAction;
 use armageddon_core::effects::{
     Changed, Effect, Executed, GetAnswer, PostAnswer, PushAnswer, Pushed, RefAnswer,
 };
-use armageddon_core::store::{
-    BridgeLag, CallError, Mode, PayloadCheck, Store, StoreError, StoredHello,
-};
+use armageddon_core::store::{CallError, Mode, PayloadCheck, Store, StoreError, StoredHello};
 use armageddon_proto::local_api::autonomy::{AppliedAutonomy, ApplyAutonomy, AutonomyChange};
 use armageddon_proto::local_api::bridges::DaemonEvent;
 use armageddon_proto::local_api::dev::{DevPropose, Proposed};
 use armageddon_proto::local_api::proposals::{
-    AcceptSuggestion, Author, DeferProposal, DeferSuggestions, GetProposal, SuggestionReceipt,
-    UndoDefer, Watch,
+    AcceptSuggestion, Author, DeferProposal, GetProposal, Watch,
 };
 use armageddon_proto::local_api::proposals::{
     AnswerUnknown, Approve, ApproveGroup, ApproveWorkstream, EditAndApprove, GroupApproved,
@@ -83,11 +81,12 @@ use tokio::runtime::Handle;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
+pub(crate) use local::compute_push_diff;
 pub use wire::{get_answer, post_answer};
 
-use local::{Local, LocalTask};
+use local::{Local, LocalEnv, LocalTask};
 
-use crate::changes::{Changes, Queued};
+use crate::changes::{Changes, LeadWake, Queued};
 use crate::links::{ActionCaller, Known, Links};
 use crate::pause::{self, PausePoint};
 use crate::registry::Registry;
@@ -108,6 +107,10 @@ pub struct ExecutorConfig {
     /// call's connect and answer (SPEC §17.3), and some to record it. Past it, the action is
     /// answered as it stands, and the call goes on.
     pub check_wait: Duration,
+    /// Optional data directory for ephemeral `git.push` bare directories (`<data_dir>/run/`).
+    pub data_dir: Option<PathBuf>,
+    /// Optional explicit `git` executable path (defaults to discovering `git` on PATH).
+    pub git: Option<PathBuf>,
 }
 
 impl Default for ExecutorConfig {
@@ -117,6 +120,8 @@ impl Default for ExecutorConfig {
             drain: Duration::from_secs(2),
             changes: 256,
             check_wait: Duration::from_secs(27),
+            data_dir: None,
+            git: None,
         }
     }
 }
@@ -144,6 +149,7 @@ pub struct Executor {
     supervisor: Arc<Supervisor>,
     timer: Arc<dyn Timer>,
     changes: Arc<Changes>,
+    local_env: LocalEnv,
     config: ExecutorConfig,
     runtime: Handle,
     changed: broadcast::Sender<Changed>,
@@ -280,12 +286,23 @@ impl Executor {
         let (tx, rx) = mpsc::unbounded_channel();
         let (open, _) = watch::channel(0);
         let (changed, _) = broadcast::channel(config.changes.max(1));
+        let local_env = match &config.data_dir {
+            Some(dir) => LocalEnv {
+                run_dir: dir.join("run"),
+                git: config.git.clone().or_else(local::discover_git),
+            },
+            None => LocalEnv {
+                run_dir: std::env::temp_dir().join("armageddon-run"),
+                git: config.git.clone().or_else(local::discover_git),
+            },
+        };
         let executor = Arc::new_cyclic(|me| Self {
             store,
             links,
             supervisor,
             timer,
             changes,
+            local_env,
             config,
             runtime: Handle::current(),
             changed,
@@ -414,54 +431,6 @@ impl Executor {
     /// `proposals.defer`.
     pub async fn defer(&self, params: DeferProposal) -> Result<ProposalBrief, ExecutorError> {
         self.on_proposal(move |s, now| s.defer(&params, now)).await
-    }
-
-    /// Commit the complete review before publishing its Activity and wake.
-    pub async fn defer_suggestions(
-        &self,
-        params: DeferSuggestions,
-    ) -> Result<SuggestionReceipt, ExecutorError> {
-        self.deferral(move |s, now| {
-            s.defer_suggestions(&params, now, &jiff::tz::TimeZone::system())
-        })
-        .await
-    }
-
-    /// Restore all members of an active deferral together.
-    pub async fn undo_defer(&self, params: UndoDefer) -> Result<SuggestionReceipt, ExecutorError> {
-        self.deferral(move |s, now| s.undo_defer(&params, now))
-            .await
-    }
-
-    /// Defer names Activity items and a wake, without a proposal transition.
-    /// Mark the Inbox too. Replays and inactive Undo carry no changes at all.
-    async fn deferral<F>(&self, job: F) -> Result<SuggestionReceipt, ExecutorError>
-    where
-        F: FnOnce(&mut Store, jiff::Timestamp) -> Result<(SuggestionReceipt, Executed), CallError>
-            + Send
-            + 'static,
-    {
-        let me = self.me.clone();
-        let timer = self.timer.clone();
-        let answer = self
-            .store
-            .call(move |s| {
-                let now = timer.now();
-                Ok(job(s, now).map(|(receipt, out)| {
-                    if out != Executed::default()
-                        && let Some(me) = me.upgrade()
-                    {
-                        // Undo already marks the Inbox via returned.
-                        if out.returned.is_empty() {
-                            me.changes.proposals();
-                        }
-                        me.carry_at(out, now);
-                    }
-                    receipt
-                }))
-            })
-            .await?;
-        Ok(answer?)
     }
 
     /// `workstreams.create`. Linking local subjects can withdraw suggestions.
@@ -619,18 +588,6 @@ impl Executor {
             .await
     }
 
-    /// The daemon saw `bridge`'s status settle behind, `lag` since `since`, or not (`None`):
-    /// Activity's lapse of the bridge itself opened, moved on or ended, carried.
-    pub async fn bridge_behind(
-        &self,
-        bridge: BridgeId,
-        lag: Option<BridgeLag>,
-        since: jiff::Timestamp,
-    ) -> Result<(), StoreCallError> {
-        self.run(move |s, now| Ok(((), s.bridge_behind(&bridge, lag, since, now)?)))
-            .await
-    }
-
     /// Carries out what core returned. Call it inside the store job that made `executed`, as
     /// every method here does, so that what core recorded is carried even if nobody waits for
     /// the job any more. Never awaits.
@@ -649,13 +606,13 @@ impl Executor {
             activity,
             suggested,
             withdrawn,
-            unread,
+            subagent_launches,
             board,
             pins,
         } = executed;
         self.changes.pins(pins);
-        for line in unread {
-            tracing::warn!("{}", crate::log::masked_line(&line));
+        for req in subagent_launches {
+            self.changes.launch_subagent(req);
         }
         // Activity: the items of every proposal named, and those core names apart.
         for proposal in changed
@@ -672,7 +629,18 @@ impl Executor {
             self.changes.activity(item);
         }
         for proposal in &stale {
-            self.changes.trigger_recheck(proposal.clone());
+            self.changes.lead_wake(LeadWake::StaleProposal {
+                proposal: proposal.clone(),
+                reason: "Proposal became stale".to_owned(),
+            });
+        }
+        for change in &changed {
+            if change.to == StateName::NotSent {
+                self.changes.lead_wake(LeadWake::StaleProposal {
+                    proposal: change.proposal.clone(),
+                    reason: "Action was not sent".to_owned(),
+                });
+            }
         }
         // The topics read the store again: marked first, in the store's own job. A suggestion
         // is in no workstream: made or withdrawn, it changes the Inbox alone.
@@ -719,8 +687,28 @@ impl Executor {
                     call,
                 } => self.call(bridge, key, call, Call::Post(body)),
                 Effect::Get { bridge, key, call } => self.call(bridge, key, call, Call::Get),
-                Effect::Push { key, call, .. } => self.local(key, call, Local::Push),
-                Effect::RemoteRef { key, call, .. } => self.local(key, call, Local::Ref),
+                Effect::Push {
+                    key,
+                    workstream,
+                    folder,
+                    body,
+                    call,
+                } => self.local(
+                    key,
+                    call,
+                    Local::Push {
+                        workstream,
+                        folder,
+                        body,
+                    },
+                ),
+                Effect::RemoteRef {
+                    key,
+                    remote,
+                    branch,
+                    call,
+                    ..
+                } => self.local(key, call, Local::Ref { remote, branch }),
                 // Nothing to arm here: the poke below has the waker read `next_wake()` again,
                 // which `at` (an action's or a countdown's) is among.
                 Effect::WakeAt { at } => {
@@ -914,17 +902,7 @@ impl Executor {
                 approved.answer,
                 Executed {
                     effects: approved.effects,
-                    changed: Vec::new(),
-                    workstreams: Vec::new(),
-                    watches: Vec::new(),
-                    returned: Vec::new(),
-                    stale: Vec::new(),
-                    activity: Vec::new(),
-                    suggested: Vec::new(),
-                    withdrawn: Vec::new(),
-                    unread: Vec::new(),
-                    board: false,
-                    pins: Vec::new(),
+                    ..Executed::default()
                 },
             ))
         })
@@ -943,12 +921,15 @@ impl Executor {
             return;
         }
         let kind = match what {
-            Local::Push => Kind::Push,
-            Local::Ref => Kind::Ref,
+            Local::Push { .. } => Kind::Push,
+            Local::Ref { .. } => Kind::Ref,
         };
         let task = LocalTask {
             what,
             guard: Answer::with(key, call, kind, &self.answers),
+            store: self.store.clone(),
+            timer: self.timer.clone(),
+            env: self.local_env.clone(),
         };
         while calls.try_join_next().is_some() {}
         calls.spawn_on(task.run(), &self.runtime);
@@ -1136,7 +1117,10 @@ impl CallTask {
                                     ch.proposals();
                                     ch.workstreams();
                                     ch.activity_of(pid.clone());
-                                    ch.trigger_recheck(pid);
+                                    ch.lead_wake(LeadWake::StaleProposal {
+                                        proposal: pid,
+                                        reason: "Precondition failed before send".to_owned(),
+                                    });
                                 }
                                 Ok(res)
                             })

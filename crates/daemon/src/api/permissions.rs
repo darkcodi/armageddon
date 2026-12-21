@@ -4,15 +4,13 @@
 use armageddon_proto::{
     StandardRequestKind,
     local_api::{
-        AgentSession, AgentsChange, Briefing, InboxChange, Notice, PushData, SessionBrief,
-        SessionChange, SessionState, Snapshot,
+        AgentSession, AgentsChange, InboxChange, Notice, PushData, SessionBrief, SessionChange,
+        SessionState, Snapshot,
         agents::{
             AgentPage,
             asks::{AskRow, AskWhat, Call},
             transcript::{Entry, EntryWhat, ToolCall, TranscriptPage},
         },
-        briefings::NeedsYou,
-        triage::EventTriageDetail,
     },
 };
 
@@ -105,24 +103,6 @@ impl PermissionView for TranscriptPage {
     }
 }
 
-impl PermissionView for Briefing {
-    fn withhold_search(&mut self) {
-        for row in &mut self.needs_you.rows {
-            if let NeedsYou::Ask { ask } = row {
-                ask.withhold_search();
-            }
-        }
-    }
-}
-
-impl PermissionView for EventTriageDetail {
-    fn withhold_search(&mut self) {
-        for run in &mut self.runs {
-            head(run);
-        }
-    }
-}
-
 impl PermissionView for Snapshot {
     fn withhold_search(&mut self) {
         match self {
@@ -146,7 +126,7 @@ impl PermissionView for Snapshot {
             | Self::Coverage(_)
             | Self::Activity(_)
             | Self::Workstreams(_)
-            | Self::Briefings(_)
+            | Self::Home(_)
             | Self::Pins(_)
             | Self::BridgeLog(..) => {}
         }

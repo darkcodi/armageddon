@@ -3,11 +3,12 @@
 use armageddon_proto::local_api::WorkstreamId;
 use armageddon_proto::local_api::bounds::MAX_LABEL_CHARS;
 use armageddon_proto::local_api::events::FoundEvent;
+use armageddon_proto::local_api::ids::SessionId;
 use armageddon_proto::local_api::proposals::{Watch, WatchFor};
 use armageddon_proto::local_api::workstreams::{
     Commitment, GetWorkstream, Linked, ListWorkstreams, MAX_COMMITMENTS, MAX_DECISIONS, MAX_LINKS,
     MAX_NOTES, MAX_SINCE_LOOKED, MAX_TIMELINE_SHOWN, MAX_WAITING_ON, MAX_WORKSTREAMS, Note,
-    Priority, TimelineFilter, Workstream, WorkstreamHead, WorkstreamList,
+    TimelineFilter, Workstream, WorkstreamHead, WorkstreamList,
 };
 use armageddon_proto::text::cleaned;
 use armageddon_proto::{Event, Ref};
@@ -16,50 +17,93 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::super::read::IN_INBOX;
 use super::super::{CallError, ROW_COLUMNS, brief, checked, decode, not_found, read_row};
 use super::{at, read_state, timeline};
+use crate::store::agents::categorizer::parse_priority;
 use crate::store::events::read_event;
 use crate::store::{Store, StoreError};
 
-/// What the list and a page show of `id`; `None` when there is no such workstream. `needs_you`
-/// counts its proposals waiting on you and its sessions' asks waiting for you; `line` and
-/// `agent` are [`super::line`]'s.
+/// Returns all granted write folders for `id`, sorted lexicographically.
+pub(in crate::store) fn folders_of(
+    conn: &Connection,
+    id: &WorkstreamId,
+) -> Result<Vec<String>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT path FROM workstream_folders WHERE workstream_id = ?1 ORDER BY path ASC",
+    )?;
+    let rows = stmt.query_map([id.as_str()], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Counts open promises (commitments) due today or earlier in `zone`.
+fn promises_due(
+    conn: &Connection,
+    id: &WorkstreamId,
+    zone: &jiff::tz::TimeZone,
+) -> Result<u32, StoreError> {
+    let today = jiff::Timestamp::now()
+        .to_zoned_datetime(zone.clone())
+        .date()
+        .to_string();
+    Ok(conn
+        .prepare_cached(
+            "SELECT count(*) FROM commitments
+             WHERE workstream_id = ?1 AND done_at IS NULL
+               AND due_date IS NOT NULL AND due_date <= ?2",
+        )?
+        .query_row(params![id.as_str(), today], |r| r.get(0))?)
+}
+
 pub(in crate::store) fn head(
     conn: &Connection,
     id: &WorkstreamId,
 ) -> Result<Option<WorkstreamHead>, StoreError> {
+    head_in(conn, id, &jiff::tz::TimeZone::system())
+}
+
+pub(in crate::store) fn head_in(
+    conn: &Connection,
+    id: &WorkstreamId,
+    zone: &jiff::tz::TimeZone,
+) -> Result<Option<WorkstreamHead>, StoreError> {
     let row = conn
         .prepare_cached(
-            "SELECT w.title, w.state, w.updated_at, w.priority,
+            "SELECT w.title, w.state, w.updated_at, w.priority, w.lead_session_id,
                (SELECT count(*) FROM proposals p WHERE p.workstream_id = w.id AND p.needs_you = 1)
              FROM workstreams w WHERE w.id = ?1",
         )?
         .query_row([id.as_str()], |row| {
             Ok((
-                row.get(0)?,
+                row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
-                row.get(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, u32>(4)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, u32>(5)?,
             ))
         })
         .optional()?;
-    row.map(|(title, state, updated_at, priority, needs_you)| {
-        Ok(WorkstreamHead {
-            id: id.clone(),
-            title,
-            state: read_state(&state)?,
-            needs_you: needs_you.saturating_add(crate::store::agents::asks::waiting_in(conn, id)?),
-            priority: match priority.as_deref() {
-                None => None,
-                Some("high") => Some(Priority::High),
-                Some("low") => Some(Priority::Low),
-                Some("normal") => Some(Priority::Normal),
-                Some(_) => return Err(StoreError::decode("priority", "unknown value")),
-            },
-            updated_at: at(updated_at),
-            line: super::line::line(conn, id)?,
-            agent: super::line::agent(conn, id)?,
-        })
-    })
+    row.map(
+        |(title, state, updated_at, priority, lead_session, needs_you)| {
+            let lead_session = lead_session
+                .map(|s| checked::<SessionId>("session id", s))
+                .transpose()?;
+            let folders = folders_of(conn, id)?;
+            let promises_due = promises_due(conn, id, zone)?;
+            Ok(WorkstreamHead {
+                id: id.clone(),
+                title,
+                state: read_state(&state)?,
+                needs_you: needs_you
+                    .saturating_add(crate::store::agents::asks::waiting_in(conn, id)?),
+                priority: parse_priority(&priority)?,
+                updated_at: at(updated_at),
+                line: super::line::line(conn, id)?,
+                agent: super::line::agent(conn, id)?,
+                lead_session,
+                folders,
+                promises_due,
+            })
+        },
+    )
     .transpose()
 }
 
@@ -79,9 +123,6 @@ pub(in crate::store) fn found(row: &rusqlite::Row<'_>) -> Result<FoundEvent, Sto
     })
 }
 
-/// A link's label: the source's words for it, never its text. The ref's key (`PAY-42`,
-/// `pay/api!123`), a `url:` ref's URL; a thread, by its place: "#team-payments thread".
-/// Cleaned and cut (I4).
 pub(in crate::store::proposals) fn label(r: &Ref, event: &Event) -> String {
     let words = match r.as_str().strip_prefix("url:") {
         Some(url) => url.to_owned(),
@@ -97,13 +138,10 @@ pub(in crate::store::proposals) fn label(r: &Ref, event: &Event) -> String {
     cleaned(&words, MAX_LABEL_CHARS)
 }
 
-/// The newest undeleted event whose subject is `r`: one step of `events_by_subject`.
 pub(in crate::store::proposals) const LAST_SEEN: &str = "SELECT e.bridge_id, e.event FROM events e
                                     WHERE e.subject = ?1 AND e.deleted = 0
                                     ORDER BY e.occurred_at DESC, e.rowid DESC LIMIT 1";
 
-/// `r` as last seen; `None` until an event has it as its subject, since a link names its
-/// bridge.
 fn linked(
     conn: &Connection,
     r: &Ref,
@@ -139,7 +177,6 @@ fn linked(
         bridge: checked("bridge id", bridge)?,
         label: label(r, &event),
         url: event.url.clone(),
-        // `Workstream::fit` keeps only the standard keys that aren't lists.
         fields: event.fields,
     }))
 }
@@ -150,7 +187,6 @@ fn count(conn: &Connection, query: &str, id: &WorkstreamId) -> Result<u32, Store
         .query_row([id.as_str()], |row| row.get(0))?)
 }
 
-/// Past `shown`, of `total`.
 fn more(total: u32, shown: usize) -> u32 {
     total.saturating_sub(u32::try_from(shown).unwrap_or(u32::MAX))
 }
@@ -159,28 +195,27 @@ fn limit(most: usize) -> i64 {
     i64::try_from(most).unwrap_or(i64::MAX)
 }
 
-/// Unacknowledged arrivals, newest first. Keep arrival time for sorting only.
+/// Recent linked events, newest first.
 pub(in crate::store::proposals) const SINCE_LOOKED: &str =
     "SELECT e.bridge_id, e.event, e.received_at, e.revised_at,
             e.seen_at, e.observed_at, e.revision, e.late
-     FROM workstream_events w JOIN events e ON e.rowid = w.event
-     WHERE w.workstream_id = ?1 AND w.looked_revision IS NULL
-       AND NOT EXISTS (SELECT 1 FROM action_results r WHERE r.event = w.event)
-     ORDER BY w.arrived_at DESC, w.occurred_at DESC, w.event DESC LIMIT ?2";
+     FROM workstream_events w
+     JOIN events e ON e.bridge_id = w.bridge_id AND e.id = w.event_id
+     WHERE w.workstream_id = ?1
+       AND NOT EXISTS (SELECT 1 FROM action_results r WHERE r.event = e.rowid)
+     ORDER BY w.linked_at DESC, e.occurred_at DESC, e.rowid DESC LIMIT ?2";
 
 pub(in crate::store::proposals) const UNREAD_COUNT: &str =
     "SELECT count(*) FROM workstream_events w
-     WHERE w.workstream_id = ?1 AND w.looked_revision IS NULL
-       AND NOT EXISTS (SELECT 1 FROM action_results r WHERE r.event = w.event)";
+     JOIN events e ON e.bridge_id = w.bridge_id AND e.id = w.event_id
+     WHERE w.workstream_id = ?1
+       AND NOT EXISTS (SELECT 1 FROM action_results r WHERE r.event = e.rowid)";
 
-/// The live watches of a workstream, a deferral's among them, oldest first.
 pub(in crate::store::proposals) const WAITING_ON: &str = "SELECT id, watch, created_at FROM watches
                                      WHERE workstream_id = ?1 AND ended IS NULL
                                      ORDER BY created_at, id LIMIT ?2";
 
 impl Store {
-    /// `workstreams.list`: the most recently updated first, done and archived ones only when
-    /// asked, then [`WorkstreamList::fit`].
     pub fn workstreams(&self, params: &ListWorkstreams) -> Result<WorkstreamList, StoreError> {
         let shown = "(?1 OR state NOT IN ('done', 'archived'))";
         let mut stmt = self.conn.prepare_cached(&format!(
@@ -196,10 +231,11 @@ impl Store {
             .conn
             .prepare_cached(&format!("SELECT count(*) FROM workstreams WHERE {shown}"))?
             .query_row([params.include_done], |row| row.get(0))?;
+        let zone = self.zone();
         let mut list = WorkstreamList::default();
         for id in ids {
             let id: WorkstreamId = checked("workstream id", id)?;
-            if let Some(head) = head(&self.conn, &id)? {
+            if let Some(head) = head_in(&self.conn, &id, &zone)? {
                 list.workstreams.push(head);
             }
         }
@@ -209,20 +245,21 @@ impl Store {
         Ok(list)
     }
 
-    /// `workstreams.get`: the whole page, then [`Workstream::fit`]. `not_found` for an unknown
-    /// id.
     pub fn workstream(&self, params: &GetWorkstream) -> Result<Workstream, CallError> {
-        // Keep the displayed revisions and the count in one snapshot, even
-        // when another connection acknowledges arrivals during the read.
+        let zone = self.zone();
         let tx = self.conn.unchecked_transaction()?;
         let conn = &tx;
         let id = &params.id;
-        let head = head(conn, id)?.ok_or_else(|| not_found(format!("no workstream {id}")))?;
+        let head =
+            head_in(conn, id, &zone)?.ok_or_else(|| not_found(format!("no workstream {id}")))?;
+        let folders = head.folders.clone();
+        let lead_session = head.lead_session.clone();
 
         let mut links = Vec::new();
         {
             let mut stmt = conn.prepare_cached(
-                "SELECT ref,source_bridge,source_identity,source_label FROM workstream_links WHERE workstream_id = ?1 ORDER BY n",
+                "SELECT ref, source_bridge, source_identity, source_label
+                 FROM workstream_links WHERE workstream_id = ?1 ORDER BY n",
             )?;
             let mut rows = stmt.query([id.as_str()])?;
             while let Some(row) = rows.next()? {
@@ -269,7 +306,7 @@ impl Store {
         );
 
         let (looked, goal): (Option<i64>, Option<String>) = conn
-            .prepare_cached("SELECT looked_at,goal FROM workstreams WHERE id = ?1")?
+            .prepare_cached("SELECT looked_at, goal FROM workstreams WHERE id = ?1")?
             .query_row([id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))?;
         let mut since_looked = Vec::new();
         {
@@ -309,13 +346,14 @@ impl Store {
         let mut commitments = Vec::new();
         {
             let mut stmt = conn.prepare_cached(
-                "SELECT id, to_actor, text, due, created_at FROM commitments
-                 WHERE workstream_id = ?1 AND done_at IS NULL
-                 ORDER BY due IS NULL, due, created_at, id LIMIT ?2",
+                "SELECT id, to_json, text, due_date, done_at, created_at FROM commitments
+                 WHERE workstream_id = ?1
+                 ORDER BY done_at IS NOT NULL, due_date IS NULL, due_date, created_at, id LIMIT ?2",
             )?;
             let mut rows = stmt.query(params![id.as_str(), limit(MAX_COMMITMENTS)])?;
             while let Some(row) = rows.next()? {
                 let due: Option<String> = row.get(3)?;
+                let done_at: Option<i64> = row.get(4)?;
                 commitments.push(Commitment {
                     id: checked("commitment id", row.get(0)?)?,
                     to: decode("actor", row.get(1)?)?,
@@ -323,15 +361,15 @@ impl Store {
                     due: due
                         .map(|d| d.parse().map_err(|e| StoreError::decode("due", e)))
                         .transpose()?,
-                    created_at: at(row.get(4)?),
+                    done_at: done_at.map(at),
+                    created_at: at(row.get(5)?),
                 });
             }
         }
         let commitments_more = more(
             count(
                 conn,
-                "SELECT count(*) FROM commitments
-                 WHERE workstream_id = ?1 AND done_at IS NULL",
+                "SELECT count(*) FROM commitments WHERE workstream_id = ?1",
                 id,
             )?,
             commitments.len(),
@@ -383,6 +421,8 @@ impl Store {
             notes_more,
             timeline: first.items,
             timeline_more: first.more,
+            folders,
+            lead_session,
         };
         page.fit();
         Ok(page)

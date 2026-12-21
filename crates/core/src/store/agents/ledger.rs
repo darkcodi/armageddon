@@ -1,11 +1,10 @@
 //! The governor's ledger: what each run was allowed and what it was charged, across restarts.
-//! The rules are its trait's (crates/agents' `Ledger`), which the daemon implements over these.
 
 use armageddon_proto::Timestamp;
-use armageddon_proto::local_api::proposals::AgentRole;
+use armageddon_proto::local_api::proposals::AgentKind;
 use rusqlite::{Row, TransactionBehavior, params};
 
-use super::sessions::{role_name, role_of};
+use super::sessions::{kind_name, kind_of};
 use super::{AgentsError, conflict, from_col, invalid, ns, u64_col};
 use crate::store::time::from_ns;
 use crate::store::{Store, StoreError};
@@ -20,7 +19,7 @@ const MAX_LEDGER_RUN_BYTES: usize = 128;
 pub struct LedgerReservation {
     /// The governor's id for the run.
     pub run: String,
-    pub role: AgentRole,
+    pub kind: AgentKind,
     /// The most it may spend, in micro-dollars, when it has a budget.
     pub most: Option<u64>,
     pub at: Timestamp,
@@ -49,11 +48,11 @@ pub struct LedgerEntry {
 }
 
 pub(super) const SINCE: &str =
-    "SELECT rowid AS r, run_id, role, most, at, session, charged_at, usd, failed,
+    "SELECT rowid AS r, run_id, kind, most, at, session, charged_at, usd, failed,
        session_total, estimated FROM agent_ledger INDEXED BY agent_ledger_charged
      WHERE charged_at >= ?1
      UNION ALL
-     SELECT rowid AS r, run_id, role, most, at, session, charged_at, usd, failed,
+     SELECT rowid AS r, run_id, kind, most, at, session, charged_at, usd, failed,
        session_total, estimated FROM agent_ledger INDEXED BY agent_ledger_charged
      WHERE charged_at IS NULL
      ORDER BY r";
@@ -81,7 +80,7 @@ fn entry(row: &Row) -> Result<LedgerEntry, StoreError> {
     Ok(LedgerEntry {
         reservation: LedgerReservation {
             run: row.get(1)?,
-            role: role_of(&row.get::<_, String>(2)?)?,
+            kind: kind_of(&row.get::<_, String>(2)?)?,
             most: opt_u64(3, "a run's most")?,
             at: from_ns(row.get(4)?),
             session: row.get(5)?,
@@ -112,12 +111,12 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let inserted = tx
             .prepare_cached(
-                "INSERT INTO agent_ledger (run_id, role, most, at, session)
+                "INSERT INTO agent_ledger (run_id, kind, most, at, session)
                  VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (run_id) DO NOTHING",
             )?
             .execute(params![
                 r.run,
-                role_name(r.role),
+                kind_name(r.kind),
                 most,
                 ns(r.at)?,
                 r.session

@@ -21,7 +21,6 @@ pub(super) struct Source {
     )>,
     pub focus: Option<(focus::State, &'static str)>,
     pub decide: bool,
-    ask: bool,
     pub operate: bool,
     pub create: bool,
 }
@@ -58,16 +57,9 @@ impl Source {
             bridges,
             focus: s.two_hours(cx),
             decide: live.is_some_and(|s| s.can(Capability::Decide)),
-            ask: connection.is_some()
-                && live.is_some_and(|s| s.can(Capability::Decide))
-                && s.can_offer_workstream(cx),
             operate: live.is_some_and(|s| s.can(Capability::Operate)),
-            create: crate::workstreams::create::can_create(cx) && s.can_offer_workstream(cx),
+            create: crate::workstreams::create::can_create(cx),
         }
-    }
-    pub fn same_bridges(&self, s: &Shell, cx: &App) -> bool {
-        let now = Self::current(s, cx);
-        self.connection == now.connection && self.bridges == now.bridges
     }
     pub fn bridges(&self) -> impl Iterator<Item = &BridgeId> {
         self.bridges.iter().map(|b| &b.0)
@@ -94,8 +86,6 @@ impl Palette {
             &[Control::Section, Control::Bridge, Control::Date]
         } else if self.text.trim().is_empty() {
             &[]
-        } else if self.source.ask && self.text.chars().nth(200).is_none() {
-            &[Control::Results, Control::Ask]
         } else {
             &[Control::Results]
         }
@@ -135,17 +125,6 @@ impl Shell {
         }
         let f = &mut p.filters;
         match c {
-            Control::Ask => {
-                let text = p.text.clone();
-                if let Err(reason) = self.prefill_ask(text, w, cx)
-                    && let Some(p) = &mut self.palette
-                {
-                    p.control = Some(Control::Ask);
-                    p.ask_problem = Some(reason);
-                    cx.notify();
-                }
-                return;
-            }
             Control::Source => {
                 if let Some(url) = p.detail.and_then(|i| p.items[i].link.clone()) {
                     self.close_palette(w, cx);
@@ -210,11 +189,8 @@ impl Shell {
         let input = p.input.entity_id();
         p.task = None;
         p.detail = None;
-        p.triage_inspector = None;
-        p._triage_sub = None;
         p.control = None;
         p.message = None;
-        p.ask_problem = None;
         if !more {
             p.text = p.input.read(cx).value().to_string();
             p.next = None;

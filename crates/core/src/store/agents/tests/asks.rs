@@ -3,7 +3,7 @@ use armageddon_proto::local_api::agents::asks::{
     Answer, AskRow, AskState, PermissionChoice, QuestionAnswer,
 };
 use armageddon_proto::local_api::ids::WorkstreamId;
-use armageddon_proto::local_api::proposals::AgentRole;
+use armageddon_proto::local_api::proposals::AgentKind;
 use armageddon_proto::local_api::workstreams::GetWorkstream;
 
 use super::super::sessions::Name;
@@ -12,8 +12,8 @@ use super::*;
 use crate::store::Store;
 
 /// Session `n` of `role`, working in `ws` since 09:00 with a run under way.
-fn working(store: &mut Store, n: u32, role: AgentRole, ws: Option<&WorkstreamId>) -> SessionRecord {
-    let mut r = record(n, role, "09:00");
+fn working(store: &mut Store, n: u32, kind: AgentKind, ws: Option<&WorkstreamId>) -> SessionRecord {
+    let mut r = record(n, kind, "09:00");
     r.workstream = ws.cloned();
     store.save_session(&r, t("09:00")).unwrap();
     go(store, &mut r, Name::Working, "09:00").unwrap();
@@ -76,13 +76,13 @@ fn invalid_at<T: std::fmt::Debug>(out: Result<T, AgentsError>) -> &'static str {
 fn an_ask_is_answered_once() {
     let mut store = Store::open_in_memory().unwrap();
     let ws = workstream(&store, 1, "Billing: move to minor units", "doing");
-    let r = working(&mut store, 1, AgentRole::Coder, Some(&ws));
+    let r = working(&mut store, 1, AgentKind::Subagent, Some(&ws));
     let ask = new_ask(&r, 1, question(), "09:05");
     let needs = needing(&r, &ask);
     let asked = store.ask(&ask, Some(&needs)).unwrap();
     assert_eq!(asked.ask.state, AskState::Waiting);
     assert!(asked.ask.needs_you);
-    assert_eq!(asked.ask.role, AgentRole::Coder);
+    assert_eq!(asked.ask.kind, AgentKind::Subagent);
     assert_eq!(asked.ask.workstream.as_ref().unwrap().id, ws);
     assert_eq!(asked.ask.asked_at, t("09:05"));
     assert_eq!(asked.session.unwrap().state, needs.state);
@@ -137,7 +137,7 @@ fn an_ask_is_answered_once() {
 #[test]
 fn an_answer_must_be_the_asks_own() {
     let mut store = Store::open_in_memory().unwrap();
-    let r = working(&mut store, 1, AgentRole::Assistant, None);
+    let r = working(&mut store, 1, AgentKind::Lead, None);
     let q = new_ask(&r, 1, question(), "09:05");
     store.ask(&q, Some(&needing(&r, &q))).unwrap();
     let next = back(&r, "09:06");
@@ -157,7 +157,7 @@ fn an_answer_must_be_the_asks_own() {
         );
     }
     // The session isn't the ask's.
-    let other = record(2, AgentRole::Assistant, "09:00");
+    let other = record(2, AgentKind::Lead, "09:00");
     assert_eq!(
         invalid_at(store.answer_ask(&q.id, &choice(0), t("09:06"), &other)),
         "session"
@@ -169,7 +169,7 @@ fn an_answer_must_be_the_asks_own() {
     assert_eq!(session_state(&store, &r), needing(&r, &q).state);
 
     let mut store = Store::open_in_memory().unwrap();
-    let r = working(&mut store, 1, AgentRole::Assistant, None);
+    let r = working(&mut store, 1, AgentKind::Lead, None);
     let p = new_ask(&r, 1, permission("ls", false), "09:05");
     store.ask(&p, Some(&needing(&r, &p))).unwrap();
     assert_eq!(
@@ -205,7 +205,7 @@ fn an_answer_must_be_the_asks_own() {
 fn always_allow_makes_its_rule_with_the_answer() {
     let mut store = Store::open_in_memory().unwrap();
     let ws = workstream(&store, 1, "Billing", "doing");
-    let r = working(&mut store, 1, AgentRole::Coder, Some(&ws));
+    let r = working(&mut store, 1, AgentKind::Subagent, Some(&ws));
     let p = new_ask(&r, 1, permission("cargo test -p billing", true), "09:05");
     store.ask(&p, Some(&needing(&r, &p))).unwrap();
     let always = allow(PermissionChoice::AlwaysAllow);
@@ -218,7 +218,7 @@ fn always_allow_makes_its_rule_with_the_answer() {
             .is_err()
     );
     assert_eq!(
-        store.agent_rules(&ws, AgentRole::Coder).unwrap(),
+        store.agent_rules(&ws, AgentKind::Subagent).unwrap(),
         Vec::<String>::new()
     );
     assert_eq!(
@@ -230,16 +230,16 @@ fn always_allow_makes_its_rule_with_the_answer() {
         .answer_ask(&p.id, &always, t("09:06"), &back(&r, "09:06"))
         .unwrap();
     assert_eq!(
-        store.agent_rules(&ws, AgentRole::Coder).unwrap(),
+        store.agent_rules(&ws, AgentKind::Subagent).unwrap(),
         vec![RULE.to_owned()]
     );
     assert_eq!(
-        store.agent_rules(&ws, AgentRole::Reviewer).unwrap(),
+        store.agent_rules(&ws, AgentKind::Lead).unwrap(),
         Vec::<String>::new()
     );
     let other = workstream(&store, 2, "Other", "doing");
     assert_eq!(
-        store.agent_rules(&other, AgentRole::Coder).unwrap(),
+        store.agent_rules(&other, AgentKind::Subagent).unwrap(),
         Vec::<String>::new()
     );
     let made_at: i64 = store
@@ -255,7 +255,7 @@ fn always_allow_makes_its_rule_with_the_answer() {
 #[test]
 fn an_ask_is_checked_before_it_is_kept() {
     let mut store = Store::open_in_memory().unwrap();
-    let r = working(&mut store, 1, AgentRole::Assistant, None);
+    let r = working(&mut store, 1, AgentKind::Lead, None);
     let good = new_ask(&r, 1, question(), "09:05");
 
     let mut a = good.clone();
@@ -282,7 +282,7 @@ fn an_ask_is_checked_before_it_is_kept() {
 
     // The rule's checks, on a session in a workstream.
     let ws = workstream(&store, 1, "Billing", "doing");
-    let w = working(&mut store, 3, AgentRole::Coder, Some(&ws));
+    let w = working(&mut store, 3, AgentKind::Subagent, Some(&ws));
     let mut a = new_ask(&w, 1, question(), "09:05");
     a.rule = Some(RULE.into());
     assert_eq!(invalid_at(store.ask(&a, Some(&needing(&w, &a)))), "rule");
@@ -309,7 +309,7 @@ fn an_ask_is_checked_before_it_is_kept() {
     // A waiting ask on a session that doesn't need you, with no record moving it.
     assert!(refused(store.ask(&good, None)).contains("needs you"));
     // The record isn't this session's.
-    let other = record(2, AgentRole::Assistant, "09:00");
+    let other = record(2, AgentKind::Lead, "09:00");
     assert_eq!(
         invalid_at(store.ask(&good, Some(&needing(&other, &good)))),
         "session"
@@ -343,7 +343,7 @@ fn an_ask_is_checked_before_it_is_kept() {
 fn an_ask_answered_by_rule_is_never_in_the_inbox() {
     let mut store = Store::open_in_memory().unwrap();
     let ws = workstream(&store, 1, "Billing", "doing");
-    let r = working(&mut store, 1, AgentRole::Coder, Some(&ws));
+    let r = working(&mut store, 1, AgentKind::Subagent, Some(&ws));
     let mut a = new_ask(&r, 1, permission("cargo test -p billing", true), "09:05");
     a.by_rule = true;
     let saved = store.ask(&a, None).unwrap();
@@ -385,8 +385,8 @@ fn an_ask_answered_by_rule_is_never_in_the_inbox() {
 fn needs_you_counts_waiting_asks() {
     let mut store = Store::open_in_memory().unwrap();
     let ws = workstream(&store, 1, "Billing", "doing");
-    let a = working(&mut store, 1, AgentRole::Coder, Some(&ws));
-    let b = working(&mut store, 2, AgentRole::Assistant, None);
+    let a = working(&mut store, 1, AgentKind::Subagent, Some(&ws));
+    let b = working(&mut store, 2, AgentKind::Lead, None);
     let head = |store: &Store| {
         store
             .workstream(&GetWorkstream { id: ws.clone() })
@@ -418,7 +418,7 @@ fn needs_you_counts_waiting_asks() {
 #[test]
 fn the_inbox_carries_the_newest_hundred_asks() {
     let mut store = Store::open_in_memory().unwrap();
-    let r = working(&mut store, 1, AgentRole::Assistant, None);
+    let r = working(&mut store, 1, AgentKind::Lead, None);
     let mut first = None;
     let mut all = Vec::new();
     for i in 0..103u32 {
@@ -446,37 +446,6 @@ fn the_inbox_carries_the_newest_hundred_asks() {
     assert_eq!(focused.summary.needs_you, 103);
     assert_eq!(focused.asks_more, 3);
     assert_eq!(ids(&focused.asks), shown);
-
-    // The briefing has a single cap across both kinds, with proposals first on ties.
-    use armageddon_proto::local_api::briefings::{BriefingKind, GetBriefing, NeedsYou};
-    store.finish_first_run(j("08:00")).unwrap();
-    store
-        .connection()
-        .execute(
-            r#"INSERT INTO proposals (id,created_at,suggestion,state,state_name,state_at,needs_you)
-        VALUES ('prop_01JFS000000000000000000001',?1,?2,'{"state":"pending"}','pending',?1,1)"#,
-            params![
-                crate::store::now_ns(j("11:42")).unwrap(),
-                json!({"suggestion":"workstream.start","title":"Checkout","state":"next"})
-                    .to_string()
-            ],
-        )
-        .unwrap();
-    let page = store
-        .briefing(
-            &GetBriefing {
-                kind: BriefingKind::Morning,
-            },
-            j("12:00"),
-            &zone,
-        )
-        .unwrap()
-        .needs_you;
-    assert_eq!((page.rows.len(), page.more, page.total()), (100, 4, 104));
-    assert!(matches!(page.rows[0], NeedsYou::Proposal { .. }));
-    for (row, id) in page.rows[1..].iter().zip(shown) {
-        assert!(matches!(row,NeedsYou::Ask{ask} if ask.id.as_str()==id));
-    }
 }
 
 /// A run's end withdraws its waiting permission requests, whose process is gone, and writes
@@ -485,8 +454,8 @@ fn the_inbox_carries_the_newest_hundred_asks() {
 #[test]
 fn a_runs_end_withdraws_its_permission_requests() {
     let mut store = Store::open_in_memory().unwrap();
-    let a = working(&mut store, 1, AgentRole::Assistant, None);
-    let b = working(&mut store, 2, AgentRole::Assistant, None);
+    let a = working(&mut store, 1, AgentKind::Lead, None);
+    let b = working(&mut store, 2, AgentKind::Lead, None);
     let p = new_ask(&a, 1, permission("ls", false), "09:05");
     store.ask(&p, Some(&needing(&a, &p))).unwrap();
     let q = new_ask(&b, 1, question(), "09:06");
@@ -525,7 +494,7 @@ fn a_runs_end_withdraws_its_permission_requests() {
     assert_eq!(session_state(&store, &b), needing(&b, &q).state);
 
     // The run's request and, as the session moves on, its question too.
-    let d = working(&mut store, 4, AgentRole::Assistant, None);
+    let d = working(&mut store, 4, AgentKind::Lead, None);
     let pd = new_ask(&d, 1, permission("ls", false), "09:05");
     store.ask(&pd, Some(&needing(&d, &pd))).unwrap();
     let qd = new_ask(&d, 2, question(), "09:06");
@@ -544,7 +513,7 @@ fn a_runs_end_withdraws_its_permission_requests() {
     );
 
     // A permission request answered in its run isn't withdrawn at the run's end.
-    let c = working(&mut store, 3, AgentRole::Assistant, None);
+    let c = working(&mut store, 3, AgentKind::Lead, None);
     let pc = new_ask(&c, 1, permission("ls", false), "09:05");
     store.ask(&pc, Some(&needing(&c, &pc))).unwrap();
     let deny = allow(PermissionChoice::Deny);
@@ -565,7 +534,7 @@ fn a_session_never_needs_you_for_an_ended_ask() {
     let mut store = Store::open_in_memory().unwrap();
     let mut asked = Vec::new();
     for n in 1..=3 {
-        let r = working(&mut store, n, AgentRole::Assistant, None);
+        let r = working(&mut store, n, AgentKind::Lead, None);
         let p = new_ask(&r, 1, permission("ls", false), "09:05");
         store.ask(&p, Some(&needing(&r, &p))).unwrap();
         asked.push((r, p));
@@ -619,8 +588,8 @@ fn a_session_never_needs_you_for_an_ended_ask() {
 fn a_restart_withdraws_permission_requests_and_keeps_questions() {
     for host_moves_to in [Name::Queued, Name::Failed] {
         let mut store = Store::open_in_memory().unwrap();
-        let a = working(&mut store, 1, AgentRole::Assistant, None);
-        let b = working(&mut store, 2, AgentRole::Assistant, None);
+        let a = working(&mut store, 1, AgentKind::Lead, None);
+        let b = working(&mut store, 2, AgentKind::Lead, None);
         let p = new_ask(&a, 1, permission("ls", false), "09:05");
         store.ask(&p, Some(&needing(&a, &p))).unwrap();
         store
@@ -634,7 +603,7 @@ fn a_restart_withdraws_permission_requests_and_keeps_questions() {
         let q = new_ask(&b, 1, question(), "09:06");
         store.ask(&q, Some(&needing(&b, &q))).unwrap();
         // A run with no entry: it ended at its start, before the ask.
-        let c = working(&mut store, 3, AgentRole::Assistant, None);
+        let c = working(&mut store, 3, AgentKind::Lead, None);
         let pc = new_ask(&c, 1, permission("ls", false), "09:05");
         store.ask(&pc, Some(&needing(&c, &pc))).unwrap();
         assert_eq!(inbox(&store).2, 3);
@@ -671,7 +640,7 @@ fn a_restart_withdraws_permission_requests_and_keeps_questions() {
 #[test]
 fn the_first_end_of_an_ask_wins() {
     let mut store = Store::open_in_memory().unwrap();
-    let r = working(&mut store, 1, AgentRole::Assistant, None);
+    let r = working(&mut store, 1, AgentKind::Lead, None);
     let p = new_ask(&r, 1, permission("ls", false), "09:05");
     store.ask(&p, Some(&needing(&r, &p))).unwrap();
     store
@@ -733,7 +702,7 @@ fn the_first_end_of_an_ask_wins() {
 #[test]
 fn a_session_may_wait_on_two_asks() {
     let mut store = Store::open_in_memory().unwrap();
-    let r = working(&mut store, 1, AgentRole::Assistant, None);
+    let r = working(&mut store, 1, AgentKind::Lead, None);
     let p1 = new_ask(&r, 1, permission("ls", false), "09:05");
     let p2 = new_ask(&r, 2, permission("ls -l", false), "09:05");
     store.ask(&p1, Some(&needing(&r, &p1))).unwrap();
@@ -762,7 +731,7 @@ fn a_session_may_wait_on_two_asks() {
     // withdrawn in that call, and both leave the Inbox.
     for expire in [false, true] {
         let mut store = Store::open_in_memory().unwrap();
-        let r = working(&mut store, 1, AgentRole::Assistant, None);
+        let r = working(&mut store, 1, AgentKind::Lead, None);
         store.ask(&p1, Some(&needing(&r, &p1))).unwrap();
         store.ask(&p2, None).unwrap();
         let next = back(&r, "09:06");
@@ -786,7 +755,7 @@ fn a_session_may_wait_on_two_asks() {
 
     // Both waiting, then stopped: both withdrawn, with the stop.
     let mut store = Store::open_in_memory().unwrap();
-    let r = working(&mut store, 1, AgentRole::Assistant, None);
+    let r = working(&mut store, 1, AgentKind::Lead, None);
     store.ask(&p1, Some(&needing(&r, &p1))).unwrap();
     store.ask(&p2, Some(&needing(&r, &p2))).unwrap();
     let stopped = moved(&r, Name::Stopped, "09:08");
@@ -805,7 +774,7 @@ fn a_session_may_wait_on_two_asks() {
 #[test]
 fn live_from_a_question_withdraws_it() {
     let mut store = Store::open_in_memory().unwrap();
-    let r = working(&mut store, 1, AgentRole::Assistant, None);
+    let r = working(&mut store, 1, AgentKind::Lead, None);
     let q = new_ask(&r, 1, question(), "09:05");
     store.ask(&q, Some(&needing(&r, &q))).unwrap();
     store
@@ -827,8 +796,8 @@ fn live_from_a_question_withdraws_it() {
 #[test]
 fn a_session_names_only_its_own_waiting_ask() {
     let mut store = Store::open_in_memory().unwrap();
-    let a = working(&mut store, 1, AgentRole::Assistant, None);
-    let b = working(&mut store, 2, AgentRole::Assistant, None);
+    let a = working(&mut store, 1, AgentKind::Lead, None);
+    let b = working(&mut store, 2, AgentKind::Lead, None);
     let pa = new_ask(&a, 1, permission("ls", false), "09:05");
     store.ask(&pa, Some(&needing(&a, &pa))).unwrap();
     let pb = new_ask(&b, 1, permission("ls", false), "09:05");
@@ -862,7 +831,7 @@ fn a_session_names_only_its_own_waiting_ask() {
 #[test]
 fn an_ask_and_its_session_are_one_write() {
     let mut store = Store::open_in_memory().unwrap();
-    let mut r = working(&mut store, 1, AgentRole::Assistant, None);
+    let mut r = working(&mut store, 1, AgentKind::Lead, None);
     go(&mut store, &mut r, Name::Idle, "09:04").unwrap();
     let q = new_ask(&r, 1, question(), "09:05");
     let before = store.agent_session_record(&r.id).unwrap();
@@ -877,7 +846,7 @@ fn an_ask_and_its_session_are_one_write() {
 #[test]
 fn an_ask_is_kept_as_asked() {
     let mut store = Store::open_in_memory().unwrap();
-    let r = working(&mut store, 1, AgentRole::Assistant, None);
+    let r = working(&mut store, 1, AgentKind::Lead, None);
     let p = new_ask(&r, 1, permission("ls", false), "09:05");
     store.ask(&p, Some(&needing(&r, &p))).unwrap();
     let conn = store.connection();
@@ -915,7 +884,7 @@ fn an_ask_is_kept_as_asked() {
 fn the_table_keeps_an_ask_whole() {
     let mut store = Store::open_in_memory().unwrap();
     let ws = workstream(&store, 1, "Billing", "doing");
-    let r = working(&mut store, 1, AgentRole::Coder, Some(&ws));
+    let r = working(&mut store, 1, AgentKind::Subagent, Some(&ws));
     let p = new_ask(&r, 1, permission("cargo test", true), "09:05");
     store.ask(&p, Some(&needing(&r, &p))).unwrap();
     let q = new_ask(&r, 2, question(), "09:05");
@@ -1106,12 +1075,12 @@ fn workstream_group_checks_waiting_asks_even_beyond_the_inbox_limit() {
 
     let (mut store, group) = reviewed();
     store.approval_bridges(&group).unwrap();
-    let here = working(&mut store, 1, AgentRole::Coder, Some(&group.workstream));
+    let here = working(&mut store, 1, AgentKind::Subagent, Some(&group.workstream));
     let waiting = new_ask(&here, 1, question(), "11:20");
     store
         .ask(&waiting, Some(&needing(&here, &waiting)))
         .unwrap();
-    let other = working(&mut store, 2, AgentRole::Assistant, None);
+    let other = working(&mut store, 2, AgentKind::Lead, None);
     let mut first = None;
     for i in 0..MAX_INBOX_ASKS {
         let mut ask = new_ask(&other, 1, question(), "11:21");
@@ -1145,7 +1114,7 @@ fn a_card_with_an_ask_waiting_does_not_move() {
     use armageddon_proto::local_api::workstreams::{MoveWorkstream, WorkstreamState};
     let mut store = Store::open_in_memory().unwrap();
     let ws = workstream(&store, 1, "Billing", "doing");
-    let a = working(&mut store, 1, AgentRole::Coder, Some(&ws));
+    let a = working(&mut store, 1, AgentKind::Subagent, Some(&ws));
     let head = |store: &Store| {
         store
             .workstream(&GetWorkstream { id: ws.clone() })

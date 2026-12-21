@@ -4,25 +4,25 @@
 
 use armageddon_proto::local_api::bounds::MAX_LABEL_CHARS;
 use armageddon_proto::local_api::dev::{DevPropose, Target};
-use armageddon_proto::local_api::ids::SessionId;
+use armageddon_proto::local_api::ids::{PlaybookId, SessionId};
 use armageddon_proto::local_api::proposals::{
-    Author, CheckedBy, MAX_PROPOSAL_RECHECKS, PreconditionDisplay, Provenance,
+    AgentKind, Author, CheckedBy, PreconditionDisplay, ProposalOrigin, Provenance,
 };
 use armageddon_proto::local_api::{
     ApiError, ApiErrorCode, Approval, Approver, ProposalId, ProposalState, StateName, WorkstreamId,
 };
 use armageddon_proto::text::cleaned;
-use armageddon_proto::{ActionKind, BridgeId, PreconditionName, Ref, Timestamp};
+use armageddon_proto::{BridgeId, PreconditionName, Ref, Timestamp};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use super::propose::{ProposalExtras, add_revision, go, json, make_with_extras};
-use super::read::{read_dependent_refs, read_precondition_displays};
+use super::read::read_precondition_displays;
 use super::{
     CallError, Kind, PayloadCheck, checked, countdown, invalid, invalid_all, load,
-    load_or_not_found, not_found, ns, set_state, state_str, workstreams,
+    load_or_not_found, not_found, ns, origin_str, set_state, state_str, workstreams,
 };
 use crate::effects::Executed;
-use crate::store::agents::role_of;
+use crate::store::agents::kind_of;
 use crate::store::time::from_ns;
 use crate::store::{Store, StoreError};
 
@@ -42,7 +42,7 @@ pub(super) const OPEN_OF: &str = "SELECT id FROM proposals
        AND orphaned = 0 AND state_name IN {OPEN}
      ORDER BY seq DESC LIMIT 1";
 
-pub(super) const SESSION: &str = "SELECT seq, role, workstream_id, proposes_bridge, ended_at
+pub(super) const SESSION: &str = "SELECT seq, kind, workstream_id, playbook_id, ended_at
      FROM agent_sessions WHERE id = ?1";
 
 /// What an agent's proposal came to.
@@ -55,20 +55,6 @@ pub struct AgentProposed {
     pub created: bool,
     /// A new revision of a card the session had open: the daemon pushes the card again.
     pub revised: bool,
-}
-
-/// A stale or not-sent proposal owned by an agent session that is eligible for automatic
-/// re-check (`recheck_count < MAX_PROPOSAL_RECHECKS`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct StaleForRecheck {
-    pub proposal: ProposalId,
-    pub session: SessionId,
-    pub bridge: BridgeId,
-    pub kind: ActionKind,
-    pub workstream: Option<WorkstreamId>,
-    pub state: ProposalState,
-    pub recheck_count: u32,
-    pub depends_on: Vec<Ref>,
 }
 
 impl Store {
@@ -118,10 +104,6 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // Even a replay key from another session cannot give the panel a proposal.
-        if crate::store::agents::assistant::is_panel(&tx, session)? {
-            return Err(invalid("session", "the Ask panel cannot propose actions"));
-        }
         let seen: Option<String> = tx
             .prepare_cached(BY_AGENT_KEY)?
             .query_row([params.key.as_str()], |row| row.get(0))
@@ -153,7 +135,7 @@ impl Store {
                 ))
             })
             .optional()?;
-        let Some((seq, role, workstream, proposes, ended_at)) = found else {
+        let Some((seq, kind, workstream, session_playbook, ended_at)) = found else {
             return Err(not_found(format!("no session {session}")));
         };
         if ended_at.is_some() {
@@ -162,22 +144,32 @@ impl Store {
                 format!("{session} has ended: it is resumed before it proposes"),
             )));
         }
-        if let Some(bridge) = proposes
-            && bridge != params.bridge.as_str()
-        {
-            return Err(invalid(
-                "bridge",
-                format!("{session} proposes only on {bridge}"),
-            ));
-        }
-        let role = role_of(&role)?;
+        let kind = kind_of(&kind)?;
         let workstream: Option<WorkstreamId> = workstream
             .map(|w| checked("workstream id", w))
             .transpose()?;
-        let author = Author::Agent { role };
+        let session_playbook: Option<PlaybookId> = session_playbook
+            .map(|p| checked("playbook id", p))
+            .transpose()?;
+        let playbook_id = extras.playbook_id.as_ref().or(session_playbook.as_ref());
+        let origin = extras.origin.unwrap_or(if playbook_id.is_some() {
+            ProposalOrigin::Playbook
+        } else {
+            ProposalOrigin::Proactive
+        });
+        let author = match kind {
+            AgentKind::Lead => Author::Lead {
+                session: session.clone(),
+            },
+            AgentKind::Subagent => Author::Subagent {
+                session: session.clone(),
+                label: String::new(),
+            },
+            AgentKind::Categorizer => Author::Categorizer,
+        };
         let mut packet = params.packet.clone();
         packet.provenance = Provenance::Agent {
-            role,
+            kind,
             session: session.clone(),
         };
 
@@ -214,6 +206,8 @@ impl Store {
                 &tx,
                 Some(seq),
                 workstream.as_ref(),
+                playbook_id,
+                origin,
                 params,
                 &packet,
                 &made,
@@ -236,23 +230,6 @@ impl Store {
 
         let id: ProposalId = checked("proposal id", id)?;
         let row = load_or_not_found(&tx, &id)?;
-        let (recheck_count, recheck_requires_ask) = super::recheck_state(&tx, &id)?;
-        let is_recheck = matches!(
-            row.state,
-            ProposalState::Stale { .. } | ProposalState::NotSent { .. }
-        );
-        if is_recheck && recheck_count >= MAX_PROPOSAL_RECHECKS {
-            return Err(CallError::Refused(ApiError::new(
-                ApiErrorCode::Conflict,
-                format!("maximum {MAX_PROPOSAL_RECHECKS} re-checks reached"),
-            )));
-        }
-        let next_recheck_count = if is_recheck {
-            recheck_count + 1
-        } else {
-            recheck_count
-        };
-        let next_requires_ask = recheck_requires_ask || is_recheck;
         let next = revision_of(&tx, &id)?
             .checked_add(1)
             .ok_or_else(|| invalid("payload", "no revision follows the card's"))?;
@@ -268,8 +245,7 @@ impl Store {
         )?;
         tx.prepare_cached(
             "UPDATE proposals
-             SET revision = ?2, about = ?3, place = ?4, cause = ?5, why_now = ?6,
-                 recheck_count = ?7, recheck_requires_ask = ?8
+             SET revision = ?2, about = ?3, place = ?4, cause = ?5, why_now = ?6
              WHERE id = ?1",
         )?
         .execute(params![
@@ -279,8 +255,6 @@ impl Store {
             json(made.place.as_ref())?,
             json(params.cause.as_deref())?,
             packet.why_now,
-            next_recheck_count,
-            next_requires_ask,
         ])?;
         let goes = match &row.state {
             ProposalState::CountingDown { approval, .. } => {
@@ -363,8 +337,7 @@ impl Store {
     }
 
     /// Records a cross-bridge `POST /v1/check` failure before sending: moves `id` to
-    /// `ProposalState::NotSent`, withdraws any countdown or reserved unsent action, and sets
-    /// `recheck_requires_ask = 1`.
+    /// `ProposalState::NotSent` and withdraws any countdown or reserved unsent action.
     pub fn mark_proposal_not_sent_from_check(
         &mut self,
         id: &ProposalId,
@@ -455,68 +428,11 @@ impl Store {
                 set_state(&tx, id, &state, now.as_jiff())?;
             }
         }
-        tx.prepare_cached("UPDATE proposals SET recheck_requires_ask = 1 WHERE id = ?1")?
-            .execute([id.as_str()])?;
         if let Some(w) = &row.workstream {
             workstreams::touch(&tx, w, now.as_jiff())?;
         }
         tx.commit()?;
         Ok(())
-    }
-
-    /// Lists `Stale` and `NotSent` proposals owned by an agent session that have not yet hit
-    /// [`MAX_PROPOSAL_RECHECKS`], oldest state change first.
-    pub fn stale_proposals_for_agent_recheck(
-        &self,
-        limit: u32,
-    ) -> Result<Vec<StaleForRecheck>, StoreError> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let tx = self.conn.unchecked_transaction()?;
-        let mut out = Vec::new();
-        {
-            let mut stmt = tx.prepare_cached(
-                "SELECT p.id, s.id, p.bridge_id, p.kind, p.workstream_id, p.state, p.recheck_count
-                 FROM proposals p
-                 JOIN agent_sessions s ON s.seq = p.agent_session
-                 WHERE p.state_name IN ('stale', 'not_sent')
-                   AND p.orphaned = 0
-                   AND p.bridge_id IS NOT NULL
-                   AND p.kind IS NOT NULL
-                   AND p.recheck_count < ?1
-                 ORDER BY p.state_at ASC, p.seq ASC
-                 LIMIT ?2",
-            )?;
-            let mut rows = stmt.query(params![MAX_PROPOSAL_RECHECKS, i64::from(limit)])?;
-            while let Some(row) = rows.next()? {
-                let proposal: ProposalId = checked("proposal id", row.get(0)?)?;
-                let session: SessionId = checked("session id", row.get(1)?)?;
-                let bridge: BridgeId = checked("bridge id", row.get(2)?)?;
-                let kind: ActionKind = checked("action kind", row.get(3)?)?;
-                let workstream = row
-                    .get::<_, Option<String>>(4)?
-                    .map(|w| checked("workstream id", w))
-                    .transpose()?;
-                let state_json: String = row.get(5)?;
-                let state: ProposalState = serde_json::from_str(&state_json)
-                    .map_err(|e| StoreError::decode("state", e))?;
-                let recheck_count: u32 = row.get(6)?;
-                let depends_on = read_dependent_refs(&tx, &proposal)?;
-                out.push(StaleForRecheck {
-                    proposal,
-                    session,
-                    bridge,
-                    kind,
-                    workstream,
-                    state,
-                    recheck_count,
-                    depends_on,
-                });
-            }
-        }
-        tx.commit()?;
-        Ok(out)
     }
 
     /// Lets a re-checking agent cleanly withdraw a stale/not-sent/pending proposal owned by
@@ -591,6 +507,8 @@ pub(super) fn insert_card(
     tx: &rusqlite::Connection,
     seq: Option<i64>,
     workstream: Option<&WorkstreamId>,
+    playbook_id: Option<&PlaybookId>,
+    origin: ProposalOrigin,
     params: &DevPropose,
     packet: &armageddon_proto::local_api::proposals::Packet,
     made: &super::propose::Made,
@@ -603,14 +521,17 @@ pub(super) fn insert_card(
     let pending = ProposalState::Pending;
     tx.prepare_cached(
         "INSERT INTO proposals
-                   (id, workstream_id, created_at, about, place, cause, why_now, bridge_id,
-                    kind, revision, state, state_name, state_at, needs_you, target,
-                    agent_session)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?3, ?12, ?13, ?14)",
+                   (id, workstream_id, playbook_id, origin, created_at, about, place, cause,
+                    why_now, bridge_id, kind, revision, state, state_name, state_at, needs_you,
+                    target, agent_session)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?13, ?5, ?14,
+                         ?15, ?16)",
     )?
     .execute(params![
         id.as_str(),
         workstream.map(WorkstreamId::as_str),
+        playbook_id.map(PlaybookId::as_str),
+        origin_str(origin),
         at,
         json(made.about.as_ref())?,
         json(made.place.as_ref())?,

@@ -1,31 +1,32 @@
-//! Settings → Agents. The daemon supplies the entire form and its revision.
-//! Keep inputs in the window across navigation. Only Save writes them.
+//! Settings → Agents (v0.3.0): Categorizer (model, timing, notes), Workstream Lead, Subagents,
+//! and global Totals. The daemon supplies the entire form and its revision; only Save writes it.
 
 mod form;
 #[cfg(test)]
 mod tests;
+
+use std::collections::HashMap;
 
 use armageddon_proto::local_api::agents::settings::{
     AgentSettings, GetAgentSettings, PutAgentSettings,
 };
 use armageddon_proto::local_api::{ApiErrorCode, Capability};
 use gpui::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, ScrollHandle, StatefulInteractiveElement as _, Styled as _,
     Subscription, Task, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{
     ActiveTheme as _, h_flex,
-    input::{InputEvent, InputState},
+    input::{InputEvent, InputState, Textarea, TextareaState},
     v_flex,
 };
-use std::collections::HashMap;
 
 use super::bridge_pages::{group, group_row};
 use crate::api::{client::CallError, store::Store};
 use crate::theme::States;
-use crate::ui::{self, ButtonHeight, ButtonKind, ButtonState, FieldLook, text};
+use crate::ui::{self, ButtonHeight, ButtonKind, ButtonState, FieldLook, StyledExt as _, text};
 use form::Field::{self, *};
 
 #[derive(Default, PartialEq, Eq)]
@@ -40,6 +41,7 @@ enum Pending {
 pub(super) struct Agents {
     saved: Option<AgentSettings>,
     inputs: HashMap<Field, Entity<InputState>>,
+    notes: Option<Entity<TextareaState>>,
     scroll: ScrollHandle,
     online: bool,
     pending: Pending,
@@ -74,9 +76,21 @@ impl Agents {
 
     fn draft(&self, cx: &App) -> Option<Result<AgentSettings, form::Problem>> {
         let settings = self.saved.clone()?;
-        Some(form::edited(settings, |field| {
-            self.inputs[&field].read(cx).value().to_string()
-        }))
+        let notes = self
+            .notes
+            .as_ref()
+            .map(|n| n.read(cx).value().to_string())
+            .unwrap_or_else(|| settings.categorizer.notes.clone());
+        Some(form::edited(
+            settings,
+            |field| {
+                self.inputs
+                    .get(&field)
+                    .map(|i| i.read(cx).value().to_string())
+                    .unwrap_or_default()
+            },
+            notes,
+        ))
     }
 
     fn dirty(&self, cx: &App) -> bool {
@@ -122,6 +136,15 @@ impl Agents {
         self.request(Pending::Save, answer, window, cx);
     }
 
+    fn set_disabled(&self, disabled: bool, cx: &mut App) {
+        for field in self.inputs.values() {
+            field.update(cx, |s, cx| s.set_disabled(disabled, cx));
+        }
+        if let Some(notes) = &self.notes {
+            notes.update(cx, |s, cx| s.set_disabled(disabled, cx));
+        }
+    }
+
     fn request(
         &mut self,
         kind: Pending,
@@ -131,24 +154,20 @@ impl Agents {
     ) {
         self.pending = kind;
         self.error = None;
-        for field in self.inputs.values() {
-            field.update(cx, |s, cx| s.set_disabled(true, cx));
-        }
+        self.set_disabled(true, cx);
         self._task = Some(cx.spawn_in(window, async move |this, cx| {
             let answer = answer.await;
             this.update_in(cx, |this, window, cx| {
                 let saving = this.pending == Pending::Save;
                 this.pending = Pending::Idle;
-                for field in this.inputs.values() {
-                    field.update(cx, |s, cx| s.set_disabled(false, cx));
-                }
+                this.set_disabled(false, cx);
                 match answer {
                     Ok(settings) if form::supported(&settings) => {
                         this.install(settings, window, cx)
                     }
                     Ok(_) => {
                         this.conflict = this.saved.is_some();
-                        this.error = Some("This version can’t edit the returned roles or limits.")
+                        this.error = Some("This version can’t edit the returned agent limits.")
                     }
                     Err(CallError::Api(e)) if e.code == ApiErrorCode::Conflict => {
                         this.conflict = true
@@ -158,7 +177,7 @@ impl Agents {
                     }
                     Err(_) => {
                         this.conflict = this.saved.is_some();
-                        this.error = Some("Couldn’t read agent settings. Try again.")
+                        this.error = Some("Couldn’t load agent settings.")
                     }
                 }
                 cx.notify();
@@ -169,339 +188,85 @@ impl Agents {
     }
 
     fn install(&mut self, settings: AgentSettings, window: &mut Window, cx: &mut Context<Self>) {
-        self.subscriptions.clear();
-        self.inputs.clear();
         self.conflict = false;
         self.error = None;
+        self.inputs.clear();
+        self.subscriptions.clear();
         for (field, value) in form::fields(&settings) {
+            let placeholder = match field {
+                TriageFastLaneCooldown => "Off",
+                LeadRun | LeadDay | SubagentRun | SubagentDay | TotalDay => "No limit",
+                _ => "",
+            };
             let input = cx.new(|cx| {
-                let mut input = InputState::new(window, cx);
-                if field.budget() {
-                    input = input.placeholder("No limit");
-                } else if field == TriageFastLaneCooldown {
-                    input = input.placeholder("Off");
+                let mut i = InputState::new(window, cx);
+                if !placeholder.is_empty() {
+                    i = i.placeholder(placeholder);
                 }
-                input.set_value(value, window, cx);
-                input
+                i.set_value(value, window, cx);
+                i
             });
             self.subscriptions
                 .push(cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Change) {
-                        cx.notify()
+                        cx.notify();
                     }
                 }));
             self.inputs.insert(field, input);
         }
+        let notes_value = settings.categorizer.notes.clone();
+        let notes = cx.new(|cx| {
+            let mut area = TextareaState::new(window, cx)
+                .auto_grow(4, 10)
+                .placeholder("Optional instructions appended to the Categorizer prompt…");
+            area.set_value(notes_value, window, cx);
+            area
+        });
+        self.subscriptions
+            .push(cx.subscribe(&notes, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }));
+        self.notes = Some(notes);
         self.saved = Some(settings);
-        cx.notify();
-    }
-}
-
-fn column() -> gpui::Div {
-    v_flex()
-        .w_full()
-        .max_w(px(super::COLUMN_WIDTH + 40.))
-        .px(px(20.))
-        .mx_auto()
-}
-
-fn section(title: &'static str, cx: &App) -> gpui::Div {
-    text(13., 600, cx.theme().foreground, title).mb(px(8.))
-}
-
-fn caption(s: impl Into<gpui::SharedString>, cx: &App) -> gpui::Div {
-    text(12., 400, cx.theme().muted_foreground, s)
-}
-
-fn sized(field: Field, narrow: bool) -> gpui::Div {
-    let d = div().min_w_0();
-    match field {
-        Model(_) => d.flex_1(),
-        AtOnce(_) => d.w(px(66.)).flex_none(),
-        TriageDebounce | TriageCooldown | TriageFastLaneCooldown => d.w(px(96.)).flex_none(),
-        _ if narrow => d.flex_1(),
-        _ => d.w(px(116.)).flex_none(),
-    }
-}
-
-impl Agents {
-    fn locked(&self, cx: &App) -> bool {
-        self.pending != Pending::Idle || !can(Capability::Decide, cx)
     }
 
-    fn roles(
+    #[allow(clippy::too_many_arguments)]
+    fn field_row(
         &self,
-        settings: &AgentSettings,
-        narrow: bool,
+        first: bool,
+        field: Field,
+        label: &'static str,
+        hint: Option<&'static str>,
         problem: Option<Field>,
+        disabled: bool,
         window: &Window,
         cx: &Context<Self>,
     ) -> gpui::Div {
-        let control = |key: Field, stacked: bool| {
-            let look = FieldLook {
-                disabled: self.locked(cx),
-                problem: problem == Some(key),
-                focused: false,
-            };
-            sized(key, stacked)
-                .when(stacked, |d| d.child(caption(key.label(), cx).mb(px(4.))))
-                .child(ui::text_field(
-                    &self.inputs[&key],
-                    false,
-                    look,
-                    None,
-                    None,
-                    window,
-                    cx,
-                ))
+        let input = &self.inputs[&field];
+        let look = FieldLook {
+            disabled,
+            problem: problem == Some(field),
+            focused: false,
         };
-        let head = |label: &'static str| {
-            text(13., 400, cx.theme().foreground, label)
-                .w(px(98.))
-                .flex_none()
-        };
-        let mut total = group(cx);
-        for key in [AtOnce(None), Day(None)] {
-            let label = if key == Day(None) {
+        group_row(first, cx)
+            .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
                     .gap(px(2.))
-                    .child(text(13., 400, cx.theme().foreground, key.label()))
-                    .child(caption("All agent runs and triage", cx))
-                    .into_any_element()
-            } else {
-                text(13., 400, cx.theme().foreground, key.label())
-                    .flex_1()
-                    .into_any_element()
-            };
-            total = total.child(
-                group_row(key == AtOnce(None), cx)
-                    .child(label)
-                    .child(control(key, false)),
-            );
-        }
-        let field = |key| control(key, narrow);
-        let mut rows = group(cx);
-        if !narrow {
-            let mut headers = h_flex()
-                .px(px(16.))
-                .pt(px(10.))
-                .pb(px(6.))
-                .gap(px(12.))
-                .child(caption("Role", cx).w(px(98.)).flex_none());
-            for key in [Model(0), AtOnce(Some(0)), Run(0), Day(Some(0))] {
-                headers = headers.child(sized(key, false).child(caption(key.label(), cx)));
-            }
-            rows = rows.child(headers);
-        }
-        for (i, r) in settings.roles.iter().enumerate() {
-            let name = form::name(r.role);
-            let row =
-                group_row(narrow && i == 0, cx).debug_selector(move || format!("agent-role-{i}"));
-            let row = if narrow {
-                row.child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(8.))
-                        .child(text(13., 600, cx.theme().foreground, name))
-                        .child(
-                            h_flex()
-                                .gap(px(10.))
-                                .child(field(Model(i)))
-                                .child(field(AtOnce(Some(i)))),
-                        )
-                        .child(
-                            h_flex()
-                                .gap(px(10.))
-                                .child(field(Run(i)))
-                                .child(field(Day(Some(i)))),
-                        ),
-                )
-            } else {
-                row.child(head(name))
-                    .child(field(Model(i)))
-                    .child(field(AtOnce(Some(i))))
-                    .child(field(Run(i)))
-                    .child(field(Day(Some(i))))
-            };
-            rows = rows.child(row);
-        }
-        v_flex()
-            .child(section("All roles", cx))
-            .child(total)
-            .child(section("Roles", cx).mt(px(24.)))
-            .child(rows)
-            .child(
-                caption(
-                    "Set At once to 0 to turn off a role. Leave a budget blank for no limit.",
-                    cx,
-                )
-                .mt(px(8.)),
+                    .child(text(13., 500, cx.theme().foreground, label))
+                    .when_some(hint, |el, h| {
+                        el.child(text(12., 400, cx.theme().muted_foreground, h))
+                    }),
             )
-    }
-
-    fn triage_timing(
-        &self,
-        problem: Option<Field>,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> gpui::Div {
-        let mut rows = group(cx);
-        let items = [
-            (
-                TriageDebounce,
-                "Debounce (seconds)",
-                "Wait for related events before triaging",
-                "agent-triage-debounce",
-            ),
-            (
-                TriageCooldown,
-                "Cooldown (seconds)",
-                "Minimum time between triage runs",
-                "agent-triage-cooldown",
-            ),
-            (
-                TriageFastLaneCooldown,
-                "Fast lane cooldown (seconds)",
-                "Shorter cooldown for DMs and mentions; leave blank to turn off",
-                "agent-triage-fast-lane",
-            ),
-        ];
-        for (i, (key, title, help, selector)) in items.into_iter().enumerate() {
-            let look = FieldLook {
-                disabled: self.locked(cx),
-                problem: problem == Some(key),
-                focused: false,
-            };
-            rows = rows.child(
-                group_row(i == 0, cx)
-                    .debug_selector(move || selector.into())
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(2.))
-                            .child(text(13., 400, cx.theme().foreground, title))
-                            .child(caption(help, cx)),
-                    )
-                    .child(sized(key, false).child(ui::text_field(
-                        &self.inputs[&key],
-                        false,
-                        look,
-                        None,
-                        None,
-                        window,
-                        cx,
-                    ))),
-            );
-        }
-        v_flex()
-            .mt(px(24.))
-            .child(section("Triage timing", cx))
-            .child(rows)
-    }
-
-    fn footer(
-        &self,
-        draft: &Result<AgentSettings, form::Problem>,
-        narrow: bool,
-        cx: &Context<Self>,
-    ) -> gpui::Div {
-        let dirty = draft.as_ref().ok() != self.saved.as_ref();
-        let state = if self.pending == Pending::Save {
-            ButtonState::Busy
-        } else if !self.locked(cx) && dirty && !self.conflict && draft.is_ok() {
-            ButtonState::Ready
-        } else {
-            ButtonState::Disabled
-        };
-        let message = if let Err(p) = draft
-            && !self.conflict
-        {
-            Some(p.message.clone())
-        } else if let Some(error) = self.error {
-            Some(error.to_owned())
-        } else if self.conflict {
-            Some(
-                "Settings changed elsewhere. Reload to discard your edits and see the latest."
-                    .into(),
-            )
-        } else if !can(Capability::Decide, cx) {
-            Some("Saving is unavailable on this connection.".into())
-        } else {
-            draft.as_ref().ok().and_then(form::warning)
-        };
-        let note = if let Some(message) = message {
-            text(12., 400, States::current(cx).failed.foreground.0, message)
-        } else {
-            caption("New runs use these models and limits.", cx)
-        };
-        let reload = self.conflict;
-        let other = if self.pending == Pending::Idle
-            && if reload {
-                can(Capability::Read, cx)
-            } else {
-                dirty
-            } {
-            ButtonState::Ready
-        } else {
-            ButtonState::Disabled
-        };
-        let buttons = h_flex()
-            .gap(px(8.))
-            .flex_none()
-            .justify_end()
             .child(
                 div()
-                    .debug_selector(|| "agent-settings-revert".into())
-                    .child(
-                        ui::button(
-                            "agent-settings-revert",
-                            if reload { "Reload" } else { "Revert" },
-                            ButtonKind::Secondary,
-                            ButtonHeight::Regular,
-                            other,
-                            cx,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                if this.pending != Pending::Idle {
-                                    return;
-                                }
-                                if reload {
-                                    this.load(window, cx)
-                                } else if let Some(saved) = this.saved.clone() {
-                                    this.install(saved, window, cx)
-                                }
-                            },
-                        )),
-                    ),
+                    .w(px(180.))
+                    .flex_none()
+                    .child(ui::text_field(input, false, look, None, None, window, cx)),
             )
-            .child(
-                div().debug_selector(|| "agent-settings-save".into()).child(
-                    ui::button(
-                        "agent-settings-save",
-                        "Save",
-                        ButtonKind::Primary,
-                        ButtonHeight::Regular,
-                        state,
-                        cx,
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
-                ),
-            );
-        let row = if narrow {
-            v_flex().child(note)
-        } else {
-            h_flex().child(note.flex_1().min_w_0())
-        };
-        div()
-            .flex_none()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .child(column().py(px(12.)).child(row.gap(px(12.)).child(buttons)))
     }
 }
 
@@ -511,42 +276,317 @@ impl Render for Agents {
             .size_full()
             .min_h_0()
             .min_w_0()
-            .debug_selector(|| "agent-settings-page".into());
-        let Some(draft) = self.draft(cx) else {
-            let message = if self.pending == Pending::Read {
+            .debug_selector(|| "agents-settings-page".into());
+
+        let Some(saved) = &self.saved else {
+            let msg = if self.pending == Pending::Read {
                 "Loading agent settings…"
             } else {
                 self.error
-                    .unwrap_or("Settings show once Armageddon is running.")
+                    .unwrap_or("Agent settings show once Armageddon is running.")
             };
-            return root.child(column().pt(px(16.)).child(
-                h_flex().gap(px(12.)).child(caption(message, cx)).when(
-                    self.pending == Pending::Idle && can(Capability::Read, cx),
-                    |row| {
-                        row.child(
+            return root.child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(super::COLUMN_WIDTH + 40.))
+                    .px(px(20.))
+                    .mx_auto()
+                    .pt(px(16.))
+                    .child(text(12., 400, cx.theme().muted_foreground, msg)),
+            );
+        };
+
+        let disabled = self.pending != Pending::Idle || !can(Capability::Decide, cx);
+        let Some(draft) = self.draft(cx) else {
+            return root;
+        };
+        let problem_field = draft.as_ref().err().and_then(|p| p.field);
+        let warning = draft.as_ref().ok().and_then(form::warning);
+        let dirty = draft.as_ref().ok() != Some(saved);
+        let states = States::current(cx);
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+
+        let categorizer_group = {
+            let mut g = group(cx)
+                .child(self.field_row(
+                    true,
+                    CategorizerModel,
+                    "Model",
+                    Some("Model used by the persistent Categorizer."),
+                    problem_field,
+                    disabled,
+                    window,
+                    cx,
+                ))
+                .child(self.field_row(
+                    false,
+                    TriageDebounce,
+                    "Debounce (s)",
+                    Some("Wait window before categorizing a batch of events."),
+                    problem_field,
+                    disabled,
+                    window,
+                    cx,
+                ))
+                .child(self.field_row(
+                    false,
+                    TriageCooldown,
+                    "Cooldown (s)",
+                    Some("Minimum seconds between routine Categorizer runs."),
+                    problem_field,
+                    disabled,
+                    window,
+                    cx,
+                ))
+                .child(self.field_row(
+                    false,
+                    TriageFastLaneCooldown,
+                    "Fast lane cooldown (s)",
+                    Some("Shorter cooldown for urgent events (blank disables)."),
+                    problem_field,
+                    disabled,
+                    window,
+                    cx,
+                ));
+            if let Some(notes) = &self.notes {
+                let look = FieldLook {
+                    disabled,
+                    problem: draft.as_ref().is_err_and(|p| p.field.is_none()),
+                    focused: notes.focus_handle(cx).is_focused(window),
+                };
+                g = g.child(
+                    v_flex()
+                        .w_full()
+                        .border_t_1()
+                        .border_color(states.border_subtle.0)
+                        .px(px(14.))
+                        .py(px(12.))
+                        .gap(px(6.))
+                        .child(text(13., 500, fg, "Categorization notes / instructions"))
+                        .child(text(
+                            12.,
+                            400,
+                            muted,
+                            "Guide how incoming events are grouped into proposed workstreams.",
+                        ))
+                        .child(
+                            ui::field_box(look, cx)
+                                .debug_selector(|| "categorizer-notes".into())
+                                .min_h(px(108.))
+                                .items_start()
+                                .py(px(6.))
+                                .child(
+                                    div().typed().min_w_0().flex_1().child(
+                                        Textarea::new(notes)
+                                            .appearance(false)
+                                            .disabled(disabled)
+                                            .px_0()
+                                            .py_0()
+                                            .text_size(px(13.))
+                                            .line_height(px(20.)),
+                                    ),
+                                ),
+                        ),
+                );
+            }
+            g
+        };
+
+        let lead_group = group(cx)
+            .child(self.field_row(
+                true,
+                LeadModel,
+                "Default model",
+                Some("Default model for persistent workstream Lead sessions."),
+                problem_field,
+                disabled,
+                window,
+                cx,
+            ))
+            .child(self.field_row(
+                false,
+                LeadRun,
+                "Per run ($)",
+                None,
+                problem_field,
+                disabled,
+                window,
+                cx,
+            ))
+            .child(self.field_row(
+                false,
+                LeadDay,
+                "Per day ($)",
+                None,
+                problem_field,
+                disabled,
+                window,
+                cx,
+            ));
+
+        let subagent_group = group(cx)
+            .child(self.field_row(
+                true,
+                SubagentModel,
+                "Default model",
+                Some("Default model for spawned subagent sessions."),
+                problem_field,
+                disabled,
+                window,
+                cx,
+            ))
+            .child(self.field_row(
+                false,
+                SubagentAtOnce,
+                "Max concurrent",
+                Some("0 disables spawning subagents."),
+                problem_field,
+                disabled,
+                window,
+                cx,
+            ))
+            .child(self.field_row(
+                false,
+                SubagentRun,
+                "Per run ($)",
+                None,
+                problem_field,
+                disabled,
+                window,
+                cx,
+            ))
+            .child(self.field_row(
+                false,
+                SubagentDay,
+                "Per day ($)",
+                None,
+                problem_field,
+                disabled,
+                window,
+                cx,
+            ));
+
+        let total_group = group(cx)
+            .child(self.field_row(
+                true,
+                TotalAtOnce,
+                "Max concurrent",
+                Some("Global cap across Categorizer, Leads, and subagents."),
+                problem_field,
+                disabled,
+                window,
+                cx,
+            ))
+            .child(self.field_row(
+                false,
+                TotalDay,
+                "Per day ($)",
+                Some("Combined daily spend cap."),
+                problem_field,
+                disabled,
+                window,
+                cx,
+            ));
+
+        let save_state = if self.pending == Pending::Save {
+            ButtonState::Busy
+        } else if !disabled && !self.conflict && dirty && draft.is_ok() {
+            ButtonState::Ready
+        } else {
+            ButtonState::Disabled
+        };
+
+        let content = v_flex()
+            .w_full()
+            .max_w(px(super::COLUMN_WIDTH + 40.))
+            .px(px(20.))
+            .mx_auto()
+            .pt(px(12.))
+            .pb(px(32.))
+            .gap(px(20.))
+            .child(
+                v_flex()
+                    .gap(px(8.))
+                    .child(text(13., 600, fg, "Categorizer"))
+                    .child(categorizer_group),
+            )
+            .child(
+                v_flex()
+                    .gap(px(8.))
+                    .child(text(13., 600, fg, "Workstream Lead"))
+                    .child(lead_group),
+            )
+            .child(
+                v_flex()
+                    .gap(px(8.))
+                    .child(text(13., 600, fg, "Subagents"))
+                    .child(subagent_group),
+            )
+            .child(
+                v_flex()
+                    .gap(px(8.))
+                    .child(text(13., 600, fg, "Total"))
+                    .child(total_group),
+            )
+            .when(self.conflict, |el| {
+                el.child(
+                    h_flex()
+                        .gap(px(12.))
+                        .items_center()
+                        .child(text(
+                            12.,
+                            400,
+                            states.failed.foreground.0,
+                            "Settings changed elsewhere. Reload to continue.",
+                        ))
+                        .child(
                             ui::button(
-                                "agent-settings-retry",
-                                "Retry",
+                                "agents-reload",
+                                "Reload",
                                 ButtonKind::Secondary,
-                                ButtonHeight::Regular,
+                                ButtonHeight::Small,
                                 ButtonState::Ready,
                                 cx,
                             )
-                            .on_click(cx.listener(|this, _, window, cx| this.load(window, cx))),
-                        )
-                    },
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.conflict = false;
+                                    this.load(window, cx);
+                                },
+                            )),
+                        ),
+                )
+            })
+            .when_some(self.error, |el, msg| {
+                el.child(text(12., 400, states.failed.foreground.0, msg))
+            })
+            .when_some(draft.as_ref().err(), |el, p| {
+                el.child(text(
+                    12.,
+                    400,
+                    states.failed.foreground.0,
+                    p.message.clone(),
+                ))
+            })
+            .when_some(warning, |el, w| {
+                el.child(text(12., 400, states.degraded.foreground.0, w))
+            })
+            .child(
+                h_flex().justify_end().child(
+                    ui::button(
+                        "agents-save",
+                        "Save",
+                        ButtonKind::Primary,
+                        ButtonHeight::Regular,
+                        save_state,
+                        cx,
+                    )
+                    .debug_selector(|| "agents-save".into())
+                    .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
                 ),
-            ));
-        };
-        let narrow = f32::from(window.viewport_size().width)
-            < super::SIDEBAR_WIDTH + super::COLUMN_WIDTH + 40.;
-        let mut content = column().pt(px(12.)).pb(px(28.)).flex_none();
-        if let Some(saved) = &self.saved {
-            let problem = draft.as_ref().err().map(|e| e.field);
-            content = content
-                .child(self.roles(saved, narrow, problem, window, cx))
-                .child(self.triage_timing(problem, window, cx));
-        }
+            );
+
         root.child(
             div()
                 .relative()
@@ -554,7 +594,7 @@ impl Render for Agents {
                 .min_h_0()
                 .child(
                     div()
-                        .id("agent-settings-scroll")
+                        .id("agents-settings-scroll")
                         .size_full()
                         .track_scroll(&self.scroll)
                         .overflow_y_scroll()
@@ -562,6 +602,5 @@ impl Render for Agents {
                 )
                 .vertical_scrollbar(&self.scroll),
         )
-        .child(self.footer(&draft, narrow, cx))
     }
 }

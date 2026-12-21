@@ -27,7 +27,7 @@ fn ns(hm: &str) -> i64 {
 #[test]
 fn a_session_runs_one_run_at_a_time() {
     let mut store = Store::open_in_memory().unwrap();
-    let r = record(1, AgentRole::Assistant, "09:00");
+    let r = record(1, AgentKind::Lead, "09:00");
     store.save_session(&r, t("12:00")).unwrap();
     assert_eq!(store.start_run(&r.id, "run-a", t("09:01")).unwrap(), 1);
     assert!(matches!(
@@ -70,7 +70,7 @@ fn a_session_runs_one_run_at_a_time() {
         (ns("09:10"), Some(ns("09:10")), Some("failed".into()))
     );
     // Another session's runs are its own.
-    let other = record(2, AgentRole::Assistant, "09:00");
+    let other = record(2, AgentKind::Lead, "09:00");
     store.save_session(&other, t("12:00")).unwrap();
     assert_eq!(store.start_run(&other.id, "run-c", t("09:11")).unwrap(), 1);
     assert_eq!(store.run_of("nothing").unwrap(), None);
@@ -89,7 +89,7 @@ fn a_session_runs_one_run_at_a_time() {
 #[test]
 fn a_restart_ends_the_runs_under_way() {
     let mut store = Store::open_in_memory().unwrap();
-    let mut a = record(1, AgentRole::Assistant, "09:00");
+    let mut a = record(1, AgentKind::Lead, "09:00");
     store.save_session(&a, t("12:00")).unwrap();
     store.start_run(&a.id, "run-a", t("09:01")).unwrap();
     go(&mut store, &mut a, Name::Working, "09:01").unwrap();
@@ -99,10 +99,10 @@ fn a_restart_ends_the_runs_under_way() {
     store
         .append_entry(&a.id, t("09:07"), &words("two"))
         .unwrap();
-    let b = record(2, AgentRole::Assistant, "09:00");
+    let b = record(2, AgentKind::Lead, "09:00");
     store.save_session(&b, t("12:00")).unwrap();
     store.start_run(&b.id, "run-b", t("09:02")).unwrap();
-    let c = record(3, AgentRole::Assistant, "09:00");
+    let c = record(3, AgentKind::Lead, "09:00");
     store.save_session(&c, t("12:00")).unwrap();
     store.start_run(&c.id, "run-c", t("09:02")).unwrap();
     store
@@ -134,7 +134,7 @@ fn a_restart_ends_the_runs_under_way() {
 #[test]
 fn the_database_keeps_runs_whole() {
     let mut store = Store::open_in_memory().unwrap();
-    let r = record(1, AgentRole::Assistant, "09:00");
+    let r = record(1, AgentKind::Lead, "09:00");
     store.save_session(&r, t("12:00")).unwrap();
     store.start_run(&r.id, "run-a", t("09:01")).unwrap();
     let conn = store.connection();

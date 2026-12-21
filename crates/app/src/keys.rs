@@ -10,19 +10,14 @@ actions!(
         ToggleSidebar,
         ShowFocus,
         ShowPalette,
-        /// Show the Inbox card on its own.
-        ToggleTriage,
         /// Move focus between the terminal and its controls without activating either.
         FocusLiveControls,
         /// Open the Settings window.
         OpenSettings,
         /// Open the Settings window at Bridges.
         OpenBridges,
-        GoInbox,
-        GoAgents,
-        GoPins,
-        GoActivity,
-        GoWorkstreams,
+        GoHome,
+        GoEvents,
         /// The next row of a list of rows: the sidebar's, the Settings nav's.
         NextRow,
         PreviousRow,
@@ -120,11 +115,6 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("up", PreviousRow, Some("Palette")),
         KeyBinding::new("down", NextRow, Some("Palette")),
         KeyBinding::new(
-            secondary!("\\"),
-            ToggleTriage,
-            Some("Shell && !FocusMenu && !Palette"),
-        ),
-        KeyBinding::new(
             secondary!("shift-f"),
             ShowFocus,
             Some("Shell && !Input && !LivePanel"),
@@ -135,11 +125,8 @@ pub fn bind(cx: &mut App) {
             Some("Shell && !FocusMenu && !Palette"),
         ),
         KeyBinding::new(secondary!(","), OpenSettings, None),
-        KeyBinding::new("g i", GoInbox, Some(GO_KEYS)),
-        KeyBinding::new("g a", GoAgents, Some(GO_KEYS)),
-        KeyBinding::new("g p", GoPins, Some(GO_KEYS)),
-        KeyBinding::new("g v", GoActivity, Some(GO_KEYS)),
-        KeyBinding::new("g w", GoWorkstreams, Some(GO_KEYS)),
+        KeyBinding::new("g h", GoHome, Some(GO_KEYS)),
+        KeyBinding::new("g e", GoEvents, Some(GO_KEYS)),
         KeyBinding::new("down", NextRow, Some(ROWS)),
         KeyBinding::new("up", PreviousRow, Some(ROWS)),
         KeyBinding::new("enter", Choose, Some(ROWS)),

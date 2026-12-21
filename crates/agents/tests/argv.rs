@@ -15,8 +15,8 @@ use armageddon_agents::claude::argv::{
 use armageddon_agents::claude::env::{ADDED, KEPT};
 use armageddon_agents::claude::{ClaudeInference, ClaudeRuntime};
 use armageddon_agents::{
-    Budget, HookCommand, InferenceRequest, McpConfigFile, McpServer, Role, RoleKind, RoleSpec,
-    SpecError,
+    AgentKind, Budget, HookCommand, InferenceRequest, McpConfigFile, McpServer, RoleKind, RoleSpec,
+    SpecError, SubagentCapability,
 };
 use common::*;
 use serde_json::{Value, json};
@@ -25,9 +25,23 @@ const CWD: &str = "/data/runs/r1";
 const GOLDEN: &str = "tests/golden/argv.txt";
 const PLAN: &str = "../../docs/IMPLEMENTATION_PLAN.md";
 
-fn request(role: Role) -> InferenceRequest {
+const ALL_ROLES: [(AgentKind, SubagentCapability); 4] = [
+    (AgentKind::Categorizer, SubagentCapability::ReadOnly),
+    (AgentKind::Lead, SubagentCapability::ReadOnly),
+    (AgentKind::Subagent, SubagentCapability::ReadOnly),
+    (AgentKind::Subagent, SubagentCapability::WriteFolders),
+];
+
+fn role_label(kind: AgentKind, cap: SubagentCapability) -> String {
+    match kind {
+        AgentKind::Subagent => format!("{}:{}", kind.as_str(), cap.as_str()),
+        _ => kind.as_str().to_owned(),
+    }
+}
+
+fn request(kind: AgentKind) -> InferenceRequest {
     InferenceRequest {
-        role,
+        kind,
         cwd: CWD.into(),
         model: None,
         system_prompt: "PROMPT".into(),
@@ -61,9 +75,9 @@ fn render(title: &str, args: &[String]) -> String {
 fn all_argv() -> String {
     let cwd = Path::new(CWD);
     let mut out = String::new();
-    for role in Role::ALL {
-        let name = role.as_str();
-        match RoleSpec::of(role).kind {
+    for (role, cap) in ALL_ROLES {
+        let name = role_label(role, cap);
+        match RoleSpec::of(role, cap).kind {
             RoleKind::Inference => {
                 let mut r = request(role);
                 r.budget = None;
@@ -73,7 +87,7 @@ fn all_argv() -> String {
                 );
             }
             RoleKind::Session => {
-                let mut s = spec(role, cwd);
+                let mut s = spec(role, cap, cwd);
                 s.budget = None;
                 out += &render(
                     &format!("{name}: start"),
@@ -89,12 +103,16 @@ fn all_argv() -> String {
         out.push('\n');
     }
     out += &render(
-        "drafter: start, with a budget",
-        &session_args(&spec(Role::Drafter, cwd), Start::New).unwrap(),
+        "lead: start, with a budget",
+        &session_args(
+            &spec(AgentKind::Lead, SubagentCapability::ReadOnly, cwd),
+            Start::New,
+        )
+        .unwrap(),
     );
     out += &render(
-        "triage: a call, with a budget",
-        &inference_args(&request(Role::Triage), &schema()).unwrap(),
+        "categorizer: a call, with a budget",
+        &inference_args(&request(AgentKind::Categorizer), &schema()).unwrap(),
     );
     out
 }
@@ -102,9 +120,13 @@ fn all_argv() -> String {
 /// No budget is the default (the person's choice, 16 Dec): no command line carries one.
 #[test]
 fn with_no_budget_no_command_line_has_max_budget_usd() {
-    let mut s = spec(Role::Coder, Path::new(CWD));
+    let mut s = spec(
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
+        Path::new(CWD),
+    );
     s.budget = None;
-    let mut r = request(Role::Triage);
+    let mut r = request(AgentKind::Categorizer);
     r.budget = None;
     let lines = [
         session_args(&s, Start::New).unwrap(),
@@ -189,15 +211,30 @@ fn the_flags_are_the_plans() {
     let session = plan_block(&plan, "Every session:");
     let inference = plan_block(&plan, "Triage, summarize and the drafter's reply recheck");
 
-    let s = spec(Role::Coder, Path::new(CWD));
+    let s = spec(
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
+        Path::new(CWD),
+    );
     let mut code = flags_of(&session_args(&s, Start::New).unwrap());
     code.extend(flags_of(&session_args(&s, Start::Resume).unwrap()));
-    agree("Every session", &flags_in(&session), &code);
+    // Wave 0 empirical update for claude 2.1.352: dropped `--restricted` and
+    // `--disable-slash-commands`, added `--setting-sources ""` and `--autocompact auto`.
+    let mut expected_session = flags_in(&session);
+    expected_session.remove("--restricted");
+    expected_session.remove("--disable-slash-commands");
+    expected_session.insert("--setting-sources".into());
+    expected_session.insert("--autocompact".into());
+    agree("Every session", &expected_session, &code);
 
-    let code = flags_of(&inference_args(&request(Role::Triage), &schema()).unwrap());
+    let code = flags_of(&inference_args(&request(AgentKind::Categorizer), &schema()).unwrap());
+    let mut expected_inference = flags_in(&inference);
+    expected_inference.remove("--restricted");
+    expected_inference.remove("--disable-slash-commands");
+    expected_inference.insert("--setting-sources".into());
     agree(
         "Triage, summarize and the drafter's reply recheck",
-        &flags_in(&inference),
+        &expected_inference,
         &code,
     );
 
@@ -217,30 +254,45 @@ fn the_flags_are_the_plans() {
 
 #[test]
 fn settings_per_role() {
-    for role in Role::ALL {
-        if RoleSpec::of(role).kind != RoleKind::Session {
+    for (role, cap) in ALL_ROLES {
+        if RoleSpec::of(role, cap).kind != RoleKind::Session {
             continue;
         }
-        let s = session_settings(&spec(role, Path::new(CWD)));
-        assert_eq!(s["autoMemoryEnabled"], false, "{role:?}");
-        assert_eq!(s["includeGitInstructions"], false, "{role:?}");
+        let s = session_settings(&spec(role, cap, Path::new(CWD)));
+        assert_eq!(s["autoMemoryEnabled"], false, "{role:?} {cap:?}");
+        assert_eq!(s["includeGitInstructions"], false, "{role:?} {cap:?}");
         let allow: Vec<String> = serde_json::from_value(s["permissions"]["allow"].clone()).unwrap();
-        assert_eq!(allow, RoleSpec::of(role).allow_rules(), "{role:?}");
+        assert_eq!(
+            allow,
+            RoleSpec::of(role, cap).allow_rules(),
+            "{role:?} {cap:?}"
+        );
         assert_eq!(s["hooks"]["PreToolUse"][0]["matcher"], "*");
-        if role == Role::Coder {
+        if role == AgentKind::Subagent && cap == SubagentCapability::WriteFolders {
             assert_eq!(
                 s["sandbox"],
-                json!({"enabled": true, "failIfUnavailable": true,
-                    "allowUnsandboxedCommands": false})
+                json!({
+                    "enabled": true,
+                    "failIfUnavailable": true,
+                    "allowUnsandboxedCommands": false,
+                    "filesystem": {
+                        "allowWrite": [],
+                        "denyRead": [],
+                    }
+                })
             );
         } else {
-            assert!(s.get("sandbox").is_none(), "{role:?}");
+            assert!(s.get("sandbox").is_none(), "{role:?} {cap:?}");
         }
     }
-    // Nothing the investigator must ask for is pre-allowed.
-    let inv = session_settings(&spec(Role::Investigator, Path::new(CWD)));
+    // Legacy bridge_request is not pre-allowed for Lead or Subagent.
+    let lead = session_settings(&spec(
+        AgentKind::Lead,
+        SubagentCapability::ReadOnly,
+        Path::new(CWD),
+    ));
     assert!(
-        !inv["permissions"]["allow"]
+        !lead["permissions"]["allow"]
             .as_array()
             .unwrap()
             .contains(&json!("mcp__armageddon__bridge_request"))
@@ -265,11 +317,11 @@ fn keys(v: &Value, out: &mut Vec<String>) {
 fn no_roles_settings_open_a_unix_socket_or_an_unsandboxed_command() {
     // Plan §3.3: the peer check on the API socket isn't a boundary; the coder's fenced shell
     // is the guard, so nothing may open a Unix socket through it, the API socket above all.
-    for role in Role::ALL {
-        if RoleSpec::of(role).kind != RoleKind::Session {
+    for (role, cap) in ALL_ROLES {
+        if RoleSpec::of(role, cap).kind != RoleKind::Session {
             continue;
         }
-        let s = session_settings(&spec(role, Path::new(CWD)));
+        let s = session_settings(&spec(role, cap, Path::new(CWD)));
         let mut found = Vec::new();
         keys(&s, &mut found);
         for k in ["allowAllUnixSockets", "allowUnixSockets"] {
@@ -291,48 +343,52 @@ fn no_roles_settings_open_a_unix_socket_or_an_unsandboxed_command() {
 #[test]
 fn specs_that_cant_run_are_refused() {
     let cwd = Path::new(CWD);
-    let mut coder = spec(Role::Coder, cwd);
+    let mut coder = spec(AgentKind::Subagent, SubagentCapability::WriteFolders, cwd);
     coder.hook = None;
     assert_eq!(
         session_args(&coder, Start::New),
-        Err(SpecError::HookRequired(Role::Coder))
+        Err(SpecError::HookRequired(AgentKind::Subagent))
     );
     assert_eq!(
         open_live_args(&coder),
-        Err(SpecError::HookRequired(Role::Coder))
+        Err(SpecError::HookRequired(AgentKind::Subagent))
     );
     assert_eq!(
-        session_args(&spec(Role::Triage, cwd), Start::New),
-        Err(SpecError::NotASession(Role::Triage))
+        session_args(
+            &spec(AgentKind::Categorizer, SubagentCapability::ReadOnly, cwd),
+            Start::New
+        ),
+        Err(SpecError::NotASession(AgentKind::Categorizer))
     );
     assert_eq!(
-        inference_args(&request(Role::Reviewer), &schema()),
-        Err(SpecError::NotInference(Role::Reviewer))
+        inference_args(&request(AgentKind::Lead), &schema()),
+        Err(SpecError::NotInference(AgentKind::Lead))
     );
     // Every session role runs with the hook (M6-mcp): it refuses a tool the role lacks.
-    for role in [
-        Role::Drafter,
-        Role::Assistant,
-        Role::Investigator,
-        Role::Reviewer,
+    for (role, cap) in [
+        (AgentKind::Lead, SubagentCapability::ReadOnly),
+        (AgentKind::Subagent, SubagentCapability::ReadOnly),
     ] {
-        let mut no_hook = spec(role, cwd);
+        let mut no_hook = spec(role, cap, cwd);
         no_hook.hook = None;
         assert_eq!(
             session_args(&no_hook, Start::New),
             Err(SpecError::HookRequired(role))
         );
-        let mut empty = spec(role, cwd);
+        let mut empty = spec(role, cap, cwd);
         empty.hook = Some(HookCommand { argv: Vec::new() });
         assert_eq!(
             session_args(&empty, Start::New),
             Err(SpecError::HookRequired(role))
         );
-        let args = session_args(&spec(role, cwd), Start::New).unwrap();
+        let args = session_args(&spec(role, cap, cwd), Start::New).unwrap();
         let settings: Value =
             serde_json::from_str(&args[args.iter().position(|a| a == "--settings").unwrap() + 1])
                 .unwrap();
-        assert!(settings["hooks"]["PreToolUse"].is_array(), "{role:?}");
+        assert!(
+            settings["hooks"]["PreToolUse"].is_array(),
+            "{role:?} {cap:?}"
+        );
     }
 }
 
@@ -373,7 +429,11 @@ fn check_launch(l: &LaunchSpec) {
 
 #[test]
 fn what_the_daemon_gives_arrives_and_nothing_of_the_parents_does() {
-    let mut s = spec(Role::Investigator, Path::new(CWD));
+    let mut s = spec(
+        AgentKind::Subagent,
+        SubagentCapability::ReadOnly,
+        Path::new(CWD),
+    );
     let tmp = tempfile::tempdir().unwrap();
     let config = McpConfigFile::write(
         tmp.path(),
@@ -422,7 +482,10 @@ fn what_the_daemon_gives_arrives_and_nothing_of_the_parents_does() {
         assert_eq!(l.cwd, Path::new(CWD));
     }
     let inf = ClaudeInference::new("/usr/bin/claude", parent_env());
-    check_launch(&inf.launch(&request(Role::Triage), &schema()).unwrap());
+    check_launch(
+        &inf.launch(&request(AgentKind::Categorizer), &schema())
+            .unwrap(),
+    );
 }
 
 /// `/proc/PID/cmdline` is anyone's to read: the endpoint's secret goes in its config file, never
@@ -432,7 +495,11 @@ async fn no_command_line_holds_the_endpoints_secret() {
     let d = tempfile::Builder::new().prefix("ep").tempdir().unwrap();
     let ep_dir = d.path().join("ep");
     let mut ep = armageddon_agents::mcp::endpoint::Endpoint::bind(&ep_dir).unwrap();
-    let mut s = spec(Role::Coder, Path::new(CWD));
+    let mut s = spec(
+        AgentKind::Subagent,
+        SubagentCapability::WriteFolders,
+        Path::new(CWD),
+    );
     s.mcp_config = ep.write_config("/usr/bin/armctl").unwrap();
     let secret = ep.secret().to_owned();
     let rt = ClaudeRuntime::new("/usr/bin/claude", parent_env());
@@ -467,7 +534,11 @@ fn a_config_path_not_absolute_or_not_utf8_is_refused() {
         std::path::PathBuf::from(bad),
         std::path::PathBuf::from("run/mcp.json"),
     ] {
-        let mut s = spec(Role::Drafter, Path::new(CWD));
+        let mut s = spec(
+            AgentKind::Lead,
+            SubagentCapability::ReadOnly,
+            Path::new(CWD),
+        );
         s.mcp_config = path.clone();
         let want = SpecError::McpConfig(path.to_string_lossy().into_owned());
         assert_eq!(s.check(), Err(want.clone()));

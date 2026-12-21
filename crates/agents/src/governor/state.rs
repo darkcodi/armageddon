@@ -1,6 +1,6 @@
 //! The governor's state: pure, behind one lock, never held across an await.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use jiff::Timestamp;
 use jiff::civil::Date;
@@ -9,7 +9,7 @@ use tokio::sync::oneshot;
 
 use super::day::{Micros, day_of, micros};
 use super::{Limit, Limits, Refused};
-use crate::model::Role;
+use crate::model::AgentKind;
 
 /// What a waiter is told: it may take its permit, or it never will.
 pub(super) type Admission = Result<(), Refused>;
@@ -39,9 +39,9 @@ pub(super) struct State {
     pub limits: Limits,
     /// The local day `spent` and `failed` are for.
     pub day: Date,
-    pub roles: BTreeMap<Role, Use>,
+    pub roles: HashMap<AgentKind, Use>,
     pub total: Use,
-    pub queues: BTreeMap<Role, VecDeque<Waiter>>,
+    pub queues: HashMap<AgentKind, VecDeque<Waiter>>,
     /// Admitted by `dispatch`, not yet taken by their `permit()`.
     pub admitted: BTreeSet<u64>,
     pub next_key: u64,
@@ -57,15 +57,21 @@ impl State {
         Self {
             limits,
             day,
-            roles: Role::ALL.iter().map(|r| (*r, Use::default())).collect(),
+            roles: AgentKind::ALL
+                .iter()
+                .map(|r| (*r, Use::default()))
+                .collect(),
             total: Use::default(),
-            queues: Role::ALL.iter().map(|r| (*r, VecDeque::new())).collect(),
+            queues: AgentKind::ALL
+                .iter()
+                .map(|r| (*r, VecDeque::new()))
+                .collect(),
             admitted: BTreeSet::new(),
             next_key: 0,
         }
     }
 
-    fn role(&mut self, role: Role) -> &mut Use {
+    fn role(&mut self, role: AgentKind) -> &mut Use {
         self.roles.entry(role).or_default()
     }
 
@@ -88,7 +94,7 @@ impl State {
 
     /// Why a run of `most` can never start, if it can't. Money only matters where a daily
     /// cap is set: under one, a run must have a budget, and no more than the day's.
-    pub fn never(&self, role: Role, most: Option<Micros>) -> Option<Refused> {
+    pub fn never(&self, role: AgentKind, most: Option<Micros>) -> Option<Refused> {
         let (l, t) = (self.limits.of(role), self.limits.total);
         if l.at_once == 0 || t.at_once == 0 {
             return Some(Refused::Off);
@@ -118,14 +124,14 @@ impl State {
 
     /// Whether a run of `most` fits now: (a slot in both, money in the role's day, money
     /// in the total's day).
-    pub fn fits(&self, role: Role, most: Option<Micros>) -> (bool, bool, bool) {
+    pub fn fits(&self, role: AgentKind, most: Option<Micros>) -> (bool, bool, bool) {
         let u = self.roles.get(&role).copied().unwrap_or_default();
         let (rs, rm) = Self::room(u, self.limits.of(role), most);
         let (ts, tm) = Self::room(self.total, self.limits.total, most);
         (rs && ts, rm, tm)
     }
 
-    fn take_slot(&mut self, role: Role, most: Option<Micros>) {
+    fn take_slot(&mut self, role: AgentKind, most: Option<Micros>) {
         let most = most.unwrap_or(0);
         let u = self.role(role);
         u.running += 1;
@@ -135,7 +141,7 @@ impl State {
     }
 
     /// Frees an admitted run's slot and reservation, charging nothing.
-    pub fn unadmit(&mut self, role: Role, most: Option<Micros>) {
+    pub fn unadmit(&mut self, role: AgentKind, most: Option<Micros>) {
         let most = most.unwrap_or(0);
         let u = self.role(role);
         u.running = u.running.saturating_sub(1);
@@ -147,7 +153,7 @@ impl State {
     /// Frees a run's slot and reservation, and counts its charge today if it `counts`.
     pub fn release(
         &mut self,
-        role: Role,
+        role: AgentKind,
         most: Option<Micros>,
         usd: Micros,
         failed: bool,
@@ -160,7 +166,7 @@ impl State {
     }
 
     /// Counts a charge against today.
-    pub fn spend(&mut self, role: Role, usd: Micros, failed: bool) {
+    pub fn spend(&mut self, role: AgentKind, usd: Micros, failed: bool) {
         let f = u32::from(failed);
         let u = self.role(role);
         u.spent = u.spent.saturating_add(usd);
@@ -170,7 +176,7 @@ impl State {
     }
 
     /// Takes the waiter out of its queue; whether it was there.
-    pub fn remove(&mut self, role: Role, key: u64) -> bool {
+    pub fn remove(&mut self, role: AgentKind, key: u64) -> bool {
         let Some(q) = self.queues.get_mut(&role) else {
             return false;
         };
@@ -182,7 +188,7 @@ impl State {
     /// Refuses every waiter, wherever it is in its queue, that can now never start: new
     /// limits can turn its role off, or set a cap it has no budget for or is more than.
     pub fn refuse_never(&mut self) {
-        let refused: Vec<(Role, u64, Refused)> = self
+        let refused: Vec<(AgentKind, u64, Refused)> = self
             .queues
             .iter()
             .flat_map(|(r, q)| q.iter().map(move |w| (*r, w)))
@@ -209,12 +215,12 @@ impl State {
     /// role it is first in, first out.
     pub fn dispatch(&mut self) {
         loop {
-            let mut heads: Vec<(u64, Role)> = self
+            let mut heads: Vec<(u64, AgentKind)> = self
                 .queues
                 .iter()
                 .filter_map(|(r, q)| q.front().map(|w| (w.key, *r)))
                 .collect();
-            heads.sort_unstable();
+            heads.sort_unstable_by_key(|(k, _)| *k);
             let mut moved = false;
             for (_, role) in heads {
                 let Some(most) = self

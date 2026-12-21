@@ -10,7 +10,6 @@
     "id": 205,
     "result": {
       "id": "ses_01JFN0000000000INVESTIGAT1",
-      "role": "investigator",
       "workstream": {
         "id": "ws_01JFW000000000000000CHK231",
         "title": "Checkout latency after v2.31.0"
@@ -22,7 +21,8 @@
       "started_at": "2026-12-15T11:12:00Z",
       "ran_ms": 720000,
       "cost_micros": 380000,
-      "ended_at": "2026-12-15T11:24:00Z"
+      "ended_at": "2026-12-15T11:24:00Z",
+      "kind": "subagent"
     }
   }
 }

@@ -10,7 +10,6 @@ use armageddon_proto::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-use super::lapses;
 use super::time::{from_ns, seconds, to_ns};
 use super::{Store, StoreError, now_ns};
 use crate::coverage::{self, Health, HealthInput, Interval, Span};
@@ -209,13 +208,9 @@ impl Store {
             .filter(|scope| !declared.contains(scope.as_str()))
             .collect();
         for scope in gone {
-            super::briefings::close_watches(&tx, bridge, Some(&scope), now)?;
             tx.prepare_cached("DELETE FROM scopes WHERE bridge_id = ?1 AND scope = ?2")?
                 .execute(params![bridge.as_str(), scope])?;
-            lapses::dropped(&tx, bridge, &scope, at, &mut out)?;
         }
-        super::briefings::open_watches(&tx, bridge)?;
-        lapses::sync_bridge(&tx, bridge, at, &mut out)?;
         tx.commit()?;
         Ok(out)
     }
@@ -232,7 +227,6 @@ impl Store {
         items: &[PerItem<ScanReport>],
         now: jiff::Timestamp,
     ) -> Result<ScansReceipt, StoreError> {
-        let at = now;
         let now = now_ns(now)?;
         let limit = now.saturating_add(seconds(CLAMP_AHEAD_SECONDS));
         let tx = self
@@ -243,7 +237,6 @@ impl Store {
             .query_map([bridge.as_str()], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
         let mut receipt = ScansReceipt::default();
-        let mut touched = BTreeSet::new();
         for (index, item) in (0u32..).zip(items) {
             let report = match item {
                 PerItem::Valid(report) => report,
@@ -298,16 +291,10 @@ impl Store {
                     report.request_id.as_ref().map(|r| r.as_str()),
                     json,
                 ])?;
-            if inserted == 1 {
-                touched.insert(report.scope.as_str().to_owned());
-                if clamped {
-                    receipt.clamped.push(index);
-                }
+            if inserted == 1 && clamped {
+                receipt.clamped.push(index);
             }
             receipt.response.accepted = receipt.response.accepted.saturating_add(1);
-        }
-        for scope in touched {
-            lapses::sync_scope(&tx, bridge, &scope, at, &mut receipt.executed)?;
         }
         tx.commit()?;
         Ok(receipt)
@@ -501,20 +488,13 @@ impl Store {
         Ok(out)
     }
 
-    /// Whether a request of `kind` on `bridge` is sensitive: either the bridge's current `Hello`
-    /// marks `kind` as `sensitive: true`, or `bridge` is in `agent_investigator_ask`.
+    /// Whether a request of `kind` on `bridge` is sensitive: the bridge's current `Hello`
+    /// marks `kind` as `sensitive: true`.
     pub fn is_sensitive_request(
         &self,
         bridge: &BridgeId,
         kind: &RequestKind,
     ) -> Result<bool, StoreError> {
-        if self
-            .conn
-            .prepare_cached("SELECT 1 FROM agent_investigator_ask WHERE bridge_id = ?1")?
-            .exists([bridge.as_str()])?
-        {
-            return Ok(true);
-        }
         let hello_json: Option<String> = self
             .conn
             .prepare_cached("SELECT hello FROM hellos WHERE bridge_id = ?1")?
@@ -585,7 +565,6 @@ fn check(report: &ScanReport, declared: &BTreeSet<String>) -> Result<[i64; 4], E
 
 #[cfg(test)]
 mod tests {
-    use armageddon_proto::local_api::agents::settings::PutAgentSettings;
     use armageddon_proto::{BridgeId, Hello, LoopbackUrl, RequestKind, Timestamp};
     use serde_json::json;
 
@@ -670,13 +649,6 @@ mod tests {
             .collect();
         assert_eq!(live, vec![b_live.clone(), b_ask.clone()]);
 
-        // Add `beta` to `agent_investigator_ask`.
-        let mut settings = store.agent_settings().unwrap();
-        settings.investigator_ask.push(b_ask.clone());
-        store
-            .put_agent_settings(&PutAgentSettings { settings })
-            .unwrap();
-
         let k_secret: RequestKind = "query.secret".parse().unwrap();
         let k_plain: RequestKind = "query.plain".parse().unwrap();
         let k_other: RequestKind = "query.other".parse().unwrap();
@@ -684,12 +656,7 @@ mod tests {
         assert!(store.is_sensitive_request(&b_live, &k_secret).unwrap());
         assert!(!store.is_sensitive_request(&b_live, &k_plain).unwrap());
         assert!(!store.is_sensitive_request(&b_live, &k_other).unwrap());
-
-        // Listed in agent_investigator_ask => sensitive even for non-sensitive kinds.
-        assert!(store.is_sensitive_request(&b_ask, &k_plain).unwrap());
-        assert!(store.is_sensitive_request(&b_ask, &k_other).unwrap());
-
-        // No hello and not in agent_investigator_ask => false.
+        assert!(!store.is_sensitive_request(&b_ask, &k_plain).unwrap());
         assert!(!store.is_sensitive_request(&b_no_hello, &k_plain).unwrap());
     }
 }

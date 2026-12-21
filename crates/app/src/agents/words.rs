@@ -4,7 +4,7 @@ use armageddon_proto::local_api::agents::{
     asks::{Answer, AskRow, AskState, AskWhat, Call, PermissionChoice, QuestionAnswer},
     transcript::{Outcome, OutcomeStatus, ToolCall},
 };
-use armageddon_proto::local_api::proposals::AgentRole;
+use armageddon_proto::local_api::proposals::AgentKind;
 
 pub fn visible(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -18,15 +18,11 @@ pub fn visible(s: &str) -> String {
     out
 }
 
-pub fn role(r: AgentRole) -> &'static str {
-    match r {
-        AgentRole::Assistant => "Assistant",
-        AgentRole::Coder => "Coder",
-        AgentRole::Drafter => "Drafter",
-        AgentRole::Investigator => "Investigator",
-        AgentRole::Reviewer => "Reviewer",
-        AgentRole::Triage => "Triage",
-        AgentRole::Summarize => "Summarizer",
+pub fn role(k: AgentKind) -> &'static str {
+    match k {
+        AgentKind::Categorizer => "Categorizer",
+        AgentKind::Lead => "Lead",
+        AgentKind::Subagent => "Subagent",
     }
 }
 
@@ -37,18 +33,6 @@ pub fn model(s: &str) -> String {
         }
     }
     visible(s)
-}
-
-pub fn permission_title(call: &Call) -> String {
-    match call {
-        Call::Bash { .. } => "Allow a command".into(),
-        Call::File {
-            old_chars: Some(_), ..
-        } => "Allow a file edit".into(),
-        Call::File { .. } => "Allow a file write".into(),
-        Call::Other { .. } => "Allow a tool call".into(),
-        Call::Bridge { .. } => format!("Allow {}", permission(call).trim_start_matches("run ")),
-    }
 }
 
 pub fn permission(call: &Call) -> String {
@@ -194,6 +178,21 @@ pub fn tool(call: &ToolCall, finished: bool) -> (String, Option<String>) {
         }
         ToolCall::Edit { path } => (verb("Edited", "editing"), path.as_str()),
         ToolCall::Write { path } => (verb("Wrote", "writing"), path.as_str()),
+        ToolCall::BridgeRead { kind, .. } => (verb("Read", "reading"), kind.as_str()),
+        ToolCall::BridgePropose { kind, .. } => (verb("Proposed", "proposing"), kind.as_str()),
+        ToolCall::SpawnSubagent { label, .. } => (
+            verb("Spawned subagent", "spawning subagent"),
+            label.as_str(),
+        ),
+        ToolCall::ProposeSubagent { .. } => (verb("Proposed subagent", "proposing subagent"), ""),
+        ToolCall::ProposeAddFolder { path, .. } => {
+            (verb("Proposed folder", "proposing folder"), path.as_str())
+        }
+        ToolCall::ProposePlaybook { .. } => (verb("Proposed playbook", "proposing playbook"), ""),
+        ToolCall::ProposePromise { .. } => (verb("Proposed promise", "proposing promise"), ""),
+        ToolCall::ProposeGitPush { branch, .. } => {
+            (verb("Proposed push", "proposing push"), branch.as_str())
+        }
         ToolCall::Bridge { kind, params, .. } => match kind.as_str() {
             "search" => {
                 if let Some(name) = params["scope"]

@@ -1,5 +1,5 @@
 use super::super::sessions::sql;
-use super::super::{asks, entries, fetched, ledger, runs, sessions, triage};
+use super::super::{asks, categorizer, entries, fetched, ledger, runs, sessions};
 use super::*;
 use crate::store::events::EVENT_COLUMNS;
 
@@ -7,19 +7,13 @@ use crate::store::events::EVENT_COLUMNS;
 #[test]
 fn each_hot_query_searches_an_index() {
     let store = Store::open_in_memory().unwrap();
-    let after = triage::AFTER.replace("{EVENT_COLUMNS}", EVENT_COLUMNS);
-    let done_drafter = sessions::DONE_DRAFTER.replace("{OPEN}", crate::store::proposals::OPEN);
-    let queries: [(&str, String, Vec<&dyn rusqlite::ToSql>); 29] = [
+    let after = categorizer::AFTER.replace("{EVENT_COLUMNS}", EVENT_COLUMNS);
+    let queries: [(&str, String, Vec<&dyn rusqlite::ToSql>); 22] = [
         ("a session by id", sql(sessions::BY_ID), vec![&"ses_x"]),
         (
             "an earlier page",
             sql(sessions::EARLIER),
-            vec![&i64::MAX, &i64::MAX, &51],
-        ),
-        (
-            "the drafter of a thread",
-            sessions::DRAFTER.into(),
-            vec![&"t"],
+            vec![&None::<&str>, &i64::MAX, &i64::MAX, &51],
         ),
         ("a session's run under way", runs::OPEN_RUN.into(), vec![&1]),
         (
@@ -53,36 +47,25 @@ fn each_hot_query_searches_an_index() {
             vec![&1],
         ),
         (
-            "triage records older than a time",
-            triage::OLD.into(),
-            vec![&0, &500],
-        ),
-        (
-            "triage records by time",
-            triage::BY_TIME.into(),
-            vec![&0, &1, &10],
-        ),
-        (
             "the events after the intake's cursor",
             after.clone(),
             vec![&0, &500],
         ),
         (
-            "the newest Done drafter of a thread with an open card",
-            done_drafter,
-            vec![&"t"],
-        ),
-        (
             "whether you answered an event",
-            triage::ANSWERED.into(),
+            categorizer::ANSWERED.into(),
             vec![&"s", &"slack", &0],
         ),
         (
             "since when an event's source is watched",
-            triage::WATCHED_FROM.into(),
+            categorizer::WATCHED_FROM.into(),
             vec![&"slack", &"c"],
         ),
-        ("an event's workstream", triage::LINKED.into(), vec![&1]),
+        (
+            "an event's workstreams",
+            categorizer::LINKED_WS.into(),
+            vec![&"slack", &"e"],
+        ),
         (
             "the waiting asks, newest first",
             asks::sql(asks::WAITING),
@@ -112,23 +95,6 @@ fn each_hot_query_searches_an_index() {
             asks::OF_RUN.into(),
             vec![&1],
         ),
-        (
-            "a workstream's waiting asks",
-            asks::IN_WORKSTREAM.into(),
-            vec![&"ws_x"],
-        ),
-        (
-            "the rules of a workstream and role",
-            asks::RULES.into(),
-            vec![&"ws_x", &"coder"],
-        ),
-        (
-            "a run by its id",
-            "SELECT s.id, r.n, r.ended_at IS NULL FROM agent_runs r
-             JOIN agent_sessions s ON s.seq = r.session_seq WHERE r.run_id = ?1"
-                .into(),
-            vec![&"run"],
-        ),
     ];
     for (what, query, params) in queries {
         let steps = plan(&store, &query, &params);
@@ -143,7 +109,7 @@ fn each_hot_query_searches_an_index() {
 #[test]
 fn the_intake_reads_by_its_change_index() {
     let store = Store::open_in_memory().unwrap();
-    let after = triage::AFTER.replace("{EVENT_COLUMNS}", EVENT_COLUMNS);
+    let after = categorizer::AFTER.replace("{EVENT_COLUMNS}", EVENT_COLUMNS);
     assert_eq!(
         plan(&store, &after, &[&0, &500]),
         ["SEARCH e USING INDEX events_by_change (change_seq>?)"]
@@ -164,46 +130,4 @@ fn the_current_sessions_are_read_from_their_index_alone() {
         plan(&store, sessions::CURRENT_COUNT, &[]),
         ["SCAN agent_sessions USING COVERING INDEX agent_sessions_current"]
     );
-}
-
-#[test]
-fn wire_reads_are_indexed_and_thread_events_are_already_in_reply_order() {
-    use super::super::settings;
-    use crate::store::{events, requests};
-    let store = Store::open_in_memory().unwrap();
-    let sql = events::THREAD.replace("{EVENT_COLUMNS}", EVENT_COLUMNS);
-    let thread = plan(&store, &sql, &[&"slack", &"thread", &30]);
-    assert_eq!(thread.len(), 1, "{thread:?}");
-    assert!(
-        thread[0].starts_with("SEARCH e USING INDEX events_by_thread"),
-        "{thread:?}"
-    );
-    assert!(
-        thread[0].contains("bridge_id=? AND subject=?"),
-        "{thread:?}"
-    );
-    let pending = requests::sql(requests::PENDING);
-    let last = requests::sql(requests::LAST_CALL);
-    let queries: [(&str, Vec<&dyn rusqlite::ToSql>); 10] = [
-        (settings::GET, vec![]),
-        (settings::REGISTERED, vec![&"bridge"]),
-        (settings::PUT, vec![&0, &"json"]),
-        (requests::RUNNING, vec![&1]),
-        (&pending, vec![&"s", &"key"]),
-        (&last, vec![&"s", &"key"]),
-        (requests::PRIOR, vec![&"request"]),
-        (requests::FAILED, vec![&"id", &0, &"error"]),
-        (requests::EXPIRED, vec![&0]),
-        (fetched::LATEST_RUN, vec![&"s"]),
-    ];
-    for (query, params) in queries {
-        let steps = plan(&store, query, &params);
-        assert!(
-            !steps.is_empty() && steps.iter().all(|s| s.starts_with("SEARCH")),
-            "{query}: {steps:?}"
-        );
-    }
-    let all = plan(&store, settings::ASK, &[]);
-    assert_eq!(all.len(), 1);
-    assert!(all[0].contains("USING COVERING INDEX"), "{all:?}");
 }

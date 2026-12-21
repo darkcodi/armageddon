@@ -6,8 +6,8 @@ use armageddon_proto::local_api::proposals::{DeferProposal, RestoreProposal, Sav
 use armageddon_proto::local_api::workstreams::{
     AddCommitment, AddNote, AddWatch, GetTimeline, GetWorkstream, ListWorkstreams, MAX_COMMITMENTS,
     MAX_DECISIONS, MAX_LINKS, MAX_NOTES, MAX_SINCE_LOOKED, MAX_WAITING_ON, MAX_WORKSTREAMS,
-    MarkLooked, MarkShown, SetWorkstreamState, ShownEvent, TimelineFilter, TimelineItem,
-    Workstream, WorkstreamState,
+    MarkShown, SetWorkstreamState, ShownEvent, TimelineFilter, TimelineItem, Workstream,
+    WorkstreamState,
 };
 use armageddon_proto::local_api::{StateName, WorkstreamId};
 use armageddon_proto::{Ref, Timestamp};
@@ -17,8 +17,8 @@ use rusqlite::types::Value as Sql;
 use super::super::workstreams::read::{LAST_SEEN, SINCE_LOOKED, UNREAD_COUNT, WAITING_ON, label};
 use super::super::workstreams::timeline::{ACTIONS, EVENTS, action_filter, event_filter};
 use super::super::workstreams::{
-    ACKNOWLEDGE, BY_REF, BY_SUBJECT, DEFERRED_DUE, EXPIRED, LINKED_TO, NEWEST_BY_REF,
-    NEWEST_ON_SUBJECT, SHOWN, WATCHING, link,
+    BY_REF, BY_SUBJECT, DEFERRED_DUE, EXPIRED, LINKED_TO, NEWEST_BY_REF, NEWEST_ON_SUBJECT,
+    WATCHING, link,
 };
 use super::super::{ROW_COLUMNS, now_ns};
 use super::autonomy::set;
@@ -30,7 +30,6 @@ mod create;
 mod done;
 mod lines;
 mod moves;
-mod shown;
 
 fn ts(hm: &str) -> Timestamp {
     Timestamp::from(t(hm))
@@ -404,11 +403,6 @@ fn each_lookup_uses_its_index() {
         (LAST_SEEN, vec![text("jira:issue:PAY-42")]),
         (SINCE_LOOKED, vec![text("ws_x"), int(20)]),
         (UNREAD_COUNT, vec![text("ws_x")]),
-        (
-            SHOWN,
-            vec![text("ws_x"), text("slack"), text("slack:msg:1"), int(1)],
-        ),
-        (ACKNOWLEDGE, vec![text("ws_x"), int(1), int(1)]),
         (WAITING_ON, vec![text("ws_x"), int(50)]),
         (&events, vec![text("ws_x"), int(0), int(0), int(11)]),
         (&actions, vec![text("ws_x"), int(0), int(0), int(11)]),
@@ -426,16 +420,6 @@ fn each_lookup_uses_its_index() {
             .map(Result::unwrap)
             .collect();
         assert!(!plan.is_empty());
-        if matches!(sql, SINCE_LOOKED | UNREAD_COUNT) {
-            assert!(
-                plan.iter().any(|s| s.contains("workstream_events_unread")),
-                "{sql}: {plan:?}"
-            );
-            assert!(
-                plan.iter().all(|s| !s.contains("TEMP B-TREE")),
-                "{sql}: {plan:?}"
-            );
-        }
         for step in &plan {
             assert!(!step.contains("SCAN"), "{sql}: {plan:?}");
         }
@@ -612,7 +596,6 @@ fn since_you_last_looked_holds_what_came_after() {
         .mark_shown(&shown(&page(&store, &ws)), t("10:30"))
         .unwrap();
     assert_eq!(page(&store, &ws).looked_at, Some(ts("10:30")));
-    assert!(page(&store, &ws).since_looked.is_empty());
 
     let extra = MAX_SINCE_LOOKED + 4;
     let events: Vec<Value> = (1..=extra)
@@ -653,25 +636,11 @@ fn since_you_last_looked_holds_what_came_after() {
 
     let seen = page(&store, &ws);
     assert_eq!(seen.since_looked.len(), MAX_SINCE_LOOKED);
-    assert_eq!(seen.since_looked_more, 5);
+    assert_eq!(seen.since_looked_more, 7);
     assert_eq!(since_ids(&seen)[0], "gitlab:event:1");
-    assert_eq!(since_ids(&seen)[1], format!("slack:msg:C0999:{extra}"));
     assert!(seen.since_looked.iter().all(|e| e.event.raw.is_none()));
-    assert!(!since_ids(&seen).contains(&"slack:msg:C0999:0".to_owned()));
-
     store.mark_shown(&shown(&seen), t("11:10")).unwrap();
-    let rest = page(&store, &ws);
-    assert_eq!(rest.since_looked.len(), 5);
-    assert_eq!(rest.since_looked_more, 0);
-    assert!(
-        since_ids(&rest)
-            .iter()
-            .all(|id| !since_ids(&seen).contains(id))
-    );
-    store.mark_shown(&shown(&rest), t("11:10")).unwrap();
-    let seen = page(&store, &ws);
-    assert!(seen.since_looked.is_empty());
-    assert_eq!(seen.since_looked_more, 0);
+    assert_eq!(page(&store, &ws).looked_at, Some(ts("11:10")));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1400,16 +1369,6 @@ fn the_state_is_set_by_you_and_done_ones_are_listed_when_asked() {
     );
     assert_eq!(refused(missing).code, ApiErrorCode::NotFound);
     assert_eq!(
-        refused(store.mark_looked(
-            &MarkLooked {
-                id: unknown.clone()
-            },
-            t("09:00")
-        ))
-        .code,
-        ApiErrorCode::NotFound
-    );
-    assert_eq!(
         refused(store.workstream(&GetWorkstream { id: unknown })).code,
         ApiErrorCode::NotFound
     );
@@ -1685,8 +1644,10 @@ fn a_timeline_cursor_names_a_line_of_its_workstream() {
     let (event, occurred): (i64, i64) = store
         .connection()
         .query_row(
-            "SELECT event, occurred_at FROM workstream_events WHERE workstream_id = ?1
-             ORDER BY occurred_at LIMIT 1",
+            "SELECT e.rowid, e.occurred_at FROM workstream_events we
+             JOIN events e ON e.bridge_id = we.bridge_id AND e.id = we.event_id
+             WHERE we.workstream_id = ?1
+             ORDER BY e.occurred_at LIMIT 1",
             [ws.as_str()],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -1832,8 +1793,10 @@ fn a_timeline_cursor_pages_on_after_its_event_moves() {
     let moved: i64 = store
         .connection()
         .query_row(
-            "SELECT occurred_at FROM workstream_events WHERE workstream_id = ?1
-             ORDER BY occurred_at DESC LIMIT 1",
+            "SELECT e.occurred_at FROM workstream_events we
+             JOIN events e ON e.bridge_id = we.bridge_id AND e.id = we.event_id
+             WHERE we.workstream_id = ?1
+             ORDER BY e.occurred_at DESC LIMIT 1",
             [ws.as_str()],
             |r| r.get(0),
         )

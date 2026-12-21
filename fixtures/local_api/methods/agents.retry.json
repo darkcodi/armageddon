@@ -10,7 +10,6 @@
     "id": 212,
     "result": {
       "id": "ses_01JFN000000000000000CODER1",
-      "role": "coder",
       "workstream": {
         "id": "ws_01JFW000000000000000000BMN",
         "title": "Billing: move to minor units"
@@ -23,7 +22,8 @@
       },
       "started_at": "2026-12-15T09:02:00Z",
       "ran_ms": 360000,
-      "cost_micros": 350000
+      "cost_micros": 350000,
+      "kind": "subagent"
     }
   }
 }

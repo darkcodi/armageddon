@@ -28,7 +28,7 @@ use std::path::PathBuf;
 use armageddon_proto::local_api::ids::WorkstreamId;
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Role, SessionId};
+use crate::model::{AgentKind, SessionId, SubagentCapability};
 
 pub use builtin::PreAllowed;
 pub use driver::WeakPermissions;
@@ -119,16 +119,19 @@ impl fmt::Display for PromptId {
     }
 }
 
-/// What the daemon knows of a run: whose rules apply to it, and the coder's fence.
+/// What the daemon knows of a run: whose rules apply to it, and its sandbox fence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunFacts {
     pub session: SessionId,
-    pub role: Role,
+    pub kind: AgentKind,
+    pub capability: SubagentCapability,
     /// `None`: a loose run, in no workstream. Its prompts offer no "Always allow", since
     /// a rule is a workstream's, and no rule answers it.
     pub workstream: Option<WorkstreamId>,
-    /// The coder's and the reviewer's worktree, canonical: the hook's `--worktree`.
-    pub worktree: Option<PathBuf>,
+    /// Granted local write folders for a `WriteFolders` subagent.
+    pub write_dirs: Vec<PathBuf>,
+    /// Hard credential denylist enforced on every tool class.
+    pub deny_read: Vec<PathBuf>,
     /// The daemon's API socket: the hook's `--api-socket`.
     pub api_socket: Option<PathBuf>,
 }

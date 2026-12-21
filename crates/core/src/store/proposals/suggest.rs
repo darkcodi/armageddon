@@ -1,77 +1,48 @@
-//! The daemon's own suggestions (plan §4 M4): deterministic playbooks, no model.
+//! Suggestions: proposals the daemon runs itself when accepted (no bridge action leaves the
+//! machine). Nothing approves a suggestion into a send.
 //!
-//! A suggestion is a proposal with no bridge, kind or revision (the table's CHECK), so nothing
-//! approves it into a send: the calls that send refuse it at `id`, no autonomy level applies to
-//! it and it never counts down. It is accepted ([`Store::accept_suggestion`]) or dismissed.
-//!
-//! - **`workstream.start`** ("Start a workstream for PAY-57?"), at ingest ([`ingested`]): a new
-//!   `ticket.assigned` event, not deleted, not by you, whose `assignee` is the bridge's account
-//!   (its hello's `account.id` or `account.name`; with no `assignee`, SPEC §15.1's "assigned to
-//!   the user"), for a ticket (its subject) no workstream links. Its title is the source's:
-//!   `subject_title`, else the `summary` field, else the ref.
-//! - **`bridge.setup`** ("Finish setting up Confluence"), from the daemon, which alone knows a
-//!   bridge's status ([`Store::bridge_needs_settings`]).
-//!
-//! **Once.** Each playbook's suggestion holds a key (`proposals.suggestion_key`), and one is made
-//! only while no proposal holds it. `workstream.start:<ticket ref>` is never released, so a
-//! ticket is suggested once, whatever became of it. `bridge.setup:<bridge>` is released when the
-//! bridge no longer needs settings, so dismissing it holds until then, and it comes again if the
-//! bridge needs them later.
-//!
-//! **Withdrawn.** A suggestion whose facts went away before you decided leaves the Inbox,
-//! neither dismissed nor accepted: a `bridge.setup` once its bridge no longer needs settings or
-//! is removed, a `workstream.start` once its ticket is linked another way ([`linked`]). Only one
-//! still undecided (pending, deferred or hidden) is withdrawn.
-//!
-//! - **`rule.add`** ("Hide findings like these?"), after five dismissals or *Don't bring me this*
-//!   feedback within seven days on one kind, bridge and hideable finding category (rule 4). One
-//!   card per key at once; none while an enabled rule already hides it; none again within seven
-//!   days of dismissing one. Accepting records its exact [`NewRule`], enabled, with
-//!   `RuleOrigin::Learned`, and runs re-evaluation in the same transaction (rule 3).
+//! Supported variants:
+//! - `subagent.launch`: marks accepted and emits [`SubagentLaunchRequest`] in `Executed`.
+//! - `workstream.add_folder`: grants the local write folder and logs a `WorkstreamChange`.
+//! - `playbook.create` / `playbook.update`: inserts or updates a plain-English playbook.
+//! - `promise.add`: inserts a commitment on the workstream and logs a `WorkstreamChange`.
+//! - `bridge.setup`: acknowledged so the app opens the bridge's settings.
+//! - `rule.add`: records a learned `hide` rule and re-evaluates open proposals.
 
-use armageddon_proto::local_api::bounds::MAX_LABEL_CHARS;
-use armageddon_proto::local_api::bounds::cut_text;
+use armageddon_proto::local_api::ids::PlaybookId;
+use armageddon_proto::local_api::playbooks::{CreatePlaybook, PlaybookBudget, UpdatePlaybook};
 use armageddon_proto::local_api::proposals::{
-    AcceptSuggestion, Cause, Packet, ProposalState, Suggestion,
+    AcceptSuggestion, Cause, Packet, ProposalOrigin, ProposalState, Suggestion,
 };
 use armageddon_proto::local_api::rules::{
     FindingCategory, NewRule, RulePart, SUGGEST_AFTER, SUGGEST_WITHIN_DAYS,
 };
-use armageddon_proto::local_api::workstreams::WorkstreamState;
-use armageddon_proto::local_api::{ProposalBrief, StateName};
-use armageddon_proto::{ActionKind, Actor, BridgeId, Event, FieldValue, Ref, Timestamp};
+use armageddon_proto::local_api::workstreams::AddCommitment;
+use armageddon_proto::local_api::{ProposalBrief, ProposalId, StateName, WorkstreamId};
+use armageddon_proto::{ActionKind, Actor, BridgeId, Timestamp};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
+use super::activity::add_workstream_change_activity;
 use super::propose::json;
-use super::workstreams::{self, Arrived, LINKED_TO};
+use super::workstreams::{add_commitment_in, add_workstream_folder_in};
 use super::{
     CallError, Happened, Kind, Row, StoreError, add_activity, answer, conflict, invalid, load,
-    load_or_not_found, ns, set_state,
+    load_or_not_found, ns, origin_str, set_state,
 };
-use crate::effects::Executed;
+use crate::effects::{Executed, SubagentLaunchRequest};
+use crate::store::playbooks::{insert_playbook_in, update_playbook_in};
 use crate::store::rules;
 use crate::store::time::from_ns;
 use crate::store::{Store, now_ns};
 
-/// The proposal holding a suggestion's key: one step of `proposals_by_suggestion_key`.
 pub(super) const HOLDING: &str = "SELECT id FROM proposals WHERE suggestion_key = ?1";
-/// A bridge's account, from its hello: one step of the primary key of `hellos`.
-pub(super) const ACCOUNT: &str = "SELECT json_extract(hello, '$.account.id'),
-                                         json_extract(hello, '$.account.name')
-                                  FROM hellos WHERE bridge_id = ?1";
 
-/// The states a suggestion is withdrawn from: those you haven't decided.
 const UNDECIDED: [StateName; 3] = [StateName::Pending, StateName::Deferred, StateName::Hidden];
-
-fn ticket_key(ticket: &str) -> String {
-    format!("workstream.start:{ticket}")
-}
 
 fn setup_key(bridge: &BridgeId) -> String {
     format!("bridge.setup:{bridge}")
 }
 
-/// The proposal holding `key`, if one does.
 fn holding(conn: &Connection, key: &str) -> Result<Option<Row>, StoreError> {
     let id: Option<String> = conn
         .prepare_cached(HOLDING)?
@@ -83,29 +54,37 @@ fn holding(conn: &Connection, key: &str) -> Result<Option<Row>, StoreError> {
     }
 }
 
-/// Makes `suggestion`, pending, holding `key`, unless a proposal holds it: named in
-/// [`Executed::suggested`].
+#[allow(clippy::too_many_arguments)]
 fn suggest(
     conn: &Connection,
-    key: &str,
+    key: Option<&str>,
+    workstream: Option<&WorkstreamId>,
+    playbook_id: Option<&PlaybookId>,
+    origin: ProposalOrigin,
     suggestion: &Suggestion,
     about: Option<&Actor>,
     cause: Option<&Cause>,
     now: jiff::Timestamp,
     out: &mut Executed,
-) -> Result<(), StoreError> {
-    if conn.prepare_cached(HOLDING)?.exists([key])? {
-        return Ok(());
+) -> Result<Option<ProposalId>, StoreError> {
+    if let Some(k) = key
+        && conn.prepare_cached(HOLDING)?.exists([k])?
+    {
+        return Ok(None);
     }
     let id = crate::ids::proposal_id(now)?;
     let pending = ProposalState::Pending;
     conn.prepare_cached(
-        "INSERT INTO proposals (id, created_at, about, cause, suggestion, state, state_name,
-           state_at, needs_you, suggestion_key)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?2, ?7, ?8)",
+        "INSERT INTO proposals
+           (id, workstream_id, playbook_id, origin, created_at, about, cause,
+            suggestion, state, state_name, state_at, needs_you, suggestion_key)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?5, ?10, ?11)",
     )?
     .execute(params![
         id.as_str(),
+        workstream.map(WorkstreamId::as_str),
+        playbook_id.map(PlaybookId::as_str),
+        origin_str(origin),
         now_ns(now)?,
         json(about)?,
         json(cause)?,
@@ -114,11 +93,10 @@ fn suggest(
         pending.needs_you(),
         key
     ])?;
-    out.suggested.push(id);
-    Ok(())
+    out.suggested.push(id.clone());
+    Ok(Some(id))
 }
 
-/// `row`, if still undecided, withdrawn at `now`: named in [`Executed::withdrawn`].
 fn withdraw(
     conn: &Connection,
     row: &Row,
@@ -138,107 +116,8 @@ fn withdraw(
 }
 
 // ---------------------------------------------------------------------------------------------
-// workstream.start
-
-/// An event `bridge` brought: a new assignment of a ticket to you suggests a workstream for it.
-pub(super) fn ingested(
-    conn: &Connection,
-    bridge: &BridgeId,
-    event: &Event,
-    arrived: Arrived,
-    now: jiff::Timestamp,
-    out: &mut Executed,
-) -> Result<(), StoreError> {
-    if arrived != Arrived::New || event.deleted || event.kind.as_str() != "ticket.assigned" {
-        return Ok(());
-    }
-    if event.actor.as_ref().is_some_and(|a| a.is_me) {
-        // You assigned it yourself: you know of it.
-        return Ok(());
-    }
-    if !to_you(conn, bridge, event)? {
-        return Ok(());
-    }
-    let ticket = &event.subject;
-    if conn.prepare_cached(LINKED_TO)?.exists([ticket.as_str()])? {
-        return Ok(());
-    }
-    let suggestion = Suggestion::WorkstreamStart {
-        title: title(event),
-        goal: None,
-        links: vec![ticket.clone()],
-        state: WorkstreamState::Next,
-    };
-    // The cause names who assigned it; with no actor, the suggestion has none.
-    let cause = event.actor.as_ref().map(|by| Cause::Assigned {
-        by: by.clone(),
-        at: event.occurred_at,
-    });
-    suggest(
-        conn,
-        &ticket_key(ticket.as_str()),
-        &suggestion,
-        event.actor.as_ref(),
-        cause.as_ref(),
-        now,
-        out,
-    )
-}
-
-/// Whether the assignment is to the bridge's account: its `assignee` is the account's id or
-/// name, or absent (the kind says "assigned to the user"). With no hello, an assignee can't be
-/// told to be you.
-fn to_you(conn: &Connection, bridge: &BridgeId, event: &Event) -> Result<bool, StoreError> {
-    let assignee = match event.fields.get("assignee") {
-        None => return Ok(true),
-        Some(FieldValue::String(text)) => text.as_str().to_owned(),
-        Some(_) => return Ok(false),
-    };
-    let account: Option<(Option<String>, Option<String>)> = conn
-        .prepare_cached(ACCOUNT)?
-        .query_row([bridge.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
-        .optional()?;
-    let Some((id, name)) = account else {
-        return Ok(false);
-    };
-    Ok(id.as_deref() == Some(assignee.as_str()) || name.as_deref() == Some(assignee.as_str()))
-}
-
-/// The source's words for the ticket: its `subject_title`, else its `summary`, else its ref.
-fn title(event: &Event) -> String {
-    let summary = match event.fields.get("summary") {
-        Some(FieldValue::String(text)) => Some(text.as_str()),
-        _ => None,
-    };
-    let mut title = [event.subject_title.as_deref(), summary]
-        .into_iter()
-        .flatten()
-        .map(str::trim)
-        .find(|t| !t.is_empty())
-        .unwrap_or(event.subject.as_str())
-        .to_owned();
-    cut_text(&mut title, MAX_LABEL_CHARS);
-    title
-}
-
-/// `ticket` was just linked to a workstream, by any road: a suggestion to start one for it,
-/// still undecided, is withdrawn. Its key stays held, so it never comes again.
-pub(super) fn linked(
-    conn: &Connection,
-    ticket: &Ref,
-    now: jiff::Timestamp,
-    out: &mut Executed,
-) -> Result<(), StoreError> {
-    if let Some(row) = holding(conn, &ticket_key(ticket.as_str()))? {
-        withdraw(conn, &row, now, out)?;
-    }
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------------------------
 // bridge.setup
 
-/// `bridge` needs settings, or no longer does; also when it is removed (`false`).
 pub(in crate::store) fn needs_settings(
     conn: &Connection,
     bridge: &BridgeId,
@@ -260,7 +139,19 @@ pub(in crate::store) fn needs_settings(
         let cause = Cause::NeedsSettings {
             bridge: bridge.clone(),
         };
-        return suggest(conn, &key, &suggestion, None, Some(&cause), now, out);
+        let _ = suggest(
+            conn,
+            Some(&key),
+            None,
+            None,
+            ProposalOrigin::System,
+            &suggestion,
+            None,
+            Some(&cause),
+            now,
+            out,
+        )?;
+        return Ok(());
     }
     if let Some(row) = holding(conn, &key)? {
         withdraw(conn, &row, now, out)?;
@@ -270,11 +161,11 @@ pub(in crate::store) fn needs_settings(
     Ok(())
 }
 
-/// Seven-day rolling window (and dismiss cooldown) for `rule.add` suggestions, in nanoseconds.
+// ---------------------------------------------------------------------------------------------
+// rule.add learning
+
 const RULE_WINDOW_NS: i64 = SUGGEST_WITHIN_DAYS as i64 * 86_400 * 1_000_000_000;
 
-/// Rolling count and earliest dismissal time for one `(bridge_id, kind, finding)` key within the
-/// window, via `finding_dismissals_by_key`.
 pub(super) const FINDING_DISMISSALS_COUNT: &str = "SELECT count(*), min(at) FROM finding_dismissals
      WHERE bridge_id = ?1 AND kind = ?2 AND finding = ?3 AND at >= ?4";
 
@@ -317,8 +208,6 @@ fn rule_suggestion_words(kind: &ActionKind, finding: &FindingCategory) -> (Strin
     }
 }
 
-/// Clears stored dismissals for `(bridge, kind, findings)` once answered by accepting or
-/// dismissing a `rule.add` card.
 pub(super) fn clear_finding_dismissals(
     conn: &Connection,
     bridge: &BridgeId,
@@ -336,10 +225,6 @@ pub(super) fn clear_finding_dismissals(
     Ok(())
 }
 
-/// Called inside `proposals.dismiss`'s transaction after moving `row` to `Dismissed`.
-/// For an action with a hideable finding, records the dismissal and suggests a `rule.add` card
-/// on the fifth within seven days; for a `rule.add` suggestion, clears its key's dismissals
-/// while keeping `suggestion_key` on the dismissed card for the seven-day cooldown.
 pub(super) fn on_dismiss(
     conn: &Connection,
     row: &Row,
@@ -370,9 +255,6 @@ pub(super) fn on_dismiss(
     }
 }
 
-/// Counts one dismissed or *Don't bring me this* proposal against its `(bridge, kind, finding)`
-/// key (once per proposal), prunes rows older than seven days, and suggests a `rule.add` card
-/// at [`SUGGEST_AFTER`] within [`SUGGEST_WITHIN_DAYS`].
 pub(super) fn record_finding_dismissal(
     conn: &Connection,
     row: &Row,
@@ -424,7 +306,6 @@ pub(super) fn record_finding_dismissal(
     conn.prepare_cached("DELETE FROM finding_dismissals WHERE at < ?1")?
         .execute([cutoff])?;
 
-    // None while an enabled rule already hides it.
     if rules::hiding(conn, bridge, kind, finding)?.is_some() {
         return Ok(());
     }
@@ -478,11 +359,21 @@ pub(super) fn record_finding_dismissal(
         count: dismissed,
         since,
     };
-    suggest(conn, &key, &suggestion, None, Some(&cause), now, out)
+    let _ = suggest(
+        conn,
+        Some(&key),
+        row.workstream.as_ref(),
+        None,
+        ProposalOrigin::System,
+        &suggestion,
+        None,
+        Some(&cause),
+        now,
+        out,
+    )?;
+    Ok(())
 }
 
-/// Withdraws any undecided `rule.add` suggestion covered by a `hide` rule that just turned on,
-/// releasing its `suggestion_key`.
 pub(super) fn withdraw_covered_rule_suggestions(
     conn: &Connection,
     kind: &ActionKind,
@@ -528,9 +419,49 @@ pub(super) fn withdraw_covered_rule_suggestions(
 }
 
 impl Store {
-    /// The daemon saw `bridge`'s status enter `needs_settings` (`needs`), or leave it: a
-    /// suggestion to finish setting it up is made, unless one is held, or withdrawn if
-    /// undecided and its key released. A bridge not registered changes nothing.
+    /// Creates a new pending suggestion proposal (used by Lead/Subagent tools and tests).
+    pub fn propose_suggestion(
+        &mut self,
+        workstream: Option<&WorkstreamId>,
+        suggestion: &Suggestion,
+        origin: ProposalOrigin,
+        playbook_id: Option<&PlaybookId>,
+        cause: Option<&Cause>,
+        now: jiff::Timestamp,
+    ) -> Result<(ProposalId, Executed), CallError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(ws) = workstream {
+            let exists: bool = tx
+                .prepare_cached("SELECT 1 FROM workstreams WHERE id = ?1")?
+                .exists([ws.as_str()])?;
+            if !exists {
+                return Err(super::not_found(format!("no workstream {ws}")));
+            }
+        }
+        let mut out = Executed::default();
+        let id = suggest(
+            &tx,
+            None,
+            workstream,
+            playbook_id,
+            origin,
+            suggestion,
+            None,
+            cause,
+            now,
+            &mut out,
+        )?
+        .ok_or_else(|| StoreError::decode("suggestion", "not inserted"))?;
+        if let Some(ws) = workstream {
+            super::workstreams::touch(&tx, ws, now)?;
+            out.touched(ws);
+        }
+        tx.commit()?;
+        Ok((id, out))
+    }
+
     pub fn bridge_needs_settings(
         &mut self,
         bridge: &BridgeId,
@@ -546,11 +477,7 @@ impl Store {
         Ok(out)
     }
 
-    /// `suggestions.accept`: runs a pending suggestion. Starting a workstream makes it, in the
-    /// suggested state, with its links, linking every event already stored that names one, and
-    /// answers `accepted` with it; a bridge's setup is accepted as seen (the app opens its
-    /// settings). An action is `invalid_params` at `id`; any state but pending is `conflict`,
-    /// so accepting twice never makes a second workstream.
+    /// `suggestions.accept`: executes a pending suggestion.
     pub fn accept_suggestion(
         &mut self,
         params: &AcceptSuggestion,
@@ -572,35 +499,153 @@ impl Store {
         let mut out = Executed::default();
         let at = Timestamp::from(now);
         match &**suggestion {
-            Suggestion::WorkstreamStart {
+            Suggestion::SubagentLaunch {
                 title,
-                links,
-                state,
-                ..
+                task,
+                capability,
+                model,
+                why,
             } => {
-                let id = crate::ids::workstream_id(now)?;
-                tx.prepare_cached(
-                    "INSERT INTO workstreams (id, title, state, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?4)",
-                )?
-                .execute(params![
-                    id.as_str(),
-                    title,
-                    workstreams::state_str(*state),
-                    ns(at)?
-                ])?;
-                // Accepted first, so the link it makes doesn't withdraw it.
                 set_state(
                     &tx,
                     &row.id,
                     &ProposalState::Accepted {
                         at,
-                        workstream: Some(id.clone()),
+                        workstream: row.workstream.clone(),
                     },
                     now,
                 )?;
-                workstreams::link(&tx, &id, links, now, &mut out)?;
-                out.touched(&id);
+                out.subagent_launches.push(SubagentLaunchRequest {
+                    workstream: row.workstream.clone(),
+                    proposal: row.id.clone(),
+                    title: title.clone(),
+                    task: task.clone(),
+                    capability: *capability,
+                    model: model.clone(),
+                    why: why.clone(),
+                });
+                if let Some(ws) = &row.workstream {
+                    out.touched(ws);
+                }
+            }
+            Suggestion::WorkstreamAddFolder { path, .. } => {
+                let Some(ws) = &row.workstream else {
+                    return Err(invalid("id", "workstream.add_folder requires a workstream"));
+                };
+                add_workstream_folder_in(&tx, ws, path, now)?;
+                set_state(
+                    &tx,
+                    &row.id,
+                    &ProposalState::Accepted {
+                        at,
+                        workstream: Some(ws.clone()),
+                    },
+                    now,
+                )?;
+                out.touched(ws);
+            }
+            Suggestion::PlaybookCreate {
+                name,
+                prompt,
+                autonomy,
+                model,
+                ..
+            } => {
+                insert_playbook_in(
+                    &tx,
+                    &CreatePlaybook {
+                        name: name.clone(),
+                        enabled: true,
+                        prompt: prompt.clone(),
+                        autonomy: *autonomy,
+                        model: model.clone(),
+                        budget: PlaybookBudget::default(),
+                        preset: None,
+                    },
+                    at,
+                )?;
+                set_state(
+                    &tx,
+                    &row.id,
+                    &ProposalState::Accepted {
+                        at,
+                        workstream: row.workstream.clone(),
+                    },
+                    now,
+                )?;
+            }
+            Suggestion::PlaybookUpdate {
+                playbook_id,
+                name,
+                prompt,
+                autonomy,
+                model,
+                ..
+            } => {
+                let existing: Option<(bool, i64, i64, Option<i64>)> = tx
+                    .prepare_cached(
+                        "SELECT enabled, max_runs_per_hour, max_open_per_subject, per_run_micros
+                         FROM playbooks WHERE id = ?1",
+                    )?
+                    .query_row([playbook_id.as_str()], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    })
+                    .optional()?;
+                let Some((enabled, max_runs, max_open, per_run)) = existing else {
+                    return Err(super::not_found(format!("no playbook {playbook_id}")));
+                };
+                update_playbook_in(
+                    &tx,
+                    &UpdatePlaybook {
+                        id: playbook_id.clone(),
+                        name: name.clone(),
+                        enabled,
+                        prompt: prompt.clone(),
+                        autonomy: *autonomy,
+                        model: model.clone(),
+                        budget: PlaybookBudget {
+                            max_runs_per_hour: u32::try_from(max_runs).unwrap_or(3),
+                            max_open_per_subject: u32::try_from(max_open).unwrap_or(1),
+                            per_run_micros: per_run.and_then(|v| u64::try_from(v).ok()),
+                        },
+                    },
+                    at,
+                )?;
+                set_state(
+                    &tx,
+                    &row.id,
+                    &ProposalState::Accepted {
+                        at,
+                        workstream: row.workstream.clone(),
+                    },
+                    now,
+                )?;
+            }
+            Suggestion::PromiseAdd { to, text, due } => {
+                let Some(ws) = &row.workstream else {
+                    return Err(invalid("id", "promise.add requires a workstream"));
+                };
+                add_commitment_in(
+                    &tx,
+                    &AddCommitment {
+                        workstream: ws.clone(),
+                        to: to.clone(),
+                        text: text.clone(),
+                        due: *due,
+                    },
+                    now,
+                )?;
+                add_workstream_change_activity(&tx, ws, &format!("Added promise: {text}"), now)?;
+                set_state(
+                    &tx,
+                    &row.id,
+                    &ProposalState::Accepted {
+                        at,
+                        workstream: Some(ws.clone()),
+                    },
+                    now,
+                )?;
+                out.touched(ws);
             }
             Suggestion::BridgeSetup { .. } => {
                 set_state(
@@ -620,13 +665,12 @@ impl Store {
                     return Err(invalid("id", "this suggestion has no rule to add"));
                 };
                 let hit = rules::insert_accepted_rule(&tx, &row.id, *dismissed, new_rule, now)?;
-                // Mark accepted before re-evaluation so this card isn't seen as undecided.
                 set_state(
                     &tx,
                     &row.id,
                     &ProposalState::Accepted {
                         at,
-                        workstream: None,
+                        workstream: row.workstream.clone(),
                     },
                     now,
                 )?;
@@ -643,7 +687,9 @@ impl Store {
                 super::reeval::on(&tx, &hit, &new_rule.does, now, &mut out)?;
             }
         }
-        add_activity(&tx, &row, Happened::Disposition, now)?;
+        if row.workstream.is_some() {
+            add_activity(&tx, &row, Happened::Disposition, now)?;
+        }
         let brief = answer(&tx, &row.id)?;
         tx.commit()?;
         Ok((brief, out))

@@ -1,0 +1,581 @@
+//! Targeted v0.3.0 core tests:
+//! 1. Clean V1 schema & `PRAGMA application_id = 0x41524D33` rejection of non-ARM3 DBs.
+//! 2. Workstream CRUD (0-event create, Urgent priority, folders, update, delete blocking &
+//!    detaching sent proposals + returning owned SessionIds, promises CRUD).
+//! 3. Categorizer batch (M:N linking, in-batch + cross-batch pending proposal attachment,
+//!    approve with overrides, merge, discard, undelivered wake tracking, `events.list`,
+//!    `events.relink`).
+
+use armageddon_proto::local_api::ProposalState;
+use armageddon_proto::local_api::events::{
+    EventCatStatus, EventStatusFilter, ListEvents, RelinkEvent,
+};
+use armageddon_proto::local_api::ids::{SessionId, WorkstreamProposalId};
+use armageddon_proto::local_api::proposals::{AgentKind, SubagentCapability};
+use armageddon_proto::local_api::workstreams::{
+    AddCommitment, ApproveWorkstreamProposal, CreateWorkstream, DeleteCommitment, DeleteWorkstream,
+    DiscardWorkstreamProposal, GetWorkstream, MergeWorkstreamProposal, Priority,
+    SetWorkstreamFolders, UpdateCommitment, UpdateWorkstream, WorkstreamState,
+};
+use armageddon_proto::{Event, OpaqueId, PerItem};
+
+use super::*;
+use crate::store::agents::{
+    CategorizationBatch, CategorizeAction, CategorizeItem, NewWorkstreamProposal, SessionRecord,
+};
+use crate::store::events::last_change;
+use crate::store::schema::{APPLICATION_ID, MIGRATIONS, REBUILDS};
+use crate::store::{Store, StoreError};
+
+fn make_event(id: &str, subject: &str, occurred: &str, text: &str) -> PerItem<Event> {
+    serde_json::from_value(json!({
+        "id": id,
+        "kind": "message.channel",
+        "occurred_at": format!("2026-12-15T{occurred}:00Z"),
+        "scope": "c",
+        "subject": subject,
+        "text": text,
+        "actor": {"id": "U0DANA", "name": "dana"}
+    }))
+    .unwrap()
+}
+
+#[test]
+fn clean_v1_schema_sets_arm3_application_id_and_rejects_foreign_db() {
+    assert_eq!(MIGRATIONS.len(), 1);
+    assert!(REBUILDS.is_empty());
+
+    let dir = tempfile::tempdir().unwrap();
+    let arm3_path = dir.path().join("arm3.db");
+    let store = Store::open(&arm3_path).unwrap();
+    let app_id: i32 = store
+        .connection()
+        .pragma_query_value(None, "application_id", |r| r.get(0))
+        .unwrap();
+    assert_eq!(app_id, APPLICATION_ID);
+    assert_eq!(app_id, 0x4152_4D33);
+    drop(store);
+
+    // Reopening the ARM3 DB succeeds cleanly.
+    let reopened = Store::open(&arm3_path).unwrap();
+    drop(reopened);
+
+    // An existing non-empty DB with a different application_id is refused.
+    let legacy_path = dir.path().join("legacy.db");
+    {
+        let conn = rusqlite::Connection::open(&legacy_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE old_table (id INTEGER PRIMARY KEY);
+             PRAGMA application_id = 0x12345678;",
+        )
+        .unwrap();
+    }
+    let err = match Store::open(&legacy_path) {
+        Ok(_) => panic!("expected IncompatibleSchema"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(
+            err,
+            StoreError::IncompatibleSchema {
+                found: 0x1234_5678,
+                expected: 0x4152_4D33
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn workstream_crud_folders_promises_and_safe_delete() {
+    let mut store = world();
+
+    // Create with 0 links/events, Urgent priority, and folders.
+    let (head, _) = store
+        .create_workstream(
+            &CreateWorkstream {
+                key: OpaqueId::try_from("ws-zero").unwrap(),
+                title: "Outage response".into(),
+                goal: Some("Restore webhooks".into()),
+                priority: Priority::Urgent,
+                links: vec![],
+                folders: vec!["/repo/api".into()],
+            },
+            t("09:00"),
+        )
+        .unwrap();
+    let ws = head.id.clone();
+    assert_eq!(head.priority, Priority::Urgent);
+    assert_eq!(head.folders, vec!["/repo/api"]);
+
+    // Update title, goal, state, priority.
+    let updated = store
+        .update_workstream(
+            &UpdateWorkstream {
+                id: ws.clone(),
+                title: Some("Webhook outage".into()),
+                goal: Some(Some("Fix retries".into())),
+                state: Some(WorkstreamState::Doing),
+                priority: Some(Priority::High),
+            },
+            t("09:05"),
+        )
+        .unwrap();
+    assert_eq!(updated.title, "Webhook outage");
+    assert_eq!(updated.state, WorkstreamState::Doing);
+    assert_eq!(updated.priority, Priority::High);
+
+    // Folders add/set/remove.
+    let with_folders = store
+        .set_workstream_folders(
+            &SetWorkstreamFolders {
+                id: ws.clone(),
+                folders: vec!["/repo/api".into(), "/repo/worker".into()],
+            },
+            t("09:06"),
+        )
+        .unwrap();
+    assert_eq!(with_folders.folders, vec!["/repo/api", "/repo/worker"]);
+    assert!(
+        store
+            .remove_workstream_folder(&ws, "/repo/worker", t("09:07"))
+            .unwrap()
+    );
+
+    // Promises CRUD.
+    let promise = store
+        .add_commitment(
+            &AddCommitment {
+                workstream: ws.clone(),
+                to: None,
+                text: "Post incident update".into(),
+                due: Some(jiff::civil::date(2026, 12, 15)),
+            },
+            t("09:08"),
+        )
+        .unwrap();
+    let edited = store
+        .update_commitment(
+            &UpdateCommitment {
+                id: promise.id.clone(),
+                to: None,
+                text: Some("Post final RCA".into()),
+                due: None,
+                done: Some(true),
+            },
+            t("09:09"),
+        )
+        .unwrap();
+    assert_eq!(edited.text, "Post final RCA");
+    assert!(edited.done_at.is_some());
+    store
+        .delete_commitment(&DeleteCommitment { id: promise.id }, t("09:10"))
+        .unwrap();
+    assert!(
+        store
+            .workstream(&GetWorkstream { id: ws.clone() })
+            .unwrap()
+            .commitments
+            .is_empty()
+    );
+
+    // Attach an owned session.
+    let ses = SessionId::try_from("ses_01JFWS00000000000000000001").unwrap();
+    let mut rec = SessionRecord {
+        id: ses.clone(),
+        kind: AgentKind::Lead,
+        capability: SubagentCapability::ReadOnly,
+        workstream: Some(ws.clone()),
+        parent_session: None,
+        playbook: None,
+        label: None,
+        cwd: "/tmp/lead".into(),
+        claude_session_id: "0193f000-0000-7000-8000-000000000099".into(),
+        model: "sonnet".parse().unwrap(),
+        state: serde_json::from_value(
+            json!({"state": "queued", "why": "at_once", "since": t("09:10")}),
+        )
+        .unwrap(),
+        queued_turn: None,
+        given_through: 0,
+        pressed_through: 0,
+        started_at: t("09:10").into(),
+        ended_at: None,
+        ran_ms: 0,
+        running_since: None,
+        cost_micros: None,
+        host: "{}".into(),
+    };
+    store.save_session(&rec, t("09:10").into()).unwrap();
+    rec.state = serde_json::from_value(json!({"state": "working"})).unwrap();
+    rec.running_since = Some(t("09:10").into());
+    store.save_session(&rec, t("09:10").into()).unwrap();
+
+    // Add one pending proposal and one sent proposal.
+    let mut p_pending = dev(&previews()[0], "del-pending");
+    p_pending.workstream = Target::Existing { id: ws.clone() };
+    let pending_id = store
+        .propose(&p_pending, &Author::You, &Accept, t("09:11"))
+        .unwrap()
+        .0
+        .proposal;
+
+    let mut p_sent = dev(&previews()[3], "del-sent");
+    p_sent.workstream = Target::Existing { id: ws.clone() };
+    let sent_id = store
+        .propose(&p_sent, &Author::You, &Accept, t("09:12"))
+        .unwrap()
+        .0
+        .proposal;
+    let done = store
+        .approve(&approve_params(&store, &sent_id), t("09:13"))
+        .unwrap();
+    let ProposalState::Sending { approval, .. } = done.answer.state else {
+        panic!("expected Sending");
+    };
+
+    // Delete must be blocked with Conflict while an action is Sending.
+    let blocked =
+        refused(store.delete_workstream(&DeleteWorkstream { id: ws.clone() }, t("09:14")));
+    assert_eq!(blocked.code, ApiErrorCode::Conflict);
+
+    // Settle action to Sent; delete now succeeds, detaches sent proposal, withdraws pending,
+    // and returns owned session IDs.
+    store
+        .outcome_pushed(
+            &bridge("slack"),
+            super::results::outcome(
+                &approval.idempotency_key,
+                armageddon_proto::ActionStatus::Succeeded,
+                t("09:15"),
+            ),
+            t("09:15"),
+        )
+        .unwrap();
+    let stopped = store
+        .delete_workstream(&DeleteWorkstream { id: ws.clone() }, t("09:16"))
+        .unwrap();
+    assert_eq!(stopped, vec![ses]);
+    assert!(matches!(
+        get(&store, &pending_id).brief.state,
+        ProposalState::Withdrawn { .. }
+    ));
+    let sent_ws: Option<String> = store
+        .connection()
+        .query_row(
+            "SELECT workstream_id FROM proposals WHERE id = ?1",
+            [sent_id.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(sent_ws, None);
+    assert!(matches!(
+        get(&store, &sent_id).brief.state,
+        ProposalState::Sent { .. }
+    ));
+}
+
+#[test]
+fn categorizer_batch_proposals_approve_merge_discard_events_list_and_relink() {
+    let mut store = world();
+    let slack = bridge("slack");
+    store.begin_intake().unwrap();
+
+    let ws_a = store
+        .create_workstream(
+            &CreateWorkstream {
+                key: OpaqueId::try_from("cat-ws-a").unwrap(),
+                title: "Payments".into(),
+                goal: None,
+                priority: Priority::High,
+                links: vec![],
+                folders: vec![],
+            },
+            t("09:00"),
+        )
+        .unwrap()
+        .0
+        .id;
+    let ws_b = store
+        .create_workstream(
+            &CreateWorkstream {
+                key: OpaqueId::try_from("cat-ws-b").unwrap(),
+                title: "On-call".into(),
+                goal: None,
+                priority: Priority::Normal,
+                links: vec![],
+                folders: vec![],
+            },
+            t("09:00"),
+        )
+        .unwrap()
+        .0
+        .id;
+
+    // Batch 1: ev1 linked M:N to ws_a & ws_b, ev2 proposes new p1, ev3 discarded.
+    let (resp, _) = store
+        .ingest_events(
+            &slack,
+            &[
+                make_event("slack:msg:c:1", "slack:msg:c:1", "10:01", "payment alert"),
+                make_event(
+                    "slack:msg:c:2",
+                    "slack:msg:c:2",
+                    "10:02",
+                    "new refactor idea",
+                ),
+                make_event("slack:msg:c:3", "slack:msg:c:3", "10:03", "bot noise"),
+            ],
+            t("10:04"),
+        )
+        .unwrap();
+    assert!(resp.rejected.is_empty());
+    let through1 = last_change(store.connection()).unwrap();
+
+    let res1 = store
+        .apply_categorization_batch(&CategorizationBatch {
+            at: t("10:05").into(),
+            through: through1,
+            new_proposals: vec![NewWorkstreamProposal {
+                temp_key: "p1".into(),
+                title: "Refactor webhooks".into(),
+                goal: Some("Clean retry code".into()),
+                priority: Priority::High,
+                folders: vec!["/repo/hooks".into()],
+                why: "New recurring topic".into(),
+            }],
+            items: vec![
+                CategorizeItem {
+                    bridge: slack.clone(),
+                    event_id: "slack:msg:c:1".parse().unwrap(),
+                    why: Some("Matches Payments & On-call".into()),
+                    action: CategorizeAction::Link {
+                        workstream_ids: vec![ws_a.clone(), ws_b.clone()],
+                    },
+                },
+                CategorizeItem {
+                    bridge: slack.clone(),
+                    event_id: "slack:msg:c:2".parse().unwrap(),
+                    why: Some("Starts new workstream".into()),
+                    action: CategorizeAction::ProposeNew {
+                        temp_key: "p1".into(),
+                    },
+                },
+                CategorizeItem {
+                    bridge: slack.clone(),
+                    event_id: "slack:msg:c:3".parse().unwrap(),
+                    why: Some("Noise".into()),
+                    action: CategorizeAction::Discard,
+                },
+            ],
+        })
+        .unwrap();
+    assert_eq!(res1.wake_workstreams.len(), 2);
+    assert!(res1.proposals_changed);
+    assert_eq!(res1.created_proposals.len(), 1);
+    let prop_id: WorkstreamProposalId = res1.created_proposals[0].clone();
+
+    // Verify undelivered tracking + mark delivered.
+    let undelivered = store.undelivered_workstream_events(&ws_a).unwrap();
+    assert_eq!(undelivered.len(), 1);
+    store
+        .mark_events_delivered(&ws_a, &[(slack.clone(), "slack:msg:c:1".parse().unwrap())])
+        .unwrap();
+    assert!(
+        store
+            .undelivered_workstream_events(&ws_a)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Batch 2: cross-batch AttachProposal for ev4 onto prop_id.
+    let (resp, _) = store
+        .ingest_events(
+            &slack,
+            &[make_event(
+                "slack:msg:c:4",
+                "slack:msg:c:4",
+                "10:06",
+                "more webhook details",
+            )],
+            t("10:07"),
+        )
+        .unwrap();
+    assert!(resp.rejected.is_empty());
+    let through2 = last_change(store.connection()).unwrap();
+    let res2 = store
+        .apply_categorization_batch(&CategorizationBatch {
+            at: t("10:08").into(),
+            through: through2,
+            new_proposals: vec![],
+            items: vec![CategorizeItem {
+                bridge: slack.clone(),
+                event_id: "slack:msg:c:4".parse().unwrap(),
+                why: Some("Same topic".into()),
+                action: CategorizeAction::AttachProposal {
+                    proposal_id: prop_id.clone(),
+                },
+            }],
+        })
+        .unwrap();
+    assert!(res2.proposals_changed);
+
+    let proposals = store.list_workstream_proposals().unwrap();
+    assert_eq!(proposals.proposals.len(), 1);
+    assert_eq!(proposals.proposals[0].events.len(), 2);
+
+    // Relink ev4 directly into ws_b -> removes from pending proposal and wakes ws_b!
+    let (relinked, wake_ws) = store
+        .relink_event(
+            &RelinkEvent {
+                bridge: slack.clone(),
+                event_id: "slack:msg:c:4".parse().unwrap(),
+                workstream_ids: vec![ws_b.clone()],
+            },
+            t("10:09"),
+        )
+        .unwrap();
+    assert!(matches!(relinked.status, EventCatStatus::Linked { .. }));
+    assert_eq!(wake_ws, vec![ws_b.clone()]);
+    assert_eq!(
+        store.list_workstream_proposals().unwrap().proposals[0]
+            .events
+            .len(),
+        1
+    );
+
+    // Approve prop_id with override title -> creates workstream and moves ev2 with delivered_to_lead=0.
+    let (approved_ws, moved, _) = store
+        .approve_workstream_proposal(
+            &ApproveWorkstreamProposal {
+                id: prop_id,
+                title: Some("Webhook refactor".into()),
+                goal: None,
+                priority: Some(Priority::Urgent),
+                folders: None,
+            },
+            t("10:10"),
+        )
+        .unwrap();
+    assert_eq!(approved_ws.title, "Webhook refactor");
+    assert_eq!(approved_ws.priority, Priority::Urgent);
+    assert_eq!(moved.len(), 1);
+    assert_eq!(
+        store
+            .undelivered_workstream_events(&approved_ws.id)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Merge and Discard flows.
+    let (resp, _) = store
+        .ingest_events(
+            &slack,
+            &[
+                make_event("slack:msg:c:5", "slack:msg:c:5", "10:11", "merge me"),
+                make_event("slack:msg:c:6", "slack:msg:c:6", "10:12", "discard me"),
+            ],
+            t("10:13"),
+        )
+        .unwrap();
+    assert!(resp.rejected.is_empty());
+    let through3 = last_change(store.connection()).unwrap();
+    let res3 = store
+        .apply_categorization_batch(&CategorizationBatch {
+            at: t("10:14").into(),
+            through: through3,
+            new_proposals: vec![
+                NewWorkstreamProposal {
+                    temp_key: "pm".into(),
+                    title: "Merge target".into(),
+                    goal: None,
+                    priority: Priority::Low,
+                    folders: vec![],
+                    why: "Test merge".into(),
+                },
+                NewWorkstreamProposal {
+                    temp_key: "pd".into(),
+                    title: "Discard target".into(),
+                    goal: None,
+                    priority: Priority::Low,
+                    folders: vec![],
+                    why: "Test discard".into(),
+                },
+            ],
+            items: vec![
+                CategorizeItem {
+                    bridge: slack.clone(),
+                    event_id: "slack:msg:c:5".parse().unwrap(),
+                    why: None,
+                    action: CategorizeAction::ProposeNew {
+                        temp_key: "pm".into(),
+                    },
+                },
+                CategorizeItem {
+                    bridge: slack.clone(),
+                    event_id: "slack:msg:c:6".parse().unwrap(),
+                    why: None,
+                    action: CategorizeAction::ProposeNew {
+                        temp_key: "pd".into(),
+                    },
+                },
+            ],
+        })
+        .unwrap();
+    let merge_id = res3.created_proposals[0].clone();
+    let discard_id = res3.created_proposals[1].clone();
+
+    let (merged_head, _) = store
+        .merge_workstream_proposal(
+            &MergeWorkstreamProposal {
+                id: merge_id,
+                workstream_id: ws_a.clone(),
+            },
+            t("10:15"),
+        )
+        .unwrap();
+    assert_eq!(merged_head.id, ws_a);
+    assert_eq!(store.undelivered_workstream_events(&ws_a).unwrap().len(), 1);
+
+    store
+        .discard_workstream_proposal(&DiscardWorkstreamProposal { id: discard_id }, t("10:16"))
+        .unwrap();
+    assert!(
+        store
+            .list_workstream_proposals()
+            .unwrap()
+            .proposals
+            .is_empty()
+    );
+
+    // events.list filtering by status and workstream_id.
+    let discarded_page = store
+        .list_events(&ListEvents {
+            bridge: Some(slack.clone()),
+            workstream_id: None,
+            status: Some(EventStatusFilter::Discarded),
+            query: None,
+            before: None,
+            limit: Some(10),
+        })
+        .unwrap();
+    assert!(
+        discarded_page
+            .items
+            .iter()
+            .any(|e| e.event.event.id.as_str() == "slack:msg:c:3")
+    );
+
+    let ws_a_page = store
+        .list_events(&ListEvents {
+            bridge: None,
+            workstream_id: Some(ws_a),
+            status: None,
+            query: None,
+            before: None,
+            limit: Some(10),
+        })
+        .unwrap();
+    assert_eq!(ws_a_page.items.len(), 2);
+}

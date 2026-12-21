@@ -1,34 +1,22 @@
-//! The `PreToolUse` hook's judge (`armctl hook`): a call its role lacks is denied, and the
-//! coder's writes outside its worktree are denied.
+//! The `PreToolUse` hook's judge (`armctl hook`).
 //!
-//! - It fails closed: input it can't read is denied.
-//! - The worktree comes from its own arguments, which the daemon writes into `--settings`,
-//!   never from stdin's `cwd`, which a `cd` changes.
-//! - Paths are resolved, `..` and symlinks included, before they are judged.
-//! - It never answers `allow`: a call it lets through gets no output, so Claude Code's own
+//! Wave 0 empirical findings on `claude 2.1.352`:
+//! - Built-in `Read`/`Grep`/`Glob`/`Edit`/`Write` **bypass `sandbox.filesystem`**!
+//!   So this hook MUST enforce `--deny-read` on EVERY tool class (including `Class::ReadOnly`)
+//!   and `--write-dir` on `Class::Writes` and `Class::Shell` writes.
+//! - `bwrap` mounts `cwd` writable by default even when omitted from `allowWrite`!
+//!   Keep every Lead/Subagent `cwd` as a constant daemon-owned empty dir, and deny writes
+//!   outside `--write-dir` (including `cwd` if not in `--write-dir`).
+//!
+//! - Fails closed: unreadable input is denied.
+//! - Never answers `allow`: a call it lets through gets no output, so Claude Code's own
 //!   permission flow still runs.
-//! - Bash is judged word by word, as a net for the obvious. The coder's sandbox is the fence
-//!   (its own namespaces, no Unix sockets, writes held to the worktree). A word is judged
-//!   whole and in the pieces a program may read as paths ([`pieces`]): `UNIX-CONNECT:x`,
-//!   `--out=x`, an interpreter's `open('x')`.
-//! - `$(pwd)`, `$(pwd -L)`, `$(pwd -P)`, `` `pwd` `` and the same with `builtin pwd`, exactly so
-//!   written, are read as `$PWD`, past the cd checks (`cd "$(pwd)"` is a folder a command
-//!   gives).
-//! - Where the worktree's path holds a space, a line that splits it is denied ([`split`]): an
-//!   unquoted `$PWD`, a variable assigned it on the same line, and the same in a second parse.
-//!   The hook reads three second parses: eval's text, trap's action and a shell's `-c` body.
-//!   It doesn't read text a shell gets on stdin (here-strings, heredocs, a pipe into a shell),
-//!   `source` or `.`, a variable it can't follow (set by `read`, `printf -v`,
-//!   `for P in "$PWD"`, or on another line), or a command's output it can't know
-//!   (`$(git rev-parse --show-toplevel)`): those pass, and the sandbox holds them.
-//! - The worktree's `.git` is refused to Write and Bash alike, by name in any case and, for a
-//!   path, by file identity. That is a net too: Bash can rewrite `.git` by means no word
-//!   shows (a glob, printf, a hard link), and the sandbox allows it, since the file is inside
-//!   the worktree. The guard that holds is the daemon's: git it runs in a coder's worktree
-//!   names the gitdir it made (`--git-dir`, `--work-tree`), turns off `core.fsmonitor` and
-//!   `core.hooksPath`, and checks `<worktree>/.git` still names that gitdir.
-
-mod split;
+//! - Paths are resolved (`..` and symlinks up to 40 hops) before judging.
+//! - Bash allows **reading** outside `write_dirs` (so `rg`, `cat`, `git log` across repos work)
+//!   while blocking `api_socket`, `$XDG_RUNTIME_DIR/armageddon`, all `deny_read` paths,
+//!   ANSI-C quoting (`$'...'`), and obvious write targets (`>`, `>>`, `tee`, `mv`, `rm`, `cp`,
+//!   `ln`, `touch`, `mkdir`, `rmdir`, `truncate`) outside `write_dirs` (or into `.git/hooks`
+//!   or `.git/config`). Kernel `bwrap`/`seatbelt` `allowWrite` backs up Shell writes.
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -37,7 +25,7 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::catalogue::by_name;
-use crate::model::{BuiltinTool, MCP_SERVER, McpTool, Role};
+use crate::model::{AgentKind, BuiltinTool, MCP_SERVER, McpTool, SubagentCapability};
 use crate::roles::RoleSpec;
 use crate::spec::HookCommand;
 
@@ -48,27 +36,38 @@ const MAX_LINKS: usize = 40;
 /// The longest path or word shown in a reason.
 const SHOWN: usize = 200;
 
-/// Read-only paths Bash may name outside the worktree.
-const DEV_FILES: [&str; 4] = ["/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr"];
-// Not /proc/self: /proc/self/root is a way back to /.
-const SYSTEM_TREES: [&str; 6] = ["/usr", "/bin", "/lib", "/lib64", "/etc", "/opt"];
+/// Safe redirect targets for Bash outside `write_dirs`.
+const DEV_SINKS: [&str; 4] = ["/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr"];
 
-/// The hook as a session's `--settings` runs it: `armctl hook --role ROLE`, the coder's
-/// worktree, and the daemon's API socket, which Bash may not name.
+/// The deny for a Bash line that names the daemon's API socket or its folder.
+pub const API_SOCKET: &str = "Bash may not reach Armageddon's API socket.";
+/// The deny for ANSI-C quoting (`$'...'`), whose hex/octal escapes can hide arbitrary paths.
+pub const ANSI_C_QUOTE: &str =
+    "ANSI-C quoting ($'...') can't be checked against Armageddon's sandbox policy.";
+
+/// The hook as a session's `--settings` runs it:
+/// `armctl hook --kind <lead|subagent> --capability <read_only|write_folders> [--write-dir <dir>]... [--deny-read <dir>]... [--api-socket <sock>]`
 pub fn command(
     armctl: &str,
-    role: Role,
-    worktree: Option<&Path>,
+    kind: AgentKind,
+    capability: SubagentCapability,
+    write_dirs: &[PathBuf],
+    deny_read: &[PathBuf],
     api_socket: Option<&Path>,
 ) -> HookCommand {
     let mut argv = vec![
         armctl.to_owned(),
         "hook".into(),
-        "--role".into(),
-        role.as_str().into(),
+        "--kind".into(),
+        kind.as_str().into(),
+        "--capability".into(),
+        capability.as_str().into(),
     ];
-    if let Some(w) = worktree {
-        argv.extend(["--worktree".into(), w.display().to_string()]);
+    for dir in write_dirs {
+        argv.extend(["--write-dir".into(), dir.display().to_string()]);
+    }
+    for dir in deny_read {
+        argv.extend(["--deny-read".into(), dir.display().to_string()]);
     }
     if let Some(a) = api_socket {
         argv.extend(["--api-socket".into(), a.display().to_string()]);
@@ -139,7 +138,7 @@ pub enum Class {
     Unknown,
 }
 
-/// How a built-in a role may be given is judged: every one is, by this match.
+/// How a built-in tool is judged.
 pub fn builtin_class(b: BuiltinTool) -> Class {
     match b {
         BuiltinTool::Read | BuiltinTool::Grep | BuiltinTool::Glob => Class::ReadOnly,
@@ -176,13 +175,42 @@ pub fn class(tool: &str) -> Class {
     }
 }
 
-/// What the daemon gives the hook: the run's role, the coder's worktree, canonical, and the
-/// daemon's API socket.
+/// What the daemon gives the hook: the agent's kind, capability, granted write folders,
+/// hard credential denylist, and the daemon's API socket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fence {
-    pub role: Role,
-    pub worktree: Option<PathBuf>,
+    pub kind: AgentKind,
+    pub capability: SubagentCapability,
+    pub write_dirs: Vec<PathBuf>,
+    pub deny_read: Vec<PathBuf>,
     pub api_socket: Option<PathBuf>,
+}
+
+impl Fence {
+    fn resolved_write_dirs(&self) -> Vec<PathBuf> {
+        self.write_dirs
+            .iter()
+            .filter_map(|p| if p.is_absolute() { resolve(p) } else { None })
+            .collect()
+    }
+
+    fn resolved_deny_read(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for p in &self.deny_read {
+            if !p.is_absolute() {
+                continue;
+            }
+            if !out.contains(p) {
+                out.push(p.clone());
+            }
+            if let Some(r) = resolve(p)
+                && !out.contains(&r)
+            {
+                out.push(r);
+            }
+        }
+        out
+    }
 }
 
 fn shown(s: &str) -> String {
@@ -195,14 +223,16 @@ fn shown(s: &str) -> String {
     }
 }
 
-pub(crate) fn in_role(role: Role, tool: &str, class: Class) -> bool {
-    let spec = RoleSpec::of(role);
+pub(crate) fn in_role(
+    kind: AgentKind,
+    capability: SubagentCapability,
+    tool: &str,
+    class: Class,
+) -> bool {
+    let spec = RoleSpec::of(kind, capability);
     match class {
         Class::Mcp(t) => spec.mcp_tools().any(|m| m == t),
-        Class::DynamicRead => {
-            spec.mcp_tools().any(|m| m == McpTool::BridgeRequest) || role == Role::Assistant
-        }
-        Class::DynamicPropose => spec.mcp_tools().any(|m| m == McpTool::ProposeAction),
+        Class::DynamicRead | Class::DynamicPropose => spec.allows_dynamic_tools(),
         _ => spec.tools.iter().any(|b| b.name() == tool),
     }
 }
@@ -219,62 +249,192 @@ pub fn judge(fence: &Fence, input: &[u8]) -> Verdict {
         return Unreadable::NoToolName.verdict();
     };
     let class = class(tool);
-    if !in_role(fence.role, tool, class) {
-        return Verdict::Deny(format!("This role has no tool {}.", shown(tool)));
+    if !in_role(fence.kind, fence.capability, tool, class) {
+        return Verdict::Deny(format!("This agent has no tool {}.", shown(tool)));
     }
     let input = call.get("tool_input").unwrap_or(&Value::Null);
+    let deny_read = fence.resolved_deny_read();
     match class {
-        Class::ReadOnly | Class::Mcp(_) | Class::DynamicRead | Class::DynamicPropose => {
-            Verdict::Pass
-        }
+        Class::Mcp(_) | Class::DynamicRead | Class::DynamicPropose => Verdict::Pass,
+        Class::ReadOnly => judge_read_only(tool, input, &deny_read, fence.api_socket.as_deref()),
         Class::Unknown => Verdict::Deny(format!(
             "Armageddon's hook doesn't know {}, so it is refused.",
             shown(tool)
         )),
         Class::Writes(field) => {
-            let Some(w) = &fence.worktree else {
-                return Verdict::Deny(format!("This run has no worktree, so {tool} is refused."));
-            };
+            let write_dirs = fence.resolved_write_dirs();
+            if write_dirs.is_empty() {
+                return Verdict::Deny(format!(
+                    "This agent has no granted write folders, so {tool} is refused."
+                ));
+            }
             let Some(path) = input.get(field).and_then(Value::as_str) else {
-                return Verdict::Deny(format!("{tool} needs {field}, a path inside the worktree."));
+                return Verdict::Deny(format!(
+                    "{tool} needs {field}, a path inside a granted write folder."
+                ));
             };
-            write_path(tool, path, w)
+            write_path(tool, path, &write_dirs, &deny_read)
         }
         Class::Shell => {
-            let Some(w) = &fence.worktree else {
-                return Verdict::Deny("This run has no worktree, so Bash is refused.".into());
-            };
+            let write_dirs = fence.resolved_write_dirs();
+            if write_dirs.is_empty() {
+                return Verdict::Deny(
+                    "This agent has no granted write folders, so Bash is refused.".into(),
+                );
+            }
             let Some(cmd) = input.get("command").and_then(Value::as_str) else {
                 return Verdict::Deny("Bash needs a command.".into());
             };
-            if let Some(a) = &fence.api_socket
-                && names_socket(cmd, a, w)
-            {
-                return Verdict::Deny(API_SOCKET.to_owned());
-            }
-            bash(cmd, w)
+            bash(cmd, &write_dirs, &deny_read, fence.api_socket.as_deref())
         }
     }
 }
 
-fn write_path(tool: &str, path: &str, worktree: &Path) -> Verdict {
+fn is_denied(resolved: &Path, deny_read: &[PathBuf]) -> bool {
+    deny_read.iter().any(|d| resolved.starts_with(d))
+}
+
+fn is_in_write_dirs(resolved: &Path, write_dirs: &[PathBuf]) -> bool {
+    write_dirs.iter().any(|w| resolved.starts_with(w))
+}
+
+/// Checks `Read`, `Grep`, `Glob` against `deny_read` and `api_socket` (GOTCHA 2: built-in file
+/// tools bypass `sandbox.filesystem`). Reading paths outside `write_dirs` is allowed.
+fn judge_read_only(
+    tool: &str,
+    input: &Value,
+    deny_read: &[PathBuf],
+    api_socket: Option<&Path>,
+) -> Verdict {
+    let mut candidates = Vec::new();
+    for field in ["file_path", "path"] {
+        if let Some(s) = input.get(field).and_then(Value::as_str)
+            && !s.is_empty()
+        {
+            candidates.push(s);
+        }
+    }
+    if tool == "Glob"
+        && let Some(pat) = input.get("pattern").and_then(Value::as_str)
+        && pat.starts_with('/')
+    {
+        // Check the static prefix of an absolute glob pattern.
+        let prefix = pat
+            .split(['*', '?', '[', '{'])
+            .next()
+            .unwrap_or(pat)
+            .trim_end_matches('/');
+        if !prefix.is_empty() {
+            candidates.push(prefix);
+        }
+    }
+    let sock_resolved = api_socket.map(socket_resolved);
+    for raw in candidates {
+        let p = Path::new(raw);
+        let Some(r) = (if p.is_absolute() {
+            resolve(p)
+        } else {
+            // Relative path without known safe base: refuse if it contains traversal into
+            // hidden/credential names, otherwise let Claude Code resolve relative to cwd.
+            if p.components().any(|c| c == Component::ParentDir) {
+                return Verdict::Deny(format!(
+                    "{tool} needs an absolute path or a path without '..': {}.",
+                    shown(raw)
+                ));
+            }
+            continue;
+        }) else {
+            return Verdict::Deny(format!(
+                "{tool} couldn't resolve {}, so it is refused.",
+                shown(raw)
+            ));
+        };
+        if is_denied(&r, deny_read) {
+            return Verdict::Deny(format!(
+                "{tool} may not read a protected path: {}.",
+                shown(raw)
+            ));
+        }
+        if let Some(sr) = &sock_resolved
+            && (r == *sr || sr.parent().is_some_and(|par| r.starts_with(par)))
+        {
+            return Verdict::Deny(format!(
+                "{tool} may not read Armageddon's API socket folder: {}.",
+                shown(raw)
+            ));
+        }
+    }
+    Verdict::Pass
+}
+
+/// Blocks writes to `.git/hooks` and `.git/config` inside a write folder (case-insensitive),
+/// while allowing normal `git commit` operations inside granted write folders.
+pub(crate) fn in_protected_git(p: &Path, write_dirs: &[PathBuf]) -> bool {
+    for w in write_dirs {
+        let Ok(rest) = p.strip_prefix(w) else {
+            continue;
+        };
+        let mut comps = rest.components();
+        let Some(Component::Normal(first)) = comps.next() else {
+            continue;
+        };
+        if !first.as_encoded_bytes().eq_ignore_ascii_case(b".git") {
+            continue;
+        }
+        if let Some(Component::Normal(second)) = comps.next() {
+            let s = second.as_encoded_bytes();
+            if s.eq_ignore_ascii_case(b"hooks") || s.eq_ignore_ascii_case(b"config") {
+                return true;
+            }
+        }
+    }
+    // Also catch bare `.git/hooks` or `.git/config` anywhere under a repo subdirectory.
+    let parts: Vec<&[u8]> = p
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(n.as_encoded_bytes()),
+            _ => None,
+        })
+        .collect();
+    parts.windows(2).any(|pair| {
+        pair[0].eq_ignore_ascii_case(b".git")
+            && (pair[1].eq_ignore_ascii_case(b"hooks") || pair[1].eq_ignore_ascii_case(b"config"))
+    })
+}
+
+fn write_path(tool: &str, path: &str, write_dirs: &[PathBuf], deny_read: &[PathBuf]) -> Verdict {
     let p = Path::new(path);
     if !p.is_absolute() {
         return Verdict::Deny(format!(
-            "{tool} needs an absolute path inside the worktree, not {}.",
+            "{tool} needs an absolute path inside a granted write folder, not {}.",
             shown(path)
         ));
     }
-    match resolve(p) {
-        Some(r) if in_git_dir(&r, worktree) => Verdict::Deny(format!(
-            "{tool} may not write in the worktree's .git: {} is there.",
+    let Some(r) = resolve(p) else {
+        return Verdict::Deny(format!(
+            "{tool} couldn't resolve {}, so it is refused.",
             shown(path)
-        )),
-        Some(r) if r.starts_with(worktree) => Verdict::Pass,
-        _ => Verdict::Deny(format!(
-            "{tool} may write only inside the worktree: {} is outside it.",
+        ));
+    };
+    if is_denied(&r, deny_read) {
+        return Verdict::Deny(format!(
+            "{tool} may not touch a protected path: {}.",
             shown(path)
-        )),
+        ));
+    }
+    if in_protected_git(&r, write_dirs) {
+        return Verdict::Deny(format!(
+            "{tool} may not write in .git/hooks or .git/config: {}.",
+            shown(path)
+        ));
+    }
+    if is_in_write_dirs(&r, write_dirs) {
+        Verdict::Pass
+    } else {
+        Verdict::Deny(format!(
+            "{tool} may write only inside granted write folders: {} is outside them.",
+            shown(path)
+        ))
     }
 }
 
@@ -339,15 +499,11 @@ pub fn resolve(p: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
-/// The words of a shell command, with quotes removed. Operators (`; | & ( ) < >`,
-/// backticks and newlines) split words, and so do `$(` and backticks inside double quotes,
-/// where the shell runs them too.
+/// The words of a shell command, with quotes removed.
 pub fn words(cmd: &str) -> Vec<String> {
     tokens(cmd).into_iter().flatten().collect()
 }
 
-/// Where the tokenizer is, innermost last: inside double quotes, or inside a command
-/// substitution opened within them (`$(…)`, with its open parentheses, or backticks).
 enum Nest {
     Quoted,
     Dollar(usize),
@@ -360,29 +516,22 @@ pub(crate) fn tokens(cmd: &str) -> Vec<Option<String>> {
         .into_iter()
         .map(|t| match t {
             Tok::Word(w) => Some(w),
-            Tok::Op | Tok::Open | Tok::Close => None,
+            Tok::Op(_) | Tok::Open | Tok::Close => None,
         })
         .collect()
 }
 
-/// A shell token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Tok {
     Word(String),
-    /// An operator.
-    Op,
-    /// The start of a command substitution: `$(` or a backtick, quoted or not.
+    /// An operator (with its text, e.g. `>`, `>>`, `;`, `|`).
+    Op(String),
+    /// The start of a command substitution: `$(` or a backtick.
     Open,
     /// Its end.
     Close,
 }
 
-/// The tokens of a command, with quotes removed.
-///
-/// `$(` and a backtick, inside double quotes or not, open a command the shell runs: they
-/// split as [`Tok::Open`], the command's own words are read as words (so the hook judges
-/// them), and its end splits as [`Tok::Close`] before the text goes on. `\$(` and `` \` ``
-/// stay text.
 fn toks(cmd: &str) -> Vec<Tok> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -458,7 +607,7 @@ fn toks(cmd: &str) -> Vec<Tok> {
                 if let Some(Nest::Dollar(open)) = nest.last_mut() {
                     *open += 1;
                 }
-                split(&mut cur, &mut any, &mut out, Tok::Op);
+                split(&mut cur, &mut any, &mut out, Tok::Op("(".into()));
             }
             ')' => {
                 let t = match nest.last_mut() {
@@ -468,9 +617,9 @@ fn toks(cmd: &str) -> Vec<Tok> {
                     }
                     Some(Nest::Dollar(open)) => {
                         *open -= 1;
-                        Tok::Op
+                        Tok::Op(")".into())
                     }
-                    _ => Tok::Op,
+                    _ => Tok::Op(")".into()),
                 };
                 split(&mut cur, &mut any, &mut out, t);
             }
@@ -483,7 +632,38 @@ fn toks(cmd: &str) -> Vec<Tok> {
                     split(&mut cur, &mut any, &mut out, Tok::Open);
                 }
             }
-            ';' | '|' | '&' | '<' | '>' | '\n' => split(&mut cur, &mut any, &mut out, Tok::Op),
+            '>' => {
+                // Handle fd prefix like `2>` or `1>>` by keeping `cur` if purely digits?
+                // Treat any `>` / `>>` / `>|` / `>&` as a write redirect operator.
+                let mut op = String::from(">");
+                if matches!(chars.peek(), Some('>' | '|' | '&'))
+                    && let Some(n) = chars.next()
+                {
+                    op.push(n);
+                }
+                split(&mut cur, &mut any, &mut out, Tok::Op(op));
+            }
+            '<' => {
+                let mut op = String::from("<");
+                if matches!(chars.peek(), Some('<' | '>'))
+                    && let Some(n) = chars.next()
+                {
+                    op.push(n);
+                }
+                split(&mut cur, &mut any, &mut out, Tok::Op(op));
+            }
+            ';' | '|' | '&' | '\n' => {
+                let mut op = String::from(c);
+                if c == '&' && chars.peek() == Some(&'>') {
+                    chars.next();
+                    op.push('>');
+                    if chars.peek() == Some(&'>') {
+                        chars.next();
+                        op.push('>');
+                    }
+                }
+                split(&mut cur, &mut any, &mut out, Tok::Op(op));
+            }
             c if c.is_whitespace() => push(&mut cur, &mut any, &mut out),
             c => {
                 any = true;
@@ -495,113 +675,28 @@ fn toks(cmd: &str) -> Vec<Tok> {
     out
 }
 
-/// Whether the text after a `$` names `PWD`: `PWD` with no name going on, or `{PWD}`.
-fn names_pwd(rest: &str) -> bool {
-    rest.starts_with("{PWD}")
-        || rest
-            .strip_prefix("PWD")
-            .is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
-}
-
-/// Whether a name is `.git` in any case: on a file system that folds case (macOS's, by
-/// default), `.GIT` is the same file.
-fn is_git_name(name: &std::ffi::OsStr) -> bool {
-    name.as_encoded_bytes().eq_ignore_ascii_case(b".git")
-}
-
-/// Whether a resolved path is in the worktree's git folder (or, in a linked worktree, is the
-/// file that says where it is). Git reads its config there, and runs what the config names
-/// when the daemon later runs git in the worktree, outside the sandbox.
-///
-/// The first component under the worktree is compared by name, ignoring case, and by file
-/// identity with `<worktree>/.git`, which also catches a hard link to it.
-pub(crate) fn in_git_dir(p: &Path, worktree: &Path) -> bool {
-    let Some(Component::Normal(first)) = p
-        .strip_prefix(worktree)
-        .ok()
-        .and_then(|rest| rest.components().next())
-    else {
-        return false;
-    };
-    if is_git_name(first) {
-        return true;
-    }
-    use std::os::unix::fs::MetadataExt;
-    let id = |p: &Path| {
-        std::fs::symlink_metadata(p)
-            .ok()
-            .map(|m| (m.dev(), m.ino()))
-    };
-    match (id(&worktree.join(first)), id(&worktree.join(".git"))) {
-        (Some(a), Some(b)) => a == b,
-        _ => false,
-    }
-}
-
-/// One of bash's `cd` options: `-L`, `-P`, `-e`, `-@`, alone or together (`-Pe`).
-fn is_cd_option(w: &str) -> bool {
-    w.strip_prefix('-')
-        .is_some_and(|o| !o.is_empty() && o.chars().all(|c| matches!(c, 'L' | 'P' | 'e' | '@')))
-}
-
 /// Where a word splits into the pieces a program may read as paths, besides whitespace.
 const PIECE_SPLIT: [char; 14] = [
     '=', ':', ',', ';', '\'', '"', '(', ')', '[', ']', '{', '}', '<', '>',
 ];
 
-/// A part of a Bash word a program may take as a path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Piece {
     pub(crate) text: String,
-    /// A URL's authority (`//host:port/…` after `https:`), which names no file.
     pub(crate) authority: bool,
-    /// What split it off the word: `None` for the word itself.
     pub(crate) after: Option<char>,
 }
 
-impl Piece {
-    /// Whether the general check may let this piece go unjudged: split off at something
-    /// other than `=` (text inside a sed script or an interpreter's code, more than an
-    /// argument), and absolute with no `..` under a top folder that doesn't exist (`s/a(/b(/`
-    /// gives `/b`). Nothing can be read there, and only root makes a folder at `/`.
-    /// Bare `/` and `..` are never skipped: `python3 -c "os.chdir('../..')"` must be denied.
-    fn loose(&self) -> bool {
-        if matches!(self.after, None | Some('=')) {
-            return false;
-        }
-        let t = self.text.as_str();
-        let path = Path::new(t);
-        match path.components().nth(1) {
-            // With no `..`: a program that normalizes by the letters (`os.path.normpath`,
-            // `realpath -m`) would take `/nope/../x` to `/x`.
-            Some(Component::Normal(top))
-                if t.starts_with('/') && !path.components().any(|c| c == Component::ParentDir) =>
-            {
-                std::fs::symlink_metadata(Path::new("/").join(top)).is_err()
-            }
-            _ => false,
-        }
-    }
-}
-
-/// A word as the hook judges it: with `$PWD` and `${PWD}` read as the worktree, the word
-/// whole, then its pieces, split at whitespace and [`PIECE_SPLIT`] (`UNIX-CONNECT:in/x,retry=3`
-/// gives `in/x`; `Peer=>"in/x"` gives `in/x`).
-///
-/// A piece split off that starts with exactly two slashes is a URL's authority, and names no
-/// file, except after `file`: there `//host/x` is the path `/x`. Three slashes start a path
-/// (`file:///x`), and so does the word itself (`//etc/x`).
-///
-/// The worktree's own path, as given and as resolved, is never cut: on macOS every worktree
-/// is under `Application Support`.
-pub(crate) fn pieces(word: &str, worktree: &Path) -> Vec<Piece> {
-    let word = with_pwd(word, worktree);
+pub(crate) fn pieces(word: &str, base: &Path) -> Vec<Piece> {
+    let word = with_pwd(word, base);
     let splits = |c: char| c.is_whitespace() || PIECE_SPLIT.contains(&c);
-    let given = worktree.to_string_lossy().into_owned();
-    let resolved = resolve(worktree).map(|r| r.to_string_lossy().into_owned());
-    // Which of the word's bytes are the worktree's path.
+    let given = base.to_string_lossy().into_owned();
+    let resolved = resolve(base).map(|r| r.to_string_lossy().into_owned());
     let mut kept = vec![false; word.len()];
     for w in std::iter::once(given.as_str()).chain(resolved.as_deref()) {
+        if w.is_empty() {
+            continue;
+        }
         for (i, m) in word.match_indices(w) {
             kept.iter_mut()
                 .skip(i)
@@ -609,7 +704,6 @@ pub(crate) fn pieces(word: &str, worktree: &Path) -> Vec<Piece> {
                 .for_each(|b| *b = true);
         }
     }
-    // Each part, with the character that split it off (`None` for the first).
     let mut parts: Vec<(Option<char>, String)> = Vec::new();
     let mut part = String::new();
     let mut after = None;
@@ -629,7 +723,6 @@ pub(crate) fn pieces(word: &str, worktree: &Path) -> Vec<Piece> {
         if p.is_empty() || p == word {
             continue;
         }
-        // Exactly two slashes and then a host: `//` alone, or `///x`, is a path.
         let host = p
             .strip_prefix("//")
             .filter(|r| r.chars().next().is_some_and(|c| c != '/'));
@@ -660,39 +753,8 @@ pub(crate) fn pieces(word: &str, worktree: &Path) -> Vec<Piece> {
     out
 }
 
-/// The command substitutions that print the working folder, exactly so written: `$(pwd)`,
-/// `` `pwd` ``, with `-L` or `-P`, and with `builtin`.
-fn pwd_commands() -> impl Iterator<Item = String> {
-    [
-        "pwd",
-        "pwd -L",
-        "pwd -P",
-        "builtin pwd",
-        "builtin pwd -L",
-        "builtin pwd -P",
-    ]
-    .into_iter()
-    .flat_map(|c| [format!("$({c})"), format!("`{c}`")])
-}
-
-/// `cmd` with each of [`pwd_commands`] read as `${PWD}`: what it prints is the shell's working
-/// folder, `$PWD`, and it is quoted (or not) where it stands, as `$PWD` would be. Inside single
-/// quotes or after a backslash both are text alike.
-fn pwd_as_variable(cmd: &str) -> std::borrow::Cow<'_, str> {
-    if !pwd_commands().any(|c| cmd.contains(c.as_str())) {
-        return std::borrow::Cow::Borrowed(cmd);
-    }
-    let mut out = cmd.to_owned();
-    for c in pwd_commands() {
-        out = out.replace(c.as_str(), "${PWD}");
-    }
-    std::borrow::Cow::Owned(out)
-}
-
-/// A word with `$PWD` and `${PWD}` read as the worktree's path. `$PWDX` is another variable,
-/// and stays as written.
-fn with_pwd(word: &str, worktree: &Path) -> String {
-    let w = worktree.to_string_lossy();
+fn with_pwd(word: &str, base: &Path) -> String {
+    let w = base.to_string_lossy();
     let mut out = String::with_capacity(word.len());
     let mut rest = word;
     while let Some((before, after)) = rest.split_once('$') {
@@ -713,44 +775,7 @@ fn with_pwd(word: &str, worktree: &Path) -> String {
     out
 }
 
-/// Whether a word holds `${PWD` followed by anything but `}`: `${PWD%/*}`, `${PWD/a/b}`.
-fn pwd_operator(word: &str) -> bool {
-    word.match_indices("${PWD")
-        .any(|(i, m)| word.get(i + m.len()..).and_then(|r| r.chars().next()) != Some('}'))
-}
-
-/// A piece as a path: as written when absolute (`join` keeps an absolute path whole), else
-/// from the worktree.
-fn from_worktree(piece: &str, worktree: &Path) -> PathBuf {
-    worktree.join(piece)
-}
-
-/// A read-only system path: [`DEV_FILES`], or an absolute path with no `..` whose
-/// symlink-resolved target stays within [`SYSTEM_TREES`].
-fn system(s: &str) -> bool {
-    if DEV_FILES.contains(&s) {
-        return true;
-    }
-    let trees = SYSTEM_TREES.map(Path::new);
-    system_in(s, &trees)
-}
-
-fn system_in(s: &str, trees: &[&Path]) -> bool {
-    let p = Path::new(s);
-    if !p.is_absolute() || p.components().any(|c| c == Component::ParentDir) {
-        return false;
-    }
-    let Some(resolved) = resolve(p) else {
-        return false;
-    };
-    trees
-        .iter()
-        .any(|&t| resolved.starts_with(t) || resolve(t).is_some_and(|rt| resolved.starts_with(&rt)))
-}
-
 /// Whether `cmd` contains ANSI-C quoting (`$'...'`) outside a literal single-quoted string.
-/// Also catches `\$'` inside double quotes (e.g. `sh -c "cat \$'\x2fetc\x2fpasswd'"`), while
-/// allowing a literal `$` at the end of a single-quoted word (`cd 'a$'`).
 fn has_ansi_c_quote(cmd: &str) -> bool {
     let mut in_single = false;
     let mut in_double = false;
@@ -782,59 +807,7 @@ fn has_ansi_c_quote(cmd: &str) -> bool {
     false
 }
 
-/// Whether `w` is a `pushd` directory-stack rotation argument (`+0`, `+1`, `-1`, …).
-fn is_pushd_stack_arg(w: &str) -> bool {
-    w.strip_prefix(['+', '-'])
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-}
-
-/// The deny for a `cd` with no folder.
-pub const CD_HOME: &str = "Bash may touch only the worktree: cd with no folder goes to the \
-                           home folder, outside the worktree.";
-/// The deny for `cd -`.
-pub const CD_BACK: &str = "Bash may touch only the worktree: cd - goes back to the folder \
-                           before, which may be outside the worktree.";
-/// The deny for a `cd` whose folder holds a variable, inside a command that gives it too.
-pub const CD_VARIABLE: &str =
-    "Bash may touch only the worktree: cd to a folder given by a variable can't be checked.";
-/// The deny for a word that names a place by `${PWD` and an operator (`${PWD%/*}`, the
-/// worktree's parent), which the hook can't read.
-pub const PWD_VARIABLE: &str =
-    "Bash may touch only the worktree: a folder given by a variable can't be checked.";
-/// The deny for a `$PWD` the shell would split, in a worktree whose path holds a space, a tab
-/// or a newline (on macOS, every worktree is under `Application Support`): outside quotes, in
-/// a variable that carries it, in eval's arguments, or in a shell's `-c` body.
-pub const PWD_UNQUOTED: &str = "Bash may touch only the worktree: an unquoted $PWD splits at \
-     the space in its path. Quote it: \"$PWD/…\".";
-/// The deny for the worktree's path written out where a line splits it again: in eval's
-/// arguments, or unquoted in a shell's `-c` body.
-pub const PATH_SPLIT: &str = "Bash may touch only the worktree: its path has a space, and \
-     this line splits it there. Quote the path.";
-/// The deny for a Bash line that names the daemon's API socket or its folder.
-pub const API_SOCKET: &str = "Bash may not reach Armageddon's API socket.";
-/// The deny for ANSI-C quoting (`$'...'`), whose hex/octal escapes can hide arbitrary paths.
-pub const ANSI_C_QUOTE: &str =
-    "Bash may touch only the worktree: ANSI-C quoting ($'...') can't be checked.";
-
-/// Whether a word holds a shell parameter: `$NAME`, `${…}`, or a positional or special one
-/// (`$1`, `$@`, `$?`). A `$` written in single quotes reads the same: the tokenizer has
-/// removed them, and the hook asks rather than guess.
-fn has_variable(w: &str) -> bool {
-    let mut cs = w.chars().peekable();
-    while let Some(c) = cs.next() {
-        if c == '$'
-            && cs
-                .peek()
-                .is_some_and(|n| n.is_ascii_alphanumeric() || "_{@*#?$!-".contains(*n))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// The daemon's API socket as the kernel reaches it: its folder resolved, its name kept (it
-/// is a socket, not a link). The path as given when the folder can't be resolved.
+/// The daemon's API socket as the kernel reaches it.
 pub fn socket_resolved(socket: &Path) -> PathBuf {
     match (socket.parent(), socket.file_name()) {
         (Some(dir), Some(name)) if socket.is_absolute() => {
@@ -844,166 +817,296 @@ pub fn socket_resolved(socket: &Path) -> PathBuf {
     }
 }
 
-/// Whether a Bash line names the API socket or its folder: in its text, the socket resolved
-/// or its folder as given or resolved; in any word or [piece](pieces) that resolves to
-/// either, or into the folder, read from the worktree (`in/api.sock` through a link there,
-/// `UNIX-CONNECT:in/api.sock`, `$PWD/in/api.sock`); or by `$XDG_RUNTIME_DIR`, where the
-/// daemon keeps it. When the worktree is inside the socket's folder, only the socket itself
-/// counts. A URL's authority counts too: `//run/x` is `/run/x` to the kernel.
-fn names_socket(cmd: &str, socket: &Path, worktree: &Path) -> bool {
-    if has_ansi_c_quote(cmd)
-        || cmd.contains("$XDG_RUNTIME_DIR")
-        || cmd.contains("${XDG_RUNTIME_DIR")
+fn names_socket(cmd: &str, socket: Option<&Path>, base: &Path) -> bool {
+    if cmd.contains("$XDG_RUNTIME_DIR/armageddon") || cmd.contains("${XDG_RUNTIME_DIR}/armageddon")
     {
         return true;
     }
+    if cmd.contains("$XDG_RUNTIME_DIR") || cmd.contains("${XDG_RUNTIME_DIR") {
+        return true;
+    }
+    let Some(socket) = socket else {
+        return false;
+    };
     let resolved = socket_resolved(socket);
     let folders: Vec<&Path> = [socket.parent(), resolved.parent()]
         .into_iter()
         .flatten()
-        .filter(|d| !worktree.starts_with(d))
+        .filter(|d| !base.starts_with(d))
         .collect();
     let text = |p: &Path| cmd.contains(&*p.to_string_lossy());
     if text(&resolved) || folders.iter().any(|d| text(d)) {
         return true;
     }
     tokens(cmd).iter().flatten().any(|w| {
-        pieces(w, worktree).iter().any(|p| {
-            resolve(&from_worktree(&p.text, worktree))
+        pieces(w, base).iter().any(|p| {
+            let candidate = base.join(&p.text);
+            resolve(&candidate)
                 .is_some_and(|r| r == resolved || folders.iter().any(|d| r.starts_with(d)))
         })
     })
 }
 
-fn bash(cmd: &str, worktree: &Path) -> Verdict {
-    let deny = |w: &str| {
-        Verdict::Deny(format!(
-            "Bash may touch only the worktree: {} is outside it.",
-            shown(w)
-        ))
-    };
-    if has_ansi_c_quote(cmd) {
-        return Verdict::Deny(ANSI_C_QUOTE.to_owned());
-    }
-    let all = toks(cmd);
-    let word = |j: usize| match all.get(j) {
-        Some(Tok::Word(w)) => Some(w.as_str()),
-        _ => None,
-    };
-    for i in 0..all.len() {
-        let Some(cmd_word @ ("cd" | "pushd")) = word(i) else {
-            continue;
-        };
-        // `cd`/`pushd` read their options and `--` first. Then nothing goes home / swaps
-        // stack, `-` goes back where the shell was, and any explicit folder must resolve
-        // inside the worktree (never into SYSTEM_TREES). A folder a command gives
-        // (`cd "$(…)"`) is a folder: the command's own words are judged below.
-        let mut j = i + 1;
-        loop {
-            match word(j) {
-                Some("--") => {
-                    j += 1;
-                    break;
-                }
-                Some(w) if cmd_word == "cd" && is_cd_option(w) => j += 1,
-                Some("-n") if cmd_word == "pushd" => j += 1,
-                _ => break,
-            }
-        }
-        // The folder runs to the first operator outside a command substitution: its
-        // command's words are in it too, so `$(echo $X)` can't hide a variable.
-        let mut depth = 0usize;
-        let target = all.get(j..).unwrap_or_default().iter().take_while(|t| {
-            match t {
-                Tok::Open => depth += 1,
-                // A backtick that closes the command `cd` is in (`` `cd` ``) ends it.
-                Tok::Close if depth == 0 => return false,
-                Tok::Close => depth -= 1,
-                Tok::Op => return depth > 0,
-                Tok::Word(_) => {}
-            }
-            true
-        });
-        if target
-            .into_iter()
-            .any(|t| matches!(t, Tok::Word(w) if has_variable(w)))
-        {
-            return Verdict::Deny(CD_VARIABLE.to_owned());
-        }
-        match (all.get(j), word(j)) {
-            (Some(Tok::Open), _) => {}
-            (_, None | Some("~" | "~/")) => return Verdict::Deny(CD_HOME.to_owned()),
-            (_, Some("-")) => return Verdict::Deny(CD_BACK.to_owned()),
-            (_, Some(dir)) if cmd_word == "pushd" && is_pushd_stack_arg(dir) => {
-                return Verdict::Deny(CD_BACK.to_owned());
-            }
-            (_, Some(dir)) => {
-                if dir.starts_with('~') {
-                    return deny(dir);
-                }
-                match resolve(&from_worktree(&with_pwd(dir, worktree), worktree)) {
-                    Some(r) if in_git_dir(&r, worktree) => {
-                        return Verdict::Deny(format!(
-                            "Bash may not touch the worktree's .git: {} is there.",
-                            shown(dir)
-                        ));
-                    }
-                    Some(r) if r.starts_with(worktree) => {}
-                    _ => return deny(dir),
-                }
-            }
+fn names_denied(cmd: &str, deny_read: &[PathBuf], base: &Path) -> Option<String> {
+    for d in deny_read {
+        let ds = d.to_string_lossy();
+        if !ds.is_empty() && cmd.contains(ds.as_ref()) {
+            return Some(ds.into_owned());
         }
     }
-    // After the cd checks: `cd "$(pwd)"` is a folder a command gives, as before.
-    let cmd = &pwd_as_variable(cmd);
-    for var in ["HOME", "OLDPWD"] {
-        if cmd.contains(&format!("${var}")) || cmd.contains(&format!("${{{var}")) {
-            return deny(&format!("${var}"));
-        }
-    }
-    // Bash splits an unquoted `$PWD` at IFS after expanding it, so in such a worktree it is
-    // two words, and the first is outside (`touch $PWD/x` makes `…/Application`). So do a
-    // variable that carries it, eval, and a shell's `-c` body: [`split`].
-    if worktree.to_string_lossy().contains([' ', '\t', '\n'])
-        && let Some(s) = split::splits(cmd, worktree)
-    {
-        return Verdict::Deny(
-            match s {
-                split::Split::Pwd => PWD_UNQUOTED,
-                split::Split::Path => PATH_SPLIT,
-            }
-            .to_owned(),
-        );
-    }
-    // Every piece, not only those that look like paths: a plain `out/x` reaches outside
-    // through a link the worktree holds.
     for w in tokens(cmd).iter().flatten() {
-        if pwd_operator(w) {
-            return Verdict::Deny(PWD_VARIABLE.to_owned());
-        }
-        for p in pieces(w, worktree) {
-            if p.authority || p.loose() {
+        for p in pieces(w, base) {
+            if p.authority {
                 continue;
             }
             let c = p.text.as_str();
-            if c.starts_with('~') {
-                return deny(c);
-            }
-            if system(c) {
-                continue;
-            }
-            match resolve(&from_worktree(c, worktree)) {
-                Some(r) if in_git_dir(&r, worktree) => {
-                    return Verdict::Deny(format!(
-                        "Bash may not touch the worktree's .git: {} is there.",
-                        shown(c)
-                    ));
+            if c.starts_with("~/") {
+                let rel = c.trim_start_matches("~/");
+                if deny_read.iter().any(|d| {
+                    let s = d.to_string_lossy();
+                    s.ends_with(&format!("/{rel}"))
+                        || rel.starts_with(".ssh")
+                        || rel.starts_with(".aws")
+                        || rel.starts_with(".gnupg")
+                        || rel.starts_with(".claude")
+                        || rel.starts_with(".config/gh")
+                        || rel.starts_with(".config/gcloud")
+                        || rel.starts_with(".kube")
+                        || rel == ".netrc"
+                        || rel == ".git-credentials"
+                }) {
+                    return Some(c.to_owned());
                 }
-                Some(r) if r.starts_with(worktree) => {}
-                _ => return deny(c),
+            }
+            if c.starts_with('/') {
+                if let Some(r) = resolve(Path::new(c))
+                    && is_denied(&r, deny_read)
+                {
+                    return Some(c.to_owned());
+                }
+            } else if (c.contains('/') || c == "..")
+                && let Some(r) = resolve(&base.join(c))
+                && is_denied(&r, deny_read)
+            {
+                return Some(c.to_owned());
             }
         }
     }
+    None
+}
+
+fn check_write_target(
+    target: &str,
+    write_dirs: &[PathBuf],
+    deny_read: &[PathBuf],
+    base: &Path,
+) -> Option<Verdict> {
+    if DEV_SINKS.contains(&target) {
+        return None;
+    }
+    if target.starts_with('~') {
+        return Some(Verdict::Deny(format!(
+            "Bash may write only inside granted write folders: {} is outside them.",
+            shown(target)
+        )));
+    }
+    let resolved_target = if Path::new(target).is_absolute() {
+        resolve(Path::new(target))
+    } else {
+        resolve(&base.join(target))
+    };
+    match resolved_target {
+        Some(r) if is_denied(&r, deny_read) => Some(Verdict::Deny(format!(
+            "Bash may not write to a protected path: {}.",
+            shown(target)
+        ))),
+        Some(r) if in_protected_git(&r, write_dirs) => Some(Verdict::Deny(format!(
+            "Bash may not write in .git/hooks or .git/config: {}.",
+            shown(target)
+        ))),
+        Some(r) if is_in_write_dirs(&r, write_dirs) => None,
+        _ => Some(Verdict::Deny(format!(
+            "Bash may write only inside granted write folders: {} is outside them.",
+            shown(target)
+        ))),
+    }
+}
+
+fn is_cmd_separator(op: &str) -> bool {
+    matches!(op, ";" | "|" | "&" | "\n" | "(" | ")")
+}
+
+fn bash(
+    cmd: &str,
+    write_dirs: &[PathBuf],
+    deny_read: &[PathBuf],
+    api_socket: Option<&Path>,
+) -> Verdict {
+    if has_ansi_c_quote(cmd) {
+        return Verdict::Deny(ANSI_C_QUOTE.to_owned());
+    }
+    let primary_base = &write_dirs[0];
+    if names_socket(cmd, api_socket, primary_base) {
+        return Verdict::Deny(API_SOCKET.to_owned());
+    }
+    if let Some(d) = names_denied(cmd, deny_read, primary_base) {
+        return Verdict::Deny(format!(
+            "Bash may not access protected path: {}.",
+            shown(&d)
+        ));
+    }
+
+    let all = toks(cmd);
+
+    // 1. Check redirection targets (`>`, `>>`, `>|`, `&>`, `&>>`, `<>`)
+    for (i, tok) in all.iter().enumerate() {
+        if let Tok::Op(op) = tok
+            && matches!(op.as_str(), ">" | ">>" | ">|" | "&>" | "&>>" | "<>")
+            && let Some(Tok::Word(target)) = all.get(i + 1)
+            && let Some(deny) = check_write_target(target, write_dirs, deny_read, primary_base)
+        {
+            return deny;
+        }
+    }
+
+    // 2. Track simple `cd <dir>` within the command line and check obvious write commands.
+    let mut current_base = primary_base.clone();
+    let mut i = 0;
+    while i < all.len() {
+        let mut args: Vec<&str> = Vec::new();
+        while i < all.len() {
+            match &all[i] {
+                Tok::Word(w) => {
+                    args.push(w.as_str());
+                    i += 1;
+                }
+                Tok::Op(op) if is_cmd_separator(op) => {
+                    i += 1;
+                    break;
+                }
+                Tok::Open | Tok::Close => {
+                    i += 1;
+                    break;
+                }
+                Tok::Op(op) if matches!(op.as_str(), ">" | ">>" | ">|" | "&>" | "&>>" | "<>") => {
+                    // Skip redirect target (already checked above).
+                    i += 2;
+                }
+                Tok::Op(_) => {
+                    i += 2;
+                }
+            }
+        }
+        if args.is_empty() {
+            continue;
+        }
+        let cmd_name = args[0].rsplit('/').next().unwrap_or(args[0]);
+        let rest = &args[1..];
+        let positional = |opts_with_arg: &[&str]| -> Vec<&str> {
+            let mut out = Vec::new();
+            let mut skip_next = false;
+            let mut after_dd = false;
+            for &a in rest {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if after_dd {
+                    out.push(a);
+                    continue;
+                }
+                if a == "--" {
+                    after_dd = true;
+                    continue;
+                }
+                if opts_with_arg.contains(&a) {
+                    skip_next = true;
+                    continue;
+                }
+                if a.starts_with('-') && a != "-" {
+                    continue;
+                }
+                out.push(a);
+            }
+            out
+        };
+        let target_dir_opt = || -> Option<&str> {
+            let mut idx = 0;
+            while idx < rest.len() {
+                if rest[idx] == "-t" || rest[idx] == "--target-directory" {
+                    return rest.get(idx + 1).copied();
+                }
+                if let Some(d) = rest[idx].strip_prefix("--target-directory=") {
+                    return Some(d);
+                }
+                idx += 1;
+            }
+            None
+        };
+
+        match cmd_name {
+            "cd" => {
+                if let Some(dir) = positional(&[]).first()
+                    && !dir.starts_with('$')
+                    && !dir.starts_with('~')
+                    && *dir != "-"
+                {
+                    let next = if Path::new(dir).is_absolute() {
+                        PathBuf::from(dir)
+                    } else {
+                        current_base.join(dir)
+                    };
+                    if let Some(r) = resolve(&next) {
+                        current_base = r;
+                    }
+                }
+            }
+            "tee" | "rm" | "touch" | "mkdir" | "rmdir" | "truncate" => {
+                let opts: &[&str] = match cmd_name {
+                    "mkdir" => &["-m", "--mode"],
+                    "truncate" => &["-s", "--size", "-r", "--reference"],
+                    _ => &[],
+                };
+                for target in positional(opts) {
+                    if let Some(deny) =
+                        check_write_target(target, write_dirs, deny_read, &current_base)
+                    {
+                        return deny;
+                    }
+                }
+            }
+            "mv" => {
+                if let Some(t) = target_dir_opt()
+                    && let Some(deny) = check_write_target(t, write_dirs, deny_read, &current_base)
+                {
+                    return deny;
+                }
+                for target in positional(&["-t", "--target-directory", "-S", "--suffix"]) {
+                    if let Some(deny) =
+                        check_write_target(target, write_dirs, deny_read, &current_base)
+                    {
+                        return deny;
+                    }
+                }
+            }
+            "cp" | "ln" => {
+                if let Some(t) = target_dir_opt() {
+                    if let Some(deny) = check_write_target(t, write_dirs, deny_read, &current_base)
+                    {
+                        return deny;
+                    }
+                } else if let Some(dest) =
+                    positional(&["-t", "--target-directory", "-S", "--suffix"]).last()
+                    && let Some(deny) =
+                        check_write_target(dest, write_dirs, deny_read, &current_base)
+                {
+                    return deny;
+                }
+            }
+            _ => {}
+        }
+    }
+
     Verdict::Pass
 }
 
@@ -1012,59 +1115,337 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
 
-    /// The daemon gives the worktree canonical, but the hook keeps both forms whole: a
-    /// worktree given through a link, both with a space.
-    #[test]
-    fn the_worktree_is_kept_whole_as_given_and_as_resolved() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
-        let real = root.join("Application Support").join("wt");
-        std::fs::create_dir_all(&real).unwrap();
-        let given = root.join("My Link");
-        std::os::unix::fs::symlink(root.join("Application Support"), &given).unwrap();
-        let given = given.join("wt");
-        for w in [&given, &real] {
-            let word = format!("x:{}/src/x", w.display());
-            let texts: Vec<String> = pieces(&word, &given).into_iter().map(|p| p.text).collect();
-            assert_eq!(
-                texts,
-                [
-                    word.clone(),
-                    "x".to_owned(),
-                    format!("{}/src/x", w.display())
-                ]
-            );
+    fn fence_for(
+        kind: AgentKind,
+        capability: SubagentCapability,
+        write_dirs: Vec<PathBuf>,
+        deny_read: Vec<PathBuf>,
+        api_socket: Option<PathBuf>,
+    ) -> Fence {
+        Fence {
+            kind,
+            capability,
+            write_dirs,
+            deny_read,
+            api_socket,
         }
-        // To its last character, when that is one a word splits at.
-        let w = root.join("Application Support").join("wt (2)");
-        std::fs::create_dir_all(&w).unwrap();
-        let word = format!("{}:x", w.display());
-        let texts: Vec<String> = pieces(&word, &w).into_iter().map(|p| p.text).collect();
+    }
+
+    fn judge_json(fence: &Fence, tool: &str, input: Value) -> Verdict {
+        let payload = json!({"tool_name": tool, "tool_input": input});
+        judge(fence, payload.to_string().as_bytes())
+    }
+
+    #[test]
+    fn read_everywhere_allowed_except_deny_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let repo = root.join("repo");
+        let other = root.join("other");
+        let secret_dir = root.join("ssh");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        let other_file = other.join("lib.rs");
+        let secret_file = secret_dir.join("id_ed25519");
+        std::fs::write(&other_file, "fn ok() {}").unwrap();
+        std::fs::write(&secret_file, "PRIVATE").unwrap();
+
+        let fence = fence_for(
+            AgentKind::Lead,
+            SubagentCapability::ReadOnly,
+            vec![],
+            vec![secret_dir.clone()],
+            None,
+        );
+
+        // Reading outside write_dirs is allowed
         assert_eq!(
-            texts,
-            [word.clone(), w.display().to_string(), "x".to_owned()]
+            judge_json(&fence, "Read", json!({"file_path": other_file})),
+            Verdict::Pass
+        );
+        assert_eq!(
+            judge_json(&fence, "Grep", json!({"pattern": "fn", "path": other})),
+            Verdict::Pass
+        );
+        assert_eq!(
+            judge_json(&fence, "Glob", json!({"pattern": "*.rs", "path": other})),
+            Verdict::Pass
+        );
+
+        // deny_read is blocked on Read, Grep, Glob (GOTCHA 2)
+        assert!(matches!(
+            judge_json(&fence, "Read", json!({"file_path": secret_file})),
+            Verdict::Deny(_)
+        ));
+        assert!(matches!(
+            judge_json(
+                &fence,
+                "Grep",
+                json!({"pattern": "PRIV", "path": secret_dir})
+            ),
+            Verdict::Deny(_)
+        ));
+        assert!(matches!(
+            judge_json(&fence, "Glob", json!({"pattern": "*", "path": secret_dir})),
+            Verdict::Deny(_)
+        ));
+        // Symlink into deny_read is also blocked
+        let link = other.join("link_to_secret");
+        std::os::unix::fs::symlink(&secret_file, &link).unwrap();
+        assert!(matches!(
+            judge_json(&fence, "Read", json!({"file_path": link})),
+            Verdict::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn writes_allowed_in_any_write_dir_and_blocked_outside_including_cwd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let dir_a = root.join("repo-a");
+        let dir_b = root.join("repo-b");
+        let cwd = root.join("daemon-empty-cwd");
+        let secret = root.join("secret");
+        for d in [&dir_a, &dir_b, &cwd, &secret] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let fence = fence_for(
+            AgentKind::Subagent,
+            SubagentCapability::WriteFolders,
+            vec![dir_a.clone(), dir_b.clone()],
+            vec![secret.clone()],
+            None,
+        );
+
+        // Allowed in either granted write_dir
+        assert_eq!(
+            judge_json(&fence, "Write", json!({"file_path": dir_a.join("a.rs")})),
+            Verdict::Pass
+        );
+        assert_eq!(
+            judge_json(&fence, "Edit", json!({"file_path": dir_b.join("b.rs")})),
+            Verdict::Pass
+        );
+        // Blocked in cwd when cwd is not in write_dirs (GOTCHA 1)
+        assert!(matches!(
+            judge_json(&fence, "Write", json!({"file_path": cwd.join("oops.txt")})),
+            Verdict::Deny(_)
+        ));
+        // Blocked in deny_read
+        assert!(matches!(
+            judge_json(&fence, "Write", json!({"file_path": secret.join("x")})),
+            Verdict::Deny(_)
+        ));
+        // Blocked in .git/hooks and .git/config
+        assert!(matches!(
+            judge_json(
+                &fence,
+                "Write",
+                json!({"file_path": dir_a.join(".git/hooks/pre-commit")})
+            ),
+            Verdict::Deny(_)
+        ));
+        assert!(matches!(
+            judge_json(
+                &fence,
+                "Edit",
+                json!({"file_path": dir_a.join(".git/config")})
+            ),
+            Verdict::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn bash_allows_reads_outside_blocks_api_socket_deny_read_and_external_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let dir_a = root.join("repo-a");
+        let other = root.join("other-repo");
+        let secret = root.join("aws");
+        let sock_dir = root.join("arm-run");
+        for d in [&dir_a, &other, &secret, &sock_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let sock = sock_dir.join("api.sock");
+
+        let fence = fence_for(
+            AgentKind::Subagent,
+            SubagentCapability::WriteFolders,
+            vec![dir_a.clone()],
+            vec![secret.clone()],
+            Some(sock.clone()),
+        );
+
+        // Reading outside write_dirs works
+        assert_eq!(
+            judge_json(
+                &fence,
+                "Bash",
+                json!({"command": format!("cat {}/README.md", other.display())})
+            ),
+            Verdict::Pass
+        );
+        assert_eq!(
+            judge_json(
+                &fence,
+                "Bash",
+                json!({"command": format!("git -C {} log -n 5", other.display())})
+            ),
+            Verdict::Pass
+        );
+        // Writing inside write_dir works
+        assert_eq!(
+            judge_json(
+                &fence,
+                "Bash",
+                json!({"command": format!("echo hi > {}/out.txt", dir_a.display())})
+            ),
+            Verdict::Pass
+        );
+        // Redirect to /dev/null works
+        assert_eq!(
+            judge_json(&fence, "Bash", json!({"command": "cargo test 2>/dev/null"})),
+            Verdict::Pass
+        );
+
+        // Shell write redirection outside write_dir blocked
+        assert!(matches!(
+            judge_json(
+                &fence,
+                "Bash",
+                json!({"command": format!("echo bad > {}/pwn.txt", other.display())})
+            ),
+            Verdict::Deny(_)
+        ));
+        assert!(matches!(
+            judge_json(
+                &fence,
+                "Bash",
+                json!({"command": format!("echo bad | tee {}/pwn.txt", other.display())})
+            ),
+            Verdict::Deny(_)
+        ));
+        assert!(matches!(
+            judge_json(
+                &fence,
+                "Bash",
+                json!({"command": format!("rm {}/file", other.display())})
+            ),
+            Verdict::Deny(_)
+        ));
+        assert!(matches!(
+            judge_json(
+                &fence,
+                "Bash",
+                json!({"command": format!("cp {}/a {}/b", dir_a.display(), other.display())})
+            ),
+            Verdict::Deny(_)
+        ));
+        assert!(matches!(
+            judge_json(
+                &fence,
+                "Bash",
+                json!({"command": format!("mv {}/a {}/b", dir_a.display(), other.display())})
+            ),
+            Verdict::Deny(_)
+        ));
+        assert!(matches!(
+            judge_json(
+                &fence,
+                "Bash",
+                json!({"command": format!("ln -s x {}/l", other.display())})
+            ),
+            Verdict::Deny(_)
+        ));
+
+        // API socket & $XDG_RUNTIME_DIR blocked
+        assert_eq!(
+            judge_json(
+                &fence,
+                "Bash",
+                json!({"command": format!("curl --unix-socket {} http://x", sock.display())})
+            ),
+            Verdict::Deny(API_SOCKET.into())
+        );
+        assert_eq!(
+            judge_json(
+                &fence,
+                "Bash",
+                json!({"command": "ls $XDG_RUNTIME_DIR/armageddon"})
+            ),
+            Verdict::Deny(API_SOCKET.into())
+        );
+
+        // deny_read blocked in Bash
+        assert!(matches!(
+            judge_json(
+                &fence,
+                "Bash",
+                json!({"command": format!("cat {}/credentials", secret.display())})
+            ),
+            Verdict::Deny(_)
+        ));
+
+        // ANSI-C quoting blocked
+        assert_eq!(
+            judge_json(&fence, "Bash", json!({"command": "cat $'\\x2fetc/passwd'"})),
+            Verdict::Deny(ANSI_C_QUOTE.into())
         );
     }
 
     #[test]
-    fn system_in_rejects_symlink_escaping_a_system_tree() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
-        let sys = root.join("sys");
-        let outside = root.join("outside");
-        std::fs::create_dir_all(&sys).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        let real = sys.join("real");
-        let secret = outside.join("secret");
-        std::fs::write(&real, "ok").unwrap();
-        std::fs::write(&secret, "secret").unwrap();
-        let escape = sys.join("escape");
-        std::os::unix::fs::symlink(&secret, &escape).unwrap();
-        let trees = [sys.as_path()];
-        assert!(system_in(real.to_str().unwrap(), &trees));
-        assert!(
-            !system_in(escape.to_str().unwrap(), &trees),
-            "symlink escaping system tree must be rejected"
+    fn command_formats_new_flags() {
+        let cmd = command(
+            "/usr/bin/armctl",
+            AgentKind::Subagent,
+            SubagentCapability::WriteFolders,
+            &[PathBuf::from("/w/a"), PathBuf::from("/w/b")],
+            &[PathBuf::from("/home/alice/.ssh")],
+            Some(Path::new("/run/arm/api.sock")),
         );
+        assert_eq!(
+            cmd.argv,
+            vec![
+                "/usr/bin/armctl",
+                "hook",
+                "--kind",
+                "subagent",
+                "--capability",
+                "write_folders",
+                "--write-dir",
+                "/w/a",
+                "--write-dir",
+                "/w/b",
+                "--deny-read",
+                "/home/alice/.ssh",
+                "--api-socket",
+                "/run/arm/api.sock",
+            ]
+        );
+    }
+
+    #[test]
+    fn lead_cannot_run_bash_or_write() {
+        let fence = fence_for(
+            AgentKind::Lead,
+            SubagentCapability::ReadOnly,
+            vec![PathBuf::from("/w/a")],
+            vec![],
+            None,
+        );
+        assert!(matches!(
+            judge_json(&fence, "Bash", json!({"command": "ls"})),
+            Verdict::Deny(_)
+        ));
+        assert!(matches!(
+            judge_json(&fence, "Write", json!({"file_path": "/w/a/x"})),
+            Verdict::Deny(_)
+        ));
+        assert!(matches!(
+            judge_json(&fence, "Edit", json!({"file_path": "/w/a/x"})),
+            Verdict::Deny(_)
+        ));
     }
 }

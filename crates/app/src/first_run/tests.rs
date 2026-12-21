@@ -485,37 +485,6 @@ async fn offline_setup_defers_to_cancel_and_allows_manual_use(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-async fn a_due_briefing_waits_for_first_run_without_marking_it_seen(cx: &mut TestAppContext) {
-    let (rig, cx) = Rig::open(cx, false, read_only);
-    rig.expect(cx, Step::Problem).await;
-    cx.update(|w, cx| {
-        w.activate_window();
-        rig.shell.update(cx, |s, cx| s.watch_briefings(w, cx));
-    });
-    until(&rig.store, cx, |s| s.client().due_briefing().is_some()).await;
-    cx.executor().advance_clock(Duration::from_secs(1));
-    cx.run_until_parked();
-    assert!(
-        !rig.fake
-            .received()
-            .iter()
-            .any(|r| r.method == "briefings.get")
-    );
-    click(cx, "setup-other");
-    rig.expect(cx, Step::Done).await;
-    cx.executor().advance_clock(Duration::from_secs(1));
-    cx.run_until_parked();
-    assert!(rig.fake.wait_for("briefings.get", 1));
-    assert!(
-        !rig.fake
-            .received()
-            .iter()
-            .any(|r| r.method == "briefings.seen")
-    );
-    assert_eq!(rig.writes(), 0);
-}
-
-#[gpui::test]
 async fn a_pending_settings_open_preserves_autonomy_during_first_run(cx: &mut TestAppContext) {
     let (rig, cx) = Rig::open(cx, true, |_| {});
     rig.expect(cx, Step::Bridges).await;

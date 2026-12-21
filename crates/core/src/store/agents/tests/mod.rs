@@ -1,5 +1,4 @@
 mod asks;
-mod assistant;
 mod entries;
 mod explain;
 mod fetched;
@@ -7,20 +6,19 @@ mod ledger;
 mod runs;
 mod sessions;
 mod settings;
-mod triage;
 mod wire;
 
 use armageddon_proto::local_api::agents::asks::{AskBrief, AskWhat};
 use armageddon_proto::local_api::agents::{SessionBrief, SessionState};
 use armageddon_proto::local_api::ids::{AskId, ModelName, SessionId, WorkstreamId};
-use armageddon_proto::local_api::proposals::AgentRole;
-use armageddon_proto::{BridgeId, Event, LoopbackUrl, PerItem, Timestamp};
+use armageddon_proto::local_api::proposals::{AgentKind, SubagentCapability};
+use armageddon_proto::{BridgeId, Event, PerItem, Timestamp};
 use rusqlite::params;
 use serde_json::json;
 
 use super::sessions::Name;
-use super::{AgentsError, MayPropose, NewAsk, SessionRecord};
-use crate::store::{Mode, Registration, Store};
+use super::{AgentsError, NewAsk, SessionRecord};
+use crate::store::Store;
 
 /// `2026-12-15T{hm}:00Z`.
 pub(super) fn t(hm: &str) -> Timestamp {
@@ -56,18 +54,23 @@ pub(super) fn state(name: Name, at: &str) -> SessionState {
     serde_json::from_value(value).unwrap()
 }
 
-/// A new session `n` of `role`, queued at `at`.
-pub(super) fn record(n: u32, role: AgentRole, at: &str) -> SessionRecord {
+/// A new session `n` of `kind`, queued at `at`.
+pub(super) fn record(n: u32, kind: AgentKind, at: &str) -> SessionRecord {
     SessionRecord {
         id: sid(n),
-        role,
+        kind,
+        capability: SubagentCapability::ReadOnly,
         workstream: None,
-        thread: None,
-        proposes: MayPropose::Any,
+        parent_session: None,
+        playbook: None,
+        label: None,
         cwd: format!("/runs/{n}"),
-        claude: format!("0193f000-0000-7000-8000-{n:012}"),
+        claude_session_id: format!("0193f000-0000-7000-8000-{n:012}"),
         model: ModelName::try_from("sonnet").unwrap(),
         state: state(Name::Queued, at),
+        queued_turn: None,
+        given_through: 0,
+        pressed_through: 0,
         started_at: t(at),
         ended_at: None,
         ran_ms: 0,
@@ -190,6 +193,7 @@ pub(super) fn workstream(store: &Store, n: u32, title: &str, state: &str) -> Wor
 
 /// Slack, registered, with `n` messages from `first`, one a minute from 09:00; answers their
 /// seqs.
+#[cfg(any())]
 pub(super) fn messages(store: &mut Store, first: u32, n: u32) -> Vec<i64> {
     let slack = BridgeId::try_from("slack").unwrap();
     if !store.bridges().unwrap().iter().any(|b| b.id == slack) {

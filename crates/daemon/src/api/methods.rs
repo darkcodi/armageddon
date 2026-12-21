@@ -110,25 +110,19 @@ pub const fn serves(method: Method, dev: bool) -> bool {
     match method {
         // Only with `--dev`.
         Method::DevPropose => dev,
-        // An id alone cannot tell us which arrivals the person saw.
-        Method::WorkstreamsMarkLooked => false,
         Method::Hello
-        | Method::BriefingsGet
-        | Method::BriefingsSeen
         | Method::AttentionGet
         | Method::FocusStop
         | Method::FocusStart
         | Method::AttentionSet
         | Method::FirstRunDone
         | Method::AgentsList
-        | Method::AgentsAssistant
-        | Method::AgentsAsk
-        | Method::AgentsAskDetails
         | Method::AgentsGet
         | Method::AgentsWaiting
         | Method::AgentsTranscript
         | Method::AgentsSettingsGet
         | Method::AgentsStop
+        | Method::AgentsCompact
         | Method::AgentsAnswerPermission
         | Method::AgentsAnswerQuestion
         | Method::AgentsMessage
@@ -137,7 +131,6 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         | Method::AgentsHandBack
         | Method::AgentsRetry
         | Method::AgentsSettingsPut
-        | Method::AgentsInvestigate
         | Method::Status
         | Method::BridgesList
         | Method::BridgesGet
@@ -155,12 +148,10 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         | Method::BridgesSettingsGet
         | Method::BridgesSettingsPut
         | Method::Coverage
+        | Method::EventsList
         | Method::EventsSearch
         | Method::EventsGet
-        | Method::EventsTriage
-        | Method::TriageList
-        | Method::TriageDismissEvent
-        | Method::TriageReplay
+        | Method::EventsRelink
         | Method::PlaybooksList
         | Method::PlaybooksGet
         | Method::PlaybooksCreate
@@ -172,15 +163,27 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         | Method::WorkstreamsList
         | Method::WorkstreamsGet
         | Method::WorkstreamsTimeline
+        | Method::WorkstreamsCreate
+        | Method::WorkstreamsUpdate
+        | Method::WorkstreamsDelete
+        | Method::WorkstreamsSetFolders
+        | Method::WorkstreamsNote
+        | Method::WorkstreamsWatch
+        | Method::WorkstreamsMarkShown
+        | Method::WorkstreamsSetState
+        | Method::WorkstreamsMove
+        | Method::WorkstreamProposalsList
+        | Method::WorkstreamProposalsApprove
+        | Method::WorkstreamProposalsMerge
+        | Method::WorkstreamProposalsDiscard
+        | Method::CommitmentsAdd
+        | Method::CommitmentsUpdate
+        | Method::CommitmentsDelete
         | Method::ProposalsGet
         | Method::ProposalsList
         | Method::ActivityList
         | Method::AutonomyGet
         | Method::BridgesRecent
-        | Method::ProposalsPreviewDeferSuggestions
-        | Method::ProposalsDeferSuggestions
-        | Method::ProposalsUndoDefer
-        | Method::ProposalsSuggestionDeferral
         | Method::ProposalsDefer
         | Method::ProposalsReject
         | Method::ProposalsDismiss
@@ -188,14 +191,6 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         | Method::ProposalsFeedback
         | Method::ProposalsCancelCountdown
         | Method::ProposalsSaveDraft
-        | Method::ProposalsRecheck
-        | Method::WorkstreamsCreate
-        | Method::WorkstreamsNote
-        | Method::WorkstreamsWatch
-        | Method::WorkstreamsMarkShown
-        | Method::WorkstreamsSetState
-        | Method::WorkstreamsMove
-        | Method::CommitmentsAdd
         | Method::BridgesCheckAction
         | Method::ProposalsApprove
         | Method::ProposalsEditAndApprove
@@ -204,8 +199,6 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         | Method::ProposalsAnswerUnknown
         | Method::SuggestionsAccept
         | Method::AutonomyApply
-        | Method::AutonomySet
-        | Method::AutonomyRemoveOverride
         | Method::PinsList
         | Method::PinsUnpin
         | Method::PinsPress
@@ -250,15 +243,18 @@ pub(super) async fn call(
                 "answered by the connection",
             ))
         }
-        Params::WorkstreamsMarkLooked(_) => Err(not_served(Method::WorkstreamsMarkLooked)),
         // The pins' writes go through the executor, which queues their pushes in the same job.
-        Params::PinsList(_) => {
-            let list = ctx
+        Params::PinsList(p) => {
+            let mut list = ctx
                 .store
                 .call(|s| Ok(s.pins()))
                 .await
                 .map_err(store_error)?
                 .map_err(store_detail_error)?;
+            if let Some(ws_id) = &p.workstream_id {
+                list.pins
+                    .retain(|pin| pin.workstream.as_ref().map(|w| &w.id) == Some(ws_id));
+            }
             ok(&list)
         }
         Params::PinsUnpin(p) => {
@@ -290,10 +286,6 @@ pub(super) async fn call(
         | Params::ActivityList(_)
         | Params::AutonomyGet(_)
         | Params::BridgesRecent(_)
-        | Params::ProposalsPreviewDeferSuggestions(_)
-        | Params::ProposalsDeferSuggestions(_)
-        | Params::ProposalsUndoDefer(_)
-        | Params::ProposalsSuggestionDeferral(_)
         | Params::ProposalsDefer(_)
         | Params::ProposalsReject(_)
         | Params::ProposalsDismiss(_)
@@ -301,14 +293,22 @@ pub(super) async fn call(
         | Params::ProposalsFeedback(_)
         | Params::ProposalsCancelCountdown(_)
         | Params::ProposalsSaveDraft(_)
-        | Params::ProposalsRecheck(_)
         | Params::WorkstreamsCreate(_)
+        | Params::WorkstreamsUpdate(_)
+        | Params::WorkstreamsDelete(_)
+        | Params::WorkstreamsSetFolders(_)
         | Params::WorkstreamsNote(_)
         | Params::WorkstreamsWatch(_)
         | Params::WorkstreamsMarkShown(_)
         | Params::WorkstreamsSetState(_)
         | Params::WorkstreamsMove(_)
+        | Params::WorkstreamProposalsList(_)
+        | Params::WorkstreamProposalsApprove(_)
+        | Params::WorkstreamProposalsMerge(_)
+        | Params::WorkstreamProposalsDiscard(_)
         | Params::CommitmentsAdd(_)
+        | Params::CommitmentsUpdate(_)
+        | Params::CommitmentsDelete(_)
         | Params::BridgesCheckAction(_)
         | Params::DevPropose(_)
         | Params::ProposalsApprove(_)
@@ -317,18 +317,14 @@ pub(super) async fn call(
         | Params::ProposalsApproveWorkstream(_)
         | Params::ProposalsAnswerUnknown(_)
         | Params::SuggestionsAccept(_)
-        | Params::AutonomyApply(_)
-        | Params::AutonomySet(_)
-        | Params::AutonomyRemoveOverride(_)) => super::proposals::call(ctx, params).await,
+        | Params::AutonomyApply(_)) => super::proposals::call(ctx, params).await,
         params @ (Params::AgentsList(_)
-        | Params::AgentsAssistant(_)
-        | Params::AgentsAsk(_)
-        | Params::AgentsAskDetails(_)
         | Params::AgentsGet(_)
         | Params::AgentsWaiting(_)
         | Params::AgentsTranscript(_)
         | Params::AgentsSettingsGet(_)
         | Params::AgentsStop(_)
+        | Params::AgentsCompact(_)
         | Params::AgentsAnswerPermission(_)
         | Params::AgentsAnswerQuestion(_)
         | Params::AgentsMessage(_)
@@ -336,11 +332,8 @@ pub(super) async fn call(
         | Params::AgentsLiveStarted(_)
         | Params::AgentsHandBack(_)
         | Params::AgentsRetry(_)
-        | Params::AgentsSettingsPut(_)
-        | Params::AgentsInvestigate(_)) => super::agents::call(ctx, params, caller, peer).await,
+        | Params::AgentsSettingsPut(_)) => super::agents::call(ctx, params, caller, peer).await,
         params @ (Params::AttentionGet(_)
-        | Params::BriefingsGet(_)
-        | Params::BriefingsSeen(_)
         | Params::FocusStop(_)
         | Params::FocusStart(_)
         | Params::AttentionSet(_)
@@ -519,44 +512,25 @@ pub(super) async fn call(
             events.truncate(fits);
             ok(&SearchResult { events, more })
         }
-        Params::EventsTriage(p) => {
-            use super::permissions::PermissionView;
-            let detail = ctx
-                .store
-                .call(move |s| s.event_triage(&p))
-                .await
-                .map_err(store_error)?
-                .for_peer(peer);
-            ok(&detail)
-        }
-        Params::TriageList(p) => {
-            let mut list = ctx
-                .store
-                .call(move |s| s.list_triage_events(&p))
-                .await
-                .map_err(store_error)?;
-            let fits = fitting(list.items.iter());
-            if fits < list.items.len() {
-                list.items.truncate(fits);
-                list.more = true;
-            }
-            ok(&list)
-        }
-        Params::TriageDismissEvent(p) => {
-            let now: Timestamp = ctx.timer.now().into();
+        Params::EventsList(p) => ok(&read(ctx, move |s| s.list_events(&p)).await?),
+        Params::EventsRelink(p) => {
             let changes = ctx.changes.clone();
-            ctx.store
+            let now = ctx.timer.now();
+            let row = ctx
+                .store
                 .call(move |s| {
-                    if s.dismiss_triage_event(&p, now)? {
-                        changes.proposals();
-                    }
-                    Ok(())
+                    Ok(s.relink_event(&p, now).inspect(|(_, wake_ws)| {
+                        changes.workstreams();
+                        for ws in wake_ws {
+                            changes.lead_wake(crate::changes::LeadWake::Events(ws.clone()));
+                        }
+                    }))
                 })
                 .await
-                .map_err(store_error)?;
-            ok(&Empty {})
+                .map_err(store_error)?
+                .map_err(super::proposals::call_error)?;
+            ok(&row.0)
         }
-        Params::TriageReplay(p) => super::replay::call(ctx, p).await,
         Params::PlaybooksList(_) => {
             let list = ctx
                 .store

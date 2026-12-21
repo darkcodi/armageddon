@@ -53,7 +53,7 @@ fn every_block() -> Value {
 fn pin(blocks: Value) -> Value {
     let mut pin = json!({
         "id": "pin_01JFQ0000000000000000BILLQ", "kind": "agent", "title": "Billing: two questions",
-        "by": {"by": "agent", "role": "coder", "session": "ses_01JFN000000000000000CODER1"},
+        "by": {"by": "agent", "kind": "subagent", "session": "ses_01JFN000000000000000CODER1"},
         "version": 3, "updated_at": T, "blocks": blocks
     });
     let read: Pin = serde_json::from_value(pin.clone()).unwrap();
@@ -523,19 +523,17 @@ fn a_newer_kind_block_or_glyph_reads() {
         .map(|p| p.path)
         .collect();
     assert_eq!(paths, ["blocks[0].block", "blocks[1].pills[0].glyph"]);
-    for (kind, text) in [
-        (PinKind::MyMrs, "my_mrs"),
-        (PinKind::OnCall, "on_call"),
-        (PinKind::Today, "today"),
-    ] {
-        assert_eq!(serde_json::to_value(&kind).unwrap(), json!(text));
-    }
-    // Sprint is gone (the person chose no Sprint pin): it reads as a kind this build doesn't
-    // know, never as one of its own.
     assert_eq!(
-        serde_json::from_value::<PinKind>(json!("sprint")).unwrap(),
-        PinKind::Other("sprint".into())
+        serde_json::to_value(PinKind::Agent).unwrap(),
+        json!("agent")
     );
+    // Legacy built-in pin kinds read as unknown kinds kept as they came.
+    for legacy in ["sprint", "my_mrs", "on_call", "today"] {
+        assert_eq!(
+            serde_json::from_value::<PinKind>(json!(legacy)).unwrap(),
+            PinKind::Other(legacy.into())
+        );
+    }
 }
 
 /// The largest list there can be is within a pin's bytes each, a page and a line: it is never

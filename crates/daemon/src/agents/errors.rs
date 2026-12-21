@@ -9,11 +9,10 @@ use crate::store::StoreCallError;
 /// Core's agents error, as the host's.
 pub fn agents(e: AgentsError) -> StoreError {
     match e {
-        AgentsError::NotFound(what) => StoreError::NotFound(what),
-        AgentsError::DrafterBusy { current } => StoreError::DrafterBusy { current },
+        AgentsError::NotFound(what) => StoreError::NotFound(what.to_owned()),
         AgentsError::AskEnded { state } => StoreError::AskEnded { state },
         AgentsError::Conflict(why) => StoreError::Conflict(why),
-        AgentsError::Invalid { path, message } => StoreError::Invalid(format!("{path}: {message}")),
+        AgentsError::Invalid { path, message } => StoreError::Failed(format!("{path}: {message}")),
         AgentsError::Store(e) => core(e),
     }
 }

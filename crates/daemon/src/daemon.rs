@@ -476,7 +476,10 @@ async fn assemble(
         supervisor.clone(),
         timer.clone(),
         changes.clone(),
-        ExecutorConfig::default(),
+        ExecutorConfig {
+            data_dir: Some(data_dir.clone()),
+            ..ExecutorConfig::default()
+        },
     );
     if let Some(parts) = parts.as_mut() {
         parts.executor = Some(executor.clone());
@@ -721,10 +724,10 @@ impl Running {
         &self.executor
     }
 
-    /// Live triage collector timing updates while the agent host runs.
+    /// Live categorizer collector timing updates while the agent host runs.
     pub fn triage_timing(
         &self,
-    ) -> Option<watch::Receiver<armageddon_agents::triage::CollectorTiming>> {
+    ) -> Option<watch::Receiver<armageddon_agents::categorizer::CollectorTiming>> {
         Some(self.parts.agents.as_ref()?.commands.settings.timing())
     }
 

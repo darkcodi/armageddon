@@ -310,7 +310,7 @@ fn wire_event_receipts_ignore_duplicates_and_rejections_even_after_a_change() {
     assert_eq!(receipt.through, Some(3));
     assert_eq!(send(vec![later, json!({})]).through, None);
     assert_eq!(send(vec![]).through, None);
-    assert_eq!(store.events_after(2, 10).unwrap()[0].seq, 3);
+    assert_eq!(store.intake_after(2, 10, usize::MAX).unwrap()[0].seq, 3);
 }
 
 #[test]

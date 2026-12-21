@@ -25,7 +25,7 @@ use crate::time::Timestamp;
 use crate::vocab::RequestKind;
 
 use super::super::ids::{AskId, SessionId};
-use super::super::proposals::{AgentRole, done};
+use super::super::proposals::{AgentKind, done};
 use super::super::workstreams::{WorkstreamTitle, not_empty};
 use crate::local_api::bounds::too_long;
 
@@ -94,8 +94,8 @@ pub struct GetWaitingAsk {
 pub struct AskRow {
     pub id: AskId,
     pub session: SessionId,
-    /// Who asks: "Investigator wants to run a Splunk search".
-    pub role: AgentRole,
+    /// Who asks: "Lead wants to run a search".
+    pub kind: AgentKind,
     /// Its session's workstream, where the Inbox groups it; `None` for one with none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workstream: Option<WorkstreamTitle>,

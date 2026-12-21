@@ -1,29 +1,19 @@
 //! A run's tools: the [`ToolHost`] the launcher serves for each run (`Server::new`).
-//!
-//! The host answers what its own record settles:
-//! - [`ToolHost::run`]: the record of a run under way, from the session's; a run that has
-//!   ended serves nothing;
-//! - `propose_action`'s workstream: the run's, whatever the model wrote. A loose run's
-//!   proposal is filed loose.
-//!
-//! - `ask_user` and `bridge_request`: the session's task, the only writer of its record,
-//!   which keeps the question or the wait before the agent hears of it.
-//!
-//! Every other tool goes to the daemon's [`DaemonTools`] unchanged, with the run as the
-//! host knows it.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use armageddon_proto::local_api::ids::PlaybookId;
 use tokio::sync::{mpsc, oneshot};
 
 use super::asks::RunAsk;
 use super::store::HostSessionId;
 use crate::mcp::catalogue::{
-    AskUser, BridgeRequest, EventsGet, EventsSearch, PinSet, ProposeAction, WithdrawProposal,
-    WorkstreamGet, WorkstreamNote,
+    AskUser, BridgeRequest, EventsGet, EventsSearch, PinSet, ProposeAction, ProposeAddFolder,
+    ProposeGitPush, ProposePlaybook, ProposePromise, ProposeSubagent, SpawnSubagent,
+    WithdrawProposal, WorkstreamGet, WorkstreamNote,
 };
-use crate::mcp::host::ToolResult;
+use crate::mcp::host::{PlaybookPermission, ToolResult};
 use crate::mcp::{CallKey, Data, Done, RunRecord, RunRef, ToolError, ToolHost};
 use crate::model::McpTool;
 use crate::runtime::BoxFuture;
@@ -37,12 +27,10 @@ pub struct HostRun {
     pub record: RunRecord,
 }
 
-/// Maximum successful note and proposal calls remembered by a single run.
+/// Maximum successful write calls remembered by a single run.
 pub const MAX_EFFECTS: usize = 256;
 
 impl HostRun {
-    /// Called inside the daemon's serial writer job. The small replies (ids and
-    /// revisions) live with this run. Never evict while a repeat is possible.
     pub fn once(&self, key: CallKey, write: impl FnOnce() -> ToolResult<Done>) -> ToolResult<Done> {
         let mut effects = self.effects.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(done) = effects.get(&key) {
@@ -59,10 +47,17 @@ impl HostRun {
     }
 }
 
-/// What the daemon does for a run's tools (M6-host-wire): [`ToolHost`]'s methods, each
-/// given the run as the host knows it. Its contract is [`ToolHost`]'s. `ask_user` is the
-/// host's own.
+/// What the daemon does for a run's tools.
 pub trait DaemonTools: Send + Sync {
+    /// Looks up a playbook's enabled flag and autonomy level for deterministic `spawn_subagent`
+    /// enforcement on event-driven turns.
+    fn playbook_permission(
+        &self,
+        _playbook_id: PlaybookId,
+    ) -> BoxFuture<'_, Option<PlaybookPermission>> {
+        Box::pin(async { None })
+    }
+
     fn events_search(&self, run: &HostRun, a: EventsSearch) -> BoxFuture<'_, ToolResult<Data>>;
     fn events_get(&self, run: &HostRun, a: EventsGet) -> BoxFuture<'_, ToolResult<Data>>;
     fn workstream_get(&self, run: &HostRun, a: WorkstreamGet) -> BoxFuture<'_, ToolResult<Data>>;
@@ -73,8 +68,6 @@ pub trait DaemonTools: Send + Sync {
         a: WorkstreamNote,
     ) -> BoxFuture<'_, ToolResult<Done>>;
     fn new_request(&self) -> ToolResult<armageddon_proto::RequestId>;
-    /// Sends the request and answers once it is kept, never after the bridge answers: the
-    /// answer comes later, through [`super::Host::bridge_answered`] with the call's key.
     fn bridge_request(
         &self,
         run: &HostRun,
@@ -83,15 +76,12 @@ pub trait DaemonTools: Send + Sync {
         a: BridgeRequest,
     ) -> BoxFuture<'_, ToolResult<Done>>;
     fn pin_set(&self, run: &HostRun, key: CallKey, a: PinSet) -> BoxFuture<'_, ToolResult<Done>>;
-    /// The proposal, its workstream already the run's. A second from the same session, of
-    /// the same kind and target, while the first is pending, revises it: one card.
     fn propose_action(
         &self,
         run: &HostRun,
         key: CallKey,
         a: ProposeAction,
     ) -> BoxFuture<'_, ToolResult<Done>>;
-    /// Withdraws a pending or stale proposal that is no longer appropriate.
     fn withdraw_proposal(
         &self,
         _run: &HostRun,
@@ -104,9 +94,80 @@ pub trait DaemonTools: Send + Sync {
             ))))
         })
     }
+    fn spawn_subagent(
+        &self,
+        _run: &HostRun,
+        _key: CallKey,
+        _a: SpawnSubagent,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        Box::pin(async move {
+            Err(ToolError::Refused(Data::from(serde_json::json!(
+                "spawn_subagent is not supported by this host."
+            ))))
+        })
+    }
+    fn propose_subagent(
+        &self,
+        _run: &HostRun,
+        _key: CallKey,
+        _a: ProposeSubagent,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        Box::pin(async move {
+            Err(ToolError::Refused(Data::from(serde_json::json!(
+                "propose_subagent is not supported by this host."
+            ))))
+        })
+    }
+    fn propose_add_folder(
+        &self,
+        _run: &HostRun,
+        _key: CallKey,
+        _a: ProposeAddFolder,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        Box::pin(async move {
+            Err(ToolError::Refused(Data::from(serde_json::json!(
+                "propose_add_folder is not supported by this host."
+            ))))
+        })
+    }
+    fn propose_playbook(
+        &self,
+        _run: &HostRun,
+        _key: CallKey,
+        _a: ProposePlaybook,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        Box::pin(async move {
+            Err(ToolError::Refused(Data::from(serde_json::json!(
+                "propose_playbook is not supported by this host."
+            ))))
+        })
+    }
+    fn propose_promise(
+        &self,
+        _run: &HostRun,
+        _key: CallKey,
+        _a: ProposePromise,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        Box::pin(async move {
+            Err(ToolError::Refused(Data::from(serde_json::json!(
+                "propose_promise is not supported by this host."
+            ))))
+        })
+    }
+    fn propose_git_push(
+        &self,
+        _run: &HostRun,
+        _key: CallKey,
+        _a: ProposeGitPush,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        Box::pin(async move {
+            Err(ToolError::Refused(Data::from(serde_json::json!(
+                "propose_git_push is not supported by this host."
+            ))))
+        })
+    }
     fn dropped(&self, run: &HostRun, tool: McpTool, key: Option<CallKey>);
 
-    /// Dynamic bridge tools synthesized from connected bridges' `Hello` declarations.
     fn dynamic_tools(&self) -> Vec<crate::mcp::DynamicToolSpec> {
         Vec::new()
     }
@@ -118,7 +179,6 @@ pub struct HostTools {
     daemon: Arc<dyn DaemonTools>,
 }
 
-/// A run's place in [`HostTools`]: dropped as the run ends, so it serves nothing more.
 pub(super) struct Serving {
     tools: Arc<HostTools>,
     run: RunRef,
@@ -144,7 +204,6 @@ impl HostTools {
         self.runs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Serves `run` until the answer is dropped; its session's task reads `task`.
     pub(super) fn serve(
         self: &Arc<Self>,
         run: HostRun,
@@ -158,16 +217,21 @@ impl HostTools {
         }
     }
 
+    /// Updates the active turn source for a running session (e.g. when a user message or
+    /// event-driven wake arrives mid-run).
+    pub fn set_turn_source(&self, run: &RunRef, source: crate::mcp::TurnSource) {
+        if let Some((hr, _)) = self.lock().get_mut(run) {
+            hr.record.turn_source = source;
+        }
+    }
+
     fn get(&self, run: &RunRef) -> Result<HostRun, ToolError> {
-        // The server reads `run` first, so this misses only a run that ended meanwhile.
         self.lock()
             .get(run)
             .map(|r| r.0.clone())
             .ok_or(ToolError::Unavailable)
     }
 
-    /// Hands the call to the run's task, and answers what it answers. A run that ended
-    /// meanwhile answers `Unavailable`.
     fn to_task(
         &self,
         run: &RunRef,
@@ -183,7 +247,7 @@ impl HostTools {
             rx.await.unwrap_or(Err(ToolError::Unavailable))
         })
     }
-    /// The daemon, for a `bridge_request` the task has kept the wait of.
+
     pub(super) fn daemon(&self) -> Arc<dyn DaemonTools> {
         Arc::clone(&self.daemon)
     }
@@ -193,6 +257,13 @@ impl ToolHost for HostTools {
     fn run(&self, run: &RunRef) -> BoxFuture<'_, Option<RunRecord>> {
         let r = self.lock().get(run).map(|r| r.0.record.clone());
         Box::pin(async move { r })
+    }
+
+    fn playbook_permission(
+        &self,
+        playbook_id: PlaybookId,
+    ) -> BoxFuture<'_, Option<PlaybookPermission>> {
+        self.daemon.playbook_permission(playbook_id)
     }
 
     fn events_search(&self, run: &RunRef, a: EventsSearch) -> BoxFuture<'_, ToolResult<Data>> {
@@ -226,7 +297,7 @@ impl ToolHost for HostTools {
         key: CallKey,
         a: BridgeRequest,
     ) -> BoxFuture<'_, ToolResult<Done>> {
-        self.to_task(run, |tx| RunAsk::Bridge(Box::new(a), key, tx))
+        self.to_task(run, |reply| RunAsk::Bridge(Box::new(a), key, reply))
     }
 
     fn pin_set(&self, run: &RunRef, key: CallKey, a: PinSet) -> BoxFuture<'_, ToolResult<Done>> {
@@ -243,7 +314,6 @@ impl ToolHost for HostTools {
         let run = self.get(run);
         Box::pin(async move {
             let run = run?;
-            // Filed where the run's record says, never where the model said.
             a.workstream = run
                 .record
                 .workstream
@@ -264,16 +334,76 @@ impl ToolHost for HostTools {
     }
 
     fn ask_user(&self, run: &RunRef, key: CallKey, a: AskUser) -> BoxFuture<'_, ToolResult<Done>> {
-        self.to_task(run, |tx| RunAsk::Question(Box::new(a), key, tx))
+        self.to_task(run, |reply| RunAsk::Question(Box::new(a), key, reply))
     }
 
-    fn dynamic_tools(&self) -> Vec<crate::mcp::DynamicToolSpec> {
-        self.daemon.dynamic_tools()
+    fn spawn_subagent(
+        &self,
+        run: &RunRef,
+        key: CallKey,
+        a: SpawnSubagent,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        let run = self.get(run);
+        Box::pin(async move { self.daemon.spawn_subagent(&run?, key, a).await })
+    }
+
+    fn propose_subagent(
+        &self,
+        run: &RunRef,
+        key: CallKey,
+        a: ProposeSubagent,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        let run = self.get(run);
+        Box::pin(async move { self.daemon.propose_subagent(&run?, key, a).await })
+    }
+
+    fn propose_add_folder(
+        &self,
+        run: &RunRef,
+        key: CallKey,
+        a: ProposeAddFolder,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        let run = self.get(run);
+        Box::pin(async move { self.daemon.propose_add_folder(&run?, key, a).await })
+    }
+
+    fn propose_playbook(
+        &self,
+        run: &RunRef,
+        key: CallKey,
+        a: ProposePlaybook,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        let run = self.get(run);
+        Box::pin(async move { self.daemon.propose_playbook(&run?, key, a).await })
+    }
+
+    fn propose_promise(
+        &self,
+        run: &RunRef,
+        key: CallKey,
+        a: ProposePromise,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        let run = self.get(run);
+        Box::pin(async move { self.daemon.propose_promise(&run?, key, a).await })
+    }
+
+    fn propose_git_push(
+        &self,
+        run: &RunRef,
+        key: CallKey,
+        a: ProposeGitPush,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        let run = self.get(run);
+        Box::pin(async move { self.daemon.propose_git_push(&run?, key, a).await })
     }
 
     fn dropped(&self, run: &RunRef, tool: McpTool, key: Option<CallKey>) {
         if let Ok(run) = self.get(run) {
             self.daemon.dropped(&run, tool, key);
         }
+    }
+
+    fn dynamic_tools(&self) -> Vec<crate::mcp::DynamicToolSpec> {
+        self.daemon.dynamic_tools()
     }
 }

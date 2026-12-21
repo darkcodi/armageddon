@@ -1,65 +1,89 @@
-//! Preserve the exact revision, role identities and micro-dollar amounts from the daemon.
+//! Pure form parsing, validation, and formatting for Settings → Agents (v0.3.0).
 
 use armageddon_proto::local_api::agents::settings::{
-    AgentSettings, MAX_DAY_BUDGET_MICROS, MAX_ROLE_AT_ONCE, MAX_RUN_BUDGET_MICROS,
-    MAX_TOTAL_AT_ONCE, MAX_TRIAGE_COOLDOWN_SECS, MAX_TRIAGE_DEBOUNCE_SECS, MIN_BUDGET_MICROS,
-    MIN_TRIAGE_DEBOUNCE_SECS, PutAgentSettings,
+    AgentSettings, MAX_CATEGORIZER_NOTES_CHARS, MAX_DAY_BUDGET_MICROS, MAX_ROLE_AT_ONCE,
+    MAX_RUN_BUDGET_MICROS, MAX_TOTAL_AT_ONCE, MAX_TRIAGE_COOLDOWN_SECS, MAX_TRIAGE_DEBOUNCE_SECS,
+    MIN_BUDGET_MICROS, MIN_TRIAGE_DEBOUNCE_SECS, PutAgentSettings,
 };
-use armageddon_proto::local_api::proposals::AgentRole;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub(super) enum Field {
-    Model(usize),
-    AtOnce(Option<usize>),
-    Run(usize),
-    Day(Option<usize>),
+    CategorizerModel,
     TriageDebounce,
     TriageCooldown,
     TriageFastLaneCooldown,
+    LeadModel,
+    LeadRun,
+    LeadDay,
+    SubagentModel,
+    SubagentAtOnce,
+    SubagentRun,
+    SubagentDay,
+    TotalAtOnce,
+    TotalDay,
 }
 
 use Field::*;
 
 impl Field {
-    pub(super) fn budget(self) -> bool {
-        matches!(self, Run(_) | Day(_))
-    }
+    pub(super) const ALL: [Field; 13] = [
+        CategorizerModel,
+        TriageDebounce,
+        TriageCooldown,
+        TriageFastLaneCooldown,
+        LeadModel,
+        LeadRun,
+        LeadDay,
+        SubagentModel,
+        SubagentAtOnce,
+        SubagentRun,
+        SubagentDay,
+        TotalAtOnce,
+        TotalDay,
+    ];
 
     pub(super) fn label(self) -> &'static str {
         match self {
-            Model(_) => "Model",
-            AtOnce(_) => "At once",
-            Run(_) => "Per run ($)",
-            Day(_) => "Per day ($)",
+            CategorizerModel => "Model",
             TriageDebounce => "Debounce (s)",
             TriageCooldown => "Cooldown (s)",
             TriageFastLaneCooldown => "Fast lane cooldown (s)",
+            LeadModel => "Default model",
+            LeadRun => "Per run ($)",
+            LeadDay => "Per day ($)",
+            SubagentModel => "Default model",
+            SubagentAtOnce => "Max concurrent",
+            SubagentRun => "Per run ($)",
+            SubagentDay => "Per day ($)",
+            TotalAtOnce => "Max concurrent",
+            TotalDay => "Per day ($)",
         }
     }
-}
 
-pub(super) fn name(role: AgentRole) -> &'static str {
-    use AgentRole::*;
-    match role {
-        Triage => "Triage",
-        Summarize => "Summarizer",
-        Drafter => "Drafter",
-        Assistant => "Assistant",
-        Investigator => "Investigator",
-        Reviewer => "Reviewer",
-        Coder => "Coder",
+    pub(super) fn section(self) -> &'static str {
+        match self {
+            CategorizerModel | TriageDebounce | TriageCooldown | TriageFastLaneCooldown => {
+                "Categorizer"
+            }
+            LeadModel | LeadRun | LeadDay => "Workstream Lead",
+            SubagentModel | SubagentAtOnce | SubagentRun | SubagentDay => "Subagents",
+            TotalAtOnce | TotalDay => "Total",
+        }
     }
 }
 
 const DOLLAR: u64 = 1_000_000;
 
 fn dollars(value: Option<u64>) -> String {
-    let Some(m) = value else { return String::new() };
+    let Some(m) = value else {
+        return String::new();
+    };
     let digits = format!("{:06}", m % DOLLAR);
     format!("{}.{:0<2}", m / DOLLAR, digits.trim_end_matches('0'))
 }
 
 fn amount(text: &str, max: u64) -> Result<Option<u64>, String> {
+    let text = text.trim();
     if text.is_empty() {
         return Ok(None);
     }
@@ -86,31 +110,8 @@ fn amount(text: &str, max: u64) -> Result<Option<u64>, String> {
         .ok_or_else(|| format!("Enter $0.01 to ${}, or leave blank.", max / DOLLAR))
 }
 
-pub(super) fn fields(s: &AgentSettings) -> Vec<(Field, String)> {
-    let mut values = vec![
-        (AtOnce(None), s.total.at_once.to_string()),
-        (Day(None), dollars(s.total.per_day_micros)),
-        (TriageDebounce, s.triage_timing.debounce_seconds.to_string()),
-        (TriageCooldown, s.triage_timing.cooldown_seconds.to_string()),
-        (
-            TriageFastLaneCooldown,
-            s.triage_timing
-                .fast_lane_cooldown_seconds
-                .map_or_else(String::new, |v| v.to_string()),
-        ),
-    ];
-    for (i, r) in s.roles.iter().enumerate() {
-        values.extend([
-            (Model(i), r.model.to_string()),
-            (AtOnce(Some(i)), r.at_once.to_string()),
-            (Run(i), dollars(r.per_run_micros)),
-            (Day(Some(i)), dollars(r.per_day_micros)),
-        ]);
-    }
-    values
-}
-
 fn count(s: &str, min: u32, max: u32) -> Result<u32, String> {
+    let s = s.trim();
     s.parse::<u32>()
         .ok()
         .filter(|v| s.bytes().all(|c| c.is_ascii_digit()) && (min..=max).contains(v))
@@ -118,6 +119,7 @@ fn count(s: &str, min: u32, max: u32) -> Result<u32, String> {
 }
 
 fn seconds(s: &str, min: u64, max: u64) -> Result<u64, String> {
+    let s = s.trim();
     s.parse::<u64>()
         .ok()
         .filter(|v| s.bytes().all(|c| c.is_ascii_digit()) && (min..=max).contains(v))
@@ -125,6 +127,7 @@ fn seconds(s: &str, min: u64, max: u64) -> Result<u64, String> {
 }
 
 fn optional_seconds(s: &str, max: u64) -> Result<Option<u64>, String> {
+    let s = s.trim();
     if s.is_empty() {
         return Ok(None);
     }
@@ -137,71 +140,111 @@ fn optional_seconds(s: &str, max: u64) -> Result<Option<u64>, String> {
         })
 }
 
-#[derive(Debug)]
+pub(super) fn fields(s: &AgentSettings) -> Vec<(Field, String)> {
+    vec![
+        (CategorizerModel, s.categorizer.model.to_string()),
+        (
+            TriageDebounce,
+            s.categorizer.timing.debounce_seconds.to_string(),
+        ),
+        (
+            TriageCooldown,
+            s.categorizer.timing.cooldown_seconds.to_string(),
+        ),
+        (
+            TriageFastLaneCooldown,
+            s.categorizer
+                .timing
+                .fast_lane_cooldown_seconds
+                .map_or_else(String::new, |v| v.to_string()),
+        ),
+        (LeadModel, s.lead.default_model.to_string()),
+        (LeadRun, dollars(s.lead.per_run_micros)),
+        (LeadDay, dollars(s.lead.per_day_micros)),
+        (SubagentModel, s.subagent.default_model.to_string()),
+        (SubagentAtOnce, s.subagent.at_once.to_string()),
+        (SubagentRun, dollars(s.subagent.per_run_micros)),
+        (SubagentDay, dollars(s.subagent.per_day_micros)),
+        (TotalAtOnce, s.total.at_once.to_string()),
+        (TotalDay, dollars(s.total.per_day_micros)),
+    ]
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct Problem {
-    pub field: Field,
+    pub field: Option<Field>,
     pub message: String,
 }
 
-/// Parse the controls into the complete form. The caller supplies the current bridge selection.
 pub(super) fn edited(
     mut s: AgentSettings,
     read: impl Fn(Field) -> String,
+    notes: String,
 ) -> Result<AgentSettings, Problem> {
-    let roles = (0..s.roles.len()).flat_map(|i| [Model(i), AtOnce(Some(i)), Run(i), Day(Some(i))]);
-    for field in [
-        AtOnce(None),
-        Day(None),
-        TriageDebounce,
-        TriageCooldown,
-        TriageFastLaneCooldown,
-    ]
-    .into_iter()
-    .chain(roles)
-    {
+    if notes.chars().nth(MAX_CATEGORIZER_NOTES_CHARS).is_some() {
+        return Err(Problem {
+            field: None,
+            message: format!(
+                "Categorizer · Notes must be at most {MAX_CATEGORIZER_NOTES_CHARS} characters."
+            ),
+        });
+    }
+    s.categorizer.notes = notes;
+
+    for field in Field::ALL {
         let value = read(field);
         let mut apply = || -> Result<(), String> {
             match field {
-                AtOnce(None) => s.total.at_once = count(&value, 1, MAX_TOTAL_AT_ONCE)?,
-                AtOnce(Some(i)) => s.roles[i].at_once = count(&value, 0, MAX_ROLE_AT_ONCE)?,
-                Model(i) => {
-                    s.roles[i].model = value
+                CategorizerModel => {
+                    s.categorizer.model = value
+                        .trim()
                         .parse()
-                        .map_err(|_| "Enter a model ID or alias such as opus.".to_string())?
+                        .map_err(|_| "Enter a model ID or alias such as sonnet.".to_string())?
                 }
-                Run(i) => s.roles[i].per_run_micros = amount(&value, MAX_RUN_BUDGET_MICROS)?,
-                Day(Some(i)) => s.roles[i].per_day_micros = amount(&value, MAX_DAY_BUDGET_MICROS)?,
-                Day(None) => s.total.per_day_micros = amount(&value, MAX_DAY_BUDGET_MICROS)?,
                 TriageDebounce => {
-                    s.triage_timing.debounce_seconds =
+                    s.categorizer.timing.debounce_seconds =
                         seconds(&value, MIN_TRIAGE_DEBOUNCE_SECS, MAX_TRIAGE_DEBOUNCE_SECS)?
                 }
                 TriageCooldown => {
-                    s.triage_timing.cooldown_seconds = seconds(&value, 0, MAX_TRIAGE_COOLDOWN_SECS)?
+                    s.categorizer.timing.cooldown_seconds =
+                        seconds(&value, 0, MAX_TRIAGE_COOLDOWN_SECS)?
                 }
                 TriageFastLaneCooldown => {
-                    s.triage_timing.fast_lane_cooldown_seconds =
+                    s.categorizer.timing.fast_lane_cooldown_seconds =
                         optional_seconds(&value, MAX_TRIAGE_COOLDOWN_SECS)?
                 }
+                LeadModel => {
+                    s.lead.default_model = value
+                        .trim()
+                        .parse()
+                        .map_err(|_| "Enter a model ID or alias such as opus.".to_string())?
+                }
+                LeadRun => s.lead.per_run_micros = amount(&value, MAX_RUN_BUDGET_MICROS)?,
+                LeadDay => s.lead.per_day_micros = amount(&value, MAX_DAY_BUDGET_MICROS)?,
+                SubagentModel => {
+                    s.subagent.default_model = value
+                        .trim()
+                        .parse()
+                        .map_err(|_| "Enter a model ID or alias such as sonnet.".to_string())?
+                }
+                SubagentAtOnce => s.subagent.at_once = count(&value, 0, MAX_ROLE_AT_ONCE)?,
+                SubagentRun => s.subagent.per_run_micros = amount(&value, MAX_RUN_BUDGET_MICROS)?,
+                SubagentDay => s.subagent.per_day_micros = amount(&value, MAX_DAY_BUDGET_MICROS)?,
+                TotalAtOnce => s.total.at_once = count(&value, 1, MAX_TOTAL_AT_ONCE)?,
+                TotalDay => s.total.per_day_micros = amount(&value, MAX_DAY_BUDGET_MICROS)?,
             }
             Ok(())
         };
         if let Err(why) = apply() {
-            let label = match field {
-                AtOnce(None) | Day(None) => "All roles",
-                TriageDebounce | TriageCooldown | TriageFastLaneCooldown => "Triage timing",
-                Model(i) | AtOnce(Some(i)) | Run(i) | Day(Some(i)) => name(s.roles[i].role),
-            };
             return Err(Problem {
-                field,
-                message: format!("{label} · {}. {why}", field.label()),
+                field: Some(field),
+                message: format!("{} · {}. {why}", field.section(), field.label()),
             });
         }
     }
     Ok(s)
 }
 
-/// Never try to repair or replace roles that this version cannot represent.
 pub(super) fn supported(settings: &AgentSettings) -> bool {
     PutAgentSettings {
         settings: settings.clone(),
@@ -211,25 +254,32 @@ pub(super) fn supported(settings: &AgentSettings) -> bool {
 }
 
 pub(super) fn warning(s: &AgentSettings) -> Option<String> {
-    for r in &s.roles {
-        if r.at_once == 0 {
-            continue;
-        }
-        let Some(day) = r
+    if let Some(day) = s
+        .lead
+        .per_day_micros
+        .into_iter()
+        .chain(s.total.per_day_micros)
+        .min()
+        && s.lead.per_run_micros.is_none_or(|run| run > day)
+    {
+        return Some(format!(
+            "Workstream Lead needs a per-run budget of ${} or less to start.",
+            dollars(Some(day))
+        ));
+    }
+    if s.subagent.at_once > 0
+        && let Some(day) = s
+            .subagent
             .per_day_micros
             .into_iter()
             .chain(s.total.per_day_micros)
             .min()
-        else {
-            continue;
-        };
-        if r.per_run_micros.is_none_or(|run| run > day) {
-            return Some(format!(
-                "{} needs a per-run budget of ${} or less to start.",
-                name(r.role),
-                dollars(Some(day))
-            ));
-        }
+        && s.subagent.per_run_micros.is_none_or(|run| run > day)
+    {
+        return Some(format!(
+            "Subagents need a per-run budget of ${} or less to start.",
+            dollars(Some(day))
+        ));
     }
     None
 }

@@ -7,23 +7,13 @@ use armageddon_proto::local_api::{ApiError, ApiErrorCode, Empty, Notice, NoticeK
 use jiff::tz::TimeZone;
 use serde_json::Value;
 
-use super::{Ctx, peer::Verdict, permissions::PermissionView};
+use super::{Ctx, peer::Verdict};
 use crate::changes::Changes;
 
 /// Mark the changed topics in the committing job, even when the caller has gone.
-pub(super) async fn call(ctx: &Ctx, params: Params, peer: Verdict) -> Result<Value, ApiError> {
+pub(super) async fn call(ctx: &Ctx, params: Params, _peer: Verdict) -> Result<Value, ApiError> {
     let changes = ctx.changes.clone();
     let timer = ctx.timer.clone();
-    // Build in the writer job, encode the fitted lists outside it.
-    if let Params::BriefingsGet(get) = params {
-        let briefing = ctx
-            .store
-            .call(move |s| Ok(s.briefing(&get, timer.now(), &TimeZone::system())))
-            .await
-            .map_err(internal)?
-            .map_err(call_error)?;
-        return serde_json::to_value(briefing.for_peer(peer)).map_err(internal);
-    }
     ctx.store
         .call(move |store| Ok(apply(store, &changes, params, timer.now())))
         .await
@@ -59,7 +49,6 @@ fn apply(
         Params::AttentionSet(form) => {
             let saved = store.set_attention_in(&form, now, &TimeZone::system())?;
             changes.proposals();
-            changes.briefings();
             serde_json::to_value(saved)
         }
         Params::FocusStart(start) => {
@@ -75,12 +64,6 @@ fn apply(
         }
         Params::FirstRunDone(_) => {
             store.finish_first_run(now)?;
-            changes.briefings();
-            serde_json::to_value(Empty {})
-        }
-        Params::BriefingsSeen(seen) => {
-            store.see_briefing(&seen, now, &TimeZone::system())?;
-            changes.briefings();
             serde_json::to_value(Empty {})
         }
         _ => {

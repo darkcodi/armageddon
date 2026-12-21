@@ -224,24 +224,3 @@ fn v46_counts_what_was_already_done() {
     // Archived before V46: whether it was ever done isn't known.
     assert_eq!(done(&store), Some((1, wire(MONDAY))));
 }
-
-#[test]
-fn the_started_line_query_uses_its_index() {
-    let store = world();
-    let plan: Vec<String> = store
-        .connection()
-        .prepare(
-            "EXPLAIN QUERY PLAN SELECT cause FROM proposals WHERE state_name = 'accepted'
-             AND json_extract(state, '$.workstream') = ?1 AND cause IS NOT NULL LIMIT 1",
-        )
-        .unwrap()
-        .query_map(["ws_x"], |r| r.get::<_, String>(3))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert!(
-        plan.iter()
-            .any(|p| p.contains("USING INDEX proposals_started (<expr>=?)")),
-        "{plan:?}"
-    );
-}

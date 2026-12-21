@@ -28,7 +28,7 @@ use super::store::{HostStore, SessionRecord, StoreError};
 use crate::mcp::catalogue::{AskUser, BridgeRequest};
 use crate::mcp::host::ToolResult;
 use crate::mcp::{CallKey, Done};
-use crate::model::Role;
+use crate::model::AgentKind;
 use crate::permissions::{
     Choice, Ended, Expiry, Explanation, HostError as PermissionError, Outcome, PermissionHost,
     PreAllowed, Prompt, PromptId, RequestId, Rule,
@@ -141,7 +141,7 @@ impl PermissionHost for RunPermissionHost {
     fn rules(
         &self,
         workstream: &WorkstreamId,
-        role: Role,
+        role: AgentKind,
     ) -> BoxFuture<'_, Result<Vec<Rule>, PermissionError>> {
         let got = self.store.agent_rules(workstream.clone(), role);
         Box::pin(async move {
@@ -262,7 +262,7 @@ pub(super) fn choice(c: &PermissionChoice) -> Result<Choice, StoreError> {
         PermissionChoice::Deny => Choice::Deny,
         PermissionChoice::DenyAndExplain { words } => Choice::DenyAndExplain {
             words: Explanation::new(words.clone())
-                .map_err(|e| StoreError::Invalid(e.to_string()))?,
+                .map_err(|e| StoreError::Failed(e.to_string()))?,
         },
     })
 }

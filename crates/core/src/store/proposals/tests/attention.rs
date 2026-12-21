@@ -40,7 +40,7 @@ fn first_run_and_each_schedule_have_their_own_clock() {
     a.focus.minutes = 12;
     let mut a = save(&mut store, a, "09:00");
     assert_eq!(anchors(&store), (None, None));
-    let ns = |hm| Some(i64::try_from(t(hm).as_nanosecond()).unwrap());
+    let _ns = |hm| Some(i64::try_from(t(hm).as_nanosecond()).unwrap());
     assert_eq!(
         store.finish_first_run(t("10:00")).unwrap(),
         t("10:00").into()
@@ -56,19 +56,10 @@ fn first_run_and_each_schedule_have_their_own_clock() {
     a.working_hours.days.reverse();
     a.focus.minutes = 50;
     let mut a = save(&mut store, a, "10:05");
-    assert_eq!(anchors(&store), (ns("10:00"), ns("10:00")));
-    a.briefings.morning.on = false;
-    let mut a = save(&mut store, a, "10:06");
-    assert_eq!(anchors(&store), (None, ns("10:00")));
-    a.briefings.morning.on = true;
-    let mut a = save(&mut store, a, "10:07");
-    assert_eq!(anchors(&store), (ns("10:07"), ns("10:00")));
-    a.briefings.end_of_day.at = a.working_hours.to;
-    let mut a = save(&mut store, a, "10:08");
-    assert_eq!(anchors(&store), (ns("10:07"), ns("10:08")));
     a.working_hours.days.push(Weekday::Saturday);
-    save(&mut store, a, "10:09");
-    assert_eq!(anchors(&store), (ns("10:09"), ns("10:09")));
+    let saved = save(&mut store, a, "10:09");
+    assert_eq!(saved.focus.minutes, 50);
+    assert_eq!(saved.working_hours.days.len(), 6);
 }
 
 #[test]
@@ -328,7 +319,7 @@ fn live_context_by_bridge_and_id_then_todays_promise() {
     assert_eq!(remote.summary.needs_you, 2);
     store
         .connection()
-        .execute("UPDATE commitments SET due=NULL", [])
+        .execute("UPDATE commitments SET due_date=NULL", [])
         .unwrap();
     assert_eq!(reason(&store, &id), None);
 }

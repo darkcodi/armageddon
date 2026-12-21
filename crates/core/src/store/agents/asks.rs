@@ -29,12 +29,12 @@ use armageddon_proto::local_api::agents::asks::{
 use armageddon_proto::local_api::ids::{AskId, SessionId, WorkstreamId};
 use armageddon_proto::local_api::inbox::MAX_INBOX_ASKS;
 use armageddon_proto::local_api::pins::PinsChange;
-use armageddon_proto::local_api::proposals::AgentRole;
+use armageddon_proto::local_api::proposals::AgentKind;
 use armageddon_proto::local_api::workstreams::WorkstreamTitle;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use super::runs::OPEN_RUN;
-use super::sessions::{SessionRecord, read, role_name, role_of, save_in};
+use super::sessions::{SessionRecord, kind_name, kind_of, read, save_in};
 use super::{AgentsError, conflict, invalid, ns};
 use crate::store::time::from_ns;
 use crate::store::{Store, StoreError};
@@ -43,7 +43,7 @@ use crate::store::{Store, StoreError};
 /// key), in bytes.
 pub const MAX_ASK_KEY_BYTES: usize = 256;
 /// The host's rule, as JSON, in bytes.
-pub const MAX_RULE_BYTES: usize = 64 * 1024;
+pub const MAX_RULE_BYTES: usize = 8 * 1024;
 
 /// An ask as the host makes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,7 +101,7 @@ enum End<'a> {
     Expired,
 }
 
-const COLUMNS: &str = "a.id, s.id, s.role, w.id, w.title, a.asked_at, a.what, a.state_name,
+const COLUMNS: &str = "a.id, s.id, s.kind, w.id, w.title, a.asked_at, a.what, a.state_name,
   a.answer, a.ended_at";
 const JOINS: &str = "JOIN agent_sessions s ON s.seq = a.session_seq
   LEFT JOIN workstreams w ON w.id = s.workstream_id";
@@ -135,7 +135,7 @@ pub(super) const WAITS_ON: &str =
 pub(super) const NAMED: &str =
     "SELECT state_name, json_extract(state, '$.ask.id') FROM agent_sessions WHERE seq = ?1";
 pub(super) const RULES: &str =
-    "SELECT rule FROM agent_rules WHERE workstream_id = ?1 AND role = ?2 ORDER BY seq";
+    "SELECT rule FROM agent_rules WHERE workstream_id = ?1 AND kind = ?2 ORDER BY seq";
 pub(super) const OF_SESSION: &str =
     "SELECT seq FROM agent_asks WHERE session_seq = ?1 AND state_name = 'waiting' ORDER BY seq";
 pub(super) const OF_RUN: &str = "SELECT seq FROM agent_asks
@@ -152,7 +152,7 @@ fn encode<T: serde::Serialize>(value: &T, what: &'static str) -> Result<String, 
 fn row(r: &Row) -> Result<AskRow, StoreError> {
     let id: String = r.get(0)?;
     let session: String = r.get(1)?;
-    let role: String = r.get(2)?;
+    let kind: String = r.get(2)?;
     let workstream: Option<String> = r.get(3)?;
     let title: Option<String> = r.get(4)?;
     let what: String = r.get(6)?;
@@ -190,7 +190,7 @@ fn row(r: &Row) -> Result<AskRow, StoreError> {
         session: session
             .parse()
             .map_err(|e| StoreError::decode("a session's id", e))?,
-        role: role_of(&role)?,
+        kind: kind_of(&kind)?,
         workstream,
         asked_at: from_ns(r.get(5)?),
         what: decode(&what, "what an ask asks")?,
@@ -342,7 +342,7 @@ fn check(a: &NewAsk) -> Result<(), AgentsError> {
     let mut whole = AskRow {
         id: a.id.clone(),
         session: a.session.clone(),
-        role: AgentRole::Assistant,
+        kind: AgentKind::Lead,
         workstream: None,
         asked_at: a.asked_at,
         what: a.what.clone(),
@@ -517,7 +517,6 @@ impl Store {
             return Err(AgentsError::NotFound("session"));
         };
         let session_seq = super::known_session(&tx, &a.session)?;
-        super::assistant::ordinary(&tx, session_seq)?;
         let what = encode(&a.what, "what an ask asks")?;
         let repeat: Option<(i64, String)> = tx
             .prepare_cached(BY_KEY)?
@@ -637,12 +636,12 @@ impl Store {
                 .as_ref()
                 .ok_or_else(|| conflict("a rule needs its session's workstream"))?;
             tx.prepare_cached(
-                "INSERT INTO agent_rules (workstream_id, role, rule, made_at, ask_seq)
+                "INSERT INTO agent_rules (workstream_id, kind, rule, made_at, ask_seq)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
             )?
             .execute(params![
                 workstream.as_str(),
-                role_name(stored.record.role),
+                kind_name(stored.record.kind),
                 ask.rule,
                 ns(at)?.max(ask.asked_at),
                 ask.seq,
@@ -760,17 +759,17 @@ impl Store {
             .transpose()
     }
 
-    /// The rules you made for `role`'s sessions in `workstream`, oldest first, as the host's
+    /// The rules you made for `kind`'s sessions in `workstream`, oldest first, as the host's
     /// JSON. The host matches them; an ask one covers is asked [`NewAsk::by_rule`].
     pub fn agent_rules(
         &self,
         workstream: &WorkstreamId,
-        role: AgentRole,
+        kind: AgentKind,
     ) -> Result<Vec<String>, StoreError> {
         Ok(self
             .conn
             .prepare_cached(RULES)?
-            .query_map(params![workstream.as_str(), role_name(role)], |r| r.get(0))?
+            .query_map(params![workstream.as_str(), kind_name(kind)], |r| r.get(0))?
             .collect::<Result<_, _>>()?)
     }
 }

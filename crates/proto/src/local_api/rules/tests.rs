@@ -313,7 +313,7 @@ fn a_card_carries_the_rule_it_adds_and_a_packet_its_finding() {
 
     let packet = |finding: Option<&str>| -> Packet {
         let mut p = json!({"why_now": "Sam asked for a review",
-            "provenance": {"by": "agent", "role": "reviewer", "session": "ses_01JFN00000000000000REVIEW1"},
+            "provenance": {"by": "agent", "kind": "subagent", "session": "ses_01JFN00000000000000REVIEW1"},
             "prepared_at": "2026-12-15T11:20:00Z"});
         if let Some(f) = finding {
             p["finding"] = json!(f);

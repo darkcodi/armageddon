@@ -7,7 +7,7 @@ const CLAUDE: &str = "0193f000-0000-7000-8000-000000000001";
 fn reservation(run: &str, at: &str, session: Option<&str>) -> LedgerReservation {
     LedgerReservation {
         run: run.into(),
-        role: AgentRole::Investigator,
+        kind: AgentKind::Subagent,
         most: Some(500_000),
         at: t(at),
         session: session.map(str::to_owned),
@@ -58,10 +58,10 @@ fn a_reservation_is_written_once() {
     store
         .ledger_reserve(&reservation("run-3", "09:00", Some(&fits)))
         .unwrap();
-    let mut triage = reservation("run-4", "09:00", None);
-    triage.role = AgentRole::Triage;
-    triage.most = None;
-    store.ledger_reserve(&triage).unwrap();
+    let mut cat = reservation("run-4", "09:00", None);
+    cat.kind = AgentKind::Categorizer;
+    cat.most = None;
+    store.ledger_reserve(&cat).unwrap();
     assert_eq!(store.ledger_since(t("00:00")).unwrap().len(), 3);
 }
 

@@ -252,8 +252,9 @@
           "id": "note_01JFN000000000000000000002",
           "text": "Refunds above 10,000 minor units take a separate path. test_refund_large covers it.",
           "by": {
-            "by": "agent",
-            "role": "coder"
+            "by": "subagent",
+            "session": "ses_01JFN000000000000000CODER1",
+            "label": "Coder"
           },
           "at": "2026-12-14T17:06:00Z"
         },

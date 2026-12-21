@@ -2,7 +2,7 @@
 
 A local, always-on engineering assistant written in Rust — native GPUI desktop app, background daemon, CLI, built-in bridges, and build tooling.
 
-Armageddon connects to your tools through [Bridge Protocol v1](protocol/v1/SPEC.md) (with built-in bridges for **GitLab**, **Jira**, **Sentry**, **Slack**, and **Splunk**, plus any custom command or URL bridge). It triages incoming activity into **workstreams**, runs your plain-English **playbooks** with governed Claude Code agents, and puts **decisions** in front of you. **Nothing leaves your machine unless you approved that exact revision, payload, and preconditions** (or set an explicit autonomy policy for it).
+Armageddon connects to your tools through [Bridge Protocol v1](protocol/v1/SPEC.md) (with built-in bridges for **GitLab**, **Jira**, **Sentry**, **Slack**, and **Splunk**, plus any custom command or URL bridge). A quiet-window **Categorizer** routes incoming activity to existing or proposed **workstreams**, persistent **Workstream Leads** and ephemeral **Subagents** follow your **playbooks**, and **decisions** land in front of you. **Nothing leaves your machine unless you approved that exact revision, payload, and preconditions** (or set an explicit autonomy policy for it).
 
 <p align="center">
   <picture>
@@ -14,11 +14,11 @@ Armageddon connects to your tools through [Bridge Protocol v1](protocol/v1/SPEC.
 
 ## Why Armageddon
 
-- **You decide; agents prepare.** Agents can read and propose actions, never execute them. The daemon's executor binds every approval to the exact RFC 8785 (JCS) payload hash, sender account, and preconditions — verifying live state (including cross-bridge checks via `POST /v1/check`) before sending, and never blindly retrying uncertain outcomes.
-- **Plain-English playbooks & inspectable triage.** Incoming events pass through debounced, two-stage triage: mechanical noise is skipped first, then a batched model call evaluates open work and your enabled plain-English playbooks (`When` criteria + optional `Do` instructions, model, and per-playbook rate/concurrency/spend budgets). Every decision is inspectable in the **Event Triage Audit** panel and re-runnable with **Triage Replay**.
-- **System-agnostic core & dynamic MCP tools.** Neither the core, daemon, agents, nor UI hardcode any external product. Bridges declare their metadata, read requests, write actions, and typed preconditions in `Hello`. Armageddon dynamically synthesizes `bridge_read__*` and `bridge_propose__*` MCP tools from those declarations, so adding a new bridge unlocks agent reads and approval-gated proposals automatically.
-- **Stale-proposal detection & re-check.** Proposals carry provenance-checked preconditions and watched `depends_on` refs. When underlying state changes or a precondition fails, the proposal is marked stale and re-checked to either withdraw, draft an updated revision for fresh approval, or ask you.
-- **The daemon owns everything.** `armageddond` runs as a per-user service (`systemd` on Linux, `launchd` on macOS) over SQLite and the OS keyring. The native GPUI app (`armageddon`) and CLI (`armctl`) are thin clients over a peer-credential-checked Unix socket; closing the app changes nothing.
+- **You decide; agents prepare.** Agents can read and propose actions, never execute them. The daemon's executor binds every approval to the exact RFC 8785 (JCS) payload hash, sender account, and preconditions — verifying live state (including cross-bridge checks via `POST /v1/check`) before sending, and never blindly retrying uncertain outcomes. Local `git.push` actions run inside an ephemeral bare directory (`0700`) with `objects/info/alternates`, so untrusted `.git/config` files and hooks never execute.
+- **Quiet-window Categorizer & transparent routing.** Incoming events pass through a quiet-window **Categorizer** (no playbooks; steered only by your **Categorization Notes** in Settings). It creates M:N links to existing workstreams, creates or appends to **Proposed Workstreams** on **Home** (never auto-creating workstreams), or discards noise — and every event stays visible and manually relinkable on the **Events** tab.
+- **System-agnostic core & dynamic MCP tools.** Neither the core, daemon, agents, nor UI hardcode any external product, agent role, or starter playbook. Bridges declare their metadata, read requests, write actions, and typed preconditions in `Hello`. Armageddon dynamically synthesizes `bridge_read__*` and `bridge_propose__*` MCP tools from those declarations, so adding a new bridge unlocks agent reads and approval-gated proposals automatically.
+- **Stale-proposal detection & re-check.** Proposals carry provenance-checked preconditions and watched `depends_on` refs. When underlying state changes or a precondition fails, the proposal is marked stale and re-checked to either withdraw or draft an updated revision for fresh approval.
+- **The daemon owns everything.** `armageddond` runs as a per-user service (`systemd` on Linux, `launchd` on macOS) over a clean-state SQLite `V1` schema (`PRAGMA application_id = "ARM3"`) and the OS keyring. The native GPUI app (`armageddon`) and CLI (`armctl`) are thin clients over a peer-credential-checked Unix socket; closing the app changes nothing.
 - **Honest coverage.** A bridge that failed, disconnected, or lagged is always surfaced as behind or degraded — never shown as "nothing happened".
 
 ## Built-in Bridges
@@ -37,9 +37,9 @@ Armageddon ships five built-in bridges dispatched by `armctl bridge run <kind>` 
 
 ## Tour
 
-### Workstreams Board
+### Home, Workstreams & Split View
 
-Incoming messages, tickets, merge requests, and alerts correlate into workstreams organized into **Needs you**, **Doing**, **Waiting**, **Next**, and **Done**. Each card surfaces the single thing it waits on, any active agent, and inline Event Triage Audit & Replay inspection on timeline events.
+**Home** surfaces **Proposed Workstreams** from the Categorizer for you to approve, merge, or discard — nothing is ever auto-created. User-managed **Workstreams** can be created with zero events, deleted, assigned priorities (**Urgent**, **High**, **Normal**, **Low**), given **write folders**, and tracked with **promises** (full CRUD with due dates). Opening a workstream opens the **Workstream Split View** (Option B): a persistent **Lead Chat** alongside a right pane with **Inbox**, **Agents**, **Pins**, and **Activity** (zero bridge staleness noise in Activity). All categorized and discarded events remain browsable and manually relinkable on the **Events** tab.
 
 <p align="center">
   <picture>
@@ -61,9 +61,13 @@ Built-in live cards (**My MRs**, **Today**) sit alongside agent-owned pins (metr
   </picture>
 </p>
 
-### Playbooks & Governed Agents
+### Playbooks & Three Runtime Primitives
 
-Configure plain-English playbooks in **Settings → Playbooks** (from five starter presets — *Reply drafting*, *Code review*, *Alert investigation*, *Track my commitments*, and *Update linked ticket on fix* — or your own `When` / `Do` rules). Matching runs execute as governed Claude Code sessions (**Assistant**, **Drafter**, **Reviewer**, **Investigator**, **Coder**) with dynamic bridge MCP tools, concurrency and spend limits, OS sandboxing, explicit permission prompts, and embedded terminal takeover (`Open live`).
+There are zero hardcoded roles or starter playbooks. Define your own **Playbooks** in **Settings → Playbooks** with just `Name`, `Enabled`, a unified `Prompt`, and a structured **Permissions / Autonomy** strip — decisions carry playbook attribution, and autonomous `spawn_subagent` calls are deterministically playbook-gated. Execution runs on three runtime primitives:
+
+- **Categorizer** — quiet-window event router (no playbooks; steered by Categorization Notes in Settings).
+- **Workstream Lead** — persistent per-workstream Claude Code session that sleeps at 0 processes when idle, wakes via `--resume`, and exposes a manual `/compact` button (with embedded terminal takeover via `Open live`).
+- **Subagents** — ephemeral workers in `read_only` or `write_folders` mode: readable everywhere except the hard credential denylist, and write-fenced via OS sandbox `allowWrite` backed by `armctl hook --write-dir`.
 
 <p align="center">
   <picture>
@@ -90,15 +94,15 @@ Set **hide**, **never**, **ask**, and **guide** rules (or accept rules Armageddo
 ```text
  built-in & custom bridges             armageddond (per-user service)                       clients
  ┌────────────────────────┐  push HTTP ┌─────────────────────────────────────────────────┐
- │ GitLab · Jira · Sentry │ ─────────▶ │ ingest → 2-stage triage (audit + replay)        │
+ │ GitLab · Jira · Sentry │ ─────────▶ │ ingest → quiet-window categorizer               │
  │ Slack · Splunk         │ events,    │             │                                   │  local API   ┌───────────────┐
- │ + custom v1 bridges    │ scans,     │         playbooks & workstreams ──▶ inbox       │ ◀──────────▶ │ armageddon    │
+ │ + custom v1 bridges    │ scans,     │     workstreams & playbooks ──▶ inbox / home    │ ◀──────────▶ │ armageddon    │
  │                        │ outcomes   │                                       │         │  (Unix sock) │ (GPUI app)    │
- │                        │ ◀───────── │ executor (POST /v1/check + idempotent dispatch) │              └───────────────┘
- └────────────────────────┘  actions,  │                                                 │
-                             requests, │ agents (Claude Code; trait-backed)              │ ◀──────────▶  armctl (CLI)
+ │                        │ ◀───────── │ executor (/v1/check + idempotent dispatch +     │              └───────────────┘
+ └────────────────────────┘  actions,  │           ephemeral bare-dir git.push)          │
+                             requests, │ agents (Categorizer, Lead, Subagents)           │ ◀──────────▶  armctl (CLI)
                              /v1/check │   ⇅ dynamic bridge MCP + PreToolUse hook        │
-                                       │ SQLite · OS keyring · isolated worktrees        │
+                                       │ SQLite V1 ("ARM3") · OS keyring · OS sandbox    │
                                        └─────────────────────────────────────────────────┘
 ```
 
@@ -107,10 +111,10 @@ Set **hide**, **never**, **ask**, and **guide** rules (or accept rules Armageddo
 | Crate | Purpose |
 | --- | --- |
 | [`crates/proto`](crates/proto) | Bridge Protocol v1 wire types (`Hello`, `POST /v1/check`, open preconditions), JCS canonical JSON, local API contract, and payload bounds |
-| [`crates/core`](crates/core) | Synchronous domain logic, SQLite store & migrations, ingest, coverage, playbooks, per-event triage audit, rules, preconditions/staleness, and executor state machine |
+| [`crates/core`](crates/core) | Synchronous domain logic, clean-state SQLite `V1` store (`ARM3`), ingest, coverage, playbooks, categorizer routing, workstreams/promises, rules, preconditions/staleness, and executor state machine |
 | [`crates/bridge`](crates/bridge) | Daemon HTTP client for bridges and reusable Bridge SDK (server, `POST /v1/check`, durable outbox, idempotency journal) |
-| [`crates/agents`](crates/agents) | `AgentRuntime` / `Inference` traits, Claude Code driver, two-stage triage, plain-English playbooks, dynamic MCP bridge tools, provenance verification, stale-proposal re-check, and sandboxed Git checkout/push |
-| [`crates/daemon`](crates/daemon) | `armageddond` — bridge supervisor, HTTP ingest, local Unix-socket API, executor, scheduler, MCP server, triage/replay engine, and agent host |
+| [`crates/agents`](crates/agents) | `AgentRuntime` / `Inference` traits, Claude Code driver, Categorizer / Workstream Lead / Subagents, playbooks, dynamic MCP bridge tools, provenance verification, stale-proposal re-check, and OS sandbox/hook fencing |
+| [`crates/daemon`](crates/daemon) | `armageddond` — bridge supervisor, HTTP ingest, local Unix-socket API, executor (including ephemeral bare-dir `git.push`), scheduler, MCP server, categorizer engine, and agent host |
 | [`crates/app`](crates/app) | `armageddon` — native GPUI desktop application (Linux Wayland/X11 and macOS); never links `core` |
 | [`crates/cli`](crates/cli) | `armctl` — CLI (`status`, `bridges`, `events`, `coverage`, `scan`, `service`, `doctor`, `bridge run`, `bridge mock`, `bridge check`) plus MCP and hook shims |
 | [`bridges/*`](bridges) | Built-in Bridge Protocol v1 implementations (`gitlab`, `jira`, `sentry`, `slack`, `splunk`) dispatched by `armctl bridge run <kind>` |

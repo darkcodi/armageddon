@@ -65,9 +65,13 @@ pub fn parse_line(line: &str) -> Vec<Inbound> {
 
 fn parse_value(v: Value) -> Vec<Inbound> {
     match v.get("type").and_then(Value::as_str).unwrap_or("") {
-        "system" if v.get("subtype").and_then(Value::as_str) == Some("init") => {
-            vec![Inbound::Event(init(&v))]
-        }
+        "system" => match v.get("subtype").and_then(Value::as_str) {
+            Some("init") => vec![Inbound::Event(init(&v))],
+            Some("compact_boundary") => vec![Inbound::Event(compact_boundary(&v))],
+            // `status` (`compacting`, then `status: null, compact_result: "success"`) and
+            // other system subtypes are acknowledged cleanly without error.
+            _ => Vec::new(),
+        },
         "assistant" => assistant(&v),
         "user" => user(&v),
         "stream_event" => stream_event(&v).into_iter().collect(),
@@ -78,6 +82,16 @@ fn parse_value(v: Value) -> Vec<Inbound> {
             .into_iter()
             .collect(),
         _ => Vec::new(),
+    }
+}
+
+fn compact_boundary(v: &Value) -> AgentEvent {
+    let meta = v.get("compact_metadata").unwrap_or(&Value::Null);
+    AgentEvent::Compacted {
+        trigger: str_of(meta, "trigger").unwrap_or_else(|| "manual".into()),
+        pre_tokens: meta.get("pre_tokens").and_then(Value::as_u64),
+        post_tokens: meta.get("post_tokens").and_then(Value::as_u64),
+        duration_ms: meta.get("duration_ms").and_then(Value::as_u64),
     }
 }
 
@@ -474,6 +488,82 @@ mod tests {
         assert_eq!(r.cost_usd, Some(0.00026));
         assert_eq!(r.usage.output_tokens, 4);
         assert_eq!(r.structured_output, Some(json!({"a": 1})));
+    }
+
+    #[test]
+    fn compact_lifecycle_and_reemitted_init() {
+        // system/status compacting + completed
+        assert_eq!(
+            parse(json!({"type": "system", "subtype": "status", "status": "compacting"})),
+            vec![]
+        );
+        assert_eq!(
+            parse(
+                json!({"type": "system", "subtype": "status", "status": null, "compact_result": "success"})
+            ),
+            vec![]
+        );
+        // Re-emitted system/init mid-session
+        let init_ev = parse(json!({
+            "type": "system",
+            "subtype": "init",
+            "session_id": "s1",
+            "model": "claude-opus-4-6",
+            "tools": ["Read", "Grep", "Glob"],
+            "mcp_servers": [{"name": "armageddon", "status": "connected"}],
+            "claude_code_version": "2.1.352"
+        }));
+        assert_eq!(init_ev.len(), 1);
+        assert!(matches!(
+            &init_ev[0],
+            Inbound::Event(AgentEvent::Init { session_id, .. }) if session_id == "s1"
+        ));
+        // compact_boundary
+        let boundary = parse(json!({
+            "type": "system",
+            "subtype": "compact_boundary",
+            "compact_metadata": {
+                "trigger": "manual",
+                "pre_tokens": 42000,
+                "post_tokens": 8500,
+                "duration_ms": 1234
+            }
+        }));
+        assert_eq!(
+            boundary,
+            vec![Inbound::Event(AgentEvent::Compacted {
+                trigger: "manual".into(),
+                pre_tokens: Some(42000),
+                post_tokens: Some(8500),
+                duration_ms: Some(1234),
+            })]
+        );
+        // Replay user line from /compact is ignored cleanly
+        assert_eq!(
+            parse(json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": "<local-command-stdout>Compacted </local-command-stdout>"
+                }
+            })),
+            vec![]
+        );
+        // Cumulative result with zero usage and modelUsage
+        let res = parse(json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "total_cost_usd": 0.42,
+            "usage": {"input_tokens": 0, "output_tokens": 0},
+            "modelUsage": {"claude-opus-4-6": {"inputTokens": 42000, "outputTokens": 1200}}
+        }));
+        let Inbound::Event(AgentEvent::Result(r)) = &res[0] else {
+            panic!("{res:?}");
+        };
+        assert_eq!(r.cost_usd, Some(0.42));
+        assert_eq!(r.usage.input_tokens, 0);
+        assert_eq!(r.models, vec!["claude-opus-4-6"]);
     }
 
     fn json_value() -> impl Strategy<Value = Value> {

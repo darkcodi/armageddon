@@ -17,9 +17,10 @@ folder is the copy unchanged, so `git diff` against that commit shows the whole 
 `src/linux/wayland/window.rs`:
 
 - When `WindowParams::icon` is provided on an `xdg_toplevel` and the compositor advertises
-  `xdg_toplevel_icon_manager_v1`, attach the square ARGB8888 icon buffer via
-  `xdg_toplevel_icon_v1` so Wayland taskbars and window switchers show the icon even for
-  uninstalled runs.
+  `xdg_toplevel_icon_manager_v1`, attach the square ARGB8888 icon (plus halved mip levels down to
+  16 px and `app_id` as the icon name) via `xdg_toplevel_icon_v1` so Wayland taskbars and window
+  switchers show the icon even for uninstalled runs.
+- Skip redundant `xdg_toplevel::set_app_id` requests when `app_id` is unchanged.
 
 ## Why
 

@@ -108,7 +108,7 @@ struct InProgressConfigure {
 
 struct WaylandToplevelIcon {
     icon: xdg_toplevel_icon_v1::XdgToplevelIconV1,
-    buffer: wl_buffer::WlBuffer,
+    buffers: Vec<wl_buffer::WlBuffer>,
     pool: wl_shm_pool::WlShmPool,
     _file: std::fs::File,
 }
@@ -116,7 +116,9 @@ struct WaylandToplevelIcon {
 impl Drop for WaylandToplevelIcon {
     fn drop(&mut self) {
         self.icon.destroy();
-        self.buffer.destroy();
+        for buffer in &self.buffers {
+            buffer.destroy();
+        }
         self.pool.destroy();
     }
 }
@@ -147,9 +149,34 @@ fn create_icon_shm_file(_bytes: &[u8]) -> Option<std::fs::File> {
     None
 }
 
+fn downsample_rgba_2x(src: &[[u8; 4]], side: u32) -> Vec<[u8; 4]> {
+    let next = side / 2;
+    let mut out = Vec::with_capacity((next * next) as usize);
+    let side = side as usize;
+    for y in 0..next as usize {
+        for x in 0..next as usize {
+            let p00 = src[(y * 2) * side + (x * 2)];
+            let p10 = src[(y * 2) * side + (x * 2 + 1)];
+            let p01 = src[(y * 2 + 1) * side + (x * 2)];
+            let p11 = src[(y * 2 + 1) * side + (x * 2 + 1)];
+            let avg = |i: usize| -> u8 {
+                ((u16::from(p00[i])
+                    + u16::from(p10[i])
+                    + u16::from(p01[i])
+                    + u16::from(p11[i])
+                    + 2)
+                    / 4) as u8
+            };
+            out.push([avg(0), avg(1), avg(2), avg(3)]);
+        }
+    }
+    out
+}
+
 fn attach_toplevel_icon(
     globals: &Globals,
     toplevel: &xdg_toplevel::XdgToplevel,
+    app_id: Option<&str>,
     width: u32,
     height: u32,
     rgba_pixels: impl Iterator<Item = [u8; 4]>,
@@ -160,42 +187,62 @@ fn attach_toplevel_icon(
     if width == 0 || width != height {
         return None;
     }
-    let width_i32 = i32::try_from(width).ok()?;
-    let height_i32 = i32::try_from(height).ok()?;
-    let stride = width_i32.checked_mul(4)?;
-    let byte_len = (width as usize)
-        .checked_mul(height as usize)?
-        .checked_mul(4)?;
-    let byte_len_i32 = i32::try_from(byte_len).ok()?;
-
-    let mut argb = Vec::with_capacity(byte_len);
-    for [r, g, b, a] in rgba_pixels {
-        let a16 = u16::from(a);
-        let pr = ((u16::from(r) * a16 + 127) / 255) as u8;
-        let pg = ((u16::from(g) * a16 + 127) / 255) as u8;
-        let pb = ((u16::from(b) * a16 + 127) / 255) as u8;
-        argb.extend_from_slice(&[pb, pg, pr, a]);
+    let base: Vec<[u8; 4]> = rgba_pixels.collect();
+    if base.len() != (width as usize).checked_mul(height as usize)? {
+        return None;
     }
 
-    let file = create_icon_shm_file(&argb)?;
+    let mut levels: Vec<(u32, Vec<[u8; 4]>)> = vec![(width, base)];
+    while let Some(&(side, ref pixels)) = levels.last() {
+        if side < 32 || side % 2 != 0 {
+            break;
+        }
+        levels.push((side / 2, downsample_rgba_2x(pixels, side)));
+    }
+
+    let mut shm_bytes = Vec::new();
+    let mut specs = Vec::with_capacity(levels.len());
+    for (side, pixels) in &levels {
+        let offset = i32::try_from(shm_bytes.len()).ok()?;
+        let side_i32 = i32::try_from(*side).ok()?;
+        let stride = side_i32.checked_mul(4)?;
+        for &[r, g, b, a] in pixels {
+            let a16 = u16::from(a);
+            let pr = ((u16::from(r) * a16 + 127) / 255) as u8;
+            let pg = ((u16::from(g) * a16 + 127) / 255) as u8;
+            let pb = ((u16::from(b) * a16 + 127) / 255) as u8;
+            shm_bytes.extend_from_slice(&[pb, pg, pr, a]);
+        }
+        specs.push((offset, side_i32, stride));
+    }
+
+    let total_len = i32::try_from(shm_bytes.len()).ok()?;
+    let file = create_icon_shm_file(&shm_bytes)?;
     let pool = globals
         .shm
-        .create_pool(file.as_fd(), byte_len_i32, &globals.qh, ());
-    let buffer = pool.create_buffer(
-        0,
-        width_i32,
-        height_i32,
-        stride,
-        wl_shm::Format::Argb8888,
-        &globals.qh,
-        (),
-    );
+        .create_pool(file.as_fd(), total_len, &globals.qh, ());
     let icon = manager.create_icon(&globals.qh, ());
-    icon.add_buffer(&buffer, 1);
+    if let Some(name) = app_id.filter(|name| !name.is_empty()) {
+        icon.set_name(name.to_owned());
+    }
+    let mut buffers = Vec::with_capacity(specs.len());
+    for (offset, side_i32, stride) in specs {
+        let buffer = pool.create_buffer(
+            offset,
+            side_i32,
+            side_i32,
+            stride,
+            wl_shm::Format::Argb8888,
+            &globals.qh,
+            (),
+        );
+        icon.add_buffer(&buffer, 1);
+        buffers.push(buffer);
+    }
     manager.set_icon(toplevel, Some(&icon));
     Some(WaylandToplevelIcon {
         icon,
-        buffer,
+        buffers,
         pool,
         _file: file,
     })
@@ -709,6 +756,7 @@ impl WaylandWindowState {
                 toplevel_icon = attach_toplevel_icon(
                     &globals,
                     &xdg_state.toplevel,
+                    options.app_id.as_deref(),
                     image.width(),
                     image.height(),
                     image.pixels().map(|px| px.0),
@@ -2064,6 +2112,9 @@ impl PlatformWindow for WaylandWindow {
 
     fn set_app_id(&mut self, app_id: &str) {
         let mut state = self.borrow_mut();
+        if state.app_id.as_deref() == Some(app_id) {
+            return;
+        }
         if let Some(toplevel) = state.surface_state.toplevel() {
             toplevel.set_app_id(app_id.to_owned());
         }

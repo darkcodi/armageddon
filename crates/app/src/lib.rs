@@ -18,6 +18,7 @@ mod home;
 pub mod identity;
 pub mod inbox;
 pub mod keys;
+pub(crate) mod markdown;
 pub mod menus;
 pub mod model;
 pub mod motion;

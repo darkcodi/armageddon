@@ -798,7 +798,8 @@ impl Session {
             return div().into_any_element();
         }
         let finding: Option<AnyElement> = None;
-        let body = transcript::entry(e, prev, finding, cx);
+        let scope = format!("session-{}", self.id.as_str());
+        let body = transcript::entry(&scope, e, prev, finding, cx);
         if i == 0 && page.next.is_none() && e.n > 1 {
             v_flex()
                 .child(text(
@@ -832,7 +833,7 @@ impl Render for Session {
             self.focus.focus(w, cx);
         }
         let weak = cx.weak_entity();
-        let mut column = v_flex().size_full().max_w(px(680.));
+        let mut column = v_flex().size_full().min_w_0().max_w(px(680.));
         let problem = Store::global(cx).and_then(|s| {
             s.read(cx)
                 .client()

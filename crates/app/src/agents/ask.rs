@@ -511,8 +511,14 @@ impl AskBar {
             }));
         v_flex()
             .w_full()
+            .min_w_0()
             .gap(px(16.))
-            .child(text(15., 400, theme.foreground, visible(&q.question)))
+            .child(crate::markdown::render(
+                SharedString::from(format!("ask-q-{}", self.row.id.as_str())),
+                &q.question,
+                crate::markdown::MarkdownLook::body(15.),
+                cx,
+            ))
             .when(self.field.is_none(), |v| {
                 v.when(!q.choices.is_empty(), |v| v.child(choices)).child(
                     h_flex()

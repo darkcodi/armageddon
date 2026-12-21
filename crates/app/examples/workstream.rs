@@ -45,8 +45,8 @@ fn board_sessions() -> (Value, [Value; 2]) {
     let chat = json!({"head":lead, "entries":[
         {"n":4,"at":"2026-12-15T11:18:00Z","what":{"entry":"proposal_created","proposal":proposal}},
         {"n":3,"at":"2026-12-15T11:17:00Z","what":{"entry":"subagent_spawned","session":drafter["id"],"label":drafter["label"]}},
-        {"n":2,"at":"2026-12-15T11:16:30Z","what":{"entry":"words","text":"The fix is in pay/api!123. Dana asked for an update before Thursday’s release."}},
-        {"n":1,"at":"2026-12-15T11:16:00Z","what":{"entry":"you","text":"Which release has the rounding fix?"}}
+        {"n":2,"at":"2026-12-15T11:16:30Z","what":{"entry":"words","text":"### Rounding fix summary\n\nThe fix is in **pay/api!123** ([GitLab MR](https://gitlab.example.com/pay/api/-/merge_requests/123)). Dana asked for an update before Thursday’s release.\n\n- Switched `refund_minor_units` to *half-even* rounding\n- Added regression coverage for `0.005` boundaries\n\n| Check | Status |\n| --- | --- |\n| `cargo test -p billing` | Passed |\n| Approvals | 1 of 2 |\n\n```rust\nlet rounded = amount.round_ties_even();\n```"}},
+        {"n":1,"at":"2026-12-15T11:16:00Z","what":{"entry":"you","text":"Which release has the **rounding** fix for `PAY-42`?"}}
     ]});
     let transcript = json!({"head":drafter,"entries":[
         {"n":2,"at":"2026-12-15T11:18:00Z","what":{"entry":"proposal_created","proposal":proposal}},

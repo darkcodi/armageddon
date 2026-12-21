@@ -124,22 +124,63 @@ fn lead_and_subagent_sessions_coexist_simultaneously() {
     assert!(data.open_session(&sub_id).is_none());
 }
 
-#[test]
-fn only_backticks_style_words_and_invisible_controls_are_spelled_out() {
-    use crate::inbox::markdown::Block;
-    let blocks =
-        transcript::paragraphs("<img> **bold** [click](file://x) \u{202e}\u{1b}\n\n`code`!");
-    assert_eq!(blocks.len(), 2);
-    let Block::Text(first) = &blocks[0] else {
-        panic!()
-    };
+#[gpui::test]
+fn transcript_renders_markdown_while_escaping_controls_and_blocking_unsafe_markup(
+    cx: &mut gpui::TestAppContext,
+) {
+    use armageddon_proto::local_api::agents::transcript::Entry;
+    use gpui::{Context, Render, Window, prelude::*, px, size};
+
+    struct TranscriptHost {
+        entries: Vec<Entry>,
+    }
+
+    impl Render for TranscriptHost {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            gpui_component::v_flex()
+                .w(px(420.))
+                .children(self.entries.iter().enumerate().map(|(i, e)| {
+                    let prev = i.checked_sub(1).and_then(|idx| self.entries.get(idx));
+                    transcript::entry("test-session", e, prev, None, cx)
+                }))
+        }
+    }
+
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::theme::init(cx).unwrap();
+    });
+
+    let at: armageddon_proto::Timestamp = "2026-12-15T11:20:00Z".parse().unwrap();
+    let entries = vec![
+        Entry {
+            n: 1,
+            at,
+            what: EntryWhat::You {
+                text: "Check `billing.rs` and **rounding** rules.".into(),
+            },
+        },
+        Entry {
+            n: 2,
+            at,
+            what: EntryWhat::Words {
+                text: "### Findings\n\n<img> **bold** [bad](file://x) \u{202e}\u{1b}\n\n```rust\nlet x = a >= b;\n```".into(),
+            },
+        },
+    ];
+    let (_view, vcx) = cx.add_window_view(move |_, _| TranscriptHost { entries });
+    vcx.simulate_resize(size(px(480.), px(600.)));
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("entry-1").is_some());
+    assert!(vcx.debug_bounds("entry-2").is_some());
+    assert!(
+        vcx.debug_bounds("md-code-copy").is_some(),
+        "fenced code block in transcript should render copy action"
+    );
     assert_eq!(
-        first[0].text,
+        crate::markdown::sanitize("<img> **bold** [click](file://x) \u{202e}\u{1b}"),
         "<img> **bold** [click](file://x) \\u{202e}\\u{1b}"
     );
-    assert_eq!(first[0].look, Default::default());
-    let Block::Text(second) = &blocks[1] else {
-        panic!()
-    };
-    assert!(second.iter().any(|p| p.look.code && p.text == "code"));
+    assert_eq!(crate::markdown::safe_link_url("file://x"), None);
 }

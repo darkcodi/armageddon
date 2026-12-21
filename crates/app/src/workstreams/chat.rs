@@ -92,6 +92,131 @@ async fn preparing_a_question_never_sends_or_overwrites_an_existing_draft(
     });
 }
 
+#[gpui::test]
+fn lead_chat_renders_markdown_entries_and_copies_code_blocks(cx: &mut gpui::TestAppContext) {
+    use armageddon_proto::local_api::wire::Response;
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, size};
+    use serde_json::json;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    cx.executor().allow_parking();
+    let dir = tempfile::tempdir().unwrap();
+    let fake = crate::api::fake::FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+
+    let session_id: SessionId = "ses_01JFN0000000000000000LEAD1".parse().unwrap();
+    let session_json = json!({
+        "head": {
+            "id": session_id,
+            "kind": "lead",
+            "model": "claude-sonnet-4-6",
+            "state": {"state": "idle"},
+            "started_at": "2026-12-15T11:15:00Z",
+            "ran_ms": 1200,
+            "cost_micros": 5000
+        },
+        "entries": [
+            {
+                "n": 3,
+                "at": "2026-12-15T11:17:00Z",
+                "what": {
+                    "entry": "compacted",
+                    "summary": "Discussed **PAY-42** and `round_half_even`."
+                }
+            },
+            {
+                "n": 2,
+                "at": "2026-12-15T11:16:30Z",
+                "what": {
+                    "entry": "words",
+                    "text": "## Release status\n\n- Fixed in **pay/api!123** ([MR](https://gitlab.example.com/pay/api/-/merge_requests/123))\n- Verified `0.005` edge case\n\n| Check | Result |\n| --- | --- |\n| Unit | Pass |\n\n```sh\ncargo test -p billing\n```"
+                }
+            },
+            {
+                "n": 1,
+                "at": "2026-12-15T11:16:00Z",
+                "what": {
+                    "entry": "you",
+                    "text": "Which release has the **rounding** fix for `PAY-42`?"
+                }
+            }
+        ]
+    });
+
+    let get_page = session_json.clone();
+    let sid_get = session_id.clone();
+    fake.handle("agents.get", move |r| {
+        if r.params["session"] == sid_get.as_str() {
+            return Some((Response::ok(r.id, &get_page).ok()?, vec![]));
+        }
+        None
+    });
+    let sub_page = session_json;
+    let topic_name = format!("agent:{}", session_id.as_str());
+    fake.handle("subscribe", move |r| {
+        if r.params["topic"] == topic_name {
+            let snap = json!({"topic": topic_name, "seq": 1, "snapshot": sub_page});
+            return Some((Response::ok(r.id, &snap).ok()?, vec![]));
+        }
+        None
+    });
+
+    let config = crate::api::store::Config {
+        socket: Ok(fake.path().to_owned()),
+        cache: None,
+        backoff: vec![Duration::from_millis(20)],
+        start_patience: Duration::from_secs(2),
+        binary: None,
+        starter: Arc::new(|| Err(std::io::Error::other("test"))),
+    };
+
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::theme::init(cx).unwrap();
+        let store = cx.new(|cx| Store::live(config, cx));
+        cx.set_global(crate::api::store::StoreHandle(store));
+    });
+
+    let sid = session_id.clone();
+    let (_chat, vcx) = cx.add_window_view(move |w, cx| LeadChat::new(Some(sid), w, cx));
+    vcx.simulate_resize(size(px(360.), px(720.)));
+
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        vcx.run_until_parked();
+        if vcx.debug_bounds("md-code-copy").is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "timed out waiting for LeadChat Markdown code block to render"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    assert!(vcx.debug_bounds("entry-1").is_some());
+    assert!(vcx.debug_bounds("entry-2").is_some());
+
+    let pos = vcx.debug_bounds("md-code-copy").unwrap().center();
+    vcx.simulate_event(MouseDownEvent {
+        position: pos,
+        modifiers: Modifiers::default(),
+        button: MouseButton::Left,
+        click_count: 1,
+        first_mouse: false,
+    });
+    vcx.simulate_event(MouseUpEvent {
+        position: pos,
+        modifiers: Modifiers::default(),
+        button: MouseButton::Left,
+        click_count: 1,
+    });
+    vcx.run_until_parked();
+
+    let copied = vcx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("cargo test -p billing"));
+}
+
 impl LeadChat {
     pub(crate) fn new(
         lead_session: Option<SessionId>,
@@ -343,6 +468,11 @@ impl LeadChat {
         let theme = cx.theme();
         let states = States::current(cx);
         let vis = words::visible;
+        let scope = self
+            .lead_session
+            .as_ref()
+            .map(|id| format!("lead-chat-{}", id.as_str()))
+            .unwrap_or_else(|| "lead-chat".to_owned());
         match &entry.what {
             EntryWhat::EventBatch { events } => {
                 let n = entry.n;
@@ -510,6 +640,7 @@ impl LeadChat {
             }
             EntryWhat::Compacted { summary } => v_flex()
                 .w_full()
+                .min_w_0()
                 .gap(px(4.))
                 .py(px(6.))
                 .child(
@@ -521,10 +652,15 @@ impl LeadChat {
                         .child(div().flex_1().h(px(1.)).bg(theme.border)),
                 )
                 .when_some(summary.as_deref(), |v, s| {
-                    v.child(text(11., 400, theme.muted_foreground, vis(s)).whitespace_normal())
+                    v.child(crate::markdown::render(
+                        SharedString::from(format!("{scope}-compact-{}", entry.n)),
+                        s,
+                        crate::markdown::MarkdownLook::muted(12., cx),
+                        cx,
+                    ))
                 })
                 .into_any_element(),
-            _ => transcript::entry(entry, prev, None, cx),
+            _ => transcript::entry(&scope, entry, prev, None, cx),
         }
     }
 }
@@ -727,6 +863,7 @@ impl Render for LeadChat {
                     } else {
                         v_flex()
                             .w_full()
+                            .min_w_0()
                             .gap(px(10.))
                             .children(rendered_entries)
                             .into_any_element()

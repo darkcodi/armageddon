@@ -18,8 +18,7 @@ use jiff::tz::TimeZone;
 use crate::agents::words::visible;
 use crate::api::{store::Store, words::call_error};
 use crate::clock::{self, Clock};
-use crate::inbox::look;
-use crate::inbox::markdown::{Block, Look, Piece};
+use crate::markdown::{self, MarkdownLook};
 use crate::theme::States;
 use crate::ui::{
     self, ButtonHeight, ButtonKind, ButtonState, FieldLook, StyledExt as _, button, icon, text,
@@ -58,19 +57,6 @@ pub(crate) fn validate_note(raw: &str) -> Result<String, &'static str> {
         return Err("Enter a note of up to 4,000 characters.");
     }
     Ok(trimmed.to_owned())
-}
-
-/// Splits literal note text into plain paragraphs with control/bidi characters escaped.
-fn plain_paragraphs(s: &str) -> Vec<Block> {
-    visible(s)
-        .split("\n\n")
-        .map(|part| {
-            Block::Text(vec![Piece {
-                text: part.into(),
-                look: Look::default(),
-            }])
-        })
-        .collect()
 }
 
 pub(crate) struct NotesTab {
@@ -246,12 +232,13 @@ impl Render for NotesTab {
             let mut list = v_flex().w_full().gap(px(12.));
             for note in &self.notes {
                 let id = note.id.as_str().to_owned();
+                let selector_id = id.clone();
                 let author = author_label(&note.by);
                 let at = clock::when(note.at.into(), now, &zone);
                 list = list.child(
                     v_flex()
                         .id(SharedString::from(format!("ws-note-{id}")))
-                        .debug_selector(move || format!("ws-note-{id}"))
+                        .debug_selector(move || format!("ws-note-{selector_id}"))
                         .flex_none()
                         .w_full()
                         .min_w_0()
@@ -279,10 +266,10 @@ impl Render for NotesTab {
                                         .flex_none(),
                                 ),
                         )
-                        .child(look::rich(
-                            &plain_paragraphs(&note.text),
-                            13.,
-                            theme.foreground,
+                        .child(markdown::render(
+                            SharedString::from(format!("ws-note-md-{id}")),
+                            &note.text,
+                            MarkdownLook::body(13.),
                             cx,
                         )),
                 );

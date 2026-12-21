@@ -1,49 +1,16 @@
 use armageddon_proto::local_api::agents::transcript::{
     Diff, DiffSource, Entry, EntryWhat, OutcomeStatus, ResumedWhy, ToolGlyph,
 };
-use gpui::{AnyElement, App, IntoElement, div, prelude::*, px};
+use gpui::{AnyElement, App, IntoElement, SharedString, div, prelude::*, px};
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 
 use super::words::{self, visible};
 use crate::{
-    inbox::{
-        look,
-        markdown::{Block, Look, Piece},
-    },
+    inbox::look,
+    markdown::{self, MarkdownLook},
     theme::States,
     ui::{self, StyledExt as _, text},
 };
-
-/// Only paired backticks change the face. There is no Markdown parser in this path.
-pub(super) fn paragraphs(s: &str) -> Vec<Block> {
-    visible(s)
-        .split("\n\n")
-        .map(|mut s| {
-            let mut pieces = Vec::new();
-            while let Some((plain, rest)) = s.split_once('`')
-                && let Some((code, tail)) = rest.split_once('`')
-            {
-                pieces.push(Piece {
-                    text: plain.into(),
-                    look: Look::default(),
-                });
-                pieces.push(Piece {
-                    text: code.into(),
-                    look: Look {
-                        code: true,
-                        ..Default::default()
-                    },
-                });
-                s = tail;
-            }
-            pieces.push(Piece {
-                text: s.into(),
-                look: Look::default(),
-            });
-            Block::Text(pieces)
-        })
-        .collect()
-}
 
 fn diff(d: &Diff, cx: &App) -> AnyElement {
     let states = States::current(cx);
@@ -135,6 +102,7 @@ fn diff(d: &Diff, cx: &App) -> AnyElement {
 }
 
 pub fn entry(
+    scope: &str,
     entry: &Entry,
     prev: Option<&Entry>,
     finding: Option<AnyElement>,
@@ -156,12 +124,23 @@ pub fn entry(
     // outline even between consecutive tool calls with no transcript gap.
     let linked = finding.is_some();
     let body = match &entry.what {
-        EntryWhat::Words { text: s } => look::rich(&paragraphs(s), 13., theme.foreground, cx),
+        EntryWhat::Words { text: s } => markdown::render(
+            SharedString::from(format!("{scope}-words-{}", entry.n)),
+            s,
+            MarkdownLook::body(13.),
+            cx,
+        ),
         EntryWhat::You { text: s } => v_flex()
             .w_full()
+            .min_w_0()
             .gap(px(4.))
             .child(text(12., 500, muted, "You"))
-            .child(text(13., 400, theme.foreground, visible(s)))
+            .child(markdown::render(
+                SharedString::from(format!("{scope}-you-{}", entry.n)),
+                s,
+                MarkdownLook::body(13.),
+                cx,
+            ))
             .into_any_element(),
         EntryWhat::Diff(d) => diff(d, cx),
         EntryWhat::Ask { ask } => text(12., 400, muted, words::history(ask)).into_any_element(),
@@ -182,15 +161,15 @@ pub fn entry(
             format!("{} event(s) batched", events.len()),
         )
         .into_any_element(),
-        EntryWhat::Compacted { summary } => text(
-            12.,
-            400,
-            muted,
-            summary
-                .as_deref()
-                .map_or_else(|| "Conversation compacted".into(), visible),
-        )
-        .into_any_element(),
+        EntryWhat::Compacted { summary } => match summary.as_deref() {
+            Some(s) => markdown::render(
+                SharedString::from(format!("{scope}-compacted-{}", entry.n)),
+                s,
+                MarkdownLook::muted(12., cx),
+                cx,
+            ),
+            None => text(12., 400, muted, "Conversation compacted").into_any_element(),
+        },
         EntryWhat::ProposalCreated { .. } => {
             text(12., 400, muted, "Created a proposal").into_any_element()
         }
@@ -265,6 +244,7 @@ pub fn entry(
     div()
         .debug_selector(move || format!("entry-{n}"))
         .w_full()
+        .min_w_0()
         .pt(px(if linked {
             gap.max(ui::RING_OUTSET)
         } else {

@@ -1,25 +1,31 @@
-//! Home view: pending Categorizer workstream proposals and an overview of workstreams needing
-//! attention and due promises.
+//! Home view: pending Categorizer workstream proposals and workstreams needing attention.
+
+mod proposal_card;
 
 use std::collections::{HashMap, HashSet};
 
 use armageddon_proto::local_api::workstreams::{
-    ApproveWorkstreamProposal, DiscardWorkstreamProposal, MergeWorkstreamProposal, Priority,
-    WorkstreamHead, WorkstreamProposal,
+    ApproveWorkstreamProposal, DiscardWorkstreamProposal, MAX_WORKSTREAM_FOLDERS,
+    MergeWorkstreamProposal, Priority, WorkstreamHead, WorkstreamProposal,
 };
 use armageddon_proto::local_api::{WorkstreamId, WorkstreamProposalId};
 use gpui::{
-    AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    div, prelude::FluentBuilder as _, px,
+    AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
-use gpui_component::input::{Input, InputState};
-use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_component::input::{InputEvent, InputState};
+use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 
+use self::proposal_card::{
+    ProposalCardProps, current_home_dir, quiet_row_priority, render_proposal_card, workstream_state,
+};
+use crate::agents::words::visible;
 use crate::api::{store::Store, words::call_error};
+use crate::clock::Clock;
 use crate::model::priority_rank;
 use crate::theme::States;
-use crate::ui::{ButtonHeight, ButtonKind, ButtonState, StyledExt as _, button, icon, text};
+use crate::ui::{self, StyledExt as _, icon, text};
 
 /// Navigation event emitted when Home wants the shell to open a workstream.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,23 +35,25 @@ pub enum HomeEvent {
 
 impl EventEmitter<HomeEvent> for HomeView {}
 
-#[derive(Default)]
 struct ProposalDraft {
     title: String,
-    title_input: Option<Entity<InputState>>,
+    title_input: Entity<InputState>,
     priority: Priority,
+    priority_focus: FocusHandle,
     folders: Vec<String>,
-    new_folder_input: Option<Entity<InputState>>,
+    new_folder_input: Entity<InputState>,
+    events_focus: FocusHandle,
     expanded: bool,
+    editing: bool,
     merging: bool,
     busy: bool,
     error: Option<String>,
+    _subscriptions: Vec<Subscription>,
 }
 
 pub(crate) struct HomeView {
     drafts: HashMap<WorkstreamProposalId, ProposalDraft>,
     initialized: HashSet<WorkstreamProposalId>,
-    error: Option<String>,
 }
 
 impl HomeView {
@@ -56,7 +64,6 @@ impl HomeView {
         Self {
             drafts: HashMap::new(),
             initialized: HashSet::new(),
-            error: None,
         }
     }
 
@@ -76,6 +83,7 @@ impl HomeView {
                 continue;
             }
             self.initialized.insert(p.id.clone());
+
             let title_initial = p.title.clone();
             let title_input = cx.new(|cx| {
                 let mut state = InputState::new(window, cx).placeholder("Workstream title");
@@ -83,37 +91,83 @@ impl HomeView {
                 state
             });
             let new_folder_input =
-                cx.new(|cx| InputState::new(window, cx).placeholder("/abs/path/to/repo"));
+                cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/repo"));
+
+            let pid_title = p.id.clone();
+            let title_sub = cx.subscribe_in(
+                &title_input,
+                window,
+                move |this, input, event: &InputEvent, _, cx| match event {
+                    InputEvent::Change => {
+                        if let Some(draft) = this.drafts.get_mut(&pid_title) {
+                            draft.title = input.read(cx).value().to_string();
+                            if !draft.title.trim().is_empty()
+                                && draft.error.as_deref() == Some("Title cannot be empty.")
+                            {
+                                draft.error = None;
+                            }
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        if let Some(draft) = this.drafts.get_mut(&pid_title) {
+                            draft.title = input.read(cx).value().to_string();
+                            draft.editing = false;
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
+                },
+            );
+
+            let pid_folder = p.id.clone();
+            let folder_sub = cx.subscribe_in(
+                &new_folder_input,
+                window,
+                move |this, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.add_folder(&pid_folder, window, cx);
+                    }
+                },
+            );
+
             self.drafts.insert(
                 p.id.clone(),
                 ProposalDraft {
                     title: p.title.clone(),
-                    title_input: Some(title_input),
+                    title_input,
                     priority: p.priority,
+                    priority_focus: cx.focus_handle().tab_stop(true),
                     folders: p.folders.clone(),
-                    new_folder_input: Some(new_folder_input),
+                    new_folder_input,
+                    events_focus: cx.focus_handle().tab_stop(true),
                     expanded: false,
+                    editing: false,
                     merging: false,
                     busy: false,
                     error: None,
+                    _subscriptions: vec![title_sub, folder_sub],
                 },
             );
         }
     }
 
-    fn set_priority(
+    pub(super) fn set_priority(
         &mut self,
         id: &WorkstreamProposalId,
         priority: Priority,
         cx: &mut Context<Self>,
     ) {
         if let Some(draft) = self.drafts.get_mut(id) {
+            if draft.busy {
+                return;
+            }
             draft.priority = priority;
             cx.notify();
         }
     }
 
-    fn add_folder(
+    pub(super) fn add_folder(
         &mut self,
         id: &WorkstreamProposalId,
         window: &mut Window,
@@ -122,9 +176,10 @@ impl HomeView {
         let Some(draft) = self.drafts.get_mut(id) else {
             return;
         };
-        let Some(input) = draft.new_folder_input.clone() else {
+        if draft.busy {
             return;
-        };
+        }
+        let input = draft.new_folder_input.clone();
         let path = input.read(cx).value().trim().to_string();
         if path.is_empty() {
             return;
@@ -134,7 +189,18 @@ impl HomeView {
             cx.notify();
             return;
         }
+        if path.chars().any(char::is_control) || path.split('/').any(|part| part == "..") {
+            draft.error =
+                Some("Folder path must not contain traversal or control characters.".into());
+            cx.notify();
+            return;
+        }
         if !draft.folders.iter().any(|f| f == &path) {
+            if draft.folders.len() >= MAX_WORKSTREAM_FOLDERS {
+                draft.error = Some("Maximum number of folders reached.".into());
+                cx.notify();
+                return;
+            }
             draft.folders.push(path);
         }
         draft.error = None;
@@ -142,8 +208,14 @@ impl HomeView {
         cx.notify();
     }
 
-    fn remove_folder(&mut self, id: &WorkstreamProposalId, idx: usize, cx: &mut Context<Self>) {
+    pub(super) fn remove_folder(
+        &mut self,
+        id: &WorkstreamProposalId,
+        idx: usize,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(draft) = self.drafts.get_mut(id)
+            && !draft.busy
             && idx < draft.folders.len()
         {
             draft.folders.remove(idx);
@@ -151,22 +223,56 @@ impl HomeView {
         }
     }
 
-    fn toggle_events(&mut self, id: &WorkstreamProposalId, cx: &mut Context<Self>) {
+    pub(super) fn toggle_events(&mut self, id: &WorkstreamProposalId, cx: &mut Context<Self>) {
         if let Some(draft) = self.drafts.get_mut(id) {
             draft.expanded = !draft.expanded;
             cx.notify();
         }
     }
 
-    fn toggle_merge(&mut self, id: &WorkstreamProposalId, cx: &mut Context<Self>) {
+    pub(super) fn toggle_edit(
+        &mut self,
+        id: &WorkstreamProposalId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus_input = match self.drafts.get_mut(id) {
+            Some(draft) => {
+                if draft.busy {
+                    return;
+                }
+                draft.editing = !draft.editing;
+                if draft.editing {
+                    draft.merging = false;
+                    draft.error = None;
+                    Some(draft.title_input.clone())
+                } else {
+                    None
+                }
+            }
+            None => return,
+        };
+        if let Some(input) = focus_input {
+            input.update(cx, |state, cx| state.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_merge(&mut self, id: &WorkstreamProposalId, cx: &mut Context<Self>) {
         if let Some(draft) = self.drafts.get_mut(id) {
+            if draft.busy {
+                return;
+            }
             draft.merging = !draft.merging;
+            if draft.merging {
+                draft.editing = false;
+            }
             draft.error = None;
             cx.notify();
         }
     }
 
-    fn approve(&mut self, proposal: &WorkstreamProposal, cx: &mut Context<Self>) {
+    pub(super) fn approve(&mut self, proposal: &WorkstreamProposal, cx: &mut Context<Self>) {
         let Some(store) = Store::global(cx) else {
             return;
         };
@@ -176,11 +282,7 @@ impl HomeView {
                 if draft.busy {
                     return;
                 }
-                let edited_title = draft
-                    .title_input
-                    .as_ref()
-                    .map(|i| i.read(cx).value().trim().to_string())
-                    .unwrap_or_else(|| draft.title.clone());
+                let edited_title = draft.title_input.read(cx).value().trim().to_string();
                 if edited_title.is_empty() {
                     draft.error = Some("Title cannot be empty.".into());
                     cx.notify();
@@ -223,7 +325,7 @@ impl HomeView {
         .detach();
     }
 
-    fn merge(
+    pub(super) fn merge(
         &mut self,
         id: WorkstreamProposalId,
         workstream_id: WorkstreamId,
@@ -266,7 +368,7 @@ impl HomeView {
         .detach();
     }
 
-    fn discard(&mut self, id: WorkstreamProposalId, cx: &mut Context<Self>) {
+    pub(super) fn discard(&mut self, id: WorkstreamProposalId, cx: &mut Context<Self>) {
         let Some(store) = Store::global(cx) else {
             return;
         };
@@ -301,15 +403,6 @@ impl HomeView {
     }
 }
 
-pub(crate) fn priority_label(priority: Priority) -> &'static str {
-    match priority {
-        Priority::Urgent => "Urgent",
-        Priority::High => "High",
-        Priority::Normal => "Normal",
-        Priority::Low => "Low",
-    }
-}
-
 pub(crate) fn sort_attention_workstreams(heads: &[WorkstreamHead]) -> Vec<WorkstreamHead> {
     let mut rows: Vec<WorkstreamHead> = heads
         .iter()
@@ -324,6 +417,82 @@ pub(crate) fn sort_attention_workstreams(heads: &[WorkstreamHead]) -> Vec<Workst
             .then(b.updated_at.cmp(&a.updated_at))
     });
     rows
+}
+
+fn render_attention_section(attention: &[WorkstreamHead], cx: &mut Context<HomeView>) -> gpui::Div {
+    let theme = cx.theme();
+    let states = States::current(cx);
+    let fg = theme.foreground;
+    let muted = theme.muted_foreground;
+    let subtle = states.foreground_subtle.0;
+    let surface = states.surface.0;
+    let border_subtle = states.border_subtle.0;
+    let list_hover = theme.list_hover;
+    let needs_solid = states.needs_you.solid.0;
+    let needs_fg = states.needs_you.foreground.0;
+
+    let mut group = v_flex()
+        .w_full()
+        .rounded(px(12.))
+        .bg(surface)
+        .overflow_hidden()
+        .debug_selector(|| "home-attention-list".to_owned());
+
+    for (idx, ws) in attention.iter().enumerate() {
+        if idx > 0 {
+            group = group.child(
+                div()
+                    .w_full()
+                    .px(px(16.))
+                    .child(div().w_full().h(px(1.)).bg(border_subtle)),
+            );
+        }
+        let wsid = ws.id.clone();
+        let priority_word = quiet_row_priority(ws.priority, false, cx);
+
+        group = group.child(
+            h_flex()
+                .id(SharedString::from(format!("home-ws-{}", ws.id)))
+                .w_full()
+                .px(px(16.))
+                .py(px(11.))
+                .gap(px(10.))
+                .items_center()
+                .cursor_pointer()
+                .hover(move |s| s.bg(list_hover))
+                .child(ui::state_glyph(workstream_state(ws), cx))
+                .child(text(13., 500, fg, visible(&ws.title)).truncate().min_w_0())
+                .children(priority_word)
+                .child(div().flex_1())
+                .when(ws.needs_you > 0, |row| {
+                    row.child(
+                        h_flex()
+                            .flex_none()
+                            .gap(px(5.))
+                            .items_center()
+                            .child(ui::dot(needs_solid))
+                            .child(text(12., 500, needs_fg, ws.needs_you.to_string()).tabular()),
+                    )
+                })
+                .when(ws.promises_due > 0, |row| {
+                    row.child(
+                        text(12., 400, muted, format!("{} due", ws.promises_due))
+                            .tabular()
+                            .flex_none(),
+                    )
+                })
+                .child(icon("chevron-right", 14, subtle))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(HomeEvent::OpenWorkstream(wsid.clone()));
+                })),
+        );
+    }
+
+    v_flex()
+        .w_full()
+        .gap(px(10.))
+        .child(text(13., 500, muted, "Needs attention"))
+        .child(group)
 }
 
 impl Render for HomeView {
@@ -341,513 +510,141 @@ impl Render for HomeView {
 
         self.sync_drafts(&proposals, window, cx);
 
+        let now = Clock::current(cx);
+        let home_dir = current_home_dir();
         let theme = cx.theme();
         let states = States::current(cx);
+        let bg = theme.background;
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
-        let border = theme.border;
-        let card_bg = theme.background;
-        let subtle_bg = theme.muted;
-        let amber = states.needs_you.foreground.0;
-        let amber_bg = states.needs_you.background.0;
+        let subtle = states.foreground_subtle.0;
+        let needs_solid = states.needs_you.solid.0;
 
         let attention = sort_attention_workstreams(&workstreams);
 
         let proposals_section = if proposals.is_empty() {
-            div()
+            v_flex()
                 .w_full()
-                .p(px(20.))
-                .rounded(px(10.))
-                .border_1()
-                .border_color(border)
-                .bg(card_bg)
-                .child(
-                    v_flex()
-                        .gap(px(4.))
-                        .child(text(
-                            13.,
-                            500,
-                            fg,
-                            if has_snapshot {
-                                "No proposed workstreams"
-                            } else {
-                                "Connecting to daemon…"
-                            },
-                        ))
-                        .child(text(
-                            12.,
-                            400,
-                            muted,
-                            if has_snapshot {
-                                "When the Categorizer groups new incoming events into a workstream, it will appear here for review."
-                            } else {
-                                "Pending workstream proposals appear here once connected."
-                            },
-                        )),
-                )
-                .into_any_element()
+                .gap(px(6.))
+                .child(h_flex().gap(px(8.)).items_center().child(text(
+                    13.,
+                    500,
+                    muted,
+                    "Proposed workstreams",
+                )))
+                .child(text(
+                    13.,
+                    400,
+                    subtle,
+                    if has_snapshot {
+                        "Nothing waiting for review"
+                    } else {
+                        "Connecting to daemon…"
+                    },
+                ))
         } else {
-            let mut list = v_flex().w_full().gap(px(12.));
+            let header = h_flex()
+                .gap(px(8.))
+                .items_center()
+                .child(ui::dot(needs_solid))
+                .child(text(13., 500, muted, "Proposed workstreams"))
+                .child(text(12., 400, subtle, proposals.len().to_string()).tabular());
+
+            let mut list = v_flex().w_full().gap(px(14.));
             for p in &proposals {
                 let Some(draft) = self.drafts.get(&p.id) else {
                     continue;
                 };
-                let pid = p.id.clone();
-                let pid_events = p.id.clone();
-                let pid_merge = p.id.clone();
-                let pid_discard = p.id.clone();
-                let pid_add = p.id.clone();
-                let proposal_for_approve = p.clone();
-                let busy = draft.busy;
-                let expanded = draft.expanded;
-                let merging = draft.merging;
-                let current_priority = draft.priority;
-                let folders = draft.folders.clone();
-                let error = draft.error.clone();
+                let title = draft.title.clone();
                 let title_input = draft.title_input.clone();
+                let priority = draft.priority;
+                let priority_focus = draft.priority_focus.clone();
+                let folders = draft.folders.clone();
                 let new_folder_input = draft.new_folder_input.clone();
+                let events_focus = draft.events_focus.clone();
+                let expanded = draft.expanded;
+                let editing = draft.editing;
+                let merging = draft.merging;
+                let busy = draft.busy;
+                let error = draft.error.clone();
 
-                let mut priority_row = h_flex().gap(px(4.)).items_center();
-                for pr in [
-                    Priority::Urgent,
-                    Priority::High,
-                    Priority::Normal,
-                    Priority::Low,
-                ] {
-                    let selected = current_priority == pr;
-                    let pid_p = pid.clone();
-                    priority_row = priority_row.child(
-                        div()
-                            .id(SharedString::from(format!("home-pr-{}-{pr:?}", p.id)))
-                            .px(px(8.))
-                            .py(px(3.))
-                            .rounded(px(6.))
-                            .cursor_pointer()
-                            .text_size(px(12.))
-                            .font_weight(gpui::FontWeight(if selected { 500. } else { 400. }))
-                            .bg(if selected {
-                                theme.secondary
-                            } else {
-                                gpui::transparent_black()
-                            })
-                            .border_1()
-                            .border_color(if selected { fg } else { border })
-                            .text_color(if selected { fg } else { muted })
-                            .child(priority_label(pr))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_priority(&pid_p, pr, cx);
-                            })),
-                    );
-                }
-
-                let mut folders_col = v_flex().gap(px(6.));
-                if !folders.is_empty() {
-                    let mut chips = h_flex().flex_wrap().gap(px(6.));
-                    for (idx, folder) in folders.iter().enumerate() {
-                        let pid_rm = pid.clone();
-                        chips = chips.child(
-                            h_flex()
-                                .px(px(8.))
-                                .py(px(3.))
-                                .rounded(px(6.))
-                                .bg(subtle_bg)
-                                .gap(px(6.))
-                                .items_center()
-                                .child(icon("folder", 12, muted))
-                                .child(
-                                    div()
-                                        .mono()
-                                        .text_size(px(12.))
-                                        .text_color(fg)
-                                        .child(folder.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "home-rm-folder-{}-{idx}",
-                                            p.id
-                                        )))
-                                        .cursor_pointer()
-                                        .child(icon("x", 12, muted))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.remove_folder(&pid_rm, idx, cx);
-                                        })),
-                                ),
-                        );
-                    }
-                    folders_col = folders_col.child(chips);
-                }
-                if let Some(input) = new_folder_input {
-                    folders_col = folders_col.child(
-                        h_flex()
-                            .gap(px(6.))
-                            .items_center()
-                            .child(div().flex_1().child(Input::new(&input).small().mono()))
-                            .child(
-                                button(
-                                    SharedString::from(format!("home-add-folder-{}", p.id)),
-                                    "Add folder",
-                                    ButtonKind::Secondary,
-                                    ButtonHeight::Small,
-                                    ButtonState::Ready,
-                                    cx,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        this.add_folder(&pid_add, window, cx);
-                                    },
-                                )),
-                            ),
-                    );
-                }
-
-                let events_toggle = h_flex()
-                    .id(SharedString::from(format!("home-events-{}", p.id)))
-                    .gap(px(6.))
-                    .items_center()
-                    .cursor_pointer()
-                    .child(icon(
-                        if expanded {
-                            "chevron-down"
-                        } else {
-                            "chevron-right"
-                        },
-                        14,
-                        muted,
-                    ))
-                    .child(text(
-                        12.,
-                        500,
-                        muted,
-                        format!(
-                            "{} grouped event{}",
-                            p.event_count,
-                            if p.event_count == 1 { "" } else { "s" }
-                        ),
-                    ))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_events(&pid_events, cx);
-                    }));
-
-                let mut events_box = v_flex().gap(px(6.)).child(events_toggle);
-                if expanded {
-                    let mut rows = v_flex()
-                        .gap(px(4.))
-                        .p(px(10.))
-                        .rounded(px(6.))
-                        .bg(subtle_bg);
-                    for ev in &p.events {
-                        let summary = ev
-                            .event
-                            .title
-                            .as_deref()
-                            .or_else(|| ev.event.text.as_ref().map(|t| t.as_str()))
-                            .unwrap_or(ev.event.kind.as_str());
-                        rows = rows.child(
-                            h_flex()
-                                .gap(px(8.))
-                                .items_center()
-                                .child(text(12., 500, muted, ev.bridge.as_str().to_string()))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .truncate()
-                                        .text_size(px(12.))
-                                        .text_color(fg)
-                                        .child(summary.to_string()),
-                                ),
-                        );
-                    }
-                    if p.events.is_empty() {
-                        rows = rows.child(text(12., 400, muted, "No event previews included."));
-                    }
-                    events_box = events_box.child(rows);
-                }
-
-                let mut card = v_flex()
-                    .w_full()
-                    .p(px(16.))
-                    .gap(px(12.))
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(border)
-                    .bg(card_bg);
-
-                // Title & amber "Proposed" label (no thin colored left bar)
-                card = card.child(
-                    h_flex()
-                        .gap(px(10.))
-                        .items_center()
-                        .child(if let Some(input) = title_input {
-                            div()
-                                .flex_1()
-                                .child(Input::new(&input).typed())
-                                .into_any_element()
-                        } else {
-                            text(15., 600, fg, p.title.clone()).into_any_element()
-                        })
-                        .child(
-                            div()
-                                .px(px(8.))
-                                .py(px(2.))
-                                .rounded(px(999.))
-                                .bg(amber_bg)
-                                .text_size(px(12.))
-                                .font_weight(gpui::FontWeight(500.))
-                                .text_color(amber)
-                                .child("Proposed"),
-                        ),
+                let card = render_proposal_card(
+                    ProposalCardProps {
+                        proposal: p,
+                        title: &title,
+                        title_input,
+                        priority,
+                        priority_focus,
+                        folders: &folders,
+                        new_folder_input,
+                        events_focus,
+                        expanded,
+                        editing,
+                        merging,
+                        busy,
+                        error: error.as_deref(),
+                        workstreams: &workstreams,
+                        now,
+                        home_dir: home_dir.as_deref(),
+                    },
+                    window,
+                    cx,
                 );
-
-                // Categorizer why line
-                card = card.child(text(13., 400, muted, p.why.clone()));
-
-                // Priority selector
-                card = card.child(
-                    h_flex()
-                        .gap(px(8.))
-                        .items_center()
-                        .child(text(12., 500, muted, "Priority"))
-                        .child(priority_row),
-                );
-
-                // Folders
-                card = card.child(
-                    v_flex()
-                        .gap(px(4.))
-                        .child(text(12., 500, muted, "Suggested write folders"))
-                        .child(folders_col),
-                );
-
-                // Events
-                card = card.child(events_box);
-
-                if let Some(err) = error {
-                    card = card.child(text(12., 400, states.failed.foreground.0, err));
-                }
-
-                // Actions
-                card = card.child(
-                    h_flex()
-                        .gap(px(8.))
-                        .items_center()
-                        .pt(px(4.))
-                        .child(
-                            button(
-                                SharedString::from(format!("home-approve-{}", p.id)),
-                                "Approve",
-                                ButtonKind::Primary,
-                                ButtonHeight::Small,
-                                if busy {
-                                    ButtonState::Busy
-                                } else {
-                                    ButtonState::Ready
-                                },
-                                cx,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.approve(&proposal_for_approve, cx);
-                                },
-                            )),
-                        )
-                        .child(
-                            button(
-                                SharedString::from(format!("home-merge-{}", p.id)),
-                                "Merge into…",
-                                ButtonKind::Secondary,
-                                ButtonHeight::Small,
-                                if busy {
-                                    ButtonState::Disabled
-                                } else {
-                                    ButtonState::Ready
-                                },
-                                cx,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.toggle_merge(&pid_merge, cx);
-                                },
-                            )),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            button(
-                                SharedString::from(format!("home-discard-{}", p.id)),
-                                "Discard",
-                                ButtonKind::Plain,
-                                ButtonHeight::Small,
-                                if busy {
-                                    ButtonState::Disabled
-                                } else {
-                                    ButtonState::Ready
-                                },
-                                cx,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.discard(pid_discard.clone(), cx);
-                                },
-                            )),
-                        ),
-                );
-
-                if merging {
-                    let mut picker = v_flex()
-                        .gap(px(4.))
-                        .p(px(10.))
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(border)
-                        .bg(subtle_bg)
-                        .child(text(12., 500, muted, "Merge events into workstream:"));
-                    if workstreams.is_empty() {
-                        picker = picker.child(text(12., 400, muted, "No existing workstreams."));
-                    } else {
-                        for ws in &workstreams {
-                            let pid_m = p.id.clone();
-                            let wsid = ws.id.clone();
-                            picker = picker.child(
-                                h_flex()
-                                    .id(SharedString::from(format!(
-                                        "home-merge-target-{}-{}",
-                                        p.id, ws.id
-                                    )))
-                                    .px(px(8.))
-                                    .py(px(6.))
-                                    .rounded(px(6.))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme.list_hover))
-                                    .justify_between()
-                                    .items_center()
-                                    .child(text(13., 500, fg, ws.title.clone()))
-                                    .child(text(12., 400, muted, priority_label(ws.priority)))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.merge(pid_m.clone(), wsid.clone(), cx);
-                                    })),
-                            );
-                        }
-                    }
-                    card = card.child(picker);
-                }
-
                 list = list.child(card);
             }
-            list.into_any_element()
-        };
 
-        let mut overview = v_flex().w_full().gap(px(8.));
-        if attention.is_empty() {
-            overview = overview.child(text(
-                12.,
-                400,
-                muted,
-                "No workstreams currently waiting on you or with due promises.",
-            ));
-        } else {
-            for ws in &attention {
-                let wsid = ws.id.clone();
-                let mut badges = h_flex().gap(px(8.)).items_center();
-                if ws.needs_you > 0 {
-                    badges = badges.child(
-                        div()
-                            .px(px(6.))
-                            .py(px(1.))
-                            .rounded(px(999.))
-                            .bg(amber_bg)
-                            .text_size(px(12.))
-                            .font_weight(gpui::FontWeight(500.))
-                            .text_color(amber)
-                            .child(format!("{} needs you", ws.needs_you)),
-                    );
-                }
-                if ws.promises_due > 0 {
-                    badges = badges.child(text(
-                        12.,
-                        400,
-                        muted,
-                        format!(
-                            "{} promise{} due",
-                            ws.promises_due,
-                            if ws.promises_due == 1 { "" } else { "s" }
-                        ),
-                    ));
-                }
-                overview = overview.child(
-                    h_flex()
-                        .id(SharedString::from(format!("home-ws-{}", ws.id)))
-                        .w_full()
-                        .px(px(12.))
-                        .py(px(10.))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(border)
-                        .bg(card_bg)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.list_hover))
-                        .justify_between()
-                        .items_center()
-                        .child(
-                            h_flex()
-                                .gap(px(8.))
-                                .items_center()
-                                .child(text(13., 500, fg, ws.title.clone()))
-                                .child(text(12., 400, muted, priority_label(ws.priority))),
-                        )
-                        .child(badges)
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.emit(HomeEvent::OpenWorkstream(wsid.clone()));
-                        })),
-                );
-            }
-        }
+            v_flex().w_full().gap(px(12.)).child(header).child(list)
+        };
 
         div()
             .id("home-scroll")
             .size_full()
             .overflow_y_scroll()
-            .pt(px(crate::shell::BAR_HEIGHT + 16.))
-            .pb(px(32.))
-            .px(px(28.))
+            .bg(bg)
             .child(
                 v_flex()
                     .w_full()
-                    .max_w(px(760.))
-                    .gap(px(24.))
-                    .child(
-                        v_flex()
-                            .gap(px(4.))
-                            .child(text(22., 600, fg, "Home"))
-                            .child(text(
-                                13.,
-                                400,
-                                muted,
-                                "Review proposed workstreams and see what needs your attention.",
-                            )),
-                    )
-                    .when_some(self.error.clone(), |el, err| {
-                        el.child(text(12., 400, states.failed.foreground.0, err))
-                    })
-                    .child(
-                        v_flex()
-                            .gap(px(10.))
-                            .child(text(15., 600, fg, "Proposed workstreams"))
-                            .child(proposals_section),
-                    )
-                    .child(
-                        v_flex()
-                            .gap(px(10.))
-                            .child(text(15., 600, fg, "Needs attention & promises due"))
-                            .child(overview),
-                    ),
+                    .max_w(px(680.))
+                    .mx_auto()
+                    .pt(px(crate::shell::BAR_HEIGHT + 24.))
+                    .pb(px(48.))
+                    .px(px(32.))
+                    .gap(px(28.))
+                    .child(text(22., 600, fg, "Home"))
+                    .child(proposals_section)
+                    .when(!attention.is_empty(), |col| {
+                        col.child(render_attention_section(&attention, cx))
+                    }),
             )
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use armageddon_proto::events::{Actor, Event, Location};
+    use armageddon_proto::local_api::events::FoundEvent;
+    use armageddon_proto::local_api::wire::Response;
+    use armageddon_proto::local_api::workstreams::{
+        WorkstreamList, WorkstreamProposalList, WorkstreamState,
+    };
+    use armageddon_proto::local_api::{Subscribed, Topic};
+    use armageddon_proto::text::Text;
+    use gpui::{TestAppContext, px};
+    use gpui_component::{Theme, ThemeMode};
+
+    use super::proposal_card::{
+        display_folder_path, distinct_sources, event_actor_label, event_snippet,
+        priority_from_index, priority_index, source_names_hint, workstream_state,
+    };
     use super::*;
-    use armageddon_proto::local_api::workstreams::WorkstreamState;
+    use crate::api::fake::FakeDaemon;
+    use crate::api::store::{Config, Store, StoreHandle, tests::until};
+    use crate::assets::{MONO, SANS};
+    use crate::model::WorkstreamState as UiWorkstreamState;
 
     fn ws(
         id: &str,
@@ -869,6 +666,63 @@ mod tests {
             lead_session: None,
             folders: Vec::new(),
             promises_due,
+        }
+    }
+
+    fn found_event(
+        bridge: &str,
+        id: &str,
+        title: Option<&str>,
+        text: Option<&str>,
+        actor: Option<(&str, Option<&str>)>,
+        location: Option<&str>,
+        occurred_at: &str,
+    ) -> FoundEvent {
+        let ts: armageddon_proto::Timestamp = occurred_at.parse().unwrap();
+        let event = Event {
+            id: format!("{bridge}:msg:{id}").parse().unwrap(),
+            kind: "message.channel".parse().unwrap(),
+            occurred_at: ts,
+            observed_at: None,
+            scope: Some("channel:C1".parse().unwrap()),
+            subject: format!("{bridge}:item:{id}").parse().unwrap(),
+            subject_title: None,
+            title: title.map(str::to_owned),
+            text: text.map(|t| Text::try_from(t.to_owned()).unwrap()),
+            text_format: None,
+            actor: actor.map(|(name, display)| Actor {
+                id: format!("u_{name}").parse().unwrap(),
+                name: name.to_owned(),
+                display_name: display.map(str::to_owned),
+                is_me: false,
+                is_bot: false,
+            }),
+            mentions_me: false,
+            location: location.map(|label| Location {
+                label: label.to_owned(),
+                r#ref: None,
+                url: None,
+            }),
+            url: None,
+            context: Default::default(),
+            refs: Default::default(),
+            fields: Default::default(),
+            attachments: Default::default(),
+            scan_id: None,
+            request_id: None,
+            edited_at: None,
+            deleted: false,
+            truncated: false,
+            raw: None,
+        };
+        FoundEvent {
+            bridge: bridge.parse().unwrap(),
+            event,
+            observed_at: ts,
+            received_at: ts,
+            revised_at: ts,
+            revision: 1,
+            late: false,
         }
     }
 
@@ -922,5 +776,437 @@ mod tests {
             titles,
             ["Needs 3", "Needs 1", "Promise urgent", "Promise low"]
         );
+    }
+
+    #[test]
+    fn display_folder_path_shortens_home_prefix_cleanly() {
+        assert_eq!(
+            display_folder_path("/home/alice/src/api", Some("/home/alice")),
+            "~/src/api"
+        );
+        assert_eq!(
+            display_folder_path("/home/alice/src/api", Some("/home/alice/")),
+            "~/src/api"
+        );
+        assert_eq!(display_folder_path("/home/alice", Some("/home/alice")), "~");
+        // Must not strip a partial sibling directory name.
+        assert_eq!(
+            display_folder_path("/home/alice-work/api", Some("/home/alice")),
+            "/home/alice-work/api"
+        );
+        assert_eq!(
+            display_folder_path("/opt/repos/api", Some("/home/alice")),
+            "/opt/repos/api"
+        );
+        assert_eq!(display_folder_path("/tmp/repo", Some("/")), "/tmp/repo");
+        assert_eq!(display_folder_path("/tmp/repo", None), "/tmp/repo");
+        assert_eq!(
+            display_folder_path("/home/alice/dir\u{202e}x", Some("/home/alice")),
+            "~/dir\\u{202e}x"
+        );
+    }
+
+    #[test]
+    fn distinct_sources_and_source_names_hint_preserve_order_and_deduplicate() {
+        let events = vec![
+            found_event(
+                "slack",
+                "ev1",
+                Some("a"),
+                None,
+                None,
+                None,
+                "2026-12-15T11:00:00Z",
+            ),
+            found_event(
+                "sentry",
+                "ev2",
+                Some("b"),
+                None,
+                None,
+                None,
+                "2026-12-15T11:05:00Z",
+            ),
+            found_event(
+                "slack",
+                "ev3",
+                Some("c"),
+                None,
+                None,
+                None,
+                "2026-12-15T11:06:00Z",
+            ),
+            found_event(
+                "gitlab",
+                "ev4",
+                Some("d"),
+                None,
+                None,
+                None,
+                "2026-12-15T11:07:00Z",
+            ),
+            found_event(
+                "jira",
+                "ev5",
+                Some("e"),
+                None,
+                None,
+                None,
+                "2026-12-15T11:08:00Z",
+            ),
+        ];
+
+        assert_eq!(
+            distinct_sources(&events, 3),
+            vec!["slack", "sentry", "gitlab"]
+        );
+        assert_eq!(distinct_sources(&events, 2), vec!["slack", "sentry"]);
+        assert_eq!(distinct_sources(&events, 0), Vec::<&str>::new());
+        assert_eq!(distinct_sources(&[], 3), Vec::<&str>::new());
+
+        assert_eq!(
+            source_names_hint(&events[..3]),
+            Some("Slack, Sentry".to_owned())
+        );
+        assert_eq!(source_names_hint(&[]), None);
+    }
+
+    #[test]
+    fn event_snippet_collapses_whitespace_escapes_bidi_and_falls_back() {
+        let multiline = found_event(
+            "slack",
+            "ev1",
+            None,
+            Some("First line\n\tsecond   line\r\nthird \u{202e}spoof"),
+            Some(("dana", Some("Dana Chen"))),
+            Some("#checkout-oncall"),
+            "2026-12-15T11:00:00Z",
+        );
+        assert_eq!(
+            event_snippet(&multiline),
+            "First line second line third \\u{202e}spoof"
+        );
+        assert_eq!(event_actor_label(&multiline), "Dana Chen");
+
+        let titled = found_event(
+            "sentry",
+            "ev2",
+            Some("  502 spike\nin checkout  "),
+            Some("ignored body"),
+            Some(("sentry-bot", None)),
+            None,
+            "2026-12-15T11:00:00Z",
+        );
+        assert_eq!(event_snippet(&titled), "502 spike in checkout");
+        assert_eq!(event_actor_label(&titled), "sentry-bot");
+
+        let bare = found_event(
+            "jira",
+            "ev3",
+            Some("   \n\t "),
+            None,
+            None,
+            None,
+            "2026-12-15T11:00:00Z",
+        );
+        assert_eq!(event_snippet(&bare), "message.channel");
+        assert_eq!(event_actor_label(&bare), "Jira");
+    }
+
+    #[test]
+    fn workstream_state_and_priority_mapping() {
+        let mut head = ws(
+            "ws_01JFAX3K6Q0W8M9V2B7N4C5D01",
+            "Checkout",
+            Priority::High,
+            2,
+            0,
+            "2026-12-15T10:00:00Z",
+        );
+        assert_eq!(workstream_state(&head), UiWorkstreamState::NeedsYou);
+        head.needs_you = 0;
+        assert_eq!(workstream_state(&head), UiWorkstreamState::Working);
+        head.state = WorkstreamState::Waiting;
+        assert_eq!(workstream_state(&head), UiWorkstreamState::Waiting);
+        head.state = WorkstreamState::Next;
+        assert_eq!(workstream_state(&head), UiWorkstreamState::Next);
+        head.state = WorkstreamState::Done;
+        assert_eq!(workstream_state(&head), UiWorkstreamState::Done);
+
+        for pr in [
+            Priority::Urgent,
+            Priority::High,
+            Priority::Normal,
+            Priority::Low,
+        ] {
+            assert_eq!(priority_from_index(priority_index(pr)), pr);
+        }
+    }
+
+    /// Test wrapper that sets `rem_size` like `gpui_component::Root` does in real windows.
+    struct HomeHarness {
+        home: Entity<HomeView>,
+    }
+
+    impl Render for HomeHarness {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            window.set_rem_size(cx.theme().font_size);
+            div().size_full().child(self.home.clone())
+        }
+    }
+
+    #[gpui::test]
+    async fn home_view_renders_serene_card_events_edit_drawer_and_merge_picker(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx).unwrap();
+            cx.set_global(Clock::Fixed("2026-12-15T11:24:00Z".parse().unwrap()));
+        });
+
+        const PID: &str = "wsp_01JFAX3K6Q0W8M9V2B7N4C5D10";
+        let pid: WorkstreamProposalId = PID.parse().unwrap();
+        let proposal = WorkstreamProposal {
+            id: pid.clone(),
+            title: "Investigate checkout 502 spike".into(),
+            goal: Some("Identify the root cause and ship a rollback or fix.".into()),
+            priority: Priority::High,
+            folders: vec!["/home/dev/pay-api".into()],
+            events: vec![
+                found_event(
+                    "sentry",
+                    "ev1",
+                    Some("Checkout 502 error rate > 5%"),
+                    None,
+                    None,
+                    Some("prod-checkout"),
+                    "2026-12-15T11:10:00Z",
+                ),
+                found_event(
+                    "slack",
+                    "ev2",
+                    None,
+                    Some("Seeing 502s right after v2.31.0 rolled out"),
+                    Some(("dana", Some("Dana Chen"))),
+                    Some("#checkout-oncall"),
+                    "2026-12-15T11:18:00Z",
+                ),
+            ],
+            event_count: 2,
+            why: "Sentry alert and Slack thread refer to the same v2.31.0 deploy.".into(),
+            created_at: "2026-12-15T11:19:00Z".parse().unwrap(),
+            updated_at: "2026-12-15T11:20:00Z".parse().unwrap(),
+        };
+        let existing_ws = ws(
+            "ws_01JFAX3K6Q0W8M9V2B7N4C5D01",
+            "Checkout latency after v2.31.0",
+            Priority::Urgent,
+            2,
+            1,
+            "2026-12-15T11:15:00Z",
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+        let proposals_snapshot = WorkstreamProposalList {
+            proposals: vec![proposal.clone()],
+        };
+        let workstreams_snapshot = WorkstreamList {
+            workstreams: vec![existing_ws],
+            more: 0,
+            done: None,
+        };
+        fake.handle("subscribe", move |req| {
+            let topic = req.params["topic"].as_str()?;
+            match topic {
+                "home" => {
+                    let sub = Subscribed {
+                        topic: Topic::Home,
+                        seq: 1,
+                        snapshot: serde_json::to_value(&proposals_snapshot).unwrap(),
+                    };
+                    Some((Response::ok(req.id, &sub).unwrap(), Vec::new()))
+                }
+                "workstreams" => {
+                    let sub = Subscribed {
+                        topic: Topic::Workstreams,
+                        seq: 1,
+                        snapshot: serde_json::to_value(&workstreams_snapshot).unwrap(),
+                    };
+                    Some((Response::ok(req.id, &sub).unwrap(), Vec::new()))
+                }
+                _ => None,
+            }
+        });
+
+        let config = Config {
+            socket: Ok(dir.path().join("api.sock")),
+            cache: None,
+            backoff: vec![Duration::from_millis(50)],
+            start_patience: Duration::from_secs(2),
+            starter: Arc::new(|| Err(io::Error::other("no daemon"))),
+            binary: None,
+        };
+        let store = cx.update(|cx| {
+            let store = cx.new(|cx| Store::live(config, cx));
+            cx.set_global(StoreHandle(store.clone()));
+            store
+        });
+        until(&store, cx, |s| {
+            s.has_home_snapshot()
+                && !s.home_proposals().is_empty()
+                && !s.workstream_heads().is_empty()
+        })
+        .await;
+
+        let (harness, visual) = cx.add_window_view(|_, cx| HomeHarness {
+            home: cx.new(HomeView::new),
+        });
+        visual.run_until_parked();
+        let home = harness.read_with(visual, |h, _| h.home.clone());
+
+        const CARD_SEL: &str = "home-proposal-card-wsp_01JFAX3K6Q0W8M9V2B7N4C5D10";
+        const EVENTS_TOGGLE_SEL: &str = "home-events-toggle-wsp_01JFAX3K6Q0W8M9V2B7N4C5D10";
+        const EVENTS_LIST_SEL: &str = "home-events-list-wsp_01JFAX3K6Q0W8M9V2B7N4C5D10";
+        const EDIT_BTN_SEL: &str = "home-btn-edit-wsp_01JFAX3K6Q0W8M9V2B7N4C5D10";
+        const EDIT_DRAWER_SEL: &str = "home-edit-drawer-wsp_01JFAX3K6Q0W8M9V2B7N4C5D10";
+        const EDIT_PRIO_SEL: &str = "home-edit-priority-wsp_01JFAX3K6Q0W8M9V2B7N4C5D10";
+        const MERGE_BTN_SEL: &str = "home-btn-merge-wsp_01JFAX3K6Q0W8M9V2B7N4C5D10";
+        const MERGE_PICKER_SEL: &str = "home-merge-picker-wsp_01JFAX3K6Q0W8M9V2B7N4C5D10";
+
+        // 1. Serene default view: card and attention list rendered on surface; drawers closed.
+        assert!(visual.debug_bounds(CARD_SEL).is_some());
+        assert!(visual.debug_bounds("home-attention-list").is_some());
+        assert!(visual.debug_bounds(EVENTS_TOGGLE_SEL).is_some());
+        assert!(visual.debug_bounds(EVENTS_LIST_SEL).is_none());
+        assert!(visual.debug_bounds(EDIT_DRAWER_SEL).is_none());
+        assert!(visual.debug_bounds(MERGE_PICKER_SEL).is_none());
+
+        let surface = visual.update(|_, cx| States::current(cx).surface.0);
+        assert_eq!(crate::ui::tests::fill(visual, CARD_SEL), Some(surface));
+        assert_eq!(
+            crate::ui::tests::fill(visual, "home-attention-list"),
+            Some(surface)
+        );
+
+        // 2. Click events disclosure -> inset event list opens.
+        let toggle_center = visual.debug_bounds(EVENTS_TOGGLE_SEL).unwrap().center();
+        visual.simulate_click(toggle_center, gpui::Modifiers::none());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds(EVENTS_LIST_SEL).is_some());
+
+        // 3. Click Edit -> inline customize drawer opens with ui::text_field & ui::segmented.
+        let edit_center = visual.debug_bounds(EDIT_BTN_SEL).unwrap().center();
+        visual.simulate_click(edit_center, gpui::Modifiers::none());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds(EDIT_DRAWER_SEL).is_some());
+
+        let (title_input, folder_input) = home.read_with(visual, |h, _| {
+            let d = h.drafts.get(&pid).unwrap();
+            (d.title_input.clone(), d.new_folder_input.clone())
+        });
+        assert_eq!(
+            crate::ui::tests::face_of(&title_input),
+            Some((SANS.into(), Some(false))),
+            "title field must render via ui::text_field (typed sans)"
+        );
+        assert_eq!(
+            crate::ui::tests::face_of(&folder_input),
+            Some((MONO.into(), Some(false))),
+            "folder field must render via ui::text_field (mono)"
+        );
+
+        // Click left edge of ui::segmented -> switches priority to Urgent.
+        let seg_bounds = visual.debug_bounds(EDIT_PRIO_SEL).unwrap();
+        let urgent_pt = gpui::point(seg_bounds.left() + px(16.), seg_bounds.center().y);
+        visual.simulate_click(urgent_pt, gpui::Modifiers::none());
+        visual.run_until_parked();
+        home.read_with(visual, |h, _| {
+            assert_eq!(h.drafts.get(&pid).unwrap().priority, Priority::Urgent);
+        });
+
+        // 4. Click Merge into… -> merge picker opens and edit drawer closes.
+        let merge_center = visual.debug_bounds(MERGE_BTN_SEL).unwrap().center();
+        visual.simulate_click(merge_center, gpui::Modifiers::none());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds(MERGE_PICKER_SEL).is_some());
+        assert!(visual.debug_bounds(EDIT_DRAWER_SEL).is_none());
+
+        // 5. Clicking the title toggles edit mode, and folder add/remove validates paths.
+        const TITLE_SEL: &str = "home-title-wsp_01JFAX3K6Q0W8M9V2B7N4C5D10";
+        let title_center = visual.debug_bounds(TITLE_SEL).unwrap().center();
+        visual.simulate_click(title_center, gpui::Modifiers::none());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds(EDIT_DRAWER_SEL).is_some());
+        assert!(visual.debug_bounds(MERGE_PICKER_SEL).is_none());
+
+        visual.update(|window, cx| {
+            folder_input.update(cx, |s, cx| s.set_value("relative/path", window, cx));
+            home.update(cx, |h, cx| h.add_folder(&pid, window, cx));
+        });
+        visual.run_until_parked();
+        home.read_with(visual, |h, _| {
+            let d = h.drafts.get(&pid).unwrap();
+            assert!(d.error.is_some(), "relative folder path must be rejected");
+            assert_eq!(d.folders, vec!["/home/dev/pay-api"]);
+        });
+
+        visual.update(|window, cx| {
+            folder_input.update(cx, |s, cx| {
+                s.set_value("/home/dev/checkout-web", window, cx)
+            });
+            home.update(cx, |h, cx| h.add_folder(&pid, window, cx));
+        });
+        visual.run_until_parked();
+        home.read_with(visual, |h, _| {
+            let d = h.drafts.get(&pid).unwrap();
+            assert_eq!(d.error, None);
+            assert_eq!(
+                d.folders,
+                vec!["/home/dev/pay-api", "/home/dev/checkout-web"]
+            );
+        });
+
+        visual.update(|_, cx| {
+            home.update(cx, |h, cx| h.remove_folder(&pid, 0, cx));
+        });
+        visual.run_until_parked();
+        home.read_with(visual, |h, _| {
+            assert_eq!(
+                h.drafts.get(&pid).unwrap().folders,
+                vec!["/home/dev/checkout-web"]
+            );
+        });
+
+        // 6. Render cleanly in both Light and Dark themes.
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            visual.update(|window, cx| {
+                Theme::change(mode, Some(window), cx);
+                window.refresh();
+            });
+            visual.run_until_parked();
+            let expected_surface = visual.update(|_, cx| States::current(cx).surface.0);
+            assert_eq!(
+                crate::ui::tests::fill(visual, CARD_SEL),
+                Some(expected_surface),
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn empty_home_hides_attention_section_and_renders_quietly(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx).unwrap();
+            cx.set_global(Clock::Fixed("2026-12-15T11:24:00Z".parse().unwrap()));
+        });
+        let (_, visual) = cx.add_window_view(|_, cx| HomeHarness {
+            home: cx.new(HomeView::new),
+        });
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("home-attention-list").is_none());
     }
 }

@@ -1,0 +1,774 @@
+//! Proposed workstream card rendering and pure formatting helpers for the Home screen.
+
+use armageddon_proto::local_api::events::FoundEvent;
+use armageddon_proto::local_api::workstreams::{
+    Priority, WorkstreamHead, WorkstreamProposal, WorkstreamState as ProtoWorkstreamState,
+};
+use gpui::{
+    App, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px,
+};
+use gpui_component::input::InputState;
+use gpui_component::{ActiveTheme as _, h_flex, v_flex};
+use jiff::Timestamp;
+
+use super::HomeView;
+use crate::agents::words::visible;
+use crate::identity::source_display_name;
+use crate::inbox::words::span;
+use crate::model::WorkstreamState;
+use crate::theme::States;
+use crate::ui::{
+    self, ButtonHeight, ButtonKind, ButtonState, FieldLook, StyledExt as _, button, icon,
+    state_glyph, text,
+};
+
+pub(crate) const PRIORITY_OPTIONS: [&str; 4] = ["Urgent", "High", "Normal", "Low"];
+
+pub(crate) fn priority_index(priority: Priority) -> usize {
+    match priority {
+        Priority::Urgent => 0,
+        Priority::High => 1,
+        Priority::Normal => 2,
+        Priority::Low => 3,
+    }
+}
+
+pub(crate) fn priority_from_index(index: usize) -> Priority {
+    match index {
+        0 => Priority::Urgent,
+        1 => Priority::High,
+        2 => Priority::Normal,
+        _ => Priority::Low,
+    }
+}
+
+pub(crate) fn workstream_state(ws: &WorkstreamHead) -> WorkstreamState {
+    if ws.needs_you > 0 {
+        return WorkstreamState::NeedsYou;
+    }
+    match ws.state {
+        ProtoWorkstreamState::Doing => WorkstreamState::Working,
+        ProtoWorkstreamState::Waiting => WorkstreamState::Waiting,
+        ProtoWorkstreamState::Next => WorkstreamState::Next,
+        ProtoWorkstreamState::Done | ProtoWorkstreamState::Archived => WorkstreamState::Done,
+    }
+}
+
+pub(crate) fn current_home_dir() -> Option<String> {
+    std::env::var("HOME").ok().filter(|h| !h.is_empty())
+}
+
+/// Shortens `folder` for display by replacing a leading `$HOME` path component with `~`, while
+/// leaving the canonical path in state untouched.
+pub(crate) fn display_folder_path(folder: &str, home: Option<&str>) -> String {
+    if let Some(home) = home {
+        let trimmed = home.trim_end_matches('/');
+        if !trimmed.is_empty() {
+            if folder == trimmed {
+                return "~".to_owned();
+            }
+            if let Some(rest) = folder.strip_prefix(trimmed)
+                && rest.starts_with('/')
+            {
+                return visible(&format!("~{rest}"));
+            }
+        }
+    }
+    visible(folder)
+}
+
+/// Up to `limit` distinct bridge IDs from `events`, preserving first-seen order.
+pub(crate) fn distinct_sources(events: &[FoundEvent], limit: usize) -> Vec<&str> {
+    let mut out = Vec::new();
+    if limit == 0 {
+        return out;
+    }
+    for ev in events {
+        let id = ev.bridge.as_str();
+        if !out.contains(&id) {
+            out.push(id);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Comma-separated distinct source display names for a disclosure hint (e.g. `"Slack, Sentry"`).
+pub(crate) fn source_names_hint(events: &[FoundEvent]) -> Option<String> {
+    let sources = distinct_sources(events, usize::MAX);
+    if sources.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = sources
+        .into_iter()
+        .map(|s| visible(&source_display_name(s)))
+        .collect();
+    Some(names.join(", "))
+}
+
+fn collapse_visible(raw: &str) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    visible(&collapsed)
+}
+
+/// Single-line safe snippet for an event preview row: prefers title, then text, then subject title,
+/// falling back to the event kind. Collapses newlines/whitespace and escapes unsafe characters.
+pub(crate) fn event_snippet(ev: &FoundEvent) -> String {
+    let candidates = [
+        ev.event.title.as_deref(),
+        ev.event.text.as_ref().map(|t| t.as_str()),
+        ev.event.subject_title.as_deref(),
+    ];
+    for raw in candidates.into_iter().flatten() {
+        let cleaned = collapse_visible(raw);
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    collapse_visible(ev.event.kind.as_str())
+}
+
+/// Actor display name for an event row, falling back to the source's display name.
+pub(crate) fn event_actor_label(ev: &FoundEvent) -> String {
+    if let Some(actor) = &ev.event.actor {
+        if let Some(display) = actor
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return collapse_visible(display);
+        }
+        let name = actor.name.trim();
+        if !name.is_empty() {
+            return collapse_visible(name);
+        }
+    }
+    visible(&source_display_name(ev.bridge.as_str()))
+}
+
+pub(super) struct ProposalCardProps<'a> {
+    pub proposal: &'a WorkstreamProposal,
+    pub title: &'a str,
+    pub title_input: Entity<InputState>,
+    pub priority: Priority,
+    pub priority_focus: FocusHandle,
+    pub folders: &'a [String],
+    pub new_folder_input: Entity<InputState>,
+    pub events_focus: FocusHandle,
+    pub expanded: bool,
+    pub editing: bool,
+    pub merging: bool,
+    pub busy: bool,
+    pub error: Option<&'a str>,
+    pub workstreams: &'a [WorkstreamHead],
+    pub now: Timestamp,
+    pub home_dir: Option<&'a str>,
+}
+
+/// Quiet priority word rendered in rows (merge picker, attention list) when non-Normal.
+pub(super) fn quiet_row_priority(
+    priority: Priority,
+    include_low: bool,
+    cx: &App,
+) -> Option<gpui::Div> {
+    let states = States::current(cx);
+    let muted = cx.theme().muted_foreground;
+    let subtle = states.foreground_subtle.0;
+    match priority {
+        Priority::Urgent => Some(text(12., 500, states.failed.foreground.0, "Urgent").flex_none()),
+        Priority::High => Some(text(12., 400, muted, "High").flex_none()),
+        Priority::Low if include_low => Some(text(12., 400, subtle, "Low").flex_none()),
+        Priority::Normal | Priority::Low => None,
+    }
+}
+
+pub(super) fn render_proposal_card(
+    props: ProposalCardProps<'_>,
+    window: &mut Window,
+    cx: &mut Context<HomeView>,
+) -> gpui::Div {
+    let p = props.proposal;
+    let pid = p.id.clone();
+    let pid_str = p.id.to_string();
+    let theme = cx.theme();
+    let states = States::current(cx);
+    let is_dark = theme.mode.is_dark();
+    let fg = theme.foreground;
+    let muted = theme.muted_foreground;
+    let subtle = states.foreground_subtle.0;
+    let surface = states.surface.0;
+    let border_subtle = states.border_subtle.0;
+    let failed_fg = states.failed.foreground.0;
+    let accent = theme.accent;
+    let list_hover = theme.list_hover;
+    let inset_bg = if is_dark {
+        theme.background
+    } else {
+        gpui::white()
+    };
+
+    let shown_title = if props.title.trim().is_empty() {
+        p.title.as_str()
+    } else {
+        props.title
+    };
+    let sources = distinct_sources(&p.events, 3);
+    let age = span(props.now.as_second() - p.updated_at.as_jiff().as_second());
+
+    // 1. Header row: source logo cluster + clickable title + quiet right meta.
+    let pid_title = pid.clone();
+    let mut right_meta = h_flex().flex_none().gap(px(8.)).items_center().pt(px(2.));
+    match props.priority {
+        Priority::Urgent => {
+            right_meta = right_meta.child(text(12., 500, failed_fg, "Urgent"));
+        }
+        Priority::High => {
+            right_meta = right_meta.child(text(12., 500, fg, "High"));
+        }
+        Priority::Low => {
+            right_meta = right_meta.child(text(12., 400, subtle, "Low"));
+        }
+        Priority::Normal => {}
+    }
+    right_meta = right_meta.child(text(12., 400, subtle, age).tabular());
+
+    let header = h_flex()
+        .w_full()
+        .items_start()
+        .gap(px(10.))
+        .when(!sources.is_empty(), |row| {
+            row.child(
+                h_flex()
+                    .flex_none()
+                    .gap(px(4.))
+                    .mt(px(1.))
+                    .children(sources.into_iter().map(|b| ui::source_badge(b, 20., cx))),
+            )
+        })
+        .child(
+            div()
+                .id(SharedString::from(format!("home-title-{pid_str}")))
+                .debug_selector({
+                    let id = pid_str.clone();
+                    move || format!("home-title-{id}")
+                })
+                .flex_1()
+                .min_w_0()
+                .cursor_pointer()
+                .child(text(15., 600, fg, visible(shown_title)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.toggle_edit(&pid_title, window, cx);
+                })),
+        )
+        .child(right_meta);
+
+    // 2. Goal / Reasoning.
+    let goal = p.goal.as_deref().map(str::trim).filter(|g| !g.is_empty());
+    let why = p.why.trim();
+    let reasoning = match (goal, !why.is_empty()) {
+        (Some(g), true) if g != why => Some(
+            v_flex()
+                .w_full()
+                .gap(px(4.))
+                .child(text(13., 400, fg, visible(g)))
+                .child(text(12., 400, muted, visible(why)))
+                .into_any_element(),
+        ),
+        (Some(g), false) => Some(text(13., 400, fg, visible(g)).into_any_element()),
+        (_, true) => Some(text(13., 400, muted, visible(why)).into_any_element()),
+        (None, false) => None,
+    };
+
+    // 3. Quiet write folder chips (view mode only, when present).
+    let view_folders = (!props.folders.is_empty() && !props.editing).then(|| {
+        h_flex()
+            .flex_wrap()
+            .gap(px(6.))
+            .children(props.folders.iter().map(|folder| {
+                h_flex()
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(6.))
+                    .bg(inset_bg)
+                    .gap(px(5.))
+                    .items_center()
+                    .child(icon("folder", 12, subtle))
+                    .child(
+                        div()
+                            .mono()
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .text_color(fg)
+                            .child(display_folder_path(folder, props.home_dir)),
+                    )
+            }))
+    });
+
+    // 4. Grouped events disclosure + expanded inset list.
+    let events_section = (p.event_count > 0 || !p.events.is_empty()).then(|| {
+        let pid_events = pid.clone();
+        let label = format!(
+            "{} event{}",
+            p.event_count,
+            if p.event_count == 1 { "" } else { "s" }
+        );
+        let hint = source_names_hint(&p.events);
+        let toggle = ui::disclosure_hinted(
+            SharedString::from(format!("home-events-{pid_str}")),
+            label,
+            hint,
+            props.expanded,
+            &props.events_focus,
+            window,
+            cx,
+        )
+        .debug_selector({
+            let id = pid_str.clone();
+            move || format!("home-events-toggle-{id}")
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.toggle_events(&pid_events, cx);
+        }));
+
+        let mut box_el = v_flex().w_full().gap(px(8.)).child(h_flex().child(toggle));
+        if props.expanded {
+            let mut list = v_flex()
+                .w_full()
+                .rounded(px(8.))
+                .bg(inset_bg)
+                .overflow_hidden()
+                .when(!is_dark, |el| el.border_1().border_color(border_subtle))
+                .debug_selector({
+                    let id = pid_str.clone();
+                    move || format!("home-events-list-{id}")
+                });
+            if p.events.is_empty() {
+                list = list.child(div().px(px(12.)).py(px(9.)).child(text(
+                    12.,
+                    400,
+                    subtle,
+                    "No event previews included.",
+                )));
+            } else {
+                for (idx, ev) in p.events.iter().enumerate() {
+                    let actor = event_actor_label(ev);
+                    let location = ev
+                        .event
+                        .location
+                        .as_ref()
+                        .map(|l| l.label.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(collapse_visible);
+                    let ev_age =
+                        span(props.now.as_second() - ev.event.occurred_at.as_jiff().as_second());
+                    let snippet = event_snippet(ev);
+
+                    let top_line = h_flex()
+                        .w_full()
+                        .gap(px(6.))
+                        .items_center()
+                        .child(text(12., 500, fg, actor).flex_none())
+                        .when_some(location, |row, loc| {
+                            row.child(text(12., 400, subtle, loc).truncate().min_w_0())
+                        })
+                        .child(div().flex_1())
+                        .child(text(12., 400, subtle, ev_age).tabular().flex_none());
+
+                    let row = h_flex()
+                        .w_full()
+                        .px(px(12.))
+                        .py(px(9.))
+                        .gap(px(10.))
+                        .items_start()
+                        .when(idx > 0, |el| el.border_t_1().border_color(border_subtle))
+                        .child(ui::source_badge(ev.bridge.as_str(), 18., cx).mt(px(1.)))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.))
+                                .child(top_line)
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_size(px(13.))
+                                        .line_height(px(18.))
+                                        .text_color(muted)
+                                        .child(snippet),
+                                ),
+                        );
+                    list = list.child(row);
+                }
+            }
+            box_el = box_el.child(list);
+        }
+        box_el
+    });
+
+    // 5. On-demand inline customize drawer (only when editing == true).
+    let edit_drawer = props.editing.then(|| {
+        let this_weak = cx.weak_entity();
+        let pid_prio = pid.clone();
+        let pid_add = pid.clone();
+        let busy = props.busy;
+
+        let title_section = v_flex()
+            .w_full()
+            .gap(px(5.))
+            .child(text(12., 500, muted, "Title"))
+            .child(
+                ui::text_field(
+                    &props.title_input,
+                    false,
+                    FieldLook {
+                        disabled: busy,
+                        ..Default::default()
+                    },
+                    None,
+                    None,
+                    window,
+                    cx,
+                )
+                .debug_selector({
+                    let id = pid_str.clone();
+                    move || format!("home-edit-title-{id}")
+                }),
+            );
+
+        let priority_section = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(text(12., 500, muted, "Priority"))
+            .child(
+                ui::segmented(
+                    SharedString::from(format!("home-priority-{pid_str}")),
+                    &PRIORITY_OPTIONS,
+                    priority_index(props.priority),
+                    &props.priority_focus,
+                    move |idx, _, cx| {
+                        let _ = this_weak.update(cx, |this, cx| {
+                            this.set_priority(&pid_prio, priority_from_index(idx), cx);
+                        });
+                    },
+                    window,
+                    cx,
+                )
+                .debug_selector({
+                    let id = pid_str.clone();
+                    move || format!("home-edit-priority-{id}")
+                }),
+            );
+
+        let mut folders_section =
+            v_flex()
+                .w_full()
+                .gap(px(8.))
+                .child(text(12., 500, muted, "Write folders"));
+
+        if !props.folders.is_empty() {
+            let mut chips = h_flex().flex_wrap().gap(px(6.));
+            for (idx, folder) in props.folders.iter().enumerate() {
+                let pid_rm = pid.clone();
+                chips = chips.child(
+                    h_flex()
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(px(6.))
+                        .bg(surface)
+                        .gap(px(5.))
+                        .items_center()
+                        .child(icon("folder", 12, subtle))
+                        .child(
+                            div()
+                                .mono()
+                                .text_size(px(12.))
+                                .line_height(px(16.))
+                                .text_color(fg)
+                                .child(display_folder_path(folder, props.home_dir)),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "home-rm-folder-{pid_str}-{idx}"
+                                )))
+                                .p(px(2.))
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(accent))
+                                .child(icon("x", 12, muted))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.remove_folder(&pid_rm, idx, cx);
+                                })),
+                        ),
+                );
+            }
+            folders_section = folders_section.child(chips);
+        }
+
+        let add_row = h_flex()
+            .w_full()
+            .gap(px(8.))
+            .items_center()
+            .child(
+                div().flex_1().min_w_0().child(
+                    ui::text_field(
+                        &props.new_folder_input,
+                        true,
+                        FieldLook {
+                            disabled: busy,
+                            ..Default::default()
+                        },
+                        Some(icon("folder", 14, subtle).into_any_element()),
+                        None,
+                        window,
+                        cx,
+                    )
+                    .debug_selector({
+                        let id = pid_str.clone();
+                        move || format!("home-edit-folder-{id}")
+                    }),
+                ),
+            )
+            .child(
+                button(
+                    SharedString::from(format!("home-add-folder-{pid_str}")),
+                    "Add",
+                    ButtonKind::Secondary,
+                    ButtonHeight::Regular,
+                    if busy {
+                        ButtonState::Disabled
+                    } else {
+                        ButtonState::Ready
+                    },
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.add_folder(&pid_add, window, cx);
+                })),
+            );
+        folders_section = folders_section.child(add_row);
+
+        v_flex()
+            .w_full()
+            .rounded(px(10.))
+            .bg(inset_bg)
+            .p(px(14.))
+            .gap(px(12.))
+            .when(!is_dark, |el| el.border_1().border_color(border_subtle))
+            .debug_selector({
+                let id = pid_str.clone();
+                move || format!("home-edit-drawer-{id}")
+            })
+            .child(title_section)
+            .child(priority_section)
+            .child(folders_section)
+    });
+
+    // 6. Inline merge picker (only when merging == true and targets exist).
+    let merge_picker = (props.merging && !props.workstreams.is_empty()).then(|| {
+        let pid_close = pid.clone();
+        let mut picker = v_flex()
+            .w_full()
+            .rounded(px(10.))
+            .bg(inset_bg)
+            .overflow_hidden()
+            .when(!is_dark, |el| el.border_1().border_color(border_subtle))
+            .debug_selector({
+                let id = pid_str.clone();
+                move || format!("home-merge-picker-{id}")
+            })
+            .child(
+                h_flex()
+                    .w_full()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .justify_between()
+                    .items_center()
+                    .child(text(12., 500, subtle, "Merge into workstream"))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("home-merge-close-{pid_str}")))
+                            .p(px(2.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(accent))
+                            .child(icon("x", 12, subtle))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_merge(&pid_close, cx);
+                            })),
+                    ),
+            );
+
+        for ws in props.workstreams {
+            let pid_m = pid.clone();
+            let wsid = ws.id.clone();
+            let priority_word = quiet_row_priority(ws.priority, true, cx);
+            picker = picker.child(
+                h_flex()
+                    .id(SharedString::from(format!(
+                        "home-merge-target-{pid_str}-{}",
+                        ws.id
+                    )))
+                    .w_full()
+                    .px(px(12.))
+                    .py(px(9.))
+                    .gap(px(10.))
+                    .items_center()
+                    .border_t_1()
+                    .border_color(border_subtle)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(list_hover))
+                    .child(state_glyph(workstream_state(ws), cx))
+                    .child(text(13., 500, fg, visible(&ws.title)).truncate().min_w_0())
+                    .children(priority_word)
+                    .child(div().flex_1())
+                    .child(icon("arrow-right", 14, subtle))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.merge(pid_m.clone(), wsid.clone(), cx);
+                    })),
+            );
+        }
+        picker
+    });
+
+    // 7. Inline error.
+    let error_el = props.error.map(|err| ui::field_problem(err.to_owned(), cx));
+
+    let body = v_flex()
+        .w_full()
+        .px(px(20.))
+        .py(px(18.))
+        .gap(px(12.))
+        .child(header)
+        .children(reasoning)
+        .children(view_folders)
+        .children(events_section)
+        .children(edit_drawer)
+        .children(merge_picker)
+        .children(error_el);
+
+    // Footer action bar.
+    let busy = props.busy;
+    let quiet_state = if busy {
+        ButtonState::Disabled
+    } else {
+        ButtonState::Ready
+    };
+    let pid_discard = pid.clone();
+    let pid_merge = pid.clone();
+    let pid_edit = pid.clone();
+    let proposal_for_approve = p.clone();
+
+    let footer = h_flex()
+        .w_full()
+        .px(px(20.))
+        .py(px(12.))
+        .border_t_1()
+        .border_color(border_subtle)
+        .items_center()
+        .gap(px(4.))
+        .child(
+            div()
+                .debug_selector({
+                    let id = pid_str.clone();
+                    move || format!("home-btn-discard-{id}")
+                })
+                .child(
+                    button(
+                        SharedString::from(format!("home-discard-{pid_str}")),
+                        "Discard",
+                        ButtonKind::Plain,
+                        ButtonHeight::Regular,
+                        quiet_state,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.discard(pid_discard.clone(), cx);
+                    })),
+                ),
+        )
+        .when(!props.workstreams.is_empty(), |row| {
+            row.child(
+                div()
+                    .debug_selector({
+                        let id = pid_str.clone();
+                        move || format!("home-btn-merge-{id}")
+                    })
+                    .child(
+                        button(
+                            SharedString::from(format!("home-merge-{pid_str}")),
+                            "Merge into…",
+                            ButtonKind::Plain,
+                            ButtonHeight::Regular,
+                            quiet_state,
+                            cx,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_merge(&pid_merge, cx);
+                        })),
+                    ),
+            )
+        })
+        .child(
+            div()
+                .debug_selector({
+                    let id = pid_str.clone();
+                    move || format!("home-btn-edit-{id}")
+                })
+                .child(
+                    button(
+                        SharedString::from(format!("home-edit-{pid_str}")),
+                        if props.editing { "Done" } else { "Edit" },
+                        ButtonKind::Plain,
+                        ButtonHeight::Regular,
+                        quiet_state,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.toggle_edit(&pid_edit, window, cx);
+                    })),
+                ),
+        )
+        .child(div().flex_1())
+        .child(
+            div()
+                .debug_selector({
+                    let id = pid_str.clone();
+                    move || format!("home-btn-approve-{id}")
+                })
+                .child(
+                    button(
+                        SharedString::from(format!("home-approve-{pid_str}")),
+                        "Approve",
+                        ButtonKind::Primary,
+                        ButtonHeight::Regular,
+                        if busy {
+                            ButtonState::Busy
+                        } else {
+                            ButtonState::Ready
+                        },
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.approve(&proposal_for_approve, cx);
+                    })),
+                ),
+        );
+
+    v_flex()
+        .w_full()
+        .rounded(px(12.))
+        .bg(surface)
+        .overflow_hidden()
+        .debug_selector(move || format!("home-proposal-card-{pid_str}"))
+        .child(body)
+        .child(footer)
+}

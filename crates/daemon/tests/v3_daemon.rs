@@ -278,6 +278,7 @@ async fn categorizer_batch_mn_link_proposals_approve_merge_discard_and_home_topi
                 proposal_priority: Some(Priority::High),
                 proposal_folders: Vec::new(),
                 why: "New incident".into(),
+                fast_link_key: None,
             },
             CategorizedEvent {
                 key: EventKey {
@@ -292,6 +293,7 @@ async fn categorizer_batch_mn_link_proposals_approve_merge_discard_and_home_topi
                 proposal_priority: Some(Priority::Low),
                 proposal_folders: Vec::new(),
                 why: "Second proposal".into(),
+                fast_link_key: None,
             },
             CategorizedEvent {
                 key: EventKey {
@@ -306,8 +308,10 @@ async fn categorizer_batch_mn_link_proposals_approve_merge_discard_and_home_topi
                 proposal_priority: None,
                 proposal_folders: Vec::new(),
                 why: "Matches existing WS".into(),
+                fast_link_key: None,
             },
         ],
+        fast_link_rules: Vec::new(),
         cost_usd: None,
         model: None,
         version: None,
@@ -376,7 +380,9 @@ async fn categorizer_batch_mn_link_proposals_approve_merge_discard_and_home_topi
             proposal_priority: Some(Priority::Normal),
             proposal_folders: Vec::new(),
             why: "Related to existing WS".into(),
+            fast_link_key: None,
         }],
+        fast_link_rules: Vec::new(),
         cost_usd: None,
         model: None,
         version: None,

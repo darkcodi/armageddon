@@ -9,9 +9,11 @@ use std::sync::Arc;
 use armageddon_agents::categorizer::{ActiveWorkstream, PendingProposal};
 use armageddon_agents::host::store::Current;
 use armageddon_agents::host::{
-    AskChanges, AskSaved, CategorizeWrite, EventWorkstream, HostSessionId, HostStore, IntakeStore,
+    AskChanges, AskSaved, CategorizeWrite, EventWorkstream, FastLinkRule as HostFastLinkRule,
+    FastLinkRuleKind as HostFastLinkRuleKind, FastLinkRuleTargetInput as HostFastLinkTargetInput,
+    FastLinkTarget as HostFastLinkTarget, FastLinkWrite, HostSessionId, HostStore, IntakeStore,
     Interrupted, LiveSessionConfig, MAX_EVENTS_AFTER, NewAsk, RunOutcome, SessionRecord,
-    StoreError, StoredEvent, WaitingQuestion,
+    StoreError, StoredEvent, UpsertFastLinkRule as HostUpsertFastLinkRule, WaitingQuestion,
 };
 use armageddon_agents::mcp::RunRef;
 use armageddon_agents::model::{AgentKind, SubagentCapability};
@@ -19,9 +21,12 @@ use armageddon_agents::runtime::BoxFuture;
 use armageddon_agents::sandbox::{canonical_existing, default_deny_read_with_socket};
 use armageddon_core::store::{
     AgentsError, AskChanges as CoreChanges, AskSaved as CoreSaved, CategorizationBatch,
-    CategorizeAction as CoreCatAction, CategorizeItem, NewAsk as CoreAsk, NewWorkstreamProposal,
-    OpenWorkContext, RunOutcome as CoreOutcome, SessionRecord as CoreRecord, Store,
-    StoreError as CoreError,
+    CategorizeAction as CoreCatAction, CategorizeItem, FastLinkBatch,
+    FastLinkRuleKind as CoreFastLinkRuleKind, FastLinkRuleRecord as CoreFastLinkRuleRecord,
+    FastLinkRuleTargetInput as CoreFastLinkTargetInput, FastLinkTarget as CoreFastLinkTarget,
+    NewAsk as CoreAsk, NewWorkstreamProposal, OpenWorkContext, RunOutcome as CoreOutcome,
+    SessionRecord as CoreRecord, Store, StoreError as CoreError,
+    UpsertFastLinkRule as CoreUpsertFastLinkRule,
 };
 use armageddon_proto::ids::{BridgeId, EventId, Ref};
 use armageddon_proto::local_api::agents::SessionState;
@@ -598,6 +603,68 @@ impl HostStore for CoreStore {
     }
 }
 
+fn to_core_rule_kind(kind: HostFastLinkRuleKind) -> CoreFastLinkRuleKind {
+    match kind {
+        HostFastLinkRuleKind::Subject => CoreFastLinkRuleKind::Subject,
+        HostFastLinkRuleKind::Template => CoreFastLinkRuleKind::Template,
+    }
+}
+
+fn from_core_rule_kind(kind: CoreFastLinkRuleKind) -> HostFastLinkRuleKind {
+    match kind {
+        CoreFastLinkRuleKind::Subject => HostFastLinkRuleKind::Subject,
+        CoreFastLinkRuleKind::Template => HostFastLinkRuleKind::Template,
+    }
+}
+
+fn from_core_rule_target(target: CoreFastLinkTarget) -> HostFastLinkTarget {
+    match target {
+        CoreFastLinkTarget::Workstreams(ids) => HostFastLinkTarget::Workstreams(ids),
+        CoreFastLinkTarget::Proposal(pid) => HostFastLinkTarget::Proposal(pid),
+        CoreFastLinkTarget::Discard => HostFastLinkTarget::Discard,
+    }
+}
+
+fn to_core_rule_target(target: HostFastLinkTargetInput) -> CoreFastLinkTargetInput {
+    match target {
+        HostFastLinkTargetInput::Workstreams(ids) => CoreFastLinkTargetInput::Workstreams(ids),
+        HostFastLinkTargetInput::Proposal(pid) => CoreFastLinkTargetInput::Proposal(pid),
+        HostFastLinkTargetInput::NewProposal { temp_key } => {
+            CoreFastLinkTargetInput::NewProposal { temp_key }
+        }
+        HostFastLinkTargetInput::Discard => CoreFastLinkTargetInput::Discard,
+    }
+}
+
+fn to_core_upsert_rule(rule: HostUpsertFastLinkRule) -> CoreUpsertFastLinkRule {
+    CoreUpsertFastLinkRule {
+        rule_key: rule.rule_key,
+        rule_kind: to_core_rule_kind(rule.rule_kind),
+        bridge: rule.bridge,
+        event_kind: rule.event_kind,
+        subject: rule.subject,
+        meta_key: rule.meta_key,
+        token_len: rule.token_len,
+        template: rule.template,
+        target: to_core_rule_target(rule.target),
+        hits_delta: rule.hits_delta,
+    }
+}
+
+fn from_core_rule(rule: CoreFastLinkRuleRecord) -> HostFastLinkRule {
+    HostFastLinkRule {
+        rule_key: rule.rule_key,
+        rule_kind: from_core_rule_kind(rule.rule_kind),
+        bridge: rule.bridge,
+        event_kind: rule.event_kind,
+        subject: rule.subject,
+        meta_key: rule.meta_key,
+        token_len: rule.token_len,
+        template: rule.template,
+        target: from_core_rule_target(rule.target),
+    }
+}
+
 fn build_batch(write: CategorizeWrite) -> CategorizationBatch {
     let mut new_props: BTreeMap<String, NewWorkstreamProposal> = BTreeMap::new();
     let mut items: Vec<CategorizeItem> = Vec::with_capacity(write.decisions.len());
@@ -649,6 +716,7 @@ fn build_batch(write: CategorizeWrite) -> CategorizationBatch {
             event_id: d.key.id,
             why: (!d.why.is_empty()).then_some(d.why),
             action,
+            fast_link_key: d.fast_link_key,
         });
     }
     CategorizationBatch {
@@ -656,7 +724,53 @@ fn build_batch(write: CategorizeWrite) -> CategorizationBatch {
         through: write.through,
         new_proposals: new_props.into_values().collect(),
         items,
+        fast_link_rules: write
+            .fast_link_rules
+            .into_iter()
+            .map(to_core_upsert_rule)
+            .collect(),
     }
+}
+
+fn build_fast_link_batch(write: FastLinkWrite) -> Result<FastLinkBatch, StoreError> {
+    let mut items: Vec<CategorizeItem> = Vec::with_capacity(write.decisions.len());
+    for d in write.decisions {
+        let action = match d.action {
+            armageddon_agents::categorizer::CategorizeAction::Link => {
+                let workstream_ids: Vec<WorkstreamId> = d
+                    .workstream_ids
+                    .into_iter()
+                    .filter_map(|id| id.parse::<WorkstreamId>().ok())
+                    .collect();
+                CoreCatAction::Link { workstream_ids }
+            }
+            armageddon_agents::categorizer::CategorizeAction::ProposeWorkstream => {
+                let Some(key) = d.proposal_key else {
+                    return Err(StoreError::Failed(
+                        "fast-link proposal decision missing proposal_key".into(),
+                    ));
+                };
+                let pid = key.parse::<WorkstreamProposalId>().map_err(|e| {
+                    StoreError::Failed(format!("invalid proposal_id in fast link '{key}': {e}"))
+                })?;
+                CoreCatAction::AttachProposal { proposal_id: pid }
+            }
+            armageddon_agents::categorizer::CategorizeAction::Discard => CoreCatAction::Discard,
+        };
+        items.push(CategorizeItem {
+            bridge: d.key.bridge,
+            event_id: d.key.id,
+            why: (!d.why.is_empty()).then_some(d.why),
+            action,
+            fast_link_key: d.fast_link_key,
+        });
+    }
+    Ok(FastLinkBatch {
+        at: write.at,
+        through: write.through,
+        items,
+        rules: write.rules.into_iter().map(to_core_upsert_rule).collect(),
+    })
 }
 
 impl IntakeStore for CoreStore {
@@ -679,6 +793,8 @@ impl IntakeStore for CoreStore {
             Ok(events
                 .into_iter()
                 .map(|e| {
+                    let workstreams: Vec<WorkstreamId> =
+                        e.workstreams.iter().map(|w| w.id.clone()).collect();
                     let workstream = e.workstreams.into_iter().next().map(|w| EventWorkstream {
                         id: w.id,
                         title: w.title,
@@ -690,9 +806,11 @@ impl IntakeStore for CoreStore {
                             event: e.event.event,
                             revision: e.event.revision,
                             workstream,
+                            workstreams,
                             answered: e.answered,
                             history: e.history,
                             sent_by_armageddon: e.sent_by_armageddon,
+                            already_categorized: e.already_categorized,
                         },
                     )
                 })
@@ -807,6 +925,33 @@ impl IntakeStore for CoreStore {
         Box::pin(async move {
             self.write(|s, _| Ok(s.agent_settings()?.categorizer.notes))
                 .await
+        })
+    }
+
+    fn active_fast_link_rules(
+        &self,
+        at: Timestamp,
+    ) -> BoxFuture<'_, Result<Vec<HostFastLinkRule>, StoreError>> {
+        Box::pin(async move {
+            let rules = self.read(move |s| s.active_fast_link_rules(at)).await?;
+            Ok(rules.into_iter().map(from_core_rule).collect())
+        })
+    }
+
+    fn apply_fast_links(&self, write: FastLinkWrite) -> BoxFuture<'_, Result<(), StoreError>> {
+        Box::pin(async move {
+            let batch = build_fast_link_batch(write)?;
+            self.write(move |s, changes| {
+                let res = s.apply_fast_links(&batch)?;
+                if res.proposals_changed {
+                    changes.home();
+                }
+                if !res.wake_workstreams.is_empty() {
+                    changes.touch_workstreams(&res.wake_workstreams);
+                }
+                Ok(())
+            })
+            .await
         })
     }
 

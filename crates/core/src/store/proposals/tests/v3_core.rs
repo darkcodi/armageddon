@@ -11,7 +11,7 @@ use armageddon_proto::local_api::ProposalState;
 use armageddon_proto::local_api::events::{
     EventCatStatus, EventStatusFilter, ListEvents, RelinkEvent,
 };
-use armageddon_proto::local_api::ids::{SessionId, WorkstreamProposalId};
+use armageddon_proto::local_api::ids::{SessionId, WorkstreamId, WorkstreamProposalId};
 use armageddon_proto::local_api::proposals::{AgentKind, SubagentCapability};
 use armageddon_proto::local_api::workstreams::{
     AddCommitment, ApproveWorkstreamProposal, CreateWorkstream, DeleteCommitment, DeleteWorkstream,
@@ -22,7 +22,9 @@ use armageddon_proto::{Event, OpaqueId, PerItem};
 
 use super::*;
 use crate::store::agents::{
-    CategorizationBatch, CategorizeAction, CategorizeItem, NewWorkstreamProposal, SessionRecord,
+    AgentsError, CategorizationBatch, CategorizeAction, CategorizeItem, FastLinkBatch,
+    FastLinkRuleKind, FastLinkRuleTargetInput, FastLinkTarget, NewWorkstreamProposal,
+    SUBJECT_RULE_TTL_SECS, SessionRecord, TEMPLATE_RULE_TTL_SECS, UpsertFastLinkRule,
 };
 use crate::store::events::last_change;
 use crate::store::schema::{APPLICATION_ID, MIGRATIONS, REBUILDS};
@@ -43,7 +45,7 @@ fn make_event(id: &str, subject: &str, occurred: &str, text: &str) -> PerItem<Ev
 
 #[test]
 fn clean_v1_schema_sets_arm3_application_id_and_rejects_foreign_db() {
-    assert_eq!(MIGRATIONS.len(), 1);
+    assert_eq!(MIGRATIONS.len(), 2);
     assert!(REBUILDS.is_empty());
 
     let dir = tempfile::tempdir().unwrap();
@@ -353,6 +355,7 @@ fn categorizer_batch_proposals_approve_merge_discard_events_list_and_relink() {
                     action: CategorizeAction::Link {
                         workstream_ids: vec![ws_a.clone(), ws_b.clone()],
                     },
+                    fast_link_key: None,
                 },
                 CategorizeItem {
                     bridge: slack.clone(),
@@ -361,14 +364,17 @@ fn categorizer_batch_proposals_approve_merge_discard_events_list_and_relink() {
                     action: CategorizeAction::ProposeNew {
                         temp_key: "p1".into(),
                     },
+                    fast_link_key: None,
                 },
                 CategorizeItem {
                     bridge: slack.clone(),
                     event_id: "slack:msg:c:3".parse().unwrap(),
                     why: Some("Noise".into()),
                     action: CategorizeAction::Discard,
+                    fast_link_key: None,
                 },
             ],
+            fast_link_rules: vec![],
         })
         .unwrap();
     assert_eq!(res1.wake_workstreams.len(), 2);
@@ -416,7 +422,9 @@ fn categorizer_batch_proposals_approve_merge_discard_events_list_and_relink() {
                 action: CategorizeAction::AttachProposal {
                     proposal_id: prop_id.clone(),
                 },
+                fast_link_key: None,
             }],
+            fast_link_rules: vec![],
         })
         .unwrap();
     assert!(res2.proposals_changed);
@@ -512,6 +520,7 @@ fn categorizer_batch_proposals_approve_merge_discard_events_list_and_relink() {
                     action: CategorizeAction::ProposeNew {
                         temp_key: "pm".into(),
                     },
+                    fast_link_key: None,
                 },
                 CategorizeItem {
                     bridge: slack.clone(),
@@ -520,8 +529,10 @@ fn categorizer_batch_proposals_approve_merge_discard_events_list_and_relink() {
                     action: CategorizeAction::ProposeNew {
                         temp_key: "pd".into(),
                     },
+                    fast_link_key: None,
                 },
             ],
+            fast_link_rules: vec![],
         })
         .unwrap();
     let merge_id = res3.created_proposals[0].clone();
@@ -638,7 +649,9 @@ fn apply_categorization_batch_sanitizes_suggested_folders() {
                 action: CategorizeAction::ProposeNew {
                     temp_key: "p_folders".into(),
                 },
+                fast_link_key: None,
             }],
+            fast_link_rules: vec![],
         })
         .unwrap();
     let prop_id = res.created_proposals[0].clone();
@@ -784,4 +797,1064 @@ fn approve_workstream_proposal_refuses_preexisting_invalid_stored_folders() {
         )
         .unwrap();
     assert_eq!(head.folders, vec!["/repo/fixed"]);
+}
+
+fn ts_plus(base: jiff::Timestamp, secs: i64) -> armageddon_proto::Timestamp {
+    base.checked_add(jiff::SignedDuration::from_secs(secs))
+        .unwrap()
+        .into()
+}
+
+fn create_ws(store: &mut Store, key: &str, title: &str) -> WorkstreamId {
+    store
+        .create_workstream(
+            &CreateWorkstream {
+                key: OpaqueId::try_from(key).unwrap(),
+                title: title.into(),
+                goal: None,
+                priority: Priority::Normal,
+                links: vec![],
+                folders: vec![],
+            },
+            t("09:00"),
+        )
+        .unwrap()
+        .0
+        .id
+}
+
+fn subject_rule(
+    bridge: &BridgeId,
+    subject: &str,
+    target: FastLinkRuleTargetInput,
+) -> UpsertFastLinkRule {
+    UpsertFastLinkRule {
+        rule_key: format!("sub:{}:{subject}", bridge.as_str()),
+        rule_kind: FastLinkRuleKind::Subject,
+        bridge: bridge.clone(),
+        event_kind: "message.channel".into(),
+        subject: subject.into(),
+        meta_key: String::new(),
+        token_len: 0,
+        template: String::new(),
+        target,
+        hits_delta: 1,
+    }
+}
+
+fn template_rule(
+    key: &str,
+    bridge: &BridgeId,
+    subject: &str,
+    template: &str,
+    target: FastLinkRuleTargetInput,
+    hits_delta: u64,
+) -> UpsertFastLinkRule {
+    UpsertFastLinkRule {
+        rule_key: key.into(),
+        rule_kind: FastLinkRuleKind::Template,
+        bridge: bridge.clone(),
+        event_kind: "message.channel".into(),
+        subject: subject.into(),
+        meta_key: "bot:deploy".into(),
+        token_len: 4,
+        template: template.into(),
+        target,
+        hits_delta,
+    }
+}
+
+#[test]
+fn v1_to_v2_migration_upgrades_existing_arm3_db_preserving_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v1_arm3.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.pragma_update(None, "user_version", 1i64).unwrap();
+        conn.pragma_update(None, "application_id", APPLICATION_ID)
+            .unwrap();
+        conn.execute(
+            "INSERT INTO workstreams (id, title, state, priority, created_at, updated_at)
+             VALUES ('ws_01JFV1MIG0000000000000001', 'Existing WS', 'doing', 'high', 100, 100)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO event_categorizations
+               (bridge_id, event_id, status, why, categorized_at)
+             VALUES ('slack', 'slack:msg:c:old', 'linked', 'Before V2', 200)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 2);
+    assert_eq!(Store::known_version(), 2);
+
+    let ws_title: String = store
+        .connection()
+        .query_row(
+            "SELECT title FROM workstreams WHERE id = 'ws_01JFV1MIG0000000000000001'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ws_title, "Existing WS");
+
+    let (status, why, fast_link_key): (String, Option<String>, Option<String>) = store
+        .connection()
+        .query_row(
+            "SELECT status, why, fast_link_key FROM event_categorizations
+             WHERE bridge_id = 'slack' AND event_id = 'slack:msg:c:old'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(status, "linked");
+    assert_eq!(why.as_deref(), Some("Before V2"));
+    assert_eq!(fast_link_key, None);
+
+    assert!(
+        store
+            .active_fast_link_rules(t("10:00").into())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn categorization_batch_saves_fast_link_rules_and_active_filters_targets_and_expiry() {
+    let mut store = world();
+    let slack = bridge("slack");
+    store.begin_intake().unwrap();
+
+    let ws_active = create_ws(&mut store, "fl-ws-active", "Active");
+    let ws_done = create_ws(&mut store, "fl-ws-done", "Done");
+    let ws_archived = create_ws(&mut store, "fl-ws-arch", "Archived");
+    let ws_deleted = create_ws(&mut store, "fl-ws-del", "Deleted");
+
+    let (resp, _) = store
+        .ingest_events(
+            &slack,
+            &[
+                make_event(
+                    "slack:msg:c:fl1",
+                    "slack:msg:c:fl1",
+                    "10:01",
+                    "active thread",
+                ),
+                make_event(
+                    "slack:msg:c:fl2",
+                    "slack:msg:c:fl2",
+                    "10:02",
+                    "alert 42 failed",
+                ),
+                make_event(
+                    "slack:msg:c:fl3",
+                    "slack:msg:c:fl3",
+                    "10:03",
+                    "heartbeat 99",
+                ),
+            ],
+            t("10:04"),
+        )
+        .unwrap();
+    assert!(resp.rejected.is_empty());
+    let through1 = last_change(store.connection()).unwrap();
+    let batch_at = t("10:05");
+
+    let res = store
+        .apply_categorization_batch(&CategorizationBatch {
+            at: batch_at.into(),
+            through: through1,
+            new_proposals: vec![NewWorkstreamProposal {
+                temp_key: "p_new".into(),
+                title: "Alert investigation".into(),
+                goal: None,
+                priority: Priority::High,
+                folders: vec![],
+                why: "Recurring alerts".into(),
+            }],
+            items: vec![
+                CategorizeItem {
+                    bridge: slack.clone(),
+                    event_id: "slack:msg:c:fl1".parse().unwrap(),
+                    why: Some("Matches active & done".into()),
+                    action: CategorizeAction::Link {
+                        workstream_ids: vec![ws_active.clone(), ws_done.clone()],
+                    },
+                    fast_link_key: Some("sub:slack:slack:msg:c:fl1".into()),
+                },
+                CategorizeItem {
+                    bridge: slack.clone(),
+                    event_id: "slack:msg:c:fl2".parse().unwrap(),
+                    why: Some("New alert stream".into()),
+                    action: CategorizeAction::ProposeNew {
+                        temp_key: "p_new".into(),
+                    },
+                    fast_link_key: Some("tpl:prop".into()),
+                },
+                CategorizeItem {
+                    bridge: slack.clone(),
+                    event_id: "slack:msg:c:fl3".parse().unwrap(),
+                    why: Some("Noise".into()),
+                    action: CategorizeAction::Discard,
+                    fast_link_key: Some("tpl:noise".into()),
+                },
+            ],
+            fast_link_rules: vec![
+                subject_rule(
+                    &slack,
+                    "slack:msg:c:fl1",
+                    FastLinkRuleTargetInput::Workstreams(vec![ws_active.clone(), ws_done.clone()]),
+                ),
+                subject_rule(
+                    &slack,
+                    "slack:msg:c:arch",
+                    FastLinkRuleTargetInput::Workstreams(vec![ws_archived.clone()]),
+                ),
+                subject_rule(
+                    &slack,
+                    "slack:msg:c:del",
+                    FastLinkRuleTargetInput::Workstreams(vec![ws_deleted.clone()]),
+                ),
+                // Subject + Discard must never be persisted.
+                subject_rule(
+                    &slack,
+                    "slack:msg:c:skip_discard",
+                    FastLinkRuleTargetInput::Discard,
+                ),
+                template_rule(
+                    "tpl:prop",
+                    &slack,
+                    "slack:msg:c:fl2",
+                    "alert <*> failed",
+                    FastLinkRuleTargetInput::NewProposal {
+                        temp_key: "p_new".into(),
+                    },
+                    1,
+                ),
+                template_rule(
+                    "tpl:noise",
+                    &slack,
+                    "slack:msg:c:fl3",
+                    "heartbeat <*>",
+                    FastLinkRuleTargetInput::Discard,
+                    1,
+                ),
+            ],
+        })
+        .unwrap();
+    let created_pid = res.created_proposals[0].clone();
+
+    // Subject + Discard was skipped, so only 5 rules were written.
+    assert_eq!(count(&store, "fast_link_rules"), 5);
+    let stored_key: Option<String> = store
+        .connection()
+        .query_row(
+            "SELECT fast_link_key FROM event_categorizations
+             WHERE bridge_id = 'slack' AND event_id = 'slack:msg:c:fl2'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_key.as_deref(), Some("tpl:prop"));
+
+    // Transition ws_done -> Done, ws_archived -> Archived, delete ws_deleted.
+    store
+        .update_workstream(
+            &UpdateWorkstream {
+                id: ws_done,
+                title: None,
+                goal: None,
+                state: Some(WorkstreamState::Done),
+                priority: None,
+            },
+            t("10:06"),
+        )
+        .unwrap();
+    store
+        .update_workstream(
+            &UpdateWorkstream {
+                id: ws_archived,
+                title: None,
+                goal: None,
+                state: Some(WorkstreamState::Archived),
+                priority: None,
+            },
+            t("10:06"),
+        )
+        .unwrap();
+    store
+        .delete_workstream(&DeleteWorkstream { id: ws_deleted }, t("10:06"))
+        .unwrap();
+
+    // active_fast_link_rules filters done/archived/deleted workstreams and preserves active targets.
+    let active = store.active_fast_link_rules(ts_plus(batch_at, 60)).unwrap();
+    let keys: Vec<&str> = active.iter().map(|r| r.rule_key.as_str()).collect();
+    assert_eq!(
+        keys,
+        vec!["sub:slack:slack:msg:c:fl1", "tpl:noise", "tpl:prop"]
+    );
+
+    assert_eq!(active[0].rule_kind, FastLinkRuleKind::Subject);
+    assert_eq!(
+        active[0].target,
+        FastLinkTarget::Workstreams(vec![ws_active])
+    );
+    assert_eq!(
+        active[0].expires_at,
+        ts_plus(batch_at, SUBJECT_RULE_TTL_SECS)
+    );
+    assert_eq!(active[0].hits, 1);
+
+    assert_eq!(active[1].rule_kind, FastLinkRuleKind::Template);
+    assert_eq!(active[1].target, FastLinkTarget::Discard);
+    assert_eq!(
+        active[1].expires_at,
+        ts_plus(batch_at, TEMPLATE_RULE_TTL_SECS)
+    );
+
+    assert_eq!(active[2].rule_kind, FastLinkRuleKind::Template);
+    assert_eq!(active[2].target, FastLinkTarget::Proposal(created_pid));
+    assert_eq!(active[2].template, "alert <*> failed");
+    assert_eq!(
+        active[2].expires_at,
+        ts_plus(batch_at, TEMPLATE_RULE_TTL_SECS)
+    );
+
+    // At template TTL boundary, template rules expire while the 7-day subject rule remains active.
+    let after_template_ttl = store
+        .active_fast_link_rules(ts_plus(batch_at, TEMPLATE_RULE_TTL_SECS))
+        .unwrap();
+    assert_eq!(after_template_ttl.len(), 1);
+    assert_eq!(after_template_ttl[0].rule_key, "sub:slack:slack:msg:c:fl1");
+
+    // At subject TTL boundary, nothing remains active.
+    assert!(
+        store
+            .active_fast_link_rules(ts_plus(batch_at, SUBJECT_RULE_TTL_SECS))
+            .unwrap()
+            .is_empty()
+    );
+
+    // Next batch lazily prunes expired template rows from the table.
+    let (resp, _) = store
+        .ingest_events(
+            &slack,
+            &[make_event(
+                "slack:msg:c:fl4",
+                "slack:msg:c:fl4",
+                "10:10",
+                "ping",
+            )],
+            t("10:11"),
+        )
+        .unwrap();
+    assert!(resp.rejected.is_empty());
+    let through2 = last_change(store.connection()).unwrap();
+    store
+        .apply_categorization_batch(&CategorizationBatch {
+            at: ts_plus(batch_at, TEMPLATE_RULE_TTL_SECS),
+            through: through2,
+            new_proposals: vec![],
+            items: vec![],
+            fast_link_rules: vec![],
+        })
+        .unwrap();
+    assert_eq!(count(&store, "fast_link_rules"), 3);
+}
+
+#[test]
+fn apply_fast_links_through_none_and_some_hits_template_and_conflicts() {
+    let mut store = world();
+    let slack = bridge("slack");
+    let ws_a = create_ws(&mut store, "fl2-ws-a", "Deploys");
+    let ws_done = create_ws(&mut store, "fl2-ws-done", "Finished");
+    let cursor0 = store.begin_intake().unwrap();
+
+    let (resp, _) = store
+        .ingest_events(
+            &slack,
+            &[
+                make_event(
+                    "slack:msg:c:d1",
+                    "slack:msg:c:d1",
+                    "10:01",
+                    "deploy v1 to prod",
+                ),
+                make_event(
+                    "slack:msg:c:d2",
+                    "slack:msg:c:d2",
+                    "10:02",
+                    "deploy v2 to prod",
+                ),
+            ],
+            t("10:03"),
+        )
+        .unwrap();
+    assert!(resp.rejected.is_empty());
+
+    // Fast-link d1 with through: None -> cursor does not move, d1 becomes already_categorized.
+    let res1 = store
+        .apply_fast_links(&FastLinkBatch {
+            at: t("10:04").into(),
+            through: None,
+            items: vec![CategorizeItem {
+                bridge: slack.clone(),
+                event_id: "slack:msg:c:d1".parse().unwrap(),
+                why: Some("Fast linked".into()),
+                action: CategorizeAction::Link {
+                    workstream_ids: vec![ws_a.clone()],
+                },
+                fast_link_key: Some("tpl:deploy".into()),
+            }],
+            rules: vec![template_rule(
+                "tpl:deploy",
+                &slack,
+                "slack:msg:c:d1",
+                "deploy v1 to prod",
+                FastLinkRuleTargetInput::Workstreams(vec![ws_a.clone()]),
+                1,
+            )],
+        })
+        .unwrap();
+    assert_eq!(res1.wake_workstreams, vec![ws_a.clone()]);
+    assert_eq!(store.intake_cursor().unwrap(), Some(cursor0));
+
+    let intake_rows = store.intake_after(cursor0, 10, usize::MAX).unwrap();
+    let d1 = intake_rows
+        .iter()
+        .find(|e| e.event.event.id.as_str() == "slack:msg:c:d1")
+        .unwrap();
+    let d2 = intake_rows
+        .iter()
+        .find(|e| e.event.event.id.as_str() == "slack:msg:c:d2")
+        .unwrap();
+    assert!(d1.already_categorized);
+    assert!(!d2.already_categorized);
+
+    // An edited revision of d1 arriving after categorized_at clears already_categorized.
+    let (edit_resp, _) = store
+        .ingest_events(
+            &slack,
+            &[make_event(
+                "slack:msg:c:d1",
+                "slack:msg:c:d1",
+                "10:01",
+                "deploy v1 to prod (rolled back)",
+            )],
+            t("10:05"),
+        )
+        .unwrap();
+    assert_eq!(edit_resp.updated, 1);
+    let after_edit = store.intake_after(cursor0, 10, usize::MAX).unwrap();
+    let d1_edited = after_edit
+        .iter()
+        .find(|e| e.event.event.id.as_str() == "slack:msg:c:d1")
+        .unwrap();
+    assert!(!d1_edited.already_categorized);
+
+    // Fast-link d2 with through: Some(newest), bumping hits and generalizing template.
+    let through_seq = last_change(store.connection()).unwrap();
+    let res2 = store
+        .apply_fast_links(&FastLinkBatch {
+            at: t("10:06").into(),
+            through: Some(through_seq),
+            items: vec![CategorizeItem {
+                bridge: slack.clone(),
+                event_id: "slack:msg:c:d2".parse().unwrap(),
+                why: Some("Fast linked by template".into()),
+                action: CategorizeAction::Link {
+                    workstream_ids: vec![ws_a.clone()],
+                },
+                fast_link_key: Some("tpl:deploy".into()),
+            }],
+            rules: vec![template_rule(
+                "tpl:deploy",
+                &slack,
+                "slack:msg:c:d1",
+                "deploy <*> to prod",
+                FastLinkRuleTargetInput::Workstreams(vec![ws_a.clone()]),
+                2,
+            )],
+        })
+        .unwrap();
+    assert_eq!(res2.wake_workstreams, vec![ws_a.clone()]);
+    assert_eq!(store.intake_cursor().unwrap(), Some(through_seq));
+
+    let rules = store.active_fast_link_rules(t("10:07").into()).unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].rule_key, "tpl:deploy");
+    assert_eq!(rules[0].hits, 3);
+    assert_eq!(rules[0].template, "deploy <*> to prod");
+    assert_eq!(rules[0].last_hit_at, t("10:06").into());
+    assert_eq!(
+        rules[0].expires_at,
+        ts_plus(t("10:06"), TEMPLATE_RULE_TTL_SECS)
+    );
+
+    // ProposeNew is rejected with Invalid.
+    let err_new = store
+        .apply_fast_links(&FastLinkBatch {
+            at: t("10:07").into(),
+            through: None,
+            items: vec![CategorizeItem {
+                bridge: slack.clone(),
+                event_id: "slack:msg:c:d2".parse().unwrap(),
+                why: None,
+                action: CategorizeAction::ProposeNew {
+                    temp_key: "nope".into(),
+                },
+                fast_link_key: None,
+            }],
+            rules: vec![],
+        })
+        .unwrap_err();
+    assert!(matches!(
+        err_new,
+        AgentsError::Invalid {
+            path: "items.action",
+            ..
+        }
+    ));
+
+    // Linking to a done/archived workstream returns Conflict.
+    store
+        .update_workstream(
+            &UpdateWorkstream {
+                id: ws_done.clone(),
+                title: None,
+                goal: None,
+                state: Some(WorkstreamState::Done),
+                priority: None,
+            },
+            t("10:07"),
+        )
+        .unwrap();
+    let err_ws = store
+        .apply_fast_links(&FastLinkBatch {
+            at: t("10:08").into(),
+            through: None,
+            items: vec![CategorizeItem {
+                bridge: slack.clone(),
+                event_id: "slack:msg:c:d2".parse().unwrap(),
+                why: None,
+                action: CategorizeAction::Link {
+                    workstream_ids: vec![ws_done],
+                },
+                fast_link_key: None,
+            }],
+            rules: vec![],
+        })
+        .unwrap_err();
+    assert!(matches!(err_ws, AgentsError::Conflict(_)));
+
+    // Attaching to a non-pending proposal returns Conflict.
+    let missing_pid = crate::ids::workstream_proposal_id(t("10:00")).unwrap();
+    let err_prop = store
+        .apply_fast_links(&FastLinkBatch {
+            at: t("10:08").into(),
+            through: None,
+            items: vec![CategorizeItem {
+                bridge: slack,
+                event_id: "slack:msg:c:d2".parse().unwrap(),
+                why: None,
+                action: CategorizeAction::AttachProposal {
+                    proposal_id: missing_pid,
+                },
+                fast_link_key: None,
+            }],
+            rules: vec![],
+        })
+        .unwrap_err();
+    assert!(matches!(err_prop, AgentsError::Conflict(_)));
+}
+
+#[test]
+fn proposal_lifecycle_promotes_and_discards_fast_link_rules() {
+    let mut store = world();
+    let slack = bridge("slack");
+    let ws_target = create_ws(&mut store, "fl3-ws-target", "Target");
+    store.begin_intake().unwrap();
+
+    let (resp, _) = store
+        .ingest_events(
+            &slack,
+            &[
+                make_event("slack:msg:c:pa", "slack:msg:c:pa", "10:01", "approve topic"),
+                make_event("slack:msg:c:pm", "slack:msg:c:pm", "10:02", "merge topic"),
+                make_event("slack:msg:c:pd", "slack:msg:c:pd", "10:03", "discard topic"),
+            ],
+            t("10:04"),
+        )
+        .unwrap();
+    assert!(resp.rejected.is_empty());
+    let through = last_change(store.connection()).unwrap();
+
+    let res = store
+        .apply_categorization_batch(&CategorizationBatch {
+            at: t("10:05").into(),
+            through,
+            new_proposals: vec![
+                NewWorkstreamProposal {
+                    temp_key: "app".into(),
+                    title: "Approve me".into(),
+                    goal: None,
+                    priority: Priority::Normal,
+                    folders: vec![],
+                    why: "Approve test".into(),
+                },
+                NewWorkstreamProposal {
+                    temp_key: "mrg".into(),
+                    title: "Merge me".into(),
+                    goal: None,
+                    priority: Priority::Normal,
+                    folders: vec![],
+                    why: "Merge test".into(),
+                },
+                NewWorkstreamProposal {
+                    temp_key: "dis".into(),
+                    title: "Discard me".into(),
+                    goal: None,
+                    priority: Priority::Normal,
+                    folders: vec![],
+                    why: "Discard test".into(),
+                },
+            ],
+            items: vec![
+                CategorizeItem {
+                    bridge: slack.clone(),
+                    event_id: "slack:msg:c:pa".parse().unwrap(),
+                    why: None,
+                    action: CategorizeAction::ProposeNew {
+                        temp_key: "app".into(),
+                    },
+                    fast_link_key: Some("tpl:app".into()),
+                },
+                CategorizeItem {
+                    bridge: slack.clone(),
+                    event_id: "slack:msg:c:pm".parse().unwrap(),
+                    why: None,
+                    action: CategorizeAction::ProposeNew {
+                        temp_key: "mrg".into(),
+                    },
+                    fast_link_key: Some("tpl:mrg".into()),
+                },
+                CategorizeItem {
+                    bridge: slack.clone(),
+                    event_id: "slack:msg:c:pd".parse().unwrap(),
+                    why: None,
+                    action: CategorizeAction::ProposeNew {
+                        temp_key: "dis".into(),
+                    },
+                    fast_link_key: Some("tpl:dis".into()),
+                },
+            ],
+            fast_link_rules: vec![
+                subject_rule(
+                    &slack,
+                    "slack:msg:c:pa",
+                    FastLinkRuleTargetInput::NewProposal {
+                        temp_key: "app".into(),
+                    },
+                ),
+                template_rule(
+                    "tpl:app",
+                    &slack,
+                    "slack:msg:c:pa",
+                    "approve <*>",
+                    FastLinkRuleTargetInput::NewProposal {
+                        temp_key: "app".into(),
+                    },
+                    1,
+                ),
+                subject_rule(
+                    &slack,
+                    "slack:msg:c:pm",
+                    FastLinkRuleTargetInput::NewProposal {
+                        temp_key: "mrg".into(),
+                    },
+                ),
+                template_rule(
+                    "tpl:mrg",
+                    &slack,
+                    "slack:msg:c:pm",
+                    "merge <*>",
+                    FastLinkRuleTargetInput::NewProposal {
+                        temp_key: "mrg".into(),
+                    },
+                    1,
+                ),
+                subject_rule(
+                    &slack,
+                    "slack:msg:c:pd",
+                    FastLinkRuleTargetInput::NewProposal {
+                        temp_key: "dis".into(),
+                    },
+                ),
+                template_rule(
+                    "tpl:dis",
+                    &slack,
+                    "slack:msg:c:pd",
+                    "discard <*>",
+                    FastLinkRuleTargetInput::NewProposal {
+                        temp_key: "dis".into(),
+                    },
+                    1,
+                ),
+            ],
+        })
+        .unwrap();
+    let app_id = res.created_proposals[0].clone();
+    let mrg_id = res.created_proposals[1].clone();
+    let dis_id = res.created_proposals[2].clone();
+
+    // Approve -> promotes both subject & template rules to the created workstream.
+    let (approved_ws, _, _) = store
+        .approve_workstream_proposal(
+            &ApproveWorkstreamProposal {
+                id: app_id,
+                title: None,
+                goal: None,
+                priority: None,
+                folders: None,
+            },
+            t("10:10"),
+        )
+        .unwrap();
+
+    // Merge -> promotes both subject & template rules to ws_target.
+    store
+        .merge_workstream_proposal(
+            &MergeWorkstreamProposal {
+                id: mrg_id,
+                workstream_id: ws_target.clone(),
+            },
+            t("10:12"),
+        )
+        .unwrap();
+
+    // Discard -> template rule becomes Discard (24h TTL), subject rule is deleted.
+    store
+        .discard_workstream_proposal(&DiscardWorkstreamProposal { id: dis_id }, t("10:15"))
+        .unwrap();
+
+    let active = store.active_fast_link_rules(t("10:16").into()).unwrap();
+    let by_key: std::collections::BTreeMap<&str, _> =
+        active.iter().map(|r| (r.rule_key.as_str(), r)).collect();
+    assert_eq!(by_key.len(), 5);
+    assert!(!by_key.contains_key("sub:slack:slack:msg:c:pd"));
+
+    let sub_app = by_key["sub:slack:slack:msg:c:pa"];
+    assert_eq!(
+        sub_app.target,
+        FastLinkTarget::Workstreams(vec![approved_ws.id.clone()])
+    );
+    assert_eq!(sub_app.last_hit_at, t("10:10").into());
+    assert_eq!(
+        sub_app.expires_at,
+        ts_plus(t("10:10"), SUBJECT_RULE_TTL_SECS)
+    );
+
+    let tpl_app = by_key["tpl:app"];
+    assert_eq!(
+        tpl_app.target,
+        FastLinkTarget::Workstreams(vec![approved_ws.id])
+    );
+    assert_eq!(tpl_app.last_hit_at, t("10:10").into());
+    assert_eq!(
+        tpl_app.expires_at,
+        ts_plus(t("10:10"), TEMPLATE_RULE_TTL_SECS)
+    );
+
+    let sub_mrg = by_key["sub:slack:slack:msg:c:pm"];
+    assert_eq!(
+        sub_mrg.target,
+        FastLinkTarget::Workstreams(vec![ws_target.clone()])
+    );
+    assert_eq!(sub_mrg.last_hit_at, t("10:12").into());
+
+    let tpl_mrg = by_key["tpl:mrg"];
+    assert_eq!(tpl_mrg.target, FastLinkTarget::Workstreams(vec![ws_target]));
+    assert_eq!(tpl_mrg.last_hit_at, t("10:12").into());
+
+    let tpl_dis = by_key["tpl:dis"];
+    assert_eq!(tpl_dis.target, FastLinkTarget::Discard);
+    assert_eq!(tpl_dis.last_hit_at, t("10:15").into());
+    assert_eq!(
+        tpl_dis.expires_at,
+        ts_plus(t("10:15"), TEMPLATE_RULE_TTL_SECS)
+    );
+
+    // Subject rule for discarded proposal was deleted from the table.
+    let remaining_sub_dis: i64 = store
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM fast_link_rules WHERE rule_key = 'sub:slack:slack:msg:c:pd'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining_sub_dis, 0);
+}
+
+#[test]
+fn relink_event_updates_and_deletes_cached_fast_link_rules() {
+    let mut store = world();
+    let slack = bridge("slack");
+    let ws_a = create_ws(&mut store, "fl4-ws-a", "Alpha");
+    let ws_b = create_ws(&mut store, "fl4-ws-b", "Beta");
+    let ws_c = create_ws(&mut store, "fl4-ws-c", "Gamma");
+    store.begin_intake().unwrap();
+
+    let (resp, _) = store
+        .ingest_events(
+            &slack,
+            &[
+                make_event("slack:msg:c:r1", "slack:msg:c:r1", "10:01", "event one"),
+                make_event("slack:msg:c:r2", "slack:msg:c:r2", "10:02", "event two"),
+            ],
+            t("10:03"),
+        )
+        .unwrap();
+    assert!(resp.rejected.is_empty());
+    let through = last_change(store.connection()).unwrap();
+
+    store
+        .apply_categorization_batch(&CategorizationBatch {
+            at: t("10:05").into(),
+            through,
+            new_proposals: vec![],
+            items: vec![
+                CategorizeItem {
+                    bridge: slack.clone(),
+                    event_id: "slack:msg:c:r1".parse().unwrap(),
+                    why: Some("Initial link".into()),
+                    action: CategorizeAction::Link {
+                        workstream_ids: vec![ws_a.clone()],
+                    },
+                    fast_link_key: Some("tpl:r1".into()),
+                },
+                CategorizeItem {
+                    bridge: slack.clone(),
+                    event_id: "slack:msg:c:r2".parse().unwrap(),
+                    why: Some("Initial link".into()),
+                    action: CategorizeAction::Link {
+                        workstream_ids: vec![ws_a.clone()],
+                    },
+                    fast_link_key: Some("tpl:r2".into()),
+                },
+            ],
+            fast_link_rules: vec![
+                subject_rule(
+                    &slack,
+                    "slack:msg:c:r1",
+                    FastLinkRuleTargetInput::Workstreams(vec![ws_a.clone()]),
+                ),
+                template_rule(
+                    "tpl:r1",
+                    &slack,
+                    "slack:msg:c:r1",
+                    "event <*>",
+                    FastLinkRuleTargetInput::Workstreams(vec![ws_a.clone()]),
+                    1,
+                ),
+                subject_rule(
+                    &slack,
+                    "slack:msg:c:r2",
+                    FastLinkRuleTargetInput::Workstreams(vec![ws_a.clone()]),
+                ),
+                template_rule(
+                    "tpl:r2",
+                    &slack,
+                    "slack:msg:c:r2",
+                    "other <*>",
+                    FastLinkRuleTargetInput::Workstreams(vec![ws_a.clone()]),
+                    1,
+                ),
+            ],
+        })
+        .unwrap();
+
+    // Relink r1 to [ws_b, ws_c] -> updates both its template rule and its subject rule.
+    store
+        .relink_event(
+            &RelinkEvent {
+                bridge: slack.clone(),
+                event_id: "slack:msg:c:r1".parse().unwrap(),
+                workstream_ids: vec![ws_b.clone(), ws_c.clone()],
+            },
+            t("10:20"),
+        )
+        .unwrap();
+
+    // fast_link_key on event_categorizations is preserved across relink.
+    let preserved_key: Option<String> = store
+        .connection()
+        .query_row(
+            "SELECT fast_link_key FROM event_categorizations
+             WHERE bridge_id = 'slack' AND event_id = 'slack:msg:c:r1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(preserved_key.as_deref(), Some("tpl:r1"));
+
+    let after_relink = store.active_fast_link_rules(t("10:21").into()).unwrap();
+    let by_key: std::collections::BTreeMap<&str, _> = after_relink
+        .iter()
+        .map(|r| (r.rule_key.as_str(), r))
+        .collect();
+    assert_eq!(by_key.len(), 4);
+    assert_eq!(
+        by_key["tpl:r1"].target,
+        FastLinkTarget::Workstreams(vec![ws_b.clone(), ws_c.clone()])
+    );
+    assert_eq!(by_key["tpl:r1"].last_hit_at, t("10:20").into());
+    assert_eq!(
+        by_key["tpl:r1"].expires_at,
+        ts_plus(t("10:20"), TEMPLATE_RULE_TTL_SECS)
+    );
+    assert_eq!(
+        by_key["sub:slack:slack:msg:c:r1"].target,
+        FastLinkTarget::Workstreams(vec![ws_b, ws_c])
+    );
+    assert_eq!(
+        by_key["sub:slack:slack:msg:c:r1"].expires_at,
+        ts_plus(t("10:20"), SUBJECT_RULE_TTL_SECS)
+    );
+    assert_eq!(
+        by_key["tpl:r2"].target,
+        FastLinkTarget::Workstreams(vec![ws_a.clone()])
+    );
+    assert_eq!(
+        by_key["sub:slack:slack:msg:c:r2"].target,
+        FastLinkTarget::Workstreams(vec![ws_a])
+    );
+
+    // Unlink r2 (workstream_ids = []) -> deletes both its template and subject rules.
+    store
+        .relink_event(
+            &RelinkEvent {
+                bridge: slack,
+                event_id: "slack:msg:c:r2".parse().unwrap(),
+                workstream_ids: vec![],
+            },
+            t("10:25"),
+        )
+        .unwrap();
+
+    let after_unlink = store.active_fast_link_rules(t("10:26").into()).unwrap();
+    let remaining_keys: Vec<&str> = after_unlink.iter().map(|r| r.rule_key.as_str()).collect();
+    assert_eq!(remaining_keys, vec!["sub:slack:slack:msg:c:r1", "tpl:r1"]);
+    assert_eq!(count(&store, "fast_link_rules"), 2);
+}
+
+#[test]
+fn apply_fast_links_allows_already_linked_event_on_archived_workstream_without_stalling() {
+    let mut store = world();
+    let slack: BridgeId = "slack".parse().unwrap();
+
+    // Workstream linked to a subject ref, then marked done.
+    let (ws_head, _) = store
+        .create_workstream(
+            &CreateWorkstream {
+                key: OpaqueId::try_from("ws-archived-ref").unwrap(),
+                title: "Finished thread".into(),
+                goal: None,
+                priority: Priority::Normal,
+                links: vec![],
+                folders: vec![],
+            },
+            t("09:00"),
+        )
+        .unwrap();
+    let ws_done = ws_head.id;
+    store
+        .connection()
+        .execute(
+            "INSERT INTO workstream_links (workstream_id, ref, n) VALUES (?1, ?2, 0)",
+            rusqlite::params![ws_done.as_str(), "slack:msg:c:done-thread"],
+        )
+        .unwrap();
+    store
+        .update_workstream(
+            &UpdateWorkstream {
+                id: ws_done.clone(),
+                title: None,
+                goal: None,
+                state: Some(WorkstreamState::Done),
+                priority: None,
+            },
+            t("09:05"),
+        )
+        .unwrap();
+
+    let cursor = store.begin_intake().unwrap();
+
+    // Event auto-linked on ingest via workstream_links even though the workstream is Done.
+    let ev1 = make_event(
+        "slack:msg:c:e-done-1",
+        "slack:msg:c:done-thread",
+        "09:10",
+        "follow-up",
+    );
+    let ev2 = make_event(
+        "slack:msg:c:e-other-2",
+        "slack:msg:c:other-thread",
+        "09:11",
+        "unrelated",
+    );
+    store
+        .ingest_events_with_changes(&slack, &[ev1, ev2], t("09:11"))
+        .unwrap();
+
+    let intake = store.intake_after(cursor, 10, 1024 * 1024).unwrap();
+    assert_eq!(intake.len(), 2);
+    assert_eq!(intake[0].workstreams.len(), 1);
+    assert_eq!(intake[0].workstreams[0].id, ws_done);
+    assert!(!intake[0].already_categorized);
+
+    // Settling the already-linked event via apply_fast_links succeeds without Conflict.
+    let res = store
+        .apply_fast_links(&FastLinkBatch {
+            at: t("09:12").into(),
+            through: Some(intake[0].seq),
+            items: vec![CategorizeItem {
+                bridge: slack.clone(),
+                event_id: "slack:msg:c:e-done-1".parse().unwrap(),
+                why: Some("Fast-linked (already linked)".into()),
+                action: CategorizeAction::Link {
+                    workstream_ids: vec![ws_done.clone()],
+                },
+                fast_link_key: None,
+            }],
+            rules: vec![],
+        })
+        .unwrap();
+    assert!(res.wake_workstreams.is_empty());
+    assert_eq!(store.intake_cursor().unwrap(), Some(intake[0].seq));
+
+    // A NEW fast-link onto the same Done workstream is still rejected with Conflict.
+    let err = store
+        .apply_fast_links(&FastLinkBatch {
+            at: t("09:13").into(),
+            through: Some(intake[1].seq),
+            items: vec![CategorizeItem {
+                bridge: slack,
+                event_id: "slack:msg:c:e-other-2".parse().unwrap(),
+                why: Some("Fast-linked (matching subject)".into()),
+                action: CategorizeAction::Link {
+                    workstream_ids: vec![ws_done],
+                },
+                fast_link_key: Some("sub:slack:slack:msg:c:other-thread".into()),
+            }],
+            rules: vec![],
+        })
+        .unwrap_err();
+    assert!(matches!(err, crate::store::AgentsError::Conflict(_)));
 }

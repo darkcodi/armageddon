@@ -21,7 +21,7 @@ use serde_json::json;
 use super::store::SandboxPaths;
 use super::{CoreStore, errors, from_core, to_core};
 use crate::changes::Changes;
-use crate::store::StoreThread;
+use crate::store::{StoreHandle, StoreThread};
 
 fn ts(hms: &str) -> Timestamp {
     format!("2026-12-15T{hms}Z").parse().unwrap()
@@ -250,7 +250,9 @@ async fn core_store_records_categorizer_batch_and_notifies_home() {
             proposal_priority: Some(Priority::High),
             proposal_folders: Vec::new(),
             why: "User mentioned in checkout failure".into(),
+            fast_link_key: None,
         }],
+        fast_link_rules: Vec::new(),
         cost_usd: None,
         model: None,
         version: None,
@@ -263,6 +265,356 @@ async fn core_store_records_categorizer_batch_and_notifies_home() {
     assert_eq!(props.len(), 1);
     assert_eq!(props[0].title, "Checkout bug");
 
+    drop(cs);
+    drop(handle);
+    thread.join();
+}
+
+#[tokio::test]
+async fn end_to_end_splunk_drain_collapse_fast_link_relink_and_lead_rollup() {
+    use std::time::{Duration, Instant};
+
+    use armageddon_agents::categorizer::{CategorizerConfig, CollectorTiming};
+    use armageddon_agents::fake::FakeInference;
+    use armageddon_agents::governor::SystemWall;
+    use armageddon_agents::host::{
+        FastLinkRuleKind, FastLinkTarget, Intake, IntakeParts, MAX_QUEUED_TURN_BYTES,
+    };
+    use armageddon_agents::lead::{
+        LeadWakeThrottle, MAX_LEAD_BATCH_BYTES, MAX_SAMPLES_PER_TEMPLATE,
+    };
+    use armageddon_proto::PerItem;
+    use armageddon_proto::local_api::events::RelinkEvent;
+
+    use super::lead_ops::{EventWakeEnv, PreparedEventWake, prepare_event_wake};
+    use crate::changes::LeadWake;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (thread, handle) = StoreThread::spawn(Store::open_in_memory().unwrap(), 64).unwrap();
+    let changes = Arc::new(Changes::new());
+    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::unbounded_channel();
+    changes.lead_wakes.set(wake_tx).unwrap();
+
+    let cs = Arc::new(CoreStore::with_changes(handle.clone(), changes.clone()));
+    assert_eq!(cs.begin_intake().await.unwrap(), 0);
+
+    let now = jiff::Timestamp::now();
+    let bridge_created = now - jiff::SignedDuration::from_hours(1);
+    let splunk = BridgeId::try_from("splunk").unwrap();
+
+    let (ws_1, ws_2) = {
+        let splunk_c = splunk.clone();
+        handle
+            .call(move |s| {
+                let reg = armageddon_core::store::Registration {
+                    id: splunk_c,
+                    name: "Splunk".into(),
+                    mode: armageddon_core::store::Mode::Url(
+                        "http://127.0.0.1:47895".parse().unwrap(),
+                    ),
+                    enabled: true,
+                    created_at: bridge_created.into(),
+                    removing: false,
+                };
+                s.insert_bridge(&reg).unwrap();
+                let ws_1 = s
+                    .create_workstream(
+                        &CreateWorkstream {
+                            key: OpaqueId::try_from("ws-e2e-splunk-1").unwrap(),
+                            title: "Gateway DB shard timeouts".into(),
+                            goal: Some("Resolve prod db timeouts".into()),
+                            priority: Priority::High,
+                            links: Vec::new(),
+                            folders: Vec::new(),
+                        },
+                        bridge_created,
+                    )
+                    .unwrap()
+                    .0
+                    .id;
+                let ws_2 = s
+                    .create_workstream(
+                        &CreateWorkstream {
+                            key: OpaqueId::try_from("ws-e2e-splunk-2").unwrap(),
+                            title: "Escalated DB incidents".into(),
+                            goal: Some("Handle reassigned shard errors".into()),
+                            priority: Priority::Urgent,
+                            links: Vec::new(),
+                            folders: Vec::new(),
+                        },
+                        bridge_created,
+                    )
+                    .unwrap()
+                    .0
+                    .id;
+                Ok((ws_1, ws_2))
+            })
+            .await
+            .unwrap()
+    };
+
+    // Only ONE scripted Categorizer verdict: any second LLM call will fail immediately.
+    let fake = Arc::new(FakeInference::new(vec![FakeInference::value(json!({
+        "verdicts": [{
+            "event": "e1",
+            "action": "link",
+            "workstream_ids": [ws_1.as_str()],
+            "proposal_key": null,
+            "proposal_title": null,
+            "proposal_goal": null,
+            "proposal_priority": null,
+            "proposal_folders": [],
+            "why": "Gateway DB shard timeout errors belong to ws_1."
+        }]
+    }))]));
+
+    let (_timing_tx, timing_rx) = tokio::sync::watch::channel(CollectorTiming {
+        debounce: Duration::from_millis(20),
+        cooldown: Duration::from_millis(20),
+        fast_lane_cooldown: Some(Duration::from_millis(20)),
+    });
+    let intake = Intake::start_with_timing(
+        IntakeParts {
+            store: cs.clone(),
+            inference: fake.clone(),
+            categorizer: CategorizerConfig::new(tmp.path().to_path_buf()),
+            wall: Arc::new(SystemWall::new(jiff::tz::TimeZone::UTC)),
+        },
+        Some(timing_rx),
+    );
+
+    let make_splunk_event = |seq: usize, tenant: &str, host: &str| -> Event {
+        let occurred = now - jiff::SignedDuration::from_secs(600)
+            + jiff::SignedDuration::from_secs(i64::try_from(seq).unwrap());
+        let at_str = occurred.to_string();
+        serde_json::from_value(json!({
+            "id": format!("splunk:event:app~8~4E1F:8:{seq}@1797328500{seq:04}"),
+            "kind": "query.result",
+            "occurred_at": at_str,
+            "scope": "query:gw-errors",
+            "subject": "splunk:search:armageddon/gw-errors",
+            "text": format!(
+                "{at_str} ERROR req=a9f3c12b tenant={tenant} timeout connecting to db shard {seq} (10.0.1.8:5432)"
+            ),
+            "fields": {"index": "prod", "sourcetype": "gw:log", "host": host},
+        }))
+        .unwrap()
+    };
+
+    let wait_cursor = |handle: StoreHandle, target: i64| async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let cur = handle.call(|s| s.intake_cursor()).await.unwrap();
+            if cur == Some(target) {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for intake cursor {target}, currently {cur:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+
+    // Wave 1: 300 matching Splunk events with varying tenant slugs (`acme_0..299`) and hosts (`gw-1..5`).
+    let wave1: Vec<Event> = (0..300)
+        .map(|i| {
+            let tenant = format!("acme_{i}");
+            let host = format!("gw-{}", (i % 5) + 1);
+            make_splunk_event(i, &tenant, &host)
+        })
+        .collect();
+    let first_event_id = wave1[0].id.clone();
+    let through1 = {
+        let bridge_c = splunk.clone();
+        handle
+            .call(move |s| {
+                let items: Vec<PerItem<Event>> = wave1.into_iter().map(PerItem::Valid).collect();
+                let receipt = s.ingest_events_with_changes(&bridge_c, &items, now)?;
+                assert!(receipt.response.rejected.is_empty());
+                assert_eq!(receipt.response.accepted, 300);
+                Ok(receipt.through.unwrap())
+            })
+            .await
+            .unwrap()
+    };
+    intake.stored(through1);
+    wait_cursor(handle.clone(), through1).await;
+
+    assert_eq!(fake.requests().len(), 1);
+    let ws1_c = ws_1.clone();
+    let undelivered1 = handle
+        .call(move |s| s.undelivered_workstream_events(&ws1_c))
+        .await
+        .unwrap();
+    assert_eq!(undelivered1.len(), 300);
+
+    let rules = cs
+        .active_fast_link_rules(jiff::Timestamp::now().into())
+        .await
+        .unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].rule_kind, FastLinkRuleKind::Template);
+    assert!(
+        rules[0].template.contains("tenant=<*>"),
+        "expected generalized tenant wildcard in template, got: {}",
+        rules[0].template
+    );
+    assert_eq!(
+        rules[0].target,
+        FastLinkTarget::Workstreams(vec![ws_1.clone()])
+    );
+
+    let wake1 = tokio::time::timeout(Duration::from_secs(2), wake_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(wake1, LeadWake::Events(ws_1.clone()));
+
+    // Wave 2: 200 MORE matching Splunk events with brand-new tenant slugs (`globex_0..199`).
+    let wave2: Vec<Event> = (0..200)
+        .map(|i| {
+            let tenant = format!("globex_{i}");
+            let host = format!("gw-{}", (i % 5) + 1);
+            make_splunk_event(300 + i, &tenant, &host)
+        })
+        .collect();
+    let through2 = {
+        let bridge_c = splunk.clone();
+        handle
+            .call(move |s| {
+                let items: Vec<PerItem<Event>> = wave2.into_iter().map(PerItem::Valid).collect();
+                let receipt = s.ingest_events_with_changes(&bridge_c, &items, now)?;
+                assert!(receipt.response.rejected.is_empty());
+                assert_eq!(receipt.response.accepted, 200);
+                Ok(receipt.through.unwrap())
+            })
+            .await
+            .unwrap()
+    };
+    intake.stored(through2);
+    wait_cursor(handle.clone(), through2).await;
+
+    // 0 additional Categorizer LLM calls (still 1 total); all 200 fast-linked directly to ws_1.
+    assert_eq!(fake.requests().len(), 1);
+    let ws1_c = ws_1.clone();
+    let undelivered2 = handle
+        .call(move |s| s.undelivered_workstream_events(&ws1_c))
+        .await
+        .unwrap();
+    assert_eq!(undelivered2.len(), 500);
+
+    let wake2 = tokio::time::timeout(Duration::from_secs(2), wake_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(wake2, LeadWake::Events(ws_1.clone()));
+
+    // Manual override: relink one Splunk event to ws_2, then ingest 10 more matching events.
+    {
+        let bridge_c = splunk.clone();
+        let ws2_c = ws_2.clone();
+        let relink_at = jiff::Timestamp::now();
+        handle
+            .call(move |s| {
+                s.relink_event(
+                    &RelinkEvent {
+                        bridge: bridge_c,
+                        event_id: first_event_id,
+                        workstream_ids: vec![ws2_c],
+                    },
+                    relink_at,
+                )
+                .unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    let wave3: Vec<Event> = (0..10)
+        .map(|i| {
+            let tenant = format!("initech_{i}");
+            let host = format!("gw-{}", (i % 5) + 1);
+            make_splunk_event(500 + i, &tenant, &host)
+        })
+        .collect();
+    let through3 = {
+        let bridge_c = splunk.clone();
+        handle
+            .call(move |s| {
+                let items: Vec<PerItem<Event>> = wave3.into_iter().map(PerItem::Valid).collect();
+                let receipt = s.ingest_events_with_changes(&bridge_c, &items, now)?;
+                assert!(receipt.response.rejected.is_empty());
+                assert_eq!(receipt.response.accepted, 10);
+                Ok(receipt.through.unwrap())
+            })
+            .await
+            .unwrap()
+    };
+    intake.stored(through3);
+    wait_cursor(handle.clone(), through3).await;
+
+    // Still 1 total LLM call: all 10 fast-linked into ws_2 after manual override!
+    assert_eq!(fake.requests().len(), 1);
+    let ws2_c = ws_2.clone();
+    let ws2_undelivered = handle
+        .call(move |s| s.undelivered_workstream_events(&ws2_c))
+        .await
+        .unwrap();
+    assert_eq!(ws2_undelivered.len(), 11);
+
+    let wake3 = tokio::time::timeout(Duration::from_secs(2), wake_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(wake3, LeadWake::Events(ws_2.clone()));
+
+    // Verify prepare_event_wake rolls up ws_1's 499 undelivered Splunk errors cleanly under budget.
+    let mut throttle = LeadWakeThrottle::new(Duration::from_millis(50), 10, 50);
+    let prepared = prepare_event_wake(
+        EventWakeEnv {
+            store: &handle,
+            changes: &changes,
+            data_dir: tmp.path(),
+            sandbox: &SandboxPaths::default(),
+            available_bridge_tools: Vec::new(),
+        },
+        &ws_1,
+        &mut throttle,
+        Instant::now(),
+    )
+    .await
+    .unwrap();
+    let PreparedEventWake::DeliverNow(ready) = prepared else {
+        panic!("expected DeliverNow for ws_1 rollup, got {prepared:?}");
+    };
+    assert_eq!(ready.event_keys.len(), 499);
+    assert!(
+        ready.turn.text.len() < MAX_QUEUED_TURN_BYTES,
+        "rendered turn {} exceeded MAX_QUEUED_TURN_BYTES",
+        ready.turn.text.len()
+    );
+    assert!(
+        ready.turn.text.len() <= MAX_LEAD_BATCH_BYTES + 16 * 1024,
+        "rendered turn {} exceeded rolled-up batch budget",
+        ready.turn.text.len()
+    );
+
+    let (_, after_open) = ready.turn.text.split_once("<<<DATA ").unwrap();
+    let (_, after_header) = after_open.split_once(">>>\n").unwrap();
+    let (json_body, _) = after_header.split_once("\n<<<END DATA ").unwrap();
+    let payload: serde_json::Value = serde_json::from_str(json_body).unwrap();
+    assert_eq!(
+        payload["trigger"]["events"].as_array().unwrap().len(),
+        MAX_SAMPLES_PER_TEMPLATE
+    );
+    let rolled_up = payload["trigger"]["rolled_up"].as_array().unwrap();
+    assert_eq!(rolled_up.len(), 1);
+    assert_eq!(rolled_up[0]["total_count"], 499);
+    assert_eq!(rolled_up[0]["omitted_count"], 496);
+
+    intake.close().await;
     drop(cs);
     drop(handle);
     thread.join();

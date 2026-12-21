@@ -1,17 +1,17 @@
 //! Persistent Workstream Lead lifecycle, coalesced event wakes, and ephemeral Subagent spawning.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use armageddon_agents::host::{
     Ends, Host, HostError, HostSessionId, SessionRecord as HostSessionRecord, SessionSetup, Turn,
     TurnKind,
 };
 use armageddon_agents::lead::{
-    PlaybookStrip, PromiseSummary, SYSTEM_PROMPT as LEAD_SYSTEM_PROMPT, WakeTrigger, WakeTurn,
-    WorkstreamContext,
+    LeadWakeThrottle, PlaybookStrip, PromiseSummary, SYSTEM_PROMPT as LEAD_SYSTEM_PROMPT,
+    ThrottleDecision, WakeSignature, WakeTrigger, WakeTurn, WorkstreamContext, rollup_event_batch,
 };
 use armageddon_agents::mcp::Proposes;
 use armageddon_agents::model::{AgentKind, SessionId, SubagentCapability};
@@ -33,7 +33,7 @@ use super::record::to_core;
 use super::store::SandboxPaths;
 use crate::changes::{Changes, LeadWake};
 use crate::links::Links;
-use crate::store::StoreHandle;
+use crate::store::{StoreCallError, StoreHandle};
 
 /// Creates and returns a private daemon-owned empty directory (`0700`), never a user write folder.
 pub(crate) fn ensure_empty_session_dir(data_dir: &Path, name: &str) -> Result<PathBuf, String> {
@@ -188,6 +188,23 @@ pub(crate) fn build_wake_turn(
     ws_id: &WorkstreamId,
     trigger: WakeTrigger,
 ) -> Result<WakeTurn, String> {
+    build_wake_turn_with_tools(s, bridge_tools_from_links(links), ws_id, trigger)
+}
+
+fn bridge_tools_from_links(links: &Links) -> Vec<String> {
+    let hellos = links.live_hellos();
+    armageddon_agents::mcp::dynamic::tools_from_hellos(&hellos)
+        .into_iter()
+        .map(|t| t.mcp_name)
+        .collect()
+}
+
+fn build_wake_turn_with_tools(
+    s: &Store,
+    available_bridge_tools: Vec<String>,
+    ws_id: &WorkstreamId,
+    trigger: WakeTrigger,
+) -> Result<WakeTurn, String> {
     let ws = s
         .workstream(&GetWorkstream { id: ws_id.clone() })
         .map_err(|e| format!("workstream {ws_id}: {e}"))?;
@@ -211,11 +228,6 @@ pub(crate) fn build_wake_turn(
             text: c.text,
             due: c.due.map(|d| d.to_string()),
         })
-        .collect();
-    let hellos = links.live_hellos();
-    let available_bridge_tools = armageddon_agents::mcp::dynamic::tools_from_hellos(&hellos)
-        .into_iter()
-        .map(|t| t.mcp_name)
         .collect();
     Ok(WakeTurn {
         workstream: WorkstreamContext {
@@ -361,6 +373,17 @@ pub(crate) fn cleanup_deleted_session_dirs(
     }
 }
 
+const EVENT_WAKE_COALESCE: Duration = Duration::from_millis(25);
+
+struct WakeDeliveryCtx {
+    host: Host,
+    store: StoreHandle,
+    links: Arc<Links>,
+    changes: Arc<Changes>,
+    data_dir: PathBuf,
+    sandbox: SandboxPaths,
+}
+
 /// Background worker delivering coalesced `Events` wakes and other Lead wake triggers.
 pub(super) async fn deliver_wakes(
     host: Host,
@@ -369,34 +392,95 @@ pub(super) async fn deliver_wakes(
     changes: Arc<Changes>,
     data_dir: PathBuf,
     sandbox: SandboxPaths,
+    rx: UnboundedReceiver<LeadWake>,
+) {
+    let ctx = WakeDeliveryCtx {
+        host,
+        store,
+        links,
+        changes,
+        data_dir,
+        sandbox,
+    };
+    deliver_wakes_with_throttle(ctx, rx, LeadWakeThrottle::default()).await;
+}
+
+async fn deliver_wakes_with_throttle(
+    ctx: WakeDeliveryCtx,
     mut rx: UnboundedReceiver<LeadWake>,
+    mut throttle: LeadWakeThrottle,
 ) {
     let mut pending_events: BTreeSet<WorkstreamId> = BTreeSet::new();
+    let mut deferred_events: BTreeMap<WorkstreamId, tokio::time::Instant> = BTreeMap::new();
     let mut other_wakes: Vec<LeadWake> = Vec::new();
     loop {
         if pending_events.is_empty() && other_wakes.is_empty() {
-            let Some(first) = rx.recv().await else {
-                return;
-            };
-            push_wake(first, &mut pending_events, &mut other_wakes);
+            if let Some(next_deferred) = earliest_deferred(&deferred_events) {
+                tokio::select! {
+                    maybe = rx.recv() => match maybe {
+                        Some(first) => push_wake(
+                            first,
+                            &mut pending_events,
+                            &mut deferred_events,
+                            &mut other_wakes,
+                        ),
+                        None => return,
+                    },
+                    () = tokio::time::sleep_until(next_deferred) => {
+                        promote_due_deferred(
+                            &mut deferred_events,
+                            &mut pending_events,
+                            tokio::time::Instant::now().max(next_deferred),
+                        );
+                    }
+                }
+            } else {
+                let Some(first) = rx.recv().await else {
+                    return;
+                };
+                push_wake(
+                    first,
+                    &mut pending_events,
+                    &mut deferred_events,
+                    &mut other_wakes,
+                );
+            }
+            if pending_events.is_empty() && other_wakes.is_empty() {
+                continue;
+            }
         }
         // Brief coalescing window so bursts of linked events wake the Lead in one batch.
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(25);
+        let deadline = tokio::time::Instant::now() + EVENT_WAKE_COALESCE;
         loop {
             tokio::select! {
                 maybe = rx.recv() => match maybe {
-                    Some(w) => push_wake(w, &mut pending_events, &mut other_wakes),
+                    Some(w) => push_wake(
+                        w,
+                        &mut pending_events,
+                        &mut deferred_events,
+                        &mut other_wakes,
+                    ),
                     None => return,
                 },
                 () = tokio::time::sleep_until(deadline) => break,
             }
         }
+        promote_due_deferred(
+            &mut deferred_events,
+            &mut pending_events,
+            tokio::time::Instant::now(),
+        );
         let ws_batch: Vec<WorkstreamId> = std::mem::take(&mut pending_events).into_iter().collect();
         for ws_id in ws_batch {
-            deliver_events_wake(&host, &store, &links, &changes, &data_dir, &sandbox, ws_id).await;
+            match deliver_events_wake(&ctx, ws_id.clone(), &mut throttle).await {
+                EventWakeOutcome::Deferred(until) => {
+                    deferred_events.insert(ws_id, tokio::time::Instant::from_std(until));
+                }
+                EventWakeOutcome::Delivered | EventWakeOutcome::Skipped => {}
+            }
         }
         for wake in std::mem::take(&mut other_wakes) {
-            deliver_single_wake(&host, &store, &links, &changes, &data_dir, &sandbox, wake).await;
+            deliver_single_wake(&ctx, wake).await;
         }
     }
 }
@@ -404,39 +488,115 @@ pub(super) async fn deliver_wakes(
 fn push_wake(
     wake: LeadWake,
     pending_events: &mut BTreeSet<WorkstreamId>,
+    deferred_events: &mut BTreeMap<WorkstreamId, tokio::time::Instant>,
     other_wakes: &mut Vec<LeadWake>,
 ) {
     match wake {
         LeadWake::Events(ws) => {
+            deferred_events.remove(&ws);
             pending_events.insert(ws);
         }
         other => other_wakes.push(other),
     }
 }
 
-type EventWakePrep = (HostSessionId, Turn, Vec<(BridgeId, EventId)>);
+fn earliest_deferred(
+    deferred_events: &BTreeMap<WorkstreamId, tokio::time::Instant>,
+) -> Option<tokio::time::Instant> {
+    deferred_events.values().copied().min()
+}
 
-async fn deliver_events_wake(
-    host: &Host,
-    store: &StoreHandle,
-    links: &Arc<Links>,
-    changes: &Arc<Changes>,
-    data_dir: &Path,
-    sandbox: &SandboxPaths,
-    ws_id: WorkstreamId,
+fn promote_due_deferred(
+    deferred_events: &mut BTreeMap<WorkstreamId, tokio::time::Instant>,
+    pending_events: &mut BTreeSet<WorkstreamId>,
+    now: tokio::time::Instant,
 ) {
-    let links_c = links.clone();
-    let changes_c = changes.clone();
-    let data_dir_c = data_dir.to_owned();
-    let sandbox_c = sandbox.clone();
+    deferred_events.retain(|ws, until| {
+        if *until <= now {
+            pending_events.insert(ws.clone());
+            false
+        } else {
+            true
+        }
+    });
+}
+
+#[derive(Debug)]
+pub(super) struct ReadyEventWake {
+    pub(super) lead_id: HostSessionId,
+    pub(super) turn: Turn,
+    pub(super) event_keys: Vec<(BridgeId, EventId)>,
+    pub(super) signatures: Vec<WakeSignature>,
+}
+
+#[derive(Debug)]
+pub(super) enum PreparedEventWake {
+    Empty,
+    Deferred(Instant),
+    DeliverNow(ReadyEventWake),
+}
+
+#[derive(Debug)]
+pub(super) enum PrepareEventWakeError {
+    Store(StoreCallError),
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventWakeOutcome {
+    Delivered,
+    Deferred(Instant),
+    Skipped,
+}
+
+pub(super) struct EventWakeEnv<'a> {
+    pub(super) store: &'a StoreHandle,
+    pub(super) changes: &'a Arc<Changes>,
+    pub(super) data_dir: &'a Path,
+    pub(super) sandbox: &'a SandboxPaths,
+    pub(super) available_bridge_tools: Vec<String>,
+}
+
+pub(super) async fn prepare_event_wake(
+    env: EventWakeEnv<'_>,
+    ws_id: &WorkstreamId,
+    throttle: &mut LeadWakeThrottle,
+    now: Instant,
+) -> Result<PreparedEventWake, PrepareEventWakeError> {
+    let ws_read = ws_id.clone();
+    let undelivered = env
+        .store
+        .call(move |s| s.undelivered_workstream_events(&ws_read))
+        .await
+        .map_err(PrepareEventWakeError::Store)?;
+    if undelivered.is_empty() {
+        return Ok(PreparedEventWake::Empty);
+    }
+
+    let event_keys: Vec<(BridgeId, EventId)> = undelivered
+        .iter()
+        .map(|ev| (ev.bridge.clone(), ev.event.id.clone()))
+        .collect();
+    let rollup = rollup_event_batch(&undelivered);
+
+    if let ThrottleDecision::DeferUntil(until) = throttle.decide(ws_id, &rollup.signatures, now) {
+        return Ok(PreparedEventWake::Deferred(until));
+    }
+
+    let changes_c = env.changes.clone();
+    let data_dir_c = env.data_dir.to_owned();
+    let sandbox_c = env.sandbox.clone();
     let ws_c = ws_id.clone();
-    let prep = store
+    let available_bridge_tools = env.available_bridge_tools;
+    let trigger = WakeTrigger::EventBatch {
+        events: rollup.events,
+        rolled_up: rollup.rolled_up,
+    };
+
+    let (lead_id, turn) = env
+        .store
         .call(
-            move |s| -> Result<Result<Option<EventWakePrep>, String>, StoreError> {
-                let undelivered = s.undelivered_workstream_events(&ws_c)?;
-                if undelivered.is_empty() {
-                    return Ok(Ok(None));
-                }
+            move |s| -> Result<Result<(HostSessionId, Turn), String>, StoreError> {
                 let lead_id = match ensure_lead_session_in(
                     s,
                     &changes_c,
@@ -448,23 +608,11 @@ async fn deliver_events_wake(
                     Ok(id) => id,
                     Err(e) => return Ok(Err(e)),
                 };
-                let event_keys: Vec<(BridgeId, EventId)> = undelivered
-                    .iter()
-                    .map(|ev| (ev.bridge.clone(), ev.event.id.clone()))
-                    .collect();
-                let event_json: Vec<serde_json::Value> = undelivered
-                    .into_iter()
-                    .filter_map(|ev| serde_json::to_value(ev).ok())
-                    .collect();
-                let wake_turn = match build_wake_turn(
-                    s,
-                    &links_c,
-                    &ws_c,
-                    WakeTrigger::EventBatch { events: event_json },
-                ) {
-                    Ok(w) => w,
-                    Err(e) => return Ok(Err(e)),
-                };
+                let wake_turn =
+                    match build_wake_turn_with_tools(s, available_bridge_tools, &ws_c, trigger) {
+                        Ok(w) => w,
+                        Err(e) => return Ok(Err(e)),
+                    };
                 let nonce = match Nonce::fresh() {
                     Ok(n) => n,
                     Err(e) => return Ok(Err(e.to_string())),
@@ -473,33 +621,81 @@ async fn deliver_events_wake(
                     Ok(t) => t,
                     Err(e) => return Ok(Err(e.to_string())),
                 };
-                Ok(Ok(Some((lead_id, Turn::more(rendered), event_keys))))
+                Ok(Ok((lead_id, Turn::more(rendered))))
             },
         )
-        .await;
+        .await
+        .map_err(PrepareEventWakeError::Store)?
+        .map_err(PrepareEventWakeError::Failed)?;
 
-    let (lead_id, turn, event_keys) = match prep {
-        Ok(Ok(Some(v))) => v,
-        Ok(Ok(None)) => return,
-        Ok(Err(e)) => {
-            tracing::warn!(workstream = ws_id.as_str(), error = %e, "could not prepare Lead event wake");
-            return;
+    Ok(PreparedEventWake::DeliverNow(ReadyEventWake {
+        lead_id,
+        turn,
+        event_keys,
+        signatures: rollup.signatures,
+    }))
+}
+
+async fn deliver_events_wake(
+    ctx: &WakeDeliveryCtx,
+    ws_id: WorkstreamId,
+    throttle: &mut LeadWakeThrottle,
+) -> EventWakeOutcome {
+    let now = tokio::time::Instant::now().into_std();
+    let env = EventWakeEnv {
+        store: &ctx.store,
+        changes: &ctx.changes,
+        data_dir: &ctx.data_dir,
+        sandbox: &ctx.sandbox,
+        available_bridge_tools: bridge_tools_from_links(&ctx.links),
+    };
+    let ready = match prepare_event_wake(env, &ws_id, throttle, now).await {
+        Ok(PreparedEventWake::DeliverNow(ready)) => ready,
+        Ok(PreparedEventWake::Empty) => return EventWakeOutcome::Skipped,
+        Ok(PreparedEventWake::Deferred(until)) => {
+            tracing::debug!(
+                workstream = ws_id.as_str(),
+                "deferring duplicate template-only Lead event wake"
+            );
+            return EventWakeOutcome::Deferred(until);
         }
-        Err(e) => {
-            tracing::warn!(workstream = ws_id.as_str(), error = %e, "store closed preparing Lead event wake");
-            return;
+        Err(PrepareEventWakeError::Failed(e)) => {
+            tracing::warn!(
+                workstream = ws_id.as_str(),
+                error = %e,
+                "could not prepare Lead event wake"
+            );
+            return EventWakeOutcome::Skipped;
+        }
+        Err(PrepareEventWakeError::Store(e)) => {
+            tracing::warn!(
+                workstream = ws_id.as_str(),
+                error = %e,
+                "store closed preparing Lead event wake"
+            );
+            return EventWakeOutcome::Skipped;
         }
     };
 
-    match host.more(&lead_id, turn, 0).await {
+    let ReadyEventWake {
+        lead_id,
+        turn,
+        event_keys,
+        signatures,
+    } = ready;
+
+    match ctx.host.more(&lead_id, turn, 0).await {
         Ok(()) => {
             let ws_mark = ws_id.clone();
-            let _ = store
+            let _ = ctx
+                .store
                 .call(move |s| {
                     let _ = s.mark_events_delivered(&ws_mark, &event_keys)?;
                     Ok(())
                 })
                 .await;
+            throttle.record_delivered(&ws_id, &signatures, tokio::time::Instant::now().into_std());
+            EventWakeOutcome::Delivered
         }
         Err(HostError::Ended) => {
             tracing::debug!(
@@ -507,6 +703,7 @@ async fn deliver_events_wake(
                 lead = lead_id.as_str(),
                 "Lead session is ended; leaving events undelivered"
             );
+            EventWakeOutcome::Skipped
         }
         Err(e) => {
             tracing::warn!(
@@ -515,24 +712,18 @@ async fn deliver_events_wake(
                 error = %e,
                 "could not queue Lead event wake"
             );
+            EventWakeOutcome::Skipped
         }
     }
 }
 
-async fn deliver_single_wake(
-    host: &Host,
-    store: &StoreHandle,
-    links: &Arc<Links>,
-    changes: &Arc<Changes>,
-    data_dir: &Path,
-    sandbox: &SandboxPaths,
-    wake: LeadWake,
-) {
-    let links_c = links.clone();
-    let changes_c = changes.clone();
-    let data_dir_c = data_dir.to_owned();
-    let sandbox_c = sandbox.clone();
-    let prep = store
+async fn deliver_single_wake(ctx: &WakeDeliveryCtx, wake: LeadWake) {
+    let links_c = ctx.links.clone();
+    let changes_c = ctx.changes.clone();
+    let data_dir_c = ctx.data_dir.clone();
+    let sandbox_c = ctx.sandbox.clone();
+    let prep = ctx
+        .store
         .call(
             move |s| -> Result<Option<(HostSessionId, Turn)>, StoreError> {
                 let (ws_id, trigger, kind) = match wake {
@@ -609,7 +800,7 @@ async fn deliver_single_wake(
     let Ok(Some((lead_id, turn))) = prep else {
         return;
     };
-    if let Err(e) = host.more(&lead_id, turn, 0).await {
+    if let Err(e) = ctx.host.more(&lead_id, turn, 0).await {
         tracing::debug!(lead = lead_id.as_str(), error = %e, "could not queue Lead wake");
     }
 }
@@ -666,5 +857,556 @@ pub(super) async fn deliver_subagent_launches(
                 "failed to spawn accepted subagent.launch"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use armageddon_agents::lead::{LeadWakeThrottle, MAX_SAMPLES_PER_TEMPLATE, rollup_event_batch};
+    use armageddon_core::store::{
+        CategorizeAction, CategorizeItem, FastLinkBatch, Mode, Registration, Store,
+    };
+    use armageddon_proto::local_api::ids::WorkstreamId;
+    use armageddon_proto::local_api::workstreams::{CreateWorkstream, GetWorkstream, Priority};
+    use armageddon_proto::{BridgeId, Event, OpaqueId, PerItem, Timestamp};
+    use serde_json::json;
+
+    use super::{
+        EventWakeEnv, PreparedEventWake, SandboxPaths, earliest_deferred, prepare_event_wake,
+        promote_due_deferred, push_wake,
+    };
+    use crate::changes::{Changes, LeadWake};
+    use crate::store::{StoreHandle, StoreThread};
+
+    fn ts(hms: &str) -> Timestamp {
+        format!("2026-12-20T{hms}Z").parse().unwrap()
+    }
+
+    fn register_bridge(s: &mut Store, id: &str, name: &str, port: u16) -> BridgeId {
+        let bridge = BridgeId::try_from(id).unwrap();
+        let reg = Registration {
+            id: bridge.clone(),
+            name: name.into(),
+            mode: Mode::Url(format!("http://127.0.0.1:{port}").parse().unwrap()),
+            enabled: true,
+            created_at: ts("08:00:00"),
+            removing: false,
+        };
+        s.insert_bridge(&reg).unwrap();
+        bridge
+    }
+
+    fn splunk_event(i: usize, tenant: &str, host: &str) -> Event {
+        let min = (i / 60) % 60;
+        let sec = i % 60;
+        let at = format!("2026-12-20T10:{min:02}:{sec:02}Z");
+        serde_json::from_value(json!({
+            "id": format!("splunk:event:app~8~4E1F:8:{i}@1797328500{i:03}"),
+            "kind": "query.result",
+            "occurred_at": at,
+            "scope": "query:gw-errors",
+            "subject": "splunk:search:armageddon/gw-errors",
+            "text": format!(
+                "{at} ERROR req=a9f3c12b tenant={tenant} timeout connecting to db shard {i} (10.0.1.8:5432)"
+            ),
+            "fields": {"index": "prod", "host": host},
+        }))
+        .unwrap()
+    }
+
+    fn slack_event(id: &str, occurred_at: &str, text: &str) -> Event {
+        serde_json::from_value(json!({
+            "id": id,
+            "kind": "message.mention",
+            "occurred_at": occurred_at,
+            "scope": "channel:C1",
+            "subject": id,
+            "text": text,
+            "mentions_me": true,
+        }))
+        .unwrap()
+    }
+
+    fn extract_wake_json(rendered: &str) -> serde_json::Value {
+        let (_, after_open) = rendered
+            .split_once("<<<DATA ")
+            .expect("rendered wake turn must contain <<<DATA marker");
+        let (_, after_header) = after_open
+            .split_once(">>>\n")
+            .expect("rendered wake turn must close <<<DATA header");
+        let (json_body, _) = after_header
+            .split_once("\n<<<END DATA ")
+            .expect("rendered wake turn must contain <<<END DATA marker");
+        serde_json::from_str(json_body).expect("<<<DATA>>> payload must be valid JSON")
+    }
+
+    async fn ingest_and_link(
+        store: &StoreHandle,
+        bridge: BridgeId,
+        ws_id: WorkstreamId,
+        events: Vec<Event>,
+        at: Timestamp,
+    ) {
+        let expected = u32::try_from(events.len()).unwrap();
+        store
+            .call(move |s| {
+                let items: Vec<PerItem<Event>> =
+                    events.iter().cloned().map(PerItem::Valid).collect();
+                let receipt = s.ingest_events_with_changes(&bridge, &items, at.as_jiff())?;
+                assert!(
+                    receipt.response.rejected.is_empty(),
+                    "unexpected rejected events: {:?}",
+                    receipt.response.rejected
+                );
+                assert_eq!(receipt.response.accepted, expected);
+                let link_items: Vec<CategorizeItem> = events
+                    .into_iter()
+                    .map(|ev| CategorizeItem {
+                        bridge: bridge.clone(),
+                        event_id: ev.id,
+                        why: Some("test link".into()),
+                        action: CategorizeAction::Link {
+                            workstream_ids: vec![ws_id.clone()],
+                        },
+                        fast_link_key: None,
+                    })
+                    .collect();
+                s.apply_fast_links(&FastLinkBatch {
+                    at,
+                    through: None,
+                    items: link_items,
+                    rules: Vec::new(),
+                })
+                .unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn prepare_event_wake_rolls_up_200_splunk_errors_and_marks_all_delivered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (thread, store) = StoreThread::spawn(Store::open_in_memory().unwrap(), 16).unwrap();
+        let changes = Arc::new(Changes::new());
+
+        let (splunk, ws_id) = store
+            .call(|s| {
+                let splunk = register_bridge(s, "splunk", "Splunk", 47891);
+                let (ws, _) = s
+                    .create_workstream(
+                        &CreateWorkstream {
+                            key: OpaqueId::try_from("ws-rollup-200").unwrap(),
+                            title: "Gateway DB timeouts".into(),
+                            goal: Some("Investigate shard timeouts".into()),
+                            priority: Priority::High,
+                            links: Vec::new(),
+                            folders: Vec::new(),
+                        },
+                        ts("09:00:00").as_jiff(),
+                    )
+                    .unwrap();
+                Ok((splunk, ws.id))
+            })
+            .await
+            .unwrap();
+
+        let events: Vec<Event> = (0..200)
+            .map(|i| {
+                let tenant = match i % 3 {
+                    0 => "acme_corp",
+                    1 => "globex_inc",
+                    _ => "initech",
+                };
+                let host = format!("web-{:02}", i % 6);
+                splunk_event(i, tenant, &host)
+            })
+            .collect();
+        ingest_and_link(&store, splunk, ws_id.clone(), events, ts("10:10:00")).await;
+
+        let mut throttle = LeadWakeThrottle::new(Duration::from_millis(50), 10, 50);
+        let t0 = Instant::now();
+        let prepared = prepare_event_wake(
+            EventWakeEnv {
+                store: &store,
+                changes: &changes,
+                data_dir: tmp.path(),
+                sandbox: &SandboxPaths::default(),
+                available_bridge_tools: Vec::new(),
+            },
+            &ws_id,
+            &mut throttle,
+            t0,
+        )
+        .await
+        .unwrap();
+
+        let PreparedEventWake::DeliverNow(ready) = prepared else {
+            panic!("expected DeliverNow, got {prepared:?}");
+        };
+        assert_eq!(ready.event_keys.len(), 200);
+
+        let payload = extract_wake_json(&ready.turn.text);
+        let trigger = &payload["trigger"];
+        assert_eq!(trigger["trigger"], "event_batch");
+        assert_eq!(
+            trigger["events"].as_array().unwrap().len(),
+            MAX_SAMPLES_PER_TEMPLATE
+        );
+        let rolled_up = trigger["rolled_up"].as_array().unwrap();
+        assert_eq!(rolled_up.len(), 1);
+        assert_eq!(rolled_up[0]["total_count"], 200);
+        assert_eq!(rolled_up[0]["omitted_count"], 197);
+
+        let ws_mark = ws_id.clone();
+        let keys = ready.event_keys;
+        let marked = store
+            .call(move |s| s.mark_events_delivered(&ws_mark, &keys))
+            .await
+            .unwrap();
+        assert_eq!(marked, 200);
+
+        let ws_check = ws_id.clone();
+        let remaining = store
+            .call(move |s| s.undelivered_workstream_events(&ws_check))
+            .await
+            .unwrap();
+        assert!(remaining.is_empty());
+
+        drop(store);
+        thread.join();
+    }
+
+    #[tokio::test]
+    async fn prepare_event_wake_defers_duplicate_wave_and_breaks_through_on_slack_or_expiry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (thread, store) = StoreThread::spawn(Store::open_in_memory().unwrap(), 16).unwrap();
+        let changes = Arc::new(Changes::new());
+
+        let (splunk, slack, ws_id) = store
+            .call(|s| {
+                let splunk = register_bridge(s, "splunk", "Splunk", 47891);
+                let slack = register_bridge(s, "slack", "Slack", 47892);
+                let (ws, _) = s
+                    .create_workstream(
+                        &CreateWorkstream {
+                            key: OpaqueId::try_from("ws-throttle-waves").unwrap(),
+                            title: "Gateway DB timeouts".into(),
+                            goal: None,
+                            priority: Priority::High,
+                            links: Vec::new(),
+                            folders: Vec::new(),
+                        },
+                        ts("09:00:00").as_jiff(),
+                    )
+                    .unwrap();
+                Ok((splunk, slack, ws.id))
+            })
+            .await
+            .unwrap();
+
+        let cooldown = Duration::from_millis(50);
+        let mut throttle = LeadWakeThrottle::new(cooldown, 10, 50);
+        let t0 = Instant::now();
+
+        // Wave 1: 20 matching Splunk errors deliver immediately.
+        let wave1: Vec<Event> = (0..20)
+            .map(|i| splunk_event(i, "acme_corp", "web-01"))
+            .collect();
+        ingest_and_link(&store, splunk.clone(), ws_id.clone(), wave1, ts("10:01:00")).await;
+
+        let PreparedEventWake::DeliverNow(ready1) = prepare_event_wake(
+            EventWakeEnv {
+                store: &store,
+                changes: &changes,
+                data_dir: tmp.path(),
+                sandbox: &SandboxPaths::default(),
+                available_bridge_tools: Vec::new(),
+            },
+            &ws_id,
+            &mut throttle,
+            t0,
+        )
+        .await
+        .unwrap() else {
+            panic!("expected wave 1 to deliver immediately");
+        };
+        assert_eq!(ready1.event_keys.len(), 20);
+        let ws_mark1 = ws_id.clone();
+        let keys1 = ready1.event_keys;
+        store
+            .call(move |s| {
+                let _ = s.mark_events_delivered(&ws_mark1, &keys1)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        throttle.record_delivered(&ws_id, &ready1.signatures, t0);
+
+        // Wave 2: 10 identical Splunk errors within cooldown defer and stay undelivered.
+        let wave2: Vec<Event> = (20..30)
+            .map(|i| splunk_event(i, "globex_inc", "web-02"))
+            .collect();
+        ingest_and_link(&store, splunk.clone(), ws_id.clone(), wave2, ts("10:02:00")).await;
+
+        let t1 = t0 + Duration::from_millis(10);
+        let deferred = prepare_event_wake(
+            EventWakeEnv {
+                store: &store,
+                changes: &changes,
+                data_dir: tmp.path(),
+                sandbox: &SandboxPaths::default(),
+                available_bridge_tools: Vec::new(),
+            },
+            &ws_id,
+            &mut throttle,
+            t1,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(deferred, PreparedEventWake::Deferred(until) if until == t0 + cooldown),
+            "expected Deferred(t0 + cooldown), got {deferred:?}"
+        );
+
+        let ws_check = ws_id.clone();
+        let still_undelivered = store
+            .call(move |s| s.undelivered_workstream_events(&ws_check))
+            .await
+            .unwrap();
+        assert_eq!(still_undelivered.len(), 10);
+
+        // Adding 1 Slack message (entity event) immediately flips the decision to DeliverNow
+        // carrying both the Slack message and the rolled-up Wave 2 Splunk errors.
+        let slack_id = "slack:msg:C1:1734259000.000100";
+        ingest_and_link(
+            &store,
+            slack,
+            ws_id.clone(),
+            vec![slack_event(
+                slack_id,
+                "2026-12-20T10:02:30Z",
+                "Are payments still timing out?",
+            )],
+            ts("10:02:31"),
+        )
+        .await;
+
+        let t2 = t0 + Duration::from_millis(20);
+        let PreparedEventWake::DeliverNow(ready2) = prepare_event_wake(
+            EventWakeEnv {
+                store: &store,
+                changes: &changes,
+                data_dir: tmp.path(),
+                sandbox: &SandboxPaths::default(),
+                available_bridge_tools: Vec::new(),
+            },
+            &ws_id,
+            &mut throttle,
+            t2,
+        )
+        .await
+        .unwrap() else {
+            panic!("expected entity event to break through cooldown immediately");
+        };
+        assert_eq!(ready2.event_keys.len(), 11);
+
+        let payload2 = extract_wake_json(&ready2.turn.text);
+        let trigger2 = &payload2["trigger"];
+        let evs2 = trigger2["events"].as_array().unwrap();
+        assert_eq!(evs2.len(), 1 + MAX_SAMPLES_PER_TEMPLATE);
+        assert_eq!(evs2[0]["event"]["id"], slack_id);
+        let rolled2 = trigger2["rolled_up"].as_array().unwrap();
+        assert_eq!(rolled2.len(), 1);
+        assert_eq!(rolled2[0]["total_count"], 10);
+        assert_eq!(rolled2[0]["omitted_count"], 7);
+
+        let ws_mark2 = ws_id.clone();
+        let keys2 = ready2.event_keys;
+        store
+            .call(move |s| {
+                let _ = s.mark_events_delivered(&ws_mark2, &keys2)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        throttle.record_delivered(&ws_id, &ready2.signatures, t2);
+
+        // Wave 3: 5 duplicate Splunk errors defer until cooldown expires, then deliver cleanly.
+        let wave3: Vec<Event> = (30..35)
+            .map(|i| splunk_event(i, "initech", "web-03"))
+            .collect();
+        ingest_and_link(&store, splunk, ws_id.clone(), wave3, ts("10:03:00")).await;
+
+        let deferred3 = prepare_event_wake(
+            EventWakeEnv {
+                store: &store,
+                changes: &changes,
+                data_dir: tmp.path(),
+                sandbox: &SandboxPaths::default(),
+                available_bridge_tools: Vec::new(),
+            },
+            &ws_id,
+            &mut throttle,
+            t2 + Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            deferred3,
+            PreparedEventWake::Deferred(until) if until == t2 + cooldown
+        ));
+
+        let PreparedEventWake::DeliverNow(ready3) = prepare_event_wake(
+            EventWakeEnv {
+                store: &store,
+                changes: &changes,
+                data_dir: tmp.path(),
+                sandbox: &SandboxPaths::default(),
+                available_bridge_tools: Vec::new(),
+            },
+            &ws_id,
+            &mut throttle,
+            t2 + cooldown,
+        )
+        .await
+        .unwrap() else {
+            panic!("expected wave 3 to deliver once cooldown expires");
+        };
+        assert_eq!(ready3.event_keys.len(), 5);
+        let payload3 = extract_wake_json(&ready3.turn.text);
+        let rolled3 = payload3["trigger"]["rolled_up"].as_array().unwrap();
+        assert_eq!(rolled3.len(), 1);
+        assert_eq!(rolled3[0]["total_count"], 5);
+        assert_eq!(rolled3[0]["omitted_count"], 2);
+
+        drop(store);
+        thread.join();
+    }
+
+    #[tokio::test]
+    async fn deferred_wake_skips_lead_creation_and_scheduler_helpers_promote_due() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (thread, store) = StoreThread::spawn(Store::open_in_memory().unwrap(), 16).unwrap();
+        let changes = Arc::new(Changes::new());
+
+        let (splunk, ws_id) = store
+            .call(|s| {
+                let splunk = register_bridge(s, "splunk", "Splunk", 47891);
+                let (ws, _) = s
+                    .create_workstream(
+                        &CreateWorkstream {
+                            key: OpaqueId::try_from("ws-defer-no-lead").unwrap(),
+                            title: "No Lead created on defer".into(),
+                            goal: None,
+                            priority: Priority::Normal,
+                            links: Vec::new(),
+                            folders: Vec::new(),
+                        },
+                        ts("09:00:00").as_jiff(),
+                    )
+                    .unwrap();
+                Ok((splunk, ws.id))
+            })
+            .await
+            .unwrap();
+
+        let wave: Vec<Event> = (0..5)
+            .map(|i| splunk_event(i, "acme_corp", "web-01"))
+            .collect();
+        ingest_and_link(&store, splunk, ws_id.clone(), wave, ts("10:04:00")).await;
+
+        let ws_read = ws_id.clone();
+        let undelivered = store
+            .call(move |s| s.undelivered_workstream_events(&ws_read))
+            .await
+            .unwrap();
+        let rollup = rollup_event_batch(&undelivered);
+
+        let cooldown = Duration::from_millis(50);
+        let mut throttle = LeadWakeThrottle::new(cooldown, 10, 50);
+        let t0 = Instant::now();
+        throttle.record_delivered(&ws_id, &rollup.signatures, t0);
+
+        let outcome = prepare_event_wake(
+            EventWakeEnv {
+                store: &store,
+                changes: &changes,
+                data_dir: tmp.path(),
+                sandbox: &SandboxPaths::default(),
+                available_bridge_tools: Vec::new(),
+            },
+            &ws_id,
+            &mut throttle,
+            t0 + Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            PreparedEventWake::Deferred(until) if until == t0 + cooldown
+        ));
+
+        let ws_check = ws_id.clone();
+        let lead_session = store
+            .call(move |s| {
+                Ok(s.workstream(&GetWorkstream { id: ws_check })
+                    .unwrap()
+                    .head
+                    .lead_session)
+            })
+            .await
+            .unwrap();
+        assert!(lead_session.is_none());
+
+        drop(store);
+        thread.join();
+
+        // Scheduler helpers: earliest deadline, cancellation on new wake, and promotion on due.
+        let ws_a: WorkstreamId = "ws_01JFW000000000000000000001".parse().unwrap();
+        let ws_b: WorkstreamId = "ws_01JFW000000000000000000002".parse().unwrap();
+        let base = tokio::time::Instant::now();
+        let mut pending = BTreeSet::new();
+        let mut deferred = BTreeMap::new();
+        let mut other = Vec::new();
+        deferred.insert(ws_a.clone(), base + Duration::from_millis(50));
+        deferred.insert(ws_b.clone(), base + Duration::from_millis(120));
+
+        assert_eq!(
+            earliest_deferred(&deferred),
+            Some(base + Duration::from_millis(50))
+        );
+
+        push_wake(
+            LeadWake::Events(ws_b.clone()),
+            &mut pending,
+            &mut deferred,
+            &mut other,
+        );
+        assert!(pending.contains(&ws_b));
+        assert!(!deferred.contains_key(&ws_b));
+        assert!(deferred.contains_key(&ws_a));
+
+        promote_due_deferred(
+            &mut deferred,
+            &mut pending,
+            base + Duration::from_millis(49),
+        );
+        assert!(!pending.contains(&ws_a));
+        assert!(deferred.contains_key(&ws_a));
+
+        promote_due_deferred(
+            &mut deferred,
+            &mut pending,
+            base + Duration::from_millis(50),
+        );
+        assert!(pending.contains(&ws_a));
+        assert!(deferred.is_empty());
+        assert_eq!(earliest_deferred(&deferred), None);
+        assert!(other.is_empty());
     }
 }

@@ -1,4 +1,5 @@
-//! The store's clean v0.3.0 schema (single `V1` DDL, `PRAGMA application_id = 0x41524D33`).
+//! The store's v0.3.0 schema (`PRAGMA application_id = 0x41524D33`), starting from `V1`
+//! plus additive migrations.
 //!
 //! No migrations are carried over from v0.2.x databases. Opening a database that already has
 //! tables and a different `application_id` fails with [`StoreError::IncompatibleSchema`].
@@ -7,7 +8,7 @@
 pub const APPLICATION_ID: i32 = 0x4152_4D33;
 
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
-pub const MIGRATIONS: &[&str] = &[V1];
+pub const MIGRATIONS: &[&str] = &[V1, V2];
 
 /// Versions that rebuild a table referenced by others.
 #[cfg(test)]
@@ -1554,4 +1555,35 @@ CREATE TRIGGER workstream_registration AFTER INSERT ON bridges
 BEGIN
   UPDATE bridges SET link_source = randomblob(16) WHERE bridge_id = NEW.bridge_id;
 END;
+"#;
+
+/// V2: deterministic fast-link rule cache + `event_categorizations.fast_link_key`.
+const V2: &str = r#"
+CREATE TABLE fast_link_rules (
+  rule_key            TEXT    PRIMARY KEY,
+  rule_kind           TEXT    NOT NULL CHECK (rule_kind IN ('subject', 'template')),
+  bridge_id           TEXT    NOT NULL,
+  event_kind          TEXT    NOT NULL DEFAULT '',
+  subject             TEXT    NOT NULL,
+  meta_key            TEXT    NOT NULL DEFAULT '',
+  token_len           INTEGER NOT NULL DEFAULT 0 CHECK (token_len >= 0),
+  template            TEXT    NOT NULL DEFAULT '',
+  target_kind         TEXT    NOT NULL CHECK (target_kind IN ('workstreams', 'proposal', 'discard')),
+  workstream_ids_json TEXT    NOT NULL DEFAULT '[]' CHECK (json_valid(workstream_ids_json)),
+  proposal_id         TEXT    REFERENCES workstream_proposals (id) ON DELETE CASCADE,
+  created_at          INTEGER NOT NULL,
+  last_hit_at         INTEGER NOT NULL,
+  expires_at          INTEGER NOT NULL,
+  hits                INTEGER NOT NULL DEFAULT 1 CHECK (hits >= 0),
+  CHECK (
+    (target_kind = 'workstreams' AND proposal_id IS NULL)
+    OR (target_kind = 'proposal' AND proposal_id IS NOT NULL)
+    OR (target_kind = 'discard' AND proposal_id IS NULL)
+  )
+) STRICT;
+CREATE INDEX fast_link_rules_by_scope ON fast_link_rules (bridge_id, subject, expires_at);
+CREATE INDEX fast_link_rules_by_proposal ON fast_link_rules (proposal_id) WHERE proposal_id IS NOT NULL;
+CREATE INDEX fast_link_rules_by_expiry ON fast_link_rules (expires_at);
+
+ALTER TABLE event_categorizations ADD COLUMN fast_link_key TEXT;
 "#;

@@ -12,7 +12,7 @@ use armageddon_proto::local_api::agents::asks::{
     Answer, AskBrief, AskRow, AskState, AskWhat, Question,
 };
 use armageddon_proto::local_api::agents::transcript::{EntryWhat, ToolCall};
-use armageddon_proto::local_api::ids::{AskId, PlaybookId, WorkstreamId};
+use armageddon_proto::local_api::ids::{AskId, PlaybookId, WorkstreamId, WorkstreamProposalId};
 use armageddon_proto::time::Timestamp;
 use armageddon_proto::vocab::RequestKind;
 use serde::{Deserialize, Serialize};
@@ -544,6 +544,69 @@ pub trait HostStore: Send + Sync {
     ) -> BoxFuture<'_, Result<Vec<String>, StoreError>>;
 }
 
+/// Kind of deterministic fast-link rule cached for intake routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FastLinkRuleKind {
+    Subject,
+    Template,
+}
+
+/// Active target resolved for a stored [`FastLinkRule`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FastLinkTarget {
+    Workstreams(Vec<WorkstreamId>),
+    Proposal(WorkstreamProposalId),
+    Discard,
+}
+
+/// Target specified when upserting a fast-link rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FastLinkRuleTargetInput {
+    Workstreams(Vec<WorkstreamId>),
+    Proposal(WorkstreamProposalId),
+    NewProposal { temp_key: String },
+    Discard,
+}
+
+/// One active fast-link rule loaded from the store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FastLinkRule {
+    pub rule_key: String,
+    pub rule_kind: FastLinkRuleKind,
+    pub bridge: BridgeId,
+    pub event_kind: String,
+    pub subject: String,
+    pub meta_key: String,
+    pub token_len: u32,
+    pub template: String,
+    pub target: FastLinkTarget,
+}
+
+/// One fast-link rule to upsert into the store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpsertFastLinkRule {
+    pub rule_key: String,
+    pub rule_kind: FastLinkRuleKind,
+    pub bridge: BridgeId,
+    pub event_kind: String,
+    pub subject: String,
+    pub meta_key: String,
+    pub token_len: u32,
+    pub template: String,
+    pub target: FastLinkRuleTargetInput,
+    pub hits_delta: u64,
+}
+
+/// One batch of deterministic fast-link decisions written without invoking the Categorizer model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FastLinkWrite {
+    pub at: Timestamp,
+    pub through: Option<i64>,
+    pub decisions: Vec<CategorizedEvent>,
+    pub rules: Vec<UpsertFastLinkRule>,
+}
+
 /// A stored event, with what the intake needs to know of it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredEvent {
@@ -551,9 +614,11 @@ pub struct StoredEvent {
     pub event: Event,
     pub revision: u32,
     pub workstream: Option<EventWorkstream>,
+    pub workstreams: Vec<WorkstreamId>,
     pub answered: bool,
     pub history: bool,
     pub sent_by_armageddon: bool,
+    pub already_categorized: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -569,6 +634,7 @@ pub struct CategorizeWrite {
     pub through: i64,
     pub events: Vec<i64>,
     pub decisions: Vec<CategorizedEvent>,
+    pub fast_link_rules: Vec<UpsertFastLinkRule>,
     pub cost_usd: Option<f64>,
     pub model: Option<String>,
     pub version: Option<String>,
@@ -596,6 +662,17 @@ pub trait IntakeStore: Send + Sync {
     fn pending_proposals(&self) -> BoxFuture<'_, Result<Vec<PendingProposal>, StoreError>>;
     fn categorizer_notes(&self) -> BoxFuture<'_, Result<String, StoreError>> {
         Box::pin(async { Ok(String::new()) })
+    }
+    /// Active deterministic fast-link rules that may settle events before calling the model.
+    fn active_fast_link_rules(
+        &self,
+        _at: Timestamp,
+    ) -> BoxFuture<'_, Result<Vec<FastLinkRule>, StoreError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    /// Persists deterministic fast-link decisions and rule updates atomically.
+    fn apply_fast_links(&self, _write: FastLinkWrite) -> BoxFuture<'_, Result<(), StoreError>> {
+        Box::pin(async { Ok(()) })
     }
     /// Persists the Categorizer batch and advances the cursor to `through`.
     fn record_categorize(&self, write: CategorizeWrite) -> BoxFuture<'_, Result<(), StoreError>>;

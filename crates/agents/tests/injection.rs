@@ -51,6 +51,9 @@ fn view(ev: &CategorizerEvent, r#ref: &str) -> EventView {
         actor_is_me: e.actor.as_ref().is_some_and(|a| a.is_me),
         mentions_me: e.mentions_me,
         answered: ev.answered,
+        occurrences: (ev.occurrences > 1).then_some(ev.occurrences),
+        window_end: ev.window_end.clone(),
+        sample_hosts: ev.sample_hosts.clone(),
     }
 }
 
@@ -151,6 +154,9 @@ fn the_instructions_are_the_same_bytes_whatever_the_event() {
         answered: false,
         history: false,
         sent_by_armageddon: false,
+        occurrences: 1,
+        window_end: None,
+        sample_hosts: Vec::new(),
     };
     let data = CategorizerData {
         active_workstreams: Vec::new(),

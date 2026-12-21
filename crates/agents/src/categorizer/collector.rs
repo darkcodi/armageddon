@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use armageddon_proto::vocab::StandardEventKind;
 
-use super::CategorizerEvent;
+use super::{CategorizerEvent, EventKey};
 
 /// How long a burst waits after its first event so quick replies land in one call.
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_secs(20);
@@ -177,6 +177,26 @@ impl Collector {
         }
     }
 
+    /// Updates the in-batch collapse metadata (`occurrences`, `window_end`, `sample_hosts`)
+    /// on a pending representative event identified by `key`.
+    pub(crate) fn update_collapse(
+        &mut self,
+        key: &EventKey,
+        occurrences: usize,
+        window_end: Option<String>,
+        sample_hosts: Vec<String>,
+    ) {
+        if let Some(p) = self
+            .pending
+            .iter_mut()
+            .find(|p| p.bridge == key.bridge && p.event.id == key.id)
+        {
+            p.occurrences = occurrences;
+            p.window_end = window_end;
+            p.sample_hosts = sample_hosts;
+        }
+    }
+
     /// Drains pending events without updating `last_run` (call [`Self::record_run`] if a model
     /// call actually ran).
     pub(crate) fn take(&mut self) -> Vec<CategorizerEvent> {
@@ -184,7 +204,7 @@ impl Collector {
         std::mem::take(&mut self.pending)
     }
 
-    fn take_at(&mut self, now: Instant) -> Vec<CategorizerEvent> {
+    pub(crate) fn take_at(&mut self, now: Instant) -> Vec<CategorizerEvent> {
         self.last_run = Some(now);
         self.take()
     }

@@ -13,19 +13,20 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use armageddon_proto::ids::{BridgeId, EventId, Ref};
 use armageddon_proto::local_api::agents::asks::{Answer, AskRow};
 use armageddon_proto::local_api::agents::transcript::{Entry, EntryWhat};
-use armageddon_proto::local_api::ids::{AskId, PlaybookId, WorkstreamId};
+use armageddon_proto::local_api::ids::{AskId, PlaybookId, WorkstreamId, WorkstreamProposalId};
 use armageddon_proto::time::Timestamp;
 use serde_json::{Value, json};
 
 use super::launch::{Launch, LaunchFor, Launcher};
 use super::restart::{Reasked, Requests};
 use super::store::{
-    AskChanges, AskSaved, BridgeWait, CategorizeWrite, Current, HostSessionId, HostStore,
-    IntakeStore, Interrupted, LiveSessionConfig, MAX_EVENTS_AFTER, NewAsk, RunOutcome,
-    SessionRecord, StoreError, StoredEvent,
+    AskChanges, AskSaved, BridgeWait, CategorizeWrite, Current, FastLinkRule, FastLinkRuleKind,
+    FastLinkRuleTargetInput, FastLinkTarget, FastLinkWrite, HostSessionId, HostStore, IntakeStore,
+    Interrupted, LiveSessionConfig, MAX_EVENTS_AFTER, NewAsk, RunOutcome, SessionRecord,
+    StoreError, StoredEvent, UpsertFastLinkRule,
 };
 use super::tools::{DaemonTools, HostRun};
-use crate::categorizer::{ActiveWorkstream, PendingProposal};
+use crate::categorizer::{ActiveWorkstream, CategorizeAction, CategorizedEvent, PendingProposal};
 use crate::mcp::catalogue::{
     BridgeRequest, EventsGet, EventsSearch, PinSet, ProposeAction, WorkstreamGet, WorkstreamNote,
 };
@@ -58,6 +59,10 @@ struct Inner {
     events: BTreeMap<i64, StoredEvent>,
     cursor: Option<i64>,
     categorize_writes: Vec<CategorizeWrite>,
+    fast_link_rules: BTreeMap<String, FastLinkRule>,
+    fast_link_writes: Vec<FastLinkWrite>,
+    next_proposal: u64,
+    events_after_calls: usize,
     active_workstreams: Vec<ActiveWorkstream>,
     pending_proposals: Vec<PendingProposal>,
     categorizer_notes: String,
@@ -121,6 +126,32 @@ impl MemoryStore {
 
     pub fn push_event(&self, seq: i64, ev: StoredEvent) {
         self.lock().events.insert(seq, ev);
+    }
+
+    pub fn set_cursor(&self, cursor: i64) {
+        self.lock().cursor = Some(cursor);
+    }
+
+    pub fn cursor(&self) -> Option<i64> {
+        self.lock().cursor
+    }
+
+    pub fn events_after_calls(&self) -> usize {
+        self.lock().events_after_calls
+    }
+
+    pub fn seed_fast_link_rule(&self, rule: FastLinkRule) {
+        self.lock()
+            .fast_link_rules
+            .insert(rule.rule_key.clone(), rule);
+    }
+
+    pub fn fast_link_rules(&self) -> Vec<FastLinkRule> {
+        self.lock().fast_link_rules.values().cloned().collect()
+    }
+
+    pub fn fast_link_writes(&self) -> Vec<FastLinkWrite> {
+        self.lock().fast_link_writes.clone()
     }
 
     pub fn set_active_workstreams(&self, ws: Vec<ActiveWorkstream>) {
@@ -384,6 +415,95 @@ impl HostStore for MemoryStore {
     }
 }
 
+impl Inner {
+    fn apply_decisions(&mut self, decisions: &[CategorizedEvent]) {
+        if decisions.is_empty() {
+            return;
+        }
+        let mut by_key: BTreeMap<(&BridgeId, &EventId), &CategorizedEvent> = BTreeMap::new();
+        for d in decisions {
+            by_key.insert((&d.key.bridge, &d.key.id), d);
+        }
+        for ev in self.events.values_mut() {
+            if let Some(d) = by_key.get(&(&ev.bridge, &ev.event.id)) {
+                ev.already_categorized = true;
+                if d.action == CategorizeAction::Link {
+                    for raw in &d.workstream_ids {
+                        if let Ok(ws_id) = raw.parse::<WorkstreamId>()
+                            && !ev.workstreams.contains(&ws_id)
+                        {
+                            ev.workstreams.push(ws_id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_fast_link_rules(
+        &mut self,
+        rules: &[UpsertFastLinkRule],
+        allow_new_proposals: bool,
+    ) -> Result<(), StoreError> {
+        let mut temp_map: BTreeMap<String, WorkstreamProposalId> = BTreeMap::new();
+        let mut resolved: Vec<FastLinkRule> = Vec::with_capacity(rules.len());
+        let mut next_prop = self.next_proposal;
+        for rule in rules {
+            if rule.rule_kind == FastLinkRuleKind::Subject
+                && matches!(rule.target, FastLinkRuleTargetInput::Discard)
+            {
+                continue;
+            }
+            let target = match &rule.target {
+                FastLinkRuleTargetInput::Workstreams(ids) => {
+                    if ids.is_empty() {
+                        continue;
+                    }
+                    FastLinkTarget::Workstreams(ids.clone())
+                }
+                FastLinkRuleTargetInput::Proposal(pid) => FastLinkTarget::Proposal(pid.clone()),
+                FastLinkRuleTargetInput::NewProposal { temp_key } => {
+                    if !allow_new_proposals {
+                        return Err(StoreError::Failed(
+                            "fast links cannot create new proposals".into(),
+                        ));
+                    }
+                    let pid = match temp_map.get(temp_key) {
+                        Some(existing) => existing.clone(),
+                        None => {
+                            next_prop += 1;
+                            let raw = format!("wsp_01JFW{next_prop:021}");
+                            let created: WorkstreamProposalId = raw
+                                .parse()
+                                .map_err(|e| StoreError::Failed(format!("{e}")))?;
+                            temp_map.insert(temp_key.clone(), created.clone());
+                            created
+                        }
+                    };
+                    FastLinkTarget::Proposal(pid)
+                }
+                FastLinkRuleTargetInput::Discard => FastLinkTarget::Discard,
+            };
+            resolved.push(FastLinkRule {
+                rule_key: rule.rule_key.clone(),
+                rule_kind: rule.rule_kind,
+                bridge: rule.bridge.clone(),
+                event_kind: rule.event_kind.clone(),
+                subject: rule.subject.clone(),
+                meta_key: rule.meta_key.clone(),
+                token_len: rule.token_len,
+                template: rule.template.clone(),
+                target,
+            });
+        }
+        self.next_proposal = next_prop;
+        for rule in resolved {
+            self.fast_link_rules.insert(rule.rule_key.clone(), rule);
+        }
+        Ok(())
+    }
+}
+
 impl IntakeStore for MemoryStore {
     fn begin_intake(&self) -> BoxFuture<'_, Result<i64, StoreError>> {
         let cursor = {
@@ -406,13 +526,15 @@ impl IntakeStore for MemoryStore {
         limit: usize,
     ) -> BoxFuture<'_, Result<Vec<(i64, StoredEvent)>, StoreError>> {
         let take = limit.min(MAX_EVENTS_AFTER);
-        let items: Vec<(i64, StoredEvent)> = self
-            .lock()
-            .events
-            .range((cursor + 1)..)
-            .take(take)
-            .map(|(k, v)| (*k, v.clone()))
-            .collect();
+        let items: Vec<(i64, StoredEvent)> = {
+            let mut g = self.lock();
+            g.events_after_calls += 1;
+            g.events
+                .range((cursor + 1)..)
+                .take(take)
+                .map(|(k, v)| (*k, v.clone()))
+                .collect()
+        };
         Box::pin(async move { Ok(items) })
     }
 
@@ -447,6 +569,35 @@ impl IntakeStore for MemoryStore {
         Box::pin(async move { Ok(notes) })
     }
 
+    fn active_fast_link_rules(
+        &self,
+        _at: Timestamp,
+    ) -> BoxFuture<'_, Result<Vec<FastLinkRule>, StoreError>> {
+        let rules = self.lock().fast_link_rules.values().cloned().collect();
+        Box::pin(async move { Ok(rules) })
+    }
+
+    fn apply_fast_links(&self, write: FastLinkWrite) -> BoxFuture<'_, Result<(), StoreError>> {
+        let mut g = self.lock();
+        if let Some(through) = write.through
+            && let Some(c) = g.cursor
+            && through <= c
+        {
+            return Box::pin(async move {
+                Err(StoreError::Conflict("cursor would not advance".into()))
+            });
+        }
+        if let Err(e) = g.apply_fast_link_rules(&write.rules, false) {
+            return Box::pin(async move { Err(e) });
+        }
+        g.apply_decisions(&write.decisions);
+        if let Some(through) = write.through {
+            g.cursor = Some(through);
+        }
+        g.fast_link_writes.push(write);
+        Box::pin(async { Ok(()) })
+    }
+
     fn record_categorize(&self, write: CategorizeWrite) -> BoxFuture<'_, Result<(), StoreError>> {
         let mut g = self.lock();
         if let Some(c) = g.cursor
@@ -456,6 +607,10 @@ impl IntakeStore for MemoryStore {
                 Err(StoreError::Conflict("cursor would not advance".into()))
             });
         }
+        if let Err(e) = g.apply_fast_link_rules(&write.fast_link_rules, true) {
+            return Box::pin(async move { Err(e) });
+        }
+        g.apply_decisions(&write.decisions);
         g.cursor = Some(write.through);
         g.categorize_writes.push(write);
         Box::pin(async { Ok(()) })

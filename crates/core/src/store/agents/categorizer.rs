@@ -27,7 +27,7 @@ use armageddon_proto::text::cleaned;
 use armageddon_proto::{BridgeId, EventId, Timestamp};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-use super::{AgentsError, conflict, invalid, ns};
+use super::{AgentsError, conflict, from_col, invalid, ns, u64_col};
 use crate::effects::Executed;
 use crate::store::events::{EVENT_COLUMNS, last_change, read_event};
 use crate::store::proposals::{CallError, invalid_all, names_an_item, not_found};
@@ -39,6 +39,14 @@ use armageddon_proto::local_api::{ApiError, ApiErrorCode};
 pub const MAX_INTAKE_BATCH: u32 = 500;
 /// Maximum serialized event JSON bytes returned by one intake read (always at least one event).
 pub const MAX_INTAKE_BYTES: usize = 8 * 1024 * 1024;
+/// Time-to-live for cached subject fast-link rules (7 days).
+pub const SUBJECT_RULE_TTL_SECS: i64 = 7 * 24 * 3600;
+/// Time-to-live for cached template fast-link rules (24 hours).
+pub const TEMPLATE_RULE_TTL_SECS: i64 = 24 * 3600;
+/// Maximum active fast-link rules returned by [`Store::active_fast_link_rules`].
+pub const MAX_ACTIVE_FAST_LINK_RULES: usize = 2_000;
+
+const NS_PER_SEC: i64 = 1_000_000_000;
 
 /// An event read from `events` after the intake cursor, with facts for categorizer filtering.
 #[derive(Clone, Debug, PartialEq)]
@@ -54,15 +62,18 @@ pub struct IntakeEvent {
     pub history: bool,
     /// Event matches a succeeded Armageddon action's receipt (`action_results`).
     pub sent_by_armageddon: bool,
+    /// Event already has a current categorization (`categorized_at >= revised_at`).
+    pub already_categorized: bool,
 }
 
-/// One event decision inside a [`CategorizationBatch`].
+/// One event decision inside a [`CategorizationBatch`] or [`FastLinkBatch`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CategorizeItem {
     pub bridge: BridgeId,
     pub event_id: EventId,
     pub why: Option<String>,
     pub action: CategorizeAction,
+    pub fast_link_key: Option<String>,
 }
 
 /// What the categorizer decided for one event.
@@ -76,6 +87,88 @@ pub enum CategorizeAction {
     AttachProposal { proposal_id: WorkstreamProposalId },
     /// Explicitly discard the event as noise/unactionable.
     Discard,
+}
+
+/// Kind of deterministic fast-link rule stored in `fast_link_rules`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FastLinkRuleKind {
+    Subject,
+    Template,
+}
+
+impl FastLinkRuleKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Subject => "subject",
+            Self::Template => "template",
+        }
+    }
+
+    fn parse(text: &str) -> Result<Self, StoreError> {
+        match text {
+            "subject" => Ok(Self::Subject),
+            "template" => Ok(Self::Template),
+            other => Err(StoreError::decode("fast link rule kind", other)),
+        }
+    }
+}
+
+/// Active target resolved for a stored [`FastLinkRuleRecord`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FastLinkTarget {
+    Workstreams(Vec<WorkstreamId>),
+    Proposal(WorkstreamProposalId),
+    Discard,
+}
+
+/// One active fast-link rule read from `fast_link_rules`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FastLinkRuleRecord {
+    pub rule_key: String,
+    pub rule_kind: FastLinkRuleKind,
+    pub bridge: BridgeId,
+    pub event_kind: String,
+    pub subject: String,
+    pub meta_key: String,
+    pub token_len: u32,
+    pub template: String,
+    pub target: FastLinkTarget,
+    pub last_hit_at: Timestamp,
+    pub expires_at: Timestamp,
+    pub hits: u64,
+}
+
+/// Target specified when upserting a fast-link rule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FastLinkRuleTargetInput {
+    Workstreams(Vec<WorkstreamId>),
+    Proposal(WorkstreamProposalId),
+    NewProposal { temp_key: String },
+    Discard,
+}
+
+/// One fast-link rule to upsert into `fast_link_rules`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpsertFastLinkRule {
+    pub rule_key: String,
+    pub rule_kind: FastLinkRuleKind,
+    pub bridge: BridgeId,
+    pub event_kind: String,
+    pub subject: String,
+    pub meta_key: String,
+    pub token_len: u32,
+    pub template: String,
+    pub target: FastLinkRuleTargetInput,
+    pub hits_delta: u64,
+}
+
+/// Input to [`Store::apply_fast_links`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FastLinkBatch {
+    pub at: Timestamp,
+    pub through: Option<i64>,
+    pub items: Vec<CategorizeItem>,
+    pub rules: Vec<UpsertFastLinkRule>,
 }
 
 /// A brand-new workstream proposal emitted in a categorization batch.
@@ -99,6 +192,8 @@ pub struct CategorizationBatch {
     pub new_proposals: Vec<NewWorkstreamProposal>,
     /// Per-event categorization decisions.
     pub items: Vec<CategorizeItem>,
+    /// Deterministic fast-link rules learned from this batch.
+    pub fast_link_rules: Vec<UpsertFastLinkRule>,
 }
 
 /// Outcome of [`Store::apply_categorization_batch`].
@@ -130,6 +225,12 @@ pub(super) const LINKED_WS: &str = "SELECT w.id, w.title
      JOIN workstreams w ON w.id = we.workstream_id
      WHERE we.bridge_id = ?1 AND we.event_id = ?2
      ORDER BY w.state IN ('done', 'archived'), w.updated_at DESC, we.linked_at DESC, w.id DESC";
+
+pub(super) const ALREADY_CATEGORIZED: &str = "SELECT 1 FROM event_categorizations
+     WHERE bridge_id = ?1 AND event_id = ?2
+       AND status IN ('linked', 'proposed', 'discarded')
+       AND categorized_at >= ?3
+     LIMIT 1";
 
 /// Sanitizes suggested folders from a categorizer proposal: trims each entry, drops any path that
 /// fails [`folder_path_problem`], deduplicates preserving order, and caps at
@@ -240,6 +341,7 @@ fn event_flags(
 
 fn intake(conn: &Connection, row: &rusqlite::Row<'_>) -> Result<IntakeEvent, StoreError> {
     let event = read_event(row)?;
+    let revised_at: i64 = row.get(3)?;
     let rowid: i64 = row.get(10)?;
     let occurred_at: i64 = row.get(11)?;
     let scope: Option<String> = row.get(12)?;
@@ -252,6 +354,11 @@ fn intake(conn: &Connection, row: &rusqlite::Row<'_>) -> Result<IntakeEvent, Sto
         scope.as_deref(),
         &subject,
     )?;
+    let already_categorized = conn.prepare_cached(ALREADY_CATEGORIZED)?.exists(params![
+        event.bridge.as_str(),
+        event.event.id.as_str(),
+        revised_at
+    ])?;
     let workstreams = linked_workstreams(conn, event.bridge.as_str(), event.event.id.as_str())?;
     Ok(IntakeEvent {
         seq: row.get(8)?,
@@ -260,6 +367,7 @@ fn intake(conn: &Connection, row: &rusqlite::Row<'_>) -> Result<IntakeEvent, Sto
         answered,
         history,
         sent_by_armageddon,
+        already_categorized,
     })
 }
 
@@ -459,18 +567,436 @@ fn upsert_categorization(
     event_id: &str,
     status: &str,
     why: Option<&str>,
+    fast_link_key: Option<&str>,
     at_ns: i64,
 ) -> Result<(), StoreError> {
     conn.prepare_cached(
-        "INSERT INTO event_categorizations (bridge_id, event_id, status, why, categorized_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)
+        "INSERT INTO event_categorizations
+           (bridge_id, event_id, status, why, categorized_at, fast_link_key)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT (bridge_id, event_id) DO UPDATE SET
            status = excluded.status,
            why = excluded.why,
-           categorized_at = excluded.categorized_at",
+           categorized_at = excluded.categorized_at,
+           fast_link_key = coalesce(excluded.fast_link_key, event_categorizations.fast_link_key)",
     )?
-    .execute(params![bridge, event_id, status, why, at_ns])?;
+    .execute(params![bridge, event_id, status, why, at_ns, fast_link_key])?;
     Ok(())
+}
+
+fn rule_ttl_ns(kind: FastLinkRuleKind) -> i64 {
+    let secs = match kind {
+        FastLinkRuleKind::Subject => SUBJECT_RULE_TTL_SECS,
+        FastLinkRuleKind::Template => TEMPLATE_RULE_TTL_SECS,
+    };
+    secs.saturating_mul(NS_PER_SEC)
+}
+
+fn dedup_workstream_ids(ids: &[WorkstreamId]) -> Vec<&str> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        if seen.insert(id.as_str()) {
+            out.push(id.as_str());
+        }
+    }
+    out
+}
+
+fn validate_intake_through(conn: &Connection, through: i64) -> Result<(), AgentsError> {
+    let Some(current) = cursor(conn)? else {
+        return Err(conflict("the intake hasn't begun"));
+    };
+    if through <= current {
+        return Err(conflict(format!(
+            "the intake read through {current} already; {through} would go back"
+        )));
+    }
+    let newest = last_change(conn)?;
+    if through > newest {
+        return Err(invalid(
+            "through",
+            format!("{through} is past the newest event, {newest}"),
+        ));
+    }
+    Ok(())
+}
+
+struct ApplyItemsCtx<'a> {
+    temp_map: Option<&'a BTreeMap<String, WorkstreamProposalId>>,
+    require_active_workstream: bool,
+    at_ns: i64,
+}
+
+fn apply_categorize_items(
+    conn: &Connection,
+    items: &[CategorizeItem],
+    ctx: &ApplyItemsCtx<'_>,
+    wake_set: &mut BTreeSet<WorkstreamId>,
+    result: &mut CategorizerBatchResult,
+) -> Result<(), AgentsError> {
+    for item in items {
+        let bridge = item.bridge.as_str();
+        let event_id = item.event_id.as_str();
+        let why = item
+            .why
+            .as_deref()
+            .map(|w| cleaned(w, MAX_PROPOSAL_WHY_CHARS));
+        let fast_link_key = item.fast_link_key.as_deref().filter(|k| !k.is_empty());
+        match &item.action {
+            CategorizeAction::Link { workstream_ids } => {
+                let mut linked_any = false;
+                for ws_id in workstream_ids {
+                    let already_linked: bool = conn
+                        .prepare_cached(
+                            "SELECT 1 FROM workstream_events
+                             WHERE workstream_id = ?1 AND bridge_id = ?2 AND event_id = ?3",
+                        )?
+                        .exists(params![ws_id.as_str(), bridge, event_id])?;
+                    if !already_linked {
+                        if ctx.require_active_workstream {
+                            let active: bool = conn
+                                .prepare_cached(
+                                    "SELECT 1 FROM workstreams
+                                     WHERE id = ?1 AND state NOT IN ('done', 'archived')",
+                                )?
+                                .exists([ws_id.as_str()])?;
+                            if !active {
+                                return Err(conflict(format!(
+                                    "workstream {ws_id} is missing or no longer active"
+                                )));
+                            }
+                        } else {
+                            let exists: bool = conn
+                                .prepare_cached("SELECT 1 FROM workstreams WHERE id = ?1")?
+                                .exists([ws_id.as_str()])?;
+                            if !exists {
+                                return Err(AgentsError::NotFound("workstream"));
+                            }
+                        }
+                        if insert_workstream_event(
+                            conn,
+                            ws_id,
+                            bridge,
+                            event_id,
+                            ctx.at_ns,
+                            "categorizer",
+                        )? {
+                            wake_set.insert(ws_id.clone());
+                            conn.prepare_cached(
+                                "UPDATE workstreams SET updated_at = max(updated_at, ?2) WHERE id = ?1",
+                            )?
+                            .execute(params![ws_id.as_str(), ctx.at_ns])?;
+                        }
+                    }
+                    linked_any = true;
+                }
+                upsert_categorization(
+                    conn,
+                    bridge,
+                    event_id,
+                    if linked_any { "linked" } else { "discarded" },
+                    why.as_deref(),
+                    fast_link_key,
+                    ctx.at_ns,
+                )?;
+            }
+            CategorizeAction::ProposeNew { temp_key } => {
+                let Some(temp_map) = ctx.temp_map else {
+                    return Err(invalid(
+                        "items.action",
+                        "fast links cannot create new workstream proposals",
+                    ));
+                };
+                let Some(pid) = temp_map.get(temp_key) else {
+                    return Err(invalid(
+                        "items.action.temp_key",
+                        format!("unknown temp_key '{temp_key}'"),
+                    ));
+                };
+                conn.prepare_cached(
+                    "INSERT OR IGNORE INTO workstream_proposal_events
+                       (proposal_id, bridge_id, event_id, linked_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )?
+                .execute(params![pid.as_str(), bridge, event_id, ctx.at_ns])?;
+                upsert_categorization(
+                    conn,
+                    bridge,
+                    event_id,
+                    "proposed",
+                    why.as_deref(),
+                    fast_link_key,
+                    ctx.at_ns,
+                )?;
+                result.proposals_changed = true;
+            }
+            CategorizeAction::AttachProposal { proposal_id } => {
+                let pending: bool = conn
+                    .prepare_cached(
+                        "SELECT 1 FROM workstream_proposals WHERE id = ?1 AND state = 'pending'",
+                    )?
+                    .exists([proposal_id.as_str()])?;
+                if !pending {
+                    return Err(conflict(format!(
+                        "workstream proposal {proposal_id} is not pending"
+                    )));
+                }
+                conn.prepare_cached(
+                    "INSERT OR IGNORE INTO workstream_proposal_events
+                       (proposal_id, bridge_id, event_id, linked_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )?
+                .execute(params![
+                    proposal_id.as_str(),
+                    bridge,
+                    event_id,
+                    ctx.at_ns
+                ])?;
+                conn.prepare_cached(
+                    "UPDATE workstream_proposals SET updated_at = max(updated_at, ?2) WHERE id = ?1",
+                )?
+                .execute(params![proposal_id.as_str(), ctx.at_ns])?;
+                upsert_categorization(
+                    conn,
+                    bridge,
+                    event_id,
+                    "proposed",
+                    why.as_deref(),
+                    fast_link_key,
+                    ctx.at_ns,
+                )?;
+                result.proposals_changed = true;
+            }
+            CategorizeAction::Discard => {
+                upsert_categorization(
+                    conn,
+                    bridge,
+                    event_id,
+                    "discarded",
+                    why.as_deref(),
+                    fast_link_key,
+                    ctx.at_ns,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prune_expired_fast_link_rules(conn: &Connection, at_ns: i64) -> Result<(), StoreError> {
+    conn.prepare_cached("DELETE FROM fast_link_rules WHERE expires_at <= ?1")?
+        .execute([at_ns])?;
+    Ok(())
+}
+
+fn upsert_fast_link_rules(
+    conn: &Connection,
+    rules: &[UpsertFastLinkRule],
+    temp_map: Option<&BTreeMap<String, WorkstreamProposalId>>,
+    at_ns: i64,
+) -> Result<(), AgentsError> {
+    for rule in rules {
+        if rule.rule_key.trim().is_empty() {
+            return Err(invalid("fast_link_rules.rule_key", "must not be empty"));
+        }
+        if rule.rule_kind == FastLinkRuleKind::Subject
+            && matches!(rule.target, FastLinkRuleTargetInput::Discard)
+        {
+            continue;
+        }
+        let hits_delta = u64_col(rule.hits_delta, "fast_link_rules.hits_delta")?;
+        let expires_at = at_ns.saturating_add(rule_ttl_ns(rule.rule_kind));
+        let (target_kind, workstream_ids_json, proposal_id): (&str, String, Option<String>) =
+            match &rule.target {
+                FastLinkRuleTargetInput::Workstreams(ids) => {
+                    let deduped = dedup_workstream_ids(ids);
+                    if deduped.is_empty() {
+                        continue;
+                    }
+                    let json = serde_json::to_string(&deduped)
+                        .map_err(|e| StoreError::decode("fast link workstream ids", e))?;
+                    ("workstreams", json, None)
+                }
+                FastLinkRuleTargetInput::Proposal(pid) => {
+                    let pending: bool = conn
+                        .prepare_cached(
+                            "SELECT 1 FROM workstream_proposals WHERE id = ?1 AND state = 'pending'",
+                        )?
+                        .exists([pid.as_str()])?;
+                    if !pending {
+                        return Err(conflict(format!(
+                            "workstream proposal {pid} is not pending"
+                        )));
+                    }
+                    ("proposal", "[]".to_owned(), Some(pid.as_str().to_owned()))
+                }
+                FastLinkRuleTargetInput::NewProposal { temp_key } => {
+                    let Some(pid) = temp_map.and_then(|map| map.get(temp_key)) else {
+                        return Err(invalid(
+                            "fast_link_rules.target.temp_key",
+                            format!("unknown temp_key '{temp_key}'"),
+                        ));
+                    };
+                    ("proposal", "[]".to_owned(), Some(pid.as_str().to_owned()))
+                }
+                FastLinkRuleTargetInput::Discard => ("discard", "[]".to_owned(), None),
+            };
+        conn.prepare_cached(
+            "INSERT INTO fast_link_rules (
+               rule_key, rule_kind, bridge_id, event_kind, subject, meta_key, token_len, template,
+               target_kind, workstream_ids_json, proposal_id, created_at, last_hit_at, expires_at,
+               hits
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13, ?14)
+             ON CONFLICT (rule_key) DO UPDATE SET
+               template = excluded.template,
+               target_kind = excluded.target_kind,
+               workstream_ids_json = excluded.workstream_ids_json,
+               proposal_id = excluded.proposal_id,
+               last_hit_at = max(fast_link_rules.last_hit_at, excluded.last_hit_at),
+               expires_at = max(fast_link_rules.expires_at, excluded.expires_at),
+               hits = CASE
+                 WHEN fast_link_rules.hits > 9223372036854775807 - excluded.hits
+                   THEN 9223372036854775807
+                 ELSE fast_link_rules.hits + excluded.hits
+               END",
+        )?
+        .execute(params![
+            rule.rule_key.as_str(),
+            rule.rule_kind.as_str(),
+            rule.bridge.as_str(),
+            rule.event_kind.as_str(),
+            rule.subject.as_str(),
+            rule.meta_key.as_str(),
+            i64::from(rule.token_len),
+            rule.template.as_str(),
+            target_kind,
+            workstream_ids_json.as_str(),
+            proposal_id.as_deref(),
+            at_ns,
+            expires_at,
+            hits_delta,
+        ])?;
+    }
+    Ok(())
+}
+
+fn promote_proposal_fast_link_rules(
+    conn: &Connection,
+    proposal_id: &WorkstreamProposalId,
+    ws_id: &WorkstreamId,
+    at_ns: i64,
+) -> Result<(), StoreError> {
+    let ws_json = serde_json::to_string(&[ws_id.as_str()])
+        .map_err(|e| StoreError::decode("fast link workstream ids", e))?;
+    let subject_exp = at_ns.saturating_add(rule_ttl_ns(FastLinkRuleKind::Subject));
+    let template_exp = at_ns.saturating_add(rule_ttl_ns(FastLinkRuleKind::Template));
+    conn.prepare_cached(
+        "UPDATE fast_link_rules
+         SET target_kind = 'workstreams',
+             workstream_ids_json = ?2,
+             proposal_id = NULL,
+             last_hit_at = ?3,
+             expires_at = max(
+               expires_at,
+               CASE rule_kind WHEN 'subject' THEN ?4 ELSE ?5 END
+             )
+         WHERE proposal_id = ?1",
+    )?
+    .execute(params![
+        proposal_id.as_str(),
+        ws_json.as_str(),
+        at_ns,
+        subject_exp,
+        template_exp,
+    ])?;
+    Ok(())
+}
+
+fn discard_proposal_fast_link_rules(
+    conn: &Connection,
+    proposal_id: &WorkstreamProposalId,
+    at_ns: i64,
+) -> Result<(), StoreError> {
+    let template_exp = at_ns.saturating_add(rule_ttl_ns(FastLinkRuleKind::Template));
+    conn.prepare_cached(
+        "UPDATE fast_link_rules
+         SET target_kind = 'discard',
+             workstream_ids_json = '[]',
+             proposal_id = NULL,
+             last_hit_at = ?2,
+             expires_at = ?3
+         WHERE proposal_id = ?1 AND rule_kind = 'template'",
+    )?
+    .execute(params![proposal_id.as_str(), at_ns, template_exp])?;
+    conn.prepare_cached(
+        "DELETE FROM fast_link_rules
+         WHERE proposal_id = ?1 AND rule_kind = 'subject'",
+    )?
+    .execute([proposal_id.as_str()])?;
+    Ok(())
+}
+
+fn relink_fast_link_rules(
+    conn: &Connection,
+    rule_keys: &BTreeSet<String>,
+    workstream_ids: &[WorkstreamId],
+    at_ns: i64,
+) -> Result<(), StoreError> {
+    if rule_keys.is_empty() {
+        return Ok(());
+    }
+    if workstream_ids.is_empty() {
+        let mut stmt = conn.prepare_cached("DELETE FROM fast_link_rules WHERE rule_key = ?1")?;
+        for key in rule_keys {
+            stmt.execute([key.as_str()])?;
+        }
+    } else {
+        let ws_strs = dedup_workstream_ids(workstream_ids);
+        let ws_json = serde_json::to_string(&ws_strs)
+            .map_err(|e| StoreError::decode("fast link workstream ids", e))?;
+        let subject_exp = at_ns.saturating_add(rule_ttl_ns(FastLinkRuleKind::Subject));
+        let template_exp = at_ns.saturating_add(rule_ttl_ns(FastLinkRuleKind::Template));
+        let mut stmt = conn.prepare_cached(
+            "UPDATE fast_link_rules
+             SET target_kind = 'workstreams',
+                 workstream_ids_json = ?2,
+                 proposal_id = NULL,
+                 last_hit_at = ?3,
+                 expires_at = max(
+                   expires_at,
+                   CASE rule_kind WHEN 'subject' THEN ?4 ELSE ?5 END
+                 )
+             WHERE rule_key = ?1",
+        )?;
+        for key in rule_keys {
+            stmt.execute(params![
+                key.as_str(),
+                ws_json.as_str(),
+                at_ns,
+                subject_exp,
+                template_exp,
+            ])?;
+        }
+    }
+    Ok(())
+}
+
+struct RawFastLinkRuleRow {
+    rule_key: String,
+    rule_kind: String,
+    bridge_id: String,
+    event_kind: String,
+    subject: String,
+    meta_key: String,
+    token_len: i64,
+    template: String,
+    target_kind: String,
+    workstream_ids_json: String,
+    proposal_id: Option<String>,
+    last_hit_at: i64,
+    expires_at: i64,
+    hits: i64,
 }
 
 impl Store {
@@ -507,7 +1033,8 @@ impl Store {
     /// Atomically applies one categorizer batch: advances `agent_intake.cursor`, records
     /// `event_categorizations`, links events M:N into `workstream_events` (`delivered_to_lead = 0`),
     /// creates new `workstream_proposals`, attaches in-batch AND cross-batch events to pending
-    /// proposals, and marks discarded events.
+    /// proposals, marks discarded events, lazily prunes expired fast-link rules, and upserts
+    /// learned `fast_link_rules`.
     pub fn apply_categorization_batch(
         &mut self,
         batch: &CategorizationBatch,
@@ -516,22 +1043,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let Some(current) = cursor(&tx)? else {
-            return Err(conflict("the intake hasn't begun"));
-        };
-        if batch.through <= current {
-            return Err(conflict(format!(
-                "the intake read through {current} already; {} would go back",
-                batch.through
-            )));
-        }
-        let newest = last_change(&tx)?;
-        if batch.through > newest {
-            return Err(invalid(
-                "through",
-                format!("{} is past the newest event, {newest}", batch.through),
-            ));
-        }
+        validate_intake_through(&tx, batch.through)?;
 
         let mut result = CategorizerBatchResult::default();
         let mut wake_set: BTreeSet<WorkstreamId> = BTreeSet::new();
@@ -570,130 +1082,186 @@ impl Store {
             result.proposals_changed = true;
         }
 
-        for item in &batch.items {
-            let bridge = item.bridge.as_str();
-            let event_id = item.event_id.as_str();
-            let why = item
-                .why
-                .as_deref()
-                .map(|w| cleaned(w, MAX_PROPOSAL_WHY_CHARS));
-            match &item.action {
-                CategorizeAction::Link { workstream_ids } => {
-                    let mut linked_any = false;
-                    for ws_id in workstream_ids {
-                        let exists: bool = tx
-                            .prepare_cached("SELECT 1 FROM workstreams WHERE id = ?1")?
-                            .exists([ws_id.as_str()])?;
-                        if !exists {
-                            return Err(AgentsError::NotFound("workstream"));
-                        }
-                        if insert_workstream_event(
-                            &tx,
-                            ws_id,
-                            bridge,
-                            event_id,
-                            at_ns,
-                            "categorizer",
-                        )? {
-                            wake_set.insert(ws_id.clone());
-                            tx.prepare_cached(
-                                "UPDATE workstreams SET updated_at = max(updated_at, ?2) WHERE id = ?1",
-                            )?
-                            .execute(params![ws_id.as_str(), at_ns])?;
-                        }
-                        linked_any = true;
-                    }
-                    upsert_categorization(
-                        &tx,
-                        bridge,
-                        event_id,
-                        if linked_any { "linked" } else { "discarded" },
-                        why.as_deref(),
-                        at_ns,
-                    )?;
-                }
-                CategorizeAction::ProposeNew { temp_key } => {
-                    let Some(pid) = temp_map.get(temp_key) else {
-                        return Err(invalid(
-                            "items.action.temp_key",
-                            format!("unknown temp_key '{temp_key}'"),
-                        ));
-                    };
-                    tx.prepare_cached(
-                        "INSERT OR IGNORE INTO workstream_proposal_events
-                           (proposal_id, bridge_id, event_id, linked_at)
-                         VALUES (?1, ?2, ?3, ?4)",
-                    )?
-                    .execute(params![
-                        pid.as_str(),
-                        bridge,
-                        event_id,
-                        at_ns
-                    ])?;
-                    upsert_categorization(
-                        &tx,
-                        bridge,
-                        event_id,
-                        "proposed",
-                        why.as_deref(),
-                        at_ns,
-                    )?;
-                    result.proposals_changed = true;
-                }
-                CategorizeAction::AttachProposal { proposal_id } => {
-                    let pending: bool = tx
-                        .prepare_cached(
-                            "SELECT 1 FROM workstream_proposals WHERE id = ?1 AND state = 'pending'",
-                        )?
-                        .exists([proposal_id.as_str()])?;
-                    if !pending {
-                        return Err(conflict(format!(
-                            "workstream proposal {proposal_id} is not pending"
-                        )));
-                    }
-                    tx.prepare_cached(
-                        "INSERT OR IGNORE INTO workstream_proposal_events
-                           (proposal_id, bridge_id, event_id, linked_at)
-                         VALUES (?1, ?2, ?3, ?4)",
-                    )?
-                    .execute(params![
-                        proposal_id.as_str(),
-                        bridge,
-                        event_id,
-                        at_ns
-                    ])?;
-                    tx.prepare_cached(
-                        "UPDATE workstream_proposals SET updated_at = max(updated_at, ?2) WHERE id = ?1",
-                    )?
-                    .execute(params![proposal_id.as_str(), at_ns])?;
-                    upsert_categorization(
-                        &tx,
-                        bridge,
-                        event_id,
-                        "proposed",
-                        why.as_deref(),
-                        at_ns,
-                    )?;
-                    result.proposals_changed = true;
-                }
-                CategorizeAction::Discard => {
-                    upsert_categorization(
-                        &tx,
-                        bridge,
-                        event_id,
-                        "discarded",
-                        why.as_deref(),
-                        at_ns,
-                    )?;
-                }
-            }
-        }
+        apply_categorize_items(
+            &tx,
+            &batch.items,
+            &ApplyItemsCtx {
+                temp_map: Some(&temp_map),
+                require_active_workstream: false,
+                at_ns,
+            },
+            &mut wake_set,
+            &mut result,
+        )?;
+        prune_expired_fast_link_rules(&tx, at_ns)?;
+        upsert_fast_link_rules(&tx, &batch.fast_link_rules, Some(&temp_map), at_ns)?;
 
         tx.prepare_cached("UPDATE agent_intake SET cursor = ?1 WHERE only = 1")?
             .execute([batch.through])?;
         tx.commit()?;
         result.wake_workstreams = wake_set.into_iter().collect();
         Ok(result)
+    }
+
+    /// Atomically applies deterministic fast-link decisions: optionally advances
+    /// `agent_intake.cursor` when `batch.through` is `Some`, records `event_categorizations` and
+    /// links/attachments, lazily prunes expired rules, and upserts `batch.rules`.
+    pub fn apply_fast_links(
+        &mut self,
+        batch: &FastLinkBatch,
+    ) -> Result<CategorizerBatchResult, AgentsError> {
+        let at_ns = ns(batch.at)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(through) = batch.through {
+            validate_intake_through(&tx, through)?;
+        }
+
+        let mut result = CategorizerBatchResult::default();
+        let mut wake_set: BTreeSet<WorkstreamId> = BTreeSet::new();
+
+        apply_categorize_items(
+            &tx,
+            &batch.items,
+            &ApplyItemsCtx {
+                temp_map: None,
+                require_active_workstream: true,
+                at_ns,
+            },
+            &mut wake_set,
+            &mut result,
+        )?;
+        prune_expired_fast_link_rules(&tx, at_ns)?;
+        upsert_fast_link_rules(&tx, &batch.rules, None, at_ns)?;
+
+        if let Some(through) = batch.through {
+            tx.prepare_cached("UPDATE agent_intake SET cursor = ?1 WHERE only = 1")?
+                .execute([through])?;
+        }
+        tx.commit()?;
+        result.wake_workstreams = wake_set.into_iter().collect();
+        Ok(result)
+    }
+
+    /// Returns non-expired fast-link rules whose targets are still active, ordered most recently
+    /// hit first (`last_hit_at DESC, rule_key ASC`), limited to [`MAX_ACTIVE_FAST_LINK_RULES`].
+    pub fn active_fast_link_rules(
+        &self,
+        now: Timestamp,
+    ) -> Result<Vec<FastLinkRuleRecord>, StoreError> {
+        let now_ns = ns(now)?;
+        let active_ws: BTreeSet<String> = {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT id FROM workstreams WHERE state NOT IN ('done', 'archived')",
+            )?;
+            stmt.query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()?
+        };
+        let pending_proposals: BTreeSet<String> = {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT id FROM workstream_proposals WHERE state = 'pending'")?;
+            stmt.query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()?
+        };
+        let raw_rows: Vec<RawFastLinkRuleRow> = {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT rule_key, rule_kind, bridge_id, event_kind, subject, meta_key, token_len,
+                        template, target_kind, workstream_ids_json, proposal_id, last_hit_at,
+                        expires_at, hits
+                 FROM fast_link_rules
+                 WHERE expires_at > ?1
+                 ORDER BY last_hit_at DESC, rule_key ASC
+                 LIMIT ?2",
+            )?;
+            stmt.query_map(
+                params![
+                    now_ns,
+                    i64::try_from(MAX_ACTIVE_FAST_LINK_RULES).unwrap_or(2_000)
+                ],
+                |r| {
+                    Ok(RawFastLinkRuleRow {
+                        rule_key: r.get(0)?,
+                        rule_kind: r.get(1)?,
+                        bridge_id: r.get(2)?,
+                        event_kind: r.get(3)?,
+                        subject: r.get(4)?,
+                        meta_key: r.get(5)?,
+                        token_len: r.get(6)?,
+                        template: r.get(7)?,
+                        target_kind: r.get(8)?,
+                        workstream_ids_json: r.get(9)?,
+                        proposal_id: r.get(10)?,
+                        last_hit_at: r.get(11)?,
+                        expires_at: r.get(12)?,
+                        hits: r.get(13)?,
+                    })
+                },
+            )?
+            .collect::<Result<_, _>>()?
+        };
+
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for row in raw_rows {
+            let target = match row.target_kind.as_str() {
+                "workstreams" => {
+                    let raw_ids: Vec<String> = serde_json::from_str(&row.workstream_ids_json)
+                        .map_err(|e| StoreError::decode("fast link workstream ids", e))?;
+                    let mut ws_ids = Vec::with_capacity(raw_ids.len());
+                    for raw in raw_ids {
+                        if active_ws.contains(&raw) {
+                            ws_ids.push(
+                                raw.parse()
+                                    .map_err(|e| StoreError::decode("workstream id", e))?,
+                            );
+                        }
+                    }
+                    if ws_ids.is_empty() {
+                        continue;
+                    }
+                    FastLinkTarget::Workstreams(ws_ids)
+                }
+                "proposal" => {
+                    let Some(pid_raw) = row.proposal_id else {
+                        return Err(StoreError::decode(
+                            "fast link proposal id",
+                            "missing proposal_id",
+                        ));
+                    };
+                    if !pending_proposals.contains(&pid_raw) {
+                        continue;
+                    }
+                    let pid = pid_raw
+                        .parse()
+                        .map_err(|e| StoreError::decode("workstream proposal id", e))?;
+                    FastLinkTarget::Proposal(pid)
+                }
+                "discard" => FastLinkTarget::Discard,
+                other => return Err(StoreError::decode("fast link target kind", other)),
+            };
+            let rule_kind = FastLinkRuleKind::parse(&row.rule_kind)?;
+            let bridge = BridgeId::try_from(row.bridge_id)
+                .map_err(|e| StoreError::decode("bridge id", e))?;
+            let token_len = u32::try_from(row.token_len)
+                .map_err(|e| StoreError::decode("fast link token_len", e))?;
+            let hits = from_col(row.hits, "fast link hits")?;
+            out.push(FastLinkRuleRecord {
+                rule_key: row.rule_key,
+                rule_kind,
+                bridge,
+                event_kind: row.event_kind,
+                subject: row.subject,
+                meta_key: row.meta_key,
+                token_len,
+                template: row.template,
+                target,
+                last_hit_at: from_ns(row.last_hit_at),
+                expires_at: from_ns(row.expires_at),
+                hits,
+            });
+        }
+        Ok(out)
     }
 
     /// Returns undelivered events linked to `ws_id`, oldest link first, without `raw`.
@@ -881,7 +1449,7 @@ impl Store {
         };
         for (bridge, event_id) in &keys {
             insert_workstream_event(&tx, &ws_id, bridge, event_id, at_ns, "proposal")?;
-            upsert_categorization(&tx, bridge, event_id, "linked", None, at_ns)?;
+            upsert_categorization(&tx, bridge, event_id, "linked", None, None, at_ns)?;
         }
 
         tx.prepare_cached(
@@ -890,6 +1458,7 @@ impl Store {
              WHERE id = ?1",
         )?
         .execute(params![params.id.as_str(), ws_id.as_str(), at_ns])?;
+        promote_proposal_fast_link_rules(&tx, &params.id, &ws_id, at_ns)?;
 
         let events = load_found_events(&tx, &keys)?;
         let mut head = crate::store::proposals::search_head(&tx, &ws_id)?
@@ -955,7 +1524,7 @@ impl Store {
                 at_ns,
                 "proposal",
             )?;
-            upsert_categorization(&tx, bridge, event_id, "linked", None, at_ns)?;
+            upsert_categorization(&tx, bridge, event_id, "linked", None, None, at_ns)?;
         }
         tx.prepare_cached("UPDATE workstreams SET updated_at = max(updated_at, ?2) WHERE id = ?1")?
             .execute(params![params.workstream_id.as_str(), at_ns])?;
@@ -969,6 +1538,7 @@ impl Store {
             params.workstream_id.as_str(),
             at_ns
         ])?;
+        promote_proposal_fast_link_rules(&tx, &params.id, &params.workstream_id, at_ns)?;
 
         let mut head = crate::store::proposals::search_head(&tx, &params.workstream_id)?
             .ok_or_else(|| StoreError::decode("workstream", "gone"))?;
@@ -1029,9 +1599,10 @@ impl Store {
                 )?
                 .exists(params![&bridge, &event_id])?;
             if !still_linked && !still_proposed {
-                upsert_categorization(&tx, &bridge, &event_id, "discarded", None, at_ns)?;
+                upsert_categorization(&tx, &bridge, &event_id, "discarded", None, None, at_ns)?;
             }
         }
+        discard_proposal_fast_link_rules(&tx, &params.id, at_ns)?;
         tx.commit()?;
         Ok(())
     }
@@ -1151,15 +1722,37 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let exists: bool = tx
-            .prepare_cached("SELECT 1 FROM events WHERE bridge_id = ?1 AND id = ?2")?
-            .exists(params![params.bridge.as_str(), params.event_id.as_str()])?;
-        if !exists {
+        let subject: Option<String> = tx
+            .prepare_cached("SELECT subject FROM events WHERE bridge_id = ?1 AND id = ?2")?
+            .query_row(
+                params![params.bridge.as_str(), params.event_id.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(subject) = subject else {
             return Err(not_found(format!(
                 "no event {} on bridge {}",
                 params.event_id, params.bridge
             )));
+        };
+        let fast_link_key: Option<String> = tx
+            .prepare_cached(
+                "SELECT fast_link_key FROM event_categorizations
+                 WHERE bridge_id = ?1 AND event_id = ?2",
+            )?
+            .query_row(
+                params![params.bridge.as_str(), params.event_id.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let mut rule_keys = BTreeSet::new();
+        if let Some(key) = fast_link_key
+            && !key.is_empty()
+        {
+            rule_keys.insert(key);
         }
+        rule_keys.insert(format!("sub:{}:{subject}", params.bridge.as_str()));
         for ws_id in &params.workstream_ids {
             let ws_exists: bool = tx
                 .prepare_cached("SELECT 1 FROM workstreams WHERE id = ?1")?
@@ -1231,6 +1824,7 @@ impl Store {
                 params.event_id.as_str(),
                 "linked",
                 Some("Manually linked"),
+                None,
                 at_ns,
             )?;
         } else {
@@ -1249,10 +1843,12 @@ impl Store {
                     params.event_id.as_str(),
                     "discarded",
                     Some("Manually unlinked"),
+                    None,
                     at_ns,
                 )?;
             }
         }
+        relink_fast_link_rules(&tx, &rule_keys, &params.workstream_ids, at_ns)?;
 
         let row = event_row(&tx, params.bridge.as_str(), params.event_id.as_str())?
             .ok_or_else(|| StoreError::decode("event", "disappeared during relink"))?;

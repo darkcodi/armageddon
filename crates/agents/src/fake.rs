@@ -1073,6 +1073,9 @@ pub mod injection {
                 answered: false,
                 history: false,
                 sent_by_armageddon: false,
+                occurrences: 1,
+                window_end: None,
+                sample_hosts: Vec::new(),
             }
         }
     }

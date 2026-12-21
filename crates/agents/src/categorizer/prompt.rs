@@ -58,6 +58,12 @@ pub struct EventView {
     pub actor_is_me: bool,
     pub mentions_me: bool,
     pub answered: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occurrences: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_end: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sample_hosts: Vec<String>,
 }
 
 /// Everything inside the Categorizer's untrusted `<<<DATA n>>>` block.
@@ -83,7 +89,9 @@ with `/` (for example, paths given in `categorizer_notes`) — never bare reposi
 relative paths; omit `proposal_folders` (or leave it empty) when no absolute path is known.\n\
 - `discard`: noise, bot chatter, or irrelevant events that need no workstream.\n\
 \n\
-Set `why` to one short plain-English sentence (at most 200 characters) explaining the routing.\n\
+Set `why` to one short plain-English sentence (at most 200 characters) explaining the routing. \
+If an event has `occurrences` greater than 1, it represents a collapsed group of matching events \
+and your single verdict will apply to all of them.\n\
 \n";
 
 const GUIDANCE_1: &str = "If a `<<<GUIDANCE ";

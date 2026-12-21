@@ -4,6 +4,7 @@
 //! Zero playbooks appear anywhere in the Categorizer. Playbook evaluation happens inside each
 //! workstream's persistent Lead agent.
 
+pub mod cluster;
 pub mod collector;
 pub mod prompt;
 pub mod rules;
@@ -72,6 +73,9 @@ pub struct CategorizerEvent {
     pub answered: bool,
     pub history: bool,
     pub sent_by_armageddon: bool,
+    pub occurrences: usize,
+    pub window_end: Option<String>,
+    pub sample_hosts: Vec<String>,
 }
 
 impl CategorizerEvent {
@@ -83,6 +87,9 @@ impl CategorizerEvent {
             answered: false,
             history: false,
             sent_by_armageddon: false,
+            occurrences: 1,
+            window_end: None,
+            sample_hosts: Vec::new(),
         }
     }
 
@@ -135,6 +142,8 @@ pub struct CategorizedEvent {
     pub proposal_priority: Option<Priority>,
     pub proposal_folders: Vec<String>,
     pub why: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_link_key: Option<String>,
 }
 
 /// The result of one Categorizer inference call.
@@ -190,6 +199,15 @@ fn event_view(idx: usize, ev: &CategorizerEvent) -> EventView {
         t
     });
     let author = e.actor.as_ref().map(|a| a.name.clone());
+    let sample_hosts = ev
+        .sample_hosts
+        .iter()
+        .map(|h| {
+            let mut s = mask_tokens(h).into_owned();
+            cut_text(&mut s, 120);
+            s
+        })
+        .collect();
     EventView {
         r#ref: format!("e{}", idx + 1),
         bridge: ev.bridge.as_str().to_owned(),
@@ -204,6 +222,9 @@ fn event_view(idx: usize, ev: &CategorizerEvent) -> EventView {
         actor_is_me: e.actor.as_ref().is_some_and(|a| a.is_me),
         mentions_me: e.mentions_me,
         answered: ev.answered,
+        occurrences: (ev.occurrences > 1).then_some(ev.occurrences),
+        window_end: ev.window_end.clone(),
+        sample_hosts,
     }
 }
 
@@ -280,6 +301,7 @@ pub async fn categorize(
             proposal_priority: v.proposal_priority,
             proposal_folders: sanitize_proposal_folders(&v.proposal_folders),
             why: v.why.clone(),
+            fast_link_key: None,
         });
     }
 
@@ -469,6 +491,26 @@ mod tests {
         assert_eq!(res.events.len(), 1);
         assert_eq!(res.events[0].action, CategorizeAction::Discard);
         assert_eq!(res.events[0].why, "Not actionable.");
+        assert_eq!(res.events[0].fast_link_key, None);
+    }
+
+    #[test]
+    fn event_view_omits_collapse_fields_for_single_event_and_includes_for_collapsed() {
+        let single = sample_event(1);
+        let single_json = serde_json::to_value(event_view(0, &single)).unwrap();
+        let single_obj = single_json.as_object().unwrap();
+        assert!(!single_obj.contains_key("occurrences"));
+        assert!(!single_obj.contains_key("window_end"));
+        assert!(!single_obj.contains_key("sample_hosts"));
+
+        let mut collapsed = sample_event(2);
+        collapsed.occurrences = 42;
+        collapsed.window_end = Some("2026-12-15T09:05:00Z".into());
+        collapsed.sample_hosts = vec!["web-01".into(), "web-02".into()];
+        let collapsed_json = serde_json::to_value(event_view(0, &collapsed)).unwrap();
+        assert_eq!(collapsed_json["occurrences"], 42);
+        assert_eq!(collapsed_json["window_end"], "2026-12-15T09:05:00Z");
+        assert_eq!(collapsed_json["sample_hosts"], json!(["web-01", "web-02"]));
     }
 
     #[tokio::test]

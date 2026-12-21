@@ -977,18 +977,18 @@ async fn nothing_is_scanned_while_the_bridge_needs_settings_or_is_in_error() {
     until("scans again", || watcher.scans().len() == 2).await;
 }
 
-/// A window that isn't complete comes again from the same start: partial, failed, or a panic,
-/// which is a failed report in fixed words.
+/// A failed or panicking window comes again from the same start; a panic is a failed report in
+/// fixed words.
 #[tokio::test]
 async fn a_window_that_isnt_complete_comes_again() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
     let clock = FakeClock::manual();
     let watcher = Watcher::new(&[("ops", Some(300))]);
-    watcher.answer("room:ops", &["partial", "failed", "panic"]);
+    watcher.answer("room:ops", &["failed", "panic"]);
     let started = started_on(&watcher, &daemon, dir.path(), &clock).await;
     scanned(&watcher, &daemon, &clock, 1).await;
-    for n in 2..=5 {
+    for n in 2..=4 {
         tick(&watcher, &daemon, &clock, 300, n).await;
     }
     assert_eq!(
@@ -997,14 +997,13 @@ async fn a_window_that_isnt_complete_comes_again() {
             "09:55..10:00",
             "09:55..10:05",
             "09:55..10:10",
-            "09:55..10:15",
-            "10:10..10:20"
+            "10:05..10:15"
         ]
     );
 
     let reports: Vec<Value> = daemon
         .wait_for(WITHIN, |s| {
-            s.iter().filter(|s| s.path == "/v1/scans").count() >= 4
+            s.iter().filter(|s| s.path == "/v1/scans").count() >= 3
         })
         .await
         .iter()
@@ -1015,14 +1014,285 @@ async fn a_window_that_isnt_complete_comes_again() {
         .iter()
         .map(|r| r["status"].as_str().unwrap())
         .collect();
-    assert_eq!(&statuses[..4], ["partial", "failed", "failed", "complete"]);
-    assert_eq!(reports[2]["error"]["code"], "internal");
-    assert!(!reports[2].to_string().contains("secret-ish"));
+    assert_eq!(&statuses[..3], ["failed", "failed", "complete"]);
+    assert_eq!(reports[1]["error"]["code"], "internal");
+    assert!(!reports[1].to_string().contains("secret-ish"));
     let errors = started.lines.at(Level::Error);
     assert_eq!(
         errors.iter().filter(|l| l.contains("room:ops")).count(),
         1,
         "{errors:?}"
+    );
+}
+
+/// A bridge whose `scan` returns `partial` whenever the window is longer than `max_window` (and
+/// optionally fails once on demand), recording every exact `HH:MM:SS..HH:MM:SS` window.
+#[derive(Clone)]
+struct CappedWatcher {
+    interval: u32,
+    max_window: Arc<Mutex<Duration>>,
+    windows: Arc<Mutex<Vec<(Window, &'static str)>>>,
+    options: Options,
+}
+
+impl CappedWatcher {
+    fn new(interval: u32, max_window: Duration) -> Self {
+        Self {
+            interval,
+            max_window: Arc::new(Mutex::new(max_window)),
+            windows: Arc::default(),
+            options: Options {
+                scan_timeout: SCAN_TIMEOUT,
+                ..Options::default()
+            },
+        }
+    }
+
+    fn set_max_window(&self, max_window: Duration) {
+        *self.max_window.lock().unwrap() = max_window;
+    }
+
+    fn windows(&self) -> Vec<(String, &'static str)> {
+        let fmt = |at: armageddon_proto::Timestamp| at.to_string().get(11..19).unwrap().to_owned();
+        self.windows
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(w, s)| (format!("{}..{}", fmt(w.from()), fmt(w.to())), *s))
+            .collect()
+    }
+}
+
+impl Bridge for CappedWatcher {
+    fn describe(&self) -> Describe {
+        Describe::new("CappedWatcher", "1.0.0", "echo").event_kinds(["message.channel"])
+    }
+
+    async fn configure(&self, _settings: &Settings, _ctx: &Ctx) -> Configured {
+        Configured::ok().scope(Scope {
+            id: "room:ops".parse().unwrap(),
+            label: "#ops".into(),
+            kind: "room".into(),
+            interval_seconds: Some(self.interval),
+        })
+    }
+
+    async fn scan(&self, scope: &Scope, window: Window, _ctx: &Ctx) -> Scanned {
+        let width = window
+            .to()
+            .as_jiff()
+            .duration_since(window.from().as_jiff());
+        let width = Duration::try_from(width).unwrap_or(Duration::ZERO);
+        let limit = *self.max_window.lock().unwrap();
+        let (label, outcome) = if width > limit {
+            (
+                "partial",
+                Scanned::partial(
+                    vec![found(scope, window)],
+                    ErrorCode::UpstreamError,
+                    "too many items in the window",
+                ),
+            )
+        } else {
+            ("complete", Scanned::complete(vec![found(scope, window)]))
+        };
+        self.windows.lock().unwrap().push((window, label));
+        outcome
+    }
+
+    fn options(&self) -> Options {
+        self.options.clone()
+    }
+}
+
+/// A `partial` scan shrinks the next window in half from the same start instead of widening it,
+/// walks forward back to back once it fits (even below `scan_overlap`), and grows back to normal
+/// once the burst passes.
+#[tokio::test]
+async fn a_partial_window_shrinks_instead_of_widening_and_catches_up() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::manual();
+    // 5-min interval & 5-min overlap; windows > 2 min return partial.
+    let watcher = CappedWatcher::new(300, Duration::from_secs(120));
+    let _started = start_with(watcher.clone(), &daemon, dir.path(), clock.clone(), |_| {}).await;
+
+    // Initial scan: 09:55..10:00 (5 min) -> partial -> shrinks to 2m30s.
+    until("initial partial", || {
+        watcher.windows().len() == 1 && reports(&daemon).len() == 1 && waits(&clock) > 0
+    })
+    .await;
+    assert_eq!(
+        watcher.windows(),
+        [("09:55:00..10:00:00".into(), "partial")]
+    );
+
+    // Tick 5 min to 10:05: retries 09:55:00..09:57:30 (2m30s, NOT 09:55..10:05) -> partial -> 1m15s.
+    let w = waits(&clock);
+    clock.advance(Duration::from_secs(300));
+    until("second partial", || {
+        watcher.windows().len() == 2 && reports(&daemon).len() == 2 && waits(&clock) > w
+    })
+    .await;
+    assert_eq!(
+        watcher.windows()[1],
+        ("09:55:00..09:57:30".into(), "partial")
+    );
+
+    // Burst ends before the next tick (everything <= 1 h now fits).
+    watcher.set_max_window(Duration::from_secs(3600));
+    let w = waits(&clock);
+    clock.advance(Duration::from_secs(300));
+    // At 10:10: 09:55:00..09:56:15 (75s) completes, then catches up back to back all the way to 10:10!
+    until("caught up to 10:10", || {
+        watcher
+            .windows()
+            .last()
+            .is_some_and(|(win, status)| win.ends_with("..10:10:00") && *status == "complete")
+            && waits(&clock) > w
+    })
+    .await;
+
+    let complete_after: Vec<String> = watcher
+        .windows()
+        .into_iter()
+        .skip(2)
+        .map(|(w, s)| {
+            assert_eq!(s, "complete", "{w}");
+            w
+        })
+        .collect();
+    assert_eq!(
+        complete_after,
+        [
+            "09:55:00..09:56:15",
+            "09:56:15..09:57:30",
+            "09:57:30..10:00:00",
+            "10:00:00..10:02:30",
+            "10:02:30..10:07:30",
+            "10:07:30..10:10:00",
+        ]
+    );
+
+    // Next tick (10:15) uses bounded overlap (5 min, since step is already 10 min) and completes in one scan.
+    let w = waits(&clock);
+    let before = watcher.windows().len();
+    clock.advance(Duration::from_secs(300));
+    until("next normal-looking scan", || {
+        watcher.windows().len() == before + 1 && waits(&clock) > w
+    })
+    .await;
+    assert_eq!(
+        watcher.windows().last().unwrap(),
+        &("10:05:00..10:15:00".into(), "complete")
+    );
+}
+
+/// Even when the fitting window stays narrower than `scan_overlap` across multiple intervals, the
+/// narrowed scope applies a bounded overlap (`<= step / 2`) so it never jumps back into a too-wide
+/// window and stays caught up.
+#[tokio::test]
+async fn a_partial_window_keeps_progressing_through_a_sustained_burst_narrower_than_overlap() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::manual();
+    // 2-min interval, 5-min default overlap, only windows <= 60 s fit.
+    let watcher = CappedWatcher::new(120, Duration::from_secs(60));
+    let _started = start_with(watcher.clone(), &daemon, dir.path(), clock.clone(), |_| {}).await;
+
+    // 10:00: 09:58..10:00 (2 min) -> partial -> shrinks to 60 s.
+    until("initial partial", || {
+        watcher.windows().len() == 1 && waits(&clock) > 0
+    })
+    .await;
+    assert_eq!(
+        watcher.windows(),
+        [("09:58:00..10:00:00".into(), "partial")]
+    );
+
+    // 10:02: 09:58..09:59 (60s) complete, 09:59..10:00 (60s) complete -> doubles to 120s ->
+    // 10:00..10:02 (120s) partial -> shrinks back to 60s with grow_after = 4.
+    let w = waits(&clock);
+    clock.advance(Duration::from_secs(120));
+    until("bisect probe", || {
+        watcher.windows().len() == 4 && waits(&clock) > w
+    })
+    .await;
+    assert_eq!(
+        &watcher.windows()[1..4],
+        [
+            ("09:58:00..09:59:00".into(), "complete"),
+            ("09:59:00..10:00:00".into(), "complete"),
+            ("10:00:00..10:02:00".into(), "partial"),
+        ]
+    );
+
+    // 10:04: 4 consecutive 60s chunks (10:00..10:04) all complete without stalling!
+    let w = waits(&clock);
+    clock.advance(Duration::from_secs(120));
+    until("caught up to 10:04", || {
+        watcher
+            .windows()
+            .last()
+            .is_some_and(|(win, status)| win.ends_with("..10:04:00") && *status == "complete")
+            && waits(&clock) > w
+    })
+    .await;
+    assert_eq!(
+        &watcher.windows()[4..],
+        [
+            ("10:00:00..10:01:00".into(), "complete"),
+            ("10:01:00..10:02:00".into(), "complete"),
+            ("10:02:00..10:03:00".into(), "complete"),
+            ("10:03:00..10:04:00".into(), "complete"),
+        ]
+    );
+}
+
+/// Repeated partials shrink down to the 1 s floor and stop shrinking; a `scan` request uses and
+/// updates the narrowed window too.
+#[tokio::test]
+async fn a_partial_window_floors_at_one_second_and_a_scan_request_respects_it() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::manual();
+    // 4-second interval so shrinking 4s -> 2s -> 1s -> 1s takes just a few ticks.
+    let mut watcher = CappedWatcher::new(4, Duration::ZERO);
+    watcher.options.scan_overlap = Duration::from_secs(2);
+    watcher.options.scan_step = Duration::from_secs(10);
+    let started = start_with(watcher.clone(), &daemon, dir.path(), clock.clone(), |_| {}).await;
+
+    // 10:00:00: 09:59:56..10:00:00 (4s) -> partial -> 2s.
+    until("4s partial", || {
+        watcher.windows().len() == 1 && waits(&clock) > 0
+    })
+    .await;
+    // Scan request runs 09:59:56..09:59:58 (2s) -> partial -> 1s.
+    assert_eq!(ask(&started, &call(1, "scan", json!({}))).await.0, 202);
+    assert_eq!(outcome(&daemon, 1).await["status"], "completed");
+
+    // Next tick runs 09:59:56..09:59:57 (1s) -> partial -> stays at 1s.
+    let w = waits(&clock);
+    clock.advance(Duration::from_secs(4));
+    until("1s partial", || {
+        watcher.windows().len() == 3 && waits(&clock) > w
+    })
+    .await;
+    // Another tick still stays at 1s (never shrinks to 0s, never widens).
+    let w = waits(&clock);
+    clock.advance(Duration::from_secs(4));
+    until("second 1s partial", || {
+        watcher.windows().len() == 4 && waits(&clock) > w
+    })
+    .await;
+    assert_eq!(
+        watcher.windows(),
+        [
+            ("09:59:56..10:00:00".into(), "partial"),
+            ("09:59:56..09:59:58".into(), "partial"),
+            ("09:59:56..09:59:57".into(), "partial"),
+            ("09:59:56..09:59:57".into(), "partial"),
+        ]
     );
 }
 

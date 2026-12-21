@@ -136,8 +136,10 @@ pub trait Bridge: Send + Sync + 'static {
     /// it while the bridge is `ok` or `degraded`; a `scan` request scans now. Up to
     /// [`Options::max_concurrent_scans`] distinct scopes run at once (never the same scope with
     /// itself), each for at most [`Options::scan_timeout`], and within a `scan` request's
-    /// deadline. The events are pushed before the report, and a window comes again until it is
-    /// complete. Only scopes with an interval are scanned, and `scan` is declared once one has.
+    /// deadline. The events are pushed before the report; a failed window comes again from the
+    /// same start, and a partial window comes again from the same start narrowed in half (down to
+    /// 1 s) until complete, then grows back toward [`Options::scan_step`]. Only scopes with an
+    /// interval are scanned, and `scan` is declared once one has.
     fn scan(
         &self,
         scope: &Scope,

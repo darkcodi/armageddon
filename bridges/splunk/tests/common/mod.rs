@@ -46,9 +46,17 @@ pub struct World {
     pub fired_many: Option<usize>,
     /// Artificial delay before answering `/fired_alerts/` (for testing singleflight coalescing).
     pub fired_delay: Option<Duration>,
+    /// Extra log lines served alongside `gw_lines()`.
+    pub extra_lines: Vec<(f64, Value)>,
 }
 
 pub type Shared = Arc<Mutex<World>>;
+
+/// A log line as Splunk gives it, and its time in seconds.
+pub fn error_line(at: &str, msg: &str, offset: &str) -> (f64, Value) {
+    let raw = format!("{{\"level\":\"ERROR\",\"msg\":\"{msg}\"}}");
+    line(at, &raw, "app~8~4E1F", offset, "gw-1")
+}
 
 /// A log line as Splunk gives it, and its time in seconds.
 fn line(at: &str, raw: &str, bucket: &str, offset: &str, host: &str) -> (f64, Value) {
@@ -324,7 +332,11 @@ fn counted(spl: &str, form: &[(String, String)]) -> Option<Vec<Value>> {
 }
 
 /// The rows a search finds: the lines in its time range, newest first, only the fields asked.
-fn search(form: &[(String, String)], warning: Option<&str>) -> (StatusCode, Value) {
+fn search(
+    form: &[(String, String)],
+    warning: Option<&str>,
+    extra_lines: &[(f64, Value)],
+) -> (StatusCode, Value) {
     let spl = value(form, "search").unwrap_or_default();
     let messages: Vec<Value> = warning
         .map(|text| json!({"type": "WARN", "text": text}))
@@ -347,6 +359,7 @@ fn search(form: &[(String, String)], warning: Option<&str>) -> (StatusCode, Valu
             .collect();
         let mut lines: Vec<(f64, Value)> = gw_lines()
             .into_iter()
+            .chain(extra_lines.iter().cloned())
             .filter(|(at, _)| from.is_none_or(|f| *at >= f) && to.is_none_or(|t| *at < t))
             .filter(|(_, row)| (asked.keep)(row))
             .collect();
@@ -394,7 +407,7 @@ pub async fn serve(
 ) -> (StatusCode, HeaderMap, String) {
     let path = uri.path().to_owned();
     let form = form(&body);
-    let (fail, retry_after, warning, many, fired_delay) = {
+    let (fail, retry_after, warning, many, fired_delay, extra_lines) = {
         let mut world = world.lock().unwrap();
         let query = uri.query().unwrap_or_default();
         world.calls.push(format!("{method} {path}?{query}"));
@@ -407,6 +420,7 @@ pub async fn serve(
             world.warning,
             world.fired_many,
             world.fired_delay,
+            world.extra_lines.clone(),
         )
     };
     let query = self::form(uri.query().unwrap_or_default());
@@ -442,7 +456,7 @@ pub async fn serve(
             (StatusCode::OK, HeaderMap::new(), body.to_string())
         }
         (Method::POST, "/services/search/jobs") => {
-            let (status, body) = search(&form, warning);
+            let (status, body) = search(&form, warning, &extra_lines);
             (status, HeaderMap::new(), body.to_string())
         }
         (Method::GET, "/servicesNS/-/-/alerts/fired_alerts/-") => {

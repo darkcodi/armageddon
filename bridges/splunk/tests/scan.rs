@@ -265,3 +265,147 @@ async fn rate_limit_sets_degraded_until_retry_after_and_recovers_on_next_scan() 
     assert_eq!(ok.body["state"], "ok");
     assert!(ok.body.get("until").is_none(), "{}", ok.body);
 }
+
+fn pushed_ids(seen: &[armageddon_bridge::testing::Seen]) -> Vec<String> {
+    seen.iter()
+        .filter(|s| s.path == "/v1/events")
+        .flat_map(|s| s.body["events"].as_array().cloned().unwrap_or_default())
+        .map(|e| e["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// After a `partial` scan caused by exceeding `max_lines`, the SDK shrinks the retry window in
+/// half instead of widening it, so the scan completes and delivers the missed older lines.
+#[tokio::test]
+async fn a_partial_max_lines_scan_shrinks_and_delivers_all_lines() {
+    let started = start_with(json!({
+        "queries": [{"name": "few", "query": GW_ERRORS, "max_lines": 2}],
+        "interval_minutes": 10
+    }))
+    .await;
+
+    // Initial window 09:50..10:00 has 3 error lines (> max_lines 2) -> partial, missing OLDEST.
+    let initial = reports(&started.daemon.seen());
+    assert_eq!(initial.len(), 1, "{initial:?}");
+    assert_eq!(initial[0].1["status"], "partial");
+    assert_eq!(initial[0].1["window"]["from"], "2026-12-15T09:50:00Z");
+    assert_eq!(initial[0].1["window"]["to"], "2026-12-15T10:00:00Z");
+    assert!(!pushed_ids(&started.daemon.seen()).contains(&OLDEST.to_owned()));
+
+    // Next tick at 10:10 shrinks to 5-min sub-windows (09:50..09:55, 09:55..10:00) and catches
+    // up to 10:10, completing every window and delivering OLDEST too.
+    started.clock.advance(Duration::from_secs(600));
+    let seen = started
+        .daemon
+        .wait_for(WITHIN, |seen| {
+            reports(seen).iter().any(|(_, r)| {
+                r["status"] == "complete" && r["window"]["to"] == "2026-12-15T10:10:00Z"
+            })
+        })
+        .await;
+
+    let summary: Vec<(String, String, String)> = reports(&seen)
+        .into_iter()
+        .map(|(_, r)| {
+            (
+                r["window"]["from"]
+                    .as_str()
+                    .unwrap()
+                    .get(11..19)
+                    .unwrap()
+                    .to_owned(),
+                r["window"]["to"]
+                    .as_str()
+                    .unwrap()
+                    .get(11..19)
+                    .unwrap()
+                    .to_owned(),
+                r["status"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("09:50:00".into(), "10:00:00".into(), "partial".into()),
+            ("09:50:00".into(), "09:55:00".into(), "complete".into()),
+            ("09:55:00".into(), "10:00:00".into(), "complete".into()),
+            ("10:00:00".into(), "10:10:00".into(), "complete".into()),
+        ]
+    );
+    let ids = pushed_ids(&seen);
+    for expected in [OLDEST, MIDDLE, NEWEST] {
+        assert!(
+            ids.iter().any(|id| id == expected),
+            "missing {expected}: {ids:?}"
+        );
+    }
+}
+
+/// A burst of > `max_lines` inside a window narrower than the SDK's 5-minute `scan_overlap` still
+/// shrinks, advances past the burst without getting stuck in the overlap, and catches up.
+#[tokio::test]
+async fn a_burst_narrower_than_scan_overlap_shrinks_and_catches_up() {
+    let started = start_with(json!({
+        "queries": [{"name": "few", "query": GW_ERRORS, "max_lines": 2}],
+        "interval_minutes": 2
+    }))
+    .await;
+
+    // Initial scan 09:58..10:00 has only NEWEST (1 <= 2) -> complete.
+    assert_eq!(reports(&started.daemon.seen())[0].1["status"], "complete");
+
+    // Inject 3 error lines across 10:00..10:02 (all within 2 min, narrower than 5-min overlap).
+    {
+        let mut world = started.world.lock().unwrap();
+        world
+            .extra_lines
+            .push(error_line("2026-12-15T10:00:20Z", "burst-1", "8:1001"));
+        world
+            .extra_lines
+            .push(error_line("2026-12-15T10:01:10Z", "burst-2", "8:1002"));
+        world
+            .extra_lines
+            .push(error_line("2026-12-15T10:01:40Z", "burst-3", "8:1003"));
+    }
+
+    // 10:02: 09:58..10:02 has 4 lines (> 2) -> partial -> shrinks to 2 min.
+    started.clock.advance(Duration::from_secs(120));
+    started
+        .daemon
+        .wait_for(WITHIN, |seen| reports(seen).len() >= 2)
+        .await;
+    assert_eq!(reports(&started.daemon.seen())[1].1["status"], "partial");
+
+    // 10:04: 09:58..10:00 complete, then 10:00..10:02 has 3 lines (> 2) -> partial -> shrinks to 1 min.
+    started.clock.advance(Duration::from_secs(120));
+    started
+        .daemon
+        .wait_for(WITHIN, |seen| reports(seen).len() >= 4)
+        .await;
+    assert_eq!(reports(&started.daemon.seen())[3].1["status"], "partial");
+
+    // 10:06: 1-min windows complete (10:00..10:01, 10:01..10:02) and catch all the way up to 10:06.
+    started.clock.advance(Duration::from_secs(120));
+    let seen = started
+        .daemon
+        .wait_for(WITHIN, |seen| {
+            reports(seen).iter().any(|(_, r)| {
+                r["status"] == "complete" && r["window"]["to"] == "2026-12-15T10:06:00Z"
+            })
+        })
+        .await;
+
+    let ids = pushed_ids(&seen);
+    for expected in [
+        NEWEST,
+        "splunk:event:app~8~4E1F:8:1001@1797328820000",
+        "splunk:event:app~8~4E1F:8:1002@1797328870000",
+        "splunk:event:app~8~4E1F:8:1003@1797328900000",
+    ] {
+        assert!(
+            ids.iter().any(|id| id == expected),
+            "missing {expected}: {ids:?}"
+        );
+    }
+}

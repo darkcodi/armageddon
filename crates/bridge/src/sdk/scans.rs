@@ -5,9 +5,12 @@
 //!
 //! Each scope has a point to resume from: where its last complete window ended. A window starts
 //! there, less the overlap, and ends now, at most one step long; a scope far behind catches up
-//! step by step, back to back (SPEC §21.6). Only a `complete` report moves that point: a
-//! partial or failed window, or one the outbox had no room for, comes again from the same
-//! start. A scope never complete resumes from one interval back from when it was first seen.
+//! step by step, back to back (SPEC §21.6). Only a `complete` report moves that point: a failed
+//! window, or one the outbox had no room for, comes again from the same start. A `partial` window
+//! comes again from the same start narrowed in half (down to 1 s), walking forward across the
+//! range with bounded overlap and doubling back toward `scan_step` as scans complete, so a window
+//! with too many items does not grow wider and stall forever. A scope never complete resumes from
+//! one interval back from when it was first seen.
 //!
 //! The points are kept in `scans.json`, written lightly when they move. A scope missing from it
 //! (the file lost, or a scope new to this bridge) is looked up in `GET /v1/coverage`'s
@@ -50,6 +53,13 @@ const FILE: &str = "scans.json";
 
 /// The report of a `scan` that panicked: fixed words, never the panic's own.
 const SCAN_PANICKED: &str = "the bridge failed while scanning";
+/// The smallest window a narrowed scope shrinks to after `partial` reports.
+const MIN_SCAN_STEP: Duration = Duration::from_secs(1);
+/// Consecutive complete scans before a narrowed window doubles back toward `scan_step`.
+/// Doubles up to [`MAX_GROW_AFTER`] when a freshly grown window turns `partial` again, so a
+/// sustained burst does not keep stalling on failed probes.
+const INITIAL_GROW_AFTER: u32 = 2;
+const MAX_GROW_AFTER: u32 = 32;
 
 /// What the bridge's [`scan`](Bridge::scan) found in one window.
 #[derive(Clone, Debug, PartialEq)]
@@ -83,10 +93,30 @@ struct Saved {
     resume: BTreeMap<String, Timestamp>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Narrow {
+    /// Start of the next window while walking a split range (`!caught_up`), or where the last
+    /// complete window ended (`caught_up`).
+    cursor: Timestamp,
+    /// Maximum window width for the next scan (`min_step..=scan_step`).
+    step: Duration,
+    /// Consecutive complete scans since the last partial or step growth.
+    ok_streak: u32,
+    /// Complete scans required at `step` before doubling toward `scan_step`.
+    grow_after: u32,
+    /// True right after `step` doubled, until a complete scan confirms the wider window.
+    probing: bool,
+    /// True once a narrowed complete scan reached `now`, so the next tick may apply a bounded
+    /// overlap before `cursor` for late-indexed events.
+    caught_up: bool,
+}
+
 #[derive(Debug, Default)]
 struct State {
     /// Where each scope's next window starts, before the overlap.
     resume: HashMap<ScopeId, Timestamp>,
+    /// Active per-scope window narrowing after a `partial` report (in memory only).
+    narrow: HashMap<ScopeId, Narrow>,
 }
 
 impl State {
@@ -99,6 +129,94 @@ impl State {
         let at = self.resume.entry(scope.clone()).or_insert(to);
         if *at < to {
             *at = to;
+        }
+        if let Some(narrow) = self.narrow.get_mut(scope)
+            && narrow.cursor < to
+        {
+            narrow.cursor = to;
+        }
+    }
+
+    /// Updates a scope's narrowing state after a scan finished. Returns `Some((width, next_step))`
+    /// when a `partial` report strictly shrank the window.
+    fn record(
+        &mut self,
+        scope: &ScopeId,
+        window: Window,
+        status: ScanStatus,
+        now: Timestamp,
+        max_step: Duration,
+    ) -> Option<(Duration, Duration)> {
+        match status {
+            ScanStatus::Partial => self.record_partial(scope, window, max_step),
+            ScanStatus::Complete => {
+                self.record_complete(scope, window, now, max_step);
+                None
+            }
+            ScanStatus::Failed => None,
+        }
+    }
+
+    fn record_partial(
+        &mut self,
+        scope: &ScopeId,
+        window: Window,
+        max_step: Duration,
+    ) -> Option<(Duration, Duration)> {
+        if window.to() <= window.from() {
+            return None;
+        }
+        let width = elapsed(window.from(), window.to());
+        let step = shrink_step(width, max_step);
+        let grow_after = match self.narrow.get(scope) {
+            Some(prev) if prev.probing => prev.grow_after.saturating_mul(2).min(MAX_GROW_AFTER),
+            Some(prev) => prev.grow_after,
+            None => INITIAL_GROW_AFTER,
+        };
+        self.narrow.insert(
+            scope.clone(),
+            Narrow {
+                cursor: window.from(),
+                step,
+                ok_streak: 0,
+                grow_after,
+                probing: false,
+                caught_up: false,
+            },
+        );
+        (step < width).then_some((width, step))
+    }
+
+    fn record_complete(
+        &mut self,
+        scope: &ScopeId,
+        window: Window,
+        now: Timestamp,
+        max_step: Duration,
+    ) {
+        let Some(narrow) = self.narrow.get_mut(scope) else {
+            return;
+        };
+        if narrow.cursor < window.to() {
+            narrow.cursor = window.to();
+        }
+        narrow.caught_up = narrow.cursor >= now;
+        if narrow.probing {
+            narrow.probing = false;
+            narrow.grow_after = INITIAL_GROW_AFTER;
+        }
+        narrow.ok_streak = narrow.ok_streak.saturating_add(1);
+        if narrow.ok_streak >= narrow.grow_after {
+            let grown = narrow.step.saturating_mul(2).min(max_step);
+            if grown > narrow.step {
+                narrow.step = grown;
+                narrow.probing = true;
+            }
+            narrow.ok_streak = 0;
+        }
+        let resume = self.resume.get(scope).copied();
+        if narrow.step >= max_step && resume.is_none_or(|at| narrow.cursor >= at) {
+            self.narrow.remove(scope);
         }
     }
 }
@@ -470,17 +588,34 @@ async fn scheduled<B: Bridge>(
             return false;
         }
         let resume = state.resume.get(&scope.id).copied();
-        let Some(window) = window(shared, resume, scope, now).filter(|w| w.to() > w.from()) else {
+        let narrow = state.narrow.get(&scope.id).copied();
+        let Some(window) = window(shared, resume, narrow, scope, now).filter(|w| w.to() > w.from())
+        else {
             return false;
         };
         (now, window)
     };
     let stepped = step(shared, bridge, scope, window, None, None).await;
-    {
+    let shrunk = {
         let mut state = shared.scans.state.lock().await;
         shared.scans.take_queued(&mut state, &shared.log).await;
+        state.record(
+            &scope.id,
+            window,
+            stepped.status,
+            now,
+            shared.described.scan_step,
+        )
+    };
+    if let Some((width, next_step)) = shrunk {
+        shared.log.info(format!(
+            "scans: {}'s scan was partial over {}; next window is at most {}",
+            scope.id.as_str(),
+            span(width),
+            span(next_step),
+        ));
     }
-    stepped.complete && window.to() < now
+    stepped.status == ScanStatus::Complete && window.to() < now
 }
 
 /// What a `scan` request came to.
@@ -579,12 +714,12 @@ async fn requested_scope<B: Bridge>(
     else {
         return Stepped {
             pushed: 0,
-            complete: false,
+            status: ScanStatus::Failed,
             cut: true,
         };
     };
     enum Plan {
-        Scan(Window),
+        Scan(Timestamp, Window),
         SeedFailed(Timestamp, Window),
         Skip,
         Cut,
@@ -596,30 +731,31 @@ async fn requested_scope<B: Bridge>(
         if now >= deadline {
             Plan::Cut
         } else if !state.knows(&scope.id) && !seed(&shared, &mut state, now).await {
-            match window(&shared, None, &scope, now) {
+            match window(&shared, None, None, &scope, now) {
                 Some(w) => Plan::SeedFailed(now, w),
                 None => Plan::Skip,
             }
         } else {
             let resume = state.resume.get(&scope.id).copied();
-            match window(&shared, resume, &scope, now) {
-                Some(w) => Plan::Scan(w),
+            let narrow = state.narrow.get(&scope.id).copied();
+            match window(&shared, resume, narrow, &scope, now) {
+                Some(w) => Plan::Scan(now, w),
                 None => Plan::Skip,
             }
         }
     };
-    let stepped = match plan {
+    let (now, scanned_window, stepped) = match plan {
         Plan::Cut => {
             return Stepped {
                 pushed: 0,
-                complete: false,
+                status: ScanStatus::Failed,
                 cut: true,
             };
         }
         Plan::Skip => {
             return Stepped {
                 pushed: 0,
-                complete: false,
+                status: ScanStatus::Failed,
                 cut: false,
             };
         }
@@ -640,13 +776,13 @@ async fn requested_scope<B: Bridge>(
             .await;
             return Stepped {
                 pushed: 0,
-                complete: false,
+                status: ScanStatus::Failed,
                 cut: false,
             };
         }
-        Plan::Scan(window) => {
+        Plan::Scan(now, window) => {
             let asked = Some((&request_id, deadline));
-            step(
+            let stepped = step(
                 &shared,
                 bridge.as_ref(),
                 &scope,
@@ -654,12 +790,28 @@ async fn requested_scope<B: Bridge>(
                 asked,
                 run.as_ref(),
             )
-            .await
+            .await;
+            (now, window, stepped)
         }
     };
-    {
+    let shrunk = {
         let mut state = shared.scans.state.lock().await;
         shared.scans.take_queued(&mut state, &shared.log).await;
+        state.record(
+            &scope.id,
+            scanned_window,
+            stepped.status,
+            now,
+            shared.described.scan_step,
+        )
+    };
+    if let Some((width, next_step)) = shrunk {
+        shared.log.info(format!(
+            "scans: {}'s scan was partial over {}; next window is at most {}",
+            scope.id.as_str(),
+            span(width),
+            span(next_step),
+        ));
     }
     stepped
 }
@@ -708,21 +860,57 @@ fn back(shared: &Shared, scope: &Scope) -> Duration {
         .min(step)
 }
 
-/// The window of `scope`'s next step from its point to resume from: empty when that point is
-/// now or later. (`None` can't come: `from` is never after `to`.)
+/// Half of `width` (in whole seconds when at least 2 s), clamped to `min_step..=max_step`.
+fn shrink_step(width: Duration, max_step: Duration) -> Duration {
+    let min_step = MIN_SCAN_STEP.min(max_step);
+    let half = if width >= MIN_SCAN_STEP * 2 {
+        Duration::from_secs(width.as_secs() / 2)
+    } else {
+        width / 2
+    };
+    half.max(min_step).min(max_step)
+}
+
+/// Bounded overlap used when a narrowed scope starts a fresh tick after catching up: always
+/// strictly shorter than `step` so each scan makes forward progress.
+fn narrow_overlap(step: Duration, scan_overlap: Duration) -> Duration {
+    let cap = if step >= MIN_SCAN_STEP * 2 {
+        Duration::from_secs(step.as_secs() / 2)
+    } else {
+        step / 2
+    };
+    scan_overlap.min(cap)
+}
+
+/// The window of `scope`'s next step from its point to resume from (or active narrowing cursor):
+/// empty when that point is now or later. (`None` can't come: `from` is never after `to`.)
 fn window(
     shared: &Shared,
     resume: Option<Timestamp>,
+    narrow: Option<Narrow>,
     scope: &Scope,
     now: Timestamp,
 ) -> Option<Window> {
     let d = &shared.described;
-    let from = match resume {
-        Some(at) => earlier(at, d.scan_overlap),
-        None => earlier(now, back(shared, scope)),
+    let (from, step) = match narrow {
+        Some(n) => {
+            let from = if n.caught_up {
+                earlier(n.cursor, narrow_overlap(n.step, d.scan_overlap))
+            } else {
+                n.cursor
+            };
+            (from, n.step)
+        }
+        None => {
+            let from = match resume {
+                Some(at) => earlier(at, d.scan_overlap),
+                None => earlier(now, back(shared, scope)),
+            };
+            (from, d.scan_step)
+        }
     };
     let from = from.min(now);
-    let to = later(from, d.scan_step).min(now);
+    let to = later(from, step).min(now);
     Window::new(from, to).ok()
 }
 
@@ -737,8 +925,8 @@ fn later(at: Timestamp, by: Duration) -> Timestamp {
 struct Stepped {
     /// How many events went to the outbox.
     pushed: u32,
-    /// The window was complete, and is in the outbox.
-    complete: bool,
+    /// The status of the report that was queued, or `Failed` if it could not be queued.
+    status: ScanStatus,
     /// The scan was cut off at its request's deadline.
     cut: bool,
 }
@@ -803,13 +991,15 @@ async fn step<B: Bridge>(
     }
 }
 
-/// `10 min`, or `90 s`.
+/// `10 min`, `90 s`, or `500 ms`.
 fn span(duration: Duration) -> String {
     let seconds = duration.as_secs();
-    if seconds.is_multiple_of(60) {
+    if seconds > 0 && seconds.is_multiple_of(60) {
         format!("{} min", seconds / 60)
-    } else {
+    } else if seconds > 0 {
         format!("{seconds} s")
+    } else {
+        format!("{} ms", duration.as_millis())
     }
 }
 
@@ -857,7 +1047,7 @@ async fn report(
     match pushed {
         Ok(()) => Stepped {
             pushed: found,
-            complete: status == ScanStatus::Complete,
+            status,
             cut: false,
         },
         Err(PushError::Full) => {
@@ -877,7 +1067,7 @@ async fn report(
             }
             Stepped {
                 pushed: 0,
-                complete: false,
+                status: ScanStatus::Failed,
                 cut: false,
             }
         }
@@ -888,7 +1078,7 @@ async fn report(
             ));
             Stepped {
                 pushed: 0,
-                complete: false,
+                status: ScanStatus::Failed,
                 cut: false,
             }
         }
@@ -901,4 +1091,221 @@ fn new_id(prefix: &str) -> String {
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let random = RandomState::new().hash_one((n, std::time::SystemTime::now()));
     format!("{prefix}-{random:016x}{n:x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(text: &str) -> Timestamp {
+        Timestamp::parse(text).unwrap()
+    }
+
+    fn win(from: &str, to: &str) -> Window {
+        Window::new(at(from), at(to)).unwrap()
+    }
+
+    fn scope(name: &str) -> ScopeId {
+        ScopeId::try_from(name).unwrap()
+    }
+
+    #[test]
+    fn shrink_step_halves_in_whole_seconds_and_floors_at_one_second() {
+        let max = Duration::from_secs(3600);
+        assert_eq!(
+            shrink_step(Duration::from_secs(3600), max),
+            Duration::from_secs(1800)
+        );
+        assert_eq!(
+            shrink_step(Duration::from_secs(420), max),
+            Duration::from_secs(210)
+        );
+        assert_eq!(
+            shrink_step(Duration::from_secs(225), max),
+            Duration::from_secs(112)
+        );
+        assert_eq!(
+            shrink_step(Duration::from_secs(3), max),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            shrink_step(Duration::from_secs(2), max),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            shrink_step(Duration::from_millis(1500), max),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            shrink_step(Duration::from_secs(1), max),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            shrink_step(Duration::from_millis(500), max),
+            Duration::from_secs(1)
+        );
+        // Sub-second max_step still clamps safely without panicking.
+        let sub = Duration::from_millis(500);
+        assert_eq!(shrink_step(sub, sub), sub);
+    }
+
+    #[test]
+    fn narrow_overlap_stays_strictly_below_step_and_within_scan_overlap() {
+        let overlap = Duration::from_secs(300);
+        assert_eq!(
+            narrow_overlap(Duration::from_secs(1800), overlap),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            narrow_overlap(Duration::from_secs(600), overlap),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            narrow_overlap(Duration::from_secs(300), overlap),
+            Duration::from_secs(150)
+        );
+        assert_eq!(
+            narrow_overlap(Duration::from_secs(113), overlap),
+            Duration::from_secs(56)
+        );
+        assert_eq!(
+            narrow_overlap(Duration::from_secs(2), overlap),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            narrow_overlap(Duration::from_secs(1), overlap),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            narrow_overlap(Duration::from_secs(1), Duration::ZERO),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn narrow_state_halves_on_partial_backs_off_probes_and_recovers_on_complete() {
+        let id = scope("query:gw-errors");
+        let max = Duration::from_secs(3600);
+        let mut state = State::default();
+        // Seeded resume ahead of the first window's end (interval 2m < overlap 5m).
+        state.resume.insert(id.clone(), at("2026-12-15T10:03:00Z"));
+
+        // First partial halves 2m -> 1m and anchors cursor at 09:58.
+        let shrunk = state.record(
+            &id,
+            win("2026-12-15T09:58:00Z", "2026-12-15T10:00:00Z"),
+            ScanStatus::Partial,
+            at("2026-12-15T10:00:00Z"),
+            max,
+        );
+        assert_eq!(
+            shrunk,
+            Some((Duration::from_secs(120), Duration::from_secs(60)))
+        );
+        let n = state.narrow[&id];
+        assert_eq!(n.cursor, at("2026-12-15T09:58:00Z"));
+        assert_eq!(n.step, Duration::from_secs(60));
+        assert_eq!(n.grow_after, INITIAL_GROW_AFTER);
+        assert!(!n.probing);
+        assert!(!n.caught_up);
+
+        // A failed scan leaves the narrowed state unchanged.
+        assert_eq!(
+            state.record(
+                &id,
+                win("2026-12-15T09:58:00Z", "2026-12-15T09:59:00Z"),
+                ScanStatus::Failed,
+                at("2026-12-15T10:02:00Z"),
+                max,
+            ),
+            None
+        );
+        assert_eq!(state.narrow[&id], n);
+
+        // Two consecutive completes advance cursor and double step (setting probing).
+        state.advance(&id, at("2026-12-15T09:59:00Z"));
+        state.record(
+            &id,
+            win("2026-12-15T09:58:00Z", "2026-12-15T09:59:00Z"),
+            ScanStatus::Complete,
+            at("2026-12-15T10:02:00Z"),
+            max,
+        );
+        assert_eq!(state.narrow[&id].cursor, at("2026-12-15T09:59:00Z"));
+        assert_eq!(state.narrow[&id].step, Duration::from_secs(60));
+        assert!(!state.narrow[&id].caught_up);
+
+        state.advance(&id, at("2026-12-15T10:00:00Z"));
+        state.record(
+            &id,
+            win("2026-12-15T09:59:00Z", "2026-12-15T10:00:00Z"),
+            ScanStatus::Complete,
+            at("2026-12-15T10:02:00Z"),
+            max,
+        );
+        assert_eq!(state.narrow[&id].step, Duration::from_secs(120));
+        assert!(state.narrow[&id].probing);
+
+        // A partial right after doubling backs off `grow_after` from 2 -> 4.
+        let shrunk = state.record(
+            &id,
+            win("2026-12-15T10:00:00Z", "2026-12-15T10:02:00Z"),
+            ScanStatus::Partial,
+            at("2026-12-15T10:02:00Z"),
+            max,
+        );
+        assert_eq!(
+            shrunk,
+            Some((Duration::from_secs(120), Duration::from_secs(60)))
+        );
+        assert_eq!(state.narrow[&id].grow_after, 4);
+        assert!(!state.narrow[&id].probing);
+
+        // Reaching max_step while still behind seeded `resume` (10:03) keeps narrow active
+        // until `cursor >= resume`, then clears narrow cleanly.
+        state.narrow.get_mut(&id).unwrap().step = Duration::from_secs(1800);
+        state.narrow.get_mut(&id).unwrap().grow_after = 1;
+        state.advance(&id, at("2026-12-15T10:02:00Z"));
+        state.record(
+            &id,
+            win("2026-12-15T10:00:00Z", "2026-12-15T10:02:00Z"),
+            ScanStatus::Complete,
+            at("2026-12-15T10:02:00Z"),
+            max,
+        );
+        assert!(
+            state.narrow.contains_key(&id),
+            "must not drop narrow while cursor (10:02) is behind seeded resume (10:03)"
+        );
+        assert!(state.narrow[&id].caught_up);
+
+        state.advance(&id, at("2026-12-15T10:04:00Z"));
+        state.record(
+            &id,
+            win("2026-12-15T10:01:00Z", "2026-12-15T10:04:00Z"),
+            ScanStatus::Complete,
+            at("2026-12-15T10:04:00Z"),
+            max,
+        );
+        assert!(
+            !state.narrow.contains_key(&id),
+            "narrow clears once step == max_step and cursor >= resume"
+        );
+    }
+
+    #[test]
+    fn partial_at_minimum_step_does_not_report_a_shrink() {
+        let id = scope("query:gw-errors");
+        let max = Duration::from_secs(3600);
+        let mut state = State::default();
+        let shrunk = state.record(
+            &id,
+            win("2026-12-15T10:00:00Z", "2026-12-15T10:00:01Z"),
+            ScanStatus::Partial,
+            at("2026-12-15T10:00:01Z"),
+            max,
+        );
+        assert_eq!(shrunk, None);
+        assert_eq!(state.narrow[&id].step, Duration::from_secs(1));
+    }
 }

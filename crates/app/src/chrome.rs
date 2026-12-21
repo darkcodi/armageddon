@@ -144,7 +144,7 @@ pub fn drag_area(id: &'static str, window: &mut Window, cx: &mut App) -> gpui::S
 }
 
 /// Below this width the main window goes narrow (DESIGN §Layout).
-pub const NARROW_BELOW: Pixels = px(1360.);
+pub const NARROW_BELOW: Pixels = px(1120.);
 
 #[cfg(test)]
 mod tests {

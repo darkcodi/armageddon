@@ -27,14 +27,14 @@ use crate::ui::{self, StyledExt as _, icon, state_glyph, text};
 use crate::workstreams::split::WorkstreamSplit;
 use crate::{chrome, offline};
 
-pub const SIDEBAR_WIDTH: f32 = 240.;
+pub const SIDEBAR_WIDTH: f32 = 232.;
 /// The bar at the top of the sidebar and of each pane: the traffic lights and toggle sit in it.
 pub const BAR_HEIGHT: f32 = 52.;
 /// The sidebar toggle's left edge: after the traffic lights on macOS, at the edge on Linux.
 const TOGGLE_LEFT: f32 = if cfg!(target_os = "macos") { 84. } else { 12. };
 /// Where a pane's title starts while the sidebar is out of the layout: 16 past the 28 px toggle.
 pub const PAST_TOGGLE: f32 = TOGGLE_LEFT + 28. + 16.;
-pub const ROW_HEIGHT: f32 = 28.;
+pub const ROW_HEIGHT: f32 = 32.;
 
 /// Where the main window is.
 #[derive(Debug, Clone, PartialEq, Eq)]

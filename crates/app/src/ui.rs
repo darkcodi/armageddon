@@ -6,8 +6,7 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt as _, App, BoxShadow, FontFeatures, FontWeight, Hsla, IntoElement,
-    ObjectFit, ParentElement as _, SharedString, Styled, StyledImage as _, Transformation, div,
-    img, percentage, point, px, svg,
+    ParentElement as _, SharedString, Styled, Transformation, div, percentage, point, px, svg,
 };
 use gpui_component::Disableable as _;
 use gpui_component::button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants as _};
@@ -36,8 +35,10 @@ pub fn line_height(size: f32) -> f32 {
         12 => 16.,
         13 => 20.,
         15 => 22.,
-        22 => 28.,
-        28 => 32.,
+        14 => 21.,
+        17 => 24.,
+        22 | 24 => 30.,
+        28 => 34.,
         _ => (size * 1.4).round(),
     }
 }
@@ -216,29 +217,51 @@ pub fn dot(color: Hsla) -> gpui::Div {
     div().size(px(8.)).flex_none().rounded_full().bg(color)
 }
 
-/// A source's monogram on its identity colour (GitLab → GL), `side` px square: 16, 20, 32 or
-/// 44, as the mock's `.src` sizes, with their corners and letters.
+/// The five built-in tools have stable marks even when the person renames a connection.
+/// Unknown sources retain their own initials and deterministic identity colour.
+fn tool_mark(name: &str, dark: bool) -> Option<(&'static str, Hsla, Hsla)> {
+    let (letters, light, night) = match crate::assets::logo_slug(name)? {
+        "gitlab" => ("GL", (0xffedd5, 0x9a3412), (0x431407, 0xfdba74)),
+        "jira" => ("JI", (0xdbeafe, 0x1e40af), (0x172554, 0x93c5fd)),
+        "sentry" => ("SE", (0xede9fe, 0x5b21b6), (0x2e1065, 0xc4b5fd)),
+        "slack" => ("SL", (0xfce7f3, 0x9d174d), (0x500724, 0xf9a8d4)),
+        "splunk" => ("SP", (0xdcfce7, 0x166534), (0x052e16, 0x86efac)),
+        _ => return None,
+    };
+    let (bg, fg) = if dark { night } else { light };
+    Some((letters, gpui::rgb(bg).into(), gpui::rgb(fg).into()))
+}
+
 pub fn monogram(name: &str, side: f32, cx: &App) -> gpui::Div {
-    let states = States::current(cx);
-    let display = identity::source_display_name(name);
-    let colour = states.identity[identity::source_colour(name)].0;
     let (radius, font) = match side as u32 {
         ..=16 => (4., 8.),
         17..=20 => (5., 9.),
-        21..=32 => (8., 12.),
+        21..=24 => (6., 10.),
+        25..=28 => (7., 11.),
+        29..=32 => (8., 12.),
         _ => (10., 15.),
     };
-    badge(identity::monogram(&display), colour, side, radius, font)
+    if let Some((letters, bg, fg)) = tool_mark(name, cx.theme().mode.is_dark()) {
+        return badge(letters.to_string(), bg, side, radius, font).text_color(fg);
+    }
+    let display = identity::source_display_name(name);
+    let colour = States::current(cx).identity[identity::source_colour(name)].0;
+    badge(
+        identity::monogram(&display).to_uppercase(),
+        colour,
+        side,
+        radius,
+        font,
+    )
 }
 
-/// The embedded logo for a native bridge (`gitlab`, `jira`, `sentry`, `slack`, `splunk`),
-/// drawn inside a `side` px rounded tile matching [`monogram`]'s geometry.
+/// A mark for the built-in bridge picker, before registration.
 pub fn builtin_logo(
     builtin: armageddon_proto::local_api::BuiltinBridge,
     side: f32,
     cx: &App,
 ) -> gpui::Div {
-    logo_badge(builtin.as_str(), side, cx)
+    monogram(builtin.as_str(), side, cx)
 }
 
 /// Resolves the logo slug for a registered [`armageddon_proto::local_api::Bridge`], if it is a
@@ -256,65 +279,21 @@ pub fn bridge_logo_slug(bridge: &armageddon_proto::local_api::Bridge) -> Option<
         .or_else(|| crate::assets::logo_slug(&bridge.name))
 }
 
-/// A bridge's logo badge when one is bundled for it, otherwise its [`monogram`].
+/// Resolve a connection to its tool, falling back to its display name.
 pub fn bridge_badge(
     bridge: &armageddon_proto::local_api::Bridge,
     side: f32,
     cx: &App,
 ) -> gpui::Div {
-    match bridge_logo_slug(bridge) {
-        Some(slug) => logo_badge(slug, side, cx),
-        None => monogram(bridge.id.as_str(), side, cx),
-    }
-}
-
-/// A source's logo badge when `name` matches one of the bundled native logos, otherwise its
-/// [`monogram`].
-pub fn source_badge(name: &str, side: f32, cx: &App) -> gpui::Div {
-    match crate::assets::logo_slug(name) {
-        Some(slug) => logo_badge(slug, side, cx),
-        None => monogram(name, side, cx),
-    }
-}
-
-fn logo_badge(slug: &str, side: f32, cx: &App) -> gpui::Div {
-    let radius = match side as u32 {
-        ..=16 => 4.,
-        17..=20 => 5.,
-        21..=32 => 8.,
-        _ => 10.,
-    };
-    let inner = (side * 0.72).round().max(10.);
-    let dark = cx.theme().mode.is_dark();
-    let (tile_bg, border) = if slug == "sentry" {
-        (
-            gpui::rgb(0x362d59).into(),
-            if dark {
-                gpui::rgba(0xffffff22).into()
-            } else {
-                gpui::rgba(0x362d5920).into()
-            },
-        )
-    } else if dark {
-        (gpui::rgb(0x23232a).into(), cx.theme().border)
+    if let Some(slug) = bridge_logo_slug(bridge) {
+        monogram(slug, side, cx)
     } else {
-        (gpui::white(), cx.theme().border)
-    };
-    div()
-        .size(px(side))
-        .flex_none()
-        .rounded(px(radius))
-        .bg(tile_bg)
-        .border_1()
-        .border_color(border)
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(
-            img(crate::assets::logo_path(slug))
-                .size(px(inner))
-                .object_fit(ObjectFit::Contain),
-        )
+        monogram(&identity::bridge_display_name(bridge), side, cx)
+    }
+}
+
+pub fn source_badge(name: &str, side: f32, cx: &App) -> gpui::Div {
+    monogram(name, side, cx)
 }
 
 /// A person's initials on their identity colour, round, `side` px: 20, 24, 28 or 36, as the
@@ -355,7 +334,7 @@ fn badge(letters: String, colour: Hsla, side: f32, radius: f32, font: f32) -> gp
         .child(letters)
 }
 
-/// A button's height as DESIGN gives it: 28 for most, 32 for a card's or a page's main button.
+/// Most controls are 32 px high. Page and proposal actions have a little more room.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonHeight {
     Regular,
@@ -369,7 +348,7 @@ pub enum ButtonHeight {
 pub enum ButtonKind {
     /// `.btn.primary`: one per view.
     Primary,
-    /// `.btn`: the secondary fill.
+    /// A neutral outline around the page colour.
     Secondary,
     /// `.btn.plain`: no fill, muted text.
     Plain,
@@ -399,7 +378,7 @@ pub enum ButtonState {
 /// 40 % opacity as one layer, label and icon included (the mock's `.btn[disabled]`).
 pub const DISABLED_OPACITY: f32 = 0.4;
 
-/// A labelled button as DESIGN draws it: 13 px medium text, 28 tall with 12 a side, or 32 with
+/// A labelled button as DESIGN draws it: 13 px medium text, 32 tall with 12 a side, or 34 with
 /// 16; small, 12 px text, 24 tall with 8 a side. The library sizes buttons in rem (13 px here) and sets a medium button's label at 0.875
 /// rem; its large size has 1 rem text, and the height and padding are set over it. Its focus
 /// ring is DESIGN's, as on every other control, in place of the library's own.
@@ -419,15 +398,15 @@ pub fn button(
 ) -> Button {
     let label = label.into();
     let (h, side) = match height {
-        ButtonHeight::Regular => (28., 12.),
-        ButtonHeight::Main => (32., 16.),
+        ButtonHeight::Regular => (32., 12.),
+        ButtonHeight::Main => (34., 16.),
         ButtonHeight::Small => (24., 8.),
     };
     let theme = cx.theme();
     let none = gpui::transparent_black();
     let (bg, fg) = match kind {
         ButtonKind::Primary => (theme.button_primary, theme.button_primary_foreground),
-        ButtonKind::Secondary => (theme.secondary, theme.foreground),
+        ButtonKind::Secondary => (theme.background, theme.foreground),
         ButtonKind::Plain => (none, theme.muted_foreground),
         ButtonKind::PlainForeground => (none, theme.foreground),
         ButtonKind::PlainDanger => (none, States::current(cx).failed.foreground.0),
@@ -450,9 +429,9 @@ pub fn button(
         ButtonKind::Plain => (theme.accent, theme.accent, theme.foreground),
         ButtonKind::PlainForeground | ButtonKind::PlainDanger => (theme.accent, theme.accent, fg),
         ButtonKind::Danger => (theme.danger_hover, theme.danger_active, fg),
-        ButtonKind::Link => (none, none, fg),
+        ButtonKind::Link => (none, none, theme.link_hover),
     };
-    let button = match kind {
+    let mut button = match kind {
         ButtonKind::Primary => button.primary(),
         _ => button
             .custom(
@@ -465,6 +444,16 @@ pub fn button(
             )
             .bg(bg),
     };
+    if kind == ButtonKind::Secondary {
+        let border = States::current(cx).border_strong.0;
+        button = button
+            .border_1()
+            .border_color(if state == ButtonState::Disabled {
+                border.opacity(DISABLED_OPACITY)
+            } else {
+                border
+            });
+    }
     // The library's sizes set no 12 px label: a small button's label is its own text in the
     // button's colours, and the label its name.
     let small = height == ButtonHeight::Small;
@@ -545,7 +534,7 @@ pub fn spinner_sized(id: impl Into<gpui::ElementId>, color: Hsla, side: f32) -> 
         })
 }
 
-/// A sidebar row (both windows' sidebars): 28 high, its icon or glyph and its words 8 apart,
+/// A sidebar row (both windows' sidebars): 32 high, its icon or glyph and its words 10 apart,
 /// the selected colour when selected and the hover colour under the pointer, and the focus ring
 /// over the sidebar's chrome. `focus` is the row's place in the tab order; `radius` its corners,
 /// 6 for a row and 8 for an icon in a row's place (Settings).
@@ -564,11 +553,12 @@ pub fn nav_row(
     div()
         .id(id)
         .track_focus(focus)
-        .h(px(28.))
+        .h(px(crate::shell::ROW_HEIGHT))
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(8.))
+        .cursor_pointer()
+        .gap(px(10.))
         .px(px(8.))
         .rounded(px(radius))
         .min_w_0()
@@ -902,7 +892,15 @@ pub fn switch(
         .left(px(if on { 14. } else { 2. }))
         .size(px(16.))
         .rounded_full()
-        .bg(faded(gpui::white(), surface, choice))
+        .bg(faded(
+            if on {
+                theme.primary_foreground
+            } else {
+                gpui::white()
+            },
+            surface,
+            choice,
+        ))
         .when_shadow(choice == Choice::Ready);
     let body = div()
         .w(px(32.))
@@ -940,7 +938,7 @@ pub fn checkbox(
         body.bg(faded(theme.primary, surface, choice)).child(icon(
             "check",
             12,
-            faded(gpui::white(), surface, choice),
+            faded(theme.primary_foreground, surface, choice),
         ))
     } else {
         body.bg(faded(input, surface, choice))
@@ -978,7 +976,7 @@ pub fn radio(
             div()
                 .size(px(6.))
                 .rounded_full()
-                .bg(faded(gpui::white(), surface, choice)),
+                .bg(faded(theme.primary_foreground, surface, choice)),
         )
     } else {
         body.bg(faded(input, surface, choice))
@@ -1108,7 +1106,7 @@ pub struct FieldLook {
     pub disabled: bool,
 }
 
-/// The mock's `.input`: 28 tall, rounded 8, 10 a side, the field's fill in a 1 px line, the
+/// The mock's `.input`: 34 tall, rounded 8, 10 a side, the field's fill in a 1 px line, the
 /// ring and the selection's halo while focused, the failed colour's line with a problem, and
 /// DESIGN's disabled look. What it holds sits in a row 8 apart.
 pub fn field_box(look: FieldLook, cx: &App) -> gpui::Div {
@@ -1122,7 +1120,7 @@ pub fn field_box(look: FieldLook, cx: &App) -> gpui::Div {
         theme.input
     };
     h_flex()
-        .h(px(28.))
+        .h(px(34.))
         .min_w_0()
         .gap(px(8.))
         // The mock's line is an inset shadow, inside its 10 px: here it takes 1 of them.
@@ -1659,10 +1657,10 @@ pub(crate) mod tests {
         let approve = bounds(cx, "approve").size;
         assert!(approve.width > px(0.));
         let regular = bounds(cx, "regular").size;
-        assert_eq!(regular.height, px(28.));
+        assert_eq!(regular.height, px(32.));
         assert_eq!(regular.width, approve.width + px(2. * 12.));
         let main = bounds(cx, "main").size;
-        assert_eq!(main.height, px(32.));
+        assert_eq!(main.height, px(34.));
         assert_eq!(main.width, approve.width + px(2. * 16.));
         // The mock's `.btn.sm`: 12 px text, 24 tall, 8 a side.
         let start = bounds(cx, "start").size;
@@ -1712,7 +1710,7 @@ pub(crate) mod tests {
         let primary = cx.update(|_, cx| cx.theme().button_primary);
         assert_eq!(fill(cx, "busy"), Some(primary));
         let busy = bounds(cx, "busy").size;
-        assert_eq!(busy.height, px(28.));
+        assert_eq!(busy.height, px(32.));
         assert_eq!(
             busy.width,
             bounds(cx, "sending").size.width + px(12. + 14. + 6. + 12.)
@@ -1802,7 +1800,7 @@ pub(crate) mod tests {
     #[gpui::test]
     fn each_kind_rests_in_the_mocks_fill(cx: &mut gpui::TestAppContext) {
         let cx = kinds(cx);
-        let (secondary, danger) = cx.update(|_, cx| (cx.theme().secondary, cx.theme().danger));
+        let (secondary, danger) = cx.update(|_, cx| (cx.theme().background, cx.theme().danger));
         assert_eq!(fill(cx, "secondary"), Some(secondary));
         assert_eq!(fill(cx, "danger"), Some(danger));
         for plain in ["plain", "plain-fg", "plain-danger", "link"] {
@@ -1961,13 +1959,13 @@ pub(crate) mod tests {
         assert_eq!(track.size, gpui::size(px(32.), px(20.)));
         assert_eq!(fill(cx, "switch"), Some(primary));
         // In the window's device pixels.
-        let (thumb, track) = cx.update(|window, _| {
+        let (thumb, track) = cx.update(|window, cx| {
             let track = track.scale(window.scale_factor());
             let thumb = window
                 .painted_quads()
                 .iter()
                 .find(|q| {
-                    q.background.as_solid() == Some(gpui::white())
+                    q.background.as_solid() == Some(cx.theme().primary_foreground)
                         && track.contains(&q.bounds.origin)
                 })
                 .map(|q| q.bounds);
@@ -2245,6 +2243,23 @@ pub(crate) mod tests {
         cx.run_until_parked();
         assert!(cx.update(|window, _| agents.is_focused(window)));
         assert_eq!(outline(cx, "agents", 4.), None);
+    }
+
+    #[test]
+    fn marks_are_uppercase_and_paired_with_their_theme() {
+        for (name, letters) in [
+            ("GitLab", "GL"),
+            ("jira", "JI"),
+            ("Sentry", "SE"),
+            ("Slack", "SL"),
+            ("splunk", "SP"),
+        ] {
+            let (day, light_bg, light_fg) = tool_mark(name, false).unwrap();
+            let (night, dark_bg, dark_fg) = tool_mark(name, true).unwrap();
+            assert_eq!((day, night), (letters, letters));
+            assert!(light_bg.l > light_fg.l && dark_bg.l < dark_fg.l);
+        }
+        assert!(tool_mark("other", false).is_none());
     }
 
     #[test]

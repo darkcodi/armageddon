@@ -423,18 +423,53 @@ mod tests {
     #[test]
     fn states_parse_in_both_modes() {
         let states = States::parse(STATES_JSON).unwrap();
-        // Amber is the needs-you solid in dark mode, and never an identity colour.
-        assert_eq!(states.dark.needs_you.solid, hex("#ff9f0a"));
-        assert!(!states.dark.identity.contains(&hex("#ff9f0a")));
+        assert_eq!(states.dark.needs_you.solid, hex("#f97316"));
+        assert!(!states.dark.identity.contains(&states.dark.needs_you.solid));
         assert_eq!(states.light.identity.len(), 8);
     }
 
     #[test]
     fn the_selected_row_keeps_its_opaque_colour() {
         let states = States::parse_with_theme(STATES_JSON, THEME_JSON).unwrap();
-        assert_eq!(states.light.selected_row, hex("#e9e9ed"));
-        assert_eq!(states.dark.selected_row, hex("#2c2c2f"));
+        assert_eq!(states.light.selected_row, hex("#e7e5e4"));
+        assert_eq!(states.dark.selected_row, hex("#2e2c2a"));
         assert!((states.light.selected_row.0.a - 1.0).abs() < 1e-6);
+    }
+
+    #[gpui::test]
+    fn warm_surfaces_neutral_actions_and_blue_focus_in_both_modes(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            init(cx).unwrap();
+            for (mode, paper, ink, chrome, ring, link) in [
+                (
+                    ThemeMode::Light,
+                    "#ffffff",
+                    "#1c1917",
+                    "#f5f5f4",
+                    "#2563eb",
+                    "#1d4ed8",
+                ),
+                (
+                    ThemeMode::Dark,
+                    "#161514",
+                    "#f5f5f4",
+                    "#1f1e1c",
+                    "#60a5fa",
+                    "#93c5fd",
+                ),
+            ] {
+                Theme::change(mode, None, cx);
+                let t = Theme::global(cx);
+                assert_eq!(t.background, hex(paper).0);
+                assert_eq!(t.foreground, hex(ink).0);
+                assert_eq!(t.button_primary, t.foreground);
+                assert_eq!(t.button_primary_foreground, t.background);
+                assert_eq!(States::current(cx).chrome, hex(chrome));
+                assert_eq!(t.ring, hex(ring).0);
+                assert_eq!(t.link, hex(link).0);
+            }
+        });
     }
 
     #[test]

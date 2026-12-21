@@ -141,20 +141,19 @@ async fn a_single_explicit_save_uses_the_whole_form_at_its_revision(cx: &mut Tes
     a.focus.people.on = false;
     click(cx, "promises");
     a.focus.promises_due = true;
-    for (selector, choice) in [
-        ("attention-Decisions", "notice-1"),
-        ("attention-Asks", "notice-2"),
-        ("attention-Actions", "notice-0"),
-        ("attention-Health", "notice-1"),
+    for option in [
+        "notice-Decisions-0",
+        "notice-Asks-2",
+        "notice-Actions-1",
+        "notice-Health-3",
     ] {
-        click(cx, selector);
-        click(cx, choice);
+        click(cx, option);
     }
     a.notifications = NotificationSettings {
         decisions: Show::BannerAndSound,
         asks: Show::InApp,
         actions: Show::Banner,
-        bridge_health: Show::BannerAndSound,
+        bridge_health: Show::CollectQuietly,
     };
     o.navigate(Page::General, cx);
     save(cx);
@@ -305,14 +304,10 @@ async fn keyboard_opens_compact_settings_edits_and_saves(cx: &mut TestAppContext
         (2, Panel::Duration),
         (3, Panel::Alerts),
         (5, Panel::People),
-        (8, Panel::Decisions),
-        (9, Panel::Asks),
-        (10, Panel::Actions),
-        (11, Panel::Health),
     ];
     for (index, panel) in selectors {
         o.navigate(Page::Attention, cx);
-        for _ in 0..5 + index {
+        for _ in 0..9 + index {
             cx.simulate_keystrokes("tab");
         }
         press(cx, "enter");
@@ -321,7 +316,7 @@ async fn keyboard_opens_compact_settings_edits_and_saves(cx: &mut TestAppContext
         assert!(o.form.read_with(cx, |f, _| f.panel.is_none()));
     }
     o.navigate(Page::Attention, cx);
-    cx.simulate_keystrokes("tab tab tab tab tab");
+    cx.simulate_keystrokes("tab tab tab tab tab tab tab tab tab");
     press(cx, "enter");
     cx.simulate_keystrokes("tab");
     press(cx, "space");

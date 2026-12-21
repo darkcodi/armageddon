@@ -7,11 +7,8 @@ mod form;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
-
 use armageddon_proto::local_api::playbooks::{
     DeletePlaybook, ListPlaybooks, Playbook, PlaybookAutonomy, PlaybookList, PlaybookPreset,
-    UpdatePlaybook,
 };
 use armageddon_proto::local_api::{Capability, PlaybookId};
 use gpui::{
@@ -169,7 +166,7 @@ impl Editor {
 pub(super) struct Playbooks {
     list: Option<PlaybookList>,
     editor: Option<Editor>,
-    switches: HashMap<PlaybookId, FocusHandle>,
+    presets_open: bool,
     scroll: ScrollHandle,
     online: bool,
     pending: Pending,
@@ -191,6 +188,9 @@ impl Playbooks {
                     this.open(window, cx);
                 }
                 this.online = online;
+                if let Some(editor) = &this.editor {
+                    editor.set_disabled(this.locked(cx), cx);
+                }
                 cx.notify();
             })
             .detach();
@@ -201,7 +201,7 @@ impl Playbooks {
     }
 
     pub(super) fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor.is_none() {
+        if !self.has_edits(cx) {
             self.load(window, cx);
         }
     }
@@ -219,17 +219,33 @@ impl Playbooks {
         }
         self.pending = Pending::Loading;
         self.error = None;
+        if let Some(editor) = &self.editor {
+            editor.set_disabled(true, cx);
+        }
         let call = store.update(cx, |s, _| s.call(&ListPlaybooks {}));
         self._task = Some(cx.spawn_in(window, async move |this, cx| {
             let reply = call.await;
-            let _ = this.update_in(cx, |this, _, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 this.pending = Pending::Idle;
                 match reply {
                     Ok(list) => {
+                        let selected = this.editor.take().and_then(|ed| ed.editing);
+                        let active = list
+                            .playbooks
+                            .iter()
+                            .find(|pb| Some(&pb.id) == selected.as_ref())
+                            .or_else(|| list.playbooks.first())
+                            .cloned();
                         this.list = Some(list);
                         this.error = None;
+                        if let Some(active) = active {
+                            this.start_edit(&active, window, cx);
+                        }
                     }
                     Err(e) => {
+                        if let Some(editor) = &this.editor {
+                            editor.set_disabled(this.locked(cx), cx);
+                        }
                         this.error = Some(crate::api::words::call_error(&e).into());
                     }
                 }
@@ -239,10 +255,22 @@ impl Playbooks {
         cx.notify();
     }
 
+    fn has_edits(&self, cx: &App) -> bool {
+        let Some(ed) = self.editor.as_ref() else {
+            return false;
+        };
+        let saved = ed
+            .editing
+            .as_ref()
+            .and_then(|id| self.list.as_ref()?.playbooks.iter().find(|pb| &pb.id == id));
+        saved.is_none_or(|pb| DraftValues::from_playbook(pb) != ed.values(cx))
+    }
+
     fn start_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.locked(cx) {
+        if self.locked(cx) || self.has_edits(cx) {
             return;
         }
+        self.presets_open = false;
         self.error = None;
         self.editor = Some(Editor::new(None, DraftValues::default(), window, cx));
         cx.notify();
@@ -254,9 +282,10 @@ impl Playbooks {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.locked(cx) {
+        if self.locked(cx) || self.has_edits(cx) {
             return;
         }
+        self.presets_open = false;
         self.error = None;
         self.editor = Some(Editor::new(
             None,
@@ -268,16 +297,18 @@ impl Playbooks {
     }
 
     fn start_edit(&mut self, playbook: &Playbook, window: &mut Window, cx: &mut Context<Self>) {
-        if self.locked(cx) {
+        if self.pending != Pending::Idle || self.has_edits(cx) {
             return;
         }
         self.error = None;
-        self.editor = Some(Editor::new(
+        let editor = Editor::new(
             Some(playbook.id.clone()),
             DraftValues::from_playbook(playbook),
             window,
             cx,
-        ));
+        );
+        editor.set_disabled(self.locked(cx), cx);
+        self.editor = Some(editor);
         cx.notify();
     }
 
@@ -304,7 +335,7 @@ impl Playbooks {
         let Some(store) = Store::global(cx) else {
             return;
         };
-        if self.locked(cx) {
+        if self.locked(cx) || !self.has_edits(cx) {
             return;
         }
         let Some(editor) = &self.editor else {
@@ -341,7 +372,7 @@ impl Playbooks {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.pending = Pending::Idle;
                 if let Some(ed) = &this.editor {
-                    ed.set_disabled(false, cx);
+                    ed.set_disabled(this.locked(cx), cx);
                 }
                 match reply {
                     Ok(saved) => {
@@ -367,48 +398,6 @@ impl Playbooks {
         cx.notify();
     }
 
-    fn toggle_enabled(&mut self, pb: Playbook, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(store) = Store::global(cx) else {
-            return;
-        };
-        if self.locked(cx) {
-            return;
-        }
-        let req = UpdatePlaybook {
-            id: pb.id.clone(),
-            name: pb.name,
-            enabled: !pb.enabled,
-            prompt: pb.prompt,
-            autonomy: pb.autonomy,
-            model: pb.model,
-            budget: pb.budget,
-        };
-        self.pending = Pending::Saving;
-        self.error = None;
-        let call = store.update(cx, |s, _| s.call(&req));
-        self._task = Some(cx.spawn_in(window, async move |this, cx| {
-            let reply = call.await;
-            let _ = this.update_in(cx, |this, _, cx| {
-                this.pending = Pending::Idle;
-                match reply {
-                    Ok(updated) => {
-                        if let Some(list) = &mut this.list
-                            && let Some(slot) =
-                                list.playbooks.iter_mut().find(|p| p.id == updated.id)
-                        {
-                            *slot = updated;
-                        }
-                    }
-                    Err(e) => {
-                        this.error = Some(crate::api::words::call_error(&e).into());
-                    }
-                }
-                cx.notify();
-            });
-        }));
-        cx.notify();
-    }
-
     fn delete(&mut self, id: PlaybookId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(store) = Store::global(cx) else {
             return;
@@ -418,11 +407,17 @@ impl Playbooks {
         }
         self.pending = Pending::Saving;
         self.error = None;
+        if let Some(editor) = &self.editor {
+            editor.set_disabled(true, cx);
+        }
         let call = store.update(cx, |s, _| s.call(&DeletePlaybook { id: id.clone() }));
         self._task = Some(cx.spawn_in(window, async move |this, cx| {
             let reply = call.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.pending = Pending::Idle;
+                if let Some(editor) = &this.editor {
+                    editor.set_disabled(this.locked(cx), cx);
+                }
                 match reply {
                     Ok(_) => {
                         if let Some(list) = &mut this.list {
@@ -524,36 +519,88 @@ impl Playbooks {
             PlaybookAutonomy::AutonomousReadSubagents,
             PlaybookAutonomy::AutonomousWriteSubagents,
         ];
-        let this_entity = cx.entity();
-        let autonomy_strip = ui::segmented(
-            "playbook-autonomy",
-            &[
-                "Propose only",
-                "Auto read subagents",
-                "Auto write subagents",
-            ],
-            autonomy_choices
-                .iter()
-                .position(|a| *a == editor.autonomy)
-                .unwrap_or(0),
-            &editor.autonomy_focus,
-            move |ix, _, cx| {
-                this_entity.update(cx, |this, cx| {
-                    if !this.locked(cx)
-                        && let Some(ed) = &mut this.editor
-                    {
-                        ed.autonomy = autonomy_choices[ix];
-                        cx.notify();
-                    }
-                });
-            },
-            window,
-            cx,
-        );
+        let mut permissions = v_flex()
+            .w_full()
+            .gap(px(8.))
+            .child(field_label("Permissions", cx));
+        for (i, (level, description)) in autonomy_choices
+            .into_iter()
+            .zip([
+                "It drafts proposals and starts nothing.",
+                "It may start read-only subagents without asking.",
+                "It may also start subagents that edit files in write folders.",
+            ])
+            .enumerate()
+        {
+            let selected = level == editor.autonomy;
+            permissions = permissions.child(
+                h_flex()
+                    .id(("playbook-permission", i))
+                    .debug_selector(move || format!("playbook-permission-{i}"))
+                    .w_full()
+                    .items_start()
+                    .gap(px(12.))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(if selected {
+                        theme.foreground
+                    } else {
+                        theme.border
+                    })
+                    .child(ui::radio_mark(selected, cx).mt(px(3.)))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(text(
+                                13.,
+                                500,
+                                theme.foreground,
+                                form::autonomy_label(level),
+                            ))
+                            .child(text(13., 400, theme.muted_foreground, description)),
+                    )
+                    .when(!disabled, |r| {
+                        r.cursor_pointer()
+                            .hover(|s| s.bg(theme.list_hover))
+                            .when(selected, |s| {
+                                s.track_focus(&editor.autonomy_focus)
+                                    .focus_ring(cx)
+                                    .on_key_down(cx.listener(
+                                        move |this, e: &gpui::KeyDownEvent, _, cx| {
+                                            let next = match e.keystroke.key.as_str() {
+                                                "up" | "left" => i.saturating_sub(1),
+                                                "right" | "down" => (i + 1).min(2),
+                                                _ => return,
+                                            };
+                                            if !this.locked(cx)
+                                                && let Some(ed) = &mut this.editor
+                                            {
+                                                ed.autonomy = autonomy_choices[next];
+                                                cx.notify();
+                                            }
+                                            cx.stop_propagation();
+                                        },
+                                    ))
+                            })
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                if !this.locked(cx)
+                                    && let Some(ed) = &mut this.editor
+                                {
+                                    ed.autonomy = level;
+                                    ed.autonomy_focus.focus(w, cx);
+                                    cx.notify();
+                                }
+                            }))
+                    }),
+            );
+        }
 
         let save_state = if self.pending == Pending::Saving {
             ButtonState::Busy
-        } else if !disabled && validation.is_ok() {
+        } else if !disabled && self.has_edits(cx) && validation.is_ok() {
             ButtonState::Ready
         } else {
             ButtonState::Disabled
@@ -616,9 +663,6 @@ impl Playbooks {
 
         let mut panel = v_flex()
             .w_full()
-            .rounded(px(12.))
-            .bg(states.surface.0)
-            .p(px(16.))
             .gap(px(14.))
             .debug_selector(|| "playbook-editor".into())
             .child(
@@ -663,16 +707,6 @@ impl Playbooks {
                     )),
             )
             .child(
-                v_flex()
-                    .gap(px(4.))
-                    .child(field_label("Permissions / Autonomy", cx))
-                    .child(h_flex().child(autonomy_strip))
-                    .child(caption(
-                        "Outbound bridge actions and git push always require approval rules.",
-                        cx,
-                    )),
-            )
-            .child(
                 h_flex()
                     .w_full()
                     .gap(px(12.))
@@ -700,7 +734,7 @@ impl Playbooks {
                             .w(px(120.))
                             .flex_none()
                             .gap(px(4.))
-                            .child(field_label("Max runs / hour", cx))
+                            .child(field_label("Runs per hour", cx))
                             .child(
                                 ui::text_field(
                                     &editor.max_runs_per_hour,
@@ -719,7 +753,7 @@ impl Playbooks {
                             .w(px(132.))
                             .flex_none()
                             .gap(px(4.))
-                            .child(field_label("Max open / subject", cx))
+                            .child(field_label("Open per subject", cx))
                             .child(
                                 ui::text_field(
                                     &editor.max_open_per_subject,
@@ -738,7 +772,7 @@ impl Playbooks {
                             .w(px(110.))
                             .flex_none()
                             .gap(px(4.))
-                            .child(field_label("Max $ / run", cx))
+                            .child(field_label("Max $ per run", cx))
                             .child(
                                 ui::text_field(
                                     &editor.per_run_dollars,
@@ -752,7 +786,7 @@ impl Playbooks {
                                 .debug_selector(|| "playbook-field-per-run".into()),
                             ),
                     ),
-            );
+            ).child(permissions);
 
         if let Err(problem) = &validation {
             panel = panel.child(
@@ -784,154 +818,59 @@ impl Playbooks {
             .map(|l| l.presets.clone())
             .unwrap_or_default();
 
-        let ids: std::collections::HashSet<_> = playbooks.iter().map(|p| p.id.clone()).collect();
-        self.switches.retain(|id, _| ids.contains(id));
-
-        let mut col = v_flex().w_full().gap(px(20.));
-        if let Some(editor) = self.render_editor(window, cx) {
-            col = col.child(editor);
-        }
-
-        let mut head = h_flex()
+        let dirty = self.has_edits(cx);
+        let ready = if disabled || dirty {
+            ButtonState::Disabled
+        } else {
+            ButtonState::Ready
+        };
+        let header = h_flex()
             .w_full()
-            .justify_between()
-            .items_center()
-            .child(text(13., 600, theme.foreground, "Your playbooks"));
-        if self.editor.is_none() {
-            head = head.child(
+            .flex_wrap()
+            .gap(px(10.))
+            .child(
+                text(
+                    14.,
+                    400,
+                    theme.muted_foreground,
+                    "Your instructions for when agents should act and what to do.",
+                )
+                .min_w(px(200.))
+                .flex_1(),
+            )
+            .when(!presets.is_empty(), |r| {
+                r.child(
+                    ui::button(
+                        "playbook-presets",
+                        "From a preset",
+                        ButtonKind::Secondary,
+                        ButtonHeight::Regular,
+                        ready,
+                        cx,
+                    )
+                    .debug_selector(|| "playbook-presets".into())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if !this.locked(cx) && !this.has_edits(cx) {
+                            this.presets_open = !this.presets_open;
+                            cx.notify();
+                        }
+                    })),
+                )
+            })
+            .child(
                 ui::button(
                     "playbook-new",
                     "New playbook",
-                    ButtonKind::Primary,
+                    ButtonKind::Secondary,
                     ButtonHeight::Regular,
-                    if disabled {
-                        ButtonState::Disabled
-                    } else {
-                        ButtonState::Ready
-                    },
+                    ready,
                     cx,
                 )
                 .debug_selector(|| "playbook-new".into())
                 .on_click(cx.listener(|this, _, window, cx| this.start_new(window, cx))),
             );
-        }
-
-        let mut pb_section = v_flex().w_full().gap(px(8.)).child(head);
-        if playbooks.is_empty() {
-            pb_section = pb_section.child(caption(
-                "No playbooks yet. Create one above or start from a preset below.",
-                cx,
-            ));
-        } else {
-            let mut rows = group(cx);
-            let choice = if disabled {
-                Choice::Disabled
-            } else {
-                Choice::Ready
-            };
-            for (i, pb) in playbooks.into_iter().enumerate() {
-                let focus = self
-                    .switches
-                    .entry(pb.id.clone())
-                    .or_insert_with(|| cx.focus_handle().tab_stop(true));
-                let toggle_pb = pb.clone();
-                let entity = cx.entity();
-                let toggle = ui::switch(
-                    ("playbook-toggle", i),
-                    ChoiceAt {
-                        on: pb.enabled,
-                        choice,
-                        focus,
-                        surface: states.surface.0,
-                    },
-                    Box::new(move |window, cx| {
-                        entity.update(cx, |this, cx| {
-                            this.toggle_enabled(toggle_pb.clone(), window, cx);
-                        });
-                    }),
-                    window,
-                    cx,
-                );
-                let model_label = pb.model.as_ref().map_or("Default", |m| m.as_str());
-                let meta = format!(
-                    "{} · {} · {}",
-                    form::autonomy_label(pb.autonomy),
-                    agent_words::visible(model_label),
-                    form::budget_summary(&pb.budget)
-                );
-                let edit_pb = pb.clone();
-                let delete_id = pb.id.clone();
-                let btn_state = if disabled {
-                    ButtonState::Disabled
-                } else {
-                    ButtonState::Ready
-                };
-                rows = rows.child(
-                    group_row(i == 0, cx)
-                        .debug_selector(move || format!("playbook-row-{i}"))
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(2.))
-                                .child(text(
-                                    13.,
-                                    500,
-                                    theme.foreground,
-                                    agent_words::visible(&pb.name),
-                                ))
-                                .child(caption(meta, cx)),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_none()
-                                .gap(px(6.))
-                                .items_center()
-                                .child(
-                                    ui::button(
-                                        SharedString::from(format!("playbook-edit-{i}")),
-                                        "Edit",
-                                        ButtonKind::Plain,
-                                        ButtonHeight::Small,
-                                        btn_state,
-                                        cx,
-                                    )
-                                    .debug_selector(move || format!("playbook-edit-{i}"))
-                                    .on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            this.start_edit(&edit_pb, window, cx);
-                                        },
-                                    )),
-                                )
-                                .child(
-                                    ui::button(
-                                        SharedString::from(format!("playbook-delete-{i}")),
-                                        "Delete",
-                                        ButtonKind::Plain,
-                                        ButtonHeight::Small,
-                                        btn_state,
-                                        cx,
-                                    )
-                                    .debug_selector(move || format!("playbook-delete-{i}"))
-                                    .on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            this.delete(delete_id.clone(), window, cx);
-                                        },
-                                    )),
-                                )
-                                .child(
-                                    div()
-                                        .debug_selector(move || format!("playbook-switch-{i}"))
-                                        .child(toggle),
-                                ),
-                        ),
-                );
-            }
-            pb_section = pb_section.child(rows);
-        }
-        col = col.child(pb_section);
-
-        if !presets.is_empty() {
+        let mut col = v_flex().w_full().gap(px(20.)).child(header);
+        if self.presets_open && !presets.is_empty() {
             let mut preset_rows = group(cx);
             let btn_state = if disabled {
                 ButtonState::Disabled
@@ -991,20 +930,83 @@ impl Playbooks {
             );
         }
 
-        col
+        let mut rows = group(cx).p(px(6.)).gap(px(2.));
+        if playbooks.is_empty() {
+            rows =
+                rows.child(text(13., 400, theme.muted_foreground, "No playbooks yet.").p(px(12.)));
+        }
+        for (i, pb) in playbooks.into_iter().enumerate() {
+            let active = self.editor.as_ref().and_then(|e| e.editing.as_ref()) == Some(&pb.id);
+            let name = agent_words::visible(&pb.name);
+            rows = rows.child(
+                h_flex()
+                    .id(("playbook-row", i))
+                    .debug_selector(move || format!("playbook-row-{i}"))
+                    .w_full()
+                    .min_h(px(40.))
+                    .rounded(px(8.))
+                    .gap(px(8.))
+                    .px(px(10.))
+                    .when(active, |r| r.bg(states.selected_row.0))
+                    .child(
+                        text(13., if active { 500 } else { 400 }, theme.foreground, name)
+                            .flex_1()
+                            .min_w_0(),
+                    )
+                    .child(text(
+                        12.,
+                        400,
+                        theme.muted_foreground,
+                        if pb.enabled { "On" } else { "Off" },
+                    ))
+                    .when(!active && !dirty && self.pending == Pending::Idle, |r| {
+                        r.focusable()
+                            .tab_stop(true)
+                            .focus_ring(cx)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.list_hover))
+                            .on_click(
+                                cx.listener(move |this, _, w, cx| this.start_edit(&pb, w, cx)),
+                            )
+                    }),
+            );
+        }
+        if dirty {
+            rows = rows.child(
+                text(
+                    12.,
+                    400,
+                    theme.muted_foreground,
+                    "Save or cancel before switching playbooks.",
+                )
+                .p(px(10.)),
+            );
+        }
+        let wide = f32::from(window.viewport_size().width) >= 1030.;
+        col.child(
+            div()
+                .flex()
+                .when(!wide, |d| d.flex_col())
+                .w_full()
+                .gap(px(24.))
+                .items_start()
+                .child(
+                    rows.when(wide, |d| d.w(px(240.)).flex_none())
+                        .when(!wide, |d| d.w_full()),
+                )
+                .when_some(self.render_editor(window, cx), |d, ed| {
+                    d.child(ed.when(wide, |v| v.flex_1().min_w_0()))
+                }),
+        )
     }
 }
 
 fn column() -> gpui::Div {
-    v_flex()
-        .w_full()
-        .max_w(px(super::COLUMN_WIDTH + 40.))
-        .px(px(20.))
-        .mx_auto()
+    v_flex().w_full().px(px(32.)).mx_auto()
 }
 
 fn field_label(label: &'static str, cx: &App) -> gpui::Div {
-    text(12., 500, cx.theme().foreground, label)
+    text(13., 500, cx.theme().foreground, label)
 }
 
 fn caption(s: impl Into<SharedString>, cx: &App) -> gpui::Div {

@@ -11,7 +11,7 @@ use gpui_component::{ActiveTheme as _, v_flex};
 use super::bridge_pages::{group, group_row};
 use crate::agents::words::visible;
 use crate::api::store::Store;
-use crate::ui::{self, ButtonHeight, ButtonKind, ButtonState, text};
+use crate::ui::{self, ButtonHeight, ButtonKind, ButtonState, StyledExt as _, text};
 
 /// This app's version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -114,24 +114,25 @@ fn home() -> Option<PathBuf> {
 }
 
 fn label(words: &'static str, cx: &App) -> gpui::Div {
-    text(13., 400, cx.theme().foreground, words)
-        .flex_1()
+    text(13., 400, cx.theme().muted_foreground, words)
+        .w(px(140.))
+        .flex_none()
         .min_w_0()
 }
 
 impl Render for Page {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
+        let fg = cx.theme().foreground;
         let version = group_row(true, cx)
             .debug_selector(|| "general-version".into())
             .child(label("Version", cx))
-            .child(text(13., 400, muted, VERSION));
+            .child(text(13., 400, fg, format!("Armageddon {VERSION}")));
         let data = self.data.as_deref().map(|path| {
             let show = ui::button(
                 "general-show",
                 SHOW,
                 ButtonKind::Secondary,
-                ButtonHeight::Small,
+                ButtonHeight::Regular,
                 ButtonState::Ready,
                 cx,
             )
@@ -139,13 +140,13 @@ impl Render for Page {
             .on_click(cx.listener(|this, _, _, cx| this.reveal(cx)));
             group_row(false, cx)
                 .debug_selector(|| "general-data".into())
-                .child(label("Data", cx).flex_none())
+                .child(label("Data folder", cx).flex_none())
                 .child(
-                    text(13., 400, muted, shown(path, home().as_deref()))
+                    text(13., 400, fg, shown(path, home().as_deref()))
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_right(),
+                        .mono(),
                 )
                 .child(
                     gpui::div()
@@ -155,11 +156,11 @@ impl Render for Page {
         });
         v_flex()
             .w_full()
-            .max_w(px(super::COLUMN_WIDTH + 80.))
+            .max_w(px(760.))
             .mx_auto()
-            .px(px(40.))
+            .px(px(32.))
             .pt(px(12.))
-            .pb(px(48.))
+            .pb(px(56.))
             .debug_selector(|| "general-page".into())
             .child(group(cx).child(version).children(data))
     }

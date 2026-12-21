@@ -8,9 +8,16 @@ use gpui::{AnyElement, Div, SharedString, div, px};
 use gpui_component::{ActiveTheme as _, h_flex, scroll::ScrollableElement as _, v_flex};
 use model::{level_name, request_level_name, seconds};
 
+const LEVELS: [(&str, Level); 4] = [
+    ("Never", Level::Never),
+    ("Ask", Level::Ask),
+    ("Countdown", Level::Countdown { seconds: 30 }),
+    ("Always allow", Level::Auto),
+];
 #[derive(Clone)]
 enum Act {
     Edit(Target),
+    Pick(Target, Level),
     EditRequest(RequestTarget),
     Choose(Level),
     ChooseRequest(RequestLevel),
@@ -48,6 +55,14 @@ impl Page {
         self.epoch = self.epoch.wrapping_add(1);
         match act {
             Act::Edit(t) => self.edit(t, window, cx),
+            Act::Pick(t, level) => {
+                self.edit(t.clone(), window, cx);
+                if let Some(Editor::Action(target, choice)) = &mut self.editor
+                    && *target == t
+                {
+                    *choice = level;
+                }
+            }
             Act::EditRequest(t) => self.edit_request(t),
             Act::Choose(level) => {
                 if let Some(Editor::Action(_, choice)) = &mut self.editor {
@@ -191,6 +206,7 @@ impl Page {
     ) -> Div {
         let n = s.names(&t);
         let theme = cx.theme();
+        let hover = theme.list_hover;
         let (fg, muted, danger) = (theme.foreground, theme.muted_foreground, theme.danger);
         let active = s.declared(&t);
         let warning = level == Level::Auto;
@@ -227,7 +243,10 @@ impl Page {
                     .whitespace_normal(),
             );
         }
-        let mut row = group_row(i == 0, cx).min_h(px(58.)).child(summary);
+        let mut row = group_row(false, cx)
+            .gap(px(4.))
+            .min_h(px(54.))
+            .child(summary);
         if active && editable && previous.is_some() {
             row = row.child(
                 self.control(
@@ -241,8 +260,40 @@ impl Page {
                 ),
             );
         } else if active && editable {
-            let chip = self.chip(shown, warning, cx);
-            row = row.child(self.control(id, chip, Act::Edit(t), cx));
+            for (which, (_, option)) in LEVELS.iter().enumerate() {
+                if t.kind.local().is_some_and(|k| !k.allows(*option)) {
+                    row = row.child(div().w(gpui::relative(0.145)));
+                    continue;
+                }
+                let selected = std::mem::discriminant(option) == std::mem::discriminant(&level);
+                let circle = h_flex()
+                    .h(px(30.))
+                    .w(gpui::relative(0.145))
+                    .justify_center()
+                    .rounded(px(6.))
+                    .child(ui::radio_mark(selected, cx));
+                if selected {
+                    // Tab reaches the current level. Enter opens the complete keyboard editor.
+                    row = row.child(self.control(id.clone(), circle, Act::Edit(t.clone()), cx));
+                } else {
+                    let epoch = self.epoch;
+                    let change = Act::Pick(t.clone(), *option);
+                    row = row.child(
+                        circle
+                            .id(SharedString::from(format!(
+                                "action-level-{i}-{which}-{epoch}"
+                            )))
+                            .debug_selector(move || format!("action-level-{i}-{which}"))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(hover))
+                            .on_click(cx.listener(move |this, e: &gpui::ClickEvent, w, cx| {
+                                if e.click_count() <= 1 {
+                                    this.act(epoch, change.clone(), w, cx);
+                                }
+                            })),
+                    );
+                }
+            }
         } else if previous.is_none() {
             row = row.child(text(13., 400, muted, shown).flex_none());
         }
@@ -580,7 +631,7 @@ impl Page {
 }
 
 fn heading(label: &'static str, first: bool, cx: &App) -> Div {
-    text(13., 600, cx.theme().foreground, label)
+    text(15., 600, cx.theme().foreground, label)
         .mt(px(if first { 4. } else { 26. }))
         .mb(px(8.))
 }
@@ -590,8 +641,8 @@ impl Render for Page {
         let muted = cx.theme().muted_foreground;
         let mut body = v_flex()
             .w_full()
-            .max_w(px(super::super::COLUMN_WIDTH + 40.))
-            .px(px(20.))
+            .max_w(px(820.))
+            .px(px(32.))
             .pt(px(12.))
             .pb(px(36.))
             .mx_auto();
@@ -665,7 +716,29 @@ impl Render for Page {
                         .whitespace_normal(),
                 );
             }
-            body = body.child(heading("Actions", !review, cx));
+            body = body
+                .child(text(
+                    14.,
+                    400,
+                    muted,
+                    "How each action goes out. New actions start at Ask.",
+                ))
+                .child(
+                    div().grid().grid_cols(2).gap(px(12.)).mt(px(16.)).children(
+                        [
+                            ("Never", "Agents can’t propose it."),
+                            ("Ask", "You approve each one."),
+                            ("Countdown", "Sends when its timer ends unless you cancel."),
+                            ("Always allow", "Sends without asking."),
+                        ]
+                        .map(|(name, meaning)| {
+                            v_flex()
+                                .gap(px(2.))
+                                .child(text(13., 600, cx.theme().foreground, name))
+                                .child(text(13., 400, muted, meaning))
+                        }),
+                    ),
+                );
             if s.rules.kinds.is_empty() {
                 body = body.child(text(
                     13.,
@@ -674,30 +747,58 @@ impl Render for Page {
                     "No bridge has declared an action yet.",
                 ));
             } else {
-                let mut kinds = group(cx);
+                let mut groups: Vec<(&_, Vec<_>)> = Vec::new();
                 for (i, r) in s.rules.kinds.iter().enumerate() {
-                    let t = Target::base(r);
-                    kinds = kinds.child(self.row(
-                        s,
-                        t.clone(),
-                        (r.level, r.previous_level),
-                        i,
-                        editable,
-                        cx,
-                    ));
-                    if let Some(e @ Editor::Action(target, _)) = &self.editor
-                        && *target == t
+                    if let Some((_, rules)) =
+                        groups.iter_mut().find(|(bridge, _)| *bridge == &r.bridge)
                     {
-                        kinds = kinds.child(self.editor(s, e, window, cx));
+                        rules.push((i, r));
+                    } else {
+                        groups.push((&r.bridge, vec![(i, r)]));
                     }
                 }
-                let hint = "Countdown sends when the timer runs out unless you cancel. Never stops Armageddon from preparing it.";
-                body = body.child(kinds).child(
-                    text(12., 400, muted, hint)
-                        .whitespace_normal()
-                        .mt(px(8.))
-                        .px(px(16.)),
-                );
+                for (bridge, rows) in groups {
+                    let label = s
+                        .bridge(&Target::base(rows[0].1))
+                        .map(crate::identity::bridge_display_name)
+                        .unwrap_or_else(|| model::visible(bridge.as_str()));
+                    let mut kinds = group(cx).child(
+                        group_row(true, cx)
+                            .gap(px(4.))
+                            .child(text(12., 500, muted, "Action").flex_1())
+                            .children(LEVELS.map(|(name, _)| {
+                                text(12., 500, muted, name)
+                                    .w(gpui::relative(0.145))
+                                    .text_center()
+                            })),
+                    );
+                    for (i, r) in rows {
+                        let t = Target::base(r);
+                        kinds = kinds.child(self.row(
+                            s,
+                            t.clone(),
+                            (r.level, r.previous_level),
+                            i,
+                            editable,
+                            cx,
+                        ));
+                        if let Some(e @ Editor::Action(target, _)) = &self.editor
+                            && *target == t
+                        {
+                            kinds = kinds.child(self.editor(s, e, window, cx));
+                        }
+                    }
+                    body = body
+                        .child(
+                            h_flex()
+                                .gap(px(8.))
+                                .mt(px(24.))
+                                .mb(px(10.))
+                                .child(ui::source_badge(bridge.as_str(), 22., cx))
+                                .child(text(15., 600, cx.theme().foreground, label)),
+                        )
+                        .child(kinds);
+                }
             }
             body = body.child(heading("Requests", false, cx));
             if s.rules.requests.is_empty() {

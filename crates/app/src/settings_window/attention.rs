@@ -37,10 +37,6 @@ enum Panel {
     Duration,
     Alerts,
     People,
-    Decisions,
-    Asks,
-    Actions,
-    Health,
     #[allow(dead_code)]
     Am,
     #[allow(dead_code)]
@@ -310,11 +306,7 @@ impl Page {
 }
 
 fn column() -> gpui::Div {
-    v_flex()
-        .w_full()
-        .max_w(px(super::COLUMN_WIDTH + 40.))
-        .px(px(20.))
-        .mx_auto()
+    v_flex().w_full().max_w(px(820.)).px(px(32.)).mx_auto()
 }
 fn caption(s: impl Into<gpui::SharedString>, cx: &App) -> gpui::Div {
     text(12., 400, cx.theme().muted_foreground, s)
@@ -455,10 +447,11 @@ fn options() -> gpui::Div {
 fn summary(raw: &str) -> String {
     ClockTime::parse(raw).map_or_else(|| "HH:MM".into(), |t| t.to_string())
 }
-const NOTICES: [(Show, &str); 3] = [
-    (Show::Banner, "Banner"),
+const NOTICES: [(Show, &str); 4] = [
     (Show::BannerAndSound, "Banner and sound"),
+    (Show::Banner, "Banner"),
     (Show::InApp, "In the app"),
+    (Show::CollectQuietly, "Collect quietly"),
 ];
 
 impl Page {
@@ -534,7 +527,7 @@ impl Page {
         let outside = if quiet { "Collect quietly" } else { "As usual" };
         rows = rows.child(
             group_row(false, cx)
-                .child(label("Outside them", cx))
+                .child(label("Outside working hours", cx))
                 .child(self.selector(Panel::Outside, outside.into(), cx)),
         );
         if self.panel == Some(Panel::Outside) {
@@ -583,7 +576,7 @@ impl Page {
         let length = form::duration(&self.value(Length, cx));
         let mut rows = group(cx).child(
             group_row(true, cx)
-                .child(label("Length", cx))
+                .child(label("Default length", cx))
                 .child(self.selector(Panel::Duration, length, cx)),
         );
         if self.panel == Some(Panel::Duration) {
@@ -642,46 +635,85 @@ impl Page {
 
     fn notifications(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         type Notice = fn(&mut NotificationSettings) -> &mut Show;
-        let notices: [(Panel, &str, Notice); 4] = [
-            (Panel::Decisions, "Decisions", |n| &mut n.decisions),
-            (Panel::Asks, "Agent questions and permissions", |n| {
+        let notices: [(&str, &str, Notice); 4] = [
+            ("Decisions", "A decision waits for you", |n| {
+                &mut n.decisions
+            }),
+            ("Asks", "An agent asks a question or a permission", |n| {
                 &mut n.asks
             }),
-            (Panel::Actions, "Sent and failed actions", |n| {
-                &mut n.actions
+            ("Actions", "An action is sent or fails", |n| &mut n.actions),
+            ("Health", "A bridge falls behind or fails", |n| {
+                &mut n.bridge_health
             }),
-            (Panel::Health, "Bridge health", |n| &mut n.bridge_health),
         ];
-        let mut rows = group(cx);
-        for (panel, title, setting) in notices {
+        let muted = cx.theme().muted_foreground;
+        let mut rows = group(cx).child(
+            group_row(true, cx)
+                .gap(px(4.))
+                .child(text(12., 500, muted, "When").flex_1())
+                .children(NOTICES.map(|(_, title)| {
+                    text(12., 500, muted, title)
+                        .text_center()
+                        .w(gpui::relative(0.157))
+                })),
+        );
+        for (id, title, setting) in notices {
             let selected = *setting(&mut self.draft.notifications);
-            let name = match selected {
-                Show::Banner => "Banner",
-                Show::BannerAndSound => "Banner and sound",
-                Show::InApp => "In the app",
-            };
-            rows = rows.child(
-                group_row(panel == Panel::Decisions, cx)
-                    .child(label(title, cx))
-                    .child(self.selector(panel, name.into(), cx)),
-            );
-            if self.panel == Some(panel) {
-                let mut choices = options();
-                for (i, (show, name)) in NOTICES.into_iter().enumerate() {
-                    choices = choices.child(self.option(
-                        ("notice", i),
-                        name,
-                        show == selected,
-                        move |a| *setting(&mut a.notifications) = show,
-                        cx,
-                    ));
-                }
-                rows = rows.child(choices);
+            let mut row = group_row(false, cx)
+                .gap(px(4.))
+                .id(gpui::SharedString::from(format!("attention-{id}")))
+                .debug_selector(move || format!("attention-{id}"))
+                .child(label(title, cx))
+                .when(!self.locked(cx), |r| {
+                    r.focusable()
+                        .tab_stop(true)
+                        .focus_ring(cx)
+                        .on_key_down(cx.listener(move |this, e: &gpui::KeyDownEvent, _, cx| {
+                            if this.locked(cx) || e.keystroke.modifiers != Default::default() {
+                                return;
+                            }
+                            let choice = setting(&mut this.draft.notifications);
+                            let Some(index) = NOTICES.iter().position(|(show, _)| show == choice)
+                            else {
+                                return;
+                            };
+                            let next = match e.keystroke.key.as_str() {
+                                "left" => index.saturating_sub(1),
+                                "right" => (index + 1).min(NOTICES.len() - 1),
+                                _ => return,
+                            };
+                            *choice = NOTICES[next].0;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
+                });
+            for (i, (show, _)) in NOTICES.into_iter().enumerate() {
+                row = row.child(
+                    h_flex()
+                        .id(("notice", i))
+                        .debug_selector(move || format!("notice-{id}-{i}"))
+                        .w(gpui::relative(0.157))
+                        .h(px(30.))
+                        .rounded(px(6.))
+                        .justify_center()
+                        .child(ui::radio_mark(show == selected, cx))
+                        .when(!self.locked(cx), |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.bg(cx.theme().list_hover))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.locked(cx) {
+                                        *setting(&mut this.draft.notifications) = show;
+                                        cx.notify();
+                                    }
+                                }))
+                        }),
+                );
             }
+            rows = rows.child(row);
         }
         rows
     }
-
     fn footer(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
         let checked = self.checked(cx);
         let dirty = checked.as_ref().ok() != self.saved.as_ref();
@@ -806,14 +838,14 @@ impl Render for Page {
         }
         let mut body = column().pt(px(12.)).pb(px(32.)).flex_none();
         for (title, rows) in [
+            ("Notifications", self.notifications(cx)),
             ("Working hours", self.hours(window, cx)),
             ("Focus", self.focus_group(window, cx)),
-            ("Notifications", self.notifications(cx)),
         ] {
             body = body
                 .child(
-                    text(13., 600, cx.theme().foreground, title)
-                        .when(title != "Working hours", |s| s.mt(px(28.)))
+                    text(15., 600, cx.theme().foreground, title)
+                        .when(title != "Notifications", |s| s.mt(px(28.)))
                         .mb(px(8.)),
                 )
                 .child(self.reveal((title, 0), rows, cx));

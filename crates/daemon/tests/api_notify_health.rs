@@ -390,3 +390,20 @@ async fn a_timer_alone_announces_stale_only_while_watched() {
     w.seq(2).await;
     w.h.stop_now().await;
 }
+
+#[tokio::test]
+async fn a_quiet_category_suppresses_only_new_notifications_while_selected() {
+    let mut w = World::new().await;
+    let mut form = w.app.ok("attention.get", json!({})).await;
+    form["notifications"]["bridge_health"] = json!("collect_quietly");
+    let mut saved = w.app.ok("attention.set", json!({"attention":form})).await;
+    assert_eq!(saved["notifications"]["bridge_health"], "collect_quietly");
+    w.status("error").await;
+    w.seq(0).await;
+    saved["notifications"]["bridge_health"] = json!("banner");
+    w.app.ok("attention.set", json!({"attention":saved})).await;
+    w.seq(0).await;
+    w.status("ok").await;
+    w.seq(1).await;
+    w.h.stop_now().await;
+}

@@ -717,6 +717,8 @@ async fn a_push_row_offers_only_ask_and_never(cx: &mut TestAppContext) {
     });
     assert_eq!(names.title, "Push a fix");
     assert_eq!(names.subtitle, "GitLab");
+    assert!(cx.debug_bounds("action-level-0-2").is_none());
+    assert!(cx.debug_bounds("action-level-0-3").is_none());
     click(cx, "level-0");
     for (choice, shown) in [
         ("choose-Ask", true),
@@ -735,4 +737,20 @@ async fn a_push_row_offers_only_ask_and_never(cx: &mut TestAppContext) {
             json!({"revision":"old","change":{"op":"set","bridge":"gitlab","kind":"git.push","level":"never"}})
         ]
     );
+}
+
+#[gpui::test]
+async fn the_matrix_stages_a_level_and_confirmation_is_still_required(cx: &mut TestAppContext) {
+    let (o, cx) = open(cx, data(), |_| {}).await;
+    let never = cx.debug_bounds("action-level-0-0").unwrap();
+    let ask = cx.debug_bounds("level-0").unwrap();
+    let auto = cx.debug_bounds("action-level-0-3").unwrap();
+    assert!(never.right() < ask.left() && ask.right() < auto.left());
+    click(cx, "action-level-0-3");
+    assert!(o.writes().is_empty());
+    click(cx, "apply");
+    assert!(cx.debug_bounds("dialog-body").is_some());
+    assert!(o.writes().is_empty());
+    cx.simulate_keystrokes("escape");
+    assert!(o.writes().is_empty());
 }

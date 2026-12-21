@@ -216,6 +216,21 @@ pub fn glyph_box() -> gpui::Div {
 pub fn dot(color: Hsla) -> gpui::Div {
     div().size(px(8.)).flex_none().rounded_full().bg(color)
 }
+/// Indicator when the entire parent row or card is the interactive target.
+pub(crate) fn radio_mark(on: bool, cx: &App) -> gpui::Div {
+    use gpui::prelude::FluentBuilder as _;
+    let t = cx.theme();
+    div()
+        .flex()
+        .size(px(15.))
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .border_1()
+        .border_color(if on { t.foreground } else { t.muted_foreground })
+        .when(on, |d| d.child(dot(t.foreground)))
+}
 
 pub(crate) fn app_mark(side: f32, cx: &App) -> gpui::Div {
     let (radius, size) = if side < 30. { (6., 11.) } else { (15., 26.) };

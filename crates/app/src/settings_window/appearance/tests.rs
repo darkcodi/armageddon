@@ -80,7 +80,10 @@ fn the_frames_row_at_system(cx: &mut TestAppContext) {
     let (_open, cx) = open(cx);
     assert!(cx.debug_bounds("appearance-page").is_some());
     let control = cx.debug_bounds("appearance-theme").unwrap();
-    assert!(control.size.height > gpui::px(24.));
+    assert!(control.size.height >= gpui::px(130.));
+    let light = cx.debug_bounds("theme-1").unwrap();
+    let dark = cx.debug_bounds("theme-2").unwrap();
+    assert!(light.right() < dark.left());
     assert_eq!(chosen(cx), (Appearance::System, true));
     assert!(cx.debug_bounds("appearance-not-kept").is_none());
 }

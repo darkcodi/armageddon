@@ -36,7 +36,7 @@ use crate::ui::{
 };
 
 /// The dialog's width (the mock's `.dialog.add`).
-pub const WIDTH: f32 = 560.;
+pub const WIDTH: f32 = 640.;
 /// The form's label column (the mock's `.mform`).
 const LABELS: f32 = 104.;
 
@@ -59,6 +59,7 @@ struct Held {
 }
 
 pub struct AddDialog {
+    choosing_kind: bool,
     // In Edit only the first step's fields are shared. No registration effects.
     edit: Option<edit::Editor>,
     add: Add,
@@ -136,6 +137,7 @@ impl AddDialog {
         let focus = |cx: &mut Context<Self>| cx.focus_handle().tab_stop(true);
         Self {
             edit: None,
+            choosing_kind: false,
             add: Add::new(kind),
             own: cx.focus_handle(),
             last_edited: None,
@@ -178,6 +180,9 @@ impl AddDialog {
 
     /// The field that takes the focus as the dialog opens.
     pub fn first_focus(&self, cx: &App) -> FocusHandle {
+        if self.choosing_kind {
+            return self.mode_focus.clone();
+        }
         self.name.focus_handle(cx)
     }
 
@@ -355,6 +360,78 @@ impl AddDialog {
         }
     }
 
+    /// The first page is local. No credentials or process are created until the form is submitted.
+    fn choose_kind(&self, cx: &Context<Self>) -> gpui::Div {
+        let t = cx.theme();
+        let kind = self.add.fields().kind;
+        let mut options = v_flex().mt(px(24.)).gap(px(10.)).child(text(
+            15.,
+            600,
+            t.foreground,
+            "What kind of bridge is it?",
+        ));
+        for (k, id, title, detail) in [
+            (
+                Kind::Url,
+                "add-kind-url",
+                "A URL the bridge serves",
+                "The bridge runs on its own. Armageddon calls its address.",
+            ),
+            (
+                Kind::Command,
+                "add-kind-command",
+                "A program Armageddon runs",
+                "Armageddon starts it and talks to it over standard input and output.",
+            ),
+        ] {
+            let selected = k == kind;
+            options = options.child(
+                h_flex()
+                    .id(id)
+                    .debug_selector(move || id.into())
+                    .when(selected, |d| d.track_focus(&self.mode_focus).focus_ring(cx))
+                    .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, cx| {
+                        let kind = match e.keystroke.key.as_str() {
+                            "up" | "left" => Kind::Url,
+                            "down" | "right" => Kind::Command,
+                            _ => return,
+                        };
+                        this.set_kind(kind, cx);
+                        cx.stop_propagation();
+                    }))
+                    .px(px(16.))
+                    .py(px(14.))
+                    .gap(px(12.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(if selected { t.foreground } else { t.border })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.list_hover))
+                    .child(ui::radio_mark(selected, cx))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(4.))
+                            .child(text(14., 500, t.foreground, title))
+                            .child(text(13., 400, t.muted_foreground, detail)),
+                    )
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.set_kind(k, cx);
+                        this.mode_focus.focus(w, cx);
+                    })),
+            );
+        }
+        options
+    }
+
+    fn return_to_kind(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.add.step == Step::Form && !self.add.busy() && self.add.registered().is_none() {
+            self.choosing_kind = true;
+            self.mode_focus.focus(window, cx);
+            cx.notify();
+        }
+    }
     fn set_kind(&mut self, kind: Kind, cx: &mut Context<Self>) {
         if self.add.fields().kind != kind {
             self.add.set_kind(kind);
@@ -385,6 +462,12 @@ impl AddDialog {
 
     /// The main button: Continue, Done, Open settings or Try again.
     fn main(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.choosing_kind {
+            self.choosing_kind = false;
+            self.name.focus_handle(cx).focus(window, cx);
+            cx.notify();
+            return;
+        }
         if self.edit.is_some() {
             self.save_edit(window, cx);
             return;
@@ -438,6 +521,9 @@ impl AddDialog {
     /// waiting, the last of the two).
     fn secondary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.add.step {
+            Step::Form if !self.choosing_kind && self.add.registered().is_none() => {
+                self.return_to_kind(window, cx)
+            }
             Step::Form => self.cancel(window, cx),
             _ => self.back(window, cx),
         }
@@ -1512,6 +1598,14 @@ impl AddDialog {
                     main,
                 ),
             ),
+            (Step::Form, _) if self.choosing_kind => (
+                Some(("add-cancel", "Cancel", cancel)),
+                ("add-continue", "Continue", ready, main),
+            ),
+            (Step::Form, _) if self.add.registered().is_none() => (
+                Some(("add-back", "Back", Self::return_to_kind)),
+                ("add-continue", "Continue", self.continue_state(cx), main),
+            ),
             (Step::Form, _) => (
                 Some(("add-cancel", "Cancel", cancel)),
                 ("add-continue", "Continue", self.continue_state(cx), main),
@@ -1667,7 +1761,10 @@ impl Render for AddDialog {
             return self.edit_view(window, cx).into_any_element();
         }
         let (step, of) = self.add.counted();
+        let step = if self.choosing_kind { 1 } else { step + 1 };
+        let of = of + 1;
         let body = match self.add.step {
+            Step::Form if self.choosing_kind => self.choose_kind(cx).into_any_element(),
             Step::Form | Step::Token => self.form(window, cx).into_any_element(),
             Step::Connect => {
                 // Keep Back and Try again in reach even with five full-length problems.
@@ -1690,13 +1787,13 @@ impl Render for AddDialog {
                 h_flex()
                     .items_baseline()
                     .gap(px(12.))
-                    .child(text(15., 600, theme.foreground, "Add bridge").line_height(px(22.)))
+                    .child(text(22., 600, theme.foreground, "Add bridge").line_height(px(28.)))
                     .child(
                         text(
                             12.,
                             400,
                             States::current(cx).foreground_subtle.0,
-                            format!("{step} of {of}"),
+                            format!("Step {step} of {of}"),
                         )
                         .ml_auto()
                         .tabular()
@@ -1714,7 +1811,11 @@ impl SettingsWindow {
     /// shown directly on the Bridges page).
     pub fn open_add(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<AddDialog> {
         let settings = cx.weak_entity();
-        let view = cx.new(|cx| AddDialog::new(Kind::Command, settings, window, cx));
+        let view = cx.new(|cx| {
+            let mut dialog = AddDialog::new(Kind::Command, settings, window, cx);
+            dialog.choosing_kind = true;
+            dialog
+        });
         open(view.clone(), window, cx);
         view
     }
@@ -1927,6 +2028,7 @@ impl SettingsWindow {
     pub fn open_add_at(&mut self, frame: AddFrame, window: &mut Window, cx: &mut Context<Self>) {
         let view = self.open_add(window, cx);
         view.update(cx, |view, cx| {
+            view.choosing_kind = false;
             let pictured = frame.bridge();
             let id = pictured.as_ref().map(|b| b.id.clone()).or_else(|| {
                 (frame == AddFrame::Token)
@@ -1985,7 +2087,12 @@ pub(crate) mod tests {
         until(&store, cx, |s| s.client().live() && !s.bridges().is_empty()).await;
         let (view, cx) = rooted(Page::Bridges, cx);
         let dialog = cx.update(|window, cx| view.update(cx, |v, cx| v.open_add(window, cx)));
-        cx.update(|_, cx| dialog.update(cx, |d, cx| d.set_kind(kind, cx)));
+        cx.update(|w, cx| {
+            dialog.update(cx, |d, cx| {
+                d.set_kind(kind, cx);
+                d.main(w, cx);
+            })
+        });
         cx.run_until_parked();
         let adding = Adding {
             dir,
@@ -2845,7 +2952,10 @@ pub(crate) mod tests {
         let tip = cx
             .debug_bounds("add-arg-tip-1")
             .expect("the whole argument on hover");
-        assert!(tip.size.width > chip.size.width, "the whole of it: {tip:?}");
+        assert!(
+            tip.size.height > chip.size.height && tip.size.width <= px(ui::TIP_MEASURE),
+            "the whole of it: {tip:?}"
+        );
     }
 
     /// QA 453b516/02, its steps: with the keyring's line and the form's problem standing, each
@@ -3366,6 +3476,14 @@ pub(crate) mod tests {
         let (view, cx) = rooted(Page::Bridges, cx);
         let dialog = cx.update(|window, cx| view.update(cx, |v, cx| v.open_add(window, cx)));
         cx.run_until_parked();
+        assert!(cx.debug_bounds("add-kind-command").is_some());
+        assert!(cx.debug_bounds("add-name").is_none());
+        click(cx, "add-kind-url");
+        click(cx, "add-continue");
+        assert_eq!(flow(&dialog, cx, |d, _| d.add.fields().kind), Kind::Url);
+        click(cx, "add-back");
+        click(cx, "add-kind-command");
+        click(cx, "add-continue");
 
         assert_eq!(flow(&dialog, cx, |d, _| d.add.fields().kind), Kind::Command);
         assert!(cx.debug_bounds("add-program").is_some());

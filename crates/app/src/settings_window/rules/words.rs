@@ -218,6 +218,14 @@ pub(super) fn rule_meta(rule: &Rule, bridges: &[Bridge]) -> String {
         RulePart::Guide { bridge, .. } => Some(drafts(bridge.as_ref(), bridges)),
         RulePart::Other => None,
     };
+    place
+        .into_iter()
+        .chain([rule_origin(rule)])
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+pub(super) fn rule_origin(rule: &Rule) -> String {
     let origin = match rule.origin {
         RuleOrigin::YouSaid { .. } => Some("you said"),
         RuleOrigin::Learned { .. } => Some("learned from your feedback"),
@@ -228,9 +236,9 @@ pub(super) fn rule_meta(rule: &Rule, bridges: &[Bridge]) -> String {
         1 => "applied once".to_owned(),
         n => format!("applied {n} times"),
     };
-    place
+    origin
+        .map(str::to_owned)
         .into_iter()
-        .chain(origin.map(str::to_owned))
         .chain([applied])
         .collect::<Vec<_>>()
         .join(" · ")

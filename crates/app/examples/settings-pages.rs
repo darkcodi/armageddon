@@ -28,7 +28,7 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .map(String::as_str)
     {
-        Some("general") => Page::General,
+        Some(name) => Page::from_words(name).unwrap_or(Page::Appearance),
         _ => Page::Appearance,
     };
     let dir = tempfile::tempdir().unwrap();

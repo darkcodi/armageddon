@@ -335,12 +335,12 @@ mod tests {
             "measured {measured}, drawn {:?}",
             pill.size.width
         );
-        // In the narrowest window the column starts 56 in, and the title still stops short.
+        // In the narrowest window the column starts 32 in, and the title still stops short.
         settings.simulate_resize(size(px(1024.), px(680.)));
         settings.run_until_parked();
         let title = settings.debug_bounds("settings-title").unwrap();
         let pill = settings.debug_bounds("offline-pill").unwrap();
-        assert_eq!(title.left(), px(SIDEBAR_WIDTH + 56.));
+        assert_eq!(title.left(), px(SIDEBAR_WIDTH + 32.));
         assert_eq!(
             title.right(),
             pill.left() - px(crate::settings_window::TITLE_GAP)

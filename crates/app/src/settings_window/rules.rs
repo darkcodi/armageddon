@@ -755,18 +755,18 @@ fn editable(rule: &Rule) -> bool {
 fn column() -> gpui::Div {
     v_flex()
         .w_full()
-        .max_w(px(super::COLUMN_WIDTH + 80.))
+        .max_w(px(860.))
         .mx_auto()
-        .px(px(40.))
+        .px(px(32.))
         .pt(px(12.))
-        .pb(px(48.))
+        .pb(px(56.))
 }
 
 fn label(words: &'static str, first: bool) -> gpui::Div {
     div()
         .when(!first, |s| s.mt(px(28.)))
         .mb(px(8.))
-        .text_size(px(13.))
+        .text_size(px(15.))
         .line_height(px(20.))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .child(words)
@@ -829,8 +829,7 @@ impl Rules {
             .into_any_element()
     }
 
-    /// One row's hover tools: their room is kept on every row, and they show on hover or while
-    /// one has the focus, so nothing moves.
+    /// Keep the controls visible. Hover and keyboard focus increase their contrast.
     fn tools(
         &mut self,
         key: &str,
@@ -879,7 +878,7 @@ impl Rules {
         if shown {
             self.tools_shown.push(key.to_owned());
         }
-        row.when(!shown, |s| s.opacity(0.)).into_any_element()
+        row.when(!shown, |s| s.opacity(0.78)).into_any_element()
     }
 
     fn tool(&mut self, tool: &Tool, window: &mut Window, cx: &mut Context<Self>) {
@@ -963,6 +962,24 @@ impl Rules {
     ) -> AnyElement {
         let theme = cx.theme();
         let (fg, muted, hover) = (theme.foreground, theme.muted_foreground, theme.list_hover);
+        let (kind, scope) = match &rule.does {
+            RulePart::Hide { bridge, .. } => (
+                "Hide",
+                bridge
+                    .as_ref()
+                    .map_or_else(|| "Reviews".to_owned(), |b| bridge_name(b, bridges)),
+            ),
+            RulePart::Never { bridge, .. } => ("Never", bridge_name(bridge, bridges)),
+            RulePart::Ask { bridge, .. } => ("Ask", bridge_name(bridge, bridges)),
+            RulePart::Guide { bridge, .. } => (
+                "Guide",
+                bridge
+                    .as_ref()
+                    .map_or_else(|| "All drafts".to_owned(), |b| bridge_name(b, bridges)),
+            ),
+            RulePart::Other => ("Other", String::new()),
+        };
+        let wide = f32::from(window.viewport_size().width) >= 960.;
         let item = Item::Rule(rule.id.clone());
         let key = item.key();
         let editing = self
@@ -991,7 +1008,11 @@ impl Rules {
                         if rule.removed {
                             "Removed".to_owned()
                         } else {
-                            rule_meta(rule, bridges)
+                            if wide {
+                                rule_origin(rule)
+                            } else {
+                                rule_meta(rule, bridges)
+                            }
                         },
                     )
                     .debug_selector(selector(format!("{key}-meta")))
@@ -999,14 +1020,24 @@ impl Rules {
                 )
                 .into_any_element(),
         };
-        let mut row = group_row(first, cx)
+        let mut row = group_row(first && !wide, cx)
             .id(SharedString::from(key.clone()))
             .debug_selector(selector(key.clone()))
             .hover(move |s| s.bg(hover))
             .on_hover(hovering(key.clone(), cx))
             .when(first, |s| s.rounded_t(px(12.)))
             .when(last, |s| s.rounded_b(px(12.)))
-            .child(words);
+            .when(wide && editing.is_none(), |r| {
+                r.child(
+                    text(13., 500, fg, kind)
+                        .w(px(58.))
+                        .debug_selector(selector(format!("{key}-kind"))),
+                )
+            })
+            .child(words)
+            .when(wide && editing.is_none(), |r| {
+                r.child(text(13., 400, muted, scope).w(px(100.)).truncate())
+            });
         if rule.removed {
             row = row.child(self.undo_button(&item, cx));
         } else if editing.is_none() {
@@ -1019,7 +1050,7 @@ impl Rules {
                 tools.push(("edit", "Edit", Tool::Edit(item.clone())));
             }
             tools.push(("delete", "Delete", Tool::Delete(item.clone())));
-            row = row.child(self.tools(&key, &tools, window, cx));
+            let controls = self.tools(&key, &tools, window, cx);
             let focus = self.handle(format!("{key}-switch"), cx);
             let id = rule.id.clone();
             let entity = cx.entity();
@@ -1039,11 +1070,13 @@ impl Rules {
                 window,
                 cx,
             );
-            row = row.child(
-                div()
-                    .debug_selector(selector(format!("{key}-switch")))
-                    .child(toggle),
-            );
+            row = row
+                .child(
+                    div()
+                        .debug_selector(selector(format!("{key}-switch")))
+                        .child(toggle),
+                )
+                .child(div().w(px(86.)).flex().justify_end().child(controls));
         }
         let history = self
             .history
@@ -1474,6 +1507,18 @@ impl Render for Rules {
         let addable = decide && self.rules_shown() < MAX_RULES;
         let n = book.rules.len();
         let mut rules = group(cx).debug_selector(selector("rules-group".into()));
+        if f32::from(window.viewport_size().width) >= 960. && n > 0 {
+            rules = rules.child(
+                group_row(true, cx)
+                    .min_h(px(36.))
+                    .py(px(8.))
+                    .child(text(12., 500, muted, "Kind").w(px(58.)))
+                    .child(text(12., 500, muted, "Rule").flex_1())
+                    .child(text(12., 500, muted, "Applies to").w(px(100.)))
+                    .child(text(12., 500, muted, "On").w(px(36.)))
+                    .child(text(12., 500, muted, "Actions").w(px(86.)).text_right()),
+            );
+        }
         for (i, rule) in book.rules.iter().enumerate() {
             let ends = (i == 0, i + 1 == n && !addable);
             rules = rules.child(self.rule_row(rule, ends, &bridges, window, cx));
@@ -1483,6 +1528,15 @@ impl Render for Rules {
         }
         let mut page = root
             .child(label("Rules", true))
+            .child(
+                text(
+                    13.,
+                    400,
+                    muted,
+                    "What agents may bring you, where they may send, and how they write.",
+                )
+                .mb(px(12.)),
+            )
             .child(rules)
             .children(self.note_line(Under::Rules, cx))
             .child(self.rules_caption(window, cx));
@@ -1494,6 +1548,7 @@ impl Render for Rules {
             }
             page = page
                 .child(label("Memory", false))
+                .child(text(13., 400, muted, "What agents remember about you.").mb(px(12.)))
                 .child(memories)
                 .children(self.note_line(Under::Memory, cx));
         }

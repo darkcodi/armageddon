@@ -71,33 +71,41 @@ pub fn coverage_due(new_page: bool, changed: bool, since: Option<Duration>) -> D
 
 /// A full-width bar: the 680 column less a row's 16 a side.
 #[cfg(test)]
-pub(super) const BAR_WIDTH: f32 = super::COLUMN_WIDTH - 32.;
+pub(super) const BAR_WIDTH: f32 = super::COLUMN_WIDTH - 34.;
 
-/// The settings column: 680 wide, centred, 40 a side, as the mock's `.set`.
+/// The bridge column including its page gutters.
 fn column() -> gpui::Div {
     v_flex()
         .w_full()
-        .max_w(px(super::COLUMN_WIDTH + 80.))
+        .max_w(px(super::COLUMN_WIDTH + 64.))
         .mx_auto()
-        .px(px(40.))
+        .px(px(32.))
         .pt(px(8.))
-        .pb(px(48.))
+        .pb(px(56.))
 }
 
 /// A group of rows on the surface, rounded 12, as the mock's `.group`.
 pub(super) fn group(cx: &App) -> gpui::Div {
-    v_flex().bg(States::current(cx).surface.0).rounded(px(12.))
+    let t = cx.theme();
+    v_flex()
+        .bg(if t.mode.is_dark() {
+            States::current(cx).surface.0
+        } else {
+            t.background
+        })
+        .rounded(px(12.))
+        .border_1()
+        .border_color(t.border)
 }
 
-/// A group's row: 44 high at least, 16 a side, and from the second on a line above it that
-/// starts 16 in, as the mock's `.gr`.
+/// Full-width hairlines separate the rows within each settings group.
 pub(super) fn group_row(first: bool, cx: &App) -> gpui::Div {
-    let border = cx.theme().border;
+    let border = States::current(cx).border_subtle.0;
     h_flex()
         .relative()
-        .min_h(px(44.))
-        .px(px(16.))
-        .py(px(10.))
+        .min_h(px(50.))
+        .px(px(18.))
+        .py(px(13.))
         .gap(px(12.))
         .items_center()
         .when(!first, |s| {
@@ -105,7 +113,7 @@ pub(super) fn group_row(first: bool, cx: &App) -> gpui::Div {
                 div()
                     .absolute()
                     .top_0()
-                    .left(px(16.))
+                    .left_0()
                     .right_0()
                     .h(px(1.))
                     .bg(border),
@@ -122,11 +130,31 @@ pub(super) fn nav_glyph(bridge: &Bridge, at: At) -> Option<Glyph> {
     }
 }
 
-/// The nav's glyph drawn: the list's, with the nav's 8 px needs dot.
-pub(super) fn nav_mark(ix: usize, bridge: &Bridge, cx: &App) -> Option<AnyElement> {
+/// Show the same health as the list, including the quiet connected and off states.
+pub(super) fn nav_mark(bridge: Option<&Bridge>, cx: &App) -> (Hsla, Option<(&'static str, Hsla)>) {
+    let s = States::current(cx);
+    let Some(bridge) = bridge else {
+        return (cx.theme().border, None);
+    };
     let (now, tz) = now(cx);
-    let g = nav_glyph(bridge, At { now, tz: &tz })?;
-    glyph(g, format!("nav-glyph-{ix}").into(), 8., cx)
+    let at = At { now, tz: &tz };
+    match nav_glyph(bridge, at) {
+        Some(Glyph::Failed) => (
+            s.needs_you.solid.0,
+            Some(("Failed", s.needs_you.foreground.0)),
+        ),
+        Some(Glyph::Needs) => (
+            s.needs_you.solid.0,
+            Some(("Set up", s.needs_you.foreground.0)),
+        ),
+        Some(Glyph::Degraded) => (
+            s.degraded.solid.0,
+            Some(("Behind", s.degraded.foreground.0)),
+        ),
+        Some(Glyph::Working) => (s.working.solid.0, None),
+        _ if bridge.enabled => (s.good.solid.0, None),
+        _ => (cx.theme().border, None),
+    }
 }
 
 /// A state line's glyph, `size` across: the list's are 14, as are the head's.
@@ -212,8 +240,8 @@ impl SettingsWindow {
         let bridges = self.bridges.clone();
         let mut claimed = HashSet::new();
         let mut native_rows = Vec::with_capacity(BuiltinBridge::ALL.len());
-        for (slot_ix, builtin) in BuiltinBridge::ALL.into_iter().enumerate() {
-            let first = slot_ix == 0;
+        for builtin in BuiltinBridge::ALL {
+            let first = false;
             if let Some((ix, bridge)) = primary_native_bridge(&bridges, builtin) {
                 claimed.insert(ix);
                 native_rows.push(self.list_row(ix, bridge, first, at, window, cx));
@@ -228,19 +256,22 @@ impl SettingsWindow {
             .enumerate()
             .map(|(pos, (ix, bridge))| self.list_row(ix, bridge, pos == 0, at, window, cx))
             .collect();
+        let muted = cx.theme().muted_foreground;
+        let has_custom = !custom_rows.is_empty();
         column()
-            .child(group_label_at("Native", 0.))
-            .child(group(cx).children(native_rows))
-            .when(!custom_rows.is_empty(), |s| {
+            .child(h_flex().gap(px(10.)).mb(px(20.))
+                .child(text(14.,400,muted,"Armageddon reads your tools through these.").flex_1())
+                .child(add_button("Add bridge…",ButtonKind::Secondary,ButtonHeight::Regular,cx)))
+            .child(group(cx).child(group_row(true,cx).min_h(px(36.)).py(px(8.))
+                .child(text(12.,500,muted,"Bridge").w(px(172.)))
+                .child(text(12.,500,muted,"State").flex_1())
+                .child(text(12.,500,muted,"On").w(px(36.)).text_center()))
+                .children(native_rows))
+            .when(!has_custom, |s|s.child(text(13.,400,muted,"No custom bridges yet. Add a program Armageddon runs or a URL a bridge serves.").mt(px(16.))))
+            .when(has_custom, |s| {
                 s.child(group_label_at("Custom", 24.))
                     .child(group(cx).children(custom_rows))
             })
-            .child(h_flex().mt(px(12.)).justify_end().child(add_button(
-                "Add bridge…",
-                ButtonKind::Secondary,
-                ButtonHeight::Regular,
-                cx,
-            )))
     }
 
     fn native_list_row(
@@ -252,10 +283,8 @@ impl SettingsWindow {
     ) -> AnyElement {
         let theme = cx.theme();
         let (fg, muted) = (theme.foreground, theme.muted_foreground);
-        let subtle = States::current(cx).foreground_subtle.0;
         let slug = builtin.as_str();
         let on = self.enabling_native.contains(&builtin);
-        let dim = if on { 1. } else { 0.55 };
         let note = self
             .native_note
             .as_ref()
@@ -285,41 +314,35 @@ impl SettingsWindow {
         group_row(first, cx)
             .id(SharedString::from(format!("native-bridge-row-{slug}")))
             .debug_selector(move || format!("native-bridge-row-{slug}"))
-            .min_h(px(64.))
+            .min_h(px(56.))
             .cursor_pointer()
+            .hover(|s| s.bg(cx.theme().list_hover))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.show(Page::NativeBridge(builtin), window, cx)
             }))
-            .child(ui::builtin_logo(builtin, 32., cx).opacity(dim))
             .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
+                h_flex()
+                    .gap(px(10.))
+                    .w(px(172.))
+                    .child(ui::builtin_logo(builtin, 24., cx))
                     .child(
                         text(13., 500, fg, builtin.label())
                             .debug_selector(move || format!("native-bridge-name-{slug}"))
-                            .truncate()
-                            .opacity(dim),
-                    )
-                    .child(
-                        h_flex()
-                            .mt(px(2.))
-                            .gap(px(6.))
-                            .min_w_0()
-                            .children(mark)
-                            .child(
-                                text(12., 400, colour, words)
-                                    .debug_selector(move || format!("native-bridge-line-{slug}"))
-                                    .min_w_0()
-                                    .truncate(),
-                            ),
+                            .truncate(),
                     ),
             )
             .child(
-                text(12., 400, subtle, "Native")
-                    .debug_selector(move || format!("native-bridge-mode-{slug}"))
-                    .whitespace_nowrap()
-                    .flex_none(),
+                h_flex()
+                    .gap(px(6.))
+                    .flex_1()
+                    .min_w_0()
+                    .children(mark)
+                    .child(
+                        text(13., 400, colour, words)
+                            .debug_selector(move || format!("native-bridge-line-{slug}"))
+                            .flex_1()
+                            .min_w_0(),
+                    ),
             )
             .child(switch)
             .into_any_element()
@@ -348,6 +371,63 @@ impl SettingsWindow {
         };
         let page = Page::Bridge(bridge.id.clone());
         let switch = self.switch(bridge, false, window, cx);
+        if let Mode::Builtin { builtin } = bridge.mode {
+            let id = bridge.id.clone();
+            return group_row(false, cx)
+                .id(("bridge-row", ix))
+                .debug_selector(move || format!("bridge-row-{ix}"))
+                .min_h(px(56.))
+                .cursor_pointer()
+                .hover(|r| r.bg(cx.theme().list_hover))
+                .on_click(cx.listener(move |this, _, w, cx| this.show(page.clone(), w, cx)))
+                .child(
+                    h_flex()
+                        .gap(px(10.))
+                        .w(px(172.))
+                        .child(ui::builtin_logo(builtin, 24., cx))
+                        .child(
+                            text(13., 500, fg, crate::identity::bridge_display_name(bridge))
+                                .truncate()
+                                .min_w_0()
+                                .debug_selector(move || format!("bridge-name-{ix}")),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .flex_1()
+                        .min_w_0()
+                        .children(mark)
+                        .child(
+                            text(13., 400, colour, line.words)
+                                .min_w_0()
+                                .truncate()
+                                .debug_selector(move || format!("bridge-line-{ix}")),
+                        )
+                        .when(!line.until.is_empty(), |s| {
+                            s.child(text(12., 400, colour, line.until).flex_none())
+                        }),
+                )
+                .when(words::missing_secret(bridge), |s| {
+                    s.child(
+                        ui::button(
+                            SharedString::from(format!("fix-token-{ix}")),
+                            "Re-enter token",
+                            ButtonKind::Secondary,
+                            ButtonHeight::Regular,
+                            ButtonState::Ready,
+                            cx,
+                        )
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            cx.stop_propagation();
+                            this.show(Page::Bridge(id.clone()), w, cx);
+                            this.fill_in(&id, w, cx);
+                        })),
+                    )
+                })
+                .child(switch)
+                .into_any_element();
+        }
         group_row(first, cx)
             .id(("bridge-row", ix))
             .debug_selector(move || format!("bridge-row-{ix}"))
@@ -785,9 +865,10 @@ impl SettingsWindow {
         let above = has_settings || can_do.is_some() || recent.is_some();
         column()
             .child(head)
+            .child(actions)
+            .children(can_do)
             .children(coverage)
             .children(settings)
-            .children(can_do)
             .children(recent)
             .children(json)
             .child(self.connection_title(
@@ -803,7 +884,6 @@ impl SettingsWindow {
             ))
             .child(connection)
             .children(note)
-            .child(actions)
             .child(remove)
     }
 
@@ -836,7 +916,7 @@ impl SettingsWindow {
         let switch = self.switch(bridge, true, window, cx);
         h_flex()
             .mt(px(16.))
-            .mb(px(32.))
+            .mb(px(12.))
             .gap(px(16.))
             .child(ui::bridge_badge(bridge, 44., cx))
             .child(
@@ -971,7 +1051,8 @@ impl SettingsWindow {
             )
         });
         let row = h_flex()
-            .mt(px(12.))
+            .mb(px(20.))
+            .flex_wrap()
             .gap(px(8.))
             .children(log)
             .child(div().flex_1())
@@ -1586,7 +1667,7 @@ fn section_title(title: &'static str, after_head: bool) -> impl IntoElement {
 pub(super) fn group_label_at(label: &'static str, above: f32) -> impl IntoElement {
     div()
         .mt(px(above))
-        .text_size(px(13.))
+        .text_size(px(15.))
         .line_height(px(20.))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .mb(px(8.))

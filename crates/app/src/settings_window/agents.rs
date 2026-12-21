@@ -288,8 +288,8 @@ impl Render for Agents {
             return root.child(
                 v_flex()
                     .w_full()
-                    .max_w(px(super::COLUMN_WIDTH + 40.))
-                    .px(px(20.))
+                    .max_w(px(super::COLUMN_WIDTH + 64.))
+                    .px(px(32.))
                     .mx_auto()
                     .pt(px(16.))
                     .child(text(12., 400, cx.theme().muted_foreground, msg)),
@@ -322,7 +322,7 @@ impl Render for Agents {
                 .child(self.field_row(
                     false,
                     TriageDebounce,
-                    "Debounce (s)",
+                    "Wait before sorting a batch (seconds)",
                     Some("Wait window before categorizing a batch of events."),
                     problem_field,
                     disabled,
@@ -363,7 +363,7 @@ impl Render for Agents {
                         .px(px(14.))
                         .py(px(12.))
                         .gap(px(6.))
-                        .child(text(13., 500, fg, "Categorization notes / instructions"))
+                        .child(text(13., 500, fg, "Categorization notes"))
                         .child(text(
                             12.,
                             400,
@@ -417,7 +417,7 @@ impl Render for Agents {
             .child(self.field_row(
                 false,
                 LeadDay,
-                "Per day ($)",
+                "Daily spend cap ($)",
                 None,
                 problem_field,
                 disabled,
@@ -459,7 +459,7 @@ impl Render for Agents {
             .child(self.field_row(
                 false,
                 SubagentDay,
-                "Per day ($)",
+                "Daily spend cap ($)",
                 None,
                 problem_field,
                 disabled,
@@ -481,7 +481,7 @@ impl Render for Agents {
             .child(self.field_row(
                 false,
                 TotalDay,
-                "Per day ($)",
+                "Daily spend cap ($)",
                 Some("Combined daily spend cap."),
                 problem_field,
                 disabled,
@@ -499,34 +499,46 @@ impl Render for Agents {
 
         let content = v_flex()
             .w_full()
-            .max_w(px(super::COLUMN_WIDTH + 40.))
-            .px(px(20.))
+            .max_w(px(super::COLUMN_WIDTH + 64.))
+            .px(px(32.))
             .mx_auto()
             .pt(px(12.))
-            .pb(px(32.))
-            .gap(px(20.))
+            .pb(px(56.))
+            .gap(px(28.))
             .child(
                 v_flex()
                     .gap(px(8.))
-                    .child(text(13., 600, fg, "Categorizer"))
+                    .child(text(15., 600, fg, "Categorizer"))
+                    .child(text(
+                        13.,
+                        400,
+                        muted,
+                        "Sorts new events into workstreams or proposes new ones.",
+                    ))
                     .child(categorizer_group),
             )
             .child(
                 v_flex()
                     .gap(px(8.))
-                    .child(text(13., 600, fg, "Workstream Lead"))
+                    .child(text(15., 600, fg, "Workstream Lead"))
+                    .child(text(
+                        13.,
+                        400,
+                        muted,
+                        "One Lead for each workstream. It sleeps when idle.",
+                    ))
                     .child(lead_group),
             )
             .child(
                 v_flex()
                     .gap(px(8.))
-                    .child(text(13., 600, fg, "Subagents"))
+                    .child(text(15., 600, fg, "Subagents"))
                     .child(subagent_group),
             )
             .child(
                 v_flex()
                     .gap(px(8.))
-                    .child(text(13., 600, fg, "Total"))
+                    .child(text(15., 600, fg, "Totals"))
                     .child(total_group),
             )
             .when(self.conflict, |el| {

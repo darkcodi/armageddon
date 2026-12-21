@@ -265,6 +265,8 @@ pub enum Show {
     BannerAndSound,
     /// A toast while the app is in front; nothing otherwise.
     InApp,
+    /// Keep the underlying event in the app without delivering a notification.
+    CollectQuietly,
 }
 
 /// Notifications per kind.

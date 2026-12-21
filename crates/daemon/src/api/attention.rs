@@ -2,7 +2,7 @@
 //! current reasons and counts. Do not dispatch any executor effects here.
 
 use armageddon_core::store::{CallError, NoticeAttention, Store};
-use armageddon_proto::local_api::attention::OutsideHours;
+use armageddon_proto::local_api::attention::{OutsideHours, Show};
 use armageddon_proto::local_api::{ApiError, ApiErrorCode, Empty, Notice, NoticeKind, Params};
 use jiff::tz::TimeZone;
 use serde_json::Value;
@@ -93,6 +93,9 @@ pub(super) fn show(notice: Notice, policy: &NoticeAttention) -> Option<Notice> {
         Notice::Asked { .. } => (false, settings.asks),
         Notice::Health { .. } => (false, settings.bridge_health),
     };
+    if show == Show::CollectQuietly {
+        return None;
+    }
     let quiet = !policy.in_working_hours && policy.outside_hours == OutsideHours::CollectQuietly;
     (through || !(policy.focused || quiet)).then(|| notice.shown(show))
 }

@@ -58,15 +58,15 @@ pub enum Page {
 }
 
 impl Page {
-    /// The pages after Bridges, in the nav's order, with their icons.
-    const REST: [(Page, &'static str, &'static str); 7] = [
-        (Page::Autonomy, "shield-check", "Autonomy"),
-        (Page::Rules, "list-checks", "Rules and memory"),
-        (Page::Attention, "bell", "Attention"),
-        (Page::Agents, "square-terminal", "Agents"),
-        (Page::Playbooks, "layers", "Playbooks"),
-        (Page::Appearance, "sun-moon", "Appearance"),
-        (Page::General, "settings", "General"),
+    /// The pages after Bridges, in the nav's order, with their titles.
+    const REST: [(Page, &'static str); 7] = [
+        (Page::Autonomy, "Autonomy"),
+        (Page::Rules, "Rules and memory"),
+        (Page::Attention, "Attention"),
+        (Page::Agents, "Agents"),
+        (Page::Playbooks, "Playbooks"),
+        (Page::Appearance, "Appearance"),
+        (Page::General, "General"),
     ];
 
     /// The page in the words `--settings` takes and Restart's file keeps: `bridges`,
@@ -99,6 +99,20 @@ impl Page {
             .into_iter()
             .chain(Page::REST.map(|(p, ..)| p))
             .find(|p| p.words() == words)
+    }
+
+    fn nav_title(&self, bridges: &[Bridge]) -> SharedString {
+        let title = self.title(bridges);
+        if let Page::Bridge(id) = self
+            && BuiltinBridge::ALL.into_iter().any(|kind| {
+                title.eq_ignore_ascii_case(kind.label())
+                    && bridge_pages::primary_native_bridge(bridges, kind)
+                        .is_none_or(|(_, b)| b.id != *id)
+            })
+        {
+            return format!("{title} ({id})").into();
+        }
+        title
     }
 
     pub fn title(&self, bridges: &[Bridge]) -> SharedString {
@@ -638,7 +652,22 @@ impl SettingsWindow {
     /// The nav's pages, top to bottom.
     pub fn pages(&self) -> Vec<Page> {
         let mut pages = vec![Page::Bridges];
-        pages.extend(self.bridges.iter().map(|b| Page::Bridge(b.id.clone())));
+        let mut claimed = HashSet::new();
+        for builtin in BuiltinBridge::ALL {
+            if let Some((i, bridge)) = bridge_pages::primary_native_bridge(&self.bridges, builtin) {
+                pages.push(Page::Bridge(bridge.id.clone()));
+                claimed.insert(i);
+            } else {
+                pages.push(Page::NativeBridge(builtin));
+            }
+        }
+        pages.extend(
+            self.bridges
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !claimed.contains(i))
+                .map(|(_, b)| Page::Bridge(b.id.clone())),
+        );
         pages.extend(Page::REST.iter().map(|(p, ..)| p.clone()));
         pages
     }
@@ -662,7 +691,7 @@ impl SettingsWindow {
         let drag = chrome::drag_area("settings-sidebar-bar", window, cx);
         let cx: &Context<Self> = cx;
         let states = States::current(cx);
-        let (chrome_bg, border) = (states.chrome.0, states.border_subtle.0);
+        let (chrome_bg, border) = (states.chrome.0, cx.theme().border);
         let pages = self.pages();
         let rest_from = pages
             .iter()
@@ -676,11 +705,37 @@ impl SettingsWindow {
             .overflow_y_scroll()
             .size_full()
             .px(px(10.))
+            .gap(px(2.))
             .pb(px(12.))
             .children(pages.into_iter().enumerate().map(|(ix, page)| {
                 let row = self.row(ix, page, window, cx);
                 if ix == rest_from {
-                    div().mt(px(20.)).child(row).into_any_element()
+                    div().mt(px(12.)).child(row).into_any_element()
+                } else if ix + 1 == rest_from {
+                    let ready =
+                        crate::api::store::acting("add-bridge", cx) == ui::ButtonState::Ready;
+                    v_flex()
+                        .gap(px(2.))
+                        .child(row)
+                        .child(
+                            h_flex()
+                                .id("settings-nav-add")
+                                .h(px(32.))
+                                .gap(px(8.))
+                                .pl(px(20.))
+                                .rounded(px(7.))
+                                .child(icon("plus", 14, cx.theme().muted_foreground))
+                                .child(text(13., 400, cx.theme().sidebar_foreground, "Add bridge…"))
+                                .when(!ready, |r| r.opacity(0.55))
+                                .when(ready, |r| {
+                                    r.cursor_pointer()
+                                        .hover(|s| s.bg(cx.theme().sidebar_accent))
+                                        .on_click(cx.listener(|this, _, w, cx| {
+                                            this.open_add(w, cx);
+                                        }))
+                                }),
+                        )
+                        .into_any_element()
                 } else {
                     row
                 }
@@ -710,7 +765,12 @@ impl SettingsWindow {
                     .left_0()
                     .right_0()
                     .h(px(BAR_HEIGHT))
-                    .child(drag),
+                    .child(drag)
+                    .child(
+                        text(14., 600, cx.theme().foreground, "Settings")
+                            .ml(px(if cfg!(target_os = "macos") { 86. } else { 18. }))
+                            .mt(px(18.)),
+                    ),
             )
             .child(
                 div()
@@ -735,77 +795,53 @@ impl SettingsWindow {
 
     fn row(&self, ix: usize, page: Page, window: &Window, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        let selected = page == self.page
-            || (page == Page::Bridges && matches!(self.page, Page::NativeBridge(_)));
+        let selected = page == self.page;
         let focus = self.row_focus[ix]
             .clone()
             .tab_index(ix as isize)
             .tab_stop(true);
-        let label = |s: SharedString| {
-            text(13., 400, theme.sidebar_foreground, s)
+        let title = page.nav_title(&self.bridges);
+        let bridge = match &page {
+            Page::Bridge(id) => self.bridges.iter().find(|b| b.id == *id),
+            _ => None,
+        };
+        let nested = matches!(page, Page::Bridge(_) | Page::NativeBridge(_));
+        let (color, problem) = bridge_pages::nav_mark(bridge, cx);
+        ui::nav_row(("settings-row", ix), &focus, selected, 7., window, cx)
+            .debug_selector(move || format!("settings-row-{ix}"))
+            .when(nested, |s| {
+                s.ml(px(12.)).gap(px(8.)).child(
+                    ui::dot(color)
+                        .size(px(7.))
+                        .debug_selector(move || format!("settings-row-icon-{ix}")),
+                )
+            })
+            .child(
+                text(
+                    13.,
+                    if selected { 500 } else { 400 },
+                    if selected {
+                        theme.foreground
+                    } else {
+                        theme.sidebar_foreground
+                    },
+                    title,
+                )
                 .flex_1()
                 .min_w_0()
                 .truncate()
-        };
-        let row = ui::nav_row(("settings-row", ix), &focus, selected, 6., window, cx)
-            .debug_selector(move || format!("settings-row-{ix}"));
-        match &page {
-            Page::Bridges => row
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.show(Page::Bridges, window, cx)),
-                )
-                .child(
-                    div()
-                        .debug_selector(move || format!("settings-row-icon-{ix}"))
-                        .child(icon("cable", 16, muted)),
-                )
-                .child(label("Bridges".into()))
-                .into_any_element(),
-            Page::Bridge(id) => {
-                let Some(bridge) = self.bridges.iter().find(|b| b.id == *id) else {
-                    return row.into_any_element();
-                };
-                let glyph = bridge_pages::nav_mark(ix, bridge, cx);
-                let name: SharedString = bridge.name.clone().into();
-                let off = !self.enabled(bridge)
-                    && !matches!(
-                        bridge.status,
-                        armageddon_proto::local_api::BridgeStatus::Removing { .. }
-                    );
-                let dim = if off { 0.55 } else { 1. };
-                row.on_click(
-                    cx.listener(move |this, _, window, cx| this.show(page.clone(), window, cx)),
-                )
-                .pl(px(24.))
-                .child(
-                    div()
-                        .debug_selector(move || format!("settings-row-icon-{ix}"))
-                        .child(ui::bridge_badge(bridge, 16., cx).opacity(dim)),
-                )
-                .child(label(name).opacity(dim))
-                .when_some(glyph, |s, g| s.child(g))
-                .into_any_element()
-            }
-            other => {
-                let (_, name, title) = Page::REST
-                    .iter()
-                    .find(|(p, ..)| p == other)
-                    .cloned()
-                    .unwrap_or(Page::REST[0].clone());
-                row.on_click(
-                    cx.listener(move |this, _, window, cx| this.show(page.clone(), window, cx)),
-                )
-                .child(icon(name, 16, muted))
-                .child(label(title.into()))
-                .into_any_element()
-            }
-        }
+                .debug_selector(move || format!("settings-row-label-{ix}")),
+            )
+            .when_some(problem, |d, (label, color)| {
+                d.child(text(12., 400, color, label).flex_none())
+            })
+            .on_click(cx.listener(move |this, _, w, cx| this.show(page.clone(), w, cx)))
+            .into_any_element()
     }
-
     fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let drag = chrome::drag_area("settings-content-bar", window, cx);
-        let left = column_left(window);
+        let left = column_left_at(f32::from(window.viewport_size().width), &self.page);
+        let detail = matches!(self.page, Page::Bridge(_) | Page::NativeBridge(_));
         let width = f32::from(window.viewport_size().width);
         // The title ends with an ellipsis before the pill, 16 short of it.
         let room = offline::pill_width(window, cx).map_or(width, |pill| {
@@ -883,6 +919,16 @@ impl SettingsWindow {
             _ => None,
         };
         let scrolled = self.page_scroll.offset().y < px(0.);
+        let show_title = !detail
+            || (scrolled && chrome::draws_controls(window))
+            || offline::pill_width(window, cx).is_some();
+        let bar_height = if !detail {
+            72.
+        } else if show_title || chrome::draws_controls(window) {
+            BAR_HEIGHT
+        } else {
+            8.
+        };
         let theme = cx.theme();
         let border = theme.border;
         v_flex()
@@ -898,19 +944,26 @@ impl SettingsWindow {
             .child(
                 h_flex()
                     .relative()
-                    .h(px(BAR_HEIGHT))
+                    .h(px(bar_height))
+                    .when(!detail, |r| r.pt(px(20.)))
                     .flex_none()
-                    // Settings' pages are a 680 px column, centred, and the title starts it.
                     .pl(px(left))
                     .pr(px(140.))
                     .child(drag)
-                    .child(
-                        text(15., 600, theme.foreground, self.page.title(&self.bridges))
+                    .when(show_title, |row| {
+                        row.child(
+                            text(
+                                if detail { 15. } else { 22. },
+                                600,
+                                theme.foreground,
+                                self.page.title(&self.bridges),
+                            )
                             .debug_selector(|| "settings-title".into())
                             .min_w_0()
                             .max_w(px(title_max))
                             .truncate(),
-                    ),
+                        )
+                    }),
             )
             .child(
                 if matches!(self.page, Page::Agents | Page::Attention | Page::Autonomy) {
@@ -938,7 +991,7 @@ impl SettingsWindow {
                     div()
                         .debug_selector(|| "settings-bar-line".into())
                         .absolute()
-                        .top(px(BAR_HEIGHT))
+                        .top(px(bar_height))
                         .left_0()
                         .right_0()
                         .h(px(1.))
@@ -952,17 +1005,18 @@ impl SettingsWindow {
 /// The least room between the title's end and the pill.
 pub const TITLE_GAP: f32 = 16.;
 
-/// Where Settings' 680 px column starts in the content pane (the mock's `calc(50% - 340px)`).
-fn column_left(window: &Window) -> f32 {
-    column_left_at(f32::from(window.viewport_size().width))
+/// Content width of the bridge and agent pages, excluding the two 32 px gutters.
+pub const COLUMN_WIDTH: f32 = 736.;
+fn column_left_at(window_width: f32, page: &Page) -> f32 {
+    let column = match page {
+        Page::Playbooks => return 32.,
+        Page::General | Page::Appearance => 696.,
+        Page::Rules => 796.,
+        Page::Attention | Page::Autonomy => 756.,
+        _ => COLUMN_WIDTH,
+    };
+    ((window_width - SIDEBAR_WIDTH - column) / 2.).max(32.)
 }
-
-fn column_left_at(window_width: f32) -> f32 {
-    ((window_width - SIDEBAR_WIDTH) / 2. - COLUMN_WIDTH / 2.).max(20.)
-}
-
-/// The width of a Settings page's column.
-pub const COLUMN_WIDTH: f32 = 680.;
 
 impl Focusable for SettingsWindow {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -1119,6 +1173,11 @@ mod tests {
             pages,
             [
                 Bridges,
+                NativeBridge(BuiltinBridge::Gitlab),
+                NativeBridge(BuiltinBridge::Jira),
+                NativeBridge(BuiltinBridge::Sentry),
+                NativeBridge(BuiltinBridge::Slack),
+                NativeBridge(BuiltinBridge::Splunk),
                 Bridge(id("slack")),
                 Bridge(id("gitlab")),
                 Autonomy,
@@ -1131,6 +1190,8 @@ mod tests {
             ]
         );
         let bridges = cx.update(|_, cx| view.read(cx).bridges.clone());
+        assert_eq!(pages[4].nav_title(&bridges).as_ref(), "Slack");
+        assert_eq!(pages[6].nav_title(&bridges).as_ref(), "Slack (slack)");
         let titles: Vec<_> = pages
             .iter()
             .map(|p| p.title(&bridges).to_string())
@@ -1139,6 +1200,11 @@ mod tests {
             titles,
             [
                 "Bridges",
+                "GitLab",
+                "Jira",
+                "Sentry",
+                "Slack",
+                "Splunk",
                 "Slack",
                 "GitLab",
                 "Autonomy",
@@ -1150,9 +1216,7 @@ mod tests {
                 "General"
             ]
         );
-        // The bridges row has an icon, and each bridge sub-row renders its own icon indented
-        // under Bridges rather than flush with it.
-        let bridges_icon = cx.debug_bounds("settings-row-icon-0").unwrap();
+        let bridges_icon = cx.debug_bounds("settings-row-label-0").unwrap();
         let first_bridge_icon = cx.debug_bounds("settings-row-icon-1").unwrap();
         assert!(
             first_bridge_icon.left() > bridges_icon.left(),
@@ -1175,10 +1239,10 @@ mod tests {
             })
         };
         assert_eq!(focused(cx), Some(0), "Bridges first");
-        cx.simulate_keystrokes("down down enter");
+        cx.simulate_keystrokes("down down down down down down down enter");
         assert_eq!(cx.update(|_, cx| view.read(cx).page().clone()), Page::Rules);
         cx.simulate_keystrokes("tab tab");
-        assert_eq!(focused(cx), Some(4));
+        assert_eq!(focused(cx), Some(9));
         cx.simulate_keystrokes("up space");
         assert_eq!(
             cx.update(|_, cx| view.read(cx).page().clone()),
@@ -1195,7 +1259,7 @@ mod tests {
         cx.update(|window, cx| {
             view.update(cx, |v, cx| v.show(Page::Bridge(id("jira")), window, cx))
         });
-        let autonomy = cx.update(|_, cx| view.read(cx).row_focus[3].clone());
+        let autonomy = cx.update(|_, cx| view.read(cx).row_focus[8].clone());
         let slack_only = vec![crate::bridges::sample("slack", BridgeHealth::Ok)];
         cx.update(|window, cx| view.update(cx, |v, cx| v.set_bridges(slack_only, window, cx)));
         cx.run_until_parked();
@@ -1208,11 +1272,11 @@ mod tests {
                 "Bridges' row has the focus"
             );
             assert_eq!(
-                view.row_focus[2], autonomy,
+                view.row_focus[7], autonomy,
                 "the rows after keep their handles"
             );
         });
-        // The keys still work: down goes to slack's row.
+        // The keys still work: down goes to GitLab's row.
         cx.simulate_keystrokes("down");
         cx.update(|window, cx| assert!(view.read(cx).row_focus[1].is_focused(window)));
     }
@@ -1696,7 +1760,7 @@ mod tests {
         assert_eq!(bars(cx), 4);
         assert!(cx.debug_bounds("coverage-axis").is_some());
         assert!(cx.debug_bounds("coverage-legend").is_none());
-        // Each bar runs the column's width less a row's 16 a side.
+        // The coverage bar sits inside the group border and 16 px side padding.
         let bar = cx.debug_bounds("scope-bar-0").unwrap();
         assert_eq!(bar.size.width, px(bridge_pages::BAR_WIDTH));
         cx.update(|window, cx| {
@@ -2335,11 +2399,10 @@ mod tests {
     }
 
     #[test]
-    fn the_title_column_is_centred_and_never_under_20() {
-        // 1440 wide: (1440 - 232) / 2 - 340 = 264.
-        assert_eq!(column_left_at(1440.), 264.);
-        assert_eq!(column_left_at(1024.), 56.);
-        assert_eq!(column_left_at(900.), 20.);
+    fn the_title_column_is_centred_and_never_under_32() {
+        assert_eq!(column_left_at(1440., &Page::Bridges), 236.);
+        assert_eq!(column_left_at(1024., &Page::Bridges), 32.);
+        assert_eq!(column_left_at(900., &Page::Bridges), 32.);
     }
 
     #[gpui::test]

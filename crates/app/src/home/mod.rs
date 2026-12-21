@@ -1,6 +1,6 @@
 //! Home view: pending Categorizer workstream proposals and workstreams needing attention.
 
-mod proposal_card;
+pub(crate) mod proposal_card;
 
 use std::collections::{HashMap, HashSet};
 

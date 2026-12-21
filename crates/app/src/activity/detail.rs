@@ -443,8 +443,16 @@ impl Activity {
             .w_full()
             .max_w(px(680.))
             .flex_none()
-            .child(text(22., 600, t.foreground, heading).debug_selector(|| "activity-title".into()))
-            .child(text(13., 400, muted, meta).mt(px(4.)).mb(px(24.)))
+            .child(
+                text(
+                    if self.embedded { 16. } else { 22. },
+                    600,
+                    t.foreground,
+                    heading,
+                )
+                .debug_selector(|| "activity-title".into()),
+            )
+            .child(text(13., 400, muted, meta).mt(px(4.)).mb(px(14.)))
             .children(content)
             .child(status)
             .when(!origin.is_empty(), |v| {
@@ -453,8 +461,16 @@ impl Activity {
         div()
             .flex_1()
             .min_w_0()
-            .h_full()
-            .pt(px(crate::shell::BAR_HEIGHT))
+            .when(self.embedded, |v| {
+                v.w_full()
+                    .min_h_0()
+                    .max_h(gpui::relative(0.4))
+                    .border_t_1()
+                    .border_color(t.border)
+            })
+            .when(!self.embedded, |v| {
+                v.h_full().pt(px(crate::shell::BAR_HEIGHT))
+            })
             .child(
                 h_flex()
                     .id(SharedString::from(format!("history-{}", row.id.as_str())))

@@ -1,8 +1,8 @@
-//! Right-pane Agents tab for a single workstream.
+//! Agents tab for a single workstream.
 //!
 //! Lists the Lead summary plus running & past subagents filtered strictly to `workstream_id`.
 //! Clicking a subagent opens its `agents::session::Session` transcript using the `Sessions.open`
-//! HashMap so Lead Chat (left pane) and subagent transcript (right pane) coexist simultaneously.
+//! HashMap so Lead chat and subagent transcript coexist simultaneously.
 
 use armageddon_proto::local_api::agents::SessionBrief;
 use armageddon_proto::local_api::proposals::{AgentKind, SubagentCapability};
@@ -17,7 +17,7 @@ use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use crate::agents::{list, session::Session, words};
 use crate::api::store::Store;
 use crate::clock::Clock;
-use crate::ui::{ButtonHeight, ButtonKind, ButtonState, button, icon, text};
+use crate::ui::{ButtonHeight, ButtonKind, ButtonState, StyledExt as _, button, text};
 
 pub(crate) struct AgentsTab {
     workstream_id: WorkstreamId,
@@ -93,190 +93,171 @@ impl AgentsTab {
         (lead, subagents)
     }
 
+    pub(crate) fn active_count(&self, cx: &gpui::App) -> usize {
+        let (lead, agents) = self.sessions(cx);
+        lead.iter()
+            .chain(&agents)
+            .filter(|s| s.ended_at.is_none())
+            .count()
+    }
+
     fn session_row(
         &self,
         brief: &SessionBrief,
-        clickable: bool,
         now: jiff::Timestamp,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let status = words::status(&brief.state);
+        let elapsed = list::elapsed(brief, now);
+        let time = if elapsed.is_empty() {
+            status.word.to_owned()
+        } else {
+            format!("{} · {elapsed}", status.word)
+        };
+        let cost = list::cost(brief);
         let label = brief
             .label
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(words::visible)
-            .unwrap_or_else(|| words::role(brief.kind).to_owned());
-        let elapsed = list::elapsed(brief, now);
-        let cost = list::cost(brief);
-        let mut meta = vec![status.word.to_owned()];
-        if !elapsed.is_empty() {
-            meta.push(elapsed);
-        }
-        if !cost.is_empty() {
-            meta.push(cost);
-        }
+            .unwrap_or_else(|| {
+                if brief.kind == AgentKind::Lead {
+                    "Owns this workstream".to_owned()
+                } else {
+                    words::role(brief.kind).to_owned()
+                }
+            });
+        let cap = match brief.capability {
+            Some(SubagentCapability::ReadOnly) => "Read-only",
+            Some(SubagentCapability::WriteFolders) => "Write",
+            None => "—",
+        };
+        let role = if brief.playbook.is_some() {
+            "Playbook"
+        } else {
+            words::role(brief.kind)
+        };
         let id = brief.id.clone();
         let selected = self.selected.as_ref() == Some(&id);
-        let cap_label = brief.capability.map(|c| match c {
-            SubagentCapability::ReadOnly => "Read-only",
-            SubagentCapability::WriteFolders => "Write",
-        });
-        let playbook_label = brief
-            .playbook
-            .as_ref()
-            .map(|p| format!("via \"{}\"", words::visible(&p.name)));
         h_flex()
             .id(SharedString::from(format!(
                 "ws-agent-row-{}",
                 brief.id.as_str()
             )))
             .w_full()
-            .px(px(12.))
-            .py(px(10.))
+            .px(px(14.))
+            .py(px(12.))
             .gap(px(10.))
-            .rounded(px(8.))
-            .bg(if selected {
-                theme.accent
-            } else {
-                theme.secondary
+            .border_t_1()
+            .border_color(crate::theme::States::current(cx).border_subtle.0)
+            .when(selected, |d| d.bg(theme.accent))
+            .when(brief.kind != AgentKind::Lead, |d| {
+                d.cursor_pointer()
+                    .hover(|s| s.bg(theme.list_hover))
+                    .on_click(
+                        cx.listener(move |this, _, w, cx| this.select_session(id.clone(), w, cx)),
+                    )
             })
-            .border_1()
-            .border_color(theme.border)
-            .items_center()
-            .when(clickable, |r| {
-                r.cursor_pointer()
-                    .hover(|s| s.bg(theme.accent))
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.select_session(id.clone(), w, cx);
-                    }))
-            })
-            .child(list::glyph(status.glyph, cx))
+            .child(text(13., 500, theme.foreground, role).w(px(80.)))
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(3.))
-                    .child(
-                        h_flex()
-                            .gap(px(6.))
-                            .flex_wrap()
-                            .items_center()
-                            .child(text(13., 500, theme.foreground, label).truncate())
-                            .when_some(cap_label, |row, cap| {
-                                row.child(
-                                    div()
-                                        .px(px(6.))
-                                        .py(px(1.))
-                                        .rounded(px(999.))
-                                        .bg(theme.background)
-                                        .child(text(11., 500, theme.muted_foreground, cap)),
-                                )
-                            })
-                            .when_some(playbook_label, |row, pb| {
-                                row.child(
-                                    div()
-                                        .px(px(6.))
-                                        .py(px(1.))
-                                        .rounded(px(999.))
-                                        .bg(theme.background)
-                                        .child(text(11., 400, theme.muted_foreground, pb)),
-                                )
-                            }),
-                    )
-                    .child(text(12., 400, theme.muted_foreground, meta.join(" · "))),
+                    .gap(px(2.))
+                    .child(text(13., 400, theme.foreground, label))
+                    .when_some(brief.playbook.as_ref(), |v, p| {
+                        v.child(text(
+                            12.,
+                            400,
+                            theme.muted_foreground,
+                            words::visible(&p.name),
+                        ))
+                    }),
             )
-            .when(clickable, |r| {
-                r.child(icon("chevron-right", 14, theme.muted_foreground))
-            })
-            .into_any_element()
+            .child(text(13., 400, theme.muted_foreground, cap).w(px(70.)))
+            .child(
+                text(13., 400, list::color(status.tone, cx), time)
+                    .tabular()
+                    .w(px(128.)),
+            )
+            .child(
+                text(13., 400, theme.foreground, cost)
+                    .tabular()
+                    .w(px(64.))
+                    .text_right(),
+            )
     }
 }
 
 impl Render for AgentsTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        if let Some(session_view) = self.open_session.clone() {
-            return v_flex()
-                .size_full()
-                .child(
-                    h_flex()
-                        .h(px(40.))
-                        .flex_none()
-                        .px(px(14.))
-                        .border_b_1()
-                        .border_color(theme.border)
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
-                            button(
-                                "ws-agent-back",
-                                "All agents",
-                                ButtonKind::Plain,
-                                ButtonHeight::Small,
-                                ButtonState::Ready,
-                                cx,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| this.clear_selection(cx))),
-                        ),
-                )
-                .child(div().flex_1().min_h_0().child(session_view))
-                .into_any_element();
-        }
-
+        let theme = cx.theme();
         let now = Clock::current(cx);
         let (lead, subagents) = self.sessions(cx);
-        if lead.is_none() && subagents.is_empty() {
-            return v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .gap(px(6.))
-                .child(icon("square-terminal", 20, theme.muted_foreground))
-                .child(text(13., 500, theme.foreground, "No subagents yet"))
-                .child(text(
-                    12.,
-                    400,
-                    theme.muted_foreground,
-                    "Subagents spawned by Lead or playbooks appear here.",
-                ))
-                .into_any_element();
-        }
-
-        v_flex()
-            .id("ws-agents-scroll")
-            .size_full()
+        let fg = theme.muted_foreground;
+        let table = v_flex()
+            .w_full()
+            .flex_none()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(theme.border)
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .w_full()
+                    .px(px(14.))
+                    .py(px(9.))
+                    .gap(px(10.))
+                    .child(text(12., 500, fg, "Agent").w(px(80.)))
+                    .child(text(12., 500, fg, "Task").flex_1())
+                    .child(text(12., 500, fg, "Mode").w(px(70.)))
+                    .child(text(12., 500, fg, "Time").w(px(128.)))
+                    .child(text(12., 500, fg, "Cost").w(px(64.)).text_right()),
+            )
+            .when(lead.is_none() && subagents.is_empty(), |v| {
+                v.child(text(13., 400, fg, "No agents yet.").p(px(16.)))
+            })
+            .children(
+                lead.iter()
+                    .chain(&subagents)
+                    .map(|s| self.session_row(s, now, cx)),
+            );
+        let scroll = div()
+            .id("ws-agent-list")
+            .w_full()
             .overflow_y_scroll()
-            .p(px(16.))
-            .gap(px(16.))
-            .when_some(lead, |v, l| {
+            .p(px(24.))
+            .child(table);
+        v_flex()
+            .size_full()
+            .child(if self.open_session.is_some() {
+                scroll.max_h(gpui::relative(0.42))
+            } else {
+                scroll.flex_1()
+            })
+            .when_some(self.open_session.clone(), |v, session| {
                 v.child(
                     v_flex()
-                        .gap(px(8.))
-                        .child(text(12., 500, theme.muted_foreground, "Lead"))
-                        .child(self.session_row(&l, false, now, cx)),
+                        .flex_1()
+                        .min_h_0()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .child(
+                            h_flex().justify_end().px(px(16.)).pt(px(6.)).child(
+                                button(
+                                    "ws-agent-back",
+                                    "Close details",
+                                    ButtonKind::Plain,
+                                    ButtonHeight::Small,
+                                    ButtonState::Ready,
+                                    cx,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.clear_selection(cx))),
+                            ),
+                        )
+                        .child(div().flex_1().min_h_0().child(session)),
                 )
             })
-            .child(
-                v_flex()
-                    .gap(px(8.))
-                    .child(text(
-                        12.,
-                        500,
-                        theme.muted_foreground,
-                        format!("Subagents ({})", subagents.len()),
-                    ))
-                    .when(subagents.is_empty(), |v| {
-                        v.child(text(
-                            12.,
-                            400,
-                            theme.muted_foreground,
-                            "No subagents have run for this workstream yet.",
-                        ))
-                    })
-                    .children(subagents.iter().map(|s| self.session_row(s, true, now, cx))),
-            )
-            .into_any_element()
     }
 }

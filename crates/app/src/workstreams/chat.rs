@@ -516,7 +516,7 @@ impl Render for LeadChat {
                     .gap(px(6.))
                     .items_center()
                     .child(list::glyph(status.glyph, cx))
-                    .child(text(12., 600, theme.foreground, "Lead"))
+                    .child(text(13., 600, theme.foreground, "Lead"))
                     .child(text(12., 400, list::color(status.tone, cx), status.word))
                     .into_any_element()
             }
@@ -524,7 +524,7 @@ impl Render for LeadChat {
                 .gap(px(6.))
                 .items_center()
                 .child(icon("message-square", 14, theme.muted_foreground))
-                .child(text(12., 600, theme.foreground, "Lead"))
+                .child(text(13., 600, theme.foreground, "Lead"))
                 .child(text(
                     12.,
                     400,
@@ -548,9 +548,9 @@ impl Render for LeadChat {
             .size_full()
             .child(
                 h_flex()
-                    .h(px(40.))
+                    .h(px(52.))
                     .flex_none()
-                    .px(px(14.))
+                    .px(px(16.))
                     .border_b_1()
                     .border_color(theme.border)
                     .justify_between()
@@ -585,7 +585,7 @@ impl Render for LeadChat {
                                         .px(px(8.))
                                         .gap(px(4.))
                                         .rounded(px(6.))
-                                        .bg(theme.secondary)
+                                        .border_1().border_color(theme.border)
                                         .cursor_pointer()
                                         .hover(|s| s.bg(theme.accent))
                                         .items_center()
@@ -667,7 +667,7 @@ impl Render for LeadChat {
             .child(
                 h_flex()
                     .flex_none()
-                    .p(px(10.))
+                    .p(px(14.))
                     .gap(px(8.))
                     .border_t_1()
                     .border_color(theme.border)
@@ -699,8 +699,8 @@ impl Render for LeadChat {
                         button(
                             "ws-lead-send",
                             "Send",
-                            ButtonKind::Primary,
-                            ButtonHeight::Small,
+                            ButtonKind::Secondary,
+                            ButtonHeight::Regular,
                             if self.busy {
                                 ButtonState::Busy
                             } else {

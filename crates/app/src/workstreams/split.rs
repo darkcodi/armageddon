@@ -1,11 +1,4 @@
-//! Full Option B Workstream Split View:
-//! - Header bar (`header.rs`): inline-editable title, state & priority selectors, Promises
-//!   popover (`promises.rs`), Write Folders popover (`folders.rs`), overflow Delete menu.
-//! - Left pane (`chat.rs`): persistent Lead Chat (collapsible on `< 1360px`), clickable Proposal
-//!   and Subagent chips routed directly to the right pane.
-//! - Right pane: 4 tabs — Inbox (`inbox_tab.rs`), Agents (`agents_tab.rs`), Pins (`pins/mod.rs`),
-//!   and Activity (`activity/mod.rs`).
-
+//! Workstream header and tabs above the active view and a collapsible Lead chat on the right.
 use armageddon_proto::local_api::workstreams::{GetWorkstream, Workstream};
 use armageddon_proto::local_api::{ProposalId, SessionId, Topic, WorkstreamId};
 use gpui::{
@@ -22,11 +15,10 @@ use super::inbox_tab::InboxTab;
 use crate::activity::Activity;
 use crate::api::store::Store;
 use crate::pins::Pins;
-use crate::theme::States;
-use crate::ui::{self, text};
+use crate::ui::{StyledExt as _, text};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum RightTab {
+pub(crate) enum WorkstreamTab {
     #[default]
     Inbox,
     Agents,
@@ -34,7 +26,7 @@ pub(crate) enum RightTab {
     Activity,
 }
 
-impl RightTab {
+impl WorkstreamTab {
     pub(crate) const ALL: [Self; 4] = [Self::Inbox, Self::Agents, Self::Pins, Self::Activity];
 
     pub(crate) fn label(self) -> &'static str {
@@ -55,7 +47,7 @@ impl EventEmitter<WorkstreamEvent> for WorkstreamSplit {}
 
 pub(crate) struct WorkstreamSplit {
     id: WorkstreamId,
-    tab: RightTab,
+    tab: WorkstreamTab,
     chat_collapsed: bool,
     page: Option<Workstream>,
     header: Entity<WorkstreamHeader>,
@@ -128,7 +120,7 @@ impl WorkstreamSplit {
 
         let mut this = Self {
             id,
-            tab: RightTab::Inbox,
+            tab: WorkstreamTab::Inbox,
             chat_collapsed: false,
             page: None,
             header,
@@ -149,7 +141,7 @@ impl WorkstreamSplit {
     }
 
     #[cfg(test)]
-    pub(crate) fn tab(&self) -> RightTab {
+    pub(crate) fn tab(&self) -> WorkstreamTab {
         self.tab
     }
 
@@ -163,7 +155,7 @@ impl WorkstreamSplit {
         &self.agents_tab
     }
 
-    pub(crate) fn set_tab(&mut self, tab: RightTab, cx: &mut Context<Self>) {
+    pub(crate) fn set_tab(&mut self, tab: WorkstreamTab, cx: &mut Context<Self>) {
         self.tab = tab;
         cx.notify();
     }
@@ -171,13 +163,14 @@ impl WorkstreamSplit {
     pub(crate) fn toggle_chat(&mut self, cx: &mut Context<Self>) {
         self.chat_collapsed = !self.chat_collapsed;
         let collapsed = self.chat_collapsed;
+        self.pins.update(cx, |p, cx| p.show_chat(!collapsed, cx));
         self.header
             .update(cx, |h, cx| h.set_chat_collapsed(collapsed, cx));
         cx.notify();
     }
 
     pub(crate) fn open_proposal(&mut self, id: ProposalId, cx: &mut Context<Self>) {
-        self.tab = RightTab::Inbox;
+        self.tab = WorkstreamTab::Inbox;
         self.inbox_tab
             .update(cx, |tab, cx| tab.select_proposal(id, cx));
         cx.notify();
@@ -189,7 +182,7 @@ impl WorkstreamSplit {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.tab = RightTab::Agents;
+        self.tab = WorkstreamTab::Agents;
         self.agents_tab
             .update(cx, |tab, cx| tab.select_session(id, window, cx));
         cx.notify();
@@ -255,39 +248,39 @@ impl WorkstreamSplit {
 
 impl Render for WorkstreamSplit {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        let states = States::current(cx);
-        let narrow = f32::from(window.viewport_size().width) < 1360.;
-        let show_chat = !self.chat_collapsed;
+        let theme = cx.theme();
         let pending = self.inbox_tab.read(cx).pending_count(cx);
-
+        let agents = self.agents_tab.read(cx).active_count(cx);
         let tab_bar = h_flex()
-            .h(px(40.))
+            .w_full()
+            .h(px(39.))
             .flex_none()
-            .px(px(14.))
-            .gap(px(4.))
+            .px(px(28.))
+            .gap(px(20.))
             .border_b_1()
             .border_color(theme.border)
-            .items_center()
-            .children(RightTab::ALL.into_iter().map(|tab| {
+            .children(WorkstreamTab::ALL.into_iter().map(|tab| {
                 let active = self.tab == tab;
-                let badge = (tab == RightTab::Inbox && pending > 0).then_some(pending);
+                let count = match tab {
+                    WorkstreamTab::Inbox => pending,
+                    WorkstreamTab::Agents => agents,
+                    _ => 0,
+                };
                 h_flex()
                     .id(SharedString::from(format!("ws-tab-{}", tab.label())))
-                    .h(px(28.))
-                    .px(px(10.))
+                    .debug_selector(move || format!("ws-tab-{}", tab.label()))
+                    .h_full()
                     .gap(px(6.))
-                    .rounded(px(6.))
-                    .items_center()
                     .cursor_pointer()
-                    .bg(if active {
-                        theme.secondary
+                    .border_b_2()
+                    .border_color(if active {
+                        theme.foreground
                     } else {
                         gpui::transparent_black()
                     })
                     .hover(|s| s.bg(theme.accent))
                     .child(text(
-                        12.,
+                        13.,
                         if active { 600 } else { 500 },
                         if active {
                             theme.foreground
@@ -296,59 +289,49 @@ impl Render for WorkstreamSplit {
                         },
                         tab.label(),
                     ))
-                    .when_some(badge, |r, count| {
-                        r.child(
-                            h_flex()
-                                .gap(px(4.))
-                                .items_center()
-                                .child(ui::dot(states.needs_you.solid.0))
-                                .child(text(
-                                    11.,
-                                    600,
-                                    states.needs_you.foreground.0,
-                                    count.to_string(),
-                                )),
-                        )
+                    .when(count > 0, |r| {
+                        r.child(text(13., 500, theme.muted_foreground, count.to_string()).tabular())
                     })
                     .on_click(cx.listener(move |this, _, _, cx| this.set_tab(tab, cx)))
             }));
-
-        let right_content: gpui::AnyElement = match self.tab {
-            RightTab::Inbox => self.inbox_tab.clone().into_any_element(),
-            RightTab::Agents => self.agents_tab.clone().into_any_element(),
-            RightTab::Pins => self.pins.clone().into_any_element(),
-            RightTab::Activity => self.activity.clone().into_any_element(),
+        let content: gpui::AnyElement = match self.tab {
+            WorkstreamTab::Inbox => self.inbox_tab.clone().into_any_element(),
+            WorkstreamTab::Agents => self.agents_tab.clone().into_any_element(),
+            WorkstreamTab::Pins => self.pins.clone().into_any_element(),
+            WorkstreamTab::Activity => self.activity.clone().into_any_element(),
         };
-
+        let width = f32::from(window.viewport_size().width);
         v_flex()
             .id("ws-split")
             .track_focus(&self.focus)
             .size_full()
             .child(self.header.clone())
+            .child(tab_bar)
             .child(
                 h_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .when(show_chat, |row| {
-                        row.child(
-                            div()
-                                .w(px(if narrow { 340. } else { 420. }))
-                                .flex_none()
-                                .h_full()
-                                .border_r_1()
-                                .border_color(theme.border)
-                                .child(self.chat.clone()),
-                        )
-                    })
                     .child(
-                        v_flex()
+                        div()
+                            .debug_selector(|| "ws-tab-content".into())
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .child(tab_bar)
-                            .child(div().flex_1().min_h_0().child(right_content)),
-                    ),
+                            .child(content),
+                    )
+                    .when(!self.chat_collapsed, |row| {
+                        row.child(
+                            div()
+                                .debug_selector(|| "ws-lead-chat".into())
+                                .w(px(if width < 1200. { 312. } else { 340. }))
+                                .flex_none()
+                                .h_full()
+                                .border_l_1()
+                                .border_color(theme.border)
+                                .child(self.chat.clone()),
+                        )
+                    }),
             )
     }
 }

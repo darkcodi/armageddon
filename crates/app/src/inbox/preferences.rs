@@ -39,7 +39,7 @@ impl Card {
             || self.detached()
             || self.outdated
             || self.busy
-            || self.size != Size::Full
+            || self.size == Size::Compact
             || !brief.state.needs_you()
         {
             return None;

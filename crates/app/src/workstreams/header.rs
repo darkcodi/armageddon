@@ -299,11 +299,10 @@ impl WorkstreamHeader {
 }
 
 impl Render for WorkstreamHeader {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let states = States::current(cx);
         let can_operate = Store::global(cx).is_some_and(|s| s.read(cx).can(Capability::Operate));
-        let narrow = f32::from(window.viewport_size().width) < 1360.;
         let head = self.head.clone();
         let title_text = head
             .as_ref()
@@ -373,7 +372,7 @@ impl Render for WorkstreamHeader {
                         .on_click(cx.listener(|this, _, w, cx| this.begin_edit_title(w, cx)))
                 })
                 .child(
-                    text(18., 600, theme.foreground, title_text)
+                    text(22., 600, theme.foreground, title_text)
                         .truncate()
                         .min_w_0(),
                 )
@@ -390,14 +389,19 @@ impl Render for WorkstreamHeader {
                 .bg(if active {
                     theme.accent
                 } else {
-                    theme.secondary
+                    theme.background
                 })
                 .border_1()
                 .border_color(theme.border)
                 .cursor_pointer()
                 .hover(|s| s.bg(theme.accent))
                 .items_center()
-                .child(text(12., 500, theme.foreground, label))
+                .child(
+                    text(13., 400, theme.foreground, label)
+                        .truncate()
+                        .max_w(px(260.))
+                        .when(id == "ws-folders-btn" && folder_count > 0, |t| t.mono()),
+                )
         };
 
         let state_menu = (open_menu == Some(OpenMenu::State)).then(|| {
@@ -405,7 +409,7 @@ impl Render for WorkstreamHeader {
                 .id("ws-state-menu")
                 .absolute()
                 .top(px(32.))
-                .right_0()
+                .left_0()
                 .w(px(150.))
                 .p(px(4.))
                 .bg(theme.popover)
@@ -451,7 +455,7 @@ impl Render for WorkstreamHeader {
                 .id("ws-priority-menu")
                 .absolute()
                 .top(px(32.))
-                .right_0()
+                .left_0()
                 .w(px(140.))
                 .p(px(4.))
                 .bg(theme.popover)
@@ -534,210 +538,212 @@ impl Render for WorkstreamHeader {
         v_flex()
             .w_full()
             .flex_none()
-            .border_b_1()
-            .border_color(theme.border)
+            .px(px(28.))
+            .pt(px(18.))
+            .pb(px(12.))
+            .gap(px(12.))
             .child(
                 h_flex()
                     .w_full()
-                    .min_h(px(52.))
-                    .px(px(20.))
-                    .py(px(8.))
-                    .gap(px(10.))
-                    .justify_between()
-                    .items_center()
+                    .gap(px(12.))
+                    .child(div().flex_1().min_w_0().child(title_el))
                     .child(
                         h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(10.))
-                            .items_center()
-                            .when(narrow, |row| {
-                                row.child(
-                                    h_flex()
-                                        .id("ws-chat-toggle")
-                                        .h(px(28.))
-                                        .px(px(8.))
-                                        .gap(px(4.))
-                                        .rounded(px(6.))
-                                        .bg(theme.secondary)
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(theme.accent))
-                                        .child(icon("message-square", 14, theme.foreground))
-                                        .child(text(
-                                            12.,
-                                            500,
-                                            theme.foreground,
-                                            if self.chat_collapsed {
-                                                "Show chat"
-                                            } else {
-                                                "Hide chat"
-                                            },
-                                        ))
-                                        .on_click(cx.listener(|_, _, _, cx| {
-                                            cx.emit(HeaderEvent::ToggleChat);
-                                        })),
-                                )
-                            })
-                            .child(title_el),
+                            .id("ws-search")
+                            .size(px(32.))
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .justify_center()
+                            .hover(|s| s.bg(theme.accent))
+                            .child(icon("search", 16, theme.muted_foreground))
+                            .on_click(|_, w, cx| {
+                                w.dispatch_action(Box::new(crate::keys::ShowPalette), cx)
+                            }),
                     )
                     .child(
-                        h_flex()
-                            .flex_none()
-                            .gap(px(8.))
-                            .items_center()
-                            .child(
-                                div()
-                                    .relative()
-                                    .child(
-                                        chip(
-                                            "ws-state-btn",
-                                            state_name(current_state).to_owned(),
-                                            open_menu == Some(OpenMenu::State),
-                                        )
-                                        .child(icon("chevron-down", 12, theme.muted_foreground))
-                                        .when(
-                                            can_operate,
-                                            |el| {
-                                                el.on_click(cx.listener(|this, _, _, cx| {
-                                                    this.open_menu = if this.open_menu
-                                                        == Some(OpenMenu::State)
-                                                    {
-                                                        None
-                                                    } else {
-                                                        Some(OpenMenu::State)
-                                                    };
-                                                    cx.notify();
-                                                }))
-                                            },
-                                        ),
-                                    )
-                                    .children(state_menu),
-                            )
-                            .child(
-                                div()
-                                    .relative()
-                                    .child(
-                                        chip(
-                                            "ws-priority-btn",
-                                            priority_name(current_priority).to_owned(),
-                                            open_menu == Some(OpenMenu::Priority),
-                                        )
-                                        .child(icon("chevron-down", 12, theme.muted_foreground))
-                                        .when(
-                                            can_operate,
-                                            |el| {
-                                                el.on_click(cx.listener(|this, _, _, cx| {
-                                                    this.open_menu = if this.open_menu
-                                                        == Some(OpenMenu::Priority)
-                                                    {
-                                                        None
-                                                    } else {
-                                                        Some(OpenMenu::Priority)
-                                                    };
-                                                    cx.notify();
-                                                }))
-                                            },
-                                        ),
-                                    )
-                                    .children(priority_menu),
-                            )
-                            .child(
-                                div()
-                                    .relative()
-                                    .child(
-                                        chip(
-                                            "ws-promises-btn",
-                                            if counts.active == 0 {
-                                                "Promises".to_owned()
-                                            } else {
-                                                format!("Promises · {}", counts.active)
-                                            },
-                                            open_menu == Some(OpenMenu::Promises),
-                                        )
-                                        .when(overdue_count > 0, |el| {
-                                            el.child(crate::ui::dot(states.needs_you.solid.0))
-                                        })
-                                        .on_click(
-                                            cx.listener(|this, _, w, cx| {
-                                                this.toggle_promises(w, cx);
-                                            }),
-                                        ),
-                                    )
-                                    .when(open_menu == Some(OpenMenu::Promises), |d| {
-                                        d.children(self.promises_panel.clone().map(|panel| {
-                                            div()
-                                                .absolute()
-                                                .top(px(32.))
-                                                .right_0()
-                                                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                                                    this.open_menu = None;
-                                                    cx.notify();
-                                                }))
-                                                .child(panel)
-                                        }))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .relative()
-                                    .child(
-                                        chip(
-                                            "ws-folders-btn",
-                                            if folder_count == 0 {
-                                                "Folders".to_owned()
-                                            } else {
-                                                format!("Folders · {folder_count}")
-                                            },
-                                            open_menu == Some(OpenMenu::Folders),
-                                        )
-                                        .child(icon("folder", 12, theme.muted_foreground))
-                                        .on_click(
-                                            cx.listener(|this, _, w, cx| {
-                                                this.toggle_folders(w, cx);
-                                            }),
-                                        ),
-                                    )
-                                    .when(open_menu == Some(OpenMenu::Folders), |d| {
-                                        d.children(self.folders_panel.clone().map(|panel| {
-                                            div()
-                                                .absolute()
-                                                .top(px(32.))
-                                                .right_0()
-                                                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                                                    this.open_menu = None;
-                                                    cx.notify();
-                                                }))
-                                                .child(panel)
-                                        }))
-                                    }),
-                            )
-                            .when(can_operate, |row| {
-                                row.child(
-                                    div()
-                                        .relative()
-                                        .child(
-                                            h_flex()
-                                                .id("ws-overflow-btn")
-                                                .size(px(28.))
-                                                .rounded(px(6.))
-                                                .justify_center()
-                                                .items_center()
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(theme.accent))
-                                                .child(icon("ellipsis", 16, theme.muted_foreground))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.open_menu = if this.open_menu
-                                                        == Some(OpenMenu::Overflow)
-                                                    {
-                                                        None
-                                                    } else {
-                                                        Some(OpenMenu::Overflow)
-                                                    };
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .children(overflow_menu),
+                        button(
+                            "ws-chat-toggle",
+                            if self.chat_collapsed {
+                                "Show chat"
+                            } else {
+                                "Hide chat"
+                            },
+                            ButtonKind::Secondary,
+                            ButtonHeight::Regular,
+                            ButtonState::Ready,
+                            cx,
+                        )
+                        .debug_selector(|| "ws-chat-toggle".into())
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(HeaderEvent::ToggleChat))),
+                    )
+                    .when(can_operate, |row| {
+                        row.child(
+                            div()
+                                .relative()
+                                .child(
+                                    h_flex()
+                                        .id("ws-overflow-btn")
+                                        .size(px(32.))
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .rounded(px(6.))
+                                        .justify_center()
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.accent))
+                                        .child(icon("ellipsis", 16, theme.muted_foreground))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_menu =
+                                                if this.open_menu == Some(OpenMenu::Overflow) {
+                                                    None
+                                                } else {
+                                                    Some(OpenMenu::Overflow)
+                                                };
+                                            cx.notify();
+                                        })),
                                 )
+                                .children(
+                                    overflow_menu.map(|m| gpui::deferred(m).with_priority(2)),
+                                ),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .relative()
+                            .child(
+                                chip(
+                                    "ws-state-btn",
+                                    state_name(current_state).to_owned(),
+                                    open_menu == Some(OpenMenu::State),
+                                )
+                                .child(icon("chevron-down", 12, theme.muted_foreground))
+                                .when(can_operate, |el| {
+                                    el.on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_menu = if this.open_menu == Some(OpenMenu::State)
+                                        {
+                                            None
+                                        } else {
+                                            Some(OpenMenu::State)
+                                        };
+                                        cx.notify();
+                                    }))
+                                }),
+                            )
+                            .children(state_menu.map(|m| gpui::deferred(m).with_priority(2))),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .child(
+                                chip(
+                                    "ws-priority-btn",
+                                    priority_name(current_priority).to_owned(),
+                                    open_menu == Some(OpenMenu::Priority),
+                                )
+                                .child(icon("chevron-down", 12, theme.muted_foreground))
+                                .when(can_operate, |el| {
+                                    el.on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_menu =
+                                            if this.open_menu == Some(OpenMenu::Priority) {
+                                                None
+                                            } else {
+                                                Some(OpenMenu::Priority)
+                                            };
+                                        cx.notify();
+                                    }))
+                                }),
+                            )
+                            .children(priority_menu.map(|m| gpui::deferred(m).with_priority(2))),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .child(
+                                chip(
+                                    "ws-promises-btn",
+                                    if counts.active == 0 {
+                                        "Promises".to_owned()
+                                    } else {
+                                        format!(
+                                            "{} promise{}",
+                                            counts.active,
+                                            if counts.active == 1 { "" } else { "s" }
+                                        )
+                                    },
+                                    open_menu == Some(OpenMenu::Promises),
+                                )
+                                .when(overdue_count > 0, |el| {
+                                    el.child(text(
+                                        13.,
+                                        400,
+                                        states.needs_you.foreground.0,
+                                        format!("· {overdue_count} due"),
+                                    ))
+                                })
+                                .on_click(cx.listener(
+                                    |this, _, w, cx| {
+                                        this.toggle_promises(w, cx);
+                                    },
+                                )),
+                            )
+                            .when(open_menu == Some(OpenMenu::Promises), |d| {
+                                d.children(self.promises_panel.clone().map(|panel| {
+                                    gpui::deferred(
+                                        div()
+                                            .absolute()
+                                            .top(px(32.))
+                                            .left_0()
+                                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                                this.open_menu = None;
+                                                cx.notify();
+                                            }))
+                                            .child(panel),
+                                    )
+                                    .with_priority(2)
+                                }))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .child(
+                                chip(
+                                    "ws-folders-btn",
+                                    folder_summary(
+                                        head.as_ref().map_or(&[], |h| h.folders.as_slice()),
+                                    ),
+                                    open_menu == Some(OpenMenu::Folders),
+                                )
+                                .when(folder_count == 0, |d| {
+                                    d.child(icon("folder", 12, theme.muted_foreground))
+                                })
+                                .on_click(cx.listener(
+                                    |this, _, w, cx| {
+                                        this.toggle_folders(w, cx);
+                                    },
+                                )),
+                            )
+                            .when(open_menu == Some(OpenMenu::Folders), |d| {
+                                d.children(self.folders_panel.clone().map(|panel| {
+                                    gpui::deferred(
+                                        div()
+                                            .absolute()
+                                            .top(px(32.))
+                                            .left_0()
+                                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                                this.open_menu = None;
+                                                cx.notify();
+                                            }))
+                                            .child(panel),
+                                    )
+                                    .with_priority(2)
+                                }))
                             }),
                     ),
             )
@@ -750,5 +756,18 @@ impl Render for WorkstreamHeader {
                         .child(text(12., 400, states.failed.foreground.0, err)),
                 )
             })
+    }
+}
+
+fn folder_summary(folders: &[String]) -> String {
+    let Some(first) = folders.first() else {
+        return "Folders".into();
+    };
+    let home = crate::home::proposal_card::current_home_dir();
+    let folder = crate::home::proposal_card::display_folder_path(first, home.as_deref());
+    if folders.len() > 1 {
+        format!("{folder} +{}", folders.len() - 1)
+    } else {
+        folder
     }
 }

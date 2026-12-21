@@ -92,6 +92,62 @@ impl Activity {
             .to_zoned_datetime(TimeZone::system())
             .strftime("%H:%M")
             .to_string();
+        if self.embedded {
+            let head = heading(&self.page.items, i, now);
+            let last =
+                i + 1 == self.page.items.len() || heading(&self.page.items, i + 1, now).is_some();
+            let row = h_flex()
+                .id(SharedString::from(label.clone()))
+                .debug_selector(move || label)
+                .w_full()
+                .px(px(14.))
+                .py(px(11.))
+                .gap(px(12.))
+                .items_start()
+                .focusable()
+                .tab_stop(true)
+                .focus_ring(cx)
+                .cursor_pointer()
+                .border_x_1()
+                .border_b_1()
+                .border_color(theme.border)
+                .when(last, |s| s.rounded_b(px(10.)))
+                .when(selected, |s| s.bg(states.selected_row.0))
+                .hover(|s| s.bg(theme.list_hover))
+                .child(text(13., 400, muted, time).tabular().w(px(52.)))
+                .child(
+                    text(13., 400, theme.foreground, line.title)
+                        .flex_1()
+                        .min_w_0(),
+                )
+                .child(text(13., 400, muted, line.meta).w(gpui::relative(0.24)))
+                .child(text(13., 400, icon_color, line.state).w(gpui::relative(0.24)))
+                .on_click(cx.listener(move |a, _, w, cx| {
+                    a.select(id.clone(), cx);
+                    a.focus.focus(w, cx);
+                }));
+            return v_flex()
+                .w_full()
+                .when_some(head, |v, h| {
+                    v.child(text(13., 600, muted, h).mt(px(16.)).mb(px(8.)))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .rounded_t(px(10.))
+                                .border_1()
+                                .border_color(theme.border)
+                                .px(px(14.))
+                                .py(px(8.))
+                                .gap(px(12.))
+                                .child(text(12., 500, muted, "Time").w(px(52.)))
+                                .child(text(12., 500, muted, "Action").flex_1())
+                                .child(text(12., 500, muted, "How").w(gpui::relative(0.24)))
+                                .child(text(12., 500, muted, "Outcome").w(gpui::relative(0.24))),
+                        )
+                })
+                .child(row)
+                .into_any_element();
+        }
         let body = h_flex()
             .id(SharedString::from(label.clone()))
             .debug_selector(move || label)
@@ -266,13 +322,77 @@ impl Render for Activity {
                     })),
                 )
             });
+        let bar = if self.embedded {
+            let mut options = h_flex()
+                .w_full()
+                .px(px(24.))
+                .pt(px(16.))
+                .gap(px(4.))
+                .flex_wrap()
+                .flex_none();
+            for i in 0..MENU_ITEMS {
+                let mut query = self.query.clone();
+                let (name, on) = if let Some(&(filter, name)) = FILTERS.get(i) {
+                    query.filter = filter;
+                    (name, self.query.filter == filter)
+                } else {
+                    query.archived = !query.archived;
+                    options = options.child(div().flex_1());
+                    ("Include archived", self.query.archived)
+                };
+                options = options.child(
+                    h_flex()
+                        .id(("activity-option", i))
+                        .track_focus(&self.menu_items[i])
+                        .focus_ring(cx)
+                        .gap(px(6.))
+                        .h(px(32.))
+                        .px(px(10.))
+                        .rounded(px(7.))
+                        .when(on && i < FILTERS.len(), |s| s.bg(t.secondary))
+                        .when(i == FILTERS.len(), |s| {
+                            s.child(
+                                div()
+                                    .size(px(14.))
+                                    .rounded(px(3.))
+                                    .border_1()
+                                    .border_color(t.muted_foreground)
+                                    .when(on, |c| {
+                                        c.bg(t.foreground).child(ui::icon(
+                                            "check",
+                                            12,
+                                            t.background,
+                                        ))
+                                    }),
+                            )
+                        })
+                        .child(text(
+                            13.,
+                            if on { 500 } else { 400 },
+                            if on { t.foreground } else { t.muted_foreground },
+                            name,
+                        ))
+                        .when(self.online, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.bg(t.list_hover))
+                                .on_click(cx.listener(move |a, _, w, cx| {
+                                    a.filter(query.clone(), cx);
+                                    a.focus.focus(w, cx);
+                                }))
+                        }),
+                );
+            }
+            options
+        } else {
+            bar
+        };
         let weak = cx.weak_entity();
         let rows = list(self.rows.clone(), move |i, w, cx| {
             weak.update(cx, |a, cx| a.row(i, w, cx))
                 .unwrap_or_else(|_| div().into_any_element())
         })
         .size_full()
-        .px(px(8.));
+        .px(px(if self.embedded { 24. } else { 8. }));
         let empty = if !self.online {
             if Store::global(cx).is_some_and(|s| s.read(cx).client().offline()) {
                 "Activity is offline"
@@ -287,7 +407,9 @@ impl Render for Activity {
         let pane = v_flex()
             .relative()
             .h_full()
-            .when(self.embedded, |v| v.flex_1().min_w_0())
+            .when(self.embedded, |v| {
+                v.flex_1().min_w_0().min_h_0().w_full().h_auto()
+            })
             .when(!self.embedded, |v| {
                 v.flex_none().w(px(if narrow { 320. } else { 420. }))
             })
@@ -336,8 +458,10 @@ impl Render for Activity {
                 )
             })
             .when(self.menu, |v| v.child(self.options(cx)));
-        let show_detail = !self.embedded;
-        h_flex()
+        let show_detail = !self.embedded || self.selected.is_some();
+        div()
+            .flex()
+            .when(self.embedded, |d| d.flex_col())
             .size_full()
             .on_action(cx.listener(|a, _: &keys::Dismiss, w, cx| {
                 // Escape closes the menu back to its button.

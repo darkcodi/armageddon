@@ -121,6 +121,8 @@ fn detached(proposal: &Proposal) -> bool {
 /// The card's size: in the Inbox's content, or small, as the states sheet draws each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Size {
+    /// A review inside the workstream queue, with the destination repeated at approval.
+    Workstream,
     Full,
     Compact,
 }
@@ -794,7 +796,10 @@ impl Card {
         let approve_ready = self.ready(Method::ProposalsApprove, cx) && self.approval(cx).is_some();
         let row = h_flex()
             .w_full()
-            .justify_end()
+            .when(self.size != Size::Workstream, |r| r.justify_end())
+            .when(self.size == Size::Workstream, |r| {
+                r.flex_wrap().flex_row_reverse().justify_end()
+            })
             .gap(px(8.))
             .mt(px(if self.size == Size::Compact { 12. } else { 16. }));
         let target = self.edit_target(cx);
@@ -971,7 +976,7 @@ impl Card {
         cx: &App,
     ) -> Option<Investigation> {
         let brief = &self.proposal.brief;
-        if self.size != Size::Full
+        if self.size == Size::Compact
             || self.editing()
             || self.outdated
             || self.busy
@@ -1331,7 +1336,9 @@ impl Render for Card {
         let subtle = states.foreground_subtle.0;
         let compact = self.size == Size::Compact;
         let card_title = title(&self.proposal, self.hello.as_ref());
-        let pin_header = !compact && (broadcast(&self.proposal) || self.reply_target().is_some());
+        let show_audience =
+            !compact && (broadcast(&self.proposal) || self.reply_target().is_some());
+        let pin_header = self.size != Size::Workstream && show_audience;
         let hooks = Hooks {
             editor: self.edit.as_ref().map(|e| self.editor(e, cx)),
             unfold: Some(Rc::new({
@@ -1528,6 +1535,61 @@ impl Render for Card {
                 .child(shown)
                 .child(acts)
                 .children(refusal)
+        } else if self.size == Size::Workstream {
+            let at = crate::clock::when(self.proposal.brief.created_at.into(), f.now, &tz);
+            let mut by = pill.unwrap_or_default();
+            if !by.is_empty() {
+                by.push_str(" · ");
+            }
+            by.push_str(&at);
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(12.))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap(px(10.))
+                        .items_start()
+                        .child(
+                            text(16., 600, theme.foreground, card_title)
+                                .flex_1()
+                                .min_w_0(),
+                        )
+                        .child(
+                            text(12., 400, theme.muted_foreground, by).max_w(gpui::relative(0.4)),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap(px(8.))
+                        .items_start()
+                        .when_some(
+                            match &self.proposal.brief.what {
+                                What::Action(a) => Some(a),
+                                _ => None,
+                            },
+                            |d, a| d.child(ui::source_badge(a.bridge.as_str(), 22., cx)),
+                        )
+                        .child(
+                            text(13., 400, theme.muted_foreground, joined_meta.clone())
+                                .flex_1()
+                                .min_w_0()
+                                .line_height(px(22.)),
+                        ),
+                )
+                .child(shown)
+                .children(preconditions)
+                .children(details)
+                .when(show_audience, |v| {
+                    v.child(
+                        text(13., 500, theme.foreground, joined_meta)
+                            .debug_selector(|| "reply-destination".into()),
+                    )
+                })
+                .child(acts)
+                .children(refusal)
         } else {
             #[cfg(test)]
             let label = card_title.clone();
@@ -1649,6 +1711,11 @@ impl Render for Card {
         }
         if compact {
             column.track_focus(&self.focus).into_any_element()
+        } else if self.size == Size::Workstream {
+            column
+                .key_context(context)
+                .track_focus(&self.focus)
+                .into_any_element()
         } else {
             h_flex()
                 .key_context(context)

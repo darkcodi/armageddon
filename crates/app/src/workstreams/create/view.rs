@@ -5,7 +5,7 @@ fn field(label: &'static str, child: impl IntoElement, cx: &App) -> gpui::Div {
     v_flex()
         .flex_none()
         .gap(px(6.))
-        .child(text(12., 500, cx.theme().muted_foreground, label))
+        .child(text(13., 500, cx.theme().foreground, label))
         .child(child)
 }
 
@@ -47,6 +47,7 @@ impl Create {
                 .pl(px(8.))
                 .min_w_0()
                 .max_w_full()
+                .child(ui::source_badge(selected.link.bridge.as_str(), 18., cx))
                 .child(
                     text(12., 500, t.foreground, label.clone())
                         .truncate()
@@ -119,11 +120,13 @@ impl Create {
                 } else if !can {
                     "Limit reached"
                 } else {
-                    "Add"
+                    "Attach"
                 };
                 body = body.child(
                     h_flex()
-                        .gap(px(8.))
+                        .gap(px(10.))
+                        .py(px(7.))
+                        .child(ui::source_badge(hit.bridge.as_str(), 22., cx))
                         .child(
                             text(13., 400, t.foreground, label.clone())
                                 .truncate()
@@ -272,8 +275,8 @@ impl Render for Create {
             .child(field("Title", title, cx))
             .child(field("Goal", goal, cx))
             .child(field("Priority", h_flex().child(priority), cx))
-            .child(field("Write folders", folders, cx))
-            .child(field("Links (optional)", self.links(w, cx), cx));
+            .child(field("Links (optional)", self.links(w, cx), cx))
+            .child(field("Write folders (optional)", folders, cx));
         let disabled = !can_create(cx);
         let epoch = self.picker.epoch;
         let cancel = button(
@@ -336,7 +339,7 @@ impl Render for Create {
                     }
                 }
             }))
-            .child(text(15., 600, t.foreground, "New workstream").px(px(24.)))
+            .child(text(22., 600, t.foreground, "New workstream").px(px(24.)))
             .child(
                 div()
                     .id("create-fields")
@@ -354,9 +357,8 @@ impl Render for Create {
                 h_flex()
                     .px(px(24.))
                     .gap(px(8.))
-                    .justify_end()
-                    .child(cancel)
-                    .child(div().debug_selector(|| "new-submit".into()).child(create)),
+                    .child(div().debug_selector(|| "new-submit".into()).child(create))
+                    .child(cancel),
             )
     }
 }

@@ -39,7 +39,7 @@ pub(crate) fn open(shell: WeakEntity<Shell>, w: &mut Window, cx: &mut App) {
         dialog
             .keyboard(false)
             .centered()
-            .w(px(480.))
+            .w(px(680.))
             .p_0()
             .border_0()
             .rounded(px(14.))

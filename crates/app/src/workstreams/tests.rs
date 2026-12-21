@@ -14,7 +14,7 @@ use jiff::civil::Date;
 use super::folders::{remove_folder_at, validate_folder_path};
 use super::header::{priority_name, state_name};
 use super::promises::{parse_due, promise_counts, validate_promise};
-use super::split::{RightTab, WorkstreamSplit};
+use super::split::{WorkstreamSplit, WorkstreamTab};
 use crate::inbox::card::{attribution_pill, autonomy_label, capability_label};
 use crate::inbox::title;
 
@@ -265,27 +265,32 @@ fn split_routes_proposal_and_subagent_chips_and_toggles_chat(cx: &mut TestAppCon
     let ses_id: SessionId = "ses_01JFN0000000000000000SUB01".parse().unwrap();
 
     let (split, cx) = cx.add_window_view(|w, cx| WorkstreamSplit::new(ws_id, w, cx));
+    cx.run_until_parked();
+    let body = cx.debug_bounds("ws-tab-content").unwrap();
+    let chat = cx.debug_bounds("ws-lead-chat").unwrap();
+    assert!(body.right() <= chat.left());
+    assert!(cx.debug_bounds("ws-tab-Inbox").unwrap().bottom() <= body.top());
     split.read_with(cx, |s, _| {
-        assert_eq!(s.tab(), RightTab::Inbox);
+        assert_eq!(s.tab(), WorkstreamTab::Inbox);
         assert!(!s.chat_collapsed());
     });
 
-    split.update(cx, |s, cx| s.set_tab(RightTab::Pins, cx));
-    split.read_with(cx, |s, _| assert_eq!(s.tab(), RightTab::Pins));
+    split.update(cx, |s, cx| s.set_tab(WorkstreamTab::Pins, cx));
+    split.read_with(cx, |s, _| assert_eq!(s.tab(), WorkstreamTab::Pins));
 
     split.update(cx, |s, cx| s.open_proposal(prop_id, cx));
-    split.read_with(cx, |s, _| assert_eq!(s.tab(), RightTab::Inbox));
+    split.read_with(cx, |s, _| assert_eq!(s.tab(), WorkstreamTab::Inbox));
 
     split.update(cx, |s, cx| {
         let win = s.agents_tab().clone();
         let _ = win;
-        s.set_tab(RightTab::Activity, cx);
+        s.set_tab(WorkstreamTab::Activity, cx);
     });
     cx.update(|w, cx| {
         split.update(cx, |s, cx| s.open_subagent(ses_id.clone(), w, cx));
     });
     split.read_with(cx, |s, cx| {
-        assert_eq!(s.tab(), RightTab::Agents);
+        assert_eq!(s.tab(), WorkstreamTab::Agents);
         assert_eq!(s.agents_tab().read(cx).selected_id(), Some(&ses_id));
     });
 

@@ -39,9 +39,40 @@ fn main() {
         let cards = all["workstreams"].as_array_mut().unwrap();
         cards.push(json!({"id":"ws_01JFW0000000000000000PAY38","title":"PAY-38 Correct taxes","state":"done","updated_at":"2026-12-14T16:10:00Z"}));
         cards.push(json!({"id":"ws_01JFW0000000000000000PAY22","title":"PAY-22 Invoice rounding","state":"archived","updated_at":"2026-12-12T10:20:00Z"}));
+        // Show both Home card sizes with event evidence, and the workstream-scoped pin grid.
+        let mut home: Value =
+            serde_json::from_str(include_str!("../../../fixtures/local_api/topics/home.json"))
+                .unwrap();
+        let mut pins: Value =
+            serde_json::from_str(include_str!("../../../fixtures/local_api/topics/pins.json"))
+                .unwrap();
+        for pin in pins["response"]["result"]["snapshot"]["pins"]
+            .as_array_mut()
+            .unwrap()
+        {
+            pin["workstream_id"] = json!("ws_01JFW0000000000000000PAY42");
+        }
+        let search: Value = serde_json::from_str(include_str!(
+            "../../../fixtures/local_api/methods/search.query.json"
+        ))
+        .unwrap();
+        let hits = &search["response"]["result"]["events"];
+        let mut proposal = home["pushes"][0]["data"]["proposal"].take();
+        let proposals = home["response"]["result"]["snapshot"]["proposals"]
+            .as_array_mut()
+            .unwrap();
+        proposals[0]["folders"] = json!(["/src/payments"]);
+        proposals[0]["events"] = json!([hits[0]["item"], hits[1]["item"]]);
+        proposal["events"] = json!([hits[2]["item"]]);
+        proposals.push(proposal);
         fake.handle("subscribe", move |r| {
-            (r.params["topic"] == "workstreams")
-                .then(|| (Response::ok(r.id, &snapshot).unwrap(), vec![]))
+            let data = match r.params["topic"].as_str()? {
+                "workstreams" => &snapshot,
+                "home" => &home["response"]["result"],
+                "pins" => &pins["response"]["result"],
+                _ => return None,
+            };
+            Some((Response::ok(r.id, data).unwrap(), vec![]))
         });
         board = cards.clone();
         fake.answer_with("workstreams.list", Response::ok(0, &all).unwrap());

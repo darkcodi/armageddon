@@ -1,4 +1,4 @@
-//! Right-pane Inbox tab for a single workstream.
+//! Inbox tab for a single workstream.
 //!
 //! Shows pending proposals (`Card`) and waiting agent asks (`AskBar`) belonging strictly to
 //! this workstream.
@@ -97,6 +97,13 @@ impl InboxTab {
 
     pub(crate) fn select_proposal(&mut self, id: ProposalId, cx: &mut Context<Self>) {
         self.selected = Some(SelectedItem::Proposal(id.clone()));
+        if self
+            .card
+            .as_ref()
+            .is_some_and(|c| c.read(cx).proposal().brief.id != id)
+        {
+            self.card = None;
+        }
         self.ask_bar = None;
         self.error = None;
         self.load_proposal(id, cx);
@@ -176,7 +183,7 @@ impl InboxTab {
         let bridges = Store::global(cx)
             .map(|s| s.read(cx).bridges().to_vec())
             .unwrap_or_default();
-        let card = cx.new(|cx| Card::new(proposal, &bridges, Size::Full, cx));
+        let card = cx.new(|cx| Card::new(proposal, &bridges, Size::Workstream, cx));
         cx.subscribe(&card, |this, card, act: &Act, cx| {
             this.handle_act(card, act.clone(), cx);
         })
@@ -308,111 +315,127 @@ impl Render for InboxTab {
                 ))
                 .into_any_element();
         }
-
-        let selector_strip = (total > 1).then(|| {
-            h_flex()
-                .w_full()
-                .flex_none()
-                .flex_wrap()
-                .gap(px(6.))
-                .px(px(16.))
-                .py(px(10.))
-                .border_b_1()
-                .border_color(theme.border)
-                .children(proposals.iter().map(|p| {
-                    let active = self.selected == Some(SelectedItem::Proposal(p.id.clone()));
-                    let id = p.id.clone();
-                    let label = crate::agents::words::visible(&row_title(p, &bridges));
-                    let pill = attribution_pill(p);
-                    h_flex()
-                        .id(SharedString::from(format!(
-                            "ws-inbox-item-{}",
-                            p.id.as_str()
-                        )))
-                        .h(px(28.))
-                        .px(px(10.))
-                        .gap(px(6.))
-                        .rounded(px(6.))
-                        .bg(if active {
-                            theme.accent
-                        } else {
-                            theme.secondary
-                        })
-                        .border_1()
-                        .border_color(theme.border)
-                        .cursor_pointer()
-                        .items_center()
-                        .max_w(px(260.))
-                        .when(p.needs_you, |r| {
-                            r.child(crate::ui::dot(states.needs_you.solid.0))
-                        })
-                        .child(text(12., 500, theme.foreground, label).truncate())
-                        .when_some(pill, |r, s| {
-                            r.child(text(11., 400, theme.muted_foreground, s).truncate())
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_proposal(id.clone(), cx);
-                        }))
-                }))
-                .children(asks.iter().map(|a| {
-                    let active = self.selected == Some(SelectedItem::Ask(a.id.clone()));
-                    let row = a.clone();
-                    h_flex()
-                        .id(SharedString::from(format!("ws-ask-item-{}", a.id.as_str())))
-                        .h(px(28.))
-                        .px(px(10.))
-                        .gap(px(6.))
-                        .rounded(px(6.))
-                        .bg(if active {
-                            theme.accent
-                        } else {
-                            theme.secondary
-                        })
-                        .border_1()
-                        .border_color(theme.border)
-                        .cursor_pointer()
-                        .items_center()
-                        .child(crate::ui::dot(states.needs_you.solid.0))
-                        .child(text(12., 500, theme.foreground, "Agent question"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_ask(row.clone(), cx);
-                        }))
-                }))
-        });
-
-        let body: gpui::AnyElement = if let Some(card) = self.card.clone() {
-            div()
-                .id("ws-inbox-card-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .child(card)
-                .into_any_element()
-        } else if let Some(bar) = self.ask_bar.clone() {
-            div()
-                .id("ws-inbox-ask-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .p(px(20.))
-                .child(bar)
-                .into_any_element()
-        } else if let Some(err) = self.error.clone() {
-            div()
-                .p(px(20.))
-                .child(text(13., 400, states.failed.foreground.0, err))
-                .into_any_element()
+        let surface = if theme.mode.is_dark() {
+            states.surface.0
         } else {
-            div()
-                .p(px(20.))
-                .child(text(13., 400, theme.muted_foreground, "Loading…"))
-                .into_any_element()
+            theme.background
         };
-
-        v_flex()
+        let card_box = || {
+            v_flex()
+                .flex_none()
+                .w_full()
+                .min_w_0()
+                .gap(px(8.))
+                .border_1()
+                .border_color(theme.border)
+                .rounded(px(12.))
+                .bg(surface)
+                .p(px(18.))
+        };
+        let now = crate::clock::Clock::current(cx);
+        let zone = jiff::tz::TimeZone::system();
+        let mut chosen = card_box().debug_selector(|| "ws-review".into());
+        if let Some(card) = self.card.clone() {
+            chosen = chosen.child(card);
+        } else if let Some(bar) = self.ask_bar.clone() {
+            chosen = chosen.child(bar);
+        } else if let Some(err) = self.error.clone() {
+            chosen = chosen.child(text(13., 400, states.failed.foreground.0, err));
+        } else {
+            chosen = chosen.child(text(13., 400, theme.muted_foreground, "Loading…"));
+        }
+        let mut queue = v_flex().w_full().gap(px(12.)).child(chosen);
+        for p in &proposals {
+            if self.selected == Some(SelectedItem::Proposal(p.id.clone())) {
+                continue;
+            }
+            let id = p.id.clone();
+            let why = p
+                .cause
+                .as_ref()
+                .map(|c| crate::inbox::words::cause_words(c, &bridges, now, &zone))
+                .or_else(|| p.why_now.clone());
+            let at = crate::clock::when(p.created_at.into(), now, &zone);
+            let meta = attribution_pill(p).map_or_else(|| at.clone(), |s| format!("{s} · {at}"));
+            queue = queue.child(
+                card_box()
+                    .id(SharedString::from(format!("ws-inbox-item-{id}")))
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(theme.muted_foreground))
+                    .child(
+                        h_flex()
+                            .gap(px(12.))
+                            .w_full()
+                            .child(
+                                text(
+                                    15.,
+                                    600,
+                                    theme.foreground,
+                                    crate::agents::words::visible(&row_title(p, &bridges)),
+                                )
+                                .flex_1()
+                                .min_w_0(),
+                            )
+                            .child(text(12., 400, theme.muted_foreground, meta)),
+                    )
+                    .when_some(why, |v, s| {
+                        v.child(text(
+                            13.,
+                            400,
+                            theme.muted_foreground,
+                            crate::agents::words::visible(&s),
+                        ))
+                    })
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.select_proposal(id.clone(), cx)),
+                    ),
+            );
+        }
+        for a in &asks {
+            if self.selected == Some(SelectedItem::Ask(a.id.clone())) {
+                continue;
+            }
+            let row = a.clone();
+            let at = crate::clock::when(a.asked_at.into(), now, &zone);
+            let role = crate::agents::words::role(a.kind);
+            queue = queue.child(
+                card_box()
+                    .id(SharedString::from(format!("ws-ask-item-{}", a.id)))
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(theme.muted_foreground))
+                    .child(
+                        h_flex()
+                            .gap(px(12.))
+                            .w_full()
+                            .child(
+                                text(
+                                    15.,
+                                    600,
+                                    theme.foreground,
+                                    format!("{role} asks for a decision"),
+                                )
+                                .flex_1(),
+                            )
+                            .child(text(12., 400, theme.muted_foreground, at)),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.select_ask(row.clone(), cx))),
+            );
+        }
+        div()
+            .id(SharedString::from(format!(
+                "ws-review-scroll-{:?}",
+                self.selected
+            )))
             .size_full()
-            .children(selector_strip)
-            .child(body)
+            .overflow_y_scroll()
+            .px(px(24.))
+            .py(px(20.))
+            .bg(if theme.mode.is_dark() {
+                theme.background
+            } else {
+                states.surface.0
+            })
+            .child(queue)
             .into_any_element()
     }
 }

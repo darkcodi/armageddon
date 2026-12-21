@@ -44,6 +44,7 @@ const NARROW: f32 = 1200.;
 
 pub(crate) struct Pins {
     workstream_id: Option<WorkstreamId>,
+    chat_visible: bool,
     focus: FocusHandle,
     scroll: gpui::ScrollHandle,
     local: HashMap<PinId, data::Local>,
@@ -63,6 +64,10 @@ pub(crate) struct Pins {
 }
 
 impl Pins {
+    pub(crate) fn show_chat(&mut self, show: bool, cx: &mut Context<Self>) {
+        self.chat_visible = show;
+        cx.notify();
+    }
     #[cfg(test)]
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
         Self::with_workstream(None, cx)
@@ -96,6 +101,7 @@ impl Pins {
         }
         Self {
             workstream_id,
+            chat_visible: true,
             focus: cx.focus_handle(),
             scroll: gpui::ScrollHandle::new(),
             local: HashMap::new(),
@@ -414,7 +420,11 @@ impl Pins {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let surface = States::current(cx).surface.0;
+        let surface = if self.workstream_id.is_some() && !cx.theme().mode.is_dark() {
+            cx.theme().background
+        } else {
+            States::current(cx).surface.0
+        };
         let muted = cx.theme().muted_foreground;
         let head = self.head(pin, live, window, cx);
         let id = pin.id.as_str().to_owned();
@@ -440,6 +450,9 @@ impl Pins {
             .relative()
             .min_w_0()
             .bg(surface)
+            .when(self.workstream_id.is_some(), |s| {
+                s.border_1().border_color(cx.theme().border)
+            })
             .rounded(px(12.))
             .pt(px(16.))
             .px(px(20.))
@@ -578,11 +591,20 @@ impl Render for Pins {
         let now = Clock::current(cx);
         let embedded = self.workstream_id.is_some();
         let columns: u16 = if embedded {
-            if f32::from(window.viewport_size().width) < 1360. {
-                1
+            let width = f32::from(window.viewport_size().width);
+            let rail = if crate::shell::Shell::is_narrow(window) {
+                0.
             } else {
-                2
-            }
+                crate::shell::SIDEBAR_WIDTH
+            };
+            let chat = if !self.chat_visible {
+                0.
+            } else if width < 1200. {
+                312.
+            } else {
+                340.
+            };
+            pin_columns(width - rail - chat)
         } else if f32::from(window.viewport_size().width) < NARROW {
             2
         } else {
@@ -624,7 +646,7 @@ impl Render for Pins {
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .child(if embedded {
-                v_flex().w_full().p(px(16.)).child(body)
+                v_flex().w_full().px(px(28.)).py(px(24.)).child(body)
             } else {
                 v_flex()
                     .w_full()
@@ -635,4 +657,15 @@ impl Render for Pins {
                     .child(body)
             })
     }
+}
+
+fn pin_columns(width: f32) -> u16 {
+    ((width - 56. + GAP) / (290. + GAP)).floor().max(1.) as u16
+}
+
+#[test]
+fn workstream_pins_allow_for_two_gutters_and_the_gap() {
+    assert_eq!(pin_columns(647.), 1);
+    assert_eq!(pin_columns(652.), 2);
+    assert_eq!(pin_columns(958.), 3);
 }

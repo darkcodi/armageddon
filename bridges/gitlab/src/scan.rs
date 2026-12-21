@@ -560,6 +560,7 @@ async fn scan_one_mr(ctx: &ScanCtx, mr: &MergeRequest) -> Result<TaskOutput, cli
             events::version_events_with_older(
                 &view,
                 &versions,
+                &discussions,
                 has_older,
                 ctx.window,
                 &mut out.found,
@@ -579,6 +580,7 @@ async fn scan_one_mr(ctx: &ScanCtx, mr: &MergeRequest) -> Result<TaskOutput, cli
                     events::version_events_with_older(
                         &view,
                         &versions,
+                        &discussions,
                         has_older,
                         ctx.window,
                         &mut out.found,
@@ -648,9 +650,12 @@ async fn scan_one_mr(ctx: &ScanCtx, mr: &MergeRequest) -> Result<TaskOutput, cli
                 events::discussion_events(&view, items, ctx.window, &mut out.found);
             }
             if vers_complete && let Some((items, has_older)) = &vers_arc {
+                let empty: &[Discussion] = &[];
+                let discussions_slice = disc_arc.as_deref().map_or(empty, Vec::as_slice);
                 events::version_events_with_older(
                     &view,
                     items,
+                    discussions_slice,
                     *has_older,
                     ctx.window,
                     &mut out.found,

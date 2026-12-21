@@ -395,42 +395,59 @@ pub(super) fn render_proposal_card(
                 )));
             } else {
                 for (idx, ev) in p.events.iter().enumerate() {
-                    let actor = event_actor_label(ev);
-                    let location = ev
-                        .event
-                        .location
-                        .as_ref()
-                        .map(|l| l.label.trim())
-                        .filter(|s| !s.is_empty())
-                        .map(collapse_visible);
                     let at = crate::clock::when(ev.event.occurred_at.into(), props.now, &tz);
-                    let preview = if ev.event.deleted {
-                        "Deleted".to_owned()
-                    } else {
-                        let snippet = event_snippet(ev);
-                        if ev.event.actor.is_none() {
-                            snippet
-                        } else if let Some(place) = location {
-                            format!("{actor} in {place}: {snippet}")
+                    let display = crate::events::display::EventDisplay::from_found(ev);
+                    let body: gpui::AnyElement =
+                        if display.context.is_some() || !display.commits.is_empty() {
+                            crate::events::display::render_event_display(
+                                &display,
+                                &format!("home-{pid_str}-{idx}"),
+                                true,
+                                cx,
+                            )
                         } else {
-                            format!("{actor}: {snippet}")
-                        }
-                    };
+                            let actor = event_actor_label(ev);
+                            let location = ev
+                                .event
+                                .location
+                                .as_ref()
+                                .map(|l| l.label.trim())
+                                .filter(|s| !s.is_empty())
+                                .map(collapse_visible);
+                            let preview = if ev.event.deleted {
+                                "Deleted".to_owned()
+                            } else {
+                                let snippet = event_snippet(ev);
+                                if ev.event.actor.is_none() {
+                                    snippet
+                                } else if let Some(place) = location {
+                                    format!("{actor} in {place}: {snippet}")
+                                } else {
+                                    format!("{actor}: {snippet}")
+                                }
+                            };
+                            text(13., 400, fg, preview)
+                                .line_height(px(22.))
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .into_any_element()
+                        };
                     let row = h_flex()
                         .w_full()
+                        .items_start()
                         .px(px(12.))
                         .py(px(10.))
                         .gap(px(10.))
                         .when(idx > 0, |el| el.border_t_1().border_color(border_subtle))
                         .child(ui::source_badge(ev.bridge.as_str(), 22., cx))
+                        .child(body)
                         .child(
-                            text(13., 400, fg, preview)
+                            text(12., 400, subtle, at)
                                 .line_height(px(22.))
-                                .flex_1()
-                                .min_w_0()
-                                .truncate(),
-                        )
-                        .child(text(12., 400, subtle, at).tabular().flex_none());
+                                .tabular()
+                                .flex_none(),
+                        );
                     list = list.child(row);
                 }
             }

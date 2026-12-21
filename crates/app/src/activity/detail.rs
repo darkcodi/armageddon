@@ -312,6 +312,7 @@ impl Activity {
         let mut color = muted;
         let mut source = String::new();
         let mut content = None;
+        let mut event_context: Option<AnyElement> = None;
         match &row.item {
             Happened::Action { proposal, answered } => {
                 if let What::Action(a) = &proposal.what {
@@ -377,6 +378,29 @@ impl Activity {
             }
             Happened::Event { event } => {
                 source = source_display_name(event.bridge.as_str());
+                let display = crate::events::display::EventDisplay::from_found(event);
+                let detail_key = format!("activity-{}", row.id.as_str());
+                if let Some(ctx) = &display.context {
+                    meta = source.clone();
+                    event_context = Some(crate::events::display::render_context_line(
+                        ctx,
+                        &detail_key,
+                        cx,
+                    ));
+                }
+                let commits_el = (!display.commits.is_empty()).then(|| {
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .children(crate::events::display::render_commit_chips(
+                            &display.commits,
+                            &detail_key,
+                            cx,
+                        ))
+                        .into_any_element()
+                });
                 if let Some(s) = &event.event.text {
                     if event.event.title.is_none() {
                         heading = event
@@ -386,16 +410,25 @@ impl Activity {
                             .map(visible)
                             .unwrap_or_else(|| visible(event.event.kind.as_str()));
                     }
-                    content = Some(
-                        look::preview_box(false, cx)
-                            .child(look::rich(
-                                &markdown::plain(&visible(s.as_str())),
-                                15.,
-                                t.foreground,
-                                cx,
-                            ))
+                    let text_box = look::preview_box(false, cx)
+                        .child(look::rich(
+                            &markdown::plain(&visible(s.as_str())),
+                            15.,
+                            t.foreground,
+                            cx,
+                        ))
+                        .into_any_element();
+                    content = Some(match commits_el {
+                        Some(chips) => v_flex()
+                            .w_full()
+                            .gap(px(10.))
+                            .child(chips)
+                            .child(text_box)
                             .into_any_element(),
-                    );
+                        None => text_box,
+                    });
+                } else if let Some(chips) = commits_el {
+                    content = Some(chips);
                 }
                 state = format!("Received at {}", when(event.received_at.as_jiff()));
             }
@@ -452,7 +485,23 @@ impl Activity {
                 )
                 .debug_selector(|| "activity-title".into()),
             )
-            .child(text(13., 400, muted, meta).mt(px(4.)).mb(px(14.)))
+            .child(match event_context {
+                Some(ctx) => h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(6.))
+                    .mt(px(4.))
+                    .mb(px(14.))
+                    .child(text(13., 400, muted, meta).flex_none())
+                    .child(text(13., 400, States::current(cx).foreground_subtle.0, "·").flex_none())
+                    .child(div().flex_1().min_w_0().child(ctx))
+                    .into_any_element(),
+                None => text(13., 400, muted, meta)
+                    .mt(px(4.))
+                    .mb(px(14.))
+                    .into_any_element(),
+            })
             .children(content)
             .child(status)
             .when(!origin.is_empty(), |v| {

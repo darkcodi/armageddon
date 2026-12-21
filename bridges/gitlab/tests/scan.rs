@@ -77,6 +77,11 @@ async fn reviews_report_requests_comments_approvals_and_pushes() {
         pushed["fields"]["head_sha"],
         "a41c9e2f0b6d4c1e9a7f3b5d2c8e6a4f1b0d9c7e"
     );
+    assert_eq!(
+        pushed["fields"]["commits"],
+        json!(["a41c9e2f0b6d4c1e9a7f3b5d2c8e6a4f1b0d9c7e"])
+    );
+    assert_eq!(pushed["actor"]["name"], "sam");
 
     let calls = world.lock().unwrap().calls.clone();
     let listed = calls
@@ -932,4 +937,60 @@ async fn fatal_error_aborts_remaining_concurrent_mr_tasks_and_keeps_completed_ev
         }
         other => panic!("expected Partial(RateLimited), got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn multi_commit_push_lists_all_commits_from_html_system_note() {
+    let app = Router::new().fallback(move |uri: Uri| async move {
+        let path = uri.path();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-next-page", HeaderValue::from_static(""));
+        let body = match path {
+            "/api/v4/projects/pay%2Fapi/merge_requests" => {
+                json!([make_mr(401, "2026-12-15T09:55:00.000Z")])
+            }
+            "/api/v4/projects/3/merge_requests/401/discussions" => json!([
+                {
+                    "id": "d401",
+                    "notes": [system(
+                        4010,
+                        user(12, "sam", "Sam Patel"),
+                        "2026-12-15T09:55:01.000Z",
+                        "added 4 commits\n\n<ul><li>00001111...00002222 - 2 commits from branch <code>main</code></li><li>1111aaaa - First fix</li><li>a41c9e2f - Retry budget</li></ul>\n\n[Compare with previous version](/pay/api/-/merge_requests/401/diffs?diff_id=42&start_sha=5e0f2a7c)"
+                    )]
+                }
+            ]),
+            "/api/v4/projects/3/merge_requests/401/versions" => json!([
+                {
+                    "id": 42,
+                    "head_commit_sha": "a41c9e2f0b6d4c1e9a7f3b5d2c8e6a4f1b0d9c7e",
+                    "created_at": "2026-12-15T09:55:00.000Z"
+                },
+                {
+                    "id": 41,
+                    "head_commit_sha": "5e0f2a7c9b4d1e6a3f8c0b2d7e9a4c6f1b3d5e80",
+                    "created_at": "2026-12-15T08:00:00.000Z"
+                }
+            ]),
+            _ => return (StatusCode::NOT_FOUND, headers, "{}".to_owned()),
+        };
+        (StatusCode::OK, headers, body.to_string())
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let session = custom_session(&url);
+    let events = complete(
+        scan(&session, "project:pay/api", window())
+            .await
+            .into_scanned(),
+    );
+    let pushed = find(&events, "gitlab:version:pay/api!401:42");
+    assert_eq!(pushed["title"], "New commits");
+    assert_eq!(pushed["actor"]["name"], "sam");
+    assert_eq!(
+        pushed["fields"]["commits"],
+        json!(["1111aaaa", "a41c9e2f0b6d4c1e9a7f3b5d2c8e6a4f1b0d9c7e"])
+    );
 }

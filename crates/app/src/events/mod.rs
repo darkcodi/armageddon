@@ -1,6 +1,8 @@
 //! Events view: filterable chronological list of stored bridge events with categorization status
 //! and manual relinking across workstreams.
 
+pub(crate) mod display;
+
 use std::collections::BTreeSet;
 
 use armageddon_proto::local_api::events::{
@@ -546,26 +548,6 @@ impl Render for EventsView {
         for (index, row) in self.rows.iter().enumerate() {
             let row_key = format!("{}-{}", row.event.bridge, row.event.event.id);
             let event = &row.event.event;
-            let actor = event
-                .actor
-                .as_ref()
-                .map(|a| a.display_name.as_deref().unwrap_or(&a.name));
-            let mut snippet = if event.deleted {
-                "Deleted event".to_owned()
-            } else {
-                event
-                    .title
-                    .as_deref()
-                    .or_else(|| event.text.as_ref().map(|t| t.as_str()))
-                    .unwrap_or(event.kind.as_str())
-                    .to_owned()
-            };
-            if let Some(actor) = actor
-                && !event.deleted
-                && !snippet.starts_with(actor)
-            {
-                snippet = format!("{actor}: {snippet}");
-            }
             let ts = crate::clock::when(event.occurred_at.into(), now, &zone);
             let is_relinking = self
                 .relinking
@@ -606,12 +588,7 @@ impl Render for EventsView {
                                 .items_start()
                                 .gap(px(10.))
                                 .child(ui::source_badge(row.event.bridge.as_str(), 22., cx))
-                                .child(
-                                    text(13., 400, fg, visible(&snippet))
-                                        .flex_1()
-                                        .min_w_0()
-                                        .line_height(px(22.)),
-                                ),
+                                .child(display::render_event_body(&row.event, &row_key, cx)),
                         )
                         .child(
                             v_flex()
@@ -956,5 +933,215 @@ mod tests {
         assert_eq!(opts.len(), 2);
         assert_eq!(opts[0].id, ws_active);
         assert_eq!(opts[1].id, ws_done);
+    }
+
+    #[gpui::test]
+    fn events_view_renders_and_opens_gitlab_mr_commits_and_slack_channel_thread_links(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use armageddon_proto::local_api::wire::Response;
+        use gpui::{AppContext as _, size};
+        use serde_json::json;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        cx.executor().allow_parking();
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake = crate::api::fake::FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+
+        let rows = json!([
+            {
+                "event": {
+                    "bridge": "gitlab",
+                    "event": {
+                        "id": "gitlab:version:pay/api!118:12",
+                        "kind": "change.updated",
+                        "occurred_at": "2026-12-15T09:53:00Z",
+                        "scope": "reviews",
+                        "subject": "gitlab:mr:pay/api!118",
+                        "subject_title": "!118 Retry budget for the payment client",
+                        "title": "New commits",
+                        "actor": {"id": "12", "name": "sam", "display_name": "Sam Patel"},
+                        "location": {
+                            "ref": "gitlab:project:pay/api",
+                            "label": "pay/api",
+                            "url": "https://gitlab.example.com/pay/api"
+                        },
+                        "url": "https://gitlab.example.com/pay/api/-/merge_requests/118/diffs?diff_id=12",
+                        "fields": {
+                            "head_sha": "a41c9e2f0b6d4c1e9a7f3b5d2c8e6a4f1b0d9c7e",
+                            "commits": [
+                                "1111aaaa",
+                                "a41c9e2f0b6d4c1e9a7f3b5d2c8e6a4f1b0d9c7e"
+                            ]
+                        }
+                    },
+                    "observed_at": "2026-12-15T09:53:05Z",
+                    "received_at": "2026-12-15T09:53:05Z",
+                    "revised_at": "2026-12-15T09:53:05Z",
+                    "revision": 1
+                },
+                "status": {"status": "pending"}
+            },
+            {
+                "event": {
+                    "bridge": "slack",
+                    "event": {
+                        "id": "slack:msg:C0123:1734259200.000100",
+                        "kind": "message.mention",
+                        "occurred_at": "2026-12-15T09:21:00Z",
+                        "scope": "mentions",
+                        "subject": "slack:msg:C0123:1734259000.000050",
+                        "subject_title": "#team-payments: release planning",
+                        "text": "@zzz can you look at PAY-42?",
+                        "actor": {"id": "U0DANA", "name": "dana", "display_name": "Dana Kim"},
+                        "location": {
+                            "ref": "slack:channel:C0123",
+                            "label": "#team-payments",
+                            "url": "https://acme.slack.com/archives/C0123"
+                        },
+                        "url": "https://acme.slack.com/archives/C0123/p1734259200000100?thread_ts=1734259000.000050&cid=C0123"
+                    },
+                    "observed_at": "2026-12-15T09:21:40Z",
+                    "received_at": "2026-12-15T09:21:42Z",
+                    "revised_at": "2026-12-15T09:21:42Z",
+                    "revision": 1
+                },
+                "status": {"status": "pending"}
+            },
+            {
+                "event": {
+                    "bridge": "slack",
+                    "event": {
+                        "id": "slack:msg:C0123:1734199920.000300",
+                        "kind": "message.channel",
+                        "occurred_at": "2026-12-14T16:12:00Z",
+                        "scope": "channel:C0123",
+                        "subject": "slack:msg:C0123:1734199920.000300",
+                        "text": "Top level note",
+                        "actor": {"id": "U0DANA", "name": "dana", "display_name": "Dana Kim"},
+                        "location": {
+                            "ref": "slack:channel:C0123",
+                            "label": "#team-payments",
+                            "url": "https://acme.slack.com/archives/C0123"
+                        },
+                        "url": "https://acme.slack.com/archives/C0123/p1734199920000300"
+                    },
+                    "observed_at": "2026-12-14T16:12:01Z",
+                    "received_at": "2026-12-14T16:12:01Z",
+                    "revised_at": "2026-12-14T16:12:01Z",
+                    "revision": 1
+                },
+                "status": {"status": "pending"}
+            }
+        ]);
+        fake.handle("events.list", move |r| {
+            Some((Response::ok(r.id, &json!({"items": rows})).ok()?, vec![]))
+        });
+
+        let config = crate::api::store::Config {
+            socket: Ok(fake.path().to_owned()),
+            cache: None,
+            backoff: vec![Duration::from_secs(1)],
+            start_patience: Duration::from_secs(10),
+            starter: Arc::new(|| Err(std::io::Error::other("fixture"))),
+            binary: None,
+        };
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx).unwrap();
+            cx.set_global(crate::clock::Clock::Fixed(
+                "2026-12-15T11:24:00Z".parse().unwrap(),
+            ));
+            let store = cx.new(|cx| crate::api::store::Store::live(config, cx));
+            cx.set_global(crate::api::store::StoreHandle(store));
+        });
+        let (view, cx) = cx.add_window_view(EventsView::new);
+        cx.simulate_resize(size(px(1280.), px(720.)));
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            cx.run_until_parked();
+            if cx.update(|_, cx| Store::global(cx).unwrap().read(cx).client().connected()) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "store did not connect");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        view.update(cx, |v, cx| v.reload(cx));
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            cx.run_until_parked();
+            if view.read_with(cx, |v, _| v.rows().len() == 3) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "events did not load");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let gl_mr_bounds = cx
+            .debug_bounds("event-gitlab-link-gitlab-gitlab:version:pay/api!118:12")
+            .expect("GitLab MR link rendered");
+        let commit1_bounds = cx
+            .debug_bounds("event-commit-gitlab-gitlab:version:pay/api!118:12-1111aaaa")
+            .expect("first commit SHA link rendered");
+        let commit2_bounds = cx
+            .debug_bounds("event-commit-gitlab-gitlab:version:pay/api!118:12-a41c9e2f")
+            .expect("second commit SHA link rendered");
+        let sl_ch_bounds = cx
+            .debug_bounds("event-slack-channel-slack-slack:msg:C0123:1734259200.000100")
+            .expect("Slack channel link rendered");
+        let sl_th_bounds = cx
+            .debug_bounds("event-slack-thread-slack-slack:msg:C0123:1734259200.000100")
+            .expect("Slack thread link rendered");
+        assert!(
+            cx.debug_bounds("event-slack-channel-slack-slack:msg:C0123:1734199920.000300")
+                .is_some(),
+            "top-level Slack channel link rendered"
+        );
+        assert!(
+            cx.debug_bounds("event-slack-thread-slack-slack:msg:C0123:1734199920.000300")
+                .is_none(),
+            "top-level Slack message must not render a thread link"
+        );
+
+        cx.simulate_click(gl_mr_bounds.center(), Default::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://gitlab.example.com/pay/api/-/merge_requests/118")
+        );
+
+        cx.simulate_click(commit1_bounds.center(), Default::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://gitlab.example.com/pay/api/-/commit/1111aaaa")
+        );
+
+        cx.simulate_click(commit2_bounds.center(), Default::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some(
+                "https://gitlab.example.com/pay/api/-/commit/a41c9e2f0b6d4c1e9a7f3b5d2c8e6a4f1b0d9c7e"
+            )
+        );
+
+        cx.simulate_click(sl_ch_bounds.center(), Default::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://acme.slack.com/archives/C0123")
+        );
+
+        cx.simulate_click(sl_th_bounds.center(), Default::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some(
+                "https://acme.slack.com/archives/C0123/p1734259200000100?thread_ts=1734259000.000050&cid=C0123"
+            )
+        );
     }
 }

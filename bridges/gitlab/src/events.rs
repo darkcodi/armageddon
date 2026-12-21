@@ -313,8 +313,14 @@ fn system_note(view: &MrView<'_>, note: &Note, at: Timestamp) -> Option<Draft> {
 }
 
 /// A push: each diff version but the first, which came with the MR.
-pub fn version_events(view: &MrView<'_>, versions: &[Version], window: Window, found: &mut Found) {
-    version_events_with_older(view, versions, false, window, found);
+pub fn version_events(
+    view: &MrView<'_>,
+    versions: &[Version],
+    discussions: &[Discussion],
+    window: Window,
+    found: &mut Found,
+) {
+    version_events_with_older(view, versions, discussions, false, window, found);
 }
 
 /// Like [`version_events`], but when `has_older` is true (pagination stopped early after passing
@@ -323,6 +329,7 @@ pub fn version_events(view: &MrView<'_>, versions: &[Version], window: Window, f
 pub fn version_events_with_older(
     view: &MrView<'_>,
     versions: &[Version],
+    discussions: &[Discussion],
     has_older: bool,
     window: Window,
     found: &mut Found,
@@ -335,6 +342,7 @@ pub fn version_events_with_older(
         };
         Some(min_id)
     };
+    let push_notes = extract_push_notes(discussions);
     for version in versions.iter().filter(|v| Some(v.id) != first) {
         let Some(at) = time(&version.created_at).filter(|t| window.contains(*t)) else {
             continue;
@@ -343,14 +351,227 @@ pub fn version_events_with_older(
             "gitlab:version:{}!{}:{}",
             view.path, view.mr.iid, version.id
         );
+        let matched = match_push_note(&push_notes, version, at);
+        let commits = version_commits(version, matched);
         let mut draft = view.draft(id, "change.updated", at);
         draft.title = Some("New commits".to_owned());
         draft.url = Some(format!("{}/diffs?diff_id={}", view.mr.web_url, version.id));
+        if let Some(note) = matched {
+            draft.actor = Some(view.actor(note.author));
+        }
         draft
             .fields
             .insert("head_sha".into(), json!(version.head_commit_sha));
+        if !commits.is_empty() {
+            draft.fields.insert("commits".into(), json!(commits));
+        }
         found.add(draft);
     }
+}
+
+struct PushNote<'a> {
+    author: &'a UserRef,
+    created_at: Option<Timestamp>,
+    diff_id: Option<u64>,
+    commits: Vec<String>,
+}
+
+fn extract_push_notes(discussions: &[Discussion]) -> Vec<PushNote<'_>> {
+    let mut notes = Vec::new();
+    for discussion in discussions {
+        for note in &discussion.notes {
+            if !note.system {
+                continue;
+            }
+            let body = note.body.trim();
+            let first_line = body.lines().next().unwrap_or_default().trim();
+            if !first_line.starts_with("added ") || !first_line.contains(" commit") {
+                continue;
+            }
+            let commits = parse_push_note_commits(body);
+            let diff_id = parse_diff_id(body);
+            if commits.is_empty() && diff_id.is_none() {
+                continue;
+            }
+            notes.push(PushNote {
+                author: &note.author,
+                created_at: time(&note.created_at),
+                diff_id,
+                commits,
+            });
+        }
+    }
+    notes
+}
+
+fn match_push_note<'a>(
+    notes: &'a [PushNote<'a>],
+    version: &Version,
+    version_at: Timestamp,
+) -> Option<&'a PushNote<'a>> {
+    if let Some(exact) = notes.iter().find(|n| n.diff_id == Some(version.id)) {
+        return Some(exact);
+    }
+    let head = version.head_commit_sha.to_ascii_lowercase();
+    if !is_commit_sha(&head) {
+        return None;
+    }
+    const MAX_SKEW_SECS: u64 = 300;
+    notes
+        .iter()
+        .filter(|n| n.diff_id.is_none())
+        .filter(|n| {
+            n.commits
+                .iter()
+                .any(|c| head.starts_with(c.as_str()) || c.starts_with(head.as_str()))
+        })
+        .filter_map(|n| {
+            let skew = n.created_at.map_or(0, |t| {
+                t.as_jiff()
+                    .as_second()
+                    .abs_diff(version_at.as_jiff().as_second())
+            });
+            (skew <= MAX_SKEW_SECS).then_some((skew, n))
+        })
+        .min_by_key(|(skew, _)| *skew)
+        .map(|(_, n)| n)
+}
+
+fn version_commits(version: &Version, matched: Option<&PushNote<'_>>) -> Vec<String> {
+    let head = version.head_commit_sha.to_ascii_lowercase();
+    let head_valid = is_commit_sha(&head);
+    let mut commits: Vec<String> = Vec::new();
+    if let Some(note) = matched {
+        for sha in &note.commits {
+            let resolved = if head_valid && head.starts_with(sha.as_str()) {
+                head.clone()
+            } else {
+                sha.clone()
+            };
+            if !commits.contains(&resolved) {
+                commits.push(resolved);
+            }
+        }
+    }
+    if head_valid
+        && !commits
+            .iter()
+            .any(|c| c == &head || head.starts_with(c.as_str()))
+    {
+        commits.push(head);
+    }
+    commits
+}
+
+fn parse_diff_id(body: &str) -> Option<u64> {
+    for (idx, _) in body.match_indices("diff_id=") {
+        let valid_prefix = idx
+            .checked_sub(1)
+            .and_then(|i| body.as_bytes().get(i))
+            .is_some_and(|&b| matches!(b, b'?' | b'&'));
+        if !valid_prefix {
+            continue;
+        }
+        let Some(rest) = body.get(idx + "diff_id=".len()..) else {
+            continue;
+        };
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        if digits.is_empty() {
+            continue;
+        }
+        let after = rest.as_bytes().get(digits.len());
+        let valid_suffix = after
+            .is_none_or(|&b| matches!(b, b'&' | b')' | b'"' | b'\'' | b'#' | b' ' | b'\n' | b'\r'));
+        if valid_suffix && let Ok(id) = digits.parse::<u64>() {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// Extracts individual commit SHAs from GitLab's `added N commit(s)` system note body.
+/// Supports both modern HTML `<ul><li>...</li></ul>` lists and Markdown `* ...` / `- ...` lists,
+/// while skipping collapsed base-branch ranges such as `aaaa1111...bbbb2222 - N commits from branch`.
+fn parse_push_note_commits(body: &str) -> Vec<String> {
+    let mut commits = Vec::new();
+    let push_if_new = |commits: &mut Vec<String>, candidate: Option<String>| {
+        if let Some(sha) = candidate
+            && !commits.contains(&sha)
+        {
+            commits.push(sha);
+        }
+    };
+
+    // 1. HTML list items (`<li>...</li>`), used by modern GitLab's CommitService.
+    let mut rest = body;
+    while let Some((_, after_open)) = rest.split_once("<li") {
+        let is_li_tag = after_open
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| matches!(b, b'>' | b' ' | b'\t' | b'\r' | b'\n'));
+        if !is_li_tag {
+            rest = after_open;
+            continue;
+        }
+        let Some((_, after_tag)) = after_open.split_once('>') else {
+            break;
+        };
+        let (item, tail) = after_tag.split_once("</li>").unwrap_or((after_tag, ""));
+        push_if_new(&mut commits, leading_commit_sha(item));
+        rest = tail;
+    }
+
+    // 2. Markdown bullet list items (`* ...` or `- ...`), used by older GitLab and tests.
+    if commits.is_empty() {
+        for line in body.lines() {
+            let trimmed = line.trim_start();
+            if let Some(item) = trimmed
+                .strip_prefix("* ")
+                .or_else(|| trimmed.strip_prefix("- "))
+            {
+                push_if_new(&mut commits, leading_commit_sha(item));
+            }
+        }
+    }
+
+    commits
+}
+
+/// Extracts a standalone commit SHA (7..=40 hex chars) at the start of a commit list item,
+/// stripping optional leading HTML tags (`<a>`, `<code>`) or Markdown formatting (`` ` ``, `[`).
+/// Returns `None` for commit ranges (`aaaa1111...bbbb2222`).
+fn leading_commit_sha(item: &str) -> Option<String> {
+    let mut s = item.trim_start();
+    loop {
+        if let Some(after_lt) = s.strip_prefix('<') {
+            let (_, tail) = after_lt.split_once('>')?;
+            s = tail.trim_start();
+        } else if let Some(after_wrap) = s.strip_prefix('[').or_else(|| s.strip_prefix('`')) {
+            s = after_wrap.trim_start();
+        } else {
+            break;
+        }
+    }
+    let hex_len = s.bytes().take_while(u8::is_ascii_hexdigit).count();
+    if !(7..=40).contains(&hex_len) {
+        return None;
+    }
+    let after = s.as_bytes().get(hex_len);
+    // Reject commit ranges (`sha1...sha2` or `sha1..sha2`) and words that happen to start with hex.
+    let valid_end = after.is_none_or(|&b| {
+        matches!(
+            b,
+            b' ' | b'\t' | b'\r' | b'\n' | b'-' | b'<' | b']' | b'`' | b')' | b',' | b':'
+        )
+    });
+    if !valid_end {
+        return None;
+    }
+    s.get(..hex_len).map(str::to_ascii_lowercase)
+}
+
+pub fn is_commit_sha(text: &str) -> bool {
+    (7..=40).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// A pipeline of the MR that finished at `finished`, with the names of its failed jobs.
@@ -649,5 +870,120 @@ mod tests {
         assert_eq!(cut("héllo", 2), "h");
         assert_eq!(cut("héllo", 3), "hé");
         assert_eq!(cut("abc", 10), "abc");
+    }
+
+    #[test]
+    fn push_note_parser_handles_html_and_markdown_lists_and_skips_ranges() {
+        let html = "added 4 commits\n\n\
+            <link rel=\"stylesheet\">\
+            <ul>\
+            <li>aaaa1111...bbbb2222 - 2 commits from branch <code>main</code></li>\
+            <li>1111aaaa - First fix</li>\
+            <li><a href=\"/pay/api/-/commit/2222bbbb\">2222bbbb</a> - Linked fix</li>\
+            <li><code>3333cccc</code> - Code fix</li>\
+            </ul>\n\n\
+            [Compare with previous version](/pay/api/-/merge_requests/118/diffs?diff_id=42&start_sha=deadbeef)";
+        assert_eq!(
+            parse_push_note_commits(html),
+            ["1111aaaa", "2222bbbb", "3333cccc"]
+        );
+        assert_eq!(parse_diff_id(html), Some(42));
+
+        let markdown = "added 2 commits\n\n\
+            * aaaa1111...bbbb2222 - 3 commits from branch `main`\n\
+            * [`4444dddd`](https://gitlab.example.com/pay/api/-/commit/4444dddd) - Fix A\n\
+            - 5555eeee - Fix B\n";
+        assert_eq!(parse_push_note_commits(markdown), ["4444dddd", "5555eeee"]);
+        assert_eq!(parse_diff_id(markdown), None);
+        assert_eq!(parse_diff_id("other_diff_id=99"), None);
+        assert_eq!(parse_diff_id("?diff_id=12abc"), None);
+    }
+
+    #[test]
+    fn version_events_enumerate_commits_from_matching_push_note_and_fall_back_to_head() {
+        let mr: MergeRequest = serde_json::from_value(json!({
+            "iid": 118,
+            "project_id": 3,
+            "title": "Retry budget",
+            "state": "opened",
+            "created_at": "2026-12-15T08:00:00Z",
+            "updated_at": "2026-12-15T09:55:00Z",
+            "author": {"id": 12, "username": "sam", "name": "Sam Patel"},
+            "source_branch": "retry-budget",
+            "target_branch": "main",
+            "web_url": "https://gitlab.example.com/pay/api/-/merge_requests/118",
+            "references": {"full": "pay/api!118"}
+        }))
+        .unwrap();
+        let me = User {
+            id: 42,
+            username: "zzz".into(),
+            name: "Zed Ward".into(),
+        };
+        let view = MrView::new(&mr, &me, Origin::Scope("reviews")).unwrap();
+        let versions = vec![
+            Version {
+                id: 13,
+                head_commit_sha: "b2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+                created_at: "2026-12-15T09:55:00Z".into(),
+            },
+            Version {
+                id: 12,
+                head_commit_sha: "a1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                created_at: "2026-12-15T09:53:00Z".into(),
+            },
+            Version {
+                id: 11,
+                head_commit_sha: "0000000000000000000000000000000000000000".into(),
+                created_at: "2026-12-15T08:00:00Z".into(),
+            },
+        ];
+        let discussions = vec![Discussion {
+            id: "d12".into(),
+            notes: vec![Note {
+                id: 906,
+                body: "added 2 commits\n\n\
+                    <ul><li>9999aaaa - Prep</li><li>a1111111 - Main fix</li></ul>\n\n\
+                    [Compare with previous version](/pay/api/-/merge_requests/118/diffs?diff_id=12&start_sha=00000000)"
+                    .into(),
+                author: UserRef {
+                    id: 12,
+                    username: "sam".into(),
+                    name: Some("Sam Patel".into()),
+                },
+                created_at: "2026-12-15T09:53:02Z".into(),
+                system: true,
+                resolvable: false,
+                resolved: false,
+                position: None,
+            }],
+        }];
+        let window = Window::new(
+            Timestamp::parse("2026-12-15T09:50:00Z").unwrap(),
+            Timestamp::parse("2026-12-15T10:00:00Z").unwrap(),
+        )
+        .unwrap();
+        let mut found = Found::default();
+        version_events(&view, &versions, &discussions, window, &mut found);
+        assert!(found.problems.is_empty(), "{:?}", found.problems);
+        assert_eq!(found.events.len(), 2);
+
+        // Version 13 has no matching push note -> falls back to `[head_commit_sha]`.
+        let v13 = serde_json::to_value(&found.events[0]).unwrap();
+        assert_eq!(v13["id"], "gitlab:version:pay/api!118:13");
+        assert_eq!(
+            v13["fields"]["commits"],
+            json!(["b2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"])
+        );
+        assert!(v13.get("actor").is_none());
+
+        // Version 12 matches push note by diff_id -> lists both commits with head upgraded to 40 chars.
+        let v12 = serde_json::to_value(&found.events[1]).unwrap();
+        assert_eq!(v12["id"], "gitlab:version:pay/api!118:12");
+        assert_eq!(v12["actor"]["name"], "sam");
+        assert_eq!(
+            v12["fields"]["commits"],
+            json!(["9999aaaa", "a1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"])
+        );
     }
 }

@@ -175,14 +175,21 @@ pub(super) fn line(row: &ActivityItem, _now: jiff::Timestamp) -> Line {
         }
         Happened::Event { event: found } => {
             let e = &found.event;
-            let title = e
+            let display = crate::events::display::EventDisplay::from_found(found);
+            let raw_title = e
                 .title
                 .as_deref()
                 .or_else(|| e.text.as_ref().map(|t| t.as_str()))
                 .or(e.subject_title.as_deref())
                 .unwrap_or_else(|| e.kind.as_str());
+            let mut title = visible(raw_title);
+            if let Some(commits) = display.plain_commits() {
+                title.push_str(&format!(" · {commits}"));
+            }
             let mut meta = source_display_name(found.bridge.as_str());
-            if let Some(location) = &e.location {
+            if let Some(place) = display.plain_context() {
+                meta.push_str(&format!(" · {place}"));
+            } else if let Some(location) = &e.location {
                 meta.push_str(&format!(" · {}", visible(&location.label)));
             }
             Line {
@@ -191,7 +198,7 @@ pub(super) fn line(row: &ActivityItem, _now: jiff::Timestamp) -> Line {
                 } else {
                     "bell"
                 },
-                title: visible(title),
+                title,
                 meta,
                 state: String::new(),
             }

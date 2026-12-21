@@ -425,7 +425,13 @@ async fn thread(
         ));
     }
     if versions.complete {
-        events::version_events(&view, &versions.items, window, &mut found);
+        events::version_events(
+            &view,
+            &versions.items,
+            &discussions.items,
+            window,
+            &mut found,
+        );
     } else {
         found.problems.push(format!(
             "{} has more pushes than one answer holds",

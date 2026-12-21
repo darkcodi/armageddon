@@ -2,10 +2,12 @@
 
 use armageddon_proto::local_api::playbooks::PlaybookAutonomy;
 use armageddon_proto::local_api::proposals::{
-    PlaybookRef, Proposal, ProposalBrief, ProposalOrigin, SubagentCapability, Suggestion, What,
+    Author, PlaybookRef, Proposal, ProposalBrief, ProposalOrigin, SubagentCapability, Suggestion,
+    What,
 };
 use armageddon_proto::local_api::workstreams::{
-    Commitment, MAX_COMMITMENT_CHARS, MAX_WORKSTREAM_FOLDERS, Priority, WorkstreamState,
+    Commitment, MAX_COMMITMENT_CHARS, MAX_NOTE_CHARS, MAX_WORKSTREAM_FOLDERS, Priority,
+    WorkstreamState,
 };
 use armageddon_proto::local_api::{PlaybookId, ProposalId, SessionId, WorkstreamId};
 use gpui::TestAppContext;
@@ -13,6 +15,7 @@ use jiff::civil::Date;
 
 use super::folders::{remove_folder_at, validate_folder_path};
 use super::header::{priority_name, state_name};
+use super::notes_tab::{author_label, validate_note};
 use super::promises::{parse_due, promise_counts, validate_promise};
 use super::split::{WorkstreamSplit, WorkstreamTab};
 use crate::inbox::card::{attribution_pill, autonomy_label, capability_label};
@@ -294,6 +297,10 @@ fn split_routes_proposal_and_subagent_chips_and_toggles_chat(cx: &mut TestAppCon
         assert!(!s.chat_collapsed());
     });
 
+    split.update(cx, |s, cx| s.set_tab(WorkstreamTab::Notes, cx));
+    split.read_with(cx, |s, _| assert_eq!(s.tab(), WorkstreamTab::Notes));
+    assert!(cx.debug_bounds("ws-tab-Notes").is_some());
+
     split.update(cx, |s, cx| s.set_tab(WorkstreamTab::Pins, cx));
     split.read_with(cx, |s, _| assert_eq!(s.tab(), WorkstreamTab::Pins));
 
@@ -422,4 +429,247 @@ fn lead_chat_sidebar_resizes_by_dragging_and_persists_across_toggle_and_reset(
         cx.debug_bounds("ws-lead-chat").unwrap().size.width,
         px(340.)
     );
+}
+
+#[test]
+fn note_author_labels_and_validation() {
+    let ses: SessionId = "ses_01JFN000000000000000000001".parse().unwrap();
+    assert_eq!(author_label(&Author::You), "You");
+    assert_eq!(
+        author_label(&Author::Lead {
+            session: ses.clone()
+        }),
+        "Lead"
+    );
+    assert_eq!(
+        author_label(&Author::Subagent {
+            session: ses.clone(),
+            label: "Coder".into(),
+        }),
+        "Coder"
+    );
+    assert_eq!(
+        author_label(&Author::Subagent {
+            session: ses.clone(),
+            label: "   ".into(),
+        }),
+        "Subagent"
+    );
+    assert!(
+        author_label(&Author::Subagent {
+            session: ses,
+            label: "Coder\u{202e}".into(),
+        })
+        .contains("\\u{202e}")
+    );
+    assert_eq!(author_label(&Author::Categorizer), "Categorizer");
+    assert_eq!(author_label(&Author::Dev), "Dev");
+
+    assert!(validate_note("").is_err());
+    assert!(validate_note("   \n\t  ").is_err());
+    assert_eq!(
+        validate_note("  Line one\nLine two  "),
+        Ok("Line one\nLine two".to_owned())
+    );
+    assert_eq!(
+        validate_note(&"é".repeat(MAX_NOTE_CHARS)),
+        Ok("é".repeat(MAX_NOTE_CHARS))
+    );
+    assert!(validate_note(&"x".repeat(MAX_NOTE_CHARS + 1)).is_err());
+}
+
+#[gpui::test]
+fn workstream_notes_tab_loads_and_adds_notes(cx: &mut TestAppContext) {
+    use armageddon_proto::local_api::wire::Response;
+    use gpui::{AppContext as _, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+
+    cx.executor().allow_parking();
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake = crate::api::fake::FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+
+    let ws_id: WorkstreamId = "ws_01JFW0000000000000000PAY42".parse().unwrap();
+    let ws_snapshot = json!({
+        "topic": "workstreams",
+        "seq": 1,
+        "snapshot": {
+            "workstreams": [
+                {"id": ws_id, "title": "PAY-42 Refunds", "state": "doing", "updated_at": "2026-12-15T11:00:00Z"}
+            ]
+        }
+    });
+    fake.handle("subscribe", move |r| {
+        if r.params["topic"] == "workstreams" {
+            return Some((Response::ok(r.id, &ws_snapshot).ok()?, vec![]));
+        }
+        None
+    });
+
+    let notes_state = Arc::new(Mutex::new(vec![
+        json!({
+            "id": "note_01JFN000000000000000000002",
+            "text": "Verified rounding edge case in pay/api!123.",
+            "by": {"by": "lead", "session": "ses_01JFN0000000000000000LEAD1"},
+            "at": "2026-12-15T11:10:00Z"
+        }),
+        json!({
+            "id": "note_01JFN000000000000000000001",
+            "text": "Finance wants half-up rounding.",
+            "by": {"by": "subagent", "session": "ses_01JFN000000000000000CODER1", "label": "Coder"},
+            "at": "2026-12-14T17:06:00Z"
+        }),
+    ]));
+    let add_calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+
+    let notes_get = notes_state.clone();
+    let ws_get = ws_id.clone();
+    fake.handle("workstreams.get", move |r| {
+        if r.params["id"] != ws_get.as_str() {
+            return None;
+        }
+        let notes = notes_get.lock().ok()?.clone();
+        let page = json!({
+            "head": {
+                "id": ws_get,
+                "title": "PAY-42 Refunds",
+                "state": "doing",
+                "updated_at": "2026-12-15T11:10:00Z"
+            },
+            "notes": notes
+        });
+        Some((Response::ok(r.id, &page).ok()?, vec![]))
+    });
+
+    let notes_add = notes_state.clone();
+    let add_log = add_calls.clone();
+    fake.handle("workstreams.note", move |r| {
+        add_log.lock().ok()?.push(r.params.clone());
+        let note = json!({
+            "id": "note_01JFN000000000000000000003",
+            "text": r.params["text"],
+            "by": {"by": "you"},
+            "at": "2026-12-15T11:24:00Z"
+        });
+        notes_add.lock().ok()?.insert(0, note.clone());
+        Some((Response::ok(r.id, &note).ok()?, vec![]))
+    });
+
+    let config = crate::api::store::Config {
+        socket: Ok(fake.path().to_owned()),
+        cache: None,
+        backoff: vec![std::time::Duration::from_millis(20)],
+        start_patience: std::time::Duration::from_secs(2),
+        binary: None,
+        starter: Arc::new(|| Err(std::io::Error::other("test"))),
+    };
+
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::theme::init(cx).unwrap();
+        let store = cx.new(|cx| crate::api::store::Store::live(config, cx));
+        cx.set_global(crate::api::store::StoreHandle(store));
+    });
+
+    let (split, cx) = cx.add_window_view(|w, cx| WorkstreamSplit::new(ws_id.clone(), w, cx));
+    cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(800.)));
+
+    let wait_until = |cx: &mut gpui::VisualTestContext,
+                      pred: &dyn Fn(&mut gpui::VisualTestContext) -> bool| {
+        for _ in 0..100 {
+            cx.run_until_parked();
+            if pred(cx) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("condition not met in time");
+    };
+
+    // Wait for Store connection and initial workstreams.get to populate Notes.
+    wait_until(cx, &|cx| {
+        split.read_with(cx, |s, cx| {
+            crate::api::store::Store::global(cx).is_some_and(|st| {
+                st.read(cx)
+                    .can(armageddon_proto::local_api::Capability::Operate)
+            }) && s.notes_tab().read(cx).notes().len() == 2
+        })
+    });
+
+    let click_selector = |cx: &mut gpui::VisualTestContext, selector: &str| {
+        let leaked: &'static str = Box::leak(selector.to_owned().into_boxed_str());
+        let pos = cx
+            .debug_bounds(leaked)
+            .unwrap_or_else(|| panic!("missing selector {selector}"))
+            .center();
+        cx.simulate_event(MouseDownEvent {
+            position: pos,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            position: pos,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+        });
+        cx.run_until_parked();
+    };
+
+    click_selector(cx, "ws-tab-Notes");
+    split.read_with(cx, |s, _| assert_eq!(s.tab(), WorkstreamTab::Notes));
+    assert!(
+        cx.debug_bounds("ws-note-note_01JFN000000000000000000002")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("ws-note-note_01JFN000000000000000000001")
+            .is_some()
+    );
+
+    // Submitting empty text surfaces a validation error without calling the daemon.
+    click_selector(cx, "ws-note-save");
+    split.read_with(cx, |s, cx| {
+        assert!(s.notes_tab().read(cx).error().is_some());
+    });
+    assert!(add_calls.lock().unwrap().is_empty());
+
+    // Enter a note and submit.
+    cx.update(|w, cx| {
+        let composer = split.read(cx).notes_tab().read(cx).composer().clone();
+        composer.update(cx, |c, cx| {
+            c.set_value("Check staging before Thursday release.".to_owned(), w, cx);
+        });
+    });
+    cx.run_until_parked();
+    click_selector(cx, "ws-note-save");
+
+    wait_until(cx, &|cx| {
+        split.read_with(cx, |s, cx| s.notes_tab().read(cx).notes().len() == 3)
+    });
+
+    split.read_with(cx, |s, cx| {
+        let tab = s.notes_tab().read(cx);
+        assert_eq!(tab.notes().len(), 3);
+        assert_eq!(
+            tab.notes()[0].text,
+            "Check staging before Thursday release."
+        );
+        assert_eq!(tab.notes()[0].by, Author::You);
+        assert_eq!(tab.composer().read(cx).value().as_ref(), "");
+        assert_eq!(tab.error(), None);
+        assert_eq!(tab.total_count(), 3);
+    });
+    assert!(
+        cx.debug_bounds("ws-note-note_01JFN000000000000000000003")
+            .is_some()
+    );
+
+    let calls = add_calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["id"], ws_id.as_str());
+    assert_eq!(calls[0]["text"], "Check staging before Thursday release.");
 }

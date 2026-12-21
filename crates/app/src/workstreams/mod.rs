@@ -6,6 +6,7 @@ pub(crate) mod create;
 mod folders;
 mod header;
 mod inbox_tab;
+mod notes_tab;
 mod promises;
 pub(crate) mod split;
 #[cfg(test)]

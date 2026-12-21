@@ -14,8 +14,9 @@ use super::agents_tab::AgentsTab;
 use super::chat::{LeadChat, LeadChatEvent};
 use super::header::{HeaderEvent, WorkstreamHeader};
 use super::inbox_tab::{AskLead, InboxTab};
+use super::notes_tab::{NotesChanged, NotesTab};
 use crate::activity::Activity;
-use crate::api::store::Store;
+use crate::api::{store::Store, words::call_error};
 use crate::pins::Pins;
 use crate::sidebars::{self, LeadChatDrag, Sidebars};
 use crate::ui::{StyledExt as _, text};
@@ -24,17 +25,25 @@ use crate::ui::{StyledExt as _, text};
 pub(crate) enum WorkstreamTab {
     #[default]
     Inbox,
+    Notes,
     Agents,
     Pins,
     Activity,
 }
 
 impl WorkstreamTab {
-    pub(crate) const ALL: [Self; 4] = [Self::Inbox, Self::Agents, Self::Pins, Self::Activity];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Inbox,
+        Self::Notes,
+        Self::Agents,
+        Self::Pins,
+        Self::Activity,
+    ];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Inbox => "Inbox",
+            Self::Notes => "Notes",
             Self::Agents => "Agents",
             Self::Pins => "Pins",
             Self::Activity => "Activity",
@@ -62,10 +71,12 @@ pub(crate) struct WorkstreamSplit {
     header: Entity<WorkstreamHeader>,
     chat: Entity<LeadChat>,
     inbox_tab: Entity<InboxTab>,
+    notes_tab: Entity<NotesTab>,
     agents_tab: Entity<AgentsTab>,
     pins: Entity<Pins>,
     activity: Entity<Activity>,
     last_version: Option<super::Version>,
+    page_request: u64,
     focus: FocusHandle,
 }
 
@@ -84,9 +95,15 @@ impl WorkstreamSplit {
         let header = cx.new(|cx| WorkstreamHeader::new(id.clone(), initial_head, cx));
         let chat = cx.new(|cx| LeadChat::new(initial_lead, window, cx));
         let inbox_tab = cx.new(|cx| InboxTab::new(id.clone(), cx));
+        let notes_tab = cx.new(|cx| NotesTab::new(id.clone(), window, cx));
         let agents_tab = cx.new(|cx| AgentsTab::new(id.clone(), cx));
         let pins = cx.new(|cx| Pins::for_workstream(id.clone(), cx));
         let activity = cx.new(|cx| Activity::for_workstream(id.clone(), cx));
+
+        cx.subscribe(&notes_tab, |this, _, _: &NotesChanged, cx| {
+            this.refresh_page(cx);
+        })
+        .detach();
 
         cx.subscribe_in(
             &header,
@@ -154,10 +171,12 @@ impl WorkstreamSplit {
             header,
             chat,
             inbox_tab,
+            notes_tab,
             agents_tab,
             pins,
             activity,
             last_version: super::version(cx),
+            page_request: 0,
             focus: cx.focus_handle(),
         };
         this.refresh_page(cx);
@@ -257,8 +276,17 @@ impl WorkstreamSplit {
         &self.agents_tab
     }
 
+    #[cfg(test)]
+    pub(crate) fn notes_tab(&self) -> &Entity<NotesTab> {
+        &self.notes_tab
+    }
+
     pub(crate) fn set_tab(&mut self, tab: WorkstreamTab, cx: &mut Context<Self>) {
+        let changed = self.tab != tab;
         self.tab = tab;
+        if changed && tab == WorkstreamTab::Notes {
+            self.refresh_page(cx);
+        }
         cx.notify();
     }
 
@@ -318,30 +346,45 @@ impl WorkstreamSplit {
         let Some(store) = Store::global(cx) else {
             return;
         };
+        self.page_request = self.page_request.wrapping_add(1);
+        let seq = self.page_request;
         let id = self.id.clone();
         let fut = store.update(cx, |s, _| s.call(&GetWorkstream { id }));
         cx.spawn(async move |this, cx| {
-            let Ok(page) = fut.await else {
-                return;
-            };
+            let result = fut.await;
             let _ = this.update(cx, |this, cx| {
-                if page.head.id != this.id {
+                if this.page_request != seq {
                     return;
                 }
-                let lead = page
-                    .lead_session
-                    .clone()
-                    .or_else(|| page.head.lead_session.clone());
-                let mut head = page.head.clone();
-                if head.folders.is_empty() && !page.folders.is_empty() {
-                    head.folders = page.folders.clone();
+                match result {
+                    Ok(page) => {
+                        if page.head.id != this.id {
+                            return;
+                        }
+                        let lead = page
+                            .lead_session
+                            .clone()
+                            .or_else(|| page.head.lead_session.clone());
+                        let mut head = page.head.clone();
+                        if head.folders.is_empty() && !page.folders.is_empty() {
+                            head.folders = page.folders.clone();
+                        }
+                        let commitments = page.commitments.clone();
+                        let notes = page.notes.clone();
+                        let notes_more = page.notes_more;
+                        this.page = Some(page);
+                        this.header
+                            .update(cx, |h, cx| h.sync(Some(head), commitments, cx));
+                        this.notes_tab
+                            .update(cx, |n, cx| n.sync(notes, notes_more, cx));
+                        this.chat.update(cx, |c, cx| c.set_session(lead, cx));
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        let msg = call_error(&e).to_owned();
+                        this.notes_tab.update(cx, |n, cx| n.set_load_error(msg, cx));
+                    }
                 }
-                let commitments = page.commitments.clone();
-                this.page = Some(page);
-                this.header
-                    .update(cx, |h, cx| h.sync(Some(head), commitments, cx));
-                this.chat.update(cx, |c, cx| c.set_session(lead, cx));
-                cx.notify();
             });
         })
         .detach();
@@ -352,6 +395,7 @@ impl Render for WorkstreamSplit {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let pending = self.inbox_tab.read(cx).pending_count(cx);
+        let notes = self.notes_tab.read(cx).total_count();
         let agents = self.agents_tab.read(cx).active_count(cx);
         let tab_bar = h_flex()
             .w_full()
@@ -365,6 +409,7 @@ impl Render for WorkstreamSplit {
                 let active = self.tab == tab;
                 let count = match tab {
                     WorkstreamTab::Inbox => pending,
+                    WorkstreamTab::Notes => notes,
                     WorkstreamTab::Agents => agents,
                     _ => 0,
                 };
@@ -398,6 +443,7 @@ impl Render for WorkstreamSplit {
             }));
         let content: gpui::AnyElement = match self.tab {
             WorkstreamTab::Inbox => self.inbox_tab.clone().into_any_element(),
+            WorkstreamTab::Notes => self.notes_tab.clone().into_any_element(),
             WorkstreamTab::Agents => self.agents_tab.clone().into_any_element(),
             WorkstreamTab::Pins => self.pins.clone().into_any_element(),
             WorkstreamTab::Activity => self.activity.clone().into_any_element(),

@@ -270,6 +270,30 @@ fn main() {
         }
         Some((Response::ok(r.id, &*p).ok()?, vec![]))
     });
+    let noting = shared.clone();
+    let note_seq = std::sync::atomic::AtomicU32::new(3);
+    fake.handle("workstreams.note", move |r| {
+        let text = r.params["text"].as_str()?.trim().to_owned();
+        if text.is_empty() {
+            return None;
+        }
+        let n = note_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let note = json!({
+            "id": format!("note_01JFN000000000000000000{n:03}"),
+            "text": text,
+            "by": {"by": "you"},
+            "at": "2026-12-15T11:24:00Z"
+        });
+        let mut p = noting.lock().ok()?;
+        if p["head"]["id"] == r.params["id"] {
+            if let Some(arr) = p["notes"].as_array_mut() {
+                arr.insert(0, note.clone());
+            } else {
+                p["notes"] = json!([note.clone()]);
+            }
+        }
+        Some((Response::ok(r.id, &note).ok()?, vec![]))
+    });
     let omitted = fixture["response"]["result"]["timeline"][6]["event"].clone();
     let conflict = std::env::args().any(|a| a == "--conflict");
     fake.handle("workstreams.mark_shown", move |r| {

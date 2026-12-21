@@ -10,10 +10,11 @@ requirements where the new frames leave details open.
 
 Use Inter, warm neutral surfaces, 1 px borders, 8 px controls and 12 px cards. The main
 action has a solid near-black fill in light mode and a near-white fill in dark mode.
-Use a blue focus ring. Use the bundled native bridge logos (GitLab, Jira, Sentry, Slack and
-Splunk) for the built-in bridges. Other sources keep their own initials. Each window has a
-resizable navigation column (232 px default). Below 1120 px the main sidebar can overlay the work
-area.
+Use a blue focus ring. Use the flaming comet/asteroid Armageddon icon for the app tile, taskbar,
+sidebar brand, onboarding mark and Settings → General. Use the bundled native bridge logos
+(GitLab, Jira, Sentry, Slack and Splunk) for the built-in bridges. Other sources keep their own
+initials. Each window has a resizable navigation column (232 px default). Below 1120 px the main
+sidebar can overlay the work area.
 
 | Export frames | Native behaviour |
 | --- | --- |
@@ -191,7 +192,7 @@ colour. Custom icons in [`mock/src/icons/`](mock/src/icons/) follow the same gri
 | Settings | `cable` (Bridges) · `shield-check` (Autonomy) · `list-checks` (Rules and memory) · `bell` (Attention) · `square-terminal` (Agents) · `sun-moon` (Appearance) · `settings` (General) |
 | Bridges | `lock` / `lock-open` (secret) · `eye` (reveal) · `copy` · `rotate-cw` (regenerate) · `circle-alert` (field error) · `info` |
 | Palette | `search` · `reply` · `arrow-right` · `external-link` · `eye` (watch) · `message-circle` (ask) |
-| Custom | `app-mark` (the A), `ws-doing`, `needs` (a filled dot) in [`mock/src/icons/`](mock/src/icons/) |
+| Custom | `app-mark` (flaming comet/asteroid), `ws-doing`, `needs` (a filled dot) in [`mock/src/icons/`](mock/src/icons/) |
 
 ## Keyboard
 

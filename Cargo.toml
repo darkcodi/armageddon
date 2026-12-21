@@ -68,6 +68,7 @@ http-body-util = "=0.1.5"
 # The daemon's accept loop, at axum's versions, for the header-read timeout axum::serve hides.
 hyper = { version = "=1.13.1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "=0.1.22", default-features = false, features = ["tokio", "server", "service"] }
+image = { version = "=0.25.10", default-features = false, features = ["png"] }
 jiff = { version = "=1.1.1", default-features = false, features = ["std", "serde"] }
 # No HTTP or file resolution: a schema's `$ref` is never fetched.
 jsonschema = { version = "=0.66.1", default-features = false }

@@ -11,6 +11,7 @@
 //! (`icons/16/inbox.svg`) serves the file with its stroke rewritten.
 
 use std::borrow::Cow;
+use std::sync::{Arc, OnceLock};
 
 use gpui::{App, AssetSource, Result, SharedString};
 use gpui_kit_assets::{Assets as KitAssets, icon_assets};
@@ -107,6 +108,28 @@ icon_assets!(
 /// Ours: `("icons/<name>.svg", bytes)`, from docs/design/mock/src/icons.
 const CUSTOM: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/custom_icons.rs"));
 
+/// Full-color Armageddon comet/asteroid app mark rendered via `gpui::img`.
+pub const APP_LOGO: &str = "logos/armageddon.svg";
+const APP_LOGO_BYTES: &[u8] = include_bytes!("../assets/logos/armageddon.svg");
+
+/// Embedded PNG of the app icon for the macOS Dock and About panel when running unbundled.
+pub const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon/256.png");
+
+/// Embedded 128×128 PNG decoded once into an RGBA image for Linux window icons (X11 `_NET_WM_ICON`
+/// and Wayland `xdg_toplevel_icon_v1`).
+const WINDOW_ICON_PNG: &[u8] = include_bytes!("../assets/icon/128.png");
+
+/// Decoded RGBA window icon for X11 and Wayland taskbars/switchers.
+pub fn window_icon() -> Option<Arc<image::RgbaImage>> {
+    static ICON: OnceLock<Option<Arc<image::RgbaImage>>> = OnceLock::new();
+    ICON.get_or_init(|| {
+        image::load_from_memory_with_format(WINDOW_ICON_PNG, image::ImageFormat::Png)
+            .ok()
+            .map(|decoded| Arc::new(decoded.into_rgba8()))
+    })
+    .clone()
+}
+
 /// Full-color SVG logos for the five native bridges, rendered via `gpui::img`.
 const LOGOS: &[(&str, &[u8])] = &[
     (
@@ -159,6 +182,9 @@ impl Assets {
     }
 
     fn load_plain(path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == APP_LOGO {
+            return Ok(Some(Cow::Borrowed(APP_LOGO_BYTES)));
+        }
         if let Some((_, bytes)) = CUSTOM.iter().find(|(p, _)| *p == path) {
             return Ok(Some(Cow::Borrowed(*bytes)));
         }
@@ -187,6 +213,7 @@ impl AssetSource for Assets {
         let mut all: Vec<SharedString> = CUSTOM
             .iter()
             .chain(LOGOS.iter())
+            .chain(std::iter::once(&(APP_LOGO, APP_LOGO_BYTES)))
             .map(|(p, _)| *p)
             .filter(|p| p.starts_with(path))
             .map(SharedString::from)
@@ -391,6 +418,20 @@ mod tests {
         }
         assert_eq!(logo_slug("confluence"), None);
         assert_eq!(logo_slug(""), None);
+    }
+
+    #[test]
+    fn app_logo_and_window_icon_are_embedded() {
+        let svg = load(APP_LOGO);
+        assert!(svg.contains("<svg"), "{APP_LOGO}");
+        assert_eq!(logo_slug("armageddon"), None);
+        assert_eq!(&APP_ICON_PNG[..8], b"\x89PNG\r\n\x1a\n");
+        let icon = window_icon().expect("embedded window icon decodes");
+        assert_eq!(icon.dimensions(), (128, 128));
+        assert!(
+            icon.pixels().any(|px| px.0[3] > 0),
+            "window icon should have visible pixels"
+        );
     }
 
     #[test]

@@ -109,6 +109,8 @@ fn a_path_shows_home_as_a_tilde_and_hidden_characters_escaped() {
 async fn version_and_the_data_folder_from_status(cx: &mut TestAppContext) {
     let (open, cx) = open(cx, Some(|_| {})).await;
     let version = cx.debug_bounds("general-version").unwrap();
+    let app_mark = cx.debug_bounds("general-app-mark").unwrap();
+    assert_eq!(app_mark.size, gpui::size(px(20.), px(20.)));
     let data = cx.debug_bounds("general-data").unwrap();
     assert!(version.bottom() <= data.top());
     assert!(cx.debug_bounds("general-show").is_some());

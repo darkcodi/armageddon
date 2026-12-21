@@ -22,6 +22,7 @@ getrandom.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
 gpui-kit-assets.workspace = true
+image.workspace = true
 # The local time zone, for the times the app shows (the offline pill's "showing 10:58").
 jiff = { workspace = true, features = ["tz-system", "tzdb-zoneinfo"] }
 serde.workspace = true

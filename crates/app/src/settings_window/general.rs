@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use armageddon_proto::local_api::{Capability, status::GetStatus};
 use gpui::{App, Context, FocusHandle, IntoElement, Render, Task, Window, prelude::*, px};
-use gpui_component::{ActiveTheme as _, v_flex};
+use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 
 use super::bridge_pages::{group, group_row};
 use crate::agents::words::visible;
@@ -126,7 +126,17 @@ impl Render for Page {
         let version = group_row(true, cx)
             .debug_selector(|| "general-version".into())
             .child(label("Version", cx))
-            .child(text(13., 400, fg, format!("Armageddon {VERSION}")));
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(
+                        gpui::div()
+                            .debug_selector(|| "general-app-mark".into())
+                            .child(ui::app_mark(20., cx)),
+                    )
+                    .child(text(13., 400, fg, format!("Armageddon {VERSION}"))),
+            );
         let data = self.data.as_deref().map(|path| {
             let show = ui::button(
                 "general-show",

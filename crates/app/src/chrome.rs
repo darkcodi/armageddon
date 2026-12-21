@@ -37,6 +37,7 @@ pub fn options(title: &str, width: f32, height: f32, min: (f32, f32), cx: &App) 
         // inbox-linux); where it insists on its own, it draws them.
         window_decorations: Some(WindowDecorations::Client),
         app_id: Some(APP_ID.into()),
+        icon: crate::assets::window_icon(),
         ..Default::default()
     }
 }
@@ -165,5 +166,13 @@ mod tests {
         assert_eq!(ids(false, true), ["maximize", "close"]);
         assert_eq!(ids(true, false), ["minimize", "close"]);
         assert_eq!(ids(false, false), ["close"]);
+    }
+
+    #[gpui::test]
+    fn window_options_attach_app_id_and_icon(cx: &mut gpui::TestAppContext) {
+        let opts = cx.update(|cx| options("Armageddon", 1440., 900., (1024., 680.), cx));
+        assert_eq!(opts.app_id.as_deref(), Some(APP_ID));
+        let icon = opts.icon.expect("window options include the app icon");
+        assert_eq!(icon.dimensions(), (128, 128));
     }
 }

@@ -233,10 +233,18 @@ pub(crate) fn radio_mark(on: bool, cx: &App) -> gpui::Div {
         .when(on, |d| d.child(dot(t.foreground)))
 }
 
-pub(crate) fn app_mark(side: f32, cx: &App) -> gpui::Div {
-    let (radius, size) = if side < 30. { (6., 11.) } else { (15., 26.) };
-    badge("A".into(), cx.theme().primary, side, radius, size)
-        .text_color(cx.theme().primary_foreground)
+pub(crate) fn app_mark(side: f32, _cx: &App) -> gpui::Div {
+    div()
+        .size(px(side))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            img(crate::assets::APP_LOGO)
+                .size(px(side))
+                .object_fit(ObjectFit::Contain),
+        )
 }
 
 pub(crate) fn keycap(label: impl Into<SharedString>, cx: &App) -> gpui::Div {

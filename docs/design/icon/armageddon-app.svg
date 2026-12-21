@@ -1,19 +1,166 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
-  <!-- Armageddon app icon. 1024 canvas, 824 tile (macOS grid); on Linux the tile may fill the canvas. -->
+  <!-- Armageddon app icon: flaming comet/asteroid on dark rounded tile (1024 canvas, 824 macOS grid). -->
   <defs>
-    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#26282e"/>
-      <stop offset="1" stop-color="#141518"/>
+    <linearGradient id="tile-bg" x1="0" y1="100" x2="0" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#24201e"/>
+      <stop offset="1" stop-color="#131110"/>
+    </linearGradient>
+    <radialGradient id="ember-glow" cx="440" cy="580" r="440" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#f97316" stop-opacity="0.30"/>
+      <stop offset="0.48" stop-color="#ea580c" stop-opacity="0.12"/>
+      <stop offset="1" stop-color="#131110" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="flame-outer" x1="250" y1="760" x2="790" y2="210" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#fde047"/>
+      <stop offset="0.22" stop-color="#fb923c"/>
+      <stop offset="0.58" stop-color="#ea580c"/>
+      <stop offset="1" stop-color="#991b1b"/>
+    </linearGradient>
+    <linearGradient id="flame-mid" x1="265" y1="740" x2="700" y2="290" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#fef9c3"/>
+      <stop offset="0.32" stop-color="#fbbf24"/>
+      <stop offset="0.72" stop-color="#f97316"/>
+      <stop offset="1" stop-color="#dc2626"/>
+    </linearGradient>
+    <linearGradient id="flame-core" x1="270" y1="735" x2="565" y2="430" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.35" stop-color="#fef08a"/>
+      <stop offset="0.78" stop-color="#fbbf24"/>
+      <stop offset="1" stop-color="#f97316" stop-opacity="0.9"/>
+    </linearGradient>
+    <radialGradient id="rock-base" cx="348" cy="642" r="165" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#625148"/>
+      <stop offset="0.45" stop-color="#3c322c"/>
+      <stop offset="0.82" stop-color="#241e1b"/>
+      <stop offset="1" stop-color="#191412"/>
+    </radialGradient>
+    <linearGradient id="rock-rim" x1="278" y1="688" x2="412" y2="566" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#fde68a" stop-opacity="0.9"/>
+      <stop offset="0.45" stop-color="#fb923c" stop-opacity="0.65"/>
+      <stop offset="1" stop-color="#ea580c" stop-opacity="0"/>
     </linearGradient>
     <filter id="drop" x="-10%" y="-10%" width="120%" height="125%">
-      <feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#000" flood-opacity=".28"/>
+      <feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#000000" flood-opacity="0.28"/>
     </filter>
+    <clipPath id="tile-clip">
+      <rect x="100" y="100" width="824" height="824" rx="186"/>
+    </clipPath>
+    <clipPath id="rock-clip">
+      <path d="M 304 686
+               C 276 658, 270 612, 288 574
+               C 304 540, 342 516, 382 514
+               C 418 512, 456 528, 476 558
+               C 496 588, 494 632, 472 666
+               C 450 700, 408 718, 366 716
+               C 338 714, 318 702, 304 686 Z"/>
+    </clipPath>
   </defs>
-  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#tile)" filter="url(#drop)"/>
-  <rect x="101.5" y="101.5" width="821" height="821" rx="184.5" fill="none" stroke="#ffffff" stroke-opacity=".09" stroke-width="3"/>
-  <g transform="translate(512 520) scale(23) translate(-12 -12.25)" fill="none" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M4 19.5 12 5l8 14.5" stroke="#eceef2" stroke-width="2.3"/>
-    <path d="M8.2 15.5h7.6" stroke="#eceef2" stroke-width="2.3"/>
-    <circle cx="12" cy="12.3" r="1.35" fill="#f5a524" stroke="none"/>
+
+  <!-- Base rounded tile -->
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#tile-bg)" filter="url(#drop)"/>
+
+  <g clip-path="url(#tile-clip)">
+    <!-- Subtle warm radial ember glow -->
+    <rect x="100" y="100" width="824" height="824" fill="url(#ember-glow)"/>
+
+    <!-- Outer sweeping fire plume -->
+    <path
+      d="M 258 754
+         C 206 700, 206 604, 264 532
+         C 316 468, 412 404, 514 316
+         C 562 274, 608 228, 646 186
+         C 626 244, 604 294, 588 332
+         C 656 274, 730 226, 810 198
+         C 778 278, 722 362, 650 434
+         C 696 410, 744 394, 790 388
+         C 734 468, 658 548, 574 622
+         C 488 698, 418 762, 344 776
+         C 306 784, 280 774, 258 754 Z"
+      fill="url(#flame-outer)"
+    />
+
+    <!-- Mid blazing orange-gold flame -->
+    <path
+      d="M 272 742
+         C 230 700, 230 622, 280 558
+         C 332 492, 434 424, 558 326
+         C 542 368, 528 402, 520 426
+         C 582 374, 650 328, 718 294
+         C 672 380, 600 464, 518 540
+         C 554 524, 588 514, 618 512
+         C 562 580, 488 650, 418 706
+         C 366 746, 306 774, 272 742 Z"
+      fill="url(#flame-mid)"
+    />
+
+    <!-- Incandescent yellow-white bow-shock collar -->
+    <path
+      d="M 282 732
+         C 248 698, 248 634, 288 582
+         C 328 530, 408 474, 516 402
+         C 480 462, 444 512, 424 548
+         C 468 518, 514 494, 554 480
+         C 502 554, 434 628, 378 682
+         C 340 718, 306 756, 282 732 Z"
+      fill="url(#flame-core)"
+    />
+
+    <!-- Sculpted asteroid body -->
+    <g clip-path="url(#rock-clip)">
+      <rect x="260" y="500" width="250" height="230" fill="url(#rock-base)"/>
+
+      <!-- Subtle rocky shadow crescent on trailing back-right -->
+      <path d="M 434 528 C 482 546, 502 606, 478 666 C 456 708, 402 726, 356 716 C 404 700, 444 654, 446 600 C 448 568, 442 544, 434 528 Z" fill="#15100e" fill-opacity="0.58"/>
+
+      <!-- Sculpted craters with dark basin and subtle sunlit rim -->
+      <g transform="rotate(-24 394 592)">
+        <ellipse cx="394" cy="592" rx="35" ry="26" fill="#171210" fill-opacity="0.82"/>
+        <ellipse cx="400" cy="596" rx="26" ry="18" fill="#2c2420" fill-opacity="0.56"/>
+        <path d="M 364 588 C 368 572, 392 565, 412 571" fill="none" stroke="#967a68" stroke-opacity="0.38" stroke-width="4" stroke-linecap="round"/>
+      </g>
+      <g transform="rotate(-18 342 652)">
+        <ellipse cx="342" cy="652" rx="20" ry="15" fill="#16110f" fill-opacity="0.78"/>
+        <ellipse cx="346" cy="654" rx="13" ry="9" fill="#2b221e" fill-opacity="0.5"/>
+      </g>
+      <circle cx="436" cy="648" r="13" fill="#16110f" fill-opacity="0.7"/>
+      <circle cx="332" cy="576" r="11" fill="#181311" fill-opacity="0.55"/>
+
+      <!-- Crisp thin molten rim along leading bottom-left edge -->
+      <path
+        d="M 304 686
+           C 276 658, 270 612, 288 574
+           C 304 540, 342 516, 382 514
+           C 418 512, 456 528, 476 558
+           C 496 588, 494 632, 472 666
+           C 450 700, 408 718, 366 716
+           C 338 714, 318 702, 304 686 Z"
+        fill="none"
+        stroke="url(#rock-rim)"
+        stroke-width="18"
+      />
+    </g>
+
+    <!-- Crisp outer asteroid edge -->
+    <path
+      d="M 304 686
+         C 276 658, 270 612, 288 574
+         C 304 540, 342 516, 382 514
+         C 418 512, 456 528, 476 558
+         C 496 588, 494 632, 472 666
+         C 450 700, 408 718, 366 716
+         C 338 714, 318 702, 304 686 Z"
+      fill="none"
+      stroke="#fef3c7"
+      stroke-opacity="0.22"
+      stroke-width="3"
+    />
+
+    <!-- Trailing fire sparks -->
+    <circle cx="518" cy="236" r="16" fill="#fbbf24"/>
+    <circle cx="762" cy="494" r="13" fill="#fb923c"/>
+    <circle cx="688" cy="196" r="9" fill="#fde047" fill-opacity="0.9"/>
   </g>
+
+  <!-- Subtle specular inner rim -->
+  <rect x="101.5" y="101.5" width="821" height="821" rx="184.5" fill="none" stroke="#ffffff" stroke-opacity="0.11" stroke-width="3"/>
 </svg>

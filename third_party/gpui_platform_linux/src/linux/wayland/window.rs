@@ -17,7 +17,7 @@ use wayland_backend::client::ObjectId;
 use wayland_client::WEnum;
 use wayland_client::{
     Proxy,
-    protocol::{wl_callback, wl_output, wl_seat, wl_surface},
+    protocol::{wl_buffer, wl_callback, wl_output, wl_seat, wl_shm, wl_shm_pool, wl_surface},
 };
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1;
 use wayland_protocols::wp::viewporter::client::wp_viewport;
@@ -26,6 +26,7 @@ use wayland_protocols::xdg::shell::client::xdg_popup;
 use wayland_protocols::xdg::shell::client::xdg_positioner;
 use wayland_protocols::xdg::shell::client::xdg_surface;
 use wayland_protocols::xdg::shell::client::xdg_toplevel::{self};
+use wayland_protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_v1;
 use wayland_protocols::{
     wp::fractional_scale::v1::client::wp_fractional_scale_v1,
     xdg::dialog::v1::client::xdg_dialog_v1::XdgDialogV1,
@@ -105,8 +106,104 @@ struct InProgressConfigure {
     tiling: Tiling,
 }
 
+struct WaylandToplevelIcon {
+    icon: xdg_toplevel_icon_v1::XdgToplevelIconV1,
+    buffer: wl_buffer::WlBuffer,
+    pool: wl_shm_pool::WlShmPool,
+    _file: std::fs::File,
+}
+
+impl Drop for WaylandToplevelIcon {
+    fn drop(&mut self) {
+        self.icon.destroy();
+        self.buffer.destroy();
+        self.pool.destroy();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn create_icon_shm_file(bytes: &[u8]) -> Option<std::fs::File> {
+    use std::io::Write as _;
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+
+    let fd = unsafe {
+        libc::memfd_create(
+            c"gpui-wayland-icon".as_ptr(),
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut file = std::fs::File::from(owned);
+    file.write_all(bytes).ok()?;
+    file.flush().ok()?;
+    Some(file)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn create_icon_shm_file(_bytes: &[u8]) -> Option<std::fs::File> {
+    None
+}
+
+fn attach_toplevel_icon(
+    globals: &Globals,
+    toplevel: &xdg_toplevel::XdgToplevel,
+    width: u32,
+    height: u32,
+    rgba_pixels: impl Iterator<Item = [u8; 4]>,
+) -> Option<WaylandToplevelIcon> {
+    use std::os::fd::AsFd as _;
+
+    let manager = globals.toplevel_icon_manager.as_ref()?;
+    if width == 0 || width != height {
+        return None;
+    }
+    let width_i32 = i32::try_from(width).ok()?;
+    let height_i32 = i32::try_from(height).ok()?;
+    let stride = width_i32.checked_mul(4)?;
+    let byte_len = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    let byte_len_i32 = i32::try_from(byte_len).ok()?;
+
+    let mut argb = Vec::with_capacity(byte_len);
+    for [r, g, b, a] in rgba_pixels {
+        let a16 = u16::from(a);
+        let pr = ((u16::from(r) * a16 + 127) / 255) as u8;
+        let pg = ((u16::from(g) * a16 + 127) / 255) as u8;
+        let pb = ((u16::from(b) * a16 + 127) / 255) as u8;
+        argb.extend_from_slice(&[pb, pg, pr, a]);
+    }
+
+    let file = create_icon_shm_file(&argb)?;
+    let pool = globals
+        .shm
+        .create_pool(file.as_fd(), byte_len_i32, &globals.qh, ());
+    let buffer = pool.create_buffer(
+        0,
+        width_i32,
+        height_i32,
+        stride,
+        wl_shm::Format::Argb8888,
+        &globals.qh,
+        (),
+    );
+    let icon = manager.create_icon(&globals.qh, ());
+    icon.add_buffer(&buffer, 1);
+    manager.set_icon(toplevel, Some(&icon));
+    Some(WaylandToplevelIcon {
+        icon,
+        buffer,
+        pool,
+        _file: file,
+    })
+}
+
 pub struct WaylandWindowState {
     surface_state: WaylandSurfaceState,
+    toplevel_icon: Option<WaylandToplevelIcon>,
     parent: Option<WaylandWindowStatePtr>,
     /// Child surfaces mapped to whether they block this window's input (dialogs
     /// block, popups don't). Children are closed before this window closes.
@@ -598,6 +695,7 @@ impl WaylandWindowState {
             WgpuRenderer::new(gpu_context, &raw_window, config, compositor_gpu)?
         };
 
+        let mut toplevel_icon = None;
         if let WaylandSurfaceState::Xdg(ref xdg_state) = surface_state {
             if let Some(title) = options.titlebar.and_then(|titlebar| titlebar.title) {
                 xdg_state.toplevel.set_title(title.to_string());
@@ -605,6 +703,16 @@ impl WaylandWindowState {
 
             if let Some(app_id) = options.app_id.as_ref() {
                 xdg_state.toplevel.set_app_id(app_id.clone());
+            }
+
+            if let Some(image) = options.icon.as_deref() {
+                toplevel_icon = attach_toplevel_icon(
+                    &globals,
+                    &xdg_state.toplevel,
+                    image.width(),
+                    image.height(),
+                    image.pixels().map(|px| px.0),
+                );
             }
 
             // Set max window size based on the GPU's maximum texture dimension.
@@ -617,6 +725,7 @@ impl WaylandWindowState {
 
         Ok(Self {
             surface_state,
+            toplevel_icon,
             parent,
             children: FxHashMap::default(),
             surface,
@@ -810,6 +919,9 @@ impl Drop for WaylandWindow {
         if let Some(decoration) = &state.surface_state.decoration() {
             decoration.destroy();
         }
+
+        // Destroy toplevel icon before xdg_toplevel so the icon outlives nothing it attaches to.
+        state.toplevel_icon.take();
 
         // Surface state might contain xdg_toplevel/xdg_surface which can be destroyed now that
         // decorations are gone. layer_surface has no dependencies.

@@ -18,8 +18,8 @@ zbus = { workspace = true, features = ["async-io"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 block2.workspace = true
 objc2.workspace = true
-objc2-app-kit.workspace = true
-objc2-foundation = { workspace = true, features = ["NSBundle", "NSError", "NSUUID"] }
+objc2-app-kit = { workspace = true, features = ["NSImage"] }
+objc2-foundation = { workspace = true, features = ["NSBundle", "NSData", "NSError", "NSUUID"] }
 objc2-user-notifications = { workspace = true, features = ["UNNotificationSound"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

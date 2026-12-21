@@ -566,7 +566,7 @@ impl Shell {
                             .bottom(px(16.))
                             .h(px(28.))
                             .gap(px(8.))
-                            .child(ui::app_mark(20., cx))
+                            .child(ui::app_mark(22., cx))
                             .child(text(14., 600, cx.theme().foreground, "Armageddon")),
                     )
                     .child(drag),

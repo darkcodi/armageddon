@@ -198,6 +198,7 @@ impl Global for Windows {}
 /// Everything before the first window: fonts, theme, keys, menus, clock.
 pub fn init(clock: Clock, cx: &mut App) -> Result<()> {
     gpui_component::init(cx);
+    armageddon_desktop::set_app_icon(assets::APP_ICON_PNG);
     assets::load_fonts(cx)?;
     theme::init(cx)?;
     actions(cx);

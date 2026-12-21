@@ -110,6 +110,9 @@ pub fn tool_call(name: &str, input: &Value) -> ToolCall {
                 })
         }
         (_, Some(McpTool::ProposePromise)) => Some(ToolCall::ProposePromise { proposal: None }),
+        (_, Some(McpTool::ProposeArchiveWorkstream)) => {
+            Some(ToolCall::ProposeArchiveWorkstream { proposal: None })
+        }
         (_, Some(McpTool::ProposeGitPush)) => {
             serde_json::from_value::<ProposeGitPush>(input.clone())
                 .ok()

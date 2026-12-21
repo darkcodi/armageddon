@@ -898,6 +898,30 @@ impl crate::mcp::ToolHost for FakeHost {
         })
     }
 
+    fn propose_archive_workstream(
+        &self,
+        _run: &crate::mcp::RunRef,
+        key: crate::mcp::CallKey,
+        a: crate::mcp::catalogue::ProposeArchiveWorkstream,
+    ) -> BoxFuture<'_, crate::mcp::host::ToolResult<crate::mcp::Done>> {
+        Box::pin(async move {
+            self.arrive(
+                McpTool::ProposeArchiveWorkstream,
+                serde_json::to_value(&a).unwrap_or(Value::Null),
+            )
+            .await;
+            let (id, repeated) = self.keyed(McpTool::ProposeArchiveWorkstream, key);
+            Self::done(
+                crate::mcp::DoneWords::WorkstreamArchiveProposed,
+                serde_json::json!({
+                    "proposal": id,
+                    "reason": a.reason,
+                    "repeated": repeated
+                }),
+            )
+        })
+    }
+
     fn ask_user(
         &self,
         _run: &crate::mcp::RunRef,

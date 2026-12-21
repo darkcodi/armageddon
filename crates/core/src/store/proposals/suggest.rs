@@ -4,6 +4,7 @@
 //! Supported variants:
 //! - `subagent.launch`: marks accepted and emits [`SubagentLaunchRequest`] in `Executed`.
 //! - `workstream.add_folder`: grants the local write folder and logs a `WorkstreamChange`.
+//! - `workstream.archive`: archives the workstream, logs a `WorkstreamChange`, and resets Activity.
 //! - `playbook.create` / `playbook.update`: inserts or updates a plain-English playbook.
 //! - `promise.add`: inserts a commitment on the workstream and logs a `WorkstreamChange`.
 //! - `bridge.setup`: acknowledged so the app opens the bridge's settings.
@@ -17,8 +18,10 @@ use armageddon_proto::local_api::proposals::{
 use armageddon_proto::local_api::rules::{
     FindingCategory, NewRule, RulePart, SUGGEST_AFTER, SUGGEST_WITHIN_DAYS,
 };
-use armageddon_proto::local_api::workstreams::AddCommitment;
-use armageddon_proto::local_api::{ProposalBrief, ProposalId, StateName, WorkstreamId};
+use armageddon_proto::local_api::workstreams::{AddCommitment, WorkstreamState};
+use armageddon_proto::local_api::{
+    ApiError, ApiErrorCode, ProposalBrief, ProposalId, StateName, WorkstreamId,
+};
 use armageddon_proto::{ActionKind, Actor, BridgeId, Timestamp};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -418,6 +421,32 @@ pub(super) fn withdraw_covered_rule_suggestions(
     Ok(())
 }
 
+pub(super) fn withdraw_archive_suggestions(
+    conn: &Connection,
+    workstream: &WorkstreamId,
+    now: jiff::Timestamp,
+    out: &mut Executed,
+) -> Result<(), StoreError> {
+    let ids: Vec<String> = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id FROM proposals
+             WHERE workstream_id = ?1
+               AND json_extract(suggestion, '$.suggestion') = 'workstream.archive'
+               AND state_name IN ('pending', 'deferred', 'hidden')
+             ORDER BY seq",
+        )?;
+        stmt.query_map([workstream.as_str()], |r| r.get(0))?
+            .collect::<Result<_, _>>()?
+    };
+    for raw in ids {
+        let id = super::checked("proposal id", raw)?;
+        if let Some(row) = load(conn, &id)? {
+            withdraw(conn, &row, now, out)?;
+        }
+    }
+    Ok(())
+}
+
 impl Store {
     /// Creates a new pending suggestion proposal (used by Lead/Subagent tools and tests).
     pub fn propose_suggestion(
@@ -432,15 +461,67 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(ws) = workstream {
-            let exists: bool = tx
-                .prepare_cached("SELECT 1 FROM workstreams WHERE id = ?1")?
-                .exists([ws.as_str()])?;
-            if !exists {
+        let ws_state = if let Some(ws) = workstream {
+            let state: Option<String> = tx
+                .prepare_cached("SELECT state FROM workstreams WHERE id = ?1")?
+                .query_row([ws.as_str()], |r| r.get(0))
+                .optional()?;
+            let Some(state) = state else {
                 return Err(super::not_found(format!("no workstream {ws}")));
+            };
+            Some(super::workstreams::read_state(&state)?)
+        } else {
+            None
+        };
+        let mut out = Executed::default();
+        if matches!(suggestion, Suggestion::WorkstreamArchive { .. }) {
+            let Some(ws) = workstream else {
+                return Err(invalid(
+                    "workstream",
+                    "workstream.archive requires a workstream",
+                ));
+            };
+            if ws_state == Some(WorkstreamState::Archived) {
+                return Err(CallError::Refused(ApiError::new(
+                    ApiErrorCode::Conflict,
+                    "this workstream is already archived",
+                )));
+            }
+            let open: Option<(String, String)> = tx
+                .prepare_cached(
+                    "SELECT id, state_name FROM proposals
+                     WHERE workstream_id = ?1
+                       AND json_extract(suggestion, '$.suggestion') = 'workstream.archive'
+                       AND state_name IN ('pending', 'deferred', 'hidden')
+                     ORDER BY seq DESC LIMIT 1",
+                )?
+                .query_row([ws.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            if let Some((raw_id, state_name)) = open {
+                if state_name != "pending" {
+                    return Err(CallError::Refused(ApiError::new(
+                        ApiErrorCode::Conflict,
+                        "an archive suggestion for this workstream is already deferred or hidden",
+                    )));
+                }
+                let id: ProposalId = super::checked("proposal id", raw_id)?;
+                tx.prepare_cached(
+                    "UPDATE proposals
+                     SET suggestion = ?2, playbook_id = coalesce(?3, playbook_id), origin = ?4
+                     WHERE id = ?1",
+                )?
+                .execute(params![
+                    id.as_str(),
+                    json(Some(suggestion))?,
+                    playbook_id.map(PlaybookId::as_str),
+                    origin_str(origin),
+                ])?;
+                super::workstreams::touch(&tx, ws, now)?;
+                out.touched(ws);
+                tx.commit()?;
+                return Ok((id, out));
             }
         }
-        let mut out = Executed::default();
         let id = suggest(
             &tx,
             None,
@@ -542,6 +623,43 @@ impl Store {
                     },
                     now,
                 )?;
+                out.touched(ws);
+            }
+            Suggestion::WorkstreamArchive { reason } => {
+                let Some(ws) = &row.workstream else {
+                    return Err(invalid("id", "workstream.archive requires a workstream"));
+                };
+                let was_raw: Option<String> = tx
+                    .prepare_cached("SELECT state FROM workstreams WHERE id = ?1")?
+                    .query_row([ws.as_str()], |r| r.get(0))
+                    .optional()?;
+                let Some(was_raw) = was_raw else {
+                    return Err(super::not_found(format!("no workstream {ws}")));
+                };
+                let was = super::workstreams::read_state(&was_raw)?;
+                if was != WorkstreamState::Archived {
+                    tx.prepare_cached(
+                        "UPDATE workstreams SET state = 'archived', updated_at = max(updated_at, ?2) WHERE id = ?1",
+                    )?
+                    .execute(params![ws.as_str(), now_ns(now)?])?;
+                    add_workstream_change_activity(
+                        &tx,
+                        ws,
+                        &format!("Archived workstream: {reason}"),
+                        now,
+                    )?;
+                    out.activity_reset = true;
+                }
+                set_state(
+                    &tx,
+                    &row.id,
+                    &ProposalState::Accepted {
+                        at,
+                        workstream: Some(ws.clone()),
+                    },
+                    now,
+                )?;
+                withdraw_archive_suggestions(&tx, ws, now, &mut out)?;
                 out.touched(ws);
             }
             Suggestion::PlaybookCreate {

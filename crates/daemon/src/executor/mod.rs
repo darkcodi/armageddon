@@ -608,8 +608,12 @@ impl Executor {
             withdrawn,
             subagent_launches,
             board,
+            activity_reset,
             pins,
         } = executed;
+        if activity_reset {
+            self.changes.activity_reset();
+        }
         self.changes.pins(pins);
         for req in subagent_launches {
             self.changes.launch_subagent(req);

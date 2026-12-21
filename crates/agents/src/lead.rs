@@ -12,7 +12,7 @@ use armageddon_proto::local_api::bounds::json_len;
 use armageddon_proto::local_api::events::FoundEvent;
 use armageddon_proto::local_api::ids::{PlaybookId, SessionId, WorkstreamId};
 use armageddon_proto::local_api::playbooks::PlaybookAutonomy;
-use armageddon_proto::local_api::workstreams::Priority;
+use armageddon_proto::local_api::workstreams::{Priority, WorkstreamState};
 use armageddon_proto::time::Timestamp;
 use serde::Serialize;
 
@@ -65,8 +65,11 @@ proposal-only actions (`propose_action`, `bridge_propose__*`, `propose_subagent`
 4. **Stay within granted write folders.** Write-capable subagents may only modify the workstream's \
 granted `write_folders`. If another local folder is needed, call `propose_add_folder`.\n\
 5. **Proactive hygiene.** Keep workstream notes accurate, withdraw stale proposals when events \
-supersede them (`withdraw_proposal`), track promises the person makes (`propose_promise`), and \
-suggest new or refined playbooks (`propose_playbook`) when useful.\n\
+supersede them (`withdraw_proposal`), track promises the person makes (`propose_promise`), \
+suggest new or refined playbooks (`propose_playbook`) when useful, and call \
+`propose_archive_workstream` with a concise summary once everything in the workstream is \
+genuinely complete (all linked threads, tickets, or changes resolved, no open promises, no \
+unresolved proposals, and no active subagents).\n\
 6. **Concise updates.** End each turn with a brief, factual status summary naming what you \
 checked, proposed, spawned, or are waiting on.";
 
@@ -97,6 +100,7 @@ pub struct WorkstreamContext {
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub goal: Option<String>,
+    pub state: WorkstreamState,
     pub priority: Priority,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub write_folders: Vec<String>,
@@ -674,6 +678,7 @@ mod tests {
         assert!(SYSTEM_PROMPT.contains("I1"));
         assert!(SYSTEM_PROMPT.contains("spawn_subagent"));
         assert!(SYSTEM_PROMPT.contains("propose_subagent"));
+        assert!(SYSTEM_PROMPT.contains("propose_archive_workstream"));
         assert!(SYSTEM_PROMPT.contains("playbook_id"));
         assert!(!SYSTEM_PROMPT.contains("<<<DATA 0"));
     }
@@ -687,6 +692,7 @@ mod tests {
                 id: ws_id,
                 title: "Payments fix".into(),
                 goal: Some("Fix rounding".into()),
+                state: WorkstreamState::Doing,
                 priority: Priority::Urgent,
                 write_folders: vec!["/srv/pay".into()],
                 promises: vec![PromiseSummary {
@@ -714,6 +720,7 @@ mod tests {
         assert!(rendered.contains(&format!("<<<DATA {nonce}>>>")));
         assert!(rendered.contains(&format!("<<<END DATA {nonce}>>>")));
         assert!(rendered.contains("Payments fix"));
+        assert!(rendered.contains("\"state\":\"doing\""));
         assert!(rendered.contains("/srv/pay"));
         assert!(rendered.contains("autonomous_read_subagents"));
         assert!(rendered.contains("bridge_read__vcs__change_diff"));

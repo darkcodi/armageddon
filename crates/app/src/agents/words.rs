@@ -188,6 +188,13 @@ pub fn tool(call: &ToolCall, finished: bool) -> (String, Option<String>) {
         ToolCall::ProposeAddFolder { path, .. } => {
             (verb("Proposed folder", "proposing folder"), path.as_str())
         }
+        ToolCall::ProposeArchiveWorkstream { .. } => (
+            verb(
+                "Proposed archiving workstream",
+                "proposing to archive workstream",
+            ),
+            "",
+        ),
         ToolCall::ProposePlaybook { .. } => (verb("Proposed playbook", "proposing playbook"), ""),
         ToolCall::ProposePromise { .. } => (verb("Proposed promise", "proposing promise"), ""),
         ToolCall::ProposeGitPush { branch, .. } => {

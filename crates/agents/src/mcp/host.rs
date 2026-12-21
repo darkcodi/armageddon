@@ -25,8 +25,8 @@ use sha2::{Digest, Sha256};
 
 use super::catalogue::{
     AskUser, BridgeRequest, EventsGet, EventsSearch, PinSet, ProposeAction, ProposeAddFolder,
-    ProposeGitPush, ProposePlaybook, ProposePromise, ProposeSubagent, SpawnSubagent,
-    WithdrawProposal, WorkstreamGet, WorkstreamNote,
+    ProposeArchiveWorkstream, ProposeGitPush, ProposePlaybook, ProposePromise, ProposeSubagent,
+    SpawnSubagent, WithdrawProposal, WorkstreamGet, WorkstreamNote,
 };
 use crate::model::{AgentKind, McpTool, SubagentCapability};
 use crate::runtime::BoxFuture;
@@ -174,6 +174,7 @@ pub enum DoneWords {
     PlaybookProposed,
     PromiseProposed,
     GitPushProposed,
+    WorkstreamArchiveProposed,
 }
 
 impl DoneWords {
@@ -223,6 +224,10 @@ impl DoneWords {
             }
             Self::GitPushProposed => {
                 "Git push proposal saved for the person to review. Nothing has been pushed."
+            }
+            Self::WorkstreamArchiveProposed => {
+                "Workstream archive suggestion saved for the person to review. Nothing was \
+                 archived yet."
             }
         }
     }
@@ -384,6 +389,18 @@ pub trait ToolHost: Send + Sync {
         Box::pin(async move {
             Err(ToolError::Refused(Data::from(serde_json::json!(
                 "propose_git_push is not supported by this host."
+            ))))
+        })
+    }
+    fn propose_archive_workstream(
+        &self,
+        _run: &RunRef,
+        _key: CallKey,
+        _a: ProposeArchiveWorkstream,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        Box::pin(async move {
+            Err(ToolError::Refused(Data::from(serde_json::json!(
+                "propose_archive_workstream is not supported by this host."
             ))))
         })
     }

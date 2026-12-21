@@ -235,6 +235,25 @@ fn suggestion_titles_and_playbook_attribution_pills() {
         "Track promise: Reply by Friday"
     );
 
+    let archive = mk_brief(
+        Suggestion::WorkstreamArchive {
+            reason: "MR merged and Jira moved to Done.".into(),
+        },
+        None,
+        ProposalOrigin::Proactive,
+    );
+    assert_eq!(attribution_pill(&archive), Some("Proactive".to_owned()));
+    assert_eq!(
+        title::title(
+            &Proposal {
+                brief: archive,
+                action: None
+            },
+            None
+        ),
+        "Archive workstream"
+    );
+
     assert_eq!(capability_label(SubagentCapability::ReadOnly), "Read-only");
     assert_eq!(
         capability_label(SubagentCapability::WriteFolders),

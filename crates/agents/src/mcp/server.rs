@@ -702,6 +702,10 @@ async fn dispatch<H: ToolHost + ?Sized>(
         McpTool::ProposePlaybook => writing!(catalogue::ProposePlaybook, propose_playbook),
         McpTool::ProposePromise => writing!(catalogue::ProposePromise, propose_promise),
         McpTool::ProposeGitPush => writing!(catalogue::ProposeGitPush, propose_git_push),
+        McpTool::ProposeArchiveWorkstream => writing!(
+            catalogue::ProposeArchiveWorkstream,
+            propose_archive_workstream
+        ),
     }
 }
 
@@ -738,6 +742,7 @@ pub fn sentences() -> Vec<&'static str> {
             W::PlaybookProposed,
             W::PromiseProposed,
             W::GitPushProposed,
+            W::WorkstreamArchiveProposed,
         ]
         .map(W::text),
     );

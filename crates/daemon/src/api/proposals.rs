@@ -135,7 +135,29 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
             ok(&head)
         }
         Params::WorkstreamsUpdate(p) => {
-            ok(&change(ctx, None, move |s, now| s.update_workstream(&p, now)).await?)
+            let changes = ctx.changes.clone();
+            let executor = ctx.executor.clone();
+            ok(&change(ctx, None, move |s, now| {
+                let was = s
+                    .workstream(&GetWorkstream { id: p.id.clone() })
+                    .ok()
+                    .map(|w| w.head.state);
+                let head = s.update_workstream(&p, now)?;
+                if let Some(was) = was {
+                    let closed =
+                        |state| matches!(state, WorkstreamState::Done | WorkstreamState::Archived);
+                    if closed(was) != closed(head.state) {
+                        executor.rearm();
+                    }
+                    if (was == WorkstreamState::Archived)
+                        != (head.state == WorkstreamState::Archived)
+                    {
+                        changes.activity_reset();
+                    }
+                }
+                Ok(head)
+            })
+            .await?)
         }
         Params::WorkstreamsDelete(p) => {
             let ws_id = p.id.clone();

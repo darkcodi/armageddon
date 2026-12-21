@@ -222,6 +222,7 @@ fn build_wake_turn_with_tools(
     let promises = ws
         .commitments
         .into_iter()
+        .filter(|c| c.done_at.is_none())
         .map(|c| PromiseSummary {
             id: c.id.as_str().to_owned(),
             to: c.to.map(|a| a.name),
@@ -234,6 +235,7 @@ fn build_wake_turn_with_tools(
             id: ws.head.id,
             title: ws.head.title,
             goal: ws.goal,
+            state: ws.head.state,
             priority: ws.head.priority,
             write_folders: ws.head.folders,
             promises,
@@ -1408,5 +1410,87 @@ mod tests {
         assert!(deferred.is_empty());
         assert_eq!(earliest_deferred(&deferred), None);
         assert!(other.is_empty());
+    }
+
+    #[test]
+    fn build_wake_turn_includes_state_and_excludes_completed_promises() {
+        use armageddon_agents::lead::WakeTrigger;
+        use armageddon_proto::local_api::workstreams::{
+            AddCommitment, UpdateCommitment, WorkstreamState,
+        };
+
+        let mut store = Store::open_in_memory().unwrap();
+        let (head, _) = store
+            .create_workstream(
+                &CreateWorkstream {
+                    key: OpaqueId::try_from("ws-wake-ctx").unwrap(),
+                    title: "PAY-77".into(),
+                    goal: Some("Finish rollout".into()),
+                    priority: Priority::High,
+                    links: vec![],
+                    folders: vec![],
+                },
+                ts("09:00:00").as_jiff(),
+            )
+            .unwrap();
+        let ws_id = head.id;
+        store
+            .set_workstream_state(
+                &armageddon_proto::local_api::workstreams::SetWorkstreamState {
+                    id: ws_id.clone(),
+                    state: WorkstreamState::Done,
+                },
+                ts("09:05:00").as_jiff(),
+            )
+            .unwrap();
+
+        let done_cmt = store
+            .add_commitment(
+                &AddCommitment {
+                    workstream: ws_id.clone(),
+                    to: None,
+                    text: "Already shipped".into(),
+                    due: None,
+                },
+                ts("09:01:00").as_jiff(),
+            )
+            .unwrap();
+        store
+            .update_commitment(
+                &UpdateCommitment {
+                    id: done_cmt.id,
+                    to: None,
+                    text: None,
+                    due: None,
+                    done: Some(true),
+                },
+                ts("09:02:00").as_jiff(),
+            )
+            .unwrap();
+        let open_cmt = store
+            .add_commitment(
+                &AddCommitment {
+                    workstream: ws_id.clone(),
+                    to: None,
+                    text: "Still pending".into(),
+                    due: None,
+                },
+                ts("09:03:00").as_jiff(),
+            )
+            .unwrap();
+
+        let turn = super::build_wake_turn_with_tools(
+            &store,
+            Vec::new(),
+            &ws_id,
+            WakeTrigger::UserChat {
+                message: "Status?".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(turn.workstream.state, WorkstreamState::Done);
+        assert_eq!(turn.workstream.promises.len(), 1);
+        assert_eq!(turn.workstream.promises[0].id, open_cmt.id.as_str());
+        assert_eq!(turn.workstream.promises[0].text, "Still pending");
     }
 }

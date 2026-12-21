@@ -196,6 +196,7 @@ fn suggestion_title(suggestion: &Suggestion) -> String {
     match suggestion {
         Suggestion::SubagentLaunch { title, .. } => format!("Launch subagent: {}", v(title)),
         Suggestion::WorkstreamAddFolder { path, .. } => format!("Add folder {}", v(path)),
+        Suggestion::WorkstreamArchive { .. } => "Archive workstream".to_owned(),
         Suggestion::PlaybookCreate { name, .. } => format!("Create playbook “{}”", v(name)),
         Suggestion::PlaybookUpdate { name, .. } => format!("Update playbook “{}”", v(name)),
         Suggestion::PromiseAdd { text, .. } => format!("Track promise: {}", v(text)),

@@ -48,7 +48,7 @@ pub(super) fn state_str(state: WorkstreamState) -> &'static str {
     }
 }
 
-fn read_state(text: &str) -> Result<WorkstreamState, StoreError> {
+pub(super) fn read_state(text: &str) -> Result<WorkstreamState, StoreError> {
     Ok(match text {
         "next" => WorkstreamState::Next,
         "doing" => WorkstreamState::Doing,
@@ -685,6 +685,14 @@ impl Store {
             )?
             .execute(params![params.id.as_str(), state_str(state), at_ns])?;
             changes.push(format!("Moved to {}", state_str(state)));
+            if state == WorkstreamState::Archived {
+                super::suggest::withdraw_archive_suggestions(
+                    &tx,
+                    &params.id,
+                    now,
+                    &mut Executed::default(),
+                )?;
+            }
         }
         if let Some(priority) = params.priority {
             tx.prepare_cached(
@@ -965,6 +973,14 @@ impl Store {
             ])?;
         if changed == 0 {
             return Err(not_found(format!("no workstream {}", params.id)));
+        }
+        if params.state == WorkstreamState::Archived {
+            super::suggest::withdraw_archive_suggestions(
+                &tx,
+                &params.id,
+                now,
+                &mut Executed::default(),
+            )?;
         }
         let mut head = read::head_in(&tx, &params.id, &zone)?
             .ok_or_else(|| StoreError::decode("workstream", "gone"))?;

@@ -345,6 +345,18 @@ pub struct ProposePromise {
     pub playbook_id: Option<PlaybookId>,
 }
 
+/// Suggests archiving this workstream once all work in it is complete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProposeArchiveWorkstream {
+    /// Plain-English summary of why everything in this workstream is finished and ready to archive (1 to 500 chars).
+    #[schemars(length(min = 1, max = 500))]
+    pub reason: String,
+    /// Optional playbook attribution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playbook_id: Option<PlaybookId>,
+}
+
 /// Proposes a `git.push` action for the person to review and approve (never pushes directly).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -672,6 +684,13 @@ impl Check for ProposePromise {
     }
 }
 
+impl Check for ProposeArchiveWorkstream {
+    fn check(&self) -> Result<(), String> {
+        chars("reason", self.reason.trim(), 1, 500)?;
+        chars("reason", &self.reason, 1, 500)
+    }
+}
+
 impl Check for ProposeGitPush {
     fn check(&self) -> Result<(), String> {
         if let Some(why) = check_folder_path(&self.folder) {
@@ -773,6 +792,11 @@ pub fn description(tool: McpTool) -> &'static str {
             "Proposes pushing a reviewed commit from a granted local folder to a remote branch. \
              It never pushes anything until the person approves it in Armageddon."
         }
+        McpTool::ProposeArchiveWorkstream => {
+            "Proposes archiving this workstream when all work in it is complete, for the person \
+             to review and accept. Only call this once no open promises, unresolved proposals, or \
+             unfinished tasks remain. Nothing is archived until the person accepts it."
+        }
     }
 }
 
@@ -809,6 +833,7 @@ pub fn input_schema(tool: McpTool) -> Value {
         McpTool::ProposePlaybook => schema::<ProposePlaybook>(),
         McpTool::ProposePromise => schema::<ProposePromise>(),
         McpTool::ProposeGitPush => schema::<ProposeGitPush>(),
+        McpTool::ProposeArchiveWorkstream => schema::<ProposeArchiveWorkstream>(),
     }
 }
 

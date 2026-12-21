@@ -863,6 +863,7 @@ impl Card {
             let accept = match s {
                 Suggestion::SubagentLaunch { .. } => "Launch",
                 Suggestion::WorkstreamAddFolder { .. } => "Add folder",
+                Suggestion::WorkstreamArchive { .. } => "Archive workstream",
                 Suggestion::PlaybookCreate { .. } => "Create playbook",
                 Suggestion::PlaybookUpdate { .. } => "Update playbook",
                 Suggestion::PromiseAdd { .. } => "Add promise",
@@ -1868,7 +1869,7 @@ fn suggestion(
             .border_color(states.border_subtle.0)
             .child(text(13., 400, theme.foreground, vis(&content)).whitespace_normal())
     };
-    let _ = (proposal, now, tz);
+    let _ = (now, tz);
     let body = match s {
         Suggestion::SubagentLaunch {
             title: name,
@@ -1911,6 +1912,24 @@ fn suggestion(
                     .child(text(12., 400, theme.foreground, vis(path)).mono())
                     .into_any_element(),
             ))
+            .child(kv(
+                "Reason",
+                text(13., 400, theme.foreground, vis(reason))
+                    .whitespace_normal()
+                    .into_any_element(),
+            ))
+            .into_any_element(),
+        Suggestion::WorkstreamArchive { reason } => v_flex()
+            .w_full()
+            .gap(px(8.))
+            .when_some(proposal.brief.workstream.as_ref(), |v, ws| {
+                v.child(kv(
+                    "Workstream",
+                    text(13., 500, theme.foreground, vis(&ws.title))
+                        .whitespace_normal()
+                        .into_any_element(),
+                ))
+            })
             .child(kv(
                 "Reason",
                 text(13., 400, theme.foreground, vis(reason))

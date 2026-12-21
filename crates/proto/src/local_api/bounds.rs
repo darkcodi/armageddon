@@ -398,6 +398,9 @@ impl ProposalBrief {
             What::Suggestion(Suggestion::WorkstreamAddFolder { reason, .. }) => {
                 cut_text(reason, MAX_GOAL_CHARS);
             }
+            What::Suggestion(Suggestion::WorkstreamArchive { reason }) => {
+                cut_text(reason, MAX_GOAL_CHARS);
+            }
             What::Suggestion(Suggestion::PlaybookCreate {
                 name,
                 prompt,

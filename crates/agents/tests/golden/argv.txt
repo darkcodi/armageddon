@@ -36,7 +36,7 @@ Read,Grep,Glob
 --permission-prompt-tool
 stdio
 --settings
-{"autoMemoryEnabled":false,"hooks":{"PreToolUse":[{"hooks":[{"command":"/usr/bin/armctl hook --run r1","type":"command"}],"matcher":"*"}]},"includeGitInstructions":false,"permissions":{"allow":["mcp__armageddon__events_search","mcp__armageddon__events_get","mcp__armageddon__workstream_get","mcp__armageddon__workstream_note","mcp__armageddon__pin_set","mcp__armageddon__ask_user","mcp__armageddon__propose_action","mcp__armageddon__withdraw_proposal","mcp__armageddon__spawn_subagent","mcp__armageddon__propose_subagent","mcp__armageddon__propose_add_folder","mcp__armageddon__propose_playbook","mcp__armageddon__propose_promise","mcp__armageddon__propose_git_push"]}}
+{"autoMemoryEnabled":false,"hooks":{"PreToolUse":[{"hooks":[{"command":"/usr/bin/armctl hook --run r1","type":"command"}],"matcher":"*"}]},"includeGitInstructions":false,"permissions":{"allow":["mcp__armageddon__events_search","mcp__armageddon__events_get","mcp__armageddon__workstream_get","mcp__armageddon__workstream_note","mcp__armageddon__pin_set","mcp__armageddon__ask_user","mcp__armageddon__propose_action","mcp__armageddon__withdraw_proposal","mcp__armageddon__spawn_subagent","mcp__armageddon__propose_subagent","mcp__armageddon__propose_add_folder","mcp__armageddon__propose_playbook","mcp__armageddon__propose_promise","mcp__armageddon__propose_git_push","mcp__armageddon__propose_archive_workstream"]}}
 --model
 opus
 --autocompact
@@ -63,7 +63,7 @@ Read,Grep,Glob
 --permission-prompt-tool
 stdio
 --settings
-{"autoMemoryEnabled":false,"hooks":{"PreToolUse":[{"hooks":[{"command":"/usr/bin/armctl hook --run r1","type":"command"}],"matcher":"*"}]},"includeGitInstructions":false,"permissions":{"allow":["mcp__armageddon__events_search","mcp__armageddon__events_get","mcp__armageddon__workstream_get","mcp__armageddon__workstream_note","mcp__armageddon__pin_set","mcp__armageddon__ask_user","mcp__armageddon__propose_action","mcp__armageddon__withdraw_proposal","mcp__armageddon__spawn_subagent","mcp__armageddon__propose_subagent","mcp__armageddon__propose_add_folder","mcp__armageddon__propose_playbook","mcp__armageddon__propose_promise","mcp__armageddon__propose_git_push"]}}
+{"autoMemoryEnabled":false,"hooks":{"PreToolUse":[{"hooks":[{"command":"/usr/bin/armctl hook --run r1","type":"command"}],"matcher":"*"}]},"includeGitInstructions":false,"permissions":{"allow":["mcp__armageddon__events_search","mcp__armageddon__events_get","mcp__armageddon__workstream_get","mcp__armageddon__workstream_note","mcp__armageddon__pin_set","mcp__armageddon__ask_user","mcp__armageddon__propose_action","mcp__armageddon__withdraw_proposal","mcp__armageddon__spawn_subagent","mcp__armageddon__propose_subagent","mcp__armageddon__propose_add_folder","mcp__armageddon__propose_playbook","mcp__armageddon__propose_promise","mcp__armageddon__propose_git_push","mcp__armageddon__propose_archive_workstream"]}}
 --model
 opus
 --autocompact
@@ -82,7 +82,7 @@ Read,Grep,Glob
 --mcp-config
 /run/armageddon/mcp/r1/mcp.json
 --settings
-{"autoMemoryEnabled":false,"hooks":{"PreToolUse":[{"hooks":[{"command":"/usr/bin/armctl hook --run r1","type":"command"}],"matcher":"*"}]},"includeGitInstructions":false,"permissions":{"allow":["mcp__armageddon__events_search","mcp__armageddon__events_get","mcp__armageddon__workstream_get","mcp__armageddon__workstream_note","mcp__armageddon__pin_set","mcp__armageddon__ask_user","mcp__armageddon__propose_action","mcp__armageddon__withdraw_proposal","mcp__armageddon__spawn_subagent","mcp__armageddon__propose_subagent","mcp__armageddon__propose_add_folder","mcp__armageddon__propose_playbook","mcp__armageddon__propose_promise","mcp__armageddon__propose_git_push"]}}
+{"autoMemoryEnabled":false,"hooks":{"PreToolUse":[{"hooks":[{"command":"/usr/bin/armctl hook --run r1","type":"command"}],"matcher":"*"}]},"includeGitInstructions":false,"permissions":{"allow":["mcp__armageddon__events_search","mcp__armageddon__events_get","mcp__armageddon__workstream_get","mcp__armageddon__workstream_note","mcp__armageddon__pin_set","mcp__armageddon__ask_user","mcp__armageddon__propose_action","mcp__armageddon__withdraw_proposal","mcp__armageddon__spawn_subagent","mcp__armageddon__propose_subagent","mcp__armageddon__propose_add_folder","mcp__armageddon__propose_playbook","mcp__armageddon__propose_promise","mcp__armageddon__propose_git_push","mcp__armageddon__propose_archive_workstream"]}}
 --model
 opus
 --autocompact
@@ -261,7 +261,7 @@ Read,Grep,Glob
 --permission-prompt-tool
 stdio
 --settings
-{"autoMemoryEnabled":false,"hooks":{"PreToolUse":[{"hooks":[{"command":"/usr/bin/armctl hook --run r1","type":"command"}],"matcher":"*"}]},"includeGitInstructions":false,"permissions":{"allow":["mcp__armageddon__events_search","mcp__armageddon__events_get","mcp__armageddon__workstream_get","mcp__armageddon__workstream_note","mcp__armageddon__pin_set","mcp__armageddon__ask_user","mcp__armageddon__propose_action","mcp__armageddon__withdraw_proposal","mcp__armageddon__spawn_subagent","mcp__armageddon__propose_subagent","mcp__armageddon__propose_add_folder","mcp__armageddon__propose_playbook","mcp__armageddon__propose_promise","mcp__armageddon__propose_git_push"]}}
+{"autoMemoryEnabled":false,"hooks":{"PreToolUse":[{"hooks":[{"command":"/usr/bin/armctl hook --run r1","type":"command"}],"matcher":"*"}]},"includeGitInstructions":false,"permissions":{"allow":["mcp__armageddon__events_search","mcp__armageddon__events_get","mcp__armageddon__workstream_get","mcp__armageddon__workstream_note","mcp__armageddon__pin_set","mcp__armageddon__ask_user","mcp__armageddon__propose_action","mcp__armageddon__withdraw_proposal","mcp__armageddon__spawn_subagent","mcp__armageddon__propose_subagent","mcp__armageddon__propose_add_folder","mcp__armageddon__propose_playbook","mcp__armageddon__propose_promise","mcp__armageddon__propose_git_push","mcp__armageddon__propose_archive_workstream"]}}
 --model
 opus
 --autocompact

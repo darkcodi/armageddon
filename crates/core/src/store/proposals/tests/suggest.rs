@@ -1,13 +1,17 @@
-//! v0.3.0 Suggestions: `subagent.launch`, `workstream.add_folder`, `playbook.create`,
-//! `playbook.update`, `promise.add`, `bridge.setup`, and `rule.add`.
+//! v0.3.0 Suggestions: `subagent.launch`, `workstream.add_folder`, `workstream.archive`,
+//! `playbook.create`, `playbook.update`, `promise.add`, `bridge.setup`, and `rule.add`.
 
 use armageddon_proto::local_api::ProposalState;
 use armageddon_proto::local_api::activity::{ActivityFilter, Happened, ListActivity};
 use armageddon_proto::local_api::playbooks::PlaybookAutonomy;
 use armageddon_proto::local_api::proposals::{
-    AcceptSuggestion, ProposalOrigin, SubagentCapability, Suggestion,
+    AcceptSuggestion, Defer, DeferProposal, DismissProposal, GetProposal, ProposalOrigin,
+    RestoreProposal, SubagentCapability, Suggestion, What,
 };
-use armageddon_proto::local_api::workstreams::{CreateWorkstream, GetWorkstream, Priority};
+use armageddon_proto::local_api::workstreams::{
+    CreateWorkstream, GetWorkstream, Priority, SetWorkstreamState, UpdateWorkstream,
+    WorkstreamState,
+};
 use armageddon_proto::{OpaqueId, Ref};
 
 use super::*;
@@ -240,4 +244,279 @@ fn bridge_needs_settings_suggests_once_and_withdraws_on_fix() {
         .unwrap();
     assert_eq!(out3.withdrawn, out1.suggested);
     let _ = Ref::try_from("jira:issue:PAY-1").unwrap();
+}
+
+#[test]
+fn accept_workstream_archive_archives_workstream_logs_activity_and_sets_activity_reset() {
+    let mut store = world();
+    let ws = make_ws(&mut store, "ws-sug-archive", "PAY-42 Refunds");
+    let suggestion = Suggestion::WorkstreamArchive {
+        reason: "PR merged, Jira moved to Done, and Dana confirmed on Slack.".into(),
+    };
+    let (id, _) = store
+        .propose_suggestion(
+            Some(&ws),
+            &suggestion,
+            ProposalOrigin::Proactive,
+            None,
+            None,
+            t("10:00"),
+        )
+        .unwrap();
+    let (brief, out) = store
+        .accept_suggestion(&AcceptSuggestion { id: id.clone() }, t("10:01"))
+        .unwrap();
+    assert!(matches!(brief.state, ProposalState::Accepted { .. }));
+    assert!(out.activity_reset);
+    assert!(out.workstreams.contains(&ws));
+
+    let detail = store.workstream(&GetWorkstream { id: ws.clone() }).unwrap();
+    assert_eq!(detail.head.state, WorkstreamState::Archived);
+
+    let act = store
+        .activity(&ListActivity {
+            workstream_id: ws.clone(),
+            filter: ActivityFilter::All,
+            archived: true,
+            before: None,
+            limit: None,
+        })
+        .unwrap();
+    assert!(act.items.iter().any(|i| matches!(
+        &i.item,
+        Happened::WorkstreamChange { summary }
+            if summary.contains("Archived workstream") && summary.contains("PR merged")
+    )));
+    assert!(act.items.iter().any(|i| matches!(
+        &i.item,
+        Happened::Disposition { proposal }
+            if proposal.id == id && matches!(proposal.state, ProposalState::Accepted { .. })
+    )));
+
+    // Archiving a workstream that was already Done preserves its done_at timestamp.
+    let done_ws = make_ws(&mut store, "ws-sug-archive-done", "PAY-43 Cleanup");
+    store
+        .set_workstream_state(
+            &SetWorkstreamState {
+                id: done_ws.clone(),
+                state: WorkstreamState::Done,
+            },
+            t("10:10"),
+        )
+        .unwrap();
+    let done_at_before: Option<i64> = store
+        .connection()
+        .query_row(
+            "SELECT done_at FROM workstreams WHERE id = ?1",
+            [done_ws.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(done_at_before.is_some());
+    let (done_prop_id, _) = store
+        .propose_suggestion(
+            Some(&done_ws),
+            &Suggestion::WorkstreamArchive {
+                reason: "Already marked Done; ready to archive.".into(),
+            },
+            ProposalOrigin::Proactive,
+            None,
+            None,
+            t("10:11"),
+        )
+        .unwrap();
+    store
+        .accept_suggestion(&AcceptSuggestion { id: done_prop_id }, t("10:12"))
+        .unwrap();
+    let done_at_after: Option<i64> = store
+        .connection()
+        .query_row(
+            "SELECT done_at FROM workstreams WHERE id = ?1",
+            [done_ws.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(done_at_after, done_at_before);
+}
+
+#[test]
+fn propose_workstream_archive_deduplicates_respects_state_and_auto_withdraws_on_manual_archive() {
+    let mut store = world();
+    let ws = make_ws(&mut store, "ws-sug-archive-edge", "PAY-44 Edge Cases");
+
+    // Requires a workstream.
+    assert!(
+        store
+            .propose_suggestion(
+                None,
+                &Suggestion::WorkstreamArchive {
+                    reason: "No workstream".into(),
+                },
+                ProposalOrigin::Proactive,
+                None,
+                None,
+                t("10:00"),
+            )
+            .is_err()
+    );
+
+    // First proposal creates a pending suggestion.
+    let (id1, _) = store
+        .propose_suggestion(
+            Some(&ws),
+            &Suggestion::WorkstreamArchive {
+                reason: "Initial summary".into(),
+            },
+            ProposalOrigin::Proactive,
+            None,
+            None,
+            t("10:01"),
+        )
+        .unwrap();
+
+    // Second proposal while still pending updates the single card in place instead of duplicating.
+    let (id2, _) = store
+        .propose_suggestion(
+            Some(&ws),
+            &Suggestion::WorkstreamArchive {
+                reason: "Updated summary with confirmation".into(),
+            },
+            ProposalOrigin::Proactive,
+            None,
+            None,
+            t("10:02"),
+        )
+        .unwrap();
+    assert_eq!(id1, id2);
+    let loaded = store.proposal(&GetProposal { id: id1.clone() }).unwrap();
+    assert_eq!(
+        loaded.brief.what,
+        What::Suggestion(Suggestion::WorkstreamArchive {
+            reason: "Updated summary with confirmation".into(),
+        })
+    );
+
+    // While deferred, proposing archive again is refused so deferral is respected.
+    store
+        .defer(
+            &DeferProposal {
+                id: id1.clone(),
+                until: Defer::Time {
+                    at: t("12:00").into(),
+                },
+            },
+            t("10:03"),
+        )
+        .unwrap();
+    let deferred_err = store
+        .propose_suggestion(
+            Some(&ws),
+            &Suggestion::WorkstreamArchive {
+                reason: "Try again while deferred".into(),
+            },
+            ProposalOrigin::Proactive,
+            None,
+            None,
+            t("10:04"),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        deferred_err,
+        CallError::Refused(e) if e.code == armageddon_proto::local_api::ApiErrorCode::Conflict
+    ));
+
+    // Restoring then dismissing allows proposing archive again later.
+    store
+        .restore(&RestoreProposal { id: id1.clone() }, t("10:05"))
+        .unwrap();
+    store
+        .dismiss(&DismissProposal { id: id1.clone() }, t("10:06"))
+        .unwrap();
+    let (id3, _) = store
+        .propose_suggestion(
+            Some(&ws),
+            &Suggestion::WorkstreamArchive {
+                reason: "Now genuinely complete.".into(),
+            },
+            ProposalOrigin::Proactive,
+            None,
+            None,
+            t("10:07"),
+        )
+        .unwrap();
+    assert_ne!(id3, id1);
+
+    // Manually archiving via update_workstream auto-withdraws the pending archive suggestion.
+    store
+        .update_workstream(
+            &UpdateWorkstream {
+                id: ws.clone(),
+                title: None,
+                goal: None,
+                state: Some(WorkstreamState::Archived),
+                priority: None,
+            },
+            t("10:08"),
+        )
+        .unwrap();
+    let after_manual = store.proposal(&GetProposal { id: id3 }).unwrap();
+    assert!(matches!(
+        after_manual.brief.state,
+        ProposalState::Withdrawn { .. }
+    ));
+
+    // Proposing archive on an already-archived workstream is refused with Conflict.
+    let archived_err = store
+        .propose_suggestion(
+            Some(&ws),
+            &Suggestion::WorkstreamArchive {
+                reason: "Already archived".into(),
+            },
+            ProposalOrigin::Proactive,
+            None,
+            None,
+            t("10:09"),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        archived_err,
+        CallError::Refused(e) if e.code == armageddon_proto::local_api::ApiErrorCode::Conflict
+    ));
+
+    // Reopening the workstream lets Lead propose archiving again; set_workstream_state also auto-withdraws.
+    store
+        .set_workstream_state(
+            &SetWorkstreamState {
+                id: ws.clone(),
+                state: WorkstreamState::Doing,
+            },
+            t("10:10"),
+        )
+        .unwrap();
+    let (id4, _) = store
+        .propose_suggestion(
+            Some(&ws),
+            &Suggestion::WorkstreamArchive {
+                reason: "Follow-up work done too.".into(),
+            },
+            ProposalOrigin::Proactive,
+            None,
+            None,
+            t("10:11"),
+        )
+        .unwrap();
+    store
+        .set_workstream_state(
+            &SetWorkstreamState {
+                id: ws,
+                state: WorkstreamState::Archived,
+            },
+            t("10:12"),
+        )
+        .unwrap();
+    let after_set_state = store.proposal(&GetProposal { id: id4 }).unwrap();
+    assert!(matches!(
+        after_set_state.brief.state,
+        ProposalState::Withdrawn { .. }
+    ));
 }

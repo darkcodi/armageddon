@@ -66,6 +66,7 @@ const LEAD_MCP_TOOLS: &[McpTool] = &[
     McpTool::ProposePlaybook,
     McpTool::ProposePromise,
     McpTool::ProposeGitPush,
+    McpTool::ProposeArchiveWorkstream,
 ];
 
 const SUBAGENT_MCP_TOOLS: &[McpTool] = &[
@@ -223,6 +224,10 @@ mod tests {
         assert!(LEAD.mcp_allowed.contains(&McpTool::ProposePlaybook));
         assert!(LEAD.mcp_allowed.contains(&McpTool::ProposePromise));
         assert!(LEAD.mcp_allowed.contains(&McpTool::ProposeGitPush));
+        assert!(
+            LEAD.mcp_allowed
+                .contains(&McpTool::ProposeArchiveWorkstream)
+        );
         assert!(LEAD.mcp_allowed.contains(&McpTool::WithdrawProposal));
 
         assert!(
@@ -249,6 +254,16 @@ mod tests {
             !SUBAGENT_READ_ONLY
                 .mcp_allowed
                 .contains(&McpTool::ProposePromise)
+        );
+        assert!(
+            !SUBAGENT_READ_ONLY
+                .mcp_allowed
+                .contains(&McpTool::ProposeArchiveWorkstream)
+        );
+        assert!(
+            !SUBAGENT_WRITE_FOLDERS
+                .mcp_allowed
+                .contains(&McpTool::ProposeArchiveWorkstream)
         );
         assert!(
             SUBAGENT_READ_ONLY

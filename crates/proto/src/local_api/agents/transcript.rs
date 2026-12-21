@@ -182,6 +182,11 @@ pub enum ToolCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         proposal: Option<ProposalId>,
     },
+    /// `propose_archive_workstream`: suggest archiving the workstream once its work is complete.
+    ProposeArchiveWorkstream {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proposal: Option<ProposalId>,
+    },
     /// `propose_promise`: suggest adding a promise to the workstream.
     ProposePromise {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -251,6 +256,7 @@ impl ToolCall {
             | Self::ProposeSubagent { .. }
             | Self::ProposePlaybook { .. }
             | Self::ProposeAddFolder { .. }
+            | Self::ProposeArchiveWorkstream { .. }
             | Self::ProposePromise { .. }
             | Self::ProposeGitPush { .. }
             | Self::WorkstreamNote { .. }

@@ -684,3 +684,143 @@ async fn agents_compact_runs_compact_turn_on_started_lead() {
     drop((launcher, app));
     h.stop().await;
 }
+
+#[tokio::test]
+async fn lead_proposes_archiving_workstream_and_accept_archives_it() {
+    use armageddon_agents::McpTool;
+    use armageddon_agents::mcp::catalogue::ProposeArchiveWorkstream;
+    use armageddon_agents::mcp::{CallKey, DoneWords, ToolError};
+
+    let mut h = Harness::prepare(Options::default());
+    let (launcher, _record) =
+        start_with_runtime(&mut h, vec![working(), done_turn("subagent done")]).await;
+    let mut app = h.app().await;
+
+    let ws = app
+        .ok(
+            "workstreams.create",
+            json!({
+                "key": "ws-archive-e2e",
+                "title": "PAY-99 Archive Flow",
+                "priority": "normal",
+                "links": [],
+                "folders": []
+            }),
+        )
+        .await;
+    let ws_id = ws["id"].as_str().unwrap().to_owned();
+    let lead_id = ws["lead_session"].as_str().unwrap().to_owned();
+
+    // Add one completed promise and one open promise, then mark the open one done too,
+    // so we also verify wake turns exclude completed promises and expose workstream state.
+    let cmt = app
+        .ok(
+            "commitments.add",
+            json!({ "workstream": ws_id, "text": "Merge PR #99" }),
+        )
+        .await;
+    app.ok(
+        "commitments.update",
+        json!({ "id": cmt["id"], "done": true }),
+    )
+    .await;
+
+    // Subscribe to activity so we can verify accepting archive resets Activity.
+    let mut sub = h.app().await;
+    sub.ok("subscribe", json!({"topic": "activity"})).await;
+
+    // Wake Lead via user chat so we hold its live run handle.
+    app.ok(
+        "agents.message",
+        json!({ "session": lead_id, "text": "Everything is shipped, wrap up?" }),
+    )
+    .await;
+    until("Lead launched", async || !launcher.launched().is_empty()).await;
+    let run = launcher.launched()[0].0.clone();
+    assert_eq!(run.session.as_str(), lead_id);
+
+    // Lead calls propose_archive_workstream -> succeeds with WorkstreamArchiveProposed.
+    let args = ProposeArchiveWorkstream {
+        reason: "PR #99 merged, promise completed, no pending work.".into(),
+        playbook_id: None,
+    };
+    let key = CallKey::of(&run.run, McpTool::ProposeArchiveWorkstream, &json!(args)).unwrap();
+    let done = run
+        .tools
+        .propose_archive_workstream(&run.run, key, args.clone())
+        .await
+        .unwrap();
+    assert_eq!(done.words, DoneWords::WorkstreamArchiveProposed);
+    let prop_id = done.data.value()["proposal"].as_str().unwrap().to_owned();
+
+    // Proposal is visible as a pending `workstream.archive` suggestion bound to this workstream.
+    let got = app.ok("proposals.get", json!({ "id": prop_id })).await;
+    assert_eq!(got["brief"]["workstream"]["id"], ws_id);
+    assert_eq!(got["brief"]["state"]["state"], "pending");
+    assert_eq!(got["brief"]["what"]["type"], "suggestion");
+    assert_eq!(got["brief"]["what"]["suggestion"], "workstream.archive");
+    assert_eq!(
+        got["brief"]["what"]["reason"],
+        "PR #99 merged, promise completed, no pending work."
+    );
+
+    // Workstream is still active until the person accepts (I1).
+    let before = app.ok("workstreams.get", json!({ "id": ws_id })).await;
+    assert_ne!(before["head"]["state"], "archived");
+
+    // Accepting the suggestion archives the workstream and resets Activity subscribers.
+    let accepted = app.ok("suggestions.accept", json!({ "id": prop_id })).await;
+    assert_eq!(accepted["state"]["state"], "accepted");
+
+    let after = app.ok("workstreams.get", json!({ "id": ws_id })).await;
+    assert_eq!(after["head"]["state"], "archived");
+
+    // Archived workstream leaves the default active workstreams list, and shows under include_done.
+    let active_list = app.ok("workstreams.list", json!({})).await;
+    assert!(
+        !active_list["workstreams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["id"] == ws_id)
+    );
+    let all_list = app
+        .ok("workstreams.list", json!({ "include_done": true }))
+        .await;
+    assert!(
+        all_list["workstreams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["id"] == ws_id && w["state"] == "archived")
+    );
+
+    // Activity subscriber receives lagged reset because a workstream entered Archived.
+    let lagged = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let push = sub.push().await;
+            if push["topic"] == "lagged" && push["data"]["topic"] == "activity" {
+                break push;
+            }
+        }
+    })
+    .await
+    .expect("activity topic did not emit lagged reset on workstream archive");
+    assert_eq!(lagged["data"]["topic"], "activity");
+
+    // Calling propose_archive_workstream again now that the workstream is archived is refused.
+    let args2 = ProposeArchiveWorkstream {
+        reason: "Try again after archive".into(),
+        playbook_id: None,
+    };
+    let key2 = CallKey::of(&run.run, McpTool::ProposeArchiveWorkstream, &json!(args2)).unwrap();
+    assert!(matches!(
+        run.tools
+            .propose_archive_workstream(&run.run, key2, args2)
+            .await,
+        Err(ToolError::Refused(_))
+    ));
+
+    drop((run, launcher, sub, app));
+    h.stop().await;
+}

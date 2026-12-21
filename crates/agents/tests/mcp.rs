@@ -315,6 +315,7 @@ fn expected_tools(kind: AgentKind, cap: SubagentCapability) -> Vec<&'static str>
             "propose_playbook",
             "propose_promise",
             "propose_git_push",
+            "propose_archive_workstream",
         ],
         AgentKind::Subagent => {
             let _ = cap;
@@ -1564,6 +1565,108 @@ async fn withdraw_proposal_works_through_mcp_server_and_hook_enforces_role() {
             "proposal_id": "prop_01JFZ0000000000000000000P1",
             "reason": "stale"
         }
+    })
+    .to_string()
+    .into_bytes();
+    assert_eq!(
+        judge(
+            &Fence {
+                kind: AgentKind::Lead,
+                capability: SubagentCapability::ReadOnly,
+                write_dirs: Vec::new(),
+                deny_read: Vec::new(),
+                api_socket: None,
+            },
+            &wire
+        ),
+        Verdict::Pass
+    );
+    assert!(matches!(
+        judge(
+            &Fence {
+                kind: AgentKind::Subagent,
+                capability: SubagentCapability::ReadOnly,
+                write_dirs: Vec::new(),
+                deny_read: Vec::new(),
+                api_socket: None,
+            },
+            &wire
+        ),
+        Verdict::Deny(_)
+    ));
+}
+
+#[tokio::test]
+async fn propose_archive_workstream_is_lead_only_validated_and_idempotent() {
+    use armageddon_agents::mcp::DoneWords;
+    use armageddon_agents::mcp::hook::{Fence, Verdict, judge};
+
+    let host = FakeHost::new(AgentKind::Lead, SubagentCapability::ReadOnly);
+    let mut c = Client::start(&host, Bounds::default());
+    c.init().await;
+
+    // Empty / whitespace reason is rejected by schema check.
+    let bad_empty = c
+        .call(1, "propose_archive_workstream", json!({ "reason": "   " }))
+        .await;
+    assert!(result_text(&bad_empty).1);
+
+    // Overlong reason (> 500 chars) is rejected.
+    let bad_long = c
+        .call(
+            2,
+            "propose_archive_workstream",
+            json!({ "reason": "x".repeat(501) }),
+        )
+        .await;
+    assert!(result_text(&bad_long).1);
+
+    // Valid call succeeds with WorkstreamArchiveProposed wording.
+    let res = c
+        .call(
+            3,
+            "propose_archive_workstream",
+            json!({ "reason": "PAY-42 merged, Jira moved to Done, no open promises." }),
+        )
+        .await;
+    let (text, is_err) = result_text(&res);
+    assert!(!is_err, "{text}");
+    assert!(text.starts_with(DoneWords::WorkstreamArchiveProposed.text()));
+    let calls = host.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, McpTool::ProposeArchiveWorkstream);
+    assert_eq!(
+        calls[0].1["reason"],
+        "PAY-42 merged, Jira moved to Done, no open promises."
+    );
+
+    // Repeating the exact same call is idempotent (1 effect).
+    let res2 = c
+        .call(
+            4,
+            "propose_archive_workstream",
+            json!({ "reason": "PAY-42 merged, Jira moved to Done, no open promises." }),
+        )
+        .await;
+    assert!(!result_text(&res2).1);
+    assert_eq!(host.effects(McpTool::ProposeArchiveWorkstream), 1);
+
+    // Subagents do not have propose_archive_workstream.
+    host.set_kind(AgentKind::Subagent, SubagentCapability::ReadOnly);
+    let denied = c
+        .call(
+            5,
+            "propose_archive_workstream",
+            json!({ "reason": "All done." }),
+        )
+        .await;
+    assert_eq!(error_code(&denied), -32602);
+    c.close().await.unwrap();
+
+    // PreToolUse hook passes for Lead and denies for Subagent.
+    let wire = json!({
+        "tool_name": "mcp__armageddon__propose_archive_workstream",
+        "tool_input": { "reason": "All done." }
     })
     .to_string()
     .into_bytes();

@@ -205,6 +205,9 @@ pub enum Suggestion {
     /// Propose granting a local write folder to the workstream.
     #[serde(rename = "workstream.add_folder")]
     WorkstreamAddFolder { path: String, reason: String },
+    /// Propose archiving the workstream once its work is complete.
+    #[serde(rename = "workstream.archive")]
+    WorkstreamArchive { reason: String },
     /// Propose creating a new plain-English playbook.
     #[serde(rename = "playbook.create")]
     PlaybookCreate {

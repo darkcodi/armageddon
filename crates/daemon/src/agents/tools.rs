@@ -9,8 +9,8 @@ use armageddon_agents::McpTool;
 use armageddon_agents::host::{DaemonTools, Host, HostRun, SessionRecord};
 use armageddon_agents::mcp::catalogue::{
     BridgeRequest, Check, EventsGet, EventsSearch, PinSet, ProposeAction, ProposeAddFolder,
-    ProposeGitPush, ProposePlaybook, ProposePromise, ProposeSubagent, SpawnSubagent,
-    WithdrawProposal, WorkstreamGet, WorkstreamNote, tools_for,
+    ProposeArchiveWorkstream, ProposeGitPush, ProposePlaybook, ProposePromise, ProposeSubagent,
+    SpawnSubagent, WithdrawProposal, WorkstreamGet, WorkstreamNote, tools_for,
 };
 use armageddon_agents::mcp::host::{
     PlaybookPermission, SPAWN_PLAYBOOK_NOT_PERMITTED, SPAWN_PLAYBOOK_REQUIRED, ToolResult,
@@ -399,7 +399,12 @@ impl Tools {
                 let now = this.clock.now();
                 let (id, executed) = s
                     .propose_suggestion(ws.as_ref(), &suggestion, origin, pb.as_ref(), None, now)
-                    .map_err(call_error)?;
+                    .map_err(|e| match e {
+                        CallError::Refused(err) if err.code == ApiErrorCode::Conflict => {
+                            refused(&err.message)
+                        }
+                        other => call_error(other),
+                    })?;
                 this.executor.carry(executed);
                 this.links.changes().proposals();
                 if ws.is_some() {
@@ -789,6 +794,30 @@ impl DaemonTools for Tools {
             McpTool::ProposePromise,
             key,
             DoneWords::PromiseProposed,
+            suggestion,
+            pb,
+            true,
+        )
+    }
+
+    fn propose_archive_workstream(
+        &self,
+        run: &HostRun,
+        key: CallKey,
+        a: ProposeArchiveWorkstream,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        if let Err(e) = a.check() {
+            return Box::pin(async move { Err(invalid(e)) });
+        }
+        let pb = a.playbook_id;
+        let suggestion = Suggestion::WorkstreamArchive {
+            reason: a.reason.trim().to_owned(),
+        };
+        self.save_suggestion(
+            run,
+            McpTool::ProposeArchiveWorkstream,
+            key,
+            DoneWords::WorkstreamArchiveProposed,
             suggestion,
             pb,
             true,

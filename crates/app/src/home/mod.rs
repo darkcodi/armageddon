@@ -19,15 +19,14 @@ use gpui_component::input::{InputEvent, InputState};
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 
 use self::proposal_card::{
-    ProposalCardProps, current_home_dir, format_proposal_error, quiet_row_priority,
-    render_proposal_card, workstream_state,
+    ProposalCardProps, current_home_dir, format_proposal_error, render_proposal_card,
 };
 use crate::agents::words::visible;
 use crate::api::{client::CallError, store::Store};
 use crate::clock::Clock;
 use crate::model::priority_rank;
 use crate::theme::States;
-use crate::ui::{self, StyledExt as _, icon, text};
+use crate::ui::{icon, text};
 
 /// Navigation event emitted when Home wants the shell to open a workstream.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,7 +79,7 @@ impl HomeView {
         self.drafts.retain(|id, _| active.contains(id));
         self.initialized.retain(|id| active.contains(id));
 
-        for p in proposals {
+        for (index, p) in proposals.iter().enumerate() {
             if self.initialized.contains(&p.id) {
                 continue;
             }
@@ -143,7 +142,7 @@ impl HomeView {
                     folders: p.folders.clone(),
                     new_folder_input,
                     events_focus: cx.focus_handle().tab_stop(true),
-                    expanded: false,
+                    expanded: index == 0,
                     editing: false,
                     merging: false,
                     busy: false,
@@ -422,79 +421,118 @@ pub(crate) fn sort_attention_workstreams(heads: &[WorkstreamHead]) -> Vec<Workst
     rows
 }
 
-fn render_attention_section(attention: &[WorkstreamHead], cx: &mut Context<HomeView>) -> gpui::Div {
-    let theme = cx.theme();
-    let states = States::current(cx);
-    let fg = theme.foreground;
-    let muted = theme.muted_foreground;
-    let subtle = states.foreground_subtle.0;
-    let surface = states.surface.0;
-    let border_subtle = states.border_subtle.0;
-    let list_hover = theme.list_hover;
-    let needs_solid = states.needs_you.solid.0;
-    let needs_fg = states.needs_you.foreground.0;
+fn overview(proposals: usize, attention: usize) -> String {
+    let mut parts = vec![];
+    match proposals {
+        0 => {}
+        1 => parts.push("One new workstream to review.".to_owned()),
+        n => parts.push(format!("{n} new workstreams to review.")),
+    }
+    match attention {
+        0 => {}
+        1 => parts.push("One workstream waits for you.".to_owned()),
+        n => parts.push(format!("{n} workstreams wait for you.")),
+    }
+    if parts.is_empty() {
+        "Nothing waiting for review.".to_owned()
+    } else {
+        parts.join(" ")
+    }
+}
 
+fn attention_reason(ws: &WorkstreamHead, cx: &gpui::App) -> String {
+    use armageddon_proto::local_api::workstreams::{AskOf, Line};
+    match &ws.line {
+        Some(Line::Asks { kind, of }) => {
+            let agent = crate::identity::source_display_name(kind.as_str());
+            let action = match of {
+                AskOf::Question => "has a question",
+                AskOf::Command => "asks to run a command",
+                AskOf::File => "asks to edit a file",
+                AskOf::Request { .. } => "asks to read a source",
+                AskOf::Tool | AskOf::Other => "asks for permission",
+            };
+            format!("{agent} {action}")
+        }
+        Some(Line::Decision { cause } | Line::Started { cause }) => {
+            let store = Store::global(cx);
+            let bridges = store.as_ref().map_or(&[][..], |s| s.read(cx).bridges());
+            visible(&crate::inbox::words::cause_words(
+                cause,
+                bridges,
+                Clock::current(cx),
+                &jiff::tz::TimeZone::system(),
+            ))
+        }
+        _ => match ws.needs_you {
+            0 => "Check your promises".into(),
+            1 => "One decision waiting".into(),
+            n => format!("{n} decisions waiting"),
+        },
+    }
+}
+
+fn render_attention_section(attention: &[WorkstreamHead], cx: &mut Context<HomeView>) -> gpui::Div {
+    let t = cx.theme();
+    let st = States::current(cx);
     let mut group = v_flex()
         .w_full()
         .rounded(px(12.))
-        .bg(surface)
+        .border_1()
+        .border_color(t.border)
+        .bg(if t.mode.is_dark() {
+            st.surface.0
+        } else {
+            t.background
+        })
         .overflow_hidden()
         .debug_selector(|| "home-attention-list".to_owned());
-
     for (idx, ws) in attention.iter().enumerate() {
-        if idx > 0 {
-            group = group.child(
-                div()
-                    .w_full()
-                    .px(px(16.))
-                    .child(div().w_full().h(px(1.)).bg(border_subtle)),
-            );
-        }
         let wsid = ws.id.clone();
-        let priority_word = quiet_row_priority(ws.priority, false, cx);
-
         group = group.child(
             h_flex()
                 .id(SharedString::from(format!("home-ws-{}", ws.id)))
                 .w_full()
                 .px(px(16.))
-                .py(px(11.))
-                .gap(px(10.))
-                .items_center()
+                .py(px(14.))
+                .gap(px(16.))
+                .when(idx > 0, |r| r.border_t_1().border_color(st.border_subtle.0))
                 .cursor_pointer()
-                .hover(move |s| s.bg(list_hover))
-                .child(ui::state_glyph(workstream_state(ws), cx))
-                .child(text(13., 500, fg, visible(&ws.title)).truncate().min_w_0())
-                .children(priority_word)
-                .child(div().flex_1())
-                .when(ws.needs_you > 0, |row| {
-                    row.child(
-                        h_flex()
-                            .flex_none()
-                            .gap(px(5.))
-                            .items_center()
-                            .child(ui::dot(needs_solid))
-                            .child(text(12., 500, needs_fg, ws.needs_you.to_string()).tabular()),
-                    )
-                })
+                .hover(|s| s.bg(t.list_hover))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(3.))
+                        .child(text(14., 500, t.foreground, visible(&ws.title)).truncate())
+                        .child(
+                            text(13., 400, t.muted_foreground, attention_reason(ws, cx)).truncate(),
+                        ),
+                )
                 .when(ws.promises_due > 0, |row| {
+                    let n = ws.promises_due;
                     row.child(
-                        text(12., 400, muted, format!("{} due", ws.promises_due))
-                            .tabular()
-                            .flex_none(),
+                        text(
+                            12.,
+                            400,
+                            st.needs_you.foreground.0,
+                            format!("{n} promise{} due", if n == 1 { "" } else { "s" }),
+                        )
+                        .flex_none(),
                     )
                 })
-                .child(icon("chevron-right", 14, subtle))
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    cx.emit(HomeEvent::OpenWorkstream(wsid.clone()));
-                })),
+                .child(icon("chevron-right", 16, st.foreground_subtle.0))
+                .on_click(
+                    cx.listener(move |_, _, _, cx| {
+                        cx.emit(HomeEvent::OpenWorkstream(wsid.clone()))
+                    }),
+                ),
         );
     }
-
     v_flex()
         .w_full()
-        .gap(px(10.))
-        .child(text(13., 500, muted, "Needs attention"))
+        .gap(px(12.))
+        .child(text(13., 600, t.muted_foreground, "Needs attention"))
         .child(group)
 }
 
@@ -516,45 +554,31 @@ impl Render for HomeView {
         let now = Clock::current(cx);
         let home_dir = current_home_dir();
         let theme = cx.theme();
-        let states = States::current(cx);
         let bg = theme.background;
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
-        let subtle = states.foreground_subtle.0;
-        let needs_solid = states.needs_you.solid.0;
-
         let attention = sort_attention_workstreams(&workstreams);
-
-        let proposals_section = if proposals.is_empty() {
-            v_flex()
-                .w_full()
-                .gap(px(6.))
-                .child(h_flex().gap(px(8.)).items_center().child(text(
-                    13.,
-                    500,
-                    muted,
-                    "Proposed workstreams",
-                )))
-                .child(text(
-                    13.,
-                    400,
-                    subtle,
-                    if has_snapshot {
-                        "Nothing waiting for review"
-                    } else {
-                        "Connecting to daemon…"
-                    },
-                ))
+        let summary = if !has_snapshot {
+            "Connecting to the background service…".to_owned()
+        } else if proposals.is_empty()
+            && attention.is_empty()
+            && Store::global(cx).is_some_and(|s| {
+                s.read(cx)
+                    .snapshot(&Default::default())
+                    .health_line()
+                    .is_some()
+            })
+        {
+            "Some sources are behind. New work may be missing.".to_owned()
         } else {
-            let header = h_flex()
-                .gap(px(8.))
-                .items_center()
-                .child(ui::dot(needs_solid))
-                .child(text(13., 500, muted, "Proposed workstreams"))
-                .child(text(12., 400, subtle, proposals.len().to_string()).tabular());
-
-            let mut list = v_flex().w_full().gap(px(14.));
-            for p in &proposals {
+            overview(proposals.len(), attention.len())
+        };
+        let proposals_section = if proposals.is_empty() {
+            None
+        } else {
+            let header = text(13., 600, muted, "Proposed workstreams");
+            let mut list = v_flex().w_full().gap(px(12.));
+            for (index, p) in proposals.iter().enumerate() {
                 let Some(draft) = self.drafts.get(&p.id) else {
                     continue;
                 };
@@ -574,6 +598,7 @@ impl Render for HomeView {
                 let card = render_proposal_card(
                     ProposalCardProps {
                         proposal: p,
+                        first: index == 0,
                         title: &title,
                         title_input,
                         priority,
@@ -596,7 +621,7 @@ impl Render for HomeView {
                 list = list.child(card);
             }
 
-            v_flex().w_full().gap(px(12.)).child(header).child(list)
+            Some(v_flex().w_full().gap(px(12.)).child(header).child(list))
         };
 
         div()
@@ -607,14 +632,19 @@ impl Render for HomeView {
             .child(
                 v_flex()
                     .w_full()
-                    .max_w(px(680.))
+                    .max_w(px(880.))
                     .mx_auto()
-                    .pt(px(crate::shell::BAR_HEIGHT + 24.))
-                    .pb(px(48.))
+                    .pt(px(40.))
+                    .pb(px(64.))
                     .px(px(32.))
-                    .gap(px(28.))
-                    .child(text(22., 600, fg, "Home"))
-                    .child(proposals_section)
+                    .gap(px(40.))
+                    .child(
+                        v_flex()
+                            .gap(px(6.))
+                            .child(text(24., 600, fg, "What needs you"))
+                            .child(text(14., 400, muted, summary)),
+                    )
+                    .children(proposals_section)
                     .when(!attention.is_empty(), |col| {
                         col.child(render_attention_section(&attention, cx))
                     }),
@@ -729,6 +759,16 @@ mod tests {
             revision: 1,
             late: false,
         }
+    }
+
+    #[test]
+    fn home_summary_counts_only_actionable_work() {
+        assert_eq!(overview(0, 0), "Nothing waiting for review.");
+        assert_eq!(
+            overview(1, 2),
+            "One new workstream to review. 2 workstreams wait for you."
+        );
+        assert_eq!(overview(2, 0), "2 new workstreams to review.");
     }
 
     #[test]
@@ -1081,26 +1121,32 @@ mod tests {
         const MERGE_BTN_SEL: &str = "home-btn-merge-wsp_01JFAX3K6Q0W8M9V2B7N4C5D10";
         const MERGE_PICKER_SEL: &str = "home-merge-picker-wsp_01JFAX3K6Q0W8M9V2B7N4C5D10";
 
-        // 1. Serene default view: card and attention list rendered on surface; drawers closed.
+        // The leading card exposes its events. Edit and Merge start closed.
         assert!(visual.debug_bounds(CARD_SEL).is_some());
         assert!(visual.debug_bounds("home-attention-list").is_some());
         assert!(visual.debug_bounds(EVENTS_TOGGLE_SEL).is_some());
-        assert!(visual.debug_bounds(EVENTS_LIST_SEL).is_none());
+        assert!(visual.debug_bounds(EVENTS_LIST_SEL).is_some());
         assert!(visual.debug_bounds(EDIT_DRAWER_SEL).is_none());
         assert!(visual.debug_bounds(MERGE_PICKER_SEL).is_none());
 
-        let surface = visual.update(|_, cx| States::current(cx).surface.0);
+        let surface = visual.update(|_, cx| {
+            if cx.theme().mode.is_dark() {
+                States::current(cx).surface.0
+            } else {
+                cx.theme().background
+            }
+        });
         assert_eq!(crate::ui::tests::fill(visual, CARD_SEL), Some(surface));
         assert_eq!(
             crate::ui::tests::fill(visual, "home-attention-list"),
             Some(surface)
         );
 
-        // 2. Click events disclosure -> inset event list opens.
+        // 2. Click events disclosure -> inset event list closes.
         let toggle_center = visual.debug_bounds(EVENTS_TOGGLE_SEL).unwrap().center();
         visual.simulate_click(toggle_center, gpui::Modifiers::none());
         visual.run_until_parked();
-        assert!(visual.debug_bounds(EVENTS_LIST_SEL).is_some());
+        assert!(visual.debug_bounds(EVENTS_LIST_SEL).is_none());
 
         // 3. Click Edit -> inline customize drawer opens with ui::text_field & ui::segmented.
         let edit_center = visual.debug_bounds(EDIT_BTN_SEL).unwrap().center();
@@ -1238,7 +1284,13 @@ mod tests {
                 window.refresh();
             });
             visual.run_until_parked();
-            let expected_surface = visual.update(|_, cx| States::current(cx).surface.0);
+            let expected_surface = visual.update(|_, cx| {
+                if mode.is_dark() {
+                    States::current(cx).surface.0
+                } else {
+                    cx.theme().background
+                }
+            });
             assert_eq!(
                 crate::ui::tests::fill(visual, CARD_SEL),
                 Some(expected_surface),

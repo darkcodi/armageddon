@@ -16,8 +16,10 @@ use gpui::{
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 
+use crate::agents::words::visible;
 use crate::api::{store::Store, words::call_error};
 use crate::theme::States;
+use crate::ui;
 use crate::ui::{ButtonHeight, ButtonKind, ButtonState, StyledExt as _, button, icon, text};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -33,9 +35,9 @@ pub(crate) enum StatusChoice {
 impl StatusChoice {
     pub(crate) const ALL: [Self; 5] = [
         Self::All,
-        Self::Pending,
         Self::Linked,
         Self::Proposed,
+        Self::Pending,
         Self::Discarded,
     ];
 
@@ -70,6 +72,7 @@ struct RelinkState {
 
 pub(crate) struct EventsView {
     bridge_filter: Option<BridgeId>,
+    bridge_menu: bool,
     status_filter: StatusChoice,
     query: String,
     search_input: Option<Entity<InputState>>,
@@ -99,6 +102,7 @@ impl EventsView {
         }
         let mut this = Self {
             bridge_filter: None,
+            bridge_menu: false,
             status_filter: StatusChoice::All,
             query: String::new(),
             search_input: Some(search_input),
@@ -192,6 +196,8 @@ impl EventsView {
     }
 
     fn set_bridge_filter(&mut self, bridge: Option<BridgeId>, cx: &mut Context<Self>) {
+        self.bridge_menu = false;
+        cx.notify();
         if self.bridge_filter != bridge {
             self.bridge_filter = bridge;
             self.reload(cx);
@@ -290,28 +296,29 @@ pub(crate) fn status_pill_label(status: &EventCatStatus) -> String {
             if workstreams.is_empty() {
                 "Linked".into()
             } else if workstreams.len() == 1 {
-                format!("Linked to {}", workstreams[0].title)
+                format!("Linked · {}", workstreams[0].title)
             } else {
                 format!(
-                    "Linked to {} (+{})",
+                    "Linked · {} (+{})",
                     workstreams[0].title,
                     workstreams.len() - 1
                 )
             }
         }
-        EventCatStatus::Proposed { title, .. } => format!("In proposal: {title}"),
+        EventCatStatus::Proposed { title, .. } => format!("Proposed · {title}"),
         EventCatStatus::Discarded => "Discarded".into(),
     }
 }
 
 impl Render for EventsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (bridges, workstreams) = Store::global(cx)
+        let (bridges, workstreams, behind) = Store::global(cx)
             .map(|store| {
                 let s = store.read(cx);
                 (
                     s.bridges().iter().map(|b| b.id.clone()).collect::<Vec<_>>(),
                     s.workstream_heads().to_vec(),
+                    s.snapshot(&Default::default()).health_line(),
                 )
             })
             .unwrap_or_default();
@@ -321,189 +328,240 @@ impl Render for EventsView {
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
         let border = theme.border;
-        let card_bg = theme.background;
+        let card_bg = if theme.mode.is_dark() {
+            states.surface.0
+        } else {
+            theme.background
+        };
         let subtle_bg = theme.muted;
         let amber = states.needs_you.foreground.0;
-        let amber_bg = states.needs_you.background.0;
-
-        // Bridge filter chips
-        let mut bridge_row = h_flex().gap(px(4.)).items_center().flex_wrap();
-        bridge_row = bridge_row.child(
-            div()
-                .id("events-bridge-all")
-                .px(px(8.))
-                .py(px(3.))
-                .rounded(px(6.))
-                .cursor_pointer()
-                .text_size(px(12.))
-                .font_weight(gpui::FontWeight(if self.bridge_filter.is_none() {
-                    500.
-                } else {
-                    400.
-                }))
-                .border_1()
-                .border_color(if self.bridge_filter.is_none() {
-                    fg
-                } else {
-                    border
-                })
-                .text_color(if self.bridge_filter.is_none() {
-                    fg
-                } else {
-                    muted
-                })
-                .child("All bridges")
-                .on_click(cx.listener(|this, _, _, cx| this.set_bridge_filter(None, cx))),
+        let label = |id: Option<&BridgeId>| {
+            id.map_or_else(
+                || "All bridges".to_owned(),
+                |b| crate::identity::source_display_name(b.as_str()).to_string(),
+            )
+        };
+        let mut bridge_row = div().relative().w(px(142.)).child(
+            ui::select_box(
+                Some(label(self.bridge_filter.as_ref()).into()),
+                "",
+                Default::default(),
+                cx,
+            )
+            .id("events-bridge")
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.bridge_menu = !this.bridge_menu;
+                cx.notify();
+            })),
         );
-        for b in &bridges {
-            let selected = self.bridge_filter.as_ref() == Some(b);
-            let b_clone = b.clone();
-            bridge_row = bridge_row.child(
-                div()
-                    .id(SharedString::from(format!("events-bridge-{b}")))
-                    .px(px(8.))
-                    .py(px(3.))
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .text_size(px(12.))
-                    .font_weight(gpui::FontWeight(if selected { 500. } else { 400. }))
-                    .border_1()
-                    .border_color(if selected { fg } else { border })
-                    .text_color(if selected { fg } else { muted })
-                    .child(b.as_str().to_string())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_bridge_filter(Some(b_clone.clone()), cx);
-                    })),
-            );
+        if self.bridge_menu {
+            let mut menu = v_flex()
+                .id("events-bridges")
+                .absolute()
+                .top(px(38.))
+                .right_0()
+                .w(px(172.))
+                .max_h(px(300.))
+                .overflow_y_scroll()
+                .occlude()
+                .rounded(px(10.))
+                .p(px(4.))
+                .border_1()
+                .border_color(border)
+                .bg(theme.popover)
+                .shadow_lg()
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.bridge_menu = false;
+                    cx.notify();
+                }));
+            for id in std::iter::once(None).chain(bridges.into_iter().map(Some)) {
+                let selected = self.bridge_filter == id;
+                menu = menu.child(
+                    h_flex()
+                        .id(SharedString::from(format!("events-bridge-{id:?}")))
+                        .w_full()
+                        .gap(px(8.))
+                        .px(px(8.))
+                        .h(px(32.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.list_hover))
+                        .when_some(id.as_ref(), |d, b| {
+                            d.child(ui::source_badge(b.as_str(), 18., cx))
+                        })
+                        .child(text(13., 400, fg, label(id.as_ref())).truncate().flex_1())
+                        .when(selected, |d| d.child(icon("check", 14, fg)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_bridge_filter(id.clone(), cx)
+                        })),
+                );
+            }
+            bridge_row = bridge_row.child(gpui::deferred(menu).with_priority(1));
         }
-
-        // Status filter chips
-        let mut status_row = h_flex().gap(px(4.)).items_center();
+        let mut filters = h_flex().flex_none().p(px(3.)).rounded(px(8.)).bg(subtle_bg);
         for choice in StatusChoice::ALL {
             let selected = self.status_filter == choice;
-            status_row = status_row.child(
+            filters = filters.child(
                 div()
                     .id(SharedString::from(format!("events-status-{choice:?}")))
-                    .px(px(8.))
-                    .py(px(3.))
                     .rounded(px(6.))
+                    .px(px(11.))
+                    .py(px(5.))
                     .cursor_pointer()
-                    .text_size(px(12.))
-                    .font_weight(gpui::FontWeight(if selected { 500. } else { 400. }))
-                    .bg(if selected {
-                        theme.secondary
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .border_1()
-                    .border_color(if selected { fg } else { border })
-                    .text_color(if selected { fg } else { muted })
-                    .child(choice.label())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_status_filter(choice, cx);
-                    })),
+                    .when(selected, |s| s.bg(card_bg).shadow_sm())
+                    .hover(|s| s.bg(card_bg))
+                    .child(text(
+                        13.,
+                        if selected { 500 } else { 400 },
+                        if selected { fg } else { muted },
+                        choice.label(),
+                    ))
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.set_status_filter(choice, cx)),
+                    ),
             );
         }
 
-        // Rows
-        let mut list = v_flex().w_full().gap(px(8.));
-        if self.rows.is_empty() && !self.loading {
-            list = list.child(
-                div()
+        let now = crate::clock::Clock::current(cx);
+        let zone = jiff::tz::TimeZone::system();
+        let mut list = v_flex()
+            .w_full()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(border)
+            .bg(card_bg)
+            .overflow_hidden()
+            .child(
+                h_flex()
                     .w_full()
-                    .p(px(20.))
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(border)
-                    .bg(card_bg)
-                    .child(text(13., 400, muted, "No events match these filters.")),
+                    .px(px(14.))
+                    .py(px(8.))
+                    .gap(px(14.))
+                    .child(text(12., 500, muted, "Time").w(px(78.)))
+                    .child(text(12., 500, muted, "Event").flex_1())
+                    .child(text(12., 500, muted, "Status").w(gpui::relative(0.28)))
+                    .child(div().w(px(64.))),
+            );
+        if self.rows.is_empty() {
+            list = list.child(
+                text(
+                    13.,
+                    400,
+                    muted,
+                    if self.loading {
+                        "Loading events…"
+                    } else {
+                        "No events match these filters."
+                    },
+                )
+                .p(px(20.))
+                .border_t_1()
+                .border_color(border),
             );
         }
-        for row in &self.rows {
+        for (index, row) in self.rows.iter().enumerate() {
             let row_key = format!("{}-{}", row.event.bridge, row.event.event.id);
-            let actor = row
-                .event
-                .event
+            let event = &row.event.event;
+            let actor = event
                 .actor
                 .as_ref()
-                .map(|a| a.display_name.as_deref().unwrap_or(&a.name).to_string())
-                .unwrap_or_else(|| "Unknown".into());
-            let snippet = row
-                .event
-                .event
-                .title
-                .as_deref()
-                .or_else(|| row.event.event.text.as_ref().map(|t| t.as_str()))
-                .unwrap_or(row.event.event.kind.as_str())
-                .to_string();
-            let ts = row.event.event.occurred_at.to_string();
-            let pill = status_pill_label(&row.status);
-            let is_proposed = matches!(row.status, EventCatStatus::Proposed { .. });
+                .map(|a| a.display_name.as_deref().unwrap_or(&a.name));
+            let mut snippet = if event.deleted {
+                "Deleted event".to_owned()
+            } else {
+                event
+                    .title
+                    .as_deref()
+                    .or_else(|| event.text.as_ref().map(|t| t.as_str()))
+                    .unwrap_or(event.kind.as_str())
+                    .to_owned()
+            };
+            if let Some(actor) = actor
+                && !event.deleted
+                && !snippet.starts_with(actor)
+            {
+                snippet = format!("{actor}: {snippet}");
+            }
+            let ts = crate::clock::when(event.occurred_at.into(), now, &zone);
             let is_relinking = self
                 .relinking
                 .as_ref()
-                .is_some_and(|r| r.bridge == row.event.bridge && r.event_id == row.event.event.id);
+                .is_some_and(|r| r.bridge == row.event.bridge && r.event_id == event.id);
+            let status_color = match row.status {
+                EventCatStatus::Proposed { .. } => amber,
+                EventCatStatus::Discarded => states.foreground_subtle.0,
+                _ => muted,
+            };
             let row_for_relink = row.clone();
-
             let mut item = v_flex()
                 .w_full()
-                .p(px(12.))
-                .gap(px(6.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(border)
-                .bg(card_bg)
+                .gap(px(8.))
+                .px(px(14.))
+                .py(px(10.))
+                .border_t_1()
+                .border_color(if index == 0 {
+                    border
+                } else {
+                    states.border_subtle.0
+                })
                 .child(
                     h_flex()
-                        .gap(px(8.))
-                        .items_center()
+                        .w_full()
+                        .gap(px(14.))
+                        .items_start()
                         .child(
-                            div()
-                                .px(px(6.))
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(subtle_bg)
-                                .text_size(px(11.))
-                                .font_weight(gpui::FontWeight(500.))
-                                .text_color(fg)
-                                .child(row.event.bridge.as_str().to_string()),
-                        )
-                        .child(text(12., 500, fg, actor))
-                        .child(text(12., 400, muted, ts))
-                        .child(div().flex_1())
-                        .child(
-                            div()
-                                .px(px(8.))
-                                .py(px(1.))
-                                .rounded(px(999.))
-                                .bg(if is_proposed { amber_bg } else { subtle_bg })
-                                .text_size(px(11.))
-                                .font_weight(gpui::FontWeight(500.))
-                                .text_color(if is_proposed { amber } else { muted })
-                                .child(pill),
+                            text(12., 400, muted, ts)
+                                .w(px(78.))
+                                .line_height(px(22.))
+                                .tabular(),
                         )
                         .child(
-                            button(
-                                SharedString::from(format!("events-relink-{row_key}")),
-                                "Relink…",
-                                ButtonKind::Plain,
-                                ButtonHeight::Small,
-                                ButtonState::Ready,
-                                cx,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.start_relink(&row_for_relink, cx);
-                                },
-                            )),
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_start()
+                                .gap(px(10.))
+                                .child(ui::source_badge(row.event.bridge.as_str(), 22., cx))
+                                .child(
+                                    text(13., 400, fg, visible(&snippet))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .line_height(px(22.)),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .w(gpui::relative(0.28))
+                                .child(
+                                    text(
+                                        13.,
+                                        400,
+                                        status_color,
+                                        visible(&status_pill_label(&row.status)),
+                                    )
+                                    .line_height(px(22.)),
+                                )
+                                .when_some(row.why.as_ref(), |d, why| {
+                                    d.child(text(12., 400, muted, visible(why)))
+                                }),
+                        )
+                        .child(
+                            div().w(px(64.)).child(
+                                button(
+                                    SharedString::from(format!("events-relink-{row_key}")),
+                                    "Relink…",
+                                    ButtonKind::Plain,
+                                    ButtonHeight::Small,
+                                    ButtonState::Ready,
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| this.start_relink(&row_for_relink, cx),
+                                )),
+                            ),
                         ),
-                )
-                .child(div().text_size(px(13.)).text_color(fg).child(snippet));
-
-            if let Some(why) = &row.why {
-                item = item.child(text(12., 400, muted, why.clone()));
-            }
-
+                );
             if is_relinking && let Some(relink) = &self.relinking {
                 let mut picker = v_flex()
                     .gap(px(6.))
@@ -541,7 +599,7 @@ impl Render for EventsView {
                                     13.,
                                     if checked { 500 } else { 400 },
                                     fg,
-                                    ws.title.clone(),
+                                    visible(&ws.title),
                                 ))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.toggle_relink_ws(wsid.clone(), cx);
@@ -614,35 +672,23 @@ impl Render for EventsView {
             .id("events-scroll")
             .size_full()
             .overflow_y_scroll()
-            .pt(px(crate::shell::BAR_HEIGHT + 16.))
-            .pb(px(32.))
+            .py(px(24.))
             .px(px(28.))
             .child(
                 v_flex()
                     .w_full()
-                    .max_w(px(840.))
                     .gap(px(16.))
                     .child(
                         h_flex()
+                            .w_full()
                             .justify_between()
-                            .items_center()
-                            .child(
-                                v_flex()
-                                    .gap(px(4.))
-                                    .child(text(22., 600, fg, "Events"))
-                                    .child(text(
-                                        13.,
-                                        400,
-                                        muted,
-                                        "Every stored bridge event and its categorization status.",
-                                    )),
-                            )
+                            .child(text(22., 600, fg, "Events"))
                             .child(
                                 button(
                                     "events-refresh",
                                     "Refresh",
                                     ButtonKind::Secondary,
-                                    ButtonHeight::Small,
+                                    ButtonHeight::Regular,
                                     if self.loading {
                                         ButtonState::Busy
                                     } else {
@@ -653,17 +699,48 @@ impl Render for EventsView {
                                 .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
                             ),
                     )
+                    .when_some(behind, |v, line| {
+                        v.child(
+                            h_flex()
+                                .w_full()
+                                .px(px(14.))
+                                .py(px(10.))
+                                .gap(px(10.))
+                                .rounded(px(10.))
+                                .border_1()
+                                .border_color(states.needs_you.border.0)
+                                .bg(states.needs_you.background.0)
+                                .child(text(13., 500, amber, line).flex_1())
+                                .child(
+                                    button(
+                                        "events-open-bridges",
+                                        "Check bridges",
+                                        ButtonKind::Secondary,
+                                        ButtonHeight::Regular,
+                                        ButtonState::Ready,
+                                        cx,
+                                    )
+                                    .on_click(|_, w, cx| {
+                                        w.dispatch_action(Box::new(crate::keys::OpenBridges), cx)
+                                    }),
+                                ),
+                        )
+                    })
                     .child(
-                        v_flex()
-                            .gap(px(8.))
-                            .when_some(self.search_input.clone(), |el, input| {
-                                el.child(Input::new(&input).typed())
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .gap(px(10.))
+                            .child(filters)
+                            .child(div().flex_1())
+                            .when_some(self.search_input.clone(), |d, input| {
+                                d.child(div().w(px(166.)).child(Input::new(&input).typed()))
                             })
-                            .child(bridge_row)
-                            .child(status_row),
+                            .child(text(13., 400, muted, "Bridge"))
+                            .child(bridge_row),
                     )
-                    .when_some(self.error.clone(), |el, err| {
-                        el.child(text(12., 400, states.failed.foreground.0, err))
+                    .when_some(self.error.clone(), |v, err| {
+                        v.child(ui::field_problem(err, cx))
                     })
                     .child(list),
             )
@@ -684,7 +761,7 @@ mod tests {
                 proposal_id: "wsp_01JFAX3K6Q0W8M9V2B7N4C5D1E".parse().unwrap(),
                 title: "Auth outage".into(),
             }),
-            "In proposal: Auth outage"
+            "Proposed · Auth outage"
         );
         assert_eq!(
             status_pill_label(&EventCatStatus::Linked {
@@ -693,7 +770,7 @@ mod tests {
                     title: "PAY-42".into(),
                 }],
             }),
-            "Linked to PAY-42"
+            "Linked · PAY-42"
         );
     }
 

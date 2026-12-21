@@ -87,7 +87,7 @@ impl Palette {
         } else if self.text.trim().is_empty() {
             &[]
         } else {
-            &[Control::Results]
+            &[Control::Results, Control::Bridge, Control::Date]
         }
     }
     pub fn current(&self, cx: &App) -> bool {

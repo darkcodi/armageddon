@@ -10,6 +10,7 @@ actions!(
         ToggleSidebar,
         ShowFocus,
         ShowPalette,
+        OpenInSource,
         /// Move focus between the terminal and its controls without activating either.
         FocusLiveControls,
         /// Open the Settings window.
@@ -114,6 +115,7 @@ pub fn bind(cx: &mut App) {
         ),
         KeyBinding::new("up", PreviousRow, Some("Palette")),
         KeyBinding::new("down", NextRow, Some("Palette")),
+        KeyBinding::new(secondary!("enter"), OpenInSource, Some("Palette")),
         KeyBinding::new(
             secondary!("shift-f"),
             ShowFocus,

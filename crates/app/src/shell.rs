@@ -1,12 +1,11 @@
-//! The main window's shell: the 240px left sidebar (Home, Events, Workstreams + create button,
+//! The main window's shell: the 232px left sidebar (Home, Events, Workstreams + create button,
 //! health footer, Settings), the sidebar toggle, top-right tools (Focus, Search, Linux window
 //! controls), and the active content view.
 
 use armageddon_proto::local_api::WorkstreamId;
-use armageddon_proto::local_api::workstreams::Priority;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
     prelude::FluentBuilder as _, px,
 };
@@ -23,7 +22,7 @@ use crate::model::Snapshot;
 #[path = "palette/mod.rs"]
 mod palette;
 use crate::theme::States;
-use crate::ui::{self, StyledExt as _, icon, state_glyph, text};
+use crate::ui::{self, StyledExt as _, icon, text};
 use crate::workstreams::split::WorkstreamSplit;
 use crate::{chrome, offline};
 
@@ -35,6 +34,7 @@ const TOGGLE_LEFT: f32 = if cfg!(target_os = "macos") { 84. } else { 12. };
 /// Where a pane's title starts while the sidebar is out of the layout: 16 past the 28 px toggle.
 pub const PAST_TOGGLE: f32 = TOGGLE_LEFT + 28. + 16.;
 pub const ROW_HEIGHT: f32 = 32.;
+const SIDEBAR_HEAD: f32 = if cfg!(target_os = "macos") { 90. } else { 58. };
 
 /// Where the main window is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -374,7 +374,8 @@ impl Shell {
             if let Some(ix) = focused
                 && !matches!(self.rows().get(ix), Some(Row::Health | Row::Settings))
             {
-                self.scroll.scroll_to_item(ix);
+                // The non-focusable Workstreams heading precedes the first stream.
+                self.scroll.scroll_to_item(ix + usize::from(ix >= 2));
             }
             self.revealed = focused;
         }
@@ -413,22 +414,14 @@ impl Shell {
         }
     }
 
-    fn pending_proposals(&self, cx: &App) -> usize {
-        Store::global(cx)
-            .map(|s| s.read(cx).home_proposals_count())
-            .unwrap_or(0)
-    }
-
     // ---- The sidebar ------------------------------------------------------------------------
 
     fn sidebar(&self, overlay: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let drag = chrome::drag_area("sidebar-bar", window, cx);
-        let (chrome_bg, border) = {
-            let states = States::current(cx);
-            (states.chrome.0, states.border_subtle.0)
-        };
+        let chrome_bg = States::current(cx).chrome.0;
+        let border = cx.theme().border;
         let foreground = cx.theme().sidebar_foreground;
-        let muted = cx.theme().muted_foreground;
+        let muted = States::current(cx).foreground_subtle.0;
         let rows = self.rows();
         let can_create = crate::workstreams::create::can_create(cx);
 
@@ -437,13 +430,14 @@ impl Shell {
             .track_scroll(&self.scroll)
             .overflow_y_scroll()
             .size_full()
+            .gap(px(2.))
             .px(px(10.));
 
-        let mut foot = h_flex()
+        let mut foot = v_flex()
             .flex_none()
             .px(px(10.))
-            .gap(px(4.))
-            .items_center()
+            .gap(px(2.))
+            .mt(px(12.))
             .debug_selector(|| "sidebar-foot".into());
 
         let mut ws_header_added = false;
@@ -484,8 +478,9 @@ impl Shell {
             .bg(chrome_bg)
             .border_r_1()
             .border_color(border)
-            .pt(px(BAR_HEIGHT))
-            .pb(px(12.))
+            .pt(px(SIDEBAR_HEAD))
+            .pb(px(14.))
+            .debug_selector(|| "sidebar".into())
             .when(overlay, |s| s.absolute().top_0().left_0().shadow_lg())
             .child(
                 div()
@@ -493,7 +488,18 @@ impl Shell {
                     .top_0()
                     .left_0()
                     .right_0()
-                    .h(px(BAR_HEIGHT))
+                    .h(px(SIDEBAR_HEAD))
+                    .child(
+                        h_flex()
+                            .debug_selector(|| "sidebar-brand".into())
+                            .absolute()
+                            .left(px(18.))
+                            .bottom(px(16.))
+                            .h(px(28.))
+                            .gap(px(8.))
+                            .child(ui::app_mark(20., cx))
+                            .child(text(14., 600, cx.theme().foreground, "Armageddon")),
+                    )
                     .child(drag),
             )
             .child(
@@ -517,8 +523,9 @@ impl Shell {
     ) -> AnyElement {
         let hover_bg = cx.theme().secondary_hover;
         h_flex()
-            .mt(px(20.))
-            .mb(px(2.))
+            .mt(px(18.))
+            .mb(px(6.))
+            .flex_none()
             .px(px(8.))
             .h(px(24.))
             .justify_between()
@@ -528,7 +535,7 @@ impl Shell {
                 h_flex()
                     .id("sidebar-create-workstream")
                     .debug_selector(|| "sidebar-create-workstream".into())
-                    .size(px(22.))
+                    .size(px(24.))
                     .rounded(px(6.))
                     .justify_center()
                     .items_center()
@@ -554,30 +561,26 @@ impl Shell {
             .clone()
             .tab_index(ix as isize)
             .tab_stop(true);
-        let radius = if row == Row::Settings { 8. } else { 6. };
+        let (colour, weight) = if selected {
+            (theme.foreground, 500)
+        } else {
+            (theme.sidebar_foreground, 400)
+        };
         let row_for_click = row.clone();
-        let base = ui::nav_row(("sidebar-row", ix), &focus, selected, radius, window, cx)
+        let base = ui::nav_row(("sidebar-row", ix), &focus, selected, 7., window, cx)
             .debug_selector(move || format!("sidebar-row-{ix}"))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.choose(row_for_click.clone(), window, cx)
             }));
 
         match row {
-            Row::Place(Place::Home) => {
-                let pending = self.pending_proposals(cx);
-                base.child(icon("house", 16, muted))
-                    .child(text(13., 400, theme.sidebar_foreground, "Home").flex_1())
-                    .when(pending > 0, |s| {
-                        s.child(
-                            text(12., 600, states.needs_you.foreground.0, pending.to_string())
-                                .tabular(),
-                        )
-                    })
-                    .into_any_element()
-            }
+            Row::Place(Place::Home) => base
+                .child(icon("house", 16, colour))
+                .child(text(13., weight, colour, "Home"))
+                .into_any_element(),
             Row::Place(Place::Events) => base
-                .child(icon("activity", 16, muted))
-                .child(text(13., 400, theme.sidebar_foreground, "Events").flex_1())
+                .child(icon("events", 16, colour))
+                .child(text(13., weight, colour, "Events"))
                 .into_any_element(),
             Row::Place(Place::Workstream(id)) => {
                 let Some(ws) = self
@@ -588,42 +591,24 @@ impl Shell {
                 else {
                     return div().into_any_element();
                 };
-                let priority_mark = match ws.priority {
-                    Priority::Urgent => Some("!!"),
-                    Priority::High => Some("!"),
-                    Priority::Normal | Priority::Low => None,
-                };
-                base.child(state_glyph(ws.state, cx))
-                    .child(
-                        text(13., 400, theme.sidebar_foreground, ws.title.clone())
-                            .flex_1()
-                            .min_w_0()
-                            .truncate(),
-                    )
-                    .when_some(priority_mark, |s, mark| {
-                        s.child(text(11., 600, muted, SharedString::from(mark)))
-                    })
-                    .when(ws.needs_you > 0, |s| {
-                        s.child(
-                            text(
-                                12.,
-                                600,
-                                states.needs_you.foreground.0,
-                                ws.needs_you.to_string(),
-                            )
-                            .tabular(),
-                        )
-                    })
-                    .into_any_element()
+                base.child(
+                    text(13., weight, colour, ws.title.clone())
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
+                )
+                .when(ws.needs_you > 0, |s| {
+                    s.child(text(12., 400, muted, ws.needs_you.to_string()).tabular())
+                })
+                .into_any_element()
             }
             Row::Health => base
-                .flex_1()
-                .child(icon("circle-dashed", 16, states.degraded.foreground.0))
+                .child(ui::glyph_box().child(ui::dot(states.needs_you.solid.0)))
                 .child(
                     text(
-                        12.,
+                        13.,
                         400,
-                        muted,
+                        states.needs_you.foreground.0,
                         self.snapshot.health_line().unwrap_or_default(),
                     )
                     .min_w_0()
@@ -631,26 +616,28 @@ impl Shell {
                 )
                 .into_any_element(),
             Row::Settings => base
-                .w(px(ROW_HEIGHT))
-                .px_0()
-                .ml_auto()
-                .justify_center()
-                .child(icon("settings", 16, muted))
+                .child(icon("preferences", 16, colour))
+                .child(text(13., weight, colour, "Settings"))
                 .into_any_element(),
         }
     }
 
     fn toggle_button(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focus = self.toggle.clone().tab_index(1).tab_stop(true);
-        let surface = if self.sidebar_visible(window) {
+        let visible = self.sidebar_visible(window);
+        let surface = if visible {
             States::current(cx).chrome.0
         } else {
             cx.theme().background
         };
         ui::icon_button("sidebar-toggle", "panel-left", &focus, surface, window, cx)
             .absolute()
-            .top(px(12.))
-            .left(px(TOGGLE_LEFT))
+            .top(px(if visible { SIDEBAR_HEAD - 44. } else { 12. }))
+            .left(px(if visible {
+                SIDEBAR_WIDTH - 42.
+            } else {
+                TOGGLE_LEFT
+            }))
             .debug_selector(|| "sidebar-toggle".into())
             .on_click(
                 cx.listener(|this, _, window, cx| this.toggle_sidebar(&ToggleSidebar, window, cx)),
@@ -676,7 +663,9 @@ impl Render for Shell {
         let sidebar = self
             .sidebar_visible(window)
             .then(|| self.sidebar(narrow, window, cx));
-        let content = div()
+        let offline = offline::pill(cx, offline::In::Main);
+        let tools = self.tools(window, offline.is_some(), cx);
+        let content = v_flex()
             .id("content")
             .tab_group()
             .tab_index(3)
@@ -686,24 +675,17 @@ impl Render for Shell {
             .min_w_0()
             .h_full()
             .bg(cx.theme().background)
-            .when(self.place == Place::Home, |s| s.child(self.home.clone()))
-            .when(self.place == Place::Events, |s| {
-                s.children(self.events.clone())
-            })
-            .when(matches!(self.place, Place::Workstream(_)), |s| {
-                s.children(self.workstream.clone())
-            })
+            .children(tools)
             .child(
                 div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(BAR_HEIGHT))
-                    .child(chrome::drag_area("content-bar", window, cx)),
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .when(self.place == Place::Home, |s| s.child(self.home.clone()))
+                    .children(self.events.clone())
+                    .children(self.workstream.clone()),
             )
-            .children(offline::pill(cx, offline::In::Main));
-        let tools = self.tools(window, cx);
+            .children(offline);
 
         let root = keys::tab_order(h_flex().id("shell"))
             .key_context(keys::SHELL)
@@ -741,7 +723,7 @@ impl Render for Shell {
         } else {
             root.children(sidebar).child(content)
         };
-        let root = root.child(self.toggle_button(window, cx)).child(tools);
+        let root = root.child(self.toggle_button(window, cx));
         if let Some(p) = &self.palette {
             return root.child(p.render(window, cx));
         }
@@ -760,6 +742,7 @@ impl Render for Shell {
 mod tests {
     use super::*;
     use crate::model::{Bridge, BridgeHealth, Workstream, WorkstreamState};
+    use armageddon_proto::local_api::workstreams::Priority;
     use gpui::{TestAppContext, VisualTestContext, size};
 
     fn ws(
@@ -831,6 +814,35 @@ mod tests {
         assert!(matches!(rows[3], Row::Place(Place::Workstream(_))));
         assert_eq!(rows[4], Row::Health);
         assert_eq!(rows[5], Row::Settings);
+    }
+
+    #[gpui::test]
+    fn desktop_header_and_palette_fit_the_redesign_canvas(cx: &mut TestAppContext) {
+        let (shell, cx) = open(1280., cx);
+        let sidebar = cx.debug_bounds("sidebar").unwrap();
+        assert_eq!(sidebar.size.width, px(232.));
+        let brand = cx.debug_bounds("sidebar-brand").unwrap();
+        let toggle = cx.debug_bounds("sidebar-toggle").unwrap();
+        assert!(brand.right() < toggle.left());
+        let home = cx.debug_bounds("sidebar-row-0").unwrap();
+        assert_eq!(home.size.height, px(32.));
+        let settings = cx.debug_bounds("sidebar-row-5").unwrap();
+        assert!(settings.top() >= cx.debug_bounds("sidebar-row-4").unwrap().bottom());
+        let search = cx.debug_bounds("search-tool").unwrap();
+        assert_eq!(search.left(), sidebar.right() + px(28.));
+        assert_eq!(search.size, size(px(520.), px(34.)));
+        assert!(search.right() < cx.debug_bounds("focus-tool").unwrap().left());
+        cx.simulate_click(search.center(), Default::default());
+        cx.run_until_parked();
+        let panel = cx.debug_bounds("palette").unwrap();
+        assert_eq!(panel.size.width, px(640.));
+        assert!(cx.debug_bounds("palette-shortcuts").is_some());
+        cx.simulate_input("events");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("palette-bridge").is_some());
+        assert!(cx.debug_bounds("palette-date").is_some());
+        cx.simulate_keystrokes("escape");
+        assert!(!shell.read_with(cx, |s, _| s.palette_open()));
     }
 
     #[gpui::test]

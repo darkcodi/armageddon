@@ -6,7 +6,7 @@ mod routes;
 mod rows;
 
 use super::*;
-use crate::{agents::words::visible, clock::Clock, inbox::words};
+use crate::{agents::words::visible, clock::Clock, inbox::words, ui::state_glyph};
 use armageddon_proto::{
     BridgeId,
     local_api::{
@@ -19,6 +19,18 @@ use gpui::{MouseButton, Task};
 use gpui_component::input::{Input, InputEvent, InputState};
 use query::{Filters, Source};
 use rows::{Item, Target};
+
+const PLACEHOLDER: &str = "Search events or run a command";
+const SEARCH_KEYS: &str = if cfg!(target_os = "macos") {
+    "⌘K"
+} else {
+    "Ctrl K"
+};
+const SOURCE_KEYS: &str = if cfg!(target_os = "macos") {
+    "⌘↵"
+} else {
+    "Ctrl ↵"
+};
 
 // Neither a previous visit nor a replaced page owns a current press.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -84,21 +96,46 @@ impl Shell {
         }
     }
 
-    pub(super) fn search_button(&self, w: &Window, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn search_button(
+        &self,
+        w: &Window,
+        expanded: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let t = cx.theme();
+        let subtle = States::current(cx).foreground_subtle.0;
         let index = if self.sidebar_visible(w) { 5 } else { 2 };
         let focus = self.search.clone().tab_index(index).tab_stop(true);
         h_flex()
             .id("search-tool")
             .debug_selector(|| "search-tool".into())
-            .size(px(28.))
+            .h(px(34.))
+            .when(expanded, |s| {
+                s.w(px(520.))
+                    .min_w_0()
+                    .max_w(px(520.))
+                    .gap(px(8.))
+                    .px(px(10.))
+                    .border_1()
+                    .border_color(t.border)
+            })
+            .when(!expanded, |s| s.w(px(34.)))
             .justify_center()
             .rounded(px(8.))
             .cursor_pointer()
             .track_focus(&focus)
             .focus_ring(cx)
             .hover(|b| b.bg(t.secondary_hover))
-            .child(icon("search", 16, t.muted_foreground))
+            .child(icon("search", 15, subtle))
+            .when(expanded, |s| {
+                s.child(
+                    text(13., 400, subtle, PLACEHOLDER)
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
+                )
+                .child(ui::keycap(SEARCH_KEYS, cx))
+            })
             .on_mouse_down(MouseButton::Left, |_, w, cx| {
                 w.prevent_default();
                 cx.stop_propagation()
@@ -117,7 +154,7 @@ impl Shell {
             return;
         }
         let previous = w.focused(cx);
-        let input = cx.new(|cx| InputState::new(w, cx).placeholder("Search and commands"));
+        let input = cx.new(|cx| InputState::new(w, cx).placeholder(PLACEHOLDER));
         let events = cx.subscribe_in(&input, w, |s, field, event, w, cx| {
             let Some(p) = &s.palette else { return };
             if p.input != *field {

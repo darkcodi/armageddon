@@ -1,5 +1,5 @@
 use super::*;
-use gpui::{FontWeight, HighlightStyle, StyledText};
+use gpui::{HighlightStyle, SharedString, StyledText};
 use rows::Glyph;
 use std::ops::Range;
 
@@ -45,13 +45,7 @@ fn section_name(section: Option<Section>) -> &'static str {
         .map_or("Commands", |x| x.1)
 }
 
-fn key(label: &'static str, cx: &App) -> gpui::Div {
-    text(12., 500, cx.theme().muted_foreground, label)
-        .px(px(5.))
-        .py(px(2.))
-        .bg(cx.theme().secondary)
-        .rounded(px(5.))
-}
+use ui::keycap as key;
 
 impl Palette {
     fn row(&self, index: usize, item: &Item, cx: &Context<Shell>) -> gpui::Div {
@@ -59,7 +53,7 @@ impl Palette {
         let selected = self.selected == Some(index) && self.control.is_none();
         let glyph = match &item.glyph {
             Glyph::Icon(name) => icon(name, 16, t.muted_foreground).into_any_element(),
-            Glyph::Source(name) => ui::source_badge(name, 16., cx).into_any_element(),
+            Glyph::Source(name) => ui::source_badge(name, 22., cx).into_any_element(),
             Glyph::Stream(state) => state_glyph(*state, cx).into_any_element(),
         };
         let mut block = v_flex().flex_none();
@@ -67,20 +61,33 @@ impl Palette {
             && !matches!(item.target, Target::More)
         {
             block = block.child(
-                text(12., 500, t.muted_foreground, section_name(item.section))
-                    .mt(px(12.))
-                    .mb(px(4.))
-                    .mx(px(12.)),
+                text(
+                    12.,
+                    500,
+                    States::current(cx).foreground_subtle.0,
+                    section_name(item.section),
+                )
+                .mt(px(10.))
+                .mb(px(4.))
+                .mx(px(10.)),
             );
         }
         let line = item.title.replace('\n', " ");
-        // Keep the event excerpt quiet, including the words in bold.
+        // Keep excerpts quiet but make the matched words easy to scan.
         // GPUI's text runs must be disjoint and on UTF-8 boundaries.
         let mut marks = vec![];
         let mut start = item.excerpt.unwrap_or(line.len());
         for span in bold(&line, &item.matched) {
             let strong = HighlightStyle {
-                font_weight: Some(FontWeight::SEMIBOLD),
+                color: Some(gpui::rgb(if t.mode.is_dark() { 0xfde68a } else { 0x713f12 }).into()),
+                background_color: Some(
+                    gpui::rgba(if t.mode.is_dark() {
+                        0xfacc1538
+                    } else {
+                        0xfef08aff
+                    })
+                    .into(),
+                ),
                 ..Default::default()
             };
             let quiet = HighlightStyle {
@@ -94,13 +101,7 @@ impl Palette {
                 marks.push((start..span.start, quiet));
             }
             if span.end > start {
-                marks.push((
-                    span.start.max(start)..span.end,
-                    HighlightStyle {
-                        color: quiet.color,
-                        ..strong
-                    },
-                ));
+                marks.push((span.start.max(start)..span.end, strong));
                 start = span.end;
             }
         }
@@ -128,13 +129,13 @@ impl Palette {
             h_flex()
                 .id(("result", index))
                 .debug_selector(move || format!("palette-row-{index}"))
-                .h(px(36.))
-                .px(px(12.))
+                .h(px(38.))
+                .px(px(10.))
                 .rounded(px(8.))
-                .gap(px(12.))
+                .gap(px(10.))
                 .cursor_pointer()
-                .when(selected, |s| s.bg(t.secondary_hover))
-                .hover(|s| s.bg(t.secondary_hover))
+                .when(selected, |s| s.bg(States::current(cx).selected_row.0))
+                .when(!selected, |s| s.hover(|s| s.bg(t.accent)))
                 .child(glyph)
                 .child(
                     div()
@@ -145,6 +146,20 @@ impl Palette {
                         .truncate()
                         .child(title),
                 )
+                .when(selected, |s| {
+                    s.child(
+                        h_flex()
+                            .gap(px(6.))
+                            .when(item.link.is_some(), |d| {
+                                d.child(text(12., 400, t.muted_foreground, "Open"))
+                            })
+                            .child(key("↵", cx))
+                            .when(item.link.is_some(), |d| {
+                                d.child(text(12., 400, t.muted_foreground, "In source"))
+                                    .child(key(SOURCE_KEYS, cx))
+                            }),
+                    )
+                })
                 .when(!item.end.is_empty(), |s| {
                     s.child(
                         text(12., 400, t.muted_foreground, item.end.clone())
@@ -153,7 +168,6 @@ impl Palette {
                             .truncate(),
                     )
                 })
-                .when(selected, |s| s.child(key("↩", cx)))
                 .on_click(cx.listener(move |s, _, w, cx| s.activate(index, generation, w, cx))),
         )
     }
@@ -188,10 +202,12 @@ impl Palette {
             .id((tag, self.generation as usize))
             .debug_selector(move || tag.into())
             .cursor_pointer()
-            .h(px(36.))
-            .px(px(12.))
-            .gap(px(8.))
-            .rounded(px(8.))
+            .h(px(26.))
+            .min_w_0()
+            .px(px(10.))
+            .gap(px(6.))
+            .rounded(px(7.))
+            .bg(t.secondary)
             .hover(|s| s.bg(t.secondary_hover))
             .when(self.control == Some(c), |s| s.bg(t.secondary_hover))
             .when(c == Control::Results, |s| {
@@ -205,7 +221,7 @@ impl Palette {
             )
             .when(
                 matches!(c, Control::Bridge | Control::Date | Control::Section),
-                |s| s.child(icon("chevron-right", 12, t.muted_foreground)),
+                |s| s.child(icon("chevron-down", 12, t.muted_foreground)),
             )
             .when(self.control == Some(c), |s| s.child(key("↩", cx)))
             .on_click(cx.listener(move |s, _, w, cx| s.filter_press(c, generation, w, cx)))
@@ -218,13 +234,13 @@ impl Palette {
         let generation = self.stamp();
         let selection = (self.selected, self.control);
         let head = h_flex()
-            .h(px(52.))
+            .h(px(54.))
             .flex_none()
-            .px(px(20.))
-            .gap(px(12.))
+            .px(px(16.))
+            .gap(px(10.))
             .border_b_1()
             .border_color(t.border)
-            .child(icon("search", 16, t.muted_foreground))
+            .child(icon("search", 18, t.muted_foreground))
             .child(
                 div().flex_1().min_w_0().typed().child(
                     Input::new(&self.input)
@@ -232,7 +248,7 @@ impl Palette {
                         .h(px(30.))
                         .px_0()
                         .py_0()
-                        .text_size(px(15.)),
+                        .text_size(px(16.)),
                 ),
             )
             .child(
@@ -245,7 +261,7 @@ impl Palette {
         let top = if w.viewport_size().height < px(760.) {
             px(44.)
         } else {
-            px(104.)
+            px(88.)
         };
         let mut panel = v_flex()
             .id(("palette", stamp))
@@ -253,17 +269,31 @@ impl Palette {
             .debug_selector(|| "palette".into())
             .mt(top)
             .w(px(if full { 800. } else { 640. }))
-            .max_w_full()
+            .max_w(w.viewport_size().width - px(32.))
             .max_h(w.viewport_size().height - top - px(24.))
             .rounded(px(14.))
             .overflow_hidden()
             .occlude()
-            .shadow_lg()
+            .shadow(vec![gpui::BoxShadow {
+                color: gpui::black().opacity(if t.mode.is_dark() { 0.5 } else { 0.18 }),
+                offset: gpui::point(px(0.), px(24.)),
+                blur_radius: px(64.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
             .bg(t.popover)
             .text_color(t.foreground)
             .border_1()
-            .border_color(t.border)
+            .border_color(States::current(cx).border_strong.0)
             .child(head)
+            .on_action(cx.listener(move |s, _: &OpenInSource, w, cx| {
+                if s.palette
+                    .as_ref()
+                    .is_some_and(|p| selection == (p.selected, p.control))
+                {
+                    s.open_in_source(generation, w, cx);
+                }
+            }))
             .capture_key_down(cx.listener(move |s, e: &gpui::KeyDownEvent, _w, _cx| {
                 if let Some(p) = &mut s.palette {
                     let blocked = generation != p.stamp()
@@ -301,21 +331,32 @@ impl Palette {
                 );
             }
         } else {
-            let controls = || {
-                h_flex()
-                    .p(px(8.))
-                    .flex_none()
-                    .children(self.controls().iter().map(|c| self.control(*c, cx)))
-            };
-            if full {
-                panel = panel.child(controls());
+            if !self.controls().is_empty() {
+                panel = panel.child(
+                    h_flex()
+                        .px(px(16.))
+                        .pt(px(10.))
+                        .pb(px(4.))
+                        .gap(px(6.))
+                        .flex_none()
+                        .children(
+                            self.controls()
+                                .iter()
+                                .filter(|c| **c != Control::Results)
+                                .map(|c| self.control(*c, cx)),
+                        )
+                        .when(!full, |s| {
+                            s.child(div().flex_1())
+                                .child(self.control(Control::Results, cx))
+                        }),
+                );
             }
             let list = v_flex()
                 .id(SharedString::from(format!("hits-{}", self.generation)))
                 .min_h_0()
                 .overflow_y_scroll()
                 .track_scroll(&self.scroll)
-                .px(px(8.))
+                .px(px(6.))
                 .pt(px(4.))
                 .pb(px(8.))
                 .children(
@@ -333,9 +374,38 @@ impl Palette {
                         .py(px(10.)),
                 );
             }
-            if !full && !self.controls().is_empty() {
-                panel = panel.child(controls().border_t_1().border_color(t.border));
-            }
+            let subtle = States::current(cx).foreground_subtle.0;
+            panel = panel.child(
+                h_flex()
+                    .debug_selector(|| "palette-shortcuts".into())
+                    .flex_none()
+                    .border_t_1()
+                    .border_color(t.border)
+                    .px(px(16.))
+                    .py(px(10.))
+                    .gap(px(6.))
+                    .child(key("↑", cx))
+                    .child(key("↓", cx))
+                    .child(text(12., 400, subtle, "move").mr(px(10.)))
+                    .child(key("↵", cx))
+                    .child(text(12., 400, subtle, "open").mr(px(10.)))
+                    .when(self.items.iter().any(|i| i.link.is_some()), |s| {
+                        s.child(key(SOURCE_KEYS, cx)).child(text(
+                            12.,
+                            400,
+                            subtle,
+                            "open in source",
+                        ))
+                    })
+                    .when(!self.text.is_empty() && !full, |s| {
+                        s.child(
+                            text(12., 400, subtle, "Clear the search to see commands")
+                                .ml_auto()
+                                .min_w_0()
+                                .truncate(),
+                        )
+                    }),
+            );
         }
         div()
             .id("palette-layer")
@@ -345,11 +415,7 @@ impl Palette {
             .justify_center()
             .items_start()
             .occlude()
-            .bg(gpui::rgba(if t.mode.is_dark() {
-                0x00000073
-            } else {
-                0x0000004d
-            }))
+            .bg(t.overlay)
             .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
             .child(
                 div()

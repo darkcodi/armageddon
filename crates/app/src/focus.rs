@@ -270,7 +270,12 @@ impl Shell {
         .detach();
     }
 
-    pub(super) fn tools(&mut self, w: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn tools(
+        &mut self,
+        w: &mut Window,
+        offline: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let state = live(cx);
         let until = state.and_then(|s| s.period).map(|p| p.until);
         let label = until.map(|end| {
@@ -293,23 +298,41 @@ impl Shell {
         if until.is_none() {
             self.attention.tick = None;
         }
+        let home = self.place == Place::Home;
+        let controls = chrome::draws_controls(w);
+        let toggle = Self::is_narrow(w) || !self.sidebar_shown;
+        if !home && !controls && !toggle && !offline && label.is_none() {
+            return None;
+        }
+        let drag = chrome::drag_area("content-bar", w, cx);
         let enabled = state.is_some_and(|s| s.start || s.stop && s.period.is_some());
         let t = cx.theme();
-        let fg = t.muted_foreground;
+        let fg = t.sidebar_foreground;
+        let expanded = home && !offline;
+        let show_focus = home || label.is_some();
         let tool = h_flex()
             .id("focus-tool")
             .debug_selector(|| "focus-tool".into())
-            .h(px(28.))
-            .min_w(px(28.))
+            .h(px(34.))
+            .min_w(px(34.))
+            .flex_none()
             .justify_center()
-            .gap(px(6.))
+            .gap(px(8.))
             .rounded(px(8.))
-            .child(icon("moon", 16, fg))
+            .when(expanded || label.is_some(), |d| {
+                d.px(px(12.)).border_1().border_color(t.border)
+            })
+            .child(icon("moon", 15, fg))
+            .when(expanded && label.is_none(), |d| {
+                d.child(text(13., 400, fg, "Start focus"))
+            })
             .when_some(label, |d, s| {
                 let name = s.clone();
-                d.px(px(10.))
-                    .bg(t.secondary)
-                    .child(text(13., 500, fg, s).tabular().debug_selector(move || name))
+                d.bg(t.secondary).child(
+                    text(13., 500, fg, format!("Focus · {s} left"))
+                        .tabular()
+                        .debug_selector(move || name),
+                )
             })
             .when(enabled, |b| {
                 b.track_focus(&self.attention.button)
@@ -323,17 +346,25 @@ impl Shell {
                     .on_click(cx.listener(|s, _, w, cx| s.show_focus(&ShowFocus, w, cx)))
             })
             .when(!enabled, |b| b.opacity(0.5));
-        h_flex()
-            .absolute()
-            .top(px(12.))
-            .right(px(12.))
-            .gap(px(4.))
-            .child(tool)
-            .child(self.search_button(w, cx))
-            .when(chrome::draws_controls(w), |row| {
-                row.child(chrome::window_controls(w, cx))
-            })
-            .into_any_element()
+        Some(
+            h_flex()
+                .relative()
+                .flex_none()
+                .h(px(if home { 59. } else { BAR_HEIGHT }))
+                .pl(px(if toggle { PAST_TOGGLE } else { 28. }))
+                .pr(px(if controls { 12. } else { 28. }))
+                .gap(px(12.))
+                .when(home, |row| {
+                    row.border_b_1()
+                        .border_color(States::current(cx).border_subtle.0)
+                })
+                .child(drag)
+                .when(home, |row| row.child(self.search_button(w, expanded, cx)))
+                .child(div().flex_grow(1.))
+                .when(show_focus, |row| row.child(tool))
+                .when(controls, |row| row.child(chrome::window_controls(w, cx)))
+                .into_any_element(),
+        )
     }
 
     pub(super) fn focus_menu(&self, w: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -352,7 +383,7 @@ impl Shell {
             .key_context("FocusMenu")
             .track_focus(&tool.panel)
             .absolute()
-            .top(px(46.))
+            .top(px(52.))
             .right(px(if chrome::draws_controls(w) { 100. } else { 12. }))
             .w(px(232.))
             .p(px(4.))

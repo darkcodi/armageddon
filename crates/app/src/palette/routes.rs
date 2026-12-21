@@ -1,6 +1,23 @@
 use super::*;
 
 impl Shell {
+    /// Use only a URL that passed the same checks as the detail view's source link.
+    pub(super) fn open_in_source(&mut self, stamp: Stamp, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &self.palette else { return };
+        if !self.valid_press(stamp, w, cx) || p.task.is_some() || p.control.is_some() {
+            return;
+        }
+        if let Some(url) = p
+            .detail
+            .or(p.selected)
+            .and_then(|i| p.items.get(i))
+            .and_then(|row| row.link.clone())
+        {
+            self.close_palette(w, cx);
+            cx.open_url(&url);
+        }
+    }
+
     fn search_problem(&mut self, message: &'static str, cx: &mut Context<Self>) {
         if let Some(p) = &mut self.palette {
             p.message = Some(message);

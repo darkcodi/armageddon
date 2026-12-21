@@ -2336,9 +2336,9 @@ mod tests {
 
     #[test]
     fn the_title_column_is_centred_and_never_under_20() {
-        // 1440 wide: (1440 - 240) / 2 - 340 = 260, as in frame bridges-empty.
-        assert_eq!(column_left_at(1440.), 260.);
-        assert_eq!(column_left_at(1024.), 52.);
+        // 1440 wide: (1440 - 232) / 2 - 340 = 264.
+        assert_eq!(column_left_at(1440.), 264.);
+        assert_eq!(column_left_at(1024.), 56.);
         assert_eq!(column_left_at(900.), 20.);
     }
 

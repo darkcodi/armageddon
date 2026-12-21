@@ -217,6 +217,43 @@ pub fn dot(color: Hsla) -> gpui::Div {
     div().size(px(8.)).flex_none().rounded_full().bg(color)
 }
 
+pub(crate) fn app_mark(side: f32, cx: &App) -> gpui::Div {
+    let (radius, size) = if side < 30. { (6., 11.) } else { (15., 26.) };
+    badge("A".into(), cx.theme().primary, side, radius, size)
+        .text_color(cx.theme().primary_foreground)
+}
+
+pub(crate) fn keycap(label: impl Into<SharedString>, cx: &App) -> gpui::Div {
+    let st = States::current(cx);
+    let dark = cx.theme().mode.is_dark();
+    text(
+        11.,
+        500,
+        if dark {
+            cx.theme().muted_foreground
+        } else {
+            st.foreground_subtle.0
+        },
+        label,
+    )
+    .mono()
+    .flex_none()
+    .px(px(5.))
+    .py(px(1.))
+    .border_1()
+    .border_color(if dark {
+        st.border_strong.0
+    } else {
+        cx.theme().border
+    })
+    .bg(if dark {
+        st.chrome.0
+    } else {
+        cx.theme().background
+    })
+    .rounded(px(4.))
+}
+
 /// The five built-in tools have stable marks even when the person renames a connection.
 /// Unknown sources retain their own initials and deterministic identity colour.
 fn tool_mark(name: &str, dark: bool) -> Option<(&'static str, Hsla, Hsla)> {

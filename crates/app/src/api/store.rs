@@ -512,10 +512,6 @@ impl Store {
         self.client.home_proposals()
     }
 
-    pub(crate) fn home_proposals_count(&self) -> usize {
-        self.client.home_proposals().len()
-    }
-
     pub(crate) fn workstream_heads(
         &self,
     ) -> &[armageddon_proto::local_api::workstreams::WorkstreamHead] {

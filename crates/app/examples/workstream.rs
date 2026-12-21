@@ -1,8 +1,8 @@
-//! The isolated Workstreams frames. G W, J Enter opens PAY-42.
-//! G W, N opens New workstream. Its picker has PAY-57 on Jira.
+//! Isolated workstream frames. Select PAY-42 in the sidebar to see its Inbox.
+//! The plus next to Workstreams opens New workstream. Its picker has PAY-57 on Jira.
 //! --partial leaves one partial body and an omitted event, --conflict simulates an edit.
-//! --board includes PAY-57 in Next, a completed workstream and an archived one. There a move
-//! answers and pushes the head at 11:30, or conflict with --refuse-move.
+//! --board includes Home proposals, pins, Lead chat and a subagent transcript for PAY-42.
+//! A move pushes the head at 11:30 or answers conflict with --refuse-move.
 #![allow(clippy::unwrap_used)]
 use armageddon::{
     api::{
@@ -18,19 +18,78 @@ use armageddon::{
 use armageddon_proto::local_api::wire::Response;
 use gpui::AppContext as _;
 use gpui_component::Root;
+use serde_json::{Value, json};
+
+// Use the same ids on the agent list, the individual session topics and agents.get.
+// The generic agents.get example belongs to an unrelated investigation.
+fn board_sessions() -> (Value, [Value; 2]) {
+    let mut agents: Value = serde_json::from_str(include_str!(
+        "../../../fixtures/local_api/topics/agents.json"
+    ))
+    .unwrap();
+    let list = &mut agents["response"]["result"]["snapshot"];
+    let mut drafter = list["earlier"][1].clone();
+    let mut lead = list["current"][2].clone();
+    lead["workstream"] = drafter["workstream"].clone();
+    drafter["capability"] = json!("read_only");
+    drafter["label"] = json!("Draft a reply about the rounding fix");
+    drafter["parent_session"] = lead["id"].clone();
+    list["current"][2] = lead.clone();
+    list["earlier"][1] = drafter.clone();
+    let inbox: Value = serde_json::from_str(include_str!(
+        "../../../fixtures/local_api/topics/inbox.json"
+    ))
+    .unwrap();
+    let proposal = &inbox["response"]["result"]["snapshot"]["rows"][2];
+    // agents.get and agent topic snapshots deliver the newest entry first.
+    let chat = json!({"head":lead, "entries":[
+        {"n":4,"at":"2026-12-15T11:18:00Z","what":{"entry":"proposal_created","proposal":proposal}},
+        {"n":3,"at":"2026-12-15T11:17:00Z","what":{"entry":"subagent_spawned","session":drafter["id"],"label":drafter["label"]}},
+        {"n":2,"at":"2026-12-15T11:16:30Z","what":{"entry":"words","text":"The fix is in pay/api!123. Dana asked for an update before Thursday’s release."}},
+        {"n":1,"at":"2026-12-15T11:16:00Z","what":{"entry":"you","text":"Which release has the rounding fix?"}}
+    ]});
+    let transcript = json!({"head":drafter,"entries":[
+        {"n":2,"at":"2026-12-15T11:18:00Z","what":{"entry":"proposal_created","proposal":proposal}},
+        {"n":1,"at":"2026-12-15T11:17:00Z","what":{"entry":"words","text":"I’ll check the merge request and Dana’s thread before drafting a reply."}}
+    ]});
+    (agents["response"]["result"].take(), [chat, transcript])
+}
+
+#[test]
+fn board_transcripts_match_listed_sessions_and_workstream() {
+    use armageddon_proto::local_api::agents::{AgentList, AgentSession};
+    let (agents, sessions) = board_sessions();
+    let list: AgentList = serde_json::from_value(agents["snapshot"].clone()).unwrap();
+    for session in sessions {
+        let session: AgentSession = serde_json::from_value(session).unwrap();
+        assert!(
+            list.current
+                .iter()
+                .chain(&list.earlier)
+                .any(|s| s == &session.head)
+        );
+        assert_eq!(
+            session.head.workstream.unwrap().id.as_str(),
+            "ws_01JFW0000000000000000PAY42"
+        );
+        assert!(!session.entries.is_empty());
+        assert!(session.entries.windows(2).all(|pair| pair[0].n > pair[1].n));
+    }
+}
 
 fn main() {
     let dir = tempfile::tempdir().unwrap();
     let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
     let mut board = Vec::new();
     if std::env::args().any(|a| a == "--board") {
-        use serde_json::{Value, json};
+        let (agents, sessions) = board_sessions();
         let mut topic: Value = serde_json::from_str(include_str!(
             "../../../fixtures/local_api/topics/workstreams.json"
         ))
         .unwrap();
         let next = topic["pushes"][0]["data"]["workstream"].take();
         let mut snapshot = topic["response"]["result"].take();
+        snapshot["snapshot"]["workstreams"][2]["lead_session"] = sessions[0]["head"]["id"].clone();
         snapshot["snapshot"]["workstreams"]
             .as_array_mut()
             .unwrap()
@@ -65,8 +124,21 @@ fn main() {
         proposals[0]["events"] = json!([hits[0]["item"], hits[1]["item"]]);
         proposal["events"] = json!([hits[2]["item"]]);
         proposals.push(proposal);
+        let details = sessions.clone();
+        fake.handle("agents.get", move |r| {
+            let session = details
+                .iter()
+                .find(|p| p["head"]["id"] == r.params["session"])?;
+            Some((Response::ok(r.id, session).unwrap(), vec![]))
+        });
         fake.handle("subscribe", move |r| {
+            if let Some(id) = r.params["topic"].as_str()?.strip_prefix("agent:") {
+                let session = sessions.iter().find(|p| p["head"]["id"] == id)?;
+                let sub = json!({"topic":r.params["topic"],"seq":1,"snapshot":session});
+                return Some((Response::ok(r.id, &sub).unwrap(), vec![]));
+            }
             let data = match r.params["topic"].as_str()? {
+                "agents" => &agents,
                 "workstreams" => &snapshot,
                 "home" => &home["response"]["result"],
                 "pins" => &pins["response"]["result"],
@@ -153,6 +225,9 @@ fn main() {
     ))
     .unwrap();
     let mut page = fixture["response"]["result"].clone();
+    if let Some(head) = board.iter().find(|h| h["id"] == page["head"]["id"]) {
+        page["head"]["lead_session"] = head["lead_session"].clone();
+    }
     if std::env::args().any(|a| a == "--partial") {
         page["since_looked"][0]["event"]["truncated"] = serde_json::json!(true);
         page["since_looked"][0]["event"]["text"] = serde_json::json!("@zzz can you look");

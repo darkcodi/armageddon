@@ -367,7 +367,15 @@ mod tests {
     #[test]
     fn unknown_sizes_and_names_are_not_found() {
         assert!(Assets.load("icons/16/not-an-icon.svg").unwrap().is_none());
-        assert!(Assets.load("icons/15/inbox.svg").unwrap().is_none());
+        assert!(Assets.load("icons/13/inbox.svg").unwrap().is_none());
+    }
+
+    #[test]
+    fn both_navigation_sizes_have_a_scaled_stroke() {
+        for size in [15, 18] {
+            let svg = load(&format!("icons/{size}/inbox.svg"));
+            assert!(svg.contains("stroke-width=\"1.8\""));
+        }
     }
 
     #[test]

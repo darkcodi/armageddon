@@ -92,7 +92,6 @@ icon_assets!(
         ShieldCheck,
         Square,
         SquareTerminal,
-        SunMoon,
         Terminal,
         ThumbsUp,
         Ticket,

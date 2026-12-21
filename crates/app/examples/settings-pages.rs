@@ -1,9 +1,6 @@
-//! Settings → Appearance or General (frames `settings-appearance`, `settings-general`) on an
-//! isolated fake socket: `--page appearance` (the default) or `--page general`. Status puts the
+//! Settings → General (frame `settings-general`) and other Settings pages on an isolated fake
+//! socket: `--page general` (the default), `bridges`, `tools`, or `playbooks`. Status puts the
 //! data folder under this run's home, as the daemon's default does, so it shows as `~/…`.
-//!
-//! The appearance file is the debug build's own: set `ARMAGEDDON_DEV_CONFIG` to a folder of
-//! the run's, never the person's.
 #![allow(clippy::unwrap_used)]
 
 use armageddon::{
@@ -28,8 +25,8 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .map(String::as_str)
     {
-        Some(name) => Page::from_words(name).unwrap_or(Page::Appearance),
-        _ => Page::Appearance,
+        Some(name) => Page::from_words(name).unwrap_or(Page::General),
+        _ => Page::General,
     };
     let dir = tempfile::tempdir().unwrap();
     let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
@@ -66,7 +63,6 @@ fn main() {
             cx.set_global(StoreHandle(store));
             let options = chrome::options("Settings", 1440., 900., (720., 600.), cx);
             cx.open_window(options, move |window, cx| {
-                theme::follow_system(window, cx);
                 let settings = cx.new(|cx| SettingsWindow::new(page.clone(), window, cx));
                 window.focus(&settings.focus_handle(cx), cx);
                 cx.new(|cx| Root::new(settings, window, cx))

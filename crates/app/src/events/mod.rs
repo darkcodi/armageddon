@@ -416,11 +416,7 @@ impl Render for EventsView {
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
         let border = theme.border;
-        let card_bg = if theme.mode.is_dark() {
-            states.surface.0
-        } else {
-            theme.background
-        };
+        let card_bg = theme.background;
         let subtle_bg = theme.muted;
         let amber = states.needs_you.foreground.0;
         let label = |id: Option<&BridgeId>| {

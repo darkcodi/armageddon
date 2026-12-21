@@ -528,11 +528,7 @@ fn render_attention_section(attention: &[WorkstreamHead], cx: &mut Context<HomeV
         .rounded(px(12.))
         .border_1()
         .border_color(t.border)
-        .bg(if t.mode.is_dark() {
-            st.surface.0
-        } else {
-            t.background
-        })
+        .bg(t.background)
         .overflow_hidden()
         .debug_selector(|| "home-attention-list".to_owned());
     for (idx, ws) in attention.iter().enumerate() {
@@ -771,7 +767,6 @@ mod tests {
     use armageddon_proto::local_api::{Subscribed, Topic};
     use armageddon_proto::text::Text;
     use gpui::{TestAppContext, px};
-    use gpui_component::{Theme, ThemeMode};
 
     use super::proposal_card::{
         display_folder_path, distinct_sources, event_actor_label, event_snippet,
@@ -1236,13 +1231,7 @@ mod tests {
         assert!(visual.debug_bounds(EDIT_DRAWER_SEL).is_none());
         assert!(visual.debug_bounds(MERGE_PICKER_SEL).is_none());
 
-        let surface = visual.update(|_, cx| {
-            if cx.theme().mode.is_dark() {
-                States::current(cx).surface.0
-            } else {
-                cx.theme().background
-            }
-        });
+        let surface = visual.update(|_, cx| cx.theme().background);
         assert_eq!(crate::ui::tests::fill(visual, CARD_SEL), Some(surface));
         assert_eq!(
             crate::ui::tests::fill(visual, "home-attention-list"),
@@ -1384,26 +1373,12 @@ mod tests {
             );
         });
 
-        // 6. Render cleanly in both Light and Dark themes.
-        for mode in [ThemeMode::Light, ThemeMode::Dark] {
-            visual.update(|window, cx| {
-                Theme::change(mode, Some(window), cx);
-                window.refresh();
-            });
-            visual.run_until_parked();
-            let expected_surface = visual.update(|_, cx| {
-                if mode.is_dark() {
-                    States::current(cx).surface.0
-                } else {
-                    cx.theme().background
-                }
-            });
-            assert_eq!(
-                crate::ui::tests::fill(visual, CARD_SEL),
-                Some(expected_surface),
-                "{mode:?}"
-            );
-        }
+        // 6. Render cleanly in Light theme.
+        let expected_surface = visual.update(|_, cx| cx.theme().background);
+        assert_eq!(
+            crate::ui::tests::fill(visual, CARD_SEL),
+            Some(expected_surface)
+        );
         // Create now skips the delay, reports success and consumes the timer.
         visual.update(|_, cx| home.update(cx, |h, cx| h.approve(&proposal, cx)));
         visual.run_until_parked();

@@ -5,7 +5,6 @@
 
 pub mod add_dialog;
 mod agents;
-mod appearance;
 mod attention;
 pub(crate) mod autonomy;
 mod bridge_pages;
@@ -58,26 +57,23 @@ pub enum Page {
     Agents,
     Tools,
     Playbooks,
-    Appearance,
     General,
 }
 
 impl Page {
     /// The pages after Bridges, in the nav's order, with their titles.
-    const REST: [(Page, &'static str); 8] = [
+    const REST: [(Page, &'static str); 7] = [
         (Page::Autonomy, "Autonomy"),
         (Page::Rules, "Rules and memory"),
         (Page::Attention, "Attention"),
         (Page::Agents, "Agents"),
         (Page::Tools, "Tools"),
         (Page::Playbooks, "Playbooks"),
-        (Page::Appearance, "Appearance"),
         (Page::General, "General"),
     ];
 
     /// The page in the words `--settings` takes and Restart's file keeps: `bridges`,
-    /// `bridge:ID`, `autonomy`, `rules`, `attention`, `agents`, `playbooks`, `appearance`,
-    /// `general`.
+    /// `bridge:ID`, `autonomy`, `rules`, `attention`, `agents`, `tools`, `playbooks`, `general`.
     pub fn words(&self) -> String {
         match self {
             Page::Bridges => "bridges".into(),
@@ -89,7 +85,6 @@ impl Page {
             Page::Agents => "agents".into(),
             Page::Tools => "tools".into(),
             Page::Playbooks => "playbooks".into(),
-            Page::Appearance => "appearance".into(),
             Page::General => "general".into(),
         }
     }
@@ -159,7 +154,6 @@ pub struct SettingsWindow {
     tools: Option<Entity<tools::Tools>>,
     playbooks: Option<Entity<playbooks::Playbooks>>,
     rules: Option<Entity<rules::Rules>>,
-    appearance: Option<Entity<appearance::Page>>,
     general: Option<Entity<general::Page>>,
     /// The daemon's bridges, as the store last had them.
     bridges: Vec<Bridge>,
@@ -359,7 +353,6 @@ impl SettingsWindow {
             tools: None,
             playbooks: None,
             rules: None,
-            appearance: None,
             general: None,
             bridges,
             page,
@@ -1038,12 +1031,6 @@ impl SettingsWindow {
                     .get_or_insert_with(|| cx.new(|cx| rules::Rules::new(window, cx)));
                 Some(rules.clone().into_any_element())
             }
-            Page::Appearance => {
-                let page = self
-                    .appearance
-                    .get_or_insert_with(|| cx.new(appearance::Page::new));
-                Some(page.clone().into_any_element())
-            }
             Page::General => {
                 let page = self
                     .general
@@ -1172,7 +1159,7 @@ pub const COLUMN_WIDTH: f32 = 736.;
 fn column_left_at(window_width: f32, sidebar_width: f32, page: &Page) -> f32 {
     let column = match page {
         Page::Playbooks => return 32.,
-        Page::General | Page::Appearance => 696.,
+        Page::General => 696.,
         Page::Rules => 796.,
         Page::Attention | Page::Autonomy => 756.,
         _ => COLUMN_WIDTH,
@@ -1242,7 +1229,14 @@ mod tests {
                 "{page:?}"
             );
         }
-        for bad in ["", "bridge:", "bridge:Not An Id", "Bridges", "settings"] {
+        for bad in [
+            "",
+            "bridge:",
+            "bridge:Not An Id",
+            "Bridges",
+            "settings",
+            "appearance",
+        ] {
             assert_eq!(Page::from_words(bad), None, "{bad:?}");
         }
     }
@@ -1357,8 +1351,8 @@ mod tests {
                 Rules,
                 Attention,
                 Agents,
+                Tools,
                 Playbooks,
-                Appearance,
                 General
             ]
         );
@@ -1384,8 +1378,8 @@ mod tests {
                 "Rules and memory",
                 "Attention",
                 "Agents",
+                "Tools",
                 "Playbooks",
-                "Appearance",
                 "General"
             ]
         );

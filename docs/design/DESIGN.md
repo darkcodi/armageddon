@@ -2,14 +2,14 @@
 
 ## Current design
 
-The 19 screens in the supplied `armageddon-ui-redesign` export define version 3. The native
-app draws them with GPUI. It embeds the [theme and state tokens](tokens/) and needs no canvas
-runtime. [The contrast report](tokens/contrast.md) covers both modes. The version 2 reference
+The native app draws the version 3 screens with GPUI, always in the Light theme (no dark mode).
+It embeds the [theme and state tokens](tokens/) and needs no canvas runtime.
+[The contrast report](tokens/contrast.md) covers the Light tokens. The version 2 reference
 below and its [PNGs](mock/png/) are historical. Keep the approval, safety and accessibility
 requirements where the new frames leave details open.
 
 Use Inter, warm neutral surfaces, 1 px borders, 8 px controls and 12 px cards. The main
-action has a solid near-black fill in light mode and a near-white fill in dark mode.
+action has a solid near-black fill on white.
 Use a blue focus ring. Use the flaming comet/asteroid Armageddon icon for the app tile, taskbar,
 sidebar brand, onboarding mark and Settings → General. Use the bundled native bridge logos
 (GitLab, Jira, Sentry, Slack and Splunk) for the built-in bridges. Other sources keep their own
@@ -27,13 +27,13 @@ sidebar can overlay the work area.
 | Bridges, Bridge, AddBridge | The navigation lists built-ins and registered bridges. Health, actions, coverage and settings reflect the bridge's capabilities. Add bridge starts with a choice of URL or program. |
 | Autonomy, Attention | Review action levels by bridge and notification delivery by event. Only Apply or Save writes edits. Collect quietly suppresses notices and keeps the underlying items available. |
 | Rules, AgentsSettings, Tools, Playbooks | Review rules and memory, configure agents, set global defaults (`Off` / `Ask` / `Allow`) for optional built-in tools and user-level Claude Code MCP servers (overridable per workstream from its header `Tools` chip), and edit a selected playbook alongside its list. Changes stay in the editor until Save. |
-| Appearance, General | Choose a live theme preview, check the installed version and locate the data folder. |
+| General | Check the installed version and locate the data folder. |
 
 For visual checks use the isolated examples in [`crates/app/examples`](../../crates/app/examples).
-`workstream --board` includes pending proposals and pins. `settings-pages --page appearance`
-also accepts `general`, `bridges`, `tools` and `playbooks`. The specialised settings examples provide
+`workstream --board` includes pending proposals and pins. `settings-pages --page general`
+also accepts `bridges`, `tools` and `playbooks`. The specialised settings examples provide
 populated matrices, rules, agent settings and bridge history. Use separate development config,
-cache and socket paths and check each view in light and dark.
+cache and socket paths.
 
 ## Version 2 reference
 

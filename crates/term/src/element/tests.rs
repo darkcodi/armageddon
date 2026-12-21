@@ -13,7 +13,6 @@ use std::sync::{Arc, Mutex};
 use gpui::{ClipboardItem, EntityInputHandler as _, TestAppContext, VisualTestContext, px};
 
 use super::*;
-use crate::palette::Appearance;
 
 /// The clipboard writes, kept.
 #[derive(Clone, Default)]
@@ -31,7 +30,7 @@ fn style() -> Style {
         emoji: None,
         size: px(12.0),
         line: px(20.0),
-        palette: Palette::new(Appearance::Dark),
+        palette: Palette::new(),
     }
 }
 
@@ -261,7 +260,7 @@ fn a_read_is_refused_even_where_the_parser_would_pass_it_on() {
         osc52: alacritty_terminal::term::Osc52::CopyPaste,
         ..pty::config()
     };
-    let (session, written) = Session::detached(size, Palette::new(Appearance::Dark), config);
+    let (session, written) = Session::detached(size, Palette::new(), config);
     session.feed(b"\x1b]52;c;?\x07");
     assert_eq!(written.try_iter().count(), 0);
 }
@@ -278,7 +277,7 @@ fn the_term_copies_only() {
 fn queries_are_answered_with_our_colours(cx: &mut TestAppContext) {
     let mut s = setup(cx);
     s.feed(b"\x1b]11;?\x07");
-    assert_eq!(s.written(), b"\x1b]11;rgb:1f1f/1f1f/2121\x07");
+    assert_eq!(s.written(), b"\x1b]11;rgb:f7f7/f7f7/f9f9\x07");
     s.feed(b"\x1b[c");
     assert_eq!(s.written(), b"\x1b[?6c");
 }

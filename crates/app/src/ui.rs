@@ -249,33 +249,15 @@ pub(crate) fn app_mark(side: f32, _cx: &App) -> gpui::Div {
 
 pub(crate) fn keycap(label: impl Into<SharedString>, cx: &App) -> gpui::Div {
     let st = States::current(cx);
-    let dark = cx.theme().mode.is_dark();
-    text(
-        11.,
-        500,
-        if dark {
-            cx.theme().muted_foreground
-        } else {
-            st.foreground_subtle.0
-        },
-        label,
-    )
-    .mono()
-    .flex_none()
-    .px(px(5.))
-    .py(px(1.))
-    .border_1()
-    .border_color(if dark {
-        st.border_strong.0
-    } else {
-        cx.theme().border
-    })
-    .bg(if dark {
-        st.chrome.0
-    } else {
-        cx.theme().background
-    })
-    .rounded(px(4.))
+    text(11., 500, st.foreground_subtle.0, label)
+        .mono()
+        .flex_none()
+        .px(px(5.))
+        .py(px(1.))
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().background)
+        .rounded(px(4.))
 }
 
 fn badge_radius(side: f32) -> f32 {
@@ -371,18 +353,8 @@ pub fn source_badge(name: &str, side: f32, cx: &App) -> gpui::Div {
 }
 
 fn logo_tile_colors(slug: &str, cx: &App) -> (Hsla, Hsla) {
-    let dark = cx.theme().mode.is_dark();
     if slug == "sentry" {
-        (
-            gpui::rgb(0x362d59).into(),
-            if dark {
-                gpui::rgba(0xffffff22).into()
-            } else {
-                gpui::rgba(0x362d5920).into()
-            },
-        )
-    } else if dark {
-        (gpui::rgb(0x262422).into(), cx.theme().border)
+        (gpui::rgb(0x362d59).into(), gpui::rgba(0x362d5920).into())
     } else {
         (gpui::white(), cx.theme().border)
     }
@@ -1114,11 +1086,7 @@ pub fn segmented(
     use gpui::prelude::FluentBuilder as _;
     use gpui::{InteractiveElement as _, StatefulInteractiveElement as _};
     let theme = cx.theme();
-    let raised = if theme.mode.is_dark() {
-        gpui::rgb(0x48484c).into()
-    } else {
-        theme.background
-    };
+    let raised = theme.background;
     let on_select = std::rc::Rc::new(on_select);
     let count = options.len();
     let keys = on_select.clone();
@@ -1202,13 +1170,9 @@ impl ThumbShadow for gpui::Div {
 
 // The mock's fields: `.input` and what is built on it (DESIGN, Components › Fields).
 
-/// A field's fill: the window's background in dark, the input background in light.
+/// A field's fill: the input background.
 pub fn field_fill(cx: &App) -> Hsla {
-    if cx.theme().mode.is_dark() {
-        cx.theme().background
-    } else {
-        States::current(cx).input_background.0
-    }
+    States::current(cx).input_background.0
 }
 
 /// How a field is drawn besides what it holds.
@@ -1494,7 +1458,6 @@ pub(crate) mod tests {
     use std::rc::Rc;
 
     use gpui::{Context, Entity, InteractiveElement as _, Pixels, Render, Window};
-    use gpui_component::{Theme, ThemeMode};
 
     use super::*;
 
@@ -2186,29 +2149,18 @@ pub(crate) mod tests {
         cx.update(|cx| {
             gpui_component::init(cx);
             crate::theme::init(cx).unwrap();
-            for mode in [ThemeMode::Light, ThemeMode::Dark] {
-                Theme::change(mode, None, cx);
-                let states = States::current(cx);
-                let (needs, working) = (states.needs_you.solid.0, states.working.foreground.0);
-                let muted = cx.theme().muted_foreground;
-                assert_eq!(
-                    state_colour(WorkstreamState::NeedsYou, cx),
-                    needs,
-                    "{mode:?}"
-                );
-                assert_eq!(
-                    state_colour(WorkstreamState::Working, cx),
-                    working,
-                    "{mode:?}"
-                );
-                assert_ne!(working, muted, "{mode:?}");
-                for quiet in [
-                    WorkstreamState::Waiting,
-                    WorkstreamState::Next,
-                    WorkstreamState::Done,
-                ] {
-                    assert_eq!(state_colour(quiet, cx), muted, "{mode:?} {quiet:?}");
-                }
+            let states = States::current(cx);
+            let (needs, working) = (states.needs_you.solid.0, states.working.foreground.0);
+            let muted = cx.theme().muted_foreground;
+            assert_eq!(state_colour(WorkstreamState::NeedsYou, cx), needs);
+            assert_eq!(state_colour(WorkstreamState::Working, cx), working);
+            assert_ne!(working, muted);
+            for quiet in [
+                WorkstreamState::Waiting,
+                WorkstreamState::Next,
+                WorkstreamState::Done,
+            ] {
+                assert_eq!(state_colour(quiet, cx), muted, "{quiet:?}");
             }
         });
     }
@@ -2359,9 +2311,8 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    fn native_bridges_render_logo_tiles_in_light_and_dark(cx: &mut gpui::TestAppContext) {
+    fn native_bridges_render_logo_tiles(cx: &mut gpui::TestAppContext) {
         use armageddon_proto::local_api::{Bridge, BuiltinBridge};
-        use gpui_component::ThemeMode;
 
         let renamed_jira: Bridge = serde_json::from_value(serde_json::json!({
             "id": "eng-tickets",
@@ -2417,44 +2368,36 @@ pub(crate) mod tests {
         let (_, cx) = cx.add_window_view(move |_, _| Badges(renamed_jira));
         cx.run_until_parked();
 
-        for (mode, expected_tile) in [
-            (ThemeMode::Light, gpui::white()),
-            (ThemeMode::Dark, gpui::rgb(0x262422).into()),
-        ] {
-            cx.update(|_, cx| gpui_component::Theme::change(mode, None, cx));
-            cx.run_until_parked();
-
-            for selector in ["logo-gitlab", "logo-jira", "logo-slack", "logo-splunk"] {
-                assert_eq!(bounds(cx, selector).size, gpui::size(px(24.), px(24.)));
-                assert_eq!(fill(cx, selector), Some(expected_tile), "{selector}");
-            }
-            assert_eq!(bounds(cx, "logo-sentry").size, gpui::size(px(24.), px(24.)));
-            assert_eq!(
-                fill(cx, "logo-sentry"),
-                Some(gpui::rgb(0x362d59).into()),
-                "Sentry logo uses its purple brand tile so its white mark stays visible"
-            );
-            assert_eq!(
-                bounds(cx, "bridge-renamed").size,
-                gpui::size(px(32.), px(32.))
-            );
-            assert_eq!(fill(cx, "bridge-renamed"), Some(expected_tile));
-            assert_eq!(
-                bounds(cx, "source-slack").size,
-                gpui::size(px(20.), px(20.))
-            );
-            assert_eq!(fill(cx, "source-slack"), Some(expected_tile));
-            assert_eq!(
-                bounds(cx, "source-pagerduty").size,
-                gpui::size(px(20.), px(20.))
-            );
-
-            // Unknown custom bridges keep their hashed identity colour monogram.
-            let pd_colour = cx.update(|_, cx| {
-                States::current(cx).identity[identity::source_colour("pagerduty")].0
-            });
-            assert_eq!(fill(cx, "source-pagerduty"), Some(pd_colour));
+        let expected_tile = gpui::white();
+        for selector in ["logo-gitlab", "logo-jira", "logo-slack", "logo-splunk"] {
+            assert_eq!(bounds(cx, selector).size, gpui::size(px(24.), px(24.)));
+            assert_eq!(fill(cx, selector), Some(expected_tile), "{selector}");
         }
+        assert_eq!(bounds(cx, "logo-sentry").size, gpui::size(px(24.), px(24.)));
+        assert_eq!(
+            fill(cx, "logo-sentry"),
+            Some(gpui::rgb(0x362d59).into()),
+            "Sentry logo uses its purple brand tile so its white mark stays visible"
+        );
+        assert_eq!(
+            bounds(cx, "bridge-renamed").size,
+            gpui::size(px(32.), px(32.))
+        );
+        assert_eq!(fill(cx, "bridge-renamed"), Some(expected_tile));
+        assert_eq!(
+            bounds(cx, "source-slack").size,
+            gpui::size(px(20.), px(20.))
+        );
+        assert_eq!(fill(cx, "source-slack"), Some(expected_tile));
+        assert_eq!(
+            bounds(cx, "source-pagerduty").size,
+            gpui::size(px(20.), px(20.))
+        );
+
+        // Unknown custom bridges keep their hashed identity colour monogram.
+        let pd_colour =
+            cx.update(|_, cx| States::current(cx).identity[identity::source_colour("pagerduty")].0);
+        assert_eq!(fill(cx, "source-pagerduty"), Some(pd_colour));
     }
 
     #[test]

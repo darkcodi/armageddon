@@ -248,21 +248,16 @@ pub(super) fn render_proposal_card(
     let pid_str = p.id.to_string();
     let theme = cx.theme();
     let states = States::current(cx);
-    let is_dark = theme.mode.is_dark();
     let fg = theme.foreground;
     let muted = theme.muted_foreground;
     let subtle = states.foreground_subtle.0;
     let surface = states.surface.0;
     let border_subtle = states.border_subtle.0;
     let border = theme.border;
-    let card_bg = if is_dark { surface } else { theme.background };
+    let card_bg = theme.background;
     let accent = theme.accent;
     let list_hover = theme.list_hover;
-    let inset_bg = if is_dark {
-        theme.background
-    } else {
-        gpui::white()
-    };
+    let inset_bg = gpui::white();
 
     let shown_title = if props.title.trim().is_empty() {
         p.title.as_str()
@@ -383,7 +378,7 @@ pub(super) fn render_proposal_card(
             let mut list = v_flex()
                 .w_full()
                 .rounded(px(8.))
-                .bg(if is_dark { inset_bg } else { surface })
+                .bg(surface)
                 .overflow_hidden()
                 .border_1()
                 .border_color(border)
@@ -595,7 +590,8 @@ pub(super) fn render_proposal_card(
             .bg(inset_bg)
             .p(px(14.))
             .gap(px(12.))
-            .when(!is_dark, |el| el.border_1().border_color(border_subtle))
+            .border_1()
+            .border_color(border_subtle)
             .debug_selector({
                 let id = pid_str.clone();
                 move || format!("home-edit-drawer-{id}")
@@ -613,7 +609,8 @@ pub(super) fn render_proposal_card(
             .rounded(px(10.))
             .bg(inset_bg)
             .overflow_hidden()
-            .when(!is_dark, |el| el.border_1().border_color(border_subtle))
+            .border_1()
+            .border_color(border_subtle)
             .debug_selector({
                 let id = pid_str.clone();
                 move || format!("home-merge-picker-{id}")

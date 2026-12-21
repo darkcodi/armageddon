@@ -875,18 +875,15 @@ mod tokens {
         let out = dir.join("../tokens");
         fs::create_dir_all(&out).unwrap();
         let mut report = String::from("# Contrast check\n\nWCAG 2.x ratios for the CSS tokens below. Text needs at least 4.5 and indicators need 3. Translucent fills are composited over the theme background. Regenerate with `mockgen tokens`.\n\n| Theme | Kind | Pair | Ratio |\n| --- | --- | --- | --- |\n");
-        contrast("dark", &dark, &mut report);
         contrast("light", &light_full, &mut report);
         fs::write(out.join("contrast.md"), report).unwrap();
         let themes = format!(
-            "{{\n  \"$schema\": \"https://github.com/longbridge/gpui-component/raw/refs/heads/main/.theme-schema.json\",\n  \"name\": \"Armageddon\",\n  \"author\": \"Armageddon design\",\n  \"themes\": [\n{},\n{}\n  ]\n}}\n",
-            theme("Armageddon Dark", "dark", &dark),
+            "{{\n  \"$schema\": \"https://github.com/longbridge/gpui-component/raw/refs/heads/main/.theme-schema.json\",\n  \"name\": \"Armageddon\",\n  \"author\": \"Armageddon design\",\n  \"themes\": [\n{}\n  ]\n}}\n",
             theme("Armageddon Light", "light", &light_full)
         );
         fs::write(out.join("armageddon-theme.json"), themes).unwrap();
         let ext = format!(
-            "{{\n  \"name\": \"Armageddon extension tokens\",\n  \"note\": \"Colours gpui-component has no slot for. Generated from docs/design/mock/src/app.css by `mockgen tokens`.\",\n  \"dark\": {{\n{}\n  }},\n  \"light\": {{\n{}\n  }}\n}}\n",
-            armageddon(&dark),
+            "{{\n  \"name\": \"Armageddon extension tokens\",\n  \"note\": \"Colours gpui-component has no slot for. Generated from docs/design/mock/src/app.css by `mockgen tokens`.\",\n  \"light\": {{\n{}\n  }}\n}}\n",
             armageddon(&light_full)
         );
         fs::write(out.join("armageddon-states.json"), ext).unwrap();

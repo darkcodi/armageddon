@@ -83,7 +83,7 @@ impl Args {
                         Some(words) => Page::from_words(words).with_context(|| {
                             format!(
                                 "--settings takes bridges, bridge:ID, autonomy, rules, attention, \
-                                 agents, appearance or general, not {words:?}"
+                                 agents, tools, playbooks or general, not {words:?}"
                             )
                         })?,
                     });
@@ -343,7 +343,6 @@ fn notice_new_main(
 ) {
     let options = chrome::options("Armageddon", 1440., 900., (1024., 680.), cx);
     let opened = cx.open_window(options, move |window, cx| {
-        theme::follow_system(window, cx);
         let shell = main_shell(snapshot, window, cx);
         if !select(&shell, window, cx) {
             window.remove_window();
@@ -719,7 +718,6 @@ fn notice_new_settings(
 ) -> Task<Result<WindowHandle<Root>>> {
     let options = chrome::options("Settings", 1440., 900., (1024., 680.), cx);
     cx.open_window(options, move |window, cx| {
-        theme::follow_system(window, cx);
         let current = still_current(cx);
         let page = page.filter(|_| current).unwrap_or(Page::Bridges);
         let view = cx.new(|cx| SettingsWindow::new(page, window, cx));
@@ -1056,6 +1054,7 @@ mod tests {
             Some(Page::Autonomy)
         );
         assert!(parse(&["--settings", "nowhere"]).is_err());
+        assert!(parse(&["--settings", "appearance"]).is_err());
         assert!(parse(&["--fixture"]).is_err());
         assert!(parse(&["--frobnicate"]).is_err());
         let args = parse(&["--settings", "bridge:gitlab", "--dialog", "remove"]).unwrap();

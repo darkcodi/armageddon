@@ -17,7 +17,7 @@ use gpui::{
 
 use super::*;
 use crate::element::{Clipboard, Style, Terminal};
-use crate::palette::{Appearance, Palette};
+use crate::palette::Palette;
 
 actions!(
     shell_test,
@@ -74,7 +74,7 @@ fn style() -> Style {
         emoji: None,
         size: px(12.0),
         line: px(20.0),
-        palette: Palette::new(Appearance::Dark),
+        palette: Palette::new(),
     }
 }
 

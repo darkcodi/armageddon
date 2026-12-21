@@ -443,7 +443,7 @@ impl Pins {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let surface = if self.workstream_id.is_some() && !cx.theme().mode.is_dark() {
+        let surface = if self.workstream_id.is_some() {
             cx.theme().background
         } else {
             States::current(cx).surface.0

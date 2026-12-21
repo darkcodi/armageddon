@@ -239,16 +239,8 @@ impl Render for NotesTab {
         let now = Clock::current(cx);
         let zone = TimeZone::system();
 
-        let canvas_bg = if theme.mode.is_dark() {
-            theme.background
-        } else {
-            states.surface.0
-        };
-        let card_bg = if theme.mode.is_dark() {
-            states.surface.0
-        } else {
-            theme.background
-        };
+        let canvas_bg = states.surface.0;
+        let card_bg = theme.background;
 
         let body = if !self.notes.is_empty() {
             let mut list = v_flex().w_full().gap(px(12.));

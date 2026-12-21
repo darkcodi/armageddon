@@ -2,7 +2,7 @@
 //! Dev-only, and Linux only (its platform is a Linux dev-dependency); on macOS `main` is empty.
 //!
 //! ```text
-//! term [--appearance light|dark] [--panel WxH] [--cwd DIR]
+//! term [--panel WxH] [--cwd DIR]
 //!      [--bench|--bench-natural SECONDS] [--send-after SECONDS TEXT]…
 //!      (--fixture FILE | -- PROGRAM ARGS…)
 //! ```
@@ -39,13 +39,11 @@ mod linux {
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
-    use armageddon_term::{
-        Appearance, Palette, Spawn, Style, Terminal, TerminalEvent, fonts, init, keeps_cmd,
-    };
+    use armageddon_term::{Palette, Spawn, Style, Terminal, TerminalEvent, fonts, init, keeps_cmd};
     use gpui::{
         App, AppContext as _, Bounds, Context, Entity, Focusable as _, IntoElement, Keystroke,
-        Modifiers, ParentElement as _, Render, Styled as _, TitlebarOptions, Window,
-        WindowAppearance, WindowBounds, WindowOptions, canvas, div, px, rgb, size,
+        Modifiers, ParentElement as _, Render, Styled as _, TitlebarOptions, Window, WindowBounds,
+        WindowOptions, canvas, div, px, rgb, size,
     };
 
     use crate::emoji;
@@ -63,7 +61,6 @@ mod linux {
 
     #[derive(Debug)]
     struct Args {
-        appearance: Option<Appearance>,
         panel: (f32, f32),
         cwd: PathBuf,
         bench: Option<Bench>,
@@ -73,7 +70,6 @@ mod linux {
 
     fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         let mut a = Args {
-            appearance: None,
             panel: (1120.0, 660.0),
             cwd: std::env::current_dir().map_err(|e| e.to_string())?,
             bench: None,
@@ -84,13 +80,6 @@ mod linux {
         while let Some(arg) = it.next() {
             let mut value = || it.next().ok_or(format!("{arg} needs a value"));
             match arg.as_str() {
-                "--appearance" => {
-                    a.appearance = Some(match value()?.as_str() {
-                        "light" => Appearance::Light,
-                        "dark" => Appearance::Dark,
-                        other => return Err(format!("--appearance {other}")),
-                    });
-                }
                 "--panel" => {
                     let v = value()?;
                     let (w, h) = v.split_once('x').ok_or("--panel WxH")?;
@@ -145,28 +134,16 @@ mod linux {
         Ok(())
     }
 
-    /// The page, `code-background` and `border-subtle`, as the frame's PNG has them.
-    fn tokens(appearance: Appearance) -> (u32, u32, u32) {
-        match appearance {
-            Appearance::Dark => (0x19191b, 0x1f1f21, 0x262628),
-            Appearance::Light => (0xffffff, 0xf7f7f9, 0xececee),
-        }
-    }
+    /// The page, `code-background` and `border-subtle`, as the Light theme has them.
+    const TOKENS: (u32, u32, u32) = (0xffffff, 0xf7f7f9, 0xececee);
 
-    fn style(appearance: Appearance) -> Style {
+    fn style() -> Style {
         Style {
             family: "JetBrains Mono".into(),
             emoji: Some(emoji::FAMILY.into()),
             size: px(12.0),
             line: px(20.0),
-            palette: Palette::new(appearance),
-        }
-    }
-
-    fn of(window: &Window) -> Appearance {
-        match window.appearance() {
-            WindowAppearance::Light | WindowAppearance::VibrantLight => Appearance::Light,
-            _ => Appearance::Dark,
+            palette: Palette::new(),
         }
     }
 
@@ -220,8 +197,6 @@ mod linux {
 
     struct Frame {
         terminal: Option<Entity<Terminal>>,
-        pinned: Option<Appearance>,
-        appearance: Appearance,
         panel: (f32, f32),
         margin: f32,
         bench: Option<(Bench, Meter, f64)>,
@@ -230,7 +205,6 @@ mod linux {
 
     impl Frame {
         fn new(args: Args, margin: f32, window: &mut Window, cx: &mut Context<Self>) -> Self {
-            let appearance = args.appearance.unwrap_or_else(|| of(window));
             let (program, rest) = args
                 .program
                 .split_first()
@@ -242,7 +216,7 @@ mod linux {
                 cwd: args.cwd,
                 env: Vec::new(),
             };
-            let terminal = match Terminal::spawn(spawn, style(appearance), window, cx) {
+            let terminal = match Terminal::spawn(spawn, style(), window, cx) {
                 Ok(t) => Some(t),
                 Err(e) => {
                     eprintln!("term: can't start the program: {e}");
@@ -257,17 +231,6 @@ mod linux {
                 })
                 .detach();
             }
-            cx.observe_window_appearance(window, |f, window, cx| {
-                if f.pinned.is_none() {
-                    f.appearance = of(window);
-                    if let Some(t) = f.terminal.clone() {
-                        let s = style(f.appearance);
-                        t.update(cx, |t, cx| t.set_style(s, window, cx));
-                    }
-                    cx.notify();
-                }
-            })
-            .detach();
             for (after, text) in args.sends {
                 cx.spawn_in(window, async move |_, cx| {
                     cx.background_executor().timer(after).await;
@@ -290,8 +253,6 @@ mod linux {
             }
             Self {
                 terminal,
-                pinned: args.appearance,
-                appearance,
                 panel: args.panel,
                 margin,
                 bench: args.bench.map(|b| (b, Meter::default(), cpu_seconds())),
@@ -338,7 +299,7 @@ mod linux {
             if self.bench.as_ref().is_some_and(|(b, ..)| !b.natural) {
                 window.request_animation_frame();
             }
-            let (page, code, border) = tokens(self.appearance);
+            let (page, code, border) = TOKENS;
             let entity = cx.entity();
             // The panel: radius 12, padding 16/20, `code-background`, and a 1 px inset
             // `border-subtle`. GPUI's border is inside the box and the padding inside it, so

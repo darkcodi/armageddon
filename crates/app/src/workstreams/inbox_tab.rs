@@ -334,11 +334,7 @@ impl Render for InboxTab {
                 ))
                 .into_any_element();
         }
-        let surface = if theme.mode.is_dark() {
-            states.surface.0
-        } else {
-            theme.background
-        };
+        let surface = theme.background;
         let card_box = || {
             v_flex()
                 .flex_none()
@@ -449,11 +445,7 @@ impl Render for InboxTab {
             .overflow_y_scroll()
             .px(px(24.))
             .py(px(20.))
-            .bg(if theme.mode.is_dark() {
-                theme.background
-            } else {
-                states.surface.0
-            })
+            .bg(states.surface.0)
             .child(queue)
             .into_any_element()
     }

@@ -603,7 +603,7 @@ impl Page {
                 .rounded(px(14.))
                 .bg(theme.popover)
                 .border_0()
-                .shadow(dialogs::shadow(theme.mode.is_dark()))
+                .shadow(dialogs::shadow())
                 .child(
                     v_flex()
                         .gap(px(8.))

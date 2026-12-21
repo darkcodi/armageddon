@@ -88,11 +88,7 @@ fn column() -> gpui::Div {
 pub(super) fn group(cx: &App) -> gpui::Div {
     let t = cx.theme();
     v_flex()
-        .bg(if t.mode.is_dark() {
-            States::current(cx).surface.0
-        } else {
-            t.background
-        })
+        .bg(t.background)
         .rounded(px(12.))
         .border_1()
         .border_color(t.border)
@@ -1876,13 +1872,9 @@ fn scope_row(
         .into_any_element()
 }
 
-/// The good fill: the dark theme's is darker than its state colour, as the mock's `.tl`.
+/// The good fill for completed coverage bars.
 fn complete_colour(cx: &App) -> Hsla {
-    if cx.theme().mode.is_dark() {
-        gpui::rgb(0x2a9d4a).into()
-    } else {
-        States::current(cx).good.solid.0
-    }
+    States::current(cx).good.solid.0
 }
 
 /// A scope's bar, 10 high: each stretch in its own fill, its ends rounded 4, and what isn't
@@ -1963,7 +1955,7 @@ fn tip(words: SharedString, mid: f32, below: bool, cx: &App) -> AnyElement {
         .px(px(10.))
         .rounded(px(8.))
         .bg(background)
-        .shadow(dialogs::popover_shadow(theme.mode.is_dark()))
+        .shadow(dialogs::popover_shadow())
         .child(text(12., 400, theme.popover_foreground, words).whitespace_nowrap());
     let caret = gpui::canvas(
         |_, _, _| {},

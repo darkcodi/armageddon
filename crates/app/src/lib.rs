@@ -4,7 +4,6 @@ mod activity;
 mod agents;
 pub mod api;
 pub mod app;
-pub mod appearance;
 pub mod assets;
 pub mod bridges;
 mod chart;

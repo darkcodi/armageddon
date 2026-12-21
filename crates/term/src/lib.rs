@@ -7,7 +7,6 @@
 //! - calls [`init`] once, after its own key bindings;
 //! - starts a handover with [`Terminal::spawn_live`] or a program with [`Terminal::spawn`],
 //!   in a panel of its own (padding, radius, background: DESIGN, Agents);
-//! - follows the window's appearance with [`Terminal::set_style`];
 //! - ends it with [`Terminal::close`] or by dropping it, and hears [`TerminalEvent::Exited`];
 //! - calls [`end_all`] as it quits, inside its `on_app_quit` callback itself (GPUI waits on
 //!   the callback's future for 200 ms only, but not on the callback):
@@ -40,7 +39,7 @@ use std::path::PathBuf;
 pub use element::{Clipboard, Style, Terminal, TerminalEvent};
 pub use env::child_env;
 pub use keys::{Copy, KEY_CONTEXT, Paste, init, keeps_cmd};
-pub use palette::{Appearance, Palette};
+pub use palette::Palette;
 pub use pty::live::LiveProcess;
 
 /// What to run: the program, its arguments, its folder, and the variables the caller adds to

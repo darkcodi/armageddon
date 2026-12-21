@@ -317,8 +317,8 @@ impl Terminal {
         self.session.pid()
     }
 
-    /// A new font, size or palette (the window's appearance changed). Colours the program set
-    /// (OSC 4, 10, 11, 12) stay over the palette.
+    /// A new font, size or palette. Colours the program set (OSC 4, 10, 11, 12) stay over the
+    /// palette.
     pub fn set_style(&mut self, style: Style, window: &mut Window, cx: &mut Context<Self>) {
         self.cell = cell_size(&style, window);
         self.session.set_palette(style.palette);

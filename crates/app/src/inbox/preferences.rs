@@ -309,7 +309,7 @@ pub(super) fn open(target: PreferenceTarget, pick: bool, w: &mut Window, cx: &mu
             .border_0()
             .rounded(px(14.))
             .bg(t.popover)
-            .shadow(crate::dialogs::shadow(t.mode.is_dark()))
+            .shadow(crate::dialogs::shadow())
             .close_button(false)
             .overlay_closable(false)
             .child(view.clone())

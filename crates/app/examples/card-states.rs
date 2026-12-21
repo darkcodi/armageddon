@@ -131,7 +131,6 @@ fn main() {
             let options = chrome::options("Card states", WIDTH, HEIGHT, (WIDTH, 800.), cx);
             let api = fixture.api.clone();
             cx.open_window(options, move |window, cx| {
-                armageddon::theme::follow_system(window, cx);
                 let mut make = |specs: &[(&'static str, usize)]| {
                     specs
                         .iter()

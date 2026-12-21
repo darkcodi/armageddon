@@ -6,9 +6,10 @@
 //! - Settings window navigation sidebar (left)
 //!
 //! Widths are the app's own display preference, kept on this machine in [`FILE`] beside
-//! `app.json` and `config.toml` (see [`crate::appearance::folder`]). The daemon never reads it.
+//! Armageddon's `config.toml` (see [`config_folder`]). The daemon never reads it.
 //! Fixture runs and tests keep widths in memory only, leaving the person's own config alone.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
@@ -150,12 +151,30 @@ pub fn clamp_lead_chat(preferred: Option<f32>, viewport_width: f32, split_width:
     want.clamp(LEAD_CHAT_MIN, max).round()
 }
 
+/// The folder holding `config.toml` on `os`, reading the environment through `var`; `None`
+/// with no home. A relative `XDG_CONFIG_HOME` is ignored, as the XDG spec says.
+pub fn config_folder(os: Os, var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let absolute = |name: &str| {
+        var(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    match os {
+        Os::Linux => absolute("XDG_CONFIG_HOME")
+            .or_else(|| absolute("HOME").map(|home| home.join(".config")))
+            .map(|config| config.join("armageddon")),
+        Os::MacOs => {
+            absolute("HOME").map(|home| home.join("Library/Application Support/Armageddon"))
+        }
+    }
+}
+
 /// The layout file for this run: [`crate::api::dev::CONFIG`]'s folder in a debug build that sets
 /// it, else this host's config folder.
 pub fn host_file() -> Option<PathBuf> {
     crate::api::dev::var(crate::api::dev::CONFIG)
         .map(PathBuf::from)
-        .or_else(|| crate::appearance::folder(Os::HOST, |name| std::env::var_os(name)))
+        .or_else(|| config_folder(Os::HOST, |name| std::env::var_os(name)))
         .map(|folder| folder.join(FILE))
 }
 
@@ -381,6 +400,46 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |name| {
+            pairs
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| OsString::from(v))
+        }
+    }
+
+    #[test]
+    fn the_folder_is_config_tomls() {
+        let linux = |pairs: &[(&str, &str)]| config_folder(Os::Linux, env(pairs));
+        assert_eq!(
+            linux(&[("XDG_CONFIG_HOME", "/c"), ("HOME", "/home/z")]),
+            Some(PathBuf::from("/c/armageddon"))
+        );
+        assert_eq!(
+            linux(&[("HOME", "/home/z")]),
+            Some(PathBuf::from("/home/z/.config/armageddon"))
+        );
+        assert_eq!(
+            linux(&[("XDG_CONFIG_HOME", "relative"), ("HOME", "/home/z")]),
+            Some(PathBuf::from("/home/z/.config/armageddon"))
+        );
+        assert_eq!(linux(&[]), None);
+        assert_eq!(
+            config_folder(
+                Os::MacOs,
+                env(&[("HOME", "/Users/z"), ("XDG_CONFIG_HOME", "/Users/z/c")])
+            ),
+            Some(PathBuf::from(
+                "/Users/z/Library/Application Support/Armageddon"
+            ))
+        );
+    }
 
     #[test]
     fn clamp_preserves_defaults_and_respects_bounds() {

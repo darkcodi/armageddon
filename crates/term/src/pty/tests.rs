@@ -19,7 +19,7 @@ use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 
 use super::*;
 use crate::input;
-use crate::palette::Appearance;
+use crate::palette::Palette;
 
 const DEADLINE: Duration = Duration::from_secs(10);
 
@@ -115,7 +115,7 @@ fn run(args: &[&str], env: &[(&str, &str)]) -> Session {
         &spawn,
         os(&[("PATH", "/usr/bin:/bin")]),
         size(80, 10),
-        Palette::new(Appearance::Dark),
+        Palette::new(),
     )
     .unwrap()
 }
@@ -143,7 +143,7 @@ fn sh(script: &str, cols: u16, rows: u16) -> Session {
         &spawn_sh(script),
         os(&[("PATH", "/usr/bin:/bin")]),
         size(cols, rows),
-        Palette::new(Appearance::Dark),
+        Palette::new(),
     )
     .unwrap()
 }
@@ -282,7 +282,7 @@ fn queries_are_answered_without_a_view() {
         5,
     );
     wait_for(&s, "E[?6c");
-    wait_for(&s, "E]11;rgb:1f1f/1f1f/2121B");
+    wait_for(&s, "E]11;rgb:f7f7/f7f7/f9f9B");
     wait_for(&s, "E[8;5;80t");
 }
 
@@ -335,7 +335,7 @@ fn the_program_gets_only_the_kept_environment_set_and_the_callers() {
         &spawn_sh("env | cut -d= -f1 | sort | tr '\\n' ' '; echo; echo done; sleep 5"),
         parent,
         size(200, 10),
-        Palette::new(Appearance::Dark),
+        Palette::new(),
     )
     .unwrap();
     wait_for(&s, "done");
@@ -501,7 +501,7 @@ fn dropping_the_session_closes_it_without_waiting() {
 
 #[test]
 fn colour_queries_get_our_palette() {
-    let p = Palette::new(Appearance::Dark);
+    let p = Palette::new();
     assert_eq!(color_for(&p, 257), p.background);
     assert_eq!(color_for(&p, 256), p.foreground);
     assert_eq!(color_for(&p, 258), p.cursor);
@@ -980,7 +980,7 @@ fn offer(program: &str, args: &[&str]) -> LiveHandover {
 }
 
 fn launch(h: &LiveHandover) -> io::Result<(Session, crate::LiveProcess)> {
-    live::start(h, size(96, 16), Palette::new(Appearance::Dark))
+    live::start(h, size(96, 16), Palette::new())
 }
 
 fn after_exit(p: crate::LiveProcess) -> Option<i32> {

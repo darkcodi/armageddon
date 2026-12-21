@@ -31,18 +31,17 @@ pub struct Confirm {
 }
 
 /// The mock's `--shadow-window`: a hairline ring, and a long soft drop.
-pub(crate) fn shadow(dark: bool) -> Vec<BoxShadow> {
-    let (ring, drop) = if dark { (0.6, 0.55) } else { (0.14, 0.2) };
+pub(crate) fn shadow() -> Vec<BoxShadow> {
     vec![
         BoxShadow {
-            color: hsla(0., 0., 0., ring),
+            color: hsla(0., 0., 0., 0.14),
             offset: point(px(0.), px(0.)),
             blur_radius: px(0.),
             spread_radius: px(0.5),
             inset: false,
         },
         BoxShadow {
-            color: hsla(0., 0., 0., drop),
+            color: hsla(0., 0., 0., 0.2),
             offset: point(px(0.), px(24.)),
             blur_radius: px(64.),
             spread_radius: px(0.),
@@ -52,18 +51,17 @@ pub(crate) fn shadow(dark: bool) -> Vec<BoxShadow> {
 }
 
 /// The mock's `--shadow-popover`: a hairline ring, and a shorter soft drop.
-pub(crate) fn popover_shadow(dark: bool) -> Vec<BoxShadow> {
-    let (ring, drop) = if dark { (0.6, 0.45) } else { (0.12, 0.14) };
+pub(crate) fn popover_shadow() -> Vec<BoxShadow> {
     vec![
         BoxShadow {
-            color: hsla(0., 0., 0., ring),
+            color: hsla(0., 0., 0., 0.12),
             offset: point(px(0.), px(0.)),
             blur_radius: px(0.),
             spread_radius: px(0.5),
             inset: false,
         },
         BoxShadow {
-            color: hsla(0., 0., 0., drop),
+            color: hsla(0., 0., 0., 0.14),
             offset: point(px(0.), px(12.)),
             blur_radius: px(32.),
             spread_radius: px(0.),
@@ -149,7 +147,7 @@ pub fn confirm(confirm: Confirm, window: &mut Window, cx: &mut App) -> [FocusHan
             .bg(theme.popover)
             .border_0()
             .rounded(px(14.))
-            .shadow(shadow(theme.mode.is_dark()))
+            .shadow(shadow())
             .on_ok(enter)
             .child(body(&confirm, cx).debug_selector(|| "dialog-body".into()))
             .footer(

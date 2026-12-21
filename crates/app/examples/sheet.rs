@@ -715,7 +715,6 @@ fn main() {
             }
             let options = chrome::options("Components", WIDTH, HEIGHT, (WIDTH, 800.), cx);
             cx.open_window(options, |window, cx| {
-                armageddon::theme::follow_system(window, cx);
                 let sheet = cx.new(|cx| Sheet::new(window, cx));
                 window.focus(&sheet.read(cx).focus.clone(), cx);
                 cx.new(|cx| Root::new(sheet, window, cx))

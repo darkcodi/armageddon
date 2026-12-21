@@ -423,7 +423,7 @@ there are many (`system/thinking_tokens`, `rate_limit_event`, and others).
 - **Windows**: the main window and the Settings window, laid out as in DESIGN.
 - **Theme**: `armageddon-theme.json` is loaded into gpui-component's theme registry from an
   embedded string. `armageddon-states.json` (states, identity palette, chrome, surface, diff)
-  becomes an app global. The app follows the system's light or dark setting.
+  becomes an app global. The app always uses the Light theme.
 - **Fonts**: Inter and JetBrains Mono, bundled as TTF (the mock's WOFF2 copies are for browsers).
   Static files: Inter Regular, Medium and SemiBold up to 15 px, Inter Display SemiBold from 20 px,
   since GPUI can't set a variable font's axes (S1). Tabular figures through font features.
@@ -1276,7 +1276,7 @@ Verified via `armctl doctor --probe` and locked in `crates/agents/src/claude/arg
 
 | Item | Scope | Status |
 | --- | --- | --- |
-| UI-redesign | [All 19 screens](design/DESIGN.md#current-design), shared tokens, keyboard controls and light and dark fixtures | Implemented |
+| UI-redesign | [Current screens](design/DESIGN.md#current-design), shared Light tokens, keyboard controls and fixtures | Implemented |
 
 The local Attention API adds `collect_quietly` as a per-event delivery choice. Install the
 matching daemon and app together to use it. Bridge Protocol v1 and existing saved settings

@@ -79,15 +79,8 @@ impl Palette {
         let mut start = item.excerpt.unwrap_or(line.len());
         for span in bold(&line, &item.matched) {
             let strong = HighlightStyle {
-                color: Some(gpui::rgb(if t.mode.is_dark() { 0xfde68a } else { 0x713f12 }).into()),
-                background_color: Some(
-                    gpui::rgba(if t.mode.is_dark() {
-                        0xfacc1538
-                    } else {
-                        0xfef08aff
-                    })
-                    .into(),
-                ),
+                color: Some(gpui::rgb(0x713f12).into()),
+                background_color: Some(gpui::rgba(0xfef08aff).into()),
                 ..Default::default()
             };
             let quiet = HighlightStyle {
@@ -275,7 +268,7 @@ impl Palette {
             .overflow_hidden()
             .occlude()
             .shadow(vec![gpui::BoxShadow {
-                color: gpui::black().opacity(if t.mode.is_dark() { 0.5 } else { 0.18 }),
+                color: gpui::black().opacity(0.18),
                 offset: gpui::point(px(0.), px(24.)),
                 blur_radius: px(64.),
                 spread_radius: px(0.),

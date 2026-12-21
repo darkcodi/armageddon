@@ -5,11 +5,7 @@ A local, always-on engineering assistant written in Rust — native GPUI desktop
 Armageddon connects to your tools through [Bridge Protocol v1](protocol/v1/SPEC.md) (with built-in bridges for **GitLab**, **Jira**, **Sentry**, **Slack**, and **Splunk**, plus any custom command or URL bridge). A quiet-window **Categorizer** routes incoming activity to existing or proposed **workstreams**, persistent **Workstream Leads** and ephemeral **Subagents** follow your **playbooks**, and **decisions** land in front of you. **Nothing leaves your machine unless you approved that exact revision, payload, and preconditions** (or set an explicit autonomy policy for it).
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/inbox.dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/inbox.light.png">
-    <img alt="Armageddon Decision Inbox showing a proposal ready for review and approval" src="docs/screenshots/inbox.light.png" width="100%">
-  </picture>
+  <img alt="Armageddon Decision Inbox showing a proposal ready for review and approval" src="docs/screenshots/inbox.light.png" width="100%">
 </p>
 
 ## Why Armageddon
@@ -42,11 +38,7 @@ Armageddon ships five built-in bridges dispatched by `armctl bridge run <kind>` 
 **Home** surfaces **Proposed Workstreams** from the Categorizer for you to approve, merge, or discard — nothing is ever auto-created. User-managed **Workstreams** can be created with zero events, deleted, assigned priorities (**Urgent**, **High**, **Normal**, **Low**), given **write folders**, and tracked with **promises** (full CRUD with due dates). Opening a workstream opens the **Workstream Split View** (Option B): a persistent **Lead Chat** alongside a right pane with **Inbox**, **Agents**, **Pins**, and **Activity** (zero bridge staleness noise in Activity). All categorized and discarded events remain browsable and manually relinkable on the **Events** tab.
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/board.dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/board.light.png">
-    <img alt="Armageddon Workstreams Board" src="docs/screenshots/board.light.png" width="100%">
-  </picture>
+  <img alt="Armageddon Workstreams Board" src="docs/screenshots/board.light.png" width="100%">
 </p>
 
 ### Pins
@@ -54,11 +46,7 @@ Armageddon ships five built-in bridges dispatched by `armctl bridge run <kind>` 
 Built-in live cards (**My MRs**, **Today**) sit alongside agent-owned pins (metric charts, plans, checklists, and interactive questions). When an agent finishes, its pin rests automatically with no amber indicator or active controls.
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/pins.dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/pins.light.png">
-    <img alt="Armageddon Pins view" src="docs/screenshots/pins.light.png" width="100%">
-  </picture>
+  <img alt="Armageddon Pins view" src="docs/screenshots/pins.light.png" width="100%">
 </p>
 
 ### Playbooks & Three Runtime Primitives
@@ -70,11 +58,7 @@ There are zero hardcoded roles or starter playbooks. Define your own **Playbooks
 - **Subagents** — ephemeral workers in `read_only` or `write_folders` mode: readable everywhere except the hard credential denylist, and write-fenced via OS sandbox `allowWrite` backed by `armctl hook --write-dir`.
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/agents.dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/agents.light.png">
-    <img alt="Armageddon Agents view" src="docs/screenshots/agents.light.png" width="100%">
-  </picture>
+  <img alt="Armageddon Agents view" src="docs/screenshots/agents.light.png" width="100%">
 </p>
 
 ### Rules & Memory
@@ -82,11 +66,7 @@ There are zero hardcoded roles or starter playbooks. Define your own **Playbooks
 Set **hide**, **never**, **ask**, and **guide** rules (or accept rules Armageddon suggests after repeated dismissals) alongside personal memories — all versioned in SQLite with full history and undo. Correctness and security findings can never be hidden.
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/rules.dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/rules.light.png">
-    <img alt="Armageddon Settings — Rules and memory" src="docs/screenshots/rules.light.png" width="100%">
-  </picture>
+  <img alt="Armageddon Settings — Rules and memory" src="docs/screenshots/rules.light.png" width="100%">
 </p>
 
 ## Architecture

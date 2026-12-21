@@ -25,7 +25,7 @@ impl Session {
         let terminal = panel.terminal;
         if let Some(t) = &terminal {
             let focus = self.terminal_style.is_none() && !self.controls.is_focused(w);
-            let style = live::style(cx);
+            let style = live::style();
             if self.terminal_style.as_ref() != Some(&style) {
                 self.terminal_style = Some(style.clone());
                 t.update(cx, |term, cx| term.set_style(style, w, cx));

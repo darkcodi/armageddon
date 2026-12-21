@@ -1505,11 +1505,7 @@ impl AddDialog {
             (Outcome::Connected, Some(bridge)) => words::facts(bridge),
             _ => Vec::new(),
         };
-        let can_fill = if theme.mode.is_dark() {
-            theme.background
-        } else {
-            states.surface.0
-        };
+        let can_fill = states.surface.0;
         let border = theme.border;
         v_flex()
             .child(centre)
@@ -1836,7 +1832,7 @@ fn open(view: Entity<AddDialog>, window: &mut Window, cx: &mut App) {
             .bg(theme.popover)
             .border_0()
             .rounded(px(14.))
-            .shadow(dialogs::shadow(theme.mode.is_dark()))
+            .shadow(dialogs::shadow())
             .overlay_closable(false)
             .on_ok(move |_, window, cx| {
                 enter.update(cx, |view, cx| view.enter(window, cx));

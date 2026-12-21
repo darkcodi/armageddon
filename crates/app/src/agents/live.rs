@@ -9,9 +9,8 @@ use armageddon_proto::local_api::{
         live::{HandBack, LiveHandover, LiveStarted, OpenLive},
     },
 };
-use armageddon_term::{Appearance, Palette, Style, Terminal};
+use armageddon_term::{Palette, Style, Terminal};
 use gpui::{App, AppContext as _, Context, Entity, Focusable as _, Global, Window, WindowId, px};
-use gpui_component::ActiveTheme as _;
 use std::collections::{HashMap, HashSet};
 
 struct Owner(Entity<Live>);
@@ -62,17 +61,13 @@ fn socket(cx: &App) -> Option<u64> {
         .flatten()
 }
 
-pub(super) fn style(cx: &App) -> Style {
+pub(super) fn style() -> Style {
     Style {
         family: crate::assets::MONO.into(),
         emoji: cfg!(target_os = "linux").then(|| crate::emoji::FAMILY.into()),
         size: px(12.),
         line: px(20.),
-        palette: Palette::new(if cx.theme().mode.is_dark() {
-            Appearance::Dark
-        } else {
-            Appearance::Light
-        }),
+        palette: Palette::new(),
     }
 }
 
@@ -320,7 +315,7 @@ impl Live {
         let spawned = offer
             .check()
             .ok()
-            .and_then(|()| Terminal::spawn_live(offer, style(cx), w, cx).ok());
+            .and_then(|()| Terminal::spawn_live(offer, style(), w, cx).ok());
         let Some((terminal, process)) = spawned else {
             self.issue = Some((
                 key.session.clone(),

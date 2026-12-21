@@ -705,7 +705,7 @@ impl SettingsWindow {
                 .border_0()
                 .rounded(px(14.))
                 .overflow_hidden()
-                .shadow(dialogs::shadow(theme.mode.is_dark()))
+                .shadow(dialogs::shadow())
                 .overlay_closable(false)
                 // Enter is the search's: it moves to the next match.
                 .on_ok(|_, _, _| false)

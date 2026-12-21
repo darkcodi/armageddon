@@ -44,7 +44,7 @@ pub(crate) fn open(shell: WeakEntity<Shell>, w: &mut Window, cx: &mut App) {
             .border_0()
             .rounded(px(14.))
             .bg(t.popover)
-            .shadow(crate::dialogs::shadow(t.mode.is_dark()))
+            .shadow(crate::dialogs::shadow())
             .close_button(false)
             .overlay_closable(false)
             .child(view.clone())

@@ -175,7 +175,6 @@ fn main() {
                 now: fixture.now,
             };
             cx.open_window(options, |window, cx| {
-                armageddon::theme::follow_system(window, cx);
                 let sheet = cx.new(|_| sheet);
                 cx.new(|cx| Root::new(sheet, window, cx))
             })

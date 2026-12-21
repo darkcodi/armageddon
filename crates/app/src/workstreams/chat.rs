@@ -586,27 +586,39 @@ impl Render for LeadChat {
                 let status = words::status(st);
                 h_flex()
                     .gap(px(6.))
+                    .min_w_0()
+                    .flex_1()
                     .items_center()
                     .child(list::glyph(status.glyph, cx))
-                    .child(text(13., 600, theme.foreground, "Lead"))
-                    .child(text(12., 400, list::color(status.tone, cx), status.word))
+                    .child(text(13., 600, theme.foreground, "Lead").flex_none())
+                    .child(
+                        text(12., 400, list::color(status.tone, cx), status.word)
+                            .min_w_0()
+                            .truncate(),
+                    )
                     .into_any_element()
             }
             None => h_flex()
                 .gap(px(6.))
+                .min_w_0()
+                .flex_1()
                 .items_center()
                 .child(icon("message-square", 14, theme.muted_foreground))
-                .child(text(13., 600, theme.foreground, "Lead"))
-                .child(text(
-                    12.,
-                    400,
-                    theme.muted_foreground,
-                    if has_session {
-                        "Loading…"
-                    } else {
-                        "Not started"
-                    },
-                ))
+                .child(text(13., 600, theme.foreground, "Lead").flex_none())
+                .child(
+                    text(
+                        12.,
+                        400,
+                        theme.muted_foreground,
+                        if has_session {
+                            "Loading…"
+                        } else {
+                            "Not started"
+                        },
+                    )
+                    .min_w_0()
+                    .truncate(),
+                )
                 .into_any_element(),
         };
 
@@ -627,6 +639,7 @@ impl Render for LeadChat {
                     .h(px(52.))
                     .flex_none()
                     .px(px(16.))
+                    .gap(px(8.))
                     .border_b_1()
                     .border_color(theme.border)
                     .justify_between()
@@ -634,6 +647,7 @@ impl Render for LeadChat {
                     .child(status_strip)
                     .child(
                         h_flex()
+                            .flex_none()
                             .gap(px(4.))
                             .items_center()
                             .when(has_session && can_operate, |row| {

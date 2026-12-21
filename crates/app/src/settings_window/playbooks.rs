@@ -982,7 +982,9 @@ impl Playbooks {
                 .p(px(10.)),
             );
         }
-        let wide = f32::from(window.viewport_size().width) >= 1030.;
+        let wide = f32::from(window.viewport_size().width)
+            - crate::sidebars::settings_width(window, cx)
+            >= 798.;
         col.child(
             div()
                 .flex()

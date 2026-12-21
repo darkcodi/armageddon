@@ -45,6 +45,8 @@ const NARROW: f32 = 1200.;
 pub(crate) struct Pins {
     workstream_id: Option<WorkstreamId>,
     chat_visible: bool,
+    rail_width: Option<f32>,
+    chat_width: Option<f32>,
     focus: FocusHandle,
     scroll: gpui::ScrollHandle,
     local: HashMap<PinId, data::Local>,
@@ -66,6 +68,25 @@ pub(crate) struct Pins {
 impl Pins {
     pub(crate) fn show_chat(&mut self, show: bool, cx: &mut Context<Self>) {
         self.chat_visible = show;
+        if !show {
+            self.chat_width = Some(0.);
+        } else {
+            self.chat_width = None;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn layout(&self) -> (f32, f32) {
+        (
+            self.rail_width.unwrap_or(-1.),
+            self.chat_width.unwrap_or(-1.),
+        )
+    }
+
+    pub(crate) fn set_layout(&mut self, rail_width: f32, chat_width: f32, cx: &mut Context<Self>) {
+        self.rail_width = Some(rail_width);
+        self.chat_width = Some(chat_width);
+        self.chat_visible = chat_width > 0.;
         cx.notify();
     }
     #[cfg(test)]
@@ -102,6 +123,8 @@ impl Pins {
         Self {
             workstream_id,
             chat_visible: true,
+            rail_width: None,
+            chat_width: None,
             focus: cx.focus_handle(),
             scroll: gpui::ScrollHandle::new(),
             local: HashMap::new(),
@@ -592,18 +615,20 @@ impl Render for Pins {
         let embedded = self.workstream_id.is_some();
         let columns: u16 = if embedded {
             let width = f32::from(window.viewport_size().width);
-            let rail = if crate::shell::Shell::is_narrow(window) {
-                0.
-            } else {
-                crate::shell::SIDEBAR_WIDTH
-            };
-            let chat = if !self.chat_visible {
-                0.
-            } else if width < 1200. {
-                312.
-            } else {
-                340.
-            };
+            let rail = self.rail_width.unwrap_or_else(|| {
+                if crate::shell::Shell::is_narrow(window) {
+                    0.
+                } else {
+                    crate::sidebars::main_width(window, false, cx)
+                }
+            });
+            let chat = self.chat_width.unwrap_or_else(|| {
+                if !self.chat_visible {
+                    0.
+                } else {
+                    crate::sidebars::lead_chat_width(window, (width - rail).max(0.), cx)
+                }
+            });
             pin_columns(width - rail - chat)
         } else if f32::from(window.viewport_size().width) < NARROW {
             2

@@ -20,7 +20,7 @@ use crate::settings_window::add_dialog::AddFrame;
 use crate::settings_window::form_view::FormFrame;
 use crate::settings_window::{Confirming, Page, SettingsWindow};
 use crate::shell::Shell;
-use crate::{assets, chrome, fixture, keys, menus, motion, reopen, theme};
+use crate::{assets, chrome, fixture, keys, menus, motion, reopen, sidebars, theme};
 
 /// What the command line asks for.
 #[derive(Debug, Default, PartialEq)]
@@ -273,6 +273,14 @@ pub fn start(launch: Launch, cx: &mut App) -> Result<()> {
         None => (Snapshot::default(), Clock::System, None),
     };
     init(clock, cx)?;
+    sidebars::Sidebars::init_with(
+        if fixture_run || cfg!(test) {
+            None
+        } else {
+            sidebars::host_file()
+        },
+        cx,
+    );
     motion::follow(cx);
     // One store for the app, which every window reads: a fixture's draws with no daemon.
     let store = if let Some((api, now)) = api {

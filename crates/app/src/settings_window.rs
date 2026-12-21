@@ -23,19 +23,22 @@ use std::time::Duration;
 use armageddon_proto::BridgeId;
 use armageddon_proto::local_api::{Bridge, BuiltinBridge, ScopeSummary};
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Task, Window, div, prelude::FluentBuilder as _,
-    px,
+    AnyElement, App, AppContext as _, Axis, Context, DragMoveEvent, Entity, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Pixels,
+    Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window,
+    div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::scroll::ScrollableElement as _;
-use gpui_component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, InteractiveElementExt as _, h_flex, resize_handle, v_flex};
 
 use crate::api::store::Store;
 use crate::bridges::token::Token;
 use crate::bridges::words::Line;
 use crate::keys::{self, Choose, NextRow, PreviousRow};
-use crate::shell::{BAR_HEIGHT, SIDEBAR_WIDTH};
+use crate::shell::BAR_HEIGHT;
+#[cfg(test)]
+use crate::shell::SIDEBAR_WIDTH;
+use crate::sidebars::{self, SettingsSidebarDrag, Sidebars};
 use crate::theme::States;
 use crate::ui::{self, StyledExt as _, icon, text};
 use crate::{chrome, offline};
@@ -212,6 +215,10 @@ pub struct SettingsWindow {
     /// The coverage stretch under the pointer, and where its bar was drawn.
     coverage_hover: bridge_pages::Hover,
     scroll_to_settings: bool,
+    /// Pointer offset from the nav sidebar's seam when a resize press begins.
+    drag_offset: f32,
+    /// Whether the Settings sidebar's resize handle is actively being dragged.
+    dragging_sidebar: bool,
     _ticking: Task<()>,
 }
 
@@ -375,6 +382,8 @@ impl SettingsWindow {
             settings_top: Default::default(),
             coverage_hover: Default::default(),
             scroll_to_settings: false,
+            drag_offset: 0.,
+            dragging_sidebar: false,
             _ticking: ticking,
         };
         this.row_focus = this.pages().iter().map(|_| cx.focus_handle()).collect();
@@ -392,6 +401,82 @@ impl SettingsWindow {
 
     pub fn page(&self) -> &Page {
         &self.page
+    }
+
+    /// Current clamped width of the Settings navigation sidebar for `window`.
+    pub fn sidebar_width(&self, window: &Window, cx: &App) -> f32 {
+        sidebars::settings_width(window, cx)
+    }
+
+    fn resize_sidebar_to(&mut self, pointer_x: Pixels, window: &Window, cx: &mut Context<Self>) {
+        let viewport = f32::from(window.viewport_size().width);
+        let requested = f32::from(pointer_x) - self.drag_offset;
+        let clamped = sidebars::clamp_settings(Some(requested), viewport);
+        Sidebars::set_settings(Some(clamped), false, cx);
+        if let Some(playbooks) = &self.playbooks {
+            playbooks.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+    }
+
+    fn on_sidebar_drag_move(
+        &mut self,
+        event: &DragMoveEvent<SettingsSidebarDrag>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dragging_sidebar = true;
+        self.resize_sidebar_to(event.event.position.x, window, cx);
+    }
+
+    fn finish_sidebar_drag(&mut self, cx: &mut Context<Self>) {
+        if self.dragging_sidebar {
+            self.dragging_sidebar = false;
+            Sidebars::flush(cx);
+        }
+    }
+
+    fn reset_sidebar_width(&mut self, cx: &mut Context<Self>) {
+        self.dragging_sidebar = false;
+        Sidebars::set_settings(None, true, cx);
+        if let Some(playbooks) = &self.playbooks {
+            playbooks.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+    }
+
+    fn sidebar_resize_handle(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(width - 1.))
+            .w(px(0.))
+            .child(
+                resize_handle("settings-sidebar-resize", Axis::Horizontal)
+                    .debug_selector(|| "settings-sidebar-resize".into())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, e: &MouseDownEvent, _, _| {
+                            this.drag_offset = sidebars::grab_offset(e.position.x, width);
+                        }),
+                    )
+                    .on_drag(SettingsSidebarDrag, {
+                        let entity = cx.entity();
+                        move |drag, _, window, cx| {
+                            let pointer_x = window.mouse_position().x;
+                            entity.update(cx, |this, cx| {
+                                this.dragging_sidebar = true;
+                                this.resize_sidebar_to(pointer_x, window, cx);
+                            });
+                            cx.new(|_| *drag)
+                        }
+                    })
+                    .on_double_click(cx.listener(|this, _, _, cx| {
+                        this.reset_sidebar_width(cx);
+                    })),
+            )
+            .into_any_element()
     }
 
     /// Shows `bridges`. Each nav row keeps its focus handle by its page; a bridge's page that is
@@ -687,11 +772,11 @@ impl SettingsWindow {
         }
     }
 
-    fn nav(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn nav(&self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let drag = chrome::drag_area("settings-sidebar-bar", window, cx);
         let cx: &Context<Self> = cx;
         let states = States::current(cx);
-        let (chrome_bg, border) = (states.chrome.0, cx.theme().border);
+        let chrome_bg = states.chrome.0;
         let pages = self.pages();
         let rest_from = pages
             .iter()
@@ -729,7 +814,11 @@ impl SettingsWindow {
                                     14,
                                     cx.theme().muted_foreground,
                                 )))
-                                .child(text(13., 400, cx.theme().sidebar_foreground, "Add bridge…"))
+                                .child(
+                                    text(13., 400, cx.theme().sidebar_foreground, "Add bridge…")
+                                        .min_w_0()
+                                        .truncate(),
+                                )
                                 .when(!ready, |r| r.opacity(0.55))
                                 .when(ready, |r| {
                                     r.cursor_pointer()
@@ -746,6 +835,7 @@ impl SettingsWindow {
             }));
         v_flex()
             .id("settings-nav")
+            .debug_selector(|| "settings-nav".into())
             // In the window's tab order: the nav, then the page.
             .tab_group()
             .tab_index(0)
@@ -755,12 +845,11 @@ impl SettingsWindow {
             .on_action(cx.listener(|this, _: &PreviousRow, window, cx| this.step(-1, window, cx)))
             .on_action(cx.listener(Self::choose_focused))
             .relative()
-            .w(px(SIDEBAR_WIDTH))
+            .w(px(width))
+            .pr(px(1.))
             .h_full()
             .flex_none()
             .bg(chrome_bg)
-            .border_r_1()
-            .border_color(border)
             .pt(px(BAR_HEIGHT))
             .child(
                 div()
@@ -881,16 +970,21 @@ impl SettingsWindow {
         row.on_click(cx.listener(move |this, _, w, cx| this.show(page.clone(), w, cx)))
             .into_any_element()
     }
-    fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn content(
+        &mut self,
+        sidebar_width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let drag = chrome::drag_area("settings-content-bar", window, cx);
-        let left = column_left_at(f32::from(window.viewport_size().width), &self.page);
-        let detail = matches!(self.page, Page::Bridge(_) | Page::NativeBridge(_));
         let width = f32::from(window.viewport_size().width);
+        let left = column_left_at(width, sidebar_width, &self.page);
+        let detail = matches!(self.page, Page::Bridge(_) | Page::NativeBridge(_));
         // The title ends with an ellipsis before the pill, 16 short of it.
         let room = offline::pill_width(window, cx).map_or(width, |pill| {
-            SIDEBAR_WIDTH + (width - SIDEBAR_WIDTH) / 2. - pill / 2. - TITLE_GAP
+            sidebar_width + (width - sidebar_width) / 2. - pill / 2. - TITLE_GAP
         });
-        let title_max = (room - SIDEBAR_WIDTH - left).max(0.);
+        let title_max = (room - sidebar_width - left).max(0.);
         let body = match self.page.clone() {
             Page::Autonomy => {
                 let form = self
@@ -1050,7 +1144,7 @@ pub const TITLE_GAP: f32 = 16.;
 
 /// Content width of the bridge and agent pages, excluding the two 32 px gutters.
 pub const COLUMN_WIDTH: f32 = 736.;
-fn column_left_at(window_width: f32, page: &Page) -> f32 {
+fn column_left_at(window_width: f32, sidebar_width: f32, page: &Page) -> f32 {
     let column = match page {
         Page::Playbooks => return 32.,
         Page::General | Page::Appearance => 696.,
@@ -1058,7 +1152,7 @@ fn column_left_at(window_width: f32, page: &Page) -> f32 {
         Page::Attention | Page::Autonomy => 756.,
         _ => COLUMN_WIDTH,
     };
-    ((window_width - SIDEBAR_WIDTH - column) / 2.).max(32.)
+    ((window_width - sidebar_width - column) / 2.).max(32.)
 }
 
 impl Focusable for SettingsWindow {
@@ -1071,8 +1165,9 @@ impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.reveal_focus(window);
         self.scroll_settings_into_view(cx);
-        let nav = self.nav(window, cx).into_any_element();
-        let content = self.content(window, cx).into_any_element();
+        let sidebar_width = self.sidebar_width(window, cx);
+        let nav = self.nav(sidebar_width, window, cx).into_any_element();
+        let content = self.content(sidebar_width, window, cx).into_any_element();
         let controls = chrome::draws_controls(window).then(|| {
             div()
                 .absolute()
@@ -1082,12 +1177,22 @@ impl Render for SettingsWindow {
         });
         keys::tab_order(h_flex().id("settings"))
             .track_focus(&self.focus)
+            .on_drag_move(cx.listener(Self::on_sidebar_drag_move))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.finish_sidebar_drag(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.finish_sidebar_drag(cx)),
+            )
             .relative()
             .size_full()
             .window_text(cx)
             .bg(cx.theme().background)
             .child(nav)
             .child(content)
+            .child(self.sidebar_resize_handle(sidebar_width, cx))
             .children(controls)
             .children(crate::notifications::overlay(window, cx, 0.))
     }
@@ -2460,9 +2565,9 @@ mod tests {
 
     #[test]
     fn the_title_column_is_centred_and_never_under_32() {
-        assert_eq!(column_left_at(1440., &Page::Bridges), 236.);
-        assert_eq!(column_left_at(1024., &Page::Bridges), 32.);
-        assert_eq!(column_left_at(900., &Page::Bridges), 32.);
+        assert_eq!(column_left_at(1440., SIDEBAR_WIDTH, &Page::Bridges), 236.);
+        assert_eq!(column_left_at(1024., SIDEBAR_WIDTH, &Page::Bridges), 32.);
+        assert_eq!(column_left_at(900., SIDEBAR_WIDTH, &Page::Bridges), 32.);
     }
 
     #[gpui::test]
@@ -2661,5 +2766,97 @@ mod tests {
         );
         assert_eq!(sent[0]["mode"]["mode"], "builtin");
         assert_eq!(sent[0]["mode"]["builtin"], "gitlab");
+    }
+
+    #[gpui::test]
+    fn settings_sidebar_resizes_by_dragging_and_resets_on_double_click(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, point, px, size};
+
+        let (_view, cx) = open(&[("Slack", BridgeHealth::Ok)], cx);
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("settings-nav").unwrap().size.width,
+            px(SIDEBAR_WIDTH)
+        );
+        let initial_title_left = cx.debug_bounds("settings-title").unwrap().left();
+
+        let drag_by = |cx: &mut VisualTestContext, delta_x: f32| {
+            let handle = cx.debug_bounds("settings-sidebar-resize").unwrap();
+            let start = handle.center();
+            let end_x = f32::from(start.x) + delta_x;
+            let mid_x = f32::from(start.x) + delta_x * 0.5;
+            cx.simulate_event(MouseDownEvent {
+                position: start,
+                modifiers: Modifiers::default(),
+                button: MouseButton::Left,
+                click_count: 1,
+                first_mouse: false,
+            });
+            cx.run_until_parked();
+            for x in [mid_x, end_x] {
+                cx.simulate_mouse_move(
+                    point(px(x), start.y),
+                    Some(MouseButton::Left),
+                    Modifiers::default(),
+                );
+                cx.run_until_parked();
+            }
+            cx.simulate_event(MouseUpEvent {
+                position: point(px(end_x), start.y),
+                modifiers: Modifiers::default(),
+                button: MouseButton::Left,
+                click_count: 1,
+            });
+            cx.run_until_parked();
+        };
+
+        // Widen by +128 px (232 -> 360 px): nav widens and centered title shifts right.
+        drag_by(cx, 128.);
+        assert_eq!(
+            cx.debug_bounds("settings-nav").unwrap().size.width,
+            px(360.)
+        );
+        assert!(cx.debug_bounds("settings-title").unwrap().left() > initial_title_left);
+
+        // Clamp below minimum and above maximum.
+        drag_by(cx, -300.);
+        assert_eq!(
+            cx.debug_bounds("settings-nav").unwrap().size.width,
+            px(sidebars::SETTINGS_MIN)
+        );
+        drag_by(cx, 500.);
+        assert_eq!(
+            cx.debug_bounds("settings-nav").unwrap().size.width,
+            px(sidebars::SETTINGS_MAX)
+        );
+
+        // Double-click restores default width.
+        let at = cx.debug_bounds("settings-sidebar-resize").unwrap().center();
+        for click_count in [1, 2] {
+            cx.simulate_event(MouseDownEvent {
+                position: at,
+                modifiers: Modifiers::default(),
+                button: MouseButton::Left,
+                click_count,
+                first_mouse: false,
+            });
+            cx.run_until_parked();
+            cx.simulate_event(MouseUpEvent {
+                position: at,
+                modifiers: Modifiers::default(),
+                button: MouseButton::Left,
+                click_count,
+            });
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            cx.debug_bounds("settings-nav").unwrap().size.width,
+            px(SIDEBAR_WIDTH)
+        );
+        assert_eq!(
+            cx.debug_bounds("settings-title").unwrap().left(),
+            initial_title_left
+        );
     }
 }

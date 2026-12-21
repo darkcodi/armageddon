@@ -316,3 +316,110 @@ fn split_routes_proposal_and_subagent_chips_and_toggles_chat(cx: &mut TestAppCon
     split.update(cx, |s, cx| s.toggle_chat(cx));
     split.read_with(cx, |s, _| assert!(s.chat_collapsed()));
 }
+
+#[gpui::test]
+fn lead_chat_sidebar_resizes_by_dragging_and_persists_across_toggle_and_reset(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, point, px, size};
+
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::theme::init(cx).unwrap();
+    });
+    let ws_id: WorkstreamId = "ws_01JFW0000000000000000PAY42".parse().unwrap();
+    let (split, cx) = cx.add_window_view(|w, cx| WorkstreamSplit::new(ws_id, w, cx));
+    cx.simulate_resize(size(px(1280.), px(720.)));
+    cx.run_until_parked();
+
+    assert_eq!(
+        cx.debug_bounds("ws-lead-chat").unwrap().size.width,
+        px(340.)
+    );
+
+    let drag_by = |cx: &mut gpui::VisualTestContext, delta_x: f32| {
+        let handle = cx.debug_bounds("ws-lead-chat-resize").unwrap();
+        let start = handle.center();
+        let end_x = f32::from(start.x) + delta_x;
+        let mid_x = f32::from(start.x) + delta_x * 0.5;
+        cx.simulate_event(MouseDownEvent {
+            position: start,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        cx.run_until_parked();
+        for x in [mid_x, end_x] {
+            cx.simulate_mouse_move(
+                point(px(x), start.y),
+                Some(MouseButton::Left),
+                Modifiers::default(),
+            );
+            cx.run_until_parked();
+        }
+        cx.simulate_event(MouseUpEvent {
+            position: point(px(end_x), start.y),
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+        });
+        cx.run_until_parked();
+    };
+
+    // Drag left by 160 px to widen Lead chat from 340 px to 500 px.
+    drag_by(cx, -160.);
+    let chat = cx.debug_bounds("ws-lead-chat").unwrap();
+    let body = cx.debug_bounds("ws-tab-content").unwrap();
+    assert_eq!(chat.size.width, px(500.));
+    assert_eq!(body.right(), chat.left());
+
+    // Collapsing and showing Lead chat keeps the resized width.
+    split.update(cx, |s, cx| s.toggle_chat(cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ws-lead-chat").is_none());
+    split.update(cx, |s, cx| s.toggle_chat(cx));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.debug_bounds("ws-lead-chat").unwrap().size.width,
+        px(500.)
+    );
+
+    // Drag far right clamps at LEAD_CHAT_MIN (280 px).
+    drag_by(cx, 500.);
+    assert_eq!(
+        cx.debug_bounds("ws-lead-chat").unwrap().size.width,
+        px(crate::sidebars::LEAD_CHAT_MIN)
+    );
+
+    // Drag far left clamps leaving WS_CONTENT_MIN (360 px) for tab content.
+    drag_by(cx, -900.);
+    let chat = cx.debug_bounds("ws-lead-chat").unwrap();
+    let body = cx.debug_bounds("ws-tab-content").unwrap();
+    assert_eq!(body.size.width, px(crate::sidebars::WS_CONTENT_MIN));
+    assert_eq!(chat.size.width, px(1280. - crate::sidebars::WS_CONTENT_MIN));
+
+    // Double-clicking the handle resets Lead chat back to the default width.
+    let at = cx.debug_bounds("ws-lead-chat-resize").unwrap().center();
+    for click_count in [1, 2] {
+        cx.simulate_event(MouseDownEvent {
+            position: at,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count,
+            first_mouse: false,
+        });
+        cx.run_until_parked();
+        cx.simulate_event(MouseUpEvent {
+            position: at,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count,
+        });
+        cx.run_until_parked();
+    }
+    assert_eq!(
+        cx.debug_bounds("ws-lead-chat").unwrap().size.width,
+        px(340.)
+    );
+}

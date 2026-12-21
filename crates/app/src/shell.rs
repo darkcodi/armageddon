@@ -1,16 +1,16 @@
-//! The main window's shell: the 232px left sidebar (Home, Events, Workstreams + create button,
-//! health footer, Settings), the sidebar toggle, top-right tools (Focus, Search, Linux window
-//! controls), and the active content view.
+//! The main window's shell: the resizable left sidebar (232 px default; Home, Events, Workstreams,
+//! create button, health footer, Settings), the sidebar toggle, top-right tools (Focus, Search,
+//! Linux window controls), and the active content view.
 
 use armageddon_proto::local_api::WorkstreamId;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    AnyElement, App, AppContext as _, Axis, Context, DragMoveEvent, Entity, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Pixels,
+    Render, ScrollHandle, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::scroll::ScrollableElement as _;
-use gpui_component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, InteractiveElementExt as _, h_flex, resize_handle, v_flex};
 
 use crate::api::store::Store;
 use crate::events::EventsView;
@@ -21,12 +21,13 @@ use crate::keys::{self, *};
 use crate::model::Snapshot;
 #[path = "palette/mod.rs"]
 mod palette;
+use crate::sidebars::{self, MainSidebarDrag, Sidebars};
 use crate::theme::States;
 use crate::ui::{self, StyledExt as _, icon, text};
 use crate::workstreams::split::WorkstreamSplit;
 use crate::{chrome, offline};
 
-pub const SIDEBAR_WIDTH: f32 = 232.;
+pub const SIDEBAR_WIDTH: f32 = sidebars::MAIN_DEFAULT;
 /// The bar at the top of the sidebar and of each pane: the traffic lights and toggle sit in it.
 pub const BAR_HEIGHT: f32 = 52.;
 /// The sidebar toggle's left edge: after the traffic lights on macOS, at the edge on Linux.
@@ -63,6 +64,10 @@ pub struct Shell {
     sidebar_shown: bool,
     /// Narrow: whether the sidebar is open over the content. It isn't until asked for.
     overlay_open: bool,
+    /// Pointer offset from the sidebar's seam when a resize drag starts.
+    drag_offset: f32,
+    /// Whether the main sidebar's resize handle is actively being dragged.
+    dragging_sidebar: bool,
     focus: FocusHandle,
     toggle: FocusHandle,
     attention: focus::Tool,
@@ -102,6 +107,8 @@ impl Shell {
             place: Place::Home,
             sidebar_shown: true,
             overlay_open: false,
+            drag_offset: 0.,
+            dragging_sidebar: false,
             focus: cx.focus_handle(),
             toggle: cx.focus_handle(),
             attention: focus::Tool::new(cx),
@@ -212,6 +219,62 @@ impl Shell {
         }
     }
 
+    /// Current clamped width of the main sidebar for `window`.
+    pub fn sidebar_width(&self, window: &Window, cx: &App) -> f32 {
+        sidebars::main_width(window, Self::is_narrow(window), cx)
+    }
+
+    fn rail_width(&self, window: &Window, cx: &App) -> f32 {
+        if !Self::is_narrow(window) && self.sidebar_visible(window) {
+            self.sidebar_width(window, cx)
+        } else {
+            0.
+        }
+    }
+
+    fn sync_workstream_rail(&self, window: &Window, cx: &mut Context<Self>) {
+        if let Some(ws) = &self.workstream {
+            let rail = self.rail_width(window, cx);
+            if (ws.read(cx).rail_width() - rail).abs() > f32::EPSILON {
+                ws.update(cx, |w, cx| w.set_rail_width(rail, cx));
+            }
+        }
+    }
+
+    fn resize_sidebar_to(&mut self, pointer_x: Pixels, window: &Window, cx: &mut Context<Self>) {
+        let overlay = Self::is_narrow(window);
+        let viewport = f32::from(window.viewport_size().width);
+        let requested = f32::from(pointer_x) - self.drag_offset;
+        let clamped = sidebars::clamp_main(Some(requested), viewport, overlay);
+        Sidebars::set_main(Some(clamped), false, cx);
+        self.sync_workstream_rail(window, cx);
+        cx.notify();
+    }
+
+    fn on_sidebar_drag_move(
+        &mut self,
+        event: &DragMoveEvent<MainSidebarDrag>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dragging_sidebar = true;
+        self.resize_sidebar_to(event.event.position.x, window, cx);
+    }
+
+    fn finish_sidebar_drag(&mut self, cx: &mut Context<Self>) {
+        if self.dragging_sidebar {
+            self.dragging_sidebar = false;
+            Sidebars::flush(cx);
+        }
+    }
+
+    fn reset_sidebar_width(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.dragging_sidebar = false;
+        Sidebars::set_main(None, true, cx);
+        self.sync_workstream_rail(window, cx);
+        cx.notify();
+    }
+
     pub(crate) fn notice_open(
         &mut self,
         destination: crate::notifications::Destination,
@@ -279,7 +342,9 @@ impl Shell {
                     .as_ref()
                     .is_some_and(|w| w.read(cx).id() == id);
                 if !same {
+                    let rail = self.rail_width(window, cx);
                     let view = cx.new(|cx| WorkstreamSplit::new(id_clone, window, cx));
+                    view.update(cx, |w, cx| w.set_rail_width(rail, cx));
                     cx.subscribe_in(
                         &view,
                         window,
@@ -416,10 +481,15 @@ impl Shell {
 
     // ---- The sidebar ------------------------------------------------------------------------
 
-    fn sidebar(&self, overlay: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn sidebar(
+        &self,
+        width: f32,
+        overlay: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let drag = chrome::drag_area("sidebar-bar", window, cx);
         let chrome_bg = States::current(cx).chrome.0;
-        let border = cx.theme().border;
         let foreground = cx.theme().sidebar_foreground;
         let muted = States::current(cx).foreground_subtle.0;
         let rows = self.rows();
@@ -472,12 +542,11 @@ impl Shell {
             .on_action(cx.listener(|this, _: &PreviousRow, window, cx| this.step(-1, window, cx)))
             .on_action(cx.listener(Self::choose_focused))
             .relative()
-            .w(px(SIDEBAR_WIDTH))
+            .w(px(width))
+            .pr(px(1.))
             .h_full()
             .flex_none()
             .bg(chrome_bg)
-            .border_r_1()
-            .border_color(border)
             .pt(px(SIDEBAR_HEAD))
             .pb(px(14.))
             .debug_selector(|| "sidebar".into())
@@ -512,6 +581,40 @@ impl Shell {
             )
             .child(foot)
             .text_color(foreground)
+            .into_any_element()
+    }
+
+    fn sidebar_resize_handle(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(width - 1.))
+            .w(px(0.))
+            .child(
+                resize_handle("sidebar-resize", Axis::Horizontal)
+                    .debug_selector(|| "sidebar-resize".into())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, e: &MouseDownEvent, _, _| {
+                            this.drag_offset = sidebars::grab_offset(e.position.x, width);
+                        }),
+                    )
+                    .on_drag(MainSidebarDrag, {
+                        let entity = cx.entity();
+                        move |drag, _, window, cx| {
+                            let pointer_x = window.mouse_position().x;
+                            entity.update(cx, |this, cx| {
+                                this.dragging_sidebar = true;
+                                this.resize_sidebar_to(pointer_x, window, cx);
+                            });
+                            cx.new(|_| *drag)
+                        }
+                    })
+                    .on_double_click(cx.listener(|this, _, window, cx| {
+                        this.reset_sidebar_width(window, cx);
+                    })),
+            )
             .into_any_element()
     }
 
@@ -622,7 +725,12 @@ impl Shell {
         }
     }
 
-    fn toggle_button(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn toggle_button(
+        &self,
+        sidebar_width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let focus = self.toggle.clone().tab_index(1).tab_stop(true);
         let visible = self.sidebar_visible(window);
         let surface = if visible {
@@ -634,7 +742,7 @@ impl Shell {
             .absolute()
             .top(px(if visible { SIDEBAR_HEAD - 44. } else { 12. }))
             .left(px(if visible {
-                SIDEBAR_WIDTH - 42.
+                sidebar_width - 42.
             } else {
                 TOGGLE_LEFT
             }))
@@ -659,10 +767,11 @@ impl Render for Shell {
         self.keep_focus_drawn(window, cx);
         self.reveal_focus(window);
         let narrow = Self::is_narrow(window);
-        let beside = !narrow && self.sidebar_visible(window);
-        let sidebar = self
-            .sidebar_visible(window)
-            .then(|| self.sidebar(narrow, window, cx));
+        let visible = self.sidebar_visible(window);
+        let beside = !narrow && visible;
+        let sidebar_width = self.sidebar_width(window, cx);
+        self.sync_workstream_rail(window, cx);
+        let sidebar = visible.then(|| self.sidebar(sidebar_width, narrow, window, cx));
         let offline = offline::pill(cx, offline::In::Main);
         let tools = self.tools(window, offline.is_some(), cx);
         let content = v_flex()
@@ -690,6 +799,15 @@ impl Render for Shell {
         let root = keys::tab_order(h_flex().id("shell"))
             .key_context(keys::SHELL)
             .track_focus(&self.focus)
+            .on_drag_move(cx.listener(Self::on_sidebar_drag_move))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.finish_sidebar_drag(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.finish_sidebar_drag(cx)),
+            )
             .on_action(cx.listener(Self::show_palette))
             .on_key_down(cx.listener(|s, e: &gpui::KeyDownEvent, w, cx| {
                 if e.keystroke.key == "n"
@@ -723,7 +841,11 @@ impl Render for Shell {
         } else {
             root.children(sidebar).child(content)
         };
-        let root = root.child(self.toggle_button(window, cx));
+        let root = root
+            .when(visible, |s| {
+                s.child(self.sidebar_resize_handle(sidebar_width, cx))
+            })
+            .child(self.toggle_button(sidebar_width, window, cx));
         if let Some(p) = &self.palette {
             return root.child(p.render(window, cx));
         }
@@ -733,7 +855,7 @@ impl Render for Shell {
         root.children(crate::notifications::overlay(
             window,
             cx,
-            if beside { SIDEBAR_WIDTH } else { 0. },
+            if beside { sidebar_width } else { 0. },
         ))
     }
 }
@@ -855,5 +977,156 @@ mod tests {
         });
         let visible = cx.update(|window, cx| shell.read(cx).sidebar_visible(window));
         assert!(visible);
+    }
+
+    fn drag_x(cx: &mut VisualTestContext, start: gpui::Point<Pixels>, end_x: Pixels) {
+        let mid_x = (start.x + end_x) * 0.5;
+        cx.simulate_event(gpui::MouseDownEvent {
+            position: start,
+            modifiers: gpui::Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        cx.run_until_parked();
+        for x in [mid_x, end_x] {
+            cx.simulate_mouse_move(
+                gpui::point(x, start.y),
+                Some(MouseButton::Left),
+                gpui::Modifiers::default(),
+            );
+            cx.run_until_parked();
+        }
+        cx.simulate_event(gpui::MouseUpEvent {
+            position: gpui::point(end_x, start.y),
+            modifiers: gpui::Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+        });
+        cx.run_until_parked();
+    }
+
+    fn double_click(cx: &mut VisualTestContext, at: gpui::Point<Pixels>) {
+        for click_count in [1, 2] {
+            cx.simulate_event(gpui::MouseDownEvent {
+                position: at,
+                modifiers: gpui::Modifiers::default(),
+                button: MouseButton::Left,
+                click_count,
+                first_mouse: false,
+            });
+            cx.run_until_parked();
+            cx.simulate_event(gpui::MouseUpEvent {
+                position: at,
+                modifiers: gpui::Modifiers::default(),
+                button: MouseButton::Left,
+                click_count,
+            });
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn sidebar_resizes_by_dragging_and_resets_on_double_click(cx: &mut TestAppContext) {
+        let (_shell, cx) = open(1440., cx);
+        assert_eq!(cx.debug_bounds("sidebar").unwrap().size.width, px(232.));
+
+        // Dragging from anywhere inside the handle moves by the exact pointer delta (no jump).
+        let handle = cx.debug_bounds("sidebar-resize").unwrap();
+        let grab = gpui::point(handle.right() - px(1.), handle.center().y);
+        drag_x(cx, grab, grab.x + px(88.));
+        let widened = cx.debug_bounds("sidebar").unwrap();
+        assert_eq!(widened.size.width, px(320.));
+        let toggle = cx.debug_bounds("sidebar-toggle").unwrap();
+        assert_eq!(toggle.left(), widened.right() - px(42.));
+        let search = cx.debug_bounds("search-tool").unwrap();
+        assert_eq!(search.left(), widened.right() + px(28.));
+
+        // Clamp below minimum.
+        let handle = cx.debug_bounds("sidebar-resize").unwrap();
+        drag_x(cx, handle.center(), px(80.));
+        assert_eq!(
+            cx.debug_bounds("sidebar").unwrap().size.width,
+            px(sidebars::MAIN_MIN)
+        );
+
+        // Clamp above maximum.
+        let handle = cx.debug_bounds("sidebar-resize").unwrap();
+        drag_x(cx, handle.center(), px(700.));
+        assert_eq!(
+            cx.debug_bounds("sidebar").unwrap().size.width,
+            px(sidebars::MAIN_MAX)
+        );
+
+        // Double-clicking the divider restores the default width.
+        let handle = cx.debug_bounds("sidebar-resize").unwrap();
+        double_click(cx, handle.center());
+        assert_eq!(cx.debug_bounds("sidebar").unwrap().size.width, px(232.));
+    }
+
+    #[gpui::test]
+    fn narrow_overlay_sidebar_resizes_without_dismissing(cx: &mut TestAppContext) {
+        let (shell, cx) = open(800., cx);
+        cx.update(|window, cx| {
+            shell.update(cx, |s, cx| s.toggle_sidebar(&ToggleSidebar, window, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("sidebar").unwrap().size.width, px(232.));
+
+        let handle = cx.debug_bounds("sidebar-resize").unwrap();
+        drag_x(cx, handle.center(), handle.center().x + px(78.));
+        assert!(cx.update(|window, cx| shell.read(cx).sidebar_visible(window)));
+        assert_eq!(cx.debug_bounds("sidebar").unwrap().size.width, px(310.));
+    }
+
+    #[gpui::test]
+    fn resizing_main_and_lead_chat_sidebars_keeps_content_bounded_and_persists_across_workstreams(
+        cx: &mut TestAppContext,
+    ) {
+        let (shell, cx) = open(1280., cx);
+        let ws1: WorkstreamId = "ws_01JFAX3K6Q0W8M9V2B7N4C5D01".parse().unwrap();
+        let ws2: WorkstreamId = "ws_01JFAX3K6Q0W8M9V2B7N4C5D02".parse().unwrap();
+        cx.update(|window, cx| {
+            shell.update(cx, |s, cx| s.go(Place::Workstream(ws1), window, cx));
+        });
+        cx.run_until_parked();
+
+        // Widen Lead chat by +120 px (340 -> 460 px).
+        let chat_before = cx.debug_bounds("ws-lead-chat").unwrap();
+        assert_eq!(chat_before.size.width, px(340.));
+        let chat_handle = cx.debug_bounds("ws-lead-chat-resize").unwrap();
+        drag_x(cx, chat_handle.center(), chat_handle.center().x - px(120.));
+        let chat_wide = cx.debug_bounds("ws-lead-chat").unwrap();
+        assert_eq!(chat_wide.size.width, px(460.));
+
+        // Switching workstreams keeps the Lead chat width.
+        cx.update(|window, cx| {
+            shell.update(cx, |s, cx| s.go(Place::Workstream(ws2), window, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("ws-lead-chat").unwrap().size.width,
+            px(460.)
+        );
+
+        // Widening the main sidebar to 480 px leaves 800 px for the workstream split:
+        // tab content keeps at least WS_CONTENT_MIN (360 px) so Lead chat clamps to 440 px.
+        let main_handle = cx.debug_bounds("sidebar-resize").unwrap();
+        drag_x(cx, main_handle.center(), px(600.));
+        assert_eq!(cx.debug_bounds("sidebar").unwrap().size.width, px(480.));
+        let body = cx.debug_bounds("ws-tab-content").unwrap();
+        let chat = cx.debug_bounds("ws-lead-chat").unwrap();
+        assert_eq!(body.size.width, px(360.));
+        assert_eq!(chat.size.width, px(440.));
+        assert_eq!(body.right(), chat.left());
+
+        // Returning the main sidebar to 232 px restores the preferred 460 px Lead chat width.
+        let main_handle = cx.debug_bounds("sidebar-resize").unwrap();
+        double_click(cx, main_handle.center());
+        assert_eq!(cx.debug_bounds("sidebar").unwrap().size.width, px(232.));
+        assert_eq!(
+            cx.debug_bounds("ws-lead-chat").unwrap().size.width,
+            px(460.)
+        );
     }
 }

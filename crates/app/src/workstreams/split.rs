@@ -1,12 +1,14 @@
-//! Workstream header and tabs above the active view and a collapsible Lead chat on the right.
+//! Workstream header and tabs above the active view and a resizable, collapsible Lead chat
+//! sidebar on the right.
 use armageddon_proto::local_api::workstreams::{GetWorkstream, Workstream};
 use armageddon_proto::local_api::{ProposalId, SessionId, Topic, WorkstreamId};
 use gpui::{
-    AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    App, AppContext as _, Axis, Context, DragMoveEvent, Entity, EventEmitter, FocusHandle,
+    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Pixels,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px,
 };
-use gpui_component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, InteractiveElementExt as _, h_flex, resize_handle, v_flex};
 
 use super::agents_tab::AgentsTab;
 use super::chat::{LeadChat, LeadChatEvent};
@@ -15,6 +17,7 @@ use super::inbox_tab::{AskLead, InboxTab};
 use crate::activity::Activity;
 use crate::api::store::Store;
 use crate::pins::Pins;
+use crate::sidebars::{self, LeadChatDrag, Sidebars};
 use crate::ui::{StyledExt as _, text};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,6 +52,12 @@ pub(crate) struct WorkstreamSplit {
     id: WorkstreamId,
     tab: WorkstreamTab,
     chat_collapsed: bool,
+    /// Width occupied beside this view by the main window's left sidebar (0 when hidden/narrow).
+    rail_width: f32,
+    /// Pointer offset from the Lead chat seam when a resize press begins.
+    chat_drag_offset: f32,
+    /// Whether the Lead chat sidebar's resize handle is actively being dragged.
+    dragging_chat: bool,
     page: Option<Workstream>,
     header: Entity<WorkstreamHeader>,
     chat: Entity<LeadChat>,
@@ -138,6 +147,9 @@ impl WorkstreamSplit {
             id,
             tab: WorkstreamTab::Inbox,
             chat_collapsed: false,
+            rail_width: 0.,
+            chat_drag_offset: 0.,
+            dragging_chat: false,
             page: None,
             header,
             chat,
@@ -154,6 +166,80 @@ impl WorkstreamSplit {
 
     pub(crate) fn id(&self) -> &WorkstreamId {
         &self.id
+    }
+
+    pub(crate) fn rail_width(&self) -> f32 {
+        self.rail_width
+    }
+
+    pub(crate) fn set_rail_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        if (self.rail_width - width).abs() > f32::EPSILON {
+            self.rail_width = width;
+            cx.notify();
+        }
+    }
+
+    fn split_width(&self, window: &Window) -> f32 {
+        (f32::from(window.viewport_size().width) - self.rail_width).max(0.)
+    }
+
+    fn chat_width(&self, window: &Window, cx: &App) -> f32 {
+        sidebars::lead_chat_width(window, self.split_width(window), cx)
+    }
+
+    fn sync_pins_layout(&self, chat_width: f32, cx: &mut Context<Self>) {
+        let chat = if self.chat_collapsed { 0. } else { chat_width };
+        let (cur_rail, cur_chat) = self.pins.read(cx).layout();
+        if (cur_rail - self.rail_width).abs() > f32::EPSILON
+            || (cur_chat - chat).abs() > f32::EPSILON
+        {
+            self.pins
+                .update(cx, |p, cx| p.set_layout(self.rail_width, chat, cx));
+        }
+    }
+
+    fn resize_chat_to(
+        &mut self,
+        pointer_x: Pixels,
+        right: f32,
+        split_width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let seam_x = f32::from(pointer_x) - self.chat_drag_offset;
+        let requested = right - seam_x;
+        let viewport = f32::from(window.viewport_size().width);
+        let clamped = sidebars::clamp_lead_chat(Some(requested), viewport, split_width);
+        Sidebars::set_lead_chat(Some(clamped), false, cx);
+        self.sync_pins_layout(clamped, cx);
+        cx.notify();
+    }
+
+    fn on_chat_drag_move(
+        &mut self,
+        event: &DragMoveEvent<LeadChatDrag>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dragging_chat = true;
+        let right = f32::from(event.bounds.right());
+        let split_w = f32::from(event.bounds.size.width);
+        self.resize_chat_to(event.event.position.x, right, split_w, window, cx);
+    }
+
+    fn finish_chat_drag(&mut self, cx: &mut Context<Self>) {
+        if self.dragging_chat {
+            self.dragging_chat = false;
+            Sidebars::flush(cx);
+        }
+    }
+
+    fn reset_chat_width(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.dragging_chat = false;
+        Sidebars::set_lead_chat(None, true, cx);
+        let chat_w = self.chat_width(window, cx);
+        self.sync_pins_layout(chat_w, cx);
+        cx.notify();
     }
 
     #[cfg(test)]
@@ -316,15 +402,52 @@ impl Render for WorkstreamSplit {
             WorkstreamTab::Pins => self.pins.clone().into_any_element(),
             WorkstreamTab::Activity => self.activity.clone().into_any_element(),
         };
-        let width = f32::from(window.viewport_size().width);
+        let chat_width = self.chat_width(window, cx);
+        self.sync_pins_layout(chat_width, cx);
+        let viewport_w = f32::from(window.viewport_size().width);
+        let chat_seam = viewport_w - chat_width;
+        let chat_handle = resize_handle("ws-lead-chat-resize", Axis::Horizontal)
+            .debug_selector(|| "ws-lead-chat-resize".into())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, _, _| {
+                    this.chat_drag_offset = sidebars::grab_offset(e.position.x, chat_seam);
+                }),
+            )
+            .on_drag(LeadChatDrag, {
+                let entity = cx.entity();
+                move |drag, _, window, cx| {
+                    let pointer_x = window.mouse_position().x;
+                    let viewport_w = f32::from(window.viewport_size().width);
+                    entity.update(cx, |this, cx| {
+                        this.dragging_chat = true;
+                        let split_w = this.split_width(window);
+                        this.resize_chat_to(pointer_x, viewport_w, split_w, window, cx);
+                    });
+                    cx.new(|_| *drag)
+                }
+            })
+            .on_double_click(cx.listener(|this, _, window, cx| {
+                this.reset_chat_width(window, cx);
+            }));
         v_flex()
             .id("ws-split")
             .track_focus(&self.focus)
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.finish_chat_drag(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.finish_chat_drag(cx)),
+            )
             .size_full()
             .child(self.header.clone())
             .child(tab_bar)
             .child(
                 h_flex()
+                    .id("ws-split-body")
+                    .on_drag_move(cx.listener(Self::on_chat_drag_move))
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -339,13 +462,15 @@ impl Render for WorkstreamSplit {
                     .when(!self.chat_collapsed, |row| {
                         row.child(
                             div()
+                                .id("ws-lead-chat-pane")
                                 .debug_selector(|| "ws-lead-chat".into())
-                                .w(px(if width < 1200. { 312. } else { 340. }))
+                                .relative()
+                                .w(px(chat_width))
+                                .pl(px(1.))
                                 .flex_none()
                                 .h_full()
-                                .border_l_1()
-                                .border_color(theme.border)
-                                .child(self.chat.clone()),
+                                .child(self.chat.clone())
+                                .child(chat_handle),
                         )
                     }),
             )

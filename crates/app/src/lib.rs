@@ -28,6 +28,7 @@ mod pins;
 pub mod reopen;
 pub mod settings_window;
 pub mod shell;
+pub mod sidebars;
 pub mod theme;
 pub mod ui;
 mod workstreams;

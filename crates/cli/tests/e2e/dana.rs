@@ -360,19 +360,19 @@ async fn check(
     });
     api.ok("agents.settings_put", json!({"settings": settings}))
         .await;
-    // Playbook exists in v0.3.0; Categorizer never sees it.
-    let pb = api
+    // General guideline exists in v0.3.0; Categorizer never sees it.
+    let gl = api
         .ok(
-            "playbooks.create",
+            "guidelines.create",
             json!({
+                "scope": "general",
                 "name": "Reply to questions",
-                "enabled": true,
-                "prompt": "Draft a concise reply proposal.",
-                "autonomy": "propose_only"
+                "text": "Draft a concise reply proposal.",
+                "enabled": true
             }),
         )
         .await;
-    assert!(pb["id"].as_str().unwrap().starts_with("pb_"));
+    assert!(gl["id"].as_str().unwrap().starts_with("gl_"));
 
     let mut home = e.api().await;
     home.ok("subscribe", json!({"topic":"home"})).await;

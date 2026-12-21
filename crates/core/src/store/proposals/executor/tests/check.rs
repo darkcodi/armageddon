@@ -323,10 +323,7 @@ fn a_failing_check_on_a_resend_waits_for_the_deadline() {
 }
 
 #[test]
-fn action_call_current_at_rechecks_deadline_rules_and_preconditions_read_only() {
-    use armageddon_proto::local_api::autonomy::{ApplyAutonomy, AutonomyChange, Level};
-    use armageddon_proto::local_api::rules::{AddRule, RulePart};
-
+fn action_call_current_at_rechecks_deadline_and_preconditions_read_only() {
     let slack = bridge("slack");
 
     // 1) Deadline passed during permit wait -> false (while non-POST checks stay true).
@@ -343,127 +340,7 @@ fn action_call_current_at_rechecks_deadline_rules_and_preconditions_read_only() 
             .unwrap()
     );
 
-    // 2) `never` rule added during permit wait -> false, read-only (`applied` stays 0).
-    let (mut store, id, key, call) = one();
-    let target = store
-        .proposal(&armageddon_proto::local_api::proposals::GetProposal { id: id.clone() })
-        .unwrap()
-        .action
-        .unwrap()
-        .payload["in"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let (rule, _) = store
-        .add_rule(
-            &AddRule {
-                name: "Never reply".into(),
-                does: serde_json::from_value::<RulePart>(json!({
-                    "does": "never",
-                    "bridge": "slack",
-                    "target": target,
-                }))
-                .unwrap(),
-                enabled: true,
-            },
-            t("11:25"),
-        )
-        .unwrap();
-    store
-        .connection()
-        .pragma_update(None, "query_only", true)
-        .unwrap();
-    assert!(
-        !store
-            .action_call_current_at(&slack, &key, call, true, t("11:26"))
-            .unwrap()
-    );
-    store
-        .connection()
-        .pragma_update(None, "query_only", false)
-        .unwrap();
-    let after = store
-        .rules_book()
-        .unwrap()
-        .rules
-        .into_iter()
-        .find(|r| r.id == rule.id)
-        .unwrap();
-    assert_eq!(after.applied, 0, "current_call must stay read-only");
-
-    // 3) `ask` rule added during permit wait for an Auto approval -> false, read-only.
-    let mut store = world();
-    let rev = store.autonomy().unwrap().revision.unwrap();
-    store
-        .apply_autonomy(
-            &ApplyAutonomy {
-                revision: rev,
-                change: AutonomyChange::Set {
-                    bridge: slack.clone(),
-                    kind: "message.reply".parse().unwrap(),
-                    scope: None,
-                    level: Level::Auto,
-                    confirmed: true,
-                },
-            },
-            t("11:10"),
-        )
-        .unwrap();
-    let (_, out) = store
-        .propose(
-            &dev(&previews()[0], "auto-permit"),
-            &Author::Dev,
-            &Accept,
-            t("11:24"),
-        )
-        .unwrap();
-    let [Effect::Post { key, call, .. }] = out.effects.as_slice() else {
-        panic!("{out:?}");
-    };
-    assert!(
-        store
-            .action_call_current_at(&slack, key, *call, true, t("11:25"))
-            .unwrap()
-    );
-    let (ask_rule, _) = store
-        .add_rule(
-            &AddRule {
-                name: "Ask on reply".into(),
-                does: serde_json::from_value::<RulePart>(json!({
-                    "does": "ask",
-                    "bridge": "slack",
-                    "kind": "message.reply",
-                    "scope": "mentions",
-                }))
-                .unwrap(),
-                enabled: true,
-            },
-            t("11:25"),
-        )
-        .unwrap();
-    store
-        .connection()
-        .pragma_update(None, "query_only", true)
-        .unwrap();
-    assert!(
-        !store
-            .action_call_current_at(&slack, key, *call, true, t("11:26"))
-            .unwrap()
-    );
-    store
-        .connection()
-        .pragma_update(None, "query_only", false)
-        .unwrap();
-    let after = store
-        .rules_book()
-        .unwrap()
-        .rules
-        .into_iter()
-        .find(|r| r.id == ask_rule.id)
-        .unwrap();
-    assert_eq!(after.applied, 0, "current_call must stay read-only");
-
-    // 4) `not_replied_since` breaks during permit wait -> false.
+    // 2) `not_replied_since` breaks during permit wait -> false.
     let (mut store, _id, key, call) = one();
     let thread = danas_thread(&store);
     ingest(

@@ -234,7 +234,6 @@ pub fn coder_in(dir: &std::path::Path) -> SessionSetup {
         workstream: Some(ws()),
         parent_session: None,
         label: None,
-        playbook_id: None,
         first: Turn {
             text: "FIRST".into(),
             kind: TurnKind::First,

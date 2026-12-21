@@ -8,15 +8,13 @@
 //! - `exists`: the target is stored deleted.
 
 use armageddon_proto::local_api::bounds::MAX_LABEL_CHARS;
-use armageddon_proto::local_api::{Approver, Context, ProposalId};
-use armageddon_proto::vocab::RULE;
+use armageddon_proto::local_api::{Context, ProposalId};
 use armageddon_proto::{ActionKind, BridgeId, FieldValue, Precondition, Ref, Timestamp};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{Action, Finding, checked};
 use crate::basis;
 use crate::store::StoreError;
-use crate::store::rules;
 use crate::store::time::from_ns;
 
 /// The first precondition the store shows broken, in SPEC's order, or `None`.
@@ -25,31 +23,19 @@ pub(super) fn before_sending(
     a: &Action,
     _now: Timestamp,
 ) -> Result<Option<Finding>, StoreError> {
-    before_sending_in(conn, a, true)
+    before_sending_read_only(conn, a)
 }
 
-/// Read-only form of [`before_sending`] for [`Store::action_call_current_at`]: checks every
-/// rule and precondition without incrementing `rules.applied`.
+/// Checks every precondition the store can verify locally before sending.
 pub(super) fn before_sending_read_only(
     conn: &Connection,
     a: &Action,
-) -> Result<Option<Finding>, StoreError> {
-    before_sending_in(conn, a, false)
-}
-
-fn before_sending_in(
-    conn: &Connection,
-    a: &Action,
-    record: bool,
 ) -> Result<Option<Finding>, StoreError> {
     let kind: String = conn
         .prepare_cached("SELECT kind FROM proposals WHERE id = ?1")?
         .query_row([a.proposal.as_str()], |row| row.get(0))?;
     let kind: ActionKind = checked("action kind", &kind)?;
     let revision = super::super::revision(conn, &a.proposal, a.revision)?;
-    if let Some(finding) = ruled(conn, a, &kind, &revision.payload, record)? {
-        return Ok(Some(finding));
-    }
     let Some(target) = basis::target(&kind, &revision.payload) else {
         return Ok(None);
     };
@@ -91,42 +77,6 @@ fn before_sending_in(
         }
     }
     Ok(None)
-}
-
-/// Your rules, checked again before a Post: a `never` rule on its target stops it, yours too; an
-/// `ask` rule stops what auto or a countdown approved. The rule counts as applied when `record`.
-fn ruled(
-    conn: &Connection,
-    a: &Action,
-    kind: &ActionKind,
-    payload: &serde_json::Value,
-    record: bool,
-) -> Result<Option<Finding>, StoreError> {
-    let never = match basis::target(kind, payload) {
-        Some(target) => rules::never_to(conn, &a.bridge, target.as_str())?,
-        None => None,
-    };
-    let rule = match never {
-        Some(rule) => rule,
-        None if a.approval.by != Approver::You => {
-            let decided = super::super::autonomy::level_of(conn, &a.bridge, kind, payload)?;
-            let Some(rule) = decided.held else {
-                return Ok(None);
-            };
-            rule
-        }
-        None => return Ok(None),
-    };
-    if record {
-        rules::applied(conn, &rule)?;
-    }
-    Ok(Some(Finding {
-        precondition: RULE
-            .try_into()
-            .map_err(|_| StoreError::decode("rule", "invalid precondition"))?,
-        found: Some(cut(&rule.title.name)),
-        changed_at: None,
-    }))
 }
 
 fn finding(which: Precondition, found: Option<String>, changed_at: Option<Timestamp>) -> Finding {

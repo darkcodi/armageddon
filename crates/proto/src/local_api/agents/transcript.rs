@@ -171,8 +171,8 @@ pub enum ToolCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         proposal: Option<ProposalId>,
     },
-    /// `propose_playbook`: suggest creating or updating a playbook.
-    ProposePlaybook {
+    /// `propose_guideline`: suggest creating or updating a guideline.
+    ProposeGuideline {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         proposal: Option<ProposalId>,
     },
@@ -261,7 +261,7 @@ impl ToolCall {
             },
             Self::BridgePropose { .. }
             | Self::ProposeSubagent { .. }
-            | Self::ProposePlaybook { .. }
+            | Self::ProposeGuideline { .. }
             | Self::ProposeAddFolder { .. }
             | Self::ProposeArchiveWorkstream { .. }
             | Self::ProposeUnlinkEvents { .. }

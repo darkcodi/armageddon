@@ -434,8 +434,7 @@ impl Activity {
             }
             Happened::Subagent { .. }
             | Happened::WorkstreamChange { .. }
-            | Happened::Disposition { .. }
-            | Happened::Rule { .. } => {}
+            | Happened::Disposition { .. } => {}
         }
         let id = row.id.clone();
         let revision = self.serial;

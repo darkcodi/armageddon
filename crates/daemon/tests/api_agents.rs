@@ -31,7 +31,6 @@ fn session(n: u32) -> SessionRecord {
             workstream: None,
             parent_session: None,
             label: None,
-            playbook_id: None,
             first: Turn::of("start", TurnKind::First),
             ends: Ends::Idle,
             proposes: Proposes::Any,
@@ -903,103 +902,109 @@ async fn settings_put_updates_categorizer_timing_and_broadcasts_live_collector_t
 }
 
 #[tokio::test]
-async fn playbooks_crud_and_presets() {
+async fn guidelines_crud_for_both_scopes() {
     let h = Harness::start(Options::default()).await;
     let mut app = h.app().await;
     let mut reader = h.client("armctl").await;
 
-    // Initially empty list + 5 built-in system-agnostic presets.
-    let initial = reader.ok("playbooks.list", json!({})).await;
-    assert!(initial["playbooks"].as_array().unwrap().is_empty());
-    let presets = initial["presets"].as_array().unwrap();
-    assert_eq!(presets.len(), 5);
+    // Initially empty list.
+    let initial = reader.ok("guidelines.list", json!({})).await;
+    assert!(initial["guidelines"].as_array().unwrap().is_empty());
 
-    // Invalid playbook fields are rejected with invalid_params.
+    // Invalid guideline fields are rejected with invalid_params.
     let invalid = app
         .err(
-            "playbooks.create",
+            "guidelines.create",
             json!({
+                "scope": "general",
                 "name": "   ",
-                "prompt": ""
+                "text": ""
             }),
         )
         .await;
     assert_eq!(invalid["code"], "invalid_params");
 
-    // Create a playbook.
+    // Create a general guideline and a categorizer guideline.
     let created = app
         .ok(
-            "playbooks.create",
+            "guidelines.create",
             json!({
-                "name": "Reply helper",
-                "enabled": true,
-                "prompt": "When a direct question asks for my input, draft a concise reply.",
-                "autonomy": "autonomous_read_subagents",
-                "model": "sonnet",
-                "budget": {
-                    "max_runs_per_hour": 5,
-                    "max_open_per_subject": 2,
-                    "per_run_micros": 250_000
-                },
-                "preset": "reply"
+                "scope": "general",
+                "name": "One MR per subagent",
+                "text": "Don't review more than 1 MR in each subagent.",
+                "enabled": true
             }),
         )
         .await;
     let id = created["id"].as_str().unwrap().to_owned();
-    assert!(id.starts_with("pb_"));
-    assert_eq!(created["name"], "Reply helper");
-    assert_eq!(created["autonomy"], "autonomous_read_subagents");
-    assert_eq!(created["budget"]["max_runs_per_hour"], 5);
+    assert!(id.starts_with("gl_"));
+    assert_eq!(created["scope"], "general");
+    assert_eq!(created["name"], "One MR per subagent");
+    assert_eq!(created["enabled"], true);
 
-    // Duplicate name is rejected with conflict.
+    let cat = app
+        .ok(
+            "guidelines.create",
+            json!({
+                "scope": "categorizer",
+                "name": "Checkout incidents",
+                "text": "Group all checkout latency alerts together.",
+                "enabled": true
+            }),
+        )
+        .await;
+    let cat_id = cat["id"].as_str().unwrap().to_owned();
+    assert!(cat_id.starts_with("gl_"));
+    assert_eq!(cat["scope"], "categorizer");
+
+    // Duplicate name within the same scope is rejected with conflict.
     let dup = app
         .err(
-            "playbooks.create",
+            "guidelines.create",
             json!({
-                "name": "Reply helper",
-                "prompt": "Another trigger"
+                "scope": "general",
+                "name": "One MR per subagent",
+                "text": "Duplicate text"
             }),
         )
         .await;
     assert_eq!(dup["code"], "conflict");
 
-    // Get and list return it.
-    assert_eq!(reader.ok("playbooks.get", json!({"id": id})).await, created);
-    let listed = reader.ok("playbooks.list", json!({})).await;
-    assert_eq!(listed["playbooks"].as_array().unwrap().len(), 1);
-    assert_eq!(listed["playbooks"][0]["id"], id);
+    // Get and list return them.
+    assert_eq!(
+        reader.ok("guidelines.get", json!({"id": id})).await,
+        created
+    );
+    let listed = reader.ok("guidelines.list", json!({})).await;
+    assert_eq!(listed["guidelines"].as_array().unwrap().len(), 2);
 
-    // Update it.
+    // Update it (toggle off, edit name/text/scope).
     let updated = app
         .ok(
-            "playbooks.update",
+            "guidelines.update",
             json!({
                 "id": id,
-                "name": "Reply helper v2",
-                "enabled": false,
-                "prompt": "Updated unified prompt.",
-                "autonomy": "propose_only",
-                "model": "haiku",
-                "budget": {
-                    "max_runs_per_hour": 10,
-                    "max_open_per_subject": 1
-                }
+                "scope": "general",
+                "name": "One MR per subagent v2",
+                "text": "Spawn one dedicated subagent per MR review.",
+                "enabled": false
             }),
         )
         .await;
-    assert_eq!(updated["name"], "Reply helper v2");
+    assert_eq!(updated["name"], "One MR per subagent v2");
     assert_eq!(updated["enabled"], false);
-    assert_eq!(updated["autonomy"], "propose_only");
-    assert_eq!(updated["model"], "haiku");
-    assert_eq!(reader.ok("playbooks.get", json!({"id": id})).await, updated);
+    assert_eq!(
+        reader.ok("guidelines.get", json!({"id": id})).await,
+        updated
+    );
 
     // Delete it; subsequent get returns not_found.
     assert_eq!(
-        app.ok("playbooks.delete", json!({"id": id})).await,
+        app.ok("guidelines.delete", json!({"id": id})).await,
         json!({})
     );
     assert_eq!(
-        reader.err("playbooks.get", json!({"id": id})).await["code"],
+        reader.err("guidelines.get", json!({"id": id})).await["code"],
         "not_found"
     );
 

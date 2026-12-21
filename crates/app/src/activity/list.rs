@@ -14,11 +14,10 @@ use jiff::tz::TimeZone;
 /// The filter menu's items: each filter, and Include archived.
 pub(super) const MENU_ITEMS: usize = FILTERS.len() + 1;
 
-const FILTERS: [(ActivityFilter, &str); 4] = [
+const FILTERS: [(ActivityFilter, &str); 3] = [
     (ActivityFilter::All, "All"),
     (ActivityFilter::AsYou, "Sent as you"),
     (ActivityFilter::Agents, "Agents"),
-    (ActivityFilter::Rules, "Rules"),
 ];
 
 fn heading(items: &[ActivityItem], index: usize, now: jiff::Timestamp) -> Option<String> {

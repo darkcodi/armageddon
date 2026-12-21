@@ -42,8 +42,8 @@ use crate::text::Text;
 use super::activity::{ActivityItem, ActivityPage, Happened};
 use super::agents::asks::AskRow;
 use super::events::{EventListPage, EventRow, FoundEvent};
+use super::guidelines::MAX_GUIDELINE_NAME_CHARS;
 use super::inbox::{Inbox, InboxChange, Notice, Summary};
-use super::playbooks::MAX_PLAYBOOK_NAME_CHARS;
 use super::proposals::{
     Cause, Defer, MAX_REASON_CHARS, MAX_REVISIONS_SHOWN, MAX_UNLINK_EVENTS, MAX_WATCH_KINDS,
     MAX_WHY_NOW_CHARS, Proposal, ProposalBrief, ProposalPage, ProposalState, Suggestion, WatchFor,
@@ -379,9 +379,6 @@ impl ProposalBrief {
         if let Some(workstream) = &mut self.workstream {
             cut_text(&mut workstream.title, MAX_LABEL_CHARS);
         }
-        if let Some(playbook) = &mut self.playbook {
-            cut_text(&mut playbook.name, MAX_PLAYBOOK_NAME_CHARS);
-        }
         match &mut self.what {
             What::Action(action) => {
                 let (gist, cut) = gist(&action.gist);
@@ -408,20 +405,14 @@ impl ProposalBrief {
                 }
                 cut_text(reason, MAX_GOAL_CHARS);
             }
-            What::Suggestion(Suggestion::PlaybookCreate {
-                name,
-                prompt,
-                reason,
-                ..
+            What::Suggestion(Suggestion::GuidelineCreate {
+                name, text, reason, ..
             })
-            | What::Suggestion(Suggestion::PlaybookUpdate {
-                name,
-                prompt,
-                reason,
-                ..
+            | What::Suggestion(Suggestion::GuidelineUpdate {
+                name, text, reason, ..
             }) => {
-                cut_text(name, MAX_PLAYBOOK_NAME_CHARS);
-                cut_text(prompt, MAX_GOAL_CHARS);
+                cut_text(name, MAX_GUIDELINE_NAME_CHARS);
+                cut_text(text, MAX_GOAL_CHARS);
                 cut_text(reason, MAX_GOAL_CHARS);
             }
             What::Suggestion(Suggestion::PromiseAdd { to, text, .. }) => {
@@ -429,9 +420,6 @@ impl ProposalBrief {
                     cut_actor(to);
                 }
                 cut_text(text, MAX_COMMITMENT_CHARS);
-            }
-            What::Suggestion(Suggestion::RuleAdd { name, .. }) => {
-                cut_text(name, MAX_LABEL_CHARS);
             }
             What::Suggestion(Suggestion::BridgeSetup { .. }) => {}
         }
@@ -465,9 +453,6 @@ impl ProposalBrief {
             ProposalState::Deferred {
                 until: Defer::Event(watch),
             } => cut_watch(watch),
-            ProposalState::Hidden { rule } => {
-                cut_text(&mut rule.name, MAX_LABEL_CHARS);
-            }
             ProposalState::Rejected { reason, .. } => cut_opt(reason, MAX_REASON_CHARS),
             _ => {}
         }
@@ -775,19 +760,11 @@ impl ActivityItem {
             }
             Happened::Disposition { proposal } => proposal.fit(),
             Happened::Event { event } => strip(event),
-            Happened::Subagent {
-                label, playbook, ..
-            } => {
+            Happened::Subagent { label, .. } => {
                 cut_text(label, MAX_LABEL_CHARS);
-                if let Some(playbook) = playbook {
-                    cut_text(&mut playbook.name, MAX_PLAYBOOK_NAME_CHARS);
-                }
             }
             Happened::WorkstreamChange { summary } => {
                 cut_text(summary, MAX_GOAL_CHARS);
-            }
-            Happened::Rule { rule, .. } => {
-                cut_text(&mut rule.name, MAX_LABEL_CHARS);
             }
         }
     }
@@ -1150,7 +1127,6 @@ mod tests {
             json!({"state": "stale", "since": T, "changed": long_ref(1)}),
             json!({"state": "deferred", "until": {"on": "event", "subject": long_ref(2),
                 "kinds": vec![kind; 40], "by": actor()}}),
-            json!({"state": "hidden", "rule": {"id": format!("rule_{ULID}"), "name": worst(5_000)}}),
             json!({"state": "rejected", "at": T, "reason": worst(50_000)}),
             json!({"state": "dismissed", "at": T}),
             json!({"state": "accepted", "at": T, "workstream": format!("ws_{ULID}")}),
@@ -1164,8 +1140,8 @@ mod tests {
                 "gist": payload}),
             json!({"type": "suggestion", "suggestion": "subagent.launch", "title": worst(5_000),
                 "task": worst(20_000), "capability": "read_only", "why": worst(5_000)}),
-            json!({"type": "suggestion", "suggestion": "rule.add", "name": worst(5_000),
-                "dismissed": 4_000_000_000u32, "since": T}),
+            json!({"type": "suggestion", "suggestion": "guideline.create", "scope": "general",
+                "name": worst(5_000), "text": worst(20_000), "reason": worst(5_000)}),
         ]
     }
 

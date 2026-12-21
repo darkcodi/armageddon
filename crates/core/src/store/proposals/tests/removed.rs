@@ -109,7 +109,7 @@ fn zoo(store: &mut Store) -> Zoo {
         .proposal;
     let ws = get(store, &in_ws).brief.workstream.unwrap().id;
     withdrawn.push(in_ws.clone());
-    for name in ["stale", "hidden", "failed", "not_sent"] {
+    for name in ["stale", "failed", "not_sent"] {
         let id = reply(store, name);
         force(store, &id, &fixture(name), t("11:20"));
         withdrawn.push(id);
@@ -506,21 +506,6 @@ fn removed_conflict(store: &mut Store, id: &ProposalId, state: StateName) {
         }]
     );
     assert_eq!(store.connection().total_changes(), changes);
-}
-
-#[test]
-fn show_anyway_explains_a_missing_bridge_before_and_after_startup_withdrawal() {
-    let mut store = world();
-    let id = reply(&mut store, "hidden");
-    force(&mut store, &id, &fixture("hidden"), t("11:20"));
-    // A missing registration before startup has marked the card.
-    store
-        .connection()
-        .execute("DELETE FROM bridges WHERE bridge_id = 'slack'", [])
-        .unwrap();
-    removed_conflict(&mut store, &id, StateName::Hidden);
-    store.withdraw_orphans(t("11:42")).unwrap();
-    removed_conflict(&mut store, &id, StateName::Withdrawn);
 }
 
 #[test]

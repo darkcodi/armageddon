@@ -93,7 +93,6 @@ fn workstream_activity_filters_and_scoping() {
         capability: SubagentCapability::ReadOnly,
         workstream: Some(ws1.clone()),
         parent_session: None,
-        playbook: None,
         label: Some("Investigator".into()),
         cwd: "/tmp/run".into(),
         claude_session_id: "0193f000-0000-7000-8000-000000000001".into(),
@@ -151,7 +150,6 @@ fn workstream_activity_filters_and_scoping() {
         list_ws(&store, &ws1, ActivityFilter::Agents),
         [all[0].clone()]
     );
-    assert_eq!(list_ws(&store, &ws1, ActivityFilter::Rules), []);
 }
 
 #[test]
@@ -211,7 +209,6 @@ fn subagent_and_workstream_change_activity_roundtrip() {
         capability: SubagentCapability::ReadOnly,
         workstream: Some(ws.clone()),
         parent_session: None,
-        playbook: None,
         label: Some("Triage Logs".into()),
         cwd: "/tmp/run".into(),
         claude_session_id: "0193f000-0000-7000-8000-000000000002".into(),

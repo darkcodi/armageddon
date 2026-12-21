@@ -59,7 +59,6 @@ fn unsaved(
         capability: SubagentCapability::ReadOnly,
         workstream: workstream.map(|w| w.parse().unwrap()),
         parent_session: None,
-        playbook: None,
         label: None,
         cwd: "/runs/1".into(),
         claude_session_id: "0193f000-0000-7000-8000-000000000001".into(),
@@ -452,20 +451,6 @@ fn a_deferred_or_hidden_card_is_revised_in_place() {
     let back = store.wake(t("16:00")).unwrap();
     assert_eq!(back.returned, vec![first.proposal.clone()]);
     assert_eq!(text_of(&store, &first.proposal), "On it, tomorrow.");
-
-    let hidden = fixture_states()
-        .into_iter()
-        .find(|b| b.state.name() == StateName::Hidden)
-        .unwrap()
-        .state;
-    force(&mut store, &first.proposal, &hidden, t("16:01"));
-    let (again, _) = propose(&mut store, &s.id, "k3", "On it, hidden.", "16:02");
-    assert_eq!(
-        (again.proposal.clone(), again.revision),
-        (first.proposal.clone(), 3)
-    );
-    assert_eq!(get(&store, &first.proposal).brief.state, hidden);
-    assert_eq!(count(&store, "countdowns"), 0);
 }
 
 fn touched(store: &Store) -> i64 {
@@ -809,33 +794,15 @@ fn an_orphaned_draft_neither_holds_the_thread_nor_accepts_a_revision() {
 }
 
 #[test]
-fn agent_proposal_extras_persist_playbook_id_and_origin() {
+fn agent_proposal_extras_persist_origin() {
     use crate::store::ProposalExtras;
-    use armageddon_proto::local_api::playbooks::{
-        CreatePlaybook, PlaybookAutonomy, PlaybookBudget,
-    };
     use armageddon_proto::local_api::proposals::ProposalOrigin;
 
     let mut store = world();
-    let pb = store
-        .create_playbook(
-            &CreatePlaybook {
-                name: "Reply helper".into(),
-                enabled: true,
-                prompt: "Draft a concise reply.".into(),
-                autonomy: PlaybookAutonomy::ProposeOnly,
-                model: Some("sonnet".parse().unwrap()),
-                budget: PlaybookBudget::default(),
-                preset: None,
-            },
-            t("10:00").into(),
-        )
-        .unwrap();
 
-    // 1. Explicit extras override default origin and link the playbook.
+    // 1. Explicit extras override default origin.
     let s1 = drafter(&mut store, "11:10", None);
     let extras = ProposalExtras {
-        playbook_id: Some(pb.id.clone()),
         origin: Some(ProposalOrigin::UserChat),
         ..ProposalExtras::default()
     };
@@ -844,11 +811,9 @@ fn agent_proposal_extras_persist_playbook_id_and_origin() {
         .unwrap();
     let brief1 = get(&store, &made1.proposal).brief;
     assert_eq!(brief1.origin, ProposalOrigin::UserChat);
-    assert_eq!(brief1.playbook.as_ref().map(|p| &p.id), Some(&pb.id));
 
-    // 2. Session with playbook_id falls back cleanly to Playbook origin and session's playbook.
+    // 2. Default agent origin is Proactive.
     let mut s2_rec = unsaved("11:12", AgentKind::Subagent, None, MayPropose::Any, None);
-    s2_rec.playbook = Some(pb.id.clone());
     store.save_session(&s2_rec, t("11:12").into()).unwrap();
     s2_rec.state = SessionState::Working { doing: None };
     s2_rec.running_since = Some(t("11:12").into());
@@ -857,6 +822,5 @@ fn agent_proposal_extras_persist_playbook_id_and_origin() {
         .propose_as_agent(&s2_rec.id, &words("ext-2", "Hello"), &Accept, t("11:19"))
         .unwrap();
     let brief2 = get(&store, &made2.proposal).brief;
-    assert_eq!(brief2.origin, ProposalOrigin::Playbook);
-    assert_eq!(brief2.playbook.as_ref().map(|p| &p.id), Some(&pb.id));
+    assert_eq!(brief2.origin, ProposalOrigin::Proactive);
 }

@@ -312,7 +312,7 @@ fn expected_tools(kind: AgentKind, cap: SubagentCapability) -> Vec<&'static str>
             "spawn_subagent",
             "propose_subagent",
             "propose_add_folder",
-            "propose_playbook",
+            "propose_guideline",
             "propose_promise",
             "propose_git_push",
             "propose_archive_workstream",
@@ -375,7 +375,7 @@ async fn a_tool_outside_the_role_is_refused_before_the_host_hears_of_it() {
             "withdraw_proposal",
             json!({"proposal_id": "p", "reason": "r"}),
         ),
-        ("propose_playbook", json!({"title": "p"})),
+        ("propose_guideline", json!({"title": "p"})),
         (
             "bridge_request",
             json!({"bridge": "slack", "kind": "search", "params": {}, "why": "w"}),

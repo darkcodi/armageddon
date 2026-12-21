@@ -7,7 +7,7 @@ use std::rc::Rc;
 use armageddon_proto::local_api::Bridge;
 use armageddon_proto::local_api::Method;
 use armageddon_proto::local_api::bridges::HelloFacts;
-use armageddon_proto::local_api::playbooks::PlaybookAutonomy;
+use armageddon_proto::local_api::guidelines::GuidelineScope;
 use armageddon_proto::local_api::proposals::{
     Approve, Author, Defer, Draft, EditAndApprove, PreconditionDisplay, Proposal, ProposalBrief,
     ProposalOrigin, ProposalState, SaveDraft, SubagentCapability, Suggestion, WatchFor, What,
@@ -67,7 +67,7 @@ pub enum Act {
     AnswerUnknown(bool),
     /// A suggestion's main button.
     Accept,
-    /// *Restore* or *Show anyway*: back to pending.
+    /// *Restore*: back to pending.
     Restore,
     /// Re-check a stale proposal with an agent.
     Recheck,
@@ -871,10 +871,9 @@ impl Card {
                         "Unlink events"
                     }
                 }
-                Suggestion::PlaybookCreate { .. } => "Create playbook",
-                Suggestion::PlaybookUpdate { .. } => "Update playbook",
+                Suggestion::GuidelineCreate { .. } => "Create guideline",
+                Suggestion::GuidelineUpdate { .. } => "Update guideline",
                 Suggestion::PromiseAdd { .. } => "Add promise",
-                Suggestion::RuleAdd { .. } => "Add rule",
                 Suggestion::BridgeSetup { .. } => "Open settings",
             };
             return row
@@ -1470,7 +1469,7 @@ impl Render for Card {
                             "No" => Act::AnswerUnknown(false),
                             "Yes" => Act::AnswerUnknown(true),
                             "Dismiss" => Act::Dismiss,
-                            "Restore" | "Show anyway" => Act::Restore,
+                            "Restore" => Act::Restore,
                             l if l.starts_with("Re-check") => Act::Recheck,
                             _ => {
                                 // View in source: the bridge's own link to what was sent.
@@ -1488,7 +1487,6 @@ impl Render for Card {
                     ProposalState::NotSent { .. } => Some(Method::ProposalsDismiss),
                     ProposalState::Stale { .. } => Some(Method::ProposalsDismiss),
                     ProposalState::Deferred { .. }
-                    | ProposalState::Hidden { .. }
                     | ProposalState::Rejected { .. }
                     | ProposalState::Dismissed { .. } => Some(Method::ProposalsRestore),
                     _ => None,
@@ -1761,21 +1759,14 @@ impl Render for Card {
     }
 }
 
-/// Playbook / origin attribution pill for a proposal brief.
+/// Origin attribution pill for a proposal brief.
 ///
 /// Neutral graphite tone only (amber is reserved for items needing you).
 pub(crate) fn attribution_pill(brief: &ProposalBrief) -> Option<String> {
-    if let Some(pb) = &brief.playbook {
-        Some(format!(
-            "via \"{}\"",
-            crate::agents::words::visible(&pb.name)
-        ))
-    } else {
-        match brief.origin {
-            ProposalOrigin::Proactive => Some("Proactive".to_owned()),
-            ProposalOrigin::UserChat => Some("From chat".to_owned()),
-            ProposalOrigin::Playbook | ProposalOrigin::System => None,
-        }
+    match brief.origin {
+        ProposalOrigin::Proactive => Some("Proactive".to_owned()),
+        ProposalOrigin::UserChat => Some("From chat".to_owned()),
+        ProposalOrigin::System => None,
     }
 }
 
@@ -1786,11 +1777,10 @@ pub(crate) fn capability_label(capability: SubagentCapability) -> &'static str {
     }
 }
 
-pub(crate) fn autonomy_label(autonomy: PlaybookAutonomy) -> &'static str {
-    match autonomy {
-        PlaybookAutonomy::ProposeOnly => "Propose only",
-        PlaybookAutonomy::AutonomousReadSubagents => "Auto read",
-        PlaybookAutonomy::AutonomousWriteSubagents => "Auto write",
+pub(crate) fn guideline_scope_label(scope: GuidelineScope) -> &'static str {
+    match scope {
+        GuidelineScope::Categorizer => "Categorizer",
+        GuidelineScope::General => "General",
     }
 }
 
@@ -1976,19 +1966,16 @@ fn suggestion(
                 ))
                 .into_any_element()
         }
-        Suggestion::PlaybookCreate {
+        Suggestion::GuidelineCreate {
+            scope,
             name,
-            prompt,
-            autonomy,
-            model,
+            text: body_text,
             reason,
-            ..
         }
-        | Suggestion::PlaybookUpdate {
+        | Suggestion::GuidelineUpdate {
+            scope,
             name,
-            prompt,
-            autonomy,
-            model,
+            text: body_text,
             reason,
             ..
         } => v_flex()
@@ -2000,12 +1987,9 @@ fn suggestion(
                     .flex_wrap()
                     .items_center()
                     .child(text(15., 500, theme.foreground, vis(name)))
-                    .child(neutral_pill(autonomy_label(*autonomy).to_owned(), cx))
-                    .when_some(model.as_ref(), |row, m| {
-                        row.child(neutral_pill(crate::agents::words::model(m.as_str()), cx))
-                    }),
+                    .child(neutral_pill(guideline_scope_label(*scope).to_owned(), cx)),
             )
-            .child(excerpt_box(prompt.clone()))
+            .child(excerpt_box(body_text.clone()))
             .child(kv(
                 "Reason",
                 text(13., 400, muted, vis(reason))
@@ -2034,20 +2018,6 @@ fn suggestion(
                     text(13., 400, theme.foreground, date.to_string()).into_any_element(),
                 ))
             })
-            .into_any_element(),
-        Suggestion::RuleAdd {
-            name, dismissed, ..
-        } => v_flex()
-            .w_full()
-            .gap(px(8.))
-            .child(kv(
-                "Rule",
-                text(13., 400, theme.foreground, vis(name)).into_any_element(),
-            ))
-            .child(kv(
-                "Dismissed",
-                text(13., 400, theme.foreground, dismissed.to_string()).into_any_element(),
-            ))
             .into_any_element(),
         Suggestion::BridgeSetup { bridge } => text(
             13.,

@@ -7,7 +7,6 @@ use armageddon_proto::hello::PreconditionDecl;
 use armageddon_proto::local_api::autonomy::Level;
 use armageddon_proto::local_api::dev::{DevPropose, Proposed, Target};
 use armageddon_proto::local_api::events::FoundEvent;
-use armageddon_proto::local_api::ids::PlaybookId;
 use armageddon_proto::local_api::proposals::{
     Author, Packet, PreconditionDisplay, ProposalOrigin, check_preview_fields,
 };
@@ -24,12 +23,11 @@ use super::approve::reserve;
 use super::autonomy::{never, readable_target, scoped_level};
 use super::{
     CallError, PayloadCheck, checked, countdown, invalid, invalid_all, load_or_not_found,
-    not_found, ns, origin_str, set_state, state_str, workstreams,
+    not_found, ns, origin_str, state_str, workstreams,
 };
 use crate::basis;
 use crate::effects::Executed;
 use crate::store::events::{EVENT_COLUMNS, read_event};
-use crate::store::rules::{self, RuleHit};
 use crate::store::{Store, StoreError, StoredEvent};
 
 /// An extra precondition attached to a proposal revision (same-bridge or cross-bridge).
@@ -40,13 +38,11 @@ pub struct NewProposalPrecondition {
     pub value: Value,
 }
 
-/// Optional open preconditions, dependent refs, playbook link, and origin passed alongside a
-/// proposal.
+/// Optional open preconditions, dependent refs, and origin passed alongside a proposal.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProposalExtras {
     pub preconditions: Vec<NewProposalPrecondition>,
     pub depends_on: Vec<Ref>,
-    pub playbook_id: Option<PlaybookId>,
     pub origin: Option<ProposalOrigin>,
 }
 
@@ -120,14 +116,7 @@ impl Store {
             Target::None => None,
         };
 
-        let made = match make_with_extras(&tx, params, extras, check) {
-            Ok(made) => made,
-            Err(e) => {
-                // Nothing is written before it but a rule's count of what it stopped.
-                tx.commit()?;
-                return Err(e);
-            }
-        };
+        let made = make_with_extras(&tx, params, extras, check)?;
 
         let at = ns(Timestamp::from(now))?;
         let mut out = Executed::default();
@@ -153,14 +142,13 @@ impl Store {
         let origin = extras.origin.unwrap_or(ProposalOrigin::System);
         tx.prepare_cached(
             "INSERT INTO proposals
-               (id, workstream_id, playbook_id, origin, created_at, about, place, cause, why_now,
+               (id, workstream_id, origin, created_at, about, place, cause, why_now,
                 bridge_id, kind, revision, state, state_name, state_at, needs_you, dev_key, target)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?13, ?5, ?14, ?15, ?16)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, ?12, ?4, ?13, ?14, ?15)",
         )?
         .execute(params![
             id.as_str(),
             workstream.as_ref().map(WorkstreamId::as_str),
-            extras.playbook_id.as_ref().map(PlaybookId::as_str),
             origin_str(origin),
             at,
             json(made.about.as_ref())?,
@@ -202,10 +190,6 @@ pub(super) struct Made {
     pub level: Level,
     tracks_head: bool,
     pub target: Option<String>,
-    /// Your `hide` rule that hides it as it arrives.
-    pub hide: Option<RuleHit>,
-    /// Your `ask` rule that holds it at *Ask*.
-    pub held: Option<RuleHit>,
 }
 
 impl Made {
@@ -229,8 +213,6 @@ impl Made {
             level: Level::Ask,
             tracks_head: false,
             target: Some(target),
-            hide: None,
-            held: None,
         }
     }
 }
@@ -342,20 +324,6 @@ pub(super) fn make_in_scope_with_extras(
         return Err(never(tx, &params.bridge, &decided));
     }
     let target = basis::target(&params.kind, &params.payload);
-    if let Some(target) = &target
-        && let Some(rule) = rules::never_to(tx, &params.bridge, target.as_str())?
-    {
-        rules::applied(tx, &rule)?;
-        let field = basis::target_field(&params.kind).unwrap_or("target");
-        return Err(invalid(
-            &format!("payload.{field}"),
-            format!("The person's rule \"{}\" stops this", rule.title.name),
-        ));
-    }
-    let hide = match &params.packet.finding {
-        Some(finding) => rules::hiding(tx, &params.bridge, &params.kind, finding)?,
-        None => None,
-    };
 
     let mut dep_refs = BTreeSet::new();
     if let Some(t) = &target {
@@ -384,8 +352,6 @@ pub(super) fn make_in_scope_with_extras(
         level: decided.level,
         tracks_head,
         target: target.map(|r| r.as_str().to_owned()),
-        hide,
-        held: decided.held,
     })
 }
 
@@ -455,8 +421,6 @@ pub(super) fn add_revision(
 
 /// Does what `level` says with the pending proposal `id`: at *Ask* nothing; at *Countdown* it
 /// is approved `by: countdown` and counts down; at *Auto* it is approved `by: auto` and sent.
-/// First your rules: one that hides it makes it `hidden` by that rule, and nothing else; one
-/// that holds it at *Ask* counts as applied.
 pub(super) fn go(
     tx: &Connection,
     id: &ProposalId,
@@ -464,18 +428,6 @@ pub(super) fn go(
     now: jiff::Timestamp,
     out: &mut Executed,
 ) -> Result<(), CallError> {
-    if let Some(rule) = &made.hide {
-        rules::applied(tx, rule)?;
-        let hidden = ProposalState::Hidden {
-            rule: rule.title.clone(),
-        };
-        set_state(tx, id, &hidden, now)?;
-        super::reeval::record_agent_hide(tx, id, rule.seq)?;
-        return Ok(());
-    }
-    if let Some(rule) = &made.held {
-        rules::applied(tx, rule)?;
-    }
     if made.tracks_head && super::stale::head::mark_if_needed(tx, id, now, out)? {
         return Ok(());
     }

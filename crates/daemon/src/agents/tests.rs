@@ -41,7 +41,6 @@ fn setup(kind: AgentKind, capability: SubagentCapability) -> SessionSetup {
         workstream: None,
         parent_session: None,
         label: Some("unit".into()),
-        playbook_id: None,
         first: Turn::of("hello", TurnKind::First),
         ends: if kind == AgentKind::Lead {
             Ends::Idle
@@ -957,7 +956,6 @@ async fn accepted_unlink_moves_event_to_pending_and_recategorizes_with_lead_reas
                             reason: reason_c,
                         },
                         ProposalOrigin::Proactive,
-                        None,
                         None,
                         now + jiff::SignedDuration::from_secs(10),
                     )

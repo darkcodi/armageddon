@@ -25,16 +25,15 @@ pub mod bridges;
 pub mod coverage;
 pub mod dev;
 pub mod events;
+pub mod guidelines;
 pub mod hello;
 pub mod ids;
 pub mod inbox;
 pub mod method;
 pub mod paths;
 pub mod pins;
-pub mod playbooks;
 pub mod proposals;
 pub mod recent;
-pub mod rules;
 pub mod search;
 pub mod status;
 pub mod tools;
@@ -57,24 +56,24 @@ pub use coverage::{ScopeCoverage, ScopeHealth, ScopeSummary, Segment};
 pub use events::{
     EventCatStatus, EventListPage, EventRow, EventStatusFilter, FoundEvent, ListEvents, RelinkEvent,
 };
+pub use guidelines::{
+    CreateGuideline, DeleteGuideline, GetGuideline, Guideline, GuidelineList, GuidelineScope,
+    ListGuidelines, MAX_GUIDELINE_NAME_CHARS, MAX_GUIDELINE_TEXT_CHARS, MAX_GUIDELINES,
+    UpdateGuideline,
+};
 pub use hello::{ClientHello, ClientKind, DecideRefused, HelloResult};
 pub use ids::{
-    ActivityId, AskId, CommitmentId, Cursor, LiveId, MemoryId, ModelName, NoteId, PinId,
-    PlaybookId, ProposalId, RuleId, SessionId, WatchId, WorkstreamId, WorkstreamProposalId,
+    ActivityId, AskId, CommitmentId, Cursor, GuidelineId, LiveId, ModelName, NoteId, PinId,
+    ProposalId, SessionId, WatchId, WorkstreamId, WorkstreamProposalId,
 };
 pub use inbox::{
     AskedKind, Behind, HealthKind, Inbox, InboxChange, Lag, Notice, NoticeKind, Show, Summary,
 };
 pub use method::{Call, Capability, Empty, Method, Params};
-pub use playbooks::{
-    CreatePlaybook, DeletePlaybook, GetPlaybook, ListPlaybooks, MAX_PLAYBOOK_PROMPT_CHARS,
-    Playbook, PlaybookAutonomy, PlaybookBudget, PlaybookList, PlaybookPreset, UpdatePlaybook,
-    builtin_presets,
-};
 pub use proposals::{
     ActionBrief, ActionDetail, AgentKind, Approval, Approver, Author, Cause, Context, Packet,
-    PlaybookRef, PreconditionDisplay, Proposal, ProposalBrief, ProposalOrigin, ProposalState,
-    Provenance, StateName, SubagentCapability, Suggestion, UnlinkEvent, What,
+    PreconditionDisplay, Proposal, ProposalBrief, ProposalOrigin, ProposalState, Provenance,
+    StateName, SubagentCapability, Suggestion, UnlinkEvent, What,
 };
 pub use recent::RecentItem;
 pub use tools::{

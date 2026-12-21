@@ -1,4 +1,4 @@
-//! Settings → Agents (v0.3.0): Categorizer (model, timing, notes), Workstream Lead, Subagents,
+//! Settings → Agents (v0.3.0): Categorizer (model, timing), Workstream Lead, Subagents,
 //! and global Totals. The daemon supplies the entire form and its revision; only Save writes it.
 
 mod form;
@@ -12,21 +12,21 @@ use armageddon_proto::local_api::agents::settings::{
 };
 use armageddon_proto::local_api::{ApiErrorCode, Capability};
 use gpui::{
-    App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, ScrollHandle, StatefulInteractiveElement as _, Styled as _,
     Subscription, Task, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{
     ActiveTheme as _, h_flex,
-    input::{InputEvent, InputState, Textarea, TextareaState},
+    input::{InputEvent, InputState},
     v_flex,
 };
 
 use super::bridge_pages::{group, group_row};
 use crate::api::{client::CallError, store::Store};
 use crate::theme::States;
-use crate::ui::{self, ButtonHeight, ButtonKind, ButtonState, FieldLook, StyledExt as _, text};
+use crate::ui::{self, ButtonHeight, ButtonKind, ButtonState, FieldLook, text};
 use form::Field::{self, *};
 
 #[derive(Default, PartialEq, Eq)]
@@ -41,7 +41,6 @@ enum Pending {
 pub(super) struct Agents {
     saved: Option<AgentSettings>,
     inputs: HashMap<Field, Entity<InputState>>,
-    notes: Option<Entity<TextareaState>>,
     scroll: ScrollHandle,
     online: bool,
     pending: Pending,
@@ -76,21 +75,12 @@ impl Agents {
 
     fn draft(&self, cx: &App) -> Option<Result<AgentSettings, form::Problem>> {
         let settings = self.saved.clone()?;
-        let notes = self
-            .notes
-            .as_ref()
-            .map(|n| n.read(cx).value().to_string())
-            .unwrap_or_else(|| settings.categorizer.notes.clone());
-        Some(form::edited(
-            settings,
-            |field| {
-                self.inputs
-                    .get(&field)
-                    .map(|i| i.read(cx).value().to_string())
-                    .unwrap_or_default()
-            },
-            notes,
-        ))
+        Some(form::edited(settings, |field| {
+            self.inputs
+                .get(&field)
+                .map(|i| i.read(cx).value().to_string())
+                .unwrap_or_default()
+        }))
     }
 
     fn dirty(&self, cx: &App) -> bool {
@@ -139,9 +129,6 @@ impl Agents {
     fn set_disabled(&self, disabled: bool, cx: &mut App) {
         for field in self.inputs.values() {
             field.update(cx, |s, cx| s.set_disabled(disabled, cx));
-        }
-        if let Some(notes) = &self.notes {
-            notes.update(cx, |s, cx| s.set_disabled(disabled, cx));
         }
     }
 
@@ -214,21 +201,6 @@ impl Agents {
                 }));
             self.inputs.insert(field, input);
         }
-        let notes_value = settings.categorizer.notes.clone();
-        let notes = cx.new(|cx| {
-            let mut area = TextareaState::new(window, cx)
-                .auto_grow(4, 10)
-                .placeholder("Optional instructions appended to the Categorizer prompt…");
-            area.set_value(notes_value, window, cx);
-            area
-        });
-        self.subscriptions
-            .push(cx.subscribe(&notes, |_, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
-            }));
-        self.notes = Some(notes);
         self.saved = Some(settings);
     }
 
@@ -307,91 +279,47 @@ impl Render for Agents {
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
 
-        let categorizer_group = {
-            let mut g = group(cx)
-                .child(self.field_row(
-                    true,
-                    CategorizerModel,
-                    "Model",
-                    Some("Model used by the persistent Categorizer."),
-                    problem_field,
-                    disabled,
-                    window,
-                    cx,
-                ))
-                .child(self.field_row(
-                    false,
-                    TriageDebounce,
-                    "Wait before sorting a batch (seconds)",
-                    Some("Wait window before categorizing a batch of events."),
-                    problem_field,
-                    disabled,
-                    window,
-                    cx,
-                ))
-                .child(self.field_row(
-                    false,
-                    TriageCooldown,
-                    "Cooldown (s)",
-                    Some("Minimum seconds between routine Categorizer runs."),
-                    problem_field,
-                    disabled,
-                    window,
-                    cx,
-                ))
-                .child(self.field_row(
-                    false,
-                    TriageFastLaneCooldown,
-                    "Fast lane cooldown (s)",
-                    Some("Shorter cooldown for urgent events (blank disables)."),
-                    problem_field,
-                    disabled,
-                    window,
-                    cx,
-                ));
-            if let Some(notes) = &self.notes {
-                let look = FieldLook {
-                    disabled,
-                    problem: draft.as_ref().is_err_and(|p| p.field.is_none()),
-                    focused: notes.focus_handle(cx).is_focused(window),
-                };
-                g = g.child(
-                    v_flex()
-                        .w_full()
-                        .border_t_1()
-                        .border_color(states.border_subtle.0)
-                        .px(px(14.))
-                        .py(px(12.))
-                        .gap(px(6.))
-                        .child(text(13., 500, fg, "Categorization notes"))
-                        .child(text(
-                            12.,
-                            400,
-                            muted,
-                            "Guide how incoming events are grouped into proposed workstreams.",
-                        ))
-                        .child(
-                            ui::field_box(look, cx)
-                                .debug_selector(|| "categorizer-notes".into())
-                                .min_h(px(108.))
-                                .items_start()
-                                .py(px(6.))
-                                .child(
-                                    div().typed().min_w_0().flex_1().child(
-                                        Textarea::new(notes)
-                                            .appearance(false)
-                                            .disabled(disabled)
-                                            .px_0()
-                                            .py_0()
-                                            .text_size(px(13.))
-                                            .line_height(px(20.)),
-                                    ),
-                                ),
-                        ),
-                );
-            }
-            g
-        };
+        let categorizer_group = group(cx)
+            .child(self.field_row(
+                true,
+                CategorizerModel,
+                "Model",
+                Some("Model used by the persistent Categorizer."),
+                problem_field,
+                disabled,
+                window,
+                cx,
+            ))
+            .child(self.field_row(
+                false,
+                TriageDebounce,
+                "Wait before sorting a batch (seconds)",
+                Some("Wait window before categorizing a batch of events."),
+                problem_field,
+                disabled,
+                window,
+                cx,
+            ))
+            .child(self.field_row(
+                false,
+                TriageCooldown,
+                "Cooldown (s)",
+                Some("Minimum seconds between routine Categorizer runs."),
+                problem_field,
+                disabled,
+                window,
+                cx,
+            ))
+            .child(self.field_row(
+                false,
+                TriageFastLaneCooldown,
+                "Fast lane cooldown (s)",
+                Some("Shorter cooldown for urgent events (blank disables)."),
+                problem_field,
+                disabled,
+                window,
+                cx,
+            ));
 
         let lead_group = group(cx)
             .child(self.field_row(

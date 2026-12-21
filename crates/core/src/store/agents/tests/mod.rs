@@ -62,7 +62,6 @@ pub(super) fn record(n: u32, kind: AgentKind, at: &str) -> SessionRecord {
         capability: SubagentCapability::ReadOnly,
         workstream: None,
         parent_session: None,
-        playbook: None,
         label: None,
         cwd: format!("/runs/{n}"),
         claude_session_id: format!("0193f000-0000-7000-8000-{n:012}"),

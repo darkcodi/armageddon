@@ -13,13 +13,12 @@
 mod agents;
 mod bridges;
 mod events;
+mod guidelines;
 mod open_work;
 mod pins;
-mod playbooks;
 mod proposals;
 mod report;
 mod requests;
-mod rules;
 mod scans;
 mod schema;
 mod search;
@@ -29,7 +28,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use armageddon_proto::Timestamp;
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 pub use agents::{
     AgentsError, AskChanges, AskSaved, CategorizationBatch, CategorizeAction, CategorizeItem,
@@ -48,7 +47,6 @@ pub use bridges::{CommandSpec, EnvValue, EnvVar, Mode, Registration};
 pub use events::{EventsReceipt, Revision, StoredEvent};
 pub use open_work::{OpenProposalSummary, OpenRunSummary, OpenWorkContext, OpenWorkstreamSummary};
 pub use pins::{AGENT_ROOM, OwedPress, PendingPress, PinPress, PinSet, PinTold};
-pub use playbooks::PlaybookBudgetCheck;
 pub use proposals::{
     AgentProposed, Approved, CallError, NewProposalPrecondition, PayloadCheck, ProposalExtras,
     PushDraft, WATCH_GRACE, WATCH_LIFE,
@@ -58,7 +56,6 @@ pub use requests::{
     AgentAnswer, AgentRequestStart, NewRequest, Recorded, RequestChanges, RequestState,
     ResultCheck, StoredOutcome, StoredRequest,
 };
-pub use rules::DrafterGuidance;
 pub use scans::{Coverage, ScansReceipt, StoredHello};
 pub use search::{DEFAULT_LIMIT, MAX_LIMIT, SearchQuery, SearchReader};
 
@@ -209,10 +206,21 @@ fn migrate(conn: &mut Connection, known: i64) -> Result<(), StoreError> {
     if !(0..=known).contains(&found) {
         return Err(StoreError::TooNew { found, known });
     }
-    run_steps(conn, known)
+    let rebuilds = schema::REBUILDS.iter().any(|&v| v > found && v <= known);
+    if rebuilds {
+        conn.pragma_update(None, "foreign_keys", false)?;
+    }
+    let result = run_steps(conn, known, rebuilds);
+    if rebuilds {
+        let restore = conn.pragma_update(None, "foreign_keys", true);
+        result?;
+        restore?;
+        return Ok(());
+    }
+    result
 }
 
-fn run_steps(conn: &mut Connection, known: i64) -> Result<(), StoreError> {
+fn run_steps(conn: &mut Connection, known: i64, rebuilds: bool) -> Result<(), StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Re-check inside the transaction in case another process initialized concurrently.
     let app_id: i32 = tx.pragma_query_value(None, "application_id", |row| row.get(0))?;
@@ -240,6 +248,18 @@ fn run_steps(conn: &mut Connection, known: i64) -> Result<(), StoreError> {
     }
     if found == 0 {
         tx.pragma_update(None, "application_id", schema::APPLICATION_ID)?;
+    }
+    if rebuilds {
+        let broken: Option<(String, i64, String, i64)> = tx
+            .prepare("PRAGMA foreign_key_check")?
+            .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .optional()?;
+        if let Some((table, rowid, parent, fkid)) = broken {
+            return Err(StoreError::decode(
+                "foreign key",
+                format!("table {table} rowid {rowid} -> {parent} (fk {fkid})"),
+            ));
+        }
     }
     tx.commit()?;
     Ok(())

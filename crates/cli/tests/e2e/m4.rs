@@ -134,17 +134,11 @@ pub fn card(name: &str, suffix: &str) -> Value {
     if let Some(prov) = card
         .pointer_mut("/packet/provenance")
         .and_then(Value::as_object_mut)
+        && let Some("agent") = prov.get("by").and_then(Value::as_str)
+        && !prov.contains_key("kind")
     {
-        match prov.get("by").and_then(Value::as_str) {
-            Some("agent") if !prov.contains_key("kind") => {
-                prov.remove("role");
-                prov.insert("kind".into(), json!("lead"));
-            }
-            Some("playbook") if !prov.contains_key("id") => {
-                prov.insert("id".into(), json!("pb_01JFN000000000000000000000"));
-            }
-            _ => {}
-        }
+        prov.remove("role");
+        prov.insert("kind".into(), json!("lead"));
     }
     card
 }

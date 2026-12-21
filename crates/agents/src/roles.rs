@@ -70,7 +70,7 @@ const LEAD_MCP_TOOLS: &[McpTool] = &[
     McpTool::SpawnSubagent,
     McpTool::ProposeSubagent,
     McpTool::ProposeAddFolder,
-    McpTool::ProposePlaybook,
+    McpTool::ProposeGuideline,
     McpTool::ProposePromise,
     McpTool::ProposeGitPush,
     McpTool::ProposeArchiveWorkstream,
@@ -404,7 +404,7 @@ mod tests {
         assert!(LEAD.mcp_allowed.contains(&McpTool::SpawnSubagent));
         assert!(LEAD.mcp_allowed.contains(&McpTool::ProposeSubagent));
         assert!(LEAD.mcp_allowed.contains(&McpTool::ProposeAddFolder));
-        assert!(LEAD.mcp_allowed.contains(&McpTool::ProposePlaybook));
+        assert!(LEAD.mcp_allowed.contains(&McpTool::ProposeGuideline));
         assert!(LEAD.mcp_allowed.contains(&McpTool::ProposePromise));
         assert!(LEAD.mcp_allowed.contains(&McpTool::ProposeGitPush));
         assert!(
@@ -432,7 +432,7 @@ mod tests {
         assert!(
             !SUBAGENT_READ_ONLY
                 .mcp_allowed
-                .contains(&McpTool::ProposePlaybook)
+                .contains(&McpTool::ProposeGuideline)
         );
         assert!(
             !SUBAGENT_READ_ONLY

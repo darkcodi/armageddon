@@ -28,12 +28,12 @@ use super::events::{
     EventListPage, EventRow, FoundEvent, GetEvent, ListEvents, RelinkEvent, SearchEvents,
     SearchResult,
 };
+use super::guidelines::{
+    CreateGuideline, DeleteGuideline, GetGuideline, Guideline, GuidelineList, ListGuidelines,
+    UpdateGuideline,
+};
 use super::hello::{ClientHello, HelloResult};
 use super::pins::{ListPins, Pin, PinList, PressPin, UnpinPin};
-use super::playbooks::{
-    CreatePlaybook, DeletePlaybook, GetPlaybook, ListPlaybooks, Playbook, PlaybookList,
-    UpdatePlaybook,
-};
 use super::proposals::{
     AcceptSuggestion, AnswerUnknown, Approve, ApproveGroup, ApproveWorkstream, CancelCountdown,
     DeferProposal, DismissProposal, EditAndApprove, GetProposal, GroupApproved, ListProposals,
@@ -41,11 +41,6 @@ use super::proposals::{
     SendFeedback,
 };
 use super::recent::{CheckAction, GetRecent, RecentItem, RecentPage};
-use super::rules::{
-    AddMemory, AddRule, EditMemory, EditRule, GetMemoryHistory, GetRuleHistory, ListRules, Memory,
-    MemoryHistory, RemoveMemory, RemoveRule, Rule, RuleBook, RuleHistory, SetRuleEnabled,
-    UndoMemory, UndoRule,
-};
 use super::search::{SearchHits, SearchQuery};
 use super::status::{FinishFirstRun, GetStatus, Status};
 use super::tools::{
@@ -70,12 +65,12 @@ use crate::settings::SettingsPutReply;
 pub enum Capability {
     /// Everything you can see. Every client.
     Read,
-    /// What sends nothing and changes no rule: scan now, test, restart, enable; defer, reject,
-    /// dismiss, restore, feedback, cancel a countdown, drafts, notes, watches, commitments;
-    /// workstream CRUD & proposals; relinking events; stop or compact an agent.
+    /// What sends nothing: scan now, test, restart, enable; defer, reject, dismiss, restore,
+    /// feedback, cancel a countdown, drafts, notes, watches, commitments; workstream CRUD &
+    /// proposals; relinking events; stop or compact an agent.
     Operate,
     /// What sends, grants write folder access, or sets what may send: approve, edit and approve,
-    /// answer *Did it post?*, autonomy, rules, playbooks, bridges and their secrets, agent
+    /// answer *Did it post?*, autonomy, guidelines, bridges and their secrets, agent
     /// permissions/questions/messages/live/retry/settings, first_run.
     Decide,
 }
@@ -299,26 +294,12 @@ methods! {
     PinsUnpin = "pins.unpin", Operate, UnpinPin => Empty;
     PinsPress = "pins.press", Decide, PressPin => Pin;
 
-    // Rules and memory.
-    RulesList = "rules.list", Read, ListRules => RuleBook;
-    RulesHistory = "rules.history", Read, GetRuleHistory => RuleHistory;
-    RulesAdd = "rules.add", Decide, AddRule => Rule;
-    RulesEdit = "rules.edit", Decide, EditRule => Rule;
-    RulesSetEnabled = "rules.set_enabled", Decide, SetRuleEnabled => Rule;
-    RulesRemove = "rules.remove", Decide, RemoveRule => Rule;
-    RulesUndo = "rules.undo", Decide, UndoRule => Rule;
-    MemoriesHistory = "memories.history", Read, GetMemoryHistory => MemoryHistory;
-    MemoriesAdd = "memories.add", Decide, AddMemory => Memory;
-    MemoriesEdit = "memories.edit", Decide, EditMemory => Memory;
-    MemoriesRemove = "memories.remove", Decide, RemoveMemory => Memory;
-    MemoriesUndo = "memories.undo", Decide, UndoMemory => Memory;
-
-    // Plain-English playbooks.
-    PlaybooksList = "playbooks.list", Read, ListPlaybooks => PlaybookList;
-    PlaybooksGet = "playbooks.get", Read, GetPlaybook => Playbook;
-    PlaybooksCreate = "playbooks.create", Decide, CreatePlaybook => Playbook;
-    PlaybooksUpdate = "playbooks.update", Decide, UpdatePlaybook => Playbook;
-    PlaybooksDelete = "playbooks.delete", Decide, DeletePlaybook => Empty;
+    // Plain-English guidelines.
+    GuidelinesList = "guidelines.list", Read, ListGuidelines => GuidelineList;
+    GuidelinesGet = "guidelines.get", Read, GetGuideline => Guideline;
+    GuidelinesCreate = "guidelines.create", Decide, CreateGuideline => Guideline;
+    GuidelinesUpdate = "guidelines.update", Decide, UpdateGuideline => Guideline;
+    GuidelinesDelete = "guidelines.delete", Decide, DeleteGuideline => Empty;
 }
 
 impl fmt::Display for Method {

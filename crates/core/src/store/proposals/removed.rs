@@ -2,7 +2,7 @@
 //! time is withdrawn and leaves the Inbox. What may have reached the bridge keeps its state
 //! (I3): its answer, or yours, decides.
 //!
-//! - **Withdrawn:** pending, stale, deferred (its watch ends), hidden, counting down (yours or
+//! - **Withdrawn:** pending, stale, deferred (its watch ends), counting down (yours or
 //!   by autonomy: its approval withdrawn), failed, not sent, expired, and a send that nothing
 //!   may have reached ([`may_have_gone`]): its action stops, `not_sent`.
 //! - **Kept:** unknown, a send that may have gone, and everything decided.
@@ -19,7 +19,7 @@ use crate::store::StoreError;
 
 pub(super) const CURRENT: &str = "SELECT id FROM proposals
     WHERE bridge_id = ?1 AND orphaned = 0 AND state_name IN
-      ('pending', 'stale', 'deferred', 'hidden', 'counting_down',
+      ('pending', 'stale', 'deferred', 'counting_down',
        'failed', 'not_sent', 'expired', 'sending')
     ORDER BY seq";
 
@@ -27,7 +27,7 @@ pub(super) const MARK: &str = "UPDATE proposals SET orphaned = 1
     WHERE bridge_id = ?1 AND orphaned = 0";
 
 pub(super) const WAITING: &str = "SELECT id FROM proposals WHERE orphaned = 1
-    AND state_name IN ('pending', 'stale', 'deferred', 'hidden', 'counting_down', 'sending')
+    AND state_name IN ('pending', 'stale', 'deferred', 'counting_down', 'sending')
     ORDER BY seq";
 
 /// `bridge` is being forgotten: each of its proposals that can't be sent any more, withdrawn
@@ -207,7 +207,6 @@ pub(super) fn withdraw(
         ProposalState::Pending
         | ProposalState::Stale { .. }
         | ProposalState::Deferred { .. }
-        | ProposalState::Hidden { .. }
         | ProposalState::Failed { .. }
         | ProposalState::NotSent { .. }
         | ProposalState::Expired { .. } => {

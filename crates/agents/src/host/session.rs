@@ -194,7 +194,7 @@ fn held_press(rec: &mut SessionRecord, told: &PinTold) -> Result<(), HostError> 
     Ok(())
 }
 
-/// Words of ours with `data` in a block, under the playbook's nonce when the session has
+/// Words of ours with `data` in a block, under the session's nonce when the session has
 /// one (the same markers its instructions name), else a fresh one.
 pub(super) fn with_data(
     rec: &SessionRecord,

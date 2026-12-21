@@ -1,8 +1,8 @@
 //! The intake: stored events to the Categorizer, then notifying the daemon of newly linked
 //! workstreams for coalesced Lead wakes.
 //!
-//! Zero playbooks are evaluated here. Mechanical skips (history, tombstone, sent_by_armageddon)
-//! and idempotent replays settle immediately for all bridges.
+//! Mechanical skips (history, tombstone, sent_by_armageddon) and idempotent replays settle
+//! immediately for all bridges.
 //!
 //! Deterministic fast-linking (already-linked short-circuit and persisted template rules) and
 //! in-batch Drain collapse apply **only to Splunk events** (`splunk:search:*`, `splunk:query:*`,
@@ -814,14 +814,14 @@ impl Task {
         let active_ws_ids: BTreeSet<String> =
             active_workstreams.iter().map(|w| w.id.clone()).collect();
         let pending_proposals = self.parts.store.pending_proposals().await?;
-        let categorizer_notes = self.parts.store.categorizer_notes().await?;
+        let guidelines = self.parts.store.categorizer_guidelines().await?;
 
         let nonce = Nonce::fresh().map_err(|e| Stop::Failed(format!("no nonce: {e}")))?;
         let input = CategorizerInput {
             events: burst,
             active_workstreams,
             pending_proposals,
-            categorizer_notes,
+            guidelines,
         };
         let result = categorize(
             self.parts.inference.as_ref(),

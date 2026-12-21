@@ -12,22 +12,22 @@ use armageddon_agents::host::{
     TurnKind,
 };
 use armageddon_agents::lead::{
-    LeadWakeThrottle, PlaybookStrip, PromiseSummary, SYSTEM_PROMPT as LEAD_SYSTEM_PROMPT,
-    ThrottleDecision, WakeSignature, WakeTrigger, WakeTurn, WorkstreamContext, rollup_event_batch,
+    LeadWakeThrottle, PromiseSummary, SYSTEM_PROMPT as LEAD_SYSTEM_PROMPT, ThrottleDecision,
+    WakeSignature, WakeTrigger, WakeTurn, WorkstreamContext, rollup_event_batch,
 };
 use armageddon_agents::mcp::Proposes;
 use armageddon_agents::model::{AgentKind, SessionId, SubagentCapability};
-use armageddon_agents::prompt::Nonce;
+use armageddon_agents::prompt::{GuidelineEntry, Nonce};
 use armageddon_agents::sandbox::{canonical_existing, default_deny_read_with_socket};
 use armageddon_agents::subagent::{
-    InheritedPlaybook, SYSTEM_PROMPT as SUBAGENT_SYSTEM_PROMPT, SubagentTask,
-    build as build_subagent_prompt,
+    SYSTEM_PROMPT as SUBAGENT_SYSTEM_PROMPT, SubagentTask, build as build_subagent_prompt,
 };
 use armageddon_core::effects::SubagentLaunchRequest;
 use armageddon_core::store::{Store, StoreError};
 use armageddon_proto::ids::{BridgeId, EventId};
 use armageddon_proto::local_api::agents::{Held, SessionState};
-use armageddon_proto::local_api::ids::{ModelName, PlaybookId, WorkstreamId};
+use armageddon_proto::local_api::guidelines::GuidelineScope;
+use armageddon_proto::local_api::ids::{ModelName, WorkstreamId};
 use armageddon_proto::local_api::workstreams::GetWorkstream;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -147,7 +147,6 @@ pub(crate) fn ensure_lead_session_in(
         workstream: Some(ws_id.clone()),
         parent_session: None,
         label: Some("Lead".to_owned()),
-        playbook_id: None,
         first: Turn::you("Ready."),
         ends: Ends::Idle,
         proposes: Proposes::Any,
@@ -253,15 +252,14 @@ fn build_wake_turn_with_tools(
     let ws = s
         .workstream(&GetWorkstream { id: ws_id.clone() })
         .map_err(|e| format!("workstream {ws_id}: {e}"))?;
-    let playbooks = s
-        .enabled_playbooks()
-        .map_err(|e| format!("enabled playbooks: {e}"))?
+    let guidelines = s
+        .enabled_guidelines(GuidelineScope::General)
+        .map_err(|e| format!("enabled guidelines: {e}"))?
         .into_iter()
-        .map(|pb| PlaybookStrip {
-            id: pb.id,
-            name: pb.name,
-            autonomy: pb.autonomy,
-            prompt: pb.prompt,
+        .map(|g| GuidelineEntry {
+            id: Some(g.id),
+            name: g.name,
+            text: g.text,
         })
         .collect();
     let promises = ws
@@ -297,12 +295,12 @@ fn build_wake_turn_with_tools(
             priority: ws.head.priority,
             write_folders: ws.head.folders,
             promises,
-            playbooks,
             available_bridge_tools,
             enabled_tools,
             enabled_mcps,
         },
         trigger,
+        guidelines,
     })
 }
 
@@ -314,7 +312,6 @@ pub(crate) struct SpawnSubagentParams {
     pub label: String,
     pub task: String,
     pub capability: SubagentCapability,
-    pub playbook_id: Option<PlaybookId>,
     pub model: Option<ModelName>,
 }
 
@@ -341,21 +338,19 @@ pub(crate) async fn spawn_subagent_session(
                     Ok(st) => st,
                     Err(e) => return Ok(Err(format!("agent settings: {e}"))),
                 };
-                let inherited_pb = params.playbook_id.as_ref().and_then(|pb_id| {
-                    s.get_playbook(pb_id).ok().map(|pb| InheritedPlaybook {
-                        id: pb.id,
-                        name: pb.name,
-                        prompt: pb.prompt,
-                    })
-                });
-                let pb_model = params
-                    .playbook_id
-                    .as_ref()
-                    .and_then(|pb_id| s.get_playbook(pb_id).ok())
-                    .and_then(|pb| pb.model);
+                let guidelines = match s.enabled_guidelines(GuidelineScope::General) {
+                    Ok(items) => items
+                        .into_iter()
+                        .map(|g| GuidelineEntry {
+                            id: None,
+                            name: g.name,
+                            text: g.text,
+                        })
+                        .collect(),
+                    Err(e) => return Ok(Err(format!("enabled guidelines: {e}"))),
+                };
                 let model = params
                     .model
-                    .or(pb_model)
                     .map(|m| m.as_str().to_owned())
                     .unwrap_or_else(|| settings.subagent.default_model.as_str().to_owned());
                 let (tool_policy, active_mcps, effective) = resolve_ws_tools(
@@ -388,13 +383,13 @@ pub(crate) async fn spawn_subagent_session(
                     write_folders: write_dirs.iter().map(|p| p.display().to_string()).collect(),
                     workstream_id: Some(params.workstream.clone()),
                     workstream_summary: Some(ws.head.title),
-                    playbook: inherited_pb,
                     enabled_tools: effective
                         .extra_builtins()
                         .into_iter()
                         .map(|t| t.name().to_owned())
                         .collect(),
                     enabled_mcps: effective.extra_mcp_names(),
+                    guidelines,
                 };
                 let rendered = match build_subagent_prompt(&nonce, &task_input) {
                     Ok(t) => t,
@@ -421,7 +416,6 @@ pub(crate) async fn spawn_subagent_session(
                     workstream: Some(params.workstream),
                     parent_session: params.parent_session,
                     label: Some(params.label),
-                    playbook_id: params.playbook_id,
                     first: Turn::of(rendered, TurnKind::First),
                     ends: Ends::Done,
                     proposes: Proposes::Any,
@@ -928,7 +922,6 @@ pub(super) async fn deliver_subagent_launches(
                 label: req.title,
                 task: req.task,
                 capability: req.capability,
-                playbook_id: None,
                 model: req.model,
             },
         )

@@ -203,7 +203,9 @@ pub fn tool(call: &ToolCall, finished: bool) -> (String, Option<String>) {
             },
             "",
         ),
-        ToolCall::ProposePlaybook { .. } => (verb("Proposed playbook", "proposing playbook"), ""),
+        ToolCall::ProposeGuideline { .. } => {
+            (verb("Proposed guideline", "proposing guideline"), "")
+        }
         ToolCall::ProposePromise { .. } => (verb("Proposed promise", "proposing promise"), ""),
         ToolCall::ProposeGitPush { branch, .. } => {
             (verb("Proposed push", "proposing push"), branch.as_str())

@@ -82,8 +82,8 @@ impl Args {
                         None => Page::Bridges,
                         Some(words) => Page::from_words(words).with_context(|| {
                             format!(
-                                "--settings takes bridges, bridge:ID, autonomy, rules, agents, \
-                                 tools, playbooks or general, not {words:?}"
+                                "--settings takes bridges, bridge:ID, autonomy, agents, \
+                                 tools, guidelines or general, not {words:?}"
                             )
                         })?,
                     });
@@ -427,45 +427,6 @@ pub fn open_bridge_settings(bridge: BridgeId, cx: &mut App) {
     if cx.has_global::<Windows>() {
         open_settings(Some(Page::Bridge(bridge)), cx);
     }
-}
-
-/// The main window at the Inbox, opening it if it isn't open: Settings' link to where suggested
-/// rules arrive.
-pub(crate) fn open_inbox(cx: &mut App) {
-    if crate::first_run::active(cx) {
-        return;
-    }
-    use gpui_component::WindowExt as _;
-    let Some(windows) = cx.try_global::<Windows>() else {
-        return;
-    };
-    if !open_now(cx).main {
-        notice_new_main(
-            windows.first.clone(),
-            |shell, w, cx| shell.update(cx, |s, cx| s.open_inbox(w, cx)),
-            cx,
-        );
-        return;
-    }
-    let Some(handle) = cx.global::<Windows>().main else {
-        return;
-    };
-    gpui::AnyWindowHandle::from(handle)
-        .update(cx, |_, window, cx| {
-            if window.has_active_dialog(cx) {
-                return;
-            }
-            let Some(root) = window.root::<Root>().flatten() else {
-                return;
-            };
-            let Ok(view) = root.read(cx).view().clone().downcast::<Shell>() else {
-                return;
-            };
-            if view.update(cx, |s, cx| s.open_inbox(window, cx)) {
-                window.activate_window();
-            }
-        })
-        .ok();
 }
 
 /// During a change of focus an old window can still be active on

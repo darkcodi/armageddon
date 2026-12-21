@@ -27,7 +27,7 @@ const HALF: f32 = (WIDTH - 2. * PADDING_X - 48.) / 2.;
 
 /// Each place on the sheet: its label, and the fixture's proposal it draws (the pending one
 /// twice: the second being edited).
-const SPECS: [(&str, usize); 12] = [
+const SPECS: [(&str, usize); 11] = [
     ("Pending", 0),
     ("Editing", 0),
     ("Countdown", 1),
@@ -39,7 +39,6 @@ const SPECS: [(&str, usize); 12] = [
     ("Stale", 11),
     ("Expired", 7),
     ("Deferred", 8),
-    ("Hidden by a rule", 12),
 ];
 const BELOW: [(&str, usize); 2] = [("Rejected", 9), ("Dismissed", 10)];
 

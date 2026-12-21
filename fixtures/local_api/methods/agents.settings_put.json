@@ -6,8 +6,7 @@
       "settings": {
         "revision": 4,
         "categorizer": {
-          "model": "haiku",
-          "notes": "Group PRs with their linked tickets."
+          "model": "haiku"
         },
         "lead": {
           "default_model": "opus",
@@ -29,8 +28,7 @@
     "result": {
       "revision": 5,
       "categorizer": {
-        "model": "haiku",
-        "notes": "Group PRs with their linked tickets."
+        "model": "haiku"
       },
       "lead": {
         "default_model": "opus",

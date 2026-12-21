@@ -90,16 +90,12 @@ fn result_again(method: Method, value: &Value) -> Value {
     use armageddon_proto::local_api::coverage::GetCoverage;
     use armageddon_proto::local_api::dev::DevPropose;
     use armageddon_proto::local_api::events::{GetEvent, ListEvents, RelinkEvent, SearchEvents};
-    use armageddon_proto::local_api::pins::{ListPins, PressPin, UnpinPin};
-    use armageddon_proto::local_api::playbooks::{
-        CreatePlaybook, DeletePlaybook, GetPlaybook, ListPlaybooks, UpdatePlaybook,
+    use armageddon_proto::local_api::guidelines::{
+        CreateGuideline, DeleteGuideline, GetGuideline, ListGuidelines, UpdateGuideline,
     };
+    use armageddon_proto::local_api::pins::{ListPins, PressPin, UnpinPin};
     use armageddon_proto::local_api::proposals::*;
     use armageddon_proto::local_api::recent::{CheckAction, GetRecent};
-    use armageddon_proto::local_api::rules::{
-        AddMemory, AddRule, EditMemory, EditRule, GetMemoryHistory, GetRuleHistory, ListRules,
-        RemoveMemory, RemoveRule, SetRuleEnabled, UndoMemory, UndoRule,
-    };
     use armageddon_proto::local_api::search::SearchQuery;
     use armageddon_proto::local_api::status::{FinishFirstRun, GetStatus};
     use armageddon_proto::local_api::tools::{
@@ -202,23 +198,11 @@ fn result_again(method: Method, value: &Value) -> Value {
         Method::PinsList => of::<ListPins>(value),
         Method::PinsUnpin => of::<UnpinPin>(value),
         Method::PinsPress => of::<PressPin>(value),
-        Method::RulesList => of::<ListRules>(value),
-        Method::RulesHistory => of::<GetRuleHistory>(value),
-        Method::RulesAdd => of::<AddRule>(value),
-        Method::RulesEdit => of::<EditRule>(value),
-        Method::RulesSetEnabled => of::<SetRuleEnabled>(value),
-        Method::RulesRemove => of::<RemoveRule>(value),
-        Method::RulesUndo => of::<UndoRule>(value),
-        Method::MemoriesHistory => of::<GetMemoryHistory>(value),
-        Method::MemoriesAdd => of::<AddMemory>(value),
-        Method::MemoriesEdit => of::<EditMemory>(value),
-        Method::MemoriesRemove => of::<RemoveMemory>(value),
-        Method::MemoriesUndo => of::<UndoMemory>(value),
-        Method::PlaybooksList => of::<ListPlaybooks>(value),
-        Method::PlaybooksGet => of::<GetPlaybook>(value),
-        Method::PlaybooksCreate => of::<CreatePlaybook>(value),
-        Method::PlaybooksUpdate => of::<UpdatePlaybook>(value),
-        Method::PlaybooksDelete => of::<DeletePlaybook>(value),
+        Method::GuidelinesList => of::<ListGuidelines>(value),
+        Method::GuidelinesGet => of::<GetGuideline>(value),
+        Method::GuidelinesCreate => of::<CreateGuideline>(value),
+        Method::GuidelinesUpdate => of::<UpdateGuideline>(value),
+        Method::GuidelinesDelete => of::<DeleteGuideline>(value),
     }
 }
 
@@ -887,7 +871,6 @@ fn unknown_fields_are_ignored_everywhere() {
     );
     each_with_unknown::<armageddon_proto::local_api::pins::Pin>("objects/pins.json");
     each_with_unknown::<armageddon_proto::local_api::pins::Block>("objects/pin-blocks.json");
-    each_with_unknown::<armageddon_proto::local_api::rules::RuleBook>("objects/rules.json");
 }
 
 /// Plan §3.3's table: read for what you can see; operate for scan now, test, restart and
@@ -987,23 +970,11 @@ fn every_method_needs_the_capability_of_plan_3_3() {
         ("pins.list", Read),
         ("pins.unpin", Operate),
         ("pins.press", Decide),
-        ("rules.list", Read),
-        ("rules.history", Read),
-        ("rules.add", Decide),
-        ("rules.edit", Decide),
-        ("rules.set_enabled", Decide),
-        ("rules.remove", Decide),
-        ("rules.undo", Decide),
-        ("memories.history", Read),
-        ("memories.add", Decide),
-        ("memories.edit", Decide),
-        ("memories.remove", Decide),
-        ("memories.undo", Decide),
-        ("playbooks.list", Read),
-        ("playbooks.get", Read),
-        ("playbooks.create", Decide),
-        ("playbooks.update", Decide),
-        ("playbooks.delete", Decide),
+        ("guidelines.list", Read),
+        ("guidelines.get", Read),
+        ("guidelines.create", Decide),
+        ("guidelines.update", Decide),
+        ("guidelines.delete", Decide),
     ];
     assert_eq!(table.len(), Method::ALL.len());
     for (name, capability) in table {
@@ -1712,19 +1683,23 @@ fn workstream_approval_requires_the_authority_workstream_and_each_review() {
 #[test]
 fn the_params_pass_their_checks() {
     use armageddon_proto::local_api::dev::DevPropose;
+    use armageddon_proto::local_api::guidelines::{CreateGuideline, UpdateGuideline};
     use armageddon_proto::local_api::pins::PressPin;
     use armageddon_proto::local_api::proposals::{
         DeferProposal, EditAndApprove, RejectProposal, SaveDraft, SendFeedback,
     };
-    use armageddon_proto::local_api::rules::{AddMemory, AddRule, EditMemory, EditRule};
     use armageddon_proto::local_api::workstreams::{AddCommitment, AddNote, AddWatch};
 
     assert_eq!(of::<DevPropose>(params_in("dev.propose")).check(), Ok(()));
     assert_eq!(of::<PressPin>(params_in("pins.press")).check(), Ok(()));
-    assert_eq!(of::<AddRule>(params_in("rules.add")).check(), Ok(()));
-    assert_eq!(of::<EditRule>(params_in("rules.edit")).check(), Ok(()));
-    assert_eq!(of::<AddMemory>(params_in("memories.add")).check(), Ok(()));
-    assert_eq!(of::<EditMemory>(params_in("memories.edit")).check(), Ok(()));
+    assert_eq!(
+        of::<CreateGuideline>(params_in("guidelines.create")).check(),
+        Ok(())
+    );
+    assert_eq!(
+        of::<UpdateGuideline>(params_in("guidelines.update")).check(),
+        Ok(())
+    );
     assert_eq!(of::<AddNote>(params_in("workstreams.note")).check(), Ok(()));
     assert_eq!(
         of::<AddWatch>(params_in("workstreams.watch")).check(),
@@ -1791,7 +1766,6 @@ fn every_proposal_state_has_a_fixture() {
             Expired,
             Stale,
             Deferred,
-            Hidden,
             Rejected,
             Dismissed,
             Accepted,
@@ -1876,11 +1850,8 @@ fn the_m4_fixtures_tell_the_frames_story() {
     let topic = read(&fixtures().join("topics/inbox.json"));
     let inbox = &topic["response"]["result"]["snapshot"];
     let rows = inbox["rows"].as_array().unwrap();
-    // inbox-filter: "Deferred 2 · Hidden by rules 3 · Decided 14".
-    assert_eq!(
-        inbox["counts"],
-        json!({"deferred": 2, "hidden": 3, "decided_today": 14})
-    );
+    // inbox-filter: "Deferred 2 · Decided 14".
+    assert_eq!(inbox["counts"], json!({"deferred": 2, "decided_today": 14}));
     // inbox-filter: "Needs you 8", every row and every ask that needs you.
     let asks = inbox["asks"].as_array().unwrap();
     let needing = rows.iter().filter(|r| r["needs_you"] == true).count()
@@ -3265,277 +3236,6 @@ fn the_block_library_has_every_block() {
         plan.workstream.as_ref().map(|w| &w.id),
         set.workstream.as_ref()
     );
-}
-
-// M9: rules and memory.
-
-/// The `settings-rules` frame's four rules and four memories, the same in `rules.list`, and each
-/// write answering the item as it was listed, changed by exactly that write, one version on.
-#[test]
-fn the_rules_frame_is_one_story_across_its_fixtures() {
-    use armageddon_proto::local_api::rules::{
-        AddMemory, AddRule, Change, EditMemory, EditRule, Memory, MemoryHistory, MemoryOrigin,
-        RemoveMemory, RemoveRule, Rule, RuleBook, RuleHistory, RuleOrigin, RulePart,
-        SetRuleEnabled, UndoMemory, UndoRule,
-    };
-
-    let book: RuleBook = of(read(&fixtures().join("objects/rules.json")));
-    assert_eq!(book.check(), Ok(()));
-    assert_eq!(of::<RuleBook>(result_of("rules.list")), book);
-    let names: Vec<&str> = book.rules.iter().map(|r| r.name.as_str()).collect();
-    assert_eq!(
-        names,
-        [
-            "Hide review findings about formatting",
-            "Keep Slack replies under three sentences",
-            "Never post in #random",
-            "Ask before moving OPS tickets"
-        ]
-    );
-    let parts: Vec<&str> = book
-        .rules
-        .iter()
-        .map(|r| match r.does {
-            RulePart::Hide { .. } => "hide",
-            RulePart::Guide { .. } => "guide",
-            RulePart::Never { .. } => "never",
-            RulePart::Ask { .. } => "ask",
-            RulePart::Other => "other",
-        })
-        .collect();
-    assert_eq!(parts, ["hide", "guide", "never", "ask"]);
-    let shown: Vec<(bool, u32, bool)> = book
-        .rules
-        .iter()
-        .map(|r| {
-            let learned = matches!(r.origin, RuleOrigin::Learned { .. });
-            (r.enabled, r.applied, learned)
-        })
-        .collect();
-    assert_eq!(
-        shown,
-        [
-            (true, 9, true),
-            (true, 31, false),
-            (true, 2, false),
-            (false, 0, false)
-        ]
-    );
-    let origins: Vec<&str> = book
-        .memories
-        .iter()
-        .map(|m| match &m.origin {
-            MemoryOrigin::Learned { edits: 12 } => "12 edits",
-            MemoryOrigin::YouSaid { .. } => "you said",
-            MemoryOrigin::From { place, .. } if place.label == "#team-payments" => "channel",
-            MemoryOrigin::Learned { edits: 4 } => "4 edits",
-            _ => "other",
-        })
-        .collect();
-    assert_eq!(origins, ["12 edits", "you said", "channel", "4 edits"]);
-
-    let rule = |id: &str| book.rules.iter().find(|r| r.id.as_str() == id).unwrap();
-    let memory = |id: &str| book.memories.iter().find(|m| m.id.as_str() == id).unwrap();
-    let next = |was: &Rule, at: &Rule| {
-        let mut r = was.clone();
-        r.version += 1;
-        r.updated_at = at.updated_at;
-        r
-    };
-    let next_memory = |was: &Memory, at: &Memory| {
-        let mut m = was.clone();
-        m.version += 1;
-        m.updated_at = at.updated_at;
-        m
-    };
-
-    // Added: in your words, on, not applied yet.
-    let add: AddRule = of(params_in("rules.add"));
-    let added: Rule = of(result_of("rules.add"));
-    assert_eq!((&added.name, &added.does), (&add.name, &add.does));
-    assert!(matches!(added.origin, RuleOrigin::YouSaid { .. }));
-    assert_eq!((added.enabled, added.applied, added.version), (true, 0, 1));
-    assert_eq!(added.check(), Ok(()));
-
-    // Edited, then turned on: one version each.
-    let edit: EditRule = of(params_in("rules.edit"));
-    let edited: Rule = of(result_of("rules.edit"));
-    let was = rule(edit.id.as_str());
-    assert_eq!(edit.version, was.version);
-    let mut want = next(was, &edited);
-    want.name = edit.name.clone().unwrap();
-    assert_eq!(edited, want);
-    let set: SetRuleEnabled = of(params_in("rules.set_enabled"));
-    let on: Rule = of(result_of("rules.set_enabled"));
-    let was = rule(set.id.as_str());
-    assert_eq!(
-        (set.version, was.enabled, set.enabled),
-        (was.version, false, true)
-    );
-    let mut want = next(was, &on);
-    want.enabled = true;
-    // Turned on, it held the countdown already running (activity's item with `held`: 1).
-    want.applied = 1;
-    assert_eq!(on, want);
-
-    // Removed, and its undo restores the version before.
-    let remove: RemoveRule = of(params_in("rules.remove"));
-    let removed: Rule = of(result_of("rules.remove"));
-    let was = rule(remove.id.as_str());
-    let mut want = next(was, &removed);
-    want.removed = true;
-    assert_eq!((remove.version, &removed), (was.version, &want));
-    let undo: UndoRule = of(params_in("rules.undo"));
-    let restored: Rule = of(result_of("rules.undo"));
-    assert_eq!((&undo.id, undo.version), (&removed.id, removed.version));
-    let mut want = next(&removed, &restored);
-    want.removed = false;
-    assert_eq!(restored, want);
-    assert_eq!(
-        (&restored.name, &restored.does, restored.enabled),
-        (&was.name, &was.does, was.enabled)
-    );
-
-    // History: newest first, the newest the rule as listed.
-    let history: RuleHistory = of(result_of("rules.history"));
-    assert_eq!(history.check(), Ok(()));
-    let id = params_in("rules.history")["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let now = rule(&id);
-    let newest = &history.versions[0];
-    assert_eq!(
-        (newest.version, &newest.name, &newest.does, newest.enabled),
-        (now.version, &now.name, &now.does, now.enabled)
-    );
-    assert_eq!(history.versions.last().unwrap().change, Change::Added);
-
-    // Memories, the same way.
-    let add: AddMemory = of(params_in("memories.add"));
-    let added: Memory = of(result_of("memories.add"));
-    assert_eq!(added.text, add.text);
-    assert!(matches!(added.origin, MemoryOrigin::YouSaid { .. }));
-    assert_eq!(added.version, 1);
-    let edit: EditMemory = of(params_in("memories.edit"));
-    let edited: Memory = of(result_of("memories.edit"));
-    let was = memory(edit.id.as_str());
-    assert_eq!(edit.version, was.version);
-    let mut want = next_memory(was, &edited);
-    want.text = edit.text.clone();
-    assert_eq!(edited, want);
-    let remove: RemoveMemory = of(params_in("memories.remove"));
-    let removed: Memory = of(result_of("memories.remove"));
-    let was = memory(remove.id.as_str());
-    let mut want = next_memory(was, &removed);
-    want.removed = true;
-    assert_eq!((remove.version, &removed), (was.version, &want));
-    let undo: UndoMemory = of(params_in("memories.undo"));
-    let restored: Memory = of(result_of("memories.undo"));
-    assert_eq!((&undo.id, undo.version), (&removed.id, removed.version));
-    let mut want = next_memory(&removed, &restored);
-    want.removed = false;
-    assert_eq!(restored, want);
-    let history: MemoryHistory = of(result_of("memories.history"));
-    assert_eq!(history.check(), Ok(()));
-    assert_eq!(params_in("memories.history")["id"], json!(restored.id));
-    let changes: Vec<(u32, &Change, bool)> = history
-        .versions
-        .iter()
-        .map(|v| (v.version, &v.change, v.removed))
-        .collect();
-    assert_eq!(
-        changes,
-        [
-            (3, &Change::Undone { to: 1 }, false),
-            (2, &Change::Removed, true),
-            (1, &Change::Added, false)
-        ]
-    );
-
-    // A write on a version gone is a conflict.
-    let fixture = read(&fixtures().join("errors/conflict.rule.json"));
-    let stale: SetRuleEnabled = of(fixture["request"]["params"].clone());
-    assert!(stale.version < rule(stale.id.as_str()).version);
-    assert_eq!(fixture["response"]["error"]["code"], "conflict");
-}
-
-/// BRIEF §10's suggested rule names exactly the rule accepting it adds, one a person may add;
-/// a hide over correctness is refused with the fixture's words; and "Rule applied" names a
-/// listed rule.
-#[test]
-fn a_suggested_rule_is_one_a_person_could_add() {
-    use armageddon_proto::local_api::activity::{ActivityItem, Happened};
-    use armageddon_proto::local_api::proposals::{Proposal, Suggestion, What};
-    use armageddon_proto::local_api::rules::{AddRule, FindingCategory, Rule, RuleBook, RulePart};
-
-    let previews: Vec<Proposal> = of(read(&fixtures().join("objects/previews.json")));
-    let cards: Vec<_> = previews
-        .iter()
-        .filter_map(|p| match &p.brief.what {
-            What::Suggestion(Suggestion::RuleAdd {
-                rule: Some(rule), ..
-            }) => Some(rule),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(cards.len(), 1);
-    let add = AddRule {
-        name: cards[0].name.clone(),
-        does: cards[0].does.clone(),
-        enabled: true,
-    };
-    assert_eq!(add.check(), Ok(()));
-    assert!(matches!(&add.does, RulePart::Hide { findings, .. }
-        if findings == &[FindingCategory::Naming]));
-
-    let fixture = read(&fixtures().join("errors/invalid_params.rule_hide.json"));
-    let refused: AddRule = of(fixture["request"]["params"].clone());
-    let problems = refused.check().unwrap_err();
-    let error = &fixture["response"]["error"];
-    assert_eq!(error["code"], "invalid_params");
-    assert_eq!(error["problems"], serde_json::to_value(&problems).unwrap());
-    assert_eq!(error["path"], json!(problems[0].path));
-
-    let book: RuleBook = of(read(&fixtures().join("objects/rules.json")));
-    let topic = read(&fixtures().join("topics/activity.json"));
-    let applied: Vec<ActivityItem> = topic["pushes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|p| of(p["data"].clone()))
-        .filter(|i: &ActivityItem| matches!(i.item, Happened::Rule { .. }))
-        .collect();
-    // A hide rule's re-evaluation, then the ask rule's when rules.set_enabled turned it on:
-    // the countdown it covered went back to waiting for you.
-    let counts: Vec<(&str, u32, u32, u32)> = applied
-        .iter()
-        .map(|i| {
-            let Happened::Rule {
-                rule,
-                hidden,
-                shown,
-                held,
-            } = &i.item
-            else {
-                panic!("{i:?}")
-            };
-            let listed = book.rules.iter().find(|r| r.id == rule.id).unwrap();
-            assert_eq!(rule.name, listed.name);
-            let part = match listed.does {
-                RulePart::Hide { .. } => "hide",
-                RulePart::Ask { .. } => "ask",
-                _ => "other",
-            };
-            (part, *hidden, *held, *shown)
-        })
-        .collect();
-    assert_eq!(counts, [("hide", 2, 0, 0), ("ask", 0, 1, 0)]);
-    let Happened::Rule { rule, .. } = &applied[1].item else {
-        panic!("{:?}", applied[1])
-    };
-    let on: Rule = of(result_of("rules.set_enabled"));
-    assert_eq!((&on.id, on.updated_at), (&rule.id, applied[1].at));
 }
 
 // M9: the board's lines.

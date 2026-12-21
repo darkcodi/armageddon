@@ -130,7 +130,6 @@ fn the_inbox_holds_what_waits_and_counts_the_rest() {
         "two replies and the suggestion; sending doesn't"
     );
     assert_eq!(inbox.summary.counts.deferred, 1);
-    assert_eq!(inbox.summary.counts.hidden, 0);
     assert_eq!(
         inbox.summary.counts.decided_today, 1,
         "the dismissal at 08:00 was yesterday's"

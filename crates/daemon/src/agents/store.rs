@@ -19,6 +19,7 @@ use armageddon_agents::host::{
 };
 use armageddon_agents::mcp::RunRef;
 use armageddon_agents::model::AgentKind;
+use armageddon_agents::prompt::GuidelineEntry;
 use armageddon_agents::runtime::BoxFuture;
 use armageddon_agents::sandbox::{canonical_existing, default_deny_read_with_socket};
 use armageddon_core::store::{
@@ -34,6 +35,7 @@ use armageddon_proto::ids::{BridgeId, EventId, Ref};
 use armageddon_proto::local_api::agents::SessionState;
 use armageddon_proto::local_api::agents::asks::{Answer, AskRow, AskState};
 use armageddon_proto::local_api::agents::transcript::{Entry, EntryWhat};
+use armageddon_proto::local_api::guidelines::GuidelineScope;
 use armageddon_proto::local_api::ids::{AskId, WorkstreamId, WorkstreamProposalId};
 use armageddon_proto::local_api::workstreams::{
     GetWorkstream, ListWorkstreams, Priority, WorkstreamState,
@@ -392,17 +394,10 @@ impl HostStore for CoreStore {
                             Some(settings.lead.default_model.as_str().to_owned()),
                             settings.lead.per_run_micros.map(usd),
                         ),
-                        AgentKind::Subagent => {
-                            let model = rec
-                                .playbook
-                                .as_ref()
-                                .and_then(|pb| s.get_playbook(pb).ok())
-                                .and_then(|pb| pb.model.map(|m| m.as_str().to_owned()))
-                                .unwrap_or_else(|| {
-                                    settings.subagent.default_model.as_str().to_owned()
-                                });
-                            (Some(model), settings.subagent.per_run_micros.map(usd))
-                        }
+                        AgentKind::Subagent => (
+                            Some(settings.subagent.default_model.as_str().to_owned()),
+                            settings.subagent.per_run_micros.map(usd),
+                        ),
                         AgentKind::Categorizer => {
                             (Some(settings.categorizer.model.as_str().to_owned()), None)
                         }
@@ -483,9 +478,6 @@ impl HostStore for CoreStore {
                             .inspect(|r| {
                                 c.session(&r.asks);
                                 c.pins(r.pins.iter().cloned());
-                                for id in &r.activity {
-                                    c.activity(id.clone());
-                                }
                                 if let Some((ws, sid, label, status, summary)) = notify_parent {
                                     c.lead_wake(LeadWake::SubagentEnded {
                                         workstream: ws,
@@ -509,9 +501,6 @@ impl HostStore for CoreStore {
                 .write(|s, c| {
                     Ok(s.interrupt_runs().inspect(|r| {
                         c.session(&r.asks);
-                        for id in &r.activity {
-                            c.activity(id.clone());
-                        }
                     })?)
                 })
                 .await?;
@@ -949,10 +938,20 @@ impl IntakeStore for CoreStore {
         })
     }
 
-    fn categorizer_notes(&self) -> BoxFuture<'_, Result<String, StoreError>> {
+    fn categorizer_guidelines(&self) -> BoxFuture<'_, Result<Vec<GuidelineEntry>, StoreError>> {
         Box::pin(async move {
-            self.write(|s, _| Ok(s.agent_settings()?.categorizer.notes))
-                .await
+            self.read(|s| {
+                let items = s.enabled_guidelines(GuidelineScope::Categorizer)?;
+                Ok(items
+                    .into_iter()
+                    .map(|g| GuidelineEntry {
+                        id: None,
+                        name: g.name,
+                        text: g.text,
+                    })
+                    .collect())
+            })
+            .await
         })
     }
 

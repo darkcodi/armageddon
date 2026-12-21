@@ -5,7 +5,6 @@
 
 use armageddon_proto::local_action::GitPush;
 use armageddon_proto::local_api::autonomy::Level;
-use armageddon_proto::local_api::ids::PlaybookId;
 use armageddon_proto::local_api::proposals::{
     AgentKind, Author, Context, Packet, ProposalOrigin, PushDiff,
 };
@@ -21,7 +20,6 @@ use super::autonomy::{level_of, never};
 use super::workstreams;
 use super::{CallError, Kind, Row, checked, invalid, invalid_all, not_found};
 use crate::effects::Executed;
-use crate::store::rules::{self, RuleHit};
 use crate::store::time::from_ns;
 use crate::store::{Store, StoreError};
 
@@ -38,29 +36,10 @@ pub struct PushDraft {
     pub bridge: BridgeId,
     pub workstream: WorkstreamId,
     pub session: Option<SessionId>,
-    pub playbook: Option<PlaybookId>,
     pub origin: ProposalOrigin,
     pub payload: GitPush,
     pub push: PushDiff,
     pub packet: Packet,
-}
-
-/// Checks if any enabled `never` rule covers `change` (when present) or `branch`.
-pub(super) fn never_rule(
-    conn: &Connection,
-    bridge: &BridgeId,
-    change: Option<&str>,
-    branch: &str,
-) -> Result<Option<(RuleHit, &'static str)>, StoreError> {
-    if let Some(ch) = change
-        && let Some(rule) = rules::never_to(conn, bridge, ch)?
-    {
-        return Ok(Some((rule, "change")));
-    }
-    if let Some(rule) = rules::never_to(conn, bridge, branch)? {
-        return Ok(Some((rule, "branch")));
-    }
-    Ok(None)
 }
 
 /// Verifies `folder` is currently granted in `workstream_folders` for `workstream`.
@@ -167,14 +146,7 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut out = Executed::default();
-        let id = match propose_push_in(&tx, draft, now, &mut out) {
-            Ok(id) => id,
-            Err(e @ CallError::Refused(_)) => {
-                tx.commit()?;
-                return Err(e);
-            }
-            Err(e) => return Err(e),
-        };
+        let id = propose_push_in(&tx, draft, now, &mut out)?;
         tx.commit()?;
         Ok((id, out))
     }
@@ -215,15 +187,6 @@ pub(in crate::store) fn propose_push_in(
         return Err(never(tx, bridge, &decided));
     }
     // `git.push` never runs Auto or Countdown (always Ask/Never).
-    let change_str = draft.payload.change.as_ref().map(|r| r.as_str());
-    if let Some((rule, field)) = never_rule(tx, bridge, change_str, draft.payload.branch.as_str())?
-    {
-        rules::applied(tx, &rule)?;
-        return Err(invalid(
-            &format!("payload.{field}"),
-            format!("The person's rule \"{}\" stops this", rule.title.name),
-        ));
-    }
 
     let mut pre = Map::new();
     pre.insert(
@@ -309,7 +272,6 @@ pub(in crate::store) fn propose_push_in(
         tx,
         session_seq,
         Some(&draft.workstream),
-        draft.playbook.as_ref(),
         draft.origin,
         &params,
         &draft.packet,

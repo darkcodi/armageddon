@@ -1,9 +1,9 @@
 {
   "request": {
     "id": 277,
-    "method": "playbooks.delete",
+    "method": "guidelines.delete",
     "params": {
-      "id": "pb_01JFW000000000000000REPLY1"
+      "id": "gl_01JFW000000000000000REPLY1"
     }
   },
   "response": {

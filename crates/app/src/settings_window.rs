@@ -9,10 +9,9 @@ pub(crate) mod autonomy;
 mod bridge_pages;
 pub mod form_view;
 mod general;
+mod guidelines;
 pub mod log_view;
-mod playbooks;
 mod recent;
-mod rules;
 mod secret_input;
 pub(crate) mod tools;
 
@@ -51,36 +50,33 @@ pub enum Page {
     /// A native bridge that is not yet registered in the daemon (off by default).
     NativeBridge(BuiltinBridge),
     Autonomy,
-    Rules,
     Agents,
     Tools,
-    Playbooks,
+    Guidelines,
     General,
 }
 
 impl Page {
     /// The pages after Bridges, in the nav's order, with their titles.
-    const REST: [(Page, &'static str); 6] = [
+    const REST: [(Page, &'static str); 5] = [
         (Page::Autonomy, "Autonomy"),
-        (Page::Rules, "Rules and memory"),
         (Page::Agents, "Agents"),
         (Page::Tools, "Tools"),
-        (Page::Playbooks, "Playbooks"),
+        (Page::Guidelines, "Guidelines"),
         (Page::General, "General"),
     ];
 
     /// The page in the words `--settings` takes and Restart's file keeps: `bridges`,
-    /// `bridge:ID`, `autonomy`, `rules`, `agents`, `tools`, `playbooks`, `general`.
+    /// `bridge:ID`, `autonomy`, `agents`, `tools`, `guidelines`, `general`.
     pub fn words(&self) -> String {
         match self {
             Page::Bridges => "bridges".into(),
             Page::Bridge(id) => format!("bridge:{id}"),
             Page::NativeBridge(builtin) => format!("native:{}", builtin.as_str()),
             Page::Autonomy => "autonomy".into(),
-            Page::Rules => "rules".into(),
             Page::Agents => "agents".into(),
             Page::Tools => "tools".into(),
-            Page::Playbooks => "playbooks".into(),
+            Page::Guidelines => "guidelines".into(),
             Page::General => "general".into(),
         }
     }
@@ -147,8 +143,7 @@ pub struct SettingsWindow {
     autonomy: Option<Entity<autonomy::Page>>,
     agents: Option<Entity<agents::Agents>>,
     tools: Option<Entity<tools::Tools>>,
-    playbooks: Option<Entity<playbooks::Playbooks>>,
-    rules: Option<Entity<rules::Rules>>,
+    guidelines: Option<Entity<guidelines::Guidelines>>,
     general: Option<Entity<general::Page>>,
     /// The daemon's bridges, as the store last had them.
     bridges: Vec<Bridge>,
@@ -276,8 +271,8 @@ impl SettingsWindow {
         {
             form.update(cx, |form, cx| form.save(window, cx));
         }
-        if self.page == Page::Playbooks
-            && let Some(form) = &self.playbooks
+        if self.page == Page::Guidelines
+            && let Some(form) = &self.guidelines
         {
             form.update(cx, |form, cx| form.save(window, cx));
         }
@@ -340,8 +335,7 @@ impl SettingsWindow {
             autonomy: None,
             agents: None,
             tools: None,
-            playbooks: None,
-            rules: None,
+            guidelines: None,
             general: None,
             bridges,
             page,
@@ -406,8 +400,8 @@ impl SettingsWindow {
         let requested = f32::from(pointer_x) - self.drag_offset;
         let clamped = sidebars::clamp_settings(Some(requested), viewport);
         Sidebars::set_settings(Some(clamped), false, cx);
-        if let Some(playbooks) = &self.playbooks {
-            playbooks.update(cx, |_, cx| cx.notify());
+        if let Some(guidelines) = &self.guidelines {
+            guidelines.update(cx, |_, cx| cx.notify());
         }
         cx.notify();
     }
@@ -432,8 +426,8 @@ impl SettingsWindow {
     fn reset_sidebar_width(&mut self, cx: &mut Context<Self>) {
         self.dragging_sidebar = false;
         Sidebars::set_settings(None, true, cx);
-        if let Some(playbooks) = &self.playbooks {
-            playbooks.update(cx, |_, cx| cx.notify());
+        if let Some(guidelines) = &self.guidelines {
+            guidelines.update(cx, |_, cx| cx.notify());
         }
         cx.notify();
     }
@@ -674,15 +668,10 @@ impl SettingsWindow {
             {
                 form.update(cx, |form, cx| form.open(window, cx));
             }
-            if page == Page::Playbooks
-                && let Some(form) = &self.playbooks
+            if page == Page::Guidelines
+                && let Some(form) = &self.guidelines
             {
                 form.update(cx, |form, cx| form.open(window, cx));
-            }
-            if page == Page::Rules
-                && let Some(rules) = &self.rules
-            {
-                rules.update(cx, |rules, cx| rules.open(cx));
             }
             self.restart = None;
             self.page_scroll.set_offset(gpui::point(px(0.), px(0.)));
@@ -995,17 +984,11 @@ impl SettingsWindow {
                     .get_or_insert_with(|| cx.new(|cx| tools::Tools::new(window, cx)));
                 Some(form.clone().into_any_element())
             }
-            Page::Playbooks => {
+            Page::Guidelines => {
                 let page = self
-                    .playbooks
-                    .get_or_insert_with(|| cx.new(|cx| playbooks::Playbooks::new(window, cx)));
+                    .guidelines
+                    .get_or_insert_with(|| cx.new(|cx| guidelines::Guidelines::new(window, cx)));
                 Some(page.clone().into_any_element())
-            }
-            Page::Rules => {
-                let rules = self
-                    .rules
-                    .get_or_insert_with(|| cx.new(|cx| rules::Rules::new(window, cx)));
-                Some(rules.clone().into_any_element())
             }
             Page::General => {
                 let page = self
@@ -1088,7 +1071,10 @@ impl SettingsWindow {
                     }),
             )
             .child(
-                if matches!(self.page, Page::Agents | Page::Tools | Page::Autonomy) {
+                if matches!(
+                    self.page,
+                    Page::Agents | Page::Tools | Page::Autonomy | Page::Guidelines
+                ) {
                     // These pages manage their own scrolling rows.
                     div()
                         .flex()
@@ -1131,9 +1117,8 @@ pub const TITLE_GAP: f32 = 16.;
 pub const COLUMN_WIDTH: f32 = 736.;
 fn column_left_at(window_width: f32, sidebar_width: f32, page: &Page) -> f32 {
     let column = match page {
-        Page::Playbooks => return 32.,
+        Page::Guidelines => return 32.,
         Page::General => 696.,
-        Page::Rules => 796.,
         Page::Autonomy => 756.,
         _ => COLUMN_WIDTH,
     };
@@ -1322,10 +1307,9 @@ mod tests {
                 Bridge(id("slack")),
                 Bridge(id("gitlab")),
                 Autonomy,
-                Rules,
                 Agents,
                 Tools,
-                Playbooks,
+                Guidelines,
                 General
             ]
         );
@@ -1348,10 +1332,9 @@ mod tests {
                 "Slack",
                 "GitLab",
                 "Autonomy",
-                "Rules and memory",
                 "Agents",
                 "Tools",
-                "Playbooks",
+                "Guidelines",
                 "General"
             ]
         );
@@ -1396,14 +1379,14 @@ mod tests {
         };
         assert_eq!(focused(cx), Some(0), "Bridges first");
         cx.simulate_keystrokes("down down down down down down down enter");
-        assert_eq!(cx.update(|_, cx| view.read(cx).page().clone()), Page::Rules);
-        cx.simulate_keystrokes("tab tab");
-        assert_eq!(focused(cx), Some(9));
-        cx.simulate_keystrokes("up space");
         assert_eq!(
             cx.update(|_, cx| view.read(cx).page().clone()),
             Page::Agents
         );
+        cx.simulate_keystrokes("tab tab");
+        assert_eq!(focused(cx), Some(9));
+        cx.simulate_keystrokes("up space");
+        assert_eq!(cx.update(|_, cx| view.read(cx).page().clone()), Page::Tools);
     }
 
     #[gpui::test]

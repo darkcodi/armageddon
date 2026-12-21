@@ -2,10 +2,10 @@
 //! - Workstream CRUD (0-event create with immediate sleeping `lead_session`, update, folders,
 //!   commitments CRUD, delete cleaning session dirs).
 //! - Categorizer batch (M:N link, in-batch + cross-batch pending workstream proposals, approve,
-//!   merge, discard, `categorizer_notes`, `Home` topic live pushes).
+//!   merge, discard, scoped Categorizer guidelines, `Home` topic live pushes).
 //! - Manual `events.relink` waking the Lead with coalesced events.
-//! - `spawn_subagent` deterministic playbook gating (`EventDriven` denied without permitted
-//!   playbook, allowed with permitted playbook; `propose_subagent` allowed with no playbook).
+//! - `spawn_subagent` on event-driven turns, `propose_subagent`, and `propose_guideline`
+//!   creating a new guideline on acceptance.
 //! - `agents.compact` end-to-end with fake runtime.
 
 #![allow(
@@ -24,10 +24,11 @@ use armageddon_agents::fake::{FakeInference, FakeRuntime, HostAction, Script, St
 use armageddon_agents::governor::GovernedRuntime;
 use armageddon_agents::host::memory::FakeLauncher;
 use armageddon_agents::host::{CategorizeWrite, IntakeStore};
-use armageddon_agents::mcp::catalogue::{ProposeSubagent, SpawnSubagent};
+use armageddon_agents::mcp::catalogue::{ProposeGuideline, ProposeSubagent, SpawnSubagent};
 use armageddon_agents::mcp::{CallKey, DoneWords, ToolError};
 use armageddon_agents::{McpTool, SubagentCapability};
 use armageddon_proto::local_api::agents::SessionState;
+use armageddon_proto::local_api::guidelines::GuidelineScope;
 use armageddon_proto::local_api::workstreams::Priority;
 use armageddon_proto::{BridgeId, Timestamp};
 use armageddond::agents::{Config, CoreStore, Drivers};
@@ -208,9 +209,29 @@ async fn categorizer_batch_mn_link_proposals_approve_merge_discard_and_home_topi
         200
     );
 
-    // Save categorizer notes + long debounce so our direct `record_categorize` drives the batch deterministically.
+    // Create one Categorizer guideline and one General guideline, plus long debounce so our
+    // direct `record_categorize` drives the batch deterministically.
+    app.ok(
+        "guidelines.create",
+        json!({
+            "scope": "categorizer",
+            "name": "Checkout grouping",
+            "text": "Keep checkout incidents together.",
+            "enabled": true
+        }),
+    )
+    .await;
+    app.ok(
+        "guidelines.create",
+        json!({
+            "scope": "general",
+            "name": "MR reviews",
+            "text": "Don't review more than 1 MR in each subagent.",
+            "enabled": true
+        }),
+    )
+    .await;
     let mut settings = app.ok("agents.settings_get", json!({})).await;
-    settings["categorizer"]["notes"] = json!("Keep checkout incidents together.");
     settings["categorizer"]["timing"] = json!({
         "debounce_seconds": 600,
         "cooldown_seconds": 3600,
@@ -222,10 +243,10 @@ async fn categorizer_batch_mn_link_proposals_approve_merge_discard_and_home_topi
         h.daemon().store().clone(),
         h.daemon().registry().links().changes().clone(),
     );
-    assert_eq!(
-        core.categorizer_notes().await.unwrap(),
-        "Keep checkout incidents together."
-    );
+    let cat_guidelines = core.categorizer_guidelines().await.unwrap();
+    assert_eq!(cat_guidelines.len(), 1);
+    assert_eq!(cat_guidelines[0].name, "Checkout grouping");
+    assert_eq!(cat_guidelines[0].text, "Keep checkout incidents together.");
 
     // Subscribe to Home topic before categorization.
     let mut home = h.app().await;
@@ -472,39 +493,33 @@ async fn events_relink_wakes_lead_with_coalesced_events() {
 }
 
 #[tokio::test]
-async fn spawn_subagent_playbook_gating_and_propose_subagent_without_playbook() {
+async fn spawn_subagent_propose_subagent_and_propose_guideline_on_event_turn() {
     let mut h = Harness::prepare(Options::default());
     let (launcher, record) =
         start_with_runtime(&mut h, vec![working(), done_turn("sub done")]).await;
     let mut app = h.app().await;
 
-    // Create two playbooks: one ProposeOnly, one AutonomousReadSubagents.
-    let pb_propose = app
-        .ok(
-            "playbooks.create",
-            json!({
-                "name": "Propose only PB",
-                "enabled": true,
-                "prompt": "Only propose subagents.",
-                "autonomy": "propose_only"
-            }),
-        )
-        .await;
-    let pb_propose_id = pb_propose["id"].as_str().unwrap().parse().unwrap();
-
-    let pb_auto = app
-        .ok(
-            "playbooks.create",
-            json!({
-                "name": "Auto read PB",
-                "enabled": true,
-                "prompt": "May spawn read-only subagents.",
-                "autonomy": "autonomous_read_subagents"
-            }),
-        )
-        .await;
-    let pb_auto_id: armageddon_proto::local_api::ids::PlaybookId =
-        pb_auto["id"].as_str().unwrap().parse().unwrap();
+    // Seed one general guideline and one categorizer guideline to verify strict scope separation.
+    app.ok(
+        "guidelines.create",
+        json!({
+            "scope": "general",
+            "name": "One MR per subagent",
+            "text": "Don't review more than 1 MR in each subagent.",
+            "enabled": true
+        }),
+    )
+    .await;
+    app.ok(
+        "guidelines.create",
+        json!({
+            "scope": "categorizer",
+            "name": "Categorizer only",
+            "text": "Never inject this into Lead or Subagents.",
+            "enabled": true
+        }),
+    )
+    .await;
 
     let ws = app
         .ok(
@@ -533,68 +548,24 @@ async fn spawn_subagent_playbook_gating_and_propose_subagent_without_playbook() 
     )
     .await;
     until("Lead launched on event-driven turn", async || {
-        !launcher.launched().is_empty()
+        !launcher.launched().is_empty() && !turns(&record).is_empty()
     })
     .await;
     let run = launcher.launched()[0].0.clone();
     assert_eq!(run.session.as_str(), lead_id);
+    // Lead prompt includes General guideline in <<<GUIDANCE>>> and excludes Categorizer guideline.
+    let lead_turn = &turns(&record)[0];
+    assert!(lead_turn.contains("<<<GUIDANCE "));
+    assert!(lead_turn.contains("Don't review more than 1 MR in each subagent."));
+    assert!(!lead_turn.contains("Never inject this into Lead or Subagents."));
 
-    // 1. spawn_subagent with NO playbook on EventDriven turn -> DENIED.
-    let spawn_none = SpawnSubagent {
-        label: "No PB".into(),
-        task: "Inspect logs".into(),
-        capability: SubagentCapability::ReadOnly,
-        playbook_id: None,
-        model: None,
-    };
-    let key_none = CallKey::of(&run.run, McpTool::SpawnSubagent, &json!(spawn_none)).unwrap();
-    assert!(matches!(
-        run.tools
-            .spawn_subagent(&run.run, key_none, spawn_none)
-            .await,
-        Err(ToolError::Refused(_))
-    ));
-
-    // 2. spawn_subagent with ProposeOnly playbook -> DENIED.
-    let spawn_prop = SpawnSubagent {
-        label: "Propose PB".into(),
-        task: "Inspect logs".into(),
-        capability: SubagentCapability::ReadOnly,
-        playbook_id: Some(pb_propose_id),
-        model: None,
-    };
-    let key_prop = CallKey::of(&run.run, McpTool::SpawnSubagent, &json!(spawn_prop)).unwrap();
-    assert!(matches!(
-        run.tools
-            .spawn_subagent(&run.run, key_prop, spawn_prop)
-            .await,
-        Err(ToolError::Refused(_))
-    ));
-
-    // 3. spawn_subagent with AutonomousReadSubagents but requesting WriteFolders -> DENIED.
-    let spawn_write = SpawnSubagent {
-        label: "Write denied".into(),
-        task: "Edit code".into(),
-        capability: SubagentCapability::WriteFolders,
-        playbook_id: Some(pb_auto_id.clone()),
-        model: None,
-    };
-    let key_write = CallKey::of(&run.run, McpTool::SpawnSubagent, &json!(spawn_write)).unwrap();
-    assert!(matches!(
-        run.tools
-            .spawn_subagent(&run.run, key_write, spawn_write)
-            .await,
-        Err(ToolError::Refused(_))
-    ));
-
-    // 4. propose_subagent with NO playbook -> ALLOWED (creates pending suggestion).
+    // 1. propose_subagent creates a pending suggestion.
     let prop_sub = ProposeSubagent {
         title: "Investigate timeout".into(),
         task: "Trace request timeout".into(),
         capability: SubagentCapability::ReadOnly,
         model: None,
         why: "Investigate why checkout timed out.".into(),
-        playbook_id: None,
     };
     let key_ps = CallKey::of(&run.run, McpTool::ProposeSubagent, &json!(prop_sub)).unwrap();
     let done_ps = run
@@ -604,12 +575,43 @@ async fn spawn_subagent_playbook_gating_and_propose_subagent_without_playbook() 
         .unwrap();
     assert_eq!(done_ps.words, DoneWords::SubagentProposed);
 
-    // 5. spawn_subagent with AutonomousReadSubagents + ReadOnly -> ALLOWED & launches subagent.
+    // 2. propose_guideline creates a pending guideline.create suggestion, accepted into guidelines.list.
+    let prop_gl = ProposeGuideline {
+        guideline_id: None,
+        scope: GuidelineScope::General,
+        name: "Prefer short summaries".into(),
+        text: "Keep status updates under three bullet points.".into(),
+        reason: "User prefers concise updates.".into(),
+    };
+    let key_gl = CallKey::of(&run.run, McpTool::ProposeGuideline, &json!(prop_gl)).unwrap();
+    let done_gl = run
+        .tools
+        .propose_guideline(&run.run, key_gl, prop_gl)
+        .await
+        .unwrap();
+    assert_eq!(done_gl.words, DoneWords::GuidelineProposed);
+    let gl_prop_id = done_gl.data.value()["proposal"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let accepted = app
+        .ok("suggestions.accept", json!({ "id": gl_prop_id }))
+        .await;
+    assert_eq!(accepted["state"]["state"], "accepted");
+    let listed = app.ok("guidelines.list", json!({})).await;
+    assert!(
+        listed["guidelines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["name"] == "Prefer short summaries" && g["scope"] == "general")
+    );
+
+    // 3. spawn_subagent works directly on EventDriven turns and injects General (not Categorizer) guidelines.
     let spawn_ok = SpawnSubagent {
         label: "Read ok".into(),
         task: "Inspect logs".into(),
         capability: SubagentCapability::ReadOnly,
-        playbook_id: Some(pb_auto_id),
         model: None,
     };
     let key_ok = CallKey::of(&run.run, McpTool::SpawnSubagent, &json!(spawn_ok)).unwrap();
@@ -623,6 +625,11 @@ async fn spawn_subagent_playbook_gating_and_propose_subagent_without_playbook() 
         launcher.launched().len() >= 2 && turns(&record).len() >= 2
     })
     .await;
+    let sub_turn = &turns(&record)[1];
+    assert!(sub_turn.contains("<<<GUIDANCE "));
+    assert!(sub_turn.contains("Don't review more than 1 MR in each subagent."));
+    assert!(sub_turn.contains("Keep status updates under three bullet points."));
+    assert!(!sub_turn.contains("Never inject this into Lead or Subagents."));
 
     drop((run, launcher, app));
     h.stop().await;
@@ -742,7 +749,6 @@ async fn lead_proposes_archiving_workstream_and_accept_archives_it() {
     // Lead calls propose_archive_workstream -> succeeds with WorkstreamArchiveProposed.
     let args = ProposeArchiveWorkstream {
         reason: "PR #99 merged, promise completed, no pending work.".into(),
-        playbook_id: None,
     };
     let key = CallKey::of(&run.run, McpTool::ProposeArchiveWorkstream, &json!(args)).unwrap();
     let done = run
@@ -811,7 +817,6 @@ async fn lead_proposes_archiving_workstream_and_accept_archives_it() {
     // Calling propose_archive_workstream again now that the workstream is archived is refused.
     let args2 = ProposeArchiveWorkstream {
         reason: "Try again after archive".into(),
-        playbook_id: None,
     };
     let key2 = CallKey::of(&run.run, McpTool::ProposeArchiveWorkstream, &json!(args2)).unwrap();
     assert!(matches!(
@@ -875,7 +880,6 @@ async fn lead_withdraws_own_suggestion_proposals_and_updates_inbox_and_workstrea
         capability: SubagentCapability::ReadOnly,
         model: None,
         why: "Need log detail".into(),
-        playbook_id: None,
     };
     let sub_key = CallKey::of(&run.run, McpTool::ProposeSubagent, &json!(sub_args)).unwrap();
     let sub_done = run
@@ -891,7 +895,6 @@ async fn lead_withdraws_own_suggestion_proposals_and_updates_inbox_and_workstrea
 
     let arch_args = ProposeArchiveWorkstream {
         reason: "Thought it was done".into(),
-        playbook_id: None,
     };
     let arch_key = CallKey::of(
         &run.run,
@@ -1002,7 +1005,6 @@ async fn lead_withdraws_own_suggestion_proposals_and_updates_inbox_and_workstrea
         to: None,
         text: "Follow up Monday".into(),
         due: None,
-        playbook_id: None,
     };
     let prom_key = CallKey::of(&run.run, McpTool::ProposePromise, &json!(prom_args)).unwrap();
     let prom_done = run
@@ -1135,7 +1137,6 @@ async fn lead_proposes_unlinking_events_and_accept_or_relink_updates_workstream_
             },
         ],
         reason: "Categorizer linked unrelated lunch messages to PAY-42.".into(),
-        playbook_id: None,
     };
     let key = CallKey::of(&run.run, McpTool::ProposeUnlinkEvents, &json!(args)).unwrap();
     let done = run
@@ -1226,7 +1227,6 @@ async fn lead_proposes_unlinking_events_and_accept_or_relink_updates_workstream_
             id: e1_id.parse().unwrap(),
         }],
         reason: "Already unlinked".into(),
-        playbook_id: None,
     };
     let bad_key = CallKey::of(&run.run, McpTool::ProposeUnlinkEvents, &json!(bad_args)).unwrap();
     assert!(matches!(
@@ -1243,7 +1243,6 @@ async fn lead_proposes_unlinking_events_and_accept_or_relink_updates_workstream_
             id: e3_id.parse().unwrap(),
         }],
         reason: "Move e3 out too".into(),
-        playbook_id: None,
     };
     let key3 = CallKey::of(&run.run, McpTool::ProposeUnlinkEvents, &json!(args3)).unwrap();
     let done3 = run

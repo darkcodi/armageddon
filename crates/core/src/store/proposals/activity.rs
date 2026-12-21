@@ -7,17 +7,16 @@
 //! - **`event`**: a linked event.
 //! - **`subagent`**: a subagent session spawned or changing state inside the workstream.
 //! - **`workstream_change`**: a change to the workstream (folders, promises, title, etc.).
-//! - **`rule`**: a rule change's re-evaluation or agent-run arrival hides.
 
 use crate::store::proposals::names_an_item;
 use armageddon_proto::IdempotencyKey;
 use armageddon_proto::local_api::activity::{
     ActivityFilter, ActivityItem, ActivityPage, Happened, ListActivity,
 };
-use armageddon_proto::local_api::ids::{PlaybookId, SessionId};
-use armageddon_proto::local_api::proposals::{PlaybookRef, page_limit};
+use armageddon_proto::local_api::ids::SessionId;
+use armageddon_proto::local_api::proposals::page_limit;
 use armageddon_proto::local_api::{ActivityId, Cursor, ProposalId, WorkstreamId};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 
 use super::executor::card_of;
 use super::results::answered;
@@ -31,8 +30,7 @@ pub(super) const NAMED: &str = "SELECT 1 FROM activity WHERE seq = ?1 AND workst
 
 pub(super) const ITEMS: &str =
     "SELECT v.seq, v.id, v.at, v.workstream_id, v.type, v.proposal_id, v.idempotency_key,
-            v.bridge_id, v.event_id, v.session_id, v.summary,
-            v.rule, v.hidden, v.held, v.shown
+            v.bridge_id, v.event_id, v.session_id, v.summary
      FROM activity v
      JOIN workstreams w ON w.id = v.workstream_id
      WHERE v.workstream_id = ?1 AND v.seq < ?2 AND (?3 OR w.state IS NOT 'archived') AND {filter}
@@ -47,22 +45,19 @@ pub(super) fn filter(filter: ActivityFilter) -> &'static str {
                 SELECT 1 FROM revisions r WHERE r.proposal_id = v.proposal_id AND r.n = 1
                   AND json_extract(r.author, '$.by') IN ('lead', 'subagent')))"
         }
-        ActivityFilter::Rules => "v.type = 'rule'",
     }
 }
 
 pub(super) const ITEM: &str =
     "SELECT v.seq, v.id, v.at, v.workstream_id, v.type, v.proposal_id, v.idempotency_key,
-            v.bridge_id, v.event_id, v.session_id, v.summary,
-            v.rule, v.hidden, v.held, v.shown
+            v.bridge_id, v.event_id, v.session_id, v.summary
      FROM activity v
      JOIN workstreams w ON w.id = v.workstream_id
      WHERE v.id = ?1 AND w.state IS NOT 'archived'";
 
 pub(super) const OF_PROPOSAL: &str =
     "SELECT v.seq, v.id, v.at, v.workstream_id, v.type, v.proposal_id, v.idempotency_key,
-            v.bridge_id, v.event_id, v.session_id, v.summary,
-            v.rule, v.hidden, v.held, v.shown
+            v.bridge_id, v.event_id, v.session_id, v.summary
      FROM activity v
      JOIN workstreams w ON w.id = v.workstream_id
      WHERE v.proposal_id = ?1 AND w.state IS NOT 'archived'";
@@ -109,78 +104,6 @@ pub(in crate::store) fn add_subagent_activity(
     Ok(id)
 }
 
-/// Appends one `Happened::Rule` row for `rule_seq` scoped to `workstream_id`.
-pub(super) fn add_rule_activity(
-    conn: &Connection,
-    workstream_id: &WorkstreamId,
-    rule_seq: i64,
-    hidden: u32,
-    held: u32,
-    shown: u32,
-    now: jiff::Timestamp,
-) -> Result<ActivityId, StoreError> {
-    let id = crate::ids::activity_id(now)?;
-    conn.prepare_cached(
-        "INSERT INTO activity (id, at, workstream_id, type, rule, hidden, held, shown)
-         VALUES (?1, ?2, ?3, 'rule', ?4, ?5, ?6, ?7)",
-    )?
-    .execute(params![
-        id.as_str(),
-        now_ns(now)?,
-        workstream_id.as_str(),
-        rule_seq,
-        hidden,
-        held,
-        shown
-    ])?;
-    Ok(id)
-}
-
-/// Writes `Happened::Rule` items for proposals `run_seq` hid on arrival if the run belongs to a
-/// workstream, and clears its tallies.
-pub(in crate::store) fn flush_run_hides(
-    conn: &Connection,
-    run_seq: i64,
-    at: jiff::Timestamp,
-) -> Result<Vec<ActivityId>, StoreError> {
-    let rows: Vec<(i64, i64)> = {
-        let mut stmt = conn.prepare_cached(
-            "SELECT rule, hidden FROM agent_rule_hides WHERE run_seq = ?1 ORDER BY rule",
-        )?;
-        stmt.query_map([run_seq], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<Result<_, _>>()?
-    };
-    if rows.is_empty() {
-        return Ok(Vec::new());
-    }
-    conn.prepare_cached("DELETE FROM agent_rule_hides WHERE run_seq = ?1")?
-        .execute([run_seq])?;
-    let ws: Option<String> = conn
-        .prepare_cached(
-            "SELECT s.workstream_id FROM agent_runs r
-             JOIN agent_sessions s ON s.seq = r.session_seq
-             WHERE r.seq = ?1",
-        )?
-        .query_row([run_seq], |r| r.get(0))
-        .optional()?
-        .flatten();
-    let Some(ws_raw) = ws else {
-        return Ok(Vec::new());
-    };
-    let ws_id: WorkstreamId = checked("workstream id", ws_raw)?;
-    let mut ids = Vec::with_capacity(rows.len());
-    for (rule_seq, hidden) in rows {
-        let hidden = u32::try_from(hidden).map_err(|e| StoreError::decode("rule hidden", e))?;
-        ids.push(add_rule_activity(conn, &ws_id, rule_seq, hidden, 0, 0, at)?);
-    }
-    Ok(ids)
-}
-
-fn rule_count(what: &'static str, value: Option<i64>) -> Result<u32, StoreError> {
-    let value = value.ok_or_else(|| StoreError::decode(what, "missing count"))?;
-    u32::try_from(value).map_err(|e| StoreError::decode(what, e))
-}
-
 fn read_item(
     conn: &Connection,
     row: &rusqlite::Row<'_>,
@@ -198,21 +121,6 @@ fn read_item(
     let summary: Option<String> = row.get(10)?;
 
     let item = match kind.as_str() {
-        "rule" => {
-            let rule_seq: i64 = row
-                .get::<_, Option<i64>>(11)?
-                .ok_or_else(|| StoreError::decode("activity", "a rule item with no rule"))?;
-            let hidden = rule_count("rule hidden", row.get(12)?)?;
-            let held = rule_count("rule held", row.get(13)?)?;
-            let shown = rule_count("rule shown", row.get(14)?)?;
-            let rule = crate::store::rules::title_by_seq(conn, rule_seq)?;
-            Happened::Rule {
-                rule,
-                hidden,
-                shown,
-                held,
-            }
-        }
         "workstream_change" => Happened::WorkstreamChange {
             summary: summary.unwrap_or_default(),
         },
@@ -220,34 +128,14 @@ fn read_item(
             let raw_session = session_id
                 .ok_or_else(|| StoreError::decode("activity", "subagent item with no session"))?;
             let session: SessionId = checked("session id", raw_session)?;
-            let (label, pb_id, pb_name, state_json): (
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                String,
-            ) = conn
-                .prepare_cached(
-                    "SELECT s.label, s.playbook_id, pb.name, s.state
-                     FROM agent_sessions s
-                     LEFT JOIN playbooks pb ON pb.id = s.playbook_id
-                     WHERE s.id = ?1",
-                )?
-                .query_row([session.as_str()], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                })?;
-            let playbook = match (pb_id, pb_name) {
-                (Some(id), Some(name)) => Some(PlaybookRef {
-                    id: checked::<PlaybookId>("playbook id", id)?,
-                    name,
-                }),
-                _ => None,
-            };
+            let (label, state_json): (Option<String>, String) = conn
+                .prepare_cached("SELECT label, state FROM agent_sessions WHERE id = ?1")?
+                .query_row([session.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?;
             let state = serde_json::from_str(&state_json)
                 .map_err(|e| StoreError::decode("session state", e))?;
             Happened::Subagent {
                 session,
                 label: label.unwrap_or_else(|| "Subagent".to_owned()),
-                playbook,
                 state,
             }
         }

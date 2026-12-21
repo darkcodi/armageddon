@@ -207,7 +207,6 @@ fn settings() -> AgentSettings {
         categorizer: CategorizerSettings {
             model: "haiku".parse().unwrap(),
             timing: TriageTiming::default(),
-            notes: String::new(),
         },
         lead: LeadSettings {
             default_model: "opus".parse().unwrap(),
@@ -233,7 +232,6 @@ fn the_settings_validate_categorizer_lead_subagent_and_total_bounds() {
     assert_eq!(put(settings()).check(), Ok(()));
 
     let mut s = settings();
-    s.categorizer.notes = "n".repeat(MAX_CATEGORIZER_NOTES_CHARS);
     s.lead.per_run_micros = Some(MIN_BUDGET_MICROS);
     s.lead.per_day_micros = Some(MAX_DAY_BUDGET_MICROS);
     s.subagent.at_once = MAX_ROLE_AT_ONCE;
@@ -244,7 +242,6 @@ fn the_settings_validate_categorizer_lead_subagent_and_total_bounds() {
     assert_eq!(put(s).check(), Ok(()));
 
     let mut s = settings();
-    s.categorizer.notes = "n".repeat(MAX_CATEGORIZER_NOTES_CHARS + 1);
     s.lead.per_run_micros = Some(MIN_BUDGET_MICROS - 1);
     s.lead.per_day_micros = Some(MAX_DAY_BUDGET_MICROS + 1);
     s.subagent.at_once = MAX_ROLE_AT_ONCE + 1;
@@ -255,7 +252,6 @@ fn the_settings_validate_categorizer_lead_subagent_and_total_bounds() {
     assert_eq!(
         paths(put(s).check()),
         [
-            "settings.categorizer.notes",
             "settings.lead.per_run_micros",
             "settings.lead.per_day_micros",
             "settings.subagent.at_once",
@@ -369,7 +365,6 @@ fn largest_session() -> SessionBrief {
             id: "ws_01JFW000000000000000000BMN".parse().unwrap(),
             title: worst(MAX_LABEL_CHARS),
         }),
-        playbook: None,
         label: Some("Fix test_proration".into()),
         model: "a".repeat(100).parse().unwrap(),
         state: SessionState::NeedsYou {

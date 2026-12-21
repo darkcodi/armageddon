@@ -741,12 +741,12 @@ impl Store {
             )));
         }
 
-        // Withdraw pending, deferred, stale, hidden, and counting_down proposals.
+        // Withdraw pending, deferred, stale, and counting_down proposals.
         let withdrawable: Vec<(String, String)> = {
             let mut stmt = tx.prepare_cached(
                 "SELECT id, state FROM proposals
                  WHERE workstream_id = ?1
-                   AND state_name IN ('pending', 'counting_down', 'deferred', 'stale', 'hidden')",
+                   AND state_name IN ('pending', 'counting_down', 'deferred', 'stale')",
             )?;
             stmt.query_map([ws], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<Result<_, _>>()?

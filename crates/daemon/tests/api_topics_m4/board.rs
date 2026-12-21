@@ -164,7 +164,6 @@ fn drafter(id: armageddon_agents::host::HostSessionId, ws: &str) -> SessionRecor
             workstream: Some(ws.parse().unwrap()),
             parent_session: None,
             label: None,
-            playbook_id: None,
             first: first.clone(),
             ends: Ends::Done,
             proposes: Proposes::Any,

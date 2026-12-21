@@ -132,7 +132,6 @@ fn setup(ends: Ends) -> SessionSetup {
         workstream: Some(WorkstreamId::try_from("ws_01JFZ0000000000000000000WS").unwrap()),
         parent_session: None,
         label: None,
-        playbook_id: None,
         first: Turn {
             text: "FIRST".into(),
             kind: TurnKind::First,
@@ -275,7 +274,7 @@ impl World {
 // ---------------------------------------------------------------- a run
 
 #[tokio::test]
-async fn a_playbooks_session_runs_its_turn_and_is_done_with_its_summary_and_cost() {
+async fn a_subagents_session_runs_its_turn_and_is_done_with_its_summary_and_cost() {
     let x = world(
         roomy(),
         vec![turns(vec![vec![

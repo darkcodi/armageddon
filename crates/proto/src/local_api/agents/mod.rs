@@ -43,7 +43,7 @@ use crate::local_api::bounds::{
     MAX_LABEL_CHARS, MAX_PAGE_BYTES, cut_text, gist, keep, keep_counted, shed, shed_counted,
 };
 use crate::local_api::ids::{Cursor, LiveId, ModelName, SessionId, WorkstreamId};
-use crate::local_api::proposals::{AgentKind, PlaybookRef, SubagentCapability};
+use crate::local_api::proposals::{AgentKind, SubagentCapability};
 use crate::local_api::workstreams::WorkstreamTitle;
 
 use asks::{AskBrief, AskRow, AskWhat, Call, Cut, MAX_PATH_CHARS, MAX_SHORT_CHARS};
@@ -78,9 +78,6 @@ pub struct SessionBrief {
     /// Display id + title for the workstream, when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workstream: Option<WorkstreamTitle>,
-    /// Playbook that triggered this session, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub playbook: Option<PlaybookRef>,
     /// Short human-readable label (e.g. a subagent's task title).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
@@ -440,7 +437,7 @@ impl ToolCall {
             | Self::ProposeAction { .. }
             | Self::BridgePropose { .. }
             | Self::ProposeSubagent { .. }
-            | Self::ProposePlaybook { .. }
+            | Self::ProposeGuideline { .. }
             | Self::ProposeArchiveWorkstream { .. }
             | Self::ProposeUnlinkEvents { .. }
             | Self::ProposePromise { .. } => {}
@@ -494,9 +491,6 @@ impl SessionBrief {
     pub fn fit(&mut self) {
         if let Some(workstream) = &mut self.workstream {
             cut_str(&mut workstream.title, MAX_LABEL_CHARS);
-        }
-        if let Some(playbook) = &mut self.playbook {
-            cut_str(&mut playbook.name, MAX_LABEL_CHARS);
         }
         if let Some(label) = &mut self.label {
             cut_str(label, MAX_LABEL_CHARS);

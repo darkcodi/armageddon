@@ -1,15 +1,15 @@
 //! Focused unit tests for the Option B Workstream Split View, promises, and write folders.
 
-use armageddon_proto::local_api::playbooks::PlaybookAutonomy;
+use armageddon_proto::local_api::guidelines::GuidelineScope;
 use armageddon_proto::local_api::proposals::{
-    Author, PlaybookRef, Proposal, ProposalBrief, ProposalOrigin, SubagentCapability, Suggestion,
-    UnlinkEvent, What,
+    Author, Proposal, ProposalBrief, ProposalOrigin, SubagentCapability, Suggestion, UnlinkEvent,
+    What,
 };
 use armageddon_proto::local_api::workstreams::{
     Commitment, MAX_COMMITMENT_CHARS, MAX_NOTE_CHARS, MAX_WORKSTREAM_FOLDERS, Priority,
     WorkstreamState,
 };
-use armageddon_proto::local_api::{PlaybookId, ProposalId, SessionId, WorkstreamId};
+use armageddon_proto::local_api::{GuidelineId, ProposalId, SessionId, WorkstreamId};
 use gpui::TestAppContext;
 use jiff::civil::Date;
 
@@ -18,7 +18,7 @@ use super::header::{priority_name, state_name};
 use super::notes_tab::{author_label, validate_note};
 use super::promises::{parse_due, promise_counts, validate_promise};
 use super::split::{WorkstreamSplit, WorkstreamTab};
-use crate::inbox::card::{attribution_pill, autonomy_label, capability_label};
+use crate::inbox::card::{attribution_pill, capability_label, guideline_scope_label};
 use crate::inbox::title;
 
 #[test]
@@ -102,28 +102,24 @@ fn header_labels_match_expected_sentence_case() {
 }
 
 #[test]
-fn suggestion_titles_and_playbook_attribution_pills() {
-    let pb_id: PlaybookId = "pb_01JFP000000000000000000001".parse().unwrap();
+fn suggestion_titles_and_attribution_pills() {
+    let gl_id: GuidelineId = "gl_01JFP000000000000000000001".parse().unwrap();
     let prop_id: ProposalId = "prop_01JFP000000000000000000001".parse().unwrap();
-    let mk_brief =
-        |suggestion: Suggestion, playbook: Option<PlaybookRef>, origin: ProposalOrigin| {
-            ProposalBrief {
-                id: prop_id.clone(),
-                workstream: None,
-                created_at: "2026-12-20T12:00:00Z".parse().unwrap(),
-                what: What::Suggestion(suggestion),
-                about: None,
-                place: None,
-                cause: None,
-                why_now: None,
-                state: armageddon_proto::local_api::proposals::ProposalState::Pending,
-                needs_you: true,
-                playbook,
-                origin,
-            }
-        };
+    let mk_brief = |suggestion: Suggestion, origin: ProposalOrigin| ProposalBrief {
+        id: prop_id.clone(),
+        workstream: None,
+        created_at: "2026-12-20T12:00:00Z".parse().unwrap(),
+        what: What::Suggestion(suggestion),
+        about: None,
+        place: None,
+        cause: None,
+        why_now: None,
+        state: armageddon_proto::local_api::proposals::ProposalState::Pending,
+        needs_you: true,
+        origin,
+    };
 
-    let pb_brief = mk_brief(
+    let sub_brief = mk_brief(
         Suggestion::SubagentLaunch {
             title: "Check logs".into(),
             task: "Inspect errors".into(),
@@ -131,20 +127,13 @@ fn suggestion_titles_and_playbook_attribution_pills() {
             model: None,
             why: "Error spike".into(),
         },
-        Some(PlaybookRef {
-            id: pb_id.clone(),
-            name: "PR comment fix".into(),
-        }),
-        ProposalOrigin::Playbook,
+        ProposalOrigin::Proactive,
     );
-    assert_eq!(
-        attribution_pill(&pb_brief),
-        Some("via \"PR comment fix\"".to_owned())
-    );
+    assert_eq!(attribution_pill(&sub_brief), Some("Proactive".to_owned()));
     assert_eq!(
         title::title(
             &Proposal {
-                brief: pb_brief,
+                brief: sub_brief,
                 action: None
             },
             None
@@ -157,7 +146,6 @@ fn suggestion_titles_and_playbook_attribution_pills() {
             path: "/home/dev/api".into(),
             reason: "Needs edit access".into(),
         },
-        None,
         ProposalOrigin::Proactive,
     );
     assert_eq!(attribution_pill(&proactive), Some("Proactive".to_owned()));
@@ -173,14 +161,12 @@ fn suggestion_titles_and_playbook_attribution_pills() {
     );
 
     let chat = mk_brief(
-        Suggestion::PlaybookCreate {
+        Suggestion::GuidelineCreate {
+            scope: GuidelineScope::General,
             name: "Deploy guard".into(),
-            prompt: "Verify rollout".into(),
-            autonomy: PlaybookAutonomy::AutonomousReadSubagents,
-            model: None,
+            text: "Verify rollout".into(),
             reason: "Repeated check".into(),
         },
-        None,
         ProposalOrigin::UserChat,
     );
     assert_eq!(attribution_pill(&chat), Some("From chat".to_owned()));
@@ -192,19 +178,17 @@ fn suggestion_titles_and_playbook_attribution_pills() {
             },
             None
         ),
-        "Create playbook “Deploy guard”"
+        "Create guideline “Deploy guard”"
     );
 
     let update = mk_brief(
-        Suggestion::PlaybookUpdate {
-            playbook_id: pb_id,
+        Suggestion::GuidelineUpdate {
+            guideline_id: gl_id,
+            scope: GuidelineScope::Categorizer,
             name: "Triage\u{202e}".into(),
-            prompt: "Updated prompt".into(),
-            autonomy: PlaybookAutonomy::AutonomousWriteSubagents,
-            model: None,
+            text: "Updated instructions".into(),
             reason: "Better accuracy".into(),
         },
-        None,
         ProposalOrigin::System,
     );
     assert_eq!(attribution_pill(&update), None);
@@ -223,7 +207,6 @@ fn suggestion_titles_and_playbook_attribution_pills() {
             text: "Reply by Friday".into(),
             due: Some("2026-12-25".parse().unwrap()),
         },
-        None,
         ProposalOrigin::System,
     );
     assert_eq!(
@@ -241,7 +224,6 @@ fn suggestion_titles_and_playbook_attribution_pills() {
         Suggestion::WorkstreamArchive {
             reason: "MR merged and Jira moved to Done.".into(),
         },
-        None,
         ProposalOrigin::Proactive,
     );
     assert_eq!(attribution_pill(&archive), Some("Proactive".to_owned()));
@@ -266,7 +248,6 @@ fn suggestion_titles_and_playbook_attribution_pills() {
             }],
             reason: "Unrelated lunch chatter".into(),
         },
-        None,
         ProposalOrigin::Proactive,
     );
     assert_eq!(
@@ -298,7 +279,6 @@ fn suggestion_titles_and_playbook_attribution_pills() {
             ],
             reason: "Categorizer mistake".into(),
         },
-        None,
         ProposalOrigin::Proactive,
     );
     assert_eq!(
@@ -318,17 +298,10 @@ fn suggestion_titles_and_playbook_attribution_pills() {
         "Write folders"
     );
     assert_eq!(
-        autonomy_label(PlaybookAutonomy::ProposeOnly),
-        "Propose only"
+        guideline_scope_label(GuidelineScope::Categorizer),
+        "Categorizer"
     );
-    assert_eq!(
-        autonomy_label(PlaybookAutonomy::AutonomousReadSubagents),
-        "Auto read"
-    );
-    assert_eq!(
-        autonomy_label(PlaybookAutonomy::AutonomousWriteSubagents),
-        "Auto write"
-    );
+    assert_eq!(guideline_scope_label(GuidelineScope::General), "General");
 }
 
 #[gpui::test]

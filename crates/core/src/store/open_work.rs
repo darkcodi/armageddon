@@ -30,7 +30,7 @@ pub struct OpenWorkstreamSummary {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenRunSummary {
     pub id: SessionId,
-    pub playbook: Option<String>,
+    pub label: Option<String>,
     pub workstream: Option<WorkstreamId>,
     pub state: String,
     pub started_at: Timestamp,
@@ -108,7 +108,7 @@ impl Store {
     ///   proposals were open at `ts`.
     pub fn open_work_for_event(
         &self,
-        bridge: &BridgeId,
+        _bridge: &BridgeId,
         subject: &Ref,
         refs: &[Ref],
         at: Option<Timestamp>,
@@ -127,15 +127,7 @@ impl Store {
             }
         }
 
-        // Subject keys matched against `playbook_runs.subject_key` accept both raw refs and
-        // `<bridge>:<ref>` keys.
-        let mut subject_keys = candidate_refs.clone();
-        for r in &candidate_refs {
-            subject_keys.push(format!("{bridge}:{r}"));
-        }
-
         let refs_json = json_strings(&candidate_refs)?;
-        let keys_json = json_strings(&subject_keys)?;
 
         let tx = self.conn.unchecked_transaction()?;
 
@@ -214,52 +206,39 @@ impl Store {
 
         let ws_json = json_strings(&matched_ws_ids)?;
 
-        // 3. Active (or historically active) agent runs linked to matched workstreams or
-        //    playbook runs with a matching subject_key.
+        // 3. Active (or historically active) agent runs linked to matched workstreams.
         let mut runs = Vec::new();
         {
             let mut stmt = match at_ns {
                 None => tx.prepare_cached(
-                    "SELECT s.id, pb.name, s.workstream_id, s.state_name, s.started_at
+                    "SELECT s.id, s.label, s.workstream_id, s.state_name, s.started_at
                      FROM agent_sessions s
-                     LEFT JOIN playbook_runs pr ON pr.session_id = s.id
-                     LEFT JOIN playbooks pb ON pb.id = pr.playbook_id
                      WHERE s.state_name NOT IN ('done', 'stopped', 'failed')
-                       AND (
-                         (s.workstream_id IS NOT NULL
-                           AND s.workstream_id IN (SELECT value FROM json_each(?1)))
-                         OR (pr.subject_key IS NOT NULL
-                           AND pr.subject_key IN (SELECT value FROM json_each(?2)))
-                       )
+                       AND s.workstream_id IS NOT NULL
+                       AND s.workstream_id IN (SELECT value FROM json_each(?1))
                      ORDER BY s.started_at DESC, s.seq DESC
-                     LIMIT ?3",
+                     LIMIT ?2",
                 )?,
                 Some(_) => tx.prepare_cached(
-                    "SELECT s.id, pb.name, s.workstream_id, s.state_name, s.started_at
+                    "SELECT s.id, s.label, s.workstream_id, s.state_name, s.started_at
                      FROM agent_sessions s
-                     LEFT JOIN playbook_runs pr ON pr.session_id = s.id
-                     LEFT JOIN playbooks pb ON pb.id = pr.playbook_id
-                     WHERE s.started_at <= ?3
-                       AND (s.ended_at IS NULL OR s.ended_at > ?3)
-                       AND (
-                         (s.workstream_id IS NOT NULL
-                           AND s.workstream_id IN (SELECT value FROM json_each(?1)))
-                         OR (pr.subject_key IS NOT NULL
-                           AND pr.subject_key IN (SELECT value FROM json_each(?2)))
-                       )
+                     WHERE s.started_at <= ?2
+                       AND (s.ended_at IS NULL OR s.ended_at > ?2)
+                       AND s.workstream_id IS NOT NULL
+                       AND s.workstream_id IN (SELECT value FROM json_each(?1))
                      ORDER BY s.started_at DESC, s.seq DESC
-                     LIMIT ?4",
+                     LIMIT ?3",
                 )?,
             };
             let limit = i64::try_from(MAX_RUNS).unwrap_or(10);
             let mut rows = match at_ns {
-                None => stmt.query(params![&ws_json, &keys_json, limit])?,
-                Some(ts) => stmt.query(params![&ws_json, &keys_json, ts, limit])?,
+                None => stmt.query(params![&ws_json, limit])?,
+                Some(ts) => stmt.query(params![&ws_json, ts, limit])?,
             };
             while let Some(row) = rows.next()? {
                 let id = SessionId::try_from(row.get::<_, String>(0)?)
                     .map_err(|e| StoreError::decode("session id", e))?;
-                let playbook: Option<String> = row.get(1)?;
+                let label: Option<String> = row.get(1)?;
                 let workstream = row
                     .get::<_, Option<String>>(2)?
                     .map(WorkstreamId::try_from)
@@ -269,7 +248,7 @@ impl Store {
                 let started_at = from_ns(row.get(4)?);
                 runs.push(OpenRunSummary {
                     id,
-                    playbook,
+                    label,
                     workstream,
                     state,
                     started_at,
@@ -360,9 +339,6 @@ impl Store {
 mod tests {
     use armageddon_proto::local_api::agents::SessionState;
     use armageddon_proto::local_api::ids::ModelName;
-    use armageddon_proto::local_api::playbooks::{
-        CreatePlaybook, PlaybookAutonomy, PlaybookBudget,
-    };
     use armageddon_proto::local_api::proposals::{AgentKind, SubagentCapability};
     use armageddon_proto::local_api::workstreams::{
         AddNote, CreateWorkstream, Priority, SetWorkstreamState, WorkstreamState,
@@ -402,8 +378,7 @@ mod tests {
             capability: SubagentCapability::ReadOnly,
             workstream,
             parent_session: None,
-            playbook: None,
-            label: None,
+            label: Some(format!("Task {n}")),
             cwd: format!("/runs/{n}"),
             claude_session_id: format!("0193f000-0000-7000-8000-{n:012}"),
             model: ModelName::try_from("sonnet").unwrap(),
@@ -559,27 +534,9 @@ mod tests {
 
         let ws_future = make_ws(&mut store, "ws-key-3", "Created later", "10:25");
 
-        // Playbook + runs.
-        let pb = store
-            .create_playbook(
-                &CreatePlaybook {
-                    name: "Follow up".into(),
-                    enabled: true,
-                    prompt: "When a message asks a question, draft a reply.".into(),
-                    autonomy: PlaybookAutonomy::ProposeOnly,
-                    model: Some(ModelName::try_from("sonnet").unwrap()),
-                    budget: PlaybookBudget::default(),
-                    preset: None,
-                },
-                ts("09:30"),
-            )
-            .unwrap();
-
         let ses_active = insert_session(&mut store, 1, Some(ws_open.clone()), "10:01", None);
-        let ses_done_later = insert_session(&mut store, 2, None, "10:02", Some("10:16"));
-        store
-            .record_playbook_run(&ses_done_later, &pb.id, subject.as_str(), ts("10:02"))
-            .unwrap();
+        let ses_done_later =
+            insert_session(&mut store, 2, Some(ws_open.clone()), "10:02", Some("10:16"));
         let ses_future = insert_session(&mut store, 3, Some(ws_open.clone()), "10:25", None);
 
         // Proposals.
@@ -660,8 +617,8 @@ mod tests {
 
         let hist_runs: Vec<_> = hist.runs.iter().map(|r| r.id.clone()).collect();
         assert_eq!(hist_runs, vec![ses_done_later.clone(), ses_active.clone()]);
-        let pb_run = hist.runs.iter().find(|r| r.id == ses_done_later).unwrap();
-        assert_eq!(pb_run.playbook.as_deref(), Some("Follow up"));
+        let done_run = hist.runs.iter().find(|r| r.id == ses_done_later).unwrap();
+        assert_eq!(done_run.label.as_deref(), Some("Task 2"));
 
         let hist_props: Vec<_> = hist.proposals.iter().map(|p| p.id.clone()).collect();
         assert_eq!(

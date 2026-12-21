@@ -4,7 +4,7 @@
 
 use armageddon_proto::local_api::bounds::MAX_LABEL_CHARS;
 use armageddon_proto::local_api::dev::{DevPropose, Target};
-use armageddon_proto::local_api::ids::{PlaybookId, SessionId};
+use armageddon_proto::local_api::ids::SessionId;
 use armageddon_proto::local_api::proposals::{
     AgentKind, Author, CheckedBy, PreconditionDisplay, ProposalOrigin, Provenance,
 };
@@ -29,9 +29,8 @@ use crate::store::{Store, StoreError};
 /// The states of a card its session still has open: waiting on you, put away by you, gone stale,
 /// or blocked by a failed precondition check, with nothing sent. A new proposal of the same
 /// action revises it, each keeping what you chose: a deferred one comes back at its time with
-/// the newest draft, a hidden one stays hidden.
-pub(crate) const OPEN: &str =
-    "('pending', 'counting_down', 'stale', 'not_sent', 'deferred', 'hidden')";
+/// the newest draft.
+pub(crate) const OPEN: &str = "('pending', 'counting_down', 'stale', 'not_sent', 'deferred')";
 
 /// A key seen on any revision: the proposal it made or revised.
 pub(super) const BY_AGENT_KEY: &str = "SELECT proposal_id FROM revisions WHERE agent_key = ?1";
@@ -42,7 +41,7 @@ pub(super) const OPEN_OF: &str = "SELECT id FROM proposals
        AND orphaned = 0 AND state_name IN {OPEN}
      ORDER BY seq DESC LIMIT 1";
 
-pub(super) const SESSION: &str = "SELECT seq, kind, workstream_id, playbook_id, ended_at
+pub(super) const SESSION: &str = "SELECT seq, kind, workstream_id, ended_at
      FROM agent_sessions WHERE id = ?1";
 
 /// What an agent's proposal came to.
@@ -122,20 +121,14 @@ impl Store {
             ));
         }
 
-        type SessionRow = (i64, String, Option<String>, Option<String>, Option<i64>);
+        type SessionRow = (i64, String, Option<String>, Option<i64>);
         let found: Option<SessionRow> = tx
             .prepare_cached(SESSION)?
             .query_row([session.as_str()], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             })
             .optional()?;
-        let Some((seq, kind, workstream, session_playbook, ended_at)) = found else {
+        let Some((seq, kind, workstream, ended_at)) = found else {
             return Err(not_found(format!("no session {session}")));
         };
         if ended_at.is_some() {
@@ -148,15 +141,7 @@ impl Store {
         let workstream: Option<WorkstreamId> = workstream
             .map(|w| checked("workstream id", w))
             .transpose()?;
-        let session_playbook: Option<PlaybookId> = session_playbook
-            .map(|p| checked("playbook id", p))
-            .transpose()?;
-        let playbook_id = extras.playbook_id.as_ref().or(session_playbook.as_ref());
-        let origin = extras.origin.unwrap_or(if playbook_id.is_some() {
-            ProposalOrigin::Playbook
-        } else {
-            ProposalOrigin::Proactive
-        });
+        let origin = extras.origin.unwrap_or(ProposalOrigin::Proactive);
         let author = match kind {
             AgentKind::Lead => Author::Lead {
                 session: session.clone(),
@@ -173,14 +158,7 @@ impl Store {
             session: session.clone(),
         };
 
-        let made = match make_with_extras(&tx, params, extras, check) {
-            Ok(made) => made,
-            Err(e) => {
-                // Nothing is written before it but a rule's count of what it stopped.
-                tx.commit()?;
-                return Err(e);
-            }
-        };
+        let made = make_with_extras(&tx, params, extras, check)?;
         let at = ns(Timestamp::from(now))?;
         let mut out = Executed::default();
         if let Some(id) = &workstream {
@@ -206,7 +184,6 @@ impl Store {
                 &tx,
                 Some(seq),
                 workstream.as_ref(),
-                playbook_id,
                 origin,
                 params,
                 &packet,
@@ -508,7 +485,6 @@ impl Store {
             | ProposalState::Stale { .. }
             | ProposalState::NotSent { .. }
             | ProposalState::Deferred { .. }
-            | ProposalState::Hidden { .. }
             | ProposalState::Failed { .. }
             | ProposalState::Expired { .. } => {
                 set_state(&tx, id, &withdrawn, now.as_jiff())?;
@@ -547,7 +523,6 @@ pub(super) fn insert_card(
     tx: &rusqlite::Connection,
     seq: Option<i64>,
     workstream: Option<&WorkstreamId>,
-    playbook_id: Option<&PlaybookId>,
     origin: ProposalOrigin,
     params: &DevPropose,
     packet: &armageddon_proto::local_api::proposals::Packet,
@@ -561,16 +536,15 @@ pub(super) fn insert_card(
     let pending = ProposalState::Pending;
     tx.prepare_cached(
         "INSERT INTO proposals
-                   (id, workstream_id, playbook_id, origin, created_at, about, place, cause,
+                   (id, workstream_id, origin, created_at, about, place, cause,
                     why_now, bridge_id, kind, revision, state, state_name, state_at, needs_you,
                     target, agent_session)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?13, ?5, ?14,
-                         ?15, ?16)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, ?12, ?4, ?13,
+                         ?14, ?15)",
     )?
     .execute(params![
         id.as_str(),
         workstream.map(WorkstreamId::as_str),
-        playbook_id.map(PlaybookId::as_str),
         origin_str(origin),
         at,
         json(made.about.as_ref())?,

@@ -13,7 +13,7 @@
 //!   and hold what you watch for, promised and noted.
 //! - **Your own event** is matched to the action it is the result of, whichever comes first
 //!   ([`results`]); a change to the event a card acts on makes it **stale** ([`stale`]).
-//! - **Suggestions** ([`suggest`]): the daemon's own, from playbooks with no model; nothing
+//! - **Suggestions** ([`suggest`]): proposals the daemon runs itself when accepted; nothing
 //!   approves one into a send.
 //! - **Autonomy** ([`autonomy`]) decides what a proposal's level does when it is made, and
 //!   whether Approve sends at once or counts down.
@@ -48,7 +48,6 @@ mod push;
 pub use push::PushDraft;
 mod read;
 mod recent;
-pub(in crate::store) mod reeval;
 mod removed;
 mod results;
 mod stale;
@@ -57,7 +56,6 @@ mod suggest;
 pub(super) mod tests;
 mod workstreams;
 
-pub(in crate::store) use activity::flush_run_hides;
 pub use agent::AgentProposed;
 pub(super) use autonomy::revision as autonomy_revision;
 pub use propose::{NewProposalPrecondition, ProposalExtras};
@@ -74,9 +72,8 @@ pub(super) use workstreams::read::{found, head as search_head};
 pub use workstreams::{WATCH_GRACE, WATCH_LIFE};
 
 use armageddon_proto::error::Problem;
-use armageddon_proto::local_api::ids::PlaybookId;
 use armageddon_proto::local_api::proposals::{
-    ActionBrief, Author, Defer, PlaybookRef, ProposalOrigin, Suggestion, What,
+    ActionBrief, Author, Defer, ProposalOrigin, Suggestion, What,
 };
 use armageddon_proto::local_api::workstreams::WorkstreamTitle;
 use armageddon_proto::local_api::{
@@ -229,7 +226,6 @@ struct Row {
     seq: i64,
     id: ProposalId,
     workstream: Option<WorkstreamId>,
-    playbook: Option<PlaybookId>,
     origin: ProposalOrigin,
     created_at: Timestamp,
     about: Option<Actor>,
@@ -259,8 +255,7 @@ impl Row {
 }
 
 const ROW_COLUMNS: &str = "seq, id, workstream_id, created_at, about, place, cause, why_now, \
-                           bridge_id, kind, suggestion, revision, state, orphaned, \
-                           playbook_id, origin";
+                           bridge_id, kind, suggestion, revision, state, orphaned, origin";
 
 fn decode<T>(what: &'static str, text: Option<String>) -> Result<Option<T>, StoreError>
 where
@@ -295,15 +290,13 @@ fn read_row(row: &rusqlite::Row<'_>) -> Result<Row, StoreError> {
     };
     let workstream: Option<String> = row.get(2)?;
     let state: String = row.get(12)?;
-    let playbook: Option<String> = row.get(14)?;
-    let origin: String = row.get(15)?;
+    let origin: String = row.get(14)?;
     Ok(Row {
         seq: row.get(0)?,
         id: checked("proposal id", row.get(1)?)?,
         workstream: workstream
             .map(|w| checked("workstream id", w))
             .transpose()?,
-        playbook: playbook.map(|p| checked("playbook id", p)).transpose()?,
         origin: parse_origin(&origin)?,
         created_at: from_ns(row.get(3)?),
         about: decode("about", row.get(4)?)?,
@@ -318,7 +311,6 @@ fn read_row(row: &rusqlite::Row<'_>) -> Result<Row, StoreError> {
 
 pub(super) fn origin_str(origin: ProposalOrigin) -> &'static str {
     match origin {
-        ProposalOrigin::Playbook => "playbook",
         ProposalOrigin::Proactive => "proactive",
         ProposalOrigin::UserChat => "user_chat",
         ProposalOrigin::System => "system",
@@ -327,27 +319,11 @@ pub(super) fn origin_str(origin: ProposalOrigin) -> &'static str {
 
 pub(super) fn parse_origin(text: &str) -> Result<ProposalOrigin, StoreError> {
     match text {
-        "playbook" => Ok(ProposalOrigin::Playbook),
         "proactive" => Ok(ProposalOrigin::Proactive),
         "user_chat" => Ok(ProposalOrigin::UserChat),
         "system" => Ok(ProposalOrigin::System),
         other => Err(StoreError::decode("proposal origin", other)),
     }
-}
-
-pub(super) fn playbook_ref(
-    conn: &Connection,
-    id: Option<&PlaybookId>,
-) -> Result<Option<PlaybookRef>, StoreError> {
-    let Some(id) = id else { return Ok(None) };
-    let name: Option<String> = conn
-        .prepare_cached("SELECT name FROM playbooks WHERE id = ?1")?
-        .query_row([id.as_str()], |r| r.get(0))
-        .optional()?;
-    Ok(name.map(|name| PlaybookRef {
-        id: id.clone(),
-        name,
-    }))
 }
 
 fn load(conn: &Connection, id: &ProposalId) -> Result<Option<Row>, StoreError> {
@@ -464,7 +440,6 @@ fn brief(conn: &Connection, row: &Row) -> Result<ProposalBrief, StoreError> {
         why_now: row.why_now.clone(),
         needs_you: row.state.needs_you(),
         state: row.state.clone(),
-        playbook: playbook_ref(conn, row.playbook.as_ref())?,
         origin: row.origin,
     })
 }
@@ -583,7 +558,6 @@ fn state_str(name: StateName) -> &'static str {
         StateName::Expired => "expired",
         StateName::Stale => "stale",
         StateName::Deferred => "deferred",
-        StateName::Hidden => "hidden",
         StateName::Rejected => "rejected",
         StateName::Dismissed => "dismissed",
         StateName::Accepted => "accepted",

@@ -34,7 +34,7 @@ fn input_schema(tool: McpTool) -> Value {
         McpTool::SpawnSubagent => "label",
         McpTool::ProposeSubagent => "title",
         McpTool::ProposeAddFolder => "path",
-        McpTool::ProposePlaybook => "name",
+        McpTool::ProposeGuideline => "name",
         McpTool::ProposePromise => "text",
         McpTool::ProposeGitPush => "branch",
         McpTool::ProposeArchiveWorkstream | McpTool::ProposeUnlinkEvents => "reason",

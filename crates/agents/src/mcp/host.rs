@@ -6,10 +6,6 @@
 //! - **The run's record is the daemon's.** [`ToolHost::run`] is read for every list and
 //!   every call. The agent kind, capability, turn source, whether the run is live, and its
 //!   workstream come from it, never from `armctl mcp` or the model.
-//! - **Deterministic playbook enforcement for `spawn_subagent`.** When `turn_source` is
-//!   [`TurnSource::EventDriven`], `spawn_subagent` requires a `playbook_id` naming an enabled
-//!   playbook whose [`PlaybookAutonomy`] permits the requested [`SubagentCapability`].
-//!   Otherwise the MCP server refuses the call and directs the Lead to call `propose_subagent`.
 //! - **Every tool is safe to repeat.** Each writing tool receives a [`CallKey`]: SHA-256 over
 //!   the run, the tool and JCS of its arguments.
 //! - **No tool approves** (I1). Proposal tools create proposals that the person approves.
@@ -17,15 +13,14 @@
 
 use std::path::PathBuf;
 
-use armageddon_proto::local_api::ids::{PlaybookId, WorkstreamId};
-use armageddon_proto::local_api::playbooks::PlaybookAutonomy;
+use armageddon_proto::local_api::ids::WorkstreamId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::catalogue::{
     AskUser, BridgeRequest, EventsGet, EventsSearch, PinSet, ProposeAction, ProposeAddFolder,
-    ProposeArchiveWorkstream, ProposeGitPush, ProposePlaybook, ProposePromise, ProposeSubagent,
+    ProposeArchiveWorkstream, ProposeGitPush, ProposeGuideline, ProposePromise, ProposeSubagent,
     ProposeUnlinkEvents, SpawnSubagent, WithdrawProposal, WorkstreamGet, WorkstreamNote,
 };
 use crate::model::{AgentKind, McpTool, SubagentCapability};
@@ -39,36 +34,6 @@ pub enum TurnSource {
     EventDriven,
     UserDriven,
 }
-
-/// Playbook permission snapshot returned by the daemon for deterministic `spawn_subagent` checks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PlaybookPermission {
-    pub enabled: bool,
-    pub autonomy: PlaybookAutonomy,
-}
-
-impl PlaybookPermission {
-    /// Returns whether this playbook permits autonomously spawning a subagent with `capability`.
-    pub fn permits(self, capability: SubagentCapability) -> bool {
-        if !self.enabled {
-            return false;
-        }
-        match self.autonomy {
-            PlaybookAutonomy::ProposeOnly => false,
-            PlaybookAutonomy::AutonomousReadSubagents => capability == SubagentCapability::ReadOnly,
-            PlaybookAutonomy::AutonomousWriteSubagents => true,
-        }
-    }
-}
-
-/// Refusal message when `spawn_subagent` is called on an `EventDriven` turn without `playbook_id`.
-pub const SPAWN_PLAYBOOK_REQUIRED: &str = "On event-driven turns, spawn_subagent requires playbook_id citing an enabled playbook \
-     whose autonomy permits the requested capability. Call propose_subagent instead so the \
-     person can approve it.";
-
-/// Refusal message when the cited playbook is missing, disabled, or lacks sufficient autonomy.
-pub const SPAWN_PLAYBOOK_NOT_PERMITTED: &str = "The cited playbook is disabled, unknown, or its autonomy does not permit spawning this \
-     subagent capability automatically. Call propose_subagent instead so the person can approve it.";
 
 /// The run a connection serves, as the daemon names it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -92,8 +57,7 @@ pub struct RunRecord {
     pub workstream: Option<WorkstreamId>,
 }
 
-/// What a run may propose. In v0.3.0 all proposals go through playbook attribution and origin;
-/// legacy `Proposes::Reply` has been removed.
+/// What a run may propose.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "proposes")]
 pub enum Proposes {
@@ -171,7 +135,7 @@ pub enum DoneWords {
     SubagentSpawned,
     SubagentProposed,
     FolderProposed,
-    PlaybookProposed,
+    GuidelineProposed,
     PromiseProposed,
     GitPushProposed,
     WorkstreamArchiveProposed,
@@ -217,8 +181,8 @@ impl DoneWords {
             Self::FolderProposed => {
                 "Folder access suggestion saved for the person to review. No access was granted."
             }
-            Self::PlaybookProposed => {
-                "Playbook suggestion saved for the person to review. Nothing changed yet."
+            Self::GuidelineProposed => {
+                "Guideline suggestion saved for the person to review. Nothing changed yet."
             }
             Self::PromiseProposed => {
                 "Promise suggestion saved for the person to review. It has not been added yet."
@@ -277,15 +241,6 @@ pub type ToolResult<T> = Result<T, ToolError>;
 pub trait ToolHost: Send + Sync {
     /// The daemon's record of the run; `None` for a run it doesn't know.
     fn run(&self, run: &RunRef) -> BoxFuture<'_, Option<RunRecord>>;
-
-    /// Looks up a playbook's enabled flag and autonomy level for deterministic `spawn_subagent`
-    /// enforcement on event-driven turns.
-    fn playbook_permission(
-        &self,
-        _playbook_id: PlaybookId,
-    ) -> BoxFuture<'_, Option<PlaybookPermission>> {
-        Box::pin(async { None })
-    }
 
     fn events_search(&self, run: &RunRef, a: EventsSearch) -> BoxFuture<'_, ToolResult<Data>>;
     fn events_get(&self, run: &RunRef, a: EventsGet) -> BoxFuture<'_, ToolResult<Data>>;
@@ -360,15 +315,15 @@ pub trait ToolHost: Send + Sync {
             ))))
         })
     }
-    fn propose_playbook(
+    fn propose_guideline(
         &self,
         _run: &RunRef,
         _key: CallKey,
-        _a: ProposePlaybook,
+        _a: ProposeGuideline,
     ) -> BoxFuture<'_, ToolResult<Done>> {
         Box::pin(async move {
             Err(ToolError::Refused(Data::from(serde_json::json!(
-                "propose_playbook is not supported by this host."
+                "propose_guideline is not supported by this host."
             ))))
         })
     }

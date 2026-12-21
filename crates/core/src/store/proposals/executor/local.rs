@@ -7,8 +7,8 @@
 use armageddon_proto::local_api::WorkstreamId;
 use armageddon_proto::local_api::bounds::MAX_LABEL_CHARS;
 use armageddon_proto::text::cleaned;
-use armageddon_proto::vocab::{REMOTE_REF_AT, RULE};
-use armageddon_proto::{BridgeId, IdempotencyKey, PreconditionName, Timestamp};
+use armageddon_proto::vocab::REMOTE_REF_AT;
+use armageddon_proto::{IdempotencyKey, PreconditionName, Timestamp};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::{
@@ -16,7 +16,6 @@ use super::{
     load, never_began, settle, unknown_daemon,
 };
 use crate::effects::{Effect, Executed, NotRun, PushAnswer, RefAnswer};
-use crate::store::rules;
 use crate::store::time::from_ns;
 use crate::store::{Store, StoreError};
 
@@ -156,16 +155,6 @@ pub(super) fn start(
     out: &mut Executed,
 ) -> Result<(), StoreError> {
     let t = target(conn, a)?;
-    if let Some((rule, _)) = super::super::push::never_rule(conn, &a.bridge, None, &t.branch)? {
-        rules::applied(conn, &rule)?;
-        a.finding = Some(Finding {
-            precondition: name(RULE)?,
-            found: Some(cut(&rule.title.name)),
-            changed_at: None,
-        });
-        settle(a, ActionState::NotSent, now);
-        return Ok(());
-    }
     let body: Vec<u8> = conn
         .prepare_cached("SELECT body FROM actions WHERE idempotency_key = ?1")?
         .query_row([a.key.as_str()], |row| row.get(0))?;
@@ -217,17 +206,6 @@ fn not_current(conn: &Connection, a: &mut Action, now: Timestamp) -> Result<(), 
     } else if a.orphaned {
         settle(a, ActionState::NotSent, now);
     } else {
-        let t = target(conn, a)?;
-        if let Some((rule, _)) = super::super::push::never_rule(conn, &a.bridge, None, &t.branch)? {
-            rules::applied(conn, &rule)?;
-            a.finding = Some(Finding {
-                precondition: name(RULE)?,
-                found: Some(cut(&rule.title.name)),
-                changed_at: None,
-            });
-            settle(a, ActionState::NotSent, now);
-            return Ok(());
-        }
         a.finding = Some(refusal(conn, a)?.unwrap_or(Finding {
             precondition: name(super::super::push::LOCAL_FIX)?,
             found: None,
@@ -349,9 +327,9 @@ impl Store {
         now: jiff::Timestamp,
     ) -> Result<bool, StoreError> {
         let tx = self.conn.unchecked_transaction()?;
-        let row: Option<(String, Option<String>, String, String)> = tx
+        let row: Option<(Option<String>, String)> = tx
             .prepare_cached(
-                "SELECT a.bridge_id, s.workstream_id, s.folder, s.branch
+                "SELECT s.workstream_id, s.folder
                  FROM actions a
                  JOIN local_calls l USING (idempotency_key)
                  JOIN approvals p USING (idempotency_key)
@@ -363,10 +341,10 @@ impl Store {
             )?
             .query_row(
                 params![key.as_str(), call, super::super::ns(Timestamp::from(now))?],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let Some((bridge, ws_id, folder, branch)) = row else {
+        let Some((ws_id, folder)) = row else {
             return Ok(false);
         };
         if let Some(ws_raw) = ws_id {
@@ -379,9 +357,7 @@ impl Store {
                 return Ok(false);
             }
         }
-        let bridge: BridgeId = checked("bridge", &bridge)?;
-        let blocked = super::super::push::never_rule(&tx, &bridge, None, &branch)?.is_some();
-        Ok(!blocked)
+        Ok(true)
     }
 
     pub fn push_answered(

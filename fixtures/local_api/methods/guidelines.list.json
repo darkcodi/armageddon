@@ -1,0 +1,31 @@
+{
+  "request": {
+    "id": 273,
+    "method": "guidelines.list"
+  },
+  "response": {
+    "id": 273,
+    "result": {
+      "guidelines": [
+        {
+          "id": "gl_01JFW000000000000000CATEG1",
+          "scope": "categorizer",
+          "name": "Group PRs with tickets",
+          "text": "Group merge requests with their linked Jira tickets.",
+          "enabled": true,
+          "created_at": "2026-12-15T08:50:00Z",
+          "updated_at": "2026-12-15T08:50:00Z"
+        },
+        {
+          "id": "gl_01JFW000000000000000REPLY1",
+          "scope": "general",
+          "name": "One MR per subagent",
+          "text": "Don't review more than 1 MR in each subagent.",
+          "enabled": true,
+          "created_at": "2026-12-15T09:00:00Z",
+          "updated_at": "2026-12-15T09:00:00Z"
+        }
+      ]
+    }
+  }
+}

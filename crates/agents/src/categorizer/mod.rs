@@ -1,8 +1,8 @@
 //! The Categorizer: batches incoming events and routes them into active workstreams,
 //! pending workstream proposals, new workstream proposals, or discards them.
 //!
-//! Zero playbooks appear anywhere in the Categorizer. Playbook evaluation happens inside each
-//! workstream's persistent Lead agent.
+//! Only enabled `categorizer` guidelines are injected here; `general` guidelines apply only to
+//! Workstream Leads and Subagents.
 
 pub mod cluster;
 pub mod collector;
@@ -35,7 +35,7 @@ pub use schema::{
 };
 
 use crate::model::AgentKind;
-use crate::prompt::{Nonce, PromptError, mask_tokens};
+use crate::prompt::{GuidelineEntry, Nonce, PromptError, mask_tokens};
 use crate::runtime::{Inference, InferenceError, generate};
 use crate::spec::{Budget, InferenceRequest};
 
@@ -140,7 +140,7 @@ pub struct CategorizerInput {
     pub events: Vec<CategorizerEvent>,
     pub active_workstreams: Vec<ActiveWorkstream>,
     pub pending_proposals: Vec<PendingProposal>,
-    pub categorizer_notes: String,
+    pub guidelines: Vec<GuidelineEntry>,
 }
 
 /// One event's settled decision from the Categorizer.
@@ -277,7 +277,7 @@ pub async fn categorize(
             .map(|(i, ev)| event_view(i, ev))
             .collect(),
     };
-    let built = build_prompt(nonce, &data, &input.categorizer_notes)?;
+    let built = build_prompt(nonce, &data, &input.guidelines)?;
     let budget = config.budget_usd.and_then(|u| Budget::usd(u).ok());
     let req = InferenceRequest {
         kind: AgentKind::Categorizer,
@@ -394,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn prompt_has_zero_playbooks_and_separates_notes_from_untrusted_data() {
+    fn prompt_separates_categorizer_guidelines_from_untrusted_data() {
         let nonce = Nonce::fixed([0xab; 16]);
         let data = CategorizerData {
             active_workstreams: vec![ActiveWorkstream {
@@ -415,22 +415,24 @@ mod tests {
             }],
             events: vec![event_view(0, &sample_event(1))],
         };
-        let notes = "Route anything mentioning PAY-42 to Refund rounding.";
-        let built = build_prompt(nonce, &data, notes).unwrap();
+        let guidelines = vec![GuidelineEntry {
+            id: None,
+            name: "PAY-42 routing".into(),
+            text: "Route anything mentioning PAY-42 to Refund rounding.".into(),
+        }];
+        let built = build_prompt(nonce, &data, &guidelines).unwrap();
 
-        // Zero playbook references in system prompt, guidance, or data block
-        assert!(!built.system().to_lowercase().contains("playbook_id"));
+        // Zero playbook references anywhere in prompt or schema
+        assert!(!built.system().to_lowercase().contains("playbook"));
         assert!(!built.data().unwrap().to_lowercase().contains("playbook"));
-
-        // Schema has zero playbook fields
         let schema_str = crate::runtime::schema_for::<CategorizeAnswer>().to_string();
         assert!(!schema_str.to_lowercase().contains("playbook"));
 
-        // categorizer_notes are inside <<<GUIDANCE n>>>, NOT inside <<<DATA n>>>
+        // Categorizer guidelines are inside <<<GUIDANCE n>>>, NOT inside <<<DATA n>>>
         let guidance = built.guidance().expect("guidance block present");
-        assert!(guidance.contains(notes));
+        assert!(guidance.contains("Route anything mentioning PAY-42 to Refund rounding."));
         let data_block = built.data().expect("data block present");
-        assert!(!data_block.contains(notes));
+        assert!(!data_block.contains("Route anything mentioning PAY-42 to Refund rounding."));
         let user = built.user();
         let g_pos = user.find("<<<GUIDANCE").unwrap();
         let d_pos = user.find("<<<DATA").unwrap();

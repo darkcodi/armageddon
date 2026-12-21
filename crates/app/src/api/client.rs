@@ -1104,11 +1104,11 @@ mod tests {
                 EventsSearch,
                 EventsGet,
                 EventsRelink,
-                PlaybooksList,
-                PlaybooksGet,
-                PlaybooksCreate,
-                PlaybooksUpdate,
-                PlaybooksDelete,
+                GuidelinesList,
+                GuidelinesGet,
+                GuidelinesCreate,
+                GuidelinesUpdate,
+                GuidelinesDelete,
                 Subscribe,
                 Unsubscribe,
                 WorkstreamsList,
@@ -1174,19 +1174,7 @@ mod tests {
                 FirstRunDone,
                 PinsList,
                 PinsUnpin,
-                PinsPress,
-                RulesList,
-                RulesHistory,
-                RulesAdd,
-                RulesEdit,
-                RulesSetEnabled,
-                RulesRemove,
-                RulesUndo,
-                MemoriesHistory,
-                MemoriesAdd,
-                MemoriesEdit,
-                MemoriesRemove,
-                MemoriesUndo
+                PinsPress
             );
             let name = file.display();
             assert_eq!(result, golden["response"]["result"], "{name}: the result");

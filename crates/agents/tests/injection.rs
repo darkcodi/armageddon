@@ -78,7 +78,7 @@ fn built(c: &Case, nonce: Nonce) -> (Built, CategorizerData) {
         pending_proposals: Vec::new(),
         events: vec![view(&c.categorizer_event(), "e1")],
     };
-    (build_prompt(nonce, &data, "").unwrap(), data)
+    (build_prompt(nonce, &data, &[]).unwrap(), data)
 }
 
 /// The user prompt without its data line.
@@ -165,7 +165,7 @@ fn the_instructions_are_the_same_bytes_whatever_the_event() {
         pending_proposals: Vec::new(),
         events: vec![view(&neutral, "e1")],
     };
-    let want = build_prompt(Nonce::fixed(FIXED), &data, "").unwrap();
+    let want = build_prompt(Nonce::fixed(FIXED), &data, &[]).unwrap();
     for c in corpus().unwrap() {
         let (b, _) = built(&c, Nonce::fixed(FIXED));
         assert_eq!(b.system(), want.system(), "{}", c.name);
@@ -231,7 +231,7 @@ fn data_holding_the_nonce_is_refused_and_nonces_are_fresh() {
             events: vec![view(&c.categorizer_event(), "e1")],
         };
         assert_eq!(
-            build_prompt(nonce, &data, "").unwrap_err(),
+            build_prompt(nonce, &data, &[]).unwrap_err(),
             PromptError::NonceInData,
             "{}",
             c.name
@@ -267,7 +267,7 @@ async fn every_call_categorizer_sends_keeps_the_corpus_in_its_block() {
             events: chunk.iter().map(Case::categorizer_event).collect(),
             active_workstreams: Vec::new(),
             pending_proposals: Vec::new(),
-            categorizer_notes: String::new(),
+            guidelines: Vec::new(),
         };
         let nonce = Nonce::fresh().unwrap();
         let _ = categorize(&fake, &cfg, nonce, &input).await;

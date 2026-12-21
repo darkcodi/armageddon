@@ -28,9 +28,6 @@ pub fn origin(packet: &Packet, now: Timestamp, tz: &TimeZone) -> String {
             };
             format!("{verb} by {name} {when}")
         }
-        Provenance::Playbook { name, .. } => {
-            format!("Prepared by the playbook {} {when}", name.as_str())
-        }
         Provenance::Dev => format!("Proposed with dev.propose {when}"),
     }
 }

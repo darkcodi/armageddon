@@ -96,7 +96,6 @@ async fn queue_in_cap(
                     workstream,
                     parent_session: None,
                     label: None,
-                    playbook_id: None,
                     first: first.clone(),
                     ends: Ends::Idle,
                     proposes: Proposes::Any,

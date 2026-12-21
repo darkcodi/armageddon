@@ -288,14 +288,6 @@ impl Shell {
         true
     }
 
-    pub(crate) fn open_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.overlay_open || self.palette_open() {
-            return false;
-        }
-        self.go(Place::Home, window, cx);
-        true
-    }
-
     pub(crate) fn new_workstream(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.setup.is_some() || self.palette_open() {
             return;

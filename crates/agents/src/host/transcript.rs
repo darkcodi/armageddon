@@ -101,7 +101,7 @@ pub fn tool_call(name: &str, input: &Value) -> ToolCall {
                 session: None,
             }),
         (_, Some(McpTool::ProposeSubagent)) => Some(ToolCall::ProposeSubagent { proposal: None }),
-        (_, Some(McpTool::ProposePlaybook)) => Some(ToolCall::ProposePlaybook { proposal: None }),
+        (_, Some(McpTool::ProposeGuideline)) => Some(ToolCall::ProposeGuideline { proposal: None }),
         (_, Some(McpTool::ProposeAddFolder)) => {
             serde_json::from_value::<ProposeAddFolder>(input.clone())
                 .ok()

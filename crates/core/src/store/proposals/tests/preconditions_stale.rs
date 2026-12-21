@@ -88,7 +88,6 @@ fn working_session(store: &mut Store, n: u32, started: &str) -> SessionId {
         capability: SubagentCapability::ReadOnly,
         workstream: None,
         parent_session: None,
-        playbook: None,
         label: None,
         cwd: format!("/runs/{n}"),
         claude_session_id: format!("0193f000-0000-7000-8000-{n:012}"),
@@ -126,7 +125,6 @@ fn reply_params(bridge: &BridgeId, key: &str, target: &str, text: &str, now: &st
             risk: None,
             alternatives: vec![],
             prepared_at: ts(now),
-            finding: None,
             provenance: Provenance::Dev,
         }),
         context: DevContext {
@@ -617,7 +615,6 @@ fn working_session_in(
         capability: SubagentCapability::ReadOnly,
         workstream,
         parent_session: None,
-        playbook: None,
         label: Some(format!("session-{n}")),
         cwd: format!("/runs/{n}"),
         claude_session_id: format!("0193f000-0000-7000-8000-{n:012}"),
@@ -642,7 +639,7 @@ fn working_session_in(
 
 #[test]
 fn lead_can_withdraw_own_suggestions_subagent_proposals_and_legacy_workstream_proposals() {
-    use armageddon_proto::local_api::playbooks::PlaybookAutonomy;
+    use armageddon_proto::local_api::guidelines::GuidelineScope;
     use armageddon_proto::local_api::proposals::{ProposalOrigin, Suggestion};
     use armageddon_proto::local_api::workstreams::GetWorkstream;
 
@@ -717,7 +714,6 @@ fn lead_can_withdraw_own_suggestions_subagent_proposals_and_legacy_workstream_pr
             },
             ProposalOrigin::UserChat,
             None,
-            None,
             ts("09:05").as_jiff(),
         )
         .unwrap();
@@ -769,15 +765,13 @@ fn lead_can_withdraw_own_suggestions_subagent_proposals_and_legacy_workstream_pr
         .propose_suggestion_as_agent(
             &lead_a,
             None,
-            &Suggestion::PlaybookCreate {
+            &Suggestion::GuidelineCreate {
+                scope: GuidelineScope::General,
                 name: "Triage".into(),
-                prompt: "Check alerts".into(),
-                autonomy: PlaybookAutonomy::ProposeOnly,
-                model: None,
+                text: "Check alerts".into(),
                 reason: "Helpful".into(),
             },
             ProposalOrigin::Proactive,
-            None,
             None,
             ts("09:07").as_jiff(),
         )
@@ -800,7 +794,6 @@ fn lead_can_withdraw_own_suggestions_subagent_proposals_and_legacy_workstream_pr
                 reason: "All done".into(),
             },
             ProposalOrigin::Proactive,
-            None,
             None,
             ts("09:09").as_jiff(),
         )
@@ -852,14 +845,10 @@ fn lead_can_withdraw_own_suggestions_subagent_proposals_and_legacy_workstream_pr
     let (sys_sug, _) = store
         .propose_suggestion(
             Some(&ws_a),
-            &Suggestion::RuleAdd {
-                name: "Style findings".into(),
-                dismissed: 5,
-                since: ts("09:00"),
-                rule: None,
+            &Suggestion::BridgeSetup {
+                bridge: alpha.clone(),
             },
             ProposalOrigin::System,
-            None,
             None,
             ts("09:13").as_jiff(),
         )
@@ -924,7 +913,6 @@ fn withdraw_proposal_handles_deferred_hidden_failed_expired_countdown_and_refuse
                 due: None,
             },
             ProposalOrigin::Proactive,
-            None,
             None,
             ts("09:05").as_jiff(),
         )
@@ -1055,42 +1043,6 @@ fn withdraw_proposal_handles_deferred_hidden_failed_expired_countdown_and_refuse
             .0
     );
 
-    // Hidden proposal can also be withdrawn cleanly.
-    let (hidden_prop, _) = store
-        .propose_as_agent(
-            &lead,
-            &reply_params(&alpha, "k-hid", "alpha:msg:204", "Hidden draft", "09:12"),
-            &Accept,
-            ts("09:12").as_jiff(),
-        )
-        .unwrap();
-    let hidden_state = ProposalState::Hidden {
-        rule: armageddon_proto::local_api::proposals::RuleTitle {
-            id: "rule_01JFX000000000000000000001".parse().unwrap(),
-            name: "Hide noise".into(),
-        },
-    };
-    store
-        .connection()
-        .execute(
-            "UPDATE proposals SET state = ?2, state_name = 'hidden', needs_you = 0 WHERE id = ?1",
-            params![
-                hidden_prop.proposal.as_str(),
-                serde_json::to_string(&hidden_state).unwrap()
-            ],
-        )
-        .unwrap();
-    assert!(
-        store
-            .withdraw_proposal_by_agent(&hidden_prop.proposal, &lead, ts("09:13"))
-            .unwrap()
-            .0
-    );
-    assert!(matches!(
-        get(&store, &hidden_prop.proposal).brief.state,
-        ProposalState::Withdrawn { .. }
-    ));
-
     // Sent proposal is refused with Conflict.
     let (sent_prop, _) = store
         .propose_as_agent(
@@ -1133,7 +1085,6 @@ fn withdraw_proposal_handles_deferred_hidden_failed_expired_countdown_and_refuse
             },
             ProposalOrigin::UserChat,
             None,
-            None,
             ts("09:13").as_jiff(),
         )
         .unwrap();
@@ -1160,7 +1111,6 @@ fn withdraw_proposal_handles_deferred_hidden_failed_expired_countdown_and_refuse
                 due: None,
             },
             ProposalOrigin::UserChat,
-            None,
             None,
             ts("09:16").as_jiff(),
         )

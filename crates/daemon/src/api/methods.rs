@@ -148,11 +148,11 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         | Method::EventsSearch
         | Method::EventsGet
         | Method::EventsRelink
-        | Method::PlaybooksList
-        | Method::PlaybooksGet
-        | Method::PlaybooksCreate
-        | Method::PlaybooksUpdate
-        | Method::PlaybooksDelete
+        | Method::GuidelinesList
+        | Method::GuidelinesGet
+        | Method::GuidelinesCreate
+        | Method::GuidelinesUpdate
+        | Method::GuidelinesDelete
         | Method::Search
         | Method::Subscribe
         | Method::Unsubscribe
@@ -199,19 +199,7 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         | Method::AutonomyApply
         | Method::PinsList
         | Method::PinsUnpin
-        | Method::PinsPress
-        | Method::RulesList
-        | Method::RulesHistory
-        | Method::RulesAdd
-        | Method::RulesEdit
-        | Method::RulesSetEnabled
-        | Method::RulesRemove
-        | Method::RulesUndo
-        | Method::MemoriesHistory
-        | Method::MemoriesAdd
-        | Method::MemoriesEdit
-        | Method::MemoriesRemove
-        | Method::MemoriesUndo => true,
+        | Method::PinsPress => true,
     }
 }
 
@@ -260,20 +248,6 @@ pub(super) async fn call(
             ok(&Empty {})
         }
         Params::PinsPress(p) => wrote(ctx.executor.press_pin(p).await),
-        // Rules and memory: reads from the store, writes through the executor, which carries
-        // what each changes in its job.
-        Params::RulesList(_) => ok(&read(ctx, |s| Ok(s.rules_book()?)).await?),
-        Params::RulesHistory(p) => ok(&read(ctx, move |s| s.rule_history(&p)).await?),
-        Params::MemoriesHistory(p) => ok(&read(ctx, move |s| s.memory_history(&p)).await?),
-        Params::RulesAdd(p) => wrote(ctx.executor.add_rule(p).await),
-        Params::RulesEdit(p) => wrote(ctx.executor.edit_rule(p).await),
-        Params::RulesSetEnabled(p) => wrote(ctx.executor.set_rule_enabled(p).await),
-        Params::RulesRemove(p) => wrote(ctx.executor.remove_rule(p).await),
-        Params::RulesUndo(p) => wrote(ctx.executor.undo_rule(p).await),
-        Params::MemoriesAdd(p) => wrote(ctx.executor.add_memory(p).await),
-        Params::MemoriesEdit(p) => wrote(ctx.executor.edit_memory(p).await),
-        Params::MemoriesRemove(p) => wrote(ctx.executor.remove_memory(p).await),
-        Params::MemoriesUndo(p) => wrote(ctx.executor.undo_memory(p).await),
         // Proposal and workstream methods (`super::proposals`). Each is named, so
         // a method added to proto stops the build here.
         params @ (Params::WorkstreamsList(_)
@@ -543,38 +517,38 @@ pub(super) async fn call(
                 .map_err(super::proposals::call_error)?;
             ok(&row)
         }
-        Params::PlaybooksList(_) => {
+        Params::GuidelinesList(_) => {
             let list = ctx
                 .store
-                .call(|s| s.list_playbooks())
+                .call(|s| s.list_guidelines())
                 .await
                 .map_err(store_error)?;
             ok(&list)
         }
-        Params::PlaybooksGet(p) => ok(&read(ctx, move |s| s.get_playbook(&p.id)).await?),
-        Params::PlaybooksCreate(p) => {
+        Params::GuidelinesGet(p) => ok(&read(ctx, move |s| s.get_guideline(&p.id)).await?),
+        Params::GuidelinesCreate(p) => {
             let now: Timestamp = ctx.timer.now().into();
             let created = ctx
                 .store
-                .call(move |s| Ok(s.create_playbook(&p, now)))
+                .call(move |s| Ok(s.create_guideline(&p, now)))
                 .await
                 .map_err(store_error)?
                 .map_err(super::proposals::call_error)?;
             ok(&created)
         }
-        Params::PlaybooksUpdate(p) => {
+        Params::GuidelinesUpdate(p) => {
             let now: Timestamp = ctx.timer.now().into();
             let updated = ctx
                 .store
-                .call(move |s| Ok(s.update_playbook(&p, now)))
+                .call(move |s| Ok(s.update_guideline(&p, now)))
                 .await
                 .map_err(store_error)?
                 .map_err(super::proposals::call_error)?;
             ok(&updated)
         }
-        Params::PlaybooksDelete(p) => {
+        Params::GuidelinesDelete(p) => {
             ctx.store
-                .call(move |s| Ok(s.delete_playbook(&p.id)))
+                .call(move |s| Ok(s.delete_guideline(&p.id)))
                 .await
                 .map_err(store_error)?
                 .map_err(super::proposals::call_error)?;

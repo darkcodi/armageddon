@@ -173,12 +173,7 @@ fn recheck_policy(
             return Err(StoreError::decode("countdown", "missing action approval"));
         };
         let payload = revision(conn, &id, approval.revision)?.payload;
-        let level = if now.is_none() {
-            // V20 repairs historical policy approvals before rules exist.
-            super::autonomy::policy_level(conn, bridge, kind, &payload)?.level
-        } else {
-            super::autonomy::level_of(conn, bridge, kind, &payload)?.level
-        };
+        let level = super::autonomy::level_of(conn, bridge, kind, &payload)?.level;
         if !matches!(level, Level::Countdown { .. }) {
             withdraw(
                 conn,
@@ -223,12 +218,12 @@ pub(super) fn due(
             withdraw(conn, &id, &key, &gone, now, out)?;
             continue;
         }
-        if super::stale::mark_playbook(conn, &row, now, out)? {
+        if super::stale::mark_push(conn, &row, now, out)? {
             continue;
         }
         let approved = revision(conn, &id, approval.revision)?;
         // A later report can reveal an additional restrictive scope
-        // without changing the target revision or the rules themselves.
+        // without changing the target revision.
         if !conn
             .prepare_cached("SELECT 1 FROM hellos WHERE bridge_id = ?1")?
             .exists([bridge.as_str()])?
@@ -237,21 +232,9 @@ pub(super) fn due(
             withdraw(conn, &id, &key, &ProposalState::Pending, now, out)?;
             continue;
         }
-        if let Some(target) = crate::basis::target(kind, &approved.payload)
-            && let Some(rule) = crate::store::rules::never_to(conn, bridge, target.as_str())?
-        {
-            crate::store::rules::applied(conn, &rule)?;
-            let hidden = ProposalState::Hidden { rule: rule.title };
-            withdraw(conn, &id, &key, &hidden, now, out)?;
-            continue;
-        }
         if approval.by == Approver::Countdown {
-            // Your `ask` rule holds it for you: it counts as applied.
             let decided = super::autonomy::level_of(conn, bridge, kind, &approved.payload)?;
             if !matches!(decided.level, Level::Countdown { .. }) {
-                if let Some(rule) = &decided.held {
-                    crate::store::rules::applied(conn, rule)?;
-                }
                 withdraw(conn, &id, &key, &ProposalState::Pending, now, out)?;
                 continue;
             }

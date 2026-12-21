@@ -62,7 +62,6 @@ fn record(n: u32, kind: AgentKind, workstream: Option<&WorkstreamId>) -> Session
             workstream: workstream.cloned(),
             parent_session: None,
             label: None,
-            playbook_id: None,
             first: Turn {
                 text: "FIRST".into(),
                 kind: TurnKind::First,

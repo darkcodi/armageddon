@@ -223,26 +223,11 @@
         "created_at": "2026-12-15T10:24:00Z",
         "what": {
           "type": "suggestion",
-          "suggestion": "rule.add",
-          "name": "Naming-only review findings",
-          "dismissed": 5,
-          "since": "2026-12-14T00:00:00Z",
-          "rule": {
-            "name": "Hide naming-only review findings",
-            "does": {
-              "does": "hide",
-              "kind": "change.comment",
-              "bridge": "gitlab",
-              "findings": [
-                "naming"
-              ]
-            }
-          }
-        },
-        "cause": {
-          "cause": "dismissed_often",
-          "count": 5,
-          "since": "2026-12-14T00:00:00Z"
+          "suggestion": "guideline.create",
+          "scope": "general",
+          "name": "Skip naming-only review nitpicks",
+          "text": "Focus code reviews on correctness and security rather than naming-only nitpicks.",
+          "reason": "You dismissed naming-only review comments repeatedly this week."
         },
         "state": {
           "state": "pending"
@@ -308,7 +293,6 @@
     "needs_you": 8,
     "counts": {
       "deferred": 2,
-      "hidden": 3,
       "decided_today": 14
     },
     "behind": [
@@ -3458,188 +3442,6 @@
               "exists": true
             },
             "payload_hash": "92b7a153e9572f97806d89f121fb7ec6116848ebe2405d0e952030f806cc76e1",
-            "by": {
-              "by": "subagent",
-              "session": "ses_01JFN0000000000000000SUB01",
-              "label": "Subagent"
-            },
-            "at": "2026-12-15T11:20:00Z"
-          }
-        ]
-      }
-    },
-    {
-      "brief": {
-        "id": "prop_01JFS000000000000000000021",
-        "workstream": {
-          "id": "ws_01JFW0000000000000000RV118",
-          "title": "Review: pay/api!118 retry budget"
-        },
-        "created_at": "2026-12-15T10:46:00Z",
-        "what": {
-          "type": "action",
-          "bridge": "gitlab",
-          "kind": "change.comment",
-          "revision": 1,
-          "gist": {
-            "change": "gitlab:mr:pay/api!118",
-            "text": "Nit: `amt` reads better as `amount`.",
-            "position": {
-              "path": "src/client.rs",
-              "line": 102,
-              "side": "new"
-            }
-          }
-        },
-        "about": {
-          "id": "1012",
-          "name": "sam",
-          "display_name": "Sam Patel"
-        },
-        "place": {
-          "label": "pay/api!118",
-          "ref": "gitlab:mr:pay/api!118",
-          "url": "https://gitlab.acme.dev/pay/api/-/merge_requests/118"
-        },
-        "cause": {
-          "cause": "review_requested",
-          "by": {
-            "id": "1012",
-            "name": "sam",
-            "display_name": "Sam Patel"
-          },
-          "at": "2026-12-14T09:24:00Z"
-        },
-        "why_now": "Sam asked for your review 26 h ago",
-        "state": {
-          "state": "hidden",
-          "rule": {
-            "id": "rule_01JFR000000000000000000001",
-            "name": "Naming-only review findings"
-          }
-        },
-        "needs_you": false
-      },
-      "action": {
-        "payload": {
-          "change": "gitlab:mr:pay/api!118",
-          "text": "Nit: `amt` reads better as `amount`.",
-          "position": {
-            "path": "src/client.rs",
-            "line": 102,
-            "side": "new"
-          }
-        },
-        "preconditions": {
-          "exists": true
-        },
-        "payload_hash": "f14969b3518aa00f01ee84f4b85967d21879ca7021165b67ad60756dedb92a5c",
-        "packet": {
-          "why_now": "Sam asked for your review 26 h ago",
-          "summary": "One real issue: if another request refills the budget while this one retries, the loop never ends. Two naming nitpicks were held back.",
-          "sources": [
-            {
-              "ref": "gitlab:mr:pay/api!118",
-              "bridge": "gitlab",
-              "label": "src/client.rs:113–121",
-              "note": "a41c9e2"
-            },
-            {
-              "bridge": "gitlab",
-              "label": "tests/retry.rs",
-              "note": "Single-threaded only"
-            },
-            {
-              "ref": "gitlab:mr:pay/api!118",
-              "bridge": "gitlab",
-              "label": "pay/api!118 Retry budget for PaymentClient",
-              "note": "Pipeline passed",
-              "url": "https://gitlab.acme.dev/pay/api/-/merge_requests/118"
-            }
-          ],
-          "checked": [
-            {
-              "text": "The loop ends only on success, on a hard error, or when the budget is empty",
-              "verified": true
-            },
-            {
-              "text": "Every test in tests/retry.rs runs on one thread",
-              "verified": true
-            },
-            {
-              "text": "A concurrent refill keeping the loop alive"
-            }
-          ],
-          "risk": "If the budget can't be refilled concurrently in practice, this is noise for Sam.",
-          "alternatives": [
-            "Approve and open a follow-up issue for the cap"
-          ],
-          "provenance": {
-            "by": "agent",
-            "session": "ses_01JFN000000000000REVIEWER1",
-            "kind": "subagent"
-          },
-          "prepared_at": "2026-12-15T11:20:00Z"
-        },
-        "context": {
-          "objects": [
-            {
-              "bridge": "gitlab",
-              "fetched_at": "2026-12-15T10:44:00Z",
-              "object": {
-                "ref": "gitlab:mr:pay/api!118",
-                "title": "!118 Retry budget for the payment client",
-                "url": "https://gitlab.acme.dev/pay/api/-/merge_requests/118",
-                "text": "Retries in PaymentClient::charge now draw on a shared budget that refills every second, so a burst of failures can't multiply the load on the processor.",
-                "text_format": "plain",
-                "fields": {
-                  "state": "opened",
-                  "head_sha": "a41c9e2f0b6d4c1e9a7f3b5d2c8e6a4f1b0d9c7e",
-                  "author": "sam",
-                  "approvals": 0,
-                  "approvals_required": 2,
-                  "source_branch": "retry-budget",
-                  "target_branch": "main",
-                  "pipeline_status": "success",
-                  "reviewers": [
-                    "zzz"
-                  ]
-                }
-              }
-            }
-          ],
-          "diff": {
-            "bridge": "gitlab",
-            "fetched_at": "2026-12-15T10:44:00Z",
-            "diff": {
-              "head_sha": "a41c9e2f0b6d4c1e9a7f3b5d2c8e6a4f1b0d9c7e",
-              "base_sha": "5e0f2a7c9b4d1e6a3f8c0b2d7e9a4c6f1b3d5e80",
-              "files": [
-                {
-                  "path": "src/client.rs",
-                  "status": "modified",
-                  "diff": "@@ -113,9 +113,9 @@ impl PaymentClient {\n     pub async fn charge(&self, req: &ChargeRequest) -> Result<Receipt> {\n         let mut attempt = 0;\n         loop {\n             match self.send(req).await {\n                 Ok(r) => return Ok(r),\n-                Err(_) if attempt < self.max_retries => attempt += 1,\n+                Err(_) if self.budget.take() => attempt += 1,\n                 Err(e) => return Err(e.into()),\n             }\n         }\n"
-                }
-              ]
-            }
-          }
-        },
-        "revisions": [
-          {
-            "revision": 1,
-            "payload": {
-              "change": "gitlab:mr:pay/api!118",
-              "text": "Nit: `amt` reads better as `amount`.",
-              "position": {
-                "path": "src/client.rs",
-                "line": 102,
-                "side": "new"
-              }
-            },
-            "preconditions": {
-              "exists": true
-            },
-            "payload_hash": "f14969b3518aa00f01ee84f4b85967d21879ca7021165b67ad60756dedb92a5c",
             "by": {
               "by": "subagent",
               "session": "ses_01JFN0000000000000000SUB01",

@@ -45,8 +45,8 @@ fn make_event(id: &str, subject: &str, occurred: &str, text: &str) -> PerItem<Ev
 
 #[test]
 fn clean_v1_schema_sets_arm3_application_id_and_rejects_foreign_db() {
-    assert_eq!(MIGRATIONS.len(), 5);
-    assert!(REBUILDS.is_empty());
+    assert_eq!(MIGRATIONS.len(), 6);
+    assert_eq!(REBUILDS, &[6]);
 
     let dir = tempfile::tempdir().unwrap();
     let arm3_path = dir.path().join("arm3.db");
@@ -190,7 +190,6 @@ fn workstream_crud_folders_promises_and_safe_delete() {
         capability: SubagentCapability::ReadOnly,
         workstream: Some(ws.clone()),
         parent_session: None,
-        playbook: None,
         label: None,
         cwd: "/tmp/lead".into(),
         claude_session_id: "0193f000-0000-7000-8000-000000000099".into(),
@@ -872,7 +871,7 @@ fn v1_to_v2_migration_upgrades_existing_arm3_db_preserving_rows() {
 
     let store = Store::open(&path).unwrap();
     assert_eq!(store.schema_version().unwrap(), Store::known_version());
-    assert_eq!(Store::known_version(), 5);
+    assert_eq!(Store::known_version(), 6);
 
     let ws_title: String = store
         .connection()

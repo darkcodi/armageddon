@@ -1,5 +1,5 @@
 //! Settings → General (frame `settings-general`) and other Settings pages on an isolated fake
-//! socket: `--page general` (the default), `bridges`, `tools`, or `playbooks`. Status puts the
+//! socket: `--page general` (the default), `bridges`, `tools`, or `guidelines`. Status puts the
 //! data folder under this run's home, as the daemon's default does, so it shows as `~/…`.
 #![allow(clippy::unwrap_used)]
 

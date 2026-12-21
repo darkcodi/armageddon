@@ -52,11 +52,8 @@ use crate::vocab::{ActionKind, EventKind, PreconditionName};
 use super::autonomy::AutonomyRevision;
 use super::bounds::{MAX_LABEL_CHARS, json_len, too_long};
 use super::events::FoundEvent;
-use super::ids::{
-    Cursor, ModelName, PlaybookId, ProposalId, RuleId, SessionId, WatchId, WorkstreamId,
-};
-use super::playbooks::PlaybookAutonomy;
-use super::rules::{FindingCategory, NewRule};
+use super::guidelines::GuidelineScope;
+use super::ids::{Cursor, GuidelineId, ModelName, ProposalId, SessionId, WatchId, WorkstreamId};
 use super::workstreams::WorkstreamTitle;
 
 mod preview;
@@ -94,18 +91,10 @@ pub const MAX_WATCH_KINDS: usize = 20;
 pub const PAGE: u32 = 50;
 pub const MAX_PAGE: u32 = 200;
 
-/// Playbook attribution carried on proposals, sessions, and activity items.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PlaybookRef {
-    pub id: PlaybookId,
-    pub name: String,
-}
-
 /// Where a proposal originated.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProposalOrigin {
-    Playbook,
     Proactive,
     UserChat,
     #[default]
@@ -150,9 +139,6 @@ pub struct ProposalBrief {
     /// It waits for you: amber (I6). [`ProposalState::needs_you`] says which states do.
     #[serde(default, skip_serializing_if = "is_default")]
     pub needs_you: bool,
-    /// The playbook that triggered this proposal, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub playbook: Option<PlaybookRef>,
     /// Where this proposal came from.
     #[serde(default, skip_serializing_if = "is_default")]
     pub origin: ProposalOrigin,
@@ -225,25 +211,23 @@ pub enum Suggestion {
         events: Vec<UnlinkEvent>,
         reason: String,
     },
-    /// Propose creating a new plain-English playbook.
-    #[serde(rename = "playbook.create")]
-    PlaybookCreate {
+    /// Propose creating a new plain-English guideline.
+    #[serde(rename = "guideline.create")]
+    GuidelineCreate {
+        #[serde(default)]
+        scope: GuidelineScope,
         name: String,
-        prompt: String,
-        autonomy: PlaybookAutonomy,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        model: Option<ModelName>,
+        text: String,
         reason: String,
     },
-    /// Propose updating an existing plain-English playbook.
-    #[serde(rename = "playbook.update")]
-    PlaybookUpdate {
-        playbook_id: PlaybookId,
+    /// Propose updating an existing plain-English guideline.
+    #[serde(rename = "guideline.update")]
+    GuidelineUpdate {
+        guideline_id: GuidelineId,
+        #[serde(default)]
+        scope: GuidelineScope,
         name: String,
-        prompt: String,
-        autonomy: PlaybookAutonomy,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        model: Option<ModelName>,
+        text: String,
         reason: String,
     },
     /// Propose adding a promise (commitment) to the workstream.
@@ -258,18 +242,6 @@ pub enum Suggestion {
     /// "Finish setting up Confluence": the bridge needs settings. Accepting opens them.
     #[serde(rename = "bridge.setup")]
     BridgeSetup { bridge: BridgeId },
-    /// "Hide findings like these?" Accepting records exactly `rule` ([`rules`](super::rules)).
-    #[serde(rename = "rule.add")]
-    RuleAdd {
-        /// Agent text: the kind of finding it would hide.
-        name: String,
-        /// How many like it you dismissed, and since when.
-        dismissed: u32,
-        since: Timestamp,
-        /// What accepting adds. The daemon always sets it; a card without it can't be accepted.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        rule: Option<NewRule>,
-    },
 }
 
 /// Why a proposal is here, as facts the app words. `{"cause": "asked", ...}`.
@@ -284,8 +256,6 @@ pub enum Cause {
     AlertFiring { since: Timestamp },
     /// "Assigned to you by Dana".
     Assigned { by: Actor, at: Timestamp },
-    /// "You dismissed 5 this week".
-    DismissedOften { count: u32, since: Timestamp },
     /// The bridge's own needs message, from `bridges`.
     NeedsSettings { bridge: BridgeId },
 }
@@ -444,7 +414,7 @@ impl SubagentCapability {
 }
 
 /// What *Details* holds (plan §4 M4): defined once, and what the agents' `propose_action` takes.
-/// Every text is agent or playbook text, which the app shows as such and never as its own words.
+/// Every text is agent text, which the app shows as such and never as its own words.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Packet {
     /// 1 to [`MAX_WHY_NOW_CHARS`] characters.
@@ -474,12 +444,8 @@ pub struct Packet {
     )]
     pub alternatives: Vec<String>,
     pub provenance: Provenance,
-    /// "Drafted by Drafter 6 min ago".
+    /// "Drafted by Lead 6 min ago".
     pub prepared_at: Timestamp,
-    /// What kind of finding it is, for a review finding: what a `hide` rule matches and what
-    /// dismissals are counted by ([`rules`](super::rules)). When in doubt, correctness.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub finding: Option<FindingCategory>,
 }
 
 /// One source a proposal rests on: "PAY-42 Refund rounding · In Progress".
@@ -510,8 +476,6 @@ pub struct Claim {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "by", rename_all = "snake_case")]
 pub enum Provenance {
-    /// A playbook-attributed run.
-    Playbook { id: PlaybookId, name: String },
     /// A lead or subagent session: *View session*.
     Agent { kind: AgentKind, session: SessionId },
     /// `dev.propose`.
@@ -584,9 +548,6 @@ impl Packet {
             self.alternatives.len(),
             MAX_ALTERNATIVES,
         );
-        if let Some(problem) = self.finding.as_ref().and_then(FindingCategory::problem) {
-            problems.push(Problem::new("packet.finding", problem));
-        }
         done(problems)
     }
 }
@@ -851,10 +812,6 @@ pub enum ProposalState {
     Deferred {
         until: Defer,
     },
-    /// By a rule of yours.
-    Hidden {
-        rule: RuleTitle,
-    },
     /// You said no.
     Rejected {
         at: Timestamp,
@@ -898,7 +855,6 @@ pub enum StateName {
     Expired,
     Stale,
     Deferred,
-    Hidden,
     Rejected,
     Dismissed,
     Accepted,
@@ -920,7 +876,6 @@ impl ProposalState {
             | Self::Sending { .. }
             | Self::Sent { .. }
             | Self::Deferred { .. }
-            | Self::Hidden { .. }
             | Self::Rejected { .. }
             | Self::Dismissed { .. }
             | Self::Accepted { .. }
@@ -940,7 +895,6 @@ impl ProposalState {
             Self::Expired { .. } => StateName::Expired,
             Self::Stale { .. } => StateName::Stale,
             Self::Deferred { .. } => StateName::Deferred,
-            Self::Hidden { .. } => StateName::Hidden,
             Self::Rejected { .. } => StateName::Rejected,
             Self::Dismissed { .. } => StateName::Dismissed,
             Self::Accepted { .. } => StateName::Accepted,
@@ -1072,13 +1026,6 @@ pub struct Watch {
     pub created_at: Timestamp,
 }
 
-/// A rule, by name: your words, or a suggested rule's once you accepted it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RuleTitle {
-    pub id: RuleId,
-    pub name: String,
-}
-
 // ---------------------------------------------------------------------------------------------
 // The calls.
 
@@ -1101,13 +1048,12 @@ pub struct ListProposals {
     pub limit: Option<u32>,
 }
 
-/// The filter menu: "Needs you", "Deferred", "Hidden by rules", "Decided".
+/// The filter menu: "Needs you", "Deferred", "Decided".
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProposalFilter {
     NeedsYou,
     Deferred,
-    Hidden,
     Decided,
 }
 
@@ -1288,7 +1234,7 @@ pub struct DismissProposal {
     pub id: ProposalId,
 }
 
-/// `proposals.restore` (*Restore*, *Show anyway*) brings back a deferred, hidden,
+/// `proposals.restore` (*Restore*) brings back a deferred,
 /// dismissed or rejected proposal. An action keeps the latest attempt's outcome on
 /// the current revision, even if its target has since changed. With no attempt on
 /// that revision, a changed target means `stale`, otherwise `pending`. A suggestion
@@ -1300,7 +1246,7 @@ pub struct RestoreProposal {
 }
 
 /// `proposals.feedback`: *Don't bring me things like this*, and *Feedback…* in your words, at
-/// most [`MAX_FEEDBACK_CHARS`]. `not_like_this` counts toward a suggested rule ([`rules`](super::rules)).
+/// most [`MAX_FEEDBACK_CHARS`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendFeedback {
     pub id: ProposalId,
@@ -1346,10 +1292,9 @@ impl SaveDraft {
     }
 }
 
-/// `suggestions.accept`: run a suggestion. A rule card adds exactly its rule
-/// ([`rules`](super::rules)); a bridge's setup is accepted as seen; subagent launches, folder
-/// additions, playbook creates/updates, and promises run inside the workstream. On an action it
-/// is `invalid_params` at `id`.
+/// `suggestions.accept`: run a suggestion. A bridge's setup is accepted as seen; subagent
+/// launches, folder additions, guideline creates/updates, and promises run inside the workstream.
+/// On an action it is `invalid_params` at `id`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcceptSuggestion {
     pub id: ProposalId,
@@ -1678,11 +1623,6 @@ mod tests {
             ),
             (
                 json!({"state": "deferred", "until": {"on": "time", "at": at}}),
-                false,
-            ),
-            (
-                json!({"state": "hidden", "rule": {"id": "rule_01JFAX3K6Q0W8M9V2B7N4C5D1E",
-                "name": "Naming-only review findings"}}),
                 false,
             ),
             (json!({"state": "rejected", "at": at}), false),

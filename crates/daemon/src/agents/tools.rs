@@ -9,13 +9,10 @@ use armageddon_agents::McpTool;
 use armageddon_agents::host::{DaemonTools, Host, HostRun, SessionRecord};
 use armageddon_agents::mcp::catalogue::{
     BridgeRequest, Check, EventsGet, EventsSearch, PinSet, ProposeAction, ProposeAddFolder,
-    ProposeArchiveWorkstream, ProposeGitPush, ProposePlaybook, ProposePromise, ProposeSubagent,
+    ProposeArchiveWorkstream, ProposeGitPush, ProposeGuideline, ProposePromise, ProposeSubagent,
     ProposeUnlinkEvents, SpawnSubagent, WithdrawProposal, WorkstreamGet, WorkstreamNote, tools_for,
 };
-use armageddon_agents::mcp::host::{
-    PlaybookPermission, SPAWN_PLAYBOOK_NOT_PERMITTED, SPAWN_PLAYBOOK_REQUIRED, ToolResult,
-    TurnSource,
-};
+use armageddon_agents::mcp::host::{ToolResult, TurnSource};
 use armageddon_agents::mcp::{
     CallKey, Data, Done, DoneWords, ProvenanceCheck, RunDataProvenance, ToolError,
 };
@@ -30,7 +27,7 @@ use armageddon_core::token::mask_all;
 use armageddon_proto::ids::{BranchName, CommitSha, OpaqueId};
 use armageddon_proto::local_action::{GitPush, RemoteUrl, Signature};
 use armageddon_proto::local_api::dev::{DevContext, DevPropose, Target};
-use armageddon_proto::local_api::ids::{PlaybookId, SessionId, WorkstreamId};
+use armageddon_proto::local_api::ids::{SessionId, WorkstreamId};
 use armageddon_proto::local_api::proposals::{
     Author, GetProposal, ProposalOrigin, Provenance, Source, Suggestion, UnlinkEvent,
 };
@@ -229,10 +226,8 @@ fn author_of(rec: &SessionRecord) -> Author {
     }
 }
 
-fn origin_of(run: &HostRun, playbook_id: Option<&PlaybookId>) -> ProposalOrigin {
-    if playbook_id.is_some() {
-        ProposalOrigin::Playbook
-    } else if run.record.turn_source == TurnSource::UserDriven {
+fn origin_of(run: &HostRun) -> ProposalOrigin {
+    if run.record.turn_source == TurnSource::UserDriven {
         ProposalOrigin::UserChat
     } else {
         ProposalOrigin::Proactive
@@ -323,15 +318,10 @@ impl Tools {
             }
             context.objects.push(object);
         }
-        let pb = a
-            .playbook_id
-            .clone()
-            .or_else(|| rec.setup.playbook_id.clone());
-        let origin = origin_of(run, pb.as_ref());
+        let origin = origin_of(run);
         let extras = ProposalExtras {
             preconditions: verified_preconditions,
             depends_on: a.depends_on,
-            playbook_id: pb,
             origin: Some(origin),
         };
         let params = DevPropose {
@@ -375,7 +365,6 @@ impl Tools {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn save_suggestion(
         &self,
         run: &HostRun,
@@ -383,7 +372,6 @@ impl Tools {
         key: CallKey,
         words: DoneWords,
         suggestion: Suggestion,
-        playbook_id: Option<PlaybookId>,
         require_workstream: bool,
     ) -> BoxFuture<'_, ToolResult<Done>> {
         let owner = run.clone();
@@ -394,8 +382,7 @@ impl Tools {
                 return Err(refused("This suggestion requires a workstream."));
             }
             owner.once(key, || {
-                let pb = playbook_id.or_else(|| rec.setup.playbook_id.clone());
-                let origin = origin_of(&owner_origin, pb.as_ref());
+                let origin = origin_of(&owner_origin);
                 let now = this.clock.now();
                 let (id, executed) = s
                     .propose_suggestion_as_agent(
@@ -403,7 +390,6 @@ impl Tools {
                         ws.as_ref(),
                         &suggestion,
                         origin,
-                        pb.as_ref(),
                         None,
                         now,
                     )
@@ -586,27 +572,6 @@ fn mask_value(value: &mut Value) {
 }
 
 impl DaemonTools for Tools {
-    fn playbook_permission(
-        &self,
-        playbook_id: PlaybookId,
-    ) -> BoxFuture<'_, Option<PlaybookPermission>> {
-        let store = self.store.clone();
-        Box::pin(async move {
-            store
-                .call(move |s| {
-                    Ok(s.get_playbook(&playbook_id)
-                        .ok()
-                        .map(|pb| PlaybookPermission {
-                            enabled: pb.enabled,
-                            autonomy: pb.autonomy,
-                        }))
-                })
-                .await
-                .ok()
-                .flatten()
-        })
-    }
-
     fn spawn_subagent(
         &self,
         run: &HostRun,
@@ -617,16 +582,6 @@ impl DaemonTools for Tools {
         let owner = run.clone();
         Box::pin(async move {
             a.check().map_err(invalid)?;
-            // Deterministic playbook enforcement double-check on daemon side too!
-            if owner.record.turn_source == TurnSource::EventDriven {
-                let Some(pb_id) = a.playbook_id.clone() else {
-                    return Err(refused(SPAWN_PLAYBOOK_REQUIRED));
-                };
-                let perm = this.playbook_permission(pb_id).await;
-                if !perm.is_some_and(|p| p.permits(a.capability)) {
-                    return Err(refused(SPAWN_PLAYBOOK_NOT_PERMITTED));
-                }
-            }
             let (ws_id, parent_session) = this
                 .job(&owner, McpTool::SpawnSubagent, move |_, _, rec| {
                     let Some(ws) = rec.setup.workstream.clone() else {
@@ -654,7 +609,6 @@ impl DaemonTools for Tools {
                     label: a.label,
                     task: a.task,
                     capability: a.capability,
-                    playbook_id: a.playbook_id,
                     model: a.model,
                 },
             )
@@ -677,7 +631,6 @@ impl DaemonTools for Tools {
         if let Err(e) = a.check() {
             return Box::pin(async move { Err(invalid(e)) });
         }
-        let pb = a.playbook_id;
         let suggestion = Suggestion::SubagentLaunch {
             title: a.title,
             task: a.task,
@@ -691,7 +644,6 @@ impl DaemonTools for Tools {
             key,
             DoneWords::SubagentProposed,
             suggestion,
-            pb,
             true,
         )
     }
@@ -705,7 +657,6 @@ impl DaemonTools for Tools {
         if let Err(e) = a.check() {
             return Box::pin(async move { Err(invalid(e)) });
         }
-        let pb = a.playbook_id;
         let suggestion = Suggestion::WorkstreamAddFolder {
             path: a.path,
             reason: a.reason,
@@ -716,44 +667,40 @@ impl DaemonTools for Tools {
             key,
             DoneWords::FolderProposed,
             suggestion,
-            pb,
             true,
         )
     }
 
-    fn propose_playbook(
+    fn propose_guideline(
         &self,
         run: &HostRun,
         key: CallKey,
-        a: ProposePlaybook,
+        a: ProposeGuideline,
     ) -> BoxFuture<'_, ToolResult<Done>> {
         if let Err(e) = a.check() {
             return Box::pin(async move { Err(invalid(e)) });
         }
-        let suggestion = match a.playbook_id {
-            Some(playbook_id) => Suggestion::PlaybookUpdate {
-                playbook_id,
+        let suggestion = match a.guideline_id {
+            Some(guideline_id) => Suggestion::GuidelineUpdate {
+                guideline_id,
+                scope: a.scope,
                 name: a.name,
-                prompt: a.prompt,
-                autonomy: a.autonomy,
-                model: a.model,
+                text: a.text,
                 reason: a.reason,
             },
-            None => Suggestion::PlaybookCreate {
+            None => Suggestion::GuidelineCreate {
+                scope: a.scope,
                 name: a.name,
-                prompt: a.prompt,
-                autonomy: a.autonomy,
-                model: a.model,
+                text: a.text,
                 reason: a.reason,
             },
         };
         self.save_suggestion(
             run,
-            McpTool::ProposePlaybook,
+            McpTool::ProposeGuideline,
             key,
-            DoneWords::PlaybookProposed,
+            DoneWords::GuidelineProposed,
             suggestion,
-            None,
             false,
         )
     }
@@ -791,7 +738,6 @@ impl DaemonTools for Tools {
             }
             None => None,
         };
-        let pb = a.playbook_id;
         let suggestion = Suggestion::PromiseAdd {
             to,
             text: a.text,
@@ -803,7 +749,6 @@ impl DaemonTools for Tools {
             key,
             DoneWords::PromiseProposed,
             suggestion,
-            pb,
             true,
         )
     }
@@ -817,7 +762,6 @@ impl DaemonTools for Tools {
         if let Err(e) = a.check() {
             return Box::pin(async move { Err(invalid(e)) });
         }
-        let pb = a.playbook_id;
         let suggestion = Suggestion::WorkstreamArchive {
             reason: a.reason.trim().to_owned(),
         };
@@ -827,7 +771,6 @@ impl DaemonTools for Tools {
             key,
             DoneWords::WorkstreamArchiveProposed,
             suggestion,
-            pb,
             true,
         )
     }
@@ -841,7 +784,6 @@ impl DaemonTools for Tools {
         if let Err(e) = a.check() {
             return Box::pin(async move { Err(invalid(e)) });
         }
-        let pb = a.playbook_id;
         let events = a
             .events
             .into_iter()
@@ -862,7 +804,6 @@ impl DaemonTools for Tools {
             key,
             DoneWords::WorkstreamUnlinkEventsProposed,
             suggestion,
-            pb,
             true,
         )
     }
@@ -945,7 +886,6 @@ impl DaemonTools for Tools {
                 .map_err(invalid)?;
 
             let owner_inner = owner.clone();
-            let pb_arg = a.playbook_id;
             let why_now = a.why_now;
             this.job(&owner, McpTool::ProposeGitPush, move |this, s, rec| {
                 owner_inner.once(key, || {
@@ -962,8 +902,7 @@ impl DaemonTools for Tools {
                         .ok_or_else(|| {
                             refused("No bridge registered to record git.push proposal.")
                         })?;
-                    let pb = pb_arg.or_else(|| rec.setup.playbook_id.clone());
-                    let origin = origin_of(&owner_inner, pb.as_ref());
+                    let origin = origin_of(&owner_inner);
                     let now = this.clock.now();
                     let packet = armageddon_proto::local_api::proposals::Packet {
                         why_now,
@@ -972,7 +911,6 @@ impl DaemonTools for Tools {
                         checked: Vec::new(),
                         risk: None,
                         alternatives: Vec::new(),
-                        finding: None,
                         provenance: Provenance::Dev,
                         prepared_at: now.into(),
                     };
@@ -980,7 +918,6 @@ impl DaemonTools for Tools {
                         bridge,
                         workstream: ws_id,
                         session: Some(rec.id),
-                        playbook: pb,
                         origin,
                         payload,
                         push: push_diff,

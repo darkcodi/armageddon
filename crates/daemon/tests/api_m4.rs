@@ -414,7 +414,7 @@ async fn dev_propose_is_served_only_with_dev() {
 /// the bridge was sent.
 async fn everything(app: &mut Client, fake: &Fake) -> Value {
     let mut all = json!({});
-    for filter in ["needs_you", "deferred", "hidden", "decided"] {
+    for filter in ["needs_you", "deferred", "decided"] {
         all[filter] = app.ok("proposals.list", json!({"filter": filter})).await;
     }
     all["autonomy"] = app.ok("autonomy.get", json!({})).await;

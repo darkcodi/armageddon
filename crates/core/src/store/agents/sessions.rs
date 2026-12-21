@@ -6,13 +6,9 @@ use armageddon_proto::local_api::agents::asks::AskRow;
 use armageddon_proto::local_api::agents::{
     AgentList, AgentPage, ListAgents, MAX_CURRENT, SessionBrief, SessionState,
 };
-use armageddon_proto::local_api::ids::{
-    Cursor, LiveId, ModelName, PlaybookId, RuleId, SessionId, WorkstreamId,
-};
+use armageddon_proto::local_api::ids::{Cursor, LiveId, ModelName, SessionId, WorkstreamId};
 use armageddon_proto::local_api::pins::PinsChange;
-use armageddon_proto::local_api::proposals::{
-    AgentKind, PlaybookRef, SubagentCapability, page_limit,
-};
+use armageddon_proto::local_api::proposals::{AgentKind, SubagentCapability, page_limit};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use super::asks::{AskChanges, waits_on, withdraw_session};
@@ -49,8 +45,6 @@ pub struct SessionRecord {
     pub workstream: Option<WorkstreamId>,
     /// Parent Lead session for a spawned subagent.
     pub parent_session: Option<SessionId>,
-    /// Playbook that triggered this session, if any.
-    pub playbook: Option<PlaybookId>,
     /// Short human-readable label (e.g. a subagent's task title).
     pub label: Option<String>,
     /// Its working directory.
@@ -221,7 +215,7 @@ where
 }
 
 const COLUMNS: &str = "s.id, s.kind, s.capability, s.workstream_id, s.parent_session_id,
-     s.playbook_id, s.label, s.cwd, s.claude_session_id, s.model, s.state, s.started_at,
+     s.label, s.cwd, s.claude_session_id, s.model, s.state, s.started_at,
      s.ended_at, s.ran_ms, s.running_since, s.cost_micros, s.queued_turn, s.given_through,
      s.pressed_through, s.host, s.live_pid, s.entries_n, s.entries_dropped";
 
@@ -231,8 +225,7 @@ fn stored(row: &Row) -> Result<StoredSession, StoreError> {
     };
     let workstream: Option<String> = row.get(3)?;
     let parent: Option<String> = row.get(4)?;
-    let playbook: Option<String> = row.get(5)?;
-    let state: String = row.get(10)?;
+    let state: String = row.get(9)?;
     Ok(StoredSession {
         record: SessionRecord {
             id: text(row.get(0)?, "a session's id")?,
@@ -242,34 +235,31 @@ fn stored(row: &Row) -> Result<StoredSession, StoreError> {
                 .map(|w| text(w, "a session's workstream"))
                 .transpose()?,
             parent_session: parent.map(|p| text(p, "a session's parent")).transpose()?,
-            playbook: playbook
-                .map(|p| text(p, "a session's playbook"))
-                .transpose()?,
-            label: row.get(6)?,
-            cwd: row.get(7)?,
-            claude_session_id: row.get(8)?,
-            model: text(row.get(9)?, "a session's model")?,
+            label: row.get(5)?,
+            cwd: row.get(6)?,
+            claude_session_id: row.get(7)?,
+            model: text(row.get(8)?, "a session's model")?,
             state: serde_json::from_str(&state)
                 .map_err(|e| StoreError::decode("a session's state", e))?,
-            started_at: from_ns(row.get(11)?),
-            ended_at: opt_ns(12)?,
-            ran_ms: from_col(row.get(13)?, "a session's time")?,
-            running_since: opt_ns(14)?,
+            started_at: from_ns(row.get(10)?),
+            ended_at: opt_ns(11)?,
+            ran_ms: from_col(row.get(12)?, "a session's time")?,
+            running_since: opt_ns(13)?,
             cost_micros: row
-                .get::<_, Option<i64>>(15)?
+                .get::<_, Option<i64>>(14)?
                 .map(|c| from_col(c, "a session's cost"))
                 .transpose()?,
-            queued_turn: row.get(16)?,
-            given_through: row.get(17)?,
-            pressed_through: row.get(18)?,
-            host: row.get(19)?,
+            queued_turn: row.get(15)?,
+            given_through: row.get(16)?,
+            pressed_through: row.get(17)?,
+            host: row.get(18)?,
         },
         live_pid: row
-            .get::<_, Option<i64>>(20)?
+            .get::<_, Option<i64>>(19)?
             .map(|p| u32::try_from(p).map_err(|e| StoreError::decode("a live pid", e)))
             .transpose()?,
-        entries_n: from_col(row.get(21)?, "a session's entries")?,
-        entries_dropped: from_col(row.get(22)?, "a session's entries")?,
+        entries_n: from_col(row.get(20)?, "a session's entries")?,
+        entries_dropped: from_col(row.get(21)?, "a session's entries")?,
     })
 }
 
@@ -280,21 +270,6 @@ pub(super) fn read(conn: &Connection, id: &SessionId) -> Result<Option<StoredSes
         .transpose()
 }
 
-fn playbook_ref(
-    conn: &Connection,
-    id: Option<&PlaybookId>,
-) -> Result<Option<PlaybookRef>, StoreError> {
-    let Some(id) = id else { return Ok(None) };
-    let name: Option<String> = conn
-        .prepare_cached("SELECT name FROM playbooks WHERE id = ?1")?
-        .query_row([id.as_str()], |r| r.get(0))
-        .optional()?;
-    Ok(name.map(|name| PlaybookRef {
-        id: id.clone(),
-        name,
-    }))
-}
-
 fn brief(conn: &Connection, r: &SessionRecord) -> Result<SessionBrief, StoreError> {
     Ok(SessionBrief {
         id: r.id.clone(),
@@ -303,7 +278,6 @@ fn brief(conn: &Connection, r: &SessionRecord) -> Result<SessionBrief, StoreErro
         parent_session: r.parent_session.clone(),
         workstream_id: r.workstream.clone(),
         workstream: workstream_title(conn, r.workstream.as_ref())?,
-        playbook: playbook_ref(conn, r.playbook.as_ref())?,
         label: r.label.clone(),
         model: r.model.clone(),
         state: r.state.clone(),
@@ -323,7 +297,6 @@ fn fitted(r: &SessionRecord) -> SessionState {
         parent_session: None,
         workstream_id: None,
         workstream: None,
-        playbook: None,
         label: None,
         model: r.model.clone(),
         state: r.state.clone(),
@@ -452,7 +425,7 @@ fn earlier(
             break;
         }
         let s = stored(row)?;
-        let seq: i64 = row.get(23)?;
+        let seq: i64 = row.get(22)?;
         let ended = s
             .record
             .ended_at
@@ -465,20 +438,10 @@ fn earlier(
 
 impl Store {
     pub fn save_session(&mut self, r: &SessionRecord, at: Timestamp) -> Result<Saved, AgentsError> {
-        self.save_session_with_guides(r, &[], at)
-    }
-
-    pub fn save_session_with_guides(
-        &mut self,
-        r: &SessionRecord,
-        guides: &[RuleId],
-        at: Timestamp,
-    ) -> Result<Saved, AgentsError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut saved = save_in(&tx, r, at)?;
-        crate::store::rules::applied_by_ids(&tx, guides)?;
         tx.commit()?;
         saved.brief.fit();
         Ok(Saved {
@@ -651,11 +614,11 @@ pub(super) fn save_in(
         None => {
             tx.prepare_cached(
                 "INSERT INTO agent_sessions (id, kind, capability, workstream_id, parent_session_id,
-                   playbook_id, label, cwd, claude_session_id, model, state, state_name, live_id,
+                   label, cwd, claude_session_id, model, state, state_name, live_id,
                    queued_turn, given_through, pressed_through, started_at, ended_at, ran_ms,
                    running_since, cost_micros, host)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                   ?17, ?18, ?19, ?20, ?21, ?22)",
+                   ?17, ?18, ?19, ?20, ?21)",
             )?
             .execute(params![
                 r.id.as_str(),
@@ -663,7 +626,6 @@ pub(super) fn save_in(
                 capability_name(r.capability),
                 r.workstream.as_ref().map(WorkstreamId::as_str),
                 r.parent_session.as_ref().map(SessionId::as_str),
-                r.playbook.as_ref().map(PlaybookId::as_str),
                 r.label.as_deref(),
                 r.cwd,
                 r.claude_session_id,

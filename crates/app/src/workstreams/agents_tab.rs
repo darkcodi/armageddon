@@ -133,11 +133,7 @@ impl AgentsTab {
             Some(SubagentCapability::WriteFolders) => "Write",
             None => "—",
         };
-        let role = if brief.playbook.is_some() {
-            "Playbook"
-        } else {
-            words::role(brief.kind)
-        };
+        let role = words::role(brief.kind);
         let id = brief.id.clone();
         let selected = self.selected.as_ref() == Some(&id);
         h_flex()
@@ -160,21 +156,12 @@ impl AgentsTab {
                     )
             })
             .child(text(13., 500, theme.foreground, role).w(px(80.)))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(2.))
-                    .child(text(13., 400, theme.foreground, label))
-                    .when_some(brief.playbook.as_ref(), |v, p| {
-                        v.child(text(
-                            12.,
-                            400,
-                            theme.muted_foreground,
-                            words::visible(&p.name),
-                        ))
-                    }),
-            )
+            .child(v_flex().flex_1().min_w_0().gap(px(2.)).child(text(
+                13.,
+                400,
+                theme.foreground,
+                label,
+            )))
             .child(text(13., 400, theme.muted_foreground, cap).w(px(70.)))
             .child(
                 text(13., 400, list::color(status.tone, cx), time)

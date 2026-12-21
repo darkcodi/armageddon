@@ -369,10 +369,9 @@ fn each_filter_and_archived_flag_go_to_the_daemon(cx: &mut TestAppContext) {
     for (i, (menu_idx, expected)) in [
         (1, json!({"workstream_id":ws,"filter":"as_you"})),
         (2, json!({"workstream_id":ws,"filter":"agents"})),
-        (3, json!({"workstream_id":ws,"filter":"rules"})),
         (
-            4,
-            json!({"workstream_id":ws,"filter":"rules","archived":true}),
+            3,
+            json!({"workstream_id":ws,"filter":"agents","archived":true}),
         ),
         (0, json!({"workstream_id":ws,"archived":true})),
     ]
@@ -518,8 +517,10 @@ fn a_new_id_is_placed_in_daemon_order_and_keeps_the_selection(cx: &mut TestAppCo
     });
     r.select_post(cx);
     r.send(json!({"topic":"activity","seq":3301,"data":retry()}));
+    let expected_len = fresh.items.len();
     wait(cx, |cx| {
-        r.view.read_with(cx, |a, _| a.page.items.len() == 11)
+        r.view
+            .read_with(cx, |a, _| a.page.items.len() == expected_len)
     });
     r.view.read_with(cx, |a, _| {
         assert_eq!(a.page, fresh);
@@ -542,7 +543,7 @@ fn an_archive_reselection_refreshes_the_outcome(cx: &mut TestAppContext) {
             .unwrap(),
         )
     });
-    filter(cx, 4);
+    filter(cx, 3);
     wait(cx, |cx| cx.debug_bounds("activity-link").is_some());
     let mut changed = retry();
     changed.id = attempt().id;
@@ -716,7 +717,7 @@ fn a_missing_detail_says_so_and_the_list_is_still_usable(cx: &mut TestAppContext
         snapshot(
             fake,
             ActivityPage {
-                items: vec![page().items[8].clone(), attempt()],
+                items: vec![page().items[6].clone(), attempt()],
                 next: None,
             },
         );
@@ -872,56 +873,6 @@ fn the_filter_menu_takes_arrows_and_escape_returns_to_its_button(cx: &mut TestAp
     // Escape again, with no menu: back to the rows, as before.
     cx.simulate_keystrokes("escape");
     assert!(cx.update(|w, cx| r.view.read(cx).focus.is_focused(w)));
-}
-
-/// A rule's item says each count it has, in order: hidden, held for you, shown again.
-#[test]
-fn a_rules_item_says_what_it_held_for_you() {
-    let words = |counts: serde_json::Value| {
-        let mut item = json!(page().items[3]);
-        let mut rule = json!({"type": "rule",
-            "rule": {"id": "rule_01JFR000000000000000OPSASK", "name": "Ask before moving OPS tickets"}});
-        rule.as_object_mut()
-            .unwrap()
-            .extend(counts.as_object().unwrap().clone());
-        item["item"] = rule;
-        let line = words::line(
-            &serde_json::from_value(item).unwrap(),
-            "2026-12-15T11:40:00Z".parse().unwrap(),
-        );
-        (line.title, line.state)
-    };
-    assert_eq!(
-        words(json!({"held": 1})),
-        ("Rule applied".to_owned(), "1 held for you".to_owned())
-    );
-    assert_eq!(
-        words(json!({"hidden": 2, "held": 1, "shown": 3})).1,
-        "2 hidden · 1 held for you · 3 shown again"
-    );
-    assert_eq!(words(json!({"hidden": 2})).1, "2 hidden");
-    assert_eq!(words(json!({"shown": 3})).1, "3 shown again");
-}
-
-#[test]
-fn a_send_your_rule_stopped_says_so() {
-    let item = attempt();
-    let armageddon_proto::local_api::activity::Happened::Action { proposal, .. } = &item.item
-    else {
-        panic!("an action")
-    };
-    let state = ProposalState::NotSent {
-        approval: words::approval(&proposal.state).unwrap().clone(),
-        at: "2026-12-15T11:24:00Z".parse().unwrap(),
-        precondition: armageddon_proto::vocab::RULE.try_into().unwrap(),
-        found: Some("Never post in #random".to_owned()),
-        by: armageddon_proto::local_api::proposals::CheckedBy::Daemon,
-        changed_at: None,
-    };
-    assert_eq!(
-        words::settled(&proposal.what, &state, |_| String::new()).as_deref(),
-        Some("Not sent · your rule")
-    );
 }
 
 #[test]

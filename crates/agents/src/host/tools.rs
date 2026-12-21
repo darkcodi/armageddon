@@ -3,17 +3,16 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use armageddon_proto::local_api::ids::PlaybookId;
 use tokio::sync::{mpsc, oneshot};
 
 use super::asks::RunAsk;
 use super::store::HostSessionId;
 use crate::mcp::catalogue::{
     AskUser, BridgeRequest, EventsGet, EventsSearch, PinSet, ProposeAction, ProposeAddFolder,
-    ProposeArchiveWorkstream, ProposeGitPush, ProposePlaybook, ProposePromise, ProposeSubagent,
+    ProposeArchiveWorkstream, ProposeGitPush, ProposeGuideline, ProposePromise, ProposeSubagent,
     ProposeUnlinkEvents, SpawnSubagent, WithdrawProposal, WorkstreamGet, WorkstreamNote,
 };
-use crate::mcp::host::{PlaybookPermission, ToolResult};
+use crate::mcp::host::ToolResult;
 use crate::mcp::{CallKey, Data, Done, RunRecord, RunRef, ToolError, ToolHost};
 use crate::model::McpTool;
 use crate::runtime::BoxFuture;
@@ -49,15 +48,6 @@ impl HostRun {
 
 /// What the daemon does for a run's tools.
 pub trait DaemonTools: Send + Sync {
-    /// Looks up a playbook's enabled flag and autonomy level for deterministic `spawn_subagent`
-    /// enforcement on event-driven turns.
-    fn playbook_permission(
-        &self,
-        _playbook_id: PlaybookId,
-    ) -> BoxFuture<'_, Option<PlaybookPermission>> {
-        Box::pin(async { None })
-    }
-
     fn events_search(&self, run: &HostRun, a: EventsSearch) -> BoxFuture<'_, ToolResult<Data>>;
     fn events_get(&self, run: &HostRun, a: EventsGet) -> BoxFuture<'_, ToolResult<Data>>;
     fn workstream_get(&self, run: &HostRun, a: WorkstreamGet) -> BoxFuture<'_, ToolResult<Data>>;
@@ -130,15 +120,15 @@ pub trait DaemonTools: Send + Sync {
             ))))
         })
     }
-    fn propose_playbook(
+    fn propose_guideline(
         &self,
         _run: &HostRun,
         _key: CallKey,
-        _a: ProposePlaybook,
+        _a: ProposeGuideline,
     ) -> BoxFuture<'_, ToolResult<Done>> {
         Box::pin(async move {
             Err(ToolError::Refused(Data::from(serde_json::json!(
-                "propose_playbook is not supported by this host."
+                "propose_guideline is not supported by this host."
             ))))
         })
     }
@@ -283,13 +273,6 @@ impl ToolHost for HostTools {
         Box::pin(async move { r })
     }
 
-    fn playbook_permission(
-        &self,
-        playbook_id: PlaybookId,
-    ) -> BoxFuture<'_, Option<PlaybookPermission>> {
-        self.daemon.playbook_permission(playbook_id)
-    }
-
     fn events_search(&self, run: &RunRef, a: EventsSearch) -> BoxFuture<'_, ToolResult<Data>> {
         let run = self.get(run);
         Box::pin(async move { self.daemon.events_search(&run?, a).await })
@@ -391,14 +374,14 @@ impl ToolHost for HostTools {
         Box::pin(async move { self.daemon.propose_add_folder(&run?, key, a).await })
     }
 
-    fn propose_playbook(
+    fn propose_guideline(
         &self,
         run: &RunRef,
         key: CallKey,
-        a: ProposePlaybook,
+        a: ProposeGuideline,
     ) -> BoxFuture<'_, ToolResult<Done>> {
         let run = self.get(run);
-        Box::pin(async move { self.daemon.propose_playbook(&run?, key, a).await })
+        Box::pin(async move { self.daemon.propose_guideline(&run?, key, a).await })
     }
 
     fn propose_promise(

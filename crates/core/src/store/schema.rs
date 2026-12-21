@@ -8,11 +8,10 @@
 pub const APPLICATION_ID: i32 = 0x4152_4D33;
 
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
-pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5];
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6];
 
 /// Versions that rebuild a table referenced by others.
-#[cfg(test)]
-pub const REBUILDS: &[i64] = &[];
+pub const REBUILDS: &[i64] = &[6];
 
 /// Times are integer nanoseconds since 1970, UTC ([`super::time`]).
 const V1: &str = r#"
@@ -1633,4 +1632,325 @@ CREATE TABLE event_unlinks (
   PRIMARY KEY (bridge_id, event_id, workstream_id)
 ) STRICT;
 CREATE INDEX event_unlinks_by_event ON event_unlinks (bridge_id, event_id, unlinked_at DESC);
+"#;
+
+/// V6: drop Rules, Memories, Playbooks, and `agent_settings.categorizer_notes`; introduce
+/// two-scope `guidelines` (`categorizer` | `general`).
+const V6: &str = r#"
+CREATE TABLE guidelines (
+  id         TEXT    PRIMARY KEY,
+  scope      TEXT    NOT NULL CHECK (scope IN ('categorizer', 'general')),
+  name       TEXT    NOT NULL,
+  text       TEXT    NOT NULL,
+  enabled    INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE (scope, name)
+) STRICT;
+CREATE INDEX guidelines_by_scope ON guidelines (scope, created_at ASC, name ASC);
+
+INSERT INTO guidelines (id, scope, name, text, enabled, created_at, updated_at)
+SELECT 'gl_' || substr(id, 4), 'general', name, prompt, enabled, created_at, updated_at
+FROM playbooks;
+
+INSERT INTO guidelines (id, scope, name, text, enabled, created_at, updated_at)
+SELECT 'gl_01J000000000000000CATEG001', 'categorizer', 'Categorization notes',
+       trim(categorizer_notes), 1, 0, 0
+FROM agent_settings
+WHERE singleton = 1 AND trim(categorizer_notes) <> '';
+
+CREATE TABLE agent_settings_v6 (
+  singleton                        INTEGER PRIMARY KEY CHECK (singleton = 1),
+  categorizer_model                TEXT    NOT NULL,
+  categorizer_debounce_s           INTEGER NOT NULL,
+  categorizer_cooldown_s           INTEGER NOT NULL,
+  categorizer_fast_lane_cooldown_s INTEGER,
+  lead_default_model               TEXT    NOT NULL,
+  lead_per_run_micros              INTEGER,
+  lead_per_day_micros              INTEGER,
+  subagent_default_model           TEXT    NOT NULL,
+  subagent_at_once                 INTEGER NOT NULL,
+  subagent_per_run_micros          INTEGER,
+  subagent_per_day_micros          INTEGER,
+  total_at_once                    INTEGER NOT NULL,
+  total_per_day_micros             INTEGER,
+  revision                         INTEGER NOT NULL CHECK (revision BETWEEN 0 AND 4294967295)
+) STRICT;
+INSERT INTO agent_settings_v6 (
+  singleton, categorizer_model, categorizer_debounce_s, categorizer_cooldown_s,
+  categorizer_fast_lane_cooldown_s, lead_default_model, lead_per_run_micros,
+  lead_per_day_micros, subagent_default_model, subagent_at_once, subagent_per_run_micros,
+  subagent_per_day_micros, total_at_once, total_per_day_micros, revision
+)
+SELECT
+  singleton, categorizer_model, categorizer_debounce_s, categorizer_cooldown_s,
+  categorizer_fast_lane_cooldown_s, lead_default_model, lead_per_run_micros,
+  lead_per_day_micros, subagent_default_model, subagent_at_once, subagent_per_run_micros,
+  subagent_per_day_micros, total_at_once, total_per_day_micros, revision
+FROM agent_settings;
+DROP TRIGGER agent_settings_on_removal;
+DROP TABLE agent_settings;
+ALTER TABLE agent_settings_v6 RENAME TO agent_settings;
+CREATE TRIGGER agent_settings_on_removal AFTER DELETE ON bridges
+BEGIN
+  UPDATE agent_settings SET revision = revision + 1 WHERE singleton = 1 AND revision < 4294967295;
+END;
+
+CREATE TABLE agent_sessions_v6 (
+  seq               INTEGER PRIMARY KEY,
+  id                TEXT    NOT NULL UNIQUE,
+  kind              TEXT    NOT NULL CHECK (kind IN ('lead', 'subagent')),
+  capability        TEXT    NOT NULL CHECK (capability IN ('read_only', 'write_folders')),
+  workstream_id     TEXT    REFERENCES workstreams (id) ON DELETE SET NULL,
+  parent_session_id TEXT    REFERENCES agent_sessions (id) ON DELETE SET NULL,
+  label             TEXT,
+  cwd               TEXT    NOT NULL,
+  claude_session_id TEXT    NOT NULL,
+  model             TEXT    NOT NULL,
+  state             TEXT    NOT NULL,
+  state_name        TEXT    NOT NULL CHECK (state_name IN
+                    ('queued', 'working', 'needs_you', 'idle', 'live', 'done', 'failed', 'stopped')),
+  live_id           TEXT,
+  live_pid          INTEGER,
+  queued_turn       TEXT,
+  given_through     INTEGER NOT NULL DEFAULT 0,
+  pressed_through   INTEGER NOT NULL DEFAULT 0,
+  started_at        INTEGER NOT NULL,
+  ended_at          INTEGER,
+  ran_ms            INTEGER NOT NULL CHECK (ran_ms >= 0),
+  running_since     INTEGER,
+  cost_micros       INTEGER CHECK (cost_micros IS NULL OR cost_micros >= 0),
+  host              TEXT    NOT NULL,
+  entries_n         INTEGER NOT NULL DEFAULT 0,
+  entries_dropped   INTEGER NOT NULL DEFAULT 0,
+  rank              INTEGER GENERATED ALWAYS AS
+                    (CASE state_name WHEN 'needs_you' THEN 0 WHEN 'working' THEN 1 ELSE 2 END) VIRTUAL,
+  CHECK (json_extract(state, '$.state') IS state_name),
+  CHECK ((live_id IS NOT NULL) = (state_name = 'live')),
+  CHECK (live_id IS NULL OR live_id IS json_extract(state, '$.live')),
+  CHECK (live_pid IS NULL OR (live_id IS NOT NULL AND live_pid >= 2)),
+  CHECK ((ended_at IS NOT NULL) = (state_name IN ('done', 'failed', 'stopped'))),
+  CHECK (running_since IS NULL OR state_name IN ('working', 'needs_you')),
+  CHECK (entries_dropped >= 0 AND entries_dropped <= entries_n)
+) STRICT;
+INSERT INTO agent_sessions_v6 (
+  seq, id, kind, capability, workstream_id, parent_session_id, label, cwd, claude_session_id,
+  model, state, state_name, live_id, live_pid, queued_turn, given_through, pressed_through,
+  started_at, ended_at, ran_ms, running_since, cost_micros, host, entries_n, entries_dropped
+)
+SELECT
+  seq, id, kind, capability, workstream_id, parent_session_id, label, cwd, claude_session_id,
+  model, state, state_name, live_id, live_pid, queued_turn, given_through, pressed_through,
+  started_at, ended_at, ran_ms, running_since, cost_micros, host, entries_n, entries_dropped
+FROM agent_sessions;
+DROP TRIGGER pins_owner_ended;
+DROP TRIGGER pins_owner_ended_new;
+DROP TABLE agent_sessions;
+ALTER TABLE agent_sessions_v6 RENAME TO agent_sessions;
+CREATE INDEX agent_sessions_current    ON agent_sessions (rank, started_at DESC, seq DESC)
+  WHERE ended_at IS NULL;
+CREATE INDEX agent_sessions_earlier    ON agent_sessions (ended_at DESC, seq DESC)
+  WHERE ended_at IS NOT NULL;
+CREATE INDEX agent_sessions_workstream ON agent_sessions (workstream_id)
+  WHERE workstream_id IS NOT NULL;
+CREATE INDEX agent_sessions_parent     ON agent_sessions (parent_session_id)
+  WHERE parent_session_id IS NOT NULL;
+CREATE TRIGGER agent_sessions_never_change
+BEFORE UPDATE OF seq, id, kind, capability, parent_session_id, cwd, claude_session_id,
+  started_at ON agent_sessions
+BEGIN SELECT RAISE(ABORT, 'a session is what it was made as'); END;
+CREATE TRIGGER agent_sessions_stay BEFORE DELETE ON agent_sessions
+BEGIN SELECT RAISE(ABORT, 'a session is kept'); END;
+CREATE TRIGGER pins_owner_ended BEFORE UPDATE OF version ON pins
+WHEN NEW.version IS NOT OLD.version
+ AND EXISTS (SELECT 1 FROM agent_sessions WHERE id = OLD.session AND ended_at IS NOT NULL)
+BEGIN SELECT RAISE(ABORT, 'its owner has ended'); END;
+CREATE TRIGGER pins_owner_ended_new BEFORE INSERT ON pins
+WHEN EXISTS (SELECT 1 FROM agent_sessions WHERE id = NEW.session AND ended_at IS NOT NULL)
+BEGIN SELECT RAISE(ABORT, 'its owner has ended'); END;
+
+DELETE FROM watches WHERE proposal_id IN (
+  SELECT id FROM proposals
+  WHERE json_extract(suggestion, '$.suggestion') IN ('rule.add', 'playbook.create', 'playbook.update')
+);
+
+CREATE TABLE activity_v6 (
+  seq             INTEGER PRIMARY KEY,
+  id              TEXT    NOT NULL UNIQUE,
+  at              INTEGER NOT NULL,
+  workstream_id   TEXT    NOT NULL REFERENCES workstreams (id) ON DELETE CASCADE,
+  type            TEXT    NOT NULL CHECK (type IN ('action', 'disposition', 'event', 'subagent', 'workstream_change')),
+  proposal_id     TEXT    REFERENCES proposals (id),
+  idempotency_key TEXT    REFERENCES approvals (idempotency_key),
+  bridge_id       TEXT,
+  event_id        TEXT,
+  session_id      TEXT    REFERENCES agent_sessions (id),
+  summary         TEXT,
+  CHECK (type NOT IN ('action', 'disposition') OR proposal_id IS NOT NULL),
+  CHECK ((type = 'action') = (idempotency_key IS NOT NULL)),
+  CHECK (type <> 'subagent' OR session_id IS NOT NULL),
+  CHECK (type <> 'workstream_change' OR summary IS NOT NULL)
+) STRICT;
+INSERT INTO activity_v6 (
+  seq, id, at, workstream_id, type, proposal_id, idempotency_key,
+  bridge_id, event_id, session_id, summary
+)
+SELECT
+  seq, id, at, workstream_id, type, proposal_id, idempotency_key,
+  bridge_id, event_id, session_id, summary
+FROM activity
+WHERE type <> 'rule'
+  AND (proposal_id IS NULL OR proposal_id NOT IN (
+    SELECT id FROM proposals
+    WHERE json_extract(suggestion, '$.suggestion') IN ('rule.add', 'playbook.create', 'playbook.update')
+  ));
+DROP TABLE activity;
+ALTER TABLE activity_v6 RENAME TO activity;
+CREATE INDEX activity_by_workstream ON activity (workstream_id, seq DESC);
+CREATE INDEX activity_by_proposal   ON activity (proposal_id) WHERE proposal_id IS NOT NULL;
+CREATE TRIGGER activity_never_changes
+BEFORE UPDATE OF seq, id, at, workstream_id, type, proposal_id, idempotency_key,
+  bridge_id, event_id, session_id, summary ON activity
+BEGIN SELECT RAISE(ABORT, 'Activity is appended to, never changed'); END;
+
+CREATE TABLE proposals_v6 (
+  seq                   INTEGER PRIMARY KEY,
+  id                    TEXT    NOT NULL UNIQUE,
+  workstream_id         TEXT    REFERENCES workstreams (id) ON DELETE SET NULL,
+  origin                TEXT    NOT NULL DEFAULT 'system'
+                        CHECK (origin IN ('proactive', 'user_chat', 'system')),
+  created_at            INTEGER NOT NULL,
+  about                 TEXT,
+  place                 TEXT,
+  cause                 TEXT,
+  why_now               TEXT,
+  bridge_id             TEXT,
+  kind                  TEXT,
+  suggestion            TEXT,
+  revision              INTEGER,
+  state                 TEXT    NOT NULL,
+  state_name            TEXT    NOT NULL CHECK (state_name IN ('pending', 'counting_down', 'sending', 'sent',
+                          'failed', 'not_sent', 'unknown', 'expired', 'stale', 'deferred',
+                          'rejected', 'dismissed', 'accepted', 'withdrawn')),
+  state_at              INTEGER NOT NULL,
+  needs_you             INTEGER NOT NULL CHECK (needs_you IN (0, 1)),
+  dev_key               TEXT    UNIQUE,
+  deferred_until        INTEGER,
+  target                TEXT,
+  suggestion_key        TEXT,
+  agent_session         INTEGER REFERENCES agent_sessions (seq),
+  orphaned              INTEGER NOT NULL DEFAULT 0
+                        CHECK (orphaned = 0 OR (orphaned = 1 AND bridge_id IS NOT NULL)),
+  sender_changed        INTEGER NOT NULL DEFAULT 0
+                        CHECK (sender_changed = 0 OR (sender_changed = 1 AND orphaned = 1)),
+  suggestion_generation INTEGER NOT NULL DEFAULT 0 CHECK (suggestion_generation >= 0),
+  CHECK (bridge_id IS NOT NULL AND kind IS NOT NULL AND revision IS NOT NULL AND suggestion IS NULL
+      OR bridge_id IS NULL AND kind IS NULL AND revision IS NULL AND suggestion IS NOT NULL),
+  CHECK (suggestion_key IS NULL OR suggestion IS NOT NULL),
+  FOREIGN KEY (id, revision) REFERENCES revisions (proposal_id, n) DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+INSERT INTO proposals_v6 (
+  seq, id, workstream_id, origin, created_at, about, place, cause, why_now,
+  bridge_id, kind, suggestion, revision, state, state_name, state_at, needs_you,
+  dev_key, deferred_until, target, suggestion_key, agent_session, orphaned,
+  sender_changed, suggestion_generation
+)
+SELECT
+  seq, id, workstream_id,
+  CASE WHEN origin = 'playbook' THEN 'proactive' ELSE origin END,
+  created_at, about, place, cause, why_now,
+  bridge_id, kind, suggestion, revision,
+  CASE WHEN state_name = 'hidden' THEN '{"state":"dismissed","at":"1970-01-01T00:00:00Z"}' ELSE state END,
+  CASE WHEN state_name = 'hidden' THEN 'dismissed' ELSE state_name END,
+  state_at,
+  CASE WHEN state_name = 'hidden' THEN 0 ELSE needs_you END,
+  dev_key, deferred_until, target, suggestion_key, agent_session, orphaned,
+  sender_changed, suggestion_generation
+FROM proposals
+WHERE suggestion IS NULL
+   OR json_extract(suggestion, '$.suggestion') NOT IN ('rule.add', 'playbook.create', 'playbook.update');
+DROP TRIGGER approvals_require_registration;
+DROP TRIGGER actions_go_to_their_proposals_bridge;
+DROP TRIGGER actions_require_registration;
+DROP TRIGGER actions_local;
+DROP TRIGGER pushes_of_git_push;
+DROP TABLE proposals;
+ALTER TABLE proposals_v6 RENAME TO proposals;
+CREATE INDEX proposals_by_state      ON proposals (state_name, seq);
+CREATE INDEX proposals_needing_you   ON proposals (seq) WHERE needs_you = 1;
+CREATE INDEX proposals_by_workstream ON proposals (workstream_id, seq);
+CREATE INDEX proposals_deferred_until ON proposals (deferred_until)
+  WHERE deferred_until IS NOT NULL;
+CREATE INDEX proposals_decided_by_workstream ON proposals (workstream_id, state_at, seq)
+  WHERE state_name IN ('sent', 'rejected', 'dismissed', 'accepted');
+CREATE INDEX proposals_by_target     ON proposals (bridge_id, target)
+  WHERE target IS NOT NULL AND state_name IN ('pending', 'counting_down');
+CREATE UNIQUE INDEX proposals_by_suggestion_key ON proposals (suggestion_key)
+  WHERE suggestion_key IS NOT NULL;
+CREATE INDEX proposals_by_agent      ON proposals (agent_session, kind, target)
+  WHERE agent_session IS NOT NULL;
+CREATE INDEX proposals_by_registration ON proposals (bridge_id, orphaned);
+CREATE INDEX proposals_orphaned_waiting ON proposals (orphaned, seq)
+  WHERE orphaned = 1 AND state_name IN
+    ('pending', 'stale', 'deferred', 'counting_down', 'sending');
+CREATE INDEX proposals_on_change     ON proposals (bridge_id, target)
+  WHERE kind IN ('change.comment', 'change.approve') AND orphaned = 0;
+CREATE INDEX pending_suggestions     ON proposals (state_name, seq)
+  WHERE suggestion IS NOT NULL AND state_name = 'pending';
+
+CREATE TRIGGER proposals_never_change
+BEFORE UPDATE OF id, bridge_id, kind, created_at, dev_key ON proposals
+BEGIN SELECT RAISE(ABORT, 'what a proposal is never changes'); END;
+CREATE TRIGGER proposals_suggestion_key_released BEFORE UPDATE OF suggestion_key ON proposals
+WHEN NEW.suggestion_key IS NOT NULL
+BEGIN SELECT RAISE(ABORT, 'a suggestion''s key is only ever released'); END;
+CREATE TRIGGER proposals_agent_session_fixed BEFORE UPDATE OF agent_session ON proposals
+BEGIN SELECT RAISE(ABORT, 'a proposal''s session never changes'); END;
+CREATE TRIGGER proposals_orphaned_once BEFORE UPDATE OF orphaned ON proposals
+WHEN OLD.orphaned = 1 AND NEW.orphaned IS NOT 1
+BEGIN SELECT RAISE(ABORT, 'a proposal stays with its original registration'); END;
+CREATE TRIGGER proposals_sender_once BEFORE UPDATE OF sender_changed ON proposals
+WHEN OLD.sender_changed = 1 AND NEW.sender_changed IS NOT 1
+BEGIN SELECT RAISE(ABORT, 'a proposal cannot return to its old sender'); END;
+CREATE TRIGGER suggestion_decision AFTER UPDATE OF state, state_name, deferred_until,
+  suggestion, suggestion_key ON proposals WHEN OLD.suggestion IS NOT NULL
+BEGIN
+  UPDATE proposals SET suggestion_generation = OLD.suggestion_generation + 1 WHERE seq = OLD.seq;
+END;
+CREATE TRIGGER target_on_creation AFTER INSERT ON proposals
+WHEN NEW.target IS NOT NULL
+BEGIN
+  INSERT INTO proposal_targets VALUES (NEW.id, NEW.revision, NEW.target,
+    coalesce((SELECT revision FROM events WHERE bridge_id = NEW.bridge_id AND id = NEW.target), 1));
+END;
+CREATE TRIGGER target_on_revision AFTER UPDATE OF revision ON proposals
+WHEN NEW.revision <> OLD.revision AND NEW.target IS NOT NULL
+BEGIN
+  INSERT INTO proposal_targets VALUES (NEW.id, NEW.revision, NEW.target,
+    coalesce((SELECT revision FROM events WHERE bridge_id = NEW.bridge_id AND id = NEW.target), 1));
+END;
+CREATE TRIGGER approvals_require_registration BEFORE INSERT ON approvals
+WHEN (SELECT orphaned FROM proposals WHERE id = NEW.proposal_id) = 1
+BEGIN SELECT RAISE(ABORT, 'an orphaned proposal cannot be approved'); END;
+CREATE TRIGGER actions_go_to_their_proposals_bridge BEFORE INSERT ON actions
+WHEN NEW.bridge_id IS NOT (SELECT bridge_id FROM proposals WHERE id = NEW.proposal_id)
+BEGIN SELECT RAISE(ABORT, 'an action never goes to another bridge than its proposal''s'); END;
+CREATE TRIGGER actions_require_registration BEFORE INSERT ON actions
+WHEN (SELECT orphaned FROM proposals WHERE id = NEW.proposal_id) = 1
+BEGIN SELECT RAISE(ABORT, 'an orphaned proposal cannot be sent'); END;
+CREATE TRIGGER actions_local BEFORE INSERT ON actions
+WHEN NEW.local IS NOT ((SELECT kind FROM proposals WHERE id = NEW.proposal_id) = 'git.push')
+BEGIN SELECT RAISE(ABORT, 'only git.push is a local action'); END;
+CREATE TRIGGER pushes_of_git_push BEFORE INSERT ON pushes
+WHEN NOT EXISTS (SELECT 1 FROM proposals WHERE id = NEW.proposal_id AND kind = 'git.push')
+BEGIN SELECT RAISE(ABORT, 'a push is its own git.push proposal'); END;
+
+DROP TABLE IF EXISTS playbook_runs;
+DROP TABLE IF EXISTS playbooks;
+DROP TABLE IF EXISTS agent_rule_hides;
+DROP TABLE IF EXISTS finding_dismissals;
+DROP TABLE IF EXISTS rule_versions;
+DROP TABLE IF EXISTS rules;
+DROP TABLE IF EXISTS memory_versions;
+DROP TABLE IF EXISTS memories;
 "#;

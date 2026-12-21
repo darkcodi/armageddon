@@ -26,13 +26,13 @@ sidebar can overlay the work area.
 | WsAgents, WsPins, WsActivity | Switch tabs under the workstream header (Inbox, Events, Notes, Agents, Pins, Activity). Filter and relink workstream events, read and add Markdown workstream notes, open a Markdown transcript below the agent table, inspect the pin grid or expand an activity row. Lead chat stays on the right, renders GitHub-Flavored Markdown safely (headings, lists, tables, code blocks with copy, safe `http(s)` links; raw HTML and images stay literal) and can be resized or hidden. Enter adds a line. ⌘Enter or Ctrl+Enter sends. |
 | Bridges, Bridge, AddBridge | The navigation lists built-ins and registered bridges. Health, actions, coverage and settings reflect the bridge's capabilities. Add bridge starts with a choice of URL or program. |
 | Autonomy | Review action levels by bridge. Only Apply writes edits. |
-| Rules, AgentsSettings, Tools, Playbooks | Review rules and memory, configure agents, set global defaults (`Off` / `Ask` / `Allow`) for optional built-in tools and user-level Claude Code MCP servers (overridable per workstream from its header `Tools` chip), and edit a selected playbook alongside its list. Changes stay in the editor until Save. |
+| AgentsSettings, Tools, Guidelines | Configure agent models, timing, concurrency and spend caps; set global defaults (`Off` / `Ask` / `Allow`) for optional built-in tools and user-level Claude Code MCP servers (overridable per workstream from its header `Tools` chip); and edit free-text **Guidelines** in two sections — **Categorizer** (injected only into the Categorizer) and **General** (injected into Workstream Leads and Subagents) — with only a name, text, on/off toggle, Save and Delete. Changes stay in the editor until Save. |
 | General | Check the installed version and locate the data folder. |
 
 For visual checks use the isolated examples in [`crates/app/examples`](../../crates/app/examples).
 `workstream --board` includes pending proposals and pins. `settings-pages --page general`
-also accepts `bridges`, `tools` and `playbooks`. The specialised settings examples provide
-populated matrices, rules, agent settings and bridge history. Use separate development config,
+also accepts `bridges`, `tools` and `guidelines`. The specialised settings examples provide
+populated matrices, agent settings and bridge history. Use separate development config,
 cache and socket paths.
 
 ## Version 2 reference

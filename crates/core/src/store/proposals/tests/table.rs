@@ -5,11 +5,10 @@
 use armageddon_proto::local_api::autonomy::{ApplyAutonomy, AutonomyChange, Level};
 use armageddon_proto::local_api::proposals::{
     AcceptSuggestion, ApproveGroup, CancelCountdown, CheckedBy, ConfirmedBy, Defer, DeferProposal,
-    DismissProposal, RejectProposal, RestoreProposal, RuleTitle, SaveDraft, SendFeedback, SendStep,
+    DismissProposal, RejectProposal, RestoreProposal, SaveDraft, SendFeedback, SendStep,
 };
 use armageddon_proto::local_api::{
-    ApiErrorCode, Approval, Approver, ProposalConflict, ProposalId, ProposalState, RuleId,
-    StateName,
+    ApiErrorCode, Approval, Approver, ProposalConflict, ProposalId, ProposalState, StateName,
 };
 use armageddon_proto::{PreconditionName, Ref, Timestamp};
 use serde_json::{Value, json};
@@ -141,18 +140,6 @@ fn action_row_10(state: StateName) -> [Expect; 10] {
             To(Pending),
             Same,
         ],
-        Hidden => [
-            C,
-            C,
-            C,
-            C,
-            Same,
-            C,
-            To(Rejected),
-            To(Dismissed),
-            To(Pending),
-            Same,
-        ],
         Rejected | Dismissed => [C, C, C, C, Same, C, C, C, To(Pending), Same],
         Accepted | Withdrawn => panic!("only a suggestion is accepted or withdrawn"),
     }
@@ -186,14 +173,13 @@ fn suggestion_row_10(state: StateName) -> [Expect; 10] {
             To(Pending),
             Same,
         ],
-        Hidden => [S, S, S, S, S, C, S, To(Dismissed), To(Pending), Same],
         Dismissed => [S, S, S, S, S, C, S, C, To(Pending), Same],
         Accepted | Withdrawn => [S, S, S, S, S, C, S, C, C, Same],
         other => panic!("a suggestion is never {other:?}"),
     }
 }
 
-const ACTION_STATES: [StateName; 13] = [
+const ACTION_STATES: [StateName; 12] = [
     StateName::Pending,
     StateName::CountingDown,
     StateName::Sending,
@@ -204,15 +190,13 @@ const ACTION_STATES: [StateName; 13] = [
     StateName::Expired,
     StateName::Stale,
     StateName::Deferred,
-    StateName::Hidden,
     StateName::Rejected,
     StateName::Dismissed,
 ];
 
-const SUGGESTION_STATES: [StateName; 6] = [
+const SUGGESTION_STATES: [StateName; 5] = [
     StateName::Pending,
     StateName::Deferred,
-    StateName::Hidden,
     StateName::Dismissed,
     StateName::Accepted,
     StateName::Withdrawn,
@@ -270,12 +254,6 @@ fn state(name: StateName, approval: Option<&Approval>) -> ProposalState {
         },
         StateName::Deferred => ProposalState::Deferred {
             until: Defer::Time { at: at("15:00") },
-        },
-        StateName::Hidden => ProposalState::Hidden {
-            rule: RuleTitle {
-                id: RuleId::try_from("rule_01JFR000000000000000000001").unwrap(),
-                name: "Naming-only review findings".into(),
-            },
         },
         StateName::Rejected => ProposalState::Rejected {
             at: at("11:21"),

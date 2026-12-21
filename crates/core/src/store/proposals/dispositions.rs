@@ -29,21 +29,19 @@ const DEFERRABLE: [StateName; 6] = [
     StateName::Deferred,
 ];
 
-/// The states you can reject or dismiss from: those you can defer from, and one hidden by a rule.
-const DECLINABLE: [StateName; 7] = [
+/// The states you can reject or dismiss from: those you can defer from.
+const DECLINABLE: [StateName; 6] = [
     StateName::Pending,
     StateName::Stale,
     StateName::Failed,
     StateName::NotSent,
     StateName::Expired,
     StateName::Deferred,
-    StateName::Hidden,
 ];
 
-/// The states `restore` brings back (*Restore*, *Show anyway*).
-const RESTORABLE: [StateName; 4] = [
+/// The states `restore` brings back (*Restore*).
+const RESTORABLE: [StateName; 3] = [
     StateName::Deferred,
-    StateName::Hidden,
     StateName::Rejected,
     StateName::Dismissed,
 ];
@@ -201,17 +199,7 @@ impl Store {
         let to = ProposalState::Dismissed {
             at: Timestamp::from(now),
         };
-        self.dispose_with(
-            &params.id,
-            &DECLINABLE,
-            ForSuggestion::Allowed,
-            to,
-            now,
-            |tx, row| {
-                super::suggest::on_dismiss(tx, row, now, &mut Executed::default())?;
-                Ok(())
-            },
-        )
+        self.dispose(&params.id, &DECLINABLE, ForSuggestion::Allowed, to, now)
     }
 
     /// Restore the current revision with its latest outcome, or check its target if
@@ -235,8 +223,7 @@ impl Store {
         Ok(brief)
     }
 
-    /// `proposals.feedback`: records feedback; `not_like_this` counts toward a suggested
-    /// `rule.add` card (rule 4).
+    /// `proposals.feedback`: records feedback on a proposal.
     pub fn feedback(
         &mut self,
         params: &SendFeedback,
@@ -256,9 +243,6 @@ impl Store {
             params.not_like_this,
             params.text
         ])?;
-        if params.not_like_this {
-            super::suggest::record_finding_dismissal(&tx, &row, now, &mut Executed::default())?;
-        }
         tx.commit()?;
         Ok(())
     }
@@ -305,10 +289,9 @@ impl Store {
     }
 }
 
-/// What state a restorable card comes back to, shared by `proposals.restore` and rule
-/// re-evaluation when a rule turns off: checks that the card isn't orphaned, its bridge is still
-/// registered and not being removed, and reads `stale::back`.
-pub(super) fn restore_target(
+/// What state a restorable card comes back to: checks that the card isn't orphaned, its bridge
+/// is still registered and not being removed, and reads `stale::back`.
+fn restore_target(
     conn: &rusqlite::Connection,
     row: &Row,
     now: jiff::Timestamp,

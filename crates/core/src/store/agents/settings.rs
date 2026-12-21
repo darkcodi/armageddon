@@ -12,7 +12,7 @@ use crate::store::{Store, StoreError};
 
 const SELECT_SQL: &str = "SELECT
   categorizer_model, categorizer_debounce_s, categorizer_cooldown_s,
-  categorizer_fast_lane_cooldown_s, categorizer_notes,
+  categorizer_fast_lane_cooldown_s,
   lead_default_model, lead_per_run_micros, lead_per_day_micros,
   subagent_default_model, subagent_at_once, subagent_per_run_micros, subagent_per_day_micros,
   total_at_once, total_per_day_micros, revision
@@ -23,16 +23,15 @@ const UPDATE_SQL: &str = "UPDATE agent_settings SET
   categorizer_debounce_s = ?3,
   categorizer_cooldown_s = ?4,
   categorizer_fast_lane_cooldown_s = ?5,
-  categorizer_notes = ?6,
-  lead_default_model = ?7,
-  lead_per_run_micros = ?8,
-  lead_per_day_micros = ?9,
-  subagent_default_model = ?10,
-  subagent_at_once = ?11,
-  subagent_per_run_micros = ?12,
-  subagent_per_day_micros = ?13,
-  total_at_once = ?14,
-  total_per_day_micros = ?15,
+  lead_default_model = ?6,
+  lead_per_run_micros = ?7,
+  lead_per_day_micros = ?8,
+  subagent_default_model = ?9,
+  subagent_at_once = ?10,
+  subagent_per_run_micros = ?11,
+  subagent_per_day_micros = ?12,
+  total_at_once = ?13,
+  total_per_day_micros = ?14,
   revision = revision + 1
 WHERE singleton = 1 AND revision = ?1 AND revision < 4294967295";
 
@@ -52,16 +51,15 @@ pub(super) fn read(conn: &Connection) -> Result<AgentSettings, StoreError> {
             r.get::<_, i64>(2)?,
             r.get::<_, Option<i64>>(3)?,
             r.get::<_, String>(4)?,
-            r.get::<_, String>(5)?,
+            r.get::<_, Option<i64>>(5)?,
             r.get::<_, Option<i64>>(6)?,
-            r.get::<_, Option<i64>>(7)?,
-            r.get::<_, String>(8)?,
-            r.get::<_, u32>(9)?,
+            r.get::<_, String>(7)?,
+            r.get::<_, u32>(8)?,
+            r.get::<_, Option<i64>>(9)?,
             r.get::<_, Option<i64>>(10)?,
-            r.get::<_, Option<i64>>(11)?,
-            r.get::<_, u32>(12)?,
-            r.get::<_, Option<i64>>(13)?,
-            r.get::<_, i64>(14)?,
+            r.get::<_, u32>(11)?,
+            r.get::<_, Option<i64>>(12)?,
+            r.get::<_, i64>(13)?,
         ))
     })?;
     let (
@@ -69,7 +67,6 @@ pub(super) fn read(conn: &Connection) -> Result<AgentSettings, StoreError> {
         debounce_s,
         cooldown_s,
         fast_lane_s,
-        notes,
         lead_model,
         lead_run,
         lead_day,
@@ -94,7 +91,6 @@ pub(super) fn read(conn: &Connection) -> Result<AgentSettings, StoreError> {
                     "categorizer_fast_lane_cooldown_s",
                 )?,
             },
-            notes,
         },
         lead: LeadSettings {
             default_model: model(lead_model, "lead_default_model")?,
@@ -195,7 +191,6 @@ impl Store {
             debounce_s,
             cooldown_s,
             fast_lane_s,
-            s.categorizer.notes,
             s.lead.default_model.as_str(),
             lead_run,
             lead_day,

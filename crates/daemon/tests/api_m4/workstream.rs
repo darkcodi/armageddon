@@ -230,7 +230,6 @@ async fn a_question_that_arrives_after_review_blocks_both_sends() {
                 capability: SubagentCapability::ReadOnly,
                 workstream: Some(ws),
                 parent_session: None,
-                playbook: None,
                 label: None,
                 cwd: "/unused".into(),
                 claude_session_id: "0193f000-0000-7000-8000-000000000001".into(),

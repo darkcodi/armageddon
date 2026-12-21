@@ -26,9 +26,9 @@
       }
     ],
     "provenance": {
-      "by": "playbook",
-      "id": "pb_01JFN000000000000000000001",
-      "name": "move-on-fix"
+      "by": "agent",
+      "kind": "lead",
+      "session": "ses_01JFN000000000000000LEAD01"
     },
     "prepared_at": "2026-12-15T11:18:00Z"
   },

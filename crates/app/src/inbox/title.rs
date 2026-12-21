@@ -201,10 +201,9 @@ fn suggestion_title(suggestion: &Suggestion) -> String {
             1 => "Unlink 1 event".to_owned(),
             n => format!("Unlink {n} events"),
         },
-        Suggestion::PlaybookCreate { name, .. } => format!("Create playbook “{}”", v(name)),
-        Suggestion::PlaybookUpdate { name, .. } => format!("Update playbook “{}”", v(name)),
+        Suggestion::GuidelineCreate { name, .. } => format!("Create guideline “{}”", v(name)),
+        Suggestion::GuidelineUpdate { name, .. } => format!("Update guideline “{}”", v(name)),
         Suggestion::PromiseAdd { text, .. } => format!("Track promise: {}", v(text)),
-        Suggestion::RuleAdd { .. } => "Hide findings like these?".to_owned(),
         Suggestion::BridgeSetup { bridge } => format!(
             "Finish setting up {}",
             identity::source_display_name(bridge.as_str())

@@ -53,7 +53,6 @@ pub(super) fn settled(
         },
         State::NotSent { precondition, .. } => match precondition.as_str() {
             armageddon_proto::vocab::REMOTE_REF_AT => "Not sent · the branch moved".into(),
-            armageddon_proto::vocab::RULE => "Not sent · your rule".into(),
             "ticket_status" => "Not sent · ticket status changed".into(),
             other => format!("Not sent · {} changed", visible(other)),
         },
@@ -84,7 +83,6 @@ pub(super) fn status(state: &State) -> &'static str {
         State::NotSent { .. } => "Not sent",
         State::Expired { .. } => "Expired",
         State::Unknown { .. } => "Outcome unknown",
-        State::Hidden { .. } => "Hidden",
         State::Rejected { .. } => "Rejected",
         State::Dismissed { .. } => "Dismissed",
         State::Accepted { .. } => "Accepted",
@@ -163,11 +161,7 @@ pub(super) fn line(row: &ActivityItem, _now: jiff::Timestamp) -> Line {
                 None,
             );
             Line {
-                icon: if matches!(proposal.state, State::Hidden { .. }) {
-                    "eye-off"
-                } else {
-                    "x"
-                },
+                icon: "x",
                 title: visible(&subject),
                 meta: "Decision · current status".into(),
                 state: status(&proposal.state).into(),
@@ -214,27 +208,6 @@ pub(super) fn line(row: &ActivityItem, _now: jiff::Timestamp) -> Line {
             title: visible(summary),
             meta: "Workstream".into(),
             state: String::new(),
-        },
-        // BRIEF's "Rule applied: 2 findings hidden". The Rules page's item words it finally.
-        Happened::Rule {
-            rule,
-            hidden,
-            shown,
-            held,
-        } => Line {
-            icon: "eye-off",
-            title: "Rule applied".into(),
-            meta: visible(&rule.name),
-            state: [
-                (hidden, "hidden"),
-                (held, "held for you"),
-                (shown, "shown again"),
-            ]
-            .into_iter()
-            .filter(|(n, _)| **n > 0)
-            .map(|(n, what)| format!("{n} {what}"))
-            .collect::<Vec<_>>()
-            .join(" · "),
         },
     }
 }

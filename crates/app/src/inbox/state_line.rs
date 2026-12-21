@@ -243,15 +243,6 @@ pub fn line_named(f: &Facts, source_override: Option<&str>) -> Option<Line> {
             };
             Line::new(Mark::Icon("clock", Tone::Subtle), "Deferred", rest).button("Restore")
         }
-        ProposalState::Hidden { rule } => {
-            let mut line = Line::new(
-                Mark::Icon("eye-off", Tone::Subtle),
-                "Hidden",
-                format!(" by your rule “{}” · ", rule.name),
-            );
-            line.link = Some("Edit rule".to_owned());
-            line.button("Show anyway")
-        }
         ProposalState::Rejected { at: when, reason } => {
             let why = reason
                 .as_ref()
@@ -298,7 +289,6 @@ pub fn line_named(f: &Facts, source_override: Option<&str>) -> Option<Line> {
             ProposalState::Pending
                 | ProposalState::Dismissed { .. }
                 | ProposalState::Rejected { .. }
-                | ProposalState::Hidden { .. }
                 | ProposalState::Deferred { .. }
         )
         && let Some(why) = withdrawn_because(&brief.what, &source, Some(reason))
@@ -641,7 +631,7 @@ pub(crate) mod tests {
     #[test]
     fn amber_is_only_where_you_are_needed() {
         let lines = lines();
-        assert!(lines.len() >= 13, "every state: {}", lines.len());
+        assert!(lines.len() >= 12, "every state: {}", lines.len());
         for (state, line, needs_you) in &lines {
             let amber = matches!(
                 line.as_ref().map(|l| l.mark),
@@ -778,10 +768,6 @@ pub(crate) mod tests {
                 "stale",
                 "Needs your review · pay/api!118 changed since this was prepared",
             ),
-            (
-                "hidden",
-                "Hidden by your rule “Naming-only review findings” · Edit rule",
-            ),
         ];
         for (state, text) in want {
             assert!(
@@ -817,8 +803,7 @@ pub(crate) mod tests {
                 }
                 ProposalState::Deferred { .. }
                 | ProposalState::Rejected { .. }
-                | ProposalState::Dismissed { .. }
-                | ProposalState::Hidden { .. } => {
+                | ProposalState::Dismissed { .. } => {
                     assert!(line.buttons.is_empty() && line.link.is_none());
                     assert!(line.rest.contains("sending account changed"));
                 }
@@ -826,7 +811,7 @@ pub(crate) mod tests {
             }
             seen += 1;
         }
-        assert_eq!(seen, 6);
+        assert_eq!(seen, 5);
     }
 
     #[test]
@@ -896,7 +881,7 @@ pub(crate) mod tests {
                 line.map(|l| (state, l.buttons.into_iter().map(|(b, _)| b).collect()))
             })
             .collect();
-        let want: [(&str, &[&str]); 12] = [
+        let want: [(&str, &[&str]); 11] = [
             ("counting_down", &["Cancel"]),
             ("sending", &[]),
             ("sent", &["View in Slack"]),
@@ -908,7 +893,6 @@ pub(crate) mod tests {
             ("rejected", &["Restore"]),
             ("dismissed", &["Restore"]),
             ("stale", &["Edit", "Dismiss"]),
-            ("hidden", &["Show anyway"]),
         ];
         for (state, labels) in want {
             assert!(

@@ -230,7 +230,6 @@ mod tests {
             capability: SubagentCapability::ReadOnly,
             workstream: None,
             parent_session: None,
-            playbook: None,
             label: None,
             cwd: "/runs/1".into(),
             claude_session_id: "0193f000-0000-7000-8000-000000000001".into(),

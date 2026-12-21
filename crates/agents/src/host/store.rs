@@ -12,7 +12,7 @@ use armageddon_proto::local_api::agents::asks::{
     Answer, AskBrief, AskRow, AskState, AskWhat, Question,
 };
 use armageddon_proto::local_api::agents::transcript::{EntryWhat, ToolCall};
-use armageddon_proto::local_api::ids::{AskId, PlaybookId, WorkstreamId, WorkstreamProposalId};
+use armageddon_proto::local_api::ids::{AskId, WorkstreamId, WorkstreamProposalId};
 use armageddon_proto::local_api::tools::ToolPolicy;
 use armageddon_proto::time::Timestamp;
 use armageddon_proto::vocab::RequestKind;
@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::categorizer::{ActiveWorkstream, CategorizedEvent, PendingProposal, UnlinkFeedback};
 use crate::mcp::{Proposes, RunRef, TurnSource};
 use crate::model::{AgentKind, SessionId, SubagentCapability};
-use crate::prompt::Nonce;
+use crate::prompt::{GuidelineEntry, Nonce};
 use crate::runtime::BoxFuture;
 
 /// A session: `ses_` and a ULID, made by the store. Claude Code's own id for the
@@ -78,9 +78,6 @@ pub struct SessionSetup {
     /// Optional human-readable label (e.g. a subagent's task title).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// Playbook that triggered this subagent, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub playbook_id: Option<PlaybookId>,
     /// The first turn.
     pub first: Turn,
     pub ends: Ends,
@@ -259,8 +256,7 @@ impl Turn {
     }
 
     /// Determines whether this turn originated from the user (`UserDriven`) or from an
-    /// event/system trigger (`EventDriven`). Used for deterministic `spawn_subagent` playbook
-    /// enforcement.
+    /// event/system trigger (`EventDriven`).
     pub fn source(&self) -> TurnSource {
         match self.kind {
             TurnKind::You | TurnKind::Pin => TurnSource::UserDriven,
@@ -660,8 +656,8 @@ pub trait IntakeStore: Send + Sync {
     fn current(&self, seqs: Vec<i64>) -> BoxFuture<'_, Result<Vec<Current>, StoreError>>;
     fn active_workstreams(&self) -> BoxFuture<'_, Result<Vec<ActiveWorkstream>, StoreError>>;
     fn pending_proposals(&self) -> BoxFuture<'_, Result<Vec<PendingProposal>, StoreError>>;
-    fn categorizer_notes(&self) -> BoxFuture<'_, Result<String, StoreError>> {
-        Box::pin(async { Ok(String::new()) })
+    fn categorizer_guidelines(&self) -> BoxFuture<'_, Result<Vec<GuidelineEntry>, StoreError>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
     /// Active deterministic fast-link rules that may settle events before calling the model.
     fn active_fast_link_rules(

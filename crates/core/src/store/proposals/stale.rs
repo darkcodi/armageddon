@@ -87,7 +87,7 @@ pub(super) fn back(
         return Ok((state, row.orphaned || orphaned));
     }
     Ok((
-        playbook_change(conn, row, now)?
+        push_change(conn, row, now)?
             .or(changed(conn, row)?)
             .unwrap_or(ProposalState::Pending),
         row.orphaned,
@@ -302,7 +302,7 @@ pub(super) fn mark(
     Ok(())
 }
 
-fn playbook_change(
+fn push_change(
     conn: &Connection,
     row: &Row,
     now: jiff::Timestamp,
@@ -313,13 +313,13 @@ fn playbook_change(
 /// Check the durable decision even if the receipt is in a later batch.
 /// An outstanding attempt keeps its outcome. A deferred card checks
 /// the same decision on return.
-pub(super) fn mark_playbook(
+pub(super) fn mark_push(
     conn: &Connection,
     row: &Row,
     now: jiff::Timestamp,
     out: &mut Executed,
 ) -> Result<bool, StoreError> {
-    let Some(state) = playbook_change(conn, row, now)? else {
+    let Some(state) = push_change(conn, row, now)? else {
         return Ok(false);
     };
     mark(conn, row, &state, now, out)?;

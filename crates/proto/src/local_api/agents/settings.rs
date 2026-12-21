@@ -1,4 +1,4 @@
-//! Settings → Agents: Categorizer (model, timing, user notes), Lead (default model, budgets),
+//! Settings → Agents: Categorizer (model, timing), Lead (default model, budgets),
 //! Subagents (default model, concurrency, budgets), and global totals.
 //!
 //! Money is whole micro-dollars: 380,000 is $0.38.
@@ -21,8 +21,6 @@ pub const MIN_BUDGET_MICROS: u64 = 10_000;
 pub const MAX_RUN_BUDGET_MICROS: u64 = 100_000_000;
 /// The most a day's budget may be: $1,000.
 pub const MAX_DAY_BUDGET_MICROS: u64 = 1_000_000_000;
-/// Maximum length of the categorizer's persistent user notes, in characters.
-pub const MAX_CATEGORIZER_NOTES_CHARS: usize = 16_000;
 
 /// Default categorizer debounce window, in seconds.
 pub const DEFAULT_TRIAGE_DEBOUNCE_SECS: u64 = 20;
@@ -80,9 +78,6 @@ pub struct CategorizerSettings {
     pub model: ModelName,
     #[serde(default, skip_serializing_if = "is_default")]
     pub timing: TriageTiming,
-    /// Free-form instructions appended to the categorizer's prompt.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub notes: String,
 }
 
 /// Default settings for persistent workstream Lead sessions.
@@ -163,17 +158,6 @@ impl PutAgentSettings {
             problems.push(Problem::new(
                 "settings.categorizer.timing.fast_lane_cooldown_seconds",
                 format!("0 to {MAX_TRIAGE_COOLDOWN_SECS} seconds"),
-            ));
-        }
-        if s.categorizer
-            .notes
-            .chars()
-            .nth(MAX_CATEGORIZER_NOTES_CHARS)
-            .is_some()
-        {
-            problems.push(Problem::new(
-                "settings.categorizer.notes",
-                format!("at most {MAX_CATEGORIZER_NOTES_CHARS} characters"),
             ));
         }
 

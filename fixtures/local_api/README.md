@@ -23,7 +23,7 @@ GitLab's recovery at 11:40, and first run done.
 | Folder | Each file |
 | --- | --- |
 | `methods/` | One per method, named after it: `{"request": <line>, "response": <line>}` |
-| `errors/` | One per error code, named after it, and more of a code as `code.case.json` (a proposal's `conflict`, a group's, a session already live, an ask already answered, a workstream moved from a board that changed, a pin pressed at a version gone, a rule turned on at a version gone, a packet's `invalid_params`, a `git.push` level other than ask or never, a rule hiding correctness findings, an `unavailable` for each `keyring` value): `{"request": <line>, "response": <line>}` |
+| `errors/` | One per error code, named after it, and more of a code as `code.case.json` (a proposal's `conflict`, a group's, a session already live, an ask already answered, a workstream moved from a board that changed, a pin pressed at a version gone, a packet's `invalid_params`, a `git.push` level other than ask or never, an `unavailable` for each `keyring` value): `{"request": <line>, "response": <line>}` |
 | `topics/` | One per topic: the `subscribe` request and response, then `"pushes"` in order; `lagged.json` holds a lagged line |
 | `objects/bridge-states.json` | Every `BridgeStatus`, each exit kind and each blocked reason, and `unreachable` by a refused token |
 | `objects/log-lines.json` | Both bridge streams, and every daemon event and stop reason |
@@ -38,7 +38,6 @@ GitLab's recovery at 11:40, and first run done.
 | `objects/pins.json` | `pins`' six pins at 11:24, in its order: On-call by the Investigator, Minor units: tests by the Coder, the Coder's two questions, My MRs by GitLab, Today by you and the Coder's plan; the same in `pins.list` and the `pins` topic |
 | `objects/pin-blocks.json` | `pins-blocks`' library, one block of each kind in its order (two sections, and the choice before and after) |
 | `objects/pin-set.json` | The Coder's `pin_set` for its plan: the plan pin's own blocks |
-| `objects/rules.json` | `settings-rules`' four rules and four memories, in its order; the same in `rules.list`. Each write's fixture starts from them: the three-sentences rule edited, OPS turned on, #random removed and undone, the Dana memory edited, British spelling removed and undone |
 | `objects/source-lapses.json` | Activity's `source` items: a lapse still behind, one recovered, and one that ended when its source stopped being watched |
 
 Every file is in canonical form: read as its type and written back, it gives the same JSON. The
@@ -94,8 +93,8 @@ shows it as theirs, never in its own voice:
 | Whose | Where |
 | --- | --- |
 | The sources', through their bridges | Events and objects, a search hit's `matched`, a diff, a link's label, a workstream's title taken from a ticket, a suggestion's `title`, what a failed precondition `found`, an outcome's error, a bridge's labels, problems, messages and log lines, a change's diff and its label in a transcript |
-| The person's | Notes and revisions `by: you`, commitments, a reject's `reason`, feedback, an edited payload or draft, a workstream's title they gave, a rule's name once accepted, a message to a session, the words of "Deny and explain" and of a question's answer |
-| Agent text, from an agent, a playbook or `dev.propose` | The `packet` (`why_now`, `summary`, sources' labels and notes, claims, `risk`, `alternatives`), the payload and gist it proposes, notes and revisions `by: agent`, a suggestion's `goal`, a suggested rule's `name`, a chart's title, unit and marks; a session's words, its `summary`, why it failed in its own `text`, its tool calls' input, the diffs it made, the call it asks to make with its `why` and `reason`, a question and its choices |
+| The person's | Notes and revisions `by: you`, commitments, a reject's `reason`, feedback, an edited payload or draft, a workstream's title they gave, a guideline's name and text once saved, a message to a session, the words of "Deny and explain" and of a question's answer |
+| Agent text, from an agent or `dev.propose` | The `packet` (`why_now`, `summary`, sources' labels and notes, claims, `risk`, `alternatives`), the payload and gist it proposes, notes and revisions `by: agent`, a suggestion's `goal`, a suggested guideline's `name`, `text` and `reason`, a chart's title, unit and marks; a session's words, its `summary`, why it failed in its own `text`, its tool calls' input, the diffs it made, the call it asks to make with its `why` and `reason`, a question and its choices |
 
 Tokens and secret values here are made up and marked so: `armb_TESTONLY…`,
 `test-secret-value`.

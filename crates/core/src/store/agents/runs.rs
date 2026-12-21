@@ -2,7 +2,6 @@
 //! endpoint's). Never on the wire; what a run fetched hangs from it.
 
 use armageddon_proto::Timestamp;
-use armageddon_proto::local_api::ActivityId;
 use armageddon_proto::local_api::agents::SessionBrief;
 use armageddon_proto::local_api::ids::SessionId;
 use armageddon_proto::local_api::pins::PinsChange;
@@ -49,8 +48,6 @@ pub struct Interrupted {
     pub runs: usize,
     /// Their permission requests, withdrawn: their processes are gone. Questions wait on.
     pub asks: AskChanges,
-    /// `Happened::Rule` items written for the proposals those runs hid on arrival.
-    pub activity: Vec<ActivityId>,
 }
 
 /// What a run's end did.
@@ -60,8 +57,6 @@ pub struct RunEnded {
     pub session: Option<SessionBrief>,
     /// The permission requests it withdrew, and the asks the session's move withdrew.
     pub asks: AskChanges,
-    /// `Happened::Rule` items written for the proposals this run hid on arrival.
-    pub activity: Vec<ActivityId>,
     /// Shown pins of this session whose `resting` state changed (session ended or resumed).
     pub pins: Vec<PinsChange>,
 }
@@ -197,17 +192,10 @@ impl Store {
         let mut out = Interrupted {
             runs: ended.len(),
             asks: AskChanges::default(),
-            activity: Vec::new(),
         };
         for (run, at) in ended {
             let at = from_ns(at);
             out.asks.removed.extend(withdraw_run(&tx, run, at)?);
-            out.activity
-                .extend(crate::store::proposals::flush_run_hides(
-                    &tx,
-                    run,
-                    at.as_jiff(),
-                )?);
         }
         tx.commit()?;
         Ok(out)
@@ -247,11 +235,9 @@ pub(super) fn end_in(
         None => None,
     };
     names_a_waiting_ask(tx, seq)?;
-    let activity = crate::store::proposals::flush_run_hides(tx, run, from_ns(ended).as_jiff())?;
     Ok(RunEnded {
         session: brief,
         asks,
-        activity,
         pins,
     })
 }

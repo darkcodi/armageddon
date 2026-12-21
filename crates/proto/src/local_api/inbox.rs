@@ -114,11 +114,10 @@ pub struct Summary {
     pub watching: Watching,
 }
 
-/// The filter menu: "Deferred 2", "Hidden by rules 3", "Decided 14".
+/// The filter menu: "Deferred 2", "Decided 14".
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Counts {
     pub deferred: u32,
-    pub hidden: u32,
     /// Decided since midnight on the machine's clock.
     pub decided_today: u32,
 }

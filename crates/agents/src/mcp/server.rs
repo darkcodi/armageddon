@@ -16,10 +16,7 @@ use tokio::task::AbortHandle;
 
 use super::catalogue::{self, Check, EventRef, MAX_OBJECT_BYTES, by_name, parse, tools_for};
 use super::dynamic::{DynamicToolKind, DynamicToolSpec};
-use super::host::{
-    CallKey, Data, Done, RunRecord, RunRef, SPAWN_PLAYBOOK_NOT_PERMITTED, SPAWN_PLAYBOOK_REQUIRED,
-    ToolError, ToolHost, ToolResult, TurnSource,
-};
+use super::host::{CallKey, Data, Done, RunRecord, RunRef, ToolError, ToolHost, ToolResult};
 use super::result::{DATA_NOTE, PERSON_NOTE, call_result, text};
 use super::rpc::{self, Line, id_key};
 use crate::model::{AgentKind, McpTool, SubagentCapability};
@@ -476,8 +473,6 @@ struct DynamicProposeArgs {
     preconditions: Vec<catalogue::AgentPrecondition>,
     #[serde(default)]
     depends_on: Vec<armageddon_proto::ids::Ref>,
-    #[serde(default)]
-    playbook_id: Option<armageddon_proto::local_api::ids::PlaybookId>,
 }
 
 async fn dispatch_resolved<H: ToolHost + ?Sized>(
@@ -602,7 +597,6 @@ async fn dispatch_dynamic<H: ToolHost + ?Sized>(
                 workstream: record.workstream.as_ref().map(|w| w.as_str().to_owned()),
                 preconditions: parsed.preconditions,
                 depends_on: parsed.depends_on,
-                playbook_id: parsed.playbook_id,
             };
             let packet = action.packet(
                 Provenance::Dev,
@@ -676,30 +670,10 @@ async fn dispatch<H: ToolHost + ?Sized>(
         },
         McpTool::WithdrawProposal => writing!(catalogue::WithdrawProposal, withdraw_proposal),
         McpTool::AskUser => writing!(catalogue::AskUser, ask_user),
-        McpTool::SpawnSubagent => match args_of::<catalogue::SpawnSubagent>(args) {
-            Err(e) => bad(e, max),
-            Ok(a) => {
-                if record.turn_source == TurnSource::EventDriven {
-                    let Some(pb_id) = a.playbook_id.clone() else {
-                        return shown(SPAWN_PLAYBOOK_REQUIRED, None, true, max);
-                    };
-                    let permitted = host
-                        .playbook_permission(pb_id)
-                        .await
-                        .is_some_and(|p| p.permits(a.capability));
-                    if !permitted {
-                        return shown(SPAWN_PLAYBOOK_NOT_PERMITTED, None, true, max);
-                    }
-                }
-                match key {
-                    None => bad("the arguments have no canonical form".into(), max),
-                    Some(k) => wrote(host.spawn_subagent(run, k, a).await, max),
-                }
-            }
-        },
+        McpTool::SpawnSubagent => writing!(catalogue::SpawnSubagent, spawn_subagent),
         McpTool::ProposeSubagent => writing!(catalogue::ProposeSubagent, propose_subagent),
         McpTool::ProposeAddFolder => writing!(catalogue::ProposeAddFolder, propose_add_folder),
-        McpTool::ProposePlaybook => writing!(catalogue::ProposePlaybook, propose_playbook),
+        McpTool::ProposeGuideline => writing!(catalogue::ProposeGuideline, propose_guideline),
         McpTool::ProposePromise => writing!(catalogue::ProposePromise, propose_promise),
         McpTool::ProposeGitPush => writing!(catalogue::ProposeGitPush, propose_git_push),
         McpTool::ProposeArchiveWorkstream => writing!(
@@ -726,8 +700,6 @@ pub fn sentences() -> Vec<&'static str> {
         WORKSTREAM,
         DATA_NOTE,
         PERSON_NOTE,
-        SPAWN_PLAYBOOK_REQUIRED,
-        SPAWN_PLAYBOOK_NOT_PERMITTED,
     ];
     v.extend(
         [
@@ -742,7 +714,7 @@ pub fn sentences() -> Vec<&'static str> {
             W::SubagentSpawned,
             W::SubagentProposed,
             W::FolderProposed,
-            W::PlaybookProposed,
+            W::GuidelineProposed,
             W::PromiseProposed,
             W::GitPushProposed,
             W::WorkstreamArchiveProposed,
@@ -772,27 +744,16 @@ mod tests {
         AskUser, BridgeRequest, EventsGet, EventsSearch, PinSet, ProposeAction, SpawnSubagent,
         WorkstreamGet, WorkstreamNote,
     };
-    use crate::mcp::host::PlaybookPermission;
-    use armageddon_proto::local_api::ids::PlaybookId;
-    use armageddon_proto::local_api::playbooks::PlaybookAutonomy;
-    use std::collections::BTreeMap;
+    use crate::mcp::host::TurnSource;
 
     struct StubHost {
         record: RunRecord,
-        playbooks: BTreeMap<PlaybookId, PlaybookPermission>,
     }
 
     impl ToolHost for StubHost {
         fn run(&self, _run: &RunRef) -> crate::runtime::BoxFuture<'_, Option<RunRecord>> {
             let r = self.record.clone();
             Box::pin(async move { Some(r) })
-        }
-        fn playbook_permission(
-            &self,
-            id: PlaybookId,
-        ) -> crate::runtime::BoxFuture<'_, Option<PlaybookPermission>> {
-            let p = self.playbooks.get(&id).copied();
-            Box::pin(async move { p })
         }
         fn events_search(
             &self,
@@ -884,144 +845,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spawn_subagent_enforces_playbook_autonomy_on_event_driven_turns() {
-        let pb_read: PlaybookId = "pb_01JFW000000000000000READ01".parse().unwrap();
-        let pb_write: PlaybookId = "pb_01JFW000000000000000WRITE1".parse().unwrap();
-        let pb_propose: PlaybookId = "pb_01JFW000000000000000PROP01".parse().unwrap();
-        let pb_off: PlaybookId = "pb_01JFW000000000000000OFF001".parse().unwrap();
-
-        let mut playbooks = BTreeMap::new();
-        playbooks.insert(
-            pb_read.clone(),
-            PlaybookPermission {
-                enabled: true,
-                autonomy: PlaybookAutonomy::AutonomousReadSubagents,
-            },
-        );
-        playbooks.insert(
-            pb_write.clone(),
-            PlaybookPermission {
-                enabled: true,
-                autonomy: PlaybookAutonomy::AutonomousWriteSubagents,
-            },
-        );
-        playbooks.insert(
-            pb_propose.clone(),
-            PlaybookPermission {
-                enabled: true,
-                autonomy: PlaybookAutonomy::ProposeOnly,
-            },
-        );
-        playbooks.insert(
-            pb_off.clone(),
-            PlaybookPermission {
-                enabled: false,
-                autonomy: PlaybookAutonomy::AutonomousWriteSubagents,
-            },
-        );
-
-        let host = StubHost {
-            record: record(TurnSource::EventDriven),
-            playbooks: playbooks.clone(),
-        };
+    async fn spawn_subagent_succeeds_on_event_and_user_driven_turns() {
         let run = RunRef("r1".into());
         let key = CallKey::of(&run, McpTool::SpawnSubagent, &json!({})).unwrap();
 
-        // 1. EventDriven without playbook_id -> REFUSED (directs to propose_subagent)
-        let r = dispatch(
-            &host,
-            &run,
-            &host.record,
-            McpTool::SpawnSubagent,
-            &json!({"label": "Check logs", "task": "Inspect", "capability": "read_only"}),
-            Some(key.clone()),
-            16 * 1024,
-        )
-        .await;
-        assert_eq!(r["isError"], true);
-        let text = r["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("propose_subagent"), "{text}");
-
-        // 2. EventDriven with propose_only playbook -> REFUSED
-        let r = dispatch(
-            &host,
-            &run,
-            &host.record,
-            McpTool::SpawnSubagent,
-            &json!({"label": "Check logs", "task": "Inspect", "capability": "read_only", "playbook_id": pb_propose}),
-            Some(key.clone()),
-            16 * 1024,
-        )
-        .await;
-        assert_eq!(r["isError"], true);
-
-        // 3. EventDriven with disabled playbook -> REFUSED
-        let r = dispatch(
-            &host,
-            &run,
-            &host.record,
-            McpTool::SpawnSubagent,
-            &json!({"label": "Fix", "task": "Edit", "capability": "write_folders", "playbook_id": pb_off}),
-            Some(key.clone()),
-            16 * 1024,
-        )
-        .await;
-        assert_eq!(r["isError"], true);
-
-        // 4. EventDriven with read-only playbook asking for write_folders -> REFUSED
-        let r = dispatch(
-            &host,
-            &run,
-            &host.record,
-            McpTool::SpawnSubagent,
-            &json!({"label": "Fix", "task": "Edit", "capability": "write_folders", "playbook_id": pb_read}),
-            Some(key.clone()),
-            16 * 1024,
-        )
-        .await;
-        assert_eq!(r["isError"], true);
-
-        // 5. EventDriven with read-only playbook asking for read_only -> ALLOWED
-        let r = dispatch(
-            &host,
-            &run,
-            &host.record,
-            McpTool::SpawnSubagent,
-            &json!({"label": "Check logs", "task": "Inspect", "capability": "read_only", "playbook_id": pb_read}),
-            Some(key.clone()),
-            16 * 1024,
-        )
-        .await;
-        assert_eq!(r["isError"], false, "{r}");
-
-        // 6. EventDriven with write playbook asking for write_folders -> ALLOWED
-        let r = dispatch(
-            &host,
-            &run,
-            &host.record,
-            McpTool::SpawnSubagent,
-            &json!({"label": "Fix", "task": "Edit", "capability": "write_folders", "playbook_id": pb_write}),
-            Some(key.clone()),
-            16 * 1024,
-        )
-        .await;
-        assert_eq!(r["isError"], false, "{r}");
-
-        // 7. UserDriven without playbook_id -> ALLOWED even for write_folders
-        let user_host = StubHost {
-            record: record(TurnSource::UserDriven),
-            playbooks,
-        };
-        let r = dispatch(
-            &user_host,
-            &run,
-            &user_host.record,
-            McpTool::SpawnSubagent,
-            &json!({"label": "Fix", "task": "Edit", "capability": "write_folders"}),
-            Some(key),
-            16 * 1024,
-        )
-        .await;
-        assert_eq!(r["isError"], false, "{r}");
+        for source in [TurnSource::EventDriven, TurnSource::UserDriven] {
+            let host = StubHost {
+                record: record(source),
+            };
+            for cap in ["read_only", "write_folders"] {
+                let r = dispatch(
+                    &host,
+                    &run,
+                    &host.record,
+                    McpTool::SpawnSubagent,
+                    &json!({"label": "Check logs", "task": "Inspect", "capability": cap}),
+                    Some(key.clone()),
+                    16 * 1024,
+                )
+                .await;
+                assert_eq!(r["isError"], false, "{source:?} {cap}: {r}");
+            }
+        }
     }
 }

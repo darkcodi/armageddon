@@ -1237,18 +1237,25 @@ schema, and UI around zero hardcoded roles or starter playbooks:
   `PRAGMA application_id = 0x41524D33` (`"ARM3"`). Non-empty databases with any other
   `application_id` are refused with `StoreError::IncompatibleSchema`.
 - **Quiet-window Categorizer:** replaces two-stage triage/playbooks with a quiet-window router
-  steered only by **Categorization Notes** in Settings. Outputs M:N links to existing workstreams,
-  creates or appends to **Proposed Workstreams** on **Home** (never auto-creating workstreams),
-  or discards events; all remain visible and manually relinkable on the **Events** tab.
+  steered by enabled **Categorizer** guidelines in **Settings → Guidelines**. Outputs M:N links to
+  existing workstreams, creates or appends to **Proposed Workstreams** on **Home** (never
+  auto-creating workstreams), or discards events; all remain visible and manually relinkable on
+  the **Events** tab.
 - **User-managed Workstreams:** 0-event creation, deletion, priorities
   (`Urgent` / `High` / `Normal` / `Low`), **promises** CRUD with due dates, and **write folders**.
 - **Three runtime primitives:** **Categorizer**, persistent **Workstream Lead** (sleeps at 0
   processes when idle, wakes via `--resume`, manual `/compact` button), and ephemeral **Subagents**
   (`read_only` / `write_folders`: readable everywhere except the hard credential denylist,
   write-fenced by OS sandbox `allowWrite` plus `armctl hook --write-dir`).
-- **Simplified Playbooks:** `Name`, `Enabled`, unified `Prompt`, and a structured
-  Permissions/Autonomy strip, with playbook attribution on decisions and deterministic
-  playbook-gated autonomous `spawn_subagent`. Zero hardcoded agent roles or starter playbooks.
+- **Guidelines (replacing Rules, Memories, Playbooks, and Categorization Notes):** plain-English
+  free-text instructions in **Settings → Guidelines**, split into two scopes — **Categorizer**
+  (injected only into the Categorizer) and **General** (injected into Workstream Leads and
+  Subagents, never into the Categorizer). Each guideline has only a `name`, `text`, and an
+  on/off `enabled` toggle (simple Save/Delete, no presets, no per-guideline autonomy/budgets, no
+  version history or undo). Agents can suggest creating or updating guidelines via
+  `propose_guideline`. Workstream Leads can call `spawn_subagent` directly (bounded by Agents
+  concurrency/spend caps, Tools policy, workstream write folders, and Autonomy / I1). Zero
+  hardcoded agent roles or starter templates.
 - **Workstream view** with **Inbox**, **Events**, **Agents**, **Pins** and **Activity** tabs alongside
   collapsible **Lead chat** on the right.
 - **Hardened local `git.push`:** executes against an ephemeral bare directory (`0700`) under

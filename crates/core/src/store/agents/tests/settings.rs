@@ -23,7 +23,6 @@ fn defaults_and_optimistic_concurrency() {
         cooldown_seconds: 900,
         fast_lane_cooldown_seconds: None,
     };
-    s.categorizer.notes = "Ignore automated CI noise.".into();
     s.lead.default_model = "sonnet".parse().unwrap();
     s.lead.per_run_micros = Some(500_000);
     s.subagent.at_once = 3;

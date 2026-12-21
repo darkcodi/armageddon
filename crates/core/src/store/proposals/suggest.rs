@@ -6,28 +6,24 @@
 //! - `workstream.add_folder`: grants the local write folder and logs a `WorkstreamChange`.
 //! - `workstream.archive`: archives the workstream, logs a `WorkstreamChange`, and resets Activity.
 //! - `workstream.unlink_events`: unlinks unrelated events from the workstream and logs a `WorkstreamChange`.
-//! - `playbook.create` / `playbook.update`: inserts or updates a plain-English playbook.
+//! - `guideline.create` / `guideline.update`: inserts or updates a plain-English guideline.
 //! - `promise.add`: inserts a commitment on the workstream and logs a `WorkstreamChange`.
 //! - `bridge.setup`: acknowledged so the app opens the bridge's settings.
-//! - `rule.add`: records a learned `hide` rule and re-evaluates open proposals.
 
 use std::collections::BTreeSet;
 
 use armageddon_proto::local_api::bounds::MAX_GOAL_CHARS;
-use armageddon_proto::local_api::ids::{PlaybookId, SessionId};
-use armageddon_proto::local_api::playbooks::{CreatePlaybook, PlaybookBudget, UpdatePlaybook};
+use armageddon_proto::local_api::guidelines::{CreateGuideline, UpdateGuideline};
+use armageddon_proto::local_api::ids::SessionId;
 use armageddon_proto::local_api::proposals::{
-    AcceptSuggestion, Cause, MAX_UNLINK_EVENTS, Packet, ProposalOrigin, ProposalState, Suggestion,
+    AcceptSuggestion, Cause, MAX_UNLINK_EVENTS, ProposalOrigin, ProposalState, Suggestion,
     UnlinkEvent,
-};
-use armageddon_proto::local_api::rules::{
-    FindingCategory, NewRule, RulePart, SUGGEST_AFTER, SUGGEST_WITHIN_DAYS,
 };
 use armageddon_proto::local_api::workstreams::{AddCommitment, WorkstreamState};
 use armageddon_proto::local_api::{
     ApiError, ApiErrorCode, ProposalBrief, ProposalId, StateName, WorkstreamId,
 };
-use armageddon_proto::{ActionKind, Actor, BridgeId, EventId, Timestamp};
+use armageddon_proto::{Actor, BridgeId, EventId, Timestamp};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::activity::add_workstream_change_activity;
@@ -35,17 +31,15 @@ use super::propose::json;
 use super::workstreams::{add_commitment_in, add_workstream_folder_in};
 use super::{
     CallError, Happened, Kind, Row, StoreError, add_activity, answer, conflict, invalid, load,
-    load_or_not_found, ns, origin_str, set_state,
+    load_or_not_found, origin_str, set_state,
 };
 use crate::effects::{Executed, SubagentLaunchRequest};
-use crate::store::playbooks::{insert_playbook_in, update_playbook_in};
-use crate::store::rules;
-use crate::store::time::from_ns;
+use crate::store::guidelines::{insert_guideline_in, update_guideline_in};
 use crate::store::{Store, now_ns};
 
 pub(super) const HOLDING: &str = "SELECT id FROM proposals WHERE suggestion_key = ?1";
 
-const UNDECIDED: [StateName; 3] = [StateName::Pending, StateName::Deferred, StateName::Hidden];
+const UNDECIDED: [StateName; 2] = [StateName::Pending, StateName::Deferred];
 
 fn setup_key(bridge: &BridgeId) -> String {
     format!("bridge.setup:{bridge}")
@@ -67,7 +61,6 @@ fn suggest(
     conn: &Connection,
     key: Option<&str>,
     workstream: Option<&WorkstreamId>,
-    playbook_id: Option<&PlaybookId>,
     origin: ProposalOrigin,
     suggestion: &Suggestion,
     about: Option<&Actor>,
@@ -85,14 +78,13 @@ fn suggest(
     let pending = ProposalState::Pending;
     conn.prepare_cached(
         "INSERT INTO proposals
-           (id, workstream_id, playbook_id, origin, created_at, about, cause,
+           (id, workstream_id, origin, created_at, about, cause,
             suggestion, state, state_name, state_at, needs_you, suggestion_key, agent_session)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?5, ?10, ?11, ?12)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?4, ?9, ?10, ?11)",
     )?
     .execute(params![
         id.as_str(),
         workstream.map(WorkstreamId::as_str),
-        playbook_id.map(PlaybookId::as_str),
         origin_str(origin),
         now_ns(now)?,
         json(about)?,
@@ -153,7 +145,6 @@ pub(in crate::store) fn needs_settings(
             conn,
             Some(&key),
             None,
-            None,
             ProposalOrigin::System,
             &suggestion,
             None,
@@ -172,264 +163,6 @@ pub(in crate::store) fn needs_settings(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------------------------
-// rule.add learning
-
-const RULE_WINDOW_NS: i64 = SUGGEST_WITHIN_DAYS as i64 * 86_400 * 1_000_000_000;
-
-pub(super) const FINDING_DISMISSALS_COUNT: &str = "SELECT count(*), min(at) FROM finding_dismissals
-     WHERE bridge_id = ?1 AND kind = ?2 AND finding = ?3 AND at >= ?4";
-
-fn finding_str(finding: &FindingCategory) -> Option<&'static str> {
-    match finding {
-        FindingCategory::Performance => Some("performance"),
-        FindingCategory::Tests => Some("tests"),
-        FindingCategory::Docs => Some("docs"),
-        FindingCategory::Naming => Some("naming"),
-        FindingCategory::Formatting => Some("formatting"),
-        FindingCategory::Style => Some("style"),
-        FindingCategory::Correctness | FindingCategory::Security | FindingCategory::Other(_) => {
-            None
-        }
-    }
-}
-
-fn rule_key(bridge: &BridgeId, kind: &ActionKind, finding: &str) -> String {
-    format!("rule.add:{}:{}:{finding}", bridge.as_str(), kind.as_str())
-}
-
-fn rule_suggestion_words(kind: &ActionKind, finding: &FindingCategory) -> (String, String) {
-    let cat = finding_str(finding).unwrap_or("these");
-    let cap = match finding {
-        FindingCategory::Performance => "Performance",
-        FindingCategory::Tests => "Tests",
-        FindingCategory::Docs => "Docs",
-        FindingCategory::Naming => "Naming",
-        FindingCategory::Formatting => "Formatting",
-        FindingCategory::Style => "Style",
-        _ => "These",
-    };
-    if kind.as_str() == "change.comment" {
-        (
-            format!("{cap} review findings"),
-            format!("Hide review findings about {cat}"),
-        )
-    } else {
-        (format!("{cap} findings"), format!("Hide {cat} findings"))
-    }
-}
-
-pub(super) fn clear_finding_dismissals(
-    conn: &Connection,
-    bridge: &BridgeId,
-    kind: &ActionKind,
-    findings: &[FindingCategory],
-) -> Result<(), StoreError> {
-    let mut stmt = conn.prepare_cached(
-        "DELETE FROM finding_dismissals WHERE bridge_id = ?1 AND kind = ?2 AND finding = ?3",
-    )?;
-    for finding in findings {
-        if let Some(cat) = finding_str(finding) {
-            stmt.execute(params![bridge.as_str(), kind.as_str(), cat])?;
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn on_dismiss(
-    conn: &Connection,
-    row: &Row,
-    now: jiff::Timestamp,
-    out: &mut Executed,
-) -> Result<(), StoreError> {
-    match &row.what {
-        Kind::Action { .. } => record_finding_dismissal(conn, row, now, out),
-        Kind::Suggestion(suggestion) => {
-            if let Suggestion::RuleAdd {
-                rule:
-                    Some(NewRule {
-                        does:
-                            RulePart::Hide {
-                                kind,
-                                bridge: Some(bridge),
-                                findings,
-                            },
-                        ..
-                    }),
-                ..
-            } = suggestion.as_ref()
-            {
-                clear_finding_dismissals(conn, bridge, kind, findings)?;
-            }
-            Ok(())
-        }
-    }
-}
-
-pub(super) fn record_finding_dismissal(
-    conn: &Connection,
-    row: &Row,
-    now: jiff::Timestamp,
-    out: &mut Executed,
-) -> Result<(), StoreError> {
-    let Kind::Action {
-        bridge,
-        kind,
-        revision,
-    } = &row.what
-    else {
-        return Ok(());
-    };
-    let packet_json: Option<String> = conn
-        .prepare_cached(
-            "SELECT packet FROM revisions
-             WHERE proposal_id = ?1 AND n <= ?2 AND packet IS NOT NULL
-             ORDER BY n DESC LIMIT 1",
-        )?
-        .query_row(params![row.id.as_str(), revision], |r| r.get(0))
-        .optional()?;
-    let Some(packet_json) = packet_json else {
-        return Ok(());
-    };
-    let packet: Packet =
-        serde_json::from_str(&packet_json).map_err(|e| StoreError::decode("packet", e))?;
-    let Some(finding) = &packet.finding else {
-        return Ok(());
-    };
-    let Some(cat) = finding_str(finding) else {
-        return Ok(());
-    };
-
-    let at = now_ns(now)?;
-    let cutoff = at.saturating_sub(RULE_WINDOW_NS);
-    conn.prepare_cached(
-        "INSERT INTO finding_dismissals (proposal_id, bridge_id, kind, finding, at)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(proposal_id) DO NOTHING",
-    )?
-    .execute(params![
-        row.id.as_str(),
-        bridge.as_str(),
-        kind.as_str(),
-        cat,
-        at
-    ])?;
-    conn.prepare_cached("DELETE FROM finding_dismissals WHERE at < ?1")?
-        .execute([cutoff])?;
-
-    if rules::hiding(conn, bridge, kind, finding)?.is_some() {
-        return Ok(());
-    }
-
-    let key = rule_key(bridge, kind, cat);
-    let held = holding(conn, &key)?;
-    if let Some(held) = &held {
-        if UNDECIDED.contains(&held.state.name()) {
-            return Ok(());
-        }
-        if let ProposalState::Dismissed { at: dismissed_at } = held.state
-            && at.saturating_sub(ns(dismissed_at)?) < RULE_WINDOW_NS
-        {
-            return Ok(());
-        }
-    }
-
-    let (count, earliest): (i64, Option<i64>) = conn
-        .prepare_cached(FINDING_DISMISSALS_COUNT)?
-        .query_row(params![bridge.as_str(), kind.as_str(), cat, cutoff], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?;
-    if count < i64::from(SUGGEST_AFTER) {
-        return Ok(());
-    }
-    let Some(earliest) = earliest else {
-        return Ok(());
-    };
-    if let Some(held) = &held {
-        conn.prepare_cached("UPDATE proposals SET suggestion_key = NULL WHERE id = ?1")?
-            .execute([held.id.as_str()])?;
-    }
-
-    let dismissed = u32::try_from(count).unwrap_or(u32::MAX);
-    let since = from_ns(earliest);
-    let (name, rule_name) = rule_suggestion_words(kind, finding);
-    let suggestion = Suggestion::RuleAdd {
-        name,
-        dismissed,
-        since,
-        rule: Some(NewRule {
-            name: rule_name,
-            does: RulePart::Hide {
-                kind: kind.clone(),
-                bridge: Some(bridge.clone()),
-                findings: vec![finding.clone()],
-            },
-        }),
-    };
-    let cause = Cause::DismissedOften {
-        count: dismissed,
-        since,
-    };
-    let _ = suggest(
-        conn,
-        Some(&key),
-        row.workstream.as_ref(),
-        None,
-        ProposalOrigin::System,
-        &suggestion,
-        None,
-        Some(&cause),
-        None,
-        now,
-        out,
-    )?;
-    Ok(())
-}
-
-pub(super) fn withdraw_covered_rule_suggestions(
-    conn: &Connection,
-    kind: &ActionKind,
-    bridge: Option<&BridgeId>,
-    findings: &[FindingCategory],
-    now: jiff::Timestamp,
-    out: &mut Executed,
-) -> Result<(), StoreError> {
-    let rows: Vec<(String, String)> = {
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, suggestion_key FROM proposals
-             WHERE suggestion_key LIKE 'rule.add:%'
-               AND state_name IN ('pending', 'deferred', 'hidden')
-             ORDER BY seq",
-        )?;
-        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<Result<_, _>>()?
-    };
-    for (id, key) in rows {
-        let Some(rest) = key.strip_prefix("rule.add:") else {
-            continue;
-        };
-        let mut parts = rest.split(':');
-        let (Some(br), Some(k), Some(f), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        if k != kind.as_str()
-            || bridge.is_some_and(|b| b.as_str() != br)
-            || !findings.iter().any(|x| finding_str(x) == Some(f))
-        {
-            continue;
-        }
-        let id = super::checked("proposal id", id)?;
-        if let Some(row) = load(conn, &id)? {
-            withdraw(conn, &row, now, out)?;
-            conn.prepare_cached("UPDATE proposals SET suggestion_key = NULL WHERE id = ?1")?
-                .execute([row.id.as_str()])?;
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn withdraw_archive_suggestions(
     conn: &Connection,
     workstream: &WorkstreamId,
@@ -441,7 +174,7 @@ pub(super) fn withdraw_archive_suggestions(
             "SELECT id FROM proposals
              WHERE workstream_id = ?1
                AND json_extract(suggestion, '$.suggestion') = 'workstream.archive'
-               AND state_name IN ('pending', 'deferred', 'hidden')
+               AND state_name IN ('pending', 'deferred')
              ORDER BY seq",
         )?;
         stmt.query_map([workstream.as_str()], |r| r.get(0))?
@@ -469,7 +202,7 @@ pub(in crate::store) fn withdraw_satisfied_unlink_suggestions(
             "SELECT id FROM proposals
              WHERE workstream_id = ?1
                AND json_extract(suggestion, '$.suggestion') = 'workstream.unlink_events'
-               AND state_name IN ('pending', 'deferred', 'hidden')
+               AND state_name IN ('pending', 'deferred')
              ORDER BY seq",
         )?;
         stmt.query_map([workstream.as_str()], |r| r.get(0))?
@@ -523,53 +256,32 @@ impl Store {
         workstream: Option<&WorkstreamId>,
         suggestion: &Suggestion,
         origin: ProposalOrigin,
-        playbook_id: Option<&PlaybookId>,
         cause: Option<&Cause>,
         now: jiff::Timestamp,
     ) -> Result<(ProposalId, Executed), CallError> {
-        self.propose_suggestion_in(
-            None,
-            workstream,
-            suggestion,
-            origin,
-            playbook_id,
-            cause,
-            now,
-        )
+        self.propose_suggestion_in(None, workstream, suggestion, origin, cause, now)
     }
 
     /// Creates a new pending suggestion proposal attributed to `session`, recording
     /// `proposals.agent_session` so the session (and its workstream's Lead) can withdraw it.
-    #[allow(clippy::too_many_arguments)]
     pub fn propose_suggestion_as_agent(
         &mut self,
         session: &SessionId,
         workstream: Option<&WorkstreamId>,
         suggestion: &Suggestion,
         origin: ProposalOrigin,
-        playbook_id: Option<&PlaybookId>,
         cause: Option<&Cause>,
         now: jiff::Timestamp,
     ) -> Result<(ProposalId, Executed), CallError> {
-        self.propose_suggestion_in(
-            Some(session),
-            workstream,
-            suggestion,
-            origin,
-            playbook_id,
-            cause,
-            now,
-        )
+        self.propose_suggestion_in(Some(session), workstream, suggestion, origin, cause, now)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn propose_suggestion_in(
         &mut self,
         session: Option<&SessionId>,
         workstream: Option<&WorkstreamId>,
         suggestion: &Suggestion,
         origin: ProposalOrigin,
-        playbook_id: Option<&PlaybookId>,
         cause: Option<&Cause>,
         now: jiff::Timestamp,
     ) -> Result<(ProposalId, Executed), CallError> {
@@ -626,7 +338,7 @@ impl Store {
                     "SELECT id, state_name FROM proposals
                      WHERE workstream_id = ?1
                        AND json_extract(suggestion, '$.suggestion') = 'workstream.archive'
-                       AND state_name IN ('pending', 'deferred', 'hidden')
+                       AND state_name IN ('pending', 'deferred')
                      ORDER BY seq DESC LIMIT 1",
                 )?
                 .query_row([ws.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -635,19 +347,16 @@ impl Store {
                 if state_name != "pending" {
                     return Err(CallError::Refused(ApiError::new(
                         ApiErrorCode::Conflict,
-                        "an archive suggestion for this workstream is already deferred or hidden",
+                        "an archive suggestion for this workstream is already deferred",
                     )));
                 }
                 let id: ProposalId = super::checked("proposal id", raw_id)?;
                 tx.prepare_cached(
-                    "UPDATE proposals
-                     SET suggestion = ?2, playbook_id = coalesce(?3, playbook_id), origin = ?4
-                     WHERE id = ?1",
+                    "UPDATE proposals SET suggestion = ?2, origin = ?3 WHERE id = ?1",
                 )?
                 .execute(params![
                     id.as_str(),
                     json(Some(suggestion))?,
-                    playbook_id.map(PlaybookId::as_str),
                     origin_str(origin),
                 ])?;
                 super::workstreams::touch(&tx, ws, now)?;
@@ -727,7 +436,7 @@ impl Store {
                     "SELECT id, state_name, suggestion FROM proposals
                      WHERE workstream_id = ?1
                        AND json_extract(suggestion, '$.suggestion') = 'workstream.unlink_events'
-                       AND state_name IN ('pending', 'deferred', 'hidden')
+                       AND state_name IN ('pending', 'deferred')
                      ORDER BY seq DESC",
                 )?;
                 stmt.query_map([ws.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -747,19 +456,16 @@ impl Store {
                 if state_name != "pending" {
                     return Err(CallError::Refused(ApiError::new(
                         ApiErrorCode::Conflict,
-                        "an unlink suggestion for these events is already deferred or hidden",
+                        "an unlink suggestion for these events is already deferred",
                     )));
                 }
                 let id: ProposalId = super::checked("proposal id", raw_id)?;
                 tx.prepare_cached(
-                    "UPDATE proposals
-                     SET suggestion = ?2, playbook_id = coalesce(?3, playbook_id), origin = ?4
-                     WHERE id = ?1",
+                    "UPDATE proposals SET suggestion = ?2, origin = ?3 WHERE id = ?1",
                 )?
                 .execute(params![
                     id.as_str(),
                     json(Some(&enriched))?,
-                    playbook_id.map(PlaybookId::as_str),
                     origin_str(origin),
                 ])?;
                 super::workstreams::touch(&tx, ws, now)?;
@@ -774,7 +480,6 @@ impl Store {
             &tx,
             None,
             workstream,
-            playbook_id,
             origin,
             suggestion_to_save,
             None,
@@ -957,23 +662,16 @@ impl Store {
                 withdraw_satisfied_unlink_suggestions(&tx, ws, now, &mut out)?;
                 out.touched(ws);
             }
-            Suggestion::PlaybookCreate {
-                name,
-                prompt,
-                autonomy,
-                model,
-                ..
+            Suggestion::GuidelineCreate {
+                scope, name, text, ..
             } => {
-                insert_playbook_in(
+                insert_guideline_in(
                     &tx,
-                    &CreatePlaybook {
+                    &CreateGuideline {
+                        scope: *scope,
                         name: name.clone(),
+                        text: text.clone(),
                         enabled: true,
-                        prompt: prompt.clone(),
-                        autonomy: *autonomy,
-                        model: model.clone(),
-                        budget: PlaybookBudget::default(),
-                        preset: None,
                     },
                     at,
                 )?;
@@ -987,40 +685,28 @@ impl Store {
                     now,
                 )?;
             }
-            Suggestion::PlaybookUpdate {
-                playbook_id,
+            Suggestion::GuidelineUpdate {
+                guideline_id,
+                scope,
                 name,
-                prompt,
-                autonomy,
-                model,
+                text,
                 ..
             } => {
-                let existing: Option<(bool, i64, i64, Option<i64>)> = tx
-                    .prepare_cached(
-                        "SELECT enabled, max_runs_per_hour, max_open_per_subject, per_run_micros
-                         FROM playbooks WHERE id = ?1",
-                    )?
-                    .query_row([playbook_id.as_str()], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                    })
+                let enabled: Option<bool> = tx
+                    .prepare_cached("SELECT enabled FROM guidelines WHERE id = ?1")?
+                    .query_row([guideline_id.as_str()], |r| r.get(0))
                     .optional()?;
-                let Some((enabled, max_runs, max_open, per_run)) = existing else {
-                    return Err(super::not_found(format!("no playbook {playbook_id}")));
+                let Some(enabled) = enabled else {
+                    return Err(super::not_found(format!("no guideline {guideline_id}")));
                 };
-                update_playbook_in(
+                update_guideline_in(
                     &tx,
-                    &UpdatePlaybook {
-                        id: playbook_id.clone(),
+                    &UpdateGuideline {
+                        id: guideline_id.clone(),
+                        scope: *scope,
                         name: name.clone(),
+                        text: text.clone(),
                         enabled,
-                        prompt: prompt.clone(),
-                        autonomy: *autonomy,
-                        model: model.clone(),
-                        budget: PlaybookBudget {
-                            max_runs_per_hour: u32::try_from(max_runs).unwrap_or(3),
-                            max_open_per_subject: u32::try_from(max_open).unwrap_or(1),
-                            per_run_micros: per_run.and_then(|v| u64::try_from(v).ok()),
-                        },
                     },
                     at,
                 )?;
@@ -1070,34 +756,6 @@ impl Store {
                     },
                     now,
                 )?;
-            }
-            Suggestion::RuleAdd {
-                dismissed, rule, ..
-            } => {
-                let Some(new_rule) = rule else {
-                    return Err(invalid("id", "this suggestion has no rule to add"));
-                };
-                let hit = rules::insert_accepted_rule(&tx, &row.id, *dismissed, new_rule, now)?;
-                set_state(
-                    &tx,
-                    &row.id,
-                    &ProposalState::Accepted {
-                        at,
-                        workstream: row.workstream.clone(),
-                    },
-                    now,
-                )?;
-                tx.prepare_cached("UPDATE proposals SET suggestion_key = NULL WHERE id = ?1")?
-                    .execute([row.id.as_str()])?;
-                if let RulePart::Hide {
-                    kind,
-                    bridge: Some(bridge),
-                    findings,
-                } = &new_rule.does
-                {
-                    clear_finding_dismissals(&tx, bridge, kind, findings)?;
-                }
-                super::reeval::on(&tx, &hit, &new_rule.does, now, &mut out)?;
             }
         }
         if row.workstream.is_some() {

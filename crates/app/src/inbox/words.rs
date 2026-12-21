@@ -8,8 +8,8 @@ use armageddon_proto::local_api::bridges::BridgeStatus;
 use armageddon_proto::local_api::inbox::Lag;
 use armageddon_proto::local_api::inbox::{Behind, Summary};
 use armageddon_proto::local_api::proposals::{Cause, ProposalBrief, What};
+use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use jiff::{Timestamp, ToSpan as _};
 
 use crate::identity;
 use crate::inbox::look;
@@ -31,25 +31,6 @@ pub fn age(brief: &ProposalBrief, now: Timestamp) -> String {
     span(now.as_second() - brief.created_at.as_jiff().as_second())
 }
 
-/// "You dismissed 5 this week": today, this week (from Monday), or since a day.
-fn since_words(since: Timestamp, now: Timestamp, tz: &TimeZone) -> String {
-    let today = now.to_zoned_datetime(tz.clone()).date();
-    let day = since.to_zoned_datetime(tz.clone()).date();
-    let monday = today
-        .checked_sub((today.weekday().to_monday_zero_offset() as i64).days())
-        .unwrap_or(today);
-    if day >= today {
-        "today".to_owned()
-    } else if day >= monday {
-        "this week".to_owned()
-    } else {
-        format!(
-            "since {}",
-            since.to_zoned_datetime(tz.clone()).strftime("%-d %b")
-        )
-    }
-}
-
 /// What the cause says, or `None` with no cause.
 pub fn cause(
     brief: &ProposalBrief,
@@ -61,7 +42,7 @@ pub fn cause(
 }
 
 /// What a cause says: "Dana waiting 2 h", "Alert firing for 22 min".
-pub fn cause_words(cause: &Cause, bridges: &[Bridge], now: Timestamp, tz: &TimeZone) -> String {
+pub fn cause_words(cause: &Cause, bridges: &[Bridge], now: Timestamp, _tz: &TimeZone) -> String {
     let ago = |at: &armageddon_proto::Timestamp| span(now.as_second() - at.as_jiff().as_second());
     match cause {
         Cause::Asked { by, at } | Cause::ReviewRequested { by, at } => {
@@ -69,12 +50,6 @@ pub fn cause_words(cause: &Cause, bridges: &[Bridge], now: Timestamp, tz: &TimeZ
         }
         Cause::AlertFiring { since } => format!("Alert firing for {}", ago(since)),
         Cause::Assigned { by, .. } => format!("Assigned to you by {}", first_name(by)),
-        Cause::DismissedOften { count, since } => {
-            format!(
-                "You dismissed {count} {}",
-                since_words(since.as_jiff(), now, tz)
-            )
-        }
         Cause::NeedsSettings { bridge } => bridges
             .iter()
             .find(|b| &b.id == bridge)
@@ -380,9 +355,9 @@ mod tests {
                 "Assigned to you by Dana",
             ),
             (
-                "Hide findings like these?",
+                "Create guideline “Skip naming-only review nitpicks”",
                 "1 h",
-                "You dismissed 5 this week",
+                "",
             ),
             (
                 "Finish setting up Confluence",
@@ -551,22 +526,6 @@ mod tests {
         assert_eq!(
             watching(&Summary::default(), now(), &TimeZone::UTC),
             "No sources yet"
-        );
-    }
-
-    #[test]
-    fn dismissed_counts_say_when_from() {
-        let tz = TimeZone::UTC;
-        let at = |s: &str| s.parse::<Timestamp>().unwrap();
-        // Tuesday 15 Dec.
-        assert_eq!(since_words(at("2026-12-15T08:00:00Z"), now(), &tz), "today");
-        assert_eq!(
-            since_words(at("2026-12-14T00:00:00Z"), now(), &tz),
-            "this week"
-        );
-        assert_eq!(
-            since_words(at("2026-12-13T00:00:00Z"), now(), &tz),
-            "since 13 Dec"
         );
     }
 

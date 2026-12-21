@@ -1,9 +1,9 @@
 //! Pure form parsing, validation, and formatting for Settings → Agents (v0.3.0).
 
 use armageddon_proto::local_api::agents::settings::{
-    AgentSettings, MAX_CATEGORIZER_NOTES_CHARS, MAX_DAY_BUDGET_MICROS, MAX_ROLE_AT_ONCE,
-    MAX_RUN_BUDGET_MICROS, MAX_TOTAL_AT_ONCE, MAX_TRIAGE_COOLDOWN_SECS, MAX_TRIAGE_DEBOUNCE_SECS,
-    MIN_BUDGET_MICROS, MIN_TRIAGE_DEBOUNCE_SECS, PutAgentSettings,
+    AgentSettings, MAX_DAY_BUDGET_MICROS, MAX_ROLE_AT_ONCE, MAX_RUN_BUDGET_MICROS,
+    MAX_TOTAL_AT_ONCE, MAX_TRIAGE_COOLDOWN_SECS, MAX_TRIAGE_DEBOUNCE_SECS, MIN_BUDGET_MICROS,
+    MIN_TRIAGE_DEBOUNCE_SECS, PutAgentSettings,
 };
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -179,18 +179,7 @@ pub(super) struct Problem {
 pub(super) fn edited(
     mut s: AgentSettings,
     read: impl Fn(Field) -> String,
-    notes: String,
 ) -> Result<AgentSettings, Problem> {
-    if notes.chars().nth(MAX_CATEGORIZER_NOTES_CHARS).is_some() {
-        return Err(Problem {
-            field: None,
-            message: format!(
-                "Categorizer · Notes must be at most {MAX_CATEGORIZER_NOTES_CHARS} characters."
-            ),
-        });
-    }
-    s.categorizer.notes = notes;
-
     for field in Field::ALL {
         let value = read(field);
         let mut apply = || -> Result<(), String> {

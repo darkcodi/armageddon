@@ -1,11 +1,11 @@
 //! v0.3.0 Suggestions: `subagent.launch`, `workstream.add_folder`, `workstream.archive`,
-//! `workstream.unlink_events`, `playbook.create`, `playbook.update`, `promise.add`,
-//! `bridge.setup`, and `rule.add`.
+//! `workstream.unlink_events`, `guideline.create`, `guideline.update`, `promise.add`,
+//! and `bridge.setup`.
 
 use armageddon_proto::local_api::ProposalState;
 use armageddon_proto::local_api::activity::{ActivityFilter, Happened, ListActivity};
 use armageddon_proto::local_api::events::{EventCatStatus, ListEvents, RelinkEvent};
-use armageddon_proto::local_api::playbooks::PlaybookAutonomy;
+use armageddon_proto::local_api::guidelines::GuidelineScope;
 use armageddon_proto::local_api::proposals::{
     AcceptSuggestion, Defer, DeferProposal, DismissProposal, GetProposal, ProposalOrigin,
     RestoreProposal, SubagentCapability, Suggestion, UnlinkEvent, What,
@@ -51,7 +51,6 @@ fn accept_workstream_add_folder_grants_folder_and_logs_activity() {
             &suggestion,
             ProposalOrigin::Proactive,
             None,
-            None,
             t("10:00"),
         )
         .unwrap();
@@ -80,14 +79,13 @@ fn accept_workstream_add_folder_grants_folder_and_logs_activity() {
 }
 
 #[test]
-fn accept_playbook_create_and_update_modify_playbooks_table() {
+fn accept_guideline_create_and_update_modify_guidelines_table() {
     let mut store = world();
-    let ws = make_ws(&mut store, "ws-sug-pb", "Ops");
-    let create = Suggestion::PlaybookCreate {
+    let ws = make_ws(&mut store, "ws-sug-gl", "Ops");
+    let create = Suggestion::GuidelineCreate {
+        scope: GuidelineScope::General,
         name: "Auto triage alerts".into(),
-        prompt: "Check logs and summarize root cause.".into(),
-        autonomy: PlaybookAutonomy::AutonomousReadSubagents,
-        model: Some("sonnet".parse().unwrap()),
+        text: "Check logs and summarize root cause.".into(),
         reason: "Seen 3 similar alerts this week".into(),
     };
     let (create_id, _) = store
@@ -96,7 +94,6 @@ fn accept_playbook_create_and_update_modify_playbooks_table() {
             &create,
             ProposalOrigin::Proactive,
             None,
-            None,
             t("10:00"),
         )
         .unwrap();
@@ -104,28 +101,26 @@ fn accept_playbook_create_and_update_modify_playbooks_table() {
         .accept_suggestion(&AcceptSuggestion { id: create_id }, t("10:01"))
         .unwrap();
 
-    let list = store.list_playbooks().unwrap().playbooks;
+    let list = store.list_guidelines().unwrap().guidelines;
     assert_eq!(list.len(), 1);
-    let pb = &list[0];
-    assert_eq!(pb.name, "Auto triage alerts");
-    assert_eq!(pb.prompt, "Check logs and summarize root cause.");
-    assert_eq!(pb.autonomy, PlaybookAutonomy::AutonomousReadSubagents);
-    assert_eq!(pb.model.as_ref().map(|m| m.as_str()), Some("sonnet"));
+    let gl = &list[0];
+    assert_eq!(gl.scope, GuidelineScope::General);
+    assert_eq!(gl.name, "Auto triage alerts");
+    assert_eq!(gl.text, "Check logs and summarize root cause.");
+    assert!(gl.enabled);
 
-    let update = Suggestion::PlaybookUpdate {
-        playbook_id: pb.id.clone(),
+    let update = Suggestion::GuidelineUpdate {
+        guideline_id: gl.id.clone(),
+        scope: GuidelineScope::Categorizer,
         name: "Auto triage alerts v2".into(),
-        prompt: "Check logs, correlate deploys, summarize root cause.".into(),
-        autonomy: PlaybookAutonomy::ProposeOnly,
-        model: None,
-        reason: "Tighten autonomy after noisy run".into(),
+        text: "Check logs, correlate deploys, summarize root cause.".into(),
+        reason: "Move guidance to categorizer".into(),
     };
     let (update_id, _) = store
         .propose_suggestion(
             Some(&ws),
             &update,
             ProposalOrigin::UserChat,
-            Some(&pb.id),
             None,
             t("10:02"),
         )
@@ -134,14 +129,14 @@ fn accept_playbook_create_and_update_modify_playbooks_table() {
         .accept_suggestion(&AcceptSuggestion { id: update_id }, t("10:03"))
         .unwrap();
 
-    let after = store.get_playbook(&pb.id).unwrap();
+    let after = store.get_guideline(&gl.id).unwrap();
+    assert_eq!(after.scope, GuidelineScope::Categorizer);
     assert_eq!(after.name, "Auto triage alerts v2");
     assert_eq!(
-        after.prompt,
+        after.text,
         "Check logs, correlate deploys, summarize root cause."
     );
-    assert_eq!(after.autonomy, PlaybookAutonomy::ProposeOnly);
-    assert!(after.model.is_none());
+    assert!(after.enabled);
 }
 
 #[test]
@@ -158,7 +153,6 @@ fn accept_promise_add_creates_commitment_and_logs_activity() {
             Some(&ws),
             &suggestion,
             ProposalOrigin::Proactive,
-            None,
             None,
             t("10:00"),
         )
@@ -205,8 +199,7 @@ fn accept_subagent_launch_emits_launch_request_in_executed() {
         .propose_suggestion(
             Some(&ws),
             &suggestion,
-            ProposalOrigin::Playbook,
-            None,
+            ProposalOrigin::Proactive,
             None,
             t("10:00"),
         )
@@ -260,7 +253,6 @@ fn accept_workstream_archive_archives_workstream_logs_activity_and_sets_activity
             Some(&ws),
             &suggestion,
             ProposalOrigin::Proactive,
-            None,
             None,
             t("10:00"),
         )
@@ -323,7 +315,6 @@ fn accept_workstream_archive_archives_workstream_logs_activity_and_sets_activity
             },
             ProposalOrigin::Proactive,
             None,
-            None,
             t("10:11"),
         )
         .unwrap();
@@ -356,7 +347,6 @@ fn propose_workstream_archive_deduplicates_respects_state_and_auto_withdraws_on_
                 },
                 ProposalOrigin::Proactive,
                 None,
-                None,
                 t("10:00"),
             )
             .is_err()
@@ -371,7 +361,6 @@ fn propose_workstream_archive_deduplicates_respects_state_and_auto_withdraws_on_
             },
             ProposalOrigin::Proactive,
             None,
-            None,
             t("10:01"),
         )
         .unwrap();
@@ -384,7 +373,6 @@ fn propose_workstream_archive_deduplicates_respects_state_and_auto_withdraws_on_
                 reason: "Updated summary with confirmation".into(),
             },
             ProposalOrigin::Proactive,
-            None,
             None,
             t("10:02"),
         )
@@ -418,7 +406,6 @@ fn propose_workstream_archive_deduplicates_respects_state_and_auto_withdraws_on_
             },
             ProposalOrigin::Proactive,
             None,
-            None,
             t("10:04"),
         )
         .unwrap_err();
@@ -441,7 +428,6 @@ fn propose_workstream_archive_deduplicates_respects_state_and_auto_withdraws_on_
                 reason: "Now genuinely complete.".into(),
             },
             ProposalOrigin::Proactive,
-            None,
             None,
             t("10:07"),
         )
@@ -476,7 +462,6 @@ fn propose_workstream_archive_deduplicates_respects_state_and_auto_withdraws_on_
             },
             ProposalOrigin::Proactive,
             None,
-            None,
             t("10:09"),
         )
         .unwrap_err();
@@ -502,7 +487,6 @@ fn propose_workstream_archive_deduplicates_respects_state_and_auto_withdraws_on_
                 reason: "Follow-up work done too.".into(),
             },
             ProposalOrigin::Proactive,
-            None,
             None,
             t("10:11"),
         )
@@ -666,7 +650,6 @@ fn accept_workstream_unlink_events_unlinks_cleans_fast_links_preserves_other_ws_
                 reason: "Unrelated lunch/social chatter misrouted by categorizer.".into(),
             },
             ProposalOrigin::Proactive,
-            None,
             None,
             t("10:06"),
         )
@@ -898,7 +881,6 @@ fn propose_workstream_unlink_events_validates_deduplicates_and_auto_withdraws_on
             },
             ProposalOrigin::Proactive,
             None,
-            None,
             t("10:05"),
         )
         .unwrap_err();
@@ -918,7 +900,6 @@ fn propose_workstream_unlink_events_validates_deduplicates_and_auto_withdraws_on
                 },
                 ProposalOrigin::Proactive,
                 None,
-                None,
                 t("10:05"),
             )
             .is_err()
@@ -932,7 +913,6 @@ fn propose_workstream_unlink_events_validates_deduplicates_and_auto_withdraws_on
                     reason: "Duplicate".into(),
                 },
                 ProposalOrigin::Proactive,
-                None,
                 None,
                 t("10:05"),
             )
@@ -949,7 +929,6 @@ fn propose_workstream_unlink_events_validates_deduplicates_and_auto_withdraws_on
             },
             ProposalOrigin::Proactive,
             None,
-            None,
             t("10:06"),
         )
         .unwrap();
@@ -961,7 +940,6 @@ fn propose_workstream_unlink_events_validates_deduplicates_and_auto_withdraws_on
                 reason: "Updated reason".into(),
             },
             ProposalOrigin::Proactive,
-            None,
             None,
             t("10:07"),
         )
@@ -994,7 +972,6 @@ fn propose_workstream_unlink_events_validates_deduplicates_and_auto_withdraws_on
                 reason: "While deferred".into(),
             },
             ProposalOrigin::Proactive,
-            None,
             None,
             t("10:09"),
         )

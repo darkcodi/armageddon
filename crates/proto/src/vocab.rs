@@ -294,11 +294,6 @@ impl LocalActionKind {
 /// when the branch is gone.
 pub const REMOTE_REF_AT: &str = "remote_ref_at";
 
-/// The daemon's own precondition for a send your rule stopped before it began: a `never` rule on
-/// its target, or an `ask` rule made since auto or a countdown approved it. Its found value is
-/// the rule's name ([`local_api::rules`](crate::local_api::rules)).
-pub const RULE: &str = "rule";
-
 impl fmt::Display for LocalActionKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())

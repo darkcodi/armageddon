@@ -1,0 +1,25 @@
+{
+  "request": {
+    "id": 276,
+    "method": "guidelines.update",
+    "params": {
+      "id": "gl_01JFW000000000000000REPLY1",
+      "scope": "general",
+      "name": "One MR per subagent",
+      "text": "Always spawn a separate subagent for each MR review.",
+      "enabled": false
+    }
+  },
+  "response": {
+    "id": 276,
+    "result": {
+      "id": "gl_01JFW000000000000000REPLY1",
+      "scope": "general",
+      "name": "One MR per subagent",
+      "text": "Always spawn a separate subagent for each MR review.",
+      "enabled": false,
+      "created_at": "2026-12-15T09:00:00Z",
+      "updated_at": "2026-12-15T09:10:00Z"
+    }
+  }
+}

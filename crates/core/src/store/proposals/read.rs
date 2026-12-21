@@ -93,7 +93,6 @@ impl Store {
         let filter = match params.filter {
             ProposalFilter::NeedsYou => "needs_you = 1".to_owned(),
             ProposalFilter::Deferred => "state_name = 'deferred'".to_owned(),
-            ProposalFilter::Hidden => "state_name = 'hidden'".to_owned(),
             ProposalFilter::Decided => format!("state_name IN {DECIDED}"),
         };
         let limit = page_limit(params.limit);
@@ -171,7 +170,6 @@ impl Store {
                 needs_you: self.count("needs_you = 1", [])?.saturating_add(waiting),
                 counts: Counts {
                     deferred: self.count("state_name = 'deferred'", [])?,
-                    hidden: self.count("state_name = 'hidden'", [])?,
                     decided_today: self.count(
                         &format!("state_name IN {DECIDED} AND state_at >= ?1"),
                         [ns(midnight)?],

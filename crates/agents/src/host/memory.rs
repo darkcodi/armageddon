@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use armageddon_proto::ids::{BridgeId, EventId, Ref};
 use armageddon_proto::local_api::agents::asks::{Answer, AskRow};
 use armageddon_proto::local_api::agents::transcript::{Entry, EntryWhat};
-use armageddon_proto::local_api::ids::{AskId, PlaybookId, WorkstreamId, WorkstreamProposalId};
+use armageddon_proto::local_api::ids::{AskId, WorkstreamId, WorkstreamProposalId};
 use armageddon_proto::time::Timestamp;
 use serde_json::{Value, json};
 
@@ -31,9 +31,10 @@ use crate::mcp::catalogue::{
     BridgeRequest, EventsGet, EventsSearch, PinSet, ProposeAction, WorkstreamGet, WorkstreamNote,
 };
 use crate::mcp::endpoint::SECRET_ENV;
-use crate::mcp::host::{PlaybookPermission, ToolResult};
+use crate::mcp::host::ToolResult;
 use crate::mcp::{CallKey, Data, Done, DoneWords, RunRef, ToolError};
 use crate::model::{AgentKind, McpTool};
+use crate::prompt::GuidelineEntry;
 use crate::runtime::BoxFuture;
 use crate::spec::{McpConfigFile, McpServer};
 use armageddon_proto::local_api::agents::SessionState;
@@ -65,7 +66,7 @@ struct Inner {
     events_after_calls: usize,
     active_workstreams: Vec<ActiveWorkstream>,
     pending_proposals: Vec<PendingProposal>,
-    categorizer_notes: String,
+    categorizer_guidelines: Vec<GuidelineEntry>,
     notified_workstreams: Vec<WorkstreamId>,
     armageddon_sent_calls: Vec<(BridgeId, EventId, Ref)>,
     live_configs: BTreeMap<HostSessionId, LiveSessionConfig>,
@@ -162,8 +163,8 @@ impl MemoryStore {
         self.lock().pending_proposals = props;
     }
 
-    pub fn set_categorizer_notes(&self, notes: impl Into<String>) {
-        self.lock().categorizer_notes = notes.into();
+    pub fn set_categorizer_guidelines(&self, guidelines: Vec<GuidelineEntry>) {
+        self.lock().categorizer_guidelines = guidelines;
     }
 
     pub fn categorize_writes(&self) -> Vec<CategorizeWrite> {
@@ -561,9 +562,9 @@ impl IntakeStore for MemoryStore {
         Box::pin(async move { Ok(p) })
     }
 
-    fn categorizer_notes(&self) -> BoxFuture<'_, Result<String, StoreError>> {
-        let notes = self.lock().categorizer_notes.clone();
-        Box::pin(async move { Ok(notes) })
+    fn categorizer_guidelines(&self) -> BoxFuture<'_, Result<Vec<GuidelineEntry>, StoreError>> {
+        let guidelines = self.lock().categorizer_guidelines.clone();
+        Box::pin(async move { Ok(guidelines) })
     }
 
     fn active_fast_link_rules(
@@ -861,7 +862,6 @@ struct FakeBridge {
 #[derive(Clone)]
 pub struct FakeTools {
     _store: MemoryStore,
-    playbooks: Arc<Mutex<BTreeMap<PlaybookId, PlaybookPermission>>>,
     next_req: Arc<Mutex<u64>>,
     calls: Arc<Mutex<Vec<(HostRun, McpTool)>>>,
     bridge: Arc<Mutex<FakeBridge>>,
@@ -871,18 +871,10 @@ impl FakeTools {
     pub fn new(store: MemoryStore) -> Self {
         Self {
             _store: store,
-            playbooks: Arc::default(),
             next_req: Arc::default(),
             calls: Arc::default(),
             bridge: Arc::default(),
         }
-    }
-
-    pub fn set_playbook(&self, id: PlaybookId, perm: PlaybookPermission) {
-        self.playbooks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id, perm);
     }
 
     fn bridge(&self) -> MutexGuard<'_, FakeBridge> {
@@ -919,19 +911,6 @@ impl FakeTools {
 }
 
 impl DaemonTools for FakeTools {
-    fn playbook_permission(
-        &self,
-        playbook_id: PlaybookId,
-    ) -> BoxFuture<'_, Option<PlaybookPermission>> {
-        let p = self
-            .playbooks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&playbook_id)
-            .copied();
-        Box::pin(async move { p })
-    }
-
     fn events_search(&self, run: &HostRun, _a: EventsSearch) -> BoxFuture<'_, ToolResult<Data>> {
         self.called(run, McpTool::EventsSearch);
         Box::pin(async { Ok(Data::from(json!({"events": [], "more": false}))) })

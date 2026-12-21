@@ -54,20 +54,6 @@ checked_string! {
 }
 
 checked_string! {
-    /// A rule of yours: `rule_` and a ULID.
-    pub struct RuleId;
-    check = |value| check_prefixed_ulid(value, "rule id", "rule_");
-    schema = {"type": "string", "pattern": "^rule_[A-Za-z0-9]{26}$"};
-}
-
-checked_string! {
-    /// A memory, a fact for the drafter: `mem_` and a ULID.
-    pub struct MemoryId;
-    check = |value| check_prefixed_ulid(value, "memory id", "mem_");
-    schema = {"type": "string", "pattern": "^mem_[A-Za-z0-9]{26}$"};
-}
-
-checked_string! {
     /// An agent's session: `ses_` and a ULID. The daemon's own id for it; Claude Code's session
     /// id crosses only in an Open live handover.
     pub struct SessionId;
@@ -98,10 +84,10 @@ checked_string! {
 }
 
 checked_string! {
-    /// A plain-English playbook: `pb_` and a ULID.
-    pub struct PlaybookId;
-    check = |value| check_prefixed_ulid(value, "playbook id", "pb_");
-    schema = {"type": "string", "pattern": "^pb_[A-Za-z0-9]{26}$"};
+    /// A plain-English guideline: `gl_` and a ULID.
+    pub struct GuidelineId;
+    check = |value| check_prefixed_ulid(value, "guideline id", "gl_");
+    schema = {"type": "string", "pattern": "^gl_[A-Za-z0-9]{26}$"};
 }
 
 checked_string! {
@@ -116,14 +102,6 @@ checked_string! {
         ascii_grammar(value, "model", alnum, allowed, 100)
     };
     schema = {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:\\[\\]-]{0,99}$"};
-}
-
-impl ModelName {
-    /// Builds a `ModelName` from a static valid model alias for built-in presets.
-    pub(crate) fn preset(name: &'static str) -> Self {
-        debug_assert!(Self::try_from(name).is_ok());
-        Self(name.to_owned())
-    }
 }
 
 /// Where a page ends: given back as `before` for the next one. Opaque to the client.

@@ -5,8 +5,8 @@
 
 use armageddon_proto::Timestamp;
 use armageddon_proto::ids::{BridgeId, EventId, Ref};
-use armageddon_proto::local_api::ids::{ModelName, PlaybookId, ProposalId};
-use armageddon_proto::local_api::playbooks::PlaybookAutonomy;
+use armageddon_proto::local_api::guidelines::GuidelineScope;
+use armageddon_proto::local_api::ids::{GuidelineId, ModelName, ProposalId};
 use armageddon_proto::local_api::proposals::{
     Claim, MAX_ALTERNATIVES, MAX_CLAIMS, MAX_CONTEXT_OBJECTS, MAX_PACKET_TEXT_CHARS, MAX_SOURCES,
     MAX_UNLINK_EVENTS, MAX_WHY_NOW_CHARS, Packet, Provenance, SubagentCapability,
@@ -197,9 +197,6 @@ pub struct ProposeAction {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = MAX_DEPENDS_ON))]
     pub depends_on: Vec<Ref>,
-    /// Optional playbook attribution (`pb_...`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub playbook_id: Option<PlaybookId>,
 }
 
 /// Withdraws a pending or stale proposal that is no longer appropriate.
@@ -241,8 +238,7 @@ pub struct AskUser {
     pub workstream: Option<String>,
 }
 
-/// Spawns a subagent inside the workstream. On event-driven turns, `playbook_id` is required
-/// and must name an enabled playbook whose autonomy permits `capability`.
+/// Spawns a subagent inside the workstream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SpawnSubagent {
@@ -255,9 +251,6 @@ pub struct SpawnSubagent {
     /// `read_only` or `write_folders`.
     #[schemars(schema_with = "subagent_capability_schema")]
     pub capability: SubagentCapability,
-    /// Playbook authorizing this spawn (required on event-driven turns).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub playbook_id: Option<PlaybookId>,
     /// Optional model override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelName>,
@@ -282,9 +275,6 @@ pub struct ProposeSubagent {
     /// Plain-English explanation of why this subagent should run.
     #[schemars(length(min = 1, max = 500))]
     pub why: String,
-    /// Optional playbook attribution.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub playbook_id: Option<PlaybookId>,
 }
 
 /// Suggests granting a local folder to the workstream for write-capable subagents.
@@ -297,31 +287,26 @@ pub struct ProposeAddFolder {
     /// Why this folder should be granted.
     #[schemars(length(min = 1, max = 500))]
     pub reason: String,
-    /// Optional playbook attribution.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub playbook_id: Option<PlaybookId>,
 }
 
-/// Suggests creating or updating a plain-English playbook.
+/// Suggests creating or updating a plain-English guideline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ProposePlaybook {
-    /// Existing playbook id to update; omit to propose creating a new playbook.
+pub struct ProposeGuideline {
+    /// Existing guideline id to update; omit to propose creating a new guideline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub playbook_id: Option<PlaybookId>,
-    /// Playbook name (1 to 100 chars).
+    pub guideline_id: Option<GuidelineId>,
+    /// Which agents receive this guideline: `categorizer` (Categorizer only) or `general`
+    /// (Workstream Lead and Subagents).
+    #[schemars(schema_with = "guideline_scope_schema")]
+    pub scope: GuidelineScope,
+    /// Guideline name (1 to 100 chars).
     #[schemars(length(min = 1, max = 100))]
     pub name: String,
-    /// Unified plain-English prompt (1 to 16,000 chars).
+    /// Plain-English guideline text (1 to 16,000 chars).
     #[schemars(length(min = 1, max = 16000))]
-    pub prompt: String,
-    /// Requested autonomy level.
-    #[schemars(schema_with = "playbook_autonomy_schema")]
-    pub autonomy: PlaybookAutonomy,
-    /// Optional default model override.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<ModelName>,
-    /// Why this playbook should be created or updated.
+    pub text: String,
+    /// Why this guideline should be created or updated.
     #[schemars(length(min = 1, max = 500))]
     pub reason: String,
 }
@@ -340,9 +325,6 @@ pub struct ProposePromise {
     /// Optional due date (`YYYY-MM-DD`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
-    /// Optional playbook attribution.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub playbook_id: Option<PlaybookId>,
 }
 
 /// Suggests archiving this workstream once all work in it is complete.
@@ -352,9 +334,6 @@ pub struct ProposeArchiveWorkstream {
     /// Plain-English summary of why everything in this workstream is finished and ready to archive (1 to 500 chars).
     #[schemars(length(min = 1, max = 500))]
     pub reason: String,
-    /// Optional playbook attribution.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub playbook_id: Option<PlaybookId>,
 }
 
 /// Suggests unlinking unrelated events from this workstream (for example when the categorizer
@@ -368,9 +347,6 @@ pub struct ProposeUnlinkEvents {
     /// Plain-English explanation of why these events do not belong in this workstream (1 to 500 chars).
     #[schemars(length(min = 1, max = 500))]
     pub reason: String,
-    /// Optional playbook attribution.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub playbook_id: Option<PlaybookId>,
 }
 
 /// Proposes a `git.push` action for the person to review and approve (never pushes directly).
@@ -413,9 +389,6 @@ pub struct ProposeGitPush {
     /// Why this push should be reviewed now.
     #[schemars(length(min = 1, max = MAX_WHY_NOW_CHARS))]
     pub why_now: String,
-    /// Optional playbook attribution.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub playbook_id: Option<PlaybookId>,
 }
 
 /// The largest payload or params object, as compact JSON.
@@ -516,7 +489,6 @@ impl ProposeAction {
             alternatives: self.alternatives.clone(),
             provenance,
             prepared_at,
-            finding: None,
         }
     }
 }
@@ -641,10 +613,10 @@ fn subagent_capability_schema(_gen: &mut schemars::SchemaGenerator) -> schemars:
     })
 }
 
-fn playbook_autonomy_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+fn guideline_scope_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
         "type": "string",
-        "enum": ["propose_only", "autonomous_read_subagents", "autonomous_write_subagents"]
+        "enum": ["categorizer", "general"]
     })
 }
 
@@ -674,12 +646,12 @@ impl Check for ProposeAddFolder {
     }
 }
 
-impl Check for ProposePlaybook {
+impl Check for ProposeGuideline {
     fn check(&self) -> Result<(), String> {
         chars("name", self.name.trim(), 1, 100)?;
         chars("name", &self.name, 1, 100)?;
-        chars("prompt", self.prompt.trim(), 1, 16000)?;
-        chars("prompt", &self.prompt, 1, 16000)?;
+        chars("text", self.text.trim(), 1, 16000)?;
+        chars("text", &self.text, 1, 16000)?;
         chars("reason", self.reason.trim(), 1, 500)?;
         chars("reason", &self.reason, 1, 500)
     }
@@ -800,9 +772,7 @@ pub fn description(tool: McpTool) -> &'static str {
              conversation."
         }
         McpTool::SpawnSubagent => {
-            "Spawns a focused subagent inside this workstream. On event-driven turns, \
-             `playbook_id` is required and must cite an enabled playbook whose autonomy \
-             permits the requested capability; otherwise call `propose_subagent`."
+            "Spawns a focused subagent inside this workstream (`read_only` or `write_folders`)."
         }
         McpTool::ProposeSubagent => {
             "Proposes launching a subagent for the person to approve. It never starts the \
@@ -812,9 +782,10 @@ pub fn description(tool: McpTool) -> &'static str {
             "Proposes granting a local folder path to this workstream for write-capable \
              subagents. The person reviews and approves before access is granted."
         }
-        McpTool::ProposePlaybook => {
-            "Proposes creating or updating a plain-English playbook for the person to review \
-             and approve. Nothing changes until the person accepts it."
+        McpTool::ProposeGuideline => {
+            "Proposes creating or updating a plain-English guideline (`general` or `categorizer` \
+             scope) for the person to review and approve. Nothing changes until the person \
+             accepts it."
         }
         McpTool::ProposePromise => {
             "Proposes adding a promise (commitment) to this workstream for the person to \
@@ -867,7 +838,7 @@ pub fn input_schema(tool: McpTool) -> Value {
         McpTool::SpawnSubagent => schema::<SpawnSubagent>(),
         McpTool::ProposeSubagent => schema::<ProposeSubagent>(),
         McpTool::ProposeAddFolder => schema::<ProposeAddFolder>(),
-        McpTool::ProposePlaybook => schema::<ProposePlaybook>(),
+        McpTool::ProposeGuideline => schema::<ProposeGuideline>(),
         McpTool::ProposePromise => schema::<ProposePromise>(),
         McpTool::ProposeGitPush => schema::<ProposeGitPush>(),
         McpTool::ProposeArchiveWorkstream => schema::<ProposeArchiveWorkstream>(),

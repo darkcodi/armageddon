@@ -643,8 +643,12 @@ pub(crate) fn add_bridge(cx: &mut App) -> bool {
         .unwrap_or(false)
 }
 
-/// Reuse the Add dialog. An existing form or dialog keeps its page and input.
-pub(crate) fn first_bridge(connection: u64, cx: &mut App) -> bool {
+/// First run can open a built-in page or Add. An existing form or dialog keeps its input.
+pub(crate) fn first_bridge(
+    connection: u64,
+    builtin: Option<armageddon_proto::local_api::BuiltinBridge>,
+    cx: &mut App,
+) -> bool {
     use gpui_component::WindowExt as _;
     let Some(windows) = cx.try_global::<Windows>() else {
         return false;
@@ -652,18 +656,27 @@ pub(crate) fn first_bridge(connection: u64, cx: &mut App) -> bool {
     if let Some((handle, view)) = windows.settings.clone()
         && let Ok(added) = handle.update(cx, |_, window, cx| {
             window.activate_window();
-            if view.read(cx).page() != &Page::Bridges || window.has_active_dialog(cx) {
+            if !matches!(view.read(cx).page(), Page::Bridges | Page::NativeBridge(_))
+                || window.has_active_dialog(cx)
+            {
                 return false;
             }
-            view.update(cx, |v, cx| v.open_add(window, cx));
+            view.update(cx, |v, cx| {
+                if let Some(kind) = builtin {
+                    v.show(Page::NativeBridge(kind), window, cx);
+                } else {
+                    v.show(Page::Bridges, window, cx);
+                    v.open_add(window, cx);
+                }
+            });
             true
         })
     {
         return added;
     }
     let opened = notice_new_settings(
-        Some(Page::Bridges),
-        Some(Asking::FirstBridge(connection)),
+        Some(builtin.map_or(Page::Bridges, Page::NativeBridge)),
+        builtin.is_none().then_some(Asking::FirstBridge(connection)),
         move |cx| open_now(cx).settings.is_none() && crate::first_run::can_add(connection, cx),
         cx,
     );

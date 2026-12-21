@@ -119,7 +119,6 @@ async fn a_single_explicit_save_uses_the_whole_form_at_its_revision(cx: &mut Tes
     let (o, cx) = open(cx, accept).await;
     let mut a = example();
     assert_eq!(o.checked(cx), a);
-    click(cx, "attention-Hours");
     click(cx, "weekday-5");
     o.edit(From, "00:00", cx);
     o.edit(To, "23:59", cx);
@@ -199,7 +198,6 @@ async fn invalid_edits_cannot_write_and_revert_restores_the_enabled_empty_rule(
         click(cx, "attention-revert");
         assert_eq!(o.checked(cx), Attention::default());
     }
-    click(cx, "attention-Hours");
     for day in [
         "weekday-0",
         "weekday-1",
@@ -276,7 +274,7 @@ async fn read_cannot_change_attention(cx: &mut TestAppContext) {
     })
     .await;
     click(cx, "promises");
-    click(cx, "attention-Hours");
+    click(cx, "weekday-5");
     assert!(o.form.read_with(cx, |f, _| f.panel.is_none()));
     assert_eq!(o.checked(cx), example());
     save(cx);
@@ -299,11 +297,10 @@ fn press(cx: &mut VisualTestContext, key: &'static str) {
 async fn keyboard_opens_compact_settings_edits_and_saves(cx: &mut TestAppContext) {
     let (o, cx) = open(cx, accept).await;
     let selectors = [
-        (0, Panel::Hours),
-        (1, Panel::Outside),
-        (2, Panel::Duration),
-        (3, Panel::Alerts),
-        (5, Panel::People),
+        (9, Panel::Outside),
+        (10, Panel::Duration),
+        (11, Panel::Alerts),
+        (13, Panel::People),
     ];
     for (index, panel) in selectors {
         o.navigate(Page::Attention, cx);
@@ -317,8 +314,8 @@ async fn keyboard_opens_compact_settings_edits_and_saves(cx: &mut TestAppContext
     }
     o.navigate(Page::Attention, cx);
     cx.simulate_keystrokes("tab tab tab tab tab tab tab tab tab");
-    press(cx, "enter");
-    cx.simulate_keystrokes("tab");
+    assert!(cx.debug_bounds("attention-From").is_some());
+    assert!(cx.debug_bounds("attention-To").is_some());
     press(cx, "space");
     assert!(!o.checked(cx).working_hours.days.contains(&Weekday::Monday));
     save(cx);
@@ -333,7 +330,6 @@ async fn keyboard_opens_compact_settings_edits_and_saves(cx: &mut TestAppContext
 async fn controls_fit_and_save_stays_within_the_window(cx: &mut TestAppContext) {
     let (_o, cx) = open(cx, |_| {}).await;
     click(cx, "promises");
-    click(cx, "attention-Hours");
     for (w, h) in [(1440., 900.), (1024., 680.), (800., 680.), (720., 600.)] {
         cx.simulate_resize(size(px(w), px(h)));
         cx.run_until_parked();

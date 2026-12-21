@@ -297,7 +297,12 @@ impl Card {
         let sep = || div().h(px(1.)).mx(px(8.)).my(px(4.)).bg(t.border);
         let investigate = self.investigation(cx.entity_id(), cx);
         let walk = self.walkthrough(cx.entity_id(), cx);
-        let ws = &self.proposal.brief.workstream;
+        let ws = self
+            .proposal
+            .brief
+            .workstream
+            .as_ref()
+            .filter(|_| self.size != Size::Workstream);
         let mut menu = panel(244.);
         if !suggestion {
             let raw = if self.view.raw {
@@ -435,8 +440,28 @@ impl Card {
                 .filter(|id| in_defer(id) == defer)
                 .filter_map(|id| self.menu_focus.handle(id).cloned())
                 .collect();
-            cx.listener(move |_, e: &gpui::KeyDownEvent, w, cx| {
+            cx.listener(move |card, e: &gpui::KeyDownEvent, w, cx| {
                 if ui::menu_key(e, &items, w, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                if e.is_held || e.prefer_character_input || e.keystroke.modifiers.modified() {
+                    return;
+                }
+                let choice = match (defer, e.keystroke.key.as_str()) {
+                    (false, "w") => walk.map(|t| Choice::Act(Act::Walkthrough(t))),
+                    (false, "i") => investigate.map(|t| Choice::Act(Act::Investigate(t))),
+                    (false, "r") if !suggestion && target.is_some() => {
+                        Some(Choice::Act(Act::Reject))
+                    }
+                    (false, "x") if !suggestion && target.is_some() => {
+                        Some(Choice::Act(Act::Dismiss))
+                    }
+                    (true, "d") => Some(Choice::Tomorrow),
+                    _ => None,
+                };
+                if let Some(choice) = choice {
+                    card.choose(choice, target, w, cx);
                     cx.stop_propagation();
                 }
             })

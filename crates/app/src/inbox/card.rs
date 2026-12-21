@@ -298,7 +298,7 @@ impl Card {
             session_focused: false,
             scroll: gpui::ScrollHandle::new(),
             more_focus: cx.focus_handle().tab_stop(true),
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(size == Size::Workstream),
         }
     }
 
@@ -798,7 +798,7 @@ impl Card {
             .w_full()
             .when(self.size != Size::Workstream, |r| r.justify_end())
             .when(self.size == Size::Workstream, |r| {
-                r.flex_wrap().flex_row_reverse().justify_end()
+                r.flex_wrap().flex_row_reverse().justify_start()
             })
             .gap(px(8.))
             .mt(px(if self.size == Size::Compact { 12. } else { 16. }));
@@ -890,7 +890,28 @@ impl Card {
                 )
                 .into_any_element();
         }
+        let postpone = (self.size == Size::Workstream)
+            .then(|| self.preference_target(cx.entity_id(), cx))
+            .flatten();
         row.child(self.more(window, cx))
+            .when_some(postpone, |row, target| {
+                row.child(
+                    ui::button(
+                        SharedString::from(format!("{id}-postpone")),
+                        "Not now",
+                        ButtonKind::PlainForeground,
+                        main,
+                        ButtonState::Ready,
+                        cx,
+                    )
+                    .debug_selector(|| "ws-not-now".into())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.current_preference(target, cx) {
+                            this.open_defer(window, cx);
+                        }
+                    })),
+                )
+            })
             .when(self.editable(), |s| {
                 s.child(edit_button(
                     if self.recovered().is_some() {
@@ -951,12 +972,15 @@ impl Card {
 
     /// Version of the waiting row behind this full card. A cached card alone
     /// cannot start an agent, even when its revision still looks current.
-    pub(super) fn investigation(&self, _card: gpui::EntityId, _cx: &App) -> Option<Investigation> {
-        None
+    pub(crate) fn investigation(&self, card: gpui::EntityId, cx: &App) -> Option<Investigation> {
+        if self.size != Size::Workstream {
+            return None;
+        }
+        self.agent_target(card, Method::AgentsMessage, cx)
     }
 
-    pub(super) fn walkthrough(&self, _card: gpui::EntityId, _cx: &App) -> Option<Investigation> {
-        None
+    pub(super) fn walkthrough(&self, card: gpui::EntityId, cx: &App) -> Option<Investigation> {
+        self.investigation(card, cx)
     }
 
     #[allow(dead_code)]
@@ -968,7 +992,6 @@ impl Card {
         None
     }
 
-    #[allow(dead_code)]
     fn agent_target(
         &self,
         card: gpui::EntityId,
@@ -1715,6 +1738,33 @@ impl Render for Card {
             column
                 .key_context(context)
                 .track_focus(&self.focus)
+                .on_action(cx.listener(|this, _: &crate::keys::ToggleDetails, _, cx| {
+                    this.toggle_details(cx);
+                }))
+                .on_action(cx.listener(|this, _: &crate::keys::EditCard, w, cx| {
+                    this.edit(w, cx);
+                }))
+                .on_action(
+                    cx.listener(|this, _: &crate::keys::CancelCountdown, _, cx| {
+                        if matches!(
+                            this.proposal.brief.state,
+                            ProposalState::CountingDown { .. }
+                        ) && this.ready(Method::ProposalsCancelCountdown, cx)
+                        {
+                            cx.emit(Act::CancelCountdown);
+                        }
+                    }),
+                )
+                .on_action(cx.listener(|this, _: &crate::keys::Dismiss, w, cx| {
+                    if this.menu {
+                        this.dismiss_menu(w, cx);
+                    } else if this.editing() {
+                        this.cancel(cx);
+                        this.focus.focus(w, cx);
+                    } else {
+                        cx.propagate();
+                    }
+                }))
                 .into_any_element()
         } else {
             h_flex()
@@ -2023,6 +2073,22 @@ pub(super) mod tests {
             assert!(c.approval(cx).is_none());
             assert!(!c.editable());
         });
+    }
+
+    #[gpui::test]
+    fn workstream_review_keys_operate_on_the_focused_card(cx: &mut TestAppContext) {
+        let (card, cx) = opened(cx, 0);
+        card.update_in(cx, |card, w, cx| {
+            crate::keys::bind(cx);
+            card.size = Size::Workstream;
+            card.focus.focus(w, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("space");
+        assert!(card.read_with(cx, |card, _| card.details_open()));
+        cx.simulate_keystrokes("space e");
+        assert!(card.read_with(cx, |card, _| !card.details_open() && card.editing()));
     }
 
     #[gpui::test]

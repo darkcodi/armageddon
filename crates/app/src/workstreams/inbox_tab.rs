@@ -30,6 +30,10 @@ enum SelectedItem {
     Ask(AskId),
 }
 
+pub(super) struct AskLead(pub String);
+
+impl gpui::EventEmitter<AskLead> for InboxTab {}
+
 pub(crate) struct InboxTab {
     workstream_id: WorkstreamId,
     selected: Option<SelectedItem>,
@@ -253,11 +257,26 @@ impl InboxTab {
                 let fut = store.update(cx, |s, _| s.call(&AnswerUnknown { id, posted }));
                 Self::finish_call(card, store, fut, cx);
             }
-            Act::ViewSession(_)
-            | Act::Walkthrough(_)
-            | Act::Investigate(_)
-            | Act::OpenWorkstream(_)
-            | Act::Recheck => {}
+            Act::Walkthrough(target) | Act::Investigate(target) => {
+                if self.card.as_ref() != Some(&card)
+                    || card.read(cx).investigation(card.entity_id(), cx) != Some(target)
+                {
+                    return;
+                }
+                let question = if matches!(act, Act::Walkthrough(_)) {
+                    format!(
+                        "Walk me through proposal {id}, its sources and what will happen if I approve it."
+                    )
+                } else {
+                    format!("Investigate proposal {id} further and report what you find.")
+                };
+                cx.emit(AskLead(question));
+            }
+            Act::Recheck => cx.emit(AskLead(format!(
+                "Re-check the conditions for proposal {id}."
+            ))),
+            // Standalone cards can link here. A workstream card is already here.
+            Act::ViewSession(_) | Act::OpenWorkstream(_) => {}
         }
     }
 

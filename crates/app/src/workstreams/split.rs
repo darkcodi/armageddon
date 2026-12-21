@@ -11,7 +11,7 @@ use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use super::agents_tab::AgentsTab;
 use super::chat::{LeadChat, LeadChatEvent};
 use super::header::{HeaderEvent, WorkstreamHeader};
-use super::inbox_tab::InboxTab;
+use super::inbox_tab::{AskLead, InboxTab};
 use crate::activity::Activity;
 use crate::api::store::Store;
 use crate::pins::Pins;
@@ -86,6 +86,22 @@ impl WorkstreamSplit {
                 HeaderEvent::Changed => this.refresh_page(cx),
                 HeaderEvent::Deleted => cx.emit(WorkstreamEvent::Deleted),
                 HeaderEvent::ToggleChat => this.toggle_chat(cx),
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &inbox_tab,
+            window,
+            |this, _, event: &AskLead, window, cx| {
+                if this.tab != WorkstreamTab::Inbox {
+                    return;
+                }
+                if this.chat_collapsed {
+                    this.toggle_chat(cx);
+                }
+                this.chat
+                    .update(cx, |chat, cx| chat.prepare_question(&event.0, window, cx));
             },
         )
         .detach();

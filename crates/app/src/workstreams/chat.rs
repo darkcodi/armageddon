@@ -1,7 +1,7 @@
-//! Left pane of the Option B Workstream Split View: persistent Lead Chat.
+//! Persistent Lead chat on the right of a workstream.
 //!
 //! Uses `Sessions.open` (`HashMap<SessionId, AgentSession>`) so Lead Chat and a subagent
-//! transcript in the right-pane Agents tab coexist simultaneously.
+//! transcript in the Agents tab can stay open together.
 
 use std::collections::HashSet;
 
@@ -9,12 +9,12 @@ use armageddon_proto::local_api::agents::transcript::{Entry, EntryWhat, SendMess
 use armageddon_proto::local_api::agents::{CompactAgent, GetAgent, SessionState, StopAgent};
 use armageddon_proto::local_api::{Capability, ProposalId, SessionId, Topic};
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
+    AnyElement, AppContext as _, Context, Entity, EventEmitter, Focusable as _,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
-use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_component::input::{Textarea, TextareaState};
+use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 
 use crate::agents::{list, session::Session, transcript, words};
 use crate::api::store::Store;
@@ -33,7 +33,7 @@ pub(crate) struct LeadChat {
     live_view: Option<Entity<Session>>,
     expanded_batches: HashSet<u64>,
     scroll: ScrollHandle,
-    composer: Entity<InputState>,
+    composer: Entity<TextareaState>,
     busy: bool,
     compacting: bool,
     notice: Option<String>,
@@ -42,19 +42,67 @@ pub(crate) struct LeadChat {
 
 impl EventEmitter<LeadChatEvent> for LeadChat {}
 
+#[gpui::test]
+async fn preparing_a_question_never_sends_or_overwrites_an_existing_draft(
+    cx: &mut gpui::TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::theme::init(cx).unwrap();
+    });
+    let (chat, cx) = cx.add_window_view(|w, cx| LeadChat::new(None, w, cx));
+    cx.run_until_parked();
+    cx.update(|w, cx| {
+        chat.update(cx, |chat, cx| {
+            chat.prepare_question("Walk me through this.", w, cx);
+            assert_eq!(
+                chat.composer.read(cx).value().as_ref(),
+                "Walk me through this."
+            );
+            assert!(chat.notice.is_none());
+            assert!(!chat.busy);
+            chat.prepare_question("Investigate.", w, cx);
+            assert_eq!(
+                chat.composer.read(cx).value().as_ref(),
+                "Walk me through this."
+            );
+            assert!(chat.notice.is_some());
+            chat.notice = None;
+        })
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    chat.read_with(cx, |chat, cx| {
+        assert!(chat.composer.read(cx).value().contains('\n'));
+        assert!(chat.notice.is_none());
+    });
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-enter"
+    } else {
+        "ctrl-enter"
+    });
+    chat.read_with(cx, |chat, cx| {
+        assert!(chat.notice.is_some());
+        assert!(
+            chat.composer
+                .read(cx)
+                .value()
+                .contains("Walk me through this.")
+        );
+    });
+}
+
 impl LeadChat {
     pub(crate) fn new(
         lead_session: Option<SessionId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let composer = cx.new(|cx| InputState::new(window, cx).placeholder("Message Lead…"));
-        cx.subscribe_in(&composer, window, |this, _, event: &InputEvent, w, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.send(w, cx);
-            }
-        })
-        .detach();
+        let composer = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(3, 7)
+                .placeholder("Message the Lead")
+        });
         if let Some(store) = Store::global(cx) {
             cx.observe(&store, |_, _, cx| cx.notify()).detach();
         }
@@ -202,6 +250,25 @@ impl LeadChat {
         cx.notify();
     }
 
+    /// From the review menu. Never send automatically or overwrite a typed message.
+    pub(super) fn prepare_question(
+        &mut self,
+        prompt: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.live_view = None;
+        if self.composer.read(cx).value().is_empty() && !self.busy {
+            self.composer
+                .update(cx, |input, cx| input.set_value(prompt, window, cx));
+            self.notice = None;
+        } else {
+            self.notice = Some("Finish your message first, then ask about the proposal.".into());
+        }
+        self.composer.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text_val = self.composer.read(cx).value().to_string();
         if text_val.trim().is_empty() {
@@ -230,12 +297,19 @@ impl LeadChat {
             text: text_val,
         };
         let fut = store.update(cx, |s, _| s.call(&params));
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let got = fut.await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match got {
                     Ok(entry) => {
+                        // A late reply must never clear a new message.
+                        if this.lead_session.as_ref() == Some(&id)
+                            && this.composer.read(cx).value().as_ref() == params.text
+                        {
+                            this.composer
+                                .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                        }
                         if let Some(store) = Store::global(cx) {
                             store.update(cx, |s, _| {
                                 s.sessions_mut().push(
@@ -257,8 +331,6 @@ impl LeadChat {
             });
         })
         .detach();
-        self.composer
-            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
         cx.notify();
     }
 
@@ -458,7 +530,7 @@ impl LeadChat {
 }
 
 impl Render for LeadChat {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let failed_color = States::current(cx).failed.foreground.0;
 
@@ -529,7 +601,11 @@ impl Render for LeadChat {
                     12.,
                     400,
                     theme.muted_foreground,
-                    if has_session { "Loading…" } else { "Ready" },
+                    if has_session {
+                        "Loading…"
+                    } else {
+                        "Not started"
+                    },
                 ))
                 .into_any_element(),
         };
@@ -665,19 +741,36 @@ impl Render for LeadChat {
                 )
             })
             .child(
-                h_flex()
+                v_flex()
                     .flex_none()
                     .p(px(14.))
                     .gap(px(8.))
                     .border_t_1()
                     .border_color(theme.border)
-                    .items_center()
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.composer).small().typed()),
+                        crate::ui::field_box(crate::ui::FieldLook {
+                            focused: self.composer.focus_handle(cx).is_focused(window),
+                            ..Default::default()
+                        }, cx)
+                            .debug_selector(|| "ws-message".into())
+                            .min_h(px(80.))
+                            .items_start()
+                            .py(px(8.))
+                            .capture_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, w, cx| {
+                                if e.keystroke.key == "enter" && e.keystroke.modifiers == gpui::Modifiers::secondary_key(cx) {
+                                    w.prevent_default();
+                                    cx.stop_propagation();
+                                    if !e.is_held && !e.prefer_character_input {
+                                        this.send(w, cx);
+                                    }
+                                }
+                            }))
+                            .child(div().typed().min_w_0().flex_1().child(
+                                Textarea::new(&self.composer).appearance(false).px_0().py_0()
+                                    .text_size(px(13.)).line_height(px(20.)),
+                            )),
                     )
+                    .child(h_flex().justify_end().gap(px(8.))
                     .when(is_working && can_operate, |row| {
                         row.child(
                             button(
@@ -709,7 +802,7 @@ impl Render for LeadChat {
                             cx,
                         )
                         .on_click(cx.listener(|this, _, w, cx| this.send(w, cx))),
-                    ),
+                    )),
             )
             .into_any_element()
     }

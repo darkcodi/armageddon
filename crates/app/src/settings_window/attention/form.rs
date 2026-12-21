@@ -48,22 +48,6 @@ pub(super) fn checked(
 }
 
 pub(super) const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-pub(super) fn days(days: &[Weekday]) -> String {
-    let selected = Weekday::ALL
-        .iter()
-        .zip(DAYS)
-        .filter_map(|(d, s)| days.contains(d).then_some(s))
-        .collect::<Vec<_>>();
-    match selected.as_slice() {
-        [] => "Choose days".into(),
-        [first, .., last]
-            if selected.len() >= 3 && DAYS.windows(selected.len()).any(|w| w == selected) =>
-        {
-            format!("{first}–{last}")
-        }
-        _ => selected.join(", "),
-    }
-}
 
 pub(super) const LEVELS: [(Severity, &str); 5] = [
     (Severity::Critical, "Critical"),

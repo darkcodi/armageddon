@@ -32,7 +32,6 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Panel {
-    Hours,
     Outside,
     Duration,
     Alerts,
@@ -444,9 +443,6 @@ impl Page {
 fn options() -> gpui::Div {
     h_flex().flex_wrap().gap(px(6.)).px(px(16.)).pb(px(12.))
 }
-fn summary(raw: &str) -> String {
-    ClockTime::parse(raw).map_or_else(|| "HH:MM".into(), |t| t.to_string())
-}
 const NOTICES: [(Show, &str); 4] = [
     (Show::BannerAndSound, "Banner and sound"),
     (Show::Banner, "Banner"),
@@ -490,39 +486,42 @@ impl Page {
 
     fn hours(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
         let days = &self.draft.working_hours.days;
-        let shown = format!(
-            "{}, {}–{}",
-            form::days(days),
-            summary(&self.value(From, cx)),
-            summary(&self.value(To, cx))
-        );
-        let mut rows = group(cx).child(
-            group_row(true, cx)
-                .child(label("Hours", cx))
-                .child(self.selector(Panel::Hours, shown, cx)),
-        );
-        if self.panel == Some(Panel::Hours) {
-            let mut choices = options();
-            for (i, (day, name)) in Weekday::ALL.into_iter().zip(form::DAYS).enumerate() {
-                choices = choices.child(self.option(
+        let mut choices = options()
+            .pt(px(16.))
+            .debug_selector(|| "attention-Hours".into());
+        for (i, (day, name)) in Weekday::ALL.into_iter().zip(form::DAYS).enumerate() {
+            let selected = days.contains(&day);
+            choices = choices.child(
+                ui::button(
                     ("weekday", i),
                     name,
-                    days.contains(&day),
-                    move |a| {
-                        form::toggle(&mut a.working_hours.days, day);
-                        a.working_hours.days.sort();
+                    if selected {
+                        ButtonKind::Primary
+                    } else {
+                        ButtonKind::Secondary
                     },
+                    ButtonHeight::Regular,
+                    self.state(cx),
                     cx,
-                ));
-            }
-            rows = rows.child(choices).child(
-                options()
-                    .child(caption("From", cx))
-                    .child(self.input(From, window, cx))
-                    .child(caption("To", cx))
-                    .child(self.input(To, window, cx)),
+                )
+                .debug_selector(move || format!("weekday-{i}"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.locked(cx) {
+                        form::toggle(&mut this.draft.working_hours.days, day);
+                        this.draft.working_hours.days.sort();
+                        cx.notify();
+                    }
+                })),
             );
         }
+        let mut rows = group(cx).child(choices).child(
+            options()
+                .gap(px(10.))
+                .child(caption("From", cx))
+                .child(self.input(From, window, cx))
+                .child(caption("to", cx))
+                .child(self.input(To, window, cx)),
+        );
         let quiet = self.draft.outside_hours == OutsideHours::CollectQuietly;
         let outside = if quiet { "Collect quietly" } else { "As usual" };
         rows = rows.child(
@@ -848,6 +847,10 @@ impl Render for Page {
                         .when(title != "Notifications", |s| s.mt(px(28.)))
                         .mb(px(8.)),
                 )
+                .when(title == "Focus", |section| {
+                    let keys = if cfg!(target_os = "macos") { "⌘⇧F" } else { "Ctrl+Shift+F" };
+                    section.child(caption(format!("Focus collects notifications quietly, with the exceptions below. Open Focus with {keys}."), cx).mb(px(12.)))
+                })
                 .child(self.reveal((title, 0), rows, cx));
         }
         root.child(

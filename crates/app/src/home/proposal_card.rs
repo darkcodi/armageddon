@@ -214,6 +214,7 @@ pub(super) struct ProposalCardProps<'a> {
     pub editing: bool,
     pub merging: bool,
     pub busy: bool,
+    pub queued: bool,
     pub error: Option<&'a str>,
     pub workstreams: &'a [WorkstreamHead],
     pub now: Timestamp,
@@ -731,28 +732,6 @@ pub(super) fn render_proposal_card(
                     })),
                 ),
         )
-        .when(!props.workstreams.is_empty(), |row| {
-            row.child(
-                div()
-                    .debug_selector({
-                        let id = pid_str.clone();
-                        move || format!("home-btn-merge-{id}")
-                    })
-                    .child(
-                        button(
-                            SharedString::from(format!("home-merge-{pid_str}")),
-                            "Merge…",
-                            ButtonKind::Secondary,
-                            ButtonHeight::Regular,
-                            quiet_state,
-                            cx,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_merge(&pid_merge, cx);
-                        })),
-                    ),
-            )
-        })
         .child(
             div()
                 .debug_selector({
@@ -773,6 +752,28 @@ pub(super) fn render_proposal_card(
                     })),
                 ),
         )
+        .when(!props.workstreams.is_empty(), |row| {
+            row.child(
+                div()
+                    .debug_selector({
+                        let id = pid_str.clone();
+                        move || format!("home-btn-merge-{id}")
+                    })
+                    .child(
+                        button(
+                            SharedString::from(format!("home-merge-{pid_str}")),
+                            "Merge into…",
+                            ButtonKind::Secondary,
+                            ButtonHeight::Regular,
+                            quiet_state,
+                            cx,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_merge(&pid_merge, cx);
+                        })),
+                    ),
+            )
+        })
         .when(!compact, |el| el.child(div().flex_1()))
         .child(
             div()
@@ -794,6 +795,47 @@ pub(super) fn render_proposal_card(
                     })),
                 ),
         );
+    let footer = if props.queued {
+        let undo_id = pid.clone();
+        h_flex()
+            .gap(px(8.))
+            .flex_wrap()
+            .child(text(13., 500, muted, "Creating workstream…"))
+            .child(
+                button(
+                    SharedString::from(format!("home-undo-{pid_str}")),
+                    "Undo",
+                    ButtonKind::Secondary,
+                    ButtonHeight::Regular,
+                    ButtonState::Ready,
+                    cx,
+                )
+                .debug_selector({
+                    let id = pid_str.clone();
+                    move || format!("home-btn-undo-{id}")
+                })
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.finish_approval(&undo_id, false, cx)),
+                ),
+            )
+            .child(
+                button(
+                    SharedString::from(format!("home-create-{pid_str}")),
+                    "Create now",
+                    ButtonKind::Plain,
+                    ButtonHeight::Regular,
+                    ButtonState::Ready,
+                    cx,
+                )
+                .debug_selector({
+                    let id = pid_str.clone();
+                    move || format!("home-btn-create-{id}")
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.finish_approval(&pid, true, cx))),
+            )
+    } else {
+        footer
+    };
     div()
         .flex()
         .when(!compact, |el| el.flex_col())

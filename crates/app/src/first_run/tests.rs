@@ -500,7 +500,7 @@ async fn a_pending_settings_open_preserves_autonomy_during_first_run(cx: &mut Te
     let before = cx.update(|_, cx| {
         let before = cx.windows().len();
         app::open_settings(Some(Page::Autonomy), cx);
-        app::first_bridge(connection, cx);
+        app::first_bridge(connection, None, cx);
         before
     });
     cx.run_until_parked();
@@ -535,6 +535,7 @@ async fn add_leaves_an_existing_settings_page_alone(cx: &mut TestAppContext) {
     rig.expect(cx, Step::Bridges).await;
     cx.update(|_, cx| app::open_settings(Some(Page::Autonomy), cx));
     cx.run_until_parked();
+    click(cx, "jira");
     assert_eq!(
         cx.update(|_, cx| app::settings_page(cx)),
         Some(Page::Autonomy)

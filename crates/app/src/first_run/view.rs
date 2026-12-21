@@ -111,25 +111,16 @@ impl Setup {
                 self.show(Step::Bridges, cx);
                 window.focus(&self.primary, cx);
             }
-            Action::Connect(builtin) => {
-                let Some(connection) = self.connection else {
-                    return;
-                };
-                window.defer(cx, move |_, cx| {
-                    if super::can_add(connection, cx) {
-                        crate::app::open_settings(
-                            Some(crate::settings_window::Page::NativeBridge(builtin)),
-                            cx,
-                        );
-                    }
-                });
-            }
             Action::Settings => {
                 window.defer(cx, |_, cx| {
                     crate::app::open_settings(Some(crate::settings_window::Page::Bridges), cx)
                 });
             }
-            Action::Add => {
+            Action::Add | Action::Connect(_) => {
+                let builtin = match action {
+                    Action::Connect(kind) => Some(kind),
+                    _ => None,
+                };
                 let Some(connection) = self.connection else {
                     return;
                 };
@@ -142,7 +133,7 @@ impl Setup {
                     {
                         return;
                     }
-                    if !crate::app::first_bridge(connection, cx) {
+                    if !crate::app::first_bridge(connection, builtin, cx) {
                         let _ = view.update(cx, |s, cx| {
                             s.message =
                                 Some("Finish in Settings, then choose Bridges to add another.");
@@ -583,7 +574,6 @@ impl Render for Setup {
                     "Review earlier grants in Settings → Autonomy. Only the levels shown here are active.",
                 )
             }
-            Step::Review if rows.is_empty() => Some("New actions default to Ask."),
             _ => None,
         };
         let epoch = self.epoch;

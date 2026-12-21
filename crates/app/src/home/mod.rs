@@ -36,6 +36,17 @@ pub enum HomeEvent {
 
 impl EventEmitter<HomeEvent> for HomeView {}
 
+// Approval can start a Lead and move events. Give Undo a window before those
+// side effects, then only show success after the daemon confirms creation.
+const UNDO_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+
+struct QueuedApproval {
+    params: ApproveWorkstreamProposal,
+    snapshot: WorkstreamProposal,
+    connection: u64,
+    _timer: gpui::Task<()>,
+}
+
 struct ProposalDraft {
     title: String,
     title_input: Entity<InputState>,
@@ -48,6 +59,7 @@ struct ProposalDraft {
     editing: bool,
     merging: bool,
     busy: bool,
+    approval: Option<QueuedApproval>,
     error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -55,6 +67,7 @@ struct ProposalDraft {
 pub(crate) struct HomeView {
     drafts: HashMap<WorkstreamProposalId, ProposalDraft>,
     initialized: HashSet<WorkstreamProposalId>,
+    created: Option<(WorkstreamId, String)>,
 }
 
 impl HomeView {
@@ -65,6 +78,7 @@ impl HomeView {
         Self {
             drafts: HashMap::new(),
             initialized: HashSet::new(),
+            created: None,
         }
     }
 
@@ -146,6 +160,7 @@ impl HomeView {
                     editing: false,
                     merging: false,
                     busy: false,
+                    approval: None,
                     error: None,
                     _subscriptions: vec![title_sub, folder_sub],
                 },
@@ -268,36 +283,69 @@ impl HomeView {
     }
 
     pub(super) fn approve(&mut self, proposal: &WorkstreamProposal, cx: &mut Context<Self>) {
-        let Some(store) = Store::global(cx) else {
+        let Some(connection) = Store::global(cx).and_then(|s| s.read(cx).client().connection())
+        else {
             return;
         };
         let id = proposal.id.clone();
-        let (title, priority, folders) = match self.drafts.get_mut(&id) {
-            Some(draft) => {
-                if draft.busy {
-                    return;
-                }
-                let edited_title = draft.title_input.read(cx).value().trim().to_string();
-                if edited_title.is_empty() {
-                    draft.error = Some("Title cannot be empty.".into());
-                    cx.notify();
-                    return;
-                }
-                draft.busy = true;
-                draft.error = None;
-                (edited_title, draft.priority, draft.folders.clone())
-            }
-            None => return,
+        let Some(draft) = self.drafts.get_mut(&id) else {
+            return;
         };
-        cx.notify();
-
+        if draft.busy {
+            return;
+        }
+        let title = draft.title_input.read(cx).value().trim().to_string();
+        if title.is_empty() {
+            draft.error = Some("Title cannot be empty.".into());
+            cx.notify();
+            return;
+        }
         let params = ApproveWorkstreamProposal {
             id: id.clone(),
             title: Some(title),
             goal: None,
-            priority: Some(priority),
-            folders: Some(folders),
+            priority: Some(draft.priority),
+            folders: Some(draft.folders.clone()),
         };
+        draft.busy = true;
+        draft.error = None;
+        let delay = cx.background_executor().timer(UNDO_WINDOW);
+        draft.approval = Some(QueuedApproval {
+            params,
+            snapshot: proposal.clone(),
+            connection,
+            _timer: cx.spawn(async move |this, cx| {
+                delay.await;
+                let _ = this.update(cx, |this, cx| this.finish_approval(&id, true, cx));
+            }),
+        });
+        cx.notify();
+    }
+
+    fn finish_approval(&mut self, id: &WorkstreamProposalId, commit: bool, cx: &mut Context<Self>) {
+        let Some(draft) = self.drafts.get_mut(id) else {
+            return;
+        };
+        let Some(queued) = draft.approval.take() else {
+            return;
+        };
+        cx.notify();
+        if !commit {
+            draft.busy = false;
+            return;
+        }
+        let Some(store) = Store::global(cx).filter(|s| {
+            let store = s.read(cx);
+            store.client().connection() == Some(queued.connection)
+                && store.has_home_snapshot()
+                && store.home_proposals().contains(&queued.snapshot)
+        }) else {
+            draft.busy = false;
+            draft.error = Some("The proposal or connection changed. Review it again.".into());
+            return;
+        };
+        let params = queued.params;
+        let id = params.id.clone();
         let fut = store.update(cx, |s, _| s.approve_workstream_proposal(&params));
         cx.spawn(async move |this, cx| {
             let res = fut.await;
@@ -305,7 +353,7 @@ impl HomeView {
                 Ok(head) => {
                     this.drafts.remove(&id);
                     this.initialized.remove(&id);
-                    cx.emit(HomeEvent::OpenWorkstream(head.id));
+                    this.created = Some((head.id, head.title));
                     cx.notify();
                 }
                 Err(e) => {
@@ -610,6 +658,7 @@ impl Render for HomeView {
                         editing,
                         merging,
                         busy,
+                        queued: draft.approval.is_some(),
                         error: error.as_deref(),
                         workstreams: &workstreams,
                         now,
@@ -644,6 +693,59 @@ impl Render for HomeView {
                             .child(text(24., 600, fg, "What needs you"))
                             .child(text(14., 400, muted, summary)),
                     )
+                    .when_some(self.created.clone(), |col, (id, title)| {
+                        use crate::ui::{ButtonHeight, ButtonKind, ButtonState, button};
+                        col.child(
+                            h_flex()
+                                .gap(px(8.))
+                                .w_full()
+                                .debug_selector(|| "home-created".into())
+                                .child(
+                                    text(
+                                        13.,
+                                        500,
+                                        fg,
+                                        format!("Workstream created · {}", visible(&title)),
+                                    )
+                                    .truncate()
+                                    .flex_1()
+                                    .min_w_0(),
+                                )
+                                .child(
+                                    button(
+                                        "home-open-created",
+                                        "Open it",
+                                        ButtonKind::Secondary,
+                                        ButtonHeight::Regular,
+                                        ButtonState::Ready,
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.created = None;
+                                            cx.emit(HomeEvent::OpenWorkstream(id.clone()));
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    button(
+                                        "home-dismiss-created",
+                                        "Dismiss",
+                                        ButtonKind::Plain,
+                                        ButtonHeight::Regular,
+                                        ButtonState::Ready,
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.created = None;
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
+                        )
+                    })
                     .children(proposals_section)
                     .when(!attention.is_empty(), |col| {
                         col.child(render_attention_section(&attention, cx))
@@ -1058,6 +1160,10 @@ mod tests {
         let proposals_snapshot = WorkstreamProposalList {
             proposals: vec![proposal.clone()],
         };
+        let created = existing_ws.clone();
+        fake.handle("workstream_proposals.approve", move |req| {
+            Some((Response::ok(req.id, &created).unwrap(), Vec::new()))
+        });
         let workstreams_snapshot = WorkstreamList {
             workstreams: vec![existing_ws],
             more: 0,
@@ -1297,6 +1403,25 @@ mod tests {
                 "{mode:?}"
             );
         }
+        // Create now skips the delay, reports success and consumes the timer.
+        visual.update(|_, cx| home.update(cx, |h, cx| h.approve(&proposal, cx)));
+        visual.run_until_parked();
+        let create = visual
+            .debug_bounds("home-btn-create-wsp_01JFAX3K6Q0W8M9V2B7N4C5D10")
+            .unwrap()
+            .center();
+        visual.simulate_click(create, gpui::Modifiers::none());
+        until_home(&home, visual, |h| h.created.is_some()).await;
+        visual.executor().advance_clock(UNDO_WINDOW);
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("home-created").is_some());
+        assert_eq!(
+            fake.received()
+                .iter()
+                .filter(|r| r.method == "workstream_proposals.approve")
+                .count(),
+            1
+        );
     }
 
     #[gpui::test]
@@ -1567,9 +1692,29 @@ mod tests {
         assert!(visual.debug_bounds(MERGE_PICKER_SEL).is_some());
         assert!(visual.debug_bounds(EDIT_DRAWER_SEL).is_none());
 
-        // Click Approve -> daemon rejects relative folder "some-repo".
+        // Undo must prevent the request altogether, including after the timeout.
         let approve_center = visual.debug_bounds(APPROVE_BTN_SEL).unwrap().center();
         visual.simulate_click(approve_center, gpui::Modifiers::none());
+        visual.run_until_parked();
+        let undo = visual
+            .debug_bounds("home-btn-undo-wsp_01JFAX3K6Q0W8M9V2B7N4C5D11")
+            .unwrap()
+            .center();
+        visual.simulate_click(undo, gpui::Modifiers::none());
+        visual.executor().advance_clock(UNDO_WINDOW);
+        visual.run_until_parked();
+        assert!(
+            !fake
+                .received()
+                .iter()
+                .any(|r| r.method == "workstream_proposals.approve")
+        );
+        assert!(visual.debug_bounds(MERGE_PICKER_SEL).is_some());
+
+        // Approve again and let the timer expire. The daemon rejects "some-repo".
+        visual.simulate_click(approve_center, gpui::Modifiers::none());
+        visual.run_until_parked();
+        visual.executor().advance_clock(UNDO_WINDOW);
         until_home(&home, visual, |h| {
             h.drafts
                 .get(&pid)

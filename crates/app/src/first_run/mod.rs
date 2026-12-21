@@ -59,6 +59,7 @@ enum Step {
     Welcome,
     Bridges,
     Review,
+    Ready,
     Problem,
     Done,
 }
@@ -67,6 +68,7 @@ enum Step {
 enum Read {
     Status,
     Rules,
+    Check,
     Finish,
 }
 
@@ -92,7 +94,7 @@ pub(crate) struct Setup {
 }
 
 const CHANGED: &str = "Your bridges or rules changed. Review the current settings.";
-const FAILED: &str = "Couldn’t check setup. Try again or open the Inbox without finishing.";
+const FAILED: &str = "Couldn’t check setup. Try again or open Armageddon without finishing.";
 const UNCERTAIN: &str = "Couldn’t confirm setup. Check again before finishing.";
 
 impl Setup {
@@ -130,7 +132,7 @@ impl Setup {
         self.task = None;
         self.timer = None;
         self.message = None;
-        if step != Step::Review {
+        if !matches!(step, Step::Review | Step::Ready) {
             self.review = None;
         }
         if step == Step::Done {
@@ -203,7 +205,7 @@ impl Setup {
             self.show(Step::Done, cx);
         } else if !self.store.read(cx).can(Capability::Decide) {
             self.problem(
-                "This connection can’t finish setup. You can still open the Inbox.",
+                "This connection can’t finish setup. You can still open Armageddon.",
                 cx,
             );
         } else {
@@ -275,7 +277,7 @@ impl Setup {
                         rows,
                     }));
                 }
-                let write = this
+                let request = this
                     .update(cx, |s, cx| {
                         let live = store.read(cx);
                         (s.current(epoch, cx)
@@ -285,11 +287,18 @@ impl Setup {
                             && s.review.as_ref().is_some_and(|old| {
                                 old.rules == rules && same_setup_bridges(&old.bridges, &bridges)
                             }))
-                        .then(|| store.update(cx, |store, _| store.call(&FinishFirstRun {})))
+                        .then(|| {
+                            (op == Read::Finish).then(|| {
+                                store.update(cx, |store, _| store.call(&FinishFirstRun {}))
+                            })
+                        })
                     })
                     .ok()
                     .flatten()
                     .ok_or(CHANGED)?;
+                let Some(write) = request else {
+                    return Ok(Reply::Ready);
+                };
                 // A lost acknowledgement cannot justify another write.
                 // On disconnect the next hello starts with status too.
                 let _ = write.await;
@@ -306,6 +315,7 @@ impl Setup {
                 }
                 match result {
                     Ok(Reply::Status(status)) => s.status(status, cx),
+                    Ok(Reply::Ready) => s.show(Step::Ready, cx),
                     Ok(Reply::Review(review)) => {
                         let store = store.read(cx);
                         if !store.has_bridges_snapshot()
@@ -328,6 +338,7 @@ impl Setup {
 enum Reply {
     Status(Status),
     Review(Review),
+    Ready,
 }
 
 pub(crate) fn can_add(connection: u64, cx: &App) -> bool {

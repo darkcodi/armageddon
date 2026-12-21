@@ -10,6 +10,7 @@
 //! from those examples, true today at HH:MM local time, and ends: with `ARMAGEDDON_DEV_CACHE=DIR`
 //! and the socket pointing at nothing, the app opens offline on it (frame `offline`).
 //! `--pushes` sends each topic's example pushes, a second apart, once the app has subscribed.
+//! `--first-run` starts with no registered tools and remembers completion for this run.
 //! `--binary-changed` answers hello as a daemon that refuses Decide because the app's binary
 //! changed: the app's pill then offers Restart.
 //! `--confluence` keeps Confluence's settings (`fixtures/app/settings/confluence.json`) as they
@@ -36,6 +37,7 @@ fn main() {
     let mut write_cache: Option<PathBuf> = None;
     let mut known_at = Time::constant(10, 58, 0, 0);
     let mut pushes = false;
+    let mut first_run = false;
     let mut binary_changed = false;
     let mut confluence = false;
     let mut args = std::env::args().skip(1);
@@ -50,12 +52,13 @@ fn main() {
                     .unwrap_or_else(|| panic!("--known-at HH:MM"))
             }
             "--pushes" => pushes = true,
+            "--first-run" => first_run = true,
             "--binary-changed" => binary_changed = true,
             "--confluence" => confluence = true,
             other => {
                 eprintln!(
                     "fake_daemon: unknown argument {other:?} \
-                     (--socket PATH [--pushes] [--binary-changed] [--confluence] \
+                     (--socket PATH [--pushes] [--first-run] [--binary-changed] [--confluence] \
                      | --write-cache DIR [--known-at HH:MM])"
                 );
                 std::process::exit(2);
@@ -82,6 +85,9 @@ fn main() {
         std::process::exit(2);
     };
     let fake = FakeDaemon::serve_with(&socket, goldens.clone()).unwrap();
+    if first_run {
+        setup(&fake);
+    }
     if binary_changed {
         fake.set_hello(Response {
             id: 0,
@@ -112,6 +118,55 @@ fn main() {
     loop {
         std::thread::park();
     }
+}
+
+fn setup(fake: &FakeDaemon) {
+    use serde_json::{Value, json};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let mut status = serde_json::from_str::<Value>(include_str!(
+        "../../../fixtures/local_api/methods/status.json"
+    ))
+    .unwrap()["response"]["result"]
+        .take();
+    status["events"] = json!(0);
+    for key in ["bridges", "scopes"] {
+        for count in status[key].as_object_mut().unwrap().values_mut() {
+            *count = json!(0);
+        }
+    }
+    let done = Arc::new(AtomicBool::new(false));
+    let read = done.clone();
+    fake.handle("status", move |r| {
+        let mut status = status.clone();
+        if read.load(Ordering::SeqCst) {
+            status["first_run_done_at"] = json!("2026-12-15T11:24:00Z");
+        }
+        Some((Response::ok(r.id, &status).ok()?, vec![]))
+    });
+    fake.handle("first_run.done", move |r| {
+        done.store(true, Ordering::SeqCst);
+        Some((Response::ok(r.id, &json!({})).ok()?, vec![]))
+    });
+    fake.handle("subscribe", |r| {
+        if r.params["topic"] != "bridges" {
+            return None;
+        }
+        Some((
+            Response::ok(r.id, &json!({"topic":"bridges","seq":1,"snapshot":[]})).ok()?,
+            vec![],
+        ))
+    });
+    fake.answer_with(
+        "bridges.list",
+        Response::ok(0, &json!({"bridges":[]})).unwrap(),
+    );
+    fake.answer_with(
+        "autonomy.get",
+        Response::ok(0, &json!({"kinds":[],"overrides":[],"revision":"r1"})).unwrap(),
+    );
 }
 
 /// The examples' bridges and coverage, as the client keeps them.

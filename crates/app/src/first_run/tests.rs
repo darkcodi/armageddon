@@ -204,13 +204,17 @@ async fn add_later_and_open_inbox_marks_once_after_review(cx: &mut TestAppContex
     rig.expect(cx, Step::Bridges).await;
     click(cx, "setup-other");
     rig.expect(cx, Step::Review).await;
-    assert!(cx.debug_bounds("Approval starts at Ask").is_some());
+    assert!(cx.debug_bounds("You approve every action").is_some());
+    assert!(cx.debug_bounds("setup-preview").is_some());
     cx.simulate_event(gpui::KeyDownEvent {
         keystroke: gpui::Keystroke::parse("enter").unwrap(),
         is_held: true,
         prefer_character_input: false,
     });
     rig.expect(cx, Step::Review).await;
+    assert_eq!(rig.writes(), 0);
+    click(cx, "setup-next");
+    rig.expect(cx, Step::Ready).await;
     assert_eq!(rig.writes(), 0);
     cx.simulate_keystrokes("enter enter");
     rig.expect(cx, Step::Done).await;
@@ -224,7 +228,7 @@ async fn add_opens_the_existing_bridge_dialog_and_a_push_updates_the_page(cx: &m
     let (rig, cx) = Rig::open(cx, false, |_| {});
     rig.expect(cx, Step::Welcome).await;
     click(cx, "setup-next");
-    click(cx, "setup-next");
+    click(cx, "setup-add");
     assert_eq!(
         cx.update(|_, cx| app::settings_page(cx)),
         Some(Page::Bridges)
@@ -346,6 +350,8 @@ async fn an_ack_without_a_timestamp_does_not_finish_or_retry(cx: &mut TestAppCon
     click(cx, "setup-next");
     rig.expect(cx, Step::Review).await;
     click(cx, "setup-next");
+    rig.expect(cx, Step::Ready).await;
+    click(cx, "setup-next");
     rig.expect(cx, Step::Problem).await;
     assert_eq!(rig.setup.read_with(cx, |s, _| s.message), Some(UNCERTAIN));
     assert_eq!(rig.writes(), 1);
@@ -399,6 +405,8 @@ async fn lost_reply_is_reconciled_on_the_next_hello_without_another_write(cx: &m
     click(cx, "setup-next");
     rig.expect(cx, Step::Review).await;
     assert!(!cx.update(|_, cx| can_add(first, cx)));
+    click(cx, "setup-next");
+    rig.expect(cx, Step::Ready).await;
     click(cx, "setup-next");
     rx.recv_async().await.unwrap();
     rig.fake
@@ -531,11 +539,35 @@ async fn add_leaves_an_existing_settings_page_alone(cx: &mut TestAppContext) {
         cx.update(|_, cx| app::settings_page(cx)),
         Some(Page::Autonomy)
     );
-    click(cx, "setup-other");
+    cx.simulate_keystrokes("end");
+    click(cx, "setup-add");
     assert_eq!(
         cx.update(|_, cx| app::settings_page(cx)),
         Some(Page::Autonomy)
     );
     assert!(rig.setup.read_with(cx, |s, _| s.message.is_some()));
+    assert_eq!(rig.writes(), 0);
+}
+
+#[gpui::test]
+async fn first_tool_and_review_navigation_never_enable_a_bridge(cx: &mut TestAppContext) {
+    let (rig, cx) = Rig::open(cx, false, |_| {});
+    rig.expect(cx, Step::Welcome).await;
+    click(cx, "setup-next");
+    rig.expect(cx, Step::Bridges).await;
+    for builtin in armageddon_proto::local_api::BuiltinBridge::ALL {
+        assert!(cx.debug_bounds(builtin.as_str()).is_some());
+    }
+    click(cx, "setup-next");
+    rig.expect(cx, Step::Review).await;
+    click(cx, "setup-other");
+    rig.expect(cx, Step::Bridges).await;
+    click(cx, "jira");
+    assert_eq!(
+        cx.update(|_, cx| app::settings_page(cx)),
+        Some(Page::NativeBridge(
+            armageddon_proto::local_api::BuiltinBridge::Jira
+        ))
+    );
     assert_eq!(rig.writes(), 0);
 }

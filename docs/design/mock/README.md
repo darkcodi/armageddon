@@ -1,8 +1,8 @@
 # Armageddon UI mock
 
-The visual reference for [`../DESIGN.md`](../DESIGN.md). The PNGs in [`png/`](png/) are the
-deliverable. This folder is how they're made. **It contains no JavaScript**: the pages are
-static HTML and CSS, put together by `mockgen.rs`, a zero-dependency Rust program.
+The [current design](../DESIGN.md) uses the theme tokens from this folder. The HTML layouts
+and [PNGs](png/) document version 2. The original screenshots preserve the earlier palette.
+`mockgen.rs` is a zero-dependency Rust program.
 
 ```sh
 # from the repository root
@@ -12,7 +12,7 @@ target/mockgen build             # out/<frame>.<theme>.html and out/index.html (
 target/mockgen render            # build, then png/<frame>.<theme>.png at 2× (headless Firefox)
 target/mockgen render inbox ask  # only frames whose id contains "inbox" or "ask"
 target/mockgen list              # frames, sizes and titles
-target/mockgen tokens            # ../tokens/*.json from the CSS variables in src/app.css
+target/mockgen tokens            # theme JSON and contrast.md from src/app.css
 target/mockgen frames            # the frame index at the end of ../DESIGN.md
 target/mockgen serve             # build, then serve the clickable mock on http://127.0.0.1:8090/
 target/mockgen serve 9000        # … on another port

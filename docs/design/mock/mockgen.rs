@@ -816,6 +816,56 @@ mod tokens {
         out.join(",\n")
     }
 
+    // Composite translucent state fills in sRGB before computing relative luminance.
+    fn rgb(hex: &str, base: [f64; 3]) -> [f64; 3] {
+        let byte = |i| u8::from_str_radix(&hex[i..i+2], 16).unwrap() as f64 / 255.;
+        let alpha = if hex.len() == 9 { byte(7) } else { 1. };
+        std::array::from_fn(|i| alpha * byte(1 + 2*i) + (1. - alpha) * base[i])
+    }
+
+    fn luma(rgb: [f64; 3]) -> f64 {
+        let [r, g, b] = rgb.map(|c| {
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        });
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    fn contrast(mode: &str, vars: &BTreeMap<String, String>, report: &mut String) {
+        use std::fmt::Write;
+        let base = rgb(&val(vars, "background"), [0.; 3]);
+        let mut pair = |kind: &str, fg: &str, bg: &str| {
+            let fill = rgb(&val(vars, bg), base);
+            let a = luma(rgb(&val(vars, fg), fill));
+            let b = luma(fill);
+            let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+            writeln!(report, "| {mode} | {kind} | {fg} / {bg} | {ratio:.2} |").unwrap();
+            assert!(ratio >= if kind == "text" { 4.5 } else { 3.0 },
+                "{mode} {fg} / {bg} contrast is {ratio:.2}");
+        };
+        for bg in ["background", "chrome", "surface", "muted-background", "popover-background"] {
+            for fg in ["foreground", "muted-foreground", "subtle-foreground"] {
+                pair("text", fg, bg);
+            }
+        }
+        for (fg, bg) in [
+            ("link", "background"), ("primary-foreground", "primary-background"),
+            ("danger-foreground", "danger-background"), ("sidebar-foreground", "chrome"),
+            ("terminal-cyan", "code-background"),
+        ] {
+            pair("text", fg, bg);
+        }
+        for (_, p) in STATES {
+            pair("text", &format!("{p}-fg"), &format!("{p}-bg"));
+            pair("text", &format!("{p}-fg"), "background");
+            pair("text", &format!("{p}-solid-fg"), &format!("{p}-solid"));
+            pair("ui", &format!("{p}-solid"), "background");
+        }
+        for i in 0..8 {
+            pair("text", "#ffffff", &format!("id-{i}"));
+        }
+        pair("ui", "ring", "background");
+    }
+
     pub fn write(dir: &Path) {
         let css = fs::read_to_string(dir.join("src/app.css")).expect("app.css");
         let dark = block(&css, ":root, [data-theme=\"dark\"]");
@@ -824,6 +874,10 @@ mod tokens {
         light_full.extend(light.clone());
         let out = dir.join("../tokens");
         fs::create_dir_all(&out).unwrap();
+        let mut report = String::from("# Contrast check\n\nWCAG 2.x ratios for the CSS tokens below. Text needs at least 4.5 and indicators need 3. Translucent fills are composited over the theme background. Regenerate with `mockgen tokens`.\n\n| Theme | Kind | Pair | Ratio |\n| --- | --- | --- | --- |\n");
+        contrast("dark", &dark, &mut report);
+        contrast("light", &light_full, &mut report);
+        fs::write(out.join("contrast.md"), report).unwrap();
         let themes = format!(
             "{{\n  \"$schema\": \"https://github.com/longbridge/gpui-component/raw/refs/heads/main/.theme-schema.json\",\n  \"name\": \"Armageddon\",\n  \"author\": \"Armageddon design\",\n  \"themes\": [\n{},\n{}\n  ]\n}}\n",
             theme("Armageddon Dark", "dark", &dark),

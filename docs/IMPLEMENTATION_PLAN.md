@@ -5,13 +5,14 @@ Implementation is in progress. The [milestone table](#4-milestones) tracks what 
 | Topic | Source of truth |
 | --- | --- |
 | Everything between the daemon and bridges | [`protocol/v1/SPEC.md`](../protocol/v1/SPEC.md) |
-| Everything the user sees | [`design/DESIGN.md`](design/DESIGN.md), its frames in [`design/mock/png/`](design/mock/png/) and the tokens in [`design/tokens/`](design/tokens/). [`design/BRIEF.md`](design/BRIEF.md) is the request it answered; where they differ, DESIGN wins |
-| Architecture and principles | [`vision.md`](vision.md). Its UI section predates DESIGN v2, which replaces it |
+| Everything the user sees | [Current design](design/DESIGN.md#current-design) and the [theme tokens](design/tokens/). The version 2 PNGs are archived. |
+| Architecture and principles | [`vision.md`](vision.md). Its UI section predates the current design. |
 
 Contents: [Constraints](#1-constraints-and-invariants) · [Fixes before code](#2-fixes-before-code) ·
 [Architecture](#3-architecture) · [Milestones](#4-milestones) ·
 [Order](#5-order-and-parallel-tracks) · [Testing](#6-testing) · [Risks](#7-risks) ·
-[Decisions](#8-decisions-for-you) · [Not building](#9-not-building) · [v0.3.0](#10-v030)
+[Decisions](#8-decisions-for-you) · [Not building](#9-not-building) · [v0.3.0](#10-v030) ·
+[UI redesign](#11-ui-redesign)
 
 ---
 
@@ -1248,8 +1249,8 @@ schema, and UI around zero hardcoded roles or starter playbooks:
 - **Simplified Playbooks:** `Name`, `Enabled`, unified `Prompt`, and a structured
   Permissions/Autonomy strip, with playbook attribution on decisions and deterministic
   playbook-gated autonomous `spawn_subagent`. Zero hardcoded agent roles or starter playbooks.
-- **Option B Workstream Split View:** persistent **Lead Chat** alongside a right pane with
-  **Inbox**, **Agents**, **Pins**, and **Activity** (zero bridge staleness noise in Activity).
+- **Workstream view** with **Inbox**, **Agents**, **Pins** and **Activity** tabs alongside
+  collapsible **Lead chat** on the right.
 - **Hardened local `git.push`:** executes against an ephemeral bare directory (`0700`) under
   `<data_dir>/run/git-push-<id>/` with `objects/info/alternates` pointing at the checkout's
   objects dir, so untrusted `.git/config` and hooks never run.
@@ -1270,3 +1271,13 @@ Verified via `armctl doctor --probe` and locked in `crates/agents/src/claude/arg
 - `/compact` over `-p --input-format stream-json` (enabled by dropping
   `--disable-slash-commands`) emits `system/status`, re-emits `system/init`, emits
   `compact_boundary`, and keeps cumulative cost monotonic.
+
+## 11. UI redesign
+
+| Item | Scope | Status |
+| --- | --- | --- |
+| UI-redesign | [All 19 screens](design/DESIGN.md#current-design), shared tokens, keyboard controls and light and dark fixtures | Implemented |
+
+The local Attention API adds `collect_quietly` as a per-event delivery choice. Install the
+matching daemon and app together to use it. Bridge Protocol v1 and existing saved settings
+remain compatible.

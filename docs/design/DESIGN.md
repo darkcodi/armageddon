@@ -1,11 +1,43 @@
 # Armageddon: design
 
-The answer to [BRIEF.md](BRIEF.md). The frames are 2× PNGs in [`mock/png/`](mock/png/), every
-frame in dark and light. The tokens are in [`tokens/`](tokens/). [`mock/`](mock/) is the
-HTML/CSS reference they come from: no JavaScript, built by a small Rust program
-([`mock/README.md`](mock/README.md)). It won't ship. The PNGs and the tokens are the spec.
+## Current design
 
-Version 2. The first version was declined as a wall of text. This one starts again from one idea:
+The 19 screens in the supplied `armageddon-ui-redesign` export define version 3. The native
+app draws them with GPUI. It embeds the [theme and state tokens](tokens/) and needs no canvas
+runtime. [The contrast report](tokens/contrast.md) covers both modes. The version 2 reference
+below and its [PNGs](mock/png/) are historical. Keep the approval, safety and accessibility
+requirements where the new frames leave details open.
+
+Use Inter, warm neutral surfaces, 1 px borders, 8 px controls and 12 px cards. The main
+action has a solid near-black fill in light mode and a near-white fill in dark mode.
+Use a blue focus ring. Use GL, JI, SE, SL and SP for the built-in bridges. Other sources
+keep their own initials. Each window has a 232 px navigation column. Below 1120 px the
+main sidebar can overlay the work area.
+
+| Export frames | Native behaviour |
+| --- | --- |
+| FirstRun | Welcome, connect tools, review approval levels, then check the service. Connecting opens setup. Only an explicit choice can enable a bridge. |
+| Main | Home shows proposed workstreams with their evidence, then existing work that needs attention. Approve gives five seconds to Undo or Create now before the service can move events and start a Lead. Open it appears after confirmation. |
+| Events, Palette | Search the event table, filter by source or status, inspect a row and change links. The shared palette also finds commands. Use ⌘K on macOS or Ctrl+K on Linux. |
+| NewWorkstream | Add a title, goal, priority, links and write folders. Retry reuses the original request. A confirmed creation opens its workstream. |
+| Workstream | A single expanded approval or agent request sits among the other pending items. Details, editing and postponement keep the action and its destination together. Investigation commands prepare a question in chat. |
+| WsAgents, WsPins, WsActivity | Switch tabs under the workstream header. Open a transcript below the agent table, inspect the pin grid or expand an activity row. Lead chat stays on the right and can be hidden. Enter adds a line. ⌘Enter or Ctrl+Enter sends. |
+| Bridges, Bridge, AddBridge | The navigation lists built-ins and registered bridges. Health, actions, coverage and settings reflect the bridge's capabilities. Add bridge starts with a choice of URL or program. |
+| Autonomy, Attention | Review action levels by bridge and notification delivery by event. Only Apply or Save writes edits. Collect quietly suppresses notices and keeps the underlying items available. |
+| Rules, AgentsSettings, Playbooks | Review rules and memory, configure agents and edit a selected playbook alongside its list. Changes to the playbook, including permissions, stay in the editor until Save. |
+| Appearance, General | Choose a live theme preview, check the installed version and locate the data folder. |
+
+For visual checks use the isolated examples in [`crates/app/examples`](../../crates/app/examples).
+`workstream --board` includes pending proposals and pins. `settings-pages --page appearance`
+also accepts `general`, `bridges` and `playbooks`. The specialised settings examples provide
+populated matrices, rules, agent settings and bridge history. Use separate development config,
+cache and socket paths and check each view in light and dark.
+
+## Version 2 reference
+
+The [original brief](BRIEF.md) and [mock renderer](mock/README.md) explain these older frames.
+
+The first version was declined as a wall of text. Version 2 started from one idea.
 
 > **Show what will be sent, and one button to send it. Everything else waits one click away.**
 

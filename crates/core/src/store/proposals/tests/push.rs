@@ -187,3 +187,111 @@ fn local_calls_at_most_once_trigger_and_remote_ref_recovery() {
         Ref::try_from("gitlab:mr:pay/api!118").unwrap(),
     );
 }
+
+#[test]
+fn push_records_agent_session_and_can_be_withdrawn_by_lead() {
+    use crate::store::SessionRecord;
+    use armageddon_proto::local_api::agents::SessionState;
+    use armageddon_proto::local_api::ids::{ModelName, SessionId};
+    use armageddon_proto::local_api::proposals::{AgentKind, Author, SubagentCapability};
+
+    let mut store = world();
+    let ws = make_ws_with_folder(&mut store, "ws-push-withdraw", "/repo/pay");
+
+    let make_session = |store: &mut Store, n: u32, kind: AgentKind| -> SessionId {
+        let id = SessionId::try_from(format!("ses_01JFP{n:021}").as_str()).unwrap();
+        let queued: SessionState = serde_json::from_value(json!({
+            "state": "queued",
+            "why": "at_once",
+            "since": t("10:50")
+        }))
+        .unwrap();
+        let mut rec = SessionRecord {
+            id: id.clone(),
+            kind,
+            capability: SubagentCapability::ReadOnly,
+            workstream: Some(ws.clone()),
+            parent_session: None,
+            playbook: None,
+            label: Some(format!("agent-{n}")),
+            cwd: format!("/runs/{n}"),
+            claude_session_id: format!("0193f100-0000-7000-8000-{n:012}"),
+            model: ModelName::try_from("sonnet").unwrap(),
+            state: queued,
+            queued_turn: None,
+            given_through: 0,
+            pressed_through: 0,
+            started_at: t("10:50").into(),
+            ended_at: None,
+            ran_ms: 0,
+            running_since: None,
+            cost_micros: None,
+            host: "{}".into(),
+        };
+        store.save_session(&rec, t("10:50").into()).unwrap();
+        rec.state = serde_json::from_value(json!({"state": "working"})).unwrap();
+        rec.running_since = Some(t("10:50").into());
+        store.save_session(&rec, t("10:50").into()).unwrap();
+        id
+    };
+
+    let lead = make_session(&mut store, 1, AgentKind::Lead);
+    let sub = make_session(&mut store, 2, AgentKind::Subagent);
+
+    let mut lead_draft = draft(&ws, "/repo/pay", None);
+    lead_draft.session = Some(lead.clone());
+    let (lead_push_id, _) = store.propose_push(&lead_draft, t("11:00")).unwrap();
+
+    let recorded_seq: Option<i64> = store
+        .connection()
+        .query_row(
+            "SELECT agent_session FROM proposals WHERE id = ?1",
+            [lead_push_id.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let lead_seq: i64 = store
+        .connection()
+        .query_row(
+            "SELECT seq FROM agent_sessions WHERE id = ?1",
+            [lead.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(recorded_seq, Some(lead_seq));
+    assert_eq!(
+        get(&store, &lead_push_id).action.unwrap().revisions[0].by,
+        Author::Lead {
+            session: lead.clone()
+        }
+    );
+
+    let (changed, _) = store
+        .withdraw_proposal_by_agent(&lead_push_id, &lead, t("11:01").into())
+        .unwrap();
+    assert!(changed);
+    assert!(matches!(
+        get(&store, &lead_push_id).brief.state,
+        ProposalState::Withdrawn { .. }
+    ));
+
+    // A subagent's git.push proposal also records its session and can be withdrawn by the Lead.
+    let mut sub_draft = draft(&ws, "/repo/pay", None);
+    sub_draft.session = Some(sub.clone());
+    let (sub_push_id, _) = store.propose_push(&sub_draft, t("11:02")).unwrap();
+    assert_eq!(
+        get(&store, &sub_push_id).action.unwrap().revisions[0].by,
+        Author::Subagent {
+            session: sub.clone(),
+            label: "agent-2".into(),
+        }
+    );
+    let (changed, _) = store
+        .withdraw_proposal_by_agent(&sub_push_id, &lead, t("11:03").into())
+        .unwrap();
+    assert!(changed);
+    assert!(matches!(
+        get(&store, &sub_push_id).brief.state,
+        ProposalState::Withdrawn { .. }
+    ));
+}

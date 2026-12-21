@@ -824,3 +824,210 @@ async fn lead_proposes_archiving_workstream_and_accept_archives_it() {
     drop((run, launcher, sub, app));
     h.stop().await;
 }
+
+#[tokio::test]
+async fn lead_withdraws_own_suggestion_proposals_and_updates_inbox_and_workstream() {
+    use armageddon_agents::McpTool;
+    use armageddon_agents::mcp::catalogue::{
+        ProposeArchiveWorkstream, ProposePromise, ProposeSubagent, WithdrawProposal,
+    };
+    use armageddon_agents::mcp::{CallKey, DoneWords, ToolError};
+    use armageddon_proto::local_api::ProposalId;
+    use armageddon_proto::local_api::proposals::SubagentCapability;
+
+    let mut h = Harness::prepare(Options::default());
+    let (launcher, _record) = start_with_runtime(&mut h, vec![working()]).await;
+    let mut app = h.app().await;
+
+    let ws = app
+        .ok(
+            "workstreams.create",
+            json!({
+                "key": "ws-withdraw-e2e",
+                "title": "PAY-100 Withdraw Flow",
+                "priority": "normal",
+                "links": [],
+                "folders": []
+            }),
+        )
+        .await;
+    let ws_id = ws["id"].as_str().unwrap().to_owned();
+    let lead_id = ws["lead_session"].as_str().unwrap().to_owned();
+
+    // Subscribe to inbox so we verify withdrawal pushes the removal live too.
+    let mut inbox_sub = h.app().await;
+    inbox_sub.ok("subscribe", json!({ "topic": "inbox" })).await;
+
+    // Wake Lead via user chat to hold its live run handle.
+    app.ok(
+        "agents.message",
+        json!({ "session": lead_id, "text": "Review and clean up proposals" }),
+    )
+    .await;
+    until("Lead launched", async || !launcher.launched().is_empty()).await;
+    let run = launcher.launched()[0].0.clone();
+    assert_eq!(run.session.as_str(), lead_id);
+
+    // 1. Lead proposes a subagent and a workstream archive, then withdraws both.
+    let sub_args = ProposeSubagent {
+        title: "Check logs".into(),
+        task: "Inspect error logs".into(),
+        capability: SubagentCapability::ReadOnly,
+        model: None,
+        why: "Need log detail".into(),
+        playbook_id: None,
+    };
+    let sub_key = CallKey::of(&run.run, McpTool::ProposeSubagent, &json!(sub_args)).unwrap();
+    let sub_done = run
+        .tools
+        .propose_subagent(&run.run, sub_key, sub_args)
+        .await
+        .unwrap();
+    let sub_prop_id: ProposalId = sub_done.data.value()["proposal"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let arch_args = ProposeArchiveWorkstream {
+        reason: "Thought it was done".into(),
+        playbook_id: None,
+    };
+    let arch_key = CallKey::of(
+        &run.run,
+        McpTool::ProposeArchiveWorkstream,
+        &json!(arch_args),
+    )
+    .unwrap();
+    let arch_done = run
+        .tools
+        .propose_archive_workstream(&run.run, arch_key, arch_args)
+        .await
+        .unwrap();
+    let arch_prop_id: ProposalId = arch_done.data.value()["proposal"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Both appear on the workstream's decisions and arrive on the inbox topic before withdrawal.
+    let before = app.ok("workstreams.get", json!({ "id": ws_id })).await;
+    assert_eq!(before["decisions"].as_array().unwrap().len(), 2);
+
+    let expected: std::collections::BTreeSet<String> = [
+        sub_prop_id.as_str().to_owned(),
+        arch_prop_id.as_str().to_owned(),
+    ]
+    .into_iter()
+    .collect();
+    let mut arrived = std::collections::BTreeSet::new();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while arrived != expected {
+            let push = inbox_sub.push().await;
+            if push["topic"] == "inbox"
+                && push["data"]["change"] == "row"
+                && let Some(id) = push["data"]["row"]["id"].as_str()
+                && expected.contains(id)
+            {
+                arrived.insert(id.to_owned());
+            }
+        }
+    })
+    .await
+    .expect("inbox topic did not push proposed suggestions");
+
+    // Lead withdraws both proposals via withdraw_proposal.
+    for prop_id in [&sub_prop_id, &arch_prop_id] {
+        let w_args = WithdrawProposal {
+            proposal_id: prop_id.clone(),
+            reason: "No longer needed".into(),
+        };
+        let w_key = CallKey::of(&run.run, McpTool::WithdrawProposal, &json!(w_args)).unwrap();
+        let w_done = run
+            .tools
+            .withdraw_proposal(&run.run, w_key, w_args)
+            .await
+            .unwrap();
+        assert_eq!(w_done.words, DoneWords::ProposalWithdrawn);
+        assert_eq!(w_done.data.value()["withdrawn"], true);
+
+        let got = app.ok("proposals.get", json!({ "id": prop_id })).await;
+        assert_eq!(got["brief"]["state"]["state"], "withdrawn");
+    }
+
+    // Workstream has no remaining decisions and needs_you is 0.
+    let after = app.ok("workstreams.get", json!({ "id": ws_id })).await;
+    assert!(
+        after
+            .get("decisions")
+            .and_then(|v| v.as_array())
+            .is_none_or(Vec::is_empty)
+    );
+    assert_eq!(after["head"]["needs_you"].as_u64().unwrap_or(0), 0);
+
+    // Inbox topic pushes removal of both withdrawn proposals.
+    let mut removed = std::collections::BTreeSet::new();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while removed != expected {
+            let push = inbox_sub.push().await;
+            if push["topic"] == "inbox"
+                && push["data"]["change"] == "removed"
+                && push["data"]["row"]["state"]["state"] == "withdrawn"
+                && let Some(id) = push["data"]["row"]["id"].as_str()
+                && expected.contains(id)
+            {
+                removed.insert(id.to_owned());
+            }
+        }
+    })
+    .await
+    .expect("inbox topic did not push removal of withdrawn proposals");
+
+    // Repeating withdraw on an already-withdrawn proposal with a new reason is idempotent.
+    let repeat_args = WithdrawProposal {
+        proposal_id: sub_prop_id.clone(),
+        reason: "Double-checking removal".into(),
+    };
+    let repeat_key = CallKey::of(&run.run, McpTool::WithdrawProposal, &json!(repeat_args)).unwrap();
+    let repeat_done = run
+        .tools
+        .withdraw_proposal(&run.run, repeat_key, repeat_args)
+        .await
+        .unwrap();
+    assert_eq!(repeat_done.words, DoneWords::ProposalWithdrawn);
+    assert_eq!(repeat_done.data.value()["withdrawn"], false);
+
+    // 2. Withdrawing an already-accepted suggestion is refused (never falsely says withdrawn).
+    let prom_args = ProposePromise {
+        to: None,
+        text: "Follow up Monday".into(),
+        due: None,
+        playbook_id: None,
+    };
+    let prom_key = CallKey::of(&run.run, McpTool::ProposePromise, &json!(prom_args)).unwrap();
+    let prom_done = run
+        .tools
+        .propose_promise(&run.run, prom_key, prom_args)
+        .await
+        .unwrap();
+    let prom_prop_id: ProposalId = prom_done.data.value()["proposal"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    app.ok("suggestions.accept", json!({ "id": prom_prop_id }))
+        .await;
+
+    let bad_w = WithdrawProposal {
+        proposal_id: prom_prop_id,
+        reason: "Try to withdraw accepted".into(),
+    };
+    let bad_key = CallKey::of(&run.run, McpTool::WithdrawProposal, &json!(bad_w)).unwrap();
+    assert!(matches!(
+        run.tools.withdraw_proposal(&run.run, bad_key, bad_w).await,
+        Err(ToolError::Refused(_))
+    ));
+
+    drop((run, launcher, inbox_sub, app));
+    h.stop().await;
+}

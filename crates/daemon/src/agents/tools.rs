@@ -398,7 +398,15 @@ impl Tools {
                 let origin = origin_of(&owner_origin, pb.as_ref());
                 let now = this.clock.now();
                 let (id, executed) = s
-                    .propose_suggestion(ws.as_ref(), &suggestion, origin, pb.as_ref(), None, now)
+                    .propose_suggestion_as_agent(
+                        &rec.id,
+                        ws.as_ref(),
+                        &suggestion,
+                        origin,
+                        pb.as_ref(),
+                        None,
+                        now,
+                    )
                     .map_err(|e| match e {
                         CallError::Refused(err) if err.code == ApiErrorCode::Conflict => {
                             refused(&err.message)
@@ -989,17 +997,19 @@ impl DaemonTools for Tools {
             a.check().map_err(invalid)?;
             owner.once(key, || {
                 let now: Timestamp = this.clock.now().into();
-                let changed = s
+                let (changed, executed) = s
                     .withdraw_proposal_by_agent(&a.proposal_id, &rec.id, now)
                     .map_err(|e| match e {
                         CallError::Refused(err) if err.code == ApiErrorCode::Conflict => {
                             refused(&err.message)
                         }
+                        CallError::Refused(err) if err.code == ApiErrorCode::NotFound => {
+                            data(&err.message).map_or(ToolError::Unavailable, ToolError::NotFound)
+                        }
                         other => call_error(other),
                     })?;
                 if changed {
-                    this.links.changes().proposals();
-                    this.links.changes().workstreams();
+                    this.executor.carry(executed);
                 }
                 Ok(Done {
                     words: DoneWords::ProposalWithdrawn,

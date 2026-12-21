@@ -18,7 +18,7 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use super::propose::{ProposalExtras, add_revision, go, json, make_with_extras};
 use super::read::read_precondition_displays;
 use super::{
-    CallError, Kind, PayloadCheck, checked, countdown, invalid, invalid_all, load,
+    CallError, Kind, PayloadCheck, checked, conflict, countdown, invalid, invalid_all, load,
     load_or_not_found, not_found, ns, origin_str, set_state, state_str, workstreams,
 };
 use crate::effects::Executed;
@@ -435,27 +435,53 @@ impl Store {
         Ok(())
     }
 
-    /// Lets a re-checking agent cleanly withdraw a stale/not-sent/pending proposal owned by
-    /// `session`. Returns `true` if the proposal transitioned to `Withdrawn`, `false` if it was
-    /// already in a terminal/non-withdrawable state.
+    /// Lets an agent cleanly withdraw an unsent open proposal it owns — or, for a workstream's
+    /// Lead, any agent-originated proposal in its workstream (including subagent proposals and
+    /// earlier suggestions/pushes stored without `agent_session`).
+    ///
+    /// Returns `(true, executed)` if the proposal transitioned to `Withdrawn`, or `(false, empty)`
+    /// if it was already `Withdrawn`. Refuses with `conflict` when the session is not authorized,
+    /// has ended, or the proposal is already sending/sent/unknown/decided.
     pub fn withdraw_proposal_by_agent(
         &mut self,
         id: &ProposalId,
         session: &SessionId,
         now: Timestamp,
-    ) -> Result<bool, CallError> {
+    ) -> Result<(bool, Executed), CallError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let row = load_or_not_found(&tx, id)?;
-        let owned: bool = tx
+        type CallerRow = (i64, String, Option<String>, Option<i64>);
+        let caller: Option<CallerRow> = tx
             .prepare_cached(
-                "SELECT 1 FROM proposals p
-                 JOIN agent_sessions s ON s.seq = p.agent_session
-                 WHERE p.id = ?1 AND s.id = ?2",
+                "SELECT seq, kind, workstream_id, ended_at FROM agent_sessions WHERE id = ?1",
             )?
-            .exists(params![id.as_str(), session.as_str()])?;
-        if !owned {
+            .query_row([session.as_str()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .optional()?;
+        let Some((caller_seq, caller_kind, caller_ws, caller_ended)) = caller else {
+            return Err(not_found(format!("no session {session}")));
+        };
+        if caller_ended.is_some() {
+            return Err(CallError::Refused(ApiError::new(
+                ApiErrorCode::Conflict,
+                format!("{session} has ended"),
+            )));
+        }
+        let caller_kind = kind_of(&caller_kind)?;
+        let caller_ws: Option<WorkstreamId> =
+            caller_ws.map(|w| checked("workstream id", w)).transpose()?;
+        let prop_session: Option<i64> = tx
+            .prepare_cached("SELECT agent_session FROM proposals WHERE id = ?1")?
+            .query_row([id.as_str()], |r| r.get(0))?;
+        let owns_directly = prop_session == Some(caller_seq);
+        let leads_workstream_proposal = caller_kind == AgentKind::Lead
+            && caller_ws.is_some()
+            && row.workstream == caller_ws
+            && (row.origin != ProposalOrigin::System || prop_session.is_some());
+        if !owns_directly && !leads_workstream_proposal {
             return Err(CallError::Refused(ApiError::new(
                 ApiErrorCode::Conflict,
                 format!("{id} is not owned by {session}"),
@@ -480,17 +506,31 @@ impl Store {
             }
             ProposalState::Pending
             | ProposalState::Stale { .. }
-            | ProposalState::NotSent { .. } => {
+            | ProposalState::NotSent { .. }
+            | ProposalState::Deferred { .. }
+            | ProposalState::Hidden { .. }
+            | ProposalState::Failed { .. }
+            | ProposalState::Expired { .. } => {
                 set_state(&tx, id, &withdrawn, now.as_jiff())?;
+                out.withdrawn.push(id.clone());
                 true
             }
-            _ => false,
+            ProposalState::Withdrawn { .. } => false,
+            ProposalState::Sending { .. }
+            | ProposalState::Sent { .. }
+            | ProposalState::Unknown { .. }
+            | ProposalState::Rejected { .. }
+            | ProposalState::Dismissed { .. }
+            | ProposalState::Accepted { .. } => {
+                return Err(conflict(vec![row.conflict()]));
+            }
         };
         if changed && let Some(w) = &row.workstream {
             workstreams::touch(&tx, w, now.as_jiff())?;
+            out.touched(w);
         }
         tx.commit()?;
-        Ok(changed)
+        Ok((changed, out))
     }
 }
 

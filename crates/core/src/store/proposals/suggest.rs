@@ -10,7 +10,7 @@
 //! - `bridge.setup`: acknowledged so the app opens the bridge's settings.
 //! - `rule.add`: records a learned `hide` rule and re-evaluates open proposals.
 
-use armageddon_proto::local_api::ids::PlaybookId;
+use armageddon_proto::local_api::ids::{PlaybookId, SessionId};
 use armageddon_proto::local_api::playbooks::{CreatePlaybook, PlaybookBudget, UpdatePlaybook};
 use armageddon_proto::local_api::proposals::{
     AcceptSuggestion, Cause, Packet, ProposalOrigin, ProposalState, Suggestion,
@@ -67,6 +67,7 @@ fn suggest(
     suggestion: &Suggestion,
     about: Option<&Actor>,
     cause: Option<&Cause>,
+    agent_session: Option<i64>,
     now: jiff::Timestamp,
     out: &mut Executed,
 ) -> Result<Option<ProposalId>, StoreError> {
@@ -80,8 +81,8 @@ fn suggest(
     conn.prepare_cached(
         "INSERT INTO proposals
            (id, workstream_id, playbook_id, origin, created_at, about, cause,
-            suggestion, state, state_name, state_at, needs_you, suggestion_key)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?5, ?10, ?11)",
+            suggestion, state, state_name, state_at, needs_you, suggestion_key, agent_session)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?5, ?10, ?11, ?12)",
     )?
     .execute(params![
         id.as_str(),
@@ -94,7 +95,8 @@ fn suggest(
         json(Some(suggestion))?,
         json(Some(&pending))?,
         pending.needs_you(),
-        key
+        key,
+        agent_session
     ])?;
     out.suggested.push(id.clone());
     Ok(Some(id))
@@ -151,6 +153,7 @@ pub(in crate::store) fn needs_settings(
             &suggestion,
             None,
             Some(&cause),
+            None,
             now,
             out,
         )?;
@@ -371,6 +374,7 @@ pub(super) fn record_finding_dismissal(
         &suggestion,
         None,
         Some(&cause),
+        None,
         now,
         out,
     )?;
@@ -448,9 +452,55 @@ pub(super) fn withdraw_archive_suggestions(
 }
 
 impl Store {
-    /// Creates a new pending suggestion proposal (used by Lead/Subagent tools and tests).
+    /// Creates a new pending suggestion proposal (used by tests and non-session callers).
     pub fn propose_suggestion(
         &mut self,
+        workstream: Option<&WorkstreamId>,
+        suggestion: &Suggestion,
+        origin: ProposalOrigin,
+        playbook_id: Option<&PlaybookId>,
+        cause: Option<&Cause>,
+        now: jiff::Timestamp,
+    ) -> Result<(ProposalId, Executed), CallError> {
+        self.propose_suggestion_in(
+            None,
+            workstream,
+            suggestion,
+            origin,
+            playbook_id,
+            cause,
+            now,
+        )
+    }
+
+    /// Creates a new pending suggestion proposal attributed to `session`, recording
+    /// `proposals.agent_session` so the session (and its workstream's Lead) can withdraw it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_suggestion_as_agent(
+        &mut self,
+        session: &SessionId,
+        workstream: Option<&WorkstreamId>,
+        suggestion: &Suggestion,
+        origin: ProposalOrigin,
+        playbook_id: Option<&PlaybookId>,
+        cause: Option<&Cause>,
+        now: jiff::Timestamp,
+    ) -> Result<(ProposalId, Executed), CallError> {
+        self.propose_suggestion_in(
+            Some(session),
+            workstream,
+            suggestion,
+            origin,
+            playbook_id,
+            cause,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn propose_suggestion_in(
+        &mut self,
+        session: Option<&SessionId>,
         workstream: Option<&WorkstreamId>,
         suggestion: &Suggestion,
         origin: ProposalOrigin,
@@ -461,6 +511,24 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let session_seq = if let Some(sid) = session {
+            let found: Option<(i64, Option<i64>)> = tx
+                .prepare_cached("SELECT seq, ended_at FROM agent_sessions WHERE id = ?1")?
+                .query_row([sid.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            let Some((seq, ended_at)) = found else {
+                return Err(super::not_found(format!("no session {sid}")));
+            };
+            if ended_at.is_some() {
+                return Err(CallError::Refused(ApiError::new(
+                    ApiErrorCode::Conflict,
+                    format!("{sid} has ended: it is resumed before it proposes"),
+                )));
+            }
+            Some(seq)
+        } else {
+            None
+        };
         let ws_state = if let Some(ws) = workstream {
             let state: Option<String> = tx
                 .prepare_cached("SELECT state FROM workstreams WHERE id = ?1")?
@@ -531,6 +599,7 @@ impl Store {
             suggestion,
             None,
             cause,
+            session_seq,
             now,
             &mut out,
         )?

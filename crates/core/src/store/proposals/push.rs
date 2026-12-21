@@ -6,7 +6,9 @@
 use armageddon_proto::local_action::GitPush;
 use armageddon_proto::local_api::autonomy::Level;
 use armageddon_proto::local_api::ids::PlaybookId;
-use armageddon_proto::local_api::proposals::{Author, Context, Packet, ProposalOrigin, PushDiff};
+use armageddon_proto::local_api::proposals::{
+    AgentKind, Author, Context, Packet, ProposalOrigin, PushDiff,
+};
 use armageddon_proto::local_api::{
     ApiError, ApiErrorCode, ProposalId, ProposalState, SessionId, WorkstreamId,
 };
@@ -269,16 +271,43 @@ pub(in crate::store) fn propose_push_in(
         context: Default::default(),
         cause: None,
     };
-    let author = match &draft.session {
-        Some(sid) => Author::Subagent {
-            session: sid.clone(),
-            label: "git.push".to_owned(),
-        },
-        None => Author::You,
+    let (session_seq, author) = match &draft.session {
+        Some(sid) => {
+            type PushSessionRow = (i64, String, Option<String>, Option<i64>);
+            let found: Option<PushSessionRow> = tx
+                .prepare_cached(
+                    "SELECT seq, kind, label, ended_at FROM agent_sessions WHERE id = ?1",
+                )?
+                .query_row([sid.as_str()], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .optional()?;
+            let Some((seq, kind, label, ended_at)) = found else {
+                return Err(not_found(format!("no session {sid}")));
+            };
+            if ended_at.is_some() {
+                return Err(CallError::Refused(ApiError::new(
+                    ApiErrorCode::Conflict,
+                    format!("{sid} has ended: it is resumed before it proposes"),
+                )));
+            }
+            let author = match crate::store::agents::kind_of(&kind)? {
+                AgentKind::Lead => Author::Lead {
+                    session: sid.clone(),
+                },
+                AgentKind::Subagent => Author::Subagent {
+                    session: sid.clone(),
+                    label: label.unwrap_or_else(|| "git.push".to_owned()),
+                },
+                AgentKind::Categorizer => Author::Categorizer,
+            };
+            (Some(seq), author)
+        }
+        None => (None, Author::You),
     };
     let id = super::agent::insert_card(
         tx,
-        None,
+        session_seq,
         Some(&draft.workstream),
         draft.playbook.as_ref(),
         draft.origin,

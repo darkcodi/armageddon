@@ -724,7 +724,11 @@ impl SettingsWindow {
                                 .gap(px(8.))
                                 .pl(px(20.))
                                 .rounded(px(7.))
-                                .child(icon("plus", 14, cx.theme().muted_foreground))
+                                .child(h_flex().w(px(16.)).justify_center().child(icon(
+                                    "plus",
+                                    14,
+                                    cx.theme().muted_foreground,
+                                )))
                                 .child(text(13., 400, cx.theme().sidebar_foreground, "Add bridge…"))
                                 .when(!ready, |r| r.opacity(0.55))
                                 .when(ready, |r| {
@@ -805,15 +809,47 @@ impl SettingsWindow {
             Page::Bridge(id) => self.bridges.iter().find(|b| b.id == *id),
             _ => None,
         };
-        let nested = matches!(page, Page::Bridge(_) | Page::NativeBridge(_));
-        let (color, problem) = bridge_pages::nav_mark(bridge, cx);
-        ui::nav_row(("settings-row", ix), &focus, selected, 7., window, cx)
+        let (badge, off, status) = match &page {
+            Page::Bridge(id) => {
+                let (badge, off) = match bridge {
+                    Some(b) => {
+                        let off = !self.enabled(b)
+                            && !matches!(
+                                b.status,
+                                armageddon_proto::local_api::BridgeStatus::Removing { .. }
+                            );
+                        let dim = if off { 0.55 } else { 1. };
+                        (ui::bridge_badge(b, 16., cx).opacity(dim), off)
+                    }
+                    None => (ui::source_badge(id.as_str(), 16., cx).opacity(0.55), true),
+                };
+                (Some(badge), off, bridge_pages::nav_mark(bridge, cx))
+            }
+            Page::NativeBridge(builtin) => {
+                let starting = self.enabling_native.contains(builtin);
+                let off = !starting;
+                let dim = if off { 0.55 } else { 1. };
+                let status = if starting {
+                    bridge_pages::NavStatus::Working(States::current(cx).working.solid.0)
+                } else {
+                    bridge_pages::NavStatus::None
+                };
+                (
+                    Some(ui::builtin_logo(*builtin, 16., cx).opacity(dim)),
+                    off,
+                    status,
+                )
+            }
+            _ => (None, false, bridge_pages::NavStatus::None),
+        };
+        let label_opacity = if off && !selected { 0.55 } else { 1. };
+        let row = ui::nav_row(("settings-row", ix), &focus, selected, 7., window, cx)
             .debug_selector(move || format!("settings-row-{ix}"))
-            .when(nested, |s| {
+            .when_some(badge, |s, badge| {
                 s.ml(px(12.)).gap(px(8.)).child(
-                    ui::dot(color)
-                        .size(px(7.))
-                        .debug_selector(move || format!("settings-row-icon-{ix}")),
+                    div()
+                        .debug_selector(move || format!("settings-row-icon-{ix}"))
+                        .child(badge),
                 )
             })
             .child(
@@ -827,15 +863,22 @@ impl SettingsWindow {
                     },
                     title,
                 )
+                .opacity(label_opacity)
                 .flex_1()
                 .min_w_0()
                 .truncate()
                 .debug_selector(move || format!("settings-row-label-{ix}")),
-            )
-            .when_some(problem, |d, (label, color)| {
-                d.child(text(12., 400, color, label).flex_none())
-            })
-            .on_click(cx.listener(move |this, _, w, cx| this.show(page.clone(), w, cx)))
+            );
+        let row = match status {
+            bridge_pages::NavStatus::Problem(label, color) => {
+                row.child(text(12., 400, color, label).flex_none())
+            }
+            bridge_pages::NavStatus::Working(color) => {
+                row.child(ui::dot(color).size(px(6.)).flex_none())
+            }
+            bridge_pages::NavStatus::None => row,
+        };
+        row.on_click(cx.listener(move |this, _, w, cx| this.show(page.clone(), w, cx)))
             .into_any_element()
     }
     fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1224,6 +1267,23 @@ mod tests {
             first_bridge_icon.left(),
             bridges_icon.left()
         );
+        // Every native and custom bridge sub-row renders a 16 px bridge icon, not a small dot.
+        for selector in [
+            "settings-row-icon-1",
+            "settings-row-icon-2",
+            "settings-row-icon-3",
+            "settings-row-icon-4",
+            "settings-row-icon-5",
+            "settings-row-icon-6",
+            "settings-row-icon-7",
+        ] {
+            let icon_bounds = cx.debug_bounds(selector).unwrap();
+            assert_eq!(
+                icon_bounds.size,
+                gpui::size(px(16.), px(16.)),
+                "{selector} should be a 16 px bridge icon"
+            );
+        }
     }
 
     #[gpui::test]

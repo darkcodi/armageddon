@@ -10,9 +10,9 @@ requirements where the new frames leave details open.
 
 Use Inter, warm neutral surfaces, 1 px borders, 8 px controls and 12 px cards. The main
 action has a solid near-black fill in light mode and a near-white fill in dark mode.
-Use a blue focus ring. Use GL, JI, SE, SL and SP for the built-in bridges. Other sources
-keep their own initials. Each window has a 232 px navigation column. Below 1120 px the
-main sidebar can overlay the work area.
+Use a blue focus ring. Use the bundled native bridge logos (GitLab, Jira, Sentry, Slack and
+Splunk) for the built-in bridges. Other sources keep their own initials. Each window has a
+232 px navigation column. Below 1120 px the main sidebar can overlay the work area.
 
 | Export frames | Native behaviour |
 | --- | --- |

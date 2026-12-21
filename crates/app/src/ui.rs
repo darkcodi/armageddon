@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt as _, App, BoxShadow, FontFeatures, FontWeight, Hsla, IntoElement,
-    ParentElement as _, SharedString, Styled, Transformation, div, percentage, point, px, svg,
+    ObjectFit, ParentElement as _, SharedString, Styled, StyledImage as _, Transformation, div,
+    img, percentage, point, px, svg,
 };
 use gpui_component::Disableable as _;
 use gpui_component::button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants as _};
@@ -269,51 +270,47 @@ pub(crate) fn keycap(label: impl Into<SharedString>, cx: &App) -> gpui::Div {
     .rounded(px(4.))
 }
 
-/// The five built-in tools have stable marks even when the person renames a connection.
-/// Unknown sources retain their own initials and deterministic identity colour.
-fn tool_mark(name: &str, dark: bool) -> Option<(&'static str, Hsla, Hsla)> {
-    let (letters, light, night) = match crate::assets::logo_slug(name)? {
-        "gitlab" => ("GL", (0xffedd5, 0x9a3412), (0x431407, 0xfdba74)),
-        "jira" => ("JI", (0xdbeafe, 0x1e40af), (0x172554, 0x93c5fd)),
-        "sentry" => ("SE", (0xede9fe, 0x5b21b6), (0x2e1065, 0xc4b5fd)),
-        "slack" => ("SL", (0xfce7f3, 0x9d174d), (0x500724, 0xf9a8d4)),
-        "splunk" => ("SP", (0xdcfce7, 0x166534), (0x052e16, 0x86efac)),
-        _ => return None,
-    };
-    let (bg, fg) = if dark { night } else { light };
-    Some((letters, gpui::rgb(bg).into(), gpui::rgb(fg).into()))
+fn badge_radius(side: f32) -> f32 {
+    match side as u32 {
+        ..=16 => 4.,
+        17..=20 => 5.,
+        21..=24 => 6.,
+        25..=28 => 7.,
+        29..=32 => 8.,
+        _ => 10.,
+    }
 }
 
+/// A source's monogram on its identity colour (PagerDuty → PD), `side` px square, with corners
+/// and letters scaled to `side`.
 pub fn monogram(name: &str, side: f32, cx: &App) -> gpui::Div {
-    let (radius, font) = match side as u32 {
-        ..=16 => (4., 8.),
-        17..=20 => (5., 9.),
-        21..=24 => (6., 10.),
-        25..=28 => (7., 11.),
-        29..=32 => (8., 12.),
-        _ => (10., 15.),
+    let font = match side as u32 {
+        ..=16 => 8.,
+        17..=20 => 9.,
+        21..=24 => 10.,
+        25..=28 => 11.,
+        29..=32 => 12.,
+        _ => 15.,
     };
-    if let Some((letters, bg, fg)) = tool_mark(name, cx.theme().mode.is_dark()) {
-        return badge(letters.to_string(), bg, side, radius, font).text_color(fg);
-    }
     let display = identity::source_display_name(name);
     let colour = States::current(cx).identity[identity::source_colour(name)].0;
     badge(
         identity::monogram(&display).to_uppercase(),
         colour,
         side,
-        radius,
+        badge_radius(side),
         font,
     )
 }
 
-/// A mark for the built-in bridge picker, before registration.
+/// The embedded logo for a native bridge (`gitlab`, `jira`, `sentry`, `slack`, `splunk`),
+/// drawn inside a `side` px rounded tile matching [`monogram`]'s geometry.
 pub fn builtin_logo(
     builtin: armageddon_proto::local_api::BuiltinBridge,
     side: f32,
     cx: &App,
 ) -> gpui::Div {
-    monogram(builtin.as_str(), side, cx)
+    logo_badge(builtin.as_str(), side, cx)
 }
 
 /// Resolves the logo slug for a registered [`armageddon_proto::local_api::Bridge`], if it is a
@@ -331,21 +328,77 @@ pub fn bridge_logo_slug(bridge: &armageddon_proto::local_api::Bridge) -> Option<
         .or_else(|| crate::assets::logo_slug(&bridge.name))
 }
 
-/// Resolve a connection to its tool, falling back to its display name.
+fn source_logo_slug(name: &str, cx: &App) -> Option<&'static str> {
+    crate::assets::logo_slug(name).or_else(|| {
+        crate::api::store::Store::global(cx).and_then(|store| {
+            store
+                .read(cx)
+                .bridges()
+                .iter()
+                .find(|b| b.id.as_str() == name)
+                .and_then(bridge_logo_slug)
+        })
+    })
+}
+
+/// A bridge's logo badge when one is bundled for it, otherwise its [`monogram`].
 pub fn bridge_badge(
     bridge: &armageddon_proto::local_api::Bridge,
     side: f32,
     cx: &App,
 ) -> gpui::Div {
-    if let Some(slug) = bridge_logo_slug(bridge) {
-        monogram(slug, side, cx)
-    } else {
-        monogram(&identity::bridge_display_name(bridge), side, cx)
+    match bridge_logo_slug(bridge) {
+        Some(slug) => logo_badge(slug, side, cx),
+        None => monogram(&identity::bridge_display_name(bridge), side, cx),
     }
 }
 
+/// A source's logo badge when `name` matches one of the bundled native logos (directly or via a
+/// registered bridge in the store), otherwise its [`monogram`].
 pub fn source_badge(name: &str, side: f32, cx: &App) -> gpui::Div {
-    monogram(name, side, cx)
+    match source_logo_slug(name, cx) {
+        Some(slug) => logo_badge(slug, side, cx),
+        None => monogram(name, side, cx),
+    }
+}
+
+fn logo_tile_colors(slug: &str, cx: &App) -> (Hsla, Hsla) {
+    let dark = cx.theme().mode.is_dark();
+    if slug == "sentry" {
+        (
+            gpui::rgb(0x362d59).into(),
+            if dark {
+                gpui::rgba(0xffffff22).into()
+            } else {
+                gpui::rgba(0x362d5920).into()
+            },
+        )
+    } else if dark {
+        (gpui::rgb(0x262422).into(), cx.theme().border)
+    } else {
+        (gpui::white(), cx.theme().border)
+    }
+}
+
+fn logo_badge(slug: &str, side: f32, cx: &App) -> gpui::Div {
+    let radius = badge_radius(side);
+    let inner = (side * 0.72).round().max(10.);
+    let (tile_bg, border) = logo_tile_colors(slug, cx);
+    div()
+        .size(px(side))
+        .flex_none()
+        .rounded(px(radius))
+        .bg(tile_bg)
+        .border_1()
+        .border_color(border)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            img(crate::assets::logo_path(slug))
+                .size(px(inner))
+                .object_fit(ObjectFit::Contain),
+        )
 }
 
 /// A person's initials on their identity colour, round, `side` px: 20, 24, 28 or 36, as the
@@ -2297,21 +2350,103 @@ pub(crate) mod tests {
         assert_eq!(outline(cx, "agents", 4.), None);
     }
 
-    #[test]
-    fn marks_are_uppercase_and_paired_with_their_theme() {
-        for (name, letters) in [
-            ("GitLab", "GL"),
-            ("jira", "JI"),
-            ("Sentry", "SE"),
-            ("Slack", "SL"),
-            ("splunk", "SP"),
-        ] {
-            let (day, light_bg, light_fg) = tool_mark(name, false).unwrap();
-            let (night, dark_bg, dark_fg) = tool_mark(name, true).unwrap();
-            assert_eq!((day, night), (letters, letters));
-            assert!(light_bg.l > light_fg.l && dark_bg.l < dark_fg.l);
+    #[gpui::test]
+    fn native_bridges_render_logo_tiles_in_light_and_dark(cx: &mut gpui::TestAppContext) {
+        use armageddon_proto::local_api::{Bridge, BuiltinBridge};
+        use gpui_component::ThemeMode;
+
+        let renamed_jira: Bridge = serde_json::from_value(serde_json::json!({
+            "id": "eng-tickets",
+            "name": "Eng Tickets",
+            "mode": { "mode": "builtin", "builtin": "jira" },
+            "enabled": true,
+            "registered_at": "2026-12-15T09:00:00Z",
+            "status": { "state": "ok", "since": "2026-12-15T09:00:00Z" },
+            "coverage": { "fresh": 0, "stale": 0, "broken": 0, "archived": 0 },
+        }))
+        .unwrap();
+
+        struct Badges(Bridge);
+        impl Render for Badges {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .p(px(20.))
+                    .flex()
+                    .gap(px(8.))
+                    .child(
+                        builtin_logo(BuiltinBridge::Gitlab, 24., cx)
+                            .debug_selector(|| "logo-gitlab".into()),
+                    )
+                    .child(
+                        builtin_logo(BuiltinBridge::Jira, 24., cx)
+                            .debug_selector(|| "logo-jira".into()),
+                    )
+                    .child(
+                        builtin_logo(BuiltinBridge::Sentry, 24., cx)
+                            .debug_selector(|| "logo-sentry".into()),
+                    )
+                    .child(
+                        builtin_logo(BuiltinBridge::Slack, 24., cx)
+                            .debug_selector(|| "logo-slack".into()),
+                    )
+                    .child(
+                        builtin_logo(BuiltinBridge::Splunk, 24., cx)
+                            .debug_selector(|| "logo-splunk".into()),
+                    )
+                    .child(
+                        bridge_badge(&self.0, 32., cx).debug_selector(|| "bridge-renamed".into()),
+                    )
+                    .child(source_badge("slack", 20., cx).debug_selector(|| "source-slack".into()))
+                    .child(
+                        source_badge("pagerduty", 20., cx)
+                            .debug_selector(|| "source-pagerduty".into()),
+                    )
+            }
         }
-        assert!(tool_mark("other", false).is_none());
+
+        init(cx);
+        let (_, cx) = cx.add_window_view(move |_, _| Badges(renamed_jira));
+        cx.run_until_parked();
+
+        for (mode, expected_tile) in [
+            (ThemeMode::Light, gpui::white()),
+            (ThemeMode::Dark, gpui::rgb(0x262422).into()),
+        ] {
+            cx.update(|_, cx| gpui_component::Theme::change(mode, None, cx));
+            cx.run_until_parked();
+
+            for selector in ["logo-gitlab", "logo-jira", "logo-slack", "logo-splunk"] {
+                assert_eq!(bounds(cx, selector).size, gpui::size(px(24.), px(24.)));
+                assert_eq!(fill(cx, selector), Some(expected_tile), "{selector}");
+            }
+            assert_eq!(bounds(cx, "logo-sentry").size, gpui::size(px(24.), px(24.)));
+            assert_eq!(
+                fill(cx, "logo-sentry"),
+                Some(gpui::rgb(0x362d59).into()),
+                "Sentry logo uses its purple brand tile so its white mark stays visible"
+            );
+            assert_eq!(
+                bounds(cx, "bridge-renamed").size,
+                gpui::size(px(32.), px(32.))
+            );
+            assert_eq!(fill(cx, "bridge-renamed"), Some(expected_tile));
+            assert_eq!(
+                bounds(cx, "source-slack").size,
+                gpui::size(px(20.), px(20.))
+            );
+            assert_eq!(fill(cx, "source-slack"), Some(expected_tile));
+            assert_eq!(
+                bounds(cx, "source-pagerduty").size,
+                gpui::size(px(20.), px(20.))
+            );
+
+            // Unknown custom bridges keep their hashed identity colour monogram.
+            let pd_colour = cx.update(|_, cx| {
+                States::current(cx).identity[identity::source_colour("pagerduty")].0
+            });
+            assert_eq!(fill(cx, "source-pagerduty"), Some(pd_colour));
+        }
     }
 
     #[test]

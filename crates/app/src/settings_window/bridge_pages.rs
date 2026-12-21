@@ -130,30 +130,28 @@ pub(super) fn nav_glyph(bridge: &Bridge, at: At) -> Option<Glyph> {
     }
 }
 
-/// Show the same health as the list, including the quiet connected and off states.
-pub(super) fn nav_mark(bridge: Option<&Bridge>, cx: &App) -> (Hsla, Option<(&'static str, Hsla)>) {
+/// Status indicator on the right side of a bridge row in Settings' nav.
+pub(super) enum NavStatus {
+    None,
+    Working(Hsla),
+    Problem(&'static str, Hsla),
+}
+
+/// Show the same health as the list: problems as words, starting as a working dot, and nothing
+/// when all is well or off.
+pub(super) fn nav_mark(bridge: Option<&Bridge>, cx: &App) -> NavStatus {
     let s = States::current(cx);
     let Some(bridge) = bridge else {
-        return (cx.theme().border, None);
+        return NavStatus::None;
     };
     let (now, tz) = now(cx);
     let at = At { now, tz: &tz };
     match nav_glyph(bridge, at) {
-        Some(Glyph::Failed) => (
-            s.needs_you.solid.0,
-            Some(("Failed", s.needs_you.foreground.0)),
-        ),
-        Some(Glyph::Needs) => (
-            s.needs_you.solid.0,
-            Some(("Set up", s.needs_you.foreground.0)),
-        ),
-        Some(Glyph::Degraded) => (
-            s.degraded.solid.0,
-            Some(("Behind", s.degraded.foreground.0)),
-        ),
-        Some(Glyph::Working) => (s.working.solid.0, None),
-        _ if bridge.enabled => (s.good.solid.0, None),
-        _ => (cx.theme().border, None),
+        Some(Glyph::Failed) => NavStatus::Problem("Failed", s.needs_you.foreground.0),
+        Some(Glyph::Needs) => NavStatus::Problem("Set up", s.needs_you.foreground.0),
+        Some(Glyph::Degraded) => NavStatus::Problem("Behind", s.degraded.foreground.0),
+        Some(Glyph::Working) => NavStatus::Working(s.working.solid.0),
+        _ => NavStatus::None,
     }
 }
 
@@ -887,7 +885,7 @@ impl SettingsWindow {
             .child(remove)
     }
 
-    /// The page's head: monogram, title, its line (or Test's result), and the switch.
+    /// The page's head: bridge badge, title, its line (or Test's result), and the switch.
     fn head(
         &mut self,
         bridge: &Bridge,

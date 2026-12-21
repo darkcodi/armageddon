@@ -4,6 +4,7 @@ mod proposal_card;
 
 use std::collections::{HashMap, HashSet};
 
+use armageddon_proto::local_api::wire::ApiErrorCode;
 use armageddon_proto::local_api::workstreams::{
     ApproveWorkstreamProposal, DiscardWorkstreamProposal, MAX_WORKSTREAM_FOLDERS,
     MergeWorkstreamProposal, Priority, WorkstreamHead, WorkstreamProposal,
@@ -18,10 +19,11 @@ use gpui_component::input::{InputEvent, InputState};
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 
 use self::proposal_card::{
-    ProposalCardProps, current_home_dir, quiet_row_priority, render_proposal_card, workstream_state,
+    ProposalCardProps, current_home_dir, format_proposal_error, quiet_row_priority,
+    render_proposal_card, workstream_state,
 };
 use crate::agents::words::visible;
-use crate::api::{store::Store, words::call_error};
+use crate::api::{client::CallError, store::Store};
 use crate::clock::Clock;
 use crate::model::priority_rank;
 use crate::theme::States;
@@ -184,14 +186,8 @@ impl HomeView {
         if path.is_empty() {
             return;
         }
-        if !path.starts_with('/') {
-            draft.error = Some("Folder path must be absolute (start with /).".into());
-            cx.notify();
-            return;
-        }
-        if path.chars().any(char::is_control) || path.split('/').any(|part| part == "..") {
-            draft.error =
-                Some("Folder path must not contain traversal or control characters.".into());
+        if let Some(why) = armageddon_proto::local_action::folder_path_problem(&path) {
+            draft.error = Some(format!("Folder path {why}"));
             cx.notify();
             return;
         }
@@ -316,7 +312,14 @@ impl HomeView {
                 Err(e) => {
                     if let Some(d) = this.drafts.get_mut(&id) {
                         d.busy = false;
-                        d.error = Some(call_error(&e).to_string());
+                        d.error = Some(format_proposal_error(&e, &d.folders));
+                        if matches!(
+                            &e,
+                            CallError::Api(api) if api.code == ApiErrorCode::InvalidParams
+                        ) {
+                            d.editing = true;
+                            d.merging = false;
+                        }
                     }
                     cx.notify();
                 }
@@ -359,7 +362,7 @@ impl HomeView {
                 Err(e) => {
                     if let Some(d) = this.drafts.get_mut(&id) {
                         d.busy = false;
-                        d.error = Some(call_error(&e).to_string());
+                        d.error = Some(format_proposal_error(&e, &d.folders));
                     }
                     cx.notify();
                 }
@@ -393,7 +396,7 @@ impl HomeView {
                 Err(e) => {
                     if let Some(d) = this.drafts.get_mut(&id) {
                         d.busy = false;
-                        d.error = Some(call_error(&e).to_string());
+                        d.error = Some(format_proposal_error(&e, &d.folders));
                     }
                     cx.notify();
                 }
@@ -625,9 +628,11 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use armageddon_proto::Problem;
     use armageddon_proto::events::{Actor, Event, Location};
+    use armageddon_proto::local_action::MAX_FOLDER_PATH_BYTES;
     use armageddon_proto::local_api::events::FoundEvent;
-    use armageddon_proto::local_api::wire::Response;
+    use armageddon_proto::local_api::wire::{ApiError, ErrorDetails, Response};
     use armageddon_proto::local_api::workstreams::{
         WorkstreamList, WorkstreamProposalList, WorkstreamState,
     };
@@ -1149,7 +1154,53 @@ mod tests {
         visual.run_until_parked();
         home.read_with(visual, |h, _| {
             let d = h.drafts.get(&pid).unwrap();
-            assert!(d.error.is_some(), "relative folder path must be rejected");
+            assert_eq!(
+                d.error.as_deref(),
+                Some("Folder path must be an absolute path")
+            );
+            assert_eq!(d.folders, vec!["/home/dev/pay-api"]);
+        });
+
+        visual.update(|window, cx| {
+            folder_input.update(cx, |s, cx| s.set_value("/home/dev/../etc", window, cx));
+            home.update(cx, |h, cx| h.add_folder(&pid, window, cx));
+        });
+        visual.run_until_parked();
+        home.read_with(visual, |h, _| {
+            let d = h.drafts.get(&pid).unwrap();
+            assert_eq!(
+                d.error.as_deref(),
+                Some("Folder path must not contain '..' traversal")
+            );
+            assert_eq!(d.folders, vec!["/home/dev/pay-api"]);
+        });
+
+        visual.update(|window, cx| {
+            folder_input.update(cx, |s, cx| s.set_value("/home/dev/bad\x07path", window, cx));
+            home.update(cx, |h, cx| h.add_folder(&pid, window, cx));
+        });
+        visual.run_until_parked();
+        home.read_with(visual, |h, _| {
+            let d = h.drafts.get(&pid).unwrap();
+            assert_eq!(
+                d.error.as_deref(),
+                Some("Folder path must not contain control characters or null bytes")
+            );
+            assert_eq!(d.folders, vec!["/home/dev/pay-api"]);
+        });
+
+        let too_long = format!("/{}", "a".repeat(MAX_FOLDER_PATH_BYTES));
+        visual.update(|window, cx| {
+            folder_input.update(cx, |s, cx| s.set_value(too_long.clone(), window, cx));
+            home.update(cx, |h, cx| h.add_folder(&pid, window, cx));
+        });
+        visual.run_until_parked();
+        home.read_with(visual, |h, _| {
+            let d = h.drafts.get(&pid).unwrap();
+            assert_eq!(
+                d.error.as_deref(),
+                Some("Folder path too long (max 4096 bytes)")
+            );
             assert_eq!(d.folders, vec!["/home/dev/pay-api"]);
         });
 
@@ -1208,5 +1259,312 @@ mod tests {
         });
         visual.run_until_parked();
         assert!(visual.debug_bounds("home-attention-list").is_none());
+    }
+
+    #[test]
+    fn format_proposal_error_surfaces_field_problems_and_safe_messages() {
+        let relative_folder = CallError::Api(ApiError::with(
+            ApiErrorCode::InvalidParams,
+            "invalid params",
+            ErrorDetails {
+                problems: vec![Problem::new("folders[0]", "must be an absolute path")],
+                ..Default::default()
+            },
+        ));
+        let formatted = format_proposal_error(&relative_folder, &["some-repo".into()]);
+        assert_eq!(
+            formatted,
+            "Write folder \"some-repo\": must be an absolute path"
+        );
+        assert_ne!(formatted, "Something in that isn't right");
+
+        // Missing folder index falls back to unindexed label.
+        assert_eq!(
+            format_proposal_error(&relative_folder, &[]),
+            "Write folder: must be an absolute path"
+        );
+
+        let title_err = CallError::Api(ApiError::with(
+            ApiErrorCode::InvalidParams,
+            "invalid params",
+            ErrorDetails {
+                problems: vec![Problem::new("title", "at least 1 character")],
+                ..Default::default()
+            },
+        ));
+        assert_eq!(
+            format_proposal_error(&title_err, &[]),
+            "Title: at least 1 character"
+        );
+
+        let multi_err = CallError::Api(ApiError::with(
+            ApiErrorCode::InvalidParams,
+            "invalid params",
+            ErrorDetails {
+                problems: vec![
+                    Problem::new("folders", "at most 20"),
+                    Problem::new("goal", "too long"),
+                    Problem::new("priority", "invalid\u{202e}value"),
+                ],
+                ..Default::default()
+            },
+        ));
+        assert_eq!(
+            format_proposal_error(&multi_err, &[]),
+            "Write folders: at most 20; Goal: too long; priority: invalid\\u{202e}value"
+        );
+
+        let conflict = CallError::Api(ApiError::new(
+            ApiErrorCode::Conflict,
+            "  proposal was already merged  ",
+        ));
+        assert_eq!(
+            format_proposal_error(&conflict, &[]),
+            "proposal was already merged"
+        );
+
+        let not_found = CallError::Api(ApiError::new(
+            ApiErrorCode::NotFound,
+            "proposal no longer exists",
+        ));
+        assert_eq!(
+            format_proposal_error(&not_found, &[]),
+            "proposal no longer exists"
+        );
+
+        let blank_invalid = CallError::Api(ApiError::new(ApiErrorCode::InvalidParams, "   "));
+        assert_eq!(
+            format_proposal_error(&blank_invalid, &[]),
+            "Something in that isn't right"
+        );
+
+        // Internal/Forbidden/Unavailable/Other never leak private daemon diagnostics.
+        let internal = CallError::Api(ApiError::new(
+            ApiErrorCode::Internal,
+            "sqlite disk I/O error at /var/lib/armageddon/private.db",
+        ));
+        assert_eq!(
+            format_proposal_error(&internal, &[]),
+            "Something went wrong in Armageddon"
+        );
+
+        let forbidden = CallError::Api(ApiError::new(
+            ApiErrorCode::Forbidden,
+            "connection lacks operate capability",
+        ));
+        assert_eq!(
+            format_proposal_error(&forbidden, &[]),
+            "Armageddon was updated. Restart it to make this change"
+        );
+
+        assert_eq!(
+            format_proposal_error(&CallError::Offline, &[]),
+            "Armageddon isn't running"
+        );
+        assert_eq!(
+            format_proposal_error(&CallError::Timeout, &[]),
+            "Armageddon didn't answer"
+        );
+    }
+
+    async fn until_home(
+        home: &Entity<HomeView>,
+        cx: &mut TestAppContext,
+        done: impl Fn(&HomeView) -> bool,
+    ) {
+        let (tx, rx) = flume::unbounded();
+        let _changes = cx.update(|cx| {
+            cx.observe(home, move |_, _| {
+                let _ = tx.send(());
+            })
+        });
+        loop {
+            cx.run_until_parked();
+            if home.read_with(cx, |h, _| done(h)) {
+                return;
+            }
+            let _ = rx.recv_async().await;
+        }
+    }
+
+    #[gpui::test]
+    async fn approve_relative_folder_failure_shows_real_error_and_opens_edit_drawer(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx).unwrap();
+            cx.set_global(Clock::Fixed("2026-12-15T11:24:00Z".parse().unwrap()));
+        });
+
+        const PID: &str = "wsp_01JFAX3K6Q0W8M9V2B7N4C5D11";
+        let pid: WorkstreamProposalId = PID.parse().unwrap();
+        let proposal = WorkstreamProposal {
+            id: pid.clone(),
+            title: "Fix checkout retries".into(),
+            goal: Some("Eliminate duplicate retries.".into()),
+            priority: Priority::High,
+            folders: vec!["some-repo".into()],
+            events: Vec::new(),
+            event_count: 0,
+            why: "Two alerts pointed at checkout retries.".into(),
+            created_at: "2026-12-15T11:19:00Z".parse().unwrap(),
+            updated_at: "2026-12-15T11:20:00Z".parse().unwrap(),
+        };
+        let existing_ws = ws(
+            "ws_01JFAX3K6Q0W8M9V2B7N4C5D01",
+            "Checkout reliability",
+            Priority::Normal,
+            0,
+            0,
+            "2026-12-15T11:15:00Z",
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+        let proposals_snapshot = WorkstreamProposalList {
+            proposals: vec![proposal],
+        };
+        let workstreams_snapshot = WorkstreamList {
+            workstreams: vec![existing_ws],
+            more: 0,
+            done: None,
+        };
+        fake.handle("subscribe", move |req| {
+            let topic = req.params["topic"].as_str()?;
+            match topic {
+                "home" => {
+                    let sub = Subscribed {
+                        topic: Topic::Home,
+                        seq: 1,
+                        snapshot: serde_json::to_value(&proposals_snapshot).unwrap(),
+                    };
+                    Some((Response::ok(req.id, &sub).unwrap(), Vec::new()))
+                }
+                "workstreams" => {
+                    let sub = Subscribed {
+                        topic: Topic::Workstreams,
+                        seq: 1,
+                        snapshot: serde_json::to_value(&workstreams_snapshot).unwrap(),
+                    };
+                    Some((Response::ok(req.id, &sub).unwrap(), Vec::new()))
+                }
+                _ => None,
+            }
+        });
+        fake.handle("workstream_proposals.approve", |req| {
+            let params: ApproveWorkstreamProposal =
+                serde_json::from_value(req.params.clone()).unwrap();
+            let problems = params.check().unwrap_err();
+            let err = ApiError::with(
+                ApiErrorCode::InvalidParams,
+                "invalid parameters",
+                ErrorDetails {
+                    problems,
+                    ..Default::default()
+                },
+            );
+            Some((Response::error(req.id, err), Vec::new()))
+        });
+        fake.handle("workstream_proposals.discard", |req| {
+            let err = ApiError::new(ApiErrorCode::Conflict, "proposal was already decided");
+            Some((Response::error(req.id, err), Vec::new()))
+        });
+
+        let config = Config {
+            socket: Ok(dir.path().join("api.sock")),
+            cache: None,
+            backoff: vec![Duration::from_millis(50)],
+            start_patience: Duration::from_secs(2),
+            starter: Arc::new(|| Err(io::Error::other("no daemon"))),
+            binary: None,
+        };
+        let store = cx.update(|cx| {
+            let store = cx.new(|cx| Store::live(config, cx));
+            cx.set_global(StoreHandle(store.clone()));
+            store
+        });
+        until(&store, cx, |s| {
+            s.has_home_snapshot()
+                && !s.home_proposals().is_empty()
+                && !s.workstream_heads().is_empty()
+        })
+        .await;
+
+        let (harness, visual) = cx.add_window_view(|_, cx| HomeHarness {
+            home: cx.new(HomeView::new),
+        });
+        visual.run_until_parked();
+        let home = harness.read_with(visual, |h, _| h.home.clone());
+
+        const CARD_SEL: &str = "home-proposal-card-wsp_01JFAX3K6Q0W8M9V2B7N4C5D11";
+        const EDIT_DRAWER_SEL: &str = "home-edit-drawer-wsp_01JFAX3K6Q0W8M9V2B7N4C5D11";
+        const MERGE_BTN_SEL: &str = "home-btn-merge-wsp_01JFAX3K6Q0W8M9V2B7N4C5D11";
+        const MERGE_PICKER_SEL: &str = "home-merge-picker-wsp_01JFAX3K6Q0W8M9V2B7N4C5D11";
+        const APPROVE_BTN_SEL: &str = "home-btn-approve-wsp_01JFAX3K6Q0W8M9V2B7N4C5D11";
+        const DISCARD_BTN_SEL: &str = "home-btn-discard-wsp_01JFAX3K6Q0W8M9V2B7N4C5D11";
+
+        assert!(visual.debug_bounds(EDIT_DRAWER_SEL).is_none());
+        assert!(visual.debug_bounds("field-problem").is_none());
+
+        // Open merge picker first so we verify InvalidParams closes it and opens edit mode.
+        let merge_center = visual.debug_bounds(MERGE_BTN_SEL).unwrap().center();
+        visual.simulate_click(merge_center, gpui::Modifiers::none());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds(MERGE_PICKER_SEL).is_some());
+        assert!(visual.debug_bounds(EDIT_DRAWER_SEL).is_none());
+
+        // Click Approve -> daemon rejects relative folder "some-repo".
+        let approve_center = visual.debug_bounds(APPROVE_BTN_SEL).unwrap().center();
+        visual.simulate_click(approve_center, gpui::Modifiers::none());
+        until_home(&home, visual, |h| {
+            h.drafts
+                .get(&pid)
+                .is_some_and(|d| !d.busy && d.error.is_some())
+        })
+        .await;
+        visual.run_until_parked();
+
+        home.read_with(visual, |h, _| {
+            let d = h.drafts.get(&pid).unwrap();
+            assert_eq!(
+                d.error.as_deref(),
+                Some("Write folder \"some-repo\": must be an absolute path")
+            );
+            assert!(d.editing, "InvalidParams on approve must open edit drawer");
+            assert!(
+                !d.merging,
+                "InvalidParams on approve must close merge picker"
+            );
+        });
+
+        let card_bounds = visual.debug_bounds(CARD_SEL).unwrap();
+        let edit_bounds = visual
+            .debug_bounds(EDIT_DRAWER_SEL)
+            .expect("edit drawer rendered after InvalidParams");
+        assert!(visual.debug_bounds(MERGE_PICKER_SEL).is_none());
+        let err_bounds = visual
+            .debug_bounds("field-problem")
+            .expect("real error rendered on card via ui::field_problem");
+        assert!(err_bounds.size.width > px(0.) && err_bounds.size.height > px(0.));
+        assert!(
+            card_bounds.left() <= err_bounds.left() && err_bounds.right() <= card_bounds.right()
+        );
+        assert!(
+            edit_bounds.bottom() <= err_bounds.top() && err_bounds.bottom() <= card_bounds.bottom()
+        );
+
+        // Discard returning Conflict also surfaces the real conflict message on the card.
+        let discard_center = visual.debug_bounds(DISCARD_BTN_SEL).unwrap().center();
+        visual.simulate_click(discard_center, gpui::Modifiers::none());
+        until_home(&home, visual, |h| {
+            h.drafts.get(&pid).is_some_and(|d| {
+                !d.busy && d.error.as_deref() == Some("proposal was already decided")
+            })
+        })
+        .await;
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("field-problem").is_some());
     }
 }

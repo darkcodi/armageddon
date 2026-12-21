@@ -15,8 +15,9 @@ use std::time::Duration;
 
 use armageddon_proto::Event;
 use armageddon_proto::ids::{BridgeId, EventId};
+use armageddon_proto::local_action::folder_path_problem;
 use armageddon_proto::local_api::bounds::cut_text;
-use armageddon_proto::local_api::workstreams::Priority;
+use armageddon_proto::local_api::workstreams::{MAX_WORKSTREAM_FOLDERS, Priority};
 use serde::{Deserialize, Serialize};
 
 pub use collector::{
@@ -158,6 +159,24 @@ pub enum CategorizeError {
     InvalidAnswer(#[from] AnswerError),
 }
 
+fn sanitize_proposal_folders(folders: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in folders {
+        if out.len() >= MAX_WORKSTREAM_FOLDERS {
+            break;
+        }
+        let trimmed = raw.trim();
+        if folder_path_problem(trimmed).is_some() {
+            continue;
+        }
+        if seen.insert(trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
 fn event_view(idx: usize, ev: &CategorizerEvent) -> EventView {
     let e = &ev.event;
     let title = e.title.as_deref().map(|s| {
@@ -259,7 +278,7 @@ pub async fn categorize(
             proposal_title: v.proposal_title.clone(),
             proposal_goal: v.proposal_goal.clone(),
             proposal_priority: v.proposal_priority,
-            proposal_folders: v.proposal_folders.clone(),
+            proposal_folders: sanitize_proposal_folders(&v.proposal_folders),
             why: v.why.clone(),
         });
     }
@@ -276,6 +295,7 @@ pub async fn categorize(
 mod tests {
     use super::*;
     use crate::fake::FakeInference;
+    use armageddon_proto::local_action::MAX_FOLDER_PATH_BYTES;
     use serde_json::json;
 
     fn sample_event(n: usize) -> CategorizerEvent {
@@ -449,5 +469,60 @@ mod tests {
         assert_eq!(res.events.len(), 1);
         assert_eq!(res.events[0].action, CategorizeAction::Discard);
         assert_eq!(res.events[0].why, "Not actionable.");
+    }
+
+    #[tokio::test]
+    async fn categorize_sanitizes_proposal_folders_dropping_relative_and_duplicates() {
+        let fake = FakeInference::new(vec![FakeInference::value(json!({
+            "verdicts": [{
+                "event": "e1",
+                "action": "propose_workstream",
+                "workstream_ids": [],
+                "proposal_key": "new_1",
+                "proposal_title": "Repo cleanup",
+                "proposal_goal": null,
+                "proposal_priority": "normal",
+                "proposal_folders": ["some-repo", "/abs/repo", "/abs/repo", "../escape"],
+                "why": "New repository work."
+            }]
+        }))]);
+        let cfg = CategorizerConfig::new(PathBuf::from("/tmp/empty"));
+        let input = CategorizerInput {
+            events: vec![sample_event(1)],
+            ..Default::default()
+        };
+        let res = categorize(&fake, &cfg, Nonce::fixed([2; 16]), &input)
+            .await
+            .unwrap();
+        assert_eq!(res.events.len(), 1);
+        assert_eq!(res.events[0].action, CategorizeAction::ProposeWorkstream);
+        assert_eq!(res.events[0].proposal_folders, vec!["/abs/repo"]);
+    }
+
+    #[test]
+    fn sanitize_proposal_folders_trims_filters_dedups_and_caps() {
+        let mut raw = vec![
+            "some-repo".to_owned(),
+            "../escape".to_owned(),
+            "".to_owned(),
+            "   ".to_owned(),
+            "/a/../b".to_owned(),
+            "/abs/null\0byte".to_owned(),
+            "/abs/new\nline".to_owned(),
+            format!("/{}", "a".repeat(MAX_FOLDER_PATH_BYTES)),
+            "  /abs/first  ".to_owned(),
+            "/abs/first".to_owned(),
+        ];
+        for i in 1..=(MAX_WORKSTREAM_FOLDERS + 5) {
+            raw.push(format!("/abs/dir-{i:02}"));
+        }
+        let got = sanitize_proposal_folders(&raw);
+        assert_eq!(got.len(), MAX_WORKSTREAM_FOLDERS);
+        assert_eq!(got[0], "/abs/first");
+        assert_eq!(got[1], "/abs/dir-01");
+        assert_eq!(
+            got[MAX_WORKSTREAM_FOLDERS - 1],
+            format!("/abs/dir-{:02}", MAX_WORKSTREAM_FOLDERS - 1)
+        );
     }
 }

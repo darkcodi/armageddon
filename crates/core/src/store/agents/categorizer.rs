@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use armageddon_proto::local_action::folder_path_problem;
 use armageddon_proto::local_api::bounds::MAX_LABEL_CHARS;
 use armageddon_proto::local_api::events::{
     EventCatStatus, EventListPage, EventRow, EventStatusFilter, FoundEvent, ListEvents, RelinkEvent,
@@ -19,8 +20,8 @@ use armageddon_proto::local_api::ids::{Cursor, WorkstreamId, WorkstreamProposalI
 use armageddon_proto::local_api::proposals::page_limit;
 use armageddon_proto::local_api::workstreams::{
     ApproveWorkstreamProposal, DiscardWorkstreamProposal, MAX_PROPOSAL_EVENTS,
-    MAX_PROPOSAL_WHY_CHARS, MergeWorkstreamProposal, Priority, WorkstreamProposal,
-    WorkstreamProposalList, WorkstreamTitle,
+    MAX_PROPOSAL_WHY_CHARS, MAX_WORKSTREAM_FOLDERS, MergeWorkstreamProposal, Priority,
+    WorkstreamProposal, WorkstreamProposalList, WorkstreamTitle,
 };
 use armageddon_proto::text::cleaned;
 use armageddon_proto::{BridgeId, EventId, Timestamp};
@@ -129,6 +130,27 @@ pub(super) const LINKED_WS: &str = "SELECT w.id, w.title
      JOIN workstreams w ON w.id = we.workstream_id
      WHERE we.bridge_id = ?1 AND we.event_id = ?2
      ORDER BY w.state IN ('done', 'archived'), w.updated_at DESC, we.linked_at DESC, w.id DESC";
+
+/// Sanitizes suggested folders from a categorizer proposal: trims each entry, drops any path that
+/// fails [`folder_path_problem`], deduplicates preserving order, and caps at
+/// [`MAX_WORKSTREAM_FOLDERS`].
+fn sanitize_suggested_folders(folders: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in folders {
+        if out.len() >= MAX_WORKSTREAM_FOLDERS {
+            break;
+        }
+        let trimmed = raw.trim();
+        if folder_path_problem(trimmed).is_some() {
+            continue;
+        }
+        if seen.insert(trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
 
 pub(in crate::store) fn priority_str(priority: Priority) -> &'static str {
     match priority {
@@ -526,7 +548,8 @@ impl Store {
                 crate::ids::workstream_proposal_id(batch.at.as_jiff()).map_err(StoreError::from)?;
             let title = cleaned(&np.title, MAX_LABEL_CHARS);
             let why = cleaned(&np.why, MAX_PROPOSAL_WHY_CHARS);
-            let folders_json = serde_json::to_string(&np.folders)
+            let folders = sanitize_suggested_folders(&np.folders);
+            let folders_json = serde_json::to_string(&folders)
                 .map_err(|e| StoreError::decode("workstream proposal folders", e))?;
             tx.prepare_cached(
                 "INSERT INTO workstream_proposals
@@ -812,8 +835,19 @@ impl Store {
         };
         let folders: Vec<String> = match &params.folders {
             Some(f) => f.clone(),
-            None => serde_json::from_str(&cur_folders)
-                .map_err(|e| StoreError::decode("workstream proposal folders", e))?,
+            None => {
+                let stored: Vec<String> = serde_json::from_str(&cur_folders)
+                    .map_err(|e| StoreError::decode("workstream proposal folders", e))?;
+                let check = ApproveWorkstreamProposal {
+                    id: params.id.clone(),
+                    title: None,
+                    goal: None,
+                    priority: None,
+                    folders: Some(stored),
+                };
+                check.check().map_err(invalid_all)?;
+                check.folders.unwrap_or_default()
+            }
         };
 
         let ws_id = crate::ids::workstream_id(now)?;

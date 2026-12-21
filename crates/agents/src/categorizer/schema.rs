@@ -46,6 +46,8 @@ pub struct CategorizeVerdict {
     #[serde(default)]
     #[schemars(schema_with = "priority_schema")]
     pub proposal_priority: Option<Priority>,
+    /// Optional absolute local directory paths starting with `/` (never bare repository names or
+    /// relative paths); omit or leave empty when no absolute path is known.
     #[serde(default)]
     pub proposal_folders: Vec<String>,
     /// Short plain-English explanation (at most 200 characters).

@@ -6,6 +6,7 @@
 //!    approve with overrides, merge, discard, undelivered wake tracking, `events.list`,
 //!    `events.relink`).
 
+use armageddon_proto::local_action::MAX_FOLDER_PATH_BYTES;
 use armageddon_proto::local_api::ProposalState;
 use armageddon_proto::local_api::events::{
     EventCatStatus, EventStatusFilter, ListEvents, RelinkEvent,
@@ -14,8 +15,8 @@ use armageddon_proto::local_api::ids::{SessionId, WorkstreamProposalId};
 use armageddon_proto::local_api::proposals::{AgentKind, SubagentCapability};
 use armageddon_proto::local_api::workstreams::{
     AddCommitment, ApproveWorkstreamProposal, CreateWorkstream, DeleteCommitment, DeleteWorkstream,
-    DiscardWorkstreamProposal, GetWorkstream, MergeWorkstreamProposal, Priority,
-    SetWorkstreamFolders, UpdateCommitment, UpdateWorkstream, WorkstreamState,
+    DiscardWorkstreamProposal, GetWorkstream, MAX_WORKSTREAM_FOLDERS, MergeWorkstreamProposal,
+    Priority, SetWorkstreamFolders, UpdateCommitment, UpdateWorkstream, WorkstreamState,
 };
 use armageddon_proto::{Event, OpaqueId, PerItem};
 
@@ -578,4 +579,209 @@ fn categorizer_batch_proposals_approve_merge_discard_events_list_and_relink() {
         })
         .unwrap();
     assert_eq!(ws_a_page.items.len(), 2);
+}
+
+#[test]
+fn apply_categorization_batch_sanitizes_suggested_folders() {
+    let mut store = world();
+    let slack = bridge("slack");
+    store.begin_intake().unwrap();
+
+    let (resp, _) = store
+        .ingest_events(
+            &slack,
+            &[make_event(
+                "slack:msg:c:10",
+                "slack:msg:c:10",
+                "10:20",
+                "let's track this repo",
+            )],
+            t("10:21"),
+        )
+        .unwrap();
+    assert!(resp.rejected.is_empty());
+    let through = last_change(store.connection()).unwrap();
+
+    let mut folders = vec![
+        "some-repo".to_owned(),
+        "../escape".to_owned(),
+        "".to_owned(),
+        "   ".to_owned(),
+        "/a/../b".to_owned(),
+        "/abs/bad\0null".to_owned(),
+        "/abs/bad\nline".to_owned(),
+        "/abs/bad\x07bell".to_owned(),
+        format!("/{}", "a".repeat(MAX_FOLDER_PATH_BYTES)),
+        "  /repo/first  ".to_owned(),
+        "/repo/first".to_owned(),
+    ];
+    for i in 1..=(MAX_WORKSTREAM_FOLDERS + 5) {
+        folders.push(format!("/repo/dir-{i:02}"));
+    }
+
+    let res = store
+        .apply_categorization_batch(&CategorizationBatch {
+            at: t("10:22").into(),
+            through,
+            new_proposals: vec![NewWorkstreamProposal {
+                temp_key: "p_folders".into(),
+                title: "Repo work".into(),
+                goal: None,
+                priority: Priority::Normal,
+                folders,
+                why: "Tracks repository work".into(),
+            }],
+            items: vec![CategorizeItem {
+                bridge: slack,
+                event_id: "slack:msg:c:10".parse().unwrap(),
+                why: Some("Starts new workstream".into()),
+                action: CategorizeAction::ProposeNew {
+                    temp_key: "p_folders".into(),
+                },
+            }],
+        })
+        .unwrap();
+    let prop_id = res.created_proposals[0].clone();
+
+    let expected: Vec<String> = std::iter::once("/repo/first".to_owned())
+        .chain((1..MAX_WORKSTREAM_FOLDERS).map(|i| format!("/repo/dir-{i:02}")))
+        .collect();
+    assert_eq!(expected.len(), MAX_WORKSTREAM_FOLDERS);
+
+    let stored = store.workstream_proposal(&prop_id).unwrap().unwrap();
+    assert_eq!(stored.folders, expected);
+
+    // Raw DB column must also hold only the sanitized list.
+    let raw_json: String = store
+        .connection()
+        .query_row(
+            "SELECT folders_json FROM workstream_proposals WHERE id = ?1",
+            [prop_id.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let decoded: Vec<String> = serde_json::from_str(&raw_json).unwrap();
+    assert_eq!(decoded, expected);
+
+    // Approving with folders: None succeeds cleanly with the sanitized folders.
+    let (head, _, _) = store
+        .approve_workstream_proposal(
+            &ApproveWorkstreamProposal {
+                id: prop_id,
+                title: None,
+                goal: None,
+                priority: None,
+                folders: None,
+            },
+            t("10:23"),
+        )
+        .unwrap();
+    let mut expected_sorted = expected;
+    expected_sorted.sort();
+    assert_eq!(head.folders, expected_sorted);
+}
+
+#[test]
+fn approve_workstream_proposal_refuses_preexisting_invalid_stored_folders() {
+    let mut store = world();
+    let legacy_rel = crate::ids::workstream_proposal_id(t("10:00")).unwrap();
+    let legacy_dup = crate::ids::workstream_proposal_id(t("10:01")).unwrap();
+    let legacy_many = crate::ids::workstream_proposal_id(t("10:02")).unwrap();
+
+    let insert_legacy = |store: &Store, id: &WorkstreamProposalId, folders_json: &str| {
+        store
+            .connection()
+            .execute(
+                "INSERT INTO workstream_proposals
+                   (id, title, goal, priority, folders_json, why, state, created_at, updated_at)
+                 VALUES (?1, 'Legacy proposal', NULL, 'normal', ?2, 'Stored before fix', 'pending', 1, 1)",
+                rusqlite::params![id.as_str(), folders_json],
+            )
+            .unwrap();
+    };
+
+    insert_legacy(&store, &legacy_rel, r#"["some-repo"]"#);
+    insert_legacy(&store, &legacy_dup, r#"["/repo/a","/repo/a"]"#);
+    let too_many: Vec<String> = (0..=MAX_WORKSTREAM_FOLDERS)
+        .map(|i| format!("/repo/many-{i:02}"))
+        .collect();
+    insert_legacy(
+        &store,
+        &legacy_many,
+        &serde_json::to_string(&too_many).unwrap(),
+    );
+
+    // Relative stored folder is refused with InvalidParams and Problem at folders[0].
+    let err = refused(store.approve_workstream_proposal(
+        &ApproveWorkstreamProposal {
+            id: legacy_rel.clone(),
+            title: None,
+            goal: None,
+            priority: None,
+            folders: None,
+        },
+        t("10:30"),
+    ));
+    assert_eq!(err.code, ApiErrorCode::InvalidParams);
+    assert_eq!(err.details.path.as_deref(), Some("folders[0]"));
+    assert!(
+        err.details.problems.iter().any(|p| p.path == "folders[0]"),
+        "expected Problem at folders[0], got {:?}",
+        err.details.problems
+    );
+
+    // Duplicate stored folder is refused at folders[1].
+    let err_dup = refused(store.approve_workstream_proposal(
+        &ApproveWorkstreamProposal {
+            id: legacy_dup,
+            title: None,
+            goal: None,
+            priority: None,
+            folders: None,
+        },
+        t("10:31"),
+    ));
+    assert_eq!(err_dup.code, ApiErrorCode::InvalidParams);
+    assert_eq!(err_dup.details.path.as_deref(), Some("folders[1]"));
+
+    // Over-limit stored folders are refused at folders.
+    let err_many = refused(store.approve_workstream_proposal(
+        &ApproveWorkstreamProposal {
+            id: legacy_many,
+            title: None,
+            goal: None,
+            priority: None,
+            folders: None,
+        },
+        t("10:32"),
+    ));
+    assert_eq!(err_many.code, ApiErrorCode::InvalidParams);
+    assert_eq!(err_many.details.path.as_deref(), Some("folders"));
+
+    // Nothing was written to workstreams or workstream_folders, and legacy_rel stays pending.
+    assert_eq!(count(&store, "workstream_folders"), 0);
+    let state: String = store
+        .connection()
+        .query_row(
+            "SELECT state FROM workstream_proposals WHERE id = ?1",
+            [legacy_rel.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "pending");
+
+    // Supplying a valid folders override still allows approving the legacy proposal.
+    let (head, _, _) = store
+        .approve_workstream_proposal(
+            &ApproveWorkstreamProposal {
+                id: legacy_rel,
+                title: None,
+                goal: None,
+                priority: None,
+                folders: Some(vec!["/repo/fixed".into()]),
+            },
+            t("10:33"),
+        )
+        .unwrap();
+    assert_eq!(head.folders, vec!["/repo/fixed"]);
 }

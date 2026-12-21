@@ -1,6 +1,7 @@
 //! Proposed workstream card rendering and pure formatting helpers for the Home screen.
 
 use armageddon_proto::local_api::events::FoundEvent;
+use armageddon_proto::local_api::wire::ApiErrorCode;
 use armageddon_proto::local_api::workstreams::{
     Priority, WorkstreamHead, WorkstreamProposal, WorkstreamState as ProtoWorkstreamState,
 };
@@ -15,6 +16,7 @@ use jiff::Timestamp;
 
 use super::HomeView;
 use crate::agents::words::visible;
+use crate::api::{client::CallError, words::call_error};
 use crate::identity::source_display_name;
 use crate::inbox::words::span;
 use crate::model::WorkstreamState;
@@ -149,6 +151,54 @@ pub(crate) fn event_actor_label(ev: &FoundEvent) -> String {
         }
     }
     visible(&source_display_name(ev.bridge.as_str()))
+}
+
+/// Formats a proposal action (`approve`, `merge`, `discard`) failure for inline display on the
+/// Home card, surfacing structured field validation problems and actionable client/conflict
+/// messages while keeping internal/transport failures mapped through `call_error`.
+pub(super) fn format_proposal_error(error: &CallError, folders: &[String]) -> String {
+    if let CallError::Api(api) = error {
+        if !api.details.problems.is_empty() {
+            return api
+                .details
+                .problems
+                .iter()
+                .map(|p| {
+                    if let Some(idx) = p
+                        .path
+                        .strip_prefix("folders[")
+                        .and_then(|rest| rest.strip_suffix(']'))
+                        .and_then(|idx| idx.parse::<usize>().ok())
+                    {
+                        if let Some(f) = folders.get(idx) {
+                            format!("Write folder {:?}: {}", visible(f), visible(&p.message))
+                        } else {
+                            format!("Write folder: {}", visible(&p.message))
+                        }
+                    } else {
+                        match p.path.as_str() {
+                            "folders" => format!("Write folders: {}", visible(&p.message)),
+                            "title" => format!("Title: {}", visible(&p.message)),
+                            "goal" => format!("Goal: {}", visible(&p.message)),
+                            _ => format!("{}: {}", visible(&p.path), visible(&p.message)),
+                        }
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+        }
+        if matches!(
+            api.code,
+            ApiErrorCode::InvalidParams
+                | ApiErrorCode::Conflict
+                | ApiErrorCode::NotFound
+                | ApiErrorCode::InvalidSettings
+        ) && !api.message.trim().is_empty()
+        {
+            return visible(api.message.trim());
+        }
+    }
+    call_error(error).to_string()
 }
 
 pub(super) struct ProposalCardProps<'a> {

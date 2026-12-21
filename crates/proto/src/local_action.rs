@@ -122,7 +122,7 @@ impl GitPush {
 
 /// Validates a local absolute folder path: non-empty, bounded bytes, starts with `/`, no control
 /// or null characters, and no `..` traversal component.
-pub(crate) fn folder_path_problem(path: &str) -> Option<&'static str> {
+pub fn folder_path_problem(path: &str) -> Option<&'static str> {
     if path.is_empty() {
         return Some("must not be empty");
     }

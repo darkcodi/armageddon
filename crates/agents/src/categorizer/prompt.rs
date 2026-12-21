@@ -78,7 +78,9 @@ routing action:\n\
 Set `proposal_key` to either an existing id from `pending_proposals` (to attach to it across batches) \
 or a short temporary key like `new_1` (to group related events within this batch). When creating a \
 new temporary key, supply `proposal_title` and optionally `proposal_goal`, `proposal_priority`, and \
-`proposal_folders`.\n\
+`proposal_folders`. `proposal_folders` must contain only absolute local directory paths starting \
+with `/` (for example, paths given in `categorizer_notes`) — never bare repository names or \
+relative paths; omit `proposal_folders` (or leave it empty) when no absolute path is known.\n\
 - `discard`: noise, bot chatter, or irrelevant events that need no workstream.\n\
 \n\
 Set `why` to one short plain-English sentence (at most 200 characters) explaining the routing.\n\

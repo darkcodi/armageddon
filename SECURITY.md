@@ -10,6 +10,7 @@ Keep details out of public issues.
 - **Local files.** Native Read, Grep and Glob can read outside granted folders by default. The hook blocks known credential paths and app data. Other files may contain secrets. Turn off these tools or use **Ask** to review reads. Granting a folder allows eligible agents to change real files, including uncommitted changes. Check the path and contents before granting access.
 - **Commands and web access.** Sessions with Bash require Claude Code’s OS sandbox. Review commands carefully. Tool settings apply separately to Bash, WebSearch, WebFetch and each user MCP server. These tools can disclose data. **Allow** skips per-call review.
 - **Approvals.** Bridge requests and actions default to **Ask**. A request set to **Always allow** lets agents read everything that the bridge's account can see. **Countdown** and **Always allow** can send changes automatically, but only to items linked to the workstream. Anything else waits for your approval. Git pushes always require review. Verify **Unconfirmed** actions at the destination before retrying.
+- **Notifications.** They only say what kind of decision waits. Names and text from your tools never appear in them.
 - **Local programs.** Enabled MCP servers can start before a tool call is approved. Local servers can run with your user permissions and access files independently of Claude Code’s native tool grants. Enable only servers you trust.
 
 ## Protocol v1 bridges

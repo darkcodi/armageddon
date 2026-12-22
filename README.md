@@ -17,7 +17,7 @@ Armageddon is an engineering assistant that monitors your tools and acts on your
 
 2. **Armageddon links related events to workstreams.** A timeout alert, a log entry, and a teammate’s message can all land in the same checkout investigation. Armageddon can also propose a new workstream for your approval.
 
-3. **Each workstream has a Lead.** When new events arrive, this Claude Code agent picks up where it left off. It follows your guidelines, delegates tasks to subagents, and proposes what to do next.
+3. **Each workstream has a Lead.** When new events arrive, this Claude Code agent picks up where it left off. It follows your guidelines, delegates tasks to subagents, and proposes what to do next. When it needs you while the window is in the background, you get a notification.
 
 <details>
 <summary>Inside a workstream</summary>

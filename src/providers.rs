@@ -1,4 +1,4 @@
-//! Offline demo capabilities and comparison of historical delivery metadata.
+//! Offline demo capabilities and the settings of the built-in bridges.
 //! All live provider operations run in the managed bridges.
 use crate::domain::{Connection, Source};
 use armageddon_proto::{SettingsGet, SettingsPut, error::Problem};
@@ -136,6 +136,16 @@ pub fn sentry_address(address: &str) -> (&str, &str) {
         .unwrap_or((address, ""))
 }
 
+/// The settings that say which service a built-in bridge uses.
+pub fn address(source: Source) -> &'static [&'static str] {
+    match source {
+        Source::Jira => &["site"],
+        Source::Sentry => &["base_url", "organization"],
+        Source::GitLab | Source::Splunk => &["base_url"],
+        _ => &[],
+    }
+}
+
 pub fn same_destination(c: &Connection, values: &Map<String, Value>) -> bool {
     let matches = |k: &str, v: &str| values.get(k).and_then(Value::as_str) == Some(v);
     match c.source {
@@ -169,9 +179,8 @@ pub fn validate_edit(source: Source, saved: &SettingsGet, put: &SettingsPut) -> 
             == values.get(key)
     };
     if !saved.secrets_set.iter().any(|k| k.as_str() == field)
-        || !["site", "email", "base_url", "organization"]
-            .into_iter()
-            .all(same)
+        || !address(source).iter().copied().all(same)
+        || !same("email")
     {
         return Err("Enter a new token for this account.".into());
     }

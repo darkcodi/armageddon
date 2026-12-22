@@ -472,19 +472,44 @@ async fn attempt(
     .flatten()
 }
 
-/// A process's parent pid.
-#[cfg(target_os = "linux")]
-pub fn parent_of(pid: u32) -> Option<u32> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // `pid (comm) state ppid …`: comm may hold spaces and parentheses.
-    let rest = stat.get(stat.rfind(')')? + 1..)?;
-    rest.split_whitespace().nth(1)?.parse().ok()
+/// What the system says about a process.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Process {
+    pub parent: u32,
+    /// When it started: on Linux since the boot, on macOS as a time of day.
+    pub start: u64,
+    /// It has ended, and its parent hasn't asked for its status yet.
+    pub ended: bool,
 }
 
 /// A process's parent pid.
+pub fn parent_of(pid: u32) -> Option<u32> {
+    process(pid).map(|p| p.parent)
+}
+
+/// What the system says about the process with this pid now.
+#[cfg(target_os = "linux")]
+pub fn process(pid: u32) -> Option<Process> {
+    let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    from_stat(&String::from_utf8_lossy(&stat))
+}
+
+#[cfg(target_os = "linux")]
+fn from_stat(stat: &str) -> Option<Process> {
+    // `pid (comm) state ppid …`: comm may hold spaces and parentheses. The start is the 20th
+    // field after it.
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    Some(Process {
+        ended: matches!(fields.next()?, "Z" | "X"),
+        parent: fields.next()?.parse().ok()?,
+        start: fields.nth(17)?.parse().ok()?,
+    })
+}
+
+/// What the system says about the process with this pid now.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-pub fn parent_of(pid: u32) -> Option<u32> {
+pub fn process(pid: u32) -> Option<Process> {
     let mut info: libc::proc_bsdinfo = unsafe {
         // SAFETY: proc_bsdinfo is plain old data; all zeroes is a valid value.
         std::mem::zeroed()
@@ -501,7 +526,37 @@ pub fn parent_of(pid: u32) -> Option<u32> {
             size,
         )
     };
-    (n == size).then_some(info.pbi_ppid)
+    let seconds = info.pbi_start_tvsec.saturating_mul(1_000_000);
+    (n == size).then_some(Process {
+        parent: info.pbi_ppid,
+        start: seconds.saturating_add(info.pbi_start_tvusec),
+        ended: info.pbi_status == libc::SZOMB,
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod stat {
+    use super::*;
+
+    #[test]
+    fn a_program_name_cannot_forge_a_process() {
+        let stat = |name: &str, state: &str| {
+            format!(
+                "42 ({name}) {state} 7 42 42 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 123 4"
+            )
+        };
+        for name in ["bridge", "a) S 1 (b", ") ) 5 5 5"] {
+            for (state, ended) in [("S", false), ("Z", true)] {
+                let process = Process {
+                    parent: 7,
+                    start: 987_654,
+                    ended,
+                };
+                assert_eq!(from_stat(&stat(name, state)), Some(process));
+            }
+        }
+        assert_eq!(from_stat("42 (cut"), None);
+    }
 }
 
 #[cfg(test)]

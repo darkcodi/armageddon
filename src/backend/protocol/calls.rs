@@ -441,7 +441,8 @@ fn moves(c: &Connection, saved: &p::SettingsGet, put: &p::SettingsPut) -> bool {
         value.filter(|v| !(v.is_null() || *v == "" || *v == json!([])))
     };
     let address = |name: &p::Name| {
-        c.builtin().is_none() || matches!(name.as_str(), "site" | "base_url" | "organization")
+        let own = c.builtin().map(providers::address);
+        own.is_none_or(|own| own.contains(&name.as_str()))
     };
     let (old, new) = (&saved.values, &put.values);
     let mut names = old.keys().chain(new.keys());

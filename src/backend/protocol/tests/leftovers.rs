@@ -303,17 +303,3 @@ fn a_link_does_not_lead_to_the_bridges_of_another_profile() {
     bridge.kill().unwrap();
     bridge.wait().unwrap();
 }
-
-#[cfg(target_os = "linux")]
-#[test]
-fn a_program_name_cannot_forge_a_start() {
-    use leftovers::from_stat;
-    let stat = |name: &str, state: &str| {
-        format!("42 ({name}) {state} 1 42 42 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 123 4")
-    };
-    for name in ["bridge", "a) S 1 (b", ") ) 5 5 5"] {
-        assert_eq!(from_stat(&stat(name, "S")), Some(987_654));
-        assert_eq!(from_stat(&stat(name, "Z")), None);
-    }
-    assert_eq!(from_stat("42 (cut"), None);
-}

@@ -1,5 +1,6 @@
 //! A crash leaves the bridges running. They hold their folders, so no new copy can start. Every
 //! bridge that starts is written down, and the next start ends the ones that still run.
+use armageddon_agents::mcp::endpoint;
 use rustix::process::{Pid, Signal, getpgid, kill_process_group, test_kill_process_group};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -180,45 +181,9 @@ fn boot() -> io::Result<String> {
 }
 
 /// When a process started. An error when it has ended, even if nobody has asked for its status.
-#[cfg(target_os = "linux")]
 pub(super) fn started(pid: i32) -> io::Result<u64> {
-    let stat = fs::read(format!("/proc/{pid}/stat"))?;
-    from_stat(&String::from_utf8_lossy(&stat)).ok_or_else(|| io::ErrorKind::NotFound.into())
-}
-// The state and the start are the 1st and the 20th field after the program's name. It is in
-// parentheses and may hold some itself.
-#[cfg(target_os = "linux")]
-pub(super) fn from_stat(stat: &str) -> Option<u64> {
-    let mut fields = stat.rsplit_once(')')?.1.split_ascii_whitespace();
-    let ended = matches!(fields.next()?, "Z" | "X");
-    let start = fields.nth(18)?.parse().ok()?;
-    (!ended).then_some(start)
-}
-#[cfg(target_os = "macos")]
-#[expect(unsafe_code, reason = "Nothing else tells when a process started")]
-pub(super) fn started(pid: i32) -> io::Result<u64> {
-    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
-    let size = i32::try_from(size_of::<libc::proc_bsdinfo>()).map_err(io::Error::other)?;
-    // SAFETY: `info` is writable and `size` bytes long. proc_pidinfo writes no more than that and
-    // keeps no pointer to it.
-    let written = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            info.as_mut_ptr().cast(),
-            size,
-        )
-    };
-    if written != size {
-        return Err(io::ErrorKind::NotFound.into());
-    }
-    // SAFETY: all of it was zeroed and then written. Its fields are integers and arrays of them,
-    // which any bits are valid for.
-    let info = unsafe { info.assume_init() };
-    if info.pbi_status == libc::SZOMB {
-        return Err(io::ErrorKind::NotFound.into());
-    }
-    let seconds = info.pbi_start_tvsec.saturating_mul(1_000_000);
-    Ok(seconds.saturating_add(info.pbi_start_tvusec))
+    let process = u32::try_from(pid).ok().and_then(endpoint::process);
+    let runs = process.filter(|p| !p.ended);
+    runs.map(|p| p.start)
+        .ok_or_else(|| io::ErrorKind::NotFound.into())
 }

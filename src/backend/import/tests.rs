@@ -1023,9 +1023,13 @@ fn a_linked_home_doesnt_open_its_credential_folders() {
                 .status()
                 .unwrap();
             assert!(status.success());
+            // A name that no test has would pass without running anything.
+            let ran = root.join("disk").join(home).join("ran");
+            assert!(ran.exists(), "There is no test {test}");
         }
         return;
     };
+    fs::write(disk.join("ran"), "").unwrap();
     let home = crate::runtime::cli::home().unwrap();
     let mut closed = vec![
         home.join(".ssh"),

@@ -890,12 +890,6 @@ fn same(root: &Path, a: &Connection, b: &Connection) -> bool {
 }
 
 fn site(dir: &Path, source: Source) -> Option<Vec<String>> {
-    let keys: &[&str] = match source {
-        Source::Slack => &[],
-        Source::Jira => &["site"],
-        Source::Sentry => &["base_url", "organization"],
-        _ => &["base_url"],
-    };
     let saved: Value = match std::fs::read(dir.join("settings.json")) {
         Ok(saved) => serde_json::from_slice(&saved).ok()?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Null,
@@ -907,7 +901,7 @@ fn site(dir: &Path, source: Source) -> Option<Vec<String>> {
         let value = value.or(schema["properties"][*key]["default"].as_str())?;
         Some(value.trim_end_matches('/').to_owned())
     };
-    keys.iter().map(value).collect()
+    providers::address(source).iter().map(value).collect()
 }
 
 fn outcome(state: &Value) -> Option<(Status, String)> {

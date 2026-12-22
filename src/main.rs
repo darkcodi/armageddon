@@ -14,6 +14,17 @@ use domain::{Command, State};
 use eframe::egui::{Ui, ViewportBuilder};
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
+const APP_ID: &str = include_str!("../assets/app-id").trim_ascii();
+
+fn viewport() -> Result<ViewportBuilder, Box<dyn std::error::Error>> {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/256.png"))?;
+    Ok(ViewportBuilder::default()
+        .with_app_id(APP_ID)
+        .with_icon(icon)
+        .with_inner_size([1220., 850.])
+        .with_min_inner_size([960., 650.]))
+}
+
 enum Session {
     Live {
         backend: backend::Backend,
@@ -84,9 +95,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "Armageddon"
         },
         eframe::NativeOptions {
-            viewport: ViewportBuilder::default()
-                .with_inner_size([1220., 850.])
-                .with_min_inner_size([960., 650.]),
+            viewport: viewport()?,
             ..Default::default()
         },
         Box::new(move |cc| {
@@ -106,4 +115,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
     )?;
     Ok(())
+}
+
+#[test]
+fn desktop_entry_matches_the_native_window() {
+    let viewport = viewport().unwrap();
+    let id = viewport.app_id.unwrap();
+    let entry = include_str!("../assets/dev.armageddon.Armageddon.desktop");
+    for key in ["Icon", "StartupWMClass"] {
+        assert!(entry.lines().any(|line| line == format!("{key}={id}")));
+    }
+    let icon = viewport.icon.unwrap();
+    assert_eq!((icon.width, icon.height), (256, 256));
+    assert_eq!(icon.rgba.len(), 256 * 256 * 4);
 }

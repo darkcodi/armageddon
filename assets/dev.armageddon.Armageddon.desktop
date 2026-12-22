@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Armageddon
+Exec=armageddon
+Icon=dev.armageddon.Armageddon
+Categories=Development;
+StartupNotify=true
+StartupWMClass=dev.armageddon.Armageddon

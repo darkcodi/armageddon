@@ -724,6 +724,17 @@ fn isolated_secret_service_token_lifecycle() {
     );
     let initial = wait_for(&backend, |s| !s.connections.is_empty());
     let before = &initial.connections[0];
+    let current = keyring::Entry::new("dev.armageddon.bridge", &before.credential).unwrap();
+    let old = keyring::Entry::new("dev.armageddon-new.bridge", &before.credential).unwrap();
+    assert_eq!(current.get_password().unwrap(), first);
+    // Recreate a pre-rename credential and verify that first use moves it.
+    current.delete_credential().unwrap();
+    old.set_password(first).unwrap();
+    assert_eq!(bridges::secret(before).unwrap().as_str(), first);
+    assert_eq!(current.get_password().unwrap(), first);
+    assert!(matches!(old.get_password(), Err(keyring::Error::NoEntry)));
+    // A stale copy cannot override the current token or survive rotation.
+    old.set_password("stale").unwrap();
     assert_eq!(bridges::secret(before).unwrap().as_str(), first);
     save(before.clone(), second);
     let updated = wait_for(&backend, |s| s.connections[0].revision == 2);

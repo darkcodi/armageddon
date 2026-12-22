@@ -18,3 +18,8 @@ cargo run --locked -- --demo
 ```
 
 For your own workspace, run `cargo run --locked` and connect a source in **Settings → Bridges**.
+
+## Install
+
+- **Linux** — `cargo xtask install` installs to `~/.local`. Use `--prefix DIR` to change it.
+- **macOS** — `cargo xtask bundle --release` builds `target/release/Armageddon.app`.

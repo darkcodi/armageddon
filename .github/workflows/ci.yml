@@ -22,13 +22,28 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev libx11-dev
+          sudo apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev libx11-dev desktop-file-utils
       - run: rustup toolchain install --no-self-update
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      - run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      - run: cargo test --workspace --locked
+      - name: Verify Linux installation
+        if: runner.os == 'Linux'
+        run: |
+          prefix="$RUNNER_TEMP/Armageddon install"
+          cargo xtask install --prefix "$prefix"
+          test -x "$prefix/bin/armageddon"
+          desktop-file-validate "$prefix"/share/applications/*.desktop
+      - name: Verify macOS bundle
+        if: runner.os == 'macOS'
+        run: |
+          cargo xtask bundle --release
+          app=target/release/Armageddon.app
+          plutil -lint "$app/Contents/Info.plist"
+          iconutil -c iconset "$app/Contents/Resources/armageddon.icns" -o "$RUNNER_TEMP/Armageddon.iconset"
+          codesign --verify --strict "$app"
       - name: Check dependencies for Linux and macOS
         if: runner.os == 'Linux'
         run: |
           cargo install cargo-deny --version 0.22.3 --locked
-          cargo deny --locked check
+          cargo deny --workspace --locked check

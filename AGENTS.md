@@ -13,7 +13,7 @@ Add a regression test for each bug fix. Run the checks from [CI](.github/workflo
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
-cargo deny --locked check
+cargo clippy --workspace --locked --all-targets -- -D warnings
+cargo test --workspace --locked
+cargo deny --workspace --locked check
 ```

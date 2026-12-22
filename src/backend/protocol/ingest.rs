@@ -12,7 +12,7 @@ pub(super) enum Push {
     Health(Option<p::Health>),
     Settings(u64, Option<p::SettingsGet>),
     Configured(u64, Result<p::SettingsPutReply, String>),
-    ScanFailed(String),
+    ScanFailed,
     Checked(Id),
     Reply(Id, Result<Option<p::Outcome>, String>),
     /// What a proposal cites has changed: the proposal, the event and what its bridge says.
@@ -523,7 +523,8 @@ pub(super) fn apply(s: &mut State, id: Id, push: Push) -> Result<Value, ApiError
                         c.status = "Could not read bridge settings".into();
                     }
                 }
-                Push::Configured(_, Err(e)) | Push::ScanFailed(e) => {
+                Push::ScanFailed => c.status = SCAN_FAILED.into(),
+                Push::Configured(_, Err(e)) => {
                     c.status = e;
                 }
                 Push::Configured(rev, Ok(reply)) if rev == c.revision => {

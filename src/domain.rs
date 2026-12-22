@@ -187,7 +187,7 @@ impl Connection {
         } else if status.starts_with("Catching up") {
             Condition::CatchingUp
         } else if status.starts_with("Complete")
-            || self.wire.is_some() && matches!(status, "Ready" | "Settings saved")
+            || self.wire.is_some() && matches!(status, "Ready" | "Settings saved" | SCAN_FAILED)
         {
             Condition::Connected
         } else if status == "Scanning…" {
@@ -202,6 +202,8 @@ impl Connection {
 
 /// The status of a bridge that signed in as somebody else, which stops it.
 pub const OTHER_ACCOUNT: &str = "Account or system changed. Register a separate bridge.";
+/// The status after a scan that you asked for and that took too long. The bridge goes on by itself.
+pub const SCAN_FAILED: &str = "Scan failed";
 
 /// How a bridge is doing. Its page and the sidebar both go by this.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

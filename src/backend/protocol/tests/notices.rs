@@ -678,6 +678,41 @@ fn a_bridge_that_ends_after_every_start_has_a_line() {
 }
 
 #[test]
+fn a_scan_of_yours_that_took_too_long_is_no_lasting_problem() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = jira(dir.path());
+    push(&mut app, "/v1/hello", hello("ok", "alice"));
+    let id = app.state.connections[0].id;
+    for refused in [false, true] {
+        if refused {
+            assert!(app.change(|s| {
+                let _ = ingest::apply(s, id, Push::ScanFailed);
+                Ok(())
+            }));
+        } else {
+            let request = "req_01JFAX7Z9Y8X7W6V5U4T3S2R1Q";
+            let c = &mut Arc::make_mut(&mut app.state).connections[0];
+            c.wire.as_mut().unwrap().scan = Some(request.try_into().unwrap());
+            push(
+                &mut app,
+                "/v1/outcomes",
+                json!({"outcomes":[{"type":"request","request_id":request,"status":"failed",
+                    "at":"2026-01-01T00:00:00Z","events":0,
+                    "error":{"code":"expired","message":"It took too long"}}]}),
+            );
+            assert_eq!(app.state.connections[0].status, "Scan failed");
+        }
+        for seconds in [0, LONG] {
+            assert!(lines(&mut app, seconds).is_empty(), "{refused}");
+        }
+    }
+    // Places that stay late are one.
+    watch(&mut app, "PAY", "watched_since", now() - 2 * 3600);
+    assert!(lines(&mut app, 0).is_empty());
+    assert_eq!(lines(&mut app, LONG), ["Jira is behind"]);
+}
+
+#[test]
 fn a_bridge_that_the_app_stopped_is_not_one_you_paused() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = jira(dir.path());

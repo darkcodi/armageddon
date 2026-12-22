@@ -514,7 +514,7 @@ impl Engine {
             }) {
                 self.protocol.schedule(id, async move {
                     match read(client, req).await {
-                        Err(_) => Push::ScanFailed(LOOKUP_FAILED.into()),
+                        Err(_) => Push::ScanFailed,
                         Ok(result) => Push::Reply(0, Ok(result)),
                     }
                 });
@@ -787,7 +787,7 @@ pub(super) fn outcome(s: &mut State, id: Id, out: Outcome) -> Result<(), Code> {
             c.status = if r.status == p::requests::RequestStatus::Completed {
                 "Complete".into()
             } else {
-                "Scan failed".into()
+                SCAN_FAILED.into()
             };
         }
         return Ok(());

@@ -516,6 +516,12 @@ pub struct Task {
     pub events: Vec<Id>,
     pub at: Time,
 }
+impl Task {
+    /// How a failed turn is told away from its row, which says why by itself.
+    pub fn failure(&self) -> String {
+        format!("{} failed · {}", self.role, self.result)
+    }
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {

@@ -1,7 +1,9 @@
 use super::*;
 use crate::domain::{Event, Message, Workspace};
 use std::{fs, os::unix::fs::PermissionsExt, sync::atomic::Ordering};
+
 mod events;
+mod failures;
 
 fn fixture(role: &str) -> AgentInput {
     AgentInput {
@@ -137,7 +139,6 @@ printf '%s' '{"type":"result","subtype":"success","is_error":false,"structured_o
     assert_eq!(result["text"], "ok");
     assert_eq!(progress, "chunk");
     for script in [
-        "echo PRIVATE >&2; exit 1",
         "echo PRIVATE",
         "echo '{\"type\":\"assistant\"}'",
         "echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"structured_output\":{}}'",

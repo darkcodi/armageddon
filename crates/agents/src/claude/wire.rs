@@ -217,6 +217,7 @@ fn result(v: &Value) -> RunResult {
             .and_then(Value::as_object)
             .map(|m| m.keys().cloned().collect())
             .unwrap_or_default(),
+        api_error_status: v.get("api_error_status").and_then(Value::as_u64),
     }
 }
 

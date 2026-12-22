@@ -290,15 +290,10 @@ impl State {
             }
             Err(error) => {
                 r.status = "Failed".into();
-                r.result = error.clone();
-                self.notice = error.clone();
-                self.message(
-                    t.stream,
-                    "System",
-                    format!("{} failed · {error}", t.role),
-                    vec![],
-                    None,
-                );
+                r.result = error;
+                let failure = r.failure();
+                self.notice = failure.clone();
+                self.message(t.stream, "System", failure, vec![], None);
             }
         }
         self.report_children();

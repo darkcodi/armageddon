@@ -238,6 +238,29 @@ pub struct RunResult {
     /// The models it used, as `modelUsage` names them (`claude-haiku-5-5`).
     #[serde(default)]
     pub models: Vec<String>,
+    /// The HTTP status of the API request that failed the turn.
+    #[serde(default)]
+    pub api_error_status: Option<u64>,
+}
+
+impl RunResult {
+    /// Claude Code says `success` for an API error too, with `is_error`.
+    pub fn failed(&self) -> bool {
+        self.is_error || self.subtype != "success"
+    }
+
+    /// What a failed turn says about itself, word for word, the most telling first. A usage
+    /// limit, a rejected key and an overload are told in `result`, the rest in `errors`.
+    pub fn reasons(&self) -> Vec<String> {
+        let mut said: Vec<_> = self.result.iter().chain(&self.errors).cloned().collect();
+        said.retain(|s| !s.trim().is_empty());
+        if let Some(status) = self.api_error_status
+            && said.is_empty()
+        {
+            said.push(format!("API Error: {status}"));
+        }
+        said
+    }
 }
 
 /// A tool call waiting for the host's answer (`can_use_tool`).

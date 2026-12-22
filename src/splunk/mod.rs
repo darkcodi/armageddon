@@ -55,6 +55,16 @@ const MAX_HOSTS: usize = 5;
 const MAX_SAMPLES: usize = 3;
 const WAKE_LIMIT: usize = 15;
 
+/// Only log lines can share a decision. Every fired alert and exceeded limit
+/// needs its own. Events from before the bridge protocol have no kind, and
+/// all of them were log lines.
+pub fn is_log(e: &Event) -> bool {
+    e.source == Source::Splunk
+        && e.data.target["v1"]["kind"]
+            .as_str()
+            .is_none_or(|kind| kind == "query.result")
+}
+
 /// Sort capacity is measured in decisions. A manually returned delivery has
 /// its own correction history and must receive an independent verdict.
 pub fn plan<'a>(events: impl Iterator<Item = &'a Event>, sort: bool) -> Plan<'a> {
@@ -63,8 +73,7 @@ pub fn plan<'a>(events: impl Iterator<Item = &'a Event>, sort: bool) -> Plan<'a>
     let mut per_watch = BTreeMap::new();
     let mut capped = false;
     for e in events {
-        if e.source != Source::Splunk || (sort && (e.revision != 1 || !e.removed_links.is_empty()))
-        {
+        if !is_log(e) || (sort && (e.revision != 1 || !e.removed_links.is_empty())) {
             if sort && selected.len() >= LIMIT {
                 break;
             }
@@ -97,8 +106,8 @@ pub fn plan<'a>(events: impl Iterator<Item = &'a Event>, sort: bool) -> Plan<'a>
         }
         clusters.seed(norm.bucket, norm.tokens, vec![e]);
     }
-    if !sort && selected.len() > WAKE_LIMIT {
-        selected.drain(..selected.len() - WAKE_LIMIT);
+    if !sort && selected.len() > LIMIT {
+        selected.drain(..selected.len() - LIMIT);
     }
     let mut groups = Vec::new();
     for cluster in clusters.clusters() {
@@ -124,7 +133,7 @@ pub fn plan<'a>(events: impl Iterator<Item = &'a Event>, sort: bool) -> Plan<'a>
         } else {
             entries.sort_by_key(|e| (e.data.at, e.id));
             let want = MAX_SAMPLES
-                .min(WAKE_LIMIT - selected.len())
+                .min(WAKE_LIMIT.saturating_sub(selected.len()))
                 .min(entries.len());
             if want > 0 {
                 let first = if want == 1 { entries.len() - 1 } else { 0 };

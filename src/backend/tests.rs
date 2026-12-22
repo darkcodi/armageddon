@@ -1,6 +1,7 @@
 use super::*;
 use std::time::Instant;
 
+mod failures;
 mod notices;
 mod offline;
 mod restart;
@@ -1027,11 +1028,17 @@ fn close_stops_running_bridge_and_flushes_drafts_without_waiting_for_timeout() {
     );
     let close = Instant::now();
     drop(backend);
-    assert!(close.elapsed() < Duration::from_secs(3));
-    #[expect(unsafe_code, reason = "POSIX process existence probe")]
-    // SAFETY: kill takes integer arguments only. Signal 0 sends no signal.
-    let status = unsafe { libc::kill(pid, 0) };
-    assert_eq!(status, -1);
+    // What was killed can take a moment to be gone, but far less than it would run by itself.
+    loop {
+        assert!(close.elapsed() < Duration::from_secs(3));
+        #[expect(unsafe_code, reason = "POSIX process existence probe")]
+        // SAFETY: kill takes integer arguments only. Signal 0 sends no signal.
+        let status = unsafe { libc::kill(pid, 0) };
+        if status == -1 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(
         std::io::Error::last_os_error().raw_os_error(),
         Some(libc::ESRCH)

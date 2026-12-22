@@ -3,6 +3,7 @@ use domain::{Delivery, Message, Workspace};
 
 mod away;
 mod events;
+mod failures;
 pub(crate) mod notices;
 mod targets;
 

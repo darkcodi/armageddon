@@ -211,6 +211,37 @@ async fn a_failed_result_is_failed() {
 }
 
 #[tokio::test]
+async fn a_failed_result_keeps_what_claude_code_said() {
+    let limit = "You've hit your limit · resets 9pm (Europe/Berlin)";
+    for (said, want) in [
+        // An API error ends as a `success` that is an error, with its text as the result.
+        (
+            json!({"is_error": true, "result": limit, "api_error_status": 429}),
+            vec![limit],
+        ),
+        (
+            json!({"is_error": true, "result": limit, "errors": ["More"]}),
+            vec![limit, "More"],
+        ),
+        (
+            json!({"is_error": true, "api_error_status": 529}),
+            vec!["API Error: 529"],
+        ),
+        // Another subtype is a failure too, whatever `is_error` says.
+        (
+            json!({"subtype": "error_max_turns", "errors": ["Reached maximum number of turns (1)"]}),
+            vec!["Reached maximum number of turns (1)"],
+        ),
+    ] {
+        let (_d, r) = call(json!([result(said), {"exit": 1}]), MINUTE).await;
+        match r {
+            Err(InferenceError::Failed { errors, .. }) => assert_eq!(errors, want),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_exit_without_a_result_keeps_stderr() {
     // What 2.1.348 does with a schema that names its draft.
     let (_d, r) = call(

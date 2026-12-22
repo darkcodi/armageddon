@@ -194,6 +194,7 @@ impl Desktop<'_> {
         }
         let mut log = Vec::new();
         let mut delegated = BTreeSet::new();
+        let mut failed = BTreeSet::new();
 
         for b in self.s.batches.iter().filter(|_| id == 0) {
             log.push((b.id, Entry::Sort(b)));
@@ -204,13 +205,18 @@ impl Desktop<'_> {
         }) {
             if task.status == "Completed" {
                 delegated.insert((task.role.as_str(), task.result.as_str()));
+            } else if task.status == "Failed" {
+                failed.insert(task.failure());
             }
             log.push((task.id, Entry::Task(task)));
         }
-        // Completed subagents are already expandable in the task row. Their
-        // message stays in history as context for subsequent agent turns.
+        // Completed subagents are already expandable in the task row, and a
+        // failed turn says why in its own. Their message stays in history as
+        // context for subsequent agent turns.
         for m in self.s.messages.iter().filter(|m| m.stream == id) {
-            if !delegated.contains(&(m.author.as_str(), m.text.as_str())) {
+            if !delegated.contains(&(m.author.as_str(), m.text.as_str()))
+                && !(m.author == "System" && failed.contains(&m.text))
+            {
                 log.push((m.id, Entry::Msg(m)));
             }
         }

@@ -312,16 +312,21 @@ fn read_report(output: &[u8], count: usize, status: &str, stderr: &str) -> Resul
         return Err(Error::Exited(why));
     }
     let report: Value = serde_json::from_slice(output).map_err(|_| Error::Garbled)?;
-    let text = report["result"].as_str().unwrap_or_default();
+    let failed = report["is_error"] == true;
+    let text = said(&report).unwrap_or_default();
     let lower = text.to_ascii_lowercase();
-    if report["is_error"] == true && (lower.contains("/login") || lower.contains("not logged in")) {
+    if failed && (lower.contains("/login") || lower.contains("not logged in")) {
         return Err(Error::NotLoggedIn);
     }
     let used_model = report["modelUsage"]
         .as_object()
         .is_none_or(|m| !m.is_empty());
     if report["num_turns"] != 0 || used_model {
-        return Err(Error::RanModel);
+        return Err(if failed && !text.is_empty() && !text.starts_with(MOD) {
+            Error::Exited(one_line(text))
+        } else {
+            Error::RanModel
+        });
     }
     let Some(answer) = text.strip_prefix(MOD).and_then(|t| t.strip_prefix(": ")) else {
         return Err(Error::NoMod(one_line(text)));
@@ -344,6 +349,15 @@ fn read_report(output: &[u8], count: usize, status: &str, stderr: &str) -> Resul
     Ok(Ran {
         replies: results.iter().map(reply).collect(),
     })
+}
+
+/// The text of a report: its result, or else the first error that is not a note for Claude
+/// Code's developers.
+fn said(report: &Value) -> Option<&str> {
+    std::iter::once(&report["result"])
+        .chain(report["errors"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .find(|t| !t.trim().is_empty() && !t.starts_with("[ede_diagnostic]"))
 }
 
 fn reply(result: &Value) -> Result<Reply, Missing> {
@@ -499,6 +513,36 @@ mod tests {
         let out = json!({"type": "result", "is_error": true, "num_turns": 0,
                          "result": "Not logged in · Please run /login"});
         assert_eq!(read(&out.to_string(), 1), Err(Error::NotLoggedIn));
+    }
+
+    #[test]
+    fn a_failed_run_says_what_claude_code_said() {
+        let limit = "You've hit your limit · resets 9pm (Europe/Berlin)";
+        let mut out = json!({"type": "result", "subtype": "success", "is_error": true,
+            "num_turns": 1, "modelUsage": {}, "result": limit});
+        let error = read(&out.to_string(), 1).unwrap_err();
+        assert_eq!(error, Error::Exited(limit.into()));
+        // It got as far as the model, so a write may have gone out.
+        assert!(error.maybe_sent() && !error.needs_setup());
+        // Some failures are told only in `errors`, after a note for its developers.
+        out["subtype"] = json!("error_during_execution");
+        out["result"] = Value::Null;
+        out["errors"] = json!(["[ede_diagnostic] result_type=user", "Connection error."]);
+        assert_eq!(
+            read(&out.to_string(), 1),
+            Err(Error::Exited("Connection error.".into()))
+        );
+        out["num_turns"] = json!(0);
+        assert_eq!(
+            read(&out.to_string(), 1),
+            Err(Error::NoMod("Connection error.".into()))
+        );
+        out["errors"] = json!(["Not logged in · Please run /login"]);
+        assert_eq!(read(&out.to_string(), 1), Err(Error::NotLoggedIn));
+        // Without a reason, what is known.
+        out["num_turns"] = json!(1);
+        out["errors"] = json!([]);
+        assert_eq!(read(&out.to_string(), 1), Err(Error::RanModel));
     }
 
     #[test]

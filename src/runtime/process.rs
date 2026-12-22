@@ -6,7 +6,10 @@ use std::{
     io::{self, Read, Write},
     os::{
         fd::AsRawFd,
-        unix::{fs::DirBuilderExt, process::CommandExt},
+        unix::{
+            fs::DirBuilderExt,
+            process::{CommandExt, ExitStatusExt},
+        },
     },
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
@@ -16,6 +19,7 @@ use std::{
 
 const MAX_INPUT: usize = 512 * 1024;
 const MAX_OUTPUT: usize = 4 * 1024 * 1024;
+const MAX_STDERR: usize = 32 * 1024;
 const IO_ERROR: &str = "Lost communication with Claude Code. Check the installation and retry.";
 const FAILED: &str = "Claude Code failed. Check your Claude login, CLI version and usage limits.";
 const INVALID: &str = "Claude Code returned an invalid or incomplete result. Retry this turn.";
@@ -163,12 +167,13 @@ pub(super) fn invoke(
     };
     let mut line = Vec::new();
     let mut result = None;
-    pump(
+    exchange(
         &mut command,
         input,
         cancelled,
         timeout,
         MAX_OUTPUT,
+        true,
         |chunk| {
             for bytes in chunk.split_inclusive(|b| *b == b'\n') {
                 line.extend_from_slice(bytes);
@@ -200,10 +205,23 @@ pub(super) fn invoke(
 // inherited variables and supplies its own output and elapsed-time limits.
 pub(crate) fn pump(
     command: &mut Command,
+    input: &[u8],
+    cancelled: &AtomicBool,
+    timeout: Duration,
+    limit: usize,
+    consume: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    exchange(command, input, cancelled, timeout, limit, false, consume)
+}
+
+// With `explain`, a failed exit is told by what the child wrote to stderr.
+fn exchange(
+    command: &mut Command,
     mut input: &[u8],
     cancelled: &AtomicBool,
     timeout: Duration,
     limit: usize,
+    explain: bool,
     mut consume: impl FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
     if cancelled.load(Ordering::Acquire) {
@@ -214,20 +232,29 @@ pub(crate) fn pump(
         .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(if explain {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .spawn()
         .map_err(|_| "Could not start claude. Install Claude Code on PATH and sign in.")?;
     let mut child = Managed(child);
     let mut stdin = child.0.stdin.take();
     let mut stdout = child.0.stdout.take().ok_or(IO_ERROR)?;
+    let mut stderr = child.0.stderr.take();
     nonblocking(stdin.as_ref().ok_or(IO_ERROR)?)?;
     nonblocking(&stdout)?;
+    if let Some(pipe) = &stderr {
+        nonblocking(pipe)?;
+    }
 
     // Pump both pipes without blocking, including when a hung child never
     // reads the prompt. Poll cancellation even during a flood of output.
     let mut count = 0;
     let mut buf = [0; 16384];
     let mut eof = false;
+    let mut said = Vec::new();
     loop {
         if cancelled.load(Ordering::Acquire) {
             return Err("Cancelled".into());
@@ -239,6 +266,8 @@ pub(crate) fn pump(
             match pipe.write(input) {
                 Ok(n) => input = &input[n..],
                 Err(e) if pending(&e) => (),
+                // It ends without reading on. Its output still says why.
+                Err(_) if explain => drop(stdin.take()),
                 Err(_) => return Err(FAILED.into()),
             }
             if input.is_empty() {
@@ -258,11 +287,32 @@ pub(crate) fn pump(
             Err(e) if pending(&e) => (),
             Err(_) => return Err(IO_ERROR.into()),
         }
-        if eof && let Some(status) = child.0.try_wait().map_err(|_| IO_ERROR)? {
-            if !status.success() || !input.is_empty() {
-                return Err(FAILED.into());
+        let ended = if eof {
+            child.0.try_wait().map_err(|_| IO_ERROR)?
+        } else {
+            None
+        };
+        if let Some(pipe) = &mut stderr {
+            // Bounded, for a process left behind that goes on writing.
+            for _ in 0..8 {
+                let Ok(n @ 1..) = pipe.read(&mut buf) else {
+                    break;
+                };
+                said.extend_from_slice(&buf[..n]);
+                let old = said.len().saturating_sub(MAX_STDERR);
+                said.drain(..old);
             }
-            return Ok(());
+        }
+        if let Some(status) = ended {
+            if status.success() && input.is_empty() {
+                return Ok(());
+            }
+            return Err(if explain {
+                let said = String::from_utf8_lossy(&said);
+                super::failure::exited(status.code(), status.signal(), &said)
+            } else {
+                FAILED.into()
+            });
         }
         thread::sleep(Duration::from_millis(5));
     }
@@ -317,15 +367,14 @@ fn record(
             {
                 return Err(MISSING_SESSION.into());
             }
-            if event["is_error"] == true
-                && event["result"]
-                    .as_str()
-                    .is_some_and(|s| s.starts_with("Not logged in"))
-            {
-                return Err(super::cli::login_error().into());
-            }
             if event["subtype"] != "success" || event["is_error"] != false {
-                return Err(FAILED.into());
+                let errors = event["errors"].as_array().into_iter().flatten();
+                let said: Vec<_> = std::iter::once(&event["result"])
+                    .chain(errors)
+                    .filter_map(|s| s.as_str().map(str::to_owned))
+                    .collect();
+                let subtype = event["subtype"].as_str().unwrap_or_default();
+                return Err(super::failure::turn(&said, subtype));
             }
             if session_id.is_some_and(|id| event["session_id"] != id) {
                 return Err(INVALID.into());

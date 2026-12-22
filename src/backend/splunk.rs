@@ -1,6 +1,7 @@
 //! Durable Splunk routing and per-workstream wake cooldowns. Changes are
 //! committed with the original events, decisions, proposals and Lead jobs.
 use super::*;
+use crate::schedule::LIMIT;
 use crate::splunk::{
     self, Pattern, Rule, Wake,
     cluster::{DrainClusterer, normalize_event},
@@ -61,7 +62,7 @@ impl State {
     /// An explicit move updates a learned template. Returning an event
     /// for sorting always bypasses cache lookup, even for a previous skip.
     pub(super) fn correct_log(&mut self, event: Id) {
-        let Some(e) = self.event(event).filter(|e| e.source == Source::Splunk) else {
+        let Some(e) = self.event(event).filter(|e| splunk::is_log(e)) else {
             return;
         };
         let links = e.links.clone();
@@ -130,7 +131,7 @@ impl State {
             .iter()
             .filter(|e| {
                 e.pending
-                    && e.source == Source::Splunk
+                    && splunk::is_log(e)
                     && e.revision == 1
                     && e.links.is_empty()
                     && e.removed_links.is_empty()
@@ -232,7 +233,7 @@ impl State {
             recent.seed(pattern.bucket.clone(), pattern.tokens.clone(), (*t, *n));
         }
         let mut deliver =
-            logs.groups.is_empty() || logs.selected.iter().any(|e| e.source != Source::Splunk);
+            logs.groups.is_empty() || logs.selected.iter().any(|e| !splunk::is_log(e));
         let mut due = Time::MAX;
         for g in &logs.groups {
             let Some(cluster) = recent
@@ -282,8 +283,17 @@ impl State {
             return;
         }
         self.message(stream, "Wake", String::new(), ids.clone(), None);
-        let prompt = "Review the new linked activity. Splunk log groups include counts, time ranges, sample hosts and representative event IDs. Report anything that needs attention.";
-        self.queue(stream, "Lead", prompt.into(), ids).log_wake = true;
+        let mut prompt = "Review the new linked activity. Splunk log groups include counts, time ranges, sample hosts and representative event IDs. Report anything that needs attention.".to_owned();
+        let others = ids
+            .iter()
+            .filter(|&&id| splunk::event(&self.events, id).is_some_and(|e| !splunk::is_log(e)))
+            .count();
+        if others > LIMIT {
+            prompt.push_str(&format!(
+                " Besides the logs you have the last {LIMIT} of {others} linked events."
+            ));
+        }
+        self.queue(stream, "Lead", prompt, ids).log_wake = true;
     }
 
     pub(super) fn flush_logs(&mut self, at: Time) {

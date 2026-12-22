@@ -1,5 +1,5 @@
 use super::*;
-use crate::runtime::{self, cli};
+use crate::runtime::{self, cli, failure};
 use agent::{
     AgentEvent, AgentKind, AgentRuntime, BuiltinTool, PermissionAnswer, SessionId, SessionSpec,
     claude::{ClaudeRuntime, user_mcp::load_selected_user_mcps},
@@ -9,6 +9,7 @@ use agent::{
 };
 use armageddon_proto::local_api::tools::{ConfigurableTool, ToolMode, ToolPolicy};
 use std::{
+    collections::VecDeque,
     fs,
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -335,7 +336,8 @@ async fn once(
     }
     .map_err(err)?;
     parent.set(handle.pid().ok_or("No Claude process")?);
-    handle.send(data).await.map_err(err)?;
+    // This fails only when Claude Code has ended by now. Its events still say why.
+    let _ = handle.send(data).await;
     let outcome = drive(client, input, &facts, &effective, &mut handle, cancel, id).await;
     if outcome.is_ok() {
         let _ = handle.close_input().await;
@@ -374,6 +376,7 @@ async fn drive(
     let mut initialized = false;
     let mut last = Instant::now();
     let mut text = String::new();
+    let mut stderr = VecDeque::new();
     let mut pending: HashMap<agent::RequestId, oneshot::Receiver<bool>> = HashMap::new();
     let mut interval = tokio::time::interval(Duration::from_millis(100));
     let progress = |s| {
@@ -515,7 +518,8 @@ async fn drive(
                 {
                     return Err(runtime::MISSING_SESSION.into());
                 }
-                if r.session_id.as_deref() != Some(facts.session.as_str()) {
+                let failed = r.failed();
+                if !failed && r.session_id.as_deref() != Some(facts.session.as_str()) {
                     return Err("Claude Code returned a different session".into());
                 }
                 let cost = r.cost_usd.filter(|v| v.is_finite() && *v >= 0.);
@@ -531,11 +535,10 @@ async fn drive(
                         Ok(Value::Null)
                     })
                     .await?;
-                if r.is_error || r.subtype != "success" {
+                if failed {
                     return Err(match r.startup_failure_reason.as_deref(){
                         Some("sandbox_required_unavailable")=>"Claude Code’s Bash sandbox is unavailable. Check its dependencies or disable Bash.".into(),
-                        _ if r.result.as_deref().is_some_and(|e|e.starts_with("Not logged in"))||r.errors.iter().any(|e|e.contains("Not logged in"))=>cli::login_error().into(),
-                        _=>format!("Claude Code turn failed ({})",r.subtype)
+                        _=>failure::turn(&r.reasons(),&r.subtype)
                     });
                 }
                 if !initialized {
@@ -559,8 +562,16 @@ async fn drive(
                     allowed: input.capabilities.clone(),
                 });
             }
-            AgentEvent::Exited { .. } => {
-                return Err("Claude Code exited without completing this turn".into());
+            AgentEvent::Diagnostic { line } => {
+                // The end of stderr is enough to say why it exited.
+                if stderr.len() == 64 {
+                    stderr.pop_front();
+                }
+                stderr.push_back(line);
+            }
+            AgentEvent::Exited { code, signal } => {
+                let stderr = stderr.make_contiguous().join("\n");
+                return Err(failure::exited(code, signal, &stderr));
             }
             _ => {}
         }
@@ -607,9 +618,11 @@ async fn classify(
             _=tokio::time::sleep(Duration::from_millis(100))=>if cancel.load(Ordering::Acquire){return Err("Cancelled".into())}
         }
     }.map_err(|e|match e{
-        InferenceError::Failed{errors,..} if errors.iter().any(|s|s.contains("Not logged in"))=>cli::login_error().into(),
+        InferenceError::Failed{errors,subtype,..}=>failure::turn(&errors,&subtype),
+        InferenceError::Exit{code,stderr}=>failure::exited(code,None,&stderr),
         InferenceError::Spawn(_)=>"Cannot start Claude Code. Check your installation.".to_string(),
         InferenceError::Timeout(_)=>"Claude Code timed out.".into(),
+        _ if input.role=="Hat"=>"Claude Code did not return a valid reply.".into(),
         _=>"Claude Code did not return a valid sorting decision.".into(),
     })?;
     let mut output = runtime::validate(result.value, &schema, &input)?;

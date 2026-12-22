@@ -1,6 +1,7 @@
 //! Restricted Claude Code turns. The coordinator supplies all authorized
 //! context and rechecks returned requests before granting any authority.
 pub(crate) mod cli;
+pub(crate) mod failure;
 mod files;
 pub(crate) use files::grant as file_grant;
 mod process;

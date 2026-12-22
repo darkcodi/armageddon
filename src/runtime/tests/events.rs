@@ -187,23 +187,32 @@ fn parts_that_a_bridge_does_not_send_are_not_mentioned() {
 #[test]
 fn log_lines_give_way_before_the_comments_that_come_with_them() {
     let mut input = fixture("Lead");
-    let mut lines: Vec<_> = (1..=14).map(longest).collect();
+    let mut lines: Vec<_> = (1..=20).map(longest).collect();
     for e in &mut lines {
         e.source = Source::Splunk;
+        e.data.target["v1"]["kind"] = json!("query.result");
     }
     input.log_groups = crate::splunk::plan(lines[..1].iter(), false).groups;
     assert!(!input.log_groups.is_empty());
     let mut remark = comment(100, 200..220);
-    remark.data.body = "Look at the pool.\n".repeat(200);
+    remark.data.body = "Look at the pool. ".repeat(225);
+    // A triggered alert comes from the same service, but is no log line.
+    let mut alert = remark.clone();
+    alert.id = 101;
+    alert.source = Source::Splunk;
+    alert.data.target["v1"]["kind"] = json!("alert.fired");
+    alert.data.target["v1"]["context"] = json!([]);
     input.events = lines;
-    input.events.push(remark);
+    input.events.extend([remark, alert]);
     let (data, bytes) = told(&input);
     assert!(bytes < 256 * 1024, "{bytes}");
     let rows = data["events"].as_array().unwrap();
-    assert_eq!(rows.len(), 15);
-    assert_eq!(rows[14]["body"], input.events[14].data.body);
-    assert_eq!(rows[14]["context"].as_array().unwrap().len(), 20);
-    assert!(rows[14].get("shortened").is_none());
+    assert_eq!(rows.len(), 22);
+    assert_eq!(rows[20]["context"].as_array().unwrap().len(), 20);
+    for n in [20, 21] {
+        assert_eq!(rows[n]["body"], input.events[n].data.body);
+        assert!(rows[n].get("shortened").is_none());
+    }
 }
 
 #[test]

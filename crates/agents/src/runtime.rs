@@ -127,10 +127,11 @@ pub enum InferenceError {
     /// crash. `stderr` is the end of what it wrote there.
     #[error("the call exited with {code:?} and no result: {stderr}")]
     Exit { code: Option<i32>, stderr: String },
-    /// A result that says it failed (`is_error`).
+    /// A result that says it failed (`is_error`, or another subtype than `success`).
     #[error("the call failed ({subtype}): {}", errors.join("; "))]
     Failed {
         subtype: String,
+        /// Its [`reasons`](crate::RunResult::reasons).
         errors: Vec<String>,
         /// What the call cost, as its result says: a failed call can still spend.
         cost_usd: Option<f64>,

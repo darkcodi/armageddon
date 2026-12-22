@@ -39,6 +39,8 @@ Armageddon reports usage and costs returned by Claude Code. Sorting uses a separ
 
 ## Troubleshooting
 
+When a turn fails, its row in the chat shows what Claude Code said, for example that a usage limit is reached and when it resets.
+
 If sign-in fails, check `command -v claude`, `claude auth status` and the profile in the environment that launches the app. Keep account details and credential files private. Run `armageddon doctor` to list diagnostic checks. The optional `armageddon doctor --probe` runs live checks and spends model usage.
 
 The [desktop host](../src/backend/claude), [Claude driver](../crates/agents/src/claude), [permission checks](../crates/agents/src/permissions) and [MCP implementation](../crates/agents/src/mcp) implement this workflow.

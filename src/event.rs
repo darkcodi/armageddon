@@ -1,6 +1,9 @@
 //! What agents and the person see of an event. All of it comes from a provider: it stays data, and
 //! each part has a limit, so that one event can't crowd out the others.
-use crate::domain::{Event, Id, Source};
+use crate::{
+    domain::{Event, Id},
+    splunk,
+};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
@@ -365,13 +368,7 @@ pub fn views(events: &[&Event], limit: usize, budget: usize, full: bool) -> Vec<
         let mut given: Given = refs
             .filter_map(|(e, id)| Some((e.connection, name(id)?.to_owned())))
             .collect();
-        let limit = |e: &Event| {
-            if e.source == Source::Splunk {
-                logs
-            } else {
-                rest
-            }
-        };
+        let limit = |e: &Event| if splunk::is_log(e) { logs } else { rest };
         let rows = events.iter().map(|e| view(e, limit(e), full, &mut given));
         rows.collect()
     };

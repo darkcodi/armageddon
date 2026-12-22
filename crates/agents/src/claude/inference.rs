@@ -256,10 +256,10 @@ pub(crate) fn read_result(
             stderr: tail(stderr),
         });
     };
-    if r.is_error {
+    if r.failed() {
         return Err(InferenceError::Failed {
+            errors: r.reasons(),
             subtype: r.subtype,
-            errors: r.errors,
             cost_usd: r.cost_usd,
         });
     }

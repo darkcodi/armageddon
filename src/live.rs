@@ -309,7 +309,7 @@ impl Desktop<'_> {
         self.header(ui, &t, side, w);
         t.rule(p, side, 68., w - side);
         let mut top = 69.;
-        if !self.s.notice.is_empty() {
+        if !self.s.notice.is_empty() && !self.told(screen) {
             let width = w - side - 160.;
             let galley = paragraph(p, &self.s.notice, width, 14., t.ink);
             let height = (galley.size().y + 22.).clamp(52., 120.);
@@ -410,6 +410,13 @@ impl Desktop<'_> {
         if self.v.screen != screen {
             ui.ctx().request_repaint();
         }
+    }
+
+    /// The row of a failed turn on this page says what the banner would.
+    fn told(&self, screen: Screen) -> bool {
+        matches!(screen, Chat(id) | Agents(id) if self.s.tasks.iter().any(|t| {
+            t.stream == id && t.status == "Failed" && t.failure() == self.s.notice
+        }))
     }
 
     fn header(&mut self, ui: &mut Ui, t: &Theme, side: f32, w: f32) {

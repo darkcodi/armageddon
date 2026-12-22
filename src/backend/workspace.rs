@@ -99,7 +99,7 @@ impl State {
             .iter()
             .any(|w| w.id == stream && w.due.is_some())
             || events.iter().any(|&id| {
-                crate::splunk::event(&self.events, id).is_some_and(|e| e.source == Source::Splunk)
+                crate::splunk::event(&self.events, id).is_some_and(crate::splunk::is_log)
             })
         {
             self.log_wake(stream, events, now());

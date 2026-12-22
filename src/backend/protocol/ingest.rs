@@ -252,14 +252,6 @@ fn hello(s: &mut State, id: Id, mut h: p::Hello) -> Result<Value, ApiError> {
     Ok(response)
 }
 
-/// Describes a bridge by the hello that v0.3.0 kept of it.
-pub(in crate::backend) fn remembered(s: &mut State, id: Id, text: &str) -> bool {
-    let Ok(Push::Hello(h)) = decode("/v1/hello", text.as_bytes(), 0) else {
-        return false;
-    };
-    hello(s, id, *h).is_ok()
-}
-
 fn reject(index: usize, code: Code) -> Rejection {
     Rejection {
         index: index as u32,
@@ -267,7 +259,7 @@ fn reject(index: usize, code: Code) -> Rejection {
         error: p::ErrorDetail::new(code, "Rejected bridge item"),
     }
 }
-pub(in crate::backend) fn delivery(mut e: p::Event, scan: Option<&p::RequestId>) -> Delivery {
+fn delivery(mut e: p::Event, scan: Option<&p::RequestId>) -> Delivery {
     // Raw provider records never become instructions, model input or a URL.
     e.raw = None;
     let mut value = json!(e);

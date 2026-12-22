@@ -91,14 +91,6 @@ impl Window {
     pub(super) fn shows(&mut self, name: &str) -> bool {
         self.frame(vec![]).iter().any(|(s, _)| s == name)
     }
-
-    pub(super) fn gone(&mut self, name: &str) {
-        let until = Instant::now() + Duration::from_secs(20);
-        while self.shows(name) {
-            assert!(Instant::now() < until, "{name:?} stays");
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
 }
 
 /// v0.3.0's database, and its daemon until `gone` is there.

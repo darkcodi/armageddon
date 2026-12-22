@@ -143,9 +143,7 @@ impl Desktop<'_> {
             "Reviewed",
         ] {
             let rows = self.s.proposals.iter().rev();
-            let mut rows: Vec<_> = rows.filter(|q| section(q) == name).collect();
-            rows.sort_by_key(|q| std::cmp::Reverse(q.at));
-            let mut rows = rows.into_iter().peekable();
+            let mut rows = rows.filter(|q| section(q) == name).peekable();
             if rows.peek().is_none() {
                 continue;
             }

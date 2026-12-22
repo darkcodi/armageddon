@@ -13,8 +13,6 @@ pub(super) struct Store {
     db: Database,
     _lock: ProfileLock,
 }
-/// What v0.3.0 had stored for a bridge, and for the one that it replaced.
-type OldBridge = (Option<Box<V03>>, Option<Box<V03>>);
 // Explicit unlock avoids a racing child inheriting the open file description
 // during fork, delaying a rapid close and reopen until exec.
 struct ProfileLock(File);
@@ -58,7 +56,7 @@ const PROFILE: &str = if cfg!(target_os = "macos") {
 };
 const DATABASE: &str = "armageddon.db";
 const PREVIOUS: &str = "workspace.sqlite3";
-pub(super) const V03_BACKUP: &str = "armageddon-v0.3.db";
+const V03_BACKUP: &str = "armageddon-v0.3.db";
 pub(super) const DAEMON: &str = "Stop the v0.3 daemon before opening this workspace.";
 
 // SQLite's own NOFOLLOW also refuses a link in the path to the folder, as a
@@ -75,7 +73,7 @@ fn check_link(path: &Path) -> Result<(), String> {
 
 // Both schemas use user_version 1. Only the daemon stamped its SQLite
 // application_id with ARM3.
-pub(super) const ARM3: i32 = 0x4152_4d33;
+const ARM3: i32 = 0x4152_4d33;
 fn is_v03(path: &Path) -> Result<bool, String> {
     check_link(path)?;
     let err = cannot_open(path);
@@ -96,14 +94,22 @@ fn check_destination(dir: &Path, name: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn shown(path: &Path) -> String {
+    let home = crate::runtime::cli::home().ok();
+    home.and_then(|home| path.strip_prefix(home).ok())
+        .map_or_else(
+            || path.display().to_string(),
+            |path| format!("~/{}", path.display()),
+        )
+}
 fn in_use(path: &Path) -> String {
-    let path = import::shown(path);
+    let path = shown(path);
     format!("Another program has {path} open. Close it, then try again.")
 }
 fn cannot_open(path: &Path) -> impl Fn(rusqlite::Error) -> String + Copy {
     move |e| match e.sqlite_error_code() {
         Some(rusqlite::ErrorCode::DatabaseBusy) => in_use(path),
-        _ => format!("Cannot open {}: {e}", import::shown(path)),
+        _ => format!("Cannot open {}: {e}", shown(path)),
     }
 }
 
@@ -259,21 +265,6 @@ impl Store {
             log_wakes,
             guidelines
         );
-        if let Some(mut bridges) = store.rows::<HashMap<Id, OldBridge>>("imported")?.pop() {
-            s.imported = true;
-            for c in &mut s.connections {
-                let own = dir.join("bridges").join(&c.credential);
-                let renewed = c.builtin().is_some() && own.join("settings.json").exists();
-                if let (Some(w), Some((v03, old))) = (&mut c.wire, bridges.remove(&c.id)) {
-                    // The person set it up again where an earlier build looks for its settings.
-                    (w.v03, w.replaced) = if renewed {
-                        (None, v03.or(old))
-                    } else {
-                        (v03, old)
-                    };
-                }
-            }
-        }
         Ok((store, s))
     }
     fn rows<T: DeserializeOwned>(&self, kind: &str) -> Result<Vec<T>, String> {
@@ -304,14 +295,6 @@ impl Store {
         let tx = self.db.transaction().map_err(err)?;
         // Record sets and transient indicators are skipped by State's serializer.
         write(&tx, "metadata", 0, s)?;
-        if s.imported {
-            // Earlier builds drop what they don't know from the records that they save, but
-            // leave rows of other kinds alone.
-            let wires = s.connections.iter();
-            let wires = wires.filter_map(|c| Some((c.id, c.wire.as_ref()?)));
-            let bridges: HashMap<_, _> = wires.map(|(id, w)| (id, (&w.v03, &w.replaced))).collect();
-            write(&tx, "imported", 0, &bridges)?;
-        }
         fn changes<T: Clone + PartialEq + Serialize>(
             tx: &rusqlite::Transaction,
             kind: &str,

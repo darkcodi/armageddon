@@ -886,7 +886,6 @@ pub(super) fn outcome(s: &mut State, id: Id, out: Outcome) -> Result<(), Code> {
         .iter_mut()
         .find(|p| p.id == pid)
         .ok_or(Code::NotFound)?;
-    let imported = row.imported();
     // The answer has what was remembered for it.
     if let Some(wire) = row.payload["wire"].as_object_mut() {
         wire.remove("events");
@@ -894,12 +893,8 @@ pub(super) fn outcome(s: &mut State, id: Id, out: Outcome) -> Result<(), Code> {
     row.payload["wire"]["outcome"] = json!(out);
     // An agent that is at work has only seen what came before its turn. What you have confirmed
     // yourself was no news anymore.
-    if !imported && row.status != Status::Sent {
+    if row.status != Status::Sent {
         row.payload["wire"]["answered"] = json!(at);
-    }
-    // What the bridge saw back then is no news about the target.
-    if imported {
-        told.clear();
     }
     row.told.clone_from(&told);
     // A late confirmation also corrects "Verified not sent", which can be tried again.

@@ -117,15 +117,7 @@ pub(super) fn newest<'a>(
 }
 // The last time that it arrived or was edited.
 pub(super) fn changed(e: &Event) -> Id {
-    let since = if is_older(e) { 0 } else { e.id };
-    since.max(e.changed)
-}
-// An import adds what v0.3.0 knew after newer events of the same item.
-pub(super) fn older(e: &mut Event, field: usize) {
-    e.moved[field] = Some((0, String::new()));
-}
-fn is_older(e: &Event) -> bool {
-    e.moved.iter().flatten().any(|(at, _)| *at == 0)
+    e.id.max(e.changed)
 }
 
 // A lookup brings an event without the watched place that it was found in, and a log line without

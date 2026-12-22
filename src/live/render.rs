@@ -122,7 +122,6 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
             if name == "bridge-list" || screen == Bridge(0) {
                 preview.demo = false;
                 preview.connections.clear();
-                preview.old = domain::Old::Found;
             }
             if name == "failed-turn" {
                 let task = domain::Task {

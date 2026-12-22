@@ -29,7 +29,7 @@ fn a_database_that_another_program_has_open_moves_once_it_is_closed() {
                  INSERT INTO records VALUES('drafts',1,'kept');"
             ))
             .unwrap();
-        let path = import::shown(&old);
+        let path = shown(&old);
         let busy = format!("Another program has {path} open. Close it, then try again.");
         for _ in 0..2 {
             assert_eq!(start(root.path()), Err(busy.clone()));

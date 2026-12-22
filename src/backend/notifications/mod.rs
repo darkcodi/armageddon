@@ -40,10 +40,8 @@ enum Need {
 /// What waits for the person. An action that waits for something else than before is new again.
 fn waiting(s: &State) -> BTreeSet<(Id, Need)> {
     let need = |item| match item {
-        Waiting::Question(m) => Some((m.id, Need::Question)),
-        Waiting::Subagent(t) => Some((t.id, Need::Question)),
-        // It has waited since v0.3.0.
-        Waiting::Decision(p) if p.imported() => None,
+        Waiting::Question(m) => (m.id, Need::Question),
+        Waiting::Subagent(t) => (t.id, Need::Question),
         Waiting::Decision(p) => {
             let need = match (&p.status, &p.change) {
                 (Status::Pending, Change::Permission(_)) => Need::Permission,
@@ -52,10 +50,10 @@ fn waiting(s: &State) -> BTreeSet<(Id, Need)> {
                 (Status::Failed, _) => Need::Failed,
                 _ => Need::Review,
             };
-            Some((p.id, need))
+            (p.id, need)
         }
     };
-    s.waiting().into_iter().filter_map(need).collect()
+    s.waiting().into_iter().map(need).collect()
 }
 
 impl Need {

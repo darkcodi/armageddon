@@ -5,7 +5,6 @@ mod bridges;
 pub(crate) mod claude;
 mod code;
 pub(crate) mod demo;
-pub(crate) mod import;
 mod mcp;
 mod native;
 mod notifications;
@@ -46,7 +45,6 @@ enum Update {
     Turn(Id, Records<Connection>, Box<Result<agents::Turn, String>>),
     Progress(Id, String),
     Action(Id, Result<String, String>),
-    Import(Box<Result<import::Import, String>>),
 }
 struct Job {
     cancel: Arc<AtomicBool>,
@@ -89,7 +87,6 @@ impl Backend {
         let old = state.clone();
         state.recover();
         state.pause_direct_connections();
-        import::first(dir, &mut state);
         store.commit(&old, &state)?;
         let initial = Arc::new(state);
         let (tx, rx) = bounded(128);
@@ -319,7 +316,6 @@ impl Engine {
                     }
                     Ok(Command::BridgeSettings(id,rev,put))=>self.configure(id,rev,*put),
                     Ok(Command::Scan(id))=>self.scan_bridge(id),
-                    Ok(Command::Import)=>self.import(),
                     Ok(c)=>{self.change(|s|s.command(c));}
                     Err(_)=>break
                 },
@@ -413,13 +409,6 @@ impl Engine {
         self.protocol.retire(&next);
         let failed = removed_keys(&self.state, &next)
             .filter_map(|key| bridges::forget(key).err())
-            .chain(
-                self.state
-                    .connections
-                    .iter()
-                    .filter(|c| next.connection(c.id).is_none())
-                    .filter_map(|c| bridges::forget_v03(&self.protocol.root, c).err()),
-            )
             .last();
         if let Some(e) = failed {
             next.notice = e;
@@ -457,7 +446,6 @@ impl Engine {
                 return;
             }
             Update::Turn(id, ..) | Update::Action(id, _) => *id,
-            Update::Import(_) => 0,
         };
         if let Some(j) = self.jobs.remove(&id) {
             let _ = j.handle.join();
@@ -481,12 +469,6 @@ impl Engine {
                     s.complete(id, checked);
                 }
                 Update::Action(id, r) => s.dispatched(id, r),
-                Update::Import(old) => {
-                    if let Err(e) = old.and_then(|old| s.import(old)) {
-                        s.old = Old::Found;
-                        s.notice = e;
-                    }
-                }
                 Update::Claude(..) | Update::Wire(_) | Update::Progress(..) => {
                     return Err("Unexpected progress update".into());
                 }

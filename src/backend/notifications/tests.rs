@@ -226,27 +226,6 @@ fn what_needs_nobody_stays_quiet() {
     assert_eq!(desk.look(90_000), None);
 }
 
-/// They were news in v0.3.0.
-#[test]
-fn what_an_import_brings_is_no_news() {
-    let mut desk = Desk::new(workspace());
-    let old = |change, status| Proposal {
-        stream: 1,
-        change,
-        status,
-        payload: serde_json::json!({"v03":true}),
-        ..Default::default()
-    };
-    desk.state.propose(old(Change::Create, Status::Pending));
-    let id = desk.state.propose(old(reply(), Status::Unknown));
-    desk.watch.update(&desk.state, desk.at(0));
-    assert_eq!(desk.look(90_000), None);
-    // Its bridge is back and says what became of it.
-    desk.settle(100_000, id, Status::Failed);
-    assert_eq!(desk.state.waiting().len(), 2);
-    assert_eq!(desk.look(190_000), None);
-}
-
 #[test]
 fn what_waited_at_the_start_is_no_news_until_it_changes() {
     let mut s = workspace();

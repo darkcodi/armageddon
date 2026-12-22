@@ -682,7 +682,6 @@ impl State {
             }
             Err(error)
                 if matches!(p.change, Change::Action(_))
-                    && !p.imported()
                     && error.starts_with(providers::OUTDATED) =>
             {
                 p.status = Status::Superseded;

@@ -1,14 +1,11 @@
 use super::*;
 use crate::providers;
-use armageddon_proto as p;
-use serde::Deserialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use workspace::{stale, text};
 use zeroize::Zeroizing;
 
 pub(super) const SERVICE: &str = "dev.armageddon.bridge";
 const OLD_SERVICE: &str = "dev.armageddon-new.bridge";
-const V03_SERVICE: &str = "armageddon";
 const LOCKED: &str = "Unlock your OS credential store or replace this token in Settings.";
 const OUTSIDE: &str = "Not linked to this workstream.";
 pub(super) const SENT_BEFORE: &str = "The same was already sent.";
@@ -56,52 +53,6 @@ pub(super) fn forget(key: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// What v0.3.0 kept in one keyring item for a bridge.
-#[derive(Deserialize)]
-struct V03Item {
-    token: p::Secret,
-    #[serde(default)]
-    env: BTreeMap<String, p::Secret>,
-}
-fn v03_item(v03: &V03) -> Result<V03Item, String> {
-    const GONE: &str = "Its credentials from v0.3.0 are gone. Connect this bridge again.";
-    let item = match entry(V03_SERVICE, &v03.key)?.get_password() {
-        Ok(item) => Zeroizing::new(item),
-        Err(keyring::Error::NoEntry) => return Err(GONE.into()),
-        Err(_) => return Err(LOCKED.into()),
-    };
-    serde_json::from_str(&item).map_err(|_| GONE.into())
-}
-/// Adds the secret variables that v0.3.0 started a bridge's program with. Only
-/// the keyring keeps them.
-pub(super) fn with_variables(c: &Connection) -> Result<Connection, String> {
-    let mut c = c.clone();
-    if let Some(v03) = c.wire.as_mut().and_then(|w| w.v03.as_mut())
-        && v03.env.values().any(Option::is_none)
-    {
-        let secret = v03_item(v03)?.env;
-        for (name, value) in &mut v03.env {
-            let known = || secret.get(name).map(|v| v.expose().to_owned());
-            *value = value.take().or_else(known);
-        }
-    }
-    Ok(c)
-}
-/// Deletes what v0.3.0 had stored for a bridge that is disconnected.
-pub(super) fn forget_v03(root: &std::path::Path, c: &Connection) -> Result<(), String> {
-    let old = c.wire.iter().flat_map(|w| [&w.v03, &w.replaced]).flatten();
-    for v03 in old {
-        let file = std::fs::remove_file(root.join(&v03.folder).join("secrets.json"));
-        let item = entry(V03_SERVICE, &v03.key)?.delete_credential();
-        if !matches!(item, Ok(()) | Err(keyring::Error::NoEntry))
-            || file.is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
-        {
-            return Err("Connection removed, but its credentials from v0.3.0 remain.".into());
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn secret(c: &Connection) -> Result<Zeroizing<String>, String> {
     if !c.source.needs_token() {
         return Ok(Zeroizing::new(String::new()));
@@ -116,20 +67,7 @@ pub(super) fn secret(c: &Connection) -> Result<Zeroizing<String>, String> {
     // Migrate on demand, including explicit profiles and previously paused
     // connections. Never remove the original before confirming the new copy.
     let old = entry(OLD_SERVICE, &c.credential)?;
-    let v03 = c
-        .wire
-        .as_ref()
-        .and_then(|w| Some((w.mode, w.v03.as_ref()?)));
-    let token = match (old.get_password(), v03) {
-        (Ok(token), _) => Zeroizing::new(token),
-        // A bridge that runs on its own knows only the token it was given. The
-        // others are told theirs when they start.
-        (Err(keyring::Error::NoEntry), Some((BridgeMode::Url, v03))) => {
-            Zeroizing::new(v03_item(v03)?.token.expose().to_owned())
-        }
-        (Err(keyring::Error::NoEntry), Some(_)) => super::protocol::token()?,
-        (Err(_), _) => return Err(LOCKED.into()),
-    };
+    let token = Zeroizing::new(old.get_password().map_err(|_| LOCKED)?);
     current.set_password(&token).map_err(|_| LOCKED)?;
     let saved = Zeroizing::new(current.get_password().map_err(|_| LOCKED)?);
     if saved != token {
@@ -511,10 +449,6 @@ impl State {
     pub(super) fn check_dispatch(&self, p: &Proposal) -> Result<(), String> {
         if !self.stream(p.stream).is_some_and(|s| !s.archived) {
             return Err("Workstream archived".into());
-        }
-        // The card names v0.3.0's destination. From here it could go somewhere else.
-        if p.imported() {
-            return Err("This came from v0.3.0. Ask Lead to prepare it again.".into());
         }
         if self.unresolved(p) {
             return Err("Resolve the unconfirmed operation for this destination first.".into());

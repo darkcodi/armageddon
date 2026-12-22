@@ -1,9 +1,9 @@
 //! The desktop re-execs itself for bundled bridges. The SDK still owns
 //! the journal and outbox. Provider secrets live outside the state folder.
 use super::*;
-use armageddon_bridge::sdk::{Bridge, Env, FileSecrets, Sdk, SecretStore};
+use armageddon_bridge::sdk::{Bridge, Env, Sdk, SecretStore};
 use rustix::process::{Signal, getpid, kill_process};
-use std::{collections::BTreeMap, io, path::Path, process::ExitCode};
+use std::{collections::BTreeMap, io, process::ExitCode};
 
 pub(super) struct Keyring(pub(super) String);
 impl Keyring {
@@ -46,32 +46,6 @@ fn end_with_the_app() {
     let _ = io::copy(&mut io::stdin(), &mut io::sink());
     let _ = kill_process(getpid(), Signal::TERM);
 }
-/// v0.3.0 kept provider secrets in a file in the state folder. Moves them into
-/// the keyring. A file that can't be read stays, and the bridge asks for them.
-pub(super) fn adopt(dir: &Path, store: &impl SecretStore) -> io::Result<()> {
-    let path = dir.join("secrets.json");
-    if !path.is_file() {
-        return Ok(());
-    }
-    let Ok(old) = FileSecrets::new(dir).all() else {
-        return Ok(());
-    };
-    let known = store.all()?;
-    let new: BTreeMap<_, _> = old
-        .into_iter()
-        .filter(|(name, _)| !known.contains_key(name))
-        .map(|(name, secret)| (name, Some(secret)))
-        .collect();
-    store.apply(&new)?;
-    let saved = store.all()?;
-    if new
-        .iter()
-        .any(|(name, secret)| saved.get(name) != secret.as_ref())
-    {
-        return Err(locked());
-    }
-    std::fs::remove_file(path)
-}
 async fn run<B: Bridge>(b: B) -> ExitCode {
     let Ok(env) = Env::from_process() else {
         return ExitCode::from(78);
@@ -80,10 +54,6 @@ async fn run<B: Bridge>(b: B) -> ExitCode {
         thread::spawn(end_with_the_app);
     }
     let store = Keyring(env.bridge_id.to_string());
-    if adopt(&env.state_dir, &store).is_err() {
-        // Unlike a wrong configuration, this is tried again.
-        return ExitCode::FAILURE;
-    }
     Sdk::new(b, env).secret_store(store).run().await
 }
 pub(crate) fn run_builtin() -> io::Result<ExitCode> {
@@ -143,8 +113,7 @@ pub(super) fn launch(
         _ => return Ok(None),
     };
     p::BridgeId::try_from(c.credential.as_str()).map_err(io::Error::other)?;
-    p::BridgeId::try_from(c.folder()).map_err(io::Error::other)?;
-    let path = dir.join(c.folder());
+    let path = dir.join(&c.credential);
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -178,20 +147,13 @@ pub(super) fn launch(
         }
         cmd.env("CLAUDE_CONFIG_DIR", dir);
     }
-    let mut cwd = path.as_path();
-    if let Some(v03) = c.wire.as_ref().and_then(|w| w.v03.as_ref()) {
-        for (name, value) in &v03.env {
-            cmd.env(name, value.as_deref().unwrap_or_default());
-        }
-        cwd = v03.cwd.as_ref().map_or(cwd, Path::new);
-    }
     let mut input = Stdio::null();
     if let Some(BridgeMode::Builtin(_)) = c.wire.as_ref().map(|w| w.mode) {
         cmd.env(ATTACHED, "1");
         input = Stdio::piped();
     }
     cmd.process_group(0)
-        .current_dir(cwd)
+        .current_dir(&path)
         .env("ARMAGEDDON_URL", format!("http://127.0.0.1:{port}"))
         .env("ARMAGEDDON_BRIDGE_ID", &c.credential)
         .env("ARMAGEDDON_PROTOCOL", "1")

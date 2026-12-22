@@ -59,14 +59,8 @@ impl State {
         }
         let active = self.streams.iter().rev().filter(|w| !w.archived).take(80);
         let texts = active.filter_map(|w| {
-            let m = first.get(&w.id)?;
-            let text = match m.author.as_str() {
-                "You" => &m.text,
-                // It began as a suggestion of v0.3.0, which the person approved.
-                "Note" => m.text.strip_prefix("Goal: ")?,
-                _ => return None,
-            };
-            Some((w.id, event::line(text, 200)))
+            let m = first.get(&w.id).filter(|m| m.author == "You")?;
+            Some((w.id, event::line(&m.text, 200)))
         });
         texts.collect()
     }

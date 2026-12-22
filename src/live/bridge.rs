@@ -214,20 +214,6 @@ impl Desktop<'_> {
                 self.v.bridge = BridgeEdit::protocol();
                 self.v.go(Bridge(0));
             }
-            let reading = self.s.old == domain::Old::Reading;
-            if self.s.old != domain::Old::None
-                && a.row(
-                    "import",
-                    "Archive",
-                    "Import from v0.3.0",
-                    "Workstreams, events, decisions and bridges",
-                    if reading { "Importing…" } else { "Import" },
-                    a.t.muted,
-                )
-                && !reading
-            {
-                (self.send)(Command::Import);
-            }
         }
     }
 

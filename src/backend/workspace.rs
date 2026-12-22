@@ -745,10 +745,6 @@ impl State {
         match p.change {
             Change::Create => {
                 let new = self.create(&p.body)?;
-                // Suggestions from v0.3.0 can have one. Lead gets it with the first events.
-                if p.note.starts_with("Goal: ") {
-                    self.message(new, "Note", p.note, vec![], None);
-                }
                 self.resolve_stream(i, new)?;
             }
             Change::Permission(task) => {

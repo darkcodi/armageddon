@@ -2,8 +2,7 @@ use super::*;
 use crate::event;
 use domain::Event;
 
-/// Those that came over from v0.3.0 have later IDs than some newer ones. What only an agent has
-/// looked up is no news, and goes by its own time.
+/// The newest first. What only an agent has looked up is no news, and goes by its own time.
 pub(super) fn newest(s: &State, matches: impl Fn(&&Event) -> bool) -> Vec<&Event> {
     let mut events: Vec<_> = s.events.iter().rev().filter(matches).collect();
     events.sort_by_key(|e| {

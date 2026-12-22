@@ -561,6 +561,7 @@ impl State {
                     let label = t.label.clone();
                     let capability = t.capability;
                     let recheck = t.recheck.clone();
+                    let reports = t.reports.clone();
                     let session = t.session.clone();
                     let reply = t.bridge_reply;
                     let compact = t.compact;
@@ -577,6 +578,7 @@ impl State {
                     retry.capability = capability;
                     retry.log_wake = log_wake;
                     retry.recheck = recheck;
+                    retry.reports = reports;
                 }
             }
             SetDark(dark) => self.settings.dark = dark,

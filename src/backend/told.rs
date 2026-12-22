@@ -1,6 +1,6 @@
 //! For which commit or status a draft counts: the last one that its agent was told. A lookup's
-//! answer, a refusal, or the event of a push or a move tells it. What the app knows beyond that
-//! only decides whether the draft comes too late.
+//! answer, a subagent's report, a refusal, or the event of a push or a move tells it. What the app
+//! knows beyond that only decides whether the draft comes too late.
 use super::*;
 use armageddon_proto::text::cleaned;
 use stale::{BASIS, COMMIT, Outdated, STATUS, decided, known, topic};
@@ -21,15 +21,6 @@ pub(super) enum Unseen {
     New,
     /// Nothing, and no lookup can show it.
     Never,
-}
-
-/// What an agent was told, in all turns of its session.
-#[derive(Default)]
-struct Heard<'a> {
-    own: Vec<&'a Told>,
-    /// What the subagents of a Lead have looked at and reported on, as far as it never looked at
-    /// that itself.
-    looks: Vec<&'a Told>,
 }
 
 /// What is no longer as it was when a draft was made: its target, or something that it cites.
@@ -114,15 +105,12 @@ fn agent(t: &Task) -> Option<(Id, bool, Option<uuid::Uuid>)> {
 }
 
 impl State {
-    /// This turn and the others of its session.
-    fn turns(&self, t: &Task) -> impl Iterator<Item = &Task> {
+    /// All that this agent was told, in this turn and the others of its session.
+    fn told(&self, t: &Task) -> impl Iterator<Item = &Told> {
         let (id, own) = (t.id, agent(t));
         let turns = self.tasks.iter();
-        turns.filter(move |o| o.id == id || own.is_some() && agent(o) == own)
-    }
-    /// All that this agent was told.
-    fn told(&self, t: &Task) -> impl Iterator<Item = &Told> {
-        self.turns(t).flat_map(|o| &o.told)
+        let turns = turns.filter(move |o| o.id == id || own.is_some() && agent(o) == own);
+        turns.flat_map(|o| &o.told)
     }
     /// Notes what a turn tells its agent. An event counts as the agent has got it first: nobody
     /// points out what a scan has refreshed in it since.
@@ -132,9 +120,12 @@ impl State {
         };
         let mut new: Vec<Told> = vec![];
         for t in told {
-            let again =
-                |o: &Told| *o == t || t.event.is_some() && (o.event, o.field) == (t.event, t.field);
-            if !self.told(&self.tasks[i]).chain(&new).any(again) {
+            let same = |o: &Told| (o.event, o.field) == (t.event, t.field);
+            let again = match t.event {
+                Some(_) => self.told(&self.tasks[i]).chain(&new).any(same),
+                None => self.tasks[i].told.contains(&t) || new.contains(&t),
+            };
+            if !again {
                 new.push(t);
             }
         }
@@ -143,53 +134,49 @@ impl State {
         }
     }
     /// What a turn with this input tells its agent: the answer that it gets, why its drafts are
-    /// outdated, and the events.
+    /// outdated, the events, and what its subagents had looked at when they wrote their report.
     pub(super) fn tells(&self, t: &Task, input: &AgentInput) -> Vec<Told> {
         let answer = self.proposals.iter().filter(|p| {
             let reply = p.payload["wire"]["reply"].as_u64();
             reply.is_some() && reply == t.bridge_reply
         });
         let told = answer.chain(&input.proposals).flat_map(|p| p.told.clone());
-        told.chain(input.events.iter().flat_map(says)).collect()
+        let done = |o: &&Task| o.status == "Completed" && t.reports.contains(&o.id);
+        let looks = self.tasks.iter().filter(done).flat_map(|o| &o.told);
+        let looks = looks.filter(|l| l.way == Way::Look).cloned();
+        told.chain(input.events.iter().flat_map(says))
+            .chain(looks.map(|l| Told {
+                way: Way::Report,
+                ..l
+            }))
+            .collect()
     }
 
-    /// What the agent of this draft was told.
-    fn heard(&self, a: &Action) -> Heard<'_> {
-        let Some(t) = self.tasks.iter().find(|t| Some(t.id) == a.aim.turn) else {
-            return Heard::default();
+    /// What the agent of this draft was told. A report counts as long as a Lead never looked at
+    /// that item itself.
+    fn heard(&self, a: &Action) -> Vec<&Told> {
+        let turn = self.tasks.iter().find(|t| Some(t.id) == a.aim.turn);
+        let told: Vec<_> = turn.into_iter().flat_map(|t| self.told(t)).collect();
+        let looked = |r: &Told| {
+            told.iter()
+                .any(|t| t.way == Way::Look && t.about == r.about)
         };
-        let own: Vec<_> = self.told(t).collect();
-        // The Lead gets the reports of its subagents in a turn of its own.
-        let reports = self.turns(t).filter(|r| {
-            r.role == "Lead" && r.id <= t.id && r.parent.is_some() && r.bridge_reply.is_none()
-        });
-        let reports: Vec<_> = reports.collect();
-        let looks = self.tasks.iter().filter(|o| {
-            let mut reports = reports.iter();
-            o.role == "Subagent"
-                && o.status == "Completed"
-                && reports.any(|r| r.parent == o.parent && r.id > o.id)
-        });
-        let looks = looks.flat_map(|o| &o.told).filter(|l| {
-            let seen = |t: &&Told| t.way == Way::Look && t.about == l.about;
-            l.way == Way::Look && !own.iter().any(seen)
-        });
-        Heard {
-            looks: looks.collect(),
-            own,
-        }
+        let counts = |t: &&Told| t.way != Way::Report || !looked(t);
+        told.iter().copied().filter(counts).collect()
     }
     /// The last that an agent was told of an item. Without a look and any news, that is what came
     /// with the event that it answers.
     fn last<'a>(
         &self,
-        heard: &Heard<'a>,
+        told: &[&'a Told],
         about: &About,
         field: usize,
         answers: Option<Id>,
     ) -> Option<&'a Told> {
         let of = |t: &&Told| t.field == field && t.about == *about && !t.value.is_empty();
-        let own = heard.own.iter().copied().filter(of);
+        let told = told.iter().copied().filter(of);
+        let (reports, own): (Vec<_>, Vec<_>) = told.partition(|t| t.way == Way::Report);
+        let own = own.into_iter();
         let (along, said): (Vec<_>, Vec<_>) = own.partition(|t| t.way == Way::Along);
         // An old push can arrive late.
         let push = |t: &&Told| stale::push(self.event(t.event?)?);
@@ -200,8 +187,7 @@ impl State {
             let answered = along.iter().find(|t| t.event == answers);
             answered.or(along.iter().max_by_key(|t| t.at)).copied()
         });
-        let looks = heard.looks.iter().copied().filter(of);
-        own.into_iter().chain(looks).max_by_key(|t| t.at)
+        own.into_iter().chain(reports).max_by_key(|t| t.at)
     }
     /// Whether an agent knows how an item is.
     pub(super) fn is_told(&self, a: &Action, about: &About, field: usize) -> bool {
@@ -209,31 +195,34 @@ impl State {
     }
 
     /// What a draft is for: the state of its target and of everything that it cites, as its agent
-    /// was told. What the agent only names, it never got, counts as it was when the turn began.
+    /// was told. What it cites without having got it counts as it was when the turn began.
     pub(super) fn basis(&self, a: &Action, events: &[Id]) -> serde_json::Value {
         let (told, observed) = (self.heard(a), a.observed.unwrap_or(self.next));
+        let last = |about: &About, field, answers| {
+            let last = self.last(&told, about, field, answers)?;
+            Some(last.value.as_str())
+        };
         let mut all = serde_json::Map::new();
-        let mut items: Vec<(About, serde_json::Value)> = vec![];
         if let Some(item) = &a.aim.item {
             let about = (item.connection, item.id.clone());
-            let state = state(|field| Some(self.last(&told, &about, field, None)?.value.clone()));
-            all.insert("item".into(), state.clone());
-            items.push((about, state));
+            let state = state(|field| last(&about, field, None).map(Into::into));
+            all.insert("item".into(), state);
         }
-        for e in events.iter().filter_map(|id| self.event(*id)) {
+        let events: Vec<_> = events.iter().filter_map(|id| self.event(*id)).collect();
+        for e in &events {
             let about = topic(e);
             // One item has one state, whichever of its events are given.
-            let same = items.iter().find(|(of, _)| *of == about);
-            let state = same.map(|(_, state)| state.clone()).unwrap_or_else(|| {
-                state(|field| {
-                    let told = self.last(&told, &about, field, Some(a.event));
-                    let own = || known(e, field, observed).or(known(e, field, Id::MAX));
-                    let value = told.map(|t| t.value.as_str()).or(own().map(|(_, v)| v));
-                    value.map(Into::into)
-                })
+            let same = events.iter().filter(|o| topic(o) == about);
+            let state = state(|field| {
+                let known = |until| {
+                    let all = same.clone().filter_map(|o| known(o, field, until));
+                    Some(all.max_by_key(|(since, _)| *since)?.1)
+                };
+                let value = last(&about, field, Some(a.event));
+                let value = value.or_else(|| known(observed));
+                value.or_else(|| known(Id::MAX)).map(Into::into)
             });
-            all.insert(e.id.to_string(), state.clone());
-            items.push((about, state));
+            all.insert(e.id.to_string(), state);
         }
         all.into()
     }
@@ -319,8 +308,8 @@ impl State {
         }
         let about = self.writes_to(p)?;
         let told = self.heard(a);
-        let looks = told.own.iter().chain(&told.looks);
-        let looks = looks.filter(|t| t.way == Way::Look && t.about == about);
+        let looks = told.iter().filter(|t| t.about == about);
+        let looks = looks.filter(|t| matches!(t.way, Way::Look | Way::Report));
         let looks: Vec<_> = looks.collect();
         let commit = self.commit(p).map(|(_, commit)| commit);
         let of_commit = |t: &&&&Told| t.field == COMMIT && !t.value.is_empty();
@@ -374,9 +363,8 @@ impl State {
     pub(super) fn only_refused(&self, p: &Proposal, a: &Action) -> bool {
         let told = self.heard(a);
         let elsewhere = |t: &Told| {
-            let mut all = told.own.iter().chain(&told.looks);
-            all.any(|o| {
-                matches!(o.way, Way::Look | Way::News)
+            told.iter().any(|o| {
+                matches!(o.way, Way::Look | Way::Report | Way::News)
                     && (&o.about, o.field, &o.value) == (&t.about, t.field, &t.value)
             })
         };

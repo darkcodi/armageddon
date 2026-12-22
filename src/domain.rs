@@ -415,6 +415,8 @@ pub enum Way {
     News,
     /// The agent has looked at the item or its changes.
     Look,
+    /// A subagent has, and this Lead got its report.
+    Report,
     /// A draft was refused because of it.
     Refusal,
 }
@@ -571,6 +573,9 @@ pub struct Task {
     pub usage: Option<armageddon_agents::Usage>,
     #[serde(default)]
     pub reported: bool,
+    /// The turns of subagents that this one tells the Lead about.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reports: Vec<Id>,
     /// Only a direct desktop command may send the raw Claude slash command.
     #[serde(default)]
     pub compact: bool,

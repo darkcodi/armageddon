@@ -139,6 +139,31 @@ fn a_refreshed_comment_is_no_news() {
     }
 }
 
+/// Dana's second comment came after a push that nobody points out. An answer to the first one is
+/// for what the agent knew when it got that.
+#[test]
+fn an_answer_is_for_what_came_with_its_comment() {
+    let (mut rig, lab, asked) = asked();
+    permit(&mut rig, "change.comment", Policy::Always);
+    rig.begin("Lead", asked);
+    lab.lock().unwrap().change(|mr| mr["sha"] = json!(NEXT));
+    lab.lock().unwrap().note(DANA, 10, "And the tests?");
+    rig.scan();
+    let later = rig.event("change.commented", "And the tests?");
+    rig.link(&[later]);
+    for (event, known) in [(later, true), (asked, false)] {
+        let turn = rig.begin("Lead", later);
+        let answer = rig.action("change.comment", &format!("Yes {event}"), &[event]);
+        if known {
+            let card = proposed(&mut rig, &turn, answer);
+            goes_out(&mut rig, card, Policy::Always);
+        } else {
+            let said = rig.refused(&turn, answer);
+            assert!(said.contains(COMMITS), "{said}");
+        }
+    }
+}
+
 /// The commit is only found while the agent works on its first answer.
 #[test]
 fn a_commit_during_the_turn_is_told_at_once() {
@@ -166,7 +191,8 @@ fn a_commit_during_the_turn_is_told_at_once() {
     }
 }
 
-/// The workstream gets the commit as news, which starts the turn.
+/// The workstream gets the pushes as news, which starts the turn. A scan stores the newest one of
+/// several first.
 #[test]
 fn a_commit_that_starts_the_turn_is_known_but_not_seen() {
     for level in LEVELS {
@@ -176,20 +202,29 @@ fn a_commit_that_starts_the_turn_is_known_but_not_seen() {
         let turn = rig.begin("Lead", asked);
         let next = rig.ask(&turn, DIFF, json!({"event": asked}));
         rig.start(next);
+        lab.lock().unwrap().push(0, &sha(1));
         lab.lock().unwrap().push(0, NEXT);
         rig.scan();
-        let commit = rig.event("change.updated", "New commits");
-        let wake = sorted(&mut rig, &[commit]);
+        let events = rig.app.state.events.iter();
+        let pushes = events.filter(|e| e.data.target["v1"]["kind"] == "change.updated");
+        let head = |e: &Event| e.data.target["v1"]["fields"]["head_sha"].clone();
+        let pushes: Vec<_> = pushes.map(|e| (e.id, head(e))).collect();
+        let [(commit, new), (old, before)] = &pushes[..] else {
+            panic!("{pushes:?}");
+        };
+        assert!(new == NEXT && *before == sha(1));
+        let (commit, old) = (*commit, *old);
+        let wake = sorted(&mut rig, &[commit, old]);
         let turn = rig.start(wake);
-        for target in [asked, commit] {
-            let approval = rig.action("change.approve", "approve", &[target]);
-            let said = rig.refused(&turn, approval);
-            assert!(said.contains(COMMITS), "{level:?}: {said}");
-        }
         let comment = rig.action("change.comment", "I will look at it", &[asked]);
         let card = proposed(&mut rig, &turn, comment);
         assert!(rig.card(card).target.contains(NEXT));
         goes_out(&mut rig, card, level);
+        for target in [asked, commit, old] {
+            let approval = rig.action("change.approve", "approve", &[target]);
+            let said = rig.refused(&turn, approval);
+            assert!(said.contains(COMMITS), "{level:?}: {said}");
+        }
 
         let next = rig.ask(&turn, DIFF, json!({"event": commit}));
         let turn = rig.start(next);
@@ -662,17 +697,44 @@ fn a_new_commit_ends_every_draft_for_its_merge_request() {
     }
 }
 
-/// The Lead has a subagent read the changes. Returns the turn that has them and has yet to say
-/// what it thinks of them.
-fn delegated(rig: &mut Rig, asked: Id) -> Turn {
+/// The Lead starts subagents and ends its turn.
+fn spawned<const N: usize>(rig: &mut Rig, asked: Id) -> [Id; N] {
     let lead = rig.begin("Lead", asked);
-    let args = json!({"label": "Review", "task": "Read it", "capability": "read_only"});
-    rig.call(&lead, vec![("spawn_subagent", args)]);
-    let child = rig.start(newest(rig, "Subagent").id);
-    let next = rig.ask(&child, DIFF, json!({"event": asked}));
+    let start = |n: usize| {
+        let label = format!("Review {n}");
+        let args = json!({"label": label, "task": "Read it", "capability": "read_only"});
+        ("spawn_subagent", args)
+    };
+    rig.call(&lead, (0..N).map(start).collect());
     ends(rig, &lead);
-    ends(rig, &child);
+    let tasks = rig.app.state.tasks.iter();
+    let own = tasks.filter(|t| t.parent == Some(lead.task.id));
+    let own: Vec<_> = own.map(|t| t.id).collect();
+    own.try_into().unwrap()
+}
+/// This one reads the changes. Returns the turn that has them and has yet to say what it thinks
+/// of them.
+fn reads(rig: &mut Rig, child: Id, asked: Id) -> Turn {
+    let turn = rig.start(child);
+    let next = rig.ask(&turn, DIFF, json!({"event": asked}));
+    ends(rig, &turn);
     rig.start(next)
+}
+/// The person has one look once more.
+fn again(rig: &mut Rig, one: &Turn, asked: Id) -> Turn {
+    let (stream, parent) = (one.task.stream, one.task.parent);
+    let mut id = 0;
+    assert!(rig.app.change(|s| {
+        let task = s.queue(stream, "Subagent", "Again".into(), vec![asked]);
+        task.parent = parent;
+        id = task.id;
+        Ok(())
+    }));
+    reads(rig, id, asked)
+}
+fn delegated(rig: &mut Rig, asked: Id) -> Turn {
+    let [child] = spawned(rig, asked);
+    reads(rig, child, asked)
 }
 fn ends(rig: &mut Rig, turn: &Turn) {
     let output = AgentOutput::default();
@@ -694,10 +756,11 @@ fn what_a_subagent_reports_counts_for_a_lead_that_never_looked() {
     let lead = rig.begin("Lead", asked);
     let said = rig.refused(&lead, approval.clone());
     assert!(said.contains(LOOK), "{said}");
-    let turn = reported(&mut rig, &child);
-    // This one began before the report, and doesn't get it.
+    // The report is there, but this turn began before it.
+    ends(&mut rig, &child);
     let said = rig.refused(&lead, approval.clone());
     assert!(said.contains(LOOK), "{said}");
+    let turn = rig.start(newest(&rig, "Lead").id);
     let card = proposed(&mut rig, &turn, approval.clone());
     goes_out(&mut rig, card, Policy::Always);
 
@@ -728,6 +791,120 @@ fn what_a_subagent_reports_counts_for_a_lead_that_never_looked() {
     let said = rig.refused(&turn, approval);
     assert!(said.contains(COMMITS), "{said}");
     assert_eq!(lab.lock().unwrap().writes.len(), 2);
+}
+
+/// The Lead can get other reports before the one about the changes.
+#[test]
+fn a_report_tells_only_what_it_is_about() {
+    let (mut rig, lab, asked) = asked();
+    permit(&mut rig, "change.approve", Policy::Always);
+    let approval = rig.action("change.approve", "approve", &[asked]);
+    // One of two has looked, and the Lead waits for the other one.
+    let [one, two] = spawned(&mut rig, asked);
+    let one = reads(&mut rig, one, asked);
+    ends(&mut rig, &one);
+    let [other] = spawned(&mut rig, asked);
+    let other = rig.start(other);
+    let turn = reported(&mut rig, &other);
+    let said = rig.refused(&turn, approval.clone());
+    assert!(said.contains(LOOK), "{said}");
+    let two = rig.start(two);
+    let lead = reported(&mut rig, &two);
+    let card = proposed(&mut rig, &lead, approval.clone());
+    goes_out(&mut rig, card, Policy::Always);
+
+    // One looks again, while the Lead goes on with the first report.
+    lab.lock().unwrap().push(5, NEXT);
+    rig.scan();
+    let again = again(&mut rig, &one, asked);
+    let next = rig.ask(&lead, THREAD, json!({"event": asked}));
+    ends(&mut rig, &lead);
+    ends(&mut rig, &again);
+    assert!(again.task.id < next);
+    let lead = rig.start(next);
+    let said = rig.refused(&lead, approval.clone());
+    assert!(said.contains(COMMITS), "{said}");
+    let turn = reported(&mut rig, &lead);
+    let card = proposed(&mut rig, &turn, approval);
+    goes_out(&mut rig, card, Policy::Always);
+    assert_eq!(lab.lock().unwrap().writes[1].1["sha"], NEXT);
+}
+
+/// A turn fails, and the person starts it again.
+fn retried(rig: &mut Rig, turn: Turn) -> Id {
+    let id = turn.task.id;
+    assert!(rig.app.change(|s| {
+        s.complete(id, Err("Claude Code stopped responding.".into()));
+        Ok(())
+    }));
+    rig.command(Command::Retry(id));
+    newest(rig, &turn.task.role).id
+}
+
+/// What a subagent has found out since the first try isn't in the report.
+#[test]
+fn a_report_that_is_told_again_says_nothing_new() {
+    let (mut rig, lab, asked) = asked();
+    permit(&mut rig, "change.approve", Policy::Always);
+    let approval = rig.action("change.approve", "approve", &[asked]);
+    let child = delegated(&mut rig, asked);
+    let lead = reported(&mut rig, &child);
+    let lead = retried(&mut rig, lead);
+    let lead = rig.start(lead);
+    let card = proposed(&mut rig, &lead, approval.clone());
+    goes_out(&mut rig, card, Policy::Always);
+
+    lab.lock().unwrap().push(5, NEXT);
+    rig.scan();
+    let child = again(&mut rig, &child, asked);
+    let lead = retried(&mut rig, lead);
+    ends(&mut rig, &child);
+    let lead = rig.start(lead);
+    let said = rig.refused(&lead, approval.clone());
+    assert!(said.contains(COMMITS), "{said}");
+    let turn = reported(&mut rig, &lead);
+    let card = proposed(&mut rig, &turn, approval);
+    goes_out(&mut rig, card, Policy::Always);
+    assert_eq!(lab.lock().unwrap().writes[1].1["sha"], NEXT);
+}
+
+/// A subagent stops after it has got the changes. What it says about something else later is no
+/// report of them, but it is once the person has started that turn again.
+#[test]
+fn a_look_counts_once_its_own_turn_reports() {
+    let (mut rig, lab, asked) = asked();
+    permit(&mut rig, "change.approve", Policy::Always);
+    let approval = rig.action("change.approve", "approve", &[asked]);
+    let [child] = spawned(&mut rig, asked);
+    let session = LeadSession {
+        id: uuid::Uuid::from_u128(7),
+        through: 0,
+    };
+    assert!(rig.app.change(|s| {
+        let task = s.tasks.iter_mut().find(|t| t.id == child).unwrap();
+        task.session = Some(session);
+        Ok(())
+    }));
+    let child = reads(&mut rig, child, asked).task.id;
+    rig.command(Command::Stop(child));
+    let turn = rig.start(newest(&rig, "Lead").id);
+    let said = rig.refused(&turn, approval.clone());
+    assert!(said.contains(LOOK), "{said}");
+    ends(&mut rig, &turn);
+
+    rig.command(Command::Continue(child, "What is next?".into()));
+    let other = rig.start(newest(&rig, "Subagent").id);
+    let turn = reported(&mut rig, &other);
+    let said = rig.refused(&turn, approval.clone());
+    assert!(said.contains(LOOK), "{said}");
+    ends(&mut rig, &turn);
+
+    rig.command(Command::Retry(child));
+    let child = rig.start(newest(&rig, "Subagent").id);
+    let turn = reported(&mut rig, &child);
+    let card = proposed(&mut rig, &turn, approval);
+    goes_out(&mut rig, card, Policy::Always);
+    assert_eq!(lab.lock().unwrap().writes[0].1["sha"], HEAD);
 }
 
 /// Another subagent's look is no look of this one, and an answer that never reached its agent is
@@ -802,6 +979,50 @@ fn a_cited_merge_request_with_new_commits_is_told_at_once() {
     let card = proposed(&mut rig, &turn, draft);
     assert_eq!(rig.status(card), Status::Pending);
     assert_eq!(rig.approve(card), Status::Sent, "{}", rig.card(card).note);
+
+    // An agent that gets the comment once more isn't told that a scan has refreshed it.
+    let turn = rig.resume("Lead", other, 1);
+    assert!(turn.input.events.iter().any(|e| e.id == asked));
+    lab.lock().unwrap().change(|mr| mr["sha"] = json!(sha(3)));
+    rig.scan();
+    let turn = rig.resume("Lead", other, 1);
+    let draft = rig.action("change.comment", "See !118 again", &[other, asked]);
+    let said = rig.refused(&turn, draft);
+    assert!(said.contains(why), "{said}");
+}
+
+/// What an agent cites without having got it counts as it was when the turn began. All events of a
+/// merge request count for the same commit, also one that no scan has read again.
+#[test]
+fn a_cited_merge_request_counts_as_it_was_when_the_turn_began() {
+    let mut lab = Lab::new();
+    lab.note(DANA, 200, "Can you look at the retry loop?");
+    let (mut rig, lab) = boot(lab);
+    let asked = rig.event("change.commented", "retry loop");
+    let [opened, other] = [118, 119].map(|n| {
+        let mut events = rig.app.state.events.iter();
+        let event = events.find(|e| e.data.key == format!("gitlab:mr:pay/api!{n}"));
+        event.unwrap().id
+    });
+    rig.link(&[other]);
+    permit(&mut rig, "change.comment", Policy::Always);
+    let turn = rig.begin("Lead", other);
+    lab.lock().unwrap().change(|mr| mr["sha"] = json!(NEXT));
+    rig.scan();
+    let head = |id: Id| {
+        let e = rig.app.state.event(id).unwrap();
+        e.data.target["v1"]["fields"]["head_sha"].clone()
+    };
+    assert_eq!([head(asked), head(opened)], [NEXT, HEAD]);
+    let draft = rig.action("change.comment", "See !118", &[other, asked, opened]);
+    let said = rig.refused(&turn, draft.clone());
+    assert!(
+        said.contains("A merge request it cites has new commits."),
+        "{said}"
+    );
+    let turn = rig.begin("Subagent", other);
+    let card = proposed(&mut rig, &turn, draft);
+    goes_out(&mut rig, card, Policy::Always);
 }
 
 /// Sam moves the ticket after the lookup, or while the agent writes.

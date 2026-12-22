@@ -224,6 +224,7 @@ impl State {
         for id in retired {
             self.invalidate(id);
         }
+        self.date_drafts();
         self.review_changes(None);
         self.report_children();
         self.refresh_deadline()
@@ -512,7 +513,7 @@ impl Engine {
                             .iter_mut()
                             .find(|p| p.id == id)
                             .ok_or("Proposal missing")?;
-                        p.status = Status::Superseded;
+                        p.status = Status::Pending;
                         p.note = e;
                     }
                 }

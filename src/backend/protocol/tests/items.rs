@@ -905,6 +905,57 @@ note("new", draft({gl}, "change.approve", item="gitlab:mr:pay/api!118"))
     assert!(seen.contains("Push 14"), "{seen}");
 }
 
+/// Sam pushes after the agent has looked. Nothing is stored of the merge request that could tell.
+#[test]
+fn a_refused_draft_on_a_named_item_needs_another_look() {
+    if !child("items::a_refused_draft_on_a_named_item_needs_another_look") {
+        return;
+    }
+    let mut lab = Lab::new(World::review());
+    let gl = lab.gitlab;
+    let mut world = lab.world.lock().unwrap();
+    world.mr(131, 19, &[], "Cache the fee table", 4000);
+    drop(world);
+    lab.permit(gl, "object", Policy::Always);
+    lab.plan(&format!(
+        r##"
+mr, ask = "gitlab:mr:pay/api!131", data["task"]
+def comment(body): return draft({gl}, "change.comment", item=mr, body=body)
+if ask == "Look": note("look", read({gl}, "object", item=mr))
+if ask == "Comment":
+    for body in ["One", "Two", "Three"]: note("draft", comment(body))
+if ask.startswith("Review the outdated"):
+    note("again", comment("Again"))
+    note("look", read({gl}, "object", item=mr))
+if not first and any(p["status"] == "outdated" for p in data["proposals"]): note("last", comment("After another look"))
+"##
+    ));
+    lab.say("Look");
+    lab.settle(|_| None);
+    lab.say("Comment");
+    let cards = lab.settle(|_| None);
+    assert_eq!(cards.len(), 3, "{:?}", lab.notes("draft"));
+    let next = "d".repeat(40);
+    lab.world.lock().unwrap().commit(131, &next);
+    lab.decide(&cards[0], true);
+    let again = lab.settle(|_| None);
+    // The refusal is about all of them, and the old answer is no longer good enough.
+    for card in &cards {
+        let p = lab.app.state.proposal(card.id).unwrap();
+        assert_eq!(p.status, Status::Superseded, "{}", p.note);
+        assert_eq!(p.note, "The merge request has new commits.");
+    }
+    let why = lab.last("again");
+    assert!(why.contains("Look it up with object first"), "{why}");
+    assert_eq!(again.len(), 1, "{:?}", lab.notes("last"));
+    assert!(again[0].target.ends_with(&next), "{}", again[0].target);
+    lab.decide(&again[0], true);
+    lab.settle(|_| None);
+    let posts = lab.world.lock().unwrap().posts.clone();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].1["body"], "After another look");
+}
+
 /// A draft that waited while you updated goes where its card said then. This is how the version
 /// before this one stored it, including the hash that the approval is for.
 #[test]

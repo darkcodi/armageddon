@@ -122,6 +122,12 @@ impl Host {
                 return Ok(prior.clone());
             }
             let data = self.client.call(f).await.map_err(refused)?;
+            let words = match data["status"].as_str() {
+                Some("sending") => DoneWords::ActionSending,
+                Some("countdown") => DoneWords::ActionCountdown,
+                Some("outdated") => DoneWords::ProposalOutdated,
+                _ => words,
+            };
             let reply = Done {
                 words,
                 data: data.into(),
@@ -180,12 +186,13 @@ impl Host {
                     return Err(why);
                 }
                 let n = s.proposals.len();
-                s.suggest_action(t.stream, a, read, true)?;
+                // What replaces an outdated or withdrawn draft waits at any permission.
+                s.suggest_action(t.stream, a, read, !t.recheck.is_empty())?;
                 let p = s.proposals.get_mut(n).ok_or("Tool disabled")?;
                 p.recheck.clone_from(&t.recheck);
                 let p = &s.proposals[n];
                 s.check_call(p)?;
-                let raced = |id| s.event(id).is_some_and(|e| e.id.max(e.changed) > observed);
+                let raced = |id| s.event(id).is_some_and(|e| stale::changed(e) > observed);
                 if p.status == Status::Superseded && !p.changed_by.is_some_and(raced) {
                     return Err(format!(
                         "{} Look at its current version, then propose this again.",
@@ -193,6 +200,14 @@ impl Host {
                     ));
                 }
                 let mut reply = json!({"proposal_id":proposal_id(p.id)});
+                if !read {
+                    reply["status"] = json!(match p.status {
+                        Status::Sending => "sending",
+                        Status::Countdown(_) => "countdown",
+                        Status::Superseded => "outdated",
+                        _ => "waiting",
+                    });
+                }
                 if let Some((_, item)) = s.place(p).filter(|(_, item)| !item.is_empty()) {
                     reply["item"] = json!(item);
                 }
@@ -337,6 +352,7 @@ impl ToolHost for Host {
                         && p.revision == 1
                 })
                 .ok_or("Draft changed")?;
+            let id = p.id;
             s.withdraw(
                 t.stream,
                 Withdrawal {
@@ -345,6 +361,8 @@ impl ToolHost for Host {
                     reason: a.reason,
                 },
             )?;
+            let row = s.tasks.iter_mut().find(|r| r.id == t.id);
+            row.ok_or("Missing task")?.recheck.push(id);
             Ok(Value::Null)
         })
     }

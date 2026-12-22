@@ -245,6 +245,19 @@ impl State {
                     .take(16)
                     .cloned(),
             );
+            // What was not done, and why, until there is another draft for it.
+            let rows = self.proposals.iter().enumerate().rev();
+            let failed = rows.filter(|(i, p)| {
+                p.stream == t.stream
+                    && p.status == Status::Failed
+                    && matches!(p.change, Change::Action(_))
+                    && !self.proposals[i + 1..].iter().any(|q| {
+                        q.stream == p.stream && q.change == p.change && self.same_target(p, q)
+                    })
+            });
+            input
+                .proposals
+                .extend(failed.take(4).map(|(_, p)| p.clone()));
         }
         if matches!(t.role.as_str(), "Sort" | "Hat") {
             self.routing_context(&mut input);

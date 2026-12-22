@@ -35,6 +35,82 @@ pub(super) fn replacement(old: &Event, new: &Delivery) -> bool {
     }
 }
 
+// A bridge repeats an event with whatever it reads along: reactions, reviewers, labels, the
+// latest reply. Only another text, or another place, is an edit.
+pub(super) fn edited(old: &Event, new: &Delivery) -> bool {
+    let (a, b) = (&old.data.target, &new.target);
+    let v1 = |key: &str| a["v1"][key] != b["v1"][key];
+    a["object"] != b["object"]
+        || a["deleted"] != b["deleted"]
+        || a["v1"]["location"]["ref"] != b["v1"]["location"]["ref"]
+        || v1("kind")
+        || v1("text")
+        // Sentry names an issue after its latest error.
+        || old.source != Source::Sentry && v1("title")
+}
+
+const NEW_COMMITS: &str = "The merge request has new commits.";
+
+// The merge request or ticket of an event. A pipeline runs for a merge request.
+pub(super) fn item(d: &Delivery) -> Option<&str> {
+    let object = d.target["object"].as_str()?;
+    if !object.starts_with("gitlab:pipeline:") {
+        return Some(object);
+    }
+    let refs = d.target["v1"]["refs"].as_array()?;
+    refs.iter()
+        .filter_map(serde_json::Value::as_str)
+        .find(|r| r.starts_with("gitlab:mr:"))
+}
+
+// The details that a draft is written for, and that the service checks before it does anything.
+const BASIS: [&str; 2] = ["head_sha", "status"];
+pub(super) const COMMIT: usize = 0;
+pub(super) const STATUS: usize = 1;
+
+fn detail(data: &Delivery, field: usize) -> Option<&str> {
+    // The status of a pipeline is its own. Its merge request has none.
+    if field == STATUS && data.target["object"].as_str()?.starts_with("gitlab:") {
+        return None;
+    }
+    data.target["v1"]["fields"][BASIS[field]].as_str()
+}
+// What was known of it at `until`, and since when.
+fn known(e: &Event, field: usize, until: Id) -> Option<(Id, &str)> {
+    let (since, value) = match &e.moved[field] {
+        Some((at, before)) if *at > until => (e.id, Some(before.as_str())),
+        Some((at, _)) => (*at, detail(&e.data, field)),
+        None => (e.id, detail(&e.data, field)),
+    };
+    (e.id <= until)
+        .then_some(since)
+        .zip(value.filter(|v| !v.is_empty()))
+}
+// The event of a commit itself.
+fn is_push(e: &Event) -> bool {
+    e.data.key.starts_with("gitlab:version:")
+}
+// The last time that it changed in a way that can outdate a draft.
+pub(super) fn changed(e: &Event) -> Id {
+    let moved = e.moved[COMMIT].as_ref().map_or(0, |(at, _)| *at);
+    e.id.max(e.changed).max(moved)
+}
+
+// Takes over what a bridge says about an event by now. True if there is another commit.
+pub(super) fn refresh(event: &mut Event, data: Delivery, next: &mut Id) -> bool {
+    let old = std::mem::replace(&mut event.data, data);
+    let moved = [COMMIT, STATUS].map(|field| {
+        let before = detail(&old, field);
+        let moved = before != detail(&event.data, field);
+        if moved {
+            *next += 1;
+            event.moved[field] = Some((*next, before.unwrap_or_default().into()));
+        }
+        moved
+    });
+    moved[COMMIT]
+}
+
 fn conflict(
     base: &Event,
     incoming: &Event,
@@ -43,14 +119,15 @@ fn conflict(
 ) -> Option<&'static str> {
     let a = &base.data;
     let b = &incoming.data;
-    if base.id == incoming.id
+    if a.target["v1"].is_object()
+        || base.id == incoming.id
         || base.connection != incoming.connection
         || !a.target["object"].is_string()
         || a.target["object"] != b.target["object"]
     {
         return None;
     }
-    if base.source == Source::Slack && !a.target["v1"].is_object() {
+    if base.source == Source::Slack {
         return providers::slack_changed(a, b, thread || dependency);
     }
     let before = &a.target["state"];
@@ -72,6 +149,141 @@ fn conflict(
 }
 
 impl State {
+    // The last reading of a detail of the same item, as known at `until`, and an event that has it.
+    fn latest(&self, e: &Event, field: usize, until: Id) -> Option<(&Event, &str)> {
+        let of = item(&e.data)?;
+        let same = |o: &&Event| o.connection == e.connection && item(&o.data) == Some(of);
+        // A push tells the commit of its time, and an old one can arrive late. Everything else
+        // tells the commit or status at the time of reading.
+        let pushes = self.events.iter().filter(same).filter(|o| is_push(o));
+        let push = pushes
+            .filter(|o| o.id <= until)
+            .max_by_key(|o| (o.data.at, o.id));
+        let rest = self.events.iter().filter(same).filter(|o| !is_push(o));
+        let (_, value, event) = rest
+            .chain(push)
+            .filter_map(|o| known(o, field, until).map(|(since, value)| (since, value, o)))
+            .max_by_key(|(since, ..)| *since)?;
+        let push = push.filter(|o| detail(&o.data, field) == Some(value));
+        Some((push.unwrap_or(event), value))
+    }
+
+    // The commit and status that a draft is written for, for its target and what it cites: those
+    // known at `until`, the start of the turn. An item that the agent only found in that turn
+    // counts as it is now.
+    pub(super) fn basis<'a>(
+        &self,
+        events: impl IntoIterator<Item = &'a Id>,
+        until: Id,
+    ) -> serde_json::Value {
+        let mut basis = serde_json::json!({});
+        for e in events.into_iter().filter_map(|id| self.event(*id)) {
+            let own = &mut basis[e.id.to_string()];
+            *own = serde_json::json!({});
+            for field in [COMMIT, STATUS] {
+                if detail(&e.data, field).is_some()
+                    && let Some((_, newest)) = self
+                        .latest(e, field, until)
+                        .or_else(|| self.latest(e, field, Id::MAX))
+                {
+                    own[BASIS[field]] = newest.into();
+                }
+            }
+        }
+        basis
+    }
+
+    // Drafts of earlier versions don't say what they are written for. Their events still do,
+    // because any change has outdated them until now.
+    pub(super) fn date_drafts(&mut self) {
+        for i in 0..self.proposals.len() {
+            let p = &self.proposals[i];
+            let binding = &p.payload["binding"];
+            if p.status == Status::Pending
+                && binding["hash"].is_string()
+                && !binding["basis"].is_object()
+            {
+                let mut basis = self.basis(&p.events, Id::MAX);
+                basis["quiet_thread"] = true.into();
+                self.proposals[i].payload["binding"]["basis"] = basis;
+            }
+        }
+    }
+
+    // Whether an agent of this workstream can know the newest commit. An approval counts for it,
+    // so one that nobody reviews needs that.
+    pub(super) fn has_newest_commit(&self, e: &Event, stream: Id) -> bool {
+        let head = self.latest(e, COMMIT, Id::MAX).map(|(_, head)| head);
+        let same = |o: &&Event| {
+            o.connection == e.connection
+                && item(&o.data) == item(&e.data)
+                && detail(&o.data, COMMIT) == head
+        };
+        let same: Vec<_> = self.events.iter().filter(same).collect();
+        let pushed = same.iter().any(|o| is_push(o));
+        let mut linked = same.iter().filter(|o| o.links.contains(&stream));
+        // Without its own event, the commit came with another one. What an event was only
+        // updated with later doesn't count, because nobody was told.
+        linked.any(|o| o.moved[COMMIT].is_none() && (is_push(o) || !pushed))
+    }
+
+    // A refusal or a lookup can tell a newer commit or status than the last scan. The next draft
+    // is for it, and other drafts for the old commit are outdated.
+    pub(super) fn learned(&mut self, about: Id, field: usize, found: &str) {
+        let fits = if field == COMMIT {
+            matches!(found.len(), 40 | 64) && found.bytes().all(|b| b.is_ascii_hexdigit())
+        } else {
+            !found.is_empty() && armageddon_proto::text::cleaned(found, 100) == found
+        };
+        let asked = self.event(about).filter(|_| fits);
+        let Some(e) = asked.filter(|e| detail(&e.data, field).is_some()) else {
+            return;
+        };
+        let known = self.latest(e, field, Id::MAX);
+        if known.is_some_and(|(_, value)| value == found) {
+            return;
+        }
+        // The event of a commit keeps its own.
+        let other = |o: &Event| {
+            is_push(e)
+                && !is_push(o)
+                && o.connection == e.connection
+                && item(&o.data) == item(&e.data)
+        };
+        let mut events = self.events.iter();
+        let id = events.find(|o| other(o)).map_or(about, |o| o.id);
+        let Some(idx) = self.events.iter().position(|o| o.id == id) else {
+            return;
+        };
+        self.next += 1;
+        let event = &mut self.events[idx];
+        let before = detail(&event.data, field).unwrap_or_default().to_owned();
+        event.moved[field] = Some((self.next, before));
+        event.data.target["v1"]["fields"][BASIS[field]] = found.into();
+        if field == COMMIT {
+            self.review_changes(Some(&[idx]));
+        }
+    }
+
+    // The same for an item that nothing is stored of. An agent has to look at it again.
+    pub(super) fn learned_of(&mut self, item: &crate::domain::Item, head: &str) {
+        for idx in 0..self.proposals.len() {
+            let p = &mut self.proposals[idx];
+            let same = p.item.as_ref().is_some_and(|i| {
+                (i.connection, i.id.as_str()) == (item.connection, item.id.as_str())
+            });
+            if same
+                && matches!(p.status, Status::Pending | Status::Countdown(_))
+                && p.payload["facts"]["head_sha"]
+                    .as_str()
+                    .is_some_and(|old| old != head)
+            {
+                workspace::stale(p, NEW_COMMITS);
+                self.reconsider(idx);
+            }
+        }
+    }
+
     // At intake inspect only the arriving rows. At draft time, restart and
     // dispatch also check evidence already present, including arrivals during
     // a model turn. Source time orders observations, not scan or routing time.
@@ -85,7 +297,7 @@ impl State {
             return None;
         };
         if let Some(id) = self.moved(p, observed) {
-            return Some((id, "The merge request has a new commit.".into()));
+            return Some((id, NEW_COMMITS.into()));
         }
         // A named item has no event of its own. Then all of them are evidence.
         for (i, &id) in (usize::from(p.item.is_some())..).zip(&p.events) {
@@ -102,6 +314,20 @@ impl State {
                     || base.data.target["state"]["content"].is_string())
             {
                 return Some((id, format!("{} updated event #{id}.", base.source.name())));
+            }
+            // The target's commits count, whoever pushed them. Other activity does not.
+            let basis = &p.payload["binding"]["basis"][id.to_string()];
+            if i == 0
+                && kind.starts_with("change.")
+                && let Some(drafted) = basis[BASIS[COMMIT]].as_str()
+                && arrivals.is_none_or(|new| {
+                    new.iter()
+                        .any(|&idx| item(&self.events[idx].data) == item(&base.data))
+                })
+                && let Some((new, head)) = self.latest(base, COMMIT, Id::MAX)
+                && head != drafted
+            {
+                return Some((new.id, NEW_COMMITS.into()));
             }
             let check = |other: &Event| {
                 let why = conflict(base, other, kind == "message.reply", i > 0)?;

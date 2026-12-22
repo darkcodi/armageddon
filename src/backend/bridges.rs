@@ -349,16 +349,17 @@ impl State {
                 if first_scan {
                     self.events[idx].pending = true;
                 }
-                if c.wire.is_some() && self.events[idx].data.target["state"] == data.target["state"]
-                {
-                    self.events[idx].data = data;
+                if c.wire.is_some() && !stale::edited(&self.events[idx], &data) {
+                    if stale::refresh(&mut self.events[idx], data, &mut self.next) {
+                        arrivals.push(idx);
+                    }
                 } else if c.wire.is_some() || stale::replacement(&self.events[idx], &data) {
                     self.next += 1;
                     let event = &mut self.events[idx];
                     if c.wire.is_some() && data.target["deleted"] == true {
                         event.pending = false;
                     }
-                    event.data = data;
+                    stale::refresh(event, data, &mut self.next);
                     event.revision += 1;
                     event.changed = self.next;
                     arrivals.push(idx);
@@ -380,6 +381,7 @@ impl State {
                 data,
                 received: at,
                 changed: 0,
+                moved: [None, None],
                 pending,
                 revision: 1,
                 links: vec![],
@@ -502,7 +504,17 @@ impl State {
             .and_then(|id| self.connection(id))
             .filter(|c| c.enabled && c.revision == p.base && !c.account.is_empty())
             .ok_or("Check the bridge settings and rescan")?;
-        if c.wire.is_some() && p.payload["binding"] != self.bridge_binding(p)? {
+        // Linking and sorting raise the revision of an event. Edits were looked for above.
+        let bound = |mut binding: serde_json::Value| {
+            for e in binding["evidence"].as_array_mut().into_iter().flatten() {
+                if let Some(revision) = e.get_mut(1) {
+                    revision.take();
+                }
+            }
+            binding
+        };
+        if c.wire.is_some() && bound(p.payload["binding"].clone()) != bound(self.bridge_binding(p)?)
+        {
             return Err(providers::outdated(
                 "The approved destination or evidence changed",
             ));
@@ -535,9 +547,12 @@ impl State {
     }
     pub(super) fn outline(&self, stream: Id, a: &Action, read: bool) -> Proposal {
         let target = a.aim.item.is_none().then_some(a.event);
+        let events: Vec<_> = target.into_iter().chain(a.depends_on.clone()).collect();
+        let basis = self.basis(&events, a.observed.unwrap_or(self.next));
         let mut row = Proposal {
             stream,
-            events: target.into_iter().chain(a.depends_on.clone()).collect(),
+            payload: serde_json::json!({"binding":{"basis":basis}}),
+            events,
             item: a.aim.item.clone(),
             reply: a.aim.reply.clone(),
             requester: a.aim.requester,
@@ -550,7 +565,7 @@ impl State {
             ..Default::default()
         };
         if a.aim.facts.is_object() {
-            row.payload = serde_json::json!({"facts":a.aim.facts});
+            row.payload["facts"] = a.aim.facts.clone();
         }
         row
     }
@@ -598,7 +613,7 @@ impl State {
         };
         let news = |p: &Proposal| {
             self.events.iter().any(|e| {
-                e.id.max(e.changed) > p.id
+                stale::changed(e) > p.id
                     && e.data.target["own"] != true
                     && self.goes(kind, e) == place
             })
@@ -689,8 +704,7 @@ impl State {
         draft.base = c.revision;
         draft.target = self.target_text(c, &draft);
         if c.wire.is_some() {
-            let binding = self.bridge_binding(&draft)?;
-            draft.payload["binding"] = binding;
+            draft.payload["binding"] = self.bridge_binding(&draft)?;
         }
         let observed = action.observed.unwrap_or(self.next);
         if let Some((event, why)) = self.outdated(&draft, observed, None) {
@@ -700,13 +714,18 @@ impl State {
         } else if self.unresolved(&draft) {
             draft.status = Status::Pending;
             draft.note = "Resolve the unconfirmed operation for this destination first.".into();
+        } else if draft.status != Status::Pending
+            && action.kind == "change.approve"
+            && !target.is_some_and(|e| self.has_newest_commit(e, stream))
+        {
+            draft.status = Status::Pending;
+            draft.note = "The newest commits are not in this workstream.".into();
         }
         // Recheck only a change that raced this turn. Repeating an
         // already-obsolete suggestion cannot create another automatic turn.
-        let raced = draft.changed_by.is_some_and(|id| {
-            self.event(id)
-                .is_some_and(|e| e.changed.max(e.id) > observed)
-        });
+        let raced = draft
+            .changed_by
+            .is_some_and(|id| self.event(id).is_some_and(|e| stale::changed(e) > observed));
         self.propose(draft);
         if raced {
             self.reconsider(self.proposals.len() - 1);

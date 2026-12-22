@@ -760,9 +760,9 @@ pub fn description(tool: McpTool) -> &'static str {
              change it. Interactions arrive later as a new message."
         }
         McpTool::ProposeAction => {
-            "Proposes an action, such as a reply or a ticket comment, for the person to \
-             approve. It never sends anything: the person sees the proposal in Armageddon \
-             and decides."
+            "Proposes an action, such as a reply or a ticket comment. The person decides about \
+             it in Armageddon, unless they allow this kind of action without review. The answer \
+             says which it is."
         }
         McpTool::WithdrawProposal => {
             "Withdraws a pending or stale proposal that is no longer appropriate, giving \

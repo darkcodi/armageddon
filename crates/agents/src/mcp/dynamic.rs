@@ -4,7 +4,7 @@
 //! Each bridge's declared `request_kinds` (excluding `test.ping` and `scan`) become read tools
 //! (`bridge_read__<bridge>__<kind>`), and each declared `action_kinds` (excluding `test.echo`)
 //! become proposal tools (`bridge_propose__<bridge>__<kind>`). Proposal tools ALWAYS create a
-//! proposal for the person to review and approve; they never execute an external write directly.
+//! proposal. The person reviews and approves it, unless they allow that kind without review.
 
 use std::collections::BTreeSet;
 
@@ -196,9 +196,8 @@ pub fn tools_from_hellos(hellos: &[(BridgeId, Hello)]) -> Vec<DynamicToolSpec> {
             } else {
                 format!("{base_desc}.")
             };
-            let mut description = format!(
-                "{lead} Creates a proposal for the person to review and approve; never sends or executes it directly."
-            );
+            let mut description =
+                format!("{lead} Creates a proposal, which is sent only as the person allows.");
             let default_preconditions: Vec<String> = hello
                 .preconditions
                 .iter()
@@ -461,10 +460,14 @@ mod tests {
                 .is_some()
         );
 
-        // Write tool wraps payload_schema and always emphasizes proposal-only behavior.
+        // Write tool wraps payload_schema and says that it only proposes.
         assert!(!tools[2].sensitive);
         assert!(tools[2].description.contains("proposal"));
-        assert!(tools[2].description.contains("never sends or executes"));
+        assert!(
+            tools[2]
+                .description
+                .contains("sent only as the person allows")
+        );
         assert!(
             tools[2].input_schema["properties"]["payload"]["properties"]
                 .get("text")

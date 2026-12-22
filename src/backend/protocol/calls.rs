@@ -2,6 +2,7 @@
 //! Persist the exact envelope before the first POST. Recovery only queries
 //! an existing key, never replays an interrupted write.
 use super::*;
+use armageddon_agents::prompt::mask_tokens;
 use armageddon_bridge::client::{
     CallError, PreparedAction, PreparedRequest, RequestDelivery, TokioPacer,
 };
@@ -31,6 +32,98 @@ fn wrong(e: &p::error::ItemError) -> String {
         .as_ref()
         .map_or(what.clone(), |at| format!("{at}: {what}"))
 }
+const LOOKUP_FAILED: &str = "Bridge request failed";
+const REASON: usize = 500;
+
+// What a bridge says about a failure, for the card and the agent. It is somebody else's text: it
+// stays short, and can't pass for one of the prefixes that decide what becomes of the card.
+fn reason(e: Option<&p::ErrorDetail>, otherwise: &str) -> String {
+    let lines = e.into_iter().flat_map(|e| {
+        let problems = e.problems.iter().map(|p| &p.message);
+        std::iter::once(&e.message).chain(problems)
+    });
+    let said: Vec<_> = lines
+        .map(|line| p::text::cleaned(&mask_tokens(line), REASON))
+        .filter(|line| !line.is_empty())
+        .take(4)
+        .collect();
+    let said = said.join(" · ");
+    if said.is_empty() {
+        otherwise.into()
+    } else if said.starts_with("Unknown:") || said.starts_with(providers::OUTDATED) {
+        p::text::cleaned(&format!("The bridge says: {said}"), REASON)
+    } else {
+        p::text::cleaned(&said, REASON)
+    }
+}
+// Only a condition that no longer holds makes the draft outdated.
+fn refusal(e: Option<&p::ErrorDetail>) -> String {
+    match e.filter(|e| e.code == Code::PreconditionFailed) {
+        Some(e) => providers::outdated(&changed(e, false)),
+        None => reason(e, "Bridge failed or refused this action"),
+    }
+}
+// What is no longer as it was when the draft was made: its target, or something it cites.
+fn changed(e: &p::ErrorDetail, cited: bool) -> String {
+    let found = e.found.as_deref().map(mask_tokens);
+    let words = match (condition(e), found, cited) {
+        ("gitlab.head_sha", Some(_), false) => "The merge request has new commits.",
+        ("gitlab.head_sha", Some(_), true) => "A merge request it cites has new commits.",
+        ("jira.ticket_status" | "sentry.ticket_status", Some(status), _) => {
+            let what = if cited {
+                "A ticket it cites"
+            } else {
+                "The status"
+            };
+            return format!("{what} is now {status}.");
+        }
+        ("slack.not_replied_since", Some(_), false) => "You already replied in this thread.",
+        (name, _, false) if name.ends_with(".exists") => "It no longer exists.",
+        (name, _, true) if name.ends_with(".exists") => "Something it cites no longer exists.",
+        (_, _, false) => return reason(Some(e), "It has changed since this draft."),
+        (_, _, true) => return unverified(Some(e)),
+    };
+    words.into()
+}
+fn unverified(e: Option<&p::ErrorDetail>) -> String {
+    let said = reason(e, "");
+    let gap = if said.is_empty() { "" } else { " · " };
+    format!("Supporting evidence could not be verified{gap}{said}")
+}
+fn condition(e: &p::ErrorDetail) -> &str {
+    let field = e.field.as_deref().unwrap_or_default();
+    field.strip_prefix("preconditions.").unwrap_or_default()
+}
+fn detail(e: &CallError) -> Option<&p::ErrorDetail> {
+    match e {
+        CallError::Status { error, .. } | CallError::Unauthorized(error) => error.as_deref(),
+        _ => None,
+    }
+}
+// With these answers nothing was done (SPEC §9.4, §17.2), so they are an outcome as well.
+fn rejected(key: &p::IdempotencyKey, e: &CallError) -> Option<Outcome> {
+    let refused = match e {
+        CallError::Unauthorized(_) => true,
+        CallError::Status { status, .. } => {
+            matches!(status, 400..=499) && !matches!(status, 408 | 429)
+        }
+        _ => false,
+    };
+    if !refused {
+        return None;
+    }
+    let none = || {
+        let today = "Bridge rejected the action or its preconditions";
+        p::ErrorDetail::new(Code::InvalidPayload, today)
+    };
+    Some(Outcome::Action(p::ActionOutcome {
+        idempotency_key: key.clone(),
+        status: p::ActionStatus::Rejected,
+        at: jiff::Timestamp::now().into(),
+        receipt: None,
+        error: Some(detail(e).cloned().unwrap_or_else(none)),
+    }))
+}
 async fn read(client: Arc<BridgeClient>, req: PreparedRequest) -> Result<Option<Outcome>, String> {
     match client
         .send_request(&req, Duration::from_secs(120), &TokioPacer::start())
@@ -39,7 +132,9 @@ async fn read(client: Arc<BridgeClient>, req: PreparedRequest) -> Result<Option<
     {
         RequestDelivery::Accepted => Ok(None),
         RequestDelivery::Final(outcome) => Ok(Some(Outcome::Request(*outcome))),
-        _ => Err("Bridge request failed".into()),
+        RequestDelivery::Refused(e) | RequestDelivery::Failed(e) => {
+            Err(reason(detail(&e), LOOKUP_FAILED))
+        }
     }
 }
 fn validate(schema: Option<&Value>, data: &Value) -> Result<(), String> {
@@ -82,16 +177,24 @@ fn parameters(row: &Proposal, kind: &str, event: &Value) -> Result<Value, String
             .map_err(|_| "Enter the declared JSON object for this operation")?,
     })
 }
-fn conditions(h: &p::Hello, e: &Value, kind: Option<&str>) -> Result<p::Preconditions, String> {
+fn conditions(
+    h: &p::Hello,
+    e: &Value,
+    kind: Option<&str>,
+    quiet_thread: bool,
+) -> Result<p::Preconditions, String> {
     let mut checks = json!({});
     let subject = &e["subject"];
     let fields = &e["fields"];
     for d in h.preconditions.iter() {
         let k = d.name.as_str();
-        if let Some(action) = kind
-            && !(k == "slack.thread_quiet_since" && action == "message.reply")
-            && !d.for_actions.iter().any(|n| n.as_str() == action)
-        {
+        let wanted = match kind {
+            Some("message.reply") if k == "slack.thread_quiet_since" && quiet_thread => true,
+            Some(action) => d.for_actions.iter().any(|n| n.as_str() == action),
+            // A message says the same after others have replied to it.
+            None => !matches!(k, "slack.thread_quiet_since" | "slack.not_replied_since"),
+        };
+        if !wanted {
             continue;
         }
         let val = match k {
@@ -142,6 +245,15 @@ fn live(c: &Connection) -> Result<&p::Hello, String> {
 pub(in crate::backend) fn ready(c: &Connection) -> bool {
     c.enabled && !c.account.is_empty() && (c.wire.is_none() || live(c).is_ok())
 }
+// An event as the draft was written for it. Later reads refresh its commit and status.
+pub(super) fn known(row: &Proposal, e: &Event) -> Value {
+    let mut data = e.data.target["v1"].clone();
+    let basis = &row.payload["binding"]["basis"][e.id.to_string()];
+    for (field, value) in basis.as_object().into_iter().flatten() {
+        data["fields"][field] = value.clone();
+    }
+    data
+}
 // Bind the reviewed payload to the actual destination, sender and evidence.
 // A refresh can keep an event ID while changing its channel or MR head.
 impl State {
@@ -159,7 +271,8 @@ impl State {
         let data = self.destination(row)?;
         let payload = parameters(row, kind, &data)?;
         let preconditions = if matches!(row.change, Change::Action(_)) {
-            conditions(h, &data, Some(kind))?
+            let quiet_thread = &row.payload["binding"]["basis"]["quiet_thread"];
+            conditions(h, &data, Some(kind), quiet_thread == true)?
         } else {
             p::Preconditions::new()
         };
@@ -173,21 +286,26 @@ impl State {
                 let c = self
                     .connection(e.connection)
                     .ok_or("Evidence source disconnected")?;
-                // Sorting gives an event another revision. One from outside the workstream
-                // may still be waiting for that, so only its contents count.
-                let version = if row.unlinked.contains(id) {
-                    e.changed
-                } else {
-                    e.revision
-                };
-                Ok(json!([e.id, version, c.id, c.revision, c.account]))
+                Ok(json!([e.id, e.revision, c.id, c.revision, c.account]))
             })
             .collect::<Result<Vec<Value>, String>>()?;
         let mut binding = json!({"hash":hash,"evidence":evidence});
         if row.item.is_some() {
             binding["item"] = json!([c.id, c.revision, c.account]);
         }
+        if row.payload["binding"]["basis"].is_object() {
+            binding["basis"] = row.payload["binding"]["basis"].clone();
+        }
         Ok(binding)
+    }
+    // A reply that an earlier version drafted is also bound to a quiet thread. Once it is found
+    // unchanged, it goes out without that.
+    pub(in crate::backend) fn drop_quiet_thread(&self, row: &mut Proposal) -> Result<(), String> {
+        if row.payload["binding"]["basis"]["quiet_thread"] == true {
+            row.payload["binding"]["basis"]["quiet_thread"] = false.into();
+            row.payload["binding"] = self.bridge_binding(row)?;
+        }
+        Ok(())
     }
 
     /// Refuses what the bridge can't use while the agent can still correct it.
@@ -228,7 +346,7 @@ fn envelope(s: &State, c: &Connection, row: &Proposal) -> Result<Value, String> 
                 .find(|d| d.kind.as_str() == kind)
                 .ok_or("Unsupported action")?;
             validate(decl.payload_schema.as_ref(), &payload)?;
-            let preconditions = conditions(h, data, Some(kind))?;
+            let preconditions = conditions(h, data, Some(kind), false)?;
             let action:p::ActionRequest=serde_json::from_value(json!({
                 "kind":kind,"payload":payload,"preconditions":preconditions,"idempotency_key":key("act"),
                 "deadline":deadline()?,"context":{"proposal_id":format!("prop_{}",row.id),"revision":row.revision,"approved_at":jiff::Timestamp::now()}
@@ -244,7 +362,9 @@ fn envelope(s: &State, c: &Connection, row: &Proposal) -> Result<Value, String> 
     }
     Ok(wire)
 }
-fn packet(s: &State, row: &Proposal) -> Result<(Value, Vec<(Id, p::CheckRequest)>), String> {
+// The bridge to ask, the cited event and what must still hold.
+type Check = (Id, Id, p::CheckRequest);
+fn packet(s: &State, row: &Proposal) -> Result<(Value, Vec<Check>), String> {
     let c = s.carrier(row).and_then(|id| s.connection(id));
     let wire = envelope(s, c.ok_or("Missing connection")?, row)?;
     let mut checks = vec![];
@@ -258,13 +378,15 @@ fn packet(s: &State, row: &Proposal) -> Result<(Value, Vec<(Id, p::CheckRequest)
                 continue;
             }
             // A pipeline without a merge request has nothing that can be checked.
-            let Ok(data) = target::aimed(None, &e.data.target["v1"]) else {
+            let data = known(row, e);
+            let Ok(data) = target::aimed(None, &data) else {
                 continue;
             };
-            let expected = conditions(live(other)?, &data, None)?;
+            let expected = conditions(live(other)?, &data, None, false)?;
             if !expected.is_empty() {
                 checks.push((
                     other.id,
+                    e.id,
                     p::CheckRequest {
                         preconditions: expected,
                         ..Default::default()
@@ -337,7 +459,7 @@ impl Engine {
             }) {
                 self.protocol.schedule(id, async move {
                     match read(client, req).await {
-                        Err(e) => Push::ScanFailed(e),
+                        Err(_) => Push::ScanFailed(LOOKUP_FAILED.into()),
                         Ok(result) => Push::Reply(0, Ok(result)),
                     }
                 });
@@ -357,9 +479,9 @@ impl Engine {
             .client(self.state.connection(id).ok_or("Unknown bridge")?)?;
         let pid = p.id;
         let mut other = vec![];
-        for (id, check) in checks {
+        for (id, event, check) in checks {
             let c = self.state.connection(id).ok_or("Missing dependency")?;
-            other.push((self.protocol.client(c)?, check));
+            other.push((self.protocol.client(c)?, event, check));
         }
         let call = wire.clone();
         if !self.change(|s| {
@@ -374,18 +496,26 @@ impl Engine {
             return Ok(());
         }
         self.protocol.schedule(id, async move {
-            for (bridge, check) in other {
-                if !matches!(
-                    bridge.check_preconditions(&check).await,
-                    Ok(p::CheckResponse::Ok)
-                ) {
-                    return Push::Reply(
-                        pid,
-                        Err(providers::outdated(
-                            "Supporting evidence could not be verified",
-                        )),
-                    );
-                }
+            for (bridge, event, check) in other {
+                let why = match bridge.check_preconditions(&check).await {
+                    Ok(p::CheckResponse::Ok) => continue,
+                    Ok(p::CheckResponse::Failed {
+                        precondition,
+                        found,
+                        message,
+                    }) => {
+                        let message = message.unwrap_or_default();
+                        let e = p::ErrorDetail::new(Code::PreconditionFailed, message)
+                            .with_field(format!("preconditions.{precondition}"))
+                            .with_found(&found);
+                        return Push::Cited(pid, event, Box::new(e));
+                    }
+                    Ok(p::CheckResponse::Unsupported { message, .. }) => {
+                        unverified(Some(&p::ErrorDetail::new(Code::Internal, message)))
+                    }
+                    Err(e) => unverified(detail(&e)),
+                };
+                return Push::Reply(pid, Err(providers::outdated(&why)));
             }
             if call["action"].is_object() {
                 // Return to the writer to revalidate approvals after slow remote checks.
@@ -431,10 +561,9 @@ impl Engine {
             let result = match client.post_action(&req).await {
                 Ok(p::ActionReply::Final { outcome }) => Ok(Some(Outcome::Action(*outcome))),
                 Ok(_) => Ok(None),
-                Err(CallError::Status { status: 422, .. }) => {
-                    Err("Bridge rejected the action or its preconditions".into())
-                }
-                Err(_) => Err("Unknown: checking the original action key".into()),
+                Err(e) => rejected(req.key(), &e)
+                    .map(Some)
+                    .ok_or_else(|| "Unknown: checking the original action key".into()),
             };
             Push::Reply(pid, result)
         });
@@ -529,9 +658,7 @@ pub(super) fn outcome(s: &mut State, id: Id, out: Outcome) -> Result<(), Code> {
     let reply = match &out {
         Outcome::Action(a) => match a.status {
             p::ActionStatus::Succeeded => Ok(format!("Confirmed · {}", json!(a.receipt))),
-            p::ActionStatus::Failed | p::ActionStatus::Rejected => {
-                Err("Bridge failed or refused this action".into())
-            }
+            p::ActionStatus::Failed | p::ActionStatus::Rejected => Err(refusal(a.error.as_ref())),
             p::ActionStatus::Unknown => {
                 Err("Unknown: verify the destination before retrying".into())
             }
@@ -564,7 +691,7 @@ pub(super) fn outcome(s: &mut State, id: Id, out: Outcome) -> Result<(), Code> {
                     .take(16000)
                     .collect())
             } else {
-                Err("Bridge request failed".into())
+                Err(reason(r.error.as_ref(), LOOKUP_FAILED))
             }
         }
     };
@@ -580,6 +707,77 @@ pub(super) fn outcome(s: &mut State, id: Id, out: Outcome) -> Result<(), Code> {
     if row.status == Status::Unknown {
         row.status = Status::Sending
     }
+    let (target, item) = (row.target_event(), row.item.clone());
+    let asked = row.payload["wire"]["request"]["params"]["ref"].clone();
     s.dispatched(pid, reply);
+    // There can be an event of a named item by now.
+    let target = target.or_else(|| {
+        let item = item.as_ref()?;
+        let same = |e: &&Event| {
+            e.connection == item.connection && stale::item(&e.data) == Some(item.id.as_str())
+        };
+        Some(s.events.iter().rev().find(same)?.id)
+    });
+    let Some(e) = target.and_then(|id| s.event(id)) else {
+        let head = match &out {
+            Outcome::Action(a) => {
+                let e = a.error.as_ref();
+                e.filter(|e| condition(e) == "gitlab.head_sha")
+                    .and_then(|e| e.found.as_deref())
+            }
+            Outcome::Request(r) => r.result.as_ref().and_then(|v| {
+                let v = v.as_value();
+                let head = v["fields"]["head_sha"].as_str();
+                head.or(v["head_sha"].as_str())
+            }),
+        };
+        if let Some((item, head)) = item.zip(head) {
+            s.learned_of(&item, head);
+        }
+        return Ok(());
+    };
+    let (target, same) = (e.id, stale::item(&e.data) == asked.as_str());
+    match &out {
+        Outcome::Action(a) => {
+            if let Some(e) = &a.error {
+                found(s, target, e);
+            }
+        }
+        // The agent has seen the item as it is now.
+        Outcome::Request(r) => {
+            if let Some(v) = r.result.as_ref().map(|v| v.as_value()).filter(|_| same) {
+                let read = &v["fields"];
+                for (field, value) in [
+                    (stale::COMMIT, &read["head_sha"]),
+                    (stale::COMMIT, &v["head_sha"]),
+                    (stale::STATUS, &read["status"]),
+                ] {
+                    if let Some(value) = value.as_str() {
+                        s.learned(target, field, value);
+                    }
+                }
+            }
+        }
+    }
     Ok(())
+}
+// Something that the draft cites isn't as it was.
+pub(super) fn cited(s: &mut State, pid: Id, event: Id, e: &p::ErrorDetail) {
+    s.dispatched(pid, Err(providers::outdated(&changed(e, true))));
+    found(s, event, e);
+}
+// The next draft is for what a failed condition found, also before the next scan.
+fn found(s: &mut State, event: Id, e: &p::ErrorDetail) {
+    let Some(found) = e
+        .found
+        .as_deref()
+        .filter(|_| e.code == Code::PreconditionFailed)
+    else {
+        return;
+    };
+    match condition(e) {
+        "gitlab.head_sha" => s.learned(event, stale::COMMIT, found),
+        "jira.ticket_status" | "sentry.ticket_status" => s.learned(event, stale::STATUS, found),
+        _ => {}
+    }
 }

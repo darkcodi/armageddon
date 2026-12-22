@@ -153,6 +153,10 @@ pub struct Event {
     /// Workspace sequence of the last provider replacement of this key.
     #[serde(default)]
     pub changed: Id,
+    /// When this event was last read with another commit, and with another status: the workspace
+    /// sequence, and what it said before.
+    #[serde(default)]
+    pub moved: [Option<(Id, String)>; 2],
     pub links: Vec<Id>,
     pub pending: bool,
     pub revision: u64,

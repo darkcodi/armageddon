@@ -3,6 +3,7 @@
 //! the v1 data that `State::destination` returns.
 use super::*;
 use p::text::{cleaned, is_escaped};
+use stale::changed as fresh;
 use std::borrow::Cow;
 
 const NAME_IT: &str = "Use the number of an event or the item's reference";
@@ -27,9 +28,6 @@ enum Named {
 
 fn text(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
-}
-fn fresh(e: &Event) -> Id {
-    e.id.max(e.changed)
 }
 fn deleted(e: &Event) -> bool {
     e.data.target["deleted"] == true
@@ -196,11 +194,11 @@ impl State {
             json!({"id":i.id,"subject":i.id,"location":{"ref":i.id}})
         } else {
             let e = p.target_event().and_then(|id| self.event(id));
-            let data = v1(e.ok_or("Missing bridge target")?);
+            let data = calls::known(p, e.ok_or("Missing bridge target")?);
             if data["deleted"] == true {
                 return Err("Deleted event".into());
             }
-            aimed(Some(kind(p)), data)?.into_owned()
+            aimed(Some(kind(p)), &data)?.into_owned()
         };
         if let Some(facts) = p.payload["facts"].as_object() {
             if !data["fields"].is_object() {
@@ -219,6 +217,12 @@ impl State {
             return Some((item.connection, item.id.clone()));
         }
         Some(self.goes(kind(p), self.event(p.target_event()?)?))
+    }
+    /// Whether two of a kind go to the same place and answer the same comment there.
+    pub(in crate::backend) fn same_target(&self, a: &Proposal, b: &Proposal) -> bool {
+        let reply = |p: &Proposal| p.reply.as_ref().map(|r| r.id.clone());
+        let place = self.place(a);
+        place.is_some() && place == self.place(b) && reply(a) == reply(b)
     }
     pub(in crate::backend) fn goes(&self, kind: &str, e: &Event) -> (Id, String) {
         let to = place(kind, v1(e)).ok().filter(|to| !to.is_empty());
@@ -712,7 +716,15 @@ impl State {
                 },
             )
         });
-        let answers = answers.filter(|(at, fields)| *at <= observed && known(fields));
+        // A refusal says that this is no longer so.
+        let refused = self.proposals.iter().filter(|p| {
+            p.payload["wire"]["outcome"]["error"]["code"] == "precondition_failed"
+                && self.place(p).is_some_and(|at| at == (c.id, to.clone()))
+        });
+        let refused = refused.filter_map(|p| p.payload["wire"]["answered"].as_u64());
+        let refused = refused.max();
+        let answers =
+            answers.filter(|(at, fields)| Some(*at) > refused && *at <= observed && known(fields));
         let last = answers.chain(event).max_by_key(|(at, _)| *at);
         let last = last.map(|(_, fields)| fields).unwrap_or_default();
         let own = data.as_ref().map_or(&Value::Null, |d| &d["fields"]);

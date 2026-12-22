@@ -127,6 +127,28 @@ async fn a_reaction_on_a_gone_message_fails_exists() {
     assert_eq!(fake.runs(), 1);
 }
 
+/// A reply goes to the thread, and `slack.exists` names the message in it that it answers.
+#[tokio::test]
+async fn a_reply_to_a_message_that_is_gone_with_its_thread_fails_exists() {
+    let fake = Fake::new();
+    fake.fail(1, 1, "Failed to read thread: thread_not_found");
+    fake.answer(1, 2, &search(&[], None));
+    fake.fail(2, 1, "Failed to read thread: thread_not_found");
+    let reply = action(
+        actions::REPLY,
+        json!({"in": format!("slack:msg:{CHANNEL}:{ROOT}"), "text": "on it"}),
+        json!({"slack.exists": {"target": format!("slack:msg:{CHANNEL}:{DANA}"), "exists": true}}),
+    );
+
+    let acting = fake.act(&reply).await;
+
+    let detail = rejected(&acting);
+    assert_eq!(detail.code, ErrorCode::PreconditionFailed);
+    assert_eq!(detail.field.as_deref(), Some("preconditions.slack.exists"));
+    assert_eq!(fake.calls(2), [thread_call(DANA)]);
+    assert_eq!(fake.runs(), 2);
+}
+
 #[tokio::test]
 async fn a_reaction_has_no_receipt() {
     let fake = Fake::new();

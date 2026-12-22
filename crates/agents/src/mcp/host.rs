@@ -127,6 +127,9 @@ pub enum DoneWords {
     NoteAdded,
     Pinned,
     ProposalSaved,
+    ActionSending,
+    ActionCountdown,
+    ProposalOutdated,
     ProposalRevised,
     ProposalWithdrawn,
     Asked,
@@ -157,6 +160,20 @@ impl DoneWords {
             Self::ProposalSaved => {
                 "Proposal saved for the person to review. Nothing has been sent: they may \
                  approve, edit or dismiss it in Armageddon. Don't say it was done."
+            }
+            Self::ActionSending => {
+                "The person allows this kind of action without review, so it is on its way. \
+                 Whether it works isn't known yet. Don't say it was done."
+            }
+            Self::ActionCountdown => {
+                "The person allows this kind of action without review after a countdown, which \
+                 has started. They may still stop it. Nothing has been sent yet. Don't say it \
+                 was done."
+            }
+            Self::ProposalOutdated => {
+                "Something that this builds on changed during your turn, so the proposal is \
+                 already outdated. Nothing has been sent. A later turn reviews it with the \
+                 current data; end your turn unless you have other work."
             }
             Self::ProposalRevised => {
                 "Your earlier proposal for this was updated with these details, and still \

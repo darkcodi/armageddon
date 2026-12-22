@@ -6,6 +6,8 @@ mod host;
 mod mcp;
 mod session;
 mod tools;
+#[cfg(test)]
+pub(super) mod trial;
 use super::*;
 use armageddon_agents as agent;
 use clap::Parser;

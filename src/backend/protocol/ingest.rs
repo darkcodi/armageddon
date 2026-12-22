@@ -14,6 +14,8 @@ pub(super) enum Push {
     ScanFailed(String),
     Checked(Id),
     Reply(Id, Result<Option<p::Outcome>, String>),
+    /// What a proposal cites has changed: the proposal, the event and what its bridge says.
+    Cited(Id, Id, Box<p::ErrorDetail>),
 }
 
 pub(super) fn decode(path: &str, bytes: &[u8], port: u16) -> Result<Push, ApiError> {
@@ -345,6 +347,7 @@ pub(super) fn apply(s: &mut State, id: Id, push: Push) -> Result<Value, ApiError
             Ok(None) => {}
             Err(e) => s.dispatched(pid, Err(e)),
         },
+        Push::Cited(pid, event, e) => calls::cited(s, pid, event, &e),
         Push::Scans(batch) => {
             let mut response = p::PushResponse::default();
             let (c, mut w) = connection(s, id).map_err(|_| ApiError(Code::Unauthorized))?;

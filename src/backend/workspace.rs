@@ -774,8 +774,23 @@ impl State {
                 }
             }
             Change::Action(_) | Change::Read(_) | Change::Push | Change::Tool(_) => {
-                self.check_dispatch(&p)?;
+                let checked = self.check_dispatch(&p);
                 self.proposals[i].status = Status::Sending;
+                match checked {
+                    // The card says what changed, and the Lead looks at it again.
+                    Err(e)
+                        if matches!(p.change, Change::Action(_))
+                            && e.starts_with(providers::OUTDATED) =>
+                    {
+                        self.dispatched(id, Err(e));
+                    }
+                    checked => {
+                        checked?;
+                        let mut p = p;
+                        self.drop_quiet_thread(&mut p)?;
+                        self.proposals[i].payload = p.payload;
+                    }
+                }
             }
         }
         Ok(())

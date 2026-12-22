@@ -918,6 +918,8 @@ impl Actor<'_> {
                         wanted.name,
                     )));
                 }
+                // The message that it answers can be gone with the thread.
+                self.check_other_exists(&exists_checks, Some(own)).await?;
                 return Err(Box::new(Acted::failed(ErrorCode::NotFound, why)));
             }
             Ok(Err((code, why))) => return Err(Box::new(Acted::failed(code, why))),

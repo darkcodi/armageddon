@@ -2,7 +2,8 @@
 //! this computer, as a box if none has it, or spelled out where a text is approved.
 use super::*;
 use armageddon_proto::text::is_escaped;
-use std::{borrow::Cow, collections::HashMap, ops::Range};
+use eframe::egui::cache::FramePublisher;
+use std::{borrow::Cow, collections::HashMap, iter::once, ops::Range};
 use unicode_bidi::{BidiClass, BidiDataSource, HardcodedBidiData, ParagraphBidiInfo};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -101,6 +102,14 @@ pub fn visible<'a>(p: &Painter, text: &'a str, exact: bool) -> Cow<'a, str> {
     let mut shown = String::with_capacity(text.len() + 32);
     let mut starts = text.grapheme_indices(true).map(|(i, _)| i).peekable();
     let mut drawn = HashMap::new();
+    // No script attaches more than 15, and each takes a moment.
+    let mut is_drawn = |before: &str, attached, c| {
+        if attached > 15 {
+            return None;
+        }
+        let drawn = drawn.entry((before.to_owned(), c));
+        *drawn.or_insert_with(|| is_drawn(p, before, c, exact))
+    };
     // Where the character starts that others attach to, how many do, and the one before if it
     // isn't spelled out.
     let (mut start, mut attached, mut last) = (0, 0, None);
@@ -112,40 +121,61 @@ pub fn visible<'a>(p: &Painter, text: &'a str, exact: bool) -> Cow<'a, str> {
         } else {
             attached += 1;
         }
+        let joins = starts.peek() != chars.peek().map(|(i, _)| i);
         if c == '\r' && next == Some('\n') && !exact {
             continue;
+        }
+        // Emoji are joined in the font of the first one. One that it lacks comes by itself.
+        if last == Some('\u{200d}') && is_symbol(c) {
+            let before = shown.get(start..).unwrap_or_default();
+            if is_drawn(before, attached, c) != Some(true) {
+                shown.pop();
+                (start, attached) = (shown.len(), 0);
+            }
         }
         let before = shown.get(start..).unwrap_or_default();
         let key = |c| matches!(c, '0'..='9' | '#' | '*');
         let part_of = |last| match c {
             '\u{fe0e}' | '\u{fe0f}' => is_symbol(last) || key(last) && next == Some('\u{20e3}'),
             '\u{20e3}' => (key(last) || last == '\u{fe0f}') && before.starts_with(key),
+            // epaint drops an emoji after a joiner that doesn't join it to another one.
+            '\u{200d}' if next.is_some_and(is_symbol) => joins,
             // Between words, and for how letters join.
-            '\u{200b}'..='\u{200d}' if is_shaped(last) => true,
-            '\u{200d}' => (is_symbol(last) || last == '\u{fe0f}') && next.is_some_and(is_symbol),
-            _ => attached > 0 && is_symbol(c) && (is_symbol(last) || last == '\u{200d}'),
+            '\u{200b}'..='\u{200d}' => is_shaped(last),
+            _ => false,
         };
-        // No script attaches more than 15, and each takes a moment.
-        let shows = plain(c)
-            || !exact && (space(c) || last.is_some_and(part_of))
-            || !is_escaped(c)
-                && attached < 16
-                && *drawn
-                    .entry((before.to_owned(), c))
-                    .or_insert_with(|| is_drawn(p, before, c));
-        if shows {
+        let part = !exact && last.is_some_and(part_of) && is_drawn(before, attached, c).is_some();
+        let shows = part
+            || plain(c)
+            || !exact && space(c)
+            || !is_escaped(c) && is_drawn(before, attached, c) == Some(true);
+        // What no font has gets its own box, also if it attaches to one. That of the last code
+        // point has no script and joins nothing, so it leaves the boxes around it alone.
+        let has_font = |c| !is_escaped(c) && p.fonts_mut(|f| f.has_glyph(&font(16., "R"), c));
+        let boxed = !shows
+            && !exact
+            && !is_escaped(c)
+            && (1..16).contains(&attached)
+            && !before.contains(has_font)
+            && !has_font(c);
+        if part && c == '\u{20e3}' {
+            // The app's font lacks the frame of a keycap, but has one that looks the same.
+            shown.push('\u{20de}');
+        } else if shows {
             shown.push(c);
+        } else if boxed {
+            shown.push(char::MAX);
         } else {
             shown.extend(c.escape_unicode());
         }
-        last = shows.then_some(c);
+        last = (shows || boxed).then_some(c);
     }
     shown.into()
 }
 
 fn is_symbol(c: char) -> bool {
     matches!(c, '\u{a9}' | '\u{ae}' | '\u{203c}'..='\u{20cf}' | '\u{2100}'..='\u{2bff}'
-        | '\u{3030}' | '\u{303d}' | '\u{3297}' | '\u{3299}' | '\u{1f000}'..='\u{1faff}')
+        | '\u{3030}' | '\u{303d}' | '\u{3297}' | '\u{3299}' | '\u{1f000}'..='\u{1fffd}')
 }
 
 /// Whether `c` is in one of the scripts from Arabic to Mongolian that need such characters.
@@ -155,18 +185,47 @@ fn is_shaped(c: char) -> bool {
 
 /// Whether a character makes a difference on the screen after those it attaches to. epaint drops
 /// a mark if their font lacks it. What follows doesn't count: a dropped one can still change how
-/// its neighbors look side by side. By itself it can also turn a bracket around, and after a
-/// letter its script may not be recognized, so it has to show both times.
-fn is_drawn(p: &Painter, before: &str, c: char) -> bool {
-    let ink = |text: String| -> Vec<_> {
-        let g = p.layout_no_wrap(text, font(16., "R"), Color32::WHITE);
+/// its neighbors look side by side. By itself it can also turn a bracket around, after a letter
+/// its script may not be recognized, and after other marks it may only move them, so it has to
+/// show each time.
+///
+/// `None` if there are more or fewer boxes with it: from right to left, epaint draws one for all
+/// that a font lacks, and none at all if anything else is attached.
+fn is_drawn(p: &Painter, before: &str, c: char, exact: bool) -> Option<bool> {
+    let glyphs = |text: &str| {
+        let g = if exact {
+            p.layout_no_wrap(text.into(), font(16., "R"), Color32::WHITE)
+        } else {
+            paragraph(p, text, f32::INFINITY, 16., Color32::WHITE)
+        };
         let glyphs = g.rows.iter().flat_map(|row| &row.glyphs);
-        let ink = glyphs.map(|g| g.uv_rect).filter(|r| !r.is_nothing());
-        ink.collect()
+        let ink = glyphs.filter(|g| !g.uv_rect.is_nothing());
+        // Its look and its place in the atlas, where each box has its own.
+        let ink = ink.map(|g| {
+            (
+                (g.uv_rect.offset, g.uv_rect.size, g.advance_width),
+                g.uv_rect.min,
+            )
+        });
+        ink.collect::<Vec<_>>()
     };
-    ["", "q"]
-        .iter()
-        .all(|first| ink(format!("{first}{before}{c}")) != ink(format!("{first}{before}")))
+    let (missing, _) = glyphs(&char::MAX.to_string()).pop()?;
+    let ink = |text: &str| {
+        let glyphs = glyphs(text).into_iter();
+        let (boxes, ink): (Vec<_>, Vec<_>) = glyphs.partition(|(look, _)| *look == missing);
+        (boxes.len(), ink)
+    };
+    let base = before.graphemes(true).next_back().unwrap_or_default();
+    let base = base.chars().next().map(String::from).unwrap_or_default();
+    let mut drawn = true;
+    for before in [before, &format!("q{before}"), &base] {
+        let (without, with) = (ink(before), ink(&format!("{before}{c}")));
+        if !base.is_empty() && with.0 != without.0 {
+            return None;
+        }
+        drawn &= with != without;
+    }
+    Some(drawn)
 }
 
 /// Unicode's classes, but text can't use invisible characters to turn itself around.
@@ -230,14 +289,8 @@ pub(super) fn order(p: &Painter, job: &mut text::LayoutJob) {
             push(job, line, &format);
             continue;
         }
-        let info = ParagraphBidiInfo::new_with_data_source(&Classes, line, None);
         let rows = rows(p, line, job.wrap.max_width, &format);
-        for (i, row) in rows.into_iter().enumerate() {
-            if i > 0 {
-                push(job, "\n", &format);
-            }
-            place(job, &info, row, &format);
-        }
+        place(p, job, line, rows, &format);
     }
 }
 
@@ -273,8 +326,7 @@ fn cut(p: &Painter, job: &mut text::LayoutJob, text: &str, format: &text::TextFo
             break_on_newline: false,
             ..Default::default()
         };
-        let info = ParagraphBidiInfo::new_with_data_source(&Classes, &shown, None);
-        place(&mut job, &info, 0..shown.len(), format);
+        place(p, &mut job, &shown, once(0..shown.len()), format);
         job
     };
     let fits = |end: usize| p.layout_job(row(end)).size().x <= job.wrap.max_width;
@@ -292,13 +344,39 @@ fn cut(p: &Painter, job: &mut text::LayoutJob, text: &str, format: &text::TextFo
     (job.text, job.sections) = (row.text, row.sections);
 }
 
-/// Appends a row of `line`, from its left end to its right end.
+/// Appends the rows of a line, each from its left end to its right end.
 fn place(
+    p: &Painter,
     job: &mut text::LayoutJob,
-    line: &ParagraphBidiInfo<'_>,
-    row: Range<usize>,
+    line: &str,
+    rows: impl IntoIterator<Item = Range<usize>>,
     format: &text::TextFormat,
 ) {
+    // Their pieces take a moment to find, so they are kept from one frame to the next. A
+    // `FrameCache` would only compare hashes and could show another text.
+    type Kept = FramePublisher<(String, Vec<Range<usize>>), Arc<Vec<String>>>;
+    let key = (line.to_owned(), rows.into_iter().collect::<Vec<_>>());
+    let kept = |m: &mut Memory| m.caches.cache::<Kept>().get(&key).cloned();
+    let pieces = p.ctx().memory_mut(kept).unwrap_or_else(|| {
+        let line = ParagraphBidiInfo::new_with_data_source(&Classes, line, None);
+        let mut pieces = Vec::new();
+        for (i, row) in key.1.iter().enumerate() {
+            if i > 0 {
+                pieces.push("\n".to_owned());
+            }
+            arrange(&mut pieces, &line, row.clone());
+        }
+        pieces.into()
+    });
+    for piece in pieces.iter() {
+        push(job, piece, format);
+    }
+    let keep = |m: &mut Memory| m.caches.cache::<Kept>().set(key, pieces);
+    p.ctx().memory_mut(keep);
+}
+
+/// Adds the pieces of a row of `line`, from its left end to its right end.
+fn arrange(all: &mut Vec<String>, line: &ParagraphBidiInfo<'_>, row: Range<usize>) {
     if row.is_empty() {
         return;
     }
@@ -325,9 +403,7 @@ fn place(
         if right_to_left {
             pieces.reverse();
         }
-        for piece in pieces {
-            push(job, &piece, format);
-        }
+        all.append(&mut pieces);
     }
 }
 

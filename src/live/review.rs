@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 pub(super) fn operation(kind: &str) -> &str {
     match kind {
@@ -80,6 +81,33 @@ fn section(q: &Proposal) -> &'static str {
         Change::Guideline(_) => "Guidelines",
         _ => "Actions",
     }
+}
+/// The changes of a push. The line ends of Windows show only in a file whose lines differ in
+/// them, because there they may be a change to see.
+fn changes(diff: &str) -> Cow<'_, str> {
+    if !diff.contains("\r\n") {
+        return diff.into();
+    }
+    let lines: Vec<_> = diff.split_inclusive('\n').collect();
+    let mut shown = String::with_capacity(diff.len());
+    // Below the heads, git puts a sign in front of each line.
+    for file in lines.chunk_by(|_, next| !next.starts_with("diff --git ")) {
+        let head = file.iter().take_while(|l| !l.starts_with("@@ ")).count();
+        // A line without an end has a note below it.
+        let ends = |i: usize| {
+            i > head
+                && file[i].starts_with([' ', '+', '-'])
+                && !file.get(i + 1).is_some_and(|next| next.starts_with('\\'))
+        };
+        let same = (0..file.len()).all(|i| !ends(i) || file[i].ends_with("\r\n"));
+        for (i, line) in file.iter().enumerate() {
+            match line.strip_suffix("\r\n") {
+                Some(line) if same && ends(i) => shown.extend([line, "\n"]),
+                _ => shown.push_str(line),
+            }
+        }
+    }
+    shown.into()
 }
 
 impl Desktop<'_> {
@@ -361,7 +389,7 @@ impl Desktop<'_> {
         };
         let (left, width) = (b.x, b.w);
         // Nothing that is approved may stay unseen.
-        let show = |y, text, size, color| {
+        let show = |y, text: &str, size, color| {
             let draw = if exact { verbatim } else { para };
             draw(&p, left, y, width, &visible(&p, text, exact), size, color)
         };
@@ -385,7 +413,12 @@ impl Desktop<'_> {
             } else {
                 "Original"
             });
-            b.y = show(b.y + 5., &q.original, 15., t.ink) + 16.;
+            let original = if q.change == Change::Push {
+                changes(&q.original)
+            } else {
+                q.original.as_str().into()
+            };
+            b.y = show(b.y + 5., &original, 15., t.ink) + 16.;
             if q.change != Change::Push {
                 b.note("Proposed");
                 b.y += 5.;

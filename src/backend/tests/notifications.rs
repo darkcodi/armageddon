@@ -52,6 +52,18 @@ fn profile(dir: &std::path::Path) {
     db.commit(&old, &s).unwrap();
 }
 
+/// Draws a frame, and returns the state if it is a new one.
+fn draw(ctx: &Context, backend: &Backend, focused: bool) -> Option<Arc<State>> {
+    let mut view = None;
+    let input = RawInput {
+        focused,
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(input, |_| view = backend.poll());
+    output.textures_delta.clear();
+    view
+}
+
 #[test]
 fn only_what_the_window_did_not_show_is_told() {
     let dir = tempfile::tempdir().unwrap();
@@ -66,16 +78,7 @@ fn only_what_the_window_did_not_show_is_told() {
             .iter()
             .all(|p| p.status == Status::Pending)
     );
-    let frame = |focused| {
-        let mut view = None;
-        let input = RawInput {
-            focused,
-            ..Default::default()
-        };
-        let mut output = ctx.run_ui(input, |_| view = backend.poll());
-        output.textures_delta.clear();
-        view
-    };
+    let frame = |focused| draw(&ctx, &backend, focused);
     assert!(
         backend
             .submit(Command::Send {
@@ -113,6 +116,67 @@ fn only_what_the_window_did_not_show_is_told() {
         }
     };
     assert_eq!((title.as_str(), body.as_str(), sound), failed);
+    drop(backend);
+    assert_eq!(told.iter().count(), 0);
+}
+
+#[test]
+fn what_the_window_shows_during_a_delivery_is_not_told_again() {
+    let dir = tempfile::tempdir().unwrap();
+    profile(dir.path());
+    let (mut db, old) = Store::open(dir.path()).unwrap();
+    let mut s = old.clone();
+    s.propose(Proposal {
+        stream: 1,
+        change: Change::Push,
+        ..Default::default()
+    });
+    db.commit(&old, &s).unwrap();
+    drop(db);
+    let (mut show, told) = recorder();
+    let (busy, done) = mpsc::channel::<()>();
+    let slow = Box::new(move |b: &Banner, closing: &AtomicBool| {
+        let again = show(b, closing);
+        let _ = done.recv();
+        again
+    });
+    let ctx = Context::default();
+    let (backend, initial) = Backend::launch(ctx.clone(), dir.path(), Some(slow)).unwrap();
+    let submit = |c| assert!(backend.submit(c).is_ok());
+    let approve = |p: &Proposal| {
+        submit(Command::Decide {
+            id: p.id,
+            revision: p.revision,
+            approve: true,
+        });
+    };
+    let until = |focused, shown: &dyn Fn(&State) -> bool| {
+        let end = Instant::now() + LIMIT;
+        while !draw(&ctx, &backend, focused).is_some_and(|s| shown(&s)) {
+            assert!(Instant::now() < end);
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let failed = |told: Told| {
+        let expected = ("Action didn’t go through", "Review it in Proposals", false);
+        assert_eq!((told.0.as_str(), told.1.as_str(), told.2), expected);
+    };
+    // The system takes its time with the first push that failed.
+    approve(&initial.proposals[0]);
+    failed(told.recv_timeout(LIMIT).unwrap());
+    // Meanwhile the window comes to the front and shows the request to share files.
+    submit(Command::Send {
+        stream: 1,
+        text: "Is it fixed?".into(),
+        events: vec![],
+    });
+    until(true, &|s| s.proposals.len() == 4);
+    draw(&ctx, &backend, true);
+    // In the background again, only the other push is news.
+    approve(&initial.proposals[2]);
+    until(false, &|s| s.proposals[2].status == Status::Failed);
+    drop(busy);
+    failed(told.recv_timeout(LIMIT).unwrap());
     drop(backend);
     assert_eq!(told.iter().count(), 0);
 }

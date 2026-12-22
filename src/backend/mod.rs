@@ -352,14 +352,17 @@ impl Engine {
     }
     fn publish(&mut self, s: State) {
         self.state = Arc::new(s);
-        *self
+        // The window gets this state only once the notifier knows when it came.
+        let mut latest = self
             .view
             .latest
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(self.state.clone());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *latest = Some(self.state.clone());
         if let Some(notifier) = &self.view.notifier {
             notifier.update(&self.state);
         }
+        drop(latest);
         if !self.closing.load(Ordering::Acquire) {
             self.ctx.request_repaint();
         }

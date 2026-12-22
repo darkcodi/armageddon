@@ -218,16 +218,15 @@ impl Watch {
         })
     }
 
+    /// The notification from `at` was shown. More may have come since then.
     fn shown(&mut self, at: Instant) {
-        self.news.clear();
+        self.news.retain(|(_, new)| *new >= at);
         self.shown = Some(at);
     }
 }
 
-#[derive(Default)]
 struct Slot {
-    /// The latest state and when the window got it.
-    state: Option<(Arc<State>, Instant)>,
+    watch: Watch,
     seen: Option<Instant>,
 }
 
@@ -246,31 +245,31 @@ impl Notifier {
         mut show: Show,
     ) -> Option<Self> {
         let (changed, changes) = bounded(1);
-        let slot = Arc::<Mutex<Slot>>::default();
+        let slot = Arc::new(Mutex::new(Slot {
+            watch: Watch::new(s),
+            seen: None,
+        }));
         let latest = slot.clone();
-        let mut watch = Watch::new(s);
         let run = move || {
             let mut again = false;
             loop {
-                let woken = match watch.due() {
+                let due = lock(&latest).watch.due();
+                let woken = match due {
                     Some(at) => changes.recv_deadline(at),
                     None => changes.recv().map_err(RecvTimeoutError::from),
                 };
                 if woken == Err(RecvTimeoutError::Disconnected) || closing.load(Ordering::Acquire) {
                     return;
                 }
-                let (state, seen) = {
+                let (now, banner) = {
                     let mut slot = lock(&latest);
-                    (slot.state.take(), slot.seen)
+                    let (now, seen) = (Instant::now(), slot.seen);
+                    (now, slot.watch.banner(now, seen))
                 };
-                if let Some((s, at)) = state {
-                    watch.update(&s, at);
-                }
-                let now = Instant::now();
-                if let Some(banner) = watch.banner(now, seen) {
+                if let Some(banner) = banner {
                     again = show(&banner, &closing) && !again;
                     if !again {
-                        watch.shown(now);
+                        lock(&latest).watch.shown(now);
                     }
                 }
             }
@@ -283,8 +282,8 @@ impl Notifier {
     }
 
     /// Before the window is asked to draw this state.
-    pub(super) fn update(&self, s: &Arc<State>) {
-        lock(&self.slot).state = Some((s.clone(), Instant::now()));
+    pub(super) fn update(&self, s: &State) {
+        lock(&self.slot).watch.update(s, Instant::now());
         let _ = self.changed.try_send(());
     }
 

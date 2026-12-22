@@ -1,7 +1,7 @@
 //! Every character of a text shows: in its own script, as a box, or spelled out.
 use super::*;
-use eframe::egui::text::LayoutJob;
-use std::sync::Arc;
+use eframe::egui::{cache::FramePublisher, text::LayoutJob};
+use std::{ops::Range, sync::Arc};
 
 const FAMILIES: [&str; 3] = ["R", "M", "B"];
 
@@ -129,18 +129,31 @@ fn installed() -> impl Fn(char) -> bool {
     }
 }
 
+/// The font for emoji is found a moment after the window opens.
+fn wait_for_emoji(ctx: &Context) {
+    let started = std::time::Instant::now();
+    let own = |name: &String| !name.starts_with("system:");
+    while ctx.fonts(|f| f.definitions().font_data.keys().all(own)) {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "No font for emoji"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        ctx.run_ui(RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
+    }
+}
+
 #[test]
 fn other_scripts_and_emoji_show_in_the_fonts_of_this_computer() {
     let has_font = installed();
     let ctx = Context::default();
     setup(&ctx);
     system_fonts(&ctx);
-    let frame = || {
-        ctx.run_ui(RawInput::default(), |_| {})
-            .textures_delta
-            .clear()
-    };
-    frame();
+    ctx.run_ui(RawInput::default(), |_| {})
+        .textures_delta
+        .clear();
     for c in ['合', 'の', '한', 'ع', 'ש', 'ह', 'ก', '─']
         .into_iter()
         .filter(|c| has_font(*c))
@@ -171,17 +184,8 @@ fn other_scripts_and_emoji_show_in_the_fonts_of_this_computer() {
         }
     }
     if has_font('🫠') {
-        // Its font is found a moment after the window opens. Then all emoji come from it.
-        let started = std::time::Instant::now();
-        let own = |name: &String| !name.starts_with("system:");
-        while ctx.fonts(|f| f.definitions().font_data.keys().all(own)) {
-            assert!(
-                started.elapsed() < Duration::from_secs(60),
-                "No font for emoji"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-            frame();
-        }
+        // Then all emoji come from it.
+        wait_for_emoji(&ctx);
         for family in FAMILIES {
             let color = |text: &str| {
                 ctx.fonts_mut(|f| {
@@ -362,6 +366,154 @@ fn a_draft_keeps_what_emoji_and_joined_letters_are_made_of() {
     assert!(shown.contains(&named.to_owned()), "{shown:?}");
 }
 
+/// The glyphs with ink on the card for a draft, as pictures.
+fn pictures(h: &mut Harness, body: &str) -> Vec<Vec<Color32>> {
+    h.state.proposals.clear();
+    h.state.proposals.push(Proposal {
+        id: 6,
+        stream: 5,
+        change: Change::Action("message.reply".into()),
+        body: format!("Thanks {body} team"),
+        ..Default::default()
+    });
+    h.live.go(Review(6));
+    let card = galleys(h);
+    let text = card.iter().find(|g| g.text().starts_with("Thanks"));
+    let atlas = h.ctx.fonts_mut(|f| f.image());
+    let glyphs = text.unwrap().rows.iter().flat_map(|r| &r.glyphs);
+    let pictures = glyphs.map(|g| {
+        let ([l, t], [r, b]) = (g.uv_rect.min, g.uv_rect.max);
+        let row = |y: u16| (l..r).map(move |x| (x.into(), y.into()));
+        (t..b).flat_map(row).map(|at| atlas[at]).collect()
+    });
+    pictures
+        .filter(|p: &Vec<Color32>| p.iter().any(|c| c.a() > 0))
+        .collect()
+}
+
+#[test]
+fn a_draft_hides_no_part_of_an_emoji() {
+    // What is sent, and what the card shows if a part of it leaves no ink.
+    let all = [
+        ("❤️\u{200d}🖕", "❤️"),
+        ("❤\u{200d}🔥", "❤"),
+        ("🔥\u{200d}❤️", "🔥"),
+        ("🔥\u{200d}©", "🔥"),
+        ("👩\u{200d}💻", "👩"),
+        ("👩\u{200d}❤️\u{200d}👨", "👩\u{200d}❤️"),
+        // No font has the first one.
+        ("\u{1faff}\u{200d}🖕", "\u{1faff}"),
+        // These aren't joined, but end up in one piece.
+        ("→\u{200d}🖕", "→"),
+        ("م\u{200d}🖕", "م"),
+        ("👍🏽", "👍"),
+        ("❤🏽", "❤"),
+        ("❤️🏽", "❤️"),
+        ("🇩🇪", "🇩"),
+        ("1️\u{20e3}", "1"),
+        ("#\u{20e3}", "#"),
+        ("*️\u{20e3}", "*"),
+        ("🏴\u{e0067}\u{e0062}\u{e007f}", "🏴"),
+    ];
+    let mut h = Harness::new(state());
+    for fonts in [false, true] {
+        if fonts {
+            if !installed()('🫠') {
+                return;
+            }
+            system_fonts(&h.ctx);
+            wait_for_emoji(&h.ctx);
+        }
+        let mut hidden = all.to_vec();
+        hidden.retain(|(sent, less)| pictures(&mut h, sent) == pictures(&mut h, less));
+        assert!(hidden.is_empty(), "With fonts {fonts}: {hidden:?}");
+    }
+}
+
+#[test]
+fn a_mark_does_not_take_the_place_of_a_box() {
+    // From right to left, epaint draws only the mark after a letter that no font has.
+    for change in [
+        Change::Permission(9),
+        Change::Action("message.reply".into()),
+    ] {
+        let shown = card(Proposal {
+            change,
+            body: "rm م\u{301} x".into(),
+            ..Default::default()
+        });
+        let named = "rm م\\u{301} x";
+        assert!(shown.contains(&named.to_owned()), "{shown:?}");
+    }
+}
+
+/// What git prints for a change of a file, with the options of a push.
+fn diff(old: &str, new: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in [("old", old), ("new", new)] {
+        std::fs::write(dir.path().join(name), text).unwrap();
+    }
+    let output = std::process::Command::new("/usr/bin/git")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", dir.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .current_dir(dir.path())
+        .args(["diff", "--no-index", "--no-color", "--text", "old", "new"])
+        .output()
+        .unwrap();
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn a_push_shows_line_ends_only_where_they_differ() {
+    let shown = |diff: &str| {
+        let shown = card(Proposal {
+            change: Change::Push,
+            original: diff.into(),
+            ..Default::default()
+        });
+        shown.into_iter().find(|s| s.contains("@@")).unwrap()
+    };
+    // A file from Windows, one with a line that looks like a name in a diff, one that had no
+    // end in its last line, and a new one.
+    let same = [
+        diff("a\r\nb\r\n", "a\r\nB\r\n"),
+        diff("-- a\r\nb\r\n", "b\r\n"),
+        diff("a\r\nb", "a\r\nb\r\n"),
+        diff("", "a\r\n"),
+    ];
+    for diff in &same {
+        assert!(diff.contains('\r'), "{diff}");
+        assert_eq!(shown(diff), diff.replace('\r', ""));
+    }
+    let differ = [
+        diff("a\r\nb\r\n", "a\r\nb\n"),
+        diff("a\nb\n", "a\r\nb\r\n"),
+        diff("-- a\nb\r\n", "b\r\n"),
+    ];
+    let named = |diff: &str| diff.replace('\r', "\\u{d}");
+    for diff in &differ {
+        assert_eq!(shown(diff), named(diff));
+    }
+    // Each file for itself.
+    let [clean, changed] = [&same[0], &differ[0]];
+    assert_eq!(
+        shown(&format!("{clean}{changed}{clean}")),
+        format!("{0}{1}{0}", clean.replace('\r', ""), named(changed))
+    );
+    // One that doesn't end a line.
+    for (new, odd) in [
+        ("a\r\nb\r\r\n", "b\r"),
+        ("a\r\nb\r", "b\r"),
+        ("a\r\nb\rc\r\n", "b\rc"),
+    ] {
+        let shown = shown(&diff("a\r\nb\r\n", new));
+        let lines: Vec<_> = shown.lines().filter(|l| l.contains("\\u{d}")).collect();
+        assert_eq!(lines, [format!("+{}", named(odd))], "{shown}");
+    }
+}
+
 #[test]
 fn arabic_and_hebrew_read_from_right_to_left() {
     // In an English sentence.
@@ -483,6 +635,34 @@ fn a_long_right_to_left_text_wraps_from_its_start_and_loses_nothing() {
     let rows = message(&format!("אב {} גד", "ה".repeat(300)));
     let count = |c| rows.concat().chars().filter(|x| *x == c).count();
     assert_eq!((count('א'), count('ה'), count('ד')), (1, 300, 1));
+}
+
+#[test]
+fn right_to_left_text_is_put_in_order_once() {
+    // It takes a moment, and a conversation shows up to a hundred long messages in each frame.
+    type Kept = FramePublisher<(String, Vec<Range<usize>>), Arc<Vec<String>>>;
+    let line = "שלום world";
+    let mut s = state();
+    s.messages.push(Message {
+        id: 1,
+        stream: 5,
+        author: "Lead".into(),
+        text: line.into(),
+        ..Default::default()
+    });
+    let mut h = Harness::new(s);
+    let mut kept = |screen| {
+        h.live.go(screen);
+        h.frame(vec![]);
+        let key = (line.to_owned(), Vec::from_iter(Some(0..line.len())));
+        h.ctx
+            .memory_mut(|m| m.caches.cache::<Kept>().get(&key).cloned())
+    };
+    let first = kept(Chat(5)).expect("Nothing is kept");
+    assert_eq!(first.concat(), "world שלום");
+    assert!(kept(Chat(5)).is_some_and(|next| Arc::ptr_eq(&first, &next)));
+    // It goes when it is no longer shown.
+    assert!(kept(Queue).is_none());
 }
 
 #[test]

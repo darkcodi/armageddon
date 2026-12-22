@@ -2,6 +2,7 @@
 //! the journal and outbox. Provider secrets live outside the state folder.
 use super::*;
 use armageddon_bridge::sdk::{Bridge, Env, Sdk, SecretStore};
+use rustix::process::{Signal, getpid, kill_process};
 use std::{collections::BTreeMap, io, process::ExitCode};
 
 pub(super) struct Keyring(pub(super) String);
@@ -38,10 +39,20 @@ impl SecretStore for Keyring {
         self.entry()?.set_password(&json).map_err(|_| locked())
     }
 }
+// Tells a built-in bridge that its input is a pipe the app holds. A pipe closes with the app,
+// however that ends.
+const ATTACHED: &str = "ARMAGEDDON_ATTACHED";
+fn end_with_the_app() {
+    let _ = io::copy(&mut io::stdin(), &mut io::sink());
+    let _ = kill_process(getpid(), Signal::TERM);
+}
 async fn run<B: Bridge>(b: B) -> ExitCode {
     let Ok(env) = Env::from_process() else {
         return ExitCode::from(78);
     };
+    if std::env::var_os(ATTACHED).is_some() {
+        thread::spawn(end_with_the_app);
+    }
     let store = Keyring(env.bridge_id.to_string());
     Sdk::new(b, env).secret_store(store).run().await
 }
@@ -136,6 +147,11 @@ pub(super) fn launch(
         }
         cmd.env("CLAUDE_CONFIG_DIR", dir);
     }
+    let mut input = Stdio::null();
+    if let Some(BridgeMode::Builtin(_)) = c.wire.as_ref().map(|w| w.mode) {
+        cmd.env(ATTACHED, "1");
+        input = Stdio::piped();
+    }
     cmd.process_group(0)
         .current_dir(&path)
         .env("ARMAGEDDON_URL", format!("http://127.0.0.1:{port}"))
@@ -143,7 +159,7 @@ pub(super) fn launch(
         .env("ARMAGEDDON_PROTOCOL", "1")
         .env("ARMAGEDDON_TOKEN", token)
         .env("ARMAGEDDON_STATE_DIR", &path)
-        .stdin(Stdio::null())
+        .stdin(input)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()

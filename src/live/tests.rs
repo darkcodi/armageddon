@@ -1,6 +1,7 @@
 use super::*;
 use domain::{Delivery, Message, Workspace};
 
+mod away;
 pub(crate) mod notices;
 mod targets;
 

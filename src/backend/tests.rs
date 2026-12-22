@@ -2,6 +2,8 @@ use super::*;
 use std::time::Instant;
 
 mod notices;
+mod offline;
+mod restart;
 
 // Real keyring access is confined to the private Secret Service integration test.
 static KEYS: std::sync::LazyLock<Mutex<HashMap<(String, String), String>>> =

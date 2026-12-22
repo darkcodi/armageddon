@@ -1,5 +1,6 @@
 use super::*;
 use p::{ErrorCode as Code, batch::Rejection};
+use std::collections::HashSet;
 #[derive(serde::Serialize)]
 pub(super) enum Push {
     Hello(Box<p::Hello>),
@@ -77,7 +78,20 @@ fn status(state: p::BridgeState, message: Option<String>) -> String {
     }
 }
 
-fn hello(s: &mut State, id: Id, h: p::Hello) -> Result<Value, ApiError> {
+/// Adds what only the previous hello declared.
+fn keep<T: Clone, const N: usize>(
+    new: &mut p::Bounded<T, N>,
+    old: &p::Bounded<T, N>,
+    same: impl Fn(&T, &T) -> bool,
+) {
+    for item in old {
+        if !new.iter().any(|n| same(n, item)) {
+            let _ = new.try_push(item.clone());
+        }
+    }
+}
+
+fn hello(s: &mut State, id: Id, mut h: p::Hello) -> Result<Value, ApiError> {
     let c = s.connection(id).ok_or(ApiError(Code::Unauthorized))?;
     let w = c.wire.as_ref().ok_or(ApiError(Code::Unauthorized))?;
     if w.mode == BridgeMode::Url
@@ -124,13 +138,43 @@ fn hello(s: &mut State, id: Id, h: p::Hello) -> Result<Value, ApiError> {
         })
         .collect();
     let response = json!({"protocol":"1.0","daemon":{"version":env!("CARGO_PKG_VERSION")},"bridge_id":c.credential,"warnings":warnings});
-    if changed {
-        s.invalidate(id);
-    }
     let (c, mut w) = connection(s, id).map_err(|_| ApiError(Code::Unauthorized))?;
+    // A bridge that can't sign in can't name its places or everything it does. They aren't gone.
+    let away = !matches!(h.state, p::BridgeState::Ok | p::BridgeState::Degraded)
+        || account.is_empty() && !c.account.is_empty();
+    let mut redeclared = HashSet::new();
+    let mut checks = false;
+    if let Some(old) = &w.hello {
+        if away {
+            keep(&mut h.action_kinds, &old.action_kinds, |a, b| {
+                a.kind == b.kind
+            });
+            keep(&mut h.request_kinds, &old.request_kinds, |a, b| {
+                a.kind == b.kind
+            });
+        }
+        if away || h.scopes.is_empty() && !w.edited {
+            keep(&mut h.scopes, &old.scopes, |a, b| a.id == b.id);
+        }
+        let (before, after) = (&old.action_kinds, &h.action_kinds);
+        redeclared = before
+            .iter()
+            .chain(after.iter())
+            .filter(|d| !(before.contains(d) && after.contains(d)))
+            .map(|d| d.kind.to_string())
+            .collect();
+        checks = !away && old.preconditions != h.preconditions;
+    }
+    w.edited &= away;
+    // Leave to act holds for the action as it was declared then. Never holds for its name.
+    let mut reset = false;
+    c.policies.retain(|kind, level| {
+        let holds = matches!(level, Policy::Never | Policy::Ask) || !redeclared.contains(kind);
+        reset |= !holds;
+        holds
+    });
+    let notice = format!("{} was updated. Some permissions are back to Ask.", c.name);
     if changed {
-        c.policies.clear();
-        c.revision += 1;
         w.settings = None;
     }
     if !account.is_empty() {
@@ -164,6 +208,46 @@ fn hello(s: &mut State, id: Id, h: p::Hello) -> Result<Value, ApiError> {
     w.hello = Some(h);
     w.online = true;
     c.wire = Some(w);
+    let reads = c.reads.clone();
+    if reset {
+        s.notice = notice;
+    }
+    // Drafts written for what the bridge declared before can't be sent as they are.
+    let outdated: HashSet<_> = s
+        .proposals
+        .iter()
+        .filter(|p| {
+            matches!(
+                p.status,
+                Status::Pending
+                    | Status::Countdown(_)
+                    | Status::Sending
+                    | Status::Unknown
+                    | Status::Failed
+            ) && s.carrier(p) == Some(id)
+                && match &p.change {
+                    // Only the hash is about what the bridge checks. Linking an event changes
+                    // the rest.
+                    Change::Action(kind) => {
+                        let hash = |p| s.bridge_binding(p).map(|b| b["hash"].clone());
+                        redeclared.contains(kind)
+                            || checks && hash(p).as_ref() != Ok(&p.payload["binding"]["hash"])
+                    }
+                    Change::Read(kind) => !reads.contains(kind),
+                    _ => false,
+                }
+        })
+        .map(|p| p.id)
+        .collect();
+    for p in s.proposals.iter_mut().filter(|p| outdated.contains(&p.id)) {
+        if matches!(p.status, Status::Pending | Status::Countdown(_)) {
+            workspace::stale(p, "The bridge was updated");
+        } else {
+            // Approved, and maybe still being checked. Without this it can't go out anymore,
+            // also not when it is tried again.
+            p.payload["binding"] = Value::Null;
+        }
+    }
     Ok(response)
 }
 

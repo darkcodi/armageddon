@@ -14,6 +14,8 @@ Choose GitLab, Slack, Jira, Sentry or Splunk. Fill in the provider's settings, c
 
 Use **Coverage** to inspect scans and gaps. **Settings** edits the connection. Review **Actions** and **Requests** before changing permissions. Saving settings resets permissions and invalidates pending approvals. Pausing stops a managed process and blocks incoming deliveries.
 
+A bridge that cannot sign in, for example without a network, keeps its places, permissions and pending approvals. Once it signs in, it catches up on everything since its last complete scan. When an update changes what an action does, its pending approvals are invalidated, and it goes back to **Ask** unless you set it to **Never**.
+
 ## Existing connections
 
 Previously registered bridges keep their settings. If you have several connections for one service, select **Manage** on its row to see them.
@@ -26,7 +28,7 @@ The replacement starts with new scan coverage and **Ask** permissions. Previous 
 
 Select **Custom bridge** and choose how to run it. Only connect trusted programs. See [Security](../SECURITY.md).
 
-- **Start a program** — Enter an absolute executable path and optional arguments. Quote paths with spaces. Armageddon starts the program directly, supplies the [command environment variables](../protocol/v1/SPEC.md#72-command-mode) and gives the bridge its own state directory. For an example, build [Echoes](../crates/bridge/examples/echoes.rs) with `cargo build --locked -p armageddon-bridge --example echoes` and enter the absolute path to `target/debug/examples/echoes`.
+- **Start a program** — Enter an absolute executable path and optional arguments. Quote paths with spaces. Armageddon starts the program directly, supplies the [command environment variables](../protocol/v1/SPEC.md#72-command-mode) and gives the bridge its own state directory. For an example, build [Echoes](../crates/bridge/examples/echoes.rs) with `cargo build --locked -p armageddon-bridge --example echoes` and enter the absolute path to `target/debug/examples/echoes`. The program ends with the app. After a crash, the next start first ends the copy that still runs: `SIGTERM`, and `SIGKILL` after 10 seconds.
 - **Connect to a running bridge** — You start and stop the program on this computer. Provide its local HTTP address, such as `http://127.0.0.1:49000`. Copy the token before connecting. Configure the program with the token, the bridge ID shown in **Settings**, coordinator address `http://127.0.0.1:47821` and protocol 1. Its hello must announce the same base URL. Disconnect and reconnect to replace the bridge token.
 
 Custom settings support top-level secrets, strings, lists and switches, with JSON for more complex values. Keep secrets in dedicated secret fields. Bridges with nested secrets may require configuration outside the desktop.

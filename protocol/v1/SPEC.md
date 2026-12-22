@@ -316,8 +316,14 @@ A bridge MUST send hello again whenever anything in it changes: after a settings
 new version, or scopes added or removed. Each hello **replaces** the previous one entirely.
 
 - Scopes that disappear: their coverage is archived and no longer counted as stale.
-- Action kinds that disappear: pending proposals of those kinds are marked stale and cannot be
-  approved.
+- Action kinds that disappear or are declared differently: pending proposals of those kinds are
+  marked stale and cannot be approved, and performing them needs the user's approval again.
+
+A hello in state `needs_settings` or `error`, or one that no longer names the account, only says
+that the bridge can't work for now. The daemon keeps the scopes and kinds missing from it, with
+their coverage, permissions and pending proposals, and goes on from there once the bridge works
+again. It also keeps the scopes when a working bridge suddenly names none, unless the user has
+just changed the bridge's settings.
 
 ---
 

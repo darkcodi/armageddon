@@ -1,0 +1,132 @@
+//! Only the very process that was written down may be ended, with everything it started.
+use super::super::leftovers::{Process, end, find, record, started};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    os::unix::process::{CommandExt, ExitStatusExt},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+/// A process that leads a group like a bridge does, and the line it says when it is ready.
+fn start(script: &str) -> (Child, String) {
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", script])
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    (child, line)
+}
+fn records(bridges: &Path) -> PathBuf {
+    bridges.with_file_name("processes")
+}
+
+#[test]
+fn a_left_over_bridge_ends_with_everything_it_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridges = dir.path().join("bridges");
+    let (mut bridge, helper) = start("sleep 60 & echo $!; wait");
+    let helper = helper.trim().parse().unwrap();
+    record(&bridges, "mock", &bridge).unwrap();
+    assert!(started(helper).is_ok());
+    let ended = thread::spawn(move || bridge.wait().unwrap());
+    let left = find(&bridges);
+    assert_eq!(left.len(), 1);
+    end(left, Duration::from_secs(10));
+    assert_eq!(ended.join().unwrap().signal(), Some(libc::SIGTERM));
+    assert!(started(helper).is_err());
+    assert_eq!(fs::read_dir(records(&bridges)).unwrap().count(), 0);
+}
+
+#[test]
+fn a_bridge_that_does_not_stop_is_made_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridges = dir.path().join("bridges");
+    let (mut bridge, helper) = start("trap '' TERM; sleep 9 & echo $!; wait; sleep 9");
+    record(&bridges, "mock", &bridge).unwrap();
+    let ended = thread::spawn(move || bridge.wait().unwrap());
+    end(find(&bridges), Duration::from_millis(100));
+    assert_eq!(ended.join().unwrap().signal(), Some(libc::SIGKILL));
+    assert!(started(helper.trim().parse().unwrap()).is_err());
+}
+
+#[test]
+fn no_other_process_is_ever_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridges = dir.path().join("bridges");
+    let (mut stranger, _) = start("echo; exec sleep 60");
+    record(&bridges, "mock", &stranger).unwrap();
+    let file = records(&bridges).join("mock");
+    let good: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let changed = |field: &str, value: Value| {
+        let mut record = good.clone();
+        record[field] = value;
+        record
+    };
+    // The number belongs to someone else now, in this boot or since another one.
+    let later = changed("start", json!(good["start"].as_u64().unwrap() + 1));
+    let mut unknown = good.clone();
+    unknown.as_object_mut().unwrap().remove("boot");
+    for record in [
+        later.clone(),
+        changed("boot", json!("another")),
+        unknown,
+        // Every process the person may end, the app's own group, and the system's first one.
+        changed("pid", json!(-1)),
+        changed("pid", json!(0)),
+        changed("pid", json!(1)),
+        json!("nonsense"),
+    ] {
+        fs::write(&file, record.to_string()).unwrap();
+        assert!(find(&bridges).is_empty(), "{record}");
+        assert!(!file.exists());
+    }
+    // It can also change hands while the app waits.
+    let later: Process = serde_json::from_value(later).unwrap();
+    end(vec![later], Duration::from_millis(50));
+    assert!(stranger.try_wait().unwrap().is_none());
+    stranger.kill().unwrap();
+    // A process that has ended is gone, also before anyone asks for its status.
+    let pid = stranger.id().try_into().unwrap();
+    let limit = Instant::now() + Duration::from_secs(10);
+    while started(pid).is_ok() {
+        assert!(Instant::now() < limit);
+        thread::sleep(Duration::from_millis(5));
+    }
+    stranger.wait().unwrap();
+    assert!(started(pid).is_err());
+}
+
+#[test]
+fn a_linked_folder_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let kept = other.path().join("kept");
+    fs::write(&kept, "").unwrap();
+    let bridges = dir.path().join("bridges");
+    std::os::unix::fs::symlink(other.path(), records(&bridges)).unwrap();
+    assert!(find(&bridges).is_empty());
+    assert!(kept.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_name_cannot_forge_a_start() {
+    use super::super::leftovers::from_stat;
+    let stat = |name: &str, state: &str| {
+        format!("42 ({name}) {state} 1 42 42 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 123 4")
+    };
+    for name in ["bridge", "a) S 1 (b", ") ) 5 5 5"] {
+        assert_eq!(from_stat(&stat(name, "S")), Some(987_654));
+        assert_eq!(from_stat(&stat(name, "Z")), None);
+    }
+    assert_eq!(from_stat("42 (cut"), None);
+}

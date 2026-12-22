@@ -434,6 +434,7 @@ impl Engine {
             s.invalidate(id);
             let (c, mut w) = connection(s, id)?;
             w.settings = None;
+            w.edited = true;
             c.policies.clear();
             c.status = "Saving settings…".into();
             c.revision += 1;

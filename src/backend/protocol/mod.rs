@@ -4,6 +4,7 @@ mod body;
 mod builtin;
 mod calls;
 mod ingest;
+mod leftovers;
 mod runner;
 mod schema;
 mod server;
@@ -118,6 +119,8 @@ pub(super) struct Manager {
     retry: HashMap<Id, Time>,
     reconcile: HashMap<Id, Time>,
     trouble: HashMap<Id, trouble::Trouble>,
+    /// Ends the bridges that a crash left. No bridge starts before that.
+    leftovers: Option<JoinHandle<()>>,
 }
 struct Running {
     session: Arc<Session>,
@@ -135,7 +138,10 @@ impl Drop for Running {
 }
 impl Manager {
     pub(super) fn new(root: PathBuf, out: Sender<Update>) -> Self {
+        let left = leftovers::find(&root);
         Self {
+            leftovers: (!left.is_empty())
+                .then(|| thread::spawn(|| leftovers::end(left, leftovers::GRACE))),
             root,
             out,
             server: None,
@@ -162,6 +168,10 @@ impl Manager {
         let session = srv.register(c.id, token)?;
         let child = runner::launch(c, &self.root, srv.port, &session.token)
             .map_err(|_| "Could not start the bridge. Check its command.")?;
+        if let Some(child) = &child {
+            // The bridge works without it. Only a crash would leave it running for good.
+            let _ = leftovers::record(&self.root, &c.credential, child);
+        }
         self.running.insert(
             c.id,
             Running {
@@ -207,6 +217,11 @@ pub(super) struct Message {
 
 impl Engine {
     pub(super) fn tick_bridges(&mut self) {
+        let leftovers = &mut self.protocol.leftovers;
+        if leftovers.as_ref().is_some_and(|t| !t.is_finished()) {
+            return;
+        }
+        *leftovers = None;
         let at = now();
         self.reconcile_bridges(at);
         self.protocol.retire(&self.state);
@@ -235,7 +250,11 @@ impl Engine {
                         } else {
                             at + 15
                         },
-                        "Bridge exited. Check its configuration.".into(),
+                        if status.code() == Some(75) {
+                            "Another copy of this bridge is still running.".into()
+                        } else {
+                            "Bridge exited. Check its configuration.".into()
+                        },
                     ))
                 } else if r.failures >= 3 {
                     Some((at + 15, "Bridge health check failed".into()))

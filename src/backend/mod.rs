@@ -9,6 +9,7 @@ mod mcp;
 mod native;
 pub(crate) mod protocol;
 mod routing;
+mod signals;
 mod splunk;
 mod stale;
 mod store;
@@ -52,10 +53,15 @@ pub struct Backend {
     closing: Arc<AtomicBool>,
     update: View,
     thread: Option<JoinHandle<()>>,
+    ended: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 impl Backend {
     pub fn start(ctx: Context) -> Result<(Self, Arc<State>), String> {
-        Self::open(ctx, &store::profile()?)
+        let (mut backend, state) = Self::open(ctx, &store::profile()?)?;
+        if let Some(ended) = backend.ended.take() {
+            signals::watch(backend.closing.clone(), ended, Duration::from_secs(15));
+        }
+        Ok((backend, state))
     }
     fn open(ctx: Context, dir: &std::path::Path) -> Result<(Self, Arc<State>), String> {
         let (mut store, mut state) = Store::open(dir)?;
@@ -71,9 +77,12 @@ impl Backend {
         let closing = Arc::new(AtomicBool::new(false));
         let shutdown = closing.clone();
         let sessions = dir.join("lead-sessions");
+        let (running, ended) = tokio::sync::oneshot::channel();
         let handle = thread::Builder::new()
             .name("workspace".into())
             .spawn(move || {
+                // Dropped after the engine, so its bridges have ended and its profile is closed.
+                let _running = running;
                 let (out, results) = bounded(64);
                 let mut engine = Engine {
                     protocol: protocol::Manager::new(
@@ -102,6 +111,7 @@ impl Backend {
                 closing,
                 update: shared,
                 thread: Some(handle),
+                ended: Some(ended),
             },
             initial,
         ))
@@ -280,6 +290,10 @@ impl Engine {
                 recv(results)->event=>if let Ok(e)=event{self.handle(e)},
                 default(Duration::from_millis(350))=>{}
             }
+            // After a signal the window is still there and could send commands.
+            if self.closing.load(Ordering::Acquire) && rx.is_empty() {
+                break;
+            }
             // Persist buffered commands (especially drafts) without
             // launching new work during shutdown.
             if !self.halted && !self.closing.load(Ordering::Acquire) {
@@ -308,7 +322,9 @@ impl Engine {
             .view
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(self.state.clone());
-        self.ctx.request_repaint();
+        if !self.closing.load(Ordering::Acquire) {
+            self.ctx.request_repaint();
+        }
     }
     fn change(&mut self, f: impl FnOnce(&mut State) -> Result<(), String>) -> bool {
         if self.halted {

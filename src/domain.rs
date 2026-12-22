@@ -9,6 +9,8 @@ pub struct Registration {
     pub hello: Option<armageddon_proto::Hello>,
     pub reports: BTreeMap<String, armageddon_proto::scans::LastReport>,
     pub complete: BTreeMap<String, armageddon_proto::Timestamp>,
+    /// The person saved settings since the bridge last signed in, so it may have no places left.
+    pub edited: bool,
     #[serde(skip)]
     pub settings: Option<armageddon_proto::SettingsGet>,
     #[serde(skip)]

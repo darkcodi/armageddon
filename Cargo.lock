@@ -161,6 +161,7 @@ dependencies = [
  "regex-syntax",
  "reqwest 0.12.28",
  "rusqlite",
+ "rustix 1.1.6",
  "sentry-bridge",
  "serde",
  "serde_json",

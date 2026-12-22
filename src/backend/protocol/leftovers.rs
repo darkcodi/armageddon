@@ -1,0 +1,171 @@
+//! A crash leaves the bridges running. They hold their folders, so no new copy can start. Every
+//! bridge that starts is written down, and the next start ends the ones that still run.
+use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, DirBuilder, File},
+    io::{self, Read},
+    os::unix::fs::DirBuilderExt,
+    path::{Path, PathBuf},
+    process::Child,
+    thread,
+    time::{Duration, Instant},
+};
+
+/// What a bridge gets to finish its work (SPEC §7.2).
+pub(super) const GRACE: Duration = Duration::from_secs(10);
+
+/// The number alone may be another process's by now. Its start tells them apart.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Process {
+    pid: i32,
+    start: u64,
+    boot: String,
+    #[serde(skip)]
+    record: PathBuf,
+}
+
+// Beside the bridges' own folders, which are theirs to write.
+fn folder(bridges: &Path) -> io::Result<PathBuf> {
+    let dir = bridges.with_file_name("processes");
+    if dir.is_symlink() {
+        return Err(io::Error::other("Linked process folder"));
+    }
+    Ok(dir)
+}
+
+/// Call this with a bridge that leads a process group of its own.
+pub(super) fn record(bridges: &Path, bridge: &str, child: &Child) -> io::Result<()> {
+    let dir = folder(bridges)?;
+    let pid = Pid::from_child(child).as_raw_pid();
+    let process = Process {
+        pid,
+        start: started(pid)?,
+        boot: boot()?,
+        record: dir.join(bridge),
+    };
+    DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(&mut file, &process)?;
+    file.persist(&process.record)?;
+    Ok(())
+}
+
+/// The bridges that still run. All other records go: nothing proves whose the number is now.
+pub(super) fn find(bridges: &Path) -> Vec<Process> {
+    let files = folder(bridges).and_then(fs::read_dir);
+    files
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|file| {
+            let process = read(file.path());
+            if process.is_none() {
+                let _ = fs::remove_file(file.path());
+            }
+            process
+        })
+        .collect()
+}
+fn read(record: PathBuf) -> Option<Process> {
+    let mut text = vec![];
+    let file = File::open(&record).ok()?;
+    file.take(1024).read_to_end(&mut text).ok()?;
+    let process = serde_json::from_slice::<Process>(&text).ok()?;
+    let ours = process.pid > 1
+        && boot().is_ok_and(|boot| boot == process.boot)
+        && started(process.pid).is_ok_and(|start| start == process.start);
+    ours.then_some(Process { record, ..process })
+}
+
+/// Asks them to stop, and makes the rest after `grace`.
+pub(super) fn end(mut left: Vec<Process>, grace: Duration) {
+    for (signal, limit) in [
+        (Signal::TERM, grace),
+        (Signal::KILL, Duration::from_secs(5)),
+    ] {
+        for p in left.iter().filter(|p| p.runs()) {
+            let _ = Pid::from_raw(p.pid).map(|group| kill_process_group(group, signal));
+        }
+        let end = Instant::now() + limit;
+        while !left.is_empty() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(20));
+            left.retain(|p| p.runs() || p.forget());
+        }
+    }
+    for p in left {
+        p.forget();
+    }
+}
+impl Process {
+    fn forget(&self) -> bool {
+        let _ = fs::remove_file(&self.record);
+        false
+    }
+    /// Whether the bridge or anything it started is still there. As long as a group has a member,
+    /// nobody else gets its number.
+    fn runs(&self) -> bool {
+        match started(self.pid) {
+            Ok(start) => start == self.start,
+            Err(_) => Pid::from_raw(self.pid).is_some_and(|p| test_kill_process_group(p).is_ok()),
+        }
+    }
+}
+
+/// On Linux a start counts from the boot, so it means nothing in another one.
+#[cfg(target_os = "linux")]
+fn boot() -> io::Result<String> {
+    let id = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    Some(id.trim().to_owned())
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| io::ErrorKind::InvalidData.into())
+}
+/// On macOS it is a time of day.
+#[cfg(target_os = "macos")]
+fn boot() -> io::Result<String> {
+    Ok("any".into())
+}
+
+/// When a process started. An error when it has ended, even if nobody has asked for its status.
+#[cfg(target_os = "linux")]
+pub(super) fn started(pid: i32) -> io::Result<u64> {
+    let stat = fs::read(format!("/proc/{pid}/stat"))?;
+    from_stat(&String::from_utf8_lossy(&stat)).ok_or_else(|| io::ErrorKind::NotFound.into())
+}
+// The state and the start are the 1st and the 20th field after the program's name. It is in
+// parentheses and may hold some itself.
+#[cfg(target_os = "linux")]
+pub(super) fn from_stat(stat: &str) -> Option<u64> {
+    let mut fields = stat.rsplit_once(')')?.1.split_ascii_whitespace();
+    let ended = matches!(fields.next()?, "Z" | "X");
+    let start = fields.nth(18)?.parse().ok()?;
+    (!ended).then_some(start)
+}
+#[cfg(target_os = "macos")]
+#[expect(unsafe_code, reason = "Nothing else tells when a process started")]
+pub(super) fn started(pid: i32) -> io::Result<u64> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = i32::try_from(size_of::<libc::proc_bsdinfo>()).map_err(io::Error::other)?;
+    // SAFETY: `info` is writable and `size` bytes long. proc_pidinfo writes no more than that and
+    // keeps no pointer to it.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if written != size {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    // SAFETY: all of it was zeroed and then written. Its fields are integers and arrays of them,
+    // which any bits are valid for.
+    let info = unsafe { info.assume_init() };
+    if info.pbi_status == libc::SZOMB {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let seconds = info.pbi_start_tvsec.saturating_mul(1_000_000);
+    Ok(seconds.saturating_add(info.pbi_start_tvusec))
+}

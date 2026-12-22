@@ -89,15 +89,15 @@ pub(super) fn with_variables(c: &Connection) -> Result<Connection, String> {
 }
 /// Deletes what v0.3.0 had stored for a bridge that is disconnected.
 pub(super) fn forget_v03(root: &std::path::Path, c: &Connection) -> Result<(), String> {
-    let Some(v03) = c.wire.as_ref().and_then(|w| w.v03.as_ref()) else {
-        return Ok(());
-    };
-    let file = std::fs::remove_file(root.join(&v03.folder).join("secrets.json"));
-    let item = entry(V03_SERVICE, &v03.key)?.delete_credential();
-    if !matches!(item, Ok(()) | Err(keyring::Error::NoEntry))
-        || file.is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
-    {
-        return Err("Connection removed, but its credentials from v0.3.0 remain.".into());
+    let old = c.wire.iter().flat_map(|w| [&w.v03, &w.replaced]).flatten();
+    for v03 in old {
+        let file = std::fs::remove_file(root.join(&v03.folder).join("secrets.json"));
+        let item = entry(V03_SERVICE, &v03.key)?.delete_credential();
+        if !matches!(item, Ok(()) | Err(keyring::Error::NoEntry))
+            || file.is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+        {
+            return Err("Connection removed, but its credentials from v0.3.0 remain.".into());
+        }
     }
     Ok(())
 }

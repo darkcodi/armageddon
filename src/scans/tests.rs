@@ -1,4 +1,5 @@
 use super::*;
+use crate::domain::Registration;
 
 fn win(from: Time, to: Time) -> Window {
     Window { from, to }
@@ -128,6 +129,44 @@ fn only_explicit_resume_moves_the_history_cutoff() {
     c.prepare_scans(3 * DAY, true);
     assert!(c.is_history(&d));
     assert_eq!(c.scan_windows(3 * DAY)[0].1.from, 2 * DAY - 60);
+}
+
+#[test]
+fn time_since_v03_counts_until_the_first_scan_here_and_for_a_week() {
+    let (until, at) = (100 * DAY, 102 * DAY);
+    let mut c = fixture(at);
+    let end = jiff::Timestamp::from_second(until).unwrap().into();
+    c.wire = Some(Box::new(Registration {
+        complete: [("C1".into(), end)].into(),
+        v03: Some(Box::default()),
+        ..Default::default()
+    }));
+    let since = |c: &Connection, from: Time| {
+        let mut d = Delivery {
+            scope: "C1".into(),
+            at: from,
+            ..Default::default()
+        };
+        assert!(!c.is_history(&d));
+        d.at -= 1;
+        assert!(c.is_history(&d));
+    };
+    // To pause it again before there was a scan loses nothing.
+    for resumed in [at, at + 60] {
+        c.prepare_scans(resumed, true);
+        since(&c, until - 300);
+        let from = until - 300;
+        assert_eq!(c.watches["C1"].gaps(resumed), [win(from, resumed)]);
+    }
+    c.prepare_scans(until + 30 * DAY, true);
+    since(&c, until + 23 * DAY);
+    // A clock that was wrong there doesn't make what is new here history.
+    c.prepare_scans(until - DAY, true);
+    since(&c, until - DAY);
+
+    c.record_scans(vec![report(win(until, at), at, "")], at);
+    c.prepare_scans(at + DAY, true);
+    since(&c, at + DAY);
 }
 
 #[test]

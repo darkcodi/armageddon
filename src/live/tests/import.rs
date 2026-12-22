@@ -18,6 +18,10 @@ fn the_first_window_after_the_upgrade_has_the_old_workspace() {
     // It opens the first workstream that isn't done, with all that was said.
     w.wait("What is the smallest fix?");
     w.wait("Goal: Round partial refunds half to even, per currency.");
+    // Its card says enough about a draft that was still open.
+    w.wait("Still open in v0.3.0. Ask Lead to prepare it again.");
+    let labels = w.frame(vec![]);
+    assert!(!labels.iter().any(|(s, _)| s.contains("never sent")));
     assert!(w.shows("Checkout latency"));
     w.wait("Imported from v0.3.0. Resume your bridges in Settings when you’re ready.");
     let old = shown(&dir.path().join("armageddon-v0.3.db"));

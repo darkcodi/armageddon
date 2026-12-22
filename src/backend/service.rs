@@ -105,11 +105,10 @@ impl Service {
         let target = self.agent.as_deref().unwrap_or(UNIT);
         let off =
             !(ours && self.agent.is_some()) && self.call(&["disable", target], cancel).is_ok();
-        let done = if ours {
-            fs::remove_file(&self.file).is_ok()
-        } else {
-            off || !self.file.exists()
-        };
+        if ours {
+            let _ = fs::remove_file(&self.file);
+        }
+        let done = off || !self.file.exists();
         if ours && self.agent.is_none() {
             let _ = self.call(&["daemon-reload"], cancel);
         }

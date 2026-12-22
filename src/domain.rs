@@ -13,6 +13,9 @@ pub struct Registration {
     pub edited: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub v03: Option<Box<V03>>,
+    /// The bridge whose events this one took over. Only its credentials matter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaced: Option<Box<V03>>,
     #[serde(skip)]
     pub settings: Option<armageddon_proto::SettingsGet>,
     #[serde(skip)]
@@ -29,6 +32,8 @@ pub struct V03 {
     /// Without a value here, a variable is a secret in that item.
     pub env: BTreeMap<String, Option<String>>,
     pub cwd: Option<String>,
+    /// The person had turned it off there.
+    pub paused: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

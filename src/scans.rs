@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 const DAY: Time = 86_400;
 const OVERLAP: Time = 60;
+// Bridges read this much of their last scan again, for what a source shows late.
+const REREAD: Time = 5 * 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Window {
@@ -268,6 +270,14 @@ impl Connection {
         scopes
     }
 
+    /// When v0.3.0 last had everything from a place, if it was watching.
+    fn seen_by_v03(&self, scope: &str) -> Option<Time> {
+        let w = self.wire.as_ref()?;
+        let watching = w.v03.as_ref().is_some_and(|v03| !v03.paused);
+        let until = w.complete.get(scope).filter(|_| watching)?;
+        Some(until.as_jiff().as_second())
+    }
+
     pub fn prepare_scans(&mut self, at: Time, resumed: bool) {
         let mut previous = std::mem::take(&mut self.watches);
         self.watches = self
@@ -282,6 +292,13 @@ impl Connection {
                         watch = Watch::new(self, scope, at);
                     }
                     watch.watched_since = at;
+                    // Since then the app was closed, rather than the bridge paused.
+                    if let Some(until) =
+                        self.seen_by_v03(scope).filter(|_| watch.covered.is_empty())
+                    {
+                        watch.watched_since = (until - REREAD).clamp(at - 7 * DAY, at);
+                        watch.start = watch.start.min(watch.watched_since);
+                    }
                 }
                 (scope.to_owned(), watch)
             })

@@ -13,7 +13,7 @@ The egui desktop embeds the Claude Code runtime from the last 0.3 build (`7109e4
 
 ## Native tools and approvals
 
-New profiles set every built-in tool to **Allow**. Each tool has three settings. **Off** disables it, **Ask** requires approval for each call, and **Allow** skips those prompts. Older **Role** settings now count as **Off**. External MCP servers start **Off**.
+New profiles set every built-in tool to **Allow**. Each tool has three settings. **Off** disables it, **Ask** requires approval for each call, and **Allow** skips those prompts. Older **Role** settings now count as **Off**. Workstreams that came from v0.3.0 with folders start with Edit, Write and Bash on **Ask**. External MCP servers start **Off**.
 
 | Setting | Effect |
 | --- | --- |

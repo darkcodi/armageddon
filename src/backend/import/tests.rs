@@ -1,7 +1,7 @@
 //! A workspace as v0.3.0 wrote it, opened by this version. Its bridges are in
 //! `protocol/tests/v03.rs`.
 use crate::{
-    backend::{Backend, bridges, import::shown, store::Store},
+    backend::{Backend, bridges, import::shown, store::Store, tests::isolated_cli},
     domain::*,
 };
 use eframe::egui::Context;
@@ -209,10 +209,9 @@ fn the_first_start_brings_over_what_v03_had() {
         s.notice
             .starts_with("Imported from v0.3.0. Resume your bridges in Settings")
     );
-    assert!(
-        s.notice
-            .ends_with(&format!("stays in {}.", shown(&profile.join(BACKUP))))
-    );
+    let old = shown(&profile.join(BACKUP));
+    let rest = format!("stays in {old}. Left out: permissions for single places.");
+    assert!(s.notice.ends_with(&rest), "{}", s.notice);
     ordered(&s);
     quiet(&s);
 
@@ -227,6 +226,108 @@ fn the_first_start_brings_over_what_v03_had() {
     assert_eq!(again.proposals, s.proposals);
     assert!(again.imported && again.old == Old::None && again.notice.is_empty());
     quiet(&again);
+    drop(backend);
+}
+
+/// A Lead of v0.3.0 could only read there.
+#[test]
+fn imported_folders_ask_before_an_agent_changes_them() {
+    if !isolated_cli(
+        "backend::import::tests::imported_folders_ask_before_an_agent_changes_them",
+        r#"#!/usr/bin/env python3
+import json,pathlib,sys
+args=sys.argv
+def arg(key):return args[args.index(key)+1]
+def send(**r):print(json.dumps(r),flush=True)
+data=json.loads(json.loads(sys.stdin.readline())["message"]["content"].splitlines()[-2])
+folder=pathlib.Path(data["write_folders"][0])
+settings=json.loads(pathlib.Path(arg("--settings")).read_text())["permissions"]
+send(type="system",subtype="init",session_id=arg("--session-id"),model="test-model")
+answers=[]
+for tool,input in [("Edit",dict(file_path=str(folder/"a"),old_string="1",new_string="2")),
+                   ("Write",dict(file_path=str(folder/"b"),content="2")),("Bash",dict(command="rm a"))]:
+    send(type="control_request",request_id=tool,request=dict(subtype="can_use_tool",tool_name=tool,tool_use_id=tool,input=input))
+    answer=json.loads(sys.stdin.readline())["response"]["response"]["behavior"]
+    answers.append(" ".join([tool,*[k for k in settings if tool in settings[k]],answer]))
+send(type="result",subtype="success",session_id=arg("--session-id"),is_error=False,result=", ".join(answers))
+"#,
+        "",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().canonicalize().unwrap().join("pay");
+    let profile = dir.path().join("profile");
+    fs::create_dir(&folder).unwrap();
+    fs::create_dir(&profile).unwrap();
+    v03(
+        &profile.join("armageddon.db"),
+        &format!("UPDATE workstream_folders SET path='{}';", folder.display()),
+    );
+    let (backend, s) = open(&profile);
+    let (pay, news) = (stream(&s, PAY).id, event(&s, "1733994070"));
+    let link = Command::Link {
+        event: news.id,
+        revision: news.revision,
+        remove: None,
+        add: Some(pay),
+    };
+    send(&backend, link);
+    let mut last = s.next;
+    for approve in [false, true, false] {
+        let s = wait(&backend, |s| {
+            let asked = s.proposals.last().is_some_and(|p| p.id > last);
+            asked || s.tasks.iter().any(|t| t.status == "Completed")
+        });
+        let p = s.proposals.last().unwrap();
+        assert!(matches!(p.change, Change::Permission(_)), "{:?}", s.tasks);
+        last = p.id;
+        let decide = Command::Decide {
+            id: p.id,
+            revision: p.revision,
+            approve,
+        };
+        send(&backend, decide);
+    }
+    let s = wait(&backend, |s| s.tasks[0].status == "Completed");
+    assert_eq!(
+        s.tasks[0].result,
+        "Edit ask deny, Write ask allow, Bash ask deny"
+    );
+    drop(backend);
+}
+
+#[test]
+fn an_import_switches_on_no_tool_that_is_off_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().canonicalize().unwrap().join("pay");
+    let profile = dir.path().join("profile");
+    fs::create_dir(&folder).unwrap();
+    fs::create_dir(&profile).unwrap();
+    used(&profile);
+    v03(
+        &profile.join(BACKUP),
+        &format!("UPDATE workstream_folders SET path='{}';", folder.display()),
+    );
+    let (mut store, before) = Store::open(&profile).unwrap();
+    let mut s = before.clone();
+    // Bash is missing, as in older profiles.
+    s.settings.tools = [("Edit", Policy::Never), ("Write", Policy::Always)]
+        .map(|(tool, policy)| (tool.into(), policy))
+        .into();
+    store.commit(&before, &s).unwrap();
+    drop(store);
+    let (backend, _) = open(&profile);
+    send(&backend, Command::Import);
+    let s = wait(&backend, |s| s.imported);
+    let asks: Vec<_> = s
+        .streams
+        .iter()
+        .filter(|w| !w.overrides.is_empty())
+        .collect();
+    assert_eq!(asks.len(), 1);
+    assert_eq!(asks[0].name, PAY);
+    assert_eq!(asks[0].overrides, [("Write".into(), Policy::Ask)].into());
     drop(backend);
 }
 
@@ -425,6 +526,118 @@ fn decisions_are_history_and_open_drafts_cant_be_approved() {
     drop(backend);
 }
 
+/// A Claude Code that answers with what it was given to read.
+const READER: &str = r#"#!/usr/bin/env python3
+import json,sys
+def send(**r):print(json.dumps(r),flush=True)
+sid=sys.argv[sys.argv.index("--session-id")+1]
+data=json.loads(json.loads(sys.stdin.readline())["message"]["content"].splitlines()[-2])
+said=[[m["author"],m["text"]] for m in data["history"] if m["text"]]
+send(type="system",subtype="init",session_id=sid,model="test-model")
+send(type="result",subtype="success",session_id=sid,is_error=False,result=json.dumps([said,data["proposals"]]))
+"#;
+
+/// What the only turn so far could read by this author, and what it could change.
+fn read(s: &State, by: &str) -> (Vec<String>, Vec<serde_json::Value>) {
+    let given = serde_json::from_str(&s.tasks[0].result).unwrap();
+    let (said, proposals): (Vec<(String, String)>, _) = given;
+    let said = said.into_iter().filter(|(author, _)| author == by);
+    (said.map(|(_, text)| text).collect(), proposals)
+}
+
+#[test]
+fn a_lead_can_read_the_drafts_that_were_still_open() {
+    if !isolated_cli(
+        "backend::import::tests::a_lead_can_read_the_drafts_that_were_still_open",
+        READER,
+        "",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    // A lot was said after them, and one is longer than what a Lead gets to read.
+    v03(
+        &dir.path().join("armageddon.db"),
+        "WITH RECURSIVE n(value) AS (SELECT 1 UNION ALL SELECT value+1 FROM n WHERE value<30)
+         INSERT INTO notes SELECT 'later-'||value,id,'Later','{}',1797300000000000000+value
+         FROM n, workstreams WHERE title LIKE 'PAY-42%';
+         UPDATE revisions SET payload=json_set(payload,'$.text',
+             payload->>'$.text'||replace(hex(zeroblob(20000)),'0','é'))
+         WHERE payload->>'$.text' LIKE 'PAY-42 ships%';",
+    );
+    let (backend, before) = open(dir.path());
+    let texts = before.messages.iter().map(|m| m.text.len());
+    assert_eq!(texts.max(), Some(16_384));
+    let ask = Command::Send {
+        stream: stream(&before, PAY).id,
+        text: "Prepare the open drafts again.".into(),
+        events: vec![],
+    };
+    send(&backend, ask);
+    let s = wait(&backend, |s| {
+        s.tasks.last().is_some_and(|t| t.status == "Completed")
+    });
+    let (drafts, proposals) = read(&s, "Proposal");
+    // What it is, where it was to go and what it said.
+    for (draft, (what, said)) in drafts.iter().zip([
+        (
+            "ticket.transition\njira:issue:PAY-42\nJira · PAY-42\n",
+            r#"{"comment":"Fix in pay/api!123.","ticket":"jira:issue:PAY-42","to_status":"In Review"}"#,
+        ),
+        (
+            "message.reply\nslack:msg:C0123:1733994060.000100\nSlack · #team-payments\nDana Kim\n",
+            r#""text":"The fix is in review, done by Wednesday."}"#,
+        ),
+        (
+            "message.send\nslack:channel:C0123\nSlack · #team-payments\n",
+            r#""text":"PAY-42 ships Thursday.éé"#,
+        ),
+        ("promise.add\n\nDana Kim\n", r#""text":"Fix PAY-42 before the release""#),
+    ]) {
+        let start = format!("Draft from v0.3.0, never sent\n{what}");
+        assert!(draft.starts_with(&start) && draft.contains(said), "{draft}");
+    }
+    assert_eq!(drafts.len(), 4);
+    // It's something to read, and nothing to decide.
+    assert!(proposals.is_empty());
+    assert_eq!(s.proposals, before.proposals);
+    drop(backend);
+}
+
+#[test]
+fn a_suggested_workstream_starts_with_its_goal() {
+    if !isolated_cli(
+        "backend::import::tests::a_suggested_workstream_starts_with_its_goal",
+        READER,
+        "",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    v03(&dir.path().join("armageddon.db"), "");
+    let (backend, s) = open(dir.path());
+    let p = proposal(&s, "Answer Dana");
+    let edit = Command::Edit {
+        id: p.id,
+        revision: p.revision,
+        body: "Answer Dana today".into(),
+    };
+    send(&backend, edit);
+    let approve = Command::Decide {
+        id: p.id,
+        revision: p.revision + 1,
+        approve: true,
+    };
+    send(&backend, approve);
+    let s = wait(&backend, |s| {
+        s.tasks.last().is_some_and(|t| t.status == "Completed")
+    });
+    let new = stream(&s, "Answer Dana today").id;
+    assert_eq!(s.tasks[0].stream, new);
+    assert_eq!(read(&s, "Note").0, ["Goal: Tell her when it ships."]);
+    drop(backend);
+}
+
 fn timestamp(at: Time) -> String {
     let at = chrono::DateTime::from_timestamp(at, 0).unwrap();
     at.format("%Y-%m-%d").to_string()
@@ -480,7 +693,8 @@ pub(crate) fn used(dir: &Path) {
                 title: "Found here".into(),
                 ..Default::default()
             },
-            received: 1_800_000_000,
+            // Sorting starts soon after, and would run the installed Claude Code.
+            received: now() + 86_400,
             pending,
             revision: 1,
             ..Default::default()
@@ -552,7 +766,12 @@ fn a_used_workspace_imports_on_request_and_keeps_what_it_has() {
     ordered(&s);
     // What was here is first and the same, but for one event.
     assert_eq!(s.streams[0], before.streams[0]);
-    assert_eq!(s.connections[..2], before.connections[..]);
+    let mut mine = s.connections[..2].to_vec();
+    for (c, old) in mine.iter_mut().zip(["gitlab", "slack"]) {
+        let replaced = c.wire.as_mut().unwrap().replaced.take();
+        assert_eq!(replaced.unwrap().folder, old);
+    }
+    assert_eq!(mine, before.connections[..]);
     assert_eq!(s.settings, before.settings);
     assert_eq!(s.streams.len(), 6);
     let pay = stream(&s, PAY).id;
@@ -818,7 +1037,7 @@ fn a_linked_home_doesnt_open_its_credential_folders() {
     let open = disk.join("pay").into_os_string().into_string().unwrap();
     assert_eq!(pay.folders, [open.as_str()]);
     // One folder of the sample doesn't exist.
-    let left = format!("Left out: access to {} folders.", closed.len() + 1);
+    let left = format!(", access to {} folders.", closed.len() + 1);
     assert!(s.notice.ends_with(&left), "{}", s.notice);
 
     // Nor does the person's own click.
@@ -878,6 +1097,39 @@ fn a_build_after_v03_comes_over_too() {
     );
     assert!(!s.notice.contains("Could not be read"), "{}", s.notice);
     drop(backend);
+}
+
+#[test]
+fn permissions_for_single_places_are_named_as_left_out() {
+    let level = |bridge: &str| {
+        format!(
+            "INSERT INTO autonomy_overrides
+             VALUES('{bridge}','message.reply','channel:C0456','never',NULL,0,0);"
+        )
+    };
+    let only = |does: &str| format!("DELETE FROM rules WHERE does->>'$.does' <> '{does}';");
+    for (more, named) in [
+        (level("slack") + "DELETE FROM rules;", true),
+        (only("never"), true),
+        (only("ask"), true),
+        // Neither of these ever kept anything from being sent somewhere.
+        (only("hide"), false),
+        (only("guide"), false),
+        (only("never") + "UPDATE rules SET enabled=0;", false),
+        (only("never") + "UPDATE rules SET removed=1;", false),
+        // This bridge doesn't come over.
+        (level("old-jira") + "DELETE FROM rules;", false),
+        (LATER.into(), false),
+        (level("slack") + LATER, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        v03(&dir.path().join("armageddon.db"), &more);
+        let (backend, s) = open(dir.path());
+        let left = " Left out: permissions for single places, access to ";
+        assert_eq!(s.notice.contains(left), named, "{more}: {}", s.notice);
+        assert!(s.notice.contains("access to ") && !s.notice.contains("Could not be read"));
+        drop(backend);
+    }
 }
 
 #[test]

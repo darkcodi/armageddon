@@ -17,6 +17,7 @@ const EVENT_BYTES: i64 = 32 << 20;
 const MESSAGES: usize = 10_000;
 const DECISIONS: usize = 5_000;
 const SECOND: i64 = 1_000_000_000;
+const OPEN: &str = "Still open in v0.3.0. Ask Lead to prepare it again.";
 
 /// The bridge and its ID of an event.
 type Key = (String, String);
@@ -34,6 +35,8 @@ struct Decision {
     at: i64,
     about: Vec<Key>,
     row: Proposal,
+    /// What a Lead reads about it, to prepare it again. The window has the card.
+    draft: String,
 }
 
 enum Item {
@@ -214,6 +217,13 @@ impl Reader<'_> {
         })
     }
 
+    /// Builds after v0.3.0 had one list of guidelines for rules and all others.
+    fn later(&self) -> bool {
+        let sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='guidelines'";
+        let found = self.db.query_row(sql, [], |_| Ok(()));
+        found.is_ok()
+    }
+
     /// The bridges come over paused. They keep their ID's folder and so their
     /// settings and the record of what they did. Only what was forbidden stays
     /// as it was. Everything else asks again.
@@ -230,6 +240,15 @@ impl Reader<'_> {
             "SELECT bridge_id, kind FROM autonomy_levels WHERE level='never'
              UNION SELECT bridge_id, kind FROM autonomy_request_levels WHERE level='never'",
         );
+        // Nothing here stands for these. Such a rule is still a guideline.
+        let mut places = self.rows("bridges", "SELECT bridge_id FROM autonomy_overrides");
+        if !self.later() {
+            places.extend(self.rows(
+                "bridges",
+                "SELECT does->>'$.bridge' AS bridge_id FROM rules
+                 WHERE enabled=1 AND removed=0 AND does->>'$.does' IN ('never','ask')",
+            ));
+        }
         let scanned = self.rows(
             "bridges",
             "SELECT bridge_id, scope, max(window_to) AS at FROM scan_reports
@@ -269,6 +288,7 @@ impl Reader<'_> {
                 key: slot.map_or_else(|| format!("bridge/{old}"), |g| format!("bridge-key/{g}")),
                 env: env.remove(old).unwrap_or_default(),
                 cwd: b["cwd"].as_str().map(Into::into),
+                paused: b["enabled"] == 0,
             };
             self.s.connections.push(Connection {
                 id,
@@ -303,6 +323,10 @@ impl Reader<'_> {
                     Some((s(&row["scope"]).to_owned(), at.into()))
                 };
                 w.complete = scanned.iter().filter(its).filter_map(until).collect();
+                // Its last hello may not name its places, or be gone.
+                if c.scopes.is_empty() {
+                    c.scopes = w.complete.keys().cloned().collect();
+                }
             }
             c.policies = never
                 .iter()
@@ -317,6 +341,10 @@ impl Reader<'_> {
             }
             let source = builtin.unwrap_or(Source::Protocol);
             self.bridges.insert(old.into(), (id, source));
+        }
+        let mut kept = self.s.connections.iter();
+        if kept.any(|c| places.iter().any(|row| s(&row["bridge_id"]) == c.folder())) {
+            self.left.push("permissions for single places".into());
         }
     }
 
@@ -429,11 +457,22 @@ impl Reader<'_> {
                     note,
                     ..Default::default()
                 },
+                draft: String::new(),
             };
-            if row["suggestion"].is_null() {
+            let suggested = parsed(&row["suggestion"]);
+            let (kind, what) = if row["suggestion"].is_null() {
                 self.action(&mut decision, row, &state["approval"]);
-            } else if !suggestion(&mut decision.row, &parsed(&row["suggestion"])) {
+                (&row["kind"], &row["payload"])
+            } else if suggestion(&mut decision.row, &suggested) {
+                (&suggested["suggestion"], &row["suggestion"])
+            } else {
                 continue;
+            };
+            if decision.row.note == OPEN {
+                let marked = "Draft from v0.3.0, never sent";
+                let (to, shown) = (s(&row["target"]), &decision.row.target);
+                let draft = [marked, s(kind), to, shown, s(what)].join("\n");
+                decision.draft = clip(&draft, 16_384);
             }
             out.push(decision);
         }
@@ -539,6 +578,7 @@ impl Reader<'_> {
                     note,
                     ..Default::default()
                 },
+                draft: String::new(),
             });
         }
         out
@@ -702,6 +742,14 @@ impl Reader<'_> {
                 Item::Decided(d) => self.decided(*d),
             }
         }
+        // A Lead gets the end of the chat. What was still open belongs there.
+        let open = |m: &Message| m.proposal.is_some() && !m.text.is_empty();
+        let (open, rest): (Vec<_>, Vec<_>) = self.s.messages.drain(..).partition(open);
+        self.s.messages.extend(rest);
+        for message in open {
+            let id = self.s.id();
+            self.s.messages.push(Message { id, ..message });
+        }
         // The last thing in the chat, so that the next Lead can't miss it.
         for row in self.rows(
             "goals",
@@ -751,6 +799,7 @@ impl Reader<'_> {
                 stream: row.stream,
                 at: if open { now() } else { at },
                 author: "Proposal".into(),
+                text: d.draft,
                 proposal: Some(id),
                 ..Default::default()
             });
@@ -764,13 +813,7 @@ impl Reader<'_> {
     }
 
     fn guidelines(&mut self) {
-        let later: rusqlite::Result<bool> = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='guidelines')",
-            [],
-            |r| r.get(0),
-        );
-        // Builds after v0.3.0 had one list for all of them.
-        let sql = if later.unwrap_or_default() {
+        let sql = if self.later() {
             "SELECT scope='categorizer' AS sorting, name, text FROM guidelines
              WHERE enabled=1 ORDER BY created_at, id"
         } else {
@@ -858,9 +901,7 @@ fn outcome(state: &Value) -> Option<(Status, String)> {
         "dismissed" => (Status::Rejected, "Dismissed".into()),
         "hidden" => (Status::Rejected, "Hidden by a rule".into()),
         "withdrawn" => (Status::Withdrawn, String::new()),
-        "pending" | "counting_down" | "deferred" => {
-            superseded("Still open in v0.3.0. Ask Lead to prepare it again.")
-        }
+        "pending" | "counting_down" | "deferred" => superseded(OPEN),
         "not_sent" => superseded("Not sent, because something had changed."),
         "expired" => superseded("Not sent in time."),
         "stale" => superseded("Outdated before you decided."),
@@ -926,13 +967,29 @@ impl State {
             .collect();
         let bridge = |id: Id| same.get(&id).copied().unwrap_or(base + id);
         for mut c in s.connections.drain(..) {
-            if !same.contains_key(&c.id) {
+            let Some(id) = same.get(&c.id) else {
                 c.id += base;
                 self.connections.push(c);
+                continue;
+            };
+            // Its credentials go when the connection that is here already does.
+            let here = self.connections.iter_mut().find(|here| here.id == *id);
+            if let (Some(w), Some(old)) = (here.and_then(|here| here.wire.as_mut()), c.wire) {
+                w.replaced = old.v03;
             }
         }
         for mut w in s.streams.drain(..) {
             w.id += base;
+            // Lead could only read in these folders. What is off here stays off.
+            for tool in ["Edit", "Write", "Bash"] {
+                let on = matches!(
+                    self.settings.tools.get(tool),
+                    Some(Policy::Always | Policy::Ask)
+                );
+                if on && !w.folders.is_empty() {
+                    w.overrides.insert(tool.into(), Policy::Ask);
+                }
+            }
             self.streams.push(w);
         }
 

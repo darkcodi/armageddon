@@ -324,3 +324,33 @@ fn a_service_that_may_come_back_at_login_is_reported() {
     w.press("Try again");
     w.wait("Welcome to Armageddon");
 }
+
+#[test]
+fn a_service_file_that_stays_only_matters_if_it_starts_something() {
+    let gone = SYSTEMD.replace("touch gone", "touch gone; rm units/service");
+    let gone = format!("{gone}\n*' disable '*) exit 1;;");
+    let hint = "Run “launchctl disable gui/501/armageddon.daemon”, then try again.";
+    for (agent, answer, file, fixed, shown) in [
+        // Another window was faster, so there's nothing to disable or to remove.
+        (None, gone.as_str(), UNIT, false, "Welcome to Armageddon"),
+        (None, SYSTEMD, UNIT, true, "Welcome to Armageddon"),
+        // launchd starts what is in the folder.
+        (Some(AGENT), LAUNCHD, PLIST, true, hint),
+    ] {
+        let (dir, place) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let daemon = daemon(dir.path(), &place.path().join("gone"));
+        let mut service = manager(place.path(), agent, answer);
+        let units = place.path().join("units");
+        fs::create_dir(&units).unwrap();
+        service.file = units.join("service");
+        fs::write(&service.file, file).unwrap();
+        let mode = |mode| fs::set_permissions(&units, fs::Permissions::from_mode(mode)).unwrap();
+        mode(if fixed { 0o500 } else { 0o700 });
+        let mut w = Window::open(dir.path(), Some(service.clone()));
+        w.press("Stop it and continue");
+        w.wait(shown);
+        assert_eq!(service.file.exists(), fixed);
+        mode(0o700);
+        daemon.join().unwrap();
+    }
+}

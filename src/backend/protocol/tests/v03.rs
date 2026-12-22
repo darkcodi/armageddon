@@ -2,7 +2,7 @@
 //! variables. Their keyring items are stand-ins.
 use super::*;
 use crate::backend::import;
-use armageddon_bridge::sdk::{FileSecrets, SecretStore};
+use armageddon_bridge::sdk::{FileSecrets, Options, Scanned, SecretStore};
 use std::{
     collections::BTreeMap,
     fs,
@@ -18,6 +18,18 @@ const TOKEN: &str = "synthetic-token-of-v03";
 fn imported(dir: &Path, more: &str) -> (Engine, Receiver<Update>) {
     import::tests::v03(&dir.join("armageddon.db"), more);
     drop(Backend::open(Context::default(), dir).unwrap());
+    let (app, rx, _) = engine(dir);
+    (app, rx)
+}
+
+/// The same, but its GitLab and Slack were connected here already.
+fn taken_over(dir: &Path, more: &str) -> (Engine, Receiver<Update>) {
+    import::tests::used(dir);
+    import::tests::v03(&dir.join("armageddon-v0.3.db"), more);
+    let (backend, _) = Backend::open(Context::default(), dir).unwrap();
+    assert!(backend.submit(Command::Import).is_ok());
+    wait("import", || backend.poll().filter(|s| s.imported));
+    drop(backend);
     let (app, rx, _) = engine(dir);
     (app, rx)
 }
@@ -168,6 +180,100 @@ fn a_resumed_bridge_goes_on_where_it_stopped_and_keeps_what_was_forbidden() {
             ("change.diff", Policy::Never)
         ]
     );
+}
+
+/// A program with one place, that had an item at each of these times.
+struct Runs(Vec<Time>);
+impl Bridge for Runs {
+    fn options(&self) -> Options {
+        Options {
+            scan_step: Duration::from_secs(30 * 86_400),
+            ..Options::default()
+        }
+    }
+    fn describe(&self) -> Describe {
+        Describe::new("Deploys", "1.0", "deploys").event_kinds(["x.deploys.finished"])
+    }
+    async fn configure(&self, _: &Settings, _: &Ctx) -> Configured {
+        let prod =
+            json!({"id":"env:prod","kind":"environment","label":"prod","interval_seconds":300});
+        Configured::ok()
+            .account(serde_json::from_value(json!({"id":"bot"})).unwrap())
+            .scope(serde_json::from_value(prod).unwrap())
+    }
+    async fn scan(&self, _: &p::hello::Scope, w: p::scans::Window, _: &Ctx) -> Scanned {
+        let window = w.from().as_jiff().as_second()..w.to().as_jiff().as_second();
+        let found = self.0.iter().filter(|at| window.contains(at)).map(|&at| {
+            let id = format!("deploys:run:{at}");
+            let at = jiff::Timestamp::from_second(at).unwrap();
+            serde_json::from_value(json!({"id":id,"kind":"x.deploys.finished","subject":id,
+                "scope":"env:prod","occurred_at":at,"text":"Failed"}))
+            .unwrap()
+        });
+        Scanned::complete(found.collect())
+    }
+}
+
+#[test]
+fn runs() {
+    if let Ok(times) = std::env::var("RUNS") {
+        let times = times.split(' ').map(|at| at.parse().unwrap()).collect();
+        let bridge = armageddon_bridge::sdk::run(Runs(times));
+        let _ = runtime().unwrap().block_on(bridge);
+    }
+}
+
+#[test]
+fn what_came_in_since_the_last_scan_of_v03_is_sorted() {
+    const HOUR: Time = 3600;
+    const DAY: Time = 24 * HOUR;
+    // How long ago that scan and each item were, and whether the item waits to be sorted.
+    for (until, more, items) in [
+        // One was there already, but its source showed it only later.
+        (3 * HOUR, "", [(HOUR, true), (3 * HOUR + 120, true)]),
+        (20 * DAY, "", [(6 * DAY, true), (8 * DAY, false)]),
+        // Its program was changed after it said hello, or it couldn't sign in at last.
+        (3 * HOUR, "DELETE FROM hellos", [(HOUR, true), (60, true)]),
+        (
+            3 * HOUR,
+            "UPDATE hellos SET hello=json_remove(hello,'$.account','$.scopes[0]')",
+            [(HOUR, true), (60, true)],
+        ),
+        // The person had paused it. That time is history here too.
+        (
+            3 * HOUR,
+            "UPDATE bridges SET enabled=0",
+            [(HOUR, false), (60, false)],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let start = now();
+        let times = items.map(|(ago, _)| (start - ago).to_string()).join(" ");
+        let (mut app, rx) = imported(
+            dir.path(),
+            &format!(
+                "UPDATE bridges SET path='{}', args=json_array('--exact','backend::protocol::tests::v03::runs')
+                     WHERE bridge_id='deploys';
+                 INSERT INTO bridge_env VALUES('deploys',1,'RUNS',0,'{times}');
+                 UPDATE scan_reports SET window_from={1}, window_to={1} WHERE bridge_id='deploys';
+                 {more};",
+                std::env::current_exe().unwrap().display(),
+                (start - until) * 1_000_000_000
+            ),
+        );
+        resume(&mut app, "Deploys");
+        let found = |s: &State, ago: Time| {
+            let key = format!("deploys:run:{}", start - ago);
+            let mut rows = s.events.iter();
+            rows.find(|e| e.data.key == key).map(|e| e.pending)
+        };
+        pump(&mut app, &rx, |s| {
+            items.iter().all(|(ago, _)| found(s, *ago).is_some())
+        });
+        for (ago, sorted) in items {
+            assert_eq!(found(&app.state, ago), Some(sorted), "{until} {more} {ago}");
+        }
+    }
 }
 
 #[test]
@@ -383,24 +489,28 @@ fn a_program_starts_with_its_old_folder_and_variables() {
 
 #[test]
 fn disconnecting_deletes_what_v03_had_stored() {
-    let dir = tempfile::tempdir().unwrap();
-    let old = dir.path().join("bridges/gitlab");
-    fs::create_dir_all(&old).unwrap();
-    for name in ["secrets.json", "settings.json"] {
-        fs::write(old.join(name), "{}").unwrap();
+    for start in [imported, taken_over] {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("bridges/gitlab");
+        fs::create_dir_all(&old).unwrap();
+        for name in ["secrets.json", "settings.json"] {
+            fs::write(old.join(name), "{}").unwrap();
+        }
+        let (slot, item) = slot("armb_", json!({}));
+        let more =
+            format!("UPDATE bridges SET keyring_generation='{slot}' WHERE bridge_id='gitlab'");
+        let (mut app, _rx) = start(dir.path(), &more);
+        app.change(|s| s.command(Command::ClearNotice));
+        // Another one's stay.
+        let slack = named(&app.state, "Slack").id;
+        assert!(app.change(|s| s.command(Command::Disconnect(slack))));
+        assert!(old.join("secrets.json").exists() && item.get_password().is_ok());
+        let id = named(&app.state, "GitLab").id;
+        assert!(app.change(|s| s.command(Command::Disconnect(id))));
+        assert!(app.state.notice.is_empty(), "{}", app.state.notice);
+        assert!(!old.join("secrets.json").exists() && item.get_password().is_err());
+        assert!(old.join("settings.json").exists());
     }
-    let (slot, item) = slot("armb_", json!({}));
-    let more = format!("UPDATE bridges SET keyring_generation='{slot}' WHERE bridge_id='gitlab'");
-    let (mut app, _rx) = imported(dir.path(), &more);
-    // Another one's stay.
-    let slack = named(&app.state, "Slack").id;
-    assert!(app.change(|s| s.command(Command::Disconnect(slack))));
-    assert!(old.join("secrets.json").exists() && item.get_password().is_ok());
-    let id = named(&app.state, "GitLab").id;
-    assert!(app.change(|s| s.command(Command::Disconnect(id))));
-    assert!(app.state.notice.is_empty(), "{}", app.state.notice);
-    assert!(!old.join("secrets.json").exists() && item.get_password().is_err());
-    assert!(old.join("settings.json").exists());
 }
 
 /// A bridge that notes in its folder what it did.

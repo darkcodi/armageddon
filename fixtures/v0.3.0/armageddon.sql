@@ -416,6 +416,19 @@ CREATE TABLE autonomy_levels (
 ) STRICT;
 INSERT INTO autonomy_levels(bridge_id,kind,level,seconds,confirmed,set_at) VALUES('slack','message.react','auto',NULL,1,1796374800000000000);
 INSERT INTO autonomy_levels(bridge_id,kind,level,seconds,confirmed,set_at) VALUES('gitlab','change.approve','never',NULL,0,1796374800000000000);
+CREATE TABLE autonomy_overrides (
+  bridge_id TEXT    NOT NULL,
+  kind      TEXT    NOT NULL,
+  scope     TEXT    NOT NULL,
+  level     TEXT    NOT NULL CHECK (level IN ('ask', 'countdown', 'auto', 'never')),
+  seconds   INTEGER,
+  confirmed INTEGER NOT NULL CHECK (confirmed IN (0, 1)),
+  set_at    INTEGER NOT NULL,
+  PRIMARY KEY (bridge_id, kind, scope),
+  CHECK ((level = 'countdown') = (seconds IS NOT NULL)),
+  CHECK (seconds IS NULL OR seconds BETWEEN 1 AND 3600),
+  CHECK (level <> 'auto' OR confirmed = 1)
+) STRICT;
 CREATE TABLE autonomy_request_levels (
   bridge_id TEXT    NOT NULL,
   kind      TEXT    NOT NULL,

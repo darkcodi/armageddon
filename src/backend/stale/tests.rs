@@ -283,10 +283,46 @@ fn dispatch_precondition_failures_prompt_review_but_attempted_outcomes_are_prese
     assert_eq!(s.tasks.len(), 1);
 }
 
-/// A scan can bring thousands of events into a long history. Each is compared only with the
-/// drafts that it is about.
+/// An agent that gets such an event knows the commit or status. Any other event has only what was
+/// so when it was read.
 #[test]
-fn an_arrival_costs_nothing_for_drafts_of_other_named_items() {
+fn a_push_a_move_and_an_alert_are_news() {
+    let push = "gitlab:version:pay/api!118:2";
+    let note = "gitlab:note:pay/api!118:9";
+    let head = json!({"head_sha":"a"});
+    let status = |now: &str| json!({"status":now});
+    let moved = |to: &str| json!({"status":"Done","to_status":to});
+    for (kind, key, fields, news) in [
+        ("change.updated", push, head.clone(), true),
+        // GitLab says the same for a new description.
+        ("change.updated", note, head.clone(), false),
+        ("change.updated", "forge:2", head.clone(), true),
+        ("change.commented", note, head, false),
+        ("ticket.transitioned", "jira:7", moved("Done"), true),
+        // It was moved again since.
+        ("ticket.transitioned", "jira:7", moved("Open"), false),
+        ("ticket.transitioned", "jira:7", status("Done"), true),
+        ("ticket.commented", "jira:8", status("Done"), false),
+        ("alert.fired", "sentry:9", status("unresolved"), true),
+        ("alert.fired", "sentry:9", status("resolved"), false),
+        ("alert.resolved", "sentry:9", status("resolved"), true),
+        ("alert.resolved", "sentry:9", status("ignored"), false),
+    ] {
+        let mut e = Event::default();
+        e.data.key = key.into();
+        e.data.target = json!({"object":key,"v1":{"kind":kind,"fields":fields}});
+        let field = usize::from(!kind.starts_with("change."));
+        assert_eq!(is_news(&e, field), news, "{kind} {:?}", e.data.target);
+        // A scan has read something else in it since.
+        e.moved[field] = Some((9, "b".into()));
+        assert!(!is_news(&e, field), "{kind}");
+    }
+}
+
+/// A scan can bring thousands of events into a long history. Each is compared only with the
+/// drafts that it is about, and the history is searched only for another commit.
+#[test]
+fn an_arrival_without_news_costs_nothing_for_drafts_of_named_items() {
     let mut s = setup();
     let about = |id: Id, iid: u64, head: &str| Event {
         id,
@@ -313,12 +349,14 @@ fn an_arrival_costs_nothing_for_drafts_of_other_named_items() {
             id: "gitlab:mr:pay/api!118".into(),
             ..Default::default()
         }),
-        payload: json!({"facts":{"head_sha":"a"}}),
+        payload: json!({"binding":{"basis":{"item":{"head_sha":"a","status":null}}}}),
         ..Default::default()
     }));
     let start = std::time::Instant::now();
     for id in drafts.end..drafts.end + 100 {
-        s.events.push(about(id, 7, "b"));
+        // Another merge request, or a comment on this one that has no news.
+        let (iid, head) = if id % 2 == 0 { (7, "b") } else { (118, "a") };
+        s.events.push(about(id, iid, head));
         s.review_changes(Some(&[s.events.len() - 1]));
     }
     let took = start.elapsed();

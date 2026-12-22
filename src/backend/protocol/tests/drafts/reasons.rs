@@ -83,7 +83,7 @@ pub(super) fn desk(
 }
 
 /// A comment on each of two tickets.
-fn boot() -> (Rig, Arc<Mutex<Desk>>, [Id; 2]) {
+pub(super) fn boot() -> (Rig, Arc<Mutex<Desk>>, [Id; 2]) {
     let events = [42, 43].map(|n| {
         json!({"id": format!("jira:comment:{n}"), "kind": "ticket.commented",
             "subject": format!("jira:issue:PAY-{n}"), "occurred_at": ago(60),
@@ -277,7 +277,11 @@ fn a_condition_that_no_longer_holds_outdates_the_card() {
         "subject": "jira:issue:PAY-42", "occurred_at": ago(10), "text": "Not yet",
         "fields": {"status": "In Review"}});
     push(&mut rig, "/v1/events", json!({"events": [back]}));
-    let third = rig.lead("ticket.comment", "I will look", &[ticket]);
+    let turn = rig.begin("Lead", ticket);
+    let look = rig.action("ticket.comment", "I will look", &[ticket]);
+    let said = rig.refused(&turn, look);
+    assert!(said.contains("The status is now In Review."), "{said}");
+    let third = rig.propose(&turn, "ticket.comment", "I will look", &[ticket]);
     assert_eq!(rig.approve(third), Status::Superseded);
     let fourth = rig.review("ticket.comment", "It is done after all", &[ticket]);
     assert_eq!(rig.approve(fourth), Status::Superseded);
@@ -332,7 +336,13 @@ fn a_cited_item_that_cannot_be_checked_says_why() {
         ),
     ] {
         desk.lock().unwrap().check = (code, body);
-        let card = rig.lead("ticket.comment", "Checked", &[ticket, other]);
+        // Each one is outdated, and the Lead is asked to look at it again.
+        let events = [ticket, other];
+        let card = if rig.reviews().is_empty() {
+            rig.lead("ticket.comment", "Checked", &events)
+        } else {
+            rig.review("ticket.comment", "Checked", &events)
+        };
         assert_eq!(
             rig.approve(card),
             Status::Superseded,

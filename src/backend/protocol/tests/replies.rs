@@ -216,8 +216,11 @@ fn a_comment_is_posted_as_it_was_written() {
     }
     let mut lab = lab();
     let (gl, dana) = (lab.gitlab, lab.link("gitlab:note:pay/api!118:902"));
+    lab.permit_lookups(Policy::Always);
     lab.plan(&format!(
         r##"
+if data["task"] == "Look": return note("look", read({gl}, "change.diff", item="{MR}"))
+if not first: return
 odd = '{{"budget": "shared"}} is what we want'
 def say(**k): note("draft", draft({gl}, "change.comment", **k))
 say(item="{MR}", body=dict(text=odd, position=None, in_reply_to=None))
@@ -225,6 +228,8 @@ say(event={dana}, body=dict(text=odd))
 say(event={dana}, body=dict(text="Why?", position=dict(path="src/client.rs", line=1, side="new")))
 "##
     ));
+    lab.say("Look");
+    lab.settle(|_| None);
     lab.say("Comment");
     let cards = lab.settle(|_| Some(true));
     let replies: Vec<_> = cards.iter().map(|p| p.reply.is_some()).collect();
@@ -263,8 +268,11 @@ fn a_card_links_the_comment_it_answers_and_no_other() {
     let gl = lab.gitlab;
     let dana = lab.link("gitlab:note:pay/api!118:902");
     let sam = lab.link("gitlab:note:pay/api!120:950");
+    lab.permit_lookups(Policy::Always);
     lab.plan(&format!(
         r##"
+if data["task"] == "Look": return note("look", read({gl}, "change.diff", item="{MR}"))
+if not first: return
 older, yours = "gitlab:note:pay/api!120:870", "gitlab:mr:pay/api!120"
 line = dict(text="Why?", position=dict(path="src/client.rs", line=1, side="new"))
 def say(kind="change.comment", **k): note("draft", draft({gl}, kind, **k))
@@ -276,6 +284,8 @@ say(event={dana}, body=line)
 say("change.approve", event={dana})
 "##
     ));
+    lab.say("Look");
+    lab.settle(|_| None);
     lab.say("Go");
     let cards = lab.settle(|_| None);
     assert_eq!(cards.len(), 6, "{:?}", lab.notes("draft"));

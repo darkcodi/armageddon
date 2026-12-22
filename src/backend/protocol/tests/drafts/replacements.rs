@@ -41,7 +41,7 @@ pub(super) fn sorted(rig: &mut Rig, events: &[Id]) -> Id {
     newest(rig, "Lead").id
 }
 
-fn newest(rig: &Rig, role: &str) -> Task {
+pub(super) fn newest(rig: &Rig, role: &str) -> Task {
     let tasks = rig.app.state.tasks.iter();
     tasks.rev().find(|t| t.role == role).unwrap().clone()
 }
@@ -57,7 +57,12 @@ fn elsewhere(rig: &mut Rig) -> Id {
     other
 }
 
-fn finish(rig: &mut Rig, id: Id, output: AgentOutput, allowed: BTreeMap<Id, Vec<String>>) {
+pub(super) fn finish(
+    rig: &mut Rig,
+    id: Id,
+    output: AgentOutput,
+    allowed: BTreeMap<Id, Vec<String>>,
+) {
     assert!(rig.app.change(|s| {
         let turn = agents::Turn {
             output,
@@ -86,6 +91,16 @@ fn reply(rig: &mut Rig, turn: Turn, kind: &str, body: &str, event: Id) -> Id {
     finish(rig, turn.task.id, output, turn.input.capabilities);
     assert_eq!(rig.app.state.proposals.len(), before + 1);
     rig.app.state.proposals.last().unwrap().id
+}
+
+/// This turn doesn't know yet why the last draft was outdated, and hears it when it proposes one.
+fn hears(rig: &mut Rig, turn: &Turn, events: &[Id]) {
+    let call = rig.action("change.comment", "Looks fine to me", events);
+    let said = rig.refused(turn, call);
+    assert!(
+        said.contains("The merge request has new commits."),
+        "{said}"
+    );
 }
 
 /// An action that this turn proposes waits, and nothing goes out.
@@ -255,6 +270,7 @@ fn neither_can_a_retried_turn() {
     }));
     rig.command(Command::Retry(failed));
     let turn = rig.start(newest(&rig, "Lead").id);
+    hears(&mut rig, &turn, &[asked]);
     waits(&mut rig, &turn, "change.comment", &[asked]);
     assert!(lab.lock().unwrap().writes.is_empty());
 }
@@ -272,6 +288,7 @@ fn neither_can_a_subagent_nor_the_turn_that_gets_its_report() {
     assert_eq!(rig.sent(first), Status::Superseded);
     let child = newest(&rig, "Subagent").id;
     let turn = rig.start(child);
+    hears(&mut rig, &turn, &[asked]);
     waits(&mut rig, &turn, "change.comment", &[asked]);
     for id in [lead.task.id, child] {
         finish(&mut rig, id, AgentOutput::default(), Default::default());
@@ -279,7 +296,42 @@ fn neither_can_a_subagent_nor_the_turn_that_gets_its_report() {
     let report = newest(&rig, "Lead");
     assert_eq!(report.parent, Some(lead.task.id));
     let turn = rig.start(report.id);
+    hears(&mut rig, &turn, &[asked]);
     waits(&mut rig, &turn, "change.comment", &[asked]);
+    assert!(lab.lock().unwrap().writes.is_empty());
+}
+
+/// The Lead starts one subagent before it withdraws its draft, and one after that. Only the second
+/// one knows of it, but the first one's report comes first.
+#[test]
+fn neither_can_the_turn_that_gets_several_reports() {
+    let (mut rig, lab, asked) = asked();
+    let other = elsewhere(&mut rig);
+    let first = rig.lead("change.comment", "Looks fine to me", &[asked]);
+    permit(&mut rig, "change.comment", Policy::Always);
+    let lead = rig.begin("Lead", asked);
+    let spawn = |label: &str| {
+        let args = json!({"label": label, "task": "Read it", "capability": "read_only"});
+        ("spawn_subagent", args)
+    };
+    let withdraw = json!({"proposal_id": format!("prop_{first:026}"), "reason": "Too short"});
+    let withdraw = ("withdraw_proposal", withdraw);
+    let said = rig.call(&lead, vec![spawn("The tests"), withdraw, spawn("The loop")]);
+    assert_eq!(rig.status(first), Status::Withdrawn, "{said:?}");
+    let tasks = rig.app.state.tasks.iter();
+    let children = tasks.filter(|t| t.parent == Some(lead.task.id));
+    let children: Vec<_> = children.map(|t| (t.id, t.recheck.clone())).collect();
+    let [(one, ref before), (two, ref after)] = children[..] else {
+        panic!("{said:?}");
+    };
+    assert_eq!((&before[..], &after[..]), (&[][..], &[first][..]));
+    for id in [lead.task.id, one, two] {
+        finish(&mut rig, id, AgentOutput::default(), Default::default());
+    }
+    let report = newest(&rig, "Lead");
+    assert_eq!(report.parent, Some(lead.task.id));
+    let turn = rig.start(report.id);
+    waits(&mut rig, &turn, "change.comment", &[other]);
     assert!(lab.lock().unwrap().writes.is_empty());
 }
 
@@ -296,6 +348,7 @@ fn neither_can_the_answer_to_a_message_in_between() {
         rig.start(newest(rig, "Lead").id)
     };
     let turn = send(&mut rig);
+    hears(&mut rig, &turn, &[asked]);
     waits(&mut rig, &turn, "change.comment", &[asked]);
     let turn = send(&mut rig);
     let card = reply(
@@ -325,6 +378,7 @@ fn neither_can_the_answer_to_a_message_in_between() {
     );
     rig.command(Command::Continue(turn.task.id, "And the tests?".into()));
     let turn = rig.start(newest(&rig, "Subagent").id);
+    hears(&mut rig, &turn, &[asked]);
     waits(&mut rig, &turn, "change.comment", &[asked]);
     assert!(lab.lock().unwrap().writes.is_empty());
 }
@@ -446,6 +500,7 @@ fn a_draft_that_the_person_ended_holds_nothing() {
 #[test]
 fn drafts_that_an_earlier_version_outdated_hold_nothing() {
     let (mut rig, _, asked, first) = refused(Policy::Always);
+    rig.scan();
     assert!(rig.app.change(|s| {
         let p = s.proposals.iter_mut().find(|p| p.id == first).unwrap();
         p.payload["binding"]
@@ -453,6 +508,9 @@ fn drafts_that_an_earlier_version_outdated_hold_nothing() {
             .unwrap()
             .remove("basis");
         p.changed_by = Some(asked);
+        // It didn't keep any of this either.
+        p.told.clear();
+        s.tasks.iter_mut().for_each(|t| t.told.clear());
         Ok(())
     }));
     let next = rig.lead("change.comment", "Fine by now", &[asked]);
@@ -473,7 +531,7 @@ fn a_draft_for_a_named_merge_request_counts_for_that_one() {
     let said = rig.call(&turn, vec![("bridge_read__*__object", args)]);
     let read = rig.app.state.proposals.last().expect(&said[0]).id;
     assert_eq!(rig.sent(read), Status::Sent, "{}", rig.card(read).note);
-    let turn = rig.begin("Lead", asked);
+    let turn = rig.start(newest(&rig, "Lead").id);
     let (tool, mut args) = rig.action("change.comment", "", &[asked]);
     args["payload"] = json!({"item": item, "body": "Looks fine to me"});
     let said = rig.call(&turn, vec![(tool, args)]);

@@ -64,7 +64,7 @@ impl Lab {
             mr["versions"].as_array_mut().unwrap().insert(0, version);
         });
     }
-    fn pipeline(&mut self, id: u64, seconds: i64, status: &str) {
+    pub(super) fn pipeline(&mut self, id: u64, seconds: i64, status: &str) {
         self.change(|mr| {
             let run = json!({"id": id, "sha": mr["sha"], "ref": "retry", "status": status,
                 "finished_at": ago(seconds), "updated_at": ago(seconds),
@@ -119,6 +119,21 @@ impl Site for Lab {
             ("GET", "versions") => (200, mr["versions"].clone()),
             ("GET", "pipelines") => (200, mr["pipelines"].clone()),
             ("GET", "approvals") => (200, json!({"approved_by": []})),
+            ("GET", _) if part.starts_with("versions/") => {
+                let id = part.trim_start_matches("versions/").parse().ok();
+                let mut versions = mr["versions"].as_array()?.iter();
+                let sha = &versions.find(|v| v["id"].as_u64() == id)?["head_commit_sha"];
+                let base = "0".repeat(40);
+                let diff = "@@ -1 +1,2 @@\n fn run() {\n+    while true { send() }\n";
+                let diffs = json!([{"old_path": "loop.rs", "new_path": "loop.rs", "diff": diff}]);
+                let commits = json!({"head_commit_sha": sha, "base_commit_sha": base,
+                    "start_commit_sha": base, "diffs": diffs});
+                (200, commits)
+            }
+            ("POST", "discussions") => {
+                let note = self.note(ME, 0, body["body"].as_str()?);
+                (201, json!({"id": note["id"].to_string(), "notes": [note]}))
+            }
             ("POST", "notes") => (201, self.note(ME, 0, body["body"].as_str()?)),
             ("POST", "approve") if body["sha"] == mr["sha"] => {
                 (201, json!({"approved_by": [{"user": user(ME)}]}))
@@ -260,7 +275,7 @@ fn a_new_commit_outdates_the_drafts_for_its_merge_request() {
     assert_eq!(rig.approve(elsewhere), Status::Superseded);
     let note = &rig.card(elsewhere).note;
     assert_eq!(note, "A merge request it cites has new commits.");
-    let elsewhere = rig.lead("change.comment", "See !118 again", &[other, asked]);
+    let elsewhere = rig.review("change.comment", "See !118 again", &[other, asked]);
     assert_eq!(rig.approve(elsewhere), Status::Sent);
 
     // A new draft is for the new commit, whichever event it answers.
@@ -369,23 +384,28 @@ fn a_commit_that_the_app_has_not_seen_outdates_at_approval() {
 }
 
 #[test]
-fn a_commit_that_arrives_during_a_turn_outdates_its_draft() {
+fn a_commit_that_arrives_during_a_turn_stops_its_draft() {
     for with_event in [true, false] {
         let (mut rig, lab, asked) = asked();
         let turn = rig.begin("Lead", asked);
+        let turn = rig.prepared(turn, "change.approve", asked);
         if with_event {
             lab.lock().unwrap().push(5, NEXT);
         } else {
             lab.lock().unwrap().change(|mr| mr["sha"] = json!(NEXT));
         }
         rig.scan();
-        let approval = rig.propose(&turn, "change.approve", "approve", &[asked]);
-        assert_eq!(rig.status(approval), Status::Superseded);
-        assert_eq!(rig.reviews(), [[approval]]);
-        // The next turn knows it.
-        let again = rig.review("change.approve", "approve", &[asked]);
-        assert_eq!(rig.approve(again), Status::Sent, "{}", rig.card(again).note);
+        let approval = rig.action("change.approve", "approve", &[asked]);
+        let said = rig.refused(&turn, approval);
+        assert!(
+            said.contains("The merge request has new commits."),
+            "{said}"
+        );
+        // The agent can go on at once, so no other turn has to.
         assert!(rig.reviews().is_empty());
+        let again = rig.lead("change.approve", "approve", &[asked]);
+        assert_eq!(rig.approve(again), Status::Sent, "{}", rig.card(again).note);
+        assert_eq!(lab.lock().unwrap().writes[0].1["sha"], NEXT);
     }
 }
 

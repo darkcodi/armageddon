@@ -97,12 +97,11 @@ fn a_replacement_waits_at_any_permission() {
     for level in [Policy::Always, Policy::Countdown(60)] {
         permit(&mut rig, "change.comment", level);
         let writes = lab.lock().unwrap().writes.len();
-        let turn = rig.begin("Lead", asked);
+        let first = rig.lead("change.comment", "Looks fine to me", &[asked]);
         let sha = NEXT.replacen('5', &writes.to_string(), 1);
         lab.lock().unwrap().push(1, &sha);
-        rig.scan();
-        let first = rig.propose(&turn, "change.comment", "Looks fine to me", &[asked]);
-        assert_eq!(rig.status(first), Status::Superseded);
+        elapse(&mut rig, first);
+        assert_eq!(rig.sent(first), Status::Superseded);
         let second = rig.review("change.comment", "Still looks fine", &[asked]);
         assert_eq!(rig.status(second), Status::Pending);
 
@@ -171,49 +170,29 @@ fn what_replaces_a_withdrawn_draft_waits() {
     assert!(lab.lock().unwrap().writes.is_empty());
 }
 
+/// The workstream has a comment that was written after the last push, but not the push itself.
 #[test]
-fn an_approval_waits_until_the_workstream_has_the_newest_commit() {
-    for person in [true, false] {
-        let (mut rig, lab, _) = asked();
-        permit(&mut rig, "change.approve", Policy::Always);
-        lab.lock().unwrap().note(DANA, 100, "The loop is fixed");
-        lab.lock().unwrap().push(101, NEXT);
-        rig.scan();
-        let fixed = rig.event("change.commented", "is fixed");
-        rig.link(&[fixed]);
-        let held = rig.lead("change.approve", "approve", &[fixed]);
-        assert_eq!(rig.status(held), Status::Pending);
-        assert!(rig.card(held).target.contains(NEXT));
-        assert!(
-            rig.card(held).note.contains("newest commits"),
-            "{}",
-            rig.card(held).note
-        );
-        if person {
-            // The person may approve it at any time.
-            assert_eq!(rig.approve(held), Status::Sent, "{}", rig.card(held).note);
-        } else {
-            let commit = rig.event("change.updated", "New commits");
-            rig.link(&[commit]);
-            rig.decide(held, false);
-            let sent = rig.lead("change.approve", "approve", &[fixed]);
-            assert_eq!(rig.sent(sent), Status::Sent, "{}", rig.card(sent).note);
-        }
-        let writes = &lab.lock().unwrap().writes;
-        assert!(writes.iter().all(|w| w.1["sha"] == NEXT) && writes.len() == 1);
-    }
-
-    // Without new commits, any event of the merge request will do.
-    let (mut rig, lab, asked) = asked();
+fn an_approval_waits_until_the_agent_has_looked_at_the_newest_commit() {
+    let (mut rig, lab, _) = asked();
     permit(&mut rig, "change.approve", Policy::Always);
-    let sent = rig.lead("change.approve", "approve", &[asked]);
+    lab.lock().unwrap().note(DANA, 100, "The loop is fixed");
+    lab.lock().unwrap().push(101, NEXT);
+    rig.scan();
+    let fixed = rig.event("change.commented", "is fixed");
+    rig.link(&[fixed]);
+    let turn = rig.begin("Lead", fixed);
+    let approval = rig.action("change.approve", "approve", &[fixed]);
+    let said = rig.refused(&turn, approval);
+    assert!(said.contains("Look at the changes first"), "{said}");
+    let sent = rig.lead("change.approve", "approve", &[fixed]);
     assert_eq!(rig.sent(sent), Status::Sent, "{}", rig.card(sent).note);
-    assert_eq!(lab.lock().unwrap().writes[0].1["sha"], HEAD);
+    let writes = &lab.lock().unwrap().writes;
+    assert!(writes.iter().all(|w| w.1["sha"] == NEXT) && writes.len() == 1);
 }
 
 /// The workstream has one commit, and nothing else of the merge request is known.
 #[test]
-fn an_approval_waits_for_a_commit_that_only_a_refusal_told() {
+fn an_approval_waits_for_a_look_at_a_commit_that_only_a_refusal_told() {
     let mut lab = Lab::new();
     lab.mrs[0]["created_at"] = json!(ago(1_000_000));
     lab.push(100, HEAD);
@@ -221,20 +200,27 @@ fn an_approval_waits_for_a_commit_that_only_a_refusal_told() {
     let commit = rig.event("change.updated", "New commits");
     rig.link(&[commit]);
     permit(&mut rig, "change.approve", Policy::Always);
+    let turn = rig.begin("Lead", commit);
+    let turn = rig.prepared(turn, "change.approve", commit);
     lab.lock().unwrap().push(1, NEXT);
-    let first = rig.lead("change.approve", "approve", &[commit]);
+    let first = rig.propose(&turn, "change.approve", "approve", &[commit]);
     assert_eq!(rig.sent(first), Status::Superseded);
+    let approval = rig.action("change.approve", "approve", &[commit]);
+    for _ in 0..2 {
+        let turn = rig.begin("Lead", commit);
+        let said = rig.refused(&turn, approval.clone());
+        assert!(said.contains("Look at the changes again"), "{said}");
+    }
     let second = rig.lead("change.approve", "approve", &[commit]);
     assert!(rig.card(second).target.contains(NEXT));
     assert_eq!(rig.status(second), Status::Pending);
-    // Also when the person has decided about what replaces the first one.
-    rig.decide(second, false);
-    let third = rig.lead("change.approve", "approve", &[commit]);
-    assert_eq!(rig.status(third), Status::Pending);
-    let note = &rig.card(third).note;
-    assert!(note.contains("newest commits"), "{note}");
     rig.app.tick();
     assert!(lab.lock().unwrap().writes.is_empty());
+    // The person has decided about what replaces the first one, and the agent has seen this one.
+    rig.decide(second, false);
+    let third = rig.lead("change.approve", "approve", &[commit]);
+    assert_eq!(rig.sent(third), Status::Sent, "{}", rig.card(third).note);
+    assert_eq!(lab.lock().unwrap().writes[0].1["sha"], NEXT);
 }
 
 #[test]

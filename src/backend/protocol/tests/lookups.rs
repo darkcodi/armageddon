@@ -18,10 +18,14 @@ fn every_bridge_tool_works_for_the_lead_and_for_subagents() {
         lab.permit_lookups(policy);
         lab.plan(&format!(
             r##"
-if data["task"] != ("Check" if role == "Lead" else "Look it up"): return
+# An approval needs a look at the changes, if there is one.
+looked = role == "{role}" and not first and "base_sha" in answered().get("result", {{}})
+if data["task"] != ("Check" if role == "Lead" else "Look it up") and not looked: return
 if role != "{role}": return note("spawned", call("spawn_subagent", label="Look", task="Look it up", capability="{capability}"))
+looks = any(name.startswith("bridge_read") for name in tools)
 for name in sorted(tools):
     if not name.startswith("bridge_"): continue
+    if (looks and name.endswith("approve")) != looked: continue
     note("offered", name)
     args = dict(event={event})
     if name.endswith("search"): args["body"] = "retry"
@@ -32,7 +36,8 @@ for name in sorted(tools):
         ));
         lab.say("Check");
         let cards = lab.settle(|_| Some(true));
-        let offered = lab.notes("offered");
+        let mut offered = lab.notes("offered");
+        offered.sort();
         for name in &offered {
             let answer = lab.last(name);
             assert!(answer.contains("proposal_id"), "{role} {name}: {answer}");

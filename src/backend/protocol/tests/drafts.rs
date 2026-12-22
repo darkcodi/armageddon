@@ -18,6 +18,7 @@ mod saved;
 mod sentry;
 mod slack;
 mod splunk;
+mod told;
 
 /// A time that many seconds ago, as most services write it.
 fn ago(seconds: i64) -> String {
@@ -213,17 +214,34 @@ impl Rig {
         }));
         self.start(id)
     }
+    /// A turn of an agent that may have worked before.
+    fn resume(&mut self, role: &str, event: Id, session: u128) -> Turn {
+        let stream = self.stream;
+        let mut id = 0;
+        assert!(self.app.change(|s| {
+            let task = s.queue(stream, role, "Go on".into(), vec![event]);
+            task.session = Some(LeadSession {
+                id: uuid::Uuid::from_u128(session),
+                through: 0,
+            });
+            id = task.id;
+            Ok(())
+        }));
+        self.start(id)
+    }
     fn start(&mut self, id: Id) -> Turn {
+        let task = |s: &State| s.tasks.iter().find(|t| t.id == id).unwrap().clone();
+        let input = self.app.state.input(&task(&self.app.state));
+        let told = input.told.clone();
         assert!(self.app.change(|s| {
             let task = s.tasks.iter_mut().find(|t| t.id == id).unwrap();
             task.status = "Running".into();
+            // Claude Code has begun with the input.
+            s.tell(id, told);
             Ok(())
         }));
-        let task = self.app.state.tasks.iter().find(|t| t.id == id).unwrap();
-        Turn {
-            input: self.app.state.input(task),
-            task: task.clone(),
-        }
+        let task = task(&self.app.state);
+        Turn { task, input }
     }
 
     /// Tool calls of a running turn. Returns what the agent reads back.
@@ -269,10 +287,30 @@ impl Rig {
         self.app.state.proposals.last().unwrap().id
     }
 
+    /// The agent can't propose this. It is told why, and nobody sees a card.
+    fn refused(&mut self, turn: &Turn, call: (&'static str, Value)) -> String {
+        let before = self.app.state.proposals.len();
+        let said = self.call(turn, vec![call]).remove(0);
+        let cards = self.app.state.proposals[before..].iter();
+        let cards: Vec<_> = cards.map(|p| (&p.status, &p.target)).collect();
+        assert!(cards.is_empty(), "{cards:?} {said}");
+        said
+    }
+
     /// One turn of the Lead that proposes one action. Returns its card.
     fn lead(&mut self, kind: &str, body: &str, events: &[Id]) -> Id {
         let turn = self.begin("Lead", events[0]);
+        let turn = self.prepared(turn, kind, events[0]);
         self.propose(&turn, kind, body, events)
+    }
+    /// An agent can only approve changes that it has looked at.
+    fn prepared(&mut self, turn: Turn, kind: &str, event: Id) -> Turn {
+        if kind != "change.approve" {
+            return turn;
+        }
+        let look = json!({"event": event, "body": ""});
+        let next = self.ask(&turn, "bridge_read__*__object", look);
+        self.start(next)
     }
 
     /// A turn that looks an item up, and the next one, which proposes an action with the answer.
@@ -292,6 +330,22 @@ impl Rig {
         self.propose(&turn, kind, body, &[event])
     }
 
+    /// Looks something up in a running turn. Returns the next turn, which gets the answer.
+    fn ask(&mut self, turn: &Turn, tool: &'static str, params: Value) -> Id {
+        let before = self.app.state.proposals.len();
+        let args = json!({"params": params, "why": "To be sure"});
+        let said = self.call(turn, vec![(tool, args)]);
+        assert_eq!(self.app.state.proposals.len(), before + 1, "{said:?}");
+        let read = self.app.state.proposals.last().unwrap().id;
+        if self.status(read) == Status::Pending {
+            self.decide(read, true);
+        }
+        assert_eq!(self.sent(read), Status::Sent, "{}", self.card(read).note);
+        let tasks = &self.app.state.tasks;
+        let next = tasks.iter().rfind(|t| t.bridge_reply.is_some());
+        next.unwrap().id
+    }
+
     /// The queued review of outdated cards, in which the Lead proposes one action.
     fn review(&mut self, kind: &str, body: &str, events: &[Id]) -> Id {
         let tasks = &self.app.state.tasks;
@@ -299,6 +353,7 @@ impl Rig {
             .iter()
             .find(|t| t.status == "Queued" && !t.recheck.is_empty());
         let turn = self.start(task.expect("no review is queued").id);
+        let turn = self.prepared(turn, kind, events[0]);
         self.propose(&turn, kind, body, events)
     }
 

@@ -18,6 +18,7 @@ mod leftovers;
 mod lookups;
 mod notices;
 mod replies;
+mod told;
 mod v03;
 
 struct Mock(Arc<AtomicUsize>);
@@ -125,6 +126,38 @@ fn pump(app: &mut Engine, rx: &Receiver<Update>, until: impl Fn(&State) -> bool)
         app.handle(msg);
         assert!(!app.halted);
     }
+}
+/// Starts the app again with what it has saved. Its bridges are still there.
+fn reopen(app: &mut Engine, dir: &std::path::Path) {
+    let other = tempfile::tempdir().unwrap();
+    // A profile can only be open once.
+    app.store = Store::open(other.path()).unwrap().0;
+    let (mut store, saved) = Store::open(dir).unwrap();
+    let mut state = saved.clone();
+    state.recover();
+    state.settings = app.state.settings.clone();
+    for wire in state.connections.iter_mut().filter_map(|c| c.wire.as_mut()) {
+        wire.online = true;
+    }
+    store.commit(&saved, &state).unwrap();
+    (app.store, app.state) = (store, Arc::new(state));
+}
+/// A turn of the Lead that has looked at an item.
+fn looked(s: &mut State, stream: Id, item: (Id, &str), field: usize, value: &str) -> Id {
+    let at = s.id();
+    let task = s.queue(stream, "Lead", "Go on".into(), vec![]);
+    task.status = "Completed".into();
+    let id = task.id;
+    let look = Told {
+        about: (item.0, item.1.into()),
+        field,
+        value: value.into(),
+        at,
+        way: Way::Look,
+        event: None,
+    };
+    s.tell(id, [look]);
+    id
 }
 fn sample() -> Value {
     json!({"id":"echo:msg:1","kind":"message.channel","subject":"echo:msg:1","scope":"channel","occurred_at":jiff::Timestamp::now(),"text":"hello"})

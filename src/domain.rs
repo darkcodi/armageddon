@@ -384,10 +384,39 @@ pub struct Action {
 pub struct Aim {
     pub item: Option<Item>,
     pub reply: Option<Reply>,
-    /// `head_sha` and `status`, where they are newer than the event's.
-    pub facts: serde_json::Value,
+    /// The turn that proposes this. What its agent was told decides what the draft is for.
+    pub turn: Option<Id>,
     /// The agent that waits for the answer to a lookup.
     pub requester: Option<Id>,
+}
+
+/// The commit of a merge request or the status of a ticket, as an agent was told it, or as a
+/// lookup or a refusal has told the app.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Told {
+    /// The connection and the item there.
+    pub about: (Id, String),
+    /// Which of the two, as in `Event::moved`.
+    pub field: usize,
+    pub value: String,
+    /// The workspace sequence when this was so.
+    pub at: Id,
+    pub way: Way,
+    /// The event that said it.
+    pub event: Option<Id>,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Way {
+    /// It came along with an event about something else.
+    #[default]
+    Along,
+    /// A push or a move, or a list of events that shows it.
+    News,
+    /// The agent has looked at the item or its changes.
+    Look,
+    /// A draft was refused because of it.
+    Refusal,
 }
 
 /// The target of a lookup or draft that no stored event stands for.
@@ -460,6 +489,9 @@ pub struct Proposal {
     pub outside: bool,
     /// Which of the events weren't linked then.
     pub unlinked: Vec<Id>,
+    /// What the answer to this lookup says, or what has outdated this draft.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub told: Vec<Told>,
     pub change: Change,
     pub target: String,
     pub body: String,
@@ -551,6 +583,9 @@ pub struct Task {
     pub activity: Vec<String>,
     #[serde(default)]
     pub bridge_reply: Option<Id>,
+    /// What this turn has told its agent, from when it has begun.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub told: Vec<Told>,
     /// The message that says how it failed, which is where it ended.
     #[serde(default)]
     pub ended: Option<Id>,
@@ -945,6 +980,9 @@ pub struct AgentInput {
     pub older: usize,
     #[serde(skip)]
     pub proposals: Vec<Proposal>,
+    /// What this tells the agent about commits and statuses.
+    #[serde(skip)]
+    pub told: Vec<Told>,
     pub files: BTreeMap<String, String>,
     pub role: String, // "Sort", "Hat", "Lead", or "Subagent"
     pub label: String,
@@ -974,6 +1012,8 @@ pub struct AgentOutput {
     // Set by the transport after validation. Never supplied by the model.
     #[serde(skip)]
     pub lead_session: Option<LeadSession>,
+    #[serde(skip)]
+    pub told: Vec<Told>,
     pub text: String,
     pub routing: Vec<Routing>,
     #[serde(skip)]

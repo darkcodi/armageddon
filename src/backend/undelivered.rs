@@ -121,8 +121,8 @@ impl State {
             settle(&mut self.proposals[i]);
             return Ok(None);
         }
-        let checked = match self.outdated(&p, p.id, None) {
-            Some((_, why)) => Err(providers::outdated(&why)),
+        let checked = match self.outdated(&p, p.id) {
+            Some(new) => Err(providers::outdated(&new.why)),
             None => self.rebind(&mut p),
         };
         match checked {

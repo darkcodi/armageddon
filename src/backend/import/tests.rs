@@ -924,16 +924,17 @@ fn a_late_import_leaves_open_drafts_alone() {
     let mut events = theirs.events.iter_mut();
     let note = events.find(|e| e.id == event).unwrap();
     note.links.push(review);
-    let task = Task {
-        stream: review,
-        role: "Lead".into(),
-        ..Default::default()
-    };
-    let approve = Change::Action("change.approve".into());
-    let call = json!({"event":event});
+    let task = theirs.queue(review, "Lead", "Go on".into(), vec![event]);
+    let task = task.clone();
+    let told = theirs.input(&task).told;
+    theirs.tell(task.id, told);
+    let answer = Change::Action("change.comment".into());
+    let call = json!({"event":event,"body":"On it"});
     let c = &s.connections[0];
-    let aimed = theirs.aim(&task, c, &approve, s.next, call, vec![]);
-    assert_eq!(aimed.unwrap().aim.facts, serde_json::Value::Null);
+    let aimed = theirs.aim(&task, c, &answer, s.next, call, vec![]);
+    let row = theirs.outline(review, &aimed.unwrap(), false);
+    assert_eq!(theirs.commit(&row).unwrap().1, "b".repeat(40));
+    assert!(theirs.behind(&row).is_none());
     drop(backend);
     // Every start looks for newer evidence.
     let (backend, s) = open(dir.path());

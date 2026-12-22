@@ -437,6 +437,9 @@ impl Lab {
                 .all(|k| s.events.iter().any(|e| *k == json!(e.data.key)))
         });
     }
+    pub fn restart(&mut self) {
+        reopen(&mut self.app, self.dir.path());
+    }
     /// Runs the app until something has happened, whatever else is still going on.
     pub fn run_until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
         let end = Instant::now() + Duration::from_secs(60);

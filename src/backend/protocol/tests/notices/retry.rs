@@ -448,6 +448,12 @@ fn a_text_never_goes_out_under_other_conditions_than_you_approved() {
 fn a_named_item_of_another_site_is_not_reached_either() {
     let (mut w, first, [_, (production, site)]) = refused_by_jira();
     let (stream, connection) = (w.app.state.streams[0].id, w.app.state.connections[0].id);
+    let mut turn = None;
+    w.app.change(|s| {
+        let about = (connection, "jira:issue:PAY-7");
+        turn = Some(looked(s, stream, about, stale::STATUS, "Open"));
+        Ok(())
+    });
     assert!(w.app.change(|s| s.suggest_action(
         stream,
         Action {
@@ -460,7 +466,7 @@ fn a_named_item_of_another_site_is_not_reached_either() {
                     title: "PAY-7 · Refunds fail".into(),
                     url: "https://acme-sandbox.atlassian.net/browse/PAY-7".into(),
                 }),
-                facts: json!({"status":"Open"}),
+                turn,
                 ..Default::default()
             },
             ..Default::default()

@@ -188,17 +188,16 @@ fn a_replacement_is_for_the_status_that_jira_gave_with_several_comments() {
 }
 
 #[test]
-fn a_ticket_that_moves_during_a_turn_outdates_its_draft() {
+fn a_ticket_that_moves_during_a_turn_stops_its_draft() {
     let (mut rig, board, asked) = asked();
     let turn = rig.begin("Lead", asked);
     board.lock().unwrap().moved("sam", "Done");
     rig.scan();
     // The agent answers without knowing it.
-    let comment = rig.propose(&turn, "ticket.comment", "I will do it today", &[asked]);
-    assert!(rig.card(comment).target.ends_with("In Progress"));
-    assert_eq!(rig.approve(comment), Status::Superseded);
-    assert_eq!(rig.card(comment).note, "The status is now Done.");
-    let again = rig.review("ticket.comment", "It is done", &[asked]);
+    let comment = rig.action("ticket.comment", "I will do it today", &[asked]);
+    let said = rig.refused(&turn, comment);
+    assert!(said.contains("The status is now Done."), "{said}");
+    let again = rig.propose(&turn, "ticket.comment", "It is done", &[asked]);
     assert!(rig.card(again).target.ends_with("Done"));
     assert_eq!(rig.approve(again), Status::Sent, "{}", rig.card(again).note);
 }

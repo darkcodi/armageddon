@@ -138,7 +138,7 @@ impl Host {
     }
     fn read(
         &self,
-        f: impl FnOnce(&State, &Task) -> Result<Value, String> + Send + 'static,
+        f: impl FnOnce(&mut State, &Task) -> Result<Value, String> + Send + 'static,
     ) -> BoxFuture<'_, ToolResult<Data>> {
         Box::pin(async move {
             self.client
@@ -146,6 +146,20 @@ impl Host {
                 .await
                 .map(Data::from)
                 .map_err(refused)
+        })
+    }
+    /// The same for events, which tell the agent how their items are.
+    fn events(
+        &self,
+        f: impl FnOnce(&State, &Task) -> Result<Value, String> + Send + 'static,
+    ) -> BoxFuture<'_, ToolResult<Data>> {
+        self.read(|s, t| {
+            let rows = f(s, t)?;
+            let ids = rows.as_array().into_iter().flatten();
+            let shown = ids.filter_map(|row| s.event(row["id"].as_u64()?));
+            let told: Vec<_> = shown.flat_map(told::says).collect();
+            s.tell(t.id, told);
+            Ok(rows)
         })
     }
     fn write(
@@ -160,6 +174,9 @@ impl Host {
                 return Ok(prior.clone());
             }
             let data = self.client.call(f).await.map_err(refused)?;
+            if let Some(why) = data["refused"].as_str() {
+                return Err(refused(why.into()));
+            }
             let words = match data["status"].as_str() {
                 Some("sending") => DoneWords::ActionSending,
                 Some("countdown") => DoneWords::ActionCountdown,
@@ -220,7 +237,12 @@ impl Host {
                     },
                 )
                 .map_err(|_| "The person changed the settings of a bridge that this uses while you were at work. Your next turn has the current ones.")?;
-                s.repeats(&s.outline(t.stream, &a, read), observed)?;
+                let row = s.outline(t.stream, &a, read);
+                // An error would drop what the agent is told by this.
+                if let Some(why) = s.refuse(t.id, &row, &a) {
+                    return Ok(json!({"refused":why}));
+                }
+                s.repeats(&row, observed)?;
                 let n = s.proposals.len();
                 // What replaces an outdated or withdrawn draft waits at any permission.
                 s.suggest_action(t.stream, a, read, !t.recheck.is_empty())?;
@@ -230,10 +252,7 @@ impl Host {
                 s.check_call(p)?;
                 let raced = |id| s.event(id).is_some_and(|e| stale::changed(e) > observed);
                 if p.status == Status::Superseded && !p.changed_by.is_some_and(raced) {
-                    return Err(format!(
-                        "{} Look at its current version, then propose this again.",
-                        p.note
-                    ));
+                    return Err(format!("{} {}", p.note, told::LOOK_AGAIN));
                 }
                 let mut reply = json!({"proposal_id":proposal_id(p.id)});
                 if !read {
@@ -291,10 +310,10 @@ impl ToolHost for Host {
     }
     fn dropped(&self, _: &RunRef, _: McpTool, _: Option<CallKey>) {}
     fn events_search(&self, _: &RunRef, a: EventsSearch) -> BoxFuture<'_, ToolResult<Data>> {
-        self.read(move |s, t| Ok(search(s, t, &a)))
+        self.events(move |s, t| Ok(search(s, t, &a)))
     }
     fn events_get(&self, _: &RunRef, a: EventsGet) -> BoxFuture<'_, ToolResult<Data>> {
-        self.read(move |s, t| get(s, t, &a))
+        self.events(move |s, t| get(s, t, &a))
     }
     fn workstream_get(&self, _: &RunRef, a: WorkstreamGet) -> BoxFuture<'_, ToolResult<Data>> {
         self.read(move|s,t|{

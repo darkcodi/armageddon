@@ -558,8 +558,8 @@ impl State {
             Change::Action(k) => (k, false),
             _ => return Err("Invalid operation".into()),
         };
-        if let Some((_, why)) = self.outdated(p, p.id, None) {
-            return Err(providers::outdated(&why));
+        if let Some(new) = self.outdated(p, p.id) {
+            return Err(providers::outdated(&new.why));
         }
         let target = p.target_event();
         if p.events.iter().any(|id| {
@@ -620,10 +620,14 @@ impl State {
     pub(super) fn outline(&self, stream: Id, a: &Action, read: bool) -> Proposal {
         let target = a.aim.item.is_none().then_some(a.event);
         let events: Vec<_> = target.into_iter().chain(a.depends_on.clone()).collect();
-        let basis = self.basis(&events, a.observed.unwrap_or(self.next));
-        let mut row = Proposal {
+        let mut payload = serde_json::json!({"binding":{"basis":self.basis(a, &events)}});
+        if a.aim.item.is_some() || a.aim.reply.is_some() {
+            // For `date_drafts`. An earlier build that saves the draft keeps only its payload.
+            payload["aim"] = serde_json::json!([a.aim.item, a.aim.reply]);
+        }
+        Proposal {
             stream,
-            payload: serde_json::json!({"binding":{"basis":basis}}),
+            payload,
             events,
             item: a.aim.item.clone(),
             reply: a.aim.reply.clone(),
@@ -635,15 +639,7 @@ impl State {
                 Change::Action(a.kind.clone())
             },
             ..Default::default()
-        };
-        if a.aim.facts.is_object() {
-            row.payload["facts"] = a.aim.facts.clone();
         }
-        if row.item.is_some() || row.reply.is_some() {
-            // For `date_drafts`. An earlier build that saves the draft keeps only its payload.
-            row.payload["aim"] = serde_json::json!([row.item, row.reply]);
-        }
-        row
     }
     // An agent waits for its own answer, so another agent can look up the same thing.
     fn same_agent(&self, a: Option<Id>, b: Option<Id>) -> bool {
@@ -691,11 +687,13 @@ impl State {
                 }
         };
         let news = |p: &Proposal| {
-            self.events.iter().any(|e| {
-                stale::changed(e) > p.id
-                    && e.data.target["own"] != true
-                    && self.goes(kind, e) == place
-            })
+            let commits = self.commit(p).zip(self.commit(row));
+            commits.is_some_and(|((_, before), (_, now))| before != now)
+                || self.events.iter().any(|e| {
+                    stale::changed(e) > p.id
+                        && e.data.target["own"] != true
+                        && self.goes(kind, e) == place
+                })
         };
         let mut before = self.proposals.iter().rev().filter(same);
         let sent = |p: &Proposal| !read && p.status == Status::Sent && (on_event(p) || !news(p));
@@ -722,7 +720,8 @@ impl State {
             let start = start.map_or(0, |m| m.id);
             let again = before.clone().take_while(|p| p.id > start);
             let again = again.filter(|p| self.same_agent(p.requester, row.requester));
-            if read && again.count() >= 5 {
+            let again = again.take_while(|p| self.holds(p));
+            if read && again.take(5).count() == 5 {
                 return Err("You have looked this up 5 times in a row. Work with the last answer. If you are waiting for a change, tell the person and end your turn.".into());
             }
             return Ok(before.any(sent));
@@ -766,6 +765,7 @@ impl State {
         draft.outside = self.outside(&draft, c);
         // Whatever the permission says, an agent can't write to the rest of the world alone, and
         // not the same twice.
+        let in_review = force_review;
         let force_review = force_review || draft.outside || again;
         draft.status = match c.policies.get(&action.kind).copied().unwrap_or_default() {
             _ if force_review && !read => Status::Pending,
@@ -793,7 +793,7 @@ impl State {
         draft.target = self.target_text(c, &draft);
         // What replaces an outdated or withdrawn draft waits, whichever turn proposes it.
         draft.recheck = self.replaced(&draft);
-        if !draft.recheck.is_empty() {
+        if !draft.recheck.is_empty() || !read && self.only_refused(&draft, &action) {
             draft.status = Status::Pending;
         }
         if c.wire.is_some() {
@@ -803,19 +803,31 @@ impl State {
         if read && let Some((_, why)) = away {
             return Err(why);
         }
-        if let Some((event, why)) = self.outdated(&draft, observed, None) {
-            draft.changed_by = Some(event);
+        let newer = self
+            .behind(&draft)
+            .or_else(|| self.outdated(&draft, observed));
+        let unseen = self.unseen(&draft, &action);
+        // Without another turn, an agent that was not refused never hears of this.
+        let mut reconsider = false;
+        if let Some(new) = newer {
+            // Recheck only a change that raced this turn. Repeating an
+            // already-obsolete suggestion cannot create another automatic turn.
+            let raced = |id| self.event(id).is_some_and(|e| stale::changed(e) > observed);
+            reconsider = new.told.is_some() || new.event.is_some_and(raced);
+            draft.changed_by = new.event;
+            draft.told.extend(new.told);
             draft.status = Status::Superseded;
-            draft.note = why;
+            draft.note = new.why;
+        } else if matches!(unseen, Some(told::Unseen::Yet | told::Unseen::New)) {
+            reconsider = !in_review;
+            draft.status = Status::Superseded;
+            draft.note = told::UNSEEN.into();
         } else if self.unresolved(&draft) {
             draft.status = Status::Pending;
             draft.note = "Resolve the unconfirmed operation for this destination first.".into();
-        } else if draft.status != Status::Pending
-            && action.kind == "change.approve"
-            && !target.is_some_and(|e| self.has_newest_commit(e, stream))
-        {
+        } else if unseen.is_some() {
             draft.status = Status::Pending;
-            draft.note = "The newest commits are not in this workstream.".into();
+            draft.note = told::UNSEEN.into();
         } else if draft.status != Status::Pending
             && let Some((c, _)) = away
         {
@@ -826,13 +838,8 @@ impl State {
         if draft.status == Status::Pending && !read {
             draft.note = note(draft.outside, &draft.note, again);
         }
-        // Recheck only a change that raced this turn. Repeating an
-        // already-obsolete suggestion cannot create another automatic turn.
-        let raced = draft
-            .changed_by
-            .is_some_and(|id| self.event(id).is_some_and(|e| stale::changed(e) > observed));
         self.propose(draft);
-        if raced {
+        if reconsider {
             self.reconsider(self.proposals.len() - 1);
         }
         Ok(())

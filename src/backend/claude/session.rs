@@ -254,7 +254,7 @@ async fn once(
         disabled,
         ask_reads: input.settings.tools.get("Read") == Some(&Policy::Ask),
         prompt: Some(format!(
-            "{system}\nReply in natural language. Use the Armageddon MCP tools for all proposals, questions and delegation. The bridge tools you are given are all that is allowed, for any item of those bridges. In their params or payload, name the target with either event (the number of an event) or item (a reference such as jira:issue:PAY-42, which events have as their subject), and put the text or query in body. If the state of an item isn't known yet, look it up before you propose anything for it. sources take the reference of an event. The data lists only the newest linked events. older_linked_events counts the others, and events_search finds them. Use absolute file paths. Never push or contact a provider via Bash."
+            "{system}\nReply in natural language. Use the Armageddon MCP tools for all proposals, questions and delegation. The bridge tools you are given are all that is allowed, for any item of those bridges. In their params or payload, name the target with either event (the number of an event) or item (a reference such as jira:issue:PAY-42, which events have as their subject), and put the text or query in body. If the state of an item isn't known yet, look it up before you propose anything for it. Look at the changes of a merge request before you propose an approval or a comment on a line. sources take the reference of an event. The data lists only the newest linked events. older_linked_events counts the others, and events_search finds them. Use absolute file paths. Never push or contact a provider via Bash."
         )),
         mcp_config,
         hook: None,
@@ -418,7 +418,7 @@ async fn drive(
                     return Err("Claude Code could not connect to the Armageddon MCP server".into());
                 }
                 initialized = true;
-                let observed = input.observed;
+                let (observed, told) = (input.observed, input.told.clone());
                 client
                     .call(move |s, t| {
                         let session = Some(LeadSession {
@@ -448,6 +448,10 @@ async fn drive(
                         row.session = session;
                         row.model = model;
                         row.version = version;
+                        // It has the input now. Compaction sends none.
+                        if !t.compact {
+                            s.tell(t.id, told);
+                        }
                         Ok(Value::Null)
                     })
                     .await?;

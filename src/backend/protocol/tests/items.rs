@@ -241,6 +241,12 @@ fn an_action_outside_the_workstream_always_waits_for_you() {
     lab.push(jira, vec![comment]);
     let comment = lab.event("jira:comment:PAY-43:10042").id;
     let other = lab.event("jira:issue:PAY-77").id;
+    let mut turn = 0;
+    lab.app.change(|s| {
+        let about = (jira, "jira:issue:PAY-90");
+        turn = looked(s, s.streams[0].id, about, stale::STATUS, "In Progress");
+        Ok(())
+    });
     let named = |id: &str| {
         let mut a = Action::default();
         a.aim.item = Some(Item {
@@ -248,7 +254,7 @@ fn an_action_outside_the_workstream_always_waits_for_you() {
             id: id.into(),
             ..Default::default()
         });
-        a.aim.facts = json!({"status":"In Progress"});
+        a.aim.turn = Some(turn);
         a
     };
     let on = |event| Action {
@@ -624,13 +630,17 @@ fn a_pipeline_leads_to_its_merge_request() {
     lab.plan(&format!(
         r##"
 if not first: return
-for kind in ["thread", "change.diff", "object"]: note("look", read({gl}, kind, event={event}, body=""))
+if data["task"] == "Look":
+    for kind in ["thread", "change.diff", "object"]: note("look", read({gl}, kind, event={event}, body=""))
+    return
 note("draft", draft({gl}, "change.comment", event={event}, body="The test is flaky"))
 note("draft", draft({gl}, "change.approve", event={event}, body=""))
 "##
     ));
     let before = lab.world.lock().unwrap().reads.len();
     lab.say("Look");
+    lab.settle(|_| None);
+    lab.say("Answer");
     let cards = lab.settle(|_| Some(true));
     for row in lab.notes("look").iter().chain(&lab.notes("draft")) {
         assert!(row.contains("proposal_id"), "{row}");
@@ -872,15 +882,26 @@ if data["task"].startswith("Review the outdated"):
     return note("review", dict(item=row["item"], status=row["status"], why=row["reason"], seen=data["events"]))
 if data["task"] == "Look": return note("look", read({gl}, "object", item="gitlab:mr:pay/api!131"))
 if data["task"] == "Comment": return note("comment", draft({gl}, "change.comment", item="gitlab:mr:pay/api!131", body="Nice"))
-note("old", draft({gl}, "change.approve", event={last}))
-note("new", draft({gl}, "change.approve", item="gitlab:mr:pay/api!118"))
+if data["task"] == "Look at both":
+    for event in [{current}, {last}]: note("early", draft({gl}, "change.approve", event=event))
+    return note("look", read({gl}, "object", event={last}, body=""))
+note("draft", draft({gl}, "change.approve", event={last}))
 "##
     ));
+    // The agent has heard of the pushes, but it hasn't looked at the changes.
+    lab.say("Look at both");
+    assert_eq!(lab.settle(|_| None), []);
+    let early = lab.notes("early");
+    assert_eq!(early.len(), 2);
+    for why in early {
+        assert!(
+            why.contains("has new commits. Look at the changes again"),
+            "{why}"
+        );
+    }
     lab.say("Approve");
     let cards = lab.settle(|_| Some(true));
-    let why = lab.last("old");
-    assert!(why.contains("is about an older commit"), "{why}");
-    assert_eq!(cards.len(), 1, "{}", lab.last("new"));
+    assert_eq!(cards.len(), 1, "{}", lab.last("draft"));
     assert!(cards[0].target.ends_with(&new), "{}", cards[0].target);
     assert_eq!(lab.world.lock().unwrap().posts[0].1["sha"], new);
 
@@ -926,13 +947,15 @@ fn a_refused_draft_on_a_named_item_needs_another_look() {
         r##"
 mr, ask = "gitlab:mr:pay/api!131", data["task"]
 def comment(body): return draft({gl}, "change.comment", item=mr, body=body)
+def approve(): return draft({gl}, "change.approve", item=mr)
 if ask == "Look": note("look", read({gl}, "object", item=mr))
 if ask == "Comment":
-    for body in ["One", "Two", "Three"]: note("draft", comment(body))
+    for body in ["One", "Two"]: note("draft", comment(body))
+    note("draft", approve())
 if ask.startswith("Review the outdated"):
-    note("again", comment("Again"))
+    note("again", approve())
     note("look", read({gl}, "object", item=mr))
-if not first and any(p["status"] == "outdated" for p in data["proposals"]): note("last", comment("After another look"))
+if not first and any(p["status"] == "outdated" for p in data["proposals"]): note("last", approve())
 "##
     ));
     lab.say("Look");
@@ -951,14 +974,14 @@ if not first and any(p["status"] == "outdated" for p in data["proposals"]): note
         assert_eq!(p.note, "The merge request has new commits.");
     }
     let why = lab.last("again");
-    assert!(why.contains("Look it up with object first"), "{why}");
+    assert!(why.contains("Look at the changes again"), "{why}");
     assert_eq!(again.len(), 1, "{:?}", lab.notes("last"));
     assert!(again[0].target.ends_with(&next), "{}", again[0].target);
     lab.decide(&again[0], true);
     lab.settle(|_| None);
     let posts = lab.world.lock().unwrap().posts.clone();
     assert_eq!(posts.len(), 1);
-    assert_eq!(posts[0].1["body"], "After another look");
+    assert_eq!(posts[0].1["sha"], next);
 }
 
 /// A draft that waited while you updated goes where its card said then. This is how the version
@@ -1057,11 +1080,11 @@ note("draft", draft({slack}, "message.reply", item=old, body="Yes"))
     assert_eq!(sent, 2);
 }
 
-/// A bridge can answer a lookup with anything. The next draft takes over only what an event could
-/// say as well, and a link that fits on a card.
+/// A bridge can answer a lookup with anything. The next draft takes over only a link that fits on
+/// a card.
 #[test]
-fn a_draft_takes_only_a_safe_link_and_a_short_status_from_a_lookup() {
-    if !child("items::a_draft_takes_only_a_safe_link_and_a_short_status_from_a_lookup") {
+fn a_draft_takes_only_a_safe_link_from_a_lookup() {
+    if !child("items::a_draft_takes_only_a_safe_link_from_a_lookup") {
         return;
     }
     let long = "x".repeat(5_000);
@@ -1093,7 +1116,7 @@ fn a_draft_takes_only_a_safe_link_and_a_short_status_from_a_lookup() {
     lab.plan(&format!(
         r##"
 if not first: return
-for n in range(1, 9):
+for n in range(1, 8):
     item = "jira:issue:PAY-%d" % n
     if data["task"] == "Look": note("look", read({jira}, "object", item=item))
     else: note("draft", draft({jira}, "ticket.comment", item=item, body="On it"))
@@ -1101,15 +1124,9 @@ for n in range(1, 9):
     ));
     lab.say("Look");
     lab.settle(|_| None);
-    // A bridge that isn't made with our library can say more than an event could.
-    let state = Arc::make_mut(&mut lab.app.state);
-    let last = &mut state.proposals.last_mut().unwrap().payload["wire"];
-    assert_eq!(last["request"]["params"]["ref"], "jira:issue:PAY-8");
-    last["outcome"]["result"]["fields"]["status"] = json!(long);
     lab.say("Answer");
     let cards = lab.settle(|_| None);
-    let answers = lab.notes("draft");
-    assert_eq!(cards.len(), rows.len(), "{} cards", cards.len());
+    assert_eq!(cards.len(), rows.len(), "{:?}", lab.notes("draft"));
     for (n, (p, (_, link))) in cards.iter().zip(&rows).enumerate() {
         let item = format!("jira:issue:PAY-{}", n + 1);
         let lines = ["Team Jira ·  · zed", "Fees", link, &item, "In Progress"];
@@ -1117,8 +1134,6 @@ for n in range(1, 9):
         assert_eq!(p.target.lines().collect::<Vec<_>>(), lines);
         assert_eq!(p.item.as_ref().unwrap().url, *link);
     }
-    let why = answers.last().unwrap();
-    assert!(why.contains("Look it up with object first"), "{why}");
 }
 
 /// The card without its first line, which says from where it is sent.

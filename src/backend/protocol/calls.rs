@@ -67,17 +67,10 @@ fn refusal(e: Option<&p::ErrorDetail>) -> String {
 // What is no longer as it was when the draft was made: its target, or something it cites.
 fn changed(e: &p::ErrorDetail, cited: bool) -> String {
     let found = e.found.as_deref().map(mask_tokens);
+    if let Some((field, found)) = detail_of(e).zip(found.as_deref()) {
+        return told::changed(field, found, cited);
+    }
     let words = match (condition(e), found, cited) {
-        ("gitlab.head_sha", Some(_), false) => "The merge request has new commits.",
-        ("gitlab.head_sha", Some(_), true) => "A merge request it cites has new commits.",
-        ("jira.ticket_status" | "sentry.ticket_status", Some(status), _) => {
-            let what = if cited {
-                "A ticket it cites"
-            } else {
-                "The status"
-            };
-            return format!("{what} is now {status}.");
-        }
         ("slack.not_replied_since", Some(_), false) => "You already replied in this thread.",
         (name, _, false) if name.ends_with(".exists") => "It no longer exists.",
         (name, _, true) if name.ends_with(".exists") => "Something it cites no longer exists.",
@@ -94,6 +87,14 @@ fn unverified(e: Option<&p::ErrorDetail>) -> String {
 fn condition(e: &p::ErrorDetail) -> &str {
     let field = e.field.as_deref().unwrap_or_default();
     field.strip_prefix("preconditions.").unwrap_or_default()
+}
+// The commit or status that a condition is about.
+fn detail_of(e: &p::ErrorDetail) -> Option<usize> {
+    match condition(e) {
+        "gitlab.head_sha" => Some(stale::COMMIT),
+        "jira.ticket_status" | "sentry.ticket_status" => Some(stale::STATUS),
+        _ => None,
+    }
 }
 fn detail(e: &CallError) -> Option<&p::ErrorDetail> {
     match e {
@@ -246,7 +247,7 @@ fn live(c: &Connection) -> Result<&p::Hello, String> {
 pub(in crate::backend) fn ready(c: &Connection) -> bool {
     c.enabled && !c.account.is_empty() && (c.wire.is_none() || live(c).is_ok())
 }
-// An event as the draft was written for it. Later reads refresh its commit and status.
+// An event as the draft was written for it. Scans refresh its commit and status.
 pub(super) fn known(row: &Proposal, e: &Event) -> Value {
     let mut data = e.data.target["v1"].clone();
     let basis = &row.payload["binding"]["basis"][e.id.to_string()];
@@ -354,7 +355,7 @@ impl State {
 fn envelope(s: &State, c: &Connection, row: &Proposal) -> Result<Value, String> {
     let h = live(c)?;
     let data = &s.destination(row)?;
-    let mut wire = json!({"bridge":c.id,"account":c.account,"started":now()});
+    let mut wire = json!({"bridge":c.id,"account":c.account,"started":now(),"after":s.next});
     match &row.change {
         Change::Read(kind) => {
             let params = parameters(row, kind, data)?;
@@ -713,12 +714,17 @@ pub(super) fn remember(s: &mut State, id: Id, asked: &[(String, String)]) {
 
 /// What the agent gets for its lookup: the newest events, oldest first, or the result. An agent
 /// takes what it reads for everything there is, so the answer says when something is missing.
-fn answer(kind: &Value, r: &p::RequestOutcome, mut events: Vec<&Event>) -> String {
+/// Returns the events that are in it too.
+fn answer<'a>(
+    kind: &Value,
+    r: &p::RequestOutcome,
+    mut events: Vec<&'a Event>,
+) -> (String, Vec<&'a Event>) {
     const LIMIT: usize = 240 * 1024;
     let found = events.len();
     let lost = (r.events as usize).saturating_sub(found);
     events.sort_by_key(|e| (e.data.at, e.id));
-    let events = events.split_off(events.len().saturating_sub(100));
+    let mut events = events.split_off(events.len().saturating_sub(100));
     let room = if r.result.is_some() { LIMIT / 2 } else { LIMIT };
     let mut rows = event::views(&events, p::limits::MAX_TEXT_BYTES, room, true);
     let mut size: usize = rows.iter().map(|row| event::row_size(row) + 1).sum();
@@ -726,6 +732,7 @@ fn answer(kind: &Value, r: &p::RequestOutcome, mut events: Vec<&Event>) -> Strin
     while size > room && !rows.is_empty() {
         size -= event::row_size(&rows.remove(0)) + 1;
     }
+    let events = events.split_off(events.len() - rows.len());
     let mut shortened = rows.iter().any(|row| row.contains_key("shortened"));
     let (older, mut ends) = (found - rows.len(), 0);
     let mut answer = event::Row::new();
@@ -767,7 +774,22 @@ fn answer(kind: &Value, r: &p::RequestOutcome, mut events: Vec<&Event>) -> Strin
         let note: Vec<_> = note.map(|(_, text)| *text).collect();
         answer.insert("note".into(), json!(note.join(" ")));
     }
-    Value::Object(answer).to_string()
+    (Value::Object(answer).to_string(), events)
+}
+
+/// What the result of a lookup says about the item that it is for. A look counts also when it
+/// shows no commit.
+fn seen(about: (Id, String), result: &Value) -> Vec<Told> {
+    let fields = &result["fields"];
+    let head = fields["head_sha"].as_str().or(result["head_sha"].as_str());
+    // GitLab's own status is that of the merge request or pipeline, not a ticket's.
+    let status = fields["status"].as_str();
+    let status = status.filter(|_| !about.1.starts_with("gitlab:"));
+    let head = head.or(status.is_none().then_some(""));
+    let both = [(stale::COMMIT, head), (stale::STATUS, status)];
+    let both = both.into_iter().filter_map(|(field, v)| Some((field, v?)));
+    both.filter_map(|(field, v)| told::learned(about.clone(), field, v, Way::Look))
+        .collect()
 }
 
 pub(super) fn outcome(s: &mut State, id: Id, out: Outcome) -> Result<(), Code> {
@@ -808,16 +830,22 @@ pub(super) fn outcome(s: &mut State, id: Id, out: Outcome) -> Result<(), Code> {
     {
         return Err(Code::Conflict);
     }
+    let mut told = vec![];
     let reply = match &out {
         Outcome::Action(a) => match a.status {
             p::ActionStatus::Succeeded => Ok(format!("Confirmed · {}", json!(a.receipt))),
-            p::ActionStatus::Failed | p::ActionStatus::Rejected => Err(refusal(a.error.as_ref())),
+            p::ActionStatus::Failed | p::ActionStatus::Rejected => {
+                let about = s.writes_to(row);
+                told.extend(about.zip(a.error.as_ref()).and_then(|(to, e)| found(to, e)));
+                Err(refusal(a.error.as_ref()))
+            }
             p::ActionStatus::Unknown => {
                 Err("Unknown: verify the destination before retrying".into())
             }
         },
         Outcome::Request(r) => {
-            let kind = &row.payload["wire"]["request"]["kind"];
+            let request = &row.payload["wire"]["request"];
+            let kind = &request["kind"];
             if let Some(v) = &r.result
                 && let Some(h) = s
                     .connection(id)
@@ -836,13 +864,22 @@ pub(super) fn outcome(s: &mut State, id: Id, out: Outcome) -> Result<(), Code> {
                     e.connection == id
                         && (brought.contains(&e.id) || e.data.target["v1"]["request_id"] == key)
                 });
-                Ok(answer(kind, r, events.collect()))
+                let (text, events) = answer(kind, r, events.collect());
+                told = told::listed(&events);
+                if (kind == "object" || kind == "change.diff")
+                    && let Some(result) = &r.result
+                    && let Some(to) = request["params"]["ref"].as_str()
+                {
+                    told.extend(seen((id, to.into()), result.as_value()));
+                }
+                Ok(text)
             } else {
                 Err(reason(r.error.as_ref(), LOOKUP_FAILED))
             }
         }
     };
     let at = s.id();
+    told.iter_mut().for_each(|t| t.at = at);
     let row = s
         .proposals
         .iter_mut()
@@ -859,85 +896,38 @@ pub(super) fn outcome(s: &mut State, id: Id, out: Outcome) -> Result<(), Code> {
     if !imported && row.status != Status::Sent {
         row.payload["wire"]["answered"] = json!(at);
     }
+    // What the bridge saw back then is no news about the target.
+    if imported {
+        told.clear();
+    }
+    row.told.clone_from(&told);
     // A late confirmation also corrects "Verified not sent", which can be tried again.
     if row.status == Status::Unknown || row.failed_send() && reply.is_ok() {
         row.status = Status::Sending
     }
-    let (target, item) = (row.target_event(), row.item.clone());
-    let asked = row.payload["wire"]["request"]["params"]["ref"].clone();
     s.dispatched(pid, reply);
-    // What the bridge saw back then is no news about the target.
-    if imported {
-        return Ok(());
-    }
-    // There can be an event of a named item by now.
-    let target = target.or_else(|| {
-        let item = item.as_ref()?;
-        let same = |e: &&Event| {
-            e.connection == item.connection && stale::item(&e.data) == Some(item.id.as_str())
-        };
-        Some(s.events.iter().rev().find(same)?.id)
-    });
-    let Some(e) = target.and_then(|id| s.event(id)) else {
-        let head = match &out {
-            Outcome::Action(a) => {
-                let e = a.error.as_ref();
-                e.filter(|e| condition(e) == "gitlab.head_sha")
-                    .and_then(|e| e.found.as_deref())
-            }
-            Outcome::Request(r) => r.result.as_ref().and_then(|v| {
-                let v = v.as_value();
-                let head = v["fields"]["head_sha"].as_str();
-                head.or(v["head_sha"].as_str())
-            }),
-        };
-        if let Some((item, head)) = item.zip(head) {
-            s.learned_of(&item, head);
-        }
-        return Ok(());
-    };
-    let (target, same) = (e.id, stale::item(&e.data) == asked.as_str());
-    match &out {
-        Outcome::Action(a) => {
-            if let Some(e) = &a.error {
-                found(s, target, e);
-            }
-        }
-        // The agent has seen the item as it is now.
-        Outcome::Request(r) => {
-            if let Some(v) = r.result.as_ref().map(|v| v.as_value()).filter(|_| same) {
-                let read = &v["fields"];
-                for (field, value) in [
-                    (stale::COMMIT, &read["head_sha"]),
-                    (stale::COMMIT, &v["head_sha"]),
-                    (stale::STATUS, &read["status"]),
-                ] {
-                    if let Some(value) = value.as_str() {
-                        s.learned(target, field, value);
-                    }
-                }
-            }
-        }
-    }
+    s.learned(&told);
     Ok(())
 }
 // Something that the draft cites isn't as it was.
 pub(super) fn cited(s: &mut State, pid: Id, event: Id, e: &p::ErrorDetail) {
-    s.dispatched(pid, Err(providers::outdated(&changed(e, true))));
-    found(s, event, e);
-}
-// The next draft is for what a failed condition found, also before the next scan.
-fn found(s: &mut State, event: Id, e: &p::ErrorDetail) {
-    let Some(found) = e
-        .found
-        .as_deref()
-        .filter(|_| e.code == Code::PreconditionFailed)
-    else {
-        return;
-    };
-    match condition(e) {
-        "gitlab.head_sha" => s.learned(event, stale::COMMIT, found),
-        "jira.ticket_status" | "sentry.ticket_status" => s.learned(event, stale::STATUS, found),
-        _ => {}
+    let at = s.id();
+    let about = s.event(event).map(stale::topic);
+    let told = about.and_then(|about| {
+        Some(Told {
+            at,
+            ..found(about, e)?
+        })
+    });
+    let told = Vec::from_iter(told);
+    if let Some(row) = s.proposals.iter_mut().find(|p| p.id == pid) {
+        row.told.clone_from(&told);
     }
+    s.dispatched(pid, Err(providers::outdated(&changed(e, true))));
+    s.learned(&told);
+}
+// What a failed condition says is so by now.
+fn found(about: (Id, String), e: &p::ErrorDetail) -> Option<Told> {
+    let e = Some(e).filter(|e| e.code == Code::PreconditionFailed)?;
+    told::learned(about, detail_of(e)?, e.found.as_deref()?, Way::News)
 }

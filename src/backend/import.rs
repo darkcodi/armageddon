@@ -1046,12 +1046,14 @@ impl State {
             }
             self.detach_from_suggestion(id);
         }
-        let item = |e: &Event| Some((e.connection, stale::item(&e.data)?.to_owned()));
         for field in [stale::COMMIT, stale::STATUS] {
-            let read = |e: &&Event| stale::known(e, field, base).is_some();
-            let here: HashSet<_> = self.events.iter().filter(read).filter_map(item).collect();
+            let read = |e: &&Event| stale::known(e, field, Id::MAX).is_some();
+            let read = self.events.iter().filter(read).map(stale::topic);
+            let told = self.proposals.iter().flat_map(|p| &p.told);
+            let told = told.filter(|t| t.field == field && !t.value.is_empty());
+            let here: HashSet<_> = read.chain(told.map(|t| t.about.clone())).collect();
             for e in &mut added {
-                if item(e).is_some_and(|item| here.contains(&item)) {
+                if here.contains(&stale::topic(e)) {
                     stale::older(e, field);
                 }
             }

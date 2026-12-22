@@ -7,6 +7,7 @@ mod code;
 pub(crate) mod demo;
 mod mcp;
 mod native;
+mod notifications;
 pub(crate) mod protocol;
 mod routing;
 mod signals;
@@ -47,7 +48,13 @@ struct Job {
     handle: JoinHandle<()>,
     local: bool,
 }
-type View = Arc<Mutex<Option<Arc<State>>>>;
+/// What the coordinator hands to the window.
+#[derive(Default)]
+struct Shared {
+    latest: Mutex<Option<Arc<State>>>,
+    notifier: Option<notifications::Notifier>,
+}
+type View = Arc<Shared>;
 pub struct Backend {
     commands: Option<Sender<Command>>,
     closing: Arc<AtomicBool>,
@@ -57,13 +64,22 @@ pub struct Backend {
 }
 impl Backend {
     pub fn start(ctx: Context) -> Result<(Self, Arc<State>), String> {
-        let (mut backend, state) = Self::open(ctx, &store::profile()?)?;
+        let show = notifications::desktop();
+        let (mut backend, state) = Self::launch(ctx, &store::profile()?, Some(show))?;
         if let Some(ended) = backend.ended.take() {
             signals::watch(backend.closing.clone(), ended, Duration::from_secs(15));
         }
         Ok((backend, state))
     }
+    #[cfg(test)]
     fn open(ctx: Context, dir: &std::path::Path) -> Result<(Self, Arc<State>), String> {
+        Self::launch(ctx, dir, None)
+    }
+    fn launch(
+        ctx: Context,
+        dir: &std::path::Path,
+        show: Option<notifications::Show>,
+    ) -> Result<(Self, Arc<State>), String> {
         let (mut store, mut state) = Store::open(dir)?;
         let old = state.clone();
         state.recover();
@@ -71,10 +87,16 @@ impl Backend {
         store.commit(&old, &state)?;
         let initial = Arc::new(state);
         let (tx, rx) = bounded(128);
-        let shared: View = Arc::default();
+        let closing = Arc::new(AtomicBool::new(false));
+        let notifier = show.and_then(|show| {
+            notifications::Notifier::start(ctx.clone(), &initial, closing.clone(), show)
+        });
+        let shared: View = Arc::new(Shared {
+            notifier,
+            ..Default::default()
+        });
         let view = shared.clone();
         let s = initial.clone();
-        let closing = Arc::new(AtomicBool::new(false));
         let shutdown = closing.clone();
         let sessions = dir.join("lead-sessions");
         let (running, ended) = tokio::sync::oneshot::channel();
@@ -116,8 +138,13 @@ impl Backend {
             initial,
         ))
     }
+    /// The state to draw if it's a new one. Called for each frame that is drawn.
     pub fn poll(&self) -> Option<Arc<State>> {
+        if let Some(notifier) = &self.update.notifier {
+            notifier.drawn();
+        }
         self.update
+            .latest
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
@@ -320,8 +347,12 @@ impl Engine {
         self.state = Arc::new(s);
         *self
             .view
+            .latest
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(self.state.clone());
+        if let Some(notifier) = &self.view.notifier {
+            notifier.update(&self.state);
+        }
         if !self.closing.load(Ordering::Acquire) {
             self.ctx.request_repaint();
         }

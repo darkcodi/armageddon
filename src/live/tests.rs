@@ -2,6 +2,7 @@ use super::*;
 use domain::{Delivery, Message, Workspace};
 
 mod away;
+mod characters;
 mod events;
 mod failures;
 pub(crate) mod notices;

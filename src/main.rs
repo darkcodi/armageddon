@@ -109,10 +109,13 @@ fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         },
         eframe::NativeOptions {
             viewport: viewport()?,
+            // The app adds its own.
+            system_font_fallback: false,
             ..Default::default()
         },
         Box::new(move |cc| {
             ui::setup(&cc.egui_ctx);
+            ui::system_fonts(&cc.egui_ctx);
             let session = if demo {
                 Session::Demo(backend::demo::Demo::new()?)
             } else {

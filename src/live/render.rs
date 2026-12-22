@@ -91,6 +91,7 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
             ("suggestion", review(Change::Create)?),
             ("guideline-update", review(Change::Guideline(guideline))?),
             ("reply-unlinked", Review(state.next + 1)),
+            ("permission", Review(state.next + 1)),
             ("waiting", Queue),
             ("waiting-narrow", Queue),
             ("undelivered", Review(reply.id)),
@@ -172,6 +173,16 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
                     body: "Yes, on purpose. Two attempts that share a connection also share its timeout, which is what caused the errors at checkout.".into(),
                     note: "Not linked to this workstream.".into(),
                     events: state.events.iter().filter(|e| e.links.contains(&checkout)).map(|e| e.id).take(1).collect(),
+                    ..Default::default()
+                });
+            }
+            if name == "permission" {
+                preview.proposals.push(Proposal {
+                    id: state.next + 1,
+                    stream: checkout,
+                    change: Change::Permission(0),
+                    target: "Subagent · Bash".into(),
+                    body: "{\n  \"command\": \"rm -r build/\u{202e}gol 日本\"\n}".into(),
                     ..Default::default()
                 });
             }

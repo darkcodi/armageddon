@@ -352,12 +352,27 @@ impl Desktop<'_> {
         }
         right(&p, b.end(), b.y + 15., state, 14., color);
         b.y += 40.;
+        let exact = match &q.change {
+            // What only one bridge can do takes JSON.
+            Change::Action(k) => operation(k) == k,
+            Change::Read(_)
+            | Change::Push
+            | Change::Tool(_)
+            | Change::Permission(_)
+            | Change::AddFolder => true,
+            _ => false,
+        };
+        let (left, width) = (b.x, b.w);
+        // Nothing that is approved may stay unseen.
+        let show = |y, text, size, color| {
+            let draw = if exact { verbatim } else { para };
+            draw(&p, left, y, width, &visible(&p, text, exact), size, color)
+        };
         if q.change == Change::Create && q.events.len() > 1 {
             b.note(&format!("{} related events", q.events.len()));
             b.y += 15.;
         } else if !q.target.is_empty() {
-            b.note(&q.target);
-            b.y += 15.;
+            b.y = show(b.y, &q.target, 15., t.muted) + 15.;
         }
         if matches!(&q.change, Change::Tool(k) if matches!(k.as_str(), "Read" | "Edit")) {
             b.note(if q.change == Change::Tool("Edit".into()) {
@@ -373,7 +388,7 @@ impl Desktop<'_> {
             } else {
                 "Original"
             });
-            b.y = para(&p, b.x, b.y + 5., b.w, &q.original, 15., t.ink) + 16.;
+            b.y = show(b.y + 5., &q.original, 15., t.ink) + 16.;
             if q.change != Change::Push {
                 b.note("Proposed");
                 b.y += 5.;
@@ -404,11 +419,10 @@ impl Desktop<'_> {
             b.y += 36.;
         } else {
             if !q.body.is_empty() {
-                b.y = para(&p, b.x, b.y, b.w, &q.body, 16., t.text) + 15.;
+                b.y = show(b.y, &q.body, 16., t.text) + 15.;
             }
             if !q.note.is_empty() {
-                b.note(&q.note);
-                b.y += 14.;
+                b.y = show(b.y, &q.note, 15., t.muted) + 14.;
             }
             if let Some(id) = q.changed_by
                 && !q.events.contains(&id)

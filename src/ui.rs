@@ -1,6 +1,10 @@
 use crate::art::*;
 use eframe::egui::*;
 use std::sync::Arc;
+
+mod characters;
+pub use characters::{system_fonts, visible};
+
 pub fn setup(ctx: &Context) {
     let mut f = FontDefinitions::default();
     for (k, data) in [
@@ -15,6 +19,10 @@ pub fn setup(ctx: &Context) {
         f.families.insert(FontFamily::Name(k.into()), names);
     }
     ctx.set_fonts(f);
+    ctx.add_glyph_rasterizer(GlyphRasterizer::new(
+        "armageddon::missing",
+        characters::missing,
+    ));
 }
 pub fn font(s: f32, k: &str) -> FontId {
     FontId::new(s, FontFamily::Name(k.into()))
@@ -227,8 +235,12 @@ pub fn measure(p: &Painter, s: &str, size: f32, k: &str) -> f32 {
         .x
 }
 pub fn label(p: &Painter, x: f32, y: f32, s: &str, size: f32, k: &str, c: Color32) -> f32 {
-    p.text(pos2(x, y), Align2::LEFT_CENTER, s, font(size, k), c)
-        .width()
+    let mut job = text::LayoutJob::simple(s.into(), font(size, k), c, f32::INFINITY);
+    characters::order(p, &mut job);
+    let g = p.layout_job(job);
+    let size = g.size();
+    p.galley(pos2(x, y - size.y / 2.), g, c);
+    size.x
 }
 pub fn right(p: &Painter, x: f32, y: f32, s: &str, size: f32, c: Color32) {
     p.text(pos2(x, y), Align2::RIGHT_CENTER, s, font(size, "R"), c);
@@ -236,16 +248,30 @@ pub fn right(p: &Painter, x: f32, y: f32, s: &str, size: f32, c: Color32) {
 pub fn fit(p: &Painter, x: f32, y: f32, s: &str, width: f32, size: f32, k: &str, c: Color32) {
     let mut job = text::LayoutJob::simple_singleline(s.into(), font(size, k), c);
     job.wrap = text::TextWrapping::truncate_at_width(width);
+    characters::order(p, &mut job);
     let g = p.layout_job(job);
     p.galley(pos2(x, y - g.size().y / 2.), g, c);
 }
 pub fn paragraph(p: &Painter, s: &str, width: f32, size: f32, c: Color32) -> Arc<Galley> {
-    let mut job = text::LayoutJob::simple(s.to_owned(), font(size, "R"), c, width);
-    job.sections[0].format.line_height = Some(size * 1.52);
+    let mut job = lines(s, width, size, c);
+    characters::order(p, &mut job);
     p.layout_job(job)
 }
+fn lines(s: &str, width: f32, size: f32, c: Color32) -> text::LayoutJob {
+    let mut job = text::LayoutJob::simple(s.to_owned(), font(size, "R"), c, width);
+    job.sections[0].format.line_height = Some(size * 1.52);
+    job
+}
 pub fn para(p: &Painter, x: f32, y: f32, w: f32, s: &str, size: f32, c: Color32) -> f32 {
-    let g = paragraph(p, s, w, size, c);
+    block(p, x, y, paragraph(p, s, w, size, c), c)
+}
+/// A command, query or path. Its words stay in the order they were written in.
+pub fn verbatim(p: &Painter, x: f32, y: f32, w: f32, s: &str, size: f32, c: Color32) -> f32 {
+    let mut job = lines(s, w, size, c);
+    characters::separate(&mut job);
+    block(p, x, y, p.layout_job(job), c)
+}
+fn block(p: &Painter, x: f32, y: f32, g: Arc<Galley>, c: Color32) -> f32 {
     let h = g.size().y;
     p.galley(pos2(x, y), g, c);
     y + h

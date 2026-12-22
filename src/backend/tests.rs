@@ -3,6 +3,7 @@ use std::time::Instant;
 
 mod failures;
 mod notices;
+mod notifications;
 mod offline;
 mod restart;
 

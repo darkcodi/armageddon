@@ -105,7 +105,7 @@ fn app() {
     // Something can hold up the coordinator, like a credential store waiting for a password.
     let view = backend.update.clone();
     let stuck = ["slow", "stuck"].contains(&mode.as_str());
-    let stuck = stuck.then(|| view.lock().unwrap());
+    let stuck = stuck.then(|| view.latest.lock().unwrap());
     let last = Command::Create {
         name: "Written last".into(),
         first: String::new(),

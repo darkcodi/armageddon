@@ -3,13 +3,13 @@ use super::gitlab::{DANA, HEAD, Lab, NEXT, asked, boot};
 use super::reasons::push;
 use super::*;
 
-fn permit(rig: &mut Rig, kind: &str, level: Policy) {
+pub(super) fn permit(rig: &mut Rig, kind: &str, level: Policy) {
     let id = rig.app.state.connections[0].id;
     rig.command(Command::Policy(id, kind.into(), level));
 }
 
 /// The end of a countdown, without waiting for it.
-fn elapse(rig: &mut Rig, card: Id) {
+pub(super) fn elapse(rig: &mut Rig, card: Id) {
     assert!(rig.app.change(|s| {
         let p = s.proposals.iter_mut().find(|p| p.id == card).unwrap();
         p.status = Status::Countdown(now());
@@ -115,7 +115,10 @@ fn a_replacement_waits_at_any_permission() {
         let third = rig.propose(&turn, "change.comment", "Fine after another look", &[asked]);
         assert_eq!(rig.status(third), Status::Pending);
 
-        // Outside of the review the permission counts again.
+        // So does another turn's for the same merge request, until the person has decided.
+        let more = rig.lead("change.comment", "And the tests are fine", &[asked]);
+        assert_eq!(rig.status(more), Status::Pending);
+        rig.decide(second, false);
         let fourth = rig.lead("change.comment", &format!("Thanks {writes}"), &[asked]);
         assert_ne!(rig.status(fourth), Status::Pending);
         elapse(&mut rig, fourth);
@@ -219,6 +222,12 @@ fn an_approval_waits_for_a_commit_that_only_a_refusal_told() {
     let second = rig.lead("change.approve", "approve", &[commit]);
     assert!(rig.card(second).target.contains(NEXT));
     assert_eq!(rig.status(second), Status::Pending);
+    // Also when the person has decided about what replaces the first one.
+    rig.decide(second, false);
+    let third = rig.lead("change.approve", "approve", &[commit]);
+    assert_eq!(rig.status(third), Status::Pending);
+    let note = &rig.card(third).note;
+    assert!(note.contains("newest commits"), "{note}");
     rig.app.tick();
     assert!(lab.lock().unwrap().writes.is_empty());
 }

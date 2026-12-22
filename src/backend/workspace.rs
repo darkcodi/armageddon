@@ -146,20 +146,7 @@ impl State {
         }
         let recent = events[events.len().saturating_sub(LIMIT)..].to_vec();
         self.message(stream, "Wake", String::new(), events, None);
-        // The changing event can reach the workstream after the immediate
-        // review ran. Give its normal wake the outdated draft as context.
-        let recheck = self
-            .proposals
-            .iter()
-            .rev()
-            .filter(|p| {
-                p.stream == stream
-                    && p.status == Status::Superseded
-                    && p.changed_by.is_some_and(|id| recent.contains(&id))
-            })
-            .take(16)
-            .map(|p| p.id)
-            .collect();
+        let recheck = self.to_review(stream, &recent);
         self.queue(stream, "Lead", prompt, recent).recheck = recheck;
     }
     fn send(&mut self, stream: Id, body: String, events: Vec<Id>) -> Result<(), String> {

@@ -769,6 +769,11 @@ impl State {
             .collect();
         draft.base = c.revision;
         draft.target = self.target_text(c, &draft);
+        // What replaces an outdated or withdrawn draft waits, whichever turn proposes it.
+        draft.recheck = self.replaced(&draft);
+        if !draft.recheck.is_empty() {
+            draft.status = Status::Pending;
+        }
         if c.wire.is_some() {
             draft.payload["binding"] = self.bridge_binding(&draft)?;
         }

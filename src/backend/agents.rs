@@ -401,9 +401,7 @@ impl State {
             }
             if force_review {
                 for p in &mut self.proposals[first..] {
-                    if matches!(p.change, Change::Read(_) | Change::Tool(_)) {
-                        p.recheck.clone_from(&recheck);
-                    }
+                    p.recheck.extend(&recheck);
                 }
             }
             let name = self

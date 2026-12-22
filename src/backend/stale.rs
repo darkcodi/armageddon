@@ -41,7 +41,8 @@ pub(super) fn replacement(old: &Event, new: &Delivery) -> bool {
 pub(super) fn edited(old: &Event, new: &Delivery) -> bool {
     let (a, b) = (&old.data.target, &new.target);
     let v1 = |key: &str| a["v1"][key] != b["v1"][key];
-    a["object"] != b["object"]
+    // The object of a log line is only the query or lookup that found it last.
+    old.source != Source::Splunk && a["object"] != b["object"]
         || a["deleted"] != b["deleted"]
         || a["v1"]["location"]["ref"] != b["v1"]["location"]["ref"]
         || v1("kind")
@@ -66,6 +67,14 @@ pub(super) fn item(d: &Delivery) -> Option<&str> {
         return merge_request(&d.target["v1"]);
     }
     Some(object)
+}
+
+// The merge request, ticket or thread that an event is about. A log line is only about itself,
+// because its object is what found it.
+fn topic(e: &Event) -> (Id, String) {
+    let item = item(&e.data).filter(|_| e.source != Source::Splunk);
+    let item = item.map_or_else(|| format!("event {}", e.id), Into::into);
+    (e.connection, item)
 }
 
 // The details that a draft is written for, and that the service checks before it does anything.
@@ -423,6 +432,73 @@ impl State {
                 task.events.push(event);
             }
         }
+    }
+
+    // What an action is written to.
+    fn writes_to(&self, p: &Proposal) -> Option<(Id, String)> {
+        if let Some(item) = &p.item {
+            return Some((item.connection, item.id.clone()));
+        }
+        crate::splunk::event(&self.events, p.target_event()?).map(topic)
+    }
+
+    // Whether the person still has to see what follows an outdated or withdrawn draft. That ends
+    // once they have decided about an action that was proposed in view of it, to the same topic
+    // if `own`.
+    fn unsettled(&self, p: &Proposal, own: bool) -> bool {
+        let ended = match p.status {
+            Status::Withdrawn => true,
+            // The person's own changes also outdate drafts, but ask for no review.
+            Status::Superseded => self.tasks.iter().any(|t| t.recheck.contains(&p.id)),
+            _ => false,
+        };
+        let decided = |q: &Proposal| {
+            q.recheck.contains(&p.id)
+                && matches!(q.change, Change::Action(_))
+                && !matches!(
+                    q.status,
+                    Status::Pending | Status::Countdown(_) | Status::Superseded | Status::Withdrawn
+                )
+                && (!own || self.writes_to(q) == self.writes_to(p))
+        };
+        // In earlier versions any activity outdated a draft. Those don't count.
+        ended
+            && matches!(p.change, Change::Action(_))
+            && p.payload["binding"]["basis"].is_object()
+            && !self.proposals.iter().any(decided)
+    }
+
+    // The drafts that a new action takes the place of.
+    pub(super) fn replaced(&self, draft: &Proposal) -> Vec<Id> {
+        if !matches!(draft.change, Change::Action(_)) {
+            return vec![];
+        }
+        let to = self.writes_to(draft);
+        let old = self.proposals.iter().filter(|p| {
+            p.stream == draft.stream && self.writes_to(p) == to && self.unsettled(p, true)
+        });
+        old.map(|p| p.id).collect()
+    }
+
+    // The outdated drafts that a turn for these events reviews. What changed can reach the
+    // workstream after the immediate review ran, or after the service refused the draft for it.
+    pub(super) fn to_review(&self, stream: Id, events: &[Id]) -> Vec<Id> {
+        let topics = |ids: &[Id]| -> Vec<_> {
+            let event = |&id: &Id| crate::splunk::event(&self.events, id);
+            ids.iter().filter_map(event).map(topic).collect()
+        };
+        let new = topics(events);
+        let rows = self.proposals.iter().rev().filter(|p| {
+            p.stream == stream
+                && p.status == Status::Superseded
+                && (p.changed_by.is_some_and(|id| events.contains(&id))
+                    || topics(&p.events)
+                        .into_iter()
+                        .chain(self.writes_to(p))
+                        .any(|t| new.contains(&t))
+                        && self.unsettled(p, false))
+        });
+        rows.take(16).map(|p| p.id).collect()
     }
 
     pub(super) fn withdraw(&mut self, stream: Id, request: Withdrawal) -> Result<(), String> {

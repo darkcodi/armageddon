@@ -431,7 +431,8 @@ pub struct Proposal {
     pub id: Id,
     /// The arrival that invalidated the draft, separate from the original evidence.
     pub changed_by: Option<Id>,
-    /// Preserve the review requirement through a bridge or tool continuation.
+    /// The outdated and withdrawn drafts that this was proposed in view of. They preserve the
+    /// review requirement through a bridge or tool continuation, until the person decides.
     pub recheck: Vec<Id>,
     pub at: Time,
     pub stream: Id,

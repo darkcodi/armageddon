@@ -293,7 +293,10 @@ impl State {
                 " Besides the logs you have the last {LIMIT} of {others} linked events."
             ));
         }
-        self.queue(stream, "Lead", prompt, ids).log_wake = true;
+        let recheck = self.to_review(stream, &ids);
+        let task = self.queue(stream, "Lead", prompt, ids);
+        task.log_wake = true;
+        task.recheck = recheck;
     }
 
     pub(super) fn flush_logs(&mut self, at: Time) {

@@ -61,3 +61,98 @@ fn a_new_log_line_does_not_outdate_a_draft_that_cites_an_earlier_one() {
     assert_eq!(lab.lock().unwrap().writes.len(), 2);
     assert!(rig.reviews().is_empty());
 }
+
+/// Watched queries that all find the same three lines. The workstream has one of them.
+fn watched(queries: &[&str]) -> (Rig, Arc<Mutex<gitlab::Lab>>, Id, [Id; 2]) {
+    let (mut rig, lab, asked) = gitlab::asked();
+    let mut logs = Logs(vec![]);
+    for text in ["kvserver timeout", "kvserver timeout", "node proxy 502"] {
+        logs.line(100, text);
+    }
+    let url = serve(&rig.rt, &Arc::new(Mutex::new(logs)));
+    let query = |name| json!({"name": name, "query": format!("index=app {name}")});
+    let queries: Vec<_> = queries.iter().map(query).collect();
+    let splunk = rig.add(
+        Source::Splunk,
+        splunk_bridge::SplunkBridge::new(),
+        json!({"base_url": url, "queries": queries, "interval_minutes": 60}),
+        json!({"token": "test-token"}),
+    );
+    let line = rig.event("query.result", "kvserver timeout");
+    rig.link(&[line]);
+    (rig, lab, splunk, [asked, line])
+}
+
+/// The object of a line is the query or lookup that found it last. The line stays the same.
+#[test]
+fn a_line_that_two_queries_find_does_not_outdate_a_draft_that_cites_it() {
+    let (mut rig, lab, splunk, [asked, line]) = watched(&["gateway", "errors"]);
+    let comment = rig.lead("change.comment", "It timed out once", &[asked, line]);
+    for _ in 0..2 {
+        rig.scan_of(splunk);
+        let note = &rig.card(comment).note;
+        assert_eq!(rig.status(comment), Status::Pending, "{note}");
+    }
+    assert!(rig.reviews().is_empty());
+    assert_eq!(rig.approve(comment), Status::Sent);
+    assert_eq!(lab.lock().unwrap().writes.len(), 1);
+}
+
+#[test]
+fn a_search_that_finds_a_line_again_does_not_outdate_a_draft_that_cites_it() {
+    let (mut rig, lab, splunk, [asked, line]) = watched(&["gateway", "errors"]);
+    rig.command(Command::Policy(splunk, "search".into(), Policy::Always));
+    let comment = rig.lead("change.comment", "It timed out once", &[asked, line]);
+    let object = |rig: &Rig| rig.app.state.event(line).unwrap().data.target["object"].clone();
+    let watch = object(&rig);
+    let turn = rig.begin("Lead", line);
+    let name = format!("bridge_read__*{splunk}__search");
+    let args = json!({"params": {"event": line, "body": "index=app timeout"}, "why": "More lines"});
+    rig.call(&turn, vec![(name.leak(), args)]);
+    let read = rig.app.state.proposals.last().unwrap().id;
+    assert_eq!(rig.sent(read), Status::Sent, "{}", rig.card(read).note);
+    let search = object(&rig);
+    assert_ne!(search, watch);
+    let note = &rig.card(comment).note;
+    assert_eq!(rig.status(comment), Status::Pending, "{note}");
+    // Citing it still works, before and after a scan finds it again.
+    let later = rig.lead("change.comment", "Once at noon", &[asked, line]);
+    rig.scan_of(splunk);
+    assert_ne!(object(&rig), search);
+    for card in [comment, later] {
+        assert_eq!(rig.approve(card), Status::Sent, "{}", rig.card(card).note);
+    }
+    assert!(rig.reviews().is_empty());
+    assert_eq!(lab.lock().unwrap().writes.len(), 2);
+}
+
+/// Repeated lines wait for a while before they start a turn. New commits take them along.
+#[test]
+fn a_turn_for_log_lines_and_new_commits_is_a_review_too() {
+    let (mut rig, lab, _, [asked, line]) = watched(&["gateway"]);
+    policy::permit(&mut rig, "change.comment", Policy::Always);
+    lab.lock().unwrap().push(1, gitlab::NEXT);
+    let first = rig.lead("change.comment", "It timed out once", &[asked, line]);
+    assert_eq!(rig.sent(first), Status::Superseded);
+    let turns = |rig: &Rig| rig.app.state.tasks.iter().filter(|t| t.log_wake).count();
+    let before = turns(&rig);
+
+    // Another line of the same query is no news about the merge request.
+    let other = rig.event("query.result", "node proxy");
+    rig.link(&[other]);
+    assert_eq!(turns(&rig), before + 1);
+    assert!(rig.app.state.tasks.last().unwrap().recheck.is_empty());
+
+    let events = &rig.app.state.events;
+    let same = |e: &&Event| e.source == Source::Splunk && ![line, other].contains(&e.id);
+    let repeated = events.iter().find(same).unwrap().id;
+    rig.link(&[repeated]);
+    assert_eq!(turns(&rig), before + 1);
+    rig.scan();
+    let commit = rig.event("change.updated", "New commits");
+    rig.link(&[commit]);
+    assert_eq!(turns(&rig), before + 2);
+    let wake = rig.app.state.tasks.last().unwrap();
+    assert_eq!(wake.events, [repeated, commit]);
+    assert_eq!(wake.recheck, [first]);
+}

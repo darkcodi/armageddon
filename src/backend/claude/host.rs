@@ -227,7 +227,7 @@ impl Host {
                 // What replaces an outdated or withdrawn draft waits at any permission.
                 s.suggest_action(t.stream, a, read, !t.recheck.is_empty())?;
                 let p = s.proposals.get_mut(n).ok_or("Tool disabled")?;
-                p.recheck.clone_from(&t.recheck);
+                p.recheck.extend(&t.recheck);
                 let p = &s.proposals[n];
                 s.check_call(p)?;
                 let raced = |id| s.event(id).is_some_and(|e| stale::changed(e) > observed);

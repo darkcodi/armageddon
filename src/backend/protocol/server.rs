@@ -122,7 +122,14 @@ impl Server {
         Ok(session)
     }
     pub fn start(tx: Sender<Update>) -> Result<Self, String> {
-        Self::bind(tx, p::limits::DEFAULT_DAEMON_PORT)
+        Self::bind(
+            tx,
+            if cfg!(test) {
+                0
+            } else {
+                p::limits::DEFAULT_DAEMON_PORT
+            },
+        )
     }
     pub fn bind(tx: Sender<Update>, port: u16) -> Result<Self, String> {
         let rt = runtime().map_err(|e| e.to_string())?;

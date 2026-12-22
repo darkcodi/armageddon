@@ -62,7 +62,7 @@ impl Source {
             Self::Sentry => "Sentry",
             Self::Splunk => "Splunk",
             Self::Archived => "Archived",
-            Self::Protocol => "Bridge v1",
+            Self::Protocol => "Custom bridge",
         }
     }
 }
@@ -101,6 +101,18 @@ pub struct Connection {
     pub actions: Vec<String>,
     pub reads: Vec<String>,
 }
+
+impl Connection {
+    // The registration mode is local, unlike a provider's self-reported name or system.
+    pub fn builtin(&self) -> Option<Source> {
+        match self.wire.as_ref().map(|w| w.mode) {
+            Some(BridgeMode::Builtin(source)) => Some(source),
+            None if Source::BUILT_INS.contains(&self.source) => Some(self.source),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Coverage {
@@ -504,6 +516,12 @@ impl State {
 }
 
 pub enum Command {
+    ConnectBuiltin {
+        source: Source,
+        name: String,
+        previous: Option<(Id, u64)>,
+        settings: Box<armageddon_proto::SettingsPut>,
+    },
     BridgeSettings(Id, u64, Box<armageddon_proto::SettingsPut>),
     Create {
         name: String,

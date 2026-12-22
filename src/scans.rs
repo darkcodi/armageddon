@@ -12,6 +12,7 @@ pub struct Window {
     pub to: Time, // exclusive
 }
 
+#[cfg(test)]
 impl Window {
     pub fn contains(self, at: Time) -> bool {
         self.from <= at && at < self.to
@@ -237,13 +238,6 @@ impl Watch {
             self.next_due = r.at;
         } else {
             self.backfill_from = None;
-        }
-    }
-
-    pub fn activity_window(&self, window: Window) -> Window {
-        Window {
-            from: self.backfill_from.unwrap_or(window.from),
-            ..window
         }
     }
 }

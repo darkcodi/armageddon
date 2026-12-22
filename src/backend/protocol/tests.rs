@@ -558,3 +558,99 @@ fn a_failed_check_on_a_second_bridge_prevents_the_approved_write() {
     rt.block_on(target.stop(Duration::from_millis(100)));
     rt.block_on(other.stop(Duration::from_millis(100)));
 }
+
+#[test]
+fn replacing_a_direct_connection_is_explicit_and_preserves_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _, _) = engine(tmp.path());
+    let id = app.state.next + 1;
+    let key = uuid::Uuid::new_v4().to_string();
+    let saved = bridges::entry(bridges::SERVICE, &key).unwrap();
+    saved.set_password("synthetic-gitlab-token").unwrap();
+    assert!(app.change(|s| {
+        assert_eq!(id, s.id());
+        s.connections.push(Connection {
+            id,
+            source: Source::GitLab,
+            name: "Team".into(),
+            address: "https://gitlab.example.com".into(),
+            credential: key,
+            interval: 5,
+            revision: 2,
+            enabled: true,
+            policies: [("change.approve".into(), Policy::Always)].into(),
+            ..Default::default()
+        });
+        let event = s.id();
+        s.events.push(Event {
+            id: event,
+            connection: id,
+            links: vec![1],
+            ..Default::default()
+        });
+        s.proposals.push(Proposal {
+            change: Change::Action("change.approve".into()),
+            events: vec![event],
+            status: Status::Pending,
+            ..Default::default()
+        });
+        s.pause_direct_connections();
+        s.pause_direct_connections();
+        Ok(())
+    }));
+    let c = app.state.connection(id).unwrap();
+    assert!(!c.enabled);
+    assert!(c.policies.is_empty());
+    assert_eq!(c.revision, 3);
+    assert_eq!(app.state.proposals[0].status, Status::Superseded);
+    assert!(!app.change(|s| s.command(Command::Enable(id, true))));
+    let root = app.protocol.root.clone();
+    let connect = |s: &mut State, rev, site: &str| {
+        let put=serde_json::from_value(json!({"base_revision":"r0","values":{"base_url":site,"projects":["team/app"],"interval_minutes":5}})).unwrap();
+        s.connect_builtin(&root, Source::GitLab, "Team".into(), Some((id, rev)), put)
+    };
+    assert!(!app.change(|s| connect(s, 2, "https://gitlab.example.com")));
+    assert!(!app.change(|s| connect(s, 3, "https://elsewhere.example.com")));
+    assert_eq!(saved.get_password().unwrap(), "synthetic-gitlab-token");
+    assert!(app.change(|s| connect(s, 3, "https://gitlab.example.com")));
+    assert!(app.state.connection(id).is_none());
+    let next = app.state.connections.last().unwrap();
+    assert_eq!(next.builtin(), Some(Source::GitLab));
+    assert!(next.policies.is_empty() && next.enabled);
+    assert_ne!(next.id, id);
+    assert_eq!(app.state.events[0].connection, id);
+    assert_eq!(app.state.events[0].links, [1]);
+    assert!(matches!(saved.get_password(), Err(keyring::Error::NoEntry)));
+    let secrets = bridges::entry(PROVIDER_SERVICE, &next.credential)
+        .unwrap()
+        .get_password()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&secrets).unwrap()["token"],
+        "synthetic-gitlab-token"
+    );
+    let file = std::fs::read_to_string(root.join(&next.credential).join("settings.json")).unwrap();
+    assert!(!file.contains("synthetic-gitlab-token"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&file).unwrap()["values"]["projects"],
+        json!(["team/app"])
+    );
+}
+
+#[test]
+fn editing_a_provider_address_cannot_forward_a_saved_token() {
+    let saved: p::SettingsGet = serde_json::from_value(
+        json!({"revision":"r2","values":{"base_url":"https://gitlab.com"},"secrets_set":["token"]}),
+    )
+    .unwrap();
+    let mut put: p::SettingsPut = serde_json::from_value(
+        json!({"base_revision":"r2","values":{"base_url":"https://another.example.com"}}),
+    )
+    .unwrap();
+    assert!(providers::validate_edit(Source::GitLab, &saved, &put).is_err());
+    put.secrets.insert(
+        "token".parse().unwrap(),
+        Some(p::Secret::new("replacement")),
+    );
+    providers::validate_edit(Source::GitLab, &saved, &put).unwrap();
+}

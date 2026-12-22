@@ -1,4 +1,5 @@
 use super::*;
+mod builtin;
 mod protocol;
 use crate::scans::{Health, Window};
 use zeroize::Zeroizing;
@@ -26,16 +27,23 @@ pub(super) struct BridgeEdit {
     values: BTreeMap<String, String>,
     pub(super) secrets: BTreeMap<String, Zeroizing<String>>,
     copied: bool,
+    advanced: bool,
+    problem: Option<String>,
+    queries: Vec<builtin::Query>,
 }
 
 impl BridgeEdit {
     pub fn from_connection(c: &Connection) -> Self {
-        Self {
+        let mut edit = Self {
             connection: c.clone(),
             scopes: c.scopes.join("\n"),
             interval: c.interval.to_string(),
             ..Self::default()
+        };
+        if c.wire.is_none() {
+            edit.load_direct();
         }
+        edit
     }
 
     pub(super) fn create(source: Source) -> Self {
@@ -45,6 +53,7 @@ impl BridgeEdit {
             address: match source {
                 Source::GitLab => "https://gitlab.com",
                 Source::Slack => crate::providers::SLACK_MCP,
+                Source::Sentry => "https://sentry.io",
                 _ => "",
             }
             .into(),
@@ -91,294 +100,183 @@ impl BridgeEdit {
         a.y += 68.;
     }
 
-    fn edit(&mut self, a: &mut Page, busy: bool, demo: bool) -> Option<Command> {
+    fn token_input(&mut self, a: &mut Page, credential: &str, demo: bool, stored: bool) {
         let (t, p) = (a.t, a.ui.painter().clone());
-        let c = &mut self.connection;
-        let fresh = c.id == 0;
-        let (address, credential, watch, hint, help) = match c.source {
-            Source::GitLab => (
-                "https://gitlab.com",
-                "Personal access token",
-                "Projects",
-                "group/project",
-                "Your merge requests and reviews are included across projects.",
-            ),
-            Source::Slack => (
-                "",
-                "",
-                "Channel IDs",
-                "C06NKSERR6V",
-                "Find channel IDs in Slack channel details.",
-            ),
-            Source::Jira => (
-                "https://company.atlassian.net",
-                "API token",
-                "Project keys",
-                "PAY",
-                "Assigned and watched issues are included.",
-            ),
-            Source::Sentry => (
-                "https://sentry.io/organization-slug",
-                "Auth token",
-                "Project slugs",
-                "payments-api",
-                "Include your organization slug in the URL. Assigned issues are included.",
-            ),
-            Source::Splunk => (
-                "https://logs.company.com:8089",
-                "Bearer token",
-                "Named queries",
-                "checkout=index=app service=checkout",
-                "Use name=query for each search. Only supported SPL commands can run.",
-            ),
-            Source::Protocol | Source::Archived => return None,
-        };
-        a.field("Name", &mut c.name, c.source.name(), 46.);
-        if c.source == Source::Slack {
-            if !c.credential.is_empty() {
-                a.note(crate::providers::RECONNECT);
-                return None;
-            }
-            a.note(if demo {
-                "Demo mode simulates Slack without running Claude Code."
-            } else {
-                "Sign in to Claude Code and connect Slack in Claude.ai Settings → Connectors."
-            });
-            a.y += 12.;
-        } else if fresh {
-            a.field("Workspace address", &mut c.address, address, 46.);
-            if c.source == Source::Jira {
-                a.field("Jira email", &mut c.username, "you@company.com", 46.);
-            }
-        } else {
-            a.note(&format!("{}   {}", c.address, c.username));
-            a.y += 20.;
-        }
-        if c.source.needs_token() {
-            label(&p, a.x, a.y + 10., credential, 15., "M", t.text);
-            right(
-                &p,
-                a.end(),
-                a.y + 10.,
-                if demo {
-                    "Offline demo · Token disabled"
-                } else {
-                    "Stored in your OS credential store"
-                },
-                13.,
-                t.muted,
-            );
-            let r = rect(a.x, a.y + 31., a.w, 46.);
-            p.rect(r, 9, t.bg, (1., t.line), StrokeKind::Inside);
-            let mut inner = a.ui.new_child(
-                UiBuilder::new()
-                    .max_rect(r.shrink(12.))
-                    .id_salt("credential"),
-            );
-            inner.set_clip_rect(a.ui.clip_rect().intersect(r));
-            let mut response = TextEdit::singleline(&mut *self.secret)
-                .interactive(!demo)
-                .password(true)
-                .margin(0)
-                .frame(Frame::NONE)
-                .font(font(16., "R"))
-                .text_color(t.text)
-                .desired_width(a.w - 24.)
-                .hint_text(if demo {
-                    "No token needed"
-                } else if fresh {
-                    "Enter token"
-                } else {
-                    "Leave blank to keep current token"
-                })
-                .show(&mut inner);
-            response.state.clear_undoer();
-            a.y += 99.;
-        }
-        a.note(help);
-        a.y += 14.;
-        a.field(
-            &format!("{watch}  ·  One per line"),
-            &mut self.scopes,
-            hint,
-            96.,
-        );
-        if c.source == Source::Slack {
-            for (name, value) in [
-                ("Mentions", &mut c.mentions),
-                ("Direct messages", &mut c.dms),
-            ] {
-                label(&p, a.x, a.y + 19., name, 15., "M", t.text);
-                if let Some(on) = t.segments(
-                    a.ui,
-                    name,
-                    a.end(),
-                    a.y,
-                    *value,
-                    [(false, "Off", 62.), (true, "On", 62.)].into_iter(),
-                ) {
-                    *value = on;
-                }
-                a.y += 50.;
-            }
-        }
-        label(
+        label(&p, a.x, a.y + 10., credential, 15., "M", t.text);
+        right(
             &p,
-            a.x,
-            a.y + 23.,
-            "Scan interval  ·  1 to 60 minutes",
-            15.,
-            "M",
-            t.text,
+            a.end(),
+            a.y + 10.,
+            if demo {
+                "Offline demo · Token disabled"
+            } else {
+                "Stored in your OS credential store"
+            },
+            13.,
+            t.muted,
         );
-        t.input(
-            a.ui,
-            rect(a.end() - 98., a.y, 98., 46.),
-            "interval",
-            &mut self.interval,
-            "5",
-            false,
+        let r = rect(a.x, a.y + 31., a.w, 46.);
+        p.rect(r, 9, t.bg, (1., t.line), StrokeKind::Inside);
+        let mut inner = a.ui.new_child(
+            UiBuilder::new()
+                .max_rect(r.shrink(12.))
+                .id_salt("credential"),
         );
-        a.y += 68.;
-        let interval = self
-            .interval
-            .trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|n| (1..=60).contains(n));
-        let ready = interval.is_some()
-            && !c.address.trim().is_empty()
-            && !c.name.trim().is_empty()
-            && (demo || !fresh || !c.source.needs_token() || !self.secret.trim().is_empty())
-            && (c.source != Source::Jira || !c.username.trim().is_empty());
-        if fresh && !demo {
-            a.note("Claude analyzes incoming events automatically, including private messages and logs.");
-            a.y += 18.;
-        }
-        if !fresh {
-            a.note("Saving these settings invalidates pending approvals for this bridge.");
-            a.y += 18.;
-        }
-        let button = if fresh {
-            "Connect and scan"
-        } else {
-            "Save changes"
-        };
-        let save = a.action(button, "", primary(ready && !busy));
-        a.y += 57.;
-        if save {
-            c.interval = interval?;
-            c.name = c.name.trim().to_owned();
-            c.address = c.address.trim().to_owned();
-            c.username = c.username.trim().to_owned();
-            c.scopes = self
-                .scopes
-                .lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect();
-            return Some(Command::Connect {
-                connection: Box::new(c.clone()),
-                secret: self.secret.trim().into(),
-            });
-        }
-        None
+        inner.set_clip_rect(a.ui.clip_rect().intersect(r));
+        let mut response = TextEdit::singleline(&mut *self.secret)
+            .interactive(!demo)
+            .password(true)
+            .margin(0)
+            .frame(Frame::NONE)
+            .font(font(16., "R"))
+            .text_color(t.text)
+            .desired_width(a.w - 24.)
+            .hint_text(if demo {
+                "No token needed"
+            } else if !stored {
+                "Enter token"
+            } else {
+                "Leave blank to keep current token"
+            })
+            .show(&mut inner);
+        response.state.clear_undoer();
+        a.y += 99.;
     }
 }
 
 impl Desktop<'_> {
     pub(super) fn bridges(&mut self, a: &mut Page) {
         a.ui.ctx().request_repaint_after(Duration::from_secs(1));
-        a.heading(
-            "Bridges",
-            "Manage the sources that supply events and receive approved actions.",
-        );
-        let t = a.t;
-        if !self.s.demo {
-            for c in self.s.connections.iter().filter(|c| c.wire.is_some()) {
-                let (status, color) = connection_status(c, t);
-                if a.row(
-                    &format!("connection-{}", c.id),
-                    "Bridges",
-                    &c.name,
-                    &format!("v1 · {}", c.address),
-                    status,
-                    color,
-                ) {
-                    self.v.bridge = BridgeEdit::from_connection(c);
-                    self.v.go(Bridge(c.id));
-                }
-            }
-            if a.row(
-                "register-v1",
-                "plus",
-                "Bridge Protocol v1",
-                "Bundled providers, local commands and loopback URLs",
-                "Register",
-                t.muted,
-            ) {
-                self.v.bridge = BridgeEdit::protocol();
-                self.v.go(Bridge(0));
-            }
-        }
+        a.heading("Bridges", "Connect your tools and choose what to watch.");
         for source in Source::BUILT_INS {
-            let mut saved = self
+            let saved: Vec<_> = self
                 .s
                 .connections
                 .iter()
-                .filter(|c| c.source == source)
-                .peekable();
-            if saved.peek().is_some() {
-                for c in saved {
-                    let (status, color) = connection_status(c, t);
-                    if a.row(
-                        &format!("connection-{}", c.id),
-                        source.name(),
-                        &c.name,
-                        &c.address,
-                        status,
-                        color,
-                    ) {
-                        self.v.bridge = BridgeEdit::from_connection(c);
-                        self.v.go(Bridge(c.id));
-                    }
+                .filter(|c| c.builtin() == Some(source))
+                .collect();
+            match saved.as_slice() {
+                [] => {}
+                [c] => {
+                    self.saved_bridge(a, c);
+                    continue;
                 }
-                continue;
+                [first, ..] => {
+                    // Older workspaces can have several registrations for a provider.
+                    // Keep them all manageable without repeating its setup entry.
+                    let open = self.v.expanded == Some(first.id);
+                    if a.row(
+                        source.name(),
+                        source.name(),
+                        source.name(),
+                        &format!("{} saved connections", saved.len()),
+                        if open { "Hide" } else { "Manage" },
+                        a.t.muted,
+                    ) {
+                        self.v.expanded = (!open).then_some(first.id);
+                    }
+                    if open {
+                        a.x += 48.;
+                        a.w -= 48.;
+                        for c in saved {
+                            self.saved_bridge(a, c);
+                        }
+                        a.x -= 48.;
+                        a.w += 48.;
+                    }
+                    continue;
+                }
             }
-            let help = match source {
-                Source::GitLab => "Merge requests, reviews and project activity",
-                Source::Slack => "Channels, mentions and DMs via Claude Code",
-                Source::Jira => "Assigned and watched issues, projects",
-                Source::Sentry => "Assigned issues and project errors",
-                Source::Splunk => "Named searches and log records",
-                Source::Protocol | Source::Archived => continue,
-            };
             if a.row(
                 source.name(),
                 source.name(),
                 source.name(),
-                help,
+                description(source),
                 "Connect",
-                t.muted,
+                a.t.muted,
             ) {
                 self.v.bridge = BridgeEdit::create(source);
                 self.v.go(Bridge(0));
             }
         }
+        if !self.s.demo {
+            for c in self.s.connections.iter().filter(|c| c.builtin().is_none()) {
+                self.saved_bridge(a, c);
+            }
+            if a.row(
+                "custom-bridge",
+                "plus",
+                "Custom bridge",
+                "Connect another tool using a bridge on this computer",
+                "Add",
+                a.t.muted,
+            ) {
+                self.v.bridge = BridgeEdit::protocol();
+                self.v.go(Bridge(0));
+            }
+        }
+    }
+
+    fn saved_bridge(&mut self, a: &mut Page, c: &Connection) {
+        let source = c.builtin().unwrap_or(Source::Protocol);
+        let reconnect = !self.s.demo && c.wire.is_none();
+        let (status, color) = if reconnect {
+            ("Reconnect", a.t.orange)
+        } else {
+            connection_status(c, a.t)
+        };
+        let detail = bridge_detail(c);
+        if a.row(
+            &format!("connection-{}", c.id),
+            source.name(),
+            &c.name,
+            &detail,
+            status,
+            color,
+        ) {
+            self.v.bridge = BridgeEdit::from_connection(c);
+            if reconnect
+                || c.wire.as_ref().is_some_and(|w| {
+                    w.hello
+                        .as_ref()
+                        .is_some_and(|h| h.state == armageddon_proto::BridgeState::NeedsSettings)
+                })
+            {
+                self.v.bridge.tab = Tab::Settings;
+            }
+            self.v.go(Bridge(c.id));
+        }
     }
 
     pub(super) fn bridge(&mut self, a: &mut Page, id: Id) {
         a.ui.ctx().request_repaint_after(Duration::from_secs(1));
-        if a.back("Bridges") {
-            self.v.go(Bridges);
+        let custom_mode = id == 0
+            && self.v.bridge.connection.source == Source::Protocol
+            && self.v.bridge.connection.wire.is_some();
+        if a.back(if custom_mode {
+            "Custom bridge"
+        } else {
+            "Bridges"
+        }) {
+            if custom_mode {
+                self.v.bridge = BridgeEdit::protocol();
+            } else {
+                self.v.go(Bridges);
+            }
             return;
         }
         let (t, p) = (a.t, a.ui.painter().clone());
         let saved = self.s.connection(id);
-        if let Some(c) = saved {
+        let reconnect = saved.is_some_and(|c| !self.s.demo && c.wire.is_none());
+        if let Some(c) = saved.filter(|_| !reconnect) {
             let (status, color) = connection_status(c, t);
-            icon(&p, c.source.name(), pos2(a.x + 21., a.y + 26.), 40., t.text);
+            icon(
+                &p,
+                c.builtin().unwrap_or(Source::Protocol).name(),
+                pos2(a.x + 21., a.y + 26.),
+                40.,
+                t.text,
+            );
             fit(
                 &p,
                 a.x + 59.,
@@ -394,7 +292,7 @@ impl Desktop<'_> {
                 &p,
                 a.x + 76.,
                 a.y + 42.,
-                &format!("{status}  ·  {}  {}", c.address, c.account),
+                &format!("{status}  ·  {}", bridge_detail(c)),
                 a.w - 255.,
                 14.,
                 "M",
@@ -428,9 +326,20 @@ impl Desktop<'_> {
                 }
                 Tab::Settings => {}
             }
-        } else if id == 0 {
+        } else if id == 0 || reconnect {
             let source = self.v.bridge.connection.source;
-            let title = format!("Connect {}", source.name());
+            let title = if reconnect {
+                format!("Reconnect {}", source.name())
+            } else if source == Source::Protocol {
+                match self.v.bridge.connection.wire.as_ref().map(|w| w.mode) {
+                    Some(domain::BridgeMode::Command) => "Start a program",
+                    Some(domain::BridgeMode::Url) => "Connect to a running bridge",
+                    _ => "Custom bridge",
+                }
+                .into()
+            } else {
+                format!("Connect {}", source.name())
+            };
             icon(&p, source.name(), pos2(a.x + 16., a.y + 16.), 29., t.text);
             label(&p, a.x + 46., a.y + 16., &title, 24., "B", t.text);
             a.y += 62.;
@@ -438,21 +347,26 @@ impl Desktop<'_> {
             a.note("Bridge disconnected.");
             return;
         }
-        let command = if let Some(c) = saved.filter(|c| c.wire.is_some()) {
-            if let Some(command) = self.v.bridge.settings(a, c) {
-                (self.send)(command);
-            }
-            None
-        } else if id == 0 && self.v.bridge.connection.source == Source::Protocol {
-            self.v.bridge.register(a, self.v.pending.is_some())
+        let command = if self.v.bridge.connection.builtin().is_some() {
+            self.v
+                .bridge
+                .edit(a, saved, self.v.pending.is_some(), self.s.demo)
+        } else if let Some(c) = saved {
+            self.v.bridge.settings(a, c)
         } else {
-            self.v.bridge.edit(a, self.v.pending.is_some(), self.s.demo)
+            self.v.bridge.register(a, self.v.pending.is_some())
         };
         if let Some(command) = command {
-            self.v.pending = Some(Pending::Connect(
-                id,
-                saved.map_or(self.s.next, |c| c.revision),
-            ));
+            if !matches!(command, Command::BridgeSettings(..)) {
+                self.v.pending = Some(Pending::Connect(
+                    id,
+                    if reconnect {
+                        self.s.next
+                    } else {
+                        saved.map_or(self.s.next, |c| c.revision)
+                    },
+                ));
+            }
             (self.send)(command);
         }
         if id != 0 {
@@ -495,10 +409,6 @@ impl Desktop<'_> {
             (self.send)(Command::Scan(c.id));
         }
         a.subhead("Scan coverage");
-        if c.wire.is_some() {
-            a.note("Bridge Protocol v1  ·  Open Settings to configure this bridge.");
-            a.y += 12.;
-        }
         let scan = if c.last_scan == 0 {
             "No recent scan".into()
         } else {
@@ -696,6 +606,55 @@ fn scan_range(window: Window) -> String {
     format!("{} – {} UTC", format(window.from), format(window.to))
 }
 
+fn description(source: Source) -> &'static str {
+    match source {
+        Source::GitLab => "Merge requests, reviews and project activity",
+        Source::Slack => "Channels, mentions and DMs via Claude Code",
+        Source::Jira => "Assigned and watched issues, projects",
+        Source::Sentry => "Assigned issues and project errors",
+        Source::Splunk => "Searches, triggered alerts and log records",
+        _ => "Custom bridge",
+    }
+}
+
+fn bridge_detail(c: &Connection) -> String {
+    let Some(w) = c.wire.as_ref() else {
+        return c.address.clone();
+    };
+    match w.mode {
+        domain::BridgeMode::Builtin(source) => {
+            let site = w
+                .settings
+                .as_ref()
+                .and_then(|s| {
+                    s.values
+                        .iter()
+                        .find(|(k, _)| matches!(k.as_str(), "base_url" | "site"))
+                })
+                .and_then(|(_, v)| v.as_str());
+            let account = w
+                .hello
+                .as_ref()
+                .and_then(|h| h.account.as_ref())
+                .and_then(|a| a.display_name.as_deref().or(a.name.as_deref()));
+            if site.is_none() && account.is_none() && c.name == source.name() {
+                return description(source).into();
+            }
+            [
+                (c.name != source.name()).then(|| source.name()),
+                site,
+                account,
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("  ·  ")
+        }
+        domain::BridgeMode::Command => "Custom bridge  ·  Managed by Armageddon".into(),
+        domain::BridgeMode::Url => format!("Custom bridge  ·  {}", c.address),
+    }
+}
+
 fn connection_status(c: &Connection, t: &Theme) -> (&'static str, Color32) {
     let now = domain::now();
     let health = |h| {
@@ -705,6 +664,8 @@ fn connection_status(c: &Connection, t: &Theme) -> (&'static str, Color32) {
     };
     if !c.enabled {
         ("Paused", t.subtle)
+    } else if c.status == "Starting bridge…" {
+        ("Starting…", t.muted)
     } else if c.wire.as_ref().is_some_and(|w| !w.online) {
         ("Offline", t.orange)
     } else if health(Health::Broken) {
@@ -717,6 +678,8 @@ fn connection_status(c: &Connection, t: &Theme) -> (&'static str, Color32) {
         ("Connected", t.green)
     } else if c.status == "Scanning…" {
         ("Scanning…", t.muted)
+    } else if c.wire.is_some() && matches!(c.status.as_str(), "Ready" | "Settings saved") {
+        ("Connected", t.green)
     } else if c.status == "Ready" {
         ("Ready", t.muted)
     } else {

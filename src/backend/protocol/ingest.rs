@@ -62,7 +62,14 @@ fn status(state: p::BridgeState, message: Option<String>) -> String {
     if state == p::BridgeState::Ok {
         "Ready".into()
     } else {
-        format!("{state} · {}", message.unwrap_or_default())
+        let title = match state {
+            p::BridgeState::NeedsSettings => "Check settings",
+            p::BridgeState::Degraded => "Limited service",
+            _ => "Connection problem",
+        };
+        message
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| title.to_owned(), |s| format!("{title} · {s}"))
     }
 }
 
@@ -163,7 +170,7 @@ fn reject(index: usize, code: Code) -> Rejection {
         error: p::ErrorDetail::new(code, "Rejected bridge item"),
     }
 }
-fn delivery(mut e: p::Event) -> Delivery {
+fn delivery(mut e: p::Event, scan: Option<&p::RequestId>) -> Delivery {
     // Raw provider records never become instructions, model input or a URL.
     e.raw = None;
     let mut value = json!(e);
@@ -200,7 +207,8 @@ fn delivery(mut e: p::Event) -> Delivery {
             "object": subject,
             "own": e.actor.is_some_and(|a| a.is_me),
             "deleted": e.deleted,
-            "requested": e.request_id.is_some(),
+            // Scan now is normal intake. Only an agent's read is private to that request.
+            "requested": e.request_id.as_ref().is_some_and(|r|Some(r)!=scan),
             "state": {
                 "kind": e.kind,
                 "deleted": e.deleted,
@@ -238,6 +246,7 @@ fn events(s: &mut State, id: Id, batch: p::EventsPush) -> Result<Value, ApiError
         .filter(|e| e.connection == id)
         .map(|e| (e.data.key.clone(), contents(&e.data)))
         .collect();
+    let manual_scan = c.wire.as_ref().and_then(|w| w.scan.as_ref());
     for (i, item) in batch.events.into_vec().into_iter().enumerate() {
         if let Some(r) = Rejection::of(i as u32, &item) {
             response.rejected.push(r);
@@ -246,7 +255,7 @@ fn events(s: &mut State, id: Id, batch: p::EventsPush) -> Result<Value, ApiError
         let p::PerItem::Valid(e) = item else { continue };
         if !e.check().is_empty()
             || e.request_id.as_ref().is_some_and(|rid| {
-                c.wire.as_ref().and_then(|w| w.scan.as_ref()) != Some(rid)
+                manual_scan != Some(rid)
                     && !s.proposals.iter().any(|p| {
                         p.payload["wire"]["bridge"] == id
                             && p.payload["wire"]["key"] == rid.as_str()
@@ -259,7 +268,7 @@ fn events(s: &mut State, id: Id, batch: p::EventsPush) -> Result<Value, ApiError
             response.rejected.push(reject(i, Code::InvalidField));
             continue;
         }
-        scan.deliveries.push(delivery(e));
+        scan.deliveries.push(delivery(e, manual_scan));
     }
     for d in &scan.deliveries {
         let current = contents(d);

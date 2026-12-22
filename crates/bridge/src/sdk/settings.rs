@@ -38,6 +38,29 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// Provision a new managed bridge before it starts. The same lock, revision
+    /// checks and secret separation apply as for a settings PUT. Existing state
+    /// is never replaced, even if the caller knows its current revision.
+    pub fn initialize(
+        dir: &Path,
+        schema: &Value,
+        secrets: impl SecretStore,
+        put: SettingsPut,
+        validate: impl FnOnce(&Settings) -> Vec<Problem>,
+    ) -> io::Result<()> {
+        super::fsutil::ensure_dir(dir)?;
+        let _lock = super::lock::StateLock::take(dir)
+            .map_err(|_| io::Error::other("Cannot lock bridge state"))?;
+        let store = SettingsStore::open(dir, Some(schema), Box::new(secrets))?;
+        if !store.fresh {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        store.put(put, validate).map(|_| ()).map_err(|e| match e {
+            PutError::Io(e) => e,
+            _ => io::Error::other("Invalid starting settings"),
+        })
+    }
+
     pub fn revision(&self) -> &Revision {
         &self.revision
     }
@@ -467,6 +490,39 @@ mod tests {
     fn put(base: &str, values: Value, secrets: Value) -> SettingsPut {
         serde_json::from_value(json!({"base_revision": base, "values": values, "secrets": secrets}))
             .unwrap()
+    }
+
+    #[test]
+    fn initial_settings_are_validated_and_never_replace_an_existing_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let init = |revision, room| {
+            Settings::initialize(
+                dir,
+                &schema(),
+                FileSecrets::new(dir),
+                put(
+                    revision,
+                    json!({"room":room}),
+                    json!({"api_token":"synthetic"}),
+                ),
+                |s| {
+                    if s.values()["room"] == "bad" {
+                        vec![Problem::new("room", "invalid")]
+                    } else {
+                        vec![]
+                    }
+                },
+            )
+        };
+        assert!(init("r0", "bad").is_err());
+        assert!(!dir.join("settings.json").exists());
+        assert!(!dir.join("secrets.json").exists());
+        init("r0", "ops").unwrap();
+        assert!(init("r1", "other").is_err());
+        let settings = store(dir).current().unwrap();
+        assert_eq!(settings.values()["room"], "ops");
+        assert_eq!(settings.secret("api_token").unwrap().expose(), "synthetic");
     }
 
     #[test]

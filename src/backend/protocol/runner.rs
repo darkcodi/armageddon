@@ -4,10 +4,10 @@ use super::*;
 use armageddon_bridge::sdk::{Bridge, Env, Sdk, SecretStore};
 use std::{collections::BTreeMap, io, process::ExitCode};
 
-struct Keyring(String);
+pub(super) struct Keyring(pub(super) String);
 impl Keyring {
-    fn entry(&self) -> io::Result<keyring::Entry> {
-        keyring::Entry::new(PROVIDER_SERVICE, &self.0).map_err(|_| locked())
+    fn entry(&self) -> io::Result<bridges::Entry> {
+        bridges::entry(PROVIDER_SERVICE, &self.0).map_err(|_| locked())
     }
 }
 pub(crate) const PROVIDER_SERVICE: &str = "dev.armageddon.provider.v1";
@@ -50,8 +50,12 @@ pub(crate) fn run_builtin() -> io::Result<ExitCode> {
     if args.next().as_deref() != Some("run") {
         return Ok(ExitCode::from(78));
     }
+    run_provider(args.next().as_deref())
+}
+
+fn run_provider(name: Option<&str>) -> io::Result<ExitCode> {
     let rt = runtime()?;
-    Ok(match args.next().as_deref() {
+    Ok(match name {
         Some("gitlab") => rt.block_on(run(gitlab_bridge::GitLabBridge::new())),
         Some("jira") => rt.block_on(run(jira_bridge::JiraBridge::new())),
         Some("slack") => rt.block_on(run(slack_bridge::SlackBridge::new())),
@@ -75,7 +79,15 @@ pub(super) fn launch(
     let mut cmd = match c.wire.as_ref().map(|w| w.mode) {
         Some(BridgeMode::Builtin(source)) => {
             let mut cmd = Command::new(std::env::current_exe()?);
+            #[cfg(not(test))]
             cmd.args(["bridge", "run", &source.name().to_lowercase()]);
+            #[cfg(test)]
+            cmd.args([
+                "--exact",
+                "backend::protocol::runner::builtin_child",
+                "--",
+                &source.name().to_lowercase(),
+            ]);
             cmd
         }
         Some(BridgeMode::Command) => {
@@ -144,4 +156,14 @@ pub(super) fn command(value: &str) -> Result<Vec<String>, String> {
                 .is_some_and(|s| std::path::Path::new(s).is_absolute())
         })
         .ok_or_else(|| "Enter an absolute executable path and optional arguments.".into())
+}
+
+#[test]
+fn builtin_child() {
+    if std::env::var_os("ARMAGEDDON_BRIDGE_ID").is_some() {
+        assert_eq!(
+            run_provider(std::env::args().next_back().as_deref()).unwrap(),
+            ExitCode::SUCCESS
+        );
+    }
 }

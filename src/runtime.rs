@@ -325,7 +325,7 @@ pub(crate) fn context(
             let mut row = json!({"id":e.id,"source":e.source,"scope":clip(&e.data.scope,512),
             "title":clip(&e.data.title,1024),"body":clip(&e.data.body,body_limit),"at":e.data.at,
             "urgent":e.data.urgent,"links":e.links,"capabilities":input.capabilities.get(&e.id)});
-            if e.source == crate::domain::Source::Protocol {
+            if e.data.target["v1"].is_object() {
                 row["bridge_v1"] = json!(e.connection);
                 row["subject"] = e.data.target["object"].clone();
                 row["kind"] = e.data.target["v1"]["kind"].clone();

@@ -1,6 +1,7 @@
 //! The protocol server never owns SQLite. All deliveries go through the
 //! coordinator, which answers only after a successful workspace commit.
 mod body;
+mod builtin;
 mod calls;
 mod ingest;
 mod runner;
@@ -51,14 +52,13 @@ impl State {
         let mode = c.wire.ok_or("Choose a bridge type")?.mode;
         let mut token = token()?;
         match mode {
-            BridgeMode::Builtin(source) if Source::BUILT_INS.contains(&source) => {}
             BridgeMode::Builtin(_) => return Err("Unsupported bridge".into()),
             BridgeMode::Command => {
                 runner::command(&c.address)?;
             }
             BridgeMode::Url => {
                 p::LoopbackUrl::try_from(c.address.as_str())
-                    .map_err(|_| "Enter an HTTP loopback URL with its port")?;
+                    .map_err(|_| "Enter a local address such as http://127.0.0.1:49000")?;
                 if secret.len() != 48
                     || !secret.starts_with("armb_")
                     || !secret
@@ -70,33 +70,44 @@ impl State {
                 token = secret;
             }
         }
+        self.add_registration(mode, c.name, c.address, &token)?;
+        Ok(())
+    }
+
+    fn add_registration(
+        &mut self,
+        mode: BridgeMode,
+        name: String,
+        address: String,
+        token: &str,
+    ) -> Result<String, String> {
         let key = uuid::Uuid::new_v4().to_string();
         bridges::entry(bridges::SERVICE, &key)?
-            .set_password(&token)
+            .set_password(token)
             .map_err(|_| "Unlock the OS credential store to register a bridge")?;
         let id = self.id();
         self.connections.push(Connection {
             id,
-            name: c.name,
+            name,
             source: Source::Protocol,
-            credential: key,
-            address: c.address,
+            credential: key.clone(),
+            address,
             enabled: true,
             revision: 1,
             interval: 5,
-            status: "Waiting for hello".into(),
+            status: "Starting bridge…".into(),
             wire: Some(Box::new(Registration {
                 mode,
                 ..Default::default()
             })),
             ..Default::default()
         });
-        Ok(())
+        Ok(key)
     }
 }
 
 pub(super) struct Manager {
-    root: PathBuf,
+    pub(super) root: PathBuf,
     out: Sender<Update>,
     server: Option<Server>,
     running: HashMap<Id, Running>,

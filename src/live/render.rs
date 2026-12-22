@@ -68,7 +68,13 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
             ("relink", Events(None)),
             ("guidelines", Guidelines),
             ("bridges", Bridges),
-            ("protocol", Bridge(0)),
+            ("bridge-list", Bridges),
+            ("bridge-custom", Bridge(0)),
+            ("bridge-gitlab", Bridge(0)),
+            ("bridge-slack", Bridge(0)),
+            ("bridge-jira", Bridge(0)),
+            ("bridge-sentry", Bridge(0)),
+            ("bridge-splunk", Bridge(0)),
             ("mcp-tools", Tools),
             ("models-sessions", Models),
             ("bridge-coverage", connection(Source::GitLab)?),
@@ -84,8 +90,20 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
             ("edit", Chat(checkout)),
         ] {
             app.go(screen);
+            let mut preview = state.clone();
+            if name == "bridge-list" || screen == Bridge(0) {
+                preview.demo = false;
+                preview.connections.clear();
+            }
             if screen == Bridge(0) {
-                app.bridge = BridgeEdit::protocol();
+                app.bridge = match name {
+                    "bridge-gitlab" => BridgeEdit::create(Source::GitLab),
+                    "bridge-slack" => BridgeEdit::create(Source::Slack),
+                    "bridge-jira" => BridgeEdit::create(Source::Jira),
+                    "bridge-sentry" => BridgeEdit::create(Source::Sentry),
+                    "bridge-splunk" => BridgeEdit::create(Source::Splunk),
+                    _ => BridgeEdit::protocol(),
+                };
             } else if let Bridge(id) = screen {
                 app.bridge = BridgeEdit::from_connection(
                     state.connection(id).ok_or("Missing preview connection")?,
@@ -134,7 +152,7 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
                         },
                     ];
                 }
-                let mut out = ctx.run_ui(input, |ui| app.show(ui, &state, &mut |_| {}));
+                let mut out = ctx.run_ui(input, |ui| app.show(ui, &preview, &mut |_| {}));
                 for (&id, deltas) in &out.textures_delta.set {
                     for delta in deltas {
                         let ImageData::Color(im) = &delta.image;

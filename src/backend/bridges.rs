@@ -10,8 +10,13 @@ const LOCKED: &str = "Unlock your OS credential store or replace this token in S
 // Do not let an in-flight migration recreate a token after disconnect.
 static TOKEN_MOVE: Mutex<()> = Mutex::new(());
 
-pub(super) fn entry(service: &str, key: &str) -> Result<keyring::Entry, String> {
-    keyring::Entry::new(service, key).map_err(|_| "Unable to open the OS credential store.".into())
+#[cfg(test)]
+pub(super) use super::tests::Entry;
+#[cfg(not(test))]
+pub(super) use keyring::Entry;
+
+pub(super) fn entry(service: &str, key: &str) -> Result<Entry, String> {
+    Entry::new(service, key).map_err(|_| "Unable to open the OS credential store.".into())
 }
 
 pub(super) fn forget(key: &str) -> Result<(), String> {
@@ -112,6 +117,25 @@ fn check(c: &Connection) -> Result<(), String> {
     Ok(())
 }
 impl State {
+    // A direct connection has no SDK state. Keep its settings and credential
+    // until the user confirms the replacement. Never run it or reuse approvals.
+    pub(super) fn pause_direct_connections(&mut self) {
+        let mut paused = Vec::new();
+        for c in &mut self.connections {
+            if c.wire.is_none() {
+                if c.enabled {
+                    c.enabled = false;
+                    c.revision += 1;
+                }
+                c.policies.clear();
+                c.status = "Reconnect to start this bridge".into();
+                paused.push(c.id);
+            }
+        }
+        for id in paused {
+            self.invalidate(id);
+        }
+    }
     pub(super) fn invalidate(&mut self, id: Id) {
         let events: HashSet<_> = self
             .events
@@ -135,7 +159,9 @@ impl State {
                 if c.source == Source::Protocol {
                     return self.register(c, secret);
                 }
-                c.wire = None;
+                if !self.demo || c.wire.is_some() {
+                    return Err("Use a managed bridge connection.".into());
+                }
                 if c.source == Source::Slack {
                     c.address = providers::SLACK_MCP.into();
                     c.username.clear();
@@ -169,23 +195,6 @@ impl State {
                     c.coverage.clone_from(&old.coverage);
                     c.watches.clone_from(&old.watches);
                 }
-                if !self.demo && c.source.needs_token() {
-                    if !secret.is_empty() {
-                        if secret.len() > 16384 || secret.chars().any(char::is_control) {
-                            return Err("Check the token for extra line breaks".into());
-                        }
-                        let key = uuid::Uuid::new_v4().to_string();
-                        entry(SERVICE, &key)?.set_password(&secret).map_err(|_| {
-                            "Cannot save the token. Unlock the OS credential store and retry."
-                                .to_string()
-                        })?;
-                        c.credential = key;
-                        c.policies.clear();
-                    }
-                    if c.credential.is_empty() {
-                        return Err("A token is required to connect.".into());
-                    }
-                }
                 c.prepare_scans(now(), resumed);
                 (c.actions, c.reads) = providers::capabilities(c.source);
                 c.status = if c.enabled { "Ready" } else { "Paused" }.into();
@@ -209,8 +218,8 @@ impl State {
                     .iter_mut()
                     .find(|c| c.id == id)
                     .ok_or("Connection removed")?;
-                if on && c.source == Source::Slack && !c.credential.is_empty() {
-                    return Err(providers::RECONNECT.into());
+                if on && !self.demo && c.wire.is_none() {
+                    return Err("Reconnect this bridge in Settings.".into());
                 }
                 c.prepare_scans(now(), on && !c.enabled);
                 c.enabled = on;
@@ -348,7 +357,7 @@ impl State {
                 && data.target["requested"] != true;
             self.events.push(Event {
                 id: self.next,
-                source: c.source,
+                source: c.builtin().unwrap_or(c.source),
                 connection: id,
                 data,
                 received: at,

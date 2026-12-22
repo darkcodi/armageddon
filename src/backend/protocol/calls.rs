@@ -261,6 +261,15 @@ impl Engine {
             return;
         };
         if self.change(|s| {
+            let c = s.connection(id).ok_or("Connection removed")?;
+            if let Some(source) = c.builtin() {
+                let saved = c
+                    .wire
+                    .as_ref()
+                    .and_then(|w| w.settings.as_ref())
+                    .ok_or("Missing settings")?;
+                providers::validate_edit(source, saved, &put)?;
+            }
             s.invalidate(id);
             let (c, mut w) = connection(s, id)?;
             w.settings = None;

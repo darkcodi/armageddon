@@ -24,42 +24,30 @@ impl BridgeEdit {
     pub(super) fn register(&mut self, a: &mut Page, busy: bool) -> Option<Command> {
         let c = &mut self.connection;
         let Some(w) = &c.wire else {
-            a.note("Choose a bundled bridge or connect an independent bridge on this computer.");
-            a.y += 16.;
-            for (mode, glyph, title, detail) in Source::BUILT_INS
-                .into_iter()
-                .map(|s| {
-                    (
-                        BridgeMode::Builtin(s),
-                        s.name(),
-                        s.name(),
-                        "Run as a separate process managed by Armageddon",
-                    )
-                })
-                .chain([
-                    (
-                        BridgeMode::Command,
-                        "plus",
-                        "Local command",
-                        "Start a trusted executable when Armageddon opens",
-                    ),
-                    (
-                        BridgeMode::Url,
-                        "plus",
-                        "Loopback URL",
-                        "Connect a bridge you run separately",
-                    ),
-                ])
-            {
-                if a.row(title, glyph, title, detail, "Select", a.t.muted) {
+            a.note("How do you want to run your custom bridge?");
+            a.y += 20.;
+            for (mode, title, detail) in [
+                (
+                    BridgeMode::Command,
+                    "Start a program",
+                    "Armageddon starts and stops the bridge for you.",
+                ),
+                (
+                    BridgeMode::Url,
+                    "Connect to a running bridge",
+                    "You run the bridge separately on this computer.",
+                ),
+            ] {
+                let glyph = if mode == BridgeMode::Command {
+                    "Custom bridge"
+                } else {
+                    "plug"
+                };
+                if a.row(title, glyph, title, detail, "", a.t.muted) {
                     c.wire = Some(Box::new(Registration {
                         mode,
                         ..Default::default()
                     }));
-                    if let BridgeMode::Builtin(source) = mode {
-                        c.name = source.name().into();
-                        c.address = format!("Bundled · {}", source.name());
-                    }
                     if mode == BridgeMode::Url {
                         self.secret = crate::backend::protocol::token().unwrap_or_default();
                     }
@@ -69,13 +57,10 @@ impl BridgeEdit {
         };
         a.field("Connection name", &mut c.name, "Team workspace", 46.);
         match w.mode {
-            BridgeMode::Builtin(source) => {
-                let name = source.name();
-                a.note(&format!("Armageddon will start the bundled {name} bridge. Configure it after registration."));
-            }
+            BridgeMode::Builtin(_) => return None,
             BridgeMode::Command => {
                 a.field(
-                    "Command",
+                    "Program path and arguments",
                     &mut c.address,
                     "/absolute/path/to/bridge --option",
                     46.,
@@ -83,8 +68,13 @@ impl BridgeEdit {
                 a.note("Armageddon starts this program with your permissions. Use a trusted executable. Keep secrets out of arguments.");
             }
             BridgeMode::Url => {
-                a.field("Bridge URL", &mut c.address, "http://127.0.0.1:49000", 46.);
-                a.note("Copy the token before registering. Give it only to this bridge. Set its coordinator URL to http://127.0.0.1:47821. Settings will show the bridge ID.");
+                a.field(
+                    "Local bridge address",
+                    &mut c.address,
+                    "http://127.0.0.1:49000",
+                    46.,
+                );
+                a.note("Use the HTTP address of the bridge on this computer. Copy the token and give it only to that bridge. Set its coordinator address to http://127.0.0.1:47821. You’ll find its ID in Settings after connecting.");
                 a.y += 14.;
                 if a.action(
                     if self.copied {
@@ -108,7 +98,7 @@ impl BridgeEdit {
             && !c.name.trim().is_empty()
             && !c.address.trim().is_empty()
             && (w.mode != BridgeMode::Url || self.copied && !self.secret.is_empty());
-        if a.action("Register bridge", "", primary(ready)) {
+        if a.action("Connect bridge", "", primary(ready)) {
             c.name = c.name.trim().into();
             c.address = c.address.trim().into();
             return Some(Command::Connect {

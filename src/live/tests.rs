@@ -212,7 +212,7 @@ fn bridge_setup_masks_and_clears_the_token() {
     assert!(!labels.iter().any(|(s, _)| s.contains("test-token")));
     h.label("Connect and scan");
     assert!(
-        matches!(h.commands.last(),Some(Command::Connect{connection,secret})if connection.enabled&&secret=="test-token")
+        matches!(h.commands.last(),Some(Command::ConnectBuiltin{source:Source::GitLab,settings,..})if settings.secrets.values().next().unwrap().as_ref().unwrap().expose()=="test-token" && !format!("{settings:?}").contains("test-token"))
     );
     h.state.notice = "Simulated error".into();
     h.frame(vec![]);
@@ -521,7 +521,12 @@ fn always_allow_requires_confirmation() {
     let mut s = state();
     s.connections.push(Connection {
         id: 7,
-        source: Source::GitLab,
+        source: Source::Protocol,
+        wire: Some(Box::new(domain::Registration {
+            mode: domain::BridgeMode::Builtin(Source::GitLab),
+            online: true,
+            ..Default::default()
+        })),
         name: "Reviews".into(),
         actions: vec!["change.comment".into()],
         ..Default::default()
@@ -724,6 +729,12 @@ fn coverage_distinguishes_a_stale_watch_from_historical_failures() {
         }],
         at,
     );
+    c.source = Source::Protocol;
+    c.wire = Some(Box::new(domain::Registration {
+        mode: domain::BridgeMode::Builtin(Source::Splunk),
+        online: true,
+        ..Default::default()
+    }));
     s.connections.push(c);
     let mut h = Harness::new(s);
     h.size.y = 1400.;
@@ -894,8 +905,8 @@ fn slack_setup_offers_claude_code_without_a_token() {
     assert!(!labels.iter().any(|(s, _)| s.contains("token")));
     h.label("Connect and scan");
     assert!(
-        matches!(h.commands.last(),Some(Command::Connect{connection,secret})
-        if connection.source==Source::Slack && connection.enabled && connection.mentions && secret.is_empty())
+        matches!(h.commands.last(),Some(Command::ConnectBuiltin{source:Source::Slack,settings,..})
+        if crate::providers::values(settings)["watch_mentions"]==true && settings.secrets.is_empty())
     );
 }
 
@@ -920,35 +931,139 @@ fn bridges_shows_only_the_five_builtin_providers_once() {
             assert_eq!(count(name), 1, "{name}");
         }
         assert_eq!(count("Connect"), if connected { 1 } else { 5 });
-        assert_eq!(
-            count("Connect another bridge") + count("Custom bridge") + count("Add"),
-            0
+        assert_eq!(count("Bridge Protocol v1"), 0);
+        assert_eq!(count("Custom bridge"), usize::from(!connected));
+        if !connected {
+            let titles: Vec<_> = rows
+                .iter()
+                .map(|(text, _)| text.as_str())
+                .filter(|s| {
+                    matches!(
+                        *s,
+                        "GitLab" | "Slack" | "Jira" | "Sentry" | "Splunk" | "Custom bridge"
+                    )
+                })
+                .collect();
+            assert_eq!(
+                titles,
+                [
+                    "GitLab",
+                    "Slack",
+                    "Jira",
+                    "Sentry",
+                    "Splunk",
+                    "Custom bridge"
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+fn custom_bridge_only_offers_local_program_or_running_service() {
+    for (mode, field) in [
+        ("Start a program", "Program path and arguments"),
+        ("Connect to a running bridge", "Local bridge address"),
+    ] {
+        let mut h = Harness::new(State::default());
+        h.label("Connect bridge");
+        h.label("Custom bridge");
+        let labels = h.frame(vec![]);
+        for source in Source::BUILT_INS {
+            assert!(!labels.iter().any(|(text, _)| text == source.name()));
+        }
+        h.label(mode);
+        let labels = h.frame(vec![]);
+        assert!(labels.iter().any(|(text, _)| text == field));
+        assert!(
+            !labels
+                .iter()
+                .any(|(text, _)| text.contains("Loopback") || text.contains("v1"))
         );
     }
 }
 
 #[test]
-fn protocol_setup_separates_a_bundled_registration_from_a_command() {
-    let mut h = Harness::new(State::default());
-    h.size.y = 1500.;
-    h.label("Connect bridge");
-    h.label("Bridge Protocol v1");
-    let rows = h.frame(vec![]);
-    for name in [
-        "Local command",
-        "Loopback URL",
-        "GitLab",
-        "Jira",
-        "Sentry",
-        "Slack",
-        "Splunk",
-    ] {
-        assert!(rows.iter().any(|(s, _)| s == name));
+fn all_builtin_forms_offer_a_single_connect_action_at_default_size() {
+    for source in Source::BUILT_INS {
+        let mut h = Harness::new(State::default());
+        h.label("Connect bridge");
+        h.label(source.name());
+        let rows = h.frame(vec![]);
+        assert!(
+            rows.iter()
+                .any(|(s, pos)| s == "Connect and scan" && pos.y + 19. <= h.size.y),
+            "{source:?}"
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|(s, _)| s.contains("Register") || s.contains("JSON"))
+        );
+        assert!(h.commands.is_empty());
     }
+}
+
+#[test]
+fn existing_bundled_and_custom_registrations_open_in_their_own_rows() {
+    let mut s = state();
+    for (id, mode, name) in [
+        (11, domain::BridgeMode::Builtin(Source::GitLab), "Reviews"),
+        (12, domain::BridgeMode::Command, "My build system"),
+    ] {
+        s.connections.push(Connection {
+            id,
+            source: Source::Protocol,
+            name: name.into(),
+            wire: Some(Box::new(domain::Registration {
+                mode,
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+    }
+    let mut h = Harness::new(s);
+    h.label("Settings");
+    let rows = h.frame(vec![]);
+    assert_eq!(rows.iter().filter(|(s, _)| s == "Connect").count(), 4);
+    assert!(!rows.iter().any(|(s, _)| s.contains("v1")));
+    h.label("Reviews");
+    assert_eq!(h.live.screen, Bridge(11));
+    h.label("Bridges");
+    h.label("My build system");
+    assert_eq!(h.live.screen, Bridge(12));
+}
+
+#[test]
+fn overlapping_old_and_managed_connections_share_a_single_provider_row() {
+    let mut s = state();
+    s.connections.push(Connection {
+        id: 8,
+        source: Source::GitLab,
+        name: "Earlier account".into(),
+        address: "https://gitlab.example.com".into(),
+        interval: 5,
+        ..Default::default()
+    });
+    s.connections.push(Connection {
+        id: 9,
+        source: Source::Protocol,
+        name: "Work account".into(),
+        wire: Some(Box::new(domain::Registration {
+            mode: domain::BridgeMode::Builtin(Source::GitLab),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+    let mut h = Harness::new(s);
+    h.label("Settings");
+    let labels = h.frame(vec![]);
+    assert_eq!(labels.iter().filter(|(s, _)| s == "GitLab").count(), 1);
+    assert!(labels.iter().any(|(s, _)| s == "2 saved connections"));
     h.label("GitLab");
-    h.label("Register bridge");
-    assert!(
-        matches!(h.commands.last(),Some(Command::Connect{connection,secret}) if
-        secret.is_empty() && connection.source==Source::Protocol && connection.wire.as_ref().unwrap().mode==domain::BridgeMode::Builtin(Source::GitLab))
-    );
+    assert!(h.frame(vec![]).iter().any(|(s, _)| s == "Work account"));
+    h.label("Earlier account");
+    assert_eq!(h.live.screen, Bridge(8));
+    assert!(h.frame(vec![]).iter().any(|(s, _)| s == "Reconnect GitLab"));
+    assert!(h.commands.is_empty());
 }

@@ -50,7 +50,7 @@ fn conflict(
     {
         return None;
     }
-    if base.source == Source::Slack {
+    if base.source == Source::Slack && !a.target["v1"].is_object() {
         return providers::slack_changed(a, b, thread || dependency);
     }
     let before = &a.target["state"];
@@ -94,6 +94,7 @@ impl State {
                 && (i > 0
                     || kind == "message.reply"
                     || base.source != Source::Slack
+                    || base.data.target["v1"].is_object()
                     || base.data.target["state"]["content"].is_string())
             {
                 return Some((id, format!("{} updated event #{id}.", base.source.name())));

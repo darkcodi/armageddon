@@ -249,7 +249,7 @@ impl Live {
             }
             Pending::Connect(id, revision) => {
                 if let Some(c) = s.connections.iter().find(|c| {
-                    if *id == 0 {
+                    if *id == 0 || s.connection(*id).is_none() {
                         c.id > *revision
                     } else {
                         c.id == *id && c.revision != *revision
@@ -257,7 +257,7 @@ impl Live {
                 }) {
                     if self.screen == Bridge(*id) {
                         self.bridge = BridgeEdit::from_connection(c);
-                        if c.wire.is_some() {
+                        if c.builtin().is_none() {
                             self.bridge.tab = bridge::Tab::Settings;
                         }
                         self.go(Bridge(c.id));

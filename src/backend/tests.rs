@@ -1,6 +1,55 @@
 use super::*;
 use std::time::Instant;
 
+// Real keyring access is confined to the private Secret Service integration test.
+static KEYS: std::sync::LazyLock<Mutex<HashMap<(String, String), String>>> =
+    std::sync::LazyLock::new(Default::default);
+pub(super) enum Entry {
+    Private(keyring::Entry),
+    Mock((String, String)),
+}
+
+impl Entry {
+    pub(super) fn new(service: &str, key: &str) -> keyring::Result<Self> {
+        if std::env::var_os("ARMAGEDDON_TEST_PRIVATE_KEYRING").is_some() {
+            keyring::Entry::new(service, key).map(Self::Private)
+        } else {
+            Ok(Self::Mock((service.into(), key.into())))
+        }
+    }
+    pub(super) fn get_password(&self) -> keyring::Result<String> {
+        match self {
+            Self::Private(e) => e.get_password(),
+            Self::Mock(k) => KEYS
+                .lock()
+                .unwrap()
+                .get(k)
+                .cloned()
+                .ok_or(keyring::Error::NoEntry),
+        }
+    }
+    pub(super) fn set_password(&self, v: &str) -> keyring::Result<()> {
+        match self {
+            Self::Private(e) => e.set_password(v),
+            Self::Mock(k) => {
+                KEYS.lock().unwrap().insert(k.clone(), v.into());
+                Ok(())
+            }
+        }
+    }
+    pub(super) fn delete_credential(&self) -> keyring::Result<()> {
+        match self {
+            Self::Private(e) => e.delete_credential(),
+            Self::Mock(k) => KEYS
+                .lock()
+                .unwrap()
+                .remove(k)
+                .map(drop)
+                .ok_or(keyring::Error::NoEntry),
+        }
+    }
+}
+
 fn seeded() -> State {
     let mut s = State::default();
     for name in ["Checkout", "Support"] {
@@ -421,10 +470,12 @@ print(json.dumps(dict(type="result",subtype="success",is_error=False,session_id=
     let (backend, initial) = Backend::open(Context::default(), dir.path()).unwrap();
     assert!(initial.streams.is_empty());
     assert!(backend.submit(slack_connection()).is_ok());
-    let paused = wait_for(&backend, |s| s.connections.len() == 1);
-    assert!(paused.events.is_empty());
-    assert!(backend.submit(Command::Enable(1, true)).is_ok());
     let scanned = wait_for(&backend, |s| s.events.len() == 1);
+    assert_eq!(scanned.events[0].source, Source::Slack);
+    assert_eq!(
+        scanned.connections[0].wire.as_ref().unwrap().mode,
+        BridgeMode::Builtin(Source::Slack)
+    );
     assert!(scanned.events[0].data.body.contains("Verified"));
     assert!(!scanned.events[0].pending);
     assert!(
@@ -455,17 +506,19 @@ print(json.dumps(dict(type="result",subtype="success",is_error=False,session_id=
     assert_eq!(view.tasks.len(), 2);
 }
 
+fn slack_settings() -> armageddon_proto::SettingsPut {
+    serde_json::from_value(
+        serde_json::json!({"base_revision":"r0","values":{"watch_dms":true,"interval_minutes":5}}),
+    )
+    .unwrap()
+}
+
 fn slack_connection() -> Command {
-    Command::Connect {
-        connection: Box::new(Connection {
-            name: "Slack".into(),
-            source: Source::Slack,
-            dms: true,
-            interval: 5,
-            enabled: false,
-            ..Default::default()
-        }),
-        secret: String::new(),
+    Command::ConnectBuiltin {
+        source: Source::Slack,
+        name: "Slack".into(),
+        previous: None,
+        settings: Box::new(slack_settings()),
     }
 }
 
@@ -479,10 +532,16 @@ fn reopen_slack(dir: &std::path::Path, stream: &str) -> Backend {
         first: String::new(),
     })
     .unwrap();
-    s.command(slack_connection()).unwrap();
-    s.command(Command::Enable(2, true)).unwrap();
+    s.connect_builtin(
+        &dir.join("bridges"),
+        Source::Slack,
+        "Slack".into(),
+        None,
+        slack_settings(),
+    )
+    .unwrap();
     let c = &mut s.connections[0];
-    c.watches.clear();
+    c.scopes = vec!["dms".into()];
     c.prepare_scans(now() - 60, false);
     db.commit(&old, &s).unwrap();
     drop(db);
@@ -508,6 +567,9 @@ cmd = sys.stdin.read()
 assert cmd.startswith("/armageddon-slack ")
 results = []
 for call in json.loads(cmd.split(" ",1)[1])["calls"]:
+    if call["tool"] == "slack_read_user_profile":
+        results.append(dict(result=dict(content=json.dumps(dict(result="User ID: U07ZZZ0WARD\nUsername: zzz\nReal Name: Zed Ward\n")))))
+        continue
     assert call["tool"] == "slack_search_public_and_private"
     args = call["input"]
     start, end = int(args["after"])+1, int(args["before"])-1
@@ -517,14 +579,14 @@ for call in json.loads(cmd.split(" ",1)[1])["calls"]:
         stamp.write_text(str(end-10))
     ts = int(stamp.read_text())
     rows = [(ts, "Verified")]
-    page = ""
+    page = "End of results - No more pages available.\n"
     if scenario == "group":
         rows = [(ts,"Checkout timeout"), (ts+1,"Payment timeout")] if first else [(ts+2,"Checkout still failing")]
-    if scenario == "split":
-        rows = [(start,"Window")]
-        if first or "cursor" in args:
-            page = "use cursor: `NEXT`"
-    body = "".join(f"### Result {i}\nChannel: DM (ID: D0PAY00001)\nFrom: Dana (ID: U0DANA0001)\nMessage_ts: {at}.000100\n> {title}\n\n"
+    if scenario == "partial" and first:
+        results.append(dict(lost="interrupted"))
+        continue
+    body = f"# Search Results for: \n\n## Messages ({len(rows)} results)\n"
+    body += "".join(f"### Result {i} of {len(rows)}\nChannel: DM (ID: D0PAY00001)\nFrom: Dana (ID: U0DANA0001)\nMessage_ts: {at}.000100\nText: \n> {title}\n\n---\n\n"
                    for i,(at,title) in enumerate(rows,1))
     results.append(dict(result=dict(content=json.dumps(dict(results=body,pagination_info=page)))))
 print(json.dumps(dict(num_turns=0,modelUsage={},result="armageddon-slack: "+json.dumps(dict(user="U07ZZZ0WARD",results=results)))))
@@ -842,34 +904,24 @@ fn isolated_secret_service_token_lifecycle() {
     let home = std::path::PathBuf::from(env::var_os("HOME").unwrap());
     assert!(home.join("keyring/control").exists());
     let dir = home.join("profile");
-    let (backend, _) = Backend::open(Context::default(), &dir).unwrap();
-    let save = |connection, secret: &str| {
-        assert!(
-            backend
-                .submit(Command::Connect {
-                    connection: Box::new(connection),
-                    secret: secret.into(),
-                })
-                .is_ok()
-        );
-    };
+    let (mut store, empty) = Store::open(&dir).unwrap();
+    let mut state = empty.clone();
     let first = "synthetic-first-token-for-storage-check";
     let second = "synthetic-second-token-for-storage-check";
-    save(
-        Connection {
-            name: "Local test".into(),
-            address: "https://example.invalid".into(),
-            interval: 5,
-            enabled: false,
-            ..Default::default()
-        },
-        first,
-    );
-    let initial = wait_for(&backend, |s| !s.connections.is_empty());
-    let before = &initial.connections[0];
+    let before = Connection {
+        id: state.id(),
+        name: "GitLab".into(),
+        address: "https://example.invalid".into(),
+        credential: "old-id".into(),
+        ..Default::default()
+    };
+    state.connections.push(before.clone());
+    store.commit(&empty, &state).unwrap();
+    drop(store);
+    let before = &before;
     let current = keyring::Entry::new("dev.armageddon.bridge", &before.credential).unwrap();
     let old = keyring::Entry::new("dev.armageddon-new.bridge", &before.credential).unwrap();
-    assert_eq!(current.get_password().unwrap(), first);
+    current.set_password(first).unwrap();
     // Recreate a pre-rename credential and verify that first use moves it.
     current.delete_credential().unwrap();
     old.set_password(first).unwrap();
@@ -879,13 +931,29 @@ fn isolated_secret_service_token_lifecycle() {
     // A stale copy cannot override the current token or survive rotation.
     old.set_password("stale").unwrap();
     assert_eq!(bridges::secret(before).unwrap().as_str(), first);
-    save(before.clone(), second);
-    let updated = wait_for(&backend, |s| s.connections[0].revision == 2);
+    let (backend, _) = Backend::open(Context::default(), &dir).unwrap();
+    let settings=serde_json::from_value(serde_json::json!({"base_revision":"r0","values":{"base_url":before.address},"secrets":{"token":second}})).unwrap();
+    assert!(
+        backend
+            .submit(Command::ConnectBuiltin {
+                source: Source::GitLab,
+                name: "GitLab".into(),
+                previous: Some((before.id, 0)),
+                settings
+            })
+            .is_ok()
+    );
+    let updated = wait_for(&backend, |s| s.connections[0].wire.is_some());
     let after = &updated.connections[0];
     assert!(bridges::secret(before).is_err());
-    assert_eq!(bridges::secret(after).unwrap().as_str(), second);
+    let provider = keyring::Entry::new(protocol::PROVIDER_SERVICE, &after.credential).unwrap();
+    assert!(provider.get_password().unwrap().contains(second));
     for file in fs::read_dir(&dir).unwrap() {
-        let data = fs::read(file.unwrap().path()).unwrap();
+        let path = file.unwrap().path();
+        if !path.is_file() {
+            continue;
+        }
+        let data = fs::read(path).unwrap();
         for token in [first, second] {
             assert!(!data.windows(token.len()).any(|w| w == token.as_bytes()));
         }
@@ -893,6 +961,10 @@ fn isolated_secret_service_token_lifecycle() {
     assert!(backend.submit(Command::Disconnect(after.id)).is_ok());
     wait_for(&backend, |s| s.connections.is_empty());
     assert!(bridges::secret(after).is_err());
+    assert!(matches!(
+        provider.get_password(),
+        Err(keyring::Error::NoEntry)
+    ));
 }
 
 #[test]
@@ -930,7 +1002,6 @@ fn close_stops_running_bridge_and_flushes_drafts_without_waiting_for_timeout() {
     let path = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join("slow.pid");
     let (backend, _) = Backend::open(Context::default(), dir.path()).unwrap();
     assert!(backend.submit(slack_connection()).is_ok());
-    assert!(backend.submit(Command::Enable(1, true)).is_ok());
     let start = Instant::now();
     let pid = loop {
         if let Ok(value) = std::fs::read_to_string(&path)
@@ -959,7 +1030,7 @@ fn close_stops_running_bridge_and_flushes_drafts_without_waiting_for_timeout() {
     );
     let (_, view) = Store::open(dir.path()).unwrap();
     assert_eq!(view.drafts[&0], "Closing draft");
-    assert_eq!(view.connections[0].status, "Interrupted");
+    assert!(!view.connections[0].wire.as_ref().unwrap().online);
 }
 
 fn group(event: Id, key: &str) -> Routing {
@@ -1340,10 +1411,10 @@ fn large_proposal_preserves_all_links_and_bounds_the_single_lead_turn() {
 }
 
 #[test]
-fn slack_retries_split_windows_and_persists_coverage() {
+fn managed_slack_recovers_after_a_partial_scan_and_persists_coverage() {
     if !in_slack_fixture(
-        "backend::tests::slack_retries_split_windows_and_persists_coverage",
-        "split",
+        "backend::tests::managed_slack_recovers_after_a_partial_scan_and_persists_coverage",
+        "partial",
         "",
     ) {
         return;
@@ -1351,27 +1422,13 @@ fn slack_retries_split_windows_and_persists_coverage() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, _) = Backend::open(Context::default(), dir.path()).unwrap();
     assert!(backend.submit(slack_connection()).is_ok());
-    assert!(backend.submit(Command::Enable(1, true)).is_ok());
-    let s = wait_for(&backend, |s| {
-        s.connections
-            .iter()
-            .any(|c| c.status.starts_with("Complete"))
-    });
+    let first = wait_for(&backend, |s| !s.connections[0].coverage.is_empty());
+    assert!(first.connections[0].coverage[0].partial);
+    assert!(backend.submit(Command::Scan(1)).is_ok());
+    let s = wait_for(&backend, |s| s.connections[0].coverage.len() >= 2);
     let c = &s.connections[0];
-    assert!(c.coverage[0].partial);
-    let first = c.coverage[0].window.unwrap();
-    let retry = c.coverage[1].window.unwrap();
-    assert_eq!(retry.from, first.from);
-    assert_eq!(retry.to, first.from + (first.to - first.from) / 2);
-    assert_eq!(c.coverage[2].window.unwrap().from, retry.to);
-    assert_eq!(s.events[1].data.at, retry.to);
-    assert_eq!(
-        c.watches["@dms"].covered,
-        [crate::scans::Window {
-            from: first.from,
-            to: c.last_scan
-        }]
-    );
+    assert!(!c.coverage[1].partial);
+    assert!(!c.watches["dms"].covered.is_empty());
     drop(backend);
     let (_, loaded) = Store::open(dir.path()).unwrap();
     assert_eq!(loaded.connections[0].watches, c.watches);
@@ -1398,6 +1455,7 @@ fn failed_identification_and_late_scan_responses_cannot_advance_coverage() {
     state.scanned(3, 1, 470, Ok(Scan::default()));
     assert_eq!(state.connections[0].watches, old);
     assert!(!state.connections[0].scan_due(1000));
+    state.demo = true;
     state.command(Command::Enable(3, true)).unwrap();
     assert!(state.connections[0].scan_due(471));
     assert!(
@@ -1409,27 +1467,40 @@ fn failed_identification_and_late_scan_responses_cannot_advance_coverage() {
 }
 
 #[test]
-fn slack_connects_without_reading_or_storing_a_token() {
+fn direct_connections_are_refused_and_slack_has_only_a_bridge_token() {
     let mut state = State::default();
-    let connect = |secret: &str| Command::Connect {
-        connection: Box::new(Connection {
-            name: "Slack".into(),
-            source: Source::Slack,
-            mentions: true,
-            enabled: true,
-            interval: 5,
-            ..Default::default()
-        }),
-        secret: secret.into(),
-    };
-    assert!(state.command(connect("unexpected")).is_err());
-    state.command(connect("")).unwrap();
+    for source in Source::BUILT_INS {
+        assert!(
+            state
+                .command(Command::Connect {
+                    connection: Box::new(Connection {
+                        source,
+                        ..Default::default()
+                    }),
+                    secret: String::new()
+                })
+                .is_err()
+        );
+    }
+    let dir = tempfile::tempdir().unwrap();
+    state
+        .connect_builtin(
+            dir.path(),
+            Source::Slack,
+            "Slack".into(),
+            None,
+            slack_settings(),
+        )
+        .unwrap();
     let c = &state.connections[0];
-    assert!(c.credential.is_empty());
-    assert!(bridges::secret(c).unwrap().is_empty());
-    assert_eq!(c.address, providers::SLACK_MCP);
-    assert!(c.watches.contains_key("@mentions"));
-    assert!(c.policies.is_empty());
+    assert_eq!(c.builtin(), Some(Source::Slack));
+    assert!(bridges::secret(c).unwrap().starts_with("armb_"));
+    assert!(matches!(
+        bridges::entry(protocol::PROVIDER_SERVICE, &c.credential)
+            .unwrap()
+            .get_password(),
+        Err(keyring::Error::NoEntry)
+    ));
 }
 
 #[test]

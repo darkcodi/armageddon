@@ -1,19 +1,38 @@
-# Using v1 bridges in the desktop
+# Connecting bridges
 
-Run `cargo run --locked` and open **Settings → Bridges → Bridge Protocol v1**. The embedded coordinator handles the [v0.3 wire protocol](../protocol/v1/SPEC.md). Leave port 47821 free on 127.0.0.1. The app starts the listener when a registered bridge is enabled. The demo stays offline.
+Open **Settings → Bridges**. Armageddon runs each enabled built-in bridge in a separate process and manages its lifetime. The offline demo simulates connections without starting any bridges.
 
-## Connect a bridge
+## Built-in bridges
 
-- **Bundled provider** — Choose GitLab, Jira, Sentry, Slack or Splunk. Give the connection a name and select **Register bridge**. The desktop launches the provider in a separate process. Once it announces its settings, fill in the form and save. Slack uses the local Claude Code Slack integration.
-- **Local command** — Enter an absolute executable path and optional arguments. Quote paths with spaces. The desktop starts the program directly, supplies the five [command environment variables](../protocol/v1/SPEC.md#72-command-mode) and gives the bridge its own state directory. For a small example, build [Echoes](../crates/bridge/examples/echoes.rs) with `cargo build --locked -p armageddon-bridge --example echoes` and register the absolute path to `target/debug/examples/echoes`.
-- **Loopback URL** — Enter the bridge's fixed HTTP address, for example `http://127.0.0.1:49000`. Copy the token before registering. Set up the external program with this token, the bridge ID shown in **Settings**, the coordinator URL `http://127.0.0.1:47821` and protocol 1. Have it send a hello with the registered base URL. The external process is yours to start and stop.
+Choose GitLab, Slack, Jira, Sentry or Splunk. Fill in the provider's settings, choose what to watch and select **Connect and scan**. You can change the connection name during setup under **Advanced settings**.
 
-Use **Coverage** to inspect completed windows and gaps. Review the bridge's actions and requests before changing permissions. Pausing stops a managed child and blocks incoming deliveries. Disconnecting removes the registration. To replace a bearer token, disconnect and register again.
+- **GitLab** watches your merge requests and reviews. Add project paths such as `group/project` for additional activity.
+- **Slack** uses the Slack connector in Claude Code. Choose mentions, direct messages or channel IDs. Advanced settings let you specify the Claude Code executable.
+- **Jira** needs your Jira Cloud site, Atlassian email and API token. Add project keys to follow activity beyond assigned and watched issues.
+- **Sentry** takes the server address and organization slug separately. You can limit projects to specific environments under Advanced settings.
+- **Splunk** can watch named searches and triggered alerts. Use **Add search** to enter a name and an SPL query, or enter alert owners. Advanced settings let you limit lines per scan or report counts outside a range.
 
-## Compatibility
+Use **Coverage** to inspect scans and gaps. **Settings** edits the connection. Review **Actions** and **Requests** before changing permissions. Saving settings resets permissions and invalidates pending approvals. Pausing stops a managed process and blocks incoming deliveries.
 
-Existing direct v0.4 connections continue to work. The desktop does not import the old daemon database or reactivate archived commands. Pause any duplicate connection before enabling the same source through v1.
+## Existing connections
 
-The desktop uses the current Lead proposal and approval flow for capabilities announced in hello. The old daemon and CLI are unnecessary. Reads and actions require a connected account and an event in the workstream. Actions whose required evidence cannot be constructed are blocked. After a lost receipt, the coordinator looks up the original action key. Verify any unresolved action at the destination before starting another one.
+Previously registered bridges keep their settings. If you have several connections for one service, select **Manage** on its row to see them.
 
-The settings form supports top-level secrets, strings, lists and switches, with JSON for more complex values. Keep secrets in dedicated secret fields. Bridges with nested secrets may require configuration outside the desktop. See [Security](../SECURITY.md) before registering a third-party program.
+Direct connections from earlier v0.4 builds start paused. Select **Reconnect** to review the existing settings, then **Reconnect and scan** to run the bridge in a separate process. Pause any other active bridge for that provider first. A saved provider token can carry over for the same destination. Slack uses Claude Code in place of old Slack tokens.
+
+The replacement starts with new scan coverage and **Ask** permissions. Previous events and their workstream links remain available as history. Pending approvals for the old connection are invalidated. The desktop does not import the old daemon database or reactivate archived commands.
+
+## Custom bridges
+
+Select **Custom bridge** and choose how to run it. Only connect trusted programs. See [Security](../SECURITY.md).
+
+- **Start a program** — Enter an absolute executable path and optional arguments. Quote paths with spaces. Armageddon starts the program directly, supplies the [command environment variables](../protocol/v1/SPEC.md#72-command-mode) and gives the bridge its own state directory. For an example, build [Echoes](../crates/bridge/examples/echoes.rs) with `cargo build --locked -p armageddon-bridge --example echoes` and enter the absolute path to `target/debug/examples/echoes`.
+- **Connect to a running bridge** — You start and stop the program on this computer. Provide its local HTTP address, such as `http://127.0.0.1:49000`. Copy the token before connecting. Configure the program with the token, the bridge ID shown in **Settings**, coordinator address `http://127.0.0.1:47821` and protocol 1. Its hello must announce the same base URL. Disconnect and reconnect to replace the bridge token.
+
+Custom settings support top-level secrets, strings, lists and switches, with JSON for more complex values. Keep secrets in dedicated secret fields. Bridges with nested secrets may require configuration outside the desktop.
+
+## Protocol and approvals
+
+The embedded coordinator handles the [v0.3 wire protocol](../protocol/v1/SPEC.md). Leave port 47821 free on 127.0.0.1. The app starts the listener when a registered bridge is enabled.
+
+Reads and actions require a connected account and an event in the workstream. The desktop blocks actions when it cannot verify the required evidence. After a lost receipt, the coordinator looks up the original action key. Verify any unresolved action at the destination before starting another one.

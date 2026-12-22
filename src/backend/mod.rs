@@ -38,7 +38,6 @@ enum Update {
     Wire(Box<protocol::Message>),
     Turn(Id, Records<Connection>, Box<Result<agents::Turn, String>>),
     Progress(Id, String),
-    Scan(Id, u64, Time, Result<Scan, String>),
     Action(Id, Result<String, String>),
 }
 struct Job {
@@ -61,6 +60,7 @@ impl Backend {
         let (mut store, mut state) = Store::open(dir)?;
         let old = state.clone();
         state.recover();
+        state.pause_direct_connections();
         store.commit(&old, &state)?;
         let initial = Arc::new(state);
         let (tx, rx) = bounded(128);
@@ -190,7 +190,7 @@ impl State {
                 reg.online = false;
                 reg.settings = None;
                 if c.enabled {
-                    c.status = "Waiting for hello".into();
+                    c.status = "Starting bridge…".into();
                 }
             }
             if c.source == Source::Slack && !c.credential.is_empty() {
@@ -263,8 +263,12 @@ impl Engine {
         loop {
             crossbeam_channel::select! {
                 recv(rx)->cmd=>match cmd {
+                    Ok(Command::ConnectBuiltin { source, name, previous, settings })=>{
+                        let root = self.protocol.root.clone();
+                        self.change(|s|s.connect_builtin(&root,source,name,previous,*settings));
+                    }
                     Ok(Command::BridgeSettings(id,rev,put))=>self.configure(id,rev,*put),
-                    Ok(Command::Scan(id)) if self.state.connection(id).is_some_and(|c| c.wire.is_some())=>self.scan_bridge(id),
+                    Ok(Command::Scan(id))=>self.scan_bridge(id),
                     Ok(c)=>{self.change(|s|s.command(c));}
                     Err(_)=>break
                 },
@@ -381,7 +385,7 @@ impl Engine {
                 }
                 return;
             }
-            Update::Turn(id, ..) | Update::Action(id, _) | Update::Scan(id, ..) => *id,
+            Update::Turn(id, ..) | Update::Action(id, _) => *id,
         };
         if let Some(j) = self.jobs.remove(&id) {
             let _ = j.handle.join();
@@ -404,7 +408,6 @@ impl Engine {
                     });
                     s.complete(id, checked);
                 }
-                Update::Scan(id, rev, at, r) => s.scanned(id, rev, at, r),
                 Update::Action(id, r) => s.dispatched(id, r),
                 Update::Claude(..) | Update::Wire(_) | Update::Progress(..) => {
                     return Err("Unexpected progress update".into());
@@ -465,9 +468,6 @@ impl Engine {
         for (&id, j) in &self.jobs {
             let s = &self.state;
             if !s.tasks.iter().any(|t| t.id == id && !terminal(&t.status))
-                && !s
-                    .connection(id)
-                    .is_some_and(|c| c.enabled && c.status == SCANNING)
                 && !s
                     .proposal(id)
                     .is_some_and(|p| p.status == Status::Sending && s.check_dispatch(p).is_ok())
@@ -533,13 +533,7 @@ impl Engine {
             })
             .cloned()
         {
-            if matches!(p.change, Change::Action(_) | Change::Read(_))
-                && p.events
-                    .first()
-                    .and_then(|id| self.state.event(*id))
-                    .and_then(|e| self.state.connection(e.connection))
-                    .is_some_and(|c| c.wire.is_some())
-            {
+            if matches!(p.change, Change::Action(_) | Change::Read(_)) {
                 if let Err(err) = self.start_bridge_call(&p) {
                     self.change(|s| {
                         s.dispatched(p.id, Err(err));
@@ -554,33 +548,6 @@ impl Engine {
                 matches!(p.change, Change::Push | Change::Tool(_)),
                 move |cancel, _| Update::Action(p.id, dispatch(&s, &p, cancel)),
             );
-        }
-        if self.jobs.len() >= 6 {
-            return;
-        }
-        if let Some(c) = self
-            .state
-            .connections
-            .iter()
-            .filter(|c| c.scan_due(at) && !self.jobs.contains_key(&c.id))
-            .min_by_key(|c| c.last_scan)
-            .cloned()
-        {
-            let id = c.id;
-            if self.change(|s| {
-                s.connections
-                    .iter_mut()
-                    .find(|r| r.id == id)
-                    .ok_or("Connection removed")?
-                    .status = SCANNING.into();
-                Ok(())
-            }) {
-                self.start(id, c.source == Source::Slack, move |cancel, _| {
-                    let result = bridges::secret(&c)
-                        .and_then(|secret| providers::scan(&c, &secret, at, cancel));
-                    Update::Scan(id, c.revision, at, result)
-                });
-            }
         }
         if self.halted || self.jobs.len() >= 6 {
             return;
@@ -680,21 +647,5 @@ fn dispatch(s: &State, p: &Proposal, cancel: &AtomicBool) -> Result<String, Stri
     if matches!(p.change, Change::Push) {
         return code::execute(s.stream(p.stream).ok_or("Workstream removed")?, p, cancel);
     }
-    let event = s.event(p.events[0]).ok_or("Missing event")?;
-    let c = s.connection(event.connection).ok_or("Missing connection")?;
-    let secret = bridges::secret(c)?;
-    if cancel.load(Ordering::Acquire) {
-        return Err("Cancelled before dispatch".into());
-    }
-    let action = |kind: &String| Action {
-        event: event.id,
-        kind: kind.clone(),
-        body: p.body.clone(),
-        ..Default::default()
-    };
-    match &p.change {
-        Change::Read(k) => providers::read(c, &secret, &event.data, &action(k), cancel),
-        Change::Action(k) => providers::execute(c, &secret, &event.data, &action(k), cancel),
-        _ => Err("Unsupported action".into()),
-    }
+    Err("Unsupported local action".into())
 }

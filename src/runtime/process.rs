@@ -2,7 +2,6 @@
 //! argv. A Lead also gets its app-generated session UUID.
 use serde_json::Value;
 use std::{
-    env,
     ffi::OsStr,
     io::{self, Read, Write},
     os::{
@@ -97,42 +96,31 @@ pub(super) fn invoke(
     }
     let work =
         tempfile::tempdir().map_err(|_| "Could not create an isolated working directory.")?;
-    let path = env::var_os("PATH").ok_or("Missing PATH. Install Claude Code and restart.")?;
-    let path = env::join_paths(env::split_paths(&path).filter(|p| p.is_absolute()))
-        .map_err(|_| "Invalid PATH.")?;
-    let home = env::var_os("HOME").ok_or("Missing HOME. Claude Code needs a local login.")?;
-    let mut command = Command::new(executable);
-    command
-        .env_clear()
-        .env("PATH", path)
-        .env("HOME", home)
-        .env("LANG", "en_US.UTF-8")
-        .env("TMPDIR", work.path())
-        .current_dir(work.path())
-        .args([
-            "--print",
-            "--restricted",
-            "--safe-mode",
-            "--strict-mcp-config",
-            "--disable-slash-commands",
-            "--no-chrome",
-            "--permission-mode",
-            "dontAsk",
-            "--permission-prompts",
-            "none",
-            "--tools",
-            "",
-            "--max-budget-usd",
-            &budget.to_string(),
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--include-partial-messages",
-            "--system-prompt",
-            system,
-            "--json-schema",
-            &schema.to_string(),
-        ]);
+    let mut command = super::cli::signed_in(executable, work.path())?;
+    command.current_dir(work.path()).args([
+        "--print",
+        "--restricted",
+        "--safe-mode",
+        "--strict-mcp-config",
+        "--disable-slash-commands",
+        "--no-chrome",
+        "--permission-mode",
+        "dontAsk",
+        "--permission-prompts",
+        "none",
+        "--tools",
+        "",
+        "--max-budget-usd",
+        &budget.to_string(),
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--system-prompt",
+        system,
+        "--json-schema",
+        &schema.to_string(),
+    ]);
     let session_id = if let Some(s) = session {
         let id = s.id.to_string();
         // Claude indexes transcripts by project directory. Keep a private,
@@ -304,7 +292,7 @@ fn record(
                     .as_str()
                     .is_some_and(|s| s.starts_with("Not logged in"))
             {
-                return Err("Sign in to Claude Code and retry this turn.".into());
+                return Err(super::cli::login_error().into());
             }
             if event["subtype"] == "error_max_budget_usd" {
                 return Err("Claude Code reached the spending limit for this turn.".into());

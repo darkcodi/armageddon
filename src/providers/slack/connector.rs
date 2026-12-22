@@ -4,7 +4,6 @@ use std::{
     env, fs,
     os::unix::fs::PermissionsExt,
     path::Path,
-    process::Command,
     time::{Duration, Instant},
 };
 
@@ -84,24 +83,10 @@ impl<'a> Connector<'a> {
             "autoMemoryEnabled":false, "includeGitInstructions":false,
             "hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"exit 2","onFailure":"block"}]}]}
         });
-        // Desktop launchers often supply a shorter PATH than the login shell.
-        let mut paths: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap_or_default())
-            .filter(|p| p.is_absolute())
-            .collect();
-        if let Some(home) = env::var_os("HOME").filter(|home| Path::new(home).is_absolute()) {
-            paths.push(Path::new(&home).join(".local/bin"));
-        }
-        paths.extend(["/opt/homebrew/bin".into(), "/usr/local/bin".into()]);
-        let mut cmd = Command::new(self.program);
+        let mut cmd = crate::runtime::cli::signed_in(self.program.as_os_str(), work.path())?;
         cmd.current_dir(cwd)
-            .env_clear()
-            .env("PATH", env::join_paths(paths).map_err(|_| "Invalid PATH.")?)
-            .env("TMPDIR", work.path())
             .env("MCP_CONNECTION_NONBLOCKING", "false")
             .env("CLAUDE_CODE_MCP_CONNECTOR_PREWAIT_MS", "20000")
-            .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
-            .env("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "1")
-            .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
             .args([
                 "-p",
                 "--output-format",
@@ -124,13 +109,7 @@ impl<'a> Connector<'a> {
                 "--max-budget-usd",
                 "0.01",
             ]);
-        for name in [
-            "HOME",
-            "CLAUDE_CONFIG_DIR",
-            "XDG_RUNTIME_DIR",
-            "DBUS_SESSION_BUS_ADDRESS",
-            "LANG",
-        ] {
+        for name in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
             if let Some(value) = env::var_os(name) {
                 cmd.env(name, value);
             }

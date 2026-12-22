@@ -13,7 +13,7 @@ const BUILTINS: [(&str, &str); 4] = [
     ),
     (
         "Bash",
-        "Run a command on selected files without network access. Requires Linux and bubblewrap.",
+        "Run an approved command on selected files in Claude Code’s Bash sandbox without network access.",
     ),
     (
         "WebFetch",
@@ -179,7 +179,7 @@ impl Desktop<'_> {
         a.note(if self.s.demo {
             "Refresh adds a sample server without reading your configuration."
         } else {
-            "Refresh reads names from ~/.claude.json without starting any servers. Ask lets agents propose calls. Approving a call runs the local stdio server with your user permissions. Only approve trusted servers."
+            "Refresh reads server names from your Claude Code profile’s .claude.json without starting them. Ask lets agents propose calls. Approving a call runs the local stdio server with your user permissions. Only approve trusted servers."
         });
         a.y += 15.;
         for (name, policy) in &mut draft.permissions {
@@ -209,11 +209,7 @@ impl Desktop<'_> {
             a.rule();
             label(&p, a.x, a.y + 24., name, 16., "M", t.text);
             if let Some(policy) = draft.permissions.get_mut(name) {
-                if name == "Bash" && !cfg!(target_os = "linux") {
-                    right(&p, a.end(), a.y + 28., "Linux only", 14., t.subtle);
-                } else {
-                    ask_switch(a, name, policy);
-                }
+                ask_switch(a, name, policy);
             }
             a.y = para(&p, a.x, a.y + 42., a.w - 158., detail, 14., t.muted) + 17.;
         }

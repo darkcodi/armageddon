@@ -17,9 +17,11 @@ With stable Rust on Linux or macOS, run the demo. No accounts needed.
 cargo run --locked -- --demo
 ```
 
-For your own workspace, install Claude Code, sign in, and make sure `claude` is on your `PATH`. Run `cargo run --locked` and connect a source in **Settings → Bridges**. Slack uses your existing Claude Code MCP connection.
+For your own workspace, install Claude Code and sign in. If you use `CLAUDE_CONFIG_DIR`, launch Armageddon with the same absolute path. Run `cargo run --locked` and connect a source in **Settings → Bridges**. Slack uses your existing Claude Code MCP connection.
 
 While the app is open, Claude automatically sorts incoming events and responds in workstreams. This includes pending events and queued tasks in existing workspaces, even if analysis was previously off. New workspaces use a $1 limit per turn. Existing workspaces keep their saved limit. See [Security](SECURITY.md) for data sharing and approvals.
+
+Enable **Bash → Ask** in **Settings → MCP & Tools** to review commands before Claude Code runs them in its sandbox. See [Claude Code profiles, tools and version differences](docs/claude-code.md).
 
 ## Install
 

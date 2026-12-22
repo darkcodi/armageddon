@@ -1308,3 +1308,34 @@ fn slack_connects_without_reading_or_storing_a_token() {
     assert!(c.watches.contains_key("@mentions"));
     assert!(c.policies.is_empty());
 }
+
+#[test]
+fn bash_approval_is_bound_to_the_workstream_selection_and_current_permission() {
+    let mut state = seeded();
+    let request = Action {
+        kind: "Bash".into(),
+        body: "wc -l src/lib.rs".into(),
+        ..Default::default()
+    };
+    assert!(state.suggest_tool(1, request.clone()).is_err());
+    state.settings.tools.insert("Bash".into(), Policy::Ask);
+    state.streams[0].files = vec!["src/lib.rs".into()];
+    state.suggest_tool(1, request).unwrap();
+    let p = state.proposals.last().unwrap().clone();
+    assert_eq!(p.status, Status::Pending);
+    assert_eq!(p.body, "wc -l src/lib.rs");
+    state.decide(p.id, p.revision, true).unwrap();
+    let approved = state.proposal(p.id).unwrap().clone();
+    assert_eq!(approved.status, Status::Sending);
+    state.streams[0].files.clear();
+    let cancel = AtomicBool::new(false);
+    assert_eq!(
+        dispatch(&state, &approved, &cancel).unwrap_err(),
+        "File selection has changed"
+    );
+    state.settings.tools.insert("Bash".into(), Policy::Never);
+    assert_eq!(
+        dispatch(&state, &approved, &cancel).unwrap_err(),
+        "Tool access revoked"
+    );
+}

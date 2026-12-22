@@ -20,7 +20,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CONFIG: &str = "Check the local stdio server entry in ~/.claude.json.";
+const CONFIG: &str =
+    "Check the local stdio server entry in your Claude Code profile’s .claude.json.";
 const EXEC: &str = "Choose an installed executable by absolute path or by name on PATH.";
 const INVALID: &str = "Invalid MCP response.";
 const LOST: &str = "Lost communication with the MCP server.";
@@ -44,9 +45,6 @@ struct Server {
     fingerprint: String,
 }
 
-fn config_path() -> Result<PathBuf, String> {
-    Ok(PathBuf::from(env::var_os("HOME").ok_or(CONFIG)?).join(".claude.json"))
-}
 fn regular(path: &Path, max: u64) -> Result<File, ()> {
     let f = OpenOptions::new()
         .read(true)
@@ -156,9 +154,9 @@ fn server(config: &Path, name: &str) -> Result<Server, String> {
 }
 
 pub(super) fn inspect(name: &str) -> Result<(String, String), String> {
-    let server = server(&config_path()?, name)?;
+    let server = server(&crate::runtime::cli::config_file()?, name)?;
     let description = format!(
-        "{} · {} arguments · {} environment values\nReview the {} entry in ~/.claude.json. Configuration {}",
+        "{} · {} arguments · {} environment values\nReview the {} entry in your Claude Code profile’s .claude.json. Configuration {}",
         server.exe.display(),
         server.entry.args.len(),
         server.entry.env.len(),
@@ -176,7 +174,7 @@ pub(super) fn call(
     cancel: &AtomicBool,
 ) -> Result<String, String> {
     run(
-        &config_path()?,
+        &crate::runtime::cli::config_file()?,
         name,
         fingerprint,
         tool,

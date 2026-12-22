@@ -399,10 +399,7 @@ fn staged_builtin_tool_grants_save_in_one_command() {
         .into_iter()
         .filter_map(|(s, pos)| (s == "Ask").then_some(pos))
         .collect::<Vec<_>>();
-    let mut expected = vec!["Edit", "Write", "WebFetch", "WebSearch"];
-    if cfg!(target_os = "linux") {
-        expected.push("Bash");
-    }
+    let expected = ["Edit", "Write", "Bash", "WebFetch", "WebSearch"];
     assert_eq!(choices.len(), expected.len());
     for pos in choices {
         h.click(pos);

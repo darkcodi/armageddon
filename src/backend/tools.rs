@@ -51,7 +51,7 @@ impl State {
                 shell::validate(&a.body)?;
                 (
                     format!(
-                        "Run in a temporary Linux sandbox. No network. Output goes to Claude Code.\nRepository: {}\nSelected committed files: {}",
+                        "Run in Claude Code’s Bash sandbox on read-only copies. No network. Output goes to Claude Code.\nRepository: {}\nSelected committed files: {}",
                         w.folder,
                         w.files.join(", ")
                     ),

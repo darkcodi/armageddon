@@ -275,10 +275,7 @@ fn builtin_proposals_are_lead_only_and_require_individual_review() {
             assert!(parse(&input, request.clone()).is_err());
         }
         input.settings.tools.insert(kind.into(), Policy::Ask);
-        assert_eq!(
-            parse(&input, request.clone()).is_ok(),
-            kind != "Bash" || cfg!(target_os = "linux")
-        );
+        assert!(parse(&input, request.clone()).is_ok());
         let mut wrong = request.clone();
         wrong["reads"][0]["event"] = json!(1);
         assert!(parse(&input, wrong).is_err());
@@ -458,4 +455,76 @@ fn only_leads_see_scoped_drafts_and_can_bind_supplied_evidence_or_withdraw_exact
         );
         assert!(parse(&input, reply.clone()).is_err());
     }
+}
+
+#[test]
+fn desktop_launch_keeps_the_claude_profile_but_not_credentials() {
+    // Use a subprocess to isolate environment changes from concurrent tests.
+    const CHILD: &str = "ARMAGEDDON_TEST_CLAUDE_PROFILE";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join(".local/bin");
+        let profile = dir.path().join("work profile");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir(&profile).unwrap();
+        fs::write(
+            profile.join(".claude.json"),
+            r#"{"mcpServers":{"work":{}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join(".claude.json"),
+            r#"{"mcpServers":{"other":{}}}"#,
+        )
+        .unwrap();
+        let exe = bin.join("claude");
+        fs::write(
+            &exe,
+            r#"#!/bin/sh
+set -eu
+test "$CLAUDE_CONFIG_DIR" = "$HOME/work profile"
+test "$CLAUDE_CODE_DISABLE_AUTO_MEMORY" = 1
+test "$CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS" = 1
+test "$CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" = 1
+test -z "${ANTHROPIC_API_KEY-}${CLAUDE_CODE_OAUTH_TOKEN-}${ANTHROPIC_BASE_URL-}${SSH_AUTH_SOCK-}"
+case ":$PATH:" in *:.:*|*::*) exit 1 ;; esac
+cat >/dev/null
+echo '{"type":"result","subtype":"success","is_error":false,"structured_output":{"text":"ok"}}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env_clear()
+            .env(CHILD, "1")
+            .env("PATH", ".:")
+            .env("HOME", dir.path())
+            .env("CLAUDE_CONFIG_DIR", profile)
+            .env("ANTHROPIC_API_KEY", "synthetic")
+            .env("CLAUDE_CODE_OAUTH_TOKEN", "synthetic")
+            .env("ANTHROPIC_BASE_URL", "https://example.invalid")
+            .env("SSH_AUTH_SOCK", "private")
+            .args([
+                "--exact",
+                "runtime::tests::desktop_launch_keeps_the_claude_profile_but_not_credentials",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    assert_eq!(discover().unwrap(), ["work"]);
+    let input = fixture("Reviewer");
+    let dir = tempfile::tempdir().unwrap();
+    let result = run(&input, dir.path(), &AtomicBool::new(false), |_| {}).unwrap();
+    assert_eq!(result.text, "ok");
+}
+
+#[test]
+fn login_error_identifies_profile_without_echoing_cli_output() {
+    let error = fake(
+        r#"echo '{"type":"result","is_error":true,"result":"Not logged in · Please run /login PRIVATE"}'; exit 1"#,
+        b"{}", TIMEOUT, &AtomicBool::new(false), |_| {},
+    ).unwrap_err();
+    assert!(error.contains("CLAUDE_CONFIG_DIR") && !error.contains("PRIVATE"));
 }

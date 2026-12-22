@@ -1,0 +1,82 @@
+# Claude Code in Armageddon 0.3 and 0.4
+
+## Why a signed-in user can get a login error
+
+The message “Sign in to Claude Code and retry this turn” came from a specific CLI response. The app received a result with `is_error: true` whose text began with `Not logged in`. This means a Claude executable started. A missing executable, a missing Lead transcript and a spending limit produce different errors.
+
+The rewrite dropped `CLAUDE_CONFIG_DIR` from the environment of every model turn. The Slack connector still passed it through. A user could have working Slack access while the Lead looked for a login under a different profile. On macOS this setting also selects the Keychain entry, as described in [Claude Code authentication](https://code.claude.com/docs/en/authentication).
+
+I reproduced the mismatch on Linux with Claude Code 2.1.352, temporary home directories, synthetic OAuth data and a loopback HTTP service. I placed the synthetic login in a separate profile and left the default profile empty.
+
+| Profile visible to the CLI | 0.3 settings isolation | 0.4 restricted and safe modes |
+| --- | --- | --- |
+| Empty default, custom directory omitted | Reported no login | Reported no login |
+| Custom directory passed through | Sent synthetic authorization to the mock service | Sent synthetic authorization to the mock service |
+| Synthetic login in the default directory | Sent synthetic authorization to the mock service | Sent synthetic authorization to the mock service |
+
+The service rejected the requests deliberately. The test established which login the CLI used without contacting a model. Safe mode alone did not reproduce a failure with a matching profile. [Claude Code’s CLI reference](https://code.claude.com/docs/en/cli-reference) also distinguishes safe mode from bare mode, which skips keychain reads.
+
+**What changed in this patch.** Agents and Slack share the same executable search and login environment. MCP discovery and execution use the same profile. If a custom directory is configured it must be absolute. The login error identifies whether the app used the default profile or `CLAUDE_CONFIG_DIR`. Armageddon never reads the OAuth file or copies a token. Bash uses a separate temporary profile.
+
+**Remaining diagnostic boundary.** A GUI launch can lack a variable that exists only in a terminal or shell alias. Armageddon can pass on the profile it inherited. It cannot infer which of several accounts the user intended. If a login error persists, compare the executable from `command -v claude`, the presence of `CLAUDE_CONFIG_DIR`, and `claude auth status` in the launch environment. Avoid posting account details or credential files. The tests did not examine any real account or macOS Keychain.
+
+## Which versions were compared
+
+- The `v0.3.0` tag points at `e889a499`. Write-capable subagents had Claude Code’s built-in Bash.
+- Commit `aa1b7488` added configurable tools and per-workstream overrides. The last pre-rewrite commit, `7109e4fe`, still reported version 0.3.0. Both snapshots use the same login environment.
+- The rewrite began at `c8290356`. The 0.4 baseline here is `c764945f`, after the Slack connector returned and the global agent switch was removed. The tables describe that baseline before this patch, except where marked.
+
+## Launch, identity and isolation
+
+| Area | 0.3 | 0.4 |
+| --- | --- | --- |
+| Host | A daemon managed sessions, a local API, an `armctl` helper and an optional interactive terminal. | The desktop process owns the coordinator and workers. Closing the app stops live work. The demo simulates turns locally. |
+| Executable | The daemon selected an executable from absolute PATH entries, then `~/.local/bin`, then Homebrew and `/usr/local/bin` on macOS. A missing program disabled agent startup. | Model turns used `claude` on the filtered PATH at launch. Slack already added fallback directories. **Fixed** for all three CLI callers, including Bash. |
+| Environment | Started with the parent environment, removed secret-like names, provider keys, Git overrides, shell and loader hooks, SSH and session buses. Kept `CLAUDE_CONFIG_DIR`, ordinary user variables and absolute PATH entries. | The agent launcher cleared the environment and restored only HOME, absolute PATH, LANG and temporary TMPDIR. **Fixed** profile, USER, LOGNAME and locale handling. The narrower allowlist remains. Slack also gets the session bus and runtime directory. |
+| Credentials | Stripped `ANTHROPIC_*` and `CLAUDE_*` variables except the profile directory. | Also strips API keys, OAuth token variables and endpoint overrides. A token-only terminal session is different from a stored Claude login in both versions. |
+| CLI defaults | Explicitly disabled auto-memory, Git instructions and nonessential traffic. | Slack kept all three environment flags. Leads set auto-memory off through settings. **Restored** all three flags for every caller. |
+| Settings and customizations | Used `--setting-sources ""` and strict MCP configuration. Sessions supplied a private settings file, approved MCP definitions and a pre-tool hook. | Model calls use `--restricted`, `--safe-mode`, `--strict-mcp-config`, `--disable-slash-commands` and `--no-chrome`. No custom hooks or direct tool grants in those turns. |
+| Working directories | Daemon-owned session folders and per-run configuration. Writable folders were granted separately. | A stable private `lead-sessions/<id>` directory per workstream, a disposable TMPDIR each turn, and disposable working directories for other roles. Neither version needs to launch the model inside the checkout. |
+
+## Sessions, models and operations
+
+| Area | 0.3 | 0.4 |
+| --- | --- | --- |
+| Event classification | Categorizer used one-shot JSON inference with a schema, a 60-second default timeout, and a CLI version lookup. | Sort and interactive Sorting Hat share a structured stream protocol. Automatic batches use a 20-second debounce, 300-second cooldown and 30-second fast lane. A failed sort backs off for five minutes. |
+| Conversation | Lead and subagent sessions used bidirectional stream JSON, including tool calls, permission requests, interrupts and follow-ups. An interactive handoff could resume the same session. | One CLI process per turn. Only Lead persists a transcript. Each workstream stores its session UUID and history position. A confirmed missing transcript triggers one fresh session with recent context. Other errors do not trigger a replay. |
+| Prompt | Sessions appended role instructions to Claude’s system prompt. Fresh nonce-delimited blocks supplied mutable wake or task data. The Categorizer used a replacement prompt. | Each role gets a replacement system prompt, explicitly projected JSON context and a strict output schema. The coordinator validates the result before applying it. |
+| Roles and context | Lead could query workspace state, use read tools and ask for subagents with folder capabilities. The tag used playbooks and notes. The last 0.3 build used guidelines. | Lead receives recent messages, linked events, capabilities, guidelines and proposals. It can delegate up to three Investigator, Reviewer or Coder tasks. Reads and tool results return through a new Lead turn. |
+| Models | Initial database settings selected Haiku for classification, Opus for Lead and Sonnet for subagents. Settings and per-run choices could override these. | Agent calls omit `--model` and use the CLI default. Slack’s local command has a separate explicit model argument and rejects model use. |
+| Spending | Optional role budgets, daily and total limits, usage accounting and a governor. Fresh database limits were unset. | A per-turn `--max-budget-usd` cap, $1 on new profiles. Earlier saved values survive. No comparable daily governor or model picker. |
+| Scheduling | Default ceilings of six total runs, four subagents and one classifier. | Up to two simultaneous model tasks, one per stream, with a six-job ceiling shared with scans and dispatch. |
+| Progress and limits | Parsed initialization, model/version, text, tool calls and results, usage and compaction. Session lines and inference stdout were capped at 32 MiB. | Counts streamed characters. Checks session identity, declared tools and final structured output. Input is capped at 512 KiB, stdout at 4 MiB and elapsed time at five minutes. |
+| Stop and recovery | Supported interrupts, a grace period before killing the process group, terminal handoff, and targeted cleanup of session artifacts. | Cancels the process group and records interrupted work on recovery. Keeps queued ordinary tasks, reschedules sorting and requires review of interrupted countdowns. No interactive handoff. |
+| Diagnostics | `armctl doctor --probe`, version recording, streamed diagnostics and bounded stderr handling. | Discards CLI stderr and maps known result types to app messages. There is less visibility into installation, model choice and account mismatches. |
+
+## Tools and approvals
+
+| Area | 0.3 | 0.4 |
+| --- | --- | --- |
+| Permission path | Session tool lists, an Armageddon pre-tool hook, stdio permission callbacks and saved rules. Later 0.3 builds added global and workstream-specific tool modes. | Agent CLI calls use `--tools ""`, `dontAsk` and no permission prompts. The model proposes operations in structured output. The coordinator checks access, asks for review and runs approved operations. Tool defaults are global. Bridge policies are separate. |
+| Bash | Built-in Bash with Claude Code sandboxing required. The tag granted it to write-capable subagents. Later builds could enable it for other sessions. Folder grants and read restrictions applied. | The rewrite used a Linux-only `prlimit` and Bubblewrap runner. **Restored** Claude Code’s built-in Bash through a bundled local command on Linux and macOS. The Lead proposes one command, and each invocation still requires approval. |
+| Files and Git | Native Read, Grep and Glob. Write-capable sessions could use Edit and Write in granted folders. | The Coder receives up to 32 selected committed text files totaling 128 KiB. It proposes replacement contents and optional new files. Armageddon builds and checks the Git proposal. Push review remains separate. |
+| Web | Later 0.3 builds could enable Claude’s WebSearch and WebFetch tools. | The coordinator handles individual reviewed requests through Brave Search and a restricted HTTPS fetcher. |
+| MCP | Per-run Armageddon MCP endpoint and dynamic bridge tools. Later builds added selected user servers from the active profile, including remote transports. | No servers are connected to agent turns. Explicit discovery reads top-level server names. Approved local stdio calls check the configuration and executable fingerprint. **Fixed** lookup for custom profiles. |
+| Slack | Separate bridge executable with optional explicit Claude path. A bundled local command used Claude’s Slack connector without a model turn. | Embedded connector, fresh temporary folder and bundled command per invocation. It verifies the Slack account on the same connection before calls. No per-bridge executable override. Both versions block an unhandled command from becoming a model prompt. |
+
+### Bash execution after this patch
+
+The Bash setting offers **Off** and **Ask** on both platforms. An approved operation starts a separate Claude Code process with only Bash enabled. Its bundled command checks that a file outside the work directory is unreadable and that the selected directory rejects writes. It passes the exact reviewed command to the built-in tool only after that check. The app rejects reports that indicate model use. No second model generates the command.
+
+The sandbox requires isolation, disables unsandboxed retries and requests an empty network allowlist. Only selected committed file copies, temporary scratch space and system runtime paths are exposed by the requested read policy. The outer process has a 20-second deadline and the returned text is limited to 16 KiB. The previous custom Linux CPU, memory, file-size and process-count limits are no longer applied by Armageddon. Review every command. [Claude Code’s sandbox documentation](https://code.claude.com/docs/en/sandboxing) explains the platform dependencies and limitations.
+
+I ran the actual bundled command with Claude Code 2.1.352 on Linux in a temporary profile. Tests covered denied writes, blocked access to an outside file, multi-line input, command failure, and zero model turns. The macOS sandbox and Keychain still need native verification.
+
+## Source map
+
+For the earlier implementations, use `git show <revision>:<path>` with the revisions above.
+
+- Launch, settings and transport in 0.3 are in `crates/daemon/src/agents/launch.rs` and `crates/agents/src/claude/{env,argv,session,wire,inference,leftovers}.rs`.
+- Role grants and limits are in `crates/agents/src/{roles,sandbox}.rs`, `crates/core/src/store/schema.rs`, `crates/daemon/src/agents/settings.rs` and `crates/agents/src/permissions/`. Later 0.3 builds added `crates/agents/src/claude/user_mcp.rs`.
+- The 0.3 Slack launcher and local command are in `bridges/slack/src/claude.rs` and `bridges/slack/mod/hooks/register.js`.
+- The current code lives in [CLI launch](../src/runtime/cli.rs), [transport](../src/runtime/process.rs), [role contracts](../src/runtime.rs), [scheduling](../src/backend/mod.rs), [agent results](../src/backend/agents.rs), [tool approval](../src/backend/tools.rs), [Bash](../src/backend/shell.rs), [the bundled Bash command](../src/backend/shell.js), [MCP](../src/backend/mcp.rs) and [Slack](../src/providers/slack/connector.rs).

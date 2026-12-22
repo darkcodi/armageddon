@@ -10,13 +10,11 @@
           "notes": "Group PRs with their linked tickets."
         },
         "lead": {
-          "default_model": "opus",
-          "per_run_micros": 2000000
+          "default_model": "opus"
         },
         "subagent": {
           "default_model": "sonnet",
-          "at_once": 3,
-          "per_day_micros": 10000000
+          "at_once": 3
         },
         "total": {
           "at_once": 6
@@ -33,13 +31,11 @@
         "notes": "Group PRs with their linked tickets."
       },
       "lead": {
-        "default_model": "opus",
-        "per_run_micros": 2000000
+        "default_model": "opus"
       },
       "subagent": {
         "default_model": "sonnet",
-        "at_once": 3,
-        "per_day_micros": 10000000
+        "at_once": 3
       },
       "total": {
         "at_once": 6

@@ -33,7 +33,7 @@ Ask the Lead to delegate a named task with read-only or editing access. Subagent
 
 Send `/compact` by itself in a saved Lead or subagent session to compact the transcript manually. Claude Code also compacts automatically.
 
-Use **MCP & Tools** to configure models, spending limits and concurrency. The coordinator reserves budget for running turns. Sorting uses a separate inference call. The desktop stores its own workspace state and session references. It does not import the old daemon database or keep workers running after exit.
+Use **MCP & Tools** to configure models and concurrency. Armageddon reports usage and costs returned by Claude Code. Sorting uses a separate inference call. The desktop stores its own workspace state and session references. It does not import the old daemon database or keep workers running after exit.
 
 ## Troubleshooting
 
@@ -47,7 +47,7 @@ The following investigation describes earlier builds, including the snapshot wor
 
 ### Why a signed-in user can get a login error
 
-The message “Sign in to Claude Code and retry this turn” came from a specific CLI response. The app received a result with `is_error: true` whose text began with `Not logged in`. This means a Claude executable started. A missing executable, a missing Lead transcript and a spending limit produce different errors.
+The message “Sign in to Claude Code and retry this turn” came from a specific CLI response. The app received a result with `is_error: true` whose text began with `Not logged in`. This means a Claude executable started. A missing executable and a missing Lead transcript produce different errors.
 
 The rewrite dropped `CLAUDE_CONFIG_DIR` from the environment of every model turn. The Slack connector still passed it through. A user could have working Slack access while the Lead looked for a login under a different profile. On macOS this setting also selects the Keychain entry, as described in [Claude Code authentication](https://code.claude.com/docs/en/authentication).
 
@@ -92,7 +92,6 @@ The service rejected the requests deliberately. The test established which login
 | Prompt | Sessions appended role instructions to Claude’s system prompt. Fresh nonce-delimited blocks supplied mutable wake or task data. The Categorizer used a replacement prompt. | Each role gets a replacement system prompt, explicitly projected JSON context and a strict output schema. The coordinator validates the result before applying it. |
 | Roles and context | Lead could query workspace state, use read tools and ask for subagents with folder capabilities. The tag used playbooks and notes. The last 0.3 build used guidelines. | Lead receives recent messages, linked events, capabilities, guidelines and proposals. The rewrite introduced three fixed delegation roles. **Restored** generic subagents with a label, task and capability. The Lead can delegate up to three tasks per turn. Reads and tool results return through a new Lead turn. |
 | Models | Initial database settings selected Haiku for classification, Opus for Lead and Sonnet for subagents. Settings and per-run choices could override these. | Agent calls omit `--model` and use the CLI default. Slack’s local command has a separate explicit model argument and rejects model use. |
-| Spending | Optional role budgets, daily and total limits, usage accounting and a governor. Fresh database limits were unset. | A per-turn `--max-budget-usd` cap, $1 on new profiles. Earlier saved values survive. No comparable daily governor or model picker. |
 | Scheduling | Default ceilings of six total runs, four subagents and one classifier. | Up to two simultaneous model tasks, one per stream, with a six-job ceiling shared with scans and dispatch. |
 | Progress and limits | Parsed initialization, model/version, text, tool calls and results, usage and compaction. Session lines and inference stdout were capped at 32 MiB. | Counts streamed characters. Checks session identity, declared tools and final structured output. Input is capped at 512 KiB, stdout at 4 MiB and elapsed time at five minutes. |
 | Stop and recovery | Supported interrupts, a grace period before killing the process group, terminal handoff, and targeted cleanup of session artifacts. | Cancels the process group and records interrupted work on recovery. Keeps queued ordinary tasks, reschedules sorting and requires review of interrupted countdowns. No interactive handoff. |

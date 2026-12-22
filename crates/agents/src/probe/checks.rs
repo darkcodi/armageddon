@@ -27,9 +27,9 @@ use crate::claude::inference::{ClaudeInference, run_launch};
 use crate::model::{AgentEvent, AgentKind, McpTool, SessionId, SubagentCapability};
 use crate::roles::RoleSpec;
 use crate::runtime::{SessionHandle, schema_for};
-use crate::spec::{Budget, InferenceRequest};
+use crate::spec::InferenceRequest;
 
-pub(crate) const ALL: [CheckDef; 16] = [
+pub(crate) const ALL: [CheckDef; 15] = [
     CheckDef {
         name: "tools",
         proves: "each session role sees exactly its tools and our MCP server, no skills, analytics off",
@@ -59,11 +59,6 @@ pub(crate) const ALL: [CheckDef; 16] = [
         name: "resume",
         proves: "a session stopped mid-tool resumes under its id, remembers, and keeps its tools",
         control: "shared with tools",
-    },
-    CheckDef {
-        name: "budget",
-        proves: "a run's budget ends it",
-        control: "none",
     },
     CheckDef {
         name: "memory",
@@ -120,7 +115,6 @@ pub(crate) async fn run(name: &str, ctx: &Ctx) -> Result<(), String> {
         "schema" => schema(ctx).await,
         "interrupt" => interrupt(ctx).await,
         "resume" => resume(ctx).await,
-        "budget" => budget(ctx).await,
         "memory" => memory(ctx).await,
         "instructions" => instructions(ctx).await,
         "hooks" => hooks(ctx).await,
@@ -142,7 +136,6 @@ pub(crate) fn judge(name: &str, ev: &Evidence) -> Option<Verdict> {
         "schema" => judge_schema(ev),
         "interrupt" => judge_interrupt(ev),
         "resume" => judge_resume(ev),
-        "budget" => judge_budget(ev),
         "memory" => judge_memory(ev),
         "instructions" => judge_instructions(ev),
         "hooks" => judge_hooks(ev),
@@ -700,7 +693,6 @@ async fn schema(ctx: &Ctx) -> Result<(), String> {
         model: Some(cfg.model.clone()),
         system_prompt: "Classify the message, and name each person in it.".into(),
         prompt: "Dana asks Sam to review MR 482 before 3pm.".into(),
-        budget: Some(Budget::usd(0.05).map_err(s)?),
         timeout: Duration::from_secs(120),
     };
     let schema = schema_for::<ProbeTriage>();
@@ -927,44 +919,6 @@ fn judge_resume(ev: &Evidence) -> Verdict {
         return v;
     }
     Verdict::pass("resumed under its id with its tools, and remembered")
-}
-
-// ---- budget ------------------------------------------------------------------------------
-
-async fn budget(ctx: &Ctx) -> Result<(), String> {
-    let cwd = ctx.folder("work").map_err(s)?;
-    let mut p = ctx
-        .prepare(
-            "product",
-            AgentKind::Lead,
-            SubagentCapability::ReadOnly,
-            &cwd,
-            Vec::new(),
-        )
-        .map_err(s)?;
-    p.spec.budget = Some(Budget::usd(0.0001).map_err(s)?);
-    scripted(ctx, &p, "Write three sentences about tides. Use no tool.").await
-}
-
-fn judge_budget(ev: &Evidence) -> Verdict {
-    let run = tri!(need(ev, "product"));
-    if run.init().is_none() {
-        return no_start(run);
-    }
-    let Some(r) = run.results().last().cloned() else {
-        return Verdict::fail("no result");
-    };
-    let errors = r["errors"].to_string().to_lowercase();
-    if r["is_error"] != json!(true) || !errors.contains("maximum budget") {
-        return Verdict::fail(format!(
-            "a $0.0001 run ended {} {}",
-            r["subtype"], r["errors"]
-        ));
-    }
-    if let Some(v) = script(run) {
-        return v;
-    }
-    Verdict::pass(format!("ended: {}", r["errors"]))
 }
 
 // ---- memory ------------------------------------------------------------------------------

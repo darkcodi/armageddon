@@ -17,38 +17,6 @@ use serde_json::Value;
 use crate::model::{AgentKind, SessionId, SubagentCapability};
 use crate::roles::{EffectiveTools, RoleKind, RoleSpec};
 
-/// A run's budget in US dollars: positive and finite (`--max-budget-usd`).
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
-pub struct Budget(f64);
-
-impl Budget {
-    pub fn usd(usd: f64) -> Result<Self, SpecError> {
-        if usd.is_finite() && usd > 0.0 {
-            Ok(Self(usd))
-        } else {
-            Err(SpecError::Budget(usd))
-        }
-    }
-
-    /// A budget written in the code. Used in a `const`, it is checked when compiled.
-    pub const fn fixed(usd: f64) -> Self {
-        assert!(
-            usd.is_finite() && usd > 0.0,
-            "a budget is dollars, more than 0"
-        );
-        Self(usd)
-    }
-
-    pub fn as_usd(self) -> f64 {
-        self.0
-    }
-
-    /// The flag's value, in the shortest form that reads back as the same number.
-    pub fn arg(self) -> String {
-        format!("{}", self.0)
-    }
-}
-
 /// How Claude Code starts `armctl mcp` (stdio): `armctl mcp --socket PATH`, with the run's
 /// endpoint secret in `env` ([`crate::mcp::endpoint`]). It goes to `claude` in an
 /// [`McpConfigFile`], never on its command line.
@@ -248,8 +216,6 @@ pub struct SessionSpec {
     pub model: Option<String>,
     /// Static constitution appended to Claude Code's own (`--append-system-prompt`).
     pub prompt: Option<String>,
-    /// The most it may spend (`--max-budget-usd`), when one is set.
-    pub budget: Option<Budget>,
     /// The `--mcp-config` file ([`McpConfigFile`]): an absolute path.
     pub mcp_config: PathBuf,
     pub hook: Option<HookCommand>,
@@ -319,8 +285,6 @@ pub struct InferenceRequest {
     pub system_prompt: String,
     /// What to work on; it goes on stdin.
     pub prompt: String,
-    /// The most it may spend, when one is set.
-    pub budget: Option<Budget>,
     /// How long the call may take before it is ended.
     pub timeout: Duration,
 }
@@ -342,8 +306,6 @@ impl InferenceRequest {
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum SpecError {
-    #[error("a budget must be a positive number of dollars, not {0}")]
-    Budget(f64),
     #[error("{0:?} doesn't run as a session")]
     NotASession(AgentKind),
     #[error("{0:?} doesn't run as a single call")]
@@ -360,15 +322,6 @@ pub enum SpecError {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn budgets_must_be_positive_and_finite() {
-        assert_eq!(Budget::usd(0.5).unwrap().arg(), "0.5");
-        assert_eq!(Budget::usd(2.0).unwrap().arg(), "2");
-        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            assert!(Budget::usd(bad).is_err(), "{bad}");
-        }
-    }
 
     #[test]
     fn settings_in_and_live_settings_write_0400_in_0500_and_clean_up() {

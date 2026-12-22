@@ -4,7 +4,7 @@ use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 
-/// Whole micro-dollars: sums that decide who starts must not drift.
+/// Whole micro-dollars used in cost records.
 pub type Micros = u64;
 
 /// `usd` in micro-dollars, rounded up so spending is never undercounted. A float's noise
@@ -29,12 +29,6 @@ pub fn micros(usd: f64) -> Option<Micros> {
     Some(m as u64)
 }
 
-/// Micro-dollars as dollars, for showing.
-#[allow(clippy::cast_precision_loss)]
-pub fn usd(m: Micros) -> f64 {
-    m as f64 / 1e6
-}
-
 /// The local date `at` falls on.
 pub fn day_of(at: Timestamp, tz: &TimeZone) -> Date {
     at.to_zoned_datetime(tz.clone()).date()
@@ -47,17 +41,6 @@ pub fn start_of(day: Date, tz: &TimeZone) -> Option<Timestamp> {
         .and_then(|z| z.start_of_day())
         .map(|z| z.timestamp())
         .ok()
-}
-
-/// The first instant of the local day after the one `at` falls on: midnight, or the first
-/// instant that exists where midnight doesn't. 23- and 25-hour days turn where they should.
-pub fn next_day(at: Timestamp, tz: &TimeZone) -> Timestamp {
-    let z = at.to_zoned_datetime(tz.clone());
-    z.tomorrow()
-        .and_then(|t| t.start_of_day())
-        .map(|t| t.timestamp())
-        // Only at the end of jiff's range: a day that never turns.
-        .unwrap_or(Timestamp::MAX)
 }
 
 #[cfg(test)]
@@ -81,49 +64,6 @@ mod tests {
         assert_eq!(
             (0..10).map(|_| micros(0.1).unwrap()).sum::<u64>(),
             1_000_000
-        );
-    }
-
-    fn ts(s: &str) -> Timestamp {
-        s.parse().unwrap()
-    }
-
-    #[test]
-    fn the_next_day_starts_at_its_first_instant() {
-        let cet = TimeZone::posix("CET-1CEST,M3.5.0,M10.5.0/3").unwrap();
-        let gap = TimeZone::posix("<-03>3<-02>,M9.1.6/24,M4.1.6/24").unwrap();
-        for (tz, at, next) in [
-            (
-                &cet,
-                "2027-01-10T00:00:00+01:00",
-                "2027-01-11T00:00:00+01:00",
-            ),
-            (
-                &cet,
-                "2027-01-10T23:59:59+01:00",
-                "2027-01-11T00:00:00+01:00",
-            ),
-            (
-                &cet,
-                "2027-03-28T12:00:00+02:00",
-                "2027-03-29T00:00:00+02:00",
-            ),
-            (
-                &cet,
-                "2027-10-31T12:00:00+01:00",
-                "2027-11-01T00:00:00+01:00",
-            ),
-            (
-                &gap,
-                "2027-09-04T12:00:00-03:00",
-                "2027-09-05T01:00:00-02:00",
-            ),
-        ] {
-            assert_eq!(next_day(ts(at), tz), ts(next), "{at}");
-        }
-        assert_eq!(
-            day_of(ts("2027-01-10T23:30:00Z"), &cet),
-            jiff::civil::date(2027, 1, 11)
         );
     }
 }

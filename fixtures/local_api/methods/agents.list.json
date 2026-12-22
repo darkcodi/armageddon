@@ -34,8 +34,8 @@
           "state": {
             "state": "failed",
             "why": {
-              "failure": "budget",
-              "most_micros": 50000
+              "failure": "error",
+              "text": "could not load the transcript"
             }
           },
           "started_at": "2026-12-14T12:00:00Z",

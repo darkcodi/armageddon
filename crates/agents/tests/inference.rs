@@ -7,7 +7,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use armageddon_agents::claude::ClaudeInference;
-use armageddon_agents::{AgentKind, Budget, InferenceError, InferenceRequest, generate};
+use armageddon_agents::{AgentKind, InferenceError, InferenceRequest, generate};
 use common::*;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -34,7 +34,6 @@ fn request(d: &Dirs, timeout: Duration) -> InferenceRequest {
         model: None,
         system_prompt: "Classify the event.".into(),
         prompt: "Dana asks you to review MR 482 before 3pm.".into(),
-        budget: Some(Budget::usd(0.05).unwrap()),
         timeout,
     }
 }
@@ -193,8 +192,8 @@ async fn output_of_another_shape_is_a_mismatch() {
 async fn a_failed_result_is_failed() {
     let (_d, r) = call(
         json!([
-            result(json!({"subtype": "error_max_budget_usd", "is_error": true,
-                "errors": ["Reached maximum budget ($0.05)"]})),
+            result(json!({"subtype": "error_max_turns", "is_error": true,
+                "errors": ["Reached maximum number of turns"]})),
             {"exit": 1}
         ]),
         MINUTE,
@@ -203,8 +202,8 @@ async fn a_failed_result_is_failed() {
     assert_eq!(
         r.unwrap_err(),
         InferenceError::Failed {
-            subtype: "error_max_budget_usd".into(),
-            errors: vec!["Reached maximum budget ($0.05)".into()],
+            subtype: "error_max_turns".into(),
+            errors: vec!["Reached maximum number of turns".into()],
             // A failed call still says what it spent, for the governor to charge.
             cost_usd: Some(0.0002),
         }

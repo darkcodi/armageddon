@@ -33,7 +33,7 @@ use crate::claude::group;
 use crate::claude::session::{self, ClaudeRuntime, WireTap};
 use crate::model::{AgentEvent, AgentKind, PermissionAnswer, SessionId, SubagentCapability};
 use crate::runtime::{AgentRuntime, RuntimeError, SessionHandle};
-use crate::spec::{Budget, HookCommand, McpServer, SessionSpec};
+use crate::spec::{HookCommand, McpServer, SessionSpec};
 
 pub use cleanup::CleanupReport;
 pub use evidence::{Evidence, RunEvidence};
@@ -61,8 +61,6 @@ pub struct ProbeConfig {
     pub only: Vec<String>,
     /// How long one check may take.
     pub deadline: Duration,
-    /// The probe stops starting checks once it has spent this much.
-    pub budget_usd: f64,
     /// Where the endpoint check makes the short private folder it binds its socket in: the
     /// system's temporary folder, so the socket's path fits whatever the data folder's is.
     pub socket_root: PathBuf,
@@ -85,7 +83,6 @@ impl ProbeConfig {
             model: "haiku".into(),
             only: Vec::new(),
             deadline: Duration::from_secs(240),
-            budget_usd: 1.0,
             socket_root: std::env::temp_dir(),
         }
     }
@@ -250,8 +247,7 @@ pub enum ProbeError {
     RunFolder(PathBuf, std::io::Error),
 }
 
-/// Runs the probe. It sends only canned prompts, spends at most the configured budget, and
-/// removes its run folder and its sessions' transcripts at the end.
+/// Sends canned prompts and removes the run folder and session transcripts at the end.
 pub async fn run(cfg: ProbeConfig) -> Result<Report, ProbeError> {
     run_until(cfg, std::future::pending()).await
 }
@@ -339,19 +335,8 @@ pub async fn run_until(
         grace: GROUP_GRACE,
         done: false,
     };
-    let mut spent = 0.0;
 
     for def in selected {
-        if spent >= cfg.budget_usd {
-            report.checks.push(skipped(
-                def,
-                Verdict::untested(format!(
-                    "the probe's budget (${:.2}) is spent",
-                    cfg.budget_usd
-                )),
-            ));
-            continue;
-        }
         let t = Instant::now();
         let ctx = match Ctx::new(cfg.clone(), &run_dir, def.name, left.pending.clone()) {
             Ok(c) => c,
@@ -376,7 +361,7 @@ pub async fn run_until(
                 .unwrap_or_else(|| Verdict::untested("no verdict for this check")),
         };
         let cost = cost_of(&ev);
-        spent += cost;
+        report.cost_usd += cost;
         ctx.mark_started();
         report.checks.push(CheckReport {
             name: def.name.into(),
@@ -424,7 +409,6 @@ pub async fn run_until(
     for c in &mut report.checks {
         *c = scrub_report(c, &paths);
     }
-    report.cost_usd = spent;
     report.seconds = started.elapsed().as_secs_f64();
     Ok(report)
 }
@@ -755,7 +739,6 @@ impl Ctx {
             "--log".into(),
             hook_log.display().to_string(),
         ]);
-        let budget = Budget::usd(0.25).map_err(|e| std::io::Error::other(e.to_string()))?;
         Ok(Prepared {
             label: label.into(),
             spec: SessionSpec {
@@ -767,7 +750,6 @@ impl Ctx {
                 cwd: cwd.to_owned(),
                 model: Some(self.cfg.model.clone()),
                 prompt: Some(PROMPT.into()),
-                budget: Some(budget),
                 mcp_config: std::path::absolute(&config)?,
                 hook: Some(HookCommand { argv: hook }),
                 write_dirs: Vec::new(),

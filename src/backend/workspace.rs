@@ -564,18 +564,7 @@ impl State {
                 }
             }
             Configure(settings) => {
-                current(
-                    (0.01..=50.).contains(&settings.budget_usd)
-                        && (1..=6).contains(&settings.concurrency)
-                        && settings.children <= 4
-                        && settings.limits.iter().all(|(k, v)| {
-                            if k.to_lowercase().ends_with("daily") {
-                                (0.01..=100000.).contains(v)
-                            } else {
-                                (0.01..=50.).contains(v)
-                            }
-                        }),
-                )?;
+                current((1..=6).contains(&settings.concurrency) && settings.children <= 4)?;
                 if settings.tools != self.settings.tools {
                     for t in &mut self.tasks {
                         if matches!(t.role.as_str(), "Lead" | "Subagent")

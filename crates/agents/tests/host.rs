@@ -48,9 +48,7 @@ struct World {
 fn roomy() -> Limits {
     [AgentKind::Categorizer, AgentKind::Lead, AgentKind::Subagent]
         .iter()
-        .fold(Limits::new(Limit::new(6).per_day(25.0)), |l, r| {
-            l.with(*r, Limit::new(2).per_day(10.0))
-        })
+        .fold(Limits::new(Limit::new(6)), |l, r| l.with(*r, Limit::new(2)))
 }
 
 async fn world_with(
@@ -128,7 +126,6 @@ fn setup(ends: Ends) -> SessionSetup {
         sandbox_dir: None,
         model: None,
         prompt: Some("PROMPT".into()),
-        budget_usd: Some(0.5),
         workstream: Some(WorkstreamId::try_from("ws_01JFZ0000000000000000000WS").unwrap()),
         parent_session: None,
         label: None,
@@ -468,32 +465,6 @@ async fn a_session_waits_queued_for_its_slot_and_works_once_the_first_ends() {
 }
 
 #[tokio::test]
-async fn a_session_held_by_the_days_budget_says_so() {
-    let x = world(
-        roomy().with(AgentKind::Lead, Limit::new(2).per_day(0.6)),
-        vec![turns(vec![vec![Step::Hang]])],
-    )
-    .await;
-    let a = w(x.host.start(setup(Ends::Done))).await.unwrap();
-    x.until(&a, |s| matches!(s, SessionState::Working { .. }))
-        .await;
-    let b = w(x.host.start(setup(Ends::Done))).await.unwrap();
-    x.until(&b, |s| {
-        matches!(
-            s,
-            SessionState::Queued {
-                why: Held::DayBudget,
-                ..
-            }
-        )
-    })
-    .await;
-    w(x.host.stop(&b)).await.unwrap();
-    w(x.host.stop(&a)).await.unwrap();
-    x.no_tasks().await;
-}
-
-#[tokio::test]
 async fn stop_while_queued_never_starts_it_and_the_next_takes_the_slot() {
     let x = world(
         roomy().with(AgentKind::Lead, Limit::new(1)),
@@ -555,9 +526,8 @@ async fn stop_while_working_ends_the_process_and_charges_it() {
     assert!(r.cut_mid_turn && r.ended_at.is_some());
     assert!(x.actions().contains(&HostAction::Stopped));
     x.no_tasks().await;
-    // Its cost unknown: charged its most, failed.
     let c = x.ledger.entries()[0].charge.unwrap();
-    assert_eq!((c.usd, c.failed), (500_000, true));
+    assert_eq!((c.usd, c.failed, c.estimated), (0, true, true));
     // A message to a stopped session resumes it.
     w(x.host.message(&id, "go on")).await.unwrap();
     let r = x.at_rest(&id).await;
@@ -695,33 +665,6 @@ async fn an_error_result_fails_and_retry_asks_again_shown_as_a_retry() {
 }
 
 #[tokio::test]
-async fn a_spent_budget_fails_with_no_retry() {
-    let x = world(
-        roomy(),
-        vec![turns(vec![vec![failed("error_max_budget_usd", "spent")]])],
-    )
-    .await;
-    let id = w(x.host.start(setup(Ends::Done))).await.unwrap();
-    let r = x.at_rest(&id).await;
-    assert_eq!(
-        r.state,
-        SessionState::Failed {
-            why: Failure::Budget {
-                most_micros: 500_000
-            },
-            retry: false
-        }
-    );
-    assert_eq!(
-        w(x.host.retry(&id)).await,
-        Err(HostError::Conflict(
-            "only a failed session that offers Retry can retry"
-        ))
-    );
-    x.no_tasks().await;
-}
-
-#[tokio::test]
 async fn a_stop_the_store_refuses_still_ends_the_process_and_its_task() {
     let x = world(roomy(), vec![turns(vec![vec![said("a"), Step::Hang]])]).await;
     let id = w(x.host.start(setup(Ends::Done))).await.unwrap();
@@ -792,11 +735,7 @@ async fn after_a_hundred_sessions_end_no_task_and_no_sender_is_left() {
     let scripts = (0..100)
         .map(|i| turns(vec![vec![result(&format!("s{i}"), 0.001)]]))
         .collect();
-    let x = world(
-        roomy().with(AgentKind::Lead, Limit::new(2).per_day(100.0)),
-        scripts,
-    )
-    .await;
+    let x = world(roomy().with(AgentKind::Lead, Limit::new(2)), scripts).await;
     let mut ids = Vec::new();
     for _ in 0..100 {
         ids.push(w(x.host.start(setup(Ends::Done))).await.unwrap());
@@ -1297,7 +1236,7 @@ async fn the_tools_must_connect_and_stay_until_the_turn_ends() {
 }
 
 #[tokio::test]
-async fn settings_one_snapshot_per_run_drives_admission_launch_and_the_record() {
+async fn one_settings_snapshot_per_run_drives_launch_and_the_record() {
     use armageddon_agents::host::KindSettings;
     use std::sync::atomic::{AtomicUsize, Ordering};
     let calls = Arc::new(AtomicUsize::new(0));
@@ -1311,15 +1250,9 @@ async fn settings_one_snapshot_per_run_drives_admission_launch_and_the_record() 
         Reasked::Lost,
         Some(Arc::new(move |role| {
             assert_eq!(role, AgentKind::Lead);
-            let (model, per_run_micros) = match count.fetch_add(1, Ordering::SeqCst) {
-                0 => ("sonnet", Some(130_000)),
-                1 => ("opus", None),
-                2 => ("haiku", Some(210_000)),
-                _ => return None,
-            };
+            let model = ["sonnet", "opus", "haiku"].get(count.fetch_add(1, Ordering::SeqCst))?;
             Some(KindSettings {
-                model: model.into(),
-                per_run_micros,
+                model: (*model).into(),
             })
         })),
     )
@@ -1327,14 +1260,9 @@ async fn settings_one_snapshot_per_run_drives_admission_launch_and_the_record() 
     let mut original = setup(Ends::Idle);
     original.model = Some("initial".into());
     let id = w(x.host.start(original.clone())).await.unwrap();
-    for (i, (model, most)) in [
-        ("sonnet", Some(130_000)),
-        ("opus", None),
-        ("haiku", Some(210_000)),
-        ("initial", Some(500_000)),
-    ]
-    .into_iter()
-    .enumerate()
+    for (i, model) in ["sonnet", "opus", "haiku", "initial"]
+        .into_iter()
+        .enumerate()
     {
         if i > 0 {
             w(x.host.message(&id, "another turn")).await.unwrap();
@@ -1355,11 +1283,6 @@ async fn settings_one_snapshot_per_run_drives_admission_launch_and_the_record() 
         assert_eq!(resumed, i > 0);
         assert_eq!(spec.id, r.claude);
         assert_eq!(spec.model(), model);
-        assert_eq!(
-            spec.budget.map(|b| b.as_usd()),
-            most.map(armageddon_agents::governor::day::usd)
-        );
-        assert_eq!(x.ledger.entries()[i].reservation.most, most);
     }
 }
 
@@ -1378,7 +1301,6 @@ async fn an_interactive_resume_uses_current_settings_without_a_headless_reservat
         Some(Arc::new(move |_role| {
             Some(KindSettings {
                 model: ["sonnet", "haiku", "opus"][count.fetch_add(1, Ordering::SeqCst)].into(),
-                per_run_micros: Some(500_000),
             })
         })),
     )

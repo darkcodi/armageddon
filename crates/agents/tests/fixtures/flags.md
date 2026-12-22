@@ -15,7 +15,7 @@ claude -p --verbose --input-format stream-json --output-format stream-json
                "permissions": {"allow": [<the role's pre-allowed MCP tools>]},
                "hooks": {"PreToolUse": [<armctl hook>]}}'
   --model <the role's> --append-system-prompt <the role's prompt>
-  [--max-budget-usd <the run's budget>, only when one is set] --include-partial-messages
+  --include-partial-messages
 env: CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1,
      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1; CLAUDE_CONFIG_DIR kept if set (it says where
      the sign-in lives); every other CLAUDE*, every ANTHROPIC_* and ARMAGEDDON_*,
@@ -28,6 +28,6 @@ Triage, summarize and the drafter's reply recheck use the same invocation.
 claude -p --output-format json --json-schema <schema> --system-prompt <the role's prompt>
   --tools "" --restricted --disable-slash-commands --strict-mcp-config
   --no-session-persistence --settings '{"autoMemoryEnabled": false}'
-  --model <the role's> [--max-budget-usd <n>, only when one is set]
+  --model <the role's>
 the prompt goes on stdin; the answer is the result's structured_output
 ```

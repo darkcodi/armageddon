@@ -37,7 +37,7 @@ pub use schema::{
 use crate::model::AgentKind;
 use crate::prompt::{GuidelineEntry, Nonce, PromptError, mask_tokens};
 use crate::runtime::{Inference, InferenceError, generate};
-use crate::spec::{Budget, InferenceRequest};
+use crate::spec::InferenceRequest;
 
 /// Default timeout for one Categorizer inference call.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -119,7 +119,6 @@ impl CategorizerEvent {
 pub struct CategorizerConfig {
     pub cwd: PathBuf,
     pub model: Option<String>,
-    pub budget_usd: Option<f64>,
     pub timeout: Duration,
 }
 
@@ -128,7 +127,6 @@ impl CategorizerConfig {
         Self {
             cwd,
             model: None,
-            budget_usd: None,
             timeout: DEFAULT_TIMEOUT,
         }
     }
@@ -278,14 +276,12 @@ pub async fn categorize(
             .collect(),
     };
     let built = build_prompt(nonce, &data, &input.guidelines)?;
-    let budget = config.budget_usd.and_then(|u| Budget::usd(u).ok());
     let req = InferenceRequest {
         kind: AgentKind::Categorizer,
         cwd: config.cwd.clone(),
         model: config.model.clone(),
         system_prompt: built.system().to_owned(),
         prompt: built.user().to_owned(),
-        budget,
         timeout: config.timeout,
     };
     let generated = generate::<CategorizeAnswer>(inference, req).await?;

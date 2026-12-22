@@ -64,9 +64,7 @@ pub const HOUR: Duration = Duration::from_secs(3600);
 pub fn roomy() -> Limits {
     [AgentKind::Categorizer, AgentKind::Lead, AgentKind::Subagent]
         .iter()
-        .fold(Limits::new(Limit::new(6).per_day(25.0)), |l, r| {
-            l.with(*r, Limit::new(2).per_day(10.0))
-        })
+        .fold(Limits::new(Limit::new(6)), |l, r| l.with(*r, Limit::new(2)))
 }
 
 pub fn ws() -> WorkstreamId {
@@ -230,7 +228,6 @@ pub fn coder_in(dir: &std::path::Path) -> SessionSetup {
         sandbox_dir: None,
         model: None,
         prompt: None,
-        budget_usd: Some(0.5),
         workstream: Some(ws()),
         parent_session: None,
         label: None,

@@ -71,7 +71,6 @@ pub(super) struct Turn<'a> {
     pub system: &'a str,
     pub schema: &'a Value,
     pub input: &'a [u8],
-    pub budget: f64,
     pub timeout: Duration,
 }
 
@@ -87,7 +86,6 @@ pub(super) fn invoke(
         system,
         schema,
         input,
-        budget,
         timeout,
     } = turn;
     if input.len() > MAX_INPUT {
@@ -117,8 +115,6 @@ pub(super) fn invoke(
             "none",
             "--tools",
             &tool_list,
-            "--max-budget-usd",
-            &budget.to_string(),
             "--output-format",
             "stream-json",
             "--verbose",
@@ -327,9 +323,6 @@ fn record(
                     .is_some_and(|s| s.starts_with("Not logged in"))
             {
                 return Err(super::cli::login_error().into());
-            }
-            if event["subtype"] == "error_max_budget_usd" {
-                return Err("Claude Code reached the spending limit for this turn.".into());
             }
             if event["subtype"] != "success" || event["is_error"] != false {
                 return Err(FAILED.into());

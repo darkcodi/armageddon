@@ -475,7 +475,7 @@ mod tests {
     fn result_fields() {
         let got = parse(
             json!({"type": "result", "subtype": "error_during_execution",
-            "is_error": true, "errors": ["Reached maximum budget ($0.0001)"],
+            "is_error": true, "errors": ["The tool failed"],
             "total_cost_usd": 0.00026, "usage": {"input_tokens": 3, "output_tokens": 4},
             "num_turns": 1, "session_id": "s", "structured_output": {"a": 1},
             "modelUsage": {}}),
@@ -484,7 +484,7 @@ mod tests {
             panic!("{got:?}")
         };
         assert!(r.is_error);
-        assert_eq!(r.errors, ["Reached maximum budget ($0.0001)"]);
+        assert_eq!(r.errors, ["The tool failed"]);
         assert_eq!(r.cost_usd, Some(0.00026));
         assert_eq!(r.usage.output_tokens, 4);
         assert_eq!(r.structured_output, Some(json!({"a": 1})));

@@ -309,7 +309,7 @@ import json,sys
 if "--version" in sys.argv: sys.exit()
 raw=json.loads(sys.stdin.readline())["message"]["content"].splitlines()[-2].encode() if "--input-format" in sys.argv else sys.stdin.buffer.read()
 assert len(raw)<16000
-assert float(sys.argv[sys.argv.index("--max-budget-usd")+1])==0.25
+assert "--max-budget-usd" not in sys.argv
 data=json.loads(raw)
 group,=data["splunk_groups"]
 assert "pattern" not in group and "members" not in group
@@ -343,7 +343,9 @@ print(json.dumps(dict(type="result",subtype="success",is_error=False,session_id=
     }
     let mut s = workspace();
     // Pending events from a previously disabled workspace are due on open.
-    s.settings = serde_json::from_value(json!({"agents": false, "budget_usd": 0.25})).unwrap();
+    s.settings =
+        serde_json::from_value(json!({"agents": false, "budget_usd": 0, "limits": {"Daily": 0}}))
+            .unwrap();
     add(&mut s, 1000);
     for event in &mut s.events {
         event.received -= 60;

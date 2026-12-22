@@ -211,58 +211,36 @@ fn settings() -> AgentSettings {
         },
         lead: LeadSettings {
             default_model: "opus".parse().unwrap(),
-            per_run_micros: None,
-            per_day_micros: None,
         },
         subagent: SubagentSettings {
             default_model: "sonnet".parse().unwrap(),
             at_once: 2,
-            per_run_micros: None,
-            per_day_micros: None,
         },
-        total: TotalSettings {
-            at_once: 6,
-            per_day_micros: None,
-        },
+        total: TotalSettings { at_once: 6 },
     }
 }
 
 #[test]
-fn the_settings_validate_categorizer_lead_subagent_and_total_bounds() {
+fn the_settings_validate_categorizer_and_concurrency_bounds() {
     let put = |settings| PutAgentSettings { settings };
     assert_eq!(put(settings()).check(), Ok(()));
 
     let mut s = settings();
     s.categorizer.notes = "n".repeat(MAX_CATEGORIZER_NOTES_CHARS);
-    s.lead.per_run_micros = Some(MIN_BUDGET_MICROS);
-    s.lead.per_day_micros = Some(MAX_DAY_BUDGET_MICROS);
     s.subagent.at_once = MAX_ROLE_AT_ONCE;
-    s.subagent.per_run_micros = Some(MAX_RUN_BUDGET_MICROS);
-    s.subagent.per_day_micros = Some(MAX_DAY_BUDGET_MICROS);
     s.total.at_once = MAX_TOTAL_AT_ONCE;
-    s.total.per_day_micros = Some(MIN_BUDGET_MICROS);
     assert_eq!(put(s).check(), Ok(()));
 
     let mut s = settings();
     s.categorizer.notes = "n".repeat(MAX_CATEGORIZER_NOTES_CHARS + 1);
-    s.lead.per_run_micros = Some(MIN_BUDGET_MICROS - 1);
-    s.lead.per_day_micros = Some(MAX_DAY_BUDGET_MICROS + 1);
     s.subagent.at_once = MAX_ROLE_AT_ONCE + 1;
-    s.subagent.per_run_micros = Some(MAX_RUN_BUDGET_MICROS + 1);
-    s.subagent.per_day_micros = Some(MIN_BUDGET_MICROS - 1);
     s.total.at_once = 0;
-    s.total.per_day_micros = Some(0);
     assert_eq!(
         paths(put(s).check()),
         [
             "settings.categorizer.notes",
-            "settings.lead.per_run_micros",
-            "settings.lead.per_day_micros",
             "settings.subagent.at_once",
-            "settings.subagent.per_run_micros",
-            "settings.subagent.per_day_micros",
             "settings.total.at_once",
-            "settings.total.per_day_micros",
         ]
     );
 }

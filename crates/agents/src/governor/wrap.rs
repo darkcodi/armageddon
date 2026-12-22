@@ -13,7 +13,7 @@ use crate::model::{AgentEvent, AgentKind, RuntimeCaps, SessionId};
 use crate::runtime::{
     AgentRuntime, BoxFuture, Generated, Inference, InferenceError, RuntimeError, SessionHandle,
 };
-use crate::spec::{Budget, InferenceRequest, SessionSpec};
+use crate::spec::{InferenceRequest, SessionSpec};
 
 /// An [`Inference`] whose calls each wait for a permit.
 pub struct GovernedInference<I> {
@@ -38,7 +38,7 @@ impl<I: Inference> Inference for GovernedInference<I> {
             req.check()?;
             let permit = self
                 .governor
-                .permit(req.kind, req.budget)
+                .permit(req.kind)
                 .await
                 .map_err(InferenceError::Refused)?;
             let r = self.inner.generate_json(req, schema).await;
@@ -54,11 +54,9 @@ async fn finish_call(
 ) -> Result<(), super::LedgerError> {
     let outcome = match r {
         Ok(g) => Outcome::Ran { cost: g.cost_usd },
-        // Nothing ran: a missing or signed-out `claude` doesn't spend the day.
         Err(InferenceError::Spec(_) | InferenceError::Spawn(_)) => Outcome::NothingRan,
         Err(e) => Outcome::Failed { cost: e.cost_usd() },
     };
-    // A charge that can't be written still counts in the governor.
     permit.finish(outcome).await
 }
 
@@ -101,12 +99,6 @@ pub trait Admit: Send + Sync {
         Ok(crate::fdtree::Progress::Done)
     }
 
-    /// Checks whether starting a run of `role` with `most_micros` is currently blocked by a
-    /// global daily budget or role limit.
-    fn budget_block(&self, _role: AgentKind, _most_micros: Option<Micros>) -> Option<String> {
-        None
-    }
-
     /// Waits for the session's permit. Dropping the future at any point leaves nothing
     /// reserved and nothing charged.
     fn admit(&self, ticket: Ticket) -> BoxFuture<'_, Result<Admitted, RuntimeError>>;
@@ -121,7 +113,6 @@ pub trait Admit: Send + Sync {
 pub struct Ticket {
     pub kind: AgentKind,
     pub session: SessionId,
-    pub budget: Option<Budget>,
     pub resumed: bool,
 }
 
@@ -130,7 +121,6 @@ impl Ticket {
         Self {
             kind: spec.kind,
             session: spec.id.clone(),
-            budget: spec.budget,
             resumed,
         }
     }
@@ -232,10 +222,6 @@ impl<R: AgentRuntime + 'static> Admit for GovernedRuntime<R> {
         self.inner.forget(run, step)
     }
 
-    fn budget_block(&self, role: AgentKind, most_micros: Option<Micros>) -> Option<String> {
-        self.governor.budget_block(role, most_micros)
-    }
-
     fn admit(&self, ticket: Ticket) -> BoxFuture<'_, Result<Admitted, RuntimeError>> {
         Box::pin(self.admit_ticket(ticket))
     }
@@ -300,7 +286,7 @@ impl<R: AgentRuntime + 'static> GovernedRuntime<R> {
         };
         let permit = self
             .governor
-            .permit_for(ticket.kind, ticket.budget, Some(session))
+            .permit_for(ticket.kind, Some(session))
             .await
             .map_err(RuntimeError::Refused)?;
         let inner: Arc<dyn AgentRuntime> = self.inner.clone();
@@ -319,7 +305,7 @@ impl<R: AgentRuntime + 'static> GovernedRuntime<R> {
 struct Seen {
     /// The last `Result`'s `total_cost_usd`; `Some(None)` for a `Result` with none.
     last: Option<Option<f64>>,
-    /// The last `Result` said it failed (a spent budget, an error during the turn).
+    /// The last `Result` said it failed.
     last_failed: bool,
     /// Events came after the last `Result`: a turn was under way.
     in_flight: bool,
@@ -341,13 +327,11 @@ impl Seen {
         }
     }
 
-    /// The charge, whether it failed, whether the charge is estimated, and the session's
-    /// total to remember. `unknown` is what a cost not reported is charged (the run's most,
-    /// or 0 with no budget).
-    fn charge(&self, base: Micros, unknown: Micros) -> (Micros, bool, bool, Option<Micros>) {
+    /// Incremental cost, failure, whether the cost is incomplete, and the new total.
+    fn charge(&self, base: Micros) -> (Micros, bool, bool, Option<Micros>) {
         let Some(last) = self.last else {
             // No result: it never finished a turn.
-            return (unknown, true, true, None);
+            return (0, true, true, None);
         };
         let total = last.and_then(micros);
         // Claude Code's total is the session's, across turns and resumes (measured on
@@ -357,8 +341,8 @@ impl Seen {
         match (added, self.in_flight) {
             (Some(a), false) => (a, self.last_failed, false, total),
             // Killed mid-turn: what that turn spent is unknown.
-            (Some(a), true) => (a.max(unknown), true, true, total),
-            (None, _) => (unknown, self.in_flight || self.last_failed, true, total),
+            (Some(a), true) => (a, true, true, total),
+            (None, _) => (0, self.in_flight || self.last_failed, true, total),
         }
     }
 }
@@ -380,7 +364,7 @@ fn forward(
         let mut out = Some(tx);
         while let Some(ev) = inner.recv().await {
             if let AgentEvent::Exited { .. } = ev {
-                let (usd, failed, estimated, total) = seen.charge(base, permit.unknown());
+                let (usd, failed, estimated, total) = seen.charge(base);
                 if let Some(t) = total {
                     let mut m = totals.lock().unwrap_or_else(PoisonError::into_inner);
                     let e = m.entry(session.clone()).or_default();
@@ -407,7 +391,7 @@ fn forward(
                 out = None;
             }
         }
-        // The runtime ended without `Exited`: the permit's drop charges its most.
+        // The runtime ended without `Exited`: dropping the permit records an unknown cost.
         drop(permit);
     });
     SessionHandle::new(commands, rx, pid, on_drop)

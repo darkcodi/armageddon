@@ -845,11 +845,7 @@ impl Checked {
             return Err("missing system prompt".into());
         }
         let system = args.next().ok_or("missing system prompt")?;
-        if let Some(extra) = args.next()
-            && (extra != "--max-budget-usd"
-                || args.next().and_then(|s| s.parse::<f64>().ok()).is_none()
-                || args.next().is_some())
-        {
+        if args.next().is_some() {
             return Err("unexpected extra arguments".into());
         }
         Ok((session, model, system))

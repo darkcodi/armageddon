@@ -106,8 +106,6 @@ impl<'a> Connector<'a> {
                 "claude-haiku-5-5",
                 "--max-turns",
                 "1",
-                "--max-budget-usd",
-                "0.01",
             ]);
         for name in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
             if let Some(value) = env::var_os(name) {

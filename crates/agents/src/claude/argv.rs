@@ -219,9 +219,6 @@ pub fn session_args(spec: &SessionSpec, start: Start) -> Result<Vec<String>, Spe
     a.extend(fence_flags(spec)?);
     a.extend(["--permission-prompt-tool".into(), "stdio".into()]);
     a.extend(config_flags(spec)?);
-    if let Some(b) = spec.budget {
-        a.extend(["--max-budget-usd".into(), b.arg()]);
-    }
     a.push("--include-partial-messages".into());
     Ok(a)
 }
@@ -269,9 +266,6 @@ pub fn inference_args(req: &InferenceRequest, schema: &Value) -> Result<Vec<Stri
     );
     a.push(canonical(&json!({ "autoMemoryEnabled": false }))?);
     a.extend(["--model".into(), req.model().to_owned()]);
-    if let Some(b) = req.budget {
-        a.extend(["--max-budget-usd".into(), b.arg()]);
-    }
     Ok(a)
 }
 
@@ -383,7 +377,6 @@ mod tests {
             cwd: tmp.path().join("empty"),
             model: Some("opus".into()),
             prompt: Some("Constitution.".into()),
-            budget: None,
             mcp_config: PathBuf::from("/tmp/mcp.json"),
             hook: Some(HookCommand {
                 argv: vec!["armctl".into(), "hook".into()],

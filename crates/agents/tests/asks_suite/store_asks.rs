@@ -58,7 +58,6 @@ fn record(n: u32, kind: AgentKind, workstream: Option<&WorkstreamId>) -> Session
             sandbox_dir: None,
             model: None,
             prompt: None,
-            budget_usd: None,
             workstream: workstream.cloned(),
             parent_session: None,
             label: None,

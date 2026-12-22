@@ -1,7 +1,4 @@
-//! Settings → Agents: Categorizer (model, timing, user notes), Lead (default model, budgets),
-//! Subagents (default model, concurrency, budgets), and global totals.
-//!
-//! Money is whole micro-dollars: 380,000 is $0.38.
+//! Agent models, categorizer timing and notes, and concurrency limits.
 
 use serde::{Deserialize, Serialize};
 
@@ -15,12 +12,6 @@ use crate::local_api::proposals::done;
 pub const MAX_ROLE_AT_ONCE: u32 = 16;
 /// How many sessions in total may run at once: 1 to this.
 pub const MAX_TOTAL_AT_ONCE: u32 = 32;
-/// The least a budget may be: $0.01.
-pub const MIN_BUDGET_MICROS: u64 = 10_000;
-/// The most a run's budget may be: $100.
-pub const MAX_RUN_BUDGET_MICROS: u64 = 100_000_000;
-/// The most a day's budget may be: $1,000.
-pub const MAX_DAY_BUDGET_MICROS: u64 = 1_000_000_000;
 /// Maximum length of the categorizer's persistent user notes, in characters.
 pub const MAX_CATEGORIZER_NOTES_CHARS: usize = 16_000;
 
@@ -89,10 +80,6 @@ pub struct CategorizerSettings {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeadSettings {
     pub default_model: ModelName,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub per_run_micros: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub per_day_micros: Option<u64>,
 }
 
 /// Default settings and concurrency limits for spawned Subagent sessions.
@@ -101,19 +88,12 @@ pub struct SubagentSettings {
     pub default_model: ModelName,
     /// 0 to [`MAX_ROLE_AT_ONCE`].
     pub at_once: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub per_run_micros: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub per_day_micros: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TotalSettings {
     /// 1 to [`MAX_TOTAL_AT_ONCE`].
     pub at_once: u32,
-    /// All agents' most over the person's local day; none unless set.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub per_day_micros: Option<u64>,
 }
 
 /// `agents.settings_get`'s answer, and what `agents.settings_put` takes back.
@@ -177,37 +157,12 @@ impl PutAgentSettings {
             ));
         }
 
-        budget(
-            &mut problems,
-            "settings.lead.per_run_micros",
-            s.lead.per_run_micros,
-            MAX_RUN_BUDGET_MICROS,
-        );
-        budget(
-            &mut problems,
-            "settings.lead.per_day_micros",
-            s.lead.per_day_micros,
-            MAX_DAY_BUDGET_MICROS,
-        );
-
         if s.subagent.at_once > MAX_ROLE_AT_ONCE {
             problems.push(Problem::new(
                 "settings.subagent.at_once",
                 format!("0 to {MAX_ROLE_AT_ONCE}"),
             ));
         }
-        budget(
-            &mut problems,
-            "settings.subagent.per_run_micros",
-            s.subagent.per_run_micros,
-            MAX_RUN_BUDGET_MICROS,
-        );
-        budget(
-            &mut problems,
-            "settings.subagent.per_day_micros",
-            s.subagent.per_day_micros,
-            MAX_DAY_BUDGET_MICROS,
-        );
 
         if !(1..=MAX_TOTAL_AT_ONCE).contains(&s.total.at_once) {
             problems.push(Problem::new(
@@ -215,23 +170,6 @@ impl PutAgentSettings {
                 format!("1 to {MAX_TOTAL_AT_ONCE}"),
             ));
         }
-        budget(
-            &mut problems,
-            "settings.total.per_day_micros",
-            s.total.per_day_micros,
-            MAX_DAY_BUDGET_MICROS,
-        );
         done(problems)
-    }
-}
-
-fn budget(problems: &mut Vec<Problem>, at: &str, micros: Option<u64>, most: u64) {
-    if let Some(m) = micros
-        && !(MIN_BUDGET_MICROS..=most).contains(&m)
-    {
-        problems.push(Problem::new(
-            at,
-            format!("{MIN_BUDGET_MICROS} to {most} micro-dollars"),
-        ));
     }
 }

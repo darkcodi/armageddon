@@ -5,11 +5,6 @@
     "since": "2026-12-15T11:24:00Z"
   },
   {
-    "state": "queued",
-    "why": "day_budget",
-    "since": "2026-12-15T11:24:00Z"
-  },
-  {
     "state": "working",
     "doing": {
       "tool": "bash",
@@ -74,13 +69,6 @@
       "text": "the build broke after a rebase"
     },
     "retry": true
-  },
-  {
-    "state": "failed",
-    "why": {
-      "failure": "budget",
-      "most_micros": 5000000
-    }
   },
   {
     "state": "failed",

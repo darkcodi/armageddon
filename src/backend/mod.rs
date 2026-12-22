@@ -619,27 +619,15 @@ impl Engine {
                 self.change(|s| s.file_consent(id));
                 return;
             }
-            let Some(amount) = self
-                .state
-                .available(t, at)
-                .filter(|_| t.role != "Subagent" || self.state.settings.children > 0)
-            else {
+            if t.role == "Subagent" && self.state.settings.children == 0 {
                 self.change(|s| {
-                    let detail = if s.settings.children == 0
-                        && s.tasks.iter().any(|a| a.id == id && a.role == "Subagent")
-                    {
-                        "Subagents are disabled"
-                    } else {
-                        "Claude daily spending limit reached"
-                    };
-                    s.complete(id, Err(detail.into()));
+                    s.complete(id, Err("Subagents are disabled".into()));
                     Ok(())
                 });
                 return;
-            };
+            }
             let task = t.clone();
             let mut input = self.state.input(t);
-            input.settings.budget_usd = amount;
             if let Some(w) = self.state.stream(t.stream) {
                 input.settings.tools.extend(w.overrides.clone());
             }
@@ -651,8 +639,6 @@ impl Engine {
                     .iter_mut()
                     .find(|t| t.id == id)
                     .ok_or("Task missing")?;
-                row.started = Some(at);
-                row.reserved = amount;
                 row.status = "Running".into();
                 Ok(())
             }) {

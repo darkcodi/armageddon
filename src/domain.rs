@@ -340,10 +340,6 @@ pub struct Task {
     #[serde(default)]
     pub version: String,
     #[serde(default)]
-    pub started: Option<Time>,
-    #[serde(default)]
-    pub reserved: f64,
-    #[serde(default)]
     pub usage: Option<armageddon_agents::Usage>,
     #[serde(default)]
     pub reported: bool,
@@ -372,8 +368,6 @@ pub struct Settings {
     pub tools: BTreeMap<String, Policy>,
     pub models: BTreeMap<String, String>,
     pub dark: bool,
-    pub budget_usd: f64,
-    pub limits: BTreeMap<String, f64>,
     pub concurrency: usize,
     pub children: usize,
 }
@@ -383,8 +377,6 @@ impl Default for Settings {
             tools: BTreeMap::new(),
             models: BTreeMap::new(),
             dark: false,
-            budget_usd: 1.,
-            limits: Default::default(),
             concurrency: 6,
             children: 4,
         }
@@ -626,55 +618,4 @@ pub struct Withdrawal {
     pub id: Id,
     pub revision: u64,
     pub reason: String,
-}
-
-impl Task {
-    pub fn cost_role(&self) -> &str {
-        if self.role == "Hat" {
-            "Sort"
-        } else {
-            &self.role
-        }
-    }
-}
-impl State {
-    /// Local calendar days, including daylight saving changes. Keep a
-    /// reservation for calls that ended without a final usage record.
-    pub fn today(&self, role: Option<&str>, at: Time) -> (f64, f64) {
-        let day = |stamp| {
-            chrono::DateTime::from_timestamp(stamp, 0)
-                .map(|d| d.with_timezone(&chrono::Local).date_naive())
-        };
-        let today = day(at);
-        self.tasks
-            .iter()
-            .filter(|t| {
-                role.is_none_or(|r| r == t.cost_role())
-                    && t.started.is_some_and(|at| day(at) == today)
-            })
-            .fold((0., 0.), |(paid, held), t| match t.cost {
-                Some(c) => (paid + c, held),
-                None => (paid, held + t.reserved),
-            })
-    }
-
-    pub fn available(&self, t: &Task, at: Time) -> Option<f64> {
-        let role = t.cost_role();
-        let mut amount = self
-            .settings
-            .limits
-            .get(role)
-            .copied()
-            .unwrap_or(self.settings.budget_usd);
-        for (key, role) in [
-            ("Daily".to_owned(), None),
-            (format!("{role} daily"), Some(role)),
-        ] {
-            if let Some(limit) = self.settings.limits.get(&key) {
-                let (spent, reserved) = self.today(role, at);
-                amount = amount.min(limit - spent - reserved);
-            }
-        }
-        (amount >= 0.01).then_some(amount)
-    }
 }

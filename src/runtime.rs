@@ -412,10 +412,6 @@ pub fn run(
     cancel: &AtomicBool,
     progress: impl Fn(String),
 ) -> Result<AgentOutput, String> {
-    let budget = input.settings.budget_usd;
-    if !(0.01..=50.0).contains(&budget) {
-        return Err("Invalid stored spending limit for Claude Code.".into());
-    }
     let mut session = if input.role == "Lead" {
         let stream = input
             .streams
@@ -449,7 +445,6 @@ pub fn run(
             system: &system,
             schema: &schema,
             input: &payload,
-            budget,
             timeout: TIMEOUT,
         };
         let mut generated = 0;

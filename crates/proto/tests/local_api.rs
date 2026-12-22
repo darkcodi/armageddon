@@ -2145,10 +2145,10 @@ fn every_agent_object_round_trips() {
         .collect();
     assert_eq!(
         tags(&failures, "failure"),
-        set(&["error", "budget", "exited", "tools_lost", "interrupted"])
+        set(&["error", "exited", "tools_lost", "interrupted"])
     );
     let held: BTreeSet<_> = states.iter().filter_map(|s| s["why"].as_str()).collect();
-    assert_eq!(held, BTreeSet::from(["at_once", "day_budget"]));
+    assert_eq!(held, BTreeSet::from(["at_once"]));
 
     let transcript = read(&fixtures().join("objects/transcript.json"));
     let mut entries = Vec::new();
@@ -2589,7 +2589,7 @@ fn the_m6_fixtures_tell_the_frames_story() {
         ])
     );
 
-    // Settings → Agents: categorizer, lead, subagent, and total defaults with no budgets set.
+    // Settings → Agents: categorizer, lead, subagent, and total defaults with concurrency limits.
     let settings = result_of("agents.settings_get");
     assert_eq!(settings["categorizer"]["model"], "haiku");
     assert_eq!(settings["lead"]["default_model"], "opus");
@@ -2599,7 +2599,7 @@ fn the_m6_fixtures_tell_the_frames_story() {
     let mut budgets = Vec::new();
     having(&settings, "per_run_micros", &mut budgets);
     having(&settings, "per_day_micros", &mut budgets);
-    assert!(budgets.is_empty(), "no budget unless set");
+    assert!(budgets.is_empty(), "obsolete spending fields");
 
     // Open live hands over no secret: the MCP config is a file, named by its path.
     let live = result_of("agents.open_live");
@@ -2716,8 +2716,7 @@ fn the_inbox_pushes_its_count_whenever_it_changes() {
 }
 
 /// Every ask anywhere ends at or after it was asked, and an ask's entry is at its `asked_at`.
-/// Each topic's notices come in time order. A session that failed on its budget says what it
-/// spent.
+/// Each topic's notices come in time order.
 #[test]
 fn the_agents_times_hold_together() {
     for (name, fixture) in every_fixture() {
@@ -2742,17 +2741,6 @@ fn the_agents_times_hold_together() {
                     entry["at"], entry["what"]["ask"]["asked_at"],
                     "{name}: entry {}",
                     entry["n"]
-                );
-            }
-        }
-        let mut sessions = Vec::new();
-        having(&fixture, "ran_ms", &mut sessions);
-        for session in sessions {
-            if let Some(most) = session["state"]["why"].get("most_micros") {
-                assert!(
-                    session["cost_micros"].as_u64() >= most.as_u64(),
-                    "{name}: {} says what it spent",
-                    session["id"]
                 );
             }
         }

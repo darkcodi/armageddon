@@ -112,7 +112,6 @@ fn fake(
         system: "contract",
         input,
         schema: &json!({}),
-        budget: 0.25,
         timeout,
     };
     process::invoke(turn, stop, progress)
@@ -127,10 +126,9 @@ test "$PWD" = "$TMPDIR"
 for opt in --safe-mode --restricted --strict-mcp-config --no-session-persistence --disable-slash-commands; do
     case " $* " in *" $opt "*) ;; *) exit 1 ;; esac
 done
-case "$*" in *PRIVATE*) exit 2 ;; esac
+case "$*" in *PRIVATE*|*--max-budget-usd*) exit 2 ;; esac
 while [ "$1" != --tools ]; do shift; done
 test "$2" = ''
-test "$4" = '0.25'
 test "$(cat)" = PRIVATE
 printf '%s\n' '{"type":"stream_event","event":{"delta":{"partial_json":"chunk"}}}'
 printf '%s' '{"type":"result","subtype":"success","is_error":false,"structured_output":{"text":"ok"}}'
@@ -619,7 +617,6 @@ echo '{result}'
                     session: session.as_ref(),
                     system: &system,
                     schema: &schema,
-                    budget: 0.5,
                     timeout: TIMEOUT,
                     input: &context(&input, None, Some(&snapshot.root)).unwrap(),
                 },

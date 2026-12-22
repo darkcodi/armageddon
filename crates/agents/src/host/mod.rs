@@ -51,11 +51,10 @@ use crate::mcp::Data;
 use crate::model::AgentKind;
 use crate::permissions::{PermissionConfig, PreAllowed};
 
-/// Snapshot of model and optional per-run budget for one agent kind.
+/// Model for one agent kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KindSettings {
     pub model: String,
-    pub per_run_micros: Option<u64>,
 }
 
 /// Read synchronously once per reservation, including each categorizer call.
@@ -177,8 +176,8 @@ pub(crate) enum Begin {
 }
 
 impl Shared {
-    fn snapshot(&self, kind: AgentKind) -> Option<(String, Option<f64>)> {
-        (self.settings)(kind).map(|s| (s.model, s.per_run_micros.map(crate::governor::day::usd)))
+    fn snapshot(&self, kind: AgentKind) -> Option<String> {
+        (self.settings)(kind).map(|s| s.model)
     }
 
     fn submissions(&self) -> MutexGuard<'_, HashMap<armageddon_proto::RequestId, usize>> {

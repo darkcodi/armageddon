@@ -1,4 +1,4 @@
-//! Plain-English playbooks and their per-playbook budgets.
+//! Plain-English playbooks and their rate limits.
 //!
 //! A playbook uses a single unified `prompt` that tells the Lead agent when to act and what to do,
 //! paired with an explicit [`PlaybookAutonomy`] level controlling whether it may only propose
@@ -10,7 +10,6 @@ use crate::error::Problem;
 use crate::text::short_text_problem;
 use crate::time::Timestamp;
 
-use super::agents::settings::{MAX_RUN_BUDGET_MICROS, MIN_BUDGET_MICROS};
 use super::ids::{ModelName, PlaybookId};
 use super::proposals::done;
 
@@ -47,16 +46,13 @@ pub enum PlaybookAutonomy {
     AutonomousWriteSubagents,
 }
 
-/// Rate and spend limits for one playbook.
+/// Rate limits for one playbook.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaybookBudget {
     /// Maximum runs this playbook may start per rolling hour (1..=[`MAX_RUNS_PER_HOUR`]).
     pub max_runs_per_hour: u32,
     /// Maximum open runs or pending proposals per subject (1..=[`MAX_OPEN_PER_SUBJECT`]).
     pub max_open_per_subject: u32,
-    /// Optional per-run budget cap in micro-dollars.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub per_run_micros: Option<u64>,
 }
 
 impl Default for PlaybookBudget {
@@ -64,7 +60,6 @@ impl Default for PlaybookBudget {
         Self {
             max_runs_per_hour: DEFAULT_MAX_RUNS_PER_HOUR,
             max_open_per_subject: DEFAULT_MAX_OPEN_PER_SUBJECT,
-            per_run_micros: None,
         }
     }
 }
@@ -81,14 +76,6 @@ impl PlaybookBudget {
             problems.push(Problem::new(
                 format!("{prefix}.max_open_per_subject"),
                 format!("1 to {MAX_OPEN_PER_SUBJECT}"),
-            ));
-        }
-        if let Some(micros) = self.per_run_micros
-            && !(MIN_BUDGET_MICROS..=MAX_RUN_BUDGET_MICROS).contains(&micros)
-        {
-            problems.push(Problem::new(
-                format!("{prefix}.per_run_micros"),
-                format!("{MIN_BUDGET_MICROS} to {MAX_RUN_BUDGET_MICROS} micro-dollars"),
             ));
         }
     }
@@ -360,7 +347,6 @@ mod tests {
         create.budget = PlaybookBudget {
             max_runs_per_hour: MAX_RUNS_PER_HOUR,
             max_open_per_subject: MAX_OPEN_PER_SUBJECT,
-            per_run_micros: Some(MAX_RUN_BUDGET_MICROS),
         };
         assert_eq!(create.check(), Ok(()));
 
@@ -373,7 +359,6 @@ mod tests {
             budget: PlaybookBudget {
                 max_runs_per_hour: 0,
                 max_open_per_subject: MAX_OPEN_PER_SUBJECT + 1,
-                per_run_micros: Some(MIN_BUDGET_MICROS - 1),
             },
             preset: Some("  ".into()),
         };
@@ -384,7 +369,6 @@ mod tests {
                 "prompt",
                 "budget.max_runs_per_hour",
                 "budget.max_open_per_subject",
-                "budget.per_run_micros",
                 "preset",
             ]
         );
@@ -399,7 +383,6 @@ mod tests {
             budget: PlaybookBudget {
                 max_runs_per_hour: MAX_RUNS_PER_HOUR + 1,
                 max_open_per_subject: 0,
-                per_run_micros: Some(MAX_RUN_BUDGET_MICROS + 1),
             },
         };
         assert_eq!(
@@ -409,7 +392,6 @@ mod tests {
                 "prompt",
                 "budget.max_runs_per_hour",
                 "budget.max_open_per_subject",
-                "budget.per_run_micros",
             ]
         );
     }

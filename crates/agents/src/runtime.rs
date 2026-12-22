@@ -127,7 +127,7 @@ pub enum InferenceError {
     /// crash. `stderr` is the end of what it wrote there.
     #[error("the call exited with {code:?} and no result: {stderr}")]
     Exit { code: Option<i32>, stderr: String },
-    /// A result that says it failed (`is_error`), such as a spent budget.
+    /// A result that says it failed (`is_error`).
     #[error("the call failed ({subtype}): {}", errors.join("; "))]
     Failed {
         subtype: String,

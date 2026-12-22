@@ -34,6 +34,4 @@ pub use runtime::{
     schema_for,
 };
 pub use sandbox::{CREDENTIAL_DIRS, canonical_existing, default_deny_read};
-pub use spec::{
-    Budget, HookCommand, InferenceRequest, McpConfigFile, McpServer, SessionSpec, SpecError,
-};
+pub use spec::{HookCommand, InferenceRequest, McpConfigFile, McpServer, SessionSpec, SpecError};

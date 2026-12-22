@@ -203,13 +203,10 @@ impl Claude {
             &self.mod_dir.to_string_lossy(),
             "--tools",
             "",
-            // If a model turn ever ran, it could be only one, short and cheap.
             "--model",
             "claude-haiku-5-5",
             "--max-turns",
             "1",
-            "--max-budget-usd",
-            "0.01",
         ]
         .into_iter()
         .map(str::to_owned)
@@ -574,6 +571,7 @@ mod tests {
         assert_eq!(after("--tools"), "");
         assert_eq!(after("--setting-sources"), "project");
         assert_eq!(after("--max-turns"), "1");
+        assert!(!args.iter().any(|arg| arg == "--max-budget-usd"));
         let settings: Value = serde_json::from_str(&after("--settings")).unwrap();
         assert_eq!(
             settings["allowedMcpServers"],

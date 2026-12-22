@@ -156,8 +156,6 @@ impl SessionState {
 pub enum Held {
     /// Its role, or all roles together, run as many as they may at once.
     AtOnce,
-    /// Today's budget can't fit it: it waits for the next local midnight.
-    DayBudget,
 }
 
 /// Why a session failed. `{"failure": "error", "text": "..."}`.
@@ -166,8 +164,6 @@ pub enum Held {
 pub enum Failure {
     /// The session's own words for its error: agent text.
     Error { text: String },
-    /// Its run reached its budget.
-    Budget { most_micros: u64 },
     /// Claude Code exited without a result.
     Exited {
         #[serde(default, skip_serializing_if = "Option::is_none")]

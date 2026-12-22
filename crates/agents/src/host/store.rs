@@ -45,7 +45,6 @@ pub struct LiveSessionConfig {
     pub write_dirs: Vec<PathBuf>,
     pub deny_read: Vec<PathBuf>,
     pub model: Option<String>,
-    pub budget_usd: Option<f64>,
     pub sandbox_dir: Option<PathBuf>,
     pub tool_policy: ToolPolicy,
     pub active_mcps: Vec<String>,
@@ -68,8 +67,6 @@ pub struct SessionSetup {
     pub model: Option<String>,
     /// Static constitution passed via `--append-system-prompt`.
     pub prompt: Option<String>,
-    /// Each run's most, in US dollars; `None` when no budget is set.
-    pub budget_usd: Option<f64>,
     /// The workstream this session belongs to, from the daemon's own record.
     pub workstream: Option<WorkstreamId>,
     /// Parent Lead session for spawned subagents.
@@ -492,7 +489,7 @@ pub trait HostStore: Send + Sync {
     ) -> BoxFuture<'_, Result<(), StoreError>>;
     fn open_sessions(&self) -> BoxFuture<'_, Result<Vec<SessionRecord>, StoreError>>;
 
-    /// Rebuilds mutable session configuration (`write_dirs`, `deny_read`, `model`, `budget_usd`,
+    /// Rebuilds mutable session configuration (`write_dirs`, `deny_read`, `model`,
     /// `sandbox_dir`) live on each wake. `None` keeps `record.setup`'s values.
     fn live_session_config(
         &self,

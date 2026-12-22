@@ -235,7 +235,7 @@ fn agents_need_no_setup_and_sort_now_runs_directly() {
                     | "Automatic analysis and replies"
                     | "Claude is off"
             ));
-            assert!(!text.contains("Budget per turn") && !text.contains("Claude Code is off"));
+            assert!(!text.contains("Claude Code is off"));
         }
     }
     h.state.events.push(domain::Event {
@@ -244,6 +244,27 @@ fn agents_need_no_setup_and_sort_now_runs_directly() {
     });
     h.label("Sort now");
     assert!(matches!(h.commands.last(), Some(Command::Sort)));
+}
+
+#[test]
+fn tools_settings_keep_parallel_sessions_without_spending_controls() {
+    let mut h = Harness::new(state());
+    h.size.y = 2200.;
+    h.live.go(Tools);
+    let labels = h.frame(vec![]);
+    for name in ["Models", "Parallel sessions"] {
+        assert!(labels.iter().any(|(text, _)| text == name));
+    }
+    for (text, _) in labels {
+        assert!(!matches!(
+            text.as_str(),
+            "Spending limits" | "Budget per turn" | "All agents per day"
+        ));
+        assert!(!text.contains("reserved or unconfirmed"));
+    }
+    h.label("0");
+    h.label("Save changes");
+    assert!(matches!(h.commands.last(), Some(Command::Configure(s)) if s.children == 0));
 }
 
 #[test]

@@ -1134,7 +1134,6 @@ async fn sensitive_dynamic_read_triggers_permission_ask_and_allows_when_person_a
             cwd: PathBuf::from("/tmp"),
             model: None,
             prompt: Some("sys".into()),
-            budget: None,
             mcp_config: PathBuf::from("/tmp/mcp.json"),
             hook: Some(armageddon_agents::mcp::hook::command(
                 "armctl",

@@ -15,7 +15,7 @@ use armageddon_agents::claude::argv::{
 use armageddon_agents::claude::env::{ADDED, KEPT};
 use armageddon_agents::claude::{ClaudeInference, ClaudeRuntime};
 use armageddon_agents::{
-    AgentKind, Budget, HookCommand, InferenceRequest, McpConfigFile, McpServer, RoleKind, RoleSpec,
+    AgentKind, HookCommand, InferenceRequest, McpConfigFile, McpServer, RoleKind, RoleSpec,
     SpecError, SubagentCapability,
 };
 use common::*;
@@ -46,7 +46,6 @@ fn request(kind: AgentKind) -> InferenceRequest {
         model: None,
         system_prompt: "PROMPT".into(),
         prompt: "the events".into(),
-        budget: Some(Budget::usd(0.05).unwrap()),
         timeout: Duration::from_secs(60),
     }
 }
@@ -70,25 +69,25 @@ fn render(title: &str, args: &[String]) -> String {
     out
 }
 
-/// Every role's command lines, one argument a line (`""` for an empty one): as the daemon
-/// runs them by default, with no budget, then a session and a call with one.
+/// Every role's command lines, one argument per line.
 fn all_argv() -> String {
     let cwd = Path::new(CWD);
     let mut out = String::new();
     for (role, cap) in ALL_ROLES {
+        if !out.is_empty() {
+            out.push('\n');
+        }
         let name = role_label(role, cap);
         match RoleSpec::of(role, cap).kind {
             RoleKind::Inference => {
-                let mut r = request(role);
-                r.budget = None;
+                let r = request(role);
                 out += &render(
                     &format!("{name}: a call"),
                     &inference_args(&r, &schema()).unwrap(),
                 );
             }
             RoleKind::Session => {
-                let mut s = spec(role, cap, cwd);
-                s.budget = None;
+                let s = spec(role, cap, cwd);
                 out += &render(
                     &format!("{name}: start"),
                     &session_args(&s, Start::New).unwrap(),
@@ -100,48 +99,13 @@ fn all_argv() -> String {
                 out += &render(&format!("{name}: Open live"), &open_live_args(&s).unwrap());
             }
         }
-        out.push('\n');
     }
-    out += &render(
-        "lead: start, with a budget",
-        &session_args(
-            &spec(AgentKind::Lead, SubagentCapability::ReadOnly, cwd),
-            Start::New,
-        )
-        .unwrap(),
-    );
-    out += &render(
-        "categorizer: a call, with a budget",
-        &inference_args(&request(AgentKind::Categorizer), &schema()).unwrap(),
-    );
     out
 }
 
-/// No budget is the default (the person's choice, 16 Dec): no command line carries one.
 #[test]
-fn with_no_budget_no_command_line_has_max_budget_usd() {
-    let mut s = spec(
-        AgentKind::Subagent,
-        SubagentCapability::WriteFolders,
-        Path::new(CWD),
-    );
-    s.budget = None;
-    let mut r = request(AgentKind::Categorizer);
-    r.budget = None;
-    let lines = [
-        session_args(&s, Start::New).unwrap(),
-        session_args(&s, Start::Resume).unwrap(),
-        open_live_args(&s).unwrap(),
-        inference_args(&r, &schema()).unwrap(),
-    ];
-    for a in &lines {
-        assert!(!a.iter().any(|x| x.contains("budget")), "{a:?}");
-    }
-    // With one, the flag and its value.
-    s.budget = Some(Budget::usd(0.5).unwrap());
-    let a = session_args(&s, Start::New).unwrap();
-    let i = a.iter().position(|x| x == "--max-budget-usd").unwrap();
-    assert_eq!(a[i + 1], "0.5");
+fn no_command_line_sets_a_spending_limit() {
+    assert!(!all_argv().contains("--max-budget-usd"));
 }
 
 #[test]

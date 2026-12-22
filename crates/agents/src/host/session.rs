@@ -44,7 +44,7 @@ use super::tools::HostRun;
 use super::transcript::{cut, cut_short, outcome, tool_call, words};
 use super::{Begin, Cmd, HostError, PinTold, Reply, Shared};
 use crate::governor::day::micros;
-use crate::governor::{RunId, Ticket, Waiting};
+use crate::governor::{RunId, Ticket};
 use crate::mcp::catalogue::{AskUser, BridgeRequest};
 use crate::mcp::host::ToolResult;
 use crate::mcp::result::{DATA_NOTE, text_with};
@@ -53,17 +53,11 @@ use crate::model::{AgentEvent, RunResult};
 use crate::permissions::{DecideError, Ended, Expiry, Permissions, Prompt, PromptId, RunFacts};
 use crate::prompt::{Nonce, PromptError, data_json};
 use crate::runtime::SessionHandle;
-use crate::spec::{Budget, SessionSpec};
+use crate::spec::SessionSpec;
 use armageddon_proto::local_api::agents::transcript::{Entry, EntryWhat, ResumedWhy, ToolCall};
 use armageddon_proto::local_api::agents::{
     Failure, Held, MAX_FAILURE_CHARS, MAX_SUMMARY_CHARS, SessionState,
 };
-
-/// How often a queued session reads why the governor holds it.
-const HELD_EVERY: Duration = Duration::from_secs(1);
-
-/// Claude Code's `result` subtype for a run that reached `--max-budget-usd`.
-const OVER_BUDGET: &str = "error_max_budget_usd";
 
 pub(super) fn spawn(shared: Arc<Shared>, id: HostSessionId, rx: mpsc::Receiver<Cmd>, begin: Begin) {
     shared.running.fetch_add(1, Ordering::SeqCst);
@@ -361,36 +355,21 @@ fn answer_first(rec: &SessionRecord) -> &'static str {
     }
 }
 
-pub(super) fn held(w: Option<Waiting>) -> Held {
-    match w {
-        Some(Waiting::RoleDay { .. } | Waiting::TotalDay { .. }) => Held::DayBudget,
-        _ => Held::AtOnce,
-    }
-}
-
 fn couldnt_start(e: &str) -> Failure {
     Failure::Error {
         text: cut(&format!("couldn't start the agent: {e}"), MAX_FAILURE_CHARS),
     }
 }
 
-/// A `Result` that says the run failed: its own words, or its budget reached.
-fn failure_of(r: &RunResult, budget: Option<Budget>) -> (Failure, bool) {
-    if r.subtype == OVER_BUDGET {
-        let most_micros = budget.and_then(|b| micros(b.as_usd())).unwrap_or(0);
-        return (Failure::Budget { most_micros }, false);
-    }
+fn failure_of(r: &RunResult) -> Failure {
     let text = r
         .startup_failure_reason
         .clone()
         .or_else(|| r.errors.first().cloned())
         .unwrap_or_else(|| r.subtype.clone());
-    (
-        Failure::Error {
-            text: cut(&text, MAX_FAILURE_CHARS),
-        },
-        true,
-    )
+    Failure::Error {
+        text: cut(&text, MAX_FAILURE_CHARS),
+    }
 }
 
 impl Task {
@@ -801,29 +780,18 @@ impl Task {
             if live_cfg.model.is_some() {
                 rec.setup.model = live_cfg.model;
             }
-            if live_cfg.budget_usd.is_some() {
-                rec.setup.budget_usd = live_cfg.budget_usd;
-            }
         }
-        // A permit reserves this budget. A settings change during the wait
-        // applies only to the next run, never to this permit's launch.
-        let (model, dollars) = match self.shared.snapshot(rec.setup.kind) {
-            Some((model, dollars)) => (Some(model), dollars),
-            None => (rec.setup.model.clone(), rec.setup.budget_usd),
-        };
-        let budget = match dollars.map(Budget::usd).transpose() {
-            Ok(b) => b,
-            Err(e) => return self.fail(rec, couldnt_start(&e.to_string()), false).await,
-        };
+        let model = self
+            .shared
+            .snapshot(rec.setup.kind)
+            .or_else(|| rec.setup.model.clone());
         let ticket = Ticket {
             kind: rec.setup.kind,
             session: rec.claude.clone(),
-            budget,
             resumed,
         };
         let rt = Arc::clone(&self.shared.parts.runtime);
         let mut admit = Box::pin(async move { rt.admit(ticket).await });
-        let mut tick = tokio::time::interval(HELD_EVERY);
         let admitted = loop {
             tokio::select! {
                 biased;
@@ -893,17 +861,6 @@ impl Task {
                     // Not reached: the map holds a sender while the task runs.
                     None => return After::Lost,
                 },
-                _ = tick.tick() => {
-                    let why = held(self.shared.parts.runtime.waiting(rec.claude.as_str()));
-                    if let SessionState::Queued { why: was, since } = rec.state
-                        && was != why
-                    {
-                        rec.state = SessionState::Queued { why, since };
-                        if self.save(&rec).await.is_err() {
-                            return After::Lost;
-                        }
-                    }
-                }
             }
         };
         if *self.shared.closing.borrow() {
@@ -954,7 +911,6 @@ impl Task {
             cwd: rec.setup.cwd.clone(),
             model,
             prompt: rec.setup.prompt.clone(),
-            budget,
             mcp_config: launch.mcp_config.clone(),
             hook: launch.hook.clone(),
             write_dirs: launch.write_dirs.clone(),
@@ -1315,10 +1271,7 @@ impl Task {
                 .await;
         }
         match run.last {
-            Some(r) if r.is_error => {
-                let (why, retry) = failure_of(&r, budget);
-                self.fail_run(rec, why, retry).await
-            }
+            Some(r) if r.is_error => self.fail_run(rec, failure_of(&r), true).await,
             last => {
                 // The turn ended well: a second restart inside a later run is a new one.
                 rec.resumed_after_restart = false;

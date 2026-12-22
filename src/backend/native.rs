@@ -22,7 +22,6 @@ pub(super) fn run(
     kind: &str,
     w: &Workspace,
     body: &str,
-    budget: f64,
     cancel: &AtomicBool,
 ) -> Result<String, String> {
     let bash = kind == "Bash";
@@ -118,8 +117,6 @@ pub(super) fn run(
             "json",
             "--max-turns",
             "1",
-            "--max-budget-usd",
-            &(if bash { 0.01 } else { budget }).to_string(),
         ]);
     // Code points keep user content out of argv and slash-command parsing.
     let chars: Vec<u32> = body.chars().map(u32::from).collect();
@@ -249,7 +246,7 @@ mod tests {
         let result = run(
             "Bash", &Workspace::default(),
             r#"test ! -r ../outside && test ! -d .git && test -z "$SSH_AUTH_SOCK" && printf 'isolated'"#,
-            1., &AtomicBool::new(false),
+            &AtomicBool::new(false),
         ).unwrap();
         assert_eq!(result, "isolated");
     }

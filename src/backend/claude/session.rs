@@ -1,8 +1,7 @@
 use super::*;
 use crate::runtime::{self, cli};
 use agent::{
-    AgentEvent, AgentKind, AgentRuntime, Budget, BuiltinTool, PermissionAnswer, SessionId,
-    SessionSpec,
+    AgentEvent, AgentKind, AgentRuntime, BuiltinTool, PermissionAnswer, SessionId, SessionSpec,
     claude::{ClaudeRuntime, user_mcp::load_selected_user_mcps},
     mcp::{Bounds, RunRef, Server, endpoint::Endpoint, hook},
     permissions::{PreAllowed, RunFacts, builtin},
@@ -78,9 +77,6 @@ pub(in crate::backend) fn run(
         .build()
         .map_err(err)?;
     rt.block_on(async {
-        if !(0.01..=50.).contains(&input.settings.budget_usd) {
-            return Err("Invalid Claude spending limit".into());
-        }
         if matches!(task.role.as_str(), "Sort" | "Hat") {
             return classify(client, input, cancel).await;
         }
@@ -258,7 +254,6 @@ async fn once(
         prompt: Some(format!(
             "{system}\nReply in natural language. Use the Armageddon MCP tools for all proposals, questions and delegation. Event references are in reference. Bridge params and payload use numeric event and string body, plus depends_on (other numeric event IDs) for writes. Only the listed capabilities are available. Use absolute file paths. Never push or contact a provider via Bash."
         )),
-        budget: Some(Budget::usd(input.settings.budget_usd).map_err(err)?),
         mcp_config,
         hook: None,
         write_dirs: vec![],
@@ -524,7 +519,6 @@ async fn drive(
                     return Err(match r.startup_failure_reason.as_deref(){
                         Some("sandbox_required_unavailable")=>"Claude Code’s Bash sandbox is unavailable. Check its dependencies or disable Bash.".into(),
                         _ if r.result.as_deref().is_some_and(|e|e.starts_with("Not logged in"))||r.errors.iter().any(|e|e.contains("Not logged in"))=>cli::login_error().into(),
-                        _ if r.subtype=="error_max_budget_usd"=>"Claude Code reached this turn’s spending limit.".into(),
                         _=>format!("Claude Code turn failed ({})",r.subtype)
                     });
                 }
@@ -587,7 +581,6 @@ async fn classify(
         model: input.settings.models.get("Sort").cloned(),
         system_prompt,
         prompt: String::from_utf8(runtime::context(&input, None, None)?).map_err(err)?,
-        budget: Some(Budget::usd(input.settings.budget_usd).map_err(err)?),
         timeout: Duration::from_secs(300),
     };
     let call = driver.generate_json(req, schema.clone());

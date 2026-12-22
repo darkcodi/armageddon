@@ -4,7 +4,6 @@ use super::*;
 pub(super) struct ToolEdit {
     permissions: BTreeMap<String, Policy>,
     models: BTreeMap<String, String>,
-    limits: BTreeMap<String, String>,
     concurrency: usize,
     children: usize,
 }
@@ -55,46 +54,10 @@ fn tool_permissions(s: &Settings) -> BTreeMap<String, Policy> {
 }
 
 impl ToolEdit {
-    fn amounts(&self) -> Option<BTreeMap<String, f64>> {
-        self.limits
-            .iter()
-            .filter(|(_, v)| !v.trim().is_empty())
-            .map(|(key, v)| {
-                let value = v.trim().parse::<f64>().ok()?;
-                let max = if key.to_lowercase().ends_with("daily") {
-                    100000.
-                } else {
-                    50.
-                };
-                (0.01..=max).contains(&value).then(|| (key.clone(), value))
-            })
-            .collect()
-    }
-
     fn from(s: &Settings) -> Self {
         Self {
             permissions: tool_permissions(s),
             models: s.models.clone(),
-            limits: [
-                "Daily",
-                "Lead",
-                "Lead daily",
-                "Subagent",
-                "Subagent daily",
-                "Sort",
-                "Sort daily",
-            ]
-            .into_iter()
-            .map(|key| {
-                (
-                    key.into(),
-                    s.limits
-                        .get(key)
-                        .map(ToString::to_string)
-                        .unwrap_or_default(),
-                )
-            })
-            .collect(),
             concurrency: s.concurrency,
             children: s.children,
         }
@@ -344,30 +307,6 @@ impl Desktop<'_> {
             }
             a.y += 50.;
         }
-        a.subhead("Spending limits");
-        let (spent, reserved) = self.s.today(None, domain::now());
-        a.note(&format!("Today · ${spent:.2} reported · ${reserved:.2} reserved or unconfirmed. Daily limits reset at local midnight."));
-        a.y += 14.;
-        a.note(&format!(
-            "Amounts in USD. Leave a daily limit blank for no cap. Blank turn limits use ${:.2}.",
-            self.s.settings.budget_usd
-        ));
-        a.y += 14.;
-        for (key, name) in [
-            ("Daily", "All agents per day"),
-            ("Lead", "Lead per turn"),
-            ("Lead daily", "Lead per day"),
-            ("Subagent", "Subagent per turn"),
-            ("Subagent daily", "Subagents per day"),
-            ("Sort", "Sorting Hat per turn"),
-            ("Sort daily", "Sorting Hat per day"),
-        ] {
-            let value = draft.limits.entry(key.into()).or_default();
-            a.field(name, value, "Default", 42.);
-        }
-        if draft.amounts().is_none() {
-            a.note("Enter a positive amount up to $50 per turn or $100,000 per day.");
-        }
         self.v.tools = (draft != current).then_some(draft);
     }
 
@@ -378,17 +317,15 @@ impl Desktop<'_> {
             rect(right - 142., 16., 142., 37.),
             "Save changes",
             "",
-            primary(dirty && self.v.tools.as_ref().is_some_and(|d| d.amounts().is_some())),
+            primary(dirty),
         );
         let shortcut = bar.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S));
         if (save || shortcut)
             && let Some(draft) = &self.v.tools
-            && let Some(limits) = draft.amounts()
         {
             let mut settings = self.s.settings.clone();
             settings.tools.clone_from(&draft.permissions);
             settings.models.clone_from(&draft.models);
-            settings.limits = limits;
             settings.concurrency = draft.concurrency;
             settings.children = draft.children;
             (self.send)(Command::Configure(settings));

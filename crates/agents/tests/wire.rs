@@ -426,12 +426,12 @@ async fn a_crash_mid_turn_gives_its_code() {
 }
 
 #[tokio::test]
-async fn a_spent_budget_is_an_error_result() {
+async fn an_error_result_keeps_the_message_and_reported_cost() {
     let d = Dirs::new(&json!({
         "on_start": [init()],
         "turns": [[
-            {"emit": {"type": "result", "subtype": "error_max_budget_usd", "is_error": true,
-                "errors": ["Reached maximum budget ($0.0001)"], "total_cost_usd": 0.00026,
+            {"emit": {"type": "result", "subtype": "error_max_turns", "is_error": true,
+                "errors": ["Reached maximum number of turns"], "total_cost_usd": 0.00026,
                 "usage": {"input_tokens": 1, "output_tokens": 1}}},
             {"exit": 1},
         ]]
@@ -450,7 +450,7 @@ async fn a_spent_budget_is_an_error_result() {
         })
         .unwrap();
     assert!(r.is_error);
-    assert_eq!(r.errors, ["Reached maximum budget ($0.0001)"]);
+    assert_eq!(r.errors, ["Reached maximum number of turns"]);
     assert_eq!(r.cost_usd, Some(0.00026));
     assert_eq!(
         ev.last(),

@@ -138,7 +138,7 @@ pub(super) fn execute(
         if key == "Bash" && p.payload != json!([w.folder, w.files]) {
             return Err("File selection has changed".into());
         }
-        return native::run(key, w, &p.body, s.settings.budget_usd, cancel);
+        return native::run(key, w, &p.body, cancel);
     }
     let name = key.strip_prefix("mcp:").ok_or("Unsupported tool")?;
     let params = &p.payload["params"];

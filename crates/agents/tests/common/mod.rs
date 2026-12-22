@@ -6,8 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use armageddon_agents::{
-    AgentEvent, AgentKind, Budget, HookCommand, SessionHandle, SessionId, SessionSpec,
-    SubagentCapability,
+    AgentEvent, AgentKind, HookCommand, SessionHandle, SessionId, SessionSpec, SubagentCapability,
 };
 use serde_json::Value;
 
@@ -110,7 +109,6 @@ pub fn spec(kind: AgentKind, capability: SubagentCapability, cwd: &Path) -> Sess
         cwd: cwd.to_owned(),
         model: None,
         prompt: Some("PROMPT".into()),
-        budget: Some(Budget::usd(0.5).unwrap()),
         mcp_config: MCP_CONFIG.into(),
         hook: Some(hook()),
         write_dirs: Vec::new(),

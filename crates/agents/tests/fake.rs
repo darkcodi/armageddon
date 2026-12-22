@@ -8,8 +8,8 @@ use std::path::Path;
 
 use armageddon_agents::fake::{FakeInference, FakeRuntime, HostAction, Script, Step};
 use armageddon_agents::{
-    AgentEvent, AgentKind, AgentRuntime, Budget, InferenceError, InferenceRequest,
-    PermissionAnswer, RequestId, RunResult, RuntimeError, SubagentCapability, generate,
+    AgentEvent, AgentKind, AgentRuntime, InferenceError, InferenceRequest, PermissionAnswer,
+    RequestId, RunResult, RuntimeError, SubagentCapability, generate,
 };
 use common::*;
 use serde::Deserialize;
@@ -37,9 +37,9 @@ fn script() -> Script {
             ],
             vec![Step::Hang],
             vec![Step::Emit(AgentEvent::Result(RunResult {
-                subtype: "error_max_budget_usd".into(),
+                subtype: "error_max_turns".into(),
                 is_error: true,
-                errors: vec!["Reached maximum budget ($0.5)".into()],
+                errors: vec!["Reached maximum number of turns".into()],
                 ..RunResult::default()
             }))],
             vec![Step::Exit(1)],
@@ -140,7 +140,7 @@ async fn a_script_replays_identically() {
     });
     assert_eq!(
         interrupted.collect::<Vec<_>>(),
-        ["success", "error_during_execution", "error_max_budget_usd"]
+        ["success", "error_during_execution", "error_max_turns"]
     );
 }
 
@@ -205,7 +205,6 @@ async fn fake_inference_answers_in_order_and_records() {
         model: None,
         system_prompt: "Summarise.".into(),
         prompt: "events".into(),
-        budget: Some(Budget::usd(0.01).unwrap()),
         timeout: std::time::Duration::from_secs(5),
     };
     let g = w(generate::<Summary>(&inf, req.clone())).await.unwrap();

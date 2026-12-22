@@ -80,7 +80,7 @@ impl Task {
         let deny_read = launch.deny_read.clone();
         let sandbox_dir = live_rec.setup.sandbox_dir.clone();
         let model = cfg_model
-            .or_else(|| self.shared.snapshot(live_rec.setup.kind).map(|(m, _)| m))
+            .or_else(|| self.shared.snapshot(live_rec.setup.kind))
             .or_else(|| live_rec.setup.model.clone());
         let spec = SessionSpec {
             disabled: vec![],
@@ -91,7 +91,6 @@ impl Task {
             cwd: live_rec.setup.cwd.clone(),
             model,
             prompt: live_rec.setup.prompt.clone(),
-            budget: None,
             mcp_config: launch.mcp_config.clone(),
             hook: launch.hook.clone(),
             write_dirs,

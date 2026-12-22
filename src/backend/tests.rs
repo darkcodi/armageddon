@@ -579,7 +579,7 @@ task=data["task"]
 assert task!="/compact"
 assert data["role"]=="Lead" and "--no-session-persistence" not in args
 assert args[args.index("--autocompact")+1]=="auto"
-assert float(args[args.index("--max-budget-usd")+1])==1
+assert "--max-budget-usd" not in args
 assert "--strict-mcp-config" in args and "--permission-prompt-tool" in args and "--input-format" in args
 cwd=pathlib.Path.cwd()
 assert cwd.name==str(data["stream"]) and str(cwd)!=os.environ["TMPDIR"]
@@ -1717,22 +1717,27 @@ fn failed_and_retried_children_each_wake_once() {
 }
 
 #[test]
-fn daily_caps_count_pending_runs_and_scope_usage() {
+fn old_spending_settings_and_reservations_are_ignored_on_reload() {
     let mut s = seeded();
-    s.settings.limits.insert("Daily".into(), 1.5);
-    s.settings.limits.insert("Lead daily".into(), 1.2);
-    let first = s.queue(1, "Lead", "First".into(), vec![]);
-    first.started = Some(100000);
-    first.reserved = 1.;
-    let lead = s.queue(2, "Lead", "Second".into(), vec![]).clone();
-    let child = s.queue(1, "Subagent", "Review".into(), vec![]).clone();
-    assert!((s.available(&lead, 100000).unwrap() - 0.2).abs() < 1e-6);
-    assert_eq!(s.available(&child, 100000), Some(0.5));
-    s.tasks[0].cost = Some(0.5);
-    assert_eq!(s.available(&child, 100000), Some(1.));
-    s.tasks[0].cost = Some(1.5);
-    assert_eq!(s.available(&child, 100000), None);
-    assert_eq!(s.available(&child, 200000), Some(1.));
+    let settings = serde_json::from_value(serde_json::json!({
+        "budget_usd": 0, "limits": {"Lead": 0, "Daily": 0},
+        "models": {"Lead": "sonnet"}, "concurrency": 2, "children": 0
+    }))
+    .unwrap();
+    s.command(Command::Configure(settings)).unwrap();
+    assert_eq!(s.settings.models["Lead"], "sonnet");
+    assert_eq!((s.settings.concurrency, s.settings.children), (2, 0));
+    let saved = serde_json::to_value(&s.settings).unwrap();
+    assert!(saved.get("budget_usd").is_none() && saved.get("limits").is_none());
+
+    let mut old = serde_json::to_value(s.queue(1, "Lead", "First".into(), vec![])).unwrap();
+    old["started"] = 100000.into();
+    old["reserved"] = 1.0.into();
+    old["cost"] = 0.5.into();
+    let task: Task = serde_json::from_value(old).unwrap();
+    assert_eq!(task.cost, Some(0.5));
+    let saved = serde_json::to_value(task).unwrap();
+    assert!(saved.get("reserved").is_none() && saved.get("started").is_none());
 }
 
 #[test]

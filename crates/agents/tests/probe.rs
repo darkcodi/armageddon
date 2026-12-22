@@ -1,4 +1,4 @@
-//! `probe::run` against `fake-claude`: costs, the budget stop, a hanging check, a missing
+//! `probe::run` against `fake-claude`: costs, a hanging check, a missing
 //! `claude`, and cleanup. CI never runs a real Claude; the verdicts are tested on recordings
 //! in `probe_fixtures.rs`.
 
@@ -106,32 +106,26 @@ fn listing(dir: &Path) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn costs_add_up_per_check_and_in_all_and_the_budget_stops_the_rest() {
-    let p = Probe::new(&paid(0.25));
-    let mut cfg = p.config(&["budget", "mcp", "hooks"]);
-    cfg.budget_usd = 0.4;
-    let r = run(cfg).await;
+async fn reported_costs_add_up_without_skipping_later_checks() {
+    let p = Probe::new(&paid(1.25));
+    let r = run(p.config(&["mcp", "hooks"])).await;
     let names: Vec<&str> = r.checks.iter().map(|c| c.name.as_str()).collect();
-    assert_eq!(names, ["budget", "mcp", "hooks"]);
-    assert!((r.checks[0].cost_usd - 0.25).abs() < 1e-9, "{r:#?}");
-    assert!((r.checks[1].cost_usd - 0.25).abs() < 1e-9);
-    assert!((r.cost_usd - 0.5).abs() < 1e-9);
+    assert_eq!(names, ["mcp", "hooks"]);
+    assert_eq!(r.checks[0].cost_usd, 1.25);
+    assert_eq!(r.checks[1].cost_usd, 1.25);
+    assert_eq!(r.cost_usd, 2.5);
     // The wire, as it went: what was sent, what came back, and stderr.
     let run = &r.checks[0].evidence.runs[0];
     assert_eq!(run.label, "product");
     assert_eq!(run.sent.len(), 1, "{:?}", run.sent);
-    assert!(run.sent[0].contains("three sentences about tides"));
+    assert!(run.sent[0].contains("probe-mcp"));
     assert_eq!(run.out.len(), 2, "{:?}", run.out);
     assert!(
-        run.out[1].contains(r#""total_cost_usd":0.25"#),
+        run.out[1].contains(r#""total_cost_usd":1.25"#),
         "{:?}",
         run.out
     );
     assert_eq!(run.stderr, ["a diagnostic"]);
-    let last = &r.checks[2];
-    assert_eq!(last.verdict.status, Status::Untested);
-    assert!(last.verdict.why.contains("budget"), "{}", last.verdict.why);
-    assert_eq!(last.cost_usd, 0.0);
     assert!(!r.passed());
 }
 

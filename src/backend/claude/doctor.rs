@@ -40,9 +40,6 @@ pub struct Args {
     /// Write each check's report and evidence, scrubbed, into this folder.
     #[arg(long, value_name = "DIR", requires = "probe")]
     evidence: Option<PathBuf>,
-    /// The most the probe may spend, in dollars.
-    #[arg(long, value_name = "USD", default_value_t = 1.0)]
-    budget: f64,
     /// How long one check may take, in seconds.
     #[arg(long, value_name = "SECONDS", default_value_t = 240)]
     deadline: u64,
@@ -117,7 +114,6 @@ pub fn run(args: Args) -> ExitCode {
     }
     cfg.model = args.model.clone();
     cfg.only = only(&args.only);
-    cfg.budget_usd = args.budget;
     cfg.deadline = Duration::from_secs(args.deadline);
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()

@@ -53,6 +53,11 @@ fn an_agent_gets_the_answers_that_wait_in_one_turn() {
         prompt(&s)
     );
     s.dispatched(b, Err("Bridge offline".into()));
+    assert!(
+        prompt(&s).ends_with("One of your lookups is still open. You get its answer later."),
+        "{}",
+        prompt(&s)
+    );
     let revision = s.proposal(c).unwrap().revision;
     s.decide(c, revision, false).unwrap();
     s.command(Command::Send {
@@ -157,14 +162,14 @@ fn the_answers_to_what_a_reply_asked_for_come_in_one_turn_too() {
         p.requester = None;
         id
     };
-    for n in 1..=5 {
-        let id = read(&mut s);
+    let open = |s: &State| s.input(waiting(s)[0]).prompt.contains("still open");
+    let all = [(); 5].map(|()| read(&mut s));
+    for (n, id) in all.into_iter().enumerate() {
         s.dispatched(id, Ok(n.to_string()));
+        assert_eq!(open(&s), n < 4);
     }
-    assert_eq!(
-        told(&s),
-        [["1", "2", "3", "4", "5"].map(str::to_owned).to_vec()]
-    );
+    let texts = ["0", "1", "2", "3", "4"].map(str::to_owned);
+    assert_eq!(told(&s), [texts.to_vec()]);
     for t in s.tasks.iter_mut() {
         t.status = "Completed".into();
     }

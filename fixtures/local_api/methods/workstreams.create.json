@@ -1,0 +1,29 @@
+{
+  "request": {
+    "id": 235,
+    "method": "workstreams.create",
+    "params": {
+      "key": "new-01JFW0000000000000000PAY57",
+      "title": "PAY-57 Refund webhook retries",
+      "goal": "Recover failed refunds.",
+      "priority": "normal",
+      "links": [
+        {
+          "bridge": "jira",
+          "ref": "jira:issue:PAY-57",
+          "revision": "reviewed-PAY-57"
+        }
+      ]
+    }
+  },
+  "response": {
+    "id": 235,
+    "result": {
+      "id": "ws_01JFW0000000000000000PAY57",
+      "title": "PAY-57 Refund webhook retries",
+      "state": "next",
+      "priority": "normal",
+      "updated_at": "2026-12-15T11:24:00Z"
+    }
+  }
+}

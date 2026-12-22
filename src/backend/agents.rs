@@ -92,11 +92,51 @@ impl State {
             }
         }
         let mut capabilities = BTreeMap::new();
+        let mut declarations = BTreeMap::new();
+        let mut remaining = 64 * 1024;
         for e in &events {
             if let Some(c) = self
                 .connection(e.connection)
                 .filter(|c| c.enabled && !c.account.is_empty())
             {
+                if let Some(w) = &c.wire {
+                    if !w.online || e.data.target["deleted"] == true {
+                        continue;
+                    }
+                    if t.role == "Lead"
+                        && !declarations.contains_key(&c.id)
+                        && let Some(h) = &w.hello
+                    {
+                        let mut operations = BTreeMap::new();
+                        for (name, description, schema) in h
+                            .action_kinds
+                            .iter()
+                            .map(|d| (d.kind.as_str(), &d.description, &d.payload_schema))
+                            .chain(
+                                h.request_kinds
+                                    .iter()
+                                    .map(|d| (d.kind.as_str(), &d.description, &d.params_schema)),
+                            )
+                        {
+                            if c.policies.get(name) == Some(&Policy::Never)
+                                || !c.actions.iter().chain(&c.reads).any(|k| k == name)
+                            {
+                                continue;
+                            }
+                            let info =
+                                serde_json::json!({"description":description,"schema":schema});
+                            let size = info.to_string().len() + name.len();
+                            if size <= remaining {
+                                remaining -= size;
+                                operations.insert(name, info);
+                            }
+                        }
+                        declarations.insert(
+                            c.id,
+                            serde_json::json!({"system":h.system,"operations":operations}),
+                        );
+                    }
+                }
                 let allowed = |k: &&String| c.policies.get(*k) != Some(&Policy::Never);
                 let caps = c
                     .actions
@@ -140,6 +180,7 @@ impl State {
             events,
             history,
             capabilities,
+            declarations,
             guidelines: self.guidelines.to_vec(),
             settings: self.settings.clone(),
             ..Default::default()

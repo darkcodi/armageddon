@@ -83,9 +83,12 @@ impl eframe::App for DesktopApp {
     }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
+    if std::env::args().nth(1).as_deref() == Some("bridge") {
+        return Ok(backend::protocol::run_builtin()?);
+    }
     if std::env::args().any(|a| a == "--previews") {
-        return live::render::generate();
+        return live::render::generate().map(|()| std::process::ExitCode::SUCCESS);
     }
     let demo = std::env::args().any(|a| a == "--demo");
     eframe::run_native(
@@ -114,7 +117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }))
         }),
     )?;
-    Ok(())
+    Ok(std::process::ExitCode::SUCCESS)
 }
 
 #[test]

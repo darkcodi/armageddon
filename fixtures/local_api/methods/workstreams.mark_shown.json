@@ -1,0 +1,25 @@
+{
+  "request": {
+    "id": 234,
+    "method": "workstreams.mark_shown",
+    "params": {
+      "id": "ws_01JFW0000000000000000PAY42",
+      "shown": [
+        {
+          "bridge": "slack",
+          "id": "slack:msg:C0123:1734259200.000100",
+          "revision": 1
+        },
+        {
+          "bridge": "gitlab",
+          "id": "gitlab:pipeline:pay/api#5531",
+          "revision": 1
+        }
+      ]
+    }
+  },
+  "response": {
+    "id": 234,
+    "result": {}
+  }
+}

@@ -1,0 +1,119 @@
+{
+  "request": {
+    "id": 17,
+    "method": "coverage",
+    "params": {
+      "bridge": "splunk"
+    }
+  },
+  "response": {
+    "id": 17,
+    "result": {
+      "from": "2026-12-14T11:24:00Z",
+      "to": "2026-12-15T11:24:00Z",
+      "scopes": [
+        {
+          "bridge": "splunk",
+          "scope": "saved:checkout-p95",
+          "interval_seconds": 300,
+          "health": {
+            "state": "stale",
+            "since": "2026-12-15T11:14:00Z"
+          },
+          "complete_until": "2026-12-15T10:59:00Z",
+          "last_report": {
+            "scan_id": "cp95-4471",
+            "status": "partial",
+            "received_at": "2026-12-15T11:23:02Z"
+          },
+          "timeline": [
+            {
+              "from": "2026-12-14T11:24:00Z",
+              "to": "2026-12-14T15:30:00Z",
+              "status": "complete"
+            },
+            {
+              "from": "2026-12-14T15:30:00Z",
+              "to": "2026-12-14T16:10:00Z",
+              "status": "partial"
+            },
+            {
+              "from": "2026-12-14T16:10:00Z",
+              "to": "2026-12-15T02:10:00Z",
+              "status": "complete"
+            },
+            {
+              "from": "2026-12-15T02:50:00Z",
+              "to": "2026-12-15T10:59:00Z",
+              "status": "complete"
+            },
+            {
+              "from": "2026-12-15T10:59:00Z",
+              "to": "2026-12-15T11:23:00Z",
+              "status": "partial"
+            }
+          ],
+          "gaps": [
+            {
+              "from": "2026-12-15T02:10:00Z",
+              "to": "2026-12-15T02:50:00Z"
+            },
+            {
+              "from": "2026-12-15T11:23:00Z",
+              "to": "2026-12-15T11:24:00Z"
+            }
+          ],
+          "events": 1204,
+          "late": 3,
+          "failed_scans": 0
+        },
+        {
+          "bridge": "splunk",
+          "scope": "saved:payments-5xx",
+          "interval_seconds": 300,
+          "health": {
+            "state": "stale",
+            "since": "2026-12-15T11:14:00Z"
+          },
+          "complete_until": "2026-12-15T10:59:00Z",
+          "last_report": {
+            "scan_id": "p5xx-4470",
+            "status": "partial",
+            "received_at": "2026-12-15T11:23:01Z"
+          },
+          "timeline": [
+            {
+              "from": "2026-12-14T11:24:00Z",
+              "to": "2026-12-15T07:10:00Z",
+              "status": "complete"
+            },
+            {
+              "from": "2026-12-15T07:10:00Z",
+              "to": "2026-12-15T07:55:00Z",
+              "status": "failed"
+            },
+            {
+              "from": "2026-12-15T07:55:00Z",
+              "to": "2026-12-15T10:59:00Z",
+              "status": "complete"
+            },
+            {
+              "from": "2026-12-15T10:59:00Z",
+              "to": "2026-12-15T11:23:00Z",
+              "status": "partial"
+            }
+          ],
+          "gaps": [
+            {
+              "from": "2026-12-15T11:23:00Z",
+              "to": "2026-12-15T11:24:00Z"
+            }
+          ],
+          "events": 87,
+          "late": 0,
+          "failed_scans": 1
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,233 @@
+{
+  "request": {
+    "id": 143,
+    "method": "subscribe",
+    "params": {
+      "topic": "notifications"
+    }
+  },
+  "response": {
+    "id": 143,
+    "result": {
+      "topic": "notifications",
+      "seq": 61,
+      "snapshot": []
+    }
+  },
+  "pushes": [
+    {
+      "topic": "notifications",
+      "seq": 62,
+      "data": {
+        "at": "2026-12-15T11:21:00Z",
+        "what": "asked",
+        "ask": {
+          "id": "ask_01JFQ00000000000000SPLUNK1",
+          "session": "ses_01JFN0000000000INVESTIGAT1",
+          "workstream": {
+            "id": "ws_01JFW000000000000000CHK231",
+            "title": "Checkout latency after v2.31.0"
+          },
+          "asked_at": "2026-12-15T11:21:00Z",
+          "what": {
+            "ask": "permission",
+            "tool": {
+              "text": "mcp__armageddon__bridge_request",
+              "chars": 31
+            },
+            "call": {
+              "call": "bridge",
+              "bridge": "splunk",
+              "kind": "search",
+              "params": "{\"limit\":50,\"query\":\"index=checkout earliest=-1h | stats p95(duration) by endpoint\",\"scope\":null}",
+              "why": {
+                "text": "To confirm, I need p95 by endpoint for the last hour.",
+                "chars": 53
+              }
+            },
+            "always_allow": {
+              "rule": "bridge_request",
+              "bridge": "splunk",
+              "kind": "search"
+            }
+          },
+          "state": {
+            "state": "waiting"
+          },
+          "needs_you": true,
+          "kind": "subagent"
+        },
+        "show": "banner_and_sound"
+      }
+    },
+    {
+      "topic": "notifications",
+      "seq": 63,
+      "data": {
+        "at": "2026-12-15T11:23:48Z",
+        "what": "countdown_started",
+        "proposal": {
+          "id": "prop_01JFP000000000000000000005",
+          "created_at": "2026-12-15T11:23:48Z",
+          "what": {
+            "type": "action",
+            "bridge": "slack",
+            "kind": "message.react",
+            "revision": 1,
+            "gist": {
+              "on": "slack:msg:C0789:1797333600.000300",
+              "emoji": "eyes"
+            }
+          },
+          "about": {
+            "id": "U0PRIYA",
+            "name": "priya",
+            "display_name": "Priya Nair"
+          },
+          "place": {
+            "label": "#infra-deploys",
+            "ref": "slack:channel:C0789",
+            "url": "https://acme.slack.com/archives/C0789"
+          },
+          "why_now": "Priya's deploy message: a \ud83d\udc40 says you're watching",
+          "state": {
+            "state": "counting_down",
+            "approval": {
+              "by": "countdown",
+              "at": "2026-12-15T11:23:48Z",
+              "revision": 1,
+              "idempotency_key": "act_01JFK000000000000000000005",
+              "deadline": "2026-12-15T11:39:18Z"
+            },
+            "sends_at": "2026-12-15T11:24:18Z"
+          }
+        },
+        "show": "in_app"
+      }
+    },
+    {
+      "topic": "notifications",
+      "seq": 64,
+      "data": {
+        "at": "2026-12-15T11:24:19Z",
+        "what": "sent",
+        "proposal": {
+          "id": "prop_01JFP000000000000000000005",
+          "created_at": "2026-12-15T11:23:48Z",
+          "what": {
+            "type": "action",
+            "bridge": "slack",
+            "kind": "message.react",
+            "revision": 1,
+            "gist": {
+              "on": "slack:msg:C0789:1797333600.000300",
+              "emoji": "eyes"
+            }
+          },
+          "about": {
+            "id": "U0PRIYA",
+            "name": "priya",
+            "display_name": "Priya Nair"
+          },
+          "place": {
+            "label": "#infra-deploys",
+            "ref": "slack:channel:C0789",
+            "url": "https://acme.slack.com/archives/C0789"
+          },
+          "why_now": "Priya's deploy message: a \ud83d\udc40 says you're watching",
+          "state": {
+            "state": "sent",
+            "approval": {
+              "by": "countdown",
+              "at": "2026-12-15T11:23:48Z",
+              "revision": 1,
+              "idempotency_key": "act_01JFK000000000000000000005",
+              "deadline": "2026-12-15T11:39:18Z"
+            },
+            "at": "2026-12-15T11:24:19Z",
+            "receipt": {
+              "ref": "slack:msg:C0789:1797333600.000300"
+            },
+            "confirmed": "bridge"
+          }
+        },
+        "show": "in_app"
+      }
+    },
+    {
+      "topic": "notifications",
+      "seq": 65,
+      "data": {
+        "at": "2026-12-15T11:24:30Z",
+        "what": "sent",
+        "proposal": {
+          "id": "prop_01JFP000000000000000000001",
+          "workstream": {
+            "id": "ws_01JFW0000000000000000PAY42",
+            "title": "PAY-42 Refund rounding"
+          },
+          "created_at": "2026-12-15T11:18:00Z",
+          "what": {
+            "type": "action",
+            "bridge": "slack",
+            "kind": "message.reply",
+            "revision": 1,
+            "gist": {
+              "in": "slack:msg:C0123:1734259200.000100",
+              "text": "Yes, I'm on PAY-42 now. The rounding fix is in pay/api!123 and I'll have it reviewed by Wednesday end of day."
+            }
+          },
+          "about": {
+            "id": "U0DANA",
+            "name": "dana",
+            "display_name": "Dana Kim"
+          },
+          "place": {
+            "label": "#team-payments",
+            "ref": "slack:channel:C0123",
+            "url": "https://acme.slack.com/archives/C0123"
+          },
+          "cause": {
+            "cause": "asked",
+            "by": {
+              "id": "U0DANA",
+              "name": "dana",
+              "display_name": "Dana Kim"
+            },
+            "at": "2026-12-15T09:21:00Z"
+          },
+          "why_now": "Dana asked 2 h ago, and the release is Thursday",
+          "state": {
+            "state": "sent",
+            "approval": {
+              "by": "you",
+              "at": "2026-12-15T11:24:00Z",
+              "revision": 1,
+              "idempotency_key": "act_01JFK000000000000000000001",
+              "deadline": "2026-12-15T11:39:00Z"
+            },
+            "at": "2026-12-15T11:24:30Z",
+            "receipt": {
+              "external_id": "1734261870.000900",
+              "ref": "slack:msg:C0123:1734261870.000900",
+              "url": "https://acme.slack.com/archives/C0123/p1734261870000900"
+            },
+            "confirmed": "bridge"
+          }
+        },
+        "show": "in_app"
+      }
+    },
+    {
+      "topic": "notifications",
+      "seq": 66,
+      "data": {
+        "at": "2026-12-15T11:40:00Z",
+        "what": "recovered",
+        "bridge": "gitlab",
+        "lag": "degraded",
+        "show": "in_app"
+      }
+    }
+  ]
+}

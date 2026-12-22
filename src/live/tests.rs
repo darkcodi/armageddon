@@ -778,3 +778,29 @@ fn bridges_shows_only_the_five_builtin_providers_once() {
         );
     }
 }
+
+#[test]
+fn protocol_setup_separates_a_bundled_registration_from_a_command() {
+    let mut h = Harness::new(State::default());
+    h.size.y = 1500.;
+    h.label("Connect bridge");
+    h.label("Bridge Protocol v1");
+    let rows = h.frame(vec![]);
+    for name in [
+        "Local command",
+        "Loopback URL",
+        "GitLab",
+        "Jira",
+        "Sentry",
+        "Slack",
+        "Splunk",
+    ] {
+        assert!(rows.iter().any(|(s, _)| s == name));
+    }
+    h.label("GitLab");
+    h.label("Register bridge");
+    assert!(
+        matches!(h.commands.last(),Some(Command::Connect{connection,secret}) if
+        secret.is_empty() && connection.source==Source::Protocol && connection.wire.as_ref().unwrap().mode==domain::BridgeMode::Builtin(Source::GitLab))
+    );
+}

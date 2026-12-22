@@ -1,0 +1,152 @@
+{
+  "$comment": "SPEC §8.3. Generated from crates/proto by `cargo xtask schemas`; don't edit.",
+  "$defs": {
+    "ErrorCode": {
+      "description": "An error code (SPEC §16.2). New codes may appear within v1.",
+      "examples": [
+        "invalid_json",
+        "unauthorized",
+        "not_found",
+        "conflict",
+        "hello_required",
+        "too_large",
+        "invalid_hello",
+        "invalid_field",
+        "invalid_settings",
+        "invalid_payload",
+        "invalid_params",
+        "unknown_kind",
+        "unsupported_precondition",
+        "precondition_failed",
+        "expired",
+        "rate_limited",
+        "unavailable",
+        "upstream_error",
+        "internal"
+      ],
+      "type": "string"
+    },
+    "ErrorDetail": {
+      "description": "The error of an error body, of a rejected item in a batch, of a scan report and of an outcome (SPEC §16.1).",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ErrorCode"
+        },
+        "field": {
+          "description": "The field at fault, where there is one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "found": {
+          "description": "What a failed precondition found, as data (SPEC §12.4): a status, a head SHA, a reply's time. The remote's text: cleaned and cut to 100 characters as it is read, and absent when nothing is left. Only `precondition_failed` gives it a meaning.",
+          "maxLength": 100,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "problems": {
+          "description": "Every problem a `422` found.",
+          "items": {
+            "$ref": "#/$defs/Problem"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "retryable": {
+          "description": "Whether trying again might work. Absent, the code's default holds (SPEC §16.2).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
+    "Problem": {
+      "description": "One problem of a `422`, at a path such as `scopes[1].id` (SPEC §16.1).",
+      "properties": {
+        "message": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "message"
+      ],
+      "type": "object"
+    },
+    "Ref": {
+      "description": "system:type:key (SPEC §6.1), at most 512 bytes",
+      "maxLength": 512,
+      "pattern": "^[a-z][a-z0-9-]{0,31}:[a-z][a-z0-9_.-]{0,31}:[^\\x00-\\x20\\x7f-\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]+$",
+      "type": "string"
+    },
+    "Rejection": {
+      "description": "One item a batch rejected, by its index. A rejected item is a bridge bug: it must not be sent again unchanged.",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ErrorDetail"
+        },
+        "id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Ref"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "index": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "index",
+        "error"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The daemon's answer to `POST /v1/scans` and `POST /v1/outcomes` (SPEC §8.3, §8.4).",
+  "properties": {
+    "accepted": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "rejected": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/Rejection"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "accepted"
+  ],
+  "title": "PushResponse",
+  "type": "object"
+}

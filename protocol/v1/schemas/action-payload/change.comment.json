@@ -1,0 +1,88 @@
+{
+  "$comment": "SPEC §15.2. Generated from crates/proto by `cargo xtask schemas`; don't edit.",
+  "$defs": {
+    "ActionText": {
+      "description": "At most 40,000 characters",
+      "maxLength": 40000,
+      "type": "string"
+    },
+    "Position": {
+      "description": "A line of a diff.",
+      "properties": {
+        "line": {
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "path": {
+          "$ref": "#/$defs/RepoPath"
+        },
+        "side": {
+          "$ref": "#/$defs/Side"
+        }
+      },
+      "required": [
+        "path",
+        "line",
+        "side"
+      ],
+      "type": "object"
+    },
+    "Ref": {
+      "description": "system:type:key (SPEC §6.1), at most 512 bytes",
+      "maxLength": 512,
+      "pattern": "^[a-z][a-z0-9-]{0,31}:[a-z][a-z0-9_.-]{0,31}:[^\\x00-\\x20\\x7f-\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]+$",
+      "type": "string"
+    },
+    "RepoPath": {
+      "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",
+      "type": "string"
+    },
+    "Side": {
+      "description": "Which side of a diff a line is on.",
+      "enum": [
+        "new",
+        "old"
+      ],
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`change.comment`: a comment on an MR or PR, as a reply or on a line.",
+  "properties": {
+    "change": {
+      "$ref": "#/$defs/Ref"
+    },
+    "in_reply_to": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Ref"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The note this answers."
+    },
+    "position": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Position"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The line it is on, for an inline comment."
+    },
+    "text": {
+      "$ref": "#/$defs/ActionText"
+    }
+  },
+  "required": [
+    "change",
+    "text"
+  ],
+  "title": "ChangeComment",
+  "type": "object"
+}

@@ -1,0 +1,31 @@
+{
+  "request": {
+    "id": 259,
+    "method": "rules.edit",
+    "params": {
+      "id": "rule_01JFR000000000000000SHORT3",
+      "version": 2,
+      "name": "Keep Slack replies under two sentences"
+    }
+  },
+  "response": {
+    "id": 259,
+    "result": {
+      "id": "rule_01JFR000000000000000SHORT3",
+      "name": "Keep Slack replies under two sentences",
+      "does": {
+        "does": "guide",
+        "bridge": "slack",
+        "kind": "message.reply"
+      },
+      "origin": {
+        "origin": "you_said",
+        "at": "2026-12-02T09:10:00Z"
+      },
+      "enabled": true,
+      "applied": 31,
+      "version": 3,
+      "updated_at": "2026-12-15T11:24:00Z"
+    }
+  }
+}

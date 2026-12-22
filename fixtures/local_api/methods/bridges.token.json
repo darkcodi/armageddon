@@ -1,0 +1,15 @@
+{
+  "request": {
+    "id": 10,
+    "method": "bridges.token",
+    "params": {
+      "id": "splunk"
+    }
+  },
+  "response": {
+    "id": 10,
+    "result": {
+      "token": "armb_TESTONLYnotarealtoken0000000000000000000"
+    }
+  }
+}

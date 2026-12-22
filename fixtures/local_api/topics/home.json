@@ -1,0 +1,56 @@
+{
+  "request": {
+    "id": 313,
+    "method": "subscribe",
+    "params": {
+      "topic": "home"
+    }
+  },
+  "response": {
+    "id": 313,
+    "result": {
+      "topic": "home",
+      "seq": 10,
+      "snapshot": {
+        "proposals": [
+          {
+            "id": "wsp_01JFW0000000000000000PROP1",
+            "title": "PAY-57 Refund webhook retries",
+            "goal": "Add backoff and a dead-letter queue for failed refund webhooks.",
+            "priority": "high",
+            "event_count": 2,
+            "why": "Two linked events mention PAY-57 and request assignment.",
+            "created_at": "2026-12-15T11:04:00Z",
+            "updated_at": "2026-12-15T11:10:00Z"
+          }
+        ]
+      }
+    }
+  },
+  "pushes": [
+    {
+      "topic": "home",
+      "seq": 11,
+      "data": {
+        "change": "changed",
+        "proposal": {
+          "id": "wsp_01JFW0000000000000000PROP2",
+          "title": "Checkout alert spike",
+          "priority": "urgent",
+          "event_count": 1,
+          "why": "High-severity alert fired.",
+          "created_at": "2026-12-15T11:20:00Z",
+          "updated_at": "2026-12-15T11:20:00Z"
+        }
+      }
+    },
+    {
+      "topic": "home",
+      "seq": 12,
+      "data": {
+        "change": "removed",
+        "id": "wsp_01JFW0000000000000000PROP1"
+      }
+    }
+  ]
+}

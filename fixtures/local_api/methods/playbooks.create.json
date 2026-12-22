@@ -1,0 +1,36 @@
+{
+  "request": {
+    "id": 275,
+    "method": "playbooks.create",
+    "params": {
+      "name": "Reply drafting",
+      "enabled": true,
+      "model": "sonnet",
+      "budget": {
+        "max_runs_per_hour": 3,
+        "max_open_per_subject": 1
+      },
+      "preset": "reply",
+      "prompt": "A direct message or mention asks a question directed at me. Read the thread and draft a concise reply in my voice.",
+      "autonomy": "propose_only"
+    }
+  },
+  "response": {
+    "id": 275,
+    "result": {
+      "id": "pb_01JFW000000000000000REPLY1",
+      "name": "Reply drafting",
+      "enabled": true,
+      "model": "sonnet",
+      "budget": {
+        "max_runs_per_hour": 3,
+        "max_open_per_subject": 1
+      },
+      "preset": "reply",
+      "created_at": "2026-12-15T09:00:00Z",
+      "updated_at": "2026-12-15T09:00:00Z",
+      "prompt": "A direct message or mention asks a question directed at me. Read the thread and draft a concise reply in my voice.",
+      "autonomy": "propose_only"
+    }
+  }
+}

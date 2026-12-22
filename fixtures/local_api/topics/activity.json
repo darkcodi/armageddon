@@ -1,0 +1,520 @@
+{
+  "request": {
+    "id": 142,
+    "method": "subscribe",
+    "params": {
+      "topic": "activity"
+    }
+  },
+  "response": {
+    "id": 142,
+    "result": {
+      "topic": "activity",
+      "seq": 3300,
+      "snapshot": {
+        "items": [
+          {
+            "id": "actv_01JFA000000000000000000009",
+            "at": "2026-12-15T11:18:00Z",
+            "workstream": {
+              "id": "ws_01JFW000000000000000000BMN",
+              "title": "Billing: move to minor units"
+            },
+            "item": {
+              "type": "event",
+              "event": {
+                "bridge": "gitlab",
+                "event": {
+                  "id": "gitlab:pipeline:pay/api#5520",
+                  "kind": "pipeline.failed",
+                  "occurred_at": "2026-12-15T11:18:00Z",
+                  "scope": "project:pay/api",
+                  "subject": "gitlab:pipeline:pay/api#5520",
+                  "subject_title": "!120 Billing: move to minor units",
+                  "title": "Pipeline #5520 failed",
+                  "text": "test_proration failed: assertion `left == right` failed, left: 1666, right: 1667",
+                  "text_format": "plain",
+                  "location": {
+                    "ref": "gitlab:project:pay/api",
+                    "label": "pay/api",
+                    "url": "https://gitlab.acme.dev/pay/api"
+                  },
+                  "url": "https://gitlab.acme.dev/pay/api/-/pipelines/5520",
+                  "refs": [
+                    "gitlab:mr:pay/api!120"
+                  ],
+                  "fields": {
+                    "status": "failed",
+                    "failed_jobs": [
+                      "test_proration"
+                    ]
+                  }
+                },
+                "observed_at": "2026-12-15T11:18:00Z",
+                "received_at": "2026-12-15T11:18:00Z",
+                "revised_at": "2026-12-15T11:18:00Z",
+                "revision": 1
+              }
+            },
+            "workstream_id": "ws_01JFW000000000000000000BMN"
+          },
+          {
+            "id": "actv_01JFA000000000000000000008",
+            "at": "2026-12-15T11:06:00Z",
+            "item": {
+              "type": "workstream_change",
+              "summary": "Observed splunk stale"
+            },
+            "workstream_id": "ws_01JFW0000000000000000PAY42"
+          },
+          {
+            "id": "actv_01JFA000000000000000000007",
+            "at": "2026-12-15T11:02:00Z",
+            "workstream": {
+              "id": "ws_01JFW000000000000000CHK231",
+              "title": "Checkout latency after v2.31.0"
+            },
+            "item": {
+              "type": "event",
+              "event": {
+                "bridge": "splunk",
+                "event": {
+                  "id": "splunk:fired:search/checkout-p95:scheduler__zzz__search__RMD5a71c_at_1765796520_4466",
+                  "kind": "alert.fired",
+                  "occurred_at": "2026-12-15T11:02:00Z",
+                  "scope": "saved:checkout-p95",
+                  "subject": "splunk:search:search/checkout-p95",
+                  "subject_title": "checkout-p95",
+                  "title": "checkout-p95 above 800 ms",
+                  "text": "p95 latency on /checkout rose from 420 ms to 910 ms, 4 min after v2.31.0 reached production. Top contributor: /payments/authorize.",
+                  "text_format": "plain",
+                  "fields": {
+                    "severity": "high",
+                    "alert_name": "checkout-p95",
+                    "value": 910,
+                    "threshold": 800,
+                    "query": "index=checkout sourcetype=nginx | timechart span=1m p95(latency_ms)"
+                  },
+                  "location": {
+                    "ref": "splunk:search:search/checkout-p95",
+                    "label": "checkout-p95",
+                    "url": "https://splunk.acme.dev/en-US/app/search/alert?s=checkout-p95"
+                  },
+                  "url": "https://splunk.acme.dev/en-US/app/search/search?sid=scheduler__zzz__search__RMD5a71c_at_1765796520_4466",
+                  "refs": [
+                    "url:https://gitlab.acme.dev/pay/api/-/releases/v2.31.0"
+                  ]
+                },
+                "observed_at": "2026-12-15T11:02:00Z",
+                "received_at": "2026-12-15T11:02:20Z",
+                "revised_at": "2026-12-15T11:02:20Z",
+                "revision": 1
+              }
+            },
+            "workstream_id": "ws_01JFW000000000000000CHK231"
+          },
+          {
+            "id": "actv_01JFA000000000000000000006",
+            "at": "2026-12-15T10:41:00Z",
+            "item": {
+              "type": "action",
+              "proposal": {
+                "id": "prop_01JFP000000000000000000021",
+                "created_at": "2026-12-15T10:36:00Z",
+                "what": {
+                  "type": "action",
+                  "bridge": "slack",
+                  "kind": "message.reply",
+                  "revision": 1,
+                  "gist": {
+                    "in": "slack:msg:C0123:1734256200.000200",
+                    "text": "Not anymore, pay/api!119 fixed it this morning. Rebase and it should pass."
+                  }
+                },
+                "about": {
+                  "id": "U0MARCO",
+                  "name": "marco",
+                  "display_name": "Marco Rossi"
+                },
+                "place": {
+                  "label": "#team-payments",
+                  "ref": "slack:channel:C0123",
+                  "url": "https://acme.slack.com/archives/C0123"
+                },
+                "state": {
+                  "state": "sent",
+                  "approval": {
+                    "by": "you",
+                    "at": "2026-12-15T10:41:00Z",
+                    "revision": 1,
+                    "idempotency_key": "act_01JFK000000000000000000021",
+                    "deadline": "2026-12-15T10:56:00Z"
+                  },
+                  "at": "2026-12-15T10:41:02Z",
+                  "receipt": {
+                    "external_id": "1734257862.000300",
+                    "ref": "slack:msg:C0123:1734257862.000300",
+                    "url": "https://acme.slack.com/archives/C0123/p1734257862000300"
+                  },
+                  "confirmed": "bridge"
+                }
+              },
+              "answered": {
+                "by": {
+                  "id": "U0MARCO",
+                  "name": "marco",
+                  "display_name": "Marco Rossi"
+                },
+                "at": "2026-12-15T10:52:00Z"
+              }
+            },
+            "workstream_id": "ws_01JFW0000000000000000PAY42"
+          },
+          {
+            "id": "actv_01JFA000000000000000000012",
+            "at": "2026-12-15T10:12:00Z",
+            "workstream": {
+              "id": "ws_01JFW0000000000000000RV118",
+              "title": "Review: pay/api!118 retry budget"
+            },
+            "item": {
+              "type": "disposition",
+              "proposal": {
+                "id": "prop_01JFP000000000000000000025",
+                "workstream": {
+                  "id": "ws_01JFW0000000000000000RV118",
+                  "title": "Review: pay/api!118 retry budget"
+                },
+                "created_at": "2026-12-15T10:12:00Z",
+                "what": {
+                  "type": "action",
+                  "bridge": "gitlab",
+                  "kind": "change.comment",
+                  "revision": 1,
+                  "gist": {
+                    "change": "gitlab:mr:pay/api!118",
+                    "text": "Nit: `cfg` reads better as `config`.",
+                    "position": {
+                      "path": "src/client.rs",
+                      "line": 96,
+                      "side": "new"
+                    }
+                  }
+                },
+                "place": {
+                  "label": "pay/api!118",
+                  "ref": "gitlab:mr:pay/api!118",
+                  "url": "https://gitlab.acme.dev/pay/api/-/merge_requests/118"
+                },
+                "state": {
+                  "state": "hidden",
+                  "rule": {
+                    "id": "rule_01JFR000000000000000000001",
+                    "name": "Naming-only review findings"
+                  }
+                }
+              }
+            },
+            "workstream_id": "ws_01JFW0000000000000000RV118"
+          },
+          {
+            "id": "actv_01JFA000000000000000000011",
+            "at": "2026-12-15T10:12:00Z",
+            "workstream": {
+              "id": "ws_01JFW0000000000000000RV118",
+              "title": "Review: pay/api!118 retry budget"
+            },
+            "item": {
+              "type": "disposition",
+              "proposal": {
+                "id": "prop_01JFP000000000000000000026",
+                "workstream": {
+                  "id": "ws_01JFW0000000000000000RV118",
+                  "title": "Review: pay/api!118 retry budget"
+                },
+                "created_at": "2026-12-15T10:12:00Z",
+                "what": {
+                  "type": "action",
+                  "bridge": "gitlab",
+                  "kind": "change.comment",
+                  "revision": 1,
+                  "gist": {
+                    "change": "gitlab:mr:pay/api!118",
+                    "text": "Nit: `n` reads better as `attempts`.",
+                    "position": {
+                      "path": "src/client.rs",
+                      "line": 131,
+                      "side": "new"
+                    }
+                  }
+                },
+                "place": {
+                  "label": "pay/api!118",
+                  "ref": "gitlab:mr:pay/api!118",
+                  "url": "https://gitlab.acme.dev/pay/api/-/merge_requests/118"
+                },
+                "state": {
+                  "state": "hidden",
+                  "rule": {
+                    "id": "rule_01JFR000000000000000000001",
+                    "name": "Naming-only review findings"
+                  }
+                }
+              }
+            },
+            "workstream_id": "ws_01JFW0000000000000000RV118"
+          },
+          {
+            "id": "actv_01JFA000000000000000000005",
+            "at": "2026-12-15T09:40:00Z",
+            "workstream": {
+              "id": "ws_01JFW0000000000000000RV118",
+              "title": "Review: pay/api!118 retry budget"
+            },
+            "item": {
+              "type": "disposition",
+              "proposal": {
+                "id": "prop_01JFP000000000000000000010",
+                "workstream": {
+                  "id": "ws_01JFW0000000000000000RV118",
+                  "title": "Review: pay/api!118 retry budget"
+                },
+                "created_at": "2026-12-15T09:36:00Z",
+                "what": {
+                  "type": "action",
+                  "bridge": "gitlab",
+                  "kind": "change.comment",
+                  "revision": 1,
+                  "gist": {
+                    "change": "gitlab:mr:pay/api!118",
+                    "text": "Nit: `amt` reads better as `amount`.",
+                    "position": {
+                      "path": "src/client.rs",
+                      "line": 102,
+                      "side": "new"
+                    }
+                  }
+                },
+                "place": {
+                  "label": "pay/api!118",
+                  "ref": "gitlab:mr:pay/api!118",
+                  "url": "https://gitlab.acme.dev/pay/api/-/merge_requests/118"
+                },
+                "why_now": "A naming nitpick, held back",
+                "state": {
+                  "state": "dismissed",
+                  "at": "2026-12-15T09:40:00Z"
+                }
+              }
+            },
+            "workstream_id": "ws_01JFW0000000000000000RV118"
+          },
+          {
+            "id": "actv_01JFA000000000000000000004",
+            "at": "2026-12-14T18:20:00Z",
+            "workstream": {
+              "id": "ws_01JFW0000000000000000PAY42",
+              "title": "PAY-42 Refund rounding"
+            },
+            "item": {
+              "type": "event",
+              "event": {
+                "bridge": "slack",
+                "event": {
+                  "id": "slack:msg:C0123:1734207600.000400",
+                  "kind": "message.mention",
+                  "occurred_at": "2026-12-14T18:20:00Z",
+                  "scope": "mentions",
+                  "subject": "slack:msg:C0123:1734207600.000400",
+                  "text": "@zzz is PAY-42 on track for Thursday?",
+                  "text_format": "plain",
+                  "actor": {
+                    "id": "U0DANA",
+                    "name": "dana",
+                    "display_name": "Dana Kim"
+                  },
+                  "mentions_me": true,
+                  "location": {
+                    "ref": "slack:channel:C0123",
+                    "label": "#team-payments",
+                    "url": "https://acme.slack.com/archives/C0123"
+                  },
+                  "url": "https://acme.slack.com/archives/C0123/p1734207600000400",
+                  "refs": [
+                    "jira:issue:PAY-42"
+                  ]
+                },
+                "observed_at": "2026-12-14T18:20:00Z",
+                "received_at": "2026-12-14T18:20:00Z",
+                "revised_at": "2026-12-14T18:20:00Z",
+                "revision": 1
+              }
+            },
+            "workstream_id": "ws_01JFW0000000000000000PAY42"
+          },
+          {
+            "id": "actv_01JFA000000000000000000003",
+            "at": "2026-12-14T17:32:00Z",
+            "workstream": {
+              "id": "ws_01JFW000000000000000000PS7",
+              "title": "OPS-7 Rotate staging certificates"
+            },
+            "item": {
+              "type": "action",
+              "proposal": {
+                "id": "prop_01JFP000000000000000000022",
+                "workstream": {
+                  "id": "ws_01JFW000000000000000000PS7",
+                  "title": "OPS-7 Rotate staging certificates"
+                },
+                "created_at": "2026-12-14T17:30:00Z",
+                "what": {
+                  "type": "action",
+                  "bridge": "jira",
+                  "kind": "ticket.transition",
+                  "revision": 1,
+                  "gist": {
+                    "ticket": "jira:issue:OPS-7",
+                    "to_status": "Waiting"
+                  }
+                },
+                "place": {
+                  "label": "OPS-7",
+                  "ref": "jira:issue:OPS-7",
+                  "url": "https://acme.atlassian.net/browse/OPS-7"
+                },
+                "state": {
+                  "state": "sent",
+                  "approval": {
+                    "by": "you",
+                    "at": "2026-12-14T17:32:00Z",
+                    "revision": 1,
+                    "idempotency_key": "act_01JFK000000000000000000022",
+                    "deadline": "2026-12-14T17:47:00Z"
+                  },
+                  "at": "2026-12-14T17:32:01Z",
+                  "receipt": {
+                    "ref": "jira:issue:OPS-7"
+                  },
+                  "confirmed": "bridge"
+                }
+              }
+            },
+            "workstream_id": "ws_01JFW000000000000000000PS7"
+          },
+          {
+            "id": "actv_01JFA000000000000000000002",
+            "at": "2026-12-14T16:05:00Z",
+            "item": {
+              "type": "workstream_change",
+              "summary": "Observed gitlab degraded"
+            },
+            "workstream_id": "ws_01JFW0000000000000000PAY42"
+          }
+        ],
+        "next": "actv-page-2"
+      }
+    }
+  },
+  "pushes": [
+    {
+      "topic": "activity",
+      "seq": 3301,
+      "data": {
+        "id": "actv_01JFA000000000000000000010",
+        "at": "2026-12-15T11:24:19Z",
+        "item": {
+          "type": "action",
+          "proposal": {
+            "id": "prop_01JFP000000000000000000005",
+            "created_at": "2026-12-15T11:23:48Z",
+            "what": {
+              "type": "action",
+              "bridge": "slack",
+              "kind": "message.react",
+              "revision": 1,
+              "gist": {
+                "on": "slack:msg:C0789:1797333600.000300",
+                "emoji": "eyes"
+              }
+            },
+            "about": {
+              "id": "U0PRIYA",
+              "name": "priya",
+              "display_name": "Priya Nair"
+            },
+            "place": {
+              "label": "#infra-deploys",
+              "ref": "slack:channel:C0789",
+              "url": "https://acme.slack.com/archives/C0789"
+            },
+            "why_now": "Priya's deploy message: a \ud83d\udc40 says you're watching",
+            "state": {
+              "state": "sent",
+              "approval": {
+                "by": "countdown",
+                "at": "2026-12-15T11:23:48Z",
+                "revision": 1,
+                "idempotency_key": "act_01JFK000000000000000000005",
+                "deadline": "2026-12-15T11:39:18Z"
+              },
+              "at": "2026-12-15T11:24:19Z",
+              "receipt": {
+                "ref": "slack:msg:C0789:1797333600.000300"
+              },
+              "confirmed": "bridge"
+            }
+          }
+        },
+        "workstream_id": "ws_01JFW0000000000000000PAY42"
+      }
+    },
+    {
+      "topic": "activity",
+      "seq": 3302,
+      "data": {
+        "id": "actv_01JFA000000000000000000008",
+        "at": "2026-12-15T11:06:00Z",
+        "item": {
+          "type": "workstream_change",
+          "summary": "Observed splunk stale"
+        },
+        "workstream_id": "ws_01JFW0000000000000000PAY42"
+      }
+    },
+    {
+      "topic": "activity",
+      "seq": 3303,
+      "data": {
+        "id": "actv_01JFA000000000000000000024",
+        "at": "2026-12-15T11:20:00Z",
+        "item": {
+          "type": "rule",
+          "rule": {
+            "id": "rule_01JFR000000000000000FORMAT",
+            "name": "Hide review findings about formatting"
+          },
+          "hidden": 2
+        },
+        "workstream_id": "ws_01JFW0000000000000000PAY42"
+      }
+    },
+    {
+      "topic": "activity",
+      "seq": 3304,
+      "data": {
+        "id": "actv_01JFA000000000000000000025",
+        "at": "2026-12-15T11:24:00Z",
+        "item": {
+          "type": "rule",
+          "rule": {
+            "id": "rule_01JFR000000000000000OPSASK",
+            "name": "Ask before moving OPS tickets"
+          },
+          "held": 1
+        },
+        "workstream_id": "ws_01JFW0000000000000000PAY42"
+      }
+    }
+  ]
+}

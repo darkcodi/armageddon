@@ -1,0 +1,13 @@
+{
+  "request": {
+    "id": 26,
+    "method": "status"
+  },
+  "response": {
+    "id": 26,
+    "error": {
+      "code": "internal",
+      "message": "the database is locked"
+    }
+  }
+}

@@ -1,0 +1,531 @@
+[
+  {
+    "id": "ask_01JFQ00000000000000SPLUNK1",
+    "session": "ses_01JFN0000000000INVESTIGAT1",
+    "workstream": {
+      "id": "ws_01JFW000000000000000CHK231",
+      "title": "Checkout latency after v2.31.0"
+    },
+    "asked_at": "2026-12-15T11:21:00Z",
+    "what": {
+      "ask": "permission",
+      "tool": {
+        "text": "mcp__armageddon__bridge_request",
+        "chars": 31
+      },
+      "call": {
+        "call": "bridge",
+        "bridge": "splunk",
+        "kind": "search",
+        "params": "{\"limit\":50,\"query\":\"index=checkout earliest=-1h | stats p95(duration) by endpoint\",\"scope\":null}",
+        "why": {
+          "text": "To confirm, I need p95 by endpoint for the last hour.",
+          "chars": 53
+        }
+      },
+      "always_allow": {
+        "rule": "bridge_request",
+        "bridge": "splunk",
+        "kind": "search"
+      }
+    },
+    "state": {
+      "state": "waiting"
+    },
+    "needs_you": true,
+    "kind": "subagent"
+  },
+  {
+    "id": "ask_01JFQ000000000000ROUNDING1",
+    "session": "ses_01JFN000000000000000CODER2",
+    "workstream": {
+      "id": "ws_01JFW000000000000000000BMN",
+      "title": "Billing: move to minor units"
+    },
+    "asked_at": "2026-12-15T11:24:30Z",
+    "what": {
+      "ask": "question",
+      "question": "Round once on the invoice total, or keep rounding each line and add a correction line?",
+      "choices": [
+        {
+          "title": "Round once on the total",
+          "detail": "Line items may not add up to the total by a cent"
+        },
+        {
+          "title": "Add a correction line",
+          "detail": "Every line adds up; invoices get one extra line"
+        }
+      ]
+    },
+    "state": {
+      "state": "waiting"
+    },
+    "needs_you": true,
+    "kind": "subagent"
+  },
+  {
+    "id": "ask_01JFQ00000000000000COLUMN1",
+    "session": "ses_01JFN000000000000000CODER2",
+    "workstream": {
+      "id": "ws_01JFW000000000000000000BMN",
+      "title": "Billing: move to minor units"
+    },
+    "asked_at": "2026-12-15T11:10:00Z",
+    "what": {
+      "ask": "question",
+      "question": "Keep the old column? amount_cents stays readable for a release, or goes in this migration.",
+      "choices": [
+        {
+          "title": "Keep it for a release",
+          "detail": "Readers move over first; a later migration drops it"
+        },
+        {
+          "title": "Drop it now",
+          "detail": "One migration; anything still reading it breaks"
+        }
+      ]
+    },
+    "state": {
+      "state": "waiting"
+    },
+    "needs_you": true,
+    "kind": "subagent"
+  },
+  {
+    "id": "ask_01JFQ0000000000000000BASH1",
+    "session": "ses_01JFN000000000000000CODER2",
+    "workstream": {
+      "id": "ws_01JFW000000000000000000BMN",
+      "title": "Billing: move to minor units"
+    },
+    "asked_at": "2026-12-15T11:17:20Z",
+    "what": {
+      "ask": "permission",
+      "tool": {
+        "text": "Bash",
+        "chars": 4
+      },
+      "call": {
+        "call": "bash",
+        "command": "cargo test -p billing",
+        "reason": {
+          "text": "Run the billing tests",
+          "chars": 21
+        }
+      },
+      "always_allow": {
+        "rule": "bash",
+        "prefix": [
+          "cargo",
+          "test"
+        ]
+      }
+    },
+    "state": {
+      "state": "waiting"
+    },
+    "needs_you": true,
+    "kind": "subagent"
+  },
+  {
+    "id": "ask_01JFQ0000000000000000BASH2",
+    "session": "ses_01JFN000000000000000CODER2",
+    "workstream": {
+      "id": "ws_01JFW000000000000000000BMN",
+      "title": "Billing: move to minor units"
+    },
+    "asked_at": "2026-12-15T11:17:20Z",
+    "what": {
+      "ask": "permission",
+      "tool": {
+        "text": "Bash",
+        "chars": 4
+      },
+      "call": {
+        "call": "bash",
+        "command": "cat ~/.cargo/config.toml",
+        "blocked_path": {
+          "text": "/home/sam/.cargo/config.toml",
+          "chars": 28
+        }
+      }
+    },
+    "state": {
+      "state": "waiting"
+    },
+    "needs_you": true,
+    "kind": "subagent"
+  },
+  {
+    "id": "ask_01JFQ0000000000000000EDIT1",
+    "session": "ses_01JFN000000000000000CODER2",
+    "workstream": {
+      "id": "ws_01JFW000000000000000000BMN",
+      "title": "Billing: move to minor units"
+    },
+    "asked_at": "2026-12-15T11:17:20Z",
+    "what": {
+      "ask": "permission",
+      "tool": {
+        "text": "Edit",
+        "chars": 4
+      },
+      "call": {
+        "call": "file",
+        "path": "src/billing/proration.rs",
+        "old_chars": 38,
+        "new_chars": 33
+      },
+      "always_allow": {
+        "rule": "edit"
+      }
+    },
+    "state": {
+      "state": "waiting"
+    },
+    "needs_you": true,
+    "kind": "subagent"
+  },
+  {
+    "id": "ask_01JFQ000000000000000WRITE1",
+    "session": "ses_01JFN000000000000000CODER2",
+    "workstream": {
+      "id": "ws_01JFW000000000000000000BMN",
+      "title": "Billing: move to minor units"
+    },
+    "asked_at": "2026-12-15T11:17:20Z",
+    "what": {
+      "ask": "permission",
+      "tool": {
+        "text": "Write",
+        "chars": 5
+      },
+      "call": {
+        "call": "file",
+        "path": "src/billing/correction.rs",
+        "new_chars": 1840
+      },
+      "always_allow": {
+        "rule": "write"
+      }
+    },
+    "state": {
+      "state": "waiting"
+    },
+    "needs_you": true,
+    "kind": "subagent"
+  },
+  {
+    "id": "ask_01JFQ000000000000000OTHER1",
+    "session": "ses_01JFN00000000000ASSISTANT1",
+    "asked_at": "2026-12-15T11:17:20Z",
+    "what": {
+      "ask": "permission",
+      "tool": {
+        "text": "mcp__other__lookup",
+        "chars": 18
+      },
+      "display_name": {
+        "text": "Lookup",
+        "chars": 6
+      },
+      "call": {
+        "call": "other",
+        "input": "{\"q\":\"PAY-42\"}"
+      }
+    },
+    "state": {
+      "state": "waiting"
+    },
+    "needs_you": true,
+    "kind": "lead"
+  },
+  {
+    "id": "ask_01JFQ0000000000000000FREE1",
+    "session": "ses_01JFN000000000000000CODER2",
+    "workstream": {
+      "id": "ws_01JFW000000000000000000BMN",
+      "title": "Billing: move to minor units"
+    },
+    "asked_at": "2026-12-15T11:24:30Z",
+    "what": {
+      "ask": "question",
+      "question": "Which release should the fix go in?"
+    },
+    "state": {
+      "state": "waiting"
+    },
+    "needs_you": true,
+    "kind": "subagent"
+  },
+  {
+    "id": "ask_01JFQ00000000000000SPLUNK1",
+    "session": "ses_01JFN0000000000INVESTIGAT1",
+    "workstream": {
+      "id": "ws_01JFW000000000000000CHK231",
+      "title": "Checkout latency after v2.31.0"
+    },
+    "asked_at": "2026-12-15T11:21:00Z",
+    "what": {
+      "ask": "permission",
+      "tool": {
+        "text": "mcp__armageddon__bridge_request",
+        "chars": 31
+      },
+      "call": {
+        "call": "bridge",
+        "bridge": "splunk",
+        "kind": "search",
+        "params": "{\"limit\":50,\"query\":\"index=checkout earliest=-1h | stats p95(duration) by endpoint\",\"scope\":null}",
+        "why": {
+          "text": "To confirm, I need p95 by endpoint for the last hour.",
+          "chars": 53
+        }
+      },
+      "always_allow": {
+        "rule": "bridge_request",
+        "bridge": "splunk",
+        "kind": "search"
+      }
+    },
+    "state": {
+      "state": "answered",
+      "answer": {
+        "choice": "allow_once"
+      },
+      "at": "2026-12-15T11:24:00Z"
+    },
+    "kind": "subagent"
+  },
+  {
+    "id": "ask_01JFQ00000000000000SPLUNK1",
+    "session": "ses_01JFN0000000000INVESTIGAT1",
+    "workstream": {
+      "id": "ws_01JFW000000000000000CHK231",
+      "title": "Checkout latency after v2.31.0"
+    },
+    "asked_at": "2026-12-15T11:21:00Z",
+    "what": {
+      "ask": "permission",
+      "tool": {
+        "text": "mcp__armageddon__bridge_request",
+        "chars": 31
+      },
+      "call": {
+        "call": "bridge",
+        "bridge": "splunk",
+        "kind": "search",
+        "params": "{\"limit\":50,\"query\":\"index=checkout earliest=-1h | stats p95(duration) by endpoint\",\"scope\":null}",
+        "why": {
+          "text": "To confirm, I need p95 by endpoint for the last hour.",
+          "chars": 53
+        }
+      },
+      "always_allow": {
+        "rule": "bridge_request",
+        "bridge": "splunk",
+        "kind": "search"
+      }
+    },
+    "state": {
+      "state": "answered",
+      "answer": {
+        "choice": "always_allow"
+      },
+      "at": "2026-12-15T11:24:00Z"
+    },
+    "kind": "subagent"
+  },
+  {
+    "id": "ask_01JFQ0000000000000000BASH1",
+    "session": "ses_01JFN000000000000000CODER2",
+    "workstream": {
+      "id": "ws_01JFW000000000000000000BMN",
+      "title": "Billing: move to minor units"
+    },
+    "asked_at": "2026-12-15T11:17:20Z",
+    "what": {
+      "ask": "permission",
+      "tool": {
+        "text": "Bash",
+        "chars": 4
+      },
+      "call": {
+        "call": "bash",
+        "command": "cargo test -p billing",
+        "reason": {
+          "text": "Run the billing tests",
+          "chars": 21
+        }
+      },
+      "always_allow": {
+        "rule": "bash",
+        "prefix": [
+          "cargo",
+          "test"
+        ]
+      }
+    },
+    "state": {
+      "state": "answered",
+      "answer": {
+        "choice": "deny"
+      },
+      "at": "2026-12-15T11:24:00Z"
+    },
+    "kind": "subagent"
+  },
+  {
+    "id": "ask_01JFQ0000000000000000BASH1",
+    "session": "ses_01JFN000000000000000CODER2",
+    "workstream": {
+      "id": "ws_01JFW000000000000000000BMN",
+      "title": "Billing: move to minor units"
+    },
+    "asked_at": "2026-12-15T11:17:20Z",
+    "what": {
+      "ask": "permission",
+      "tool": {
+        "text": "Bash",
+        "chars": 4
+      },
+      "call": {
+        "call": "bash",
+        "command": "cargo test -p billing",
+        "reason": {
+          "text": "Run the billing tests",
+          "chars": 21
+        }
+      },
+      "always_allow": {
+        "rule": "bash",
+        "prefix": [
+          "cargo",
+          "test"
+        ]
+      }
+    },
+    "state": {
+      "state": "answered",
+      "answer": {
+        "choice": "deny_and_explain",
+        "words": "Run only the proration tests: cargo test -p billing proration"
+      },
+      "at": "2026-12-15T11:24:00Z"
+    },
+    "kind": "subagent"
+  },
+  {
+    "id": "ask_01JFQ000000000000ROUNDING1",
+    "session": "ses_01JFN000000000000000CODER2",
+    "workstream": {
+      "id": "ws_01JFW000000000000000000BMN",
+      "title": "Billing: move to minor units"
+    },
+    "asked_at": "2026-12-15T11:24:30Z",
+    "what": {
+      "ask": "question",
+      "question": "Round once on the invoice total, or keep rounding each line and add a correction line?",
+      "choices": [
+        {
+          "title": "Round once on the total",
+          "detail": "Line items may not add up to the total by a cent"
+        },
+        {
+          "title": "Add a correction line",
+          "detail": "Every line adds up; invoices get one extra line"
+        }
+      ]
+    },
+    "state": {
+      "state": "answered",
+      "answer": {
+        "answer": "choice",
+        "index": 0
+      },
+      "at": "2026-12-15T11:26:30Z"
+    },
+    "kind": "subagent"
+  },
+  {
+    "id": "ask_01JFQ0000000000000000FREE1",
+    "session": "ses_01JFN000000000000000CODER2",
+    "workstream": {
+      "id": "ws_01JFW000000000000000000BMN",
+      "title": "Billing: move to minor units"
+    },
+    "asked_at": "2026-12-15T11:24:30Z",
+    "what": {
+      "ask": "question",
+      "question": "Which release should the fix go in?"
+    },
+    "state": {
+      "state": "answered",
+      "answer": {
+        "answer": "words",
+        "text": "v2.32.0, with the rounding fix."
+      },
+      "at": "2026-12-15T11:26:30Z"
+    },
+    "kind": "subagent"
+  },
+  {
+    "id": "ask_01JFQ0000000000000000EDIT1",
+    "session": "ses_01JFN000000000000000CODER2",
+    "workstream": {
+      "id": "ws_01JFW000000000000000000BMN",
+      "title": "Billing: move to minor units"
+    },
+    "asked_at": "2026-12-15T11:17:20Z",
+    "what": {
+      "ask": "permission",
+      "tool": {
+        "text": "Edit",
+        "chars": 4
+      },
+      "call": {
+        "call": "file",
+        "path": "src/billing/proration.rs",
+        "old_chars": 38,
+        "new_chars": 33
+      },
+      "always_allow": {
+        "rule": "edit"
+      }
+    },
+    "state": {
+      "state": "withdrawn",
+      "at": "2026-12-15T11:23:00Z"
+    },
+    "kind": "subagent"
+  },
+  {
+    "id": "ask_01JFQ000000000000000WRITE1",
+    "session": "ses_01JFN000000000000000CODER2",
+    "workstream": {
+      "id": "ws_01JFW000000000000000000BMN",
+      "title": "Billing: move to minor units"
+    },
+    "asked_at": "2026-12-15T11:17:20Z",
+    "what": {
+      "ask": "permission",
+      "tool": {
+        "text": "Write",
+        "chars": 5
+      },
+      "call": {
+        "call": "file",
+        "path": "src/billing/correction.rs",
+        "new_chars": 1840
+      },
+      "always_allow": {
+        "rule": "write"
+      }
+    },
+    "state": {
+      "state": "expired",
+      "at": "2026-12-15T11:23:00Z"
+    },
+    "kind": "subagent"
+  }
+]

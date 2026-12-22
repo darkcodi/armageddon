@@ -67,6 +67,7 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
             ("relink", Events(None)),
             ("guidelines", Guidelines),
             ("bridges", Bridges),
+            ("protocol", Bridge(0)),
             ("mcp-tools", Tools),
             ("bridge-coverage", connection(Source::GitLab)?),
             ("bridge-settings", connection(Source::Slack)?),
@@ -81,7 +82,9 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
             ("edit", Chat(checkout)),
         ] {
             app.go(screen);
-            if let Bridge(id) = screen {
+            if screen == Bridge(0) {
+                app.bridge = BridgeEdit::protocol();
+            } else if let Bridge(id) = screen {
                 app.bridge = BridgeEdit::from_connection(
                     state.connection(id).ok_or("Missing preview connection")?,
                 );

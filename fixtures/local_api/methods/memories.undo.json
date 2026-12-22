@@ -1,0 +1,23 @@
+{
+  "request": {
+    "id": 268,
+    "method": "memories.undo",
+    "params": {
+      "id": "mem_01JFM000000000000000BRITSH",
+      "version": 2
+    }
+  },
+  "response": {
+    "id": 268,
+    "result": {
+      "id": "mem_01JFM000000000000000BRITSH",
+      "text": "Uses British spelling",
+      "origin": {
+        "origin": "learned",
+        "edits": 4
+      },
+      "version": 3,
+      "updated_at": "2026-12-15T11:24:00Z"
+    }
+  }
+}

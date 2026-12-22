@@ -1,0 +1,30 @@
+{
+  "request": {
+    "id": 262,
+    "method": "rules.undo",
+    "params": {
+      "id": "rule_01JFR000000000000000RANDOM",
+      "version": 2
+    }
+  },
+  "response": {
+    "id": 262,
+    "result": {
+      "id": "rule_01JFR000000000000000RANDOM",
+      "name": "Never post in #random",
+      "does": {
+        "does": "never",
+        "bridge": "slack",
+        "target": "slack:channel:C0999"
+      },
+      "origin": {
+        "origin": "you_said",
+        "at": "2026-12-01T10:00:00Z"
+      },
+      "enabled": true,
+      "applied": 2,
+      "version": 3,
+      "updated_at": "2026-12-15T11:24:00Z"
+    }
+  }
+}

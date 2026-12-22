@@ -35,7 +35,7 @@ pub fn capabilities(source: Source) -> (Vec<String>, Vec<String>) {
         ),
         Source::Jira | Source::Sentry => (tickets, &["object", "thread", "search"]),
         Source::Splunk => (&[], &["object", "thread", "search", "x.splunk.query"]),
-        Source::Archived => (&[], &[]),
+        Source::Protocol | Source::Archived => (&[], &[]),
     };
     let owned = |a: &[&str]| a.iter().map(|s| s.to_string()).collect();
     (owned(actions), owned(reads))
@@ -126,7 +126,7 @@ impl<'a> Api<'a> {
                 format!("{}/api/0/", url.origin().ascii_serialization())
             }
             Source::Splunk => format!("{address}/"),
-            Source::Archived | Source::Slack => {
+            Source::Protocol | Source::Archived | Source::Slack => {
                 return Err("Unsupported HTTPS bridge".into());
             }
         };
@@ -168,7 +168,9 @@ impl<'a> Api<'a> {
                 "username",
             ),
             Source::Sentry => ("users/me/", "id"),
-            Source::Archived | Source::Slack => return Err("Unsupported bridge".into()),
+            Source::Protocol | Source::Archived | Source::Slack => {
+                return Err("Unsupported bridge".into());
+            }
         };
         let data = self.get(path, &[])?.data;
         let profile = if self.c.source == Source::Splunk {
@@ -195,7 +197,9 @@ impl<'a> Api<'a> {
                 Source::Jira => self.jira_scan(scope, window, out),
                 Source::Sentry => self.sentry_scan(scope, window, out),
                 Source::Splunk => self.splunk_scan(scope, window, out),
-                Source::Archived | Source::Slack => Err("Unsupported bridge".into()),
+                Source::Protocol | Source::Archived | Source::Slack => {
+                    Err("Unsupported bridge".into())
+                }
             },
             || self.http.expired(),
         )
@@ -210,7 +214,9 @@ impl<'a> Api<'a> {
             Source::Jira => self.jira_read(e, a)?,
             Source::Sentry => self.sentry_read(e, a)?,
             Source::Splunk => self.splunk_read(e, a)?,
-            Source::Archived | Source::Slack => return Err("Unsupported bridge".into()),
+            Source::Protocol | Source::Archived | Source::Slack => {
+                return Err("Unsupported bridge".into());
+            }
         };
         prune(&mut data);
         Ok(limit(

@@ -1,6 +1,28 @@
 //! Value types shared across the desktop and its embedded coordinator.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Registration {
+    pub mode: BridgeMode,
+    pub scan: Option<armageddon_proto::RequestId>,
+    pub hello: Option<armageddon_proto::Hello>,
+    pub reports: BTreeMap<String, armageddon_proto::scans::LastReport>,
+    pub complete: BTreeMap<String, armageddon_proto::Timestamp>,
+    #[serde(skip)]
+    pub settings: Option<armageddon_proto::SettingsGet>,
+    #[serde(skip)]
+    pub online: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BridgeMode {
+    Builtin(Source),
+    #[default]
+    Command,
+    Url,
+}
+
 pub type Id = u64; // 0 is reserved for the Hat or a new record.
 pub type Time = i64; // Unix seconds, UTC
 pub fn now() -> Time {
@@ -18,6 +40,7 @@ pub enum Source {
     // Historical events and routing corrections can outlive a retired bridge.
     #[serde(alias = "Custom")]
     Archived,
+    Protocol,
 }
 impl Source {
     pub const BUILT_INS: [Self; 5] = [
@@ -39,6 +62,7 @@ impl Source {
             Self::Sentry => "Sentry",
             Self::Splunk => "Splunk",
             Self::Archived => "Archived",
+            Self::Protocol => "Bridge v1",
         }
     }
 }
@@ -54,6 +78,8 @@ pub enum Policy {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Connection {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wire: Option<Box<Registration>>,
     pub id: Id,
     pub source: Source,
     pub name: String,
@@ -409,6 +435,7 @@ impl State {
 }
 
 pub enum Command {
+    BridgeSettings(Id, u64, Box<armageddon_proto::SettingsPut>),
     Create {
         name: String,
         first: String,
@@ -491,6 +518,8 @@ pub struct AgentInput {
     pub guidelines: Vec<Guideline>,
     pub settings: Settings,
     pub capabilities: BTreeMap<Id, Vec<String>>, // by event
+    #[serde(skip)]
+    pub declarations: BTreeMap<Id, serde_json::Value>, // by connection
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

@@ -1,0 +1,30 @@
+{
+  "request": {
+    "id": 250,
+    "method": "autonomy.apply",
+    "params": {
+      "revision": "ar_01JFW000000000000000000001",
+      "change": {
+        "op": "set",
+        "bridge": "gitlab",
+        "kind": "git.push",
+        "level": "countdown",
+        "seconds": 30
+      }
+    }
+  },
+  "response": {
+    "id": 250,
+    "error": {
+      "code": "invalid_params",
+      "message": "change.level: git.push waits for each approval: ask or never",
+      "path": "change.level",
+      "problems": [
+        {
+          "path": "change.level",
+          "message": "git.push waits for each approval: ask or never"
+        }
+      ]
+    }
+  }
+}

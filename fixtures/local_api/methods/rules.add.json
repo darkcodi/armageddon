@@ -1,0 +1,34 @@
+{
+  "request": {
+    "id": 258,
+    "method": "rules.add",
+    "params": {
+      "name": "Keep Jira comments to one paragraph",
+      "does": {
+        "does": "guide",
+        "bridge": "jira",
+        "kind": "ticket.comment"
+      }
+    }
+  },
+  "response": {
+    "id": 258,
+    "result": {
+      "id": "rule_01JFR0000000000000000JIRA1",
+      "name": "Keep Jira comments to one paragraph",
+      "does": {
+        "does": "guide",
+        "bridge": "jira",
+        "kind": "ticket.comment"
+      },
+      "origin": {
+        "origin": "you_said",
+        "at": "2026-12-15T11:24:00Z"
+      },
+      "enabled": true,
+      "applied": 0,
+      "version": 1,
+      "updated_at": "2026-12-15T11:24:00Z"
+    }
+  }
+}

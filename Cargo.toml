@@ -1,5 +1,5 @@
 [workspace]
-members = ["xtask"]
+members = ["xtask", "crates/*", "bridges/*"]
 default-members = ["."]
 resolver = "3"
 
@@ -11,8 +11,42 @@ publish = false
 license = "MIT"
 
 [workspace.dependencies]
-serde_json = "=1.0.157"
+getrandom = "=0.4.4"
+jsonschema-regex = "=0.66.1"
+jsonschema-value = "=0.66.1"
+regex-syntax = { version = "=0.8.12", default-features = false, features = ["std", "unicode"] }
+regex-automata = { version = "=0.4.19", default-features = false, features = ["std", "syntax", "unicode", "dfa-build", "dfa-search"] }
+shlex = "=2.0.1"
+armageddon-bridge = { version = "=0.4.0", path = "crates/bridge", default-features = false }
+armageddon-proto = { version = "=0.4.0", path = "crates/proto" }
+gitlab-bridge = { version = "=0.4.0", path = "bridges/gitlab" }
+jira-bridge = { version = "=0.4.0", path = "bridges/jira" }
+sentry-bridge = { version = "=0.4.0", path = "bridges/sentry" }
+slack-bridge = { version = "=0.4.0", path = "bridges/slack" }
+splunk-bridge = { version = "=0.4.0", path = "bridges/splunk" }
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
+base64 = "=0.22.1"
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+futures-core = "=0.3.34"
+http-body-util = "=0.1.5"
+hyper = { version = "=1.13.1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "=0.1.22", default-features = false, features = ["tokio", "server", "service"] }
+jiff = { version = "=1.1.1", default-features = false, features = ["std", "serde"] }
+jsonschema = { version = "=0.66.1", default-features = false }
+libc = "=0.2.191"
+proptest = "=1.12.0"
+regex = "=1.13.2"
+reqwest = { version = "=0.13.5", default-features = false }
+ryu-js = "=1.0.4"
+schemars = "=1.2.3"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
+serde_path_to_error = "=0.1.20"
+sha2 = "=0.11.3"
 tempfile = "=3.27.0"
+thiserror = "=2.0.21"
+tokio = { version = "=1.54.2", default-features = false }
+zeroize = { version = "=1.9.2", default-features = false }
 
 [package]
 name = "armageddon"
@@ -26,6 +60,28 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+jsonschema-regex.workspace = true
+jsonschema-value.workspace = true
+regex-automata.workspace = true
+regex-syntax.workspace = true
+getrandom.workspace = true
+shlex.workspace = true
+jsonschema.workspace = true
+http-body-util.workspace = true
+armageddon-bridge = { workspace = true, features = ["client", "sdk"] }
+armageddon-proto.workspace = true
+gitlab-bridge.workspace = true
+jira-bridge.workspace = true
+slack-bridge.workspace = true
+sentry-bridge.workspace = true
+splunk-bridge.workspace = true
+axum.workspace = true
+flate2.workspace = true
+jiff.workspace = true
+base64.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "net", "time", "macros", "process"] }
+hyper.workspace = true
+hyper-util.workspace = true
 chrono = "=0.4.45"
 crossbeam-channel = "=0.5.17"
 eframe = { version = "=0.38.0", default-features = false, features = ["glow", "default_fonts", "clipboard", "wayland", "x11"] }
@@ -41,6 +97,9 @@ tempfile.workspace = true
 url = "=2.5.9"
 uuid = { version = "=1.29.3", features = ["v4", "serde"] }
 zeroize = "=1.9.2"
+
+[dev-dependencies]
+regex.workspace = true
 
 [workspace.lints.rust]
 unsafe_code = "deny"

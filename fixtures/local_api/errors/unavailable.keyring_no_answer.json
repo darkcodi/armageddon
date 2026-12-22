@@ -1,0 +1,17 @@
+{
+  "request": {
+    "id": 161,
+    "method": "bridges.regenerate_token",
+    "params": {
+      "id": "splunk"
+    }
+  },
+  "response": {
+    "id": 161,
+    "error": {
+      "code": "unavailable",
+      "message": "the keyring didn't answer in time",
+      "keyring": "no_answer"
+    }
+  }
+}

@@ -1,0 +1,207 @@
+{
+  "brief": {
+    "id": "prop_01JFP000000000000000000040",
+    "workstream": {
+      "id": "ws_01JFW000000000000000000BMN",
+      "title": "Billing: move to minor units"
+    },
+    "created_at": "2026-12-15T11:30:00Z",
+    "what": {
+      "type": "action",
+      "bridge": "gitlab",
+      "kind": "git.push",
+      "revision": 1,
+      "gist": {
+        "remote": "ssh://git@gitlab.acme.dev/pay/api.git",
+        "branch": "billing-minor-units",
+        "new": "e7a2c94f1d0b38e65a9f2c7d4b1e08a3f6c5d927",
+        "change": "gitlab:mr:pay/api!120",
+        "base": "c81e4f0a9b27d36e5f1c0a8b4d92e7f3a6c5b018",
+        "author": {
+          "name": "Zed Ward",
+          "email": "zed@acme.dev"
+        },
+        "committer": {
+          "name": "Zed Ward",
+          "email": "zed@acme.dev"
+        },
+        "message": "Round prorated amounts half up\n\nInteger division truncated 1666.5 to 1666; test_proration expects 1667.\n",
+        "folder": "/home/ana/src/pay/api"
+      }
+    },
+    "place": {
+      "label": "pay/api!120",
+      "ref": "gitlab:mr:pay/api!120",
+      "url": "https://gitlab.acme.dev/pay/api/-/merge_requests/120"
+    },
+    "why_now": "Pipeline #5520 failed on test_proration and the fix is ready",
+    "state": {
+      "state": "pending"
+    },
+    "needs_you": true
+  },
+  "action": {
+    "payload": {
+      "remote": "ssh://git@gitlab.acme.dev/pay/api.git",
+      "branch": "billing-minor-units",
+      "new": "e7a2c94f1d0b38e65a9f2c7d4b1e08a3f6c5d927",
+      "change": "gitlab:mr:pay/api!120",
+      "base": "c81e4f0a9b27d36e5f1c0a8b4d92e7f3a6c5b018",
+      "author": {
+        "name": "Zed Ward",
+        "email": "zed@acme.dev"
+      },
+      "committer": {
+        "name": "Zed Ward",
+        "email": "zed@acme.dev"
+      },
+      "message": "Round prorated amounts half up\n\nInteger division truncated 1666.5 to 1666; test_proration expects 1667.\n",
+      "folder": "/home/ana/src/pay/api"
+    },
+    "preconditions": {
+      "remote_ref_at": "c81e4f0a9b27d36e5f1c0a8b4d92e7f3a6c5b018"
+    },
+    "payload_hash": "17b89d0446cb429c973f943c6181743561fd37a8bbd25ce11c3bd5a8d53922e8",
+    "packet": {
+      "why_now": "Pipeline #5520 failed on test_proration and the fix is ready",
+      "summary": "Prorating divided before rounding, so 1666.5 became 1666. The fix rounds half up; both proration tests pass.",
+      "sources": [
+        {
+          "ref": "gitlab:pipeline:pay/api#5520",
+          "bridge": "gitlab",
+          "label": "Pipeline #5520",
+          "note": "test_proration failed",
+          "url": "https://gitlab.acme.dev/pay/api/-/pipelines/5520"
+        },
+        {
+          "ref": "gitlab:mr:pay/api!120",
+          "bridge": "gitlab",
+          "label": "pay/api!120",
+          "note": "c81e4f0",
+          "url": "https://gitlab.acme.dev/pay/api/-/merge_requests/120"
+        }
+      ],
+      "checked": [
+        {
+          "text": "cargo test -p billing passes on the commit",
+          "verified": true
+        },
+        {
+          "text": "The branch doesn't exist on the remote yet",
+          "verified": true
+        }
+      ],
+      "risk": "Other callers of prorate now get amounts up to one minor unit higher.",
+      "provenance": {
+        "by": "agent",
+        "session": "ses_01JFN000000000000000CODER1",
+        "kind": "subagent"
+      },
+      "prepared_at": "2026-12-15T11:29:00Z"
+    },
+    "context": {
+      "push": {
+        "files": [
+          {
+            "path": "src/billing/proration.rs",
+            "status": "modified",
+            "old_mode": "regular",
+            "new_mode": "regular",
+            "hunks": [
+              {
+                "lines": [
+                  {
+                    "old": 40,
+                    "new": 40,
+                    "text": "    let days = (to - from).whole_days();"
+                  },
+                  {
+                    "old": 41,
+                    "new": 41,
+                    "text": "    let period = plan.period_days();"
+                  },
+                  {
+                    "old": 42,
+                    "text": "    let amount = plan.price.minor_units() * days / period;"
+                  },
+                  {
+                    "new": 42,
+                    "text": "    let amount = (plan.price.minor_units() * days + period / 2) / period;"
+                  },
+                  {
+                    "old": 43,
+                    "new": 43,
+                    "text": "    Money::from_minor_units(amount)"
+                  },
+                  {
+                    "old": 44,
+                    "new": 44,
+                    "text": "}"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "path": "tests/proration.rs",
+            "status": "modified",
+            "old_mode": "regular",
+            "new_mode": "regular",
+            "hunks": [
+              {
+                "lines": [
+                  {
+                    "old": 18,
+                    "new": 18,
+                    "text": "    assert_eq!(prorate(&plan, day(1), day(16)).minor_units(), 1667);"
+                  },
+                  {
+                    "new": 19,
+                    "text": "    assert_eq!(prorate(&plan, day(1), day(31)).minor_units(), 3333);"
+                  },
+                  {
+                    "old": 19,
+                    "new": 20,
+                    "text": "}"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "revisions": [
+      {
+        "revision": 1,
+        "payload": {
+          "remote": "ssh://git@gitlab.acme.dev/pay/api.git",
+          "branch": "billing-minor-units",
+          "new": "e7a2c94f1d0b38e65a9f2c7d4b1e08a3f6c5d927",
+          "change": "gitlab:mr:pay/api!120",
+          "base": "c81e4f0a9b27d36e5f1c0a8b4d92e7f3a6c5b018",
+          "author": {
+            "name": "Zed Ward",
+            "email": "zed@acme.dev"
+          },
+          "committer": {
+            "name": "Zed Ward",
+            "email": "zed@acme.dev"
+          },
+          "message": "Round prorated amounts half up\n\nInteger division truncated 1666.5 to 1666; test_proration expects 1667.\n",
+          "folder": "/home/ana/src/pay/api"
+        },
+        "preconditions": {
+          "remote_ref_at": "c81e4f0a9b27d36e5f1c0a8b4d92e7f3a6c5b018"
+        },
+        "payload_hash": "17b89d0446cb429c973f943c6181743561fd37a8bbd25ce11c3bd5a8d53922e8",
+        "by": {
+          "by": "subagent",
+          "session": "ses_01JFN000000000000000CODER1",
+          "label": "Coder"
+        },
+        "at": "2026-12-15T11:29:00Z"
+      }
+    ]
+  }
+}

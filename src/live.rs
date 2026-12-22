@@ -164,6 +164,7 @@ impl Live {
         }
         if matches!(self.screen, Bridge(_)) {
             zeroize::Zeroize::zeroize(&mut *self.bridge.secret);
+            self.bridge.secrets.clear();
         }
         self.screen = next;
         self.expanded = None;
@@ -249,6 +250,9 @@ impl Live {
                 }) {
                     if self.screen == Bridge(*id) {
                         self.bridge = BridgeEdit::from_connection(c);
+                        if c.wire.is_some() {
+                            self.bridge.tab = bridge::Tab::Settings;
+                        }
                         self.go(Bridge(c.id));
                     }
                     return;

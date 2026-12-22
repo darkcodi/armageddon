@@ -1,0 +1,21 @@
+{
+  "request": {
+    "id": 23,
+    "method": "bridges.register",
+    "params": {
+      "name": "X",
+      "mode": {
+        "mode": "url",
+        "base_url": "http://example.com:80"
+      }
+    }
+  },
+  "response": {
+    "id": 23,
+    "error": {
+      "code": "invalid_params",
+      "message": "not a loopback URL",
+      "path": "mode.base_url"
+    }
+  }
+}

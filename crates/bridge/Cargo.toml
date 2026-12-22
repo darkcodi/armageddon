@@ -1,0 +1,90 @@
+[package]
+name = "armageddon-bridge"
+description = "The daemon's client for bridges, and the bridge SDK"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# Two halves, each a feature: the daemon takes `client` and a bridge takes `sdk`. The workspace
+# entry turns the defaults off, so each dependent names its half. Both are on by default for this
+# crate's own build, clippy and tests (`cargo xtask ci`), which cover both.
+[features]
+default = ["client", "sdk"]
+client = ["dep:reqwest"]
+sdk = [
+    "dep:axum",
+    "dep:jiff",
+    "dep:libc",
+    "dep:reqwest",
+    "dep:sha2",
+    "tokio/macros",
+    "tokio/net",
+    "tokio/rt",
+    "tokio/signal",
+    "tokio/sync",
+]
+# Named steps where a test stops the bridge or runs a hook (`sdk::CrashPoint`). Only this
+# crate's own tests turn it on, through their dependency on the crate itself.
+crash-points = ["sdk"]
+# `faults`: lets `Sdk::faults` make a bridge break a rule of SPEC §20.1 on purpose, so that
+# `armctl bridge check` can be seen to catch it. Only the mock bridge turns it on.
+faults = ["sdk"]
+# `testing`: a fake daemon and a virtual clock, for the tests of the SDK, of bridges built on it
+# and of whatever runs one in-process. Never in a build that ships.
+testing = ["sdk", "tokio/time"]
+
+[dependencies]
+armageddon-proto.workspace = true
+axum = { workspace = true, optional = true }
+jiff = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = { workspace = true, optional = true }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["time"] }
+
+[dev-dependencies]
+armageddon-bridge = { version = "=0.4.0", path = ".", default-features = false, features = ["crash-points", "testing"] }
+axum.workspace = true
+futures-core.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[[test]]
+name = "client"
+required-features = ["client"]
+
+[[test]]
+name = "sdk_server"
+required-features = ["sdk"]
+
+[[test]]
+name = "sdk_push"
+required-features = ["sdk"]
+
+[[test]]
+name = "sdk_crash"
+required-features = ["sdk"]
+
+[[test]]
+name = "sdk_act"
+required-features = ["sdk"]
+
+[[test]]
+name = "sdk_ask"
+required-features = ["sdk"]
+
+[[test]]
+name = "sdk_lock"
+required-features = ["sdk"]
+
+[[example]]
+name = "echoes"
+required-features = ["sdk"]
+
+[lints]
+workspace = true

@@ -1,0 +1,13 @@
+{
+  "request": {
+    "id": 277,
+    "method": "playbooks.delete",
+    "params": {
+      "id": "pb_01JFW000000000000000REPLY1"
+    }
+  },
+  "response": {
+    "id": 277,
+    "result": {}
+  }
+}

@@ -1,0 +1,77 @@
+{
+  "request": {
+    "id": 109,
+    "method": "proposals.defer",
+    "params": {
+      "id": "prop_01JFP000000000000000000001",
+      "until": {
+        "on": "event",
+        "subject": "slack:msg:C0123:1734259000.000050",
+        "kinds": [
+          "message.thread_reply"
+        ],
+        "by": {
+          "id": "U0DANA",
+          "name": "dana",
+          "display_name": "Dana Kim"
+        }
+      }
+    }
+  },
+  "response": {
+    "id": 109,
+    "result": {
+      "id": "prop_01JFP000000000000000000001",
+      "workstream": {
+        "id": "ws_01JFW0000000000000000PAY42",
+        "title": "PAY-42 Refund rounding"
+      },
+      "created_at": "2026-12-15T11:18:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "slack",
+        "kind": "message.reply",
+        "revision": 1,
+        "gist": {
+          "in": "slack:msg:C0123:1734259200.000100",
+          "text": "Yes, I'm on PAY-42 now. The rounding fix is in pay/api!123 and I'll have it reviewed by Wednesday end of day."
+        }
+      },
+      "about": {
+        "id": "U0DANA",
+        "name": "dana",
+        "display_name": "Dana Kim"
+      },
+      "place": {
+        "label": "#team-payments",
+        "ref": "slack:channel:C0123",
+        "url": "https://acme.slack.com/archives/C0123"
+      },
+      "cause": {
+        "cause": "asked",
+        "by": {
+          "id": "U0DANA",
+          "name": "dana",
+          "display_name": "Dana Kim"
+        },
+        "at": "2026-12-15T09:21:00Z"
+      },
+      "why_now": "Dana asked 2 h ago, and the release is Thursday",
+      "state": {
+        "state": "deferred",
+        "until": {
+          "on": "event",
+          "subject": "slack:msg:C0123:1734259000.000050",
+          "kinds": [
+            "message.thread_reply"
+          ],
+          "by": {
+            "id": "U0DANA",
+            "name": "dana",
+            "display_name": "Dana Kim"
+          }
+        }
+      }
+    }
+  }
+}

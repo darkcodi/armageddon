@@ -1,0 +1,477 @@
+{
+  "$comment": "SPEC §8.2. Generated from crates/proto by `cargo xtask schemas`; don't edit.",
+  "$defs": {
+    "Actor": {
+      "description": "Who did something (SPEC §10.1).",
+      "properties": {
+        "display_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/OpaqueId",
+          "description": "The source's user id."
+        },
+        "is_bot": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "is_me": {
+          "description": "The actor is the bridge's `account`: the user.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "Attachment": {
+      "description": "A reference to a file.",
+      "properties": {
+        "mime": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "size": {
+          "description": "In bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "url": {
+          "$ref": "#/$defs/Link"
+        }
+      },
+      "required": [
+        "name",
+        "url"
+      ],
+      "type": "object"
+    },
+    "ContextItem": {
+      "description": "One item before an event, to understand it by.",
+      "properties": {
+        "actor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Actor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Ref"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "occurred_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "text": {
+          "$ref": "#/$defs/ContextText",
+          "description": "At most 8 KiB."
+        },
+        "url": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Link"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "ContextText": {
+      "description": "At most 8 KiB (8,192 bytes) of UTF-8",
+      "maxLength": 8192,
+      "type": "string"
+    },
+    "Event": {
+      "description": "One happening in an outside system (SPEC §10.1).",
+      "properties": {
+        "actor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Actor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Who did it; absent for system happenings."
+        },
+        "attachments": {
+          "description": "Up to 20 references to files; no content in v1.",
+          "items": {
+            "$ref": "#/$defs/Attachment"
+          },
+          "maxItems": 20,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "context": {
+          "description": "Up to 20 preceding items needed to understand this one, oldest first.",
+          "items": {
+            "$ref": "#/$defs/ContextItem"
+          },
+          "maxItems": 20,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "deleted": {
+          "description": "A tombstone: the happening was deleted at the source (SPEC §10.3).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "edited_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When the source says it was last edited."
+        },
+        "fields": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Fields"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/Ref",
+          "description": "Stable, and derived from the source's own data (SPEC §6.2)."
+        },
+        "kind": {
+          "$ref": "#/$defs/EventKind"
+        },
+        "location": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Location"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mentions_me": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "observed_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When the bridge saw it; the time of receipt when absent."
+        },
+        "occurred_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "When it happened, by the source's clock."
+        },
+        "raw": {
+          "description": "The source's own record, at most 256 KiB. Stored and searchable, never interpreted."
+        },
+        "refs": {
+          "description": "Up to 50 refs to other things this mentions.",
+          "items": {
+            "$ref": "#/$defs/Ref"
+          },
+          "maxItems": 50,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "request_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RequestId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The request it answers (SPEC §13)."
+        },
+        "scan_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScanId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The scan run that found it."
+        },
+        "scope": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScopeId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The declared scope it was found through. Required unless `request_id` is set or the event is a tombstone (SPEC §10.1)."
+        },
+        "subject": {
+          "$ref": "#/$defs/Ref",
+          "description": "The item this event belongs to: the thread root, the issue, the MR, the alert."
+        },
+        "subject_title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The content as the source has it, at most 64 KiB."
+        },
+        "text_format": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TextFormat"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "title": {
+          "description": "A one-line summary, where the text alone doesn't say it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "truncated": {
+          "description": "`text` was cut to fit.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "url": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Link"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A link to this happening itself."
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "occurred_at",
+        "subject"
+      ],
+      "type": "object"
+    },
+    "EventKind": {
+      "description": "A standard kind (SPEC §15), a vendor kind x.<system>.<name>, or a newer kind",
+      "maxLength": 128,
+      "pattern": "^[a-z][a-z0-9_]*(\\.[a-z0-9_-]+)*$",
+      "type": "string"
+    },
+    "FieldString": {
+      "description": "At most 4 KiB (4,096 bytes) of UTF-8",
+      "maxLength": 4096,
+      "type": "string"
+    },
+    "FieldValue": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FieldString"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "items": {
+            "$ref": "#/$defs/FieldString"
+          },
+          "maxItems": 100,
+          "type": "array"
+        }
+      ]
+    },
+    "Fields": {
+      "additionalProperties": {
+        "$ref": "#/$defs/FieldValue"
+      },
+      "maxProperties": 50,
+      "type": "object"
+    },
+    "Link": {
+      "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",
+      "type": "string"
+    },
+    "Location": {
+      "description": "Where something happened: a channel, project or queue.",
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "ref": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Ref"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "url": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Link"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "label"
+      ],
+      "type": "object"
+    },
+    "OpaqueId": {
+      "description": "At most 512 bytes of UTF-8, no control characters",
+      "maxLength": 512,
+      "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",
+      "type": "string"
+    },
+    "Ref": {
+      "description": "system:type:key (SPEC §6.1), at most 512 bytes",
+      "maxLength": 512,
+      "pattern": "^[a-z][a-z0-9-]{0,31}:[a-z][a-z0-9_.-]{0,31}:[^\\x00-\\x20\\x7f-\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]+$",
+      "type": "string"
+    },
+    "RequestId": {
+      "pattern": "^req_[A-Za-z0-9]{26}$",
+      "type": "string"
+    },
+    "ScanId": {
+      "pattern": "^[A-Za-z0-9_-]{1,128}$",
+      "type": "string"
+    },
+    "ScopeId": {
+      "pattern": "^[A-Za-z0-9:._/@#-]{1,200}$",
+      "type": "string"
+    },
+    "Text": {
+      "description": "At most 64 KiB (65,536 bytes) of UTF-8",
+      "maxLength": 65536,
+      "type": "string"
+    },
+    "TextFormat": {
+      "description": "How a text is written (SPEC §10.1, §15.2). Plain when absent.",
+      "enum": [
+        "plain",
+        "markdown"
+      ],
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "RFC 3339 in UTC with Z, e.g. 2026-12-15T10:00:00Z (SPEC §3)",
+      "format": "date-time",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`POST /v1/events`: 1 to 500 events.",
+  "properties": {
+    "events": {
+      "items": {
+        "$ref": "#/$defs/Event"
+      },
+      "maxItems": 500,
+      "minItems": 1,
+      "type": "array"
+    }
+  },
+  "required": [
+    "events"
+  ],
+  "title": "EventsPush",
+  "type": "object"
+}

@@ -23,6 +23,10 @@ While the app is open, Claude automatically sorts incoming events and responds i
 
 The Lead can delegate a named task to a generic subagent with read-only or editing access. Select Git files in workstream settings and configure Claude Code’s native tools in **Settings → MCP & Tools**. Read, Grep, Glob, Edit and Write operate on temporary copies. Sandboxed Bash, WebSearch and WebFetch each require approval. See [Claude Code profiles, tools and version differences](docs/claude-code.md).
 
+## Bridge Protocol v1
+
+Open **Settings → Bridges → Bridge Protocol v1** in the live desktop to run the v0.3 GitLab, Jira, Sentry, Slack or Splunk bridge, start a custom command, or connect an independently running bridge over loopback HTTP. Existing direct connections stay in place. See [using v1 bridges](docs/bridge-v1.md), the [wire protocol](protocol/v1/SPEC.md) and the [Rust SDK example](crates/bridge/examples/echoes.rs).
+
 ## Install
 
 - **Linux** — `cargo xtask install` installs to `~/.local`. Use `--prefix DIR` to change it.

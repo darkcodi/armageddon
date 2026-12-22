@@ -271,6 +271,10 @@ pub struct Event {
     /// sequence, and what it said before.
     #[serde(default)]
     pub moved: [Option<(Id, String)>; 2],
+    /// The earlier comments of its thread that somebody has edited since, each with the workspace
+    /// sequence of the last time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reworded: Vec<(Id, String)>,
     pub links: Vec<Id>,
     pub pending: bool,
     pub revision: u64,
@@ -439,9 +443,6 @@ pub struct Reply {
     pub id: String,
     /// The card's title, such as "Reply to Dana on Fix login".
     pub title: String,
-    /// What the comment says, if it is known only from the thread of a newer one.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub said: Option<String>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum Change {

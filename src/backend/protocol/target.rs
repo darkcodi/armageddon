@@ -41,10 +41,8 @@ fn earlier<'a>(e: &'a Event, id: &str) -> Option<&'a Value> {
     let mut rows = v1(e)["context"].as_array()?.iter();
     rows.find(|row| row["id"] == id)
 }
-/// What a person is called.
 fn called(actor: &Value) -> Option<String> {
-    let names = [&actor["display_name"], &actor["name"]].map(|v| cleaned(text(v), 60));
-    names.into_iter().find(|name| !name.is_empty())
+    Some(cleaned(&event::called(actor)?, 60))
 }
 /// What an event calls the person with this ID, who did it, spoke before it in the thread or has
 /// to do with the ticket.
@@ -499,13 +497,19 @@ impl State {
         if e.connection != c.id {
             let item = v1(e)["subject"].as_str();
             let item = item.and_then(|item| p::Ref::try_from(item).ok());
-            return Err(match item {
-                _ if self.connection(e.connection).is_some_and(calls::ready) => format!(
+            let other = self.connection(e.connection);
+            return Err(match (other, item) {
+                (Some(other), _) if calls::ready(other) => format!(
                     "Event #{id} is from another bridge. Use the tools of connection-{}.",
-                    e.connection
+                    other.id
+                ),
+                // Another server can have an item of the same name.
+                (Some(other), _) if other.wire.is_some() => format!(
+                    "Event #{id} is from {}, which is paused, offline or signed out. Try again later.",
+                    other.name
                 ),
                 // It can have been removed and added again since.
-                Some(item) if item.system() == system(c) => format!(
+                (_, Some(item)) if item.system() == system(c) => format!(
                     "Event #{id} came from a bridge that isn't connected now. Name its item {item} instead."
                 ),
                 _ => format!("Event #{id} is from a bridge that isn't connected now."),
@@ -623,14 +627,14 @@ impl State {
             Named::Event(id) => Some(self.stored(c, *id)?),
             Named::Item(r) => self.events.iter().filter(of).find(|e| e.data.key == *r),
         };
-        let (e, id, actor, said) = if let Some(e) = stored {
+        let (e, id, actor) = if let Some(e) = stored {
             if v1(e)["kind"] != COMMENTED {
                 return Err("in_reply_to has to name a review comment.".into());
             }
             if v1(e)["subject"] != change {
                 return Err(other());
             }
-            (e, e.data.key.clone(), &v1(e)["actor"], None)
+            (e, e.data.key.clone(), &v1(e)["actor"])
         } else {
             let Named::Item(r) = answers else {
                 return Err("Missing comment".into());
@@ -649,7 +653,7 @@ impl State {
                     "Armageddon doesn't know the comment {r}. Look up the thread first, then propose this again."
                 ));
             };
-            (e, r, &row["actor"], Some(text(&row["text"]).into()))
+            (e, r, &row["actor"])
         };
         // The card shows that comment or its thread, and an edit of it has to reach the draft.
         a.event = e.id;
@@ -667,20 +671,8 @@ impl State {
         a.aim.reply = Some(Reply {
             id,
             title: format!("Reply to {who}{on}"),
-            said,
         });
         Ok(())
-    }
-
-    /// Whether the comment that this answers says something else by now, in the thread of the
-    /// one that it is known from.
-    pub(in crate::backend) fn reworded(&self, p: &Proposal) -> bool {
-        let reply = p.reply.as_ref();
-        let known = reply.and_then(|r| {
-            let row = earlier(self.event(p.target_event()?)?, &r.id)?;
-            Some((text(&row["text"]), r.said.as_ref()?))
-        });
-        known.is_some_and(|(now, said)| now != said)
     }
 
     /// An item's title and link, from the newest event that has them.
@@ -760,7 +752,9 @@ impl State {
     fn name(&self, c: &Connection, r: &str) -> String {
         let (_, item) = r.split_once(':').unwrap_or_default();
         let (kind, id) = item.split_once(':').unwrap_or_default();
-        let known = |name: &String| !name.is_empty() && name.trim_start_matches('#') != id;
+        let known = |name: &String| {
+            !name.is_empty() && name.trim_start_matches('#') != id && !event::is_you(name)
+        };
         let events = self.events.iter().rev().filter(|e| e.connection == c.id);
         let mut names = events.filter_map(|e| {
             let place = &v1(e)["location"];

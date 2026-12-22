@@ -266,8 +266,8 @@ impl Host {
                 p.recheck.extend(&t.recheck);
                 let p = &s.proposals[n];
                 s.check_call(p)?;
-                let raced = |id| s.event(id).is_some_and(|e| stale::changed(e) > observed);
-                if p.status == Status::Superseded && !p.changed_by.is_some_and(raced) {
+                let there = |id| s.event(id).is_some();
+                if p.status == Status::Superseded && !p.changed_by.is_some_and(there) {
                     return Err(format!("{} {}", p.note, told::LOOK_AGAIN));
                 }
                 let mut reply = json!({"proposal_id":proposal_id(p.id)});

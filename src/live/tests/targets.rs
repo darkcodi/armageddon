@@ -25,7 +25,6 @@ fn a_card_says_whom_it_answers_and_which_item_it_is_for() {
         reply: Some(Reply {
             id: "gitlab:note:pay/api!118:902".into(),
             title: "Reply to Dana on Fix login".into(),
-            ..Default::default()
         }),
         target: "Team GitLab\n!118 Fix login\ngitlab:mr:pay/api!118".into(),
         body: "Shared on purpose".into(),

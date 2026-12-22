@@ -138,7 +138,10 @@ pub(super) fn keep_place(old: &Delivery, new: &mut Delivery) {
         new.scope.clone_from(&old.scope);
     }
     let (was, is) = (&old.target, &mut new.target);
-    if is["v1"]["subject_title"].is_null() && was["v1"]["subject_title"].is_string() {
+    if is["v1"]["kind"] == "query.result"
+        && is["v1"]["subject_title"].is_null()
+        && was["v1"]["subject_title"].is_string()
+    {
         for key in ["subject", "subject_title", "title"] {
             is["v1"][key] = was["v1"][key].clone();
         }
@@ -148,7 +151,7 @@ pub(super) fn keep_place(old: &Delivery, new: &mut Delivery) {
 }
 
 // Takes over what a bridge says about an event by now. True if that can outdate a draft: there
-// is another commit, or somebody has edited what was said before.
+// is another commit, or somebody has edited an earlier comment.
 pub(super) fn refresh(event: &mut Event, data: Delivery, next: &mut Id) -> bool {
     let old = std::mem::replace(&mut event.data, data);
     let moved = [COMMIT, STATUS].map(|field| {
@@ -160,8 +163,28 @@ pub(super) fn refresh(event: &mut Event, data: Delivery, next: &mut Id) -> bool 
         }
         moved
     });
-    let before = |data: &Delivery| data.target["v1"]["context"].clone();
-    moved[COMMIT] || before(&old) != before(&event.data)
+    let edited = reworded(&old, &event.data);
+    let now = event.data.target["v1"]["context"].as_array();
+    let there = |id: &str| now.into_iter().flatten().any(|row| row["id"] == id);
+    event
+        .reworded
+        .retain(|(_, id)| there(id) && !edited.contains(id));
+    *next += Id::from(!edited.is_empty());
+    let news = moved[COMMIT] || !edited.is_empty();
+    event
+        .reworded
+        .extend(edited.into_iter().map(|id| (*next, id)));
+    news
+}
+// The earlier comments that say something else by now.
+fn reworded(old: &Delivery, new: &Delivery) -> Vec<String> {
+    let rows = |data: &Delivery| data.target["v1"]["context"].as_array().cloned();
+    let old = rows(old).unwrap_or_default();
+    let other = |row: &serde_json::Value| {
+        let was = old.iter().find(|was| was["id"] == row["id"])?;
+        (was["text"] != row["text"]).then(|| row["id"].as_str().map(Into::into))?
+    };
+    rows(new).iter().flatten().filter_map(other).collect()
 }
 
 // Whether the person has decided about this action, or their permission has.
@@ -215,19 +238,20 @@ impl State {
         if !matches!(p.change, Change::Action(_)) {
             return None;
         }
-        if self.reworded(p) {
-            return Some(Outdated {
-                event: p.target_event(),
-                why: "The comment it answers was edited.".into(),
-                told: None,
-            });
-        }
+        // A comment can be known only from the thread of a newer one.
+        let answered = |e: &Event| {
+            let later = |(at, id): &(Id, String)| {
+                *at > observed && p.reply.as_ref().is_some_and(|r| r.id == *id)
+            };
+            e.reworded.iter().any(later)
+        };
         p.events.iter().find_map(|&id| {
             let why = match crate::splunk::event(&self.events, id) {
                 None => format!("Evidence event #{id} is unavailable."),
                 Some(e) if e.changed > observed => {
                     format!("{} updated event #{id}.", e.source.name())
                 }
+                Some(e) if answered(e) => "The comment it answers was edited.".into(),
                 Some(_) => return None,
             };
             Some(Outdated {

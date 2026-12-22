@@ -128,6 +128,51 @@ fn cross_bridge_target_changes_cancel_countdowns_once_and_survive_restart() {
     assert_eq!(s.proposal(countdown).unwrap().status, Status::Superseded);
 }
 
+/// A new reply also changes what an event brings along, but it isn't an edit.
+#[test]
+fn an_edit_in_a_thread_is_known_since_the_last_one() {
+    let with = |rows: &[(&str, &str)]| {
+        let rows = rows.iter().map(|(id, text)| json!({"id":id,"text":text}));
+        let mut data = mr("c", "Me too");
+        data.target["v1"]["context"] = rows.collect();
+        data
+    };
+    let mut s = setup();
+    ingest(&mut s, 3, with(&[("a", "Keep it?")]));
+    let mut edited = |rows: &[(&str, &str)]| {
+        ingest(&mut s, 3, with(rows));
+        let e = s.events.last().unwrap();
+        assert_eq!(e.changed, 0);
+        let ids = e.reworded.iter().map(|(at, id)| (s.next - at, id.clone()));
+        ids.collect::<Vec<_>>()
+    };
+    assert_eq!(edited(&[("a", "Keep it?"), ("b", "Both?")]), []);
+    let now = |id: &str| vec![(0, id.to_owned())];
+    assert_eq!(edited(&[("a", "Drop it?"), ("b", "Both?")]), now("a"));
+    assert_eq!(edited(&[("a", "Drop all?"), ("b", "Both?")]), now("a"));
+    assert_eq!(edited(&[("b", "Both?")]), []);
+    assert_eq!(edited(&[("b", "None?")]), now("b"));
+}
+
+/// Only a log line comes without the name of the search that a scan has found it with.
+#[test]
+fn a_title_from_a_lookup_counts() {
+    let v1 = |kind: &str, title: &str| json!({"kind":kind,"title":title});
+    for (kind, title) in [("change.opened", "Now"), ("query.result", "Before")] {
+        let mut old = event("x:1", "x:item:1", kind, "");
+        (old.scope, old.title) = ("pay/api".into(), "Before".into());
+        old.target["v1"] = v1(kind, "Before");
+        old.target["v1"]["subject_title"] = json!("Before");
+        let mut new = event("x:1", "x:item:1", kind, "");
+        new.title = "Now".into();
+        new.target["v1"] = v1(kind, "Now");
+        new.target["requested"] = json!(true);
+        keep_place(&old, &mut new);
+        assert_eq!((&*new.scope, &*new.title), ("pay/api", title));
+        assert_eq!(new.target["v1"]["title"], title);
+    }
+}
+
 #[test]
 fn a_deletion_invalidates_also_what_had_no_text() {
     let mut s = setup();

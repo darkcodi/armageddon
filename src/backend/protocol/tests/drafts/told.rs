@@ -496,25 +496,33 @@ fn what_arrives_during_a_lookup_is_newer_than_its_answer() {
     }
 }
 
+/// !118 from a bridge that takes its time. The workstream has it.
+fn slow(level: Policy) -> (Rig, Id) {
+    let events = vec![at_commit("gitlab:mr:pay/api!118", "change.opened", HEAD)];
+    let check = ["gitlab.head_sha"];
+    let (mut rig, _) = desk(Source::GitLab, "change.comment", &check, events);
+    permit(&mut rig, "object", Policy::Always);
+    permit(&mut rig, "change.comment", level);
+    let opened = rig.event("change.opened", "Retry budget");
+    (rig, opened)
+}
+fn at_commit(id: &str, kind: &str, sha: &str) -> Value {
+    json!({"id": id, "kind": kind, "scope": "all", "subject": "gitlab:mr:pay/api!118",
+        "occurred_at": ago(60), "title": "Retry budget", "fields": {"head_sha": sha}})
+}
+fn pushed(rig: &mut Rig) {
+    let event = at_commit("gitlab:version:pay/api!118:2", "change.updated", NEXT);
+    push(rig, "/v1/events", json!({"events": [event]}));
+}
+
 /// A Lead without tools hears of that commit from the review, after the answer with the old one.
 #[test]
 fn a_commit_during_a_lookup_leads_to_one_review() {
-    let item = "gitlab:mr:pay/api!118";
-    let event = |id: &str, kind: &str, sha: &str| {
-        json!({"id": id, "kind": kind, "scope": "all", "subject": item, "occurred_at": ago(60),
-            "title": "Retry budget", "fields": {"head_sha": sha}})
-    };
     for level in [Policy::Ask, Policy::Always] {
-        let events = vec![event(item, "change.opened", HEAD)];
-        let check = ["gitlab.head_sha"];
-        let (mut rig, _desk) = desk(Source::GitLab, "change.comment", &check, events);
-        permit(&mut rig, "object", Policy::Always);
-        permit(&mut rig, "change.comment", level);
-        let opened = rig.event("change.opened", "Retry budget");
+        let (mut rig, opened) = slow(level.clone());
         let turn = rig.begin("Lead", opened);
         let read = asks(&mut rig, &turn, &json!({"event": opened, "body": ""}));
-        let pushed = event("gitlab:version:pay/api!118:2", "change.updated", NEXT);
-        push(&mut rig, "/v1/events", json!({"events": [pushed]}));
+        pushed(&mut rig);
         let turn = answers(&mut rig, read, json!({"fields": {"head_sha": HEAD}}));
         let first = reply(&mut rig, turn, "change.comment", "Looks fine", opened);
         assert_eq!(rig.status(first), Status::Superseded);
@@ -527,6 +535,22 @@ fn a_commit_during_a_lookup_leads_to_one_review() {
         assert!(rig.card(second).target.ends_with(NEXT));
         assert!(rig.reviews().is_empty());
     }
+}
+
+/// The Lead answers too late, while a lookup of its subagent finds an even newer commit.
+#[test]
+fn a_draft_that_comes_too_late_hides_no_newer_commit() {
+    let (mut rig, opened) = slow(Policy::Ask);
+    let lead = rig.begin("Lead", opened);
+    pushed(&mut rig);
+    let child = rig.begin("Subagent", opened);
+    let read = asks(&mut rig, &child, &json!({"event": opened, "body": ""}));
+    let late = reply(&mut rig, lead, "change.comment", "Looks fine", opened);
+    assert_eq!(rig.status(late), Status::Superseded);
+    let child = answers(&mut rig, read, json!({"fields": {"head_sha": sha(3)}}));
+    let draft = rig.action("change.comment", "Fine by now", &[opened]);
+    let card = proposed(&mut rig, &child, draft);
+    assert!(rig.card(card).target.ends_with(&sha(3)));
 }
 
 /// Dana and Sam have asked something in threads of their own. Each gets an answer, also when

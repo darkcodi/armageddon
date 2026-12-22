@@ -115,6 +115,10 @@ fn a_person_goes_by_the_name_that_people_read() {
     let you = json!({"id":"7","name":"mallory","display_name":"You"});
     assert_eq!(who(you).unwrap(), "mallory");
     assert_eq!(who(json!({"id":"7","name":" you\n"})).unwrap(), "7");
+    for name in ["You\u{200b}", "\u{200b}You", "Y\u{200d}ou", "\u{202e}"] {
+        let hidden = json!({"id":"7","name":"mallory","display_name":name});
+        assert_eq!(who(hidden).unwrap(), "mallory", "{name:?}");
+    }
     assert_eq!(who(json!({"id":"19"})), None);
     assert_eq!(who(Value::Null), None);
     let long = who(json!({"name":"Dana\n".repeat(1000)})).unwrap();
@@ -163,6 +167,17 @@ fn an_item_without_a_title_goes_by_its_text() {
             "Build failed"
         ]
     );
+}
+
+/// All of them have the name of the search.
+#[test]
+fn the_lines_that_a_search_found_are_shown_by_their_text() {
+    let lines = ["Timeout", "Refused"].map(|text| {
+        json!({"kind":"query.result","subject":format!("splunk:event:{text}"),
+            "title":"Errors","subject_title":"Errors","body":text})
+    });
+    let answer = json!({"events":lines}).to_string();
+    assert_eq!(digest(&answer), "Timeout\nRefused");
 }
 
 #[test]

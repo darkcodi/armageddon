@@ -488,15 +488,20 @@ fn a_target_that_cannot_be_used_is_refused_with_a_reason() {
     let (issue, gone) = (lab.link("jira:issue:PAY-42"), lab.link("jira:issue:PAY-43"));
     let review = lab.link("gitlab:note:pay/api!118:902");
     // From before you removed these bridges. One of them is back as another connection.
-    let mut old = [review, issue].map(|id| lab.app.state.event(id).unwrap().clone());
+    let mut old = [review, issue, review].map(|id| lab.app.state.event(id).unwrap().clone());
     lab.app.change(|s| {
         for e in &mut old {
             (e.id, e.connection) = (s.id(), 9999);
-            s.events.push(e.clone());
         }
+        // This one is from another server with a project of that name.
+        let mut c = s.connection(gl).unwrap().clone();
+        (c.id, c.name, c.enabled) = (9998, "Partner GitLab".into(), false);
+        s.connections.push(c);
+        old[2].connection = 9998;
+        s.events.extend(old.clone());
         Ok(())
     });
-    let [before, elsewhere] = old.map(|e| e.id);
+    let [before, elsewhere, partner] = old.map(|e| e.id);
     lab.permit(gl, "thread", Policy::Never);
     let mr = r#"item="gitlab:mr:pay/api!118""#;
     let rows = [
@@ -544,6 +549,10 @@ fn a_target_that_cannot_be_used_is_refused_with_a_reason() {
         (
             format!("read({gl}, 'object', event={elsewhere})"),
             "is from a bridge that isn't connected now.",
+        ),
+        (
+            format!("read({gl}, 'object', event={partner})"),
+            "is from Partner GitLab, which is paused, offline or signed out. Try again later.",
         ),
         (
             format!("read({jira}, 'object', event={gone})"),
@@ -1177,8 +1186,10 @@ fn a_card_names_who_gets_a_message() {
     let mut unnamed = message(12, "Beep");
     unnamed["actor"] = json!({"id":"U0GHOST001","name":"U0GHOST001"});
     unnamed["location"] = json!({"ref":"slack:channel:C0RAW00001","label":"#C0RAW00001"});
-    // Known only from what was said before in the thread.
-    unnamed["context"] = json!([{"text":"Hm","actor":{"id":"U0SAMP0001","name":"Sam Patel"}}]);
+    // Known only from what was said before in the thread. One of them would like to be you.
+    let mallory = json!({"id":"U0MALL0001","name":"mallory","display_name":"You"});
+    unnamed["context"] = json!([{"text":"Hm","actor":{"id":"U0SAMP0001","name":"Sam Patel"}},
+        {"text":"Pay me","actor":mallory}]);
     lab.push(slack, vec![message(10, "Standup?")]);
     lab.push(slack, vec![married, unnamed]);
     let mut other = ticket("PAY-42", "Fees");
@@ -1204,6 +1215,7 @@ fn a_card_names_who_gets_a_message() {
     let rows = [
         ("slack:user:U0DANA0001", "Dana Kim-Lee"),
         ("slack:user:U0SAMP0001", "Sam Patel"),
+        ("slack:user:U0MALL0001", "mallory"),
         ("slack:user:U0GHOST001", "Name unknown"),
         ("slack:user:U0NOBODY01", "Name unknown"),
         ("slack:channel:C0PAY00001", "#payments"),
@@ -1292,6 +1304,10 @@ fn a_card_names_who_gets_an_issue() {
     let reporter = "5f0c71e2a9b8d3004f6e1c22";
     issue["fields"]["reporter"] = json!(reporter);
     issue["fields"]["reporter_name"] = json!("Lee Wong");
+    // Somebody who calls themselves that.
+    let mallory = "712020:66613666";
+    issue["fields"]["assignee"] = json!(mallory);
+    issue["fields"]["assignee_name"] = json!("You");
     let mut comment = ticket("PAY-42", "Fees");
     comment["id"] = json!("jira:comment:PAY-42:10042");
     comment["kind"] = json!("ticket.commented");
@@ -1301,13 +1317,14 @@ fn a_card_names_who_gets_an_issue() {
     lab.link("jira:issue:PAY-42");
     lab.plan(&format!(
         r##"
-for to in ["jira:user:{dana}", "jira:user:{reporter}", "jira:user:712020:0000", "me"]:
-    note("draft", draft({jira}, "ticket.assign", item="jira:issue:PAY-42", body=to))
+for to in ["{dana}", "{reporter}", "712020:0000", "{mallory}"]:
+    note("draft", draft({jira}, "ticket.assign", item="jira:issue:PAY-42", body="jira:user:" + to))
+note("draft", draft({jira}, "ticket.assign", item="jira:issue:PAY-42", body="me"))
 "##
     ));
     lab.say("Give it to Dana");
     let cards = lab.settle(|_| None);
-    assert_eq!(cards.len(), 4, "{:?}", lab.notes("draft"));
+    assert_eq!(cards.len(), 5, "{:?}", lab.notes("draft"));
     // Below the title.
     let about = [
         "https://jira.example.com/browse/PAY-42",
@@ -1318,7 +1335,8 @@ for to in ["jira:user:{dana}", "jira:user:{reporter}", "jira:user:712020:0000", 
     assert_eq!(lines(&cards[0])[1..], with("Dana Kim"));
     assert_eq!(lines(&cards[1])[1..], with("Lee Wong"));
     assert_eq!(lines(&cards[2])[1..], with("Name unknown"));
-    assert_eq!(lines(&cards[3])[1..], about);
+    assert_eq!(lines(&cards[3])[1..], with("Name unknown"));
+    assert_eq!(lines(&cards[4])[1..], about);
 
     let edit = |lab: &mut Lab, body: &str| {
         let id = cards[0].id;

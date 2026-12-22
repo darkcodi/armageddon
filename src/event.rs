@@ -4,7 +4,7 @@ use crate::{
     domain::{Event, Id},
     splunk,
 };
-use armageddon_proto::text::is_escaped;
+use armageddon_proto::text::{cleaned, is_escaped};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
@@ -506,17 +506,26 @@ pub fn line(text: &str, most: usize) -> String {
     }
     line
 }
+/// Whether a name reads like the app's word for the user.
+pub(crate) fn is_you(name: &str) -> bool {
+    cleaned(name, 60).eq_ignore_ascii_case("you")
+}
+/// What somebody is called. Only the user is “You”, whatever others call themselves.
+pub(crate) fn called(actor: &Value) -> Option<String> {
+    let name = |key: &str| {
+        let name = line(actor[key].as_str()?, 60);
+        (!cleaned(&name, 60).is_empty()).then_some(name)
+    };
+    let names = [name("display_name"), name("name")].into_iter();
+    let mut names = names.flatten().peekable();
+    names.peek()?;
+    names.chain(name("id")).find(|name| !is_you(name))
+}
 fn person(actor: &Value) -> Option<String> {
     if actor["is_me"] == true {
         return Some("You".into());
     }
-    let called = |key: &str| Some(line(actor[key].as_str()?, 60)).filter(|name| !name.is_empty());
-    let names = [called("display_name"), called("name")].into_iter();
-    let mut names = names.flatten().peekable();
-    names.peek()?;
-    // Only you are called that, whatever others call themselves.
-    let mut names = names.chain(called("id"));
-    names.find(|name| !name.eq_ignore_ascii_case("you"))
+    called(actor)
 }
 fn said(actor: &Value, text: &str, most: usize) -> String {
     let text = Some(line(text, most)).filter(|text| !text.is_empty());

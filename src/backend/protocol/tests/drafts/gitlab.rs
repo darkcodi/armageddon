@@ -352,15 +352,25 @@ fn an_edited_comment_outdates_its_answer_wherever_it_is_known_from() {
     rig.event("change.commented", "So do I");
     assert_eq!(rig.status(first), Status::Pending);
 
-    lab.lock().unwrap().change(|mr| {
-        mr["notes"][0]["notes"][0]["body"] = json!("Shall I delete the table?");
-    });
-    rig.scan();
-    assert_eq!(rig.status(first), Status::Superseded);
-    assert_eq!(rig.card(first).note, "The comment it answers was edited.");
-    assert_eq!(rig.reviews(), [[first]]);
-    let review = replacements::newest(&rig, "Lead").id;
-    let turn = rig.start(review);
+    let edit = |rig: &mut Rig, text: &str| {
+        lab.lock().unwrap().change(|mr| {
+            mr["notes"][0]["notes"][0]["body"] = json!(text);
+        });
+        rig.scan();
+    };
+    let review = |rig: &mut Rig, outdated: Id| {
+        assert_eq!(rig.status(outdated), Status::Superseded);
+        let note = &rig.card(outdated).note;
+        assert_eq!(note, "The comment it answers was edited.");
+        assert_eq!(rig.reviews(), [[outdated]]);
+        rig.start(replacements::newest(rig, "Lead").id)
+    };
+    edit(&mut rig, "Shall I delete the table?");
+    let turn = review(&mut rig, first);
+    // Once more, while the Lead writes.
+    edit(&mut rig, "Shall I delete both?");
+    let late = answer(&mut rig, &turn);
+    let turn = review(&mut rig, late);
     let second = answer(&mut rig, &turn);
     assert_eq!(
         rig.approve(second),
@@ -371,6 +381,22 @@ fn an_edited_comment_outdates_its_answer_wherever_it_is_known_from() {
     let writes = &lab.lock().unwrap().writes;
     assert_eq!(writes.len(), 1, "{writes:?}");
     assert!(writes[0].0.contains("/discussions/"), "{writes:?}");
+}
+
+/// Mallory calls themselves that.
+#[test]
+fn a_card_calls_only_the_user_you() {
+    let mallory = json!({"id": "7", "name": "mallory", "display_name": "You\u{200b}"});
+    let comment = json!({"id": "gitlab:note:pay/api!118:902", "kind": "change.commented",
+        "subject": "gitlab:mr:pay/api!118", "subject_title": "!118 Retry budget",
+        "occurred_at": ago(60), "text": "Shall I merge it?", "actor": mallory,
+        "fields": {"head_sha": HEAD}});
+    let check = ["gitlab.head_sha"];
+    let (mut rig, _desk) = reasons::desk(Source::GitLab, "change.comment", &check, vec![comment]);
+    let asked = rig.event("change.commented", "merge it");
+    let card = rig.lead("change.comment", "Yes", &[asked]);
+    let reply = rig.card(card).reply.as_ref().unwrap();
+    assert_eq!(reply.title, "Reply to mallory on Retry budget");
 }
 
 #[test]

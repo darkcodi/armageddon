@@ -232,12 +232,14 @@ impl State {
     pub(super) fn current(&self, about: &About, field: usize) -> Option<Known<'_>> {
         let events = self.events.iter().filter(|e| stale::is_about(e, about));
         let seen = stale::newest(events, field);
-        let told = self.proposals.iter().flat_map(|p| {
-            // What has arrived while the bridge was at work can be newer than its answer.
-            let asked = p.payload["wire"]["after"].as_u64().unwrap_or(Id::MAX);
-            p.told.iter().map(move |t| (t.at.min(asked), t))
+        let told = self.proposals.iter().filter_map(|p| {
+            // What has arrived while the bridge was at work can be newer than its answer. A draft
+            // that no bridge has got only repeats what was found here.
+            let asked = p.payload["wire"]["after"].as_u64()?;
+            Some(p.told.iter().map(move |t| (t.at.min(asked), t)))
         });
         let told = told
+            .flatten()
             .filter(|(_, t)| t.field == field && t.about == *about && !t.value.is_empty())
             .max_by_key(|(at, t)| (*at, t.at));
         match (seen, told) {

@@ -458,6 +458,7 @@ impl State {
                 received: at,
                 changed: 0,
                 moved: [None, None],
+                reworded: vec![],
                 pending,
                 revision: 1,
                 links: vec![],
@@ -809,10 +810,9 @@ impl State {
         // Without another turn, an agent that was not refused never hears of this.
         let mut reconsider = false;
         if let Some(new) = newer {
-            // Recheck only a change that raced this turn. Repeating an
-            // already-obsolete suggestion cannot create another automatic turn.
-            let raced = |id| self.event(id).is_some_and(|e| stale::changed(e) > observed);
-            reconsider = new.told.is_some() || new.event.is_some_and(raced);
+            // It raced this turn. Another one couldn't bring back evidence that is gone.
+            let there = |id| self.event(id).is_some();
+            reconsider = new.told.is_some() || new.event.is_some_and(there);
             draft.changed_by = new.event;
             // The agent hears of it now, after whatever it was told in the meantime.
             let at = self.next;

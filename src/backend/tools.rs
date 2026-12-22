@@ -109,7 +109,7 @@ impl State {
         self.propose(Proposal{
             stream,change:Change::Tool(action.kind.clone()),
             target:format!("Run {name} · {verb}\n{description}\nThis program runs with your local user permissions. Its result goes to Claude Code."),
-            body:serde_json::to_string_pretty(&params).unwrap(),
+            body:format!("{params:#}"),
             payload:json!({"fingerprint":fingerprint,"params":params}),
             ..Default::default()
         });

@@ -98,14 +98,16 @@ impl Backend {
         ))
     }
     pub fn poll(&self) -> Option<Arc<State>> {
-        self.update.lock().unwrap().take()
+        self.update
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
     pub fn submit(&self, c: Command) -> Result<(), Box<Command>> {
-        self.commands
-            .as_ref()
-            .unwrap()
-            .try_send(c)
-            .map_err(|e| Box::new(e.into_inner()))
+        let Some(commands) = &self.commands else {
+            return Err(Box::new(c));
+        };
+        commands.try_send(c).map_err(|e| Box::new(e.into_inner()))
     }
 }
 impl Drop for Backend {
@@ -221,7 +223,10 @@ impl Engine {
     }
     fn publish(&mut self, s: State) {
         self.state = Arc::new(s);
-        *self.view.lock().unwrap() = Some(self.state.clone());
+        *self
+            .view
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(self.state.clone());
         self.ctx.request_repaint();
     }
     fn change(&mut self, f: impl FnOnce(&mut State) -> Result<(), String>) -> bool {
@@ -310,7 +315,7 @@ impl Engine {
                 }
                 Update::Scan(id, rev, at, r) => s.scanned(id, rev, at, r),
                 Update::Action(id, r) => s.dispatched(id, r),
-                Update::Progress(..) => unreachable!(),
+                Update::Progress(..) => return Err("Unexpected progress update".into()),
             }
             Ok(())
         });
@@ -409,7 +414,11 @@ impl Engine {
                     .collect();
                 for (id, rev) in due {
                     if let Err(e) = s.decide(id, rev, true) {
-                        let p = s.proposals.iter_mut().find(|p| p.id == id).unwrap();
+                        let p = s
+                            .proposals
+                            .iter_mut()
+                            .find(|p| p.id == id)
+                            .ok_or("Proposal missing")?;
                         p.status = Status::Superseded;
                         p.note = e;
                     }
@@ -450,7 +459,7 @@ impl Engine {
                 s.connections
                     .iter_mut()
                     .find(|r| r.id == id)
-                    .unwrap()
+                    .ok_or("Connection removed")?
                     .status = SCANNING.into();
                 Ok(())
             }) {
@@ -490,7 +499,11 @@ impl Engine {
             let sessions = self.sessions.clone();
             let sources = self.state.connections.clone();
             if self.change(|s| {
-                s.tasks.iter_mut().find(|t| t.id == id).unwrap().status = "Running".into();
+                s.tasks
+                    .iter_mut()
+                    .find(|t| t.id == id)
+                    .ok_or("Task missing")?
+                    .status = "Running".into();
                 Ok(())
             }) {
                 self.start(id, true, move |cancel, tx| {

@@ -27,18 +27,26 @@ pub(crate) struct Managed(pub(crate) Child);
 
 impl Drop for Managed {
     fn drop(&mut self) {
-        // process_group(0) gives each turn its own group. Include descendants
-        // even if the command exited before closing all of its output pipes.
-        unsafe { libc::kill(-(self.0.id() as libc::pid_t), libc::SIGKILL) };
+        #[expect(unsafe_code, reason = "Terminate the child's whole process group")]
+        // SAFETY: kill accepts integer arguments. process_group(0) made the
+        // child the leader, so its negated PID targets that process group.
+        unsafe {
+            libc::kill(-(self.0.id() as libc::pid_t), libc::SIGKILL)
+        };
         let _ = self.0.wait();
     }
 }
 
 pub(crate) fn nonblocking(pipe: &impl AsRawFd) -> Result<(), String> {
-    // SAFETY: pipe is borrowed throughout both calls and owns a live fd.
     let fd = pipe.as_raw_fd();
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+    #[expect(unsafe_code, reason = "Set nonblocking mode on a child pipe")]
+    // SAFETY: the borrowed pipe keeps fd live. F_GETFL takes no third
+    // argument and F_SETFL takes the modified flags as a C int.
+    let failed = unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0
+    };
+    if failed {
         return Err(IO_ERROR.into());
     }
     Ok(())
@@ -199,8 +207,8 @@ pub(crate) fn pump(
         .map_err(|_| "Could not start claude. Install Claude Code on PATH and sign in.")?;
     let mut child = Managed(child);
     let mut stdin = child.0.stdin.take();
-    let mut stdout = child.0.stdout.take().unwrap();
-    nonblocking(stdin.as_ref().unwrap())?;
+    let mut stdout = child.0.stdout.take().ok_or(IO_ERROR)?;
+    nonblocking(stdin.as_ref().ok_or(IO_ERROR)?)?;
     nonblocking(&stdout)?;
 
     // Pump both pipes without blocking, including when a hung child never

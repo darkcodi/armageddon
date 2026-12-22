@@ -39,9 +39,15 @@ impl State {
             proposal,
         })
     }
-    pub(super) fn queue(&mut self, stream: Id, role: &str, prompt: String, events: Vec<Id>) -> Id {
+    pub(super) fn queue(
+        &mut self,
+        stream: Id,
+        role: &str,
+        prompt: String,
+        events: Vec<Id>,
+    ) -> &mut Task {
         let id = self.id();
-        self.tasks.push(Task {
+        self.tasks.push_mut(Task {
             id,
             parent: None,
             log_wake: false,
@@ -53,8 +59,7 @@ impl State {
             at: now(),
             status: "Queued".into(),
             result: String::new(),
-        });
-        id
+        })
     }
     pub(super) fn propose(&mut self, mut p: Proposal) -> Id {
         let id = self.id();
@@ -122,8 +127,7 @@ impl State {
             .take(16)
             .map(|p| p.id)
             .collect();
-        self.queue(stream, "Lead", prompt, recent);
-        self.tasks.last_mut().unwrap().recheck = recheck;
+        self.queue(stream, "Lead", prompt, recent).recheck = recheck;
     }
     fn send(&mut self, stream: Id, body: String, events: Vec<Id>) -> Result<(), String> {
         current(
@@ -353,10 +357,10 @@ impl State {
                     let log_wake = t.log_wake;
                     let recheck = t.recheck.clone();
                     current(self.active(stream))?;
-                    self.queue(stream, &role, prompt, events);
-                    self.tasks.last_mut().unwrap().parent = parent;
-                    self.tasks.last_mut().unwrap().log_wake = log_wake;
-                    self.tasks.last_mut().unwrap().recheck = recheck;
+                    let retry = self.queue(stream, &role, prompt, events);
+                    retry.parent = parent;
+                    retry.log_wake = log_wake;
+                    retry.recheck = recheck;
                 }
             }
             Configure(settings) => {
@@ -481,10 +485,10 @@ impl State {
             Change::Archive => self.archive(p.stream)?,
             Change::Guideline(g) => self.guideline(g, p.base, Some(p.body))?,
             Change::Route(links) => {
-                let event = p.events[0];
+                let &event = p.events.first().ok_or("Missing routing event")?;
                 current(self.event(event).is_some_and(|e| e.revision == p.base))?;
                 for add in links {
-                    let e = self.event(event).unwrap();
+                    let e = self.event(event).ok_or("Missing routing event")?;
                     if !e.links.contains(&add) {
                         self.relink(event, e.revision, None, Some(add))?;
                     }

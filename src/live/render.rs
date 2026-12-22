@@ -7,39 +7,47 @@ const WIDTH: usize = 1220;
 const HEIGHT: usize = 850;
 const SCALE: usize = 2;
 
-pub fn generate() {
+pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
     use crate::backend::demo::Demo;
     use bridge::Tab;
-    std::fs::create_dir_all("previews").unwrap();
-    let mut state = Demo::new().state().clone();
-    let stream = |name: &str| state.streams.iter().find(|w| w.name == name).unwrap().id;
-    let checkout = stream("Checkout timeouts");
-    let sdk = stream("SDK release 2.4");
+    std::fs::create_dir_all("previews")?;
+    let mut state = Demo::new()?.state().clone();
+    let stream = |name: &str| {
+        state
+            .streams
+            .iter()
+            .find(|w| w.name == name)
+            .map(|w| w.id)
+            .ok_or_else(|| format!("Missing preview workstream {name}"))
+    };
+    let checkout = stream("Checkout timeouts")?;
+    let sdk = stream("SDK release 2.4")?;
     let connection = |source| {
-        Bridge(
-            state
-                .connections
-                .iter()
-                .find(|c| c.source == source)
-                .unwrap()
-                .id,
-        )
+        state
+            .connections
+            .iter()
+            .find(|c| c.source == source)
+            .map(|c| Bridge(c.id))
+            .ok_or("Missing preview bridge")
     };
     let review = |change| {
-        Review(
-            state
-                .proposals
-                .iter()
-                .find(|p| p.change == change)
-                .unwrap()
-                .id,
-        )
+        state
+            .proposals
+            .iter()
+            .find(|p| p.change == change)
+            .map(|p| Review(p.id))
+            .ok_or("Missing preview proposal")
     };
+    let guideline = state
+        .guidelines
+        .last()
+        .ok_or("Missing preview guideline")?
+        .id;
     let reply = state
         .proposals
         .iter()
         .find(|p| matches!(p.change, Change::Action(_)))
-        .unwrap();
+        .ok_or("Missing preview reply")?;
     for dark in [false, true] {
         state.settings.dark = dark;
         let ctx = Context::default();
@@ -60,20 +68,17 @@ pub fn generate() {
             ("guidelines", Guidelines),
             ("bridges", Bridges),
             ("mcp-tools", Tools),
-            ("bridge-coverage", connection(Source::GitLab)),
-            ("bridge-settings", connection(Source::Slack)),
-            ("bridge-projects", connection(Source::GitLab)),
-            ("bridge-actions", connection(Source::GitLab)),
-            ("bridge-requests", connection(Source::Splunk)),
+            ("bridge-coverage", connection(Source::GitLab)?),
+            ("bridge-settings", connection(Source::Slack)?),
+            ("bridge-projects", connection(Source::GitLab)?),
+            ("bridge-actions", connection(Source::GitLab)?),
+            ("bridge-requests", connection(Source::Splunk)?),
             ("new", New),
             ("custom", Bridge(0)),
-            ("guideline-proposal", review(Change::Guideline(0))),
-            ("push", review(Change::Push)),
-            ("suggestion", review(Change::Create)),
-            (
-                "guideline-update",
-                review(Change::Guideline(state.guidelines.last().unwrap().id)),
-            ),
+            ("guideline-proposal", review(Change::Guideline(0))?),
+            ("push", review(Change::Push)?),
+            ("suggestion", review(Change::Create)?),
+            ("guideline-update", review(Change::Guideline(guideline))?),
             ("edit", Chat(checkout)),
         ] {
             app.go(screen);
@@ -81,7 +86,9 @@ pub fn generate() {
                 app.bridge = if id == 0 {
                     BridgeEdit::create(Source::Custom)
                 } else {
-                    BridgeEdit::from_connection(state.connection(id).unwrap())
+                    BridgeEdit::from_connection(
+                        state.connection(id).ok_or("Missing preview connection")?,
+                    )
                 };
                 app.bridge.tab = match name {
                     "bridge-settings" | "bridge-projects" | "custom" => Tab::Settings,
@@ -107,8 +114,8 @@ pub fn generate() {
                 };
                 input
                     .viewports
-                    .get_mut(&ViewportId::ROOT)
-                    .unwrap()
+                    .entry(ViewportId::ROOT)
+                    .or_default()
                     .native_pixels_per_point = Some(SCALE as f32);
                 if name == "linked-events" {
                     input.events.push(Event::PointerMoved(pos2(568., 202.)));
@@ -132,7 +139,9 @@ pub fn generate() {
                     for delta in deltas {
                         let ImageData::Color(im) = &delta.image;
                         if let Some([x, y]) = delta.pos {
-                            let tex: &mut ColorImage = textures.get_mut(&id).unwrap();
+                            let tex: &mut ColorImage = textures
+                                .get_mut(&id)
+                                .ok_or("Missing texture for preview update")?;
                             for j in 0..im.height() {
                                 for i in 0..im.width() {
                                     tex[(x + i, y + j)] = im[(i, j)];
@@ -151,18 +160,19 @@ pub fn generate() {
                         &textures,
                         primitives,
                         &format!("previews/{name}{theme}.png"),
-                    );
+                    )?;
                 }
             }
         }
     }
+    Ok(())
 }
 
 fn paint(
     textures: &HashMap<TextureId, ColorImage>,
     shapes: Vec<epaint::ClippedPrimitive>,
     file: &str,
-) {
+) -> Result<(), Box<dyn std::error::Error>> {
     let w = WIDTH * SCALE;
     let h = HEIGHT * SCALE;
     let mut canvas = vec![0_u8; w * h * 3];
@@ -170,7 +180,9 @@ fn paint(
         let epaint::Primitive::Mesh(m) = shape.primitive else {
             continue;
         };
-        let tex = &textures[&m.texture_id];
+        let tex = textures
+            .get(&m.texture_id)
+            .ok_or("Missing preview texture")?;
         let clip = shape
             .clip_rect
             .intersect(rect(0., 0., WIDTH as f32, HEIGHT as f32));
@@ -220,16 +232,11 @@ fn paint(
             }
         }
     }
-    let mut encoder = png::Encoder::new(
-        BufWriter::new(File::create(file).unwrap()),
-        w as u32,
-        h as u32,
-    );
+    let mut encoder = png::Encoder::new(BufWriter::new(File::create(file)?), w as u32, h as u32);
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
-    encoder
-        .write_header()
-        .unwrap()
-        .write_image_data(&canvas)
-        .unwrap();
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&canvas)?;
+    writer.finish()?;
+    Ok(())
 }

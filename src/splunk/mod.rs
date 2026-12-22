@@ -72,8 +72,10 @@ pub fn plan<'a>(events: impl Iterator<Item = &'a Event>, sort: bool) -> Plan<'a>
             continue;
         }
         let norm = normalize_event(e);
-        if let Some((idx, _)) = clusters.match_existing(&norm) {
-            let members = &mut clusters.get_mut(idx).unwrap().payload;
+        if let Some((idx, _)) = clusters.match_existing(&norm)
+            && let Some(cluster) = clusters.get_mut(idx)
+        {
+            let members = &mut cluster.payload;
             if sort && members.len() > MAX_SIBLINGS {
                 capped = true;
                 break;
@@ -101,20 +103,24 @@ pub fn plan<'a>(events: impl Iterator<Item = &'a Event>, sort: bool) -> Plan<'a>
     let mut groups = Vec::new();
     for cluster in clusters.clusters() {
         let mut entries = cluster.payload.clone();
+        let Some(first) = entries.first() else {
+            continue;
+        };
+        let (mut first_at, mut last_at) = (first.data.at, first.data.at);
         let mut sample_hosts = Vec::new();
         for e in &entries {
-            if let Some(host) = extract_sample_host(e)
+            first_at = first_at.min(e.data.at);
+            last_at = last_at.max(e.data.at);
+            if sample_hosts.len() < MAX_HOSTS
+                && let Some(host) = extract_sample_host(e)
                 && !sample_hosts.contains(&host)
             {
                 sample_hosts.push(host);
-                if sample_hosts.len() == MAX_HOSTS {
-                    break;
-                }
             }
         }
         let mut samples = vec![];
         if sort {
-            samples.push(entries[0].id);
+            samples.push(first.id);
         } else {
             entries.sort_by_key(|e| (e.data.at, e.id));
             let want = MAX_SAMPLES
@@ -151,8 +157,8 @@ pub fn plan<'a>(events: impl Iterator<Item = &'a Event>, sort: bool) -> Plan<'a>
             occurrences: entries.len(),
             samples,
             sample_hosts,
-            first_at: entries.iter().map(|e| e.data.at).min().unwrap(),
-            last_at: entries.iter().map(|e| e.data.at).max().unwrap(),
+            first_at,
+            last_at,
             members: entries.into_iter().map(|e| (e.id, e.revision)).collect(),
         });
     }

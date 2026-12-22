@@ -72,10 +72,9 @@ impl eframe::App for DesktopApp {
     }
 }
 
-fn main() -> eframe::Result {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().any(|a| a == "--previews") {
-        live::render::generate();
-        return Ok(());
+        return live::render::generate();
     }
     let demo = std::env::args().any(|a| a == "--demo");
     eframe::run_native(
@@ -93,7 +92,7 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             ui::setup(&cc.egui_ctx);
             let session = if demo {
-                Session::Demo(backend::demo::Demo::new())
+                Session::Demo(backend::demo::Demo::new()?)
             } else {
                 let (backend, state) =
                     backend::Backend::start(cc.egui_ctx.clone()).map_err(std::io::Error::other)?;
@@ -105,5 +104,6 @@ fn main() -> eframe::Result {
                 pending: Default::default(),
             }))
         }),
-    )
+    )?;
+    Ok(())
 }

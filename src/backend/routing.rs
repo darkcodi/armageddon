@@ -172,8 +172,14 @@ impl State {
         for (key, indices) in groups {
             let ids: Vec<_> = indices.iter().map(|&i| rows[i].event).collect();
             let (id, title) = if key.starts_with("new_") {
-                let name = text(rows[indices[0]].propose.trim(), 200)?;
-                let target = self.event(ids[0]).unwrap().data.title.clone();
+                let &first = indices.first().ok_or("Empty routing group")?;
+                let name = text(rows[first].propose.trim(), 200)?;
+                let target = self
+                    .event(rows[first].event)
+                    .ok_or("Missing routing event")?
+                    .data
+                    .title
+                    .clone();
                 let id = self.propose(Proposal {
                     events: ids,
                     target,
@@ -305,7 +311,7 @@ impl State {
             let i = self
                 .events
                 .binary_search_by_key(&r.event, |e| e.id)
-                .unwrap();
+                .map_err(|_| "Missing routing event")?;
             let e = &mut self.events[i];
             e.pending = false;
             e.revision += 1;

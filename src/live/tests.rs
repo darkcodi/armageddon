@@ -654,7 +654,7 @@ fn outdated_and_withdrawn_proposals_explain_the_change_without_approval_controls
 
 #[test]
 fn demo_uses_workspace_controls_and_round_trips_commands() {
-    let mut demo = crate::backend::demo::Demo::new();
+    let mut demo = crate::backend::demo::Demo::new().unwrap();
     let mut h = Harness::new(demo.state().clone());
     let sync = |h: &mut Harness, demo: &mut crate::backend::demo::Demo| {
         for command in h.commands.drain(..) {
@@ -705,7 +705,7 @@ fn demo_uses_workspace_controls_and_round_trips_commands() {
 
 #[test]
 fn demo_bridge_form_connects_without_collecting_a_token() {
-    let mut demo = crate::backend::demo::Demo::new();
+    let mut demo = crate::backend::demo::Demo::new().unwrap();
     let mut h = Harness::new(demo.state().clone());
     h.label("Settings");
     let rows = h.frame(vec![]);

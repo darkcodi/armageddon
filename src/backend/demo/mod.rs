@@ -12,10 +12,10 @@ pub(crate) struct Demo {
 }
 
 impl Demo {
-    pub fn new() -> Self {
-        Self {
-            state: Box::new(fixtures::seed(now())),
-        }
+    pub fn new() -> Result<Self, &'static str> {
+        Ok(Self {
+            state: Box::new(fixtures::seed(now())?),
+        })
     }
 
     pub fn state(&self) -> &State {

@@ -156,7 +156,7 @@ impl State {
                         .connections
                         .iter()
                         .position(|old| old.id == c.id)
-                        .unwrap();
+                        .ok_or("Connection removed")?;
                     self.connections[i] = c;
                 }
             }
@@ -215,7 +215,7 @@ impl State {
                     c.last_scan = 0;
                 }
             }
-            _ => unreachable!(),
+            _ => return Err("Unsupported bridge command".into()),
         }
         Ok(())
     }

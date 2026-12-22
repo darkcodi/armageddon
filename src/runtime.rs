@@ -201,7 +201,11 @@ const LEAD: &str = "As the workstream Lead, respond to the task in text. You can
 const MCP: &str = r#"For a server in mcp only, propose a tool request in reads with event 0 and the exact mcp: key as kind. Encode body as a JSON string containing {"tool":"","arguments":{}} to list available tools, or the exact discovered tool name plus an arguments object for a call. These requests may have side effects. Explain the purpose and risks and wait for human review. Never invent tool names or send secrets."#;
 
 fn object(fields: Value) -> Value {
-    let required: Vec<_> = fields.as_object().unwrap().keys().collect();
+    let required: Vec<_> = fields
+        .as_object()
+        .into_iter()
+        .flat_map(|map| map.keys())
+        .collect();
     json!({"type":"object","properties":fields,"required":required,"additionalProperties":false})
 }
 
@@ -253,16 +257,22 @@ fn clip(text: &str, bytes: usize) -> String {
     if text.len() <= bytes {
         return text.into();
     }
-    format!("{}… [truncated]", &text[..text.floor_char_boundary(bytes)])
+    format!(
+        "{}… [truncated]",
+        text.split_at(text.floor_char_boundary(bytes)).0
+    )
 }
 
 // Keep the old 256 KiB wake budget. Measure escaped JSON, preferentially
 // shorten raw log samples, and report if even the summaries cannot all fit.
-fn bound_log_wake(payload: &mut Value) {
+fn bound_log_wake(payload: &mut Value) -> Result<(), String> {
     const LIMIT: usize = 256 * 1024;
     let mut remaining = LIMIT - 256;
     let mut used = 0;
-    for group in payload["splunk_groups"].as_array().unwrap() {
+    let groups = payload["splunk_groups"]
+        .as_array_mut()
+        .ok_or("Invalid Splunk groups")?;
+    for group in groups.iter() {
         let size = group.to_string().len() + 1;
         if remaining.saturating_sub(size) < LIMIT / 2 {
             break;
@@ -270,18 +280,19 @@ fn bound_log_wake(payload: &mut Value) {
         remaining -= size;
         used += 1;
     }
-    let groups = payload["splunk_groups"].as_array_mut().unwrap();
     let omitted = groups.len() - used;
     groups.truncate(used);
     if omitted > 0 {
         payload["omitted_groups"] = json!(omitted);
     }
-    let events = payload["events"].as_array_mut().unwrap();
+    let events = payload["events"]
+        .as_array_mut()
+        .ok_or("Invalid wake events")?;
     let mut size: usize = events.iter().map(|e| e.to_string().len() + 1).sum();
     for logs_first in [true, false] {
         for row in events.iter_mut() {
             if size <= remaining {
-                return;
+                return Ok(());
             }
             if (row["source"] == "Splunk") != logs_first {
                 continue;
@@ -295,6 +306,7 @@ fn bound_log_wake(payload: &mut Value) {
             size = size + row.to_string().len() - before;
         }
     }
+    Ok(())
 }
 
 fn context(input: &AgentInput, resume_after: Option<Id>) -> Result<Vec<u8>, String> {
@@ -391,7 +403,7 @@ fn context(input: &AgentInput, resume_after: Option<Id>) -> Result<Vec<u8>, Stri
     if !input.log_groups.is_empty() {
         payload["splunk_groups"] = json!(input.log_groups);
         if input.role == "Lead" {
-            bound_log_wake(&mut payload);
+            bound_log_wake(&mut payload)?;
         }
     }
     if routing {
@@ -489,7 +501,9 @@ fn conforms(value: &Value, schema: &Value) -> bool {
             .as_array()
             .is_some_and(|list| list.iter().all(|v| conforms(v, &schema["items"]))),
         Some("object") => value.as_object().is_some_and(|map| {
-            let properties = schema["properties"].as_object().unwrap();
+            let Some(properties) = schema["properties"].as_object() else {
+                return false;
+            };
             map.len() == properties.len() && properties.iter().all(|(k, s)| conforms(&value[k], s))
         }),
         _ => false,
@@ -574,9 +588,9 @@ fn validate(mut reply: Value, schema: &Value, input: &AgentInput) -> Result<Agen
     if let Some(files) = reply.get_mut("edits") {
         let mut replacements = BTreeMap::new();
         let mut additions = 0;
-        for file in files.as_array().unwrap() {
-            let path = file["path"].as_str().unwrap();
-            let content = file["content"].as_str().unwrap();
+        for file in files.as_array().ok_or(BAD_REPLY)? {
+            let path = file["path"].as_str().ok_or(BAD_REPLY)?;
+            let content = file["content"].as_str().ok_or(BAD_REPLY)?;
             if !input.files.contains_key(path) {
                 additions += 1;
                 if !may_add(input) || additions > MAX_ADDITIONS || !valid_addition(path, content) {

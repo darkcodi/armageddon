@@ -284,7 +284,7 @@ fn coder_permission_is_specific_to_the_active_file_selection() {
     s.settings.tools.insert("Edit".into(), Policy::Ask);
     s.command(Command::Files(1, vec!["src/lib.rs".into()]))
         .unwrap();
-    let id = s.queue(1, "Coder", "Check foo".into(), vec![]);
+    let id = s.queue(1, "Coder", "Check foo".into(), vec![]).id;
     assert!(s.needs_consent(&s.tasks[0]));
     s.file_consent(id).unwrap();
     s.command(Command::Files(1, vec!["src/main.rs".into()]))
@@ -811,8 +811,10 @@ exec /bin/sleep 20
     let close = Instant::now();
     drop(backend);
     assert!(close.elapsed() < Duration::from_secs(3));
-    // Signal 0 checks existence without sending a signal.
-    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    #[expect(unsafe_code, reason = "POSIX process existence probe")]
+    // SAFETY: kill takes integer arguments only. Signal 0 sends no signal.
+    let status = unsafe { libc::kill(pid, 0) };
+    assert_eq!(status, -1);
     assert_eq!(
         std::io::Error::last_os_error().raw_os_error(),
         Some(libc::ESRCH)

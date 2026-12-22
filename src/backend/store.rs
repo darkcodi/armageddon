@@ -154,8 +154,8 @@ impl Store {
             };
             let mut previous = old.iter().peekable();
             for row in new {
-                while previous.peek().is_some_and(|p| id(p) < id(row)) {
-                    remove(previous.next().unwrap())?;
+                while let Some(removed) = previous.next_if(|p| id(p) < id(row)) {
+                    remove(removed)?;
                 }
                 if previous.peek().is_some_and(|p| id(p) == id(row)) && previous.next() == Some(row)
                 {

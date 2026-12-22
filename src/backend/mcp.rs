@@ -163,7 +163,7 @@ pub(super) fn inspect(name: &str) -> Result<(String, String), String> {
         server.entry.args.len(),
         server.entry.env.len(),
         name,
-        &server.fingerprint[..12]
+        server.fingerprint.get(..12).ok_or(EXEC)?
     );
     Ok((description, server.fingerprint))
 }
@@ -234,8 +234,8 @@ fn run(
         buffer: Vec::new(),
         total: 0,
     };
-    nonblocking(io.child.0.stdin.as_ref().unwrap()).map_err(|_| LOST)?;
-    nonblocking(io.child.0.stdout.as_ref().unwrap()).map_err(|_| LOST)?;
+    nonblocking(io.child.0.stdin.as_ref().ok_or(LOST)?).map_err(|_| LOST)?;
+    nonblocking(io.child.0.stdout.as_ref().ok_or(LOST)?).map_err(|_| LOST)?;
     let init = io.request(
         1,
         "initialize",
@@ -289,7 +289,11 @@ fn run(
             .map_or(secret.as_str(), |(_, s)| s);
         if !value.is_empty() {
             let encoded = json!(value).to_string();
-            out = out.replace(&encoded[1..encoded.len() - 1], "#");
+            let escaped = encoded
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .ok_or(INVALID)?;
+            out = out.replace(escaped, "#");
         }
     }
     if out.len() > 16384 {
@@ -323,7 +327,7 @@ impl Session<'_> {
         let mut bytes = data.as_slice();
         while !bytes.is_empty() {
             self.check()?;
-            match self.child.0.stdin.as_mut().unwrap().write(bytes) {
+            match self.child.0.stdin.as_mut().ok_or(LOST)?.write(bytes) {
                 Ok(0) => return Err(LOST.into()),
                 Ok(n) => bytes = &bytes[n..],
                 Err(e) if pending(&e) => thread::sleep(Duration::from_millis(5)),
@@ -344,7 +348,7 @@ impl Session<'_> {
                 }
                 return Ok(line);
             }
-            match self.child.0.stdout.as_mut().unwrap().read(&mut buf) {
+            match self.child.0.stdout.as_mut().ok_or(LOST)?.read(&mut buf) {
                 Ok(0) => return Err(LOST.into()),
                 Ok(n) => {
                     self.total += n;

@@ -196,10 +196,9 @@ impl State {
                             && (other.role == "Lead" || !terminal(&other.status))
                     })
                 {
-                    self.queue(t.stream, "Lead",
+                    let next = self.queue(t.stream, "Lead",
                         "Summarize the delegated findings for the user and propose any necessary next action. Leave tasks and reads empty.".into(),
                         t.events);
-                    let next = self.tasks.last_mut().unwrap();
                     next.parent = Some(parent);
                     next.recheck = t.recheck;
                 }
@@ -340,8 +339,7 @@ impl State {
                     } else {
                         t.events.clone()
                     };
-                    self.queue(t.stream, &task.role, task.prompt, ids);
-                    let next = self.tasks.last_mut().unwrap();
+                    let next = self.queue(t.stream, &task.role, task.prompt, ids);
                     next.parent = Some(t.id);
                     next.recheck.clone_from(&recheck);
                 }
@@ -394,8 +392,7 @@ impl State {
                                 "Lead",
                                 "Use the latest bridge result to finish the investigation. Do not repeat the same read.".into(),
                                 events,
-                            );
-                            self.tasks.last_mut().unwrap().recheck = recheck;
+                            ).recheck = recheck;
                         }
                     }
                 } else {
@@ -407,7 +404,7 @@ impl State {
                     && error.starts_with(providers::OUTDATED) =>
             {
                 p.status = Status::Superseded;
-                p.note = error[providers::OUTDATED.len()..].into();
+                p.note = error.trim_prefix(providers::OUTDATED).into();
                 self.reconsider(idx);
             }
             Err(error) => {

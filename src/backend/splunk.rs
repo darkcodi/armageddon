@@ -67,8 +67,10 @@ impl State {
         let links = e.links.clone();
         let at = now();
         let mut tree = index(&self.log_rules, at);
-        if let Some((idx, _)) = tree.match_existing(&normalize_event(e)) {
-            let i = tree.get(idx).unwrap().payload;
+        if let Some((idx, _)) = tree.match_existing(&normalize_event(e))
+            && let Some(cluster) = tree.get(idx)
+        {
+            let i = cluster.payload;
             if e.links.is_empty() || e.pending {
                 self.log_rules.remove(i);
             } else {
@@ -147,7 +149,7 @@ impl State {
         }
         let mut decisions = vec![];
         for (idx, members) in matches {
-            let cluster = tree.get(idx).unwrap();
+            let cluster = tree.get(idx).ok_or("Missing Splunk log pattern")?;
             let rule = &self.log_rules[cluster.payload];
             let links: Vec<_> = rule
                 .links
@@ -234,11 +236,14 @@ impl State {
             logs.groups.is_empty() || logs.selected.iter().any(|e| e.source != Source::Splunk);
         let mut due = Time::MAX;
         for g in &logs.groups {
-            let Some((idx, _)) = recent.match_existing(&g.pattern) else {
+            let Some(cluster) = recent
+                .match_existing(&g.pattern)
+                .and_then(|(idx, _)| recent.get(idx))
+            else {
                 deliver = true;
                 break;
             };
-            let (last, count) = recent.get(idx).unwrap().payload;
+            let (last, count) = cluster.payload;
             if g.occurrences >= 50.max(count.saturating_mul(10)) {
                 deliver = true;
                 break;
@@ -250,8 +255,10 @@ impl State {
             return;
         }
         for g in &logs.groups {
-            let (idx, _, _) = recent.match_or_insert(&g.pattern, || (at, g.occurrences));
-            recent.get_mut(idx).unwrap().payload = (at, g.occurrences);
+            let (idx, inserted, _) = recent.match_or_insert(&g.pattern, || (at, g.occurrences));
+            if !inserted && let Some(cluster) = recent.get_mut(idx) {
+                cluster.payload = (at, g.occurrences);
+            }
         }
         w.recent = recent
             .clusters()
@@ -276,8 +283,8 @@ impl State {
             return;
         }
         self.message(stream, "Wake", String::new(), ids.clone(), None);
-        self.queue(stream,"Lead","Review the new linked activity. Splunk log groups include counts, time ranges, sample hosts and representative event IDs. Report anything that needs attention.".into(),ids);
-        self.tasks.last_mut().unwrap().log_wake = true;
+        let prompt = "Review the new linked activity. Splunk log groups include counts, time ranges, sample hosts and representative event IDs. Report anything that needs attention.";
+        self.queue(stream, "Lead", prompt.into(), ids).log_wake = true;
     }
 
     pub(super) fn flush_logs(&mut self, at: Time) {

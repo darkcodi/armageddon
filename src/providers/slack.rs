@@ -86,7 +86,11 @@ impl Api<'_> {
             // boundaries, then enforce the exact timestamps below.
             let after = iso(window.from - 86400)?;
             let before = iso(window.to + 2 * 86400)?;
-            let query = format!("{query} after:{} before:{}", &after[..10], &before[..10]);
+            let query = format!(
+                "{query} after:{} before:{}",
+                after.get(..10).ok_or(INVALID)?,
+                before.get(..10).ok_or(INVALID)?
+            );
             let get_page = |page: u64| {
                 self.get(
                     "search.messages",

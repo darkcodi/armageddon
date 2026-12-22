@@ -221,7 +221,7 @@ impl<'a> Api<'a> {
                 Source::Jira => self.jira_scan(scope, window, &mut out),
                 Source::Sentry => self.sentry_scan(scope, window, &mut out),
                 Source::Splunk => self.splunk_scan(scope, window, &mut out),
-                Source::Custom => unreachable!(),
+                Source::Custom => return Err("Unsupported bridge".into()),
             };
             if scan.deliveries.len() + out.len() > 1000 {
                 break;
@@ -270,7 +270,7 @@ impl<'a> Api<'a> {
             Source::Jira => self.jira_read(e, a)?,
             Source::Sentry => self.sentry_read(e, a)?,
             Source::Splunk => self.splunk_read(e, a)?,
-            Source::Custom => unreachable!(),
+            Source::Custom => return Err("Unsupported bridge".into()),
         };
         prune(&mut data);
         Ok(limit(
@@ -303,7 +303,7 @@ impl<'a> Api<'a> {
             })?
             .data;
         if self.c.source == Source::Slack && response["ok"] == false {
-            return Err(self.check(&response).unwrap_err());
+            self.check(&response)?;
         }
         let receipt = match a.kind.as_str() {
             "message.send" | "message.reply" if response["ok"] == true => id(&response, "ts"),
@@ -436,7 +436,7 @@ fn iso(t: Time) -> Result<String, String> {
 }
 fn limit(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
-        Some((i, _)) => format!("{}… [truncated]", &text[..i]),
+        Some((i, _)) => format!("{}… [truncated]", text.split_at(i).0),
         None => text.to_owned(),
     }
 }

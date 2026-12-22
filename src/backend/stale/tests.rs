@@ -208,7 +208,7 @@ fn only_the_current_pending_revision_can_be_withdrawn_and_bad_turns_roll_back() 
         reason: "Already handled".into(),
     };
     assert!(s.withdraw(2, request(id)).is_err());
-    let task = s.queue(1, "Lead", "Review".into(), vec![]);
+    let task = s.queue(1, "Lead", "Review".into(), vec![]).id;
     assert_eq!(s.input(s.tasks.last().unwrap()).proposals.len(), 2);
     s.command(Command::Edit {
         id: second,
@@ -240,7 +240,7 @@ fn only_the_current_pending_revision_can_be_withdrawn_and_bad_turns_roll_back() 
         )
         .is_err()
     );
-    let task = s.queue(1, "Lead", "Review".into(), vec![]);
+    let task = s.queue(1, "Lead", "Review".into(), vec![]).id;
     s.complete(
         task,
         Ok(agents::Turn {

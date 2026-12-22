@@ -139,7 +139,7 @@ impl<'a> Repository<'a> {
         Ok(repo)
     }
 
-    fn command(&self) -> Command {
+    fn command(&self) -> Result<Command, String> {
         let mut cmd = Command::new("/usr/bin/git");
         cmd.env_clear()
             .current_dir(self.scratch.path())
@@ -153,7 +153,7 @@ impl<'a> Repository<'a> {
             .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", self.git.join("objects"))
             .env(
                 "GIT_CEILING_DIRECTORIES",
-                self.scratch.path().parent().unwrap(),
+                self.scratch.path().parent().ok_or(GIT)?,
             )
             .args([
                 "--no-pager",
@@ -162,13 +162,13 @@ impl<'a> Repository<'a> {
                 "-c",
                 "gc.auto=0",
             ]);
-        cmd
+        Ok(cmd)
     }
 
     fn run(&self, args: &[&str], input: &str, limit: usize) -> Result<String, String> {
         let mut out = vec![];
         crate::runtime::pump(
-            self.command().args(args),
+            self.command()?.args(args),
             input.as_bytes(),
             self.cancel,
             Duration::from_secs(15)
@@ -476,7 +476,7 @@ pub(super) fn execute(w: &Workspace, p: &Proposal, cancel: &AtomicBool) -> Resul
     }
     let socket =
         env::var_os("SSH_AUTH_SOCK").ok_or("Start an SSH agent before approving a Git push.")?;
-    let mut cmd = repo.command();
+    let mut cmd = repo.command()?;
     cmd.env("SSH_AUTH_SOCK", socket)
         // Git appends the host and remote command as separate arguments.
         // Keep this string entirely static. No user or project SSH config,
@@ -753,7 +753,7 @@ mod tests {
         let dispatch = |text: &str| {
             let repo = Repository::open(&w, &NEVER).unwrap();
             let p = repo.review(&w, &base, edits(text), now()).unwrap();
-            let mut cmd = repo.command();
+            let mut cmd = repo.command()?;
             cmd.env("GIT_ALLOW_PROTOCOL", "file");
             push(
                 cmd,

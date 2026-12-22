@@ -146,22 +146,18 @@ impl State {
         // One queued review per workstream for a burst. Only linked evidence
         // passes the existing input filter. Never auto-approve replacements.
         const REVIEW: &str = "Review the outdated proposals against current linked evidence. Explain what changed. Propose a replacement only if still needed and supported. If evidence is missing, wait for new activity.";
-        let index = self
-            .tasks
-            .iter()
-            .position(|t| {
-                t.stream == stream
-                    && t.role == "Lead"
-                    && !t.recheck.is_empty()
-                    && t.prompt == REVIEW
-                    && t.status == "Queued"
-                    && t.recheck.len() < 16
-            })
-            .unwrap_or_else(|| {
-                self.queue(stream, "Lead", REVIEW.into(), vec![]);
-                self.tasks.len() - 1
-            });
-        let task = &mut self.tasks[index];
+        let task = if let Some(index) = self.tasks.iter().position(|t| {
+            t.stream == stream
+                && t.role == "Lead"
+                && !t.recheck.is_empty()
+                && t.prompt == REVIEW
+                && t.status == "Queued"
+                && t.recheck.len() < 16
+        }) {
+            &mut self.tasks[index]
+        } else {
+            self.queue(stream, "Lead", REVIEW.into(), vec![])
+        };
         task.recheck.push(id);
         for event in events {
             if task.events.len() < 25 && !task.events.contains(&event) {

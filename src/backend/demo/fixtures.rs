@@ -26,12 +26,14 @@ pub(super) enum Turn {
 }
 
 // Keep the original intervals, with 09:46 anchored to the moment the demo opens.
-fn time(start: Time, clock: &str) -> Time {
-    let (h, m) = clock.split_once(':').unwrap();
-    start + ((h.parse::<Time>().unwrap() - 9) * 60 + m.parse::<Time>().unwrap() - 46) * 60
+fn time(start: Time, clock: &str) -> Result<Time, &'static str> {
+    let (h, m) = clock.split_once(':').ok_or("Invalid demo time")?;
+    let hour = h.parse::<Time>().map_err(|_| "Invalid demo hour")?;
+    let minute = m.parse::<Time>().map_err(|_| "Invalid demo minute")?;
+    Ok(start + ((hour - 9) * 60 + minute - 46) * 60)
 }
 
-pub(super) fn seed(start: Time) -> State {
+pub(super) fn seed(start: Time) -> Result<State, &'static str> {
     let mut s = State {
         demo: true,
         settings: Settings {
@@ -82,15 +84,15 @@ pub(super) fn seed(start: Time) -> State {
         });
     }
     super::connections::seed(&mut s, start);
-    deliveries(&mut s, start);
-    conversations(&mut s, start);
-    proposals(&mut s);
-    batches(&mut s, start);
+    deliveries(&mut s, start)?;
+    conversations(&mut s, start)?;
+    proposals(&mut s)?;
+    batches(&mut s, start)?;
     s.refresh_deadline();
-    s
+    Ok(s)
 }
 
-fn deliveries(s: &mut State, start: Time) {
+fn deliveries(s: &mut State, start: Time) -> Result<(), &'static str> {
     let mut rows = vec![
         (
             Sample(
@@ -234,8 +236,12 @@ fn deliveries(s: &mut State, start: Time) {
     rows.sort_by_key(|(sample, _)| sample.1);
     for (Sample(source, clock, title, body), stream) in rows {
         let id = s.id();
-        let c = s.connections.iter().find(|c| c.source == source).unwrap();
-        let at = time(start, clock);
+        let c = s
+            .connections
+            .iter()
+            .find(|c| c.source == source)
+            .ok_or("Missing demo connection")?;
+        let at = time(start, clock)?;
         let scope = match (source, stream) {
             (Slack, Some(SDK)) => "#sdk",
             (Slack, Some(BILLING)) => "#billing",
@@ -248,7 +254,7 @@ fn deliveries(s: &mut State, start: Time) {
             (Jira, Some(SDK)) => "SDK",
             (Jira, _) => "@watching",
             (Splunk, _) => "checkout-latency",
-            (Custom, _) => unreachable!(),
+            (Custom, _) => return Err("Unsupported demo source"),
         };
         s.events.push(Event {
             id,
@@ -269,6 +275,7 @@ fn deliveries(s: &mut State, start: Time) {
             ..Default::default()
         });
     }
+    Ok(())
 }
 
 fn message(s: &mut State, stream: Id, at: Time, author: &str, text: &str, events: Vec<Id>) {
@@ -284,7 +291,7 @@ fn message(s: &mut State, stream: Id, at: Time, author: &str, text: &str, events
     });
 }
 
-fn conversations(s: &mut State, start: Time) {
+fn conversations(s: &mut State, start: Time) -> Result<(), &'static str> {
     let mut release = s
         .events
         .iter()
@@ -308,7 +315,7 @@ fn conversations(s: &mut State, start: Time) {
             }
             Turn::User(text) => message(s, SDK, at, "You", text, vec![]),
             Turn::Lead(clock, text) => {
-                at = time(start, clock);
+                at = time(start, clock)?;
                 message(s, SDK, at, "Lead", text, vec![]);
             }
         }
@@ -324,7 +331,11 @@ fn conversations(s: &mut State, start: Time) {
                 .map(|e| e.id)
                 .collect()
         };
-        let at = s.event(*events.last().unwrap()).unwrap().received;
+        let at = events
+            .last()
+            .and_then(|&id| s.event(id))
+            .ok_or("Missing demo wake event")?
+            .received;
         message(s, stream, at, "Wake", "", events);
         let (request, tasks, answer): (&str, &[(&str, &str, &str)], &str) = match stream {
             CHECKOUT => (
@@ -392,12 +403,12 @@ fn conversations(s: &mut State, start: Time) {
                 &[],
                 "The migration passed staging. I’ll watch for the production rollout event.",
             ),
-            _ => unreachable!(),
+            _ => return Err("Unknown demo workstream"),
         };
         if !request.is_empty() {
             message(s, stream, at, "You", request, vec![]);
         }
-        let at = time(start, if stream == CHECKOUT { "09:42" } else { "09:44" });
+        let at = time(start, if stream == CHECKOUT { "09:42" } else { "09:44" })?;
         for &(role, prompt, result) in tasks {
             let id = s.id();
             s.tasks.push(Task {
@@ -418,18 +429,19 @@ fn conversations(s: &mut State, start: Time) {
         }
         message(s, stream, at, "Lead", answer, vec![]);
     }
+    Ok(())
 }
 
-fn proposals(s: &mut State) {
+fn proposals(s: &mut State) -> Result<(), &'static str> {
     let slack = s
         .events
         .iter()
         .find(|e| e.source == Slack && e.links.contains(&CHECKOUT))
-        .unwrap();
+        .ok_or("Missing demo Slack thread")?;
     s.propose(Proposal {
         stream: CHECKOUT,
         change: Change::Action("message.reply".into()),
-        base: s.connection(slack.connection).unwrap().revision,
+        base: s.connection(slack.connection).ok_or("Missing demo Slack connection")?.revision,
         events: vec![slack.id],
         target: "Slack · Reply in #payments · Maya Chen’s thread".into(),
         body: "Found the cause of the checkout timeouts. The last deploy gave all retries a shared 5-second limit. I’ve tested a fix locally that gives each attempt its own timeout. It hasn’t been deployed yet.".into(),
@@ -457,7 +469,7 @@ fn proposals(s: &mut State) {
         .events
         .iter()
         .find(|e| e.data.title.starts_with("API-829"))
-        .unwrap();
+        .ok_or("Missing demo invoice event")?;
     s.propose(Proposal {
         change: Change::Create,
         target: "API-829  ·  16 new errors".into(),
@@ -465,7 +477,11 @@ fn proposals(s: &mut State) {
         events: vec![invoice.id],
         ..Default::default()
     });
-    let rule = s.guidelines.iter().find(|g| g.text == EXPORT_RULE).unwrap();
+    let rule = s
+        .guidelines
+        .iter()
+        .find(|g| g.text == EXPORT_RULE)
+        .ok_or("Missing demo guideline")?;
     s.propose(Proposal {
         stream: BILLING,
         change: Change::Guideline(rule.id),
@@ -485,15 +501,16 @@ fn proposals(s: &mut State) {
                 .into(),
         ..Default::default()
     });
+    Ok(())
 }
 
-fn batches(s: &mut State, start: Time) {
+fn batches(s: &mut State, start: Time) -> Result<(), &'static str> {
     let mut cursor = 0;
     for clock in [
         "07:50", "08:02", "08:16", "08:18", "08:27", "08:31", "08:37", "08:51", "09:06", "09:20",
         "09:33", "09:38", "09:40", "09:44",
     ] {
-        let at = time(start, clock);
+        let at = time(start, clock)?;
         let id = s.id();
         let mut decisions = Vec::new();
         for e in s.events[cursor..].iter().take_while(|e| e.received <= at) {
@@ -527,4 +544,5 @@ fn batches(s: &mut State, start: Time) {
             cached: false,
         });
     }
+    Ok(())
 }

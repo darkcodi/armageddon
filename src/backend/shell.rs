@@ -22,7 +22,8 @@ pub(super) fn run(w: &Workspace, script: &str, cancel: &AtomicBool) -> Result<St
         let (files, _) = code::prepare(w, cancel)?;
         for (path, body) in files {
             let file = dir.path().join(path);
-            std::fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(file.parent().ok_or("Missing parent for selected file")?)
+                .map_err(|e| e.to_string())?;
             std::fs::write(file, body).map_err(|e| e.to_string())?;
         }
     }

@@ -3,7 +3,7 @@ use fixtures::{CHECKOUT, HOOKS};
 
 #[test]
 fn concept_history_has_consistent_ids_wakes_and_routes() {
-    let s = fixtures::seed(now());
+    let s = fixtures::seed(now()).unwrap();
     assert!(s.demo);
     assert_eq!(s.streams.len(), 7);
     assert_eq!(s.connections.len(), 5);
@@ -56,7 +56,7 @@ fn concept_history_has_consistent_ids_wakes_and_routes() {
 
 #[test]
 fn scheduled_sort_respects_manual_links_and_runs_once() {
-    let mut demo = Demo::new();
+    let mut demo = Demo::new().unwrap();
     let e = demo.state.events.last().unwrap();
     let due = e.received + 180;
     assert_eq!(demo.state.sort_at, Some(due));
@@ -82,7 +82,7 @@ fn scheduled_sort_respects_manual_links_and_runs_once() {
 
 #[test]
 fn manual_sort_uses_the_shared_routing_and_correction_rules() {
-    let mut demo = Demo::new();
+    let mut demo = Demo::new().unwrap();
     demo.submit(Command::Sort);
     let batch = demo.state.batches.last().unwrap();
     assert_eq!(batch.decisions[0].links, [HOOKS]);
@@ -107,7 +107,7 @@ fn manual_sort_uses_the_shared_routing_and_correction_rules() {
 
 #[test]
 fn approvals_apply_locally_and_reopening_resets_the_session() {
-    let mut demo = Demo::new();
+    let mut demo = Demo::new().unwrap();
     let proposals = demo.state.proposals.clone();
     for p in &proposals {
         demo.submit(Command::Decide {
@@ -138,7 +138,7 @@ fn approvals_apply_locally_and_reopening_resets_the_session() {
             .iter()
             .any(|w| w.name == "Invoice PDF failures")
     );
-    let fresh = Demo::new();
+    let fresh = Demo::new().unwrap();
     assert!(
         fresh
             .state
@@ -151,8 +151,26 @@ fn approvals_apply_locally_and_reopening_resets_the_session() {
 }
 
 #[test]
+fn routing_without_an_event_cannot_be_approved() {
+    let mut demo = Demo::new().unwrap();
+    let id = demo.state.propose(Proposal {
+        change: Change::Route(vec![CHECKOUT]),
+        ..Default::default()
+    });
+    demo.submit(Command::Decide {
+        id,
+        revision: 1,
+        approve: true,
+    });
+    assert_eq!(demo.state.notice, "Missing routing event");
+    let proposal = demo.state.proposal(id).unwrap();
+    assert_eq!(proposal.status, Status::Pending);
+    assert_eq!(proposal.revision, 1);
+}
+
+#[test]
 fn failed_edits_are_atomic_and_stale_reviews_cannot_overwrite_changes() {
-    let mut demo = Demo::new();
+    let mut demo = Demo::new().unwrap();
     let rule = demo.state.guidelines.last().unwrap().clone();
     let proposal = demo
         .state
@@ -191,7 +209,7 @@ fn failed_edits_are_atomic_and_stale_reviews_cannot_overwrite_changes() {
 
 #[test]
 fn discovery_folder_connections_and_scans_use_offline_substitutes() {
-    let mut demo = Demo::new();
+    let mut demo = Demo::new().unwrap();
     demo.submit(Command::Discover);
     assert!(demo.state.settings.tools.contains_key("mcp:notion"));
     demo.submit(Command::Folder(CHECKOUT, "/nonexistent/demo/repo".into()));
@@ -233,7 +251,7 @@ fn discovery_folder_connections_and_scans_use_offline_substitutes() {
 
 #[test]
 fn agents_switch_controls_local_replies_and_draft_references() {
-    let mut demo = Demo::new();
+    let mut demo = Demo::new().unwrap();
     let settings = demo.state.settings.clone();
     demo.submit(Command::Configure(Settings {
         agents: false,

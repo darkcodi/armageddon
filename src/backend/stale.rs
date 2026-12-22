@@ -441,6 +441,11 @@ impl State {
         }
         crate::splunk::event(&self.events, p.target_event()?).map(topic)
     }
+    // Whether two actions have the same topic. A message to a channel can be proposed from any of
+    // its threads, or by the channel's name.
+    fn same_topic(&self, a: &Proposal, b: &Proposal) -> bool {
+        self.writes_to(a) == self.writes_to(b) || a.change == b.change && self.same_target(a, b)
+    }
 
     // Whether the person still has to see what follows an outdated or withdrawn draft. That ends
     // once they have decided about an action that was proposed in view of it, to the same topic
@@ -459,7 +464,7 @@ impl State {
                     q.status,
                     Status::Pending | Status::Countdown(_) | Status::Superseded | Status::Withdrawn
                 )
-                && (!own || self.writes_to(q) == self.writes_to(p))
+                && (!own || self.same_topic(q, p))
         };
         // In earlier versions any activity outdated a draft. Those don't count.
         ended
@@ -473,9 +478,8 @@ impl State {
         if !matches!(draft.change, Change::Action(_)) {
             return vec![];
         }
-        let to = self.writes_to(draft);
         let old = self.proposals.iter().filter(|p| {
-            p.stream == draft.stream && self.writes_to(p) == to && self.unsettled(p, true)
+            p.stream == draft.stream && self.same_topic(p, draft) && self.unsettled(p, true)
         });
         old.map(|p| p.id).collect()
     }

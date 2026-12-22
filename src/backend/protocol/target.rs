@@ -246,7 +246,7 @@ impl State {
     }
 
     /// Whether the workstream has the item that `kind` uses from this event.
-    pub(in crate::backend) fn within(&self, stream: Id, kind: &str, e: &Event) -> bool {
+    fn within(&self, stream: Id, kind: &str, e: &Event) -> bool {
         let about = subject(Some(kind), v1(e)).unwrap_or_default();
         let linked = |other: &Event| {
             other.links.contains(&stream)
@@ -267,7 +267,7 @@ impl State {
 
     /// Whether the JSON of a bridge's own kind names an item that the workstream doesn't have.
     /// The event given with it is only context.
-    pub(in crate::backend) fn strays(&self, p: &Proposal, c: &Connection) -> bool {
+    fn strays(&self, p: &Proposal, c: &Connection) -> bool {
         if !own_format(kind(p)) {
             return false;
         }

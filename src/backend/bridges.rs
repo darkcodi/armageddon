@@ -569,19 +569,15 @@ impl State {
         }) {
             return Err("Supporting evidence is no longer linked".into());
         }
-        // What was outside when it was drafted has the person's own approval.
-        if !p.outside
-            && !target
-                .and_then(|id| self.event(id))
-                .is_some_and(|e| self.within(p.stream, kind, e))
-        {
-            return Err("Event is no longer linked".into());
-        }
         let c = self
             .carrier(p)
             .and_then(|id| self.connection(id))
             .filter(|c| c.enabled && c.revision == p.base && !c.account.is_empty())
             .ok_or("Check the bridge settings and rescan")?;
+        // What was outside when it was drafted has the person's own approval.
+        if !p.outside && self.outside(p, c) {
+            return Err("Event is no longer linked".into());
+        }
         // Linking and sorting raise the revision of an event. Edits were looked for above.
         let bound = |mut binding: serde_json::Value| {
             for e in binding["evidence"].as_array_mut().into_iter().flatten() {
@@ -594,10 +590,6 @@ impl State {
         if c.wire.is_some() && bound(p.payload["binding"].clone()) != bound(self.bridge_binding(p)?)
         {
             return Err(providers::outdated(undelivered::CHANGED));
-        }
-        // The JSON of a bridge's own kind can name more than the event.
-        if !p.outside && self.strays(p, c) {
-            return Err("Event is no longer linked".into());
         }
         if c.policies.get(kind) == Some(&Policy::Never)
             || !(if read { &c.reads } else { &c.actions }).contains(kind)

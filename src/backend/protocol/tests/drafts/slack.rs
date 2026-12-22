@@ -377,3 +377,44 @@ fn a_cited_message_is_checked_only_for_being_deleted() {
         assert!(rig.reviews().is_empty());
     }
 }
+
+/// Whichever thread it is proposed for, and also if it only names the channel, a message to the
+/// channel lands in the same place.
+#[test]
+fn what_replaces_a_message_to_the_channel_waits() {
+    for by_name in [false, true] {
+        let Asked {
+            mut rig,
+            place,
+            asked,
+            ..
+        } = asked(&[CHANNEL]);
+        let turn = rig.begin("Lead", asked);
+        let (tool, mut args) = rig.action("message.send", "The release is on", &[asked]);
+        if by_name {
+            let channel = format!("slack:channel:{CHANNEL}");
+            args["payload"] = json!({"item": channel, "body": "The release is on"});
+        }
+        let said = rig.call(&turn, vec![(tool, args)]);
+        let first = rig.app.state.proposals.last().expect(&said[0]).id;
+        assert_eq!(rig.card(first).item.is_some(), by_name);
+        let turn = rig.begin("Lead", asked);
+        let args = json!({"proposal_id": format!("prop_{first:026}"), "reason": "Too early"});
+        rig.call(&turn, vec![("withdraw_proposal", args)]);
+        assert_eq!(rig.status(first), Status::Withdrawn);
+
+        policy::permit(&mut rig, "message.send", Policy::Always);
+        let question = post(&ts(100, 3), DANA, "When is the release?", None);
+        place.lock().unwrap().messages.push(question);
+        rig.scan();
+        let question = rig.event("message.channel", "When is the release?");
+        rig.link(&[question]);
+        let second = rig.lead("message.send", "The release is at five", &[question]);
+        assert_eq!(rig.status(second), Status::Pending, "by name: {by_name}");
+        assert_eq!(rig.approve(second), Status::Sent);
+
+        // The person has decided, so the permission counts again.
+        let third = rig.lead("message.send", "The release is out", &[asked]);
+        assert_eq!(rig.sent(third), Status::Sent, "{}", rig.card(third).note);
+    }
+}

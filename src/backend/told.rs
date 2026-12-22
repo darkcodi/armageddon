@@ -136,9 +136,10 @@ impl State {
     /// What a turn with this input tells its agent: the answer that it gets, why its drafts are
     /// outdated, the events, and what its subagents had looked at when they wrote their report.
     pub(super) fn tells(&self, t: &Task, input: &AgentInput) -> Vec<Told> {
+        // One that came too late for its agent isn't in the message.
         let answer = self.proposals.iter().filter(|p| {
             let reply = p.payload["reply"].as_u64();
-            reply.is_some_and(|id| t.replies().any(|r| r == id))
+            p.status == Status::Sent && reply.is_some_and(|id| t.replies().any(|r| r == id))
         });
         let told = answer.chain(&input.proposals).flat_map(|p| p.told.clone());
         let done = |o: &&Task| o.status == "Completed" && t.reports.contains(&o.id);

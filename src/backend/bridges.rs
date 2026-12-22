@@ -814,7 +814,9 @@ impl State {
             let raced = |id| self.event(id).is_some_and(|e| stale::changed(e) > observed);
             reconsider = new.told.is_some() || new.event.is_some_and(raced);
             draft.changed_by = new.event;
-            draft.told.extend(new.told);
+            // The agent hears of it now, after whatever it was told in the meantime.
+            let at = self.next;
+            draft.told.extend(new.told.map(|told| Told { at, ..told }));
             draft.status = Status::Superseded;
             draft.note = new.why;
         } else if matches!(unseen, Some(told::Unseen::Yet | told::Unseen::New)) {

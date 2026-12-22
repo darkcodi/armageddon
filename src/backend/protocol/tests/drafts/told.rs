@@ -321,12 +321,16 @@ fn asks(rig: &mut Rig, turn: &Turn, params: &Value) -> Id {
     rig.app.tick();
     read
 }
-/// What a bridge answers to a lookup. Returns the turn that gets it.
-fn answers(rig: &mut Rig, read: Id, result: Value) -> Turn {
+/// What a bridge answers to a lookup.
+fn finds(rig: &mut Rig, read: Id, result: Value) {
     let key = rig.card(read).payload["wire"]["key"].clone();
     let outcome = json!({"type": "request", "request_id": key, "status": "completed",
         "at": ago(0), "result": result});
     push(rig, "/v1/outcomes", json!({"outcomes": [outcome]}));
+}
+/// Returns the turn that gets the answer.
+fn answers(rig: &mut Rig, read: Id, result: Value) -> Turn {
+    finds(rig, read, result);
     assert_eq!(rig.status(read), Status::Sent, "{}", rig.card(read).note);
     let next = rig.app.state.tasks.last().unwrap();
     assert!(next.bridge_reply.is_some());
@@ -474,6 +478,39 @@ fn what_arrives_during_a_lookup_is_newer_than_its_answer() {
         let turn = answered(&mut rig, &turn, params, json!({"fields": fields[1]}));
         let card = proposed(&mut rig, &turn, draft);
         assert_eq!(rig.status(card), Status::Sending, "{}", rig.card(card).note);
+    }
+}
+
+/// A Lead without tools hears of that commit from the review, after the answer with the old one.
+#[test]
+fn a_commit_during_a_lookup_leads_to_one_review() {
+    let item = "gitlab:mr:pay/api!118";
+    let event = |id: &str, kind: &str, sha: &str| {
+        json!({"id": id, "kind": kind, "scope": "all", "subject": item, "occurred_at": ago(60),
+            "title": "Retry budget", "fields": {"head_sha": sha}})
+    };
+    for level in [Policy::Ask, Policy::Always] {
+        let events = vec![event(item, "change.opened", HEAD)];
+        let check = ["gitlab.head_sha"];
+        let (mut rig, _desk) = desk(Source::GitLab, "change.comment", &check, events);
+        permit(&mut rig, "object", Policy::Always);
+        permit(&mut rig, "change.comment", level);
+        let opened = rig.event("change.opened", "Retry budget");
+        let turn = rig.begin("Lead", opened);
+        let read = asks(&mut rig, &turn, &json!({"event": opened, "body": ""}));
+        let pushed = event("gitlab:version:pay/api!118:2", "change.updated", NEXT);
+        push(&mut rig, "/v1/events", json!({"events": [pushed]}));
+        let turn = answers(&mut rig, read, json!({"fields": {"head_sha": HEAD}}));
+        let first = reply(&mut rig, turn, "change.comment", "Looks fine", opened);
+        assert_eq!(rig.status(first), Status::Superseded);
+        assert_eq!(rig.reviews(), [[first]]);
+
+        let review = newest(&rig, "Lead").id;
+        let turn = rig.start(review);
+        let second = reply(&mut rig, turn, "change.comment", "Still fine", opened);
+        assert_eq!(rig.status(second), Status::Pending, "{level:?}");
+        assert!(rig.card(second).target.ends_with(NEXT));
+        assert!(rig.reviews().is_empty());
     }
 }
 
@@ -996,6 +1033,35 @@ fn a_look_counts_for_the_agent_that_got_the_answer() {
     let said = rig.refused(&other, approval);
     assert!(said.contains(LOOK), "{said}");
     assert!(lab.lock().unwrap().writes.is_empty());
+}
+
+/// The bridge answers after the agent has been told that its lookup failed.
+#[test]
+fn an_answer_that_comes_too_late_is_no_look() {
+    let item = "gitlab:mr:pay/api!118";
+    let opened = json!({"id": item, "kind": "change.opened", "subject": item, "occurred_at": ago(60),
+        "title": "Retry budget", "fields": {"head_sha": HEAD}});
+    for role in ["Lead", "Subagent"] {
+        let (check, events) = (["gitlab.head_sha"], vec![opened.clone()]);
+        let (mut rig, desk) = desk(Source::GitLab, "change.approve", &check, events);
+        permit(&mut rig, "object", Policy::Always);
+        permit(&mut rig, "change.approve", Policy::Always);
+        let event = rig.event("change.opened", "Retry budget");
+        let turn = rig.begin(role, event);
+        let read = asks(&mut rig, &turn, &json!({"event": event, "body": ""}));
+        rig.app.reconcile_bridges(now() + 200);
+        assert_eq!(rig.status(read), Status::Failed);
+        finds(&mut rig, read, json!({"fields": {"head_sha": HEAD}}));
+        let next = newest(&rig, role).id;
+        let turn = rig.start(next);
+        let said = &turn.input.answers[0].text;
+        assert!(said.starts_with("Read failed"), "{said}");
+        let approval = rig.action("change.approve", "approve", &[event]);
+        let said = rig.refused(&turn, approval);
+        assert!(said.contains(LOOK), "{role}: {said}");
+        let seen = &desk.lock().unwrap().seen;
+        assert!(seen.iter().all(|(path, _)| path != "/v1/actions"));
+    }
 }
 
 /// A session goes on after a restart, and knows what it had read. A new one doesn't.

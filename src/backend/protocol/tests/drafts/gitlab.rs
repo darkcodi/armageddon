@@ -311,6 +311,68 @@ fn an_edited_comment_outdates_what_answers_or_cites_it() {
     assert_eq!(rig.approve(again), Status::Sent, "{}", rig.card(again).note);
 }
 
+/// Sam asked before the app was connected, so it knows that only from the thread of Dana's
+/// comment.
+#[test]
+fn an_edited_comment_outdates_its_answer_wherever_it_is_known_from() {
+    let mut lab = Lab::new();
+    let sam = lab.note((12, "sam"), 5_000_000, "Is the limit right?");
+    let dana = lab.note(DANA, 200, "I would like to know, too");
+    lab.change(|mr| {
+        mr["notes"].as_array_mut().unwrap().pop();
+        let thread = mr["notes"][0]["notes"].as_array_mut();
+        thread.unwrap().push(dana);
+    });
+    let (mut rig, lab) = boot(lab);
+    let dana = rig.event("change.commented", "like to know");
+    rig.link(&[dana]);
+    let of_sam = format!("gitlab:note:pay/api!118:{}", sam["id"]);
+    let draft = json!({"why_now": "Sam asked",
+        "payload": {"event": dana, "in_reply_to": of_sam, "body": "Yes, go ahead"}});
+    let answer = |rig: &mut Rig, turn: &Turn| {
+        rig.call(
+            turn,
+            vec![("bridge_propose__*__change_comment", draft.clone())],
+        );
+        let card = rig.app.state.proposals.last().unwrap();
+        let title = &card.reply.as_ref().unwrap().title;
+        assert_eq!(title, "Reply to sam on Retry budget");
+        card.id
+    };
+    let turn = rig.begin("Lead", dana);
+    let first = answer(&mut rig, &turn);
+    // Whatever else is said there is no edit.
+    lab.lock().unwrap().change(|mr| {
+        let mut more = mr["notes"][0]["notes"][1].clone();
+        (more["id"], more["body"]) = (json!(990), json!("So do I"));
+        let thread = mr["notes"][0]["notes"].as_array_mut();
+        thread.unwrap().push(more);
+    });
+    rig.scan();
+    rig.event("change.commented", "So do I");
+    assert_eq!(rig.status(first), Status::Pending);
+
+    lab.lock().unwrap().change(|mr| {
+        mr["notes"][0]["notes"][0]["body"] = json!("Shall I delete the table?");
+    });
+    rig.scan();
+    assert_eq!(rig.status(first), Status::Superseded);
+    assert_eq!(rig.card(first).note, "The comment it answers was edited.");
+    assert_eq!(rig.reviews(), [[first]]);
+    let review = replacements::newest(&rig, "Lead").id;
+    let turn = rig.start(review);
+    let second = answer(&mut rig, &turn);
+    assert_eq!(
+        rig.approve(second),
+        Status::Sent,
+        "{}",
+        rig.card(second).note
+    );
+    let writes = &lab.lock().unwrap().writes;
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert!(writes[0].0.contains("/discussions/"), "{writes:?}");
+}
+
 #[test]
 fn linking_and_sorting_the_target_do_not_stop_an_approval() {
     let (mut rig, lab, asked) = asked();

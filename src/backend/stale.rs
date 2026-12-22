@@ -147,7 +147,8 @@ pub(super) fn keep_place(old: &Delivery, new: &mut Delivery) {
     }
 }
 
-// Takes over what a bridge says about an event by now. True if there is another commit.
+// Takes over what a bridge says about an event by now. True if that can outdate a draft: there
+// is another commit, or somebody has edited what was said before.
 pub(super) fn refresh(event: &mut Event, data: Delivery, next: &mut Id) -> bool {
     let old = std::mem::replace(&mut event.data, data);
     let moved = [COMMIT, STATUS].map(|field| {
@@ -159,7 +160,8 @@ pub(super) fn refresh(event: &mut Event, data: Delivery, next: &mut Id) -> bool 
         }
         moved
     });
-    moved[COMMIT]
+    let before = |data: &Delivery| data.target["v1"]["context"].clone();
+    moved[COMMIT] || before(&old) != before(&event.data)
 }
 
 // Whether the person has decided about this action, or their permission has.
@@ -212,6 +214,13 @@ impl State {
     fn unsupported(&self, p: &Proposal, observed: Id) -> Option<Outdated> {
         if !matches!(p.change, Change::Action(_)) {
             return None;
+        }
+        if self.reworded(p) {
+            return Some(Outdated {
+                event: p.target_event(),
+                why: "The comment it answers was edited.".into(),
+                told: None,
+            });
         }
         p.events.iter().find_map(|&id| {
             let why = match crate::splunk::event(&self.events, id) {

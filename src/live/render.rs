@@ -184,6 +184,7 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
                     reply: Some(domain::Reply {
                         id: note.into(),
                         title: "Reply to Dana Kim on Keep one connection per attempt".into(),
+                        ..Default::default()
                     }),
                     target: format!(
                         "{} · {} · {}\n{title}\n{}/web/-/merge_requests/312#note_40718\n{note}\na41c9e2f0b6d4c1e9a7f3b5d2c8e6a4f1b0d9c7e",

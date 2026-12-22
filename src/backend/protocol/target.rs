@@ -623,14 +623,14 @@ impl State {
             Named::Event(id) => Some(self.stored(c, *id)?),
             Named::Item(r) => self.events.iter().filter(of).find(|e| e.data.key == *r),
         };
-        let (e, id, actor) = if let Some(e) = stored {
+        let (e, id, actor, said) = if let Some(e) = stored {
             if v1(e)["kind"] != COMMENTED {
                 return Err("in_reply_to has to name a review comment.".into());
             }
             if v1(e)["subject"] != change {
                 return Err(other());
             }
-            (e, e.data.key.clone(), &v1(e)["actor"])
+            (e, e.data.key.clone(), &v1(e)["actor"], None)
         } else {
             let Named::Item(r) = answers else {
                 return Err("Missing comment".into());
@@ -649,7 +649,7 @@ impl State {
                     "Armageddon doesn't know the comment {r}. Look up the thread first, then propose this again."
                 ));
             };
-            (e, r, &row["actor"])
+            (e, r, &row["actor"], Some(text(&row["text"]).into()))
         };
         // The card shows that comment or its thread, and an edit of it has to reach the draft.
         a.event = e.id;
@@ -667,8 +667,20 @@ impl State {
         a.aim.reply = Some(Reply {
             id,
             title: format!("Reply to {who}{on}"),
+            said,
         });
         Ok(())
+    }
+
+    /// Whether the comment that this answers says something else by now, in the thread of the
+    /// one that it is known from.
+    pub(in crate::backend) fn reworded(&self, p: &Proposal) -> bool {
+        let reply = p.reply.as_ref();
+        let known = reply.and_then(|r| {
+            let row = earlier(self.event(p.target_event()?)?, &r.id)?;
+            Some((text(&row["text"]), r.said.as_ref()?))
+        });
+        known.is_some_and(|(now, said)| now != said)
     }
 
     /// An item's title and link, from the newest event that has them.

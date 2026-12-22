@@ -85,7 +85,7 @@ fn an_agent_gets_the_answers_that_wait_in_one_turn() {
             "The person declined this read. Do not repeat it.",
         ]
     );
-    // Each says what it is for, and the agent knows what they tell.
+    // Each says what it is for. Only the one that worked tells the agent how something is.
     for (n, (id, about)) in [(a, "a"), (b, "b"), (c, "c")].into_iter().enumerate() {
         let request = &input.answers[n].request;
         assert_eq!(request["proposal_id"], super::claude::proposal_id(id));
@@ -93,7 +93,8 @@ fn an_agent_gets_the_answers_that_wait_in_one_turn() {
             (&request["kind"], &request["body"]),
             (&json!("search"), &json!(about))
         );
-        assert!(input.told.iter().any(|t| t.about.1 == about), "{about}");
+        let told = input.told.iter().any(|t| t.about.1 == about);
+        assert_eq!(told, id == a, "{about}");
     }
     let bytes = crate::runtime::context(&input, None, None).unwrap();
     let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();

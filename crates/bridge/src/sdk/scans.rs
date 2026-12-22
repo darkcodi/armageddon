@@ -48,6 +48,10 @@ use crate::Pacer;
 
 const FILE: &str = "scans.json";
 
+/// The scheduler looks at the clock at least this often. No timer runs while the computer
+/// sleeps, so one for a whole interval would come much too late after waking up.
+const LOOK_AGAIN: Duration = Duration::from_secs(30);
+
 /// The report of a `scan` that panicked: fixed words, never the panic's own.
 const SCAN_PANICKED: &str = "the bridge failed while scanning";
 
@@ -415,7 +419,7 @@ pub(crate) async fn scheduler<B: Bridge>(shared: Arc<Shared>, bridge: Arc<B>) {
         };
         let sleep = async {
             match wait {
-                Some(wait) => shared.clock.sleep(wait).await,
+                Some(wait) => shared.clock.sleep(wait.min(LOOK_AGAIN)).await,
                 None => std::future::pending().await,
             }
         };

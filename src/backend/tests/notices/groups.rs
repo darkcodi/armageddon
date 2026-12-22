@@ -1,0 +1,227 @@
+//! A Lead hears from its subagents once all of them are done. A question holds the others back
+//! only for as long as you can see it.
+use super::*;
+
+const REPORT: &str = "Summarize the delegated findings";
+
+/// A Lead whose two subagents are done. "Reviewer" asked something, "Logs" didn't.
+fn group(question: &str) -> (State, Id) {
+    let mut s = seeded();
+    s.streams[0].lead_session = session();
+    let lead = s.queue(1, "Lead", "Look into it".into(), vec![]);
+    lead.status = "Completed".into();
+    let lead = lead.id;
+    let id = subagent_asks(&mut s, 1, question);
+    s.tasks.last_mut().unwrap().result = "Half done".into();
+    let other = s.queue(1, "Subagent", "Read the logs".into(), vec![]);
+    other.label = "Logs".into();
+    other.status = "Completed".into();
+    other.result = "Found it".into();
+    for t in s.tasks.iter_mut().filter(|t| t.role == "Subagent") {
+        t.parent = Some(lead);
+    }
+    s.report_children();
+    (s, id)
+}
+
+fn reports(s: &State) -> Vec<&str> {
+    let tasks = s.tasks.iter().filter(|t| t.prompt.starts_with(REPORT));
+    tasks.map(|t| t.prompt.as_str()).collect()
+}
+
+/// What the coordinator does with a command.
+fn command(s: &mut State, c: Command) {
+    s.command(c).unwrap();
+    s.report_children();
+}
+fn tell(s: &mut State, text: &str) {
+    say(s, 1, text);
+    s.report_children();
+}
+/// The newest turn ends.
+fn done(s: &mut State, result: &str) {
+    let t = s.tasks.last_mut().unwrap();
+    t.status = "Completed".into();
+    t.result = result.into();
+    s.report_children();
+}
+fn task(s: &mut State, id: Id) -> &mut Task {
+    s.tasks.iter_mut().find(|t| t.id == id).unwrap()
+}
+
+#[test]
+fn a_message_to_the_lead_answers_its_subagents_too() {
+    let (mut s, id) = group("Which branch?\n• main \n• release ");
+    assert_eq!(proposals(&s).count(), 1);
+    // Compacting the session is no answer, nor is a message to another Lead.
+    tell(&mut s, "/compact");
+    say(&mut s, 2, "Start with the release");
+    s.report_children();
+    assert_eq!((proposals(&s).count(), reports(&s).len()), (1, 0));
+
+    tell(&mut s, "The release branch");
+    quiet(&s);
+    let all = reports(&s);
+    assert_eq!(all.len(), 1, "the Lead still waits for them");
+    for part in ["Reviewer", "Half done", "Which branch?", "Logs", "Found it"] {
+        assert!(all[0].contains(part), "{part}: {}", all[0]);
+    }
+    assert_eq!(all[0].matches("asked the person").count(), 1);
+    // The Lead reads the question and your answer.
+    let history = s.input(s.tasks.last().unwrap()).history;
+    let at = |text: &str| history.iter().position(|m| m.text.contains(text)).unwrap();
+    assert!(at("Which branch?") < at("The release branch"));
+
+    // You can still go on with the subagent, and the Lead hears of it.
+    for t in &mut s.tasks {
+        t.status = "Completed".into();
+    }
+    command(&mut s, Command::Continue(id, "The release branch".into()));
+    assert_eq!(reports(&s).len(), 1);
+    done(&mut s, "All done");
+    let all = reports(&s);
+    assert!(all.len() == 2 && all[1].contains("All done") && !all[1].contains("asked"));
+}
+
+#[test]
+fn your_message_counts_while_the_subagent_is_still_busy() {
+    let (mut s, id) = group("Which branch?");
+    task(&mut s, id).status = "Running".into();
+    tell(&mut s, "The release branch");
+    assert!(reports(&s).is_empty());
+    task(&mut s, id).status = "Completed".into();
+    s.report_children();
+    quiet(&s);
+    let all = reports(&s);
+    assert!(all.len() == 1 && all[0].contains("Which branch?"));
+}
+
+#[test]
+fn a_follow_up_answers_only_its_own_subagent() {
+    let (mut s, id) = group("Which branch?");
+    let parent = task(&mut s, id).parent;
+    let other = subagent_asks(&mut s, 1, "Which folder?");
+    task(&mut s, other).parent = parent;
+    command(&mut s, Command::Continue(id, "The release branch".into()));
+    done(&mut s, "Compared them");
+    assert_eq!((proposals(&s).count(), reports(&s).len()), (1, 0));
+    command(&mut s, Command::Continue(other, "The shared one".into()));
+    done(&mut s, "Read it");
+    quiet(&s);
+    let all = reports(&s);
+    assert!(all.len() == 1 && !all[0].contains("asked the person"));
+}
+
+#[test]
+fn a_question_that_nobody_can_answer_any_more_holds_nothing_back() {
+    // It asked and looked something up. The answer of the bridge started its next turn.
+    let (mut s, id) = group("Which branch?");
+    assert_eq!((proposals(&s).count(), reports(&s).len()), (1, 0));
+    let t = task(&mut s, id).clone();
+    let next = s.queue(1, "Subagent", "Use the bridge_result".into(), vec![]);
+    (next.label, next.session, next.parent) = (t.label, t.session, t.parent);
+    s.report_children();
+    quiet(&s);
+    assert!(reports(&s).is_empty(), "it is still busy");
+    done(&mut s, "Took main");
+    quiet(&s);
+    let all = reports(&s);
+    assert_eq!(all.len(), 1, "the Lead still waits for them");
+    assert!(all[0].contains("Which branch?") && all[0].contains("Took main"));
+
+    // Its turn broke off and was started again.
+    let (mut s, id) = group("Which branch?");
+    task(&mut s, id).status = "Failed".into();
+    command(&mut s, Command::Retry(id));
+    done(&mut s, "Took main");
+    quiet(&s);
+    assert_eq!(reports(&s).len(), 1, "the Lead still waits for them");
+}
+
+#[test]
+fn an_old_question_that_you_passed_over_starts_nothing_by_itself() {
+    let (mut s, id) = group("Which branch?");
+    // The version before kept the question after a message to the Lead.
+    say(&mut s, 1, "How is it going?");
+    s.tasks.last_mut().unwrap().status = "Completed".into();
+    let row = task(&mut s, id);
+    row.question = Some("Which branch?".into());
+    let mut old = serde_json::to_value(&*row).unwrap();
+    old.as_object_mut().unwrap().remove("asked");
+    *row = serde_json::from_value(old).unwrap();
+    s.recover();
+    quiet(&s);
+    assert!(reports(&s).is_empty());
+    // The next message brings the report.
+    tell(&mut s, "And now?");
+    quiet(&s);
+    let all = reports(&s);
+    assert!(all.len() == 1 && all[0].contains("Which branch?"));
+}
+
+/// Like `CALLS`, but one turn can use several tools: "calls [{…},{…}]". Any other turn
+/// answers with what it was given to read.
+fn several() -> String {
+    let many = "    for i,call in enumerate(json.loads(task[6:])):\n        answer=rpc(2+i,\"tools/call\",name=call[\"tool\"],arguments=call[\"arguments\"])\n        assert not answer.get(\"isError\"),answer\n";
+    let read = "json.dumps([task,data[\"history\"]])";
+    let script = CALLS
+        .replace("startswith(\"call \")", "startswith(\"calls \")")
+        .replace("    call=json.loads(task[5:])\n    answer=rpc(2,\"tools/call\",name=call[\"tool\"],arguments=call[\"arguments\"])\n    assert not answer.get(\"isError\"),answer\n", many)
+        .replace(
+            "result=\"Done\"",
+            &format!("result=\"Done\" if task.startswith(\"calls \") else {read}"),
+        );
+    assert!(script.contains(many) && script.contains(read));
+    script
+}
+
+#[test]
+fn the_lead_reads_your_answer_and_the_report_with_the_real_tools() {
+    if !isolated_cli(
+        "backend::tests::notices::groups::the_lead_reads_your_answer_and_the_report_with_the_real_tools",
+        &several(),
+        "",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, _) = Backend::open(Context::default(), dir.path()).unwrap();
+    let submit = |c| assert!(backend.submit(c).is_ok());
+    let tell = |text: String| {
+        submit(Command::Send {
+            stream: 1,
+            text,
+            events: vec![],
+        })
+    };
+    let calls = |all: serde_json::Value| format!("calls {all}");
+    submit(Command::Create {
+        name: "Release".into(),
+        first: String::new(),
+    });
+    let ask = calls(serde_json::json!([
+        {"tool":"ask_user","arguments":{"question":"Which branch?","choices":[{"title":"main"},{"title":"release"}]}}
+    ]));
+    tell(calls(serde_json::json!([
+        {"tool":"spawn_subagent","arguments":{"label":"Reviewer","task":ask,"capability":"read_only"}},
+        {"tool":"spawn_subagent","arguments":{"label":"Logs","task":"Read the logs","capability":"read_only"}}
+    ])));
+    let ended = |s: &State, n| s.tasks.len() == n && s.tasks.iter().all(|t| terminal(&t.status));
+    let view = wait_for(&backend, |s| ended(s, 3));
+    let look = proposals(&view);
+    assert!(look.count() == 1 && look.group("Questions")[0].starts_with("Which branch?"));
+
+    tell("The second one, please".into());
+    let view = wait_for(&backend, |s| ended(s, 5));
+    quiet(&view);
+    // The report of both follows your message.
+    let report = &view.tasks[4];
+    assert!(report.role == "Lead" && report.prompt.starts_with(REPORT));
+    for part in ["Reviewer", "Which branch?", "release", "Logs"] {
+        assert!(report.prompt.contains(part), "{part}: {}", report.prompt);
+    }
+    // What the Lead was given to read with your message.
+    let read = &view.tasks[3].result;
+    assert!(read.starts_with("[\"The second one, please\""), "{read}");
+    assert!(read.contains("Reviewer asks\\nWhich branch?"), "{read}");
+}

@@ -2,6 +2,8 @@
 use super::*;
 use crate::live::tests::notices::{card, open, press, proposals};
 
+mod groups;
+
 const REFUSED: &str = "Bridge failed or refused this action";
 const MISSED: &str = "Didn’t go through";
 const COMMENT: &str = "Comment on a merge request";
@@ -223,6 +225,38 @@ fn an_unconfirmed_push_holds_back_only_its_branch() {
             );
         }
     }
+}
+
+#[test]
+fn a_push_from_another_workstream_does_not_settle_a_failed_one() {
+    let mut s = seeded();
+    for w in &mut s.streams {
+        w.folders = vec!["/work/app".into()];
+    }
+    let push = |stream, new: &str| Proposal {
+        stream,
+        change: Change::Push,
+        payload: serde_json::json!({"commit_request":{"folder":"/work/app","remote":"https://example.com/a.git","branch":"main","new":new,"why_now":"Ready"}}),
+        ..Default::default()
+    };
+    let id = s.propose(push(1, "c0ffee"));
+    approve(&mut s, id);
+    s.dispatched(id, Err("Git rejected the push".into()));
+    let other = s.propose(push(2, "decade"));
+    let look = proposals(&s);
+    assert_eq!(look.count(), 2);
+    assert!(look.dot("Checkout") && look.dot("Support"));
+    s.command(press(&s, other, "Reject")).unwrap();
+    let look = proposals(&s);
+    assert_eq!(look.count(), 1);
+    assert!(look.dot("Checkout") && !look.dot("Support"));
+
+    // Nor does it take the choice to try again. Git refuses the one that comes too late.
+    let other = s.propose(push(2, "facade"));
+    approve(&mut s, other);
+    s.dispatched(other, Ok("Confirmed facade on refs/heads/main".into()));
+    s.command(press(&s, id, "Try again")).unwrap();
+    assert_eq!(s.proposal(id).unwrap().status, Status::Sending);
 }
 
 #[test]

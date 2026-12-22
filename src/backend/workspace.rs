@@ -175,6 +175,14 @@ impl State {
             return Err("Send /compact by itself in a saved live session.".into());
         }
         self.message(stream, "You", body.clone(), events.clone(), None);
+        if stream != 0 && !compact {
+            // Its subagents' questions are in this chat too. The Lead takes your answer.
+            for t in &mut self.tasks {
+                if t.stream == stream && t.question.is_some() {
+                    t.asked = t.question.take();
+                }
+            }
+        }
         self.queue(
             stream,
             if stream == 0 { "Hat" } else { "Lead" },
@@ -426,7 +434,9 @@ impl State {
                 sorting,
             } => self.guideline(id, revision, text, sorting)?,
             Edit { id, revision, body } => {
-                self.reopen(id, revision)?;
+                if !self.reopen(id, revision)? {
+                    return Ok(());
+                }
                 let p = self
                     .proposals
                     .iter_mut()
@@ -665,6 +675,11 @@ impl State {
                 Status::Failed
             };
             row.note = "Outcome verified manually".into();
+            // Like an answer of the bridge that comes now.
+            let wire = row.payload.get_mut("wire").and_then(|w| w.as_object_mut());
+            if let Some(wire) = wire.filter(|_| approve) {
+                wire.insert("answered".into(), self.next.into());
+            }
             return Ok(());
         }
         if p.failed_send() {

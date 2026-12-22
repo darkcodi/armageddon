@@ -3,6 +3,16 @@
 use super::*;
 use workspace::current;
 
+pub(super) const CHANGED: &str = "The approved destination or evidence changed";
+
+/// The card is history, like a draft that was waiting when its bridge changed.
+fn settle(p: &mut Proposal) {
+    p.status = Status::Superseded;
+    p.undelivered = false;
+    p.revision += 1;
+    p.note = "Connection changed".into();
+}
+
 impl State {
     /// The same text for the same place. Sending both would repeat it.
     fn same_send(&self, a: &Proposal, b: &Proposal) -> bool {
@@ -12,7 +22,7 @@ impl State {
                 Change::Action(_) => {
                     a.stream == b.stream && a.body == b.body && self.same_target(a, b)
                 }
-                Change::Push => code::branch(a) == code::branch(b),
+                Change::Push => a.stream == b.stream && code::branch(a) == code::branch(b),
                 _ => false,
             }
     }
@@ -30,6 +40,32 @@ impl State {
         }
     }
 
+    /// The bridges that have got another address since the text was bound to them.
+    fn elsewhere(&self, p: &Proposal) -> Vec<Id> {
+        if !matches!(p.change, Change::Action(_)) {
+            return vec![];
+        }
+        let evidence = p.payload["binding"]["evidence"].as_array();
+        let evidence = evidence.into_iter().flatten();
+        self.carrier(p)
+            .map(|id| (id, p.base))
+            .into_iter()
+            .chain(evidence.filter_map(|row| Some((row[2].as_u64()?, row[3].as_u64()?))))
+            .filter(|(id, then)| self.connection(*id).is_some_and(|c| *then < c.moved))
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// This bridge has got another address. What failed was meant for the one before.
+    pub(super) fn settle_failed(&mut self, id: Id) {
+        for i in 0..self.proposals.len() {
+            let p = &self.proposals[i];
+            if p.failed_send() && self.elsewhere(p).contains(&id) {
+                settle(&mut self.proposals[i]);
+            }
+        }
+    }
+
     fn check_repeat(&self, p: &Proposal) -> Result<(), String> {
         current(self.can_send_again(p))?;
         if p.payload["wire"]["outcome"]["status"] == "succeeded" {
@@ -39,14 +75,14 @@ impl State {
             // An earlier push to the branch is history. An earlier comment is a repeat, unless
             // it was already there when this one was proposed.
             let answered = other.payload["wire"]["answered"].as_u64();
+            let answered = answered.unwrap_or(other.id);
             (p.change != Change::Push || other.id > p.id)
                 && self.same_send(p, other)
                 && !matches!(
                     other.status,
                     Status::Rejected | Status::Failed | Status::Superseded | Status::Withdrawn
                 )
-                && !(other.status == Status::Sent
-                    && (other.imported() || answered.is_some_and(|at| at < p.id)))
+                && !(other.status == Status::Sent && (other.imported() || answered < p.id))
         });
         (!again)
             .then_some(())
@@ -67,62 +103,88 @@ impl State {
             payload.remove("wire");
         }
         if c.wire.is_some() {
+            // An update of the bridge takes it away, and with it what the text was written for.
+            if p.payload["binding"].is_null() {
+                return Err(providers::outdated(CHANGED));
+            }
             p.payload["binding"] = self.bridge_binding(p)?;
         }
+        Ok(())
+    }
+
+    /// The card for the bridge as it is now, or nothing if what it was approved for has
+    /// changed. Then it is history.
+    fn renew(&mut self, i: usize) -> Result<Option<Proposal>, String> {
+        let mut p = self.proposals[i].clone();
+        self.check_repeat(&p)?;
+        if !self.elsewhere(&p).is_empty() {
+            settle(&mut self.proposals[i]);
+            return Ok(None);
+        }
+        let checked = match self.outdated(&p, p.id, None) {
+            Some((_, why)) => Err(providers::outdated(&why)),
+            None => self.rebind(&mut p),
+        };
+        match checked {
+            Ok(()) => Ok(Some(p)),
+            Err(e) => self.retire(i, e).map(|()| None),
+        }
+    }
+
+    /// The text no longer fits what it answers. The Lead looks at it again.
+    fn retire(&mut self, i: usize, why: String) -> Result<(), String> {
+        if !why.starts_with(providers::OUTDATED) {
+            return Err(why);
+        }
+        let p = &mut self.proposals[i];
+        p.status = Status::Sending;
+        p.undelivered = false;
+        let id = p.id;
+        self.dispatched(id, Err(why));
         Ok(())
     }
 
     /// Trying again is a new approval of what the card shows. Every check runs again, and
     /// only the text, destination and conditions approved before can go out.
     pub(super) fn send_again(&mut self, i: usize) -> Result<(), String> {
-        let mut p = self.proposals[i].clone();
-        self.check_repeat(&p)?;
-        let approved = p.payload["binding"]["hash"].clone();
-        let checked = match self.outdated(&p, p.id, None) {
-            Some((_, why)) => Err(providers::outdated(&why)),
-            None => self.rebind(&mut p).and_then(|()| {
-                if p.payload["binding"]["hash"] != approved {
-                    return Err(providers::outdated(
-                        "The approved destination or evidence changed",
-                    ));
-                }
-                self.check_dispatch(&p)
-            }),
+        let approved = self.proposals[i].payload["binding"]["hash"].clone();
+        let Some(mut p) = self.renew(i)? else {
+            return Ok(());
         };
-        if let Err(e) = &checked
-            && !e.starts_with(providers::OUTDATED)
-        {
-            return Err(e.clone());
+        let checked = if p.payload["binding"]["hash"] == approved {
+            self.check_dispatch(&p)
+        } else {
+            Err(providers::outdated(CHANGED))
+        };
+        if let Err(e) = checked {
+            return self.retire(i, e);
         }
-        let id = p.id;
         p.status = Status::Sending;
         p.undelivered = false;
         p.note.clear();
         self.proposals[i] = p.clone();
-        match checked {
-            Ok(()) => self.replace_failed(&p),
-            Err(e) => self.dispatched(id, Err(e)),
-        }
+        self.replace_failed(&p);
         Ok(())
     }
 
-    /// A failed action that is reworded becomes a draft again and needs approval.
-    pub(super) fn reopen(&mut self, id: Id, revision: u64) -> Result<(), String> {
+    /// A failed action that is reworded becomes a draft again and needs approval. Returns
+    /// whether there is still something to reword.
+    pub(super) fn reopen(&mut self, id: Id, revision: u64) -> Result<bool, String> {
         let Some(i) = self.proposals.iter().position(|p| {
             p.id == id
                 && p.revision == revision
                 && p.failed_send()
                 && matches!(p.change, Change::Action(_))
         }) else {
-            return Ok(());
+            return Ok(true);
         };
-        let mut p = self.proposals[i].clone();
-        self.check_repeat(&p)?;
-        self.rebind(&mut p)?;
+        let Some(mut p) = self.renew(i)? else {
+            return Ok(false);
+        };
         p.status = Status::Pending;
         p.undelivered = false;
         p.note.clear();
         self.proposals[i] = p;
-        Ok(())
+        Ok(true)
     }
 }

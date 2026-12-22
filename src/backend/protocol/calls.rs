@@ -428,6 +428,25 @@ fn packet(s: &State, row: &Proposal) -> Result<(Value, Vec<Check>), String> {
     Ok((wire, checks))
 }
 
+/// Whether new settings lead to another place. A custom bridge can keep its address under any
+/// name, but a secret is none.
+fn moves(c: &Connection, saved: &p::SettingsGet, put: &p::SettingsPut) -> bool {
+    let hello = c.wire.as_ref().and_then(|w| w.hello.as_ref());
+    let schema = hello.and_then(|h| h.settings_schema.as_ref());
+    // The form also writes out what was left to its default, and empty lists.
+    let value = |name: &p::Name, given: Option<&Value>| {
+        let default = || schema.map(|s| &s["properties"][name.as_str()]["default"]);
+        let value = given.or_else(default).cloned();
+        value.filter(|v| !(v.is_null() || *v == "" || *v == json!([])))
+    };
+    let address = |name: &p::Name| {
+        c.builtin().is_none() || matches!(name.as_str(), "site" | "base_url" | "organization")
+    };
+    let (old, new) = (&saved.values, &put.values);
+    let mut names = old.keys().chain(new.keys());
+    names.any(|n| address(n) && value(n, old.get(n)) != value(n, new.get(n)))
+}
+
 impl Engine {
     pub(in crate::backend) fn configure(&mut self, id: Id, rev: u64, put: p::SettingsPut) {
         let client = self
@@ -448,14 +467,15 @@ impl Engine {
         };
         if self.change(|s| {
             let c = s.connection(id).ok_or("Connection removed")?;
+            let saved = c
+                .wire
+                .as_ref()
+                .and_then(|w| w.settings.as_ref())
+                .ok_or("Missing settings")?;
             if let Some(source) = c.builtin() {
-                let saved = c
-                    .wire
-                    .as_ref()
-                    .and_then(|w| w.settings.as_ref())
-                    .ok_or("Missing settings")?;
                 providers::validate_edit(source, saved, &put)?;
             }
+            let moves = moves(c, saved, &put);
             s.invalidate(id);
             let (c, mut w) = connection(s, id)?;
             w.settings = None;
@@ -464,6 +484,10 @@ impl Engine {
             c.status = "Saving settings…".into();
             c.revision += 1;
             c.wire = Some(w);
+            if moves {
+                c.moved = c.revision;
+                s.settle_failed(id);
+            }
             Ok(())
         }) {
             self.protocol.schedule(id, async move {
@@ -766,8 +790,9 @@ pub(super) fn outcome(s: &mut State, id: Id, out: Outcome) -> Result<(), Code> {
         .ok_or(Code::NotFound)?;
     let imported = row.imported();
     row.payload["wire"]["outcome"] = json!(out);
-    // An agent that is at work has only seen what came before its turn.
-    if !imported {
+    // An agent that is at work has only seen what came before its turn. What you have confirmed
+    // yourself was no news anymore.
+    if !imported && row.status != Status::Sent {
         row.payload["wire"]["answered"] = json!(at);
     }
     // A late confirmation also corrects "Verified not sent", which can be tried again.

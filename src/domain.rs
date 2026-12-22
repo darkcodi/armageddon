@@ -96,6 +96,11 @@ pub enum Policy {
     Always,
 }
 
+/// Earlier versions didn't note it. `recover` settles for the latest revision.
+fn unknown() -> u64 {
+    u64::MAX
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Connection {
@@ -116,6 +121,10 @@ pub struct Connection {
     pub last_scan: Time,
     pub status: String,
     pub revision: u64,
+    /// The revision that came with its present address. What you approved before was meant
+    /// for another place.
+    #[serde(default = "unknown")]
+    pub moved: u64,
     pub credential: String, // opaque keyring reference only
     pub watches: BTreeMap<String, crate::scans::Watch>,
     pub coverage: Vec<Coverage>,
@@ -533,6 +542,9 @@ pub struct Task {
     pub compact: bool,
     #[serde(default)]
     pub question: Option<String>,
+    /// What it had asked when you wrote to its Lead, who reads it in the report.
+    #[serde(default)]
+    pub asked: Option<String>,
     #[serde(default)]
     pub activity: Vec<String>,
     #[serde(default)]

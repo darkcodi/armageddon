@@ -1,5 +1,6 @@
 //! What GitLab refused, until the person has dealt with it.
 use super::gitlab::{Lab, NEXT, asked, mr};
+use super::reasons::push;
 use super::*;
 use crate::live::tests::notices::{press, proposals};
 
@@ -16,6 +17,20 @@ impl Rig {
     fn missed(&self) -> (usize, bool) {
         let look = proposals(&self.app.state);
         (look.count(), !look.group(MISSED).is_empty())
+    }
+    /// It goes out, but the bridge doesn't say so in time. You look for yourself.
+    fn unheard(&mut self, id: Id) {
+        self.app.tick();
+        loop {
+            let update = self.rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let last = matches!(&update, Update::Wire(m) if matches!(m.push, Push::Checked(_)));
+            self.app.handle(update);
+            if last {
+                break;
+            }
+        }
+        self.app.reconcile_bridges(now() + 200);
+        self.press(id, "Verified sent");
     }
     /// The failed actions that a turn of the Lead starts with.
     fn told(&mut self, event: Id) -> Vec<Id> {
@@ -127,4 +142,95 @@ fn the_same_words_after_new_commits_can_be_tried_again() {
     let again = press(&rig.app.state, second, "Try again");
     assert!(!rig.app.change(|s| s.command(again)));
     assert_eq!(rig.status(second), Status::Failed);
+}
+
+#[test]
+fn what_you_confirmed_yourself_is_not_sent_by_another_card() {
+    let (mut rig, lab, asked) = asked();
+    lock(&lab, true);
+    let cards = [(); 2].map(|()| {
+        let card = rig.lead("change.comment", "Looks good", &[asked]);
+        assert_eq!(rig.approve(card), Status::Failed);
+        card
+    });
+    lock(&lab, false);
+    rig.press(cards[0], "Try again");
+    rig.unheard(cards[0]);
+    let again = press(&rig.app.state, cards[1], "Try again");
+    assert!(!rig.app.change(|s| s.command(again)));
+    assert_eq!(rig.status(cards[1]), Status::Failed);
+}
+
+/// Said twice because you asked for it.
+#[test]
+fn a_repeat_that_you_asked_for_can_be_tried_again() {
+    for unheard in [false, true] {
+        let (mut rig, lab, asked) = asked();
+        let first = rig.lead("change.comment", "Looks good", &[asked]);
+        if unheard {
+            rig.decide(first, true);
+            rig.unheard(first);
+        } else {
+            assert_eq!(rig.approve(first), Status::Sent);
+            // The version before this one didn't note when an answer came.
+            assert!(rig.app.change(|s| {
+                let p = s.proposals.iter_mut().find(|p| p.id == first).unwrap();
+                p.payload["wire"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("answered");
+                Ok(())
+            }));
+        }
+        let stream = rig.stream;
+        rig.command(Command::Send {
+            stream,
+            text: "Tell them again".into(),
+            events: vec![],
+        });
+        let again = rig.lead("change.comment", "Looks good", &[asked]);
+        assert_eq!(rig.card(again).note, "The same was already sent.");
+        // The bridge confirms by now what you had seen before.
+        rig.wait(|s| !s.proposal(first).unwrap().payload["wire"]["outcome"].is_null());
+        lock(&lab, true);
+        assert_eq!(rig.approve(again), Status::Failed);
+        lock(&lab, false);
+        rig.press(again, "Try again");
+        assert_eq!(rig.sent(again), Status::Sent, "{}", rig.card(again).note);
+        assert_eq!(rig.missed(), (0, false));
+    }
+}
+
+/// The app no longer knows what it was written for, so nothing else would notice the commits.
+#[test]
+fn an_updated_bridge_does_not_carry_a_reworded_comment_over_to_new_commits() {
+    let (mut rig, lab, asked) = asked();
+    let card = rig.lead("change.comment", "Looks good", &[asked]);
+    lock(&lab, true);
+    assert_eq!(rig.approve(card), Status::Failed);
+    let wire = rig.app.state.connections[0].wire.as_ref();
+    let mut hello = json!(wire.unwrap().hello);
+    for kind in hello["action_kinds"].as_array_mut().unwrap() {
+        kind["label"] = json!("Write");
+    }
+    push(&mut rig, "/v1/hello", hello);
+    lock(&lab, false);
+    lab.lock().unwrap().push(1, NEXT);
+    rig.scan();
+    let revision = rig.card(card).revision;
+    let body = "Looks good to me".into();
+    let edit = Command::Edit {
+        id: card,
+        revision,
+        body,
+    };
+    rig.command(edit);
+    assert_eq!(
+        rig.status(card),
+        Status::Superseded,
+        "{}",
+        rig.card(card).target
+    );
+    assert_eq!(rig.reviews(), [[card]]);
+    assert!(lab.lock().unwrap().writes.is_empty());
 }

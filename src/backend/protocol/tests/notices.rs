@@ -2,6 +2,9 @@
 use super::*;
 use crate::live::tests::notices::{card, open, press, proposals};
 
+mod late;
+mod retry;
+
 const MISSED: &str = "Didn’t go through";
 const KIND: &str = "x.echo.mark";
 /// Longer than any restart, retry or short outage.
@@ -19,7 +22,12 @@ struct Stand(Arc<Service>);
 impl Bridge for Stand {
     fn describe(&self) -> Describe {
         Describe::new("Stand", "1.0", "echo")
-            .settings_schema(json!({"type":"object","properties":{"room":{"type":"string"}}}))
+            .settings_schema(json!({"type":"object","properties":{
+                "room":{"type":"string"},
+                "places":{"type":"array","items":{"type":"string"}},
+                "minutes":{"type":"integer","default":5},
+                "token":{"type":"string","format":"secret"}
+            }}))
             .event_kinds(["message.channel"])
             .vendor_action(
                 KIND,
@@ -342,10 +350,10 @@ fn trying_again_keeps_every_check() {
         add: Some(stream),
         remove: None
     }));
-    // Fixing the bridge's settings is a usual reason to try again.
+    // A new token is a usual reason to try again.
     let c = &w.app.state.connections[0];
     let base = c.wire.as_ref().unwrap().settings.as_ref().unwrap();
-    let put = json!({"base_revision":base.revision,"values":{"room":"ops"}});
+    let put = json!({"base_revision":base.revision,"secrets":{"token":"fresh"}});
     w.app
         .configure(conn, c.revision, serde_json::from_value(put).unwrap());
     pump(&mut w.app, &w.rx, |s| {
@@ -631,6 +639,7 @@ fn one_late_place_does_not_hide_or_delay_another_problem() {
     for (seconds, hours) in [(0, 1), (60, 6), (110, 12)] {
         let to = start + hours * 3600;
         watch(&mut app, "OPS", "covered", json!([{"from":start,"to":to}]));
+        watch(&mut app, "PAY", "next_due", now() + seconds as i64);
         assert!(lines(&mut app, seconds).is_empty());
     }
     assert_eq!(lines(&mut app, 125), ["Jira is behind"]);

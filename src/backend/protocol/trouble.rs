@@ -1,6 +1,7 @@
 //! Decide when a bridge's problem is worth a line in the window. A restart, one failed
 //! attempt or a backlog that is being worked off isn't.
 use super::*;
+use crate::scans::{Health, Watch};
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Instant,
@@ -11,8 +12,8 @@ const PATIENCE: Duration = Duration::from_secs(120);
 
 pub(super) struct Trouble {
     since: Instant,
-    /// The places that are late and how far each has got, once lateness is the problem.
-    late: BTreeMap<String, Time>,
+    /// The places that were late then, once lateness is the problem.
+    late: BTreeMap<String, Watch>,
     /// Since when it can't work at all.
     away: Option<Instant>,
 }
@@ -55,10 +56,8 @@ impl Engine {
                 let late: BTreeMap<_, _> = c
                     .watches
                     .iter()
-                    .filter(|(scope, w)| {
-                        c.watch_health(scope, w, time) != crate::scans::Health::Fresh
-                    })
-                    .map(|(scope, w)| (scope.clone(), w.covered.last().map_or(0, |w| w.to)))
+                    .filter(|(scope, w)| c.watch_health(scope, w, time) != Health::Fresh)
+                    .map(|(scope, w)| (scope.clone(), w.clone()))
                     .collect();
                 // Back from an outage, it gets time to catch up. One that ends after
                 // every start is never away for long.
@@ -68,9 +67,27 @@ impl Engine {
                     trouble.late.clear();
                 }
                 shown &= !trouble.late.is_empty();
-                trouble.late.retain(|scope, to| late.get(scope) == Some(to));
+                let stuck = |scope: &String, then: &Watch| {
+                    let end = |w: &Watch| w.covered.last().map(|w| w.to);
+                    late.get(scope).filter(|w| end(w) == end(then))
+                };
+                // A bridge fetches from a few places at a time. While one moves on, the others
+                // only wait for their turn, except one that had it and failed again.
+                let moving = trouble
+                    .late
+                    .iter()
+                    .any(|(s, then)| stuck(s, then).is_none());
+                trouble.late.retain(|scope, then| {
+                    stuck(scope, then).is_some_and(|w| {
+                        if c.watch_health(scope, w, time) == Health::Broken {
+                            !moving || w.next_due > then.next_due
+                        } else {
+                            // A failed scan is tried again before it counts.
+                            !moving && w.next_due <= time
+                        }
+                    })
+                });
                 if trouble.late.is_empty() {
-                    // Every place is still moving.
                     *trouble = Trouble {
                         since: at,
                         late,

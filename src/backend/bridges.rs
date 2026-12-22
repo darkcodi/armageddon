@@ -593,9 +593,7 @@ impl State {
         };
         if c.wire.is_some() && bound(p.payload["binding"].clone()) != bound(self.bridge_binding(p)?)
         {
-            return Err(providers::outdated(
-                "The approved destination or evidence changed",
-            ));
+            return Err(providers::outdated(undelivered::CHANGED));
         }
         // The JSON of a bridge's own kind can name more than the event.
         if !p.outside && self.strays(p, c) {

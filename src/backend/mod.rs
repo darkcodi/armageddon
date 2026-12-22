@@ -230,6 +230,7 @@ impl State {
         // Keep history and the old key reference until explicit disconnect.
         let mut retired = vec![];
         for c in &mut self.connections {
+            c.moved = c.moved.min(c.revision);
             if let Some(reg) = &mut c.wire {
                 reg.online = false;
                 reg.settings = None;

@@ -13,13 +13,15 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use armageddon_bridge::Pacer;
 use armageddon_bridge::sdk::{
-    Answered, Bridge, Configured, Ctx, Describe, Level, Options, Scanned, Sdk, Settings, StartError,
+    Answered, Bridge, Clock, Configured, Ctx, Describe, Level, Options, Scanned, Sdk, Settings,
+    StartError,
 };
 use armageddon_proto::error::Problem;
 use armageddon_proto::hello::Scope;
 use armageddon_proto::requests::{ObjectResult, RequestCall};
-use armageddon_proto::{BridgeState, ErrorCode, Event, Window};
+use armageddon_proto::{BridgeState, ErrorCode, Event, Timestamp, Window};
 use serde_json::{Value, json};
 use support::*;
 use tokio::sync::{Barrier, Notify};
@@ -855,6 +857,58 @@ async fn each_scope_is_scanned_on_its_interval_with_windows_that_overlap() {
     for event in daemon.of("/v1/events") {
         assert!(event.body["events"][0]["request_id"].is_null());
     }
+}
+
+/// What the programs on a laptop see: asleep, the clock goes on and the timers don't.
+#[derive(Clone)]
+struct Laptop {
+    timers: FakeClock,
+    slept: Arc<Mutex<jiff::SignedDuration>>,
+}
+
+impl Pacer for Laptop {
+    fn elapsed(&self) -> Duration {
+        self.timers.elapsed()
+    }
+
+    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send {
+        self.timers.sleep(duration)
+    }
+}
+
+impl Clock for Laptop {
+    fn now(&self) -> Timestamp {
+        let slept = *self.slept.lock().unwrap();
+        self.timers
+            .now()
+            .as_jiff()
+            .checked_add(slept)
+            .unwrap()
+            .into()
+    }
+}
+
+/// After a night every scope is late, however much of its interval a timer still has to run.
+#[tokio::test]
+async fn scans_go_on_soon_after_the_computer_wakes_up() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let laptop = Laptop {
+        timers: FakeClock::manual(),
+        slept: Arc::default(),
+    };
+    let watcher = Watcher::new(&[("ops", Some(3600))]);
+    let _running = Sdk::new(watcher.clone(), env(&daemon.url, dir.path()))
+        .clock(laptop.clone())
+        .log(Lines::default().log())
+        .start()
+        .await
+        .unwrap();
+    scanned(&watcher, &daemon, &laptop.timers, 1).await;
+    *laptop.slept.lock().unwrap() = jiff::SignedDuration::from_hours(8);
+    laptop.timers.advance(Duration::from_secs(30));
+    until("a scan after waking up", || watcher.scans().len() > 1).await;
+    assert_eq!(watcher.windows_of("room:ops")[1], "09:55..10:55");
 }
 
 /// §21.6: a scope 15 h behind is caught up at once, in windows of at most an hour, each

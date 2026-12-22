@@ -130,6 +130,20 @@ pub(crate) fn press(s: &State, id: Id, button: &str) -> Command {
     h.commands.remove(0)
 }
 
+/// Enter a secret on the settings page of a custom bridge and save.
+pub(crate) fn new_secret(s: &State, bridge: Id, field: &str, secret: &str) -> Command {
+    let mut h = Harness::new(s.clone());
+    h.size.y = 1400.;
+    h.live.go(Bridge(bridge));
+    h.live.bridge = BridgeEdit::from_connection(s.connection(bridge).unwrap());
+    h.live.bridge.tab = bridge::Tab::Settings;
+    let entered = secret.to_owned().into();
+    h.live.bridge.secrets.insert(field.into(), entered);
+    h.label("Save settings");
+    assert_eq!(h.commands.len(), 1);
+    h.commands.remove(0)
+}
+
 /// Click a text of the Proposals page or the sidebar and look at what opens.
 pub(crate) fn open(s: &State, label: &str) -> Look {
     let mut h = Harness::new(s.clone());

@@ -33,7 +33,7 @@ pub struct Watch {
     start: Time,
     watched_since: Time,
     pub covered: Vec<Window>,
-    next_due: Time,
+    pub next_due: Time,
     failures: u8,
     // Updated objects can contain activity from earlier split windows.
     // Keep the original lower bound until the full catch-up finishes.

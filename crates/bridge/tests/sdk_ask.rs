@@ -1028,7 +1028,8 @@ async fn nothing_is_scanned_while_the_bridge_needs_settings_or_is_in_error() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(watcher.scans().len(), 1);
     started.ctx().set_status(BridgeState::Ok, None, None);
-    until("scans again", || watcher.scans().len() == 2).await;
+    // The one that catches up can be followed by another at once.
+    until("scans again", || watcher.scans().len() >= 2).await;
 }
 
 /// A window that isn't complete comes again from the same start: partial, failed, or a panic,

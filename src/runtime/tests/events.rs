@@ -168,6 +168,8 @@ fn parts_that_a_bridge_does_not_send_are_not_mentioned() {
     for row in data["events"].as_array().unwrap() {
         let mut keys: Vec<_> = row.as_object().unwrap().keys().cloned().collect();
         keys.retain(|key| !["links", "capabilities", "urgent", "bridge_v1"].contains(&&**key));
+        // Another package can make them keep the order in which they were added.
+        keys.sort();
         assert_eq!(
             keys,
             [

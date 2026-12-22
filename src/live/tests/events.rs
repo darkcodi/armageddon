@@ -270,7 +270,7 @@ fn answers_of_every_kind_begin_with_what_they_are_about() {
         ("{\"events\":[]}", "Nothing found"),
         // Text of other tools, and an answer as an older version saved it.
         (&lines, "Found nothing.\nFound nothing."),
-        (cut, "{\"events\":[{\"actor\":"),
+        (cut, cut.split_at(20).0),
     ] {
         let mut h = chat(text);
         let closed = texts(&mut h);

@@ -13,17 +13,17 @@ The egui desktop embeds the Claude Code runtime from the last 0.3 build (`7109e4
 
 ## Native tools and approvals
 
-New profiles set every built-in tool to **Allow**, so agents can use them without a prompt for each call. Existing profiles keep their saved settings. External MCP servers start **Off**.
+New profiles set every built-in tool to **Allow**. Each tool has three settings. **Off** disables it, **Ask** requires approval for each call, and **Allow** skips those prompts. Older **Role** settings now count as **Off**. External MCP servers start **Off**.
 
 | Setting | Effect |
 | --- | --- |
 | Read, Grep, Glob | These tools can inspect files outside granted write folders. Protected credential and app paths are blocked. Choose **Ask** for individual review or **Off** to disable the group. |
-| Edit, Write, Bash | **Role** offers these to subagents assigned to edit files and asks for each call. **Ask** or **Allow** also enables the tool for the Lead. Read-only subagents never get Edit, Write or a writable folder grant. |
+| Edit, Write, Bash | These tools can change files in granted folders. Read-only subagents never get Edit, Write or a writable folder grant. |
 | Bash | Claude Code must provide its OS sandbox. A request to bypass it is denied. Inspect commands before approving them. |
 | WebSearch, WebFetch | Claude Code runs the enabled native tools. Queries, URLs and fetched content may leave your computer. |
 | MCP servers | **Refresh** discovers top-level servers in your Claude profile. Enable trusted servers individually. Project MCP files are excluded. **Ask** reviews tool calls. The server itself can start when the session starts. |
 
-**Allow** skips the per-call prompt for that tool. **Off** removes it. A one-time approval applies only to the waiting call. Stopping a turn or restarting the desktop invalidates that approval request. Direct edits take effect immediately. Git push proposals have a separate review that checks the commit again before dispatch.
+A one-time approval applies only to the waiting call. Stopping a turn or restarting the desktop invalidates that approval request. Direct edits take effect immediately. Git push proposals have a separate review that checks the commit again before dispatch.
 
 Armageddon supplies its own MCP tools for workstream context, event lookup, notes, questions, pins, proposals and delegation. Available bridge operations depend on linked events and the connected provider. Returned data is treated as untrusted. Approval of a tool call does not approve a resulting external change.
 

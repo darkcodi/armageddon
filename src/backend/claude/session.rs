@@ -40,11 +40,16 @@ fn policy(settings: &Settings) -> (ToolPolicy, Vec<BuiltinTool>) {
         _ => ToolMode::Off,
     };
     for tool in ConfigurableTool::ALL {
-        if let Some(value) = settings.tools.get(tool.claude_name()) {
-            p.set_builtin(tool, mode(value));
-            if mode(value) == ToolMode::Off {
-                disabled.push(BuiltinTool::from_configurable(tool));
-            }
+        let level = settings
+            .tools
+            .get(tool.claude_name())
+            .map_or(ToolMode::Off, mode);
+        if level == ToolMode::Off {
+            // Older profiles omitted entries for role-based access. Disable those
+            // tools even when a subagent would otherwise receive them.
+            disabled.push(BuiltinTool::from_configurable(tool));
+        } else {
+            p.set_builtin(tool, level);
         }
     }
     if settings.tools.get("Read") == Some(&Policy::Never) {
@@ -206,18 +211,7 @@ async fn once(
     let parent = endpoint.parent();
     let exe = std::env::current_exe().map_err(err)?;
     let exe = exe.to_str().ok_or("Armageddon path must be UTF-8")?;
-    let (mut tool_policy, disabled) = policy(&input.settings);
-    if capability == agent::SubagentCapability::WriteFolders {
-        for tool in [
-            ConfigurableTool::Edit,
-            ConfigurableTool::Write,
-            ConfigurableTool::Bash,
-        ] {
-            if !input.settings.tools.contains_key(tool.claude_name()) {
-                tool_policy.set_builtin(tool, ToolMode::Ask);
-            }
-        }
-    }
+    let (tool_policy, disabled) = policy(&input.settings);
     let selected = tool_policy.enabled_mcps();
     let mut names = std::collections::BTreeSet::new();
     for name in &selected {
@@ -632,4 +626,22 @@ async fn classify(
         allowed: input.capabilities,
         patch: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_legacy_permissions_disable_even_baseline_write_tools() {
+        let (tools, disabled) = policy(&Settings::default());
+        for tool in [
+            ConfigurableTool::Edit,
+            ConfigurableTool::Write,
+            ConfigurableTool::Bash,
+        ] {
+            assert_eq!(tools.builtin_mode(tool), ToolMode::Off);
+            assert!(disabled.contains(&BuiltinTool::from_configurable(tool)));
+        }
+    }
 }

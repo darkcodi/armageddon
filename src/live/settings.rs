@@ -45,28 +45,13 @@ fn ask_switch(a: &Page, name: &str, policy: &mut Policy) {
     }
 }
 
-fn role_switch(a: &Page, name: &str, draft: &mut ToolEdit) {
-    let current = draft.permissions.get(name).copied();
-    if let Some(value) = a.t.segments(
-        a.ui,
-        name,
-        a.end(),
-        a.y + 9.,
-        current,
-        [
-            (None, "Role", 60.),
-            (Some(Policy::Never), "Off", 54.),
-            (Some(Policy::Ask), "Ask", 56.),
-            (Some(Policy::Always), "Allow", 72.),
-        ]
-        .into_iter(),
-    ) {
-        if let Some(level) = value {
-            draft.permissions.insert(name.into(), level);
-        } else {
-            draft.permissions.remove(name);
-        }
+fn tool_permissions(s: &Settings) -> BTreeMap<String, Policy> {
+    let mut permissions = s.tools.clone();
+    permissions.entry("Read".into()).or_insert(Policy::Always);
+    for (name, _) in BUILTINS {
+        permissions.entry(name.into()).or_insert(Policy::Never);
     }
+    permissions
 }
 
 impl ToolEdit {
@@ -87,14 +72,8 @@ impl ToolEdit {
     }
 
     fn from(s: &Settings) -> Self {
-        let mut permissions = s.tools.clone();
-        for name in ["WebFetch", "WebSearch"] {
-            permissions.entry(name.into()).or_insert(Policy::Never);
-        }
-        permissions.entry("Read".into()).or_insert(Policy::Always);
-
         Self {
-            permissions,
+            permissions: tool_permissions(s),
             models: s.models.clone(),
             limits: [
                 "Daily",
@@ -185,22 +164,12 @@ impl Desktop<'_> {
         a.subhead("Tool permissions");
         a.note("Default follows MCP & Tools. Changing access stops affected sessions.");
         a.y += 12.;
-        let mut permissions = ToolEdit::from(&self.s.settings).permissions;
-        for name in ["Edit", "Write", "Bash"] {
-            permissions.entry(name.into()).or_insert(Policy::Never);
-        }
-        for (key, level) in permissions {
+        for (key, level) in tool_permissions(&self.s.settings) {
             let name = key.strip_prefix("mcp:").unwrap_or(&key);
-            let inherited = if matches!(key.as_str(), "Edit" | "Write" | "Bash")
-                && !self.s.settings.tools.contains_key(&key)
-            {
-                "Role"
-            } else {
-                match level {
-                    Policy::Always => "Allow",
-                    Policy::Ask => "Ask",
-                    _ => "Off",
-                }
+            let inherited = match level {
+                Policy::Always => "Allow",
+                Policy::Ask => "Ask",
+                _ => "Off",
             };
             fit(
                 a.ui.painter(),
@@ -273,8 +242,6 @@ impl Desktop<'_> {
             "Set Claude Code permissions for Leads and subagents.",
         );
         a.subhead("Built-in tools");
-        a.note("Allow skips approval for each call. Ask prompts every time. Role also prompts and limits Edit, Write and Bash to subagents assigned to change files.");
-        a.y += 12.;
         for (key, help) in BUILTINS {
             a.rule();
             let name = if key == "Read" {
@@ -283,9 +250,7 @@ impl Desktop<'_> {
                 key
             };
             label(&p, a.x, a.y + 28., name, 16., "M", t.text);
-            if matches!(key, "Edit" | "Write" | "Bash") {
-                role_switch(a, key, &mut draft);
-            } else if let Some(policy) = draft.permissions.get_mut(key) {
+            if let Some(policy) = draft.permissions.get_mut(key) {
                 ask_switch(a, key, policy);
             }
             a.y += 48.;

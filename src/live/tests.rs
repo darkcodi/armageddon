@@ -247,13 +247,18 @@ fn agents_need_no_setup_and_sort_now_runs_directly() {
 }
 
 #[test]
-fn built_in_tools_appear_together_before_mcp_servers() {
+fn built_in_tools_offer_only_off_ask_and_allow_before_mcp_servers() {
     let mut h = Harness::new(state());
     h.label("Settings");
     h.label("MCP & Tools");
     let labels = h.frame(vec![]);
     let y = |name: &str| labels.iter().find(|(s, _)| s == name).unwrap().1.y;
     let section = y("Built-in tools")..y("MCP servers");
+    let header = labels
+        .iter()
+        .position(|(s, _)| s == "Built-in tools")
+        .unwrap();
+    assert_eq!(labels[header + 1].0, "Read, Grep, Glob");
     for name in [
         "Read, Grep, Glob",
         "Edit",
@@ -262,8 +267,31 @@ fn built_in_tools_appear_together_before_mcp_servers() {
         "WebSearch",
         "WebFetch",
     ] {
-        assert!(section.contains(&y(name)), "{name} outside Built-in tools");
+        let row = y(name);
+        assert!(section.contains(&row), "{name} outside Built-in tools");
+        let choices: Vec<_> = labels
+            .iter()
+            .filter(|(text, pos)| text != name && (pos.y - row).abs() < 2.)
+            .map(|(text, _)| text.as_str())
+            .collect();
+        assert_eq!(choices, ["Off", "Ask", "Allow"], "{name}");
     }
+}
+
+#[test]
+fn workstream_uses_off_for_missing_edit_write_and_bash_permissions() {
+    let mut s = state();
+    s.settings.tools.insert("WebFetch".into(), Policy::Ask);
+    s.settings.tools.insert("WebSearch".into(), Policy::Always);
+    let mut h = Harness::new(s);
+    h.live.go(Workspace(5));
+    let labels = h.frame(vec![]);
+    let defaults: Vec<_> = labels
+        .iter()
+        .filter_map(|(label, _)| label.strip_prefix("Default · "))
+        .collect();
+    // Rows are ordered by tool name.
+    assert_eq!(defaults, ["Off", "Off", "Allow", "Ask", "Allow", "Off"]);
 }
 
 #[test]

@@ -4,7 +4,6 @@ use crate::backend::start::{Phase, Start};
 
 pub(super) enum Choice {
     Retry,
-    Stop,
     Quit,
 }
 
@@ -12,8 +11,7 @@ pub fn show(ui: &mut Ui, start: &mut Start) {
     // Only the workspace knows the chosen appearance.
     let dark = ui.ctx().system_theme() == Some(eframe::egui::Theme::Dark);
     match page(ui, start.phase(), dark) {
-        Some(Choice::Retry) => start.again(false),
-        Some(Choice::Stop) => start.again(true),
+        Some(Choice::Retry) => start.again(),
         Some(Choice::Quit) => ui.ctx().send_viewport_cmd(ViewportCommand::Close),
         None => {}
     }
@@ -25,7 +23,7 @@ pub(super) fn page(ui: &mut Ui, phase: &Phase, dark: bool) -> Option<Choice> {
     let p = &ui.painter().clone();
     p.rect_filled(area, 0, t.bg);
     let mid = area.center().x;
-    let waiting = matches!(phase, Phase::Opening | Phase::Stopping);
+    let waiting = *phase == Phase::Opening;
     let mut text = text::LayoutJob::simple(
         phase.text().into(),
         font(17., "R"),
@@ -44,14 +42,9 @@ pub(super) fn page(ui: &mut Ui, phase: &Phase, dark: bool) -> Option<Choice> {
     if waiting {
         return None;
     }
-    let (name, choice) = if *phase == Phase::Service {
-        ("Stop it and continue", Choice::Stop)
-    } else {
-        ("Try again", Choice::Retry)
-    };
-    let (first, second) = (measure(p, name, 14., "M") + 36., 76.);
+    let (first, second) = (measure(p, "Try again", 14., "M") + 36., 76.);
     let left = mid - (first + 12. + second) / 2.;
-    let go = t.button(ui, rect(left, y, first, 38.), name, "", "main");
+    let retry = t.button(ui, rect(left, y, first, 38.), "Try again", "", "main");
     let quit = t.button(
         ui,
         rect(left + first + 12., y, second, 38.),
@@ -59,8 +52,8 @@ pub(super) fn page(ui: &mut Ui, phase: &Phase, dark: bool) -> Option<Choice> {
         "",
         "outline",
     );
-    if go {
-        Some(choice)
+    if retry {
+        Some(Choice::Retry)
     } else {
         quit.then_some(Choice::Quit)
     }

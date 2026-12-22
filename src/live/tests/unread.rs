@@ -9,7 +9,7 @@ fn a_start_error_is_shown_when_nobody_reads_stderr() {
         let dir = tempfile::tempdir().unwrap();
         let lock = File::create(dir.path().join("workspace.lock")).unwrap();
         lock.try_lock().unwrap();
-        Window::open(dir.path(), None).wait("This workspace is already open.");
+        Window::open(dir.path()).wait("This workspace is already open.");
         println!("The window shows it");
         return;
     }

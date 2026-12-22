@@ -57,7 +57,6 @@ const PROFILE: &str = if cfg!(target_os = "macos") {
 const DATABASE: &str = "armageddon.db";
 const PREVIOUS: &str = "workspace.sqlite3";
 const V03_BACKUP: &str = "armageddon-v0.3.db";
-pub(super) const DAEMON: &str = "Stop the v0.3 daemon before opening this workspace.";
 
 // SQLite's own NOFOLLOW also refuses a link in the path to the folder, as a
 // home folder on another disk has. Only the database must not be one.
@@ -209,7 +208,9 @@ impl Store {
         if path.try_exists().map_err(err)? && is_v03(&path)? {
             // The old daemon takes this lock for its entire lifetime.
             _daemon_lock = open_private(dir.join("daemon.lock"))?;
-            _daemon_lock.try_lock().map_err(|_| DAEMON)?;
+            _daemon_lock
+                .try_lock()
+                .map_err(|_| "Stop the v0.3 daemon before opening this workspace.")?;
             check_destination(dir, V03_BACKUP)?;
             checkpoint(&path)?;
             fs::rename(&path, dir.join(V03_BACKUP)).map_err(err)?;

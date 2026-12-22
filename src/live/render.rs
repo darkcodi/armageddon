@@ -97,16 +97,12 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
             ("undelivered", Review(reply.id)),
             ("edit", Chat(checkout)),
             ("start-error", Home),
-            ("start-service", Home),
         ] {
             app.go(screen);
-            let start = match name {
-                "start-error" => Some(Phase::Failed(
-                    "This workspace is already open. Close the other window first.".into(),
-                )),
-                "start-service" => Some(Phase::Service),
-                _ => None,
-            };
+            let start = (name == "start-error").then(|| {
+                let why = "This workspace is already open. Close the other window first.";
+                Phase::Failed(why.into())
+            });
             let mut preview = state.clone();
             app.small = name == "waiting-narrow";
             if name.starts_with("waiting") || name == "undelivered" {

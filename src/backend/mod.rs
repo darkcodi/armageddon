@@ -10,7 +10,6 @@ mod native;
 mod notifications;
 pub(crate) mod protocol;
 mod routing;
-pub(crate) mod service;
 mod signals;
 mod splunk;
 mod stale;

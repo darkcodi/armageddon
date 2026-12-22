@@ -224,6 +224,24 @@ fn answers_of_every_kind_begin_with_what_they_are_about() {
     ];
     let mut found: Value = serde_json::from_str(&answer(&found)).unwrap();
     found["events"][1]["subject"] = json!("gitlab:mr:pay/api!121");
+    // A log line has no title and no item. Its bridge says only of which kind it is.
+    let log = |id, text| {
+        let mut line = event(id, Some("query.result"), "", text, json!({}));
+        line.data.target["v1"]["kind"] = json!("query.result");
+        line.data.target["v1"]["subject"] = json!(format!("splunk:event:{id}"));
+        line
+    };
+    let logs = [log(11, "ERROR node proxy 502"), log(12, "ERROR timeout")];
+    // A message is what its discussion is called. A short reply can be a part of that.
+    let release = "#pay-team: Look, who takes the release? (pinned)";
+    let mut messages = [
+        event(11, None, release, "Look, who takes the release?", dana()),
+        event(12, None, release, "ok", dana()),
+    ];
+    for (e, id) in messages.iter_mut().zip(["slack:msg:1", "slack:msg:2"]) {
+        e.data.target["v1"]["id"] = json!(id);
+        e.data.target["v1"]["subject"] = json!("slack:msg:1");
+    }
     let title = json!({"result":{"ref":"jira:issue:PAY-42","title":"PAY-42 Refund rounding",
         "text":"Round half to even.","fields":{"status":"In Progress"}}});
     let files = json!({"result":{"head_sha":"a","base_sha":"b","files":[
@@ -237,6 +255,11 @@ fn answers_of_every_kind_begin_with_what_they_are_about() {
         (
             found.to_string().as_str(),
             "Dana Kim  ·  PAY-57 Refunds\nDana Kim  ·  Merged  ·  !121 Remove the old flag",
+        ),
+        (&answer(&logs), "ERROR node proxy 502\nERROR timeout"),
+        (
+            &answer(&messages),
+            "Dana Kim  ·  #pay-team: Look, who takes the release? (pinned)\nDana Kim  ·  ok",
         ),
         (&title.to_string(), "PAY-42 Refund rounding"),
         (&files.to_string(), "src/client.rs\nsrc/lib.rs"),
@@ -262,4 +285,155 @@ fn answers_of_every_kind_begin_with_what_they_are_about() {
     h.label("Bridge");
     assert_eq!(texts(&mut h), before);
     assert!(before.contains(&"Read failed · Not found".into()));
+}
+
+/// Where each text that begins like this is drawn, once the chat has come to rest.
+fn places(h: &mut Harness, text: &str) -> Vec<Pos2> {
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    let drawn = h.frame(vec![]).into_iter();
+    drawn
+        .filter(|(t, _)| t.starts_with(text))
+        .map(|(_, at)| at)
+        .collect()
+}
+fn place(h: &mut Harness, text: &str) -> f32 {
+    let at = places(h, text);
+    assert_eq!(at.len(), 1, "{text}");
+    at[0].y
+}
+/// The message field covers the last 140 of the window.
+fn in_view(h: &Harness, y: f32) -> bool {
+    (69. ..h.size.y - 140.).contains(&y)
+}
+fn scroll(h: &mut Harness, by: f32) {
+    let wheel = Event::MouseWheel {
+        unit: MouseWheelUnit::Point,
+        delta: vec2(0., by),
+        phase: TouchPhase::Move,
+        source: MouseWheelSource::Wheel,
+        modifiers: Modifiers::NONE,
+    };
+    h.frame(vec![Event::PointerMoved(pos2(700., 400.)), wheel]);
+    for _ in 0..30 {
+        h.frame(vec![]);
+    }
+}
+fn say(h: &mut Harness, author: &str, text: &str) {
+    let id = h.state.messages.last().map_or(20, |m| m.id + 1);
+    h.state.messages.push(Message {
+        id,
+        stream: 5,
+        author: author.into(),
+        text: text.into(),
+        ..Default::default()
+    });
+}
+fn assert_follows(h: &mut Harness) {
+    for n in 0..4 {
+        let text = format!("Reply {n}");
+        say(h, "Lead", &format!("{text}\nwith\nseveral\nlines"));
+        let at = place(h, &text);
+        assert!(in_view(h, at), "{text} is at {at}");
+    }
+}
+/// A chat at its end with some messages and then some long answers.
+fn conversation(messages: usize, answers: usize) -> Harness {
+    let comment = |id| event(id, None, CHANGE, &"Fine by me.\n".repeat(40), dana());
+    let text = answer(&(100..147).map(comment).collect::<Vec<_>>());
+    let mut h = Harness::new(state());
+    for n in 0..messages {
+        say(&mut h, "Lead", &format!("Message {n}"));
+    }
+    for _ in 0..answers {
+        say(&mut h, "Bridge", &text);
+    }
+    assert_eq!(places(&mut h, "Bridge").len(), answers);
+    h
+}
+
+#[test]
+fn a_chat_follows_new_messages_again_after_an_answer_was_closed() {
+    for messages in [0, 1, 40] {
+        let mut h = conversation(messages, 1);
+        let at = place(&mut h, "Bridge");
+        for _ in 0..2 {
+            h.label("Bridge");
+            assert!((place(&mut h, "Bridge") - at).abs() < 2.);
+            h.label("Bridge");
+            assert_eq!(place(&mut h, "Bridge"), at);
+        }
+        assert_follows(&mut h);
+    }
+    // Also when all of it was read, and the way back up went too far.
+    let mut h = conversation(40, 1);
+    h.label("Bridge");
+    scroll(&mut h, -2000.);
+    scroll(&mut h, 2100.);
+    h.label("Bridge");
+    assert_follows(&mut h);
+}
+
+#[test]
+fn a_reply_that_came_while_an_answer_was_open_is_in_view_once_it_is_closed() {
+    let mut h = conversation(40, 1);
+    let at = place(&mut h, "Bridge");
+    h.label("Bridge");
+    say(&mut h, "Lead", "It is about\nthe retry\nbudget");
+    assert!((place(&mut h, "Bridge") - at).abs() < 2.);
+    h.label("Bridge");
+    for text in ["Bridge", "It is about"] {
+        let at = place(&mut h, text);
+        assert!(in_view(&h, at), "{text} is at {at}");
+    }
+    assert_follows(&mut h);
+
+    // When more came than fits, reading goes on below the answer.
+    let mut h = conversation(40, 1);
+    h.label("Bridge");
+    for n in 0..30 {
+        say(&mut h, "Lead", &format!("Later {n}."));
+    }
+    h.label("Bridge");
+    for text in ["Bridge", "Later 0."] {
+        let at = place(&mut h, text);
+        assert!(in_view(&h, at), "{text} is at {at}");
+    }
+}
+
+#[test]
+fn an_answer_opens_and_closes_in_its_place() {
+    let mut h = conversation(40, 1);
+    for n in 0..4 {
+        say(&mut h, "Lead", &format!("Later {n}."));
+    }
+    scroll(&mut h, 200.);
+    let at = place(&mut h, "Bridge");
+    for _ in 0..4 {
+        h.label("Bridge");
+        assert_eq!(place(&mut h, "Bridge"), at);
+    }
+    say(&mut h, "Lead", "Reply");
+    assert_eq!(place(&mut h, "Bridge"), at);
+
+    // The first of two open answers doesn't give way to the end of the second.
+    let mut h = conversation(40, 2);
+    let click = |h: &mut Harness, n: usize| {
+        let at = places(h, "Bridge")[n];
+        assert!(in_view(h, at.y), "{at}");
+        h.click(at);
+        places(h, "Bridge")
+    };
+    let first = click(&mut h, 0)[0];
+    scroll(&mut h, -1e6);
+    click(&mut h, 1);
+    scroll(&mut h, 1e6);
+    let top = places(&mut h, "Bridge")[0];
+    scroll(&mut h, first.y - top.y);
+    for at in click(&mut h, 0) {
+        assert!(in_view(&h, at.y), "{at}");
+    }
+    click(&mut h, 1);
+    assert_follows(&mut h);
 }

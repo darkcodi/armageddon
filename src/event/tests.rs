@@ -128,6 +128,38 @@ fn a_place_is_the_project_and_the_line() {
     assert_eq!(at(Value::Null), "reviews");
 }
 
+/// Such events are stored with their kind as the title.
+#[test]
+fn an_item_without_a_title_goes_by_its_text() {
+    let events = [
+        (1, "message.channel", "The deploy failed\nagain", ""),
+        (2, "message.channel", "", ""),
+        (3, "message.channel", "Rolling back", "#ops"),
+        (4, "Build failed", "3 of 8 jobs", ""),
+    ]
+    .map(|(n, title, body, item)| {
+        let v1 = json!({"kind":"message.channel","subject":format!("x:item:{n}"),
+            "subject_title":item});
+        let mut e = event(title, v1);
+        e.data.body = body.into();
+        e
+    });
+    let mut items = vec![];
+    for e in &events {
+        add_item(&mut items, e, &Default::default());
+    }
+    let titles: Vec<_> = items.iter().map(|item| item.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        [
+            "The deploy failed again",
+            "message.channel",
+            "#ops",
+            "Build failed"
+        ]
+    );
+}
+
 #[test]
 fn an_answer_of_any_shape_has_a_short_beginning() {
     let deep = json!({"events":[1, null, "x", {"actor":7,"body":[],"subject":{}}],"result":[[]]});

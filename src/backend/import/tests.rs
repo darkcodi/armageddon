@@ -635,6 +635,13 @@ fn a_suggested_workstream_starts_with_its_goal() {
     let new = stream(&s, "Answer Dana today").id;
     assert_eq!(s.tasks[0].stream, new);
     assert_eq!(read(&s, "Note").0, ["Goal: Tell her when it ships."]);
+    // The Sorting Hat learns from it what belongs there.
+    let mut input = AgentInput::default();
+    s.routing_context(&mut input);
+    assert_eq!(
+        input.started,
+        [(new, "Tell her when it ships.".into())].into()
+    );
     drop(backend);
 }
 

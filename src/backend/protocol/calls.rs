@@ -673,11 +673,50 @@ impl Engine {
     }
 }
 
+/// The events that a lookup has brought so far.
+fn brought(p: &Proposal) -> std::collections::BTreeSet<Id> {
+    let ids = p.payload["wire"]["events"].as_array();
+    ids.into_iter()
+        .flatten()
+        .filter_map(Value::as_u64)
+        .collect()
+}
+/// Notes the events that lookups brought, given as pairs of the request and the event's key. An
+/// event itself knows only its last request, and another lookup or a scan can bring it again
+/// before the outcome is here.
+pub(super) fn remember(s: &mut State, id: Id, asked: &[(String, String)]) {
+    const MOST: usize = 1000;
+    if asked.is_empty() {
+        return;
+    }
+    let stored = s.events.iter().filter(|e| e.connection == id);
+    let stored: HashMap<_, _> = stored.map(|e| (e.data.key.as_str(), e.id)).collect();
+    for p in &mut s.proposals {
+        let wire = &p.payload["wire"];
+        if p.status != Status::Sending || wire["bridge"] != id {
+            continue;
+        }
+        let new = asked.iter().filter(|(request, _)| wire["key"] == *request);
+        let mut ids = brought(p);
+        ids.extend(new.filter_map(|(_, key)| stored.get(key.as_str())));
+        let mut ids = Vec::from_iter(ids);
+        if ids.len() > MOST {
+            // The answer has room for the newest hundred.
+            ids.sort_by_key(|&id| crate::splunk::event(&s.events, id).map(|e| e.data.at));
+            ids.drain(..ids.len() - MOST);
+        }
+        if !ids.is_empty() {
+            p.payload["wire"]["events"] = json!(ids);
+        }
+    }
+}
+
 /// What the agent gets for its lookup: the newest events, oldest first, or the result. An agent
 /// takes what it reads for everything there is, so the answer says when something is missing.
-fn answer(r: &p::RequestOutcome, mut events: Vec<&Event>) -> String {
+fn answer(kind: &Value, r: &p::RequestOutcome, mut events: Vec<&Event>) -> String {
     const LIMIT: usize = 240 * 1024;
-    let found = events.len().max(r.events as usize);
+    let found = events.len();
+    let lost = (r.events as usize).saturating_sub(found);
     events.sort_by_key(|e| (e.data.at, e.id));
     let events = events.split_off(events.len().saturating_sub(100));
     let room = if r.result.is_some() { LIMIT / 2 } else { LIMIT };
@@ -688,26 +727,45 @@ fn answer(r: &p::RequestOutcome, mut events: Vec<&Event>) -> String {
         size -= event::row_size(&rows.remove(0)) + 1;
     }
     let mut shortened = rows.iter().any(|row| row.contains_key("shortened"));
-    let mut omitted = found - rows.len();
+    let (older, mut ends) = (found - rows.len(), 0);
     let mut answer = event::Row::new();
     if let Some(result) = &r.result {
         let mut result = json!(result);
         let (cut, gone) = event::fit(&mut result, LIMIT - size);
         shortened |= cut;
-        omitted += gone;
+        ends = gone;
         answer.insert("result".into(), result);
     }
     if r.result.is_none() || !rows.is_empty() {
         answer.insert("events".into(), json!(rows));
     }
-    if omitted > 0 {
-        answer.insert("omitted".into(), json!(omitted));
+    if older + ends + lost > 0 {
+        answer.insert("omitted".into(), json!(older + ends + lost));
     }
     if shortened {
         answer.insert("shortened".into(), json!(true));
     }
-    if omitted > 0 || shortened {
-        answer.insert("note".into(), json!("Not everything fits here. Ask for a smaller part if you need the rest, or say what you have not seen."));
+    let full = older + ends > 0 || shortened;
+    if full || lost > 0 {
+        // For these three only the item is sent (see `parameters`), never a part of it.
+        let whole = ["thread", "object", "change.diff"]
+            .iter()
+            .any(|k| kind == k);
+        let advice = if full && !whole {
+            "Ask for a smaller part if you need the rest, or say what you have not seen."
+        } else {
+            "A lookup can't bring more of this. Say what you have not seen."
+        };
+        let note = [
+            (older > 0, "The oldest entries are left out."),
+            (ends > 0, "Long lists are cut at their end."),
+            (shortened, "Long texts are cut."),
+            (lost > 0, "The bridge counted more entries than are here."),
+            (true, advice),
+        ];
+        let note = note.iter().filter(|(applies, _)| *applies);
+        let note: Vec<_> = note.map(|(_, text)| *text).collect();
+        answer.insert("note".into(), json!(note.join(" ")));
     }
     Value::Object(answer).to_string()
 }
@@ -773,10 +831,12 @@ pub(super) fn outcome(s: &mut State, id: Id, out: Outcome) -> Result<(), Code> {
                 validate(schema, v.as_value()).map_err(|_| Code::InvalidField)?;
             }
             if r.status == p::requests::RequestStatus::Completed {
-                let events = s.events.iter();
-                let events = events
-                    .filter(|e| e.connection == id && e.data.target["v1"]["request_id"] == key);
-                Ok(answer(r, events.collect()))
+                let brought = brought(row);
+                let events = s.events.iter().filter(|e| {
+                    e.connection == id
+                        && (brought.contains(&e.id) || e.data.target["v1"]["request_id"] == key)
+                });
+                Ok(answer(kind, r, events.collect()))
             } else {
                 Err(reason(r.error.as_ref(), LOOKUP_FAILED))
             }
@@ -789,6 +849,10 @@ pub(super) fn outcome(s: &mut State, id: Id, out: Outcome) -> Result<(), Code> {
         .find(|p| p.id == pid)
         .ok_or(Code::NotFound)?;
     let imported = row.imported();
+    // The answer has what was remembered for it.
+    if let Some(wire) = row.payload["wire"].as_object_mut() {
+        wire.remove("events");
+    }
     row.payload["wire"]["outcome"] = json!(out);
     // An agent that is at work has only seen what came before its turn. What you have confirmed
     // yourself was no news anymore.

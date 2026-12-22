@@ -953,7 +953,7 @@ pub struct AgentInput {
     pub pending_streams: Vec<PendingStream>,
     pub corrections: Vec<Correction>,
     #[serde(skip)]
-    pub linked: BTreeMap<Id, Vec<serde_json::Value>>, // latest items by workstream
+    pub linked: BTreeMap<Id, Vec<serde_json::Value>>, // its items by workstream
     #[serde(skip)]
     pub started: BTreeMap<Id, String>, // what the person asked for at its start
     #[serde(skip)]

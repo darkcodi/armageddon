@@ -344,6 +344,7 @@ fn events(s: &mut State, id: Id, batch: p::EventsPush) -> Result<Value, ApiError
         .map(|e| (e.data.key.clone(), contents(&e.data)))
         .collect();
     let manual_scan = c.wire.as_ref().and_then(|w| w.scan.as_ref());
+    let mut asked = vec![];
     for (i, item) in batch.events.into_vec().into_iter().enumerate() {
         if let Some(r) = Rejection::of(i as u32, &item) {
             response.rejected.push(r);
@@ -365,6 +366,9 @@ fn events(s: &mut State, id: Id, batch: p::EventsPush) -> Result<Value, ApiError
             response.rejected.push(reject(i, Code::InvalidField));
             continue;
         }
+        if let Some(rid) = e.request_id.as_ref().filter(|r| Some(*r) != manual_scan) {
+            asked.push((rid.to_string(), e.id.to_string()));
+        }
         scan.deliveries.push(delivery(e, manual_scan));
     }
     for d in &scan.deliveries {
@@ -376,6 +380,7 @@ fn events(s: &mut State, id: Id, batch: p::EventsPush) -> Result<Value, ApiError
         }
     }
     s.scanned(id, c.revision, now(), Ok(scan));
+    calls::remember(s, id, &asked);
     Ok(json!(response))
 }
 

@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
 /// Explains the rows to every agent that gets them.
-pub const ABOUT: &str = "Of an event, actor says who did it (is_me marks the user), subject and subject_title are the item it belongs to, ref is its own reference and refs are other items it names. fields has details like path, line and resolved. context has what was said before it, oldest first. An entry with only a ref is elsewhere in this message. shortened and omitted say that something was left out: ask for a smaller part if it matters, or say that you have not seen it. ";
+pub const ABOUT: &str = "Of an event, actor says who did it (is_me marks the user), subject and subject_title are the item it belongs to, ref is its own reference and refs are other items it names. fields has details like path, line and resolved. context has what was said before it, oldest first. An entry with only a ref is elsewhere in this message. shortened and omitted say that something was left out: get it if it matters, or say that you have not seen it. A lookup's note says whether asking for a smaller part can help. ";
 
 const CUT: &str = "… [truncated]";
 /// No text gets less than this when many events share a turn.
@@ -406,33 +406,86 @@ pub fn mentions(e: &Event, words: &str) -> bool {
     texts.any(|text| text.to_lowercase().contains(words))
 }
 
-/// Adds the item that an event belongs to, with what is known to be related to it. For events
-/// taken from the newest to the oldest, up to eight items.
-pub fn add_item(items: &mut Vec<Value>, e: &Event) {
+/// The title that an event came with. Without one its kind is stored, which doesn't name it.
+fn own_title<'a>(title: &'a str, kind: &Value) -> Option<&'a str> {
+    Some(title).filter(|title| !title.is_empty() && kind != title)
+}
+
+/// The item that an event is about, and then what else it names.
+pub fn names(e: &Event) -> impl Iterator<Item = &str> {
     let v = &e.data.target["v1"];
-    let title = v["subject_title"].as_str().filter(|s| !s.is_empty());
-    let title = line(title.unwrap_or(&e.data.title), 200);
-    let same = |item: &Value| match name(&v["subject"]) {
-        Some(subject) => item["ref"] == subject,
-        None => item["title"] == title.as_str(),
+    let refs = v["refs"].as_array().into_iter().flatten();
+    std::iter::once(&v["subject"]).chain(refs).filter_map(name)
+}
+/// How close an event is to these names: 2 when it is about one of them, 1 when it only has one
+/// in its refs.
+pub fn nearness(e: &Event, names: &BTreeSet<&str>) -> u8 {
+    let v = &e.data.target["v1"];
+    let known = |v: &Value| v.as_str().is_some_and(|name| names.contains(name));
+    if names.is_empty() {
+        0
+    } else if known(&v["subject"]) {
+        2
+    } else {
+        v["refs"]
+            .as_array()
+            .is_some_and(|refs| refs.iter().any(known))
+            .into()
+    }
+}
+
+/// An item that events belong to.
+pub struct Item<'a> {
+    name: Option<&'a str>,
+    title: String,
+    refs: Vec<&'a str>,
+}
+impl Item<'_> {
+    pub fn row(&self) -> Value {
+        let mut row = json!({"title":self.title});
+        if let Some(name) = self.name {
+            row["ref"] = json!(name);
+        }
+        if !self.refs.is_empty() {
+            row["refs"] = json!(self.refs);
+        }
+        row
+    }
+}
+/// Adds the item that an event belongs to, with what is known to be related to it, `names` first.
+/// Up to eight items, each titled as the first of its events has it.
+pub fn add_item<'a>(items: &mut Vec<Item<'a>>, e: &'a Event, names: &BTreeSet<&str>) {
+    let v = &e.data.target["v1"];
+    let subject = name(&v["subject"]);
+    let title = || {
+        let title = v["subject_title"].as_str().filter(|s| !s.is_empty());
+        let title = title.or_else(|| own_title(&e.data.title, &v["kind"]));
+        let title = title.or(Some(e.data.body.as_str()).filter(|s| !s.is_empty()));
+        line(title.unwrap_or(&e.data.title), 200)
     };
-    let at = match items.iter().position(same) {
+    // An event of an older version can have no more than its title.
+    let own = subject.is_none().then(title);
+    let at = items.iter().position(|item| match &own {
+        Some(title) => item.title == *title,
+        None => item.name == subject,
+    });
+    let at = match at {
         Some(at) => at,
         None if items.len() < 8 => {
-            let mut item = json!({"title":title});
-            if let Some(subject) = name(&v["subject"]) {
-                item["ref"] = json!(subject);
-            }
-            items.push(item);
+            items.push(Item {
+                name: subject,
+                title: own.unwrap_or_else(title),
+                refs: vec![],
+            });
             items.len() - 1
         }
         None => return,
     };
-    for name in v["refs"].as_array().into_iter().flatten().filter_map(name) {
-        let known = items[at]["refs"].as_array().map_or(&[][..], |refs| refs);
-        if known.len() < 8 && v["subject"] != name && !known.iter().any(|r| r == name) {
-            let refs = [known, &[json!(name)]].concat();
-            items[at]["refs"] = json!(refs);
+    let known = &mut items[at].refs;
+    let refs = || v["refs"].as_array().into_iter().flatten().filter_map(name);
+    for name in refs().filter(|name| names.contains(name)).chain(refs()) {
+        if known.len() < 8 && subject != Some(name) && !known.contains(&name) {
+            known.push(name);
         }
     }
 }
@@ -526,23 +579,29 @@ pub fn digest(text: &str) -> String {
     fn part<'a>(v: &'a Value, key: &str) -> &'a str {
         v[key].as_str().unwrap_or_default()
     }
+    fn text_of(row: &Value) -> &str {
+        let body = Some(part(row, "body")).filter(|text| !text.is_empty());
+        body.unwrap_or(part(row, "title"))
+    }
     let answer: Value = serde_json::from_str(text).unwrap_or_default();
     let (rows, result) = (list(&answer["events"]), &answer["result"]);
     let mut lines = vec![];
     if rows.iter().all(|row| row["subject"] == rows[0]["subject"]) {
-        // One discussion.
-        lines.extend(
-            rows.first()
-                .map(|row| line(part(row, "subject_title"), MOST)),
-        );
-        lines.extend(rows.iter().map(|row| {
-            let body = Some(part(row, "body")).filter(|text| !text.is_empty());
-            said(&row["actor"], body.unwrap_or(part(row, "title")), MOST)
-        }));
+        // One discussion. An error or the first message is also what it is called: say it once.
+        let item = rows.first().map_or("", |row| part(row, "subject_title"));
+        let itself = |row: &&Value| {
+            row["ref"] == row["subject"] && !item.is_empty() && item.contains(text_of(row).trim())
+        };
+        let by = rows.iter().find(itself).map(|row| &row["actor"]);
+        lines.push(said(by.unwrap_or(&Value::Null), item, MOST));
+        let others = rows.iter().filter(|row| !itself(row));
+        lines.extend(others.map(|row| said(&row["actor"], text_of(row), MOST)));
     } else {
         lines.extend(rows.iter().map(|row| {
-            let title = titled(part(row, "title"), part(row, "subject_title"));
-            said(&row["actor"], &title, MOST)
+            let title = own_title(part(row, "title"), &row["kind"]);
+            let title = titled(title.unwrap_or_default(), part(row, "subject_title"));
+            let text = Some(title.as_str()).filter(|title| !title.is_empty());
+            said(&row["actor"], text.unwrap_or(text_of(row)), MOST)
         }));
     }
     lines.push(line(part(result, "title"), MOST));
@@ -552,7 +611,10 @@ pub fn digest(text: &str) -> String {
     lines.extend(rows.map(|row| line(&row.to_string(), MOST)));
     lines.retain(|line| !line.is_empty());
     if answer["events"] == json!([]) && result.is_null() {
-        lines.push("Nothing found".into());
+        lines.push(match answer["omitted"].as_u64() {
+            Some(_) => "Nothing arrived".into(),
+            None => "Nothing found".into(),
+        });
     }
     if lines.is_empty() {
         if text.len() <= 600 {

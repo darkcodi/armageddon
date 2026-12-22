@@ -6,22 +6,19 @@ use workspace::{current, stale, text};
 
 impl State {
     pub(super) fn routing_context(&self, input: &mut AgentInput) {
-        // Only show open workstream suggestions. Never expose action drafts,
-        // destinations, or provider metadata to the sorter.
+        let names: BTreeSet<_> = input.events.iter().flat_map(event::names).collect();
+        // Only show open workstream suggestions, never action drafts.
         input.pending_streams = self
             .proposals
             .iter()
             .rev()
             .filter_map(|p| {
                 let key = p.pending_stream_key()?;
-                let snippets = p
-                    .events
-                    .iter()
-                    .rev()
-                    .take(3)
-                    .filter_map(|id| self.event(*id))
-                    .map(event::snippet)
-                    .collect();
+                let events = p.events.iter().rev();
+                let events = events.filter_map(|&id| crate::splunk::event(&self.events, id));
+                let mut events: Vec<_> = events.collect();
+                events.sort_by_key(|e| std::cmp::Reverse(event::nearness(e, &names)));
+                let snippets = events.into_iter().take(3).map(event::snippet).collect();
                 Some(PendingStream {
                     key,
                     title: p.body.chars().take(200).collect(),
@@ -50,7 +47,7 @@ impl State {
                 links: e.links.clone(),
             })
             .collect();
-        input.linked = self.items();
+        input.linked = self.items(&names);
         input.started = self.starts();
     }
 
@@ -62,40 +59,60 @@ impl State {
         }
         let active = self.streams.iter().rev().filter(|w| !w.archived).take(80);
         let texts = active.filter_map(|w| {
-            let m = first.get(&w.id).filter(|m| m.author == "You")?;
-            Some((w.id, event::line(&m.text, 200)))
+            let m = first.get(&w.id)?;
+            let text = match m.author.as_str() {
+                "You" => &m.text,
+                // It began as a suggestion of v0.3.0, which the person approved.
+                "Note" => m.text.strip_prefix("Goal: ")?,
+                _ => return None,
+            };
+            Some((w.id, event::line(text, 200)))
         });
         texts.collect()
     }
 
-    /// What each active workstream is about: its latest items. They let the sorter recognize
-    /// news about them, whatever the workstream is called.
-    fn items(&self) -> BTreeMap<Id, Vec<serde_json::Value>> {
+    /// What each active workstream is about: the items that the new events are about or name, then
+    /// those that name one of them, and then its latest. They let the sorter recognize news about
+    /// them, whatever the workstream is called.
+    fn items(&self, names: &BTreeSet<&str>) -> BTreeMap<Id, Vec<serde_json::Value>> {
         let active = self.streams.iter().filter(|w| !w.archived);
         let mut places: BTreeMap<_, _> = active.map(|w| (w.id, None)).collect();
-        let mut streams = vec![]; // the most recently active one first
-        for e in self.events.iter().rev() {
-            for id in &e.links {
-                if let Some(place) = places.get_mut(id) {
-                    let at = *place.get_or_insert_with(|| {
-                        streams.push((*id, vec![]));
-                        streams.len() - 1
-                    });
-                    event::add_item(&mut streams[at].1, e);
+        let linked = self.events.iter().rev().filter(|e| !e.links.is_empty());
+        let linked: Vec<_> = linked.map(|e| (event::nearness(e, names), e)).collect();
+        let mut streams = vec![];
+        for close in [2, 1, 0] {
+            for (_, e) in linked.iter().filter(|(near, _)| *near == close) {
+                for id in &e.links {
+                    if let Some(place) = places.get_mut(id) {
+                        let at = *place.get_or_insert_with(|| {
+                            streams.push((*id, vec![], 0));
+                            streams.len() - 1
+                        });
+                        let (_, items, related) = &mut streams[at];
+                        event::add_item(items, e, names);
+                        if close > 0 {
+                            *related = items.len();
+                        }
+                    }
                 }
             }
         }
-        // With many workstreams each gets its newest item before any gets a second one.
+        // With many workstreams the related items come first. Then each gets its newest one before
+        // any gets a second.
+        let mut order = vec![];
+        for (at, (_, items, related)) in streams.iter().enumerate() {
+            order.extend((0..items.len()).map(|n| (n >= *related, n, at)));
+        }
+        order.sort_unstable();
         let mut room = 48 * 1024;
         let mut items = BTreeMap::<_, Vec<_>>::new();
-        for n in 0..8 {
-            for (id, list) in &streams {
-                let Some(item) = list.get(n) else { continue };
-                let size = event::size(item) + 1;
-                if size <= room {
-                    room -= size;
-                    items.entry(*id).or_default().push(item.clone());
-                }
+        for (_, n, at) in order {
+            let (id, list, _) = &streams[at];
+            let item = list[n].row();
+            let size = event::size(&item) + 1;
+            if size <= room {
+                room -= size;
+                items.entry(*id).or_default().push(item);
             }
         }
         items

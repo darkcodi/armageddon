@@ -11,6 +11,8 @@ mod jira;
 mod sentry;
 #[path = "../../../../bridges/slack/tests/common/mod.rs"]
 mod slack;
+#[path = "../../../../bridges/splunk/tests/common/mod.rs"]
+mod splunk;
 
 /// What a scan of this scope brings, as the bridge sends it.
 fn scan(source: Source, scope: &str) -> Vec<Value> {
@@ -78,17 +80,15 @@ fn received(scope: &str, events: &[Value]) -> State {
 }
 /// What an agent is told in a turn about all events.
 fn told(s: &State, role: &str) -> Value {
+    told_of(s, role, s.events.iter().map(|e| e.id).collect())
+}
+fn told_of(s: &State, role: &str, events: Vec<Id>) -> Value {
     let mut s = s.clone();
-    let (stream, events) = (
-        s.streams[0].id,
-        s.events.iter_mut().map(|e| {
-            e.pending = true;
-            e.id
-        }),
-    );
-    let events = events.collect();
+    for e in &mut s.events {
+        e.pending = events.contains(&e.id);
+    }
     let sorting = matches!(role, "Sort" | "Hat");
-    let stream = if sorting { 0 } else { stream };
+    let stream = if sorting { 0 } else { s.streams[0].id };
     let task = s.queue(stream, role, "Look".into(), events).clone();
     let bytes = crate::runtime::context(&s.input(&task), None, None).unwrap();
     serde_json::from_slice(&bytes).unwrap()
@@ -275,18 +275,17 @@ fn a_lead_and_a_subagent_get_a_remark_with_its_place_and_what_came_before_it() {
     }
 }
 
-/// The real bridge for GitLab, asked for the discussion of a merge request.
-#[test]
-fn an_answer_says_who_wrote_each_comment_on_which_line() {
-    const REMARK: &str = "gitlab:note:pay/api!118:908";
-    const QUESTION: &str = "gitlab:note:pay/api!118:902";
-    let dir = tempfile::tempdir().unwrap();
-    let (mut app, rx, env) = engine(dir.path());
-    let rt = runtime().unwrap();
-    let url = rt.block_on(gitlab::fake_gitlab(Default::default()));
+/// The coordinator with a real bridge that has these settings and reads what came since 09:50.
+fn start<B: Bridge>(
+    dir: &std::path::Path,
+    rt: &Runtime,
+    bridge: B,
+    values: Value,
+    secrets: Value,
+) -> (Engine, Receiver<Update>, armageddon_bridge::sdk::Running) {
+    let (mut app, rx, env) = engine(dir);
     let time = |text: &str| p::Timestamp::parse(text).unwrap();
-    let bridge = Sdk::new(gitlab_bridge::GitLabBridge::new(), env)
-        .clock(FakeClock::manual_at(time("2026-12-15T10:00:00Z")));
+    let bridge = Sdk::new(bridge, env).clock(FakeClock::manual_at(time("2026-12-15T10:00:00Z")));
     let server = rt.block_on(bridge.start()).unwrap();
     let settings = |s: &State| s.connections[0].wire.as_ref().unwrap().settings.clone();
     pump(&mut app, &rx, |s| settings(s).is_some());
@@ -294,9 +293,8 @@ fn an_answer_says_who_wrote_each_comment_on_which_line() {
         app.state.connections[0].id,
         app.state.connections[0].revision,
     );
-    let values = json!({"base_url":url,"projects":["pay/api"],"request_budget_per_min":600});
     let put = json!({"base_revision":settings(&app.state).unwrap().revision,
-        "values":values,"secrets":{"token":"test-gitlab-token"}});
+        "values":values,"secrets":secrets});
     app.configure(id, revision, serde_json::from_value(put).unwrap());
     pump(&mut app, &rx, |s| !s.connections[0].scopes.is_empty());
     assert!(app.change(|s| {
@@ -306,19 +304,40 @@ fn an_answer_says_who_wrote_each_comment_on_which_line() {
         c.wire.as_mut().unwrap().complete.extend(scopes);
         Ok(())
     }));
-    pump(&mut app, &rx, |s| {
-        s.events.iter().any(|e| e.data.key == REMARK)
-    });
+    (app, rx, server)
+}
+/// Links the event with this key to the workstream, once the bridge has found it.
+fn linked(app: &mut Engine, rx: &Receiver<Update>, key: &str) -> Id {
+    pump(app, rx, |s| s.events.iter().any(|e| e.data.key == key));
+    let mut event = 0;
+    assert!(app.change(|s| {
+        let stream = s.streams[0].id;
+        let e = s.events.iter_mut().find(|e| e.data.key == key).unwrap();
+        e.links = vec![stream];
+        event = e.id;
+        Ok(())
+    }));
+    event
+}
+
+/// The real bridge for GitLab, asked for the discussion of a merge request.
+#[test]
+fn an_answer_says_who_wrote_each_comment_on_which_line() {
+    const REMARK: &str = "gitlab:note:pay/api!118:908";
+    const QUESTION: &str = "gitlab:note:pay/api!118:902";
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime().unwrap();
+    let url = rt.block_on(gitlab::fake_gitlab(Default::default()));
+    let (mut app, rx, server) = start(
+        dir.path(),
+        &rt,
+        gitlab_bridge::GitLabBridge::new(),
+        json!({"base_url":url,"projects":["pay/api"],"request_budget_per_min":600}),
+        json!({"token":"test-gitlab-token"}),
+    );
     for (role, about) in [("Lead", REMARK), ("Subagent", QUESTION)] {
-        let mut event = 0;
-        assert!(app.change(|s| {
-            let stream = s.streams[0].id;
-            let e = s.events.iter_mut().find(|e| e.data.key == about).unwrap();
-            e.links = vec![stream];
-            event = e.id;
-            Ok(())
-        }));
-        let task = answers::ask(&mut app, &rx, event, "thread", Some(role));
+        let event = linked(&mut app, &rx, about);
+        let task = answers::ask(&mut app, &rx, event, ("thread", ""), Some(role));
         let answer = answers::answer(&app.state, &task);
         let rows = answer["events"].as_array().unwrap();
         let find = |key: &str| rows.iter().find(|r| r["ref"] == key).unwrap();
@@ -340,6 +359,66 @@ fn an_answer_says_who_wrote_each_comment_on_which_line() {
         let times: Vec<_> = rows.iter().map(|r| r["at"].as_i64().unwrap()).collect();
         assert!(times.is_sorted(), "{times:?}");
     }
+    rt.block_on(server.stop(Duration::from_millis(100)));
+}
+
+/// How the chat begins an answer of the real bridges.
+#[test]
+fn the_chat_says_what_a_search_found_and_a_discussion_is_about_only_once() {
+    let rt = runtime().unwrap();
+    let begin = |app: &mut Engine, rx: &Receiver<Update>, event, read| {
+        let task = answers::ask(app, rx, event, read, Some("Lead"));
+        crate::event::digest(&app.state.input(&task).bridge_reply.unwrap())
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let url = rt.block_on(splunk::fake_splunk(Default::default()));
+    let (mut app, rx, server) = start(
+        dir.path(),
+        &rt,
+        splunk_bridge::SplunkBridge::new(),
+        json!({"base_url":url,"queries":[{"name":"gw-errors","query":splunk::GW_ERRORS}]}),
+        json!({"token":splunk::SPLUNK_TOKEN}),
+    );
+    pump(&mut app, &rx, |s| !s.events.is_empty());
+    let line = app.state.events[0].data.key.clone();
+    let event = linked(&mut app, &rx, &line);
+    let lines = [
+        r#"{"level":"ERROR","msg":"too early"}"#,
+        r#"{"level":"ERROR","msg":"kvserver timeout"}"#,
+        r#"{"level":"ERROR","msg":"withdrawal stuck","source":"gw/src/withdrawals.rs:130"}"#,
+        r#"{"level":"ERROR","msg":"node proxy 502"}"#,
+    ];
+    let found = begin(&mut app, &rx, event, ("search", splunk::GW_ERRORS));
+    assert_eq!(found, lines.join("\n"));
+    rt.block_on(server.stop(Duration::from_millis(100)));
+
+    let dir = tempfile::tempdir().unwrap();
+    let url = rt.block_on(sentry::fake_sentry(Default::default()));
+    let (mut app, rx, server) = start(
+        dir.path(),
+        &rt,
+        sentry_bridge::SentryBridge::new(),
+        json!({"base_url":url,"organization":"acme","projects":["payments-api"],
+            "request_budget_per_min":600}),
+        json!({"token":sentry::SENTRY_TOKEN}),
+    );
+    let event = linked(&mut app, &rx, "sentry:activity:4002:9004");
+    let discussion = begin(&mut app, &rx, event, ("thread", ""));
+    let lines: Vec<_> = discussion.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "PAYMENTS-API-0F KeyError: 'amount'",
+            "Dana Kim  ·  Seen once, watching",
+            "You  ·  Resolved",
+            "Dana Kim  ·  Assigned to zward",
+            "Regressed in api@1.4.2",
+            "… 1 more",
+        ]
+    );
+    let found = begin(&mut app, &rx, event, ("search", "TimeoutError"));
+    assert_eq!(found, "PAYMENTS-API-1A TimeoutError: read timed out");
     rt.block_on(server.stop(Duration::from_millis(100)));
 }
 
@@ -374,6 +453,7 @@ fn the_sorting_hat_knows_the_items_of_each_workstream() {
     let old = archived.id;
     s.events[0].links.push(old);
     let mut merge = s.events[0].clone();
+    merge.id = s.id();
     merge.links.clear();
     merge.data.target["v1"]["subject"] = json!("gitlab:mr:pay/api!999");
     s.events.push(merge);
@@ -396,6 +476,95 @@ fn the_sorting_hat_knows_the_items_of_each_workstream() {
     }
     // A Lead has its own workstream only, and its events in full.
     assert!(told(&s, "Lead")["streams"][0].get("items").is_none());
+}
+
+/// The events of the real bridges with these keys, as if all came from one, and as many messages
+/// in a channel after them.
+fn busy(keys: &[&str], messages: usize) -> Vec<Value> {
+    let found = [
+        (Source::Jira, "assigned"),
+        (Source::GitLab, "reviews"),
+        (Source::GitLab, "mine"),
+    ]
+    .map(|(source, scope)| scan(source, scope))
+    .concat();
+    let find = |key: &&str| found.iter().find(|e| e["id"] == **key).unwrap().clone();
+    let message = |n: usize| {
+        let id = format!("slack:msg:C0PAY00001:17973288{n:02}.000100");
+        json!({"id":id,"kind":"message.channel","subject":id,"text":format!("message {n}"),
+            "subject_title":format!("#pay-team: message {n}"),"occurred_at":"2026-12-15T09:58:00Z"})
+    };
+    let mut events: Vec<_> = keys
+        .iter()
+        .map(find)
+        .chain((0..messages).map(message))
+        .collect();
+    for e in &mut events {
+        e["scope"] = json!("room");
+    }
+    events
+}
+/// The items of the first workstream when only the last of these events is new.
+fn items_for_the_last(events: &[Value], role: &str) -> Vec<String> {
+    let mut s = received("room", events);
+    let new = s.events.last_mut().unwrap();
+    new.links.clear();
+    let id = new.id;
+    let told = told_of(&s, role, vec![id]);
+    assert_eq!(told["events"].as_array().unwrap().len(), 1);
+    let items = told["streams"][0]["items"].as_array().unwrap().iter();
+    items
+        .map(|item| item["ref"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn the_sorting_hat_sees_what_a_new_event_is_about_in_a_busy_workstream() {
+    const TICKET: &str = "jira:issue:PAY-42";
+    const CHANGE: &str = "gitlab:mr:pay/api!118"; // names the ticket
+    let [on_ticket, on_change] = ["jira:comment:PAY-42:10260", "gitlab:note:pay/api!118:902"];
+    let more_on_ticket = "jira:comment:PAY-42:10288";
+    let then = |mut events: Vec<Value>, key: &str| {
+        events.extend(busy(&[key], 0));
+        events
+    };
+    for role in ["Sort", "Hat"] {
+        // The ticket itself, then what names it, then the latest messages.
+        let items = items_for_the_last(
+            &then(busy(&[on_ticket, on_change], 12), more_on_ticket),
+            role,
+        );
+        assert_eq!(items[..2], [TICKET, CHANGE]);
+        assert_eq!(items.len(), 8);
+        assert!(
+            items[2].contains("1797328811") && items[7].contains("1797328806"),
+            "{items:?}"
+        );
+        // Only the merge request for it has been there so far, or only the ticket that it names.
+        let items = items_for_the_last(&then(busy(&[on_change], 12), more_on_ticket), role);
+        assert_eq!(items[0], CHANGE);
+        let items = items_for_the_last(&then(busy(&[on_ticket], 12), on_change), role);
+        assert_eq!(items[0], TICKET);
+    }
+}
+
+/// Each run of a pipeline is an item that names its merge request.
+#[test]
+fn many_pipelines_do_not_hide_their_merge_request() {
+    let [change, pipeline] = [
+        "gitlab:mr:pay/api!120",
+        "gitlab:pipeline:pay/api#77:2026-12-15T09:58:30Z",
+    ];
+    let mut events = busy(&[change], 0);
+    let run = &busy(&[pipeline], 0)[0];
+    for n in 80..90 {
+        let mut run = run.clone();
+        run["id"] = json!(format!("gitlab:pipeline:pay/api#{n}:2026-12-15T09:58:30Z"));
+        run["subject"] = json!(format!("gitlab:pipeline:pay/api#{n}"));
+        events.push(run);
+    }
+    let items = items_for_the_last(&events, "Sort");
+    assert_eq!(items[..2], [change, "gitlab:pipeline:pay/api#88"]);
 }
 
 /// Nothing is linked to a new workstream yet. What the person wrote says what belongs there.
@@ -455,7 +624,13 @@ fn every_workstream_shows_its_latest_item_before_others_show_more() {
         // Two items for each one, and twelve more for the first.
         e.links = vec![ids[if n < 12 { 0 } else { n % 250 }]];
     }
-    let told = told(&s, "Sort");
+    let new = s.id();
+    let mut e = s.events[0].clone();
+    (e.id, e.links) = (new, vec![]);
+    e.data.target["v1"]["subject"] = json!("echo:mr:new");
+    e.data.target["v1"]["refs"] = json!([]);
+    s.events.push(e);
+    let told = told_of(&s, "Sort", vec![new]);
     let streams = told["streams"].as_array().unwrap();
     assert_eq!(streams.len(), 250);
     let mut size = 0;
@@ -466,4 +641,51 @@ fn every_workstream_shows_its_latest_item_before_others_show_more() {
         size += stream["items"].to_string().len();
     }
     assert!((40 * 1024..50 * 1024).contains(&size), "{size}");
+
+    // What the new event names comes before that, even in a workstream that was quiet for long.
+    let v1 = &mut s.events.last_mut().unwrap().data.target["v1"];
+    v1["refs"] = json!(
+        (3..9)
+            .map(|n| format!("echo:issue:{n}"))
+            .collect::<Vec<_>>()
+    );
+    let told = told_of(&s, "Sort", vec![new]);
+    let items = told["streams"][0]["items"].as_array().unwrap().iter();
+    let refs: Vec<_> = items.map(|item| item["ref"].as_str().unwrap()).collect();
+    let named: Vec<_> = (3..9).rev().map(|n| format!("echo:mr:{n}")).collect();
+    assert_eq!(refs[..6], named);
+}
+
+/// A suggested workstream has events, but no links yet.
+#[test]
+fn the_sorting_hat_sees_what_a_new_event_is_about_in_a_suggestion() {
+    let mut events = busy(&["jira:comment:PAY-42:10260"], 5);
+    events.extend(busy(&["jira:comment:PAY-42:10288"], 0));
+    let mut s = received("room", &events);
+    for e in &mut s.events {
+        e.links.clear();
+    }
+    let ids: Vec<_> = s.events.iter().map(|e| e.id).collect();
+    let (new, suggested) = ids.split_last().unwrap();
+    s.proposals.push(Proposal {
+        id: 900,
+        change: Change::Create,
+        body: "Refunds".into(),
+        events: suggested.to_vec(),
+        ..Default::default()
+    });
+    let told = told_of(&s, "Sort", vec![*new]);
+    let snippets = &told["pending_streams"][0]["snippets"];
+    let snippets: Vec<_> = snippets
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap())
+        .collect();
+    assert_eq!(snippets.len(), 3);
+    assert!(
+        snippets[0].contains("PAY-42 Refund rounding"),
+        "{snippets:?}"
+    );
+    assert!(snippets[1].contains("message 4"), "{snippets:?}");
 }

@@ -360,19 +360,25 @@ impl Desktop<'_> {
             let (mut text, mut end) = (&m.text, a.end());
             if m.author == "Bridge" {
                 let answer = self.v.answers.entry(m.id);
-                let (brief, open) = answer.or_insert_with(|| (event::digest(text), false));
+                let (brief, open) = answer.or_insert_with(|| (event::digest(text), None));
                 if brief != text {
                     let r = rect(x - 8., y - 4., w + 16., 36.);
                     if t.hit(a.ui, r, &format!("answer-{}", m.id)) {
-                        *open = !*open;
-                        // A chat stays at its end. Leave it, to begin at the start of the text.
-                        let still = style::ScrollAnimation::none();
-                        a.ui.scroll_with_delta_animation(vec2(0., 1.), still);
+                        if let Some(at_end) = open.take() {
+                            self.v.closed = at_end.then_some(y);
+                        } else {
+                            *open = Some(self.v.at_end);
+                            if self.v.at_end {
+                                // A chat stays there. Leave it, to begin at the start of the text.
+                                let still = style::ScrollAnimation::none();
+                                a.ui.scroll_with_delta_animation(vec2(0., 1.), still);
+                            }
+                        }
                     }
-                    let glyph = if *open { "down" } else { "arrow" };
+                    let glyph = if open.is_some() { "down" } else { "arrow" };
                     icon(&p, glyph, pos2(end - 8., y + 14.), 16., t.subtle);
                     end -= 24.;
-                    if !*open {
+                    if open.is_none() {
                         text = brief;
                     }
                 }

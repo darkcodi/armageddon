@@ -403,12 +403,12 @@ pub(super) fn newer(about: About, field: usize, new: Known, cites: bool) -> Outd
 
 /// What a lookup or a refusal says about an item, if it can be true.
 pub(super) fn learned(about: About, field: usize, value: &str, way: Way) -> Option<Told> {
+    // What a refusal says is short and clean, but it can be any words.
     let fits = if way == Way::Look {
         value.len() <= armageddon_proto::limits::MAX_FIELD_STRING_BYTES
-    } else if field == COMMIT {
-        matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
     } else {
-        !value.is_empty() && cleaned(value, 100) == value
+        let hash = || value.bytes().all(|b| b.is_ascii_hexdigit());
+        field != COMMIT || matches!(value.len(), 40 | 64) && hash()
     };
     fits.then(|| Told {
         about,

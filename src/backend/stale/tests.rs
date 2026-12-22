@@ -129,6 +129,17 @@ fn cross_bridge_target_changes_cancel_countdowns_once_and_survive_restart() {
 }
 
 #[test]
+fn a_deletion_invalidates_also_what_had_no_text() {
+    let mut s = setup();
+    s.events[1].data.target["v1"]["text"].take();
+    let id = draft(&mut s, "Ready to go");
+    let mut gone = s.events[1].data.clone();
+    gone.target["deleted"] = json!(true);
+    ingest(&mut s, 3, gone);
+    assert_eq!(s.proposal(id).unwrap().status, Status::Superseded);
+}
+
+#[test]
 fn an_edit_invalidates_without_duplicating_or_upgrading_an_old_turn() {
     let mut s = setup();
     let id = draft(&mut s, "First");

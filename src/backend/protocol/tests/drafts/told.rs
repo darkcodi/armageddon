@@ -469,11 +469,26 @@ fn what_arrives_during_a_lookup_is_newer_than_its_answer() {
         let params = json!({"event": target, "body": ""});
 
         let turn = rig.begin("Lead", target);
+        let comments = kind == "ticket.comment";
+        if comments {
+            // The person allows this one, but not what follows a refusal later.
+            let look = rig.action(kind, "I will look", &[target]);
+            let card = proposed(&mut rig, &turn, look);
+            assert_eq!(rig.status(card), Status::Sending);
+            rig.app.tick();
+        }
         let read = asks(&mut rig, &turn, &params);
         push(&mut rig, "/v1/events", json!({"events": [event(1)]}));
         let turn = answers(&mut rig, read, json!({"fields": fields[0]}));
         let said = rig.refused(&turn, draft.clone());
         assert!(said.contains(refusal), "{said}");
+        if comments {
+            // It has heard of that last, and may not want to look.
+            let done = rig.action(kind, "It is done", &[target]);
+            let card = proposed(&mut rig, &turn, done);
+            assert!(rig.card(card).target.ends_with("Done"));
+            assert_eq!(rig.status(card), Status::Pending);
+        }
 
         let turn = answered(&mut rig, &turn, params, json!({"fields": fields[1]}));
         let card = proposed(&mut rig, &turn, draft);
@@ -1122,6 +1137,22 @@ fn a_cited_merge_request_with_new_commits_is_told_at_once() {
     let draft = rig.action("change.comment", "See !118 again", &[other, asked]);
     let said = rig.refused(&turn, draft);
     assert!(said.contains(why), "{said}");
+}
+
+/// The comment is for PAY-42, and cites PAY-43.
+#[test]
+fn a_cited_ticket_that_moved_is_told_at_once() {
+    let (mut rig, _desk, [ticket, cited]) = reasons::boot();
+    let turn = rig.begin("Lead", ticket);
+    let moved = json!({"id": "jira:change:PAY-43:7", "kind": "ticket.transitioned",
+        "subject": "jira:issue:PAY-43", "scope": "all", "occurred_at": ago(0),
+        "fields": {"status": "Done"}});
+    push(&mut rig, "/v1/events", json!({"events": [moved]}));
+    let draft = rig.action("ticket.comment", "See PAY-43", &[ticket, cited]);
+    let said = rig.refused(&turn, draft.clone());
+    assert!(said.contains("A ticket it cites is now Done."), "{said}");
+    let card = proposed(&mut rig, &turn, draft);
+    assert_eq!(rig.status(card), Status::Pending);
 }
 
 /// What an agent cites without having got it counts as it was when the turn began. All events of a

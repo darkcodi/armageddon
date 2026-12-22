@@ -28,7 +28,7 @@ pub(super) struct Process {
 }
 
 // Beside the bridges' own folders, which are theirs to write.
-fn folder(bridges: &Path) -> io::Result<PathBuf> {
+fn records(bridges: &Path) -> io::Result<PathBuf> {
     let profile = bridges.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let dir = profile.canonicalize()?.join("processes");
     if dir.is_symlink() {
@@ -39,7 +39,7 @@ fn folder(bridges: &Path) -> io::Result<PathBuf> {
 
 /// Call this with a bridge that leads a process group of its own.
 pub(super) fn record(bridges: &Path, bridge: &str, child: &Child) -> io::Result<()> {
-    let dir = folder(bridges)?;
+    let dir = records(bridges)?;
     let pid = Pid::from_child(child).as_raw_pid();
     let process = Process {
         pid,
@@ -55,8 +55,9 @@ pub(super) fn record(bridges: &Path, bridge: &str, child: &Child) -> io::Result<
 }
 
 /// The bridges that still run. All other records go: nothing proves whose the number is now.
-pub(super) fn find(bridges: &Path) -> Vec<Process> {
-    let files = folder(bridges).and_then(fs::read_dir);
+/// `own` names the folders of the bridges that this start is going to run.
+pub(super) fn find<'a>(bridges: &Path, own: impl IntoIterator<Item = &'a str>) -> Vec<Process> {
+    let files = records(bridges).and_then(fs::read_dir);
     let mut left: Vec<_> = files
         .into_iter()
         .flatten()
@@ -69,19 +70,24 @@ pub(super) fn find(bridges: &Path) -> Vec<Process> {
             process
         })
         .collect();
-    for folder in fs::read_dir(bridges).into_iter().flatten().flatten() {
-        let holder = holder(bridges, &folder.path());
+    for name in own {
+        let holder = holder(bridges, name);
         left.extend(holder.filter(|p| left.iter().all(|known| known.pid != p.pid)));
     }
     left
 }
 /// Earlier builds wrote nothing down. A bridge made with the SDK holds the lock of its folder for
 /// as long as it lives, and its number is in there.
-fn holder(bridges: &Path, bridge: &Path) -> Option<Process> {
+fn holder(bridges: &Path, name: &str) -> Option<Process> {
+    let folder = bridges.join(name);
+    // A link can lead to a bridge of another profile, whose app is running.
+    if bridges.is_symlink() || folder.is_symlink() {
+        return None;
+    }
     let lock = File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(bridge.join("lock"))
+        .open(folder.join("lock"))
         .ok()?;
     let Err(TryLockError::WouldBlock) = lock.try_lock_shared() else {
         return None;
@@ -96,7 +102,7 @@ fn holder(bridges: &Path, bridge: &Path) -> Option<Process> {
         pid,
         start,
         boot: boot().ok()?,
-        record: folder(bridges).ok()?.join(bridge.file_name()?).into(),
+        record: records(bridges).ok()?.join(name).into(),
     })
 }
 /// Whether the holder itself has this number, and not another process by now.

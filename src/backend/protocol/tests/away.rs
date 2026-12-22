@@ -175,6 +175,27 @@ fn places_and_their_coverage_outlast_an_offline_start() {
     }
 }
 
+/// It works, but leaves out who is signed in, or what it watches.
+#[test]
+fn what_a_working_bridge_leaves_out_is_not_gone() {
+    let mut nobody = signed_in(&[room("one", "One")]);
+    nobody["account"] = Value::Null;
+    nobody["action_kinds"] = json!([{"kind":"test.echo","label":"Test"}]);
+    for hello in [nobody, signed_in(&[])] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = watching(dir.path());
+        let id = draft(&mut s, "message.send", "hello");
+        let before = s.connections[0].clone();
+        greet(&mut s, &hello);
+        let c = &s.connections[0];
+        assert_eq!(c.scopes, before.scopes, "after {hello}");
+        assert_eq!(c.watches, before.watches);
+        assert_eq!(c.actions, before.actions);
+        assert_eq!(c.policies, before.policies);
+        assert_eq!(s.proposal(id).unwrap().status, Status::Pending);
+    }
+}
+
 #[test]
 fn the_settings_stay_open_while_a_bridge_says_the_same_again() {
     for hello in [offline(), signed_in(&[])] {
@@ -695,6 +716,29 @@ fn a_countdown_waits_for_a_bridge_that_is_away() {
     assert_eq!(row.status, Status::Pending);
     assert_eq!(row.note, "Timer interrupted. Review before sending.");
     assert_eq!(row.revision, before.revision + 1);
+}
+
+/// Asleep the computer doesn't count down, and its clock can be set.
+#[test]
+fn a_countdown_does_not_run_out_while_the_computer_sleeps() {
+    for slept in [600, -600] {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = watching(dir.path());
+        let other = tempfile::tempdir().unwrap();
+        let (mut app, _, _) = engine(other.path());
+        assert!(app.change(|s| {
+            *s = saved;
+            let id = draft(s, "message.send", "hello");
+            let row = s.proposals.iter_mut().find(|p| p.id == id).unwrap();
+            row.status = Status::Countdown(now() - 1);
+            Ok(())
+        }));
+        app.last_tick = now() - slept;
+        app.tick();
+        let row = &app.state.proposals[0];
+        assert_eq!(row.status, Status::Pending, "after {slept} s");
+        assert_eq!(row.note, "Timer interrupted. Review before sending.");
+    }
 }
 
 /// Two bridges that work, each with an event in the same workstream.

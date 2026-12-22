@@ -138,8 +138,13 @@ impl Drop for Running {
     }
 }
 impl Manager {
-    pub(super) fn new(root: PathBuf, out: Sender<Update>) -> Self {
-        let left = leftovers::find(&root);
+    pub(super) fn new(root: PathBuf, out: Sender<Update>, state: &State) -> Self {
+        // What holds the folder of any other one can be a program that you run yourself.
+        let own = state.connections.iter().filter(|c| {
+            let mode = c.wire.as_ref().map(|w| w.mode);
+            c.enabled && mode.is_some_and(|mode| mode != BridgeMode::Url)
+        });
+        let left = leftovers::find(&root, own.map(Connection::folder));
         Self {
             leftovers: (!left.is_empty())
                 .then(|| thread::spawn(|| leftovers::end(left, leftovers::GRACE))),

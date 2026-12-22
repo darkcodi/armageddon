@@ -1,19 +1,23 @@
 //! Only the very process that was written down may be ended, with everything it started.
-use super::super::leftovers::{Process, end, find, record, started};
-use serde_json::{Value, json};
+use super::super::leftovers::{self, Process, end, record, started};
+use super::*;
 use std::{
     ffi::OsStr,
     fs,
     io::{BufRead, BufReader},
     os::unix::{
         ffi::OsStrExt,
+        fs::symlink,
         process::{CommandExt, ExitStatusExt},
     },
-    path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    thread,
-    time::{Duration, Instant},
+    path::Path,
+    process::{Command, Stdio},
 };
+
+/// At the start of an app with one bridge, `old`.
+fn find(bridges: &Path) -> Vec<Process> {
+    leftovers::find(bridges, ["old"])
+}
 
 /// A process that leads a group like a bridge does, and the line it says when it is ready.
 fn start(script: &str) -> (Child, String) {
@@ -53,6 +57,9 @@ fn a_left_over_bridge_ends_with_everything_it_started() {
 /// A bridge of an earlier build, which didn't write down what it started. The bridge holds its
 /// folder, with `number` or else its own number in the lock.
 fn unrecorded(bridges: &Path, number: Option<u32>) -> (Child, PathBuf) {
+    unrecorded_in(0, bridges, number)
+}
+fn unrecorded_in(group: i32, bridges: &Path, number: Option<u32>) -> (Child, PathBuf) {
     let folder = bridges.join("old");
     fs::create_dir_all(&folder).unwrap();
     let lock = folder.join("lock");
@@ -68,7 +75,7 @@ time.sleep(60)
         .args(["-I", "-c", script])
         .arg(&lock)
         .arg(number.map_or(String::new(), |n| n.to_string()))
-        .process_group(0)
+        .process_group(group)
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -114,12 +121,70 @@ fn a_number_in_a_lock_can_be_another_process() {
     // A lock that is a link belongs to nobody here.
     let (mut holder, elsewhere) = unrecorded(&dir.path().join("elsewhere"), None);
     fs::remove_file(&lock).unwrap();
-    std::os::unix::fs::symlink(elsewhere, &lock).unwrap();
+    symlink(elsewhere, &lock).unwrap();
     assert!(find(&bridges).is_empty());
-    for child in [&mut stranger, &mut holder] {
+    // The app gives each bridge a group of its own. This one belongs to whoever started it.
+    let group = rustix::process::getpgrp().as_raw_pid();
+    let (mut member, _) = unrecorded_in(group, &dir.path().join("member"), None);
+    assert!(find(&dir.path().join("member")).is_empty());
+    for child in [&mut stranger, &mut holder, &mut member] {
         assert!(child.try_wait().unwrap().is_none());
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+}
+
+#[test]
+fn a_bridge_that_you_run_yourself_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridges = dir.path().join("bridges");
+    let (mut bridge, _) = unrecorded(&bridges, None);
+    let start = |mode, enabled| {
+        let connection = Connection {
+            credential: "old".into(),
+            enabled,
+            wire: Some(Box::new(Registration {
+                mode,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let state = State {
+            connections: vec![connection].into(),
+            ..Default::default()
+        };
+        Manager::new(bridges.clone(), bounded(1).0, &state).leftovers
+    };
+    assert!(start(BridgeMode::Url, true).is_none());
+    assert!(start(BridgeMode::Command, false).is_none());
+    assert!(bridge.try_wait().unwrap().is_none());
+    // The app is going to run this one itself.
+    let ending = start(BridgeMode::Command, true).unwrap();
+    assert_eq!(bridge.wait().unwrap().signal(), Some(libc::SIGTERM));
+    ending.join().unwrap();
+}
+
+#[test]
+fn no_bridge_starts_while_a_left_over_one_still_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _rx, env) = engine(dir.path());
+    let connection = &mut Arc::make_mut(&mut app.state).connections[0];
+    connection.wire.as_mut().unwrap().mode = BridgeMode::Url;
+    let token = bridges::entry(bridges::SERVICE, &connection.credential).unwrap();
+    token.set_password(env.token.expose()).unwrap();
+    app.protocol.running.clear();
+    let (ended, wait) = bounded::<()>(0);
+    app.protocol.leftovers = Some(thread::spawn(move || {
+        let _ = wait.recv();
+    }));
+    app.tick_bridges();
+    assert!(app.protocol.running.is_empty());
+    drop(ended);
+    let limit = Instant::now() + Duration::from_secs(10);
+    while app.protocol.running.is_empty() {
+        assert!(Instant::now() < limit);
+        thread::sleep(Duration::from_millis(5));
+        app.tick_bridges();
     }
 }
 
@@ -204,7 +269,7 @@ fn a_copy_of_a_profile_does_not_own_the_bridges() {
     assert_eq!(fs::read_dir(records(&copy)).unwrap().count(), 0);
     // Another way to the same folder isn't a copy.
     let link = dir.path().join("link");
-    std::os::unix::fs::symlink(first.parent().unwrap(), &link).unwrap();
+    symlink(first.parent().unwrap(), &link).unwrap();
     assert_eq!(find(&link.join("bridges")).len(), 1);
     bridge.kill().unwrap();
     bridge.wait().unwrap();
@@ -217,15 +282,32 @@ fn a_linked_folder_is_left_alone() {
     let kept = other.path().join("kept");
     fs::write(&kept, "").unwrap();
     let bridges = dir.path().join("bridges");
-    std::os::unix::fs::symlink(other.path(), records(&bridges)).unwrap();
+    symlink(other.path(), records(&bridges)).unwrap();
     assert!(find(&bridges).is_empty());
     assert!(kept.exists());
+}
+
+#[test]
+fn a_link_does_not_lead_to_the_bridges_of_another_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let [other, bridges] = ["other", "mine"].map(|name| dir.path().join(name).join("bridges"));
+    let (mut bridge, _) = unrecorded(&other, None);
+    fs::create_dir(bridges.parent().unwrap()).unwrap();
+    symlink(&other, &bridges).unwrap();
+    assert!(find(&bridges).is_empty());
+    fs::remove_file(&bridges).unwrap();
+    fs::create_dir(&bridges).unwrap();
+    symlink(other.join("old"), bridges.join("old")).unwrap();
+    assert!(find(&bridges).is_empty());
+    assert_eq!(find(&other).len(), 1);
+    bridge.kill().unwrap();
+    bridge.wait().unwrap();
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn a_program_name_cannot_forge_a_start() {
-    use super::super::leftovers::from_stat;
+    use leftovers::from_stat;
     let stat = |name: &str, state: &str| {
         format!("42 ({name}) {state} 1 42 42 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 123 4")
     };

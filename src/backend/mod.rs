@@ -115,6 +115,7 @@ impl Backend {
                     protocol: protocol::Manager::new(
                         sessions.with_file_name("bridges"),
                         out.clone(),
+                        &s,
                     ),
                     sessions,
                     closing: shutdown,

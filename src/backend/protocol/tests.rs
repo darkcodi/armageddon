@@ -80,7 +80,7 @@ fn add_bridge(state: &mut State, protocol: &mut Manager, dir: &std::path::Path, 
 
 fn engine(dir: &std::path::Path) -> (Engine, Receiver<Update>, Env) {
     let (out, rx) = bounded(64);
-    let mut protocol = Manager::new(dir.join("bridges"), out.clone());
+    let mut protocol = Manager::new(dir.join("bridges"), out.clone(), &State::default());
     let srv = Server::bind(out.clone(), 0).unwrap();
     let (mut store, mut state) = Store::open(dir).unwrap();
     let old = state.clone();

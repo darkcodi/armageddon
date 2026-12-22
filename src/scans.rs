@@ -1,6 +1,6 @@
 //! Durable, per-watch scan scheduling. Adapted from the old bridge SDK's
 //! scans and core coverage algorithms, using Unix seconds and the local store.
-use crate::domain::{Connection, Coverage, Source, Time};
+use crate::domain::{Connection, Coverage, Delivery, Source, Time};
 use serde::{Deserialize, Serialize};
 
 const DAY: Time = 86_400;
@@ -48,8 +48,14 @@ impl Watch {
     fn new(c: &Connection, scope: &str, at: Time) -> Self {
         let mut history = c.coverage.iter().filter(|r| r.scope == scope).peekable();
         let first = history.peek().map_or(at, |r| r.at);
+        // Anchor the initial lookback once. A late poll must still cover
+        // everything since the watch was declared, even after a restart.
+        let start = history.peek().and_then(|r| r.window).map_or_else(
+            || (first - i64::from(c.interval.clamp(1, 60)) * 60).max(0),
+            |window| window.from,
+        );
         let mut watch = Self {
-            start: (first - DAY).max(0),
+            start,
             watched_since: first,
             covered: vec![],
             next_due: 0,
@@ -243,6 +249,12 @@ impl Watch {
 }
 
 impl Connection {
+    pub fn is_history(&self, delivery: &Delivery) -> bool {
+        self.watches
+            .get(&delivery.scope)
+            .is_some_and(|watch| delivery.at < watch.watched_since)
+    }
+
     fn scan_scopes(&self) -> Vec<&str> {
         let mut scopes = match self.source {
             Source::GitLab => vec!["@mine", "@review"],
@@ -272,6 +284,9 @@ impl Connection {
                     .remove(scope)
                     .unwrap_or_else(|| Watch::new(self, scope, at));
                 if resumed {
+                    if watch.covered.is_empty() && !watch.incomplete() && !watch.failed() {
+                        watch = Watch::new(self, scope, at);
+                    }
                     watch.watched_since = at;
                 }
                 (scope.to_owned(), watch)

@@ -276,7 +276,7 @@ fn splunk_watch_limits_and_read_only_query_enforcement() {
             );
             assert!(
                 form.iter()
-                    .any(|(k, v)| k == "earliest_time" && v == &(scan_time() - 86400).to_string())
+                    .any(|(k, v)| k == "earliest_time" && v == &(scan_time() - 300).to_string())
             );
             reply(
                 json!({"results":[{"_time":WHEN,"_raw":"one record","_bkt":"10","_cd":"1:20","index":"app","host":"web01","source":"app.log","sourcetype":"payments"}]}),
@@ -373,10 +373,39 @@ fn gitlab_note_edit_blocks_submission_and_context_prunes_private_metadata() {
 }
 
 #[test]
+fn new_scope_history_does_not_mask_a_live_match_on_an_existing_scope() {
+    let mut c = config(Source::Slack, &["C1"]);
+    let at = scan_time() + 600;
+    c.mentions = true;
+    c.prepare_scans(at, false);
+    let scan = scan_scopes(
+        &c,
+        at,
+        String::new(),
+        |scope, window, out| {
+            assert!(window.contains(at - 1));
+            out.push(Delivery {
+                key: "same".into(),
+                at: at - 1,
+                urgent: scope == "@mentions",
+                ..Default::default()
+            });
+            Ok(())
+        },
+        || false,
+    )
+    .unwrap();
+    assert_eq!(scan.deliveries.len(), 1);
+    assert_eq!(scan.deliveries[0].scope, "C1");
+}
+
+#[test]
 fn saturated_splunk_watch_recovers_all_rows_and_does_not_rescan_healthy_neighbors() {
     let mut c = config(Source::Splunk, &["burst=index=burst", "quiet=index=quiet"]);
     let end = scan_time();
     let start = end - 86400;
+    c.watches.clear();
+    c.prepare_scans(start + 300, false);
     let mut delivered = std::collections::HashSet::new();
     for (attempt, (from, to)) in [(start, end), (start, start + 43200), (start + 43200, end)]
         .into_iter()
@@ -449,15 +478,15 @@ fn size_limits_shrink_windows_but_rate_limits_wait_for_the_normal_interval() {
         [(
             "@mine",
             Window {
-                from: at - 86400,
-                to: at - 43200
+                from: at - 300,
+                to: at - 150
             }
         )]
     );
     assert!(c.scan_windows(at + 300).contains(&(
         "@review",
         Window {
-            from: at - 86400,
+            from: at - 300,
             to: at
         }
     )));
@@ -468,6 +497,8 @@ fn later_gitlab_updates_do_not_hide_notes_from_an_earlier_split_window() {
     let mut c = config(Source::GitLab, &["group/sub/project"]);
     let end = scan_time();
     let from = end - 86400;
+    c.watches.clear();
+    c.prepare_scans(from + 300, false);
     c.record_scans(
         vec![Coverage {
             scope: "group/sub/project".into(),

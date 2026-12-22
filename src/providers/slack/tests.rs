@@ -9,7 +9,7 @@ fn config() -> Connection {
     let mut c = Connection {
         source: Source::Slack,
         address: SLACK_MCP.into(),
-        interval: 5,
+        interval: 15,
         enabled: true,
         scopes: vec![CHANNEL.into()],
         mentions: true,

@@ -357,6 +357,8 @@ pub struct State {
     #[serde(skip)]
     pub demo: bool,
     pub next: Id,
+    /// Last event change admitted to (or skipped by) the durable sorting queue.
+    pub intake_cursor: Option<Id>,
     #[serde(skip)]
     pub streams: Records<Workspace>,
     #[serde(skip)]

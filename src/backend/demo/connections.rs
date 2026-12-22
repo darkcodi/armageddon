@@ -45,7 +45,7 @@ pub(super) fn seed(s: &mut State, at: Time) {
             reads,
             ..Default::default()
         };
-        c.prepare_scans(at, false);
+        c.prepare_scans(at - 86_400 + i64::from(interval) * 60, false);
         for i in 0..48 {
             let to = at - (47 - i) as Time * 1800;
             let reports = watches

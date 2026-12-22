@@ -309,8 +309,9 @@ fn scan_scopes(
             break;
         }
     }
-    // A delivery can appear in several scopes. Keep the urgent flag if any match.
-    scan.deliveries.sort_by_key(|d| !d.urgent);
+    // A new scope's lookback must not hide a live match on an older watch.
+    scan.deliveries
+        .sort_by_key(|d| (c.is_history(d), !d.urgent));
     let mut seen = std::collections::HashSet::new();
     scan.deliveries.retain(|d| seen.insert(d.key.clone()));
     scan.deliveries.sort_by_key(|d| d.at);

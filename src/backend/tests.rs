@@ -146,6 +146,96 @@ fn invalid_agent_result_rolls_back_all_partial_changes() {
     assert!(s.batches.is_empty() && s.events.iter().all(|e| e.pending && e.links.is_empty()));
 }
 #[test]
+fn first_poll_stores_history_but_only_sorts_live_activity_on_each_bridge() {
+    let start = 100_000;
+    for source in Source::BUILT_INS {
+        let mut s = State::default();
+        s.recover();
+        assert_eq!(s.intake_cursor, Some(0));
+        let mut c = Connection {
+            id: s.id(),
+            source,
+            enabled: true,
+            interval: 7,
+            scopes: vec!["watch".into()],
+            ..Default::default()
+        };
+        c.prepare_scans(start, false);
+        let windows = c.scan_windows(start);
+        assert!(!windows.is_empty());
+        for (_, window) in windows {
+            assert_eq!((window.from, window.to), (start - 420, start), "{source:?}");
+        }
+        s.connections.push(c);
+        let delivery = |key: &str, at| Delivery {
+            scope: "watch".into(),
+            key: key.into(),
+            at,
+            urgent: true,
+            target: serde_json::json!({"own": key == "own"}),
+            ..Default::default()
+        };
+        let scan = Scan {
+            deliveries: vec![
+                delivery("history", start - 1),
+                delivery("live", start),
+                delivery("own", start + 1),
+            ],
+            ..Default::default()
+        };
+        s.scanned(1, 0, start + 2, Ok(scan));
+        assert_eq!(s.events.len(), 3);
+        assert_eq!(s.intake_cursor, Some(4));
+        s.begin_sort().unwrap();
+        assert_eq!(s.tasks[0].events, [3], "{source:?}");
+        s.resort(2, 1).unwrap();
+        assert!(s.events[0].pending);
+    }
+}
+
+#[test]
+fn intake_starts_at_the_newest_change_once_and_preserves_pending_catch_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut db, empty) = Store::open(dir.path()).unwrap();
+    let mut s = seeded();
+    s.connections[0].prepare_scans(100, false);
+    s.events[0].changed = s.id();
+    s.intake_cursor = None;
+    db.commit(&empty, &s).unwrap();
+    drop(db);
+
+    let (mut db, old) = Store::open(dir.path()).unwrap();
+    let mut s = old.clone();
+    s.recover();
+    assert_eq!(s.intake_cursor, Some(7));
+    assert!(s.sort_at.is_none());
+    assert!(s.events.iter().all(|e| !e.pending));
+    s.scanned(
+        3,
+        1,
+        86_400,
+        Ok(Scan {
+            account: "Test".into(),
+            deliveries: vec![Delivery {
+                scope: "@mine".into(),
+                key: "while-offline".into(),
+                at: 101,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+    );
+    db.commit(&old, &s).unwrap();
+    drop(db);
+
+    let (_, mut s) = Store::open(dir.path()).unwrap();
+    s.recover();
+    assert_eq!(s.intake_cursor, Some(8));
+    s.begin_sort().unwrap();
+    assert_eq!(s.tasks[0].events, [8]);
+}
+
+#[test]
 fn exact_revision_and_uncertain_delivery_survive_restart() {
     let dir = tempfile::tempdir().unwrap();
     let (mut db, empty) = Store::open(dir.path()).unwrap();
@@ -331,6 +421,7 @@ print(json.dumps(dict(type="result",subtype="success",is_error=False,session_id=
     assert!(backend.submit(Command::Enable(1, true)).is_ok());
     let scanned = wait_for(&backend, |s| s.events.len() == 1);
     assert!(scanned.events[0].data.body.contains("Verified"));
+    assert!(!scanned.events[0].pending);
     assert!(
         backend
             .submit(Command::Create {
@@ -373,6 +464,26 @@ fn slack_connection() -> Command {
     }
 }
 
+// The mock messages arrived ten seconds ago while the app was closed.
+fn reopen_slack(dir: &std::path::Path, stream: &str) -> Backend {
+    let (mut db, old) = Store::open(dir).unwrap();
+    let mut s = old.clone();
+    s.recover();
+    s.command(Command::Create {
+        name: stream.into(),
+        first: String::new(),
+    })
+    .unwrap();
+    s.command(slack_connection()).unwrap();
+    s.command(Command::Enable(2, true)).unwrap();
+    let c = &mut s.connections[0];
+    c.watches.clear();
+    c.prepare_scans(now() - 60, false);
+    db.commit(&old, &s).unwrap();
+    drop(db);
+    Backend::open(Context::default(), dir).unwrap().0
+}
+
 // Route the built-in Slack connector and optional agent turns through the
 // same isolated Claude Code fixture. Keep replay timestamps stable across runs.
 fn in_slack_fixture(test: &str, scenario: &str, agent: &str) -> bool {
@@ -403,7 +514,7 @@ for call in json.loads(cmd.split(" ",1)[1])["calls"]:
         rows = [(ts,"Checkout timeout"), (ts+1,"Payment timeout")] if first else [(ts+2,"Checkout still failing")]
     if scenario == "split":
         rows = [(start,"Window")]
-        if end-start > 43200:
+        if first or "cursor" in args:
             page = "use cursor: `NEXT`"
     body = "".join(f"### Result {i}\nChannel: DM (ID: D0PAY00001)\nFrom: Dana (ID: U0DANA0001)\nMessage_ts: {at}.000100\n> {title}\n\n"
                    for i,(at,title) in enumerate(rows,1))
@@ -571,14 +682,8 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s",
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let (backend, _) = Backend::open(Context::default(), dir.path()).unwrap();
+    let backend = reopen_slack(dir.path(), "Release");
     let send = |cmd| assert!(backend.submit(cmd).is_ok());
-    send(Command::Create {
-        name: "Release".into(),
-        first: String::new(),
-    });
-    send(slack_connection());
-    send(Command::Enable(2, true));
     wait_for(&backend, |s| s.events.len() == 1);
     send(Command::Sort);
     let view = wait_for(&backend, |s| {
@@ -1104,14 +1209,8 @@ print(json.dumps(dict(type="result", subtype="success", is_error=False,
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let (backend, _) = Backend::open(Context::default(), dir.path()).unwrap();
+    let backend = reopen_slack(dir.path(), "Store");
     let send = |cmd| assert!(backend.submit(cmd).is_ok());
-    send(Command::Create {
-        name: "Store".into(),
-        first: String::new(),
-    });
-    send(slack_connection());
-    send(Command::Enable(2, true));
     wait_for(&backend, |s| s.events.len() == 2);
     send(Command::Sort);
     let before = wait_for(&backend, |s| s.batches.len() == 1);

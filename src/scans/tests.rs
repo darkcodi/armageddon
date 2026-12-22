@@ -51,7 +51,7 @@ fn coverage_and_gaps_partition_the_range_even_with_out_of_order_windows() {
 
 #[test]
 fn partial_halves_from_exact_start_failure_waits_and_failed_growth_slows_probes() {
-    let mut w = fixture(120).watches.remove("C1").unwrap();
+    let mut w = fixture(60).watches.remove("C1").unwrap();
     w.record(&report(win(0, 120), 120, "partial"), 1);
     assert_eq!(w.window(120), win(0, 60));
     assert_eq!(w.next_due, 120);
@@ -105,6 +105,32 @@ fn narrowed_overlap_walks_forward_without_moving_a_checkpoint_back() {
 }
 
 #[test]
+fn only_explicit_resume_moves_the_history_cutoff() {
+    let mut c = fixture(DAY);
+    let mut d = Delivery {
+        scope: "C1".into(),
+        at: DAY + 1,
+        ..Default::default()
+    };
+    c.prepare_scans(2 * DAY, false);
+    assert!(!c.is_history(&d));
+    assert_eq!(c.scan_windows(2 * DAY)[0].1.from, DAY - 60);
+    c.prepare_scans(2 * DAY, true);
+    assert!(c.is_history(&d));
+    assert_eq!(c.scan_windows(2 * DAY)[0].1.from, 2 * DAY - 60);
+    d.at = 2 * DAY;
+    assert!(!c.is_history(&d));
+
+    c.record_scans(
+        vec![report(win(2 * DAY - 60, 2 * DAY), 2 * DAY, "")],
+        2 * DAY,
+    );
+    c.prepare_scans(3 * DAY, true);
+    assert!(c.is_history(&d));
+    assert_eq!(c.scan_windows(3 * DAY)[0].1.from, 2 * DAY - 60);
+}
+
+#[test]
 fn outage_beyond_24_hours_survives_restart_and_backfills_only_due_watches() {
     let mut c = fixture(DAY);
     c.record_scans(vec![report(win(0, DAY), DAY, "")], DAY);
@@ -112,13 +138,13 @@ fn outage_beyond_24_hours_survives_restart_and_backfills_only_due_watches() {
     c.prepare_scans(4 * DAY, false);
     let windows = c.scan_windows(4 * DAY);
     assert!(windows.contains(&("C1", win(DAY - 60, 2 * DAY - 60))));
-    assert!(windows.contains(&("C2", win(3 * DAY, 4 * DAY))));
+    assert!(windows.contains(&("C2", win(4 * DAY - 60, 4 * DAY))));
     c.record_scans(
         vec![
             report(win(DAY - 60, 2 * DAY - 60), 4 * DAY, ""),
             Coverage {
                 scope: "C2".into(),
-                ..report(win(3 * DAY, 4 * DAY), 4 * DAY, "")
+                ..report(win(4 * DAY - 60, 4 * DAY), 4 * DAY, "")
             },
         ],
         4 * DAY,

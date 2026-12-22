@@ -130,6 +130,16 @@ impl State {
     }
     fn recover(&mut self) {
         self.hold();
+        // Start at the head once, before any bridge can deliver catch-up.
+        // On later starts pending rows are unfinished work, even below the cursor.
+        if self.intake_cursor.is_none() {
+            let mut head = 0;
+            for event in &mut self.events {
+                head = head.max(event.id).max(event.changed);
+                event.pending = false;
+            }
+            self.intake_cursor = Some(head);
+        }
         for t in &mut self.tasks {
             if !terminal(&t.status)
                 && t.status != "Awaiting approval"

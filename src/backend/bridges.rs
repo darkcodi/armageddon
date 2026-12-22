@@ -324,8 +324,10 @@ impl State {
             }
             keys.insert(data.key.clone(), self.events.len());
             arrivals.push(self.events.len());
-            let pending = data.target["own"] != true;
             self.next += 1;
+            let pending = self.next > self.intake_cursor.unwrap_or_default()
+                && !c.is_history(&data)
+                && data.target["own"] != true;
             self.events.push(Event {
                 id: self.next,
                 source: c.source,
@@ -351,6 +353,7 @@ impl State {
         };
         c.status = format!("{state} · {added} new");
         if !arrivals.is_empty() {
+            self.intake_cursor = Some(self.next);
             self.review_changes(Some(&arrivals));
         }
     }

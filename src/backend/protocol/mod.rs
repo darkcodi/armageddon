@@ -8,6 +8,7 @@ mod runner;
 mod schema;
 mod server;
 mod target;
+mod trouble;
 use super::*;
 use armageddon_bridge::client::BridgeClient;
 use armageddon_proto as p;
@@ -116,6 +117,7 @@ pub(super) struct Manager {
     running: HashMap<Id, Running>,
     retry: HashMap<Id, Time>,
     reconcile: HashMap<Id, Time>,
+    trouble: HashMap<Id, trouble::Trouble>,
 }
 struct Running {
     session: Arc<Session>,
@@ -140,6 +142,7 @@ impl Manager {
             running: HashMap::new(),
             retry: HashMap::new(),
             reconcile: HashMap::new(),
+            trouble: HashMap::new(),
         }
     }
     pub(super) fn retire(&mut self, next: &State) {

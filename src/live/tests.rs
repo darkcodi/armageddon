@@ -1,6 +1,7 @@
 use super::*;
 use domain::{Delivery, Message, Workspace};
 
+pub(crate) mod notices;
 mod targets;
 
 struct Harness {

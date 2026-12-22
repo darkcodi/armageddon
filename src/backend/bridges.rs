@@ -123,12 +123,15 @@ impl State {
         let mut paused = Vec::new();
         for c in &mut self.connections {
             if c.wire.is_none() {
+                // One that the person had paused doesn't ask to be reconnected.
+                if c.enabled || c.status != "Paused" {
+                    c.status = "Reconnect to start this bridge".into();
+                }
                 if c.enabled {
                     c.enabled = false;
                     c.revision += 1;
                 }
                 c.policies.clear();
-                c.status = "Reconnect to start this bridge".into();
                 paused.push(c.id);
             }
         }

@@ -179,14 +179,6 @@ pub(super) fn problem(c: &Connection, wire: &Value) -> Option<String> {
 }
 
 impl State {
-    /// The connection of a bridge operation.
-    pub(in crate::backend) fn carrier(&self, p: &Proposal) -> Option<Id> {
-        match &p.item {
-            Some(item) => Some(item.connection),
-            None => Some(self.event(p.target_event()?)?.connection),
-        }
-    }
-
     /// The v1 data that the payload and the checks are made from. Facts frozen in the proposal
     /// win over the event's, which can change later.
     pub(super) fn destination(&self, p: &Proposal) -> Result<Value, String> {

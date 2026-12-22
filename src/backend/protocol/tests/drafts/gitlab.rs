@@ -10,6 +10,8 @@ const BOT: (u64, &str) = (7, "ci-bot");
 pub(super) struct Lab {
     pub mrs: Vec<Value>,
     pub writes: Vec<(String, Value)>,
+    /// Writing is not allowed.
+    pub locked: bool,
     next: u64,
 }
 
@@ -17,23 +19,25 @@ fn user((id, name): (u64, &str)) -> Value {
     json!({"id": id, "username": name, "name": name})
 }
 
+pub(super) fn mr(iid: u64) -> Value {
+    json!({
+        "iid": iid, "project_id": 3, "title": "Retry budget", "description": "A shared budget.",
+        "state": "opened", "draft": false, "sha": HEAD, "author": user((12, "sam")),
+        "reviewers": [user(ME)], "source_branch": "retry", "target_branch": "main",
+        "created_at": ago(3000), "updated_at": ago(200),
+        "web_url": format!("https://gitlab.example.com/pay/api/-/merge_requests/{iid}"),
+        "references": {"full": format!("pay/api!{iid}")},
+        "notes": [], "versions": [{"id": iid, "head_commit_sha": HEAD, "created_at": ago(3000)}],
+        "pipelines": [],
+    })
+}
+
 impl Lab {
     pub(super) fn new() -> Self {
-        let mr = |iid: u64| {
-            json!({
-                "iid": iid, "project_id": 3, "title": "Retry budget", "description": "A shared budget.",
-                "state": "opened", "draft": false, "sha": HEAD, "author": user((12, "sam")),
-                "reviewers": [user(ME)], "source_branch": "retry", "target_branch": "main",
-                "created_at": ago(3000), "updated_at": ago(200),
-                "web_url": format!("https://gitlab.example.com/pay/api/-/merge_requests/{iid}"),
-                "references": {"full": format!("pay/api!{iid}")},
-                "notes": [], "versions": [{"id": iid, "head_commit_sha": HEAD, "created_at": ago(3000)}],
-                "pipelines": [],
-            })
-        };
         Self {
             mrs: vec![mr(118), mr(119)],
             writes: vec![],
+            locked: false,
             next: 900,
         }
     }
@@ -103,6 +107,9 @@ impl Site for Lab {
             .iter()
             .position(|mr| mr["iid"].as_u64() == iid.parse().ok())?;
         if method == "POST" {
+            if self.locked {
+                return Some((403, json!({"message": "403 Forbidden"})));
+            }
             self.writes.push((rest.into(), body.clone()));
         }
         let mr = &self.mrs[at];

@@ -257,6 +257,11 @@ pub(super) fn known(row: &Proposal, e: &Event) -> Value {
 // Bind the reviewed payload to the actual destination, sender and evidence.
 // A refresh can keep an event ID while changing its channel or MR head.
 impl State {
+    /// Nothing is wrong with this draft, only its bridge can't send anything right now.
+    pub(in crate::backend) fn away(&self, row: &Proposal) -> bool {
+        let c = self.carrier(row).and_then(|id| self.connection(id));
+        c.is_some_and(|c| c.enabled && c.wire.is_some() && live(c).is_err())
+    }
     pub(in crate::backend) fn bridge_binding(&self, row: &Proposal) -> Result<Value, String> {
         let kind = match &row.change {
             Change::Read(k) | Change::Action(k) => k,
@@ -607,11 +612,12 @@ impl Engine {
             };
             self.protocol.reconcile.insert(pid, at + 60);
             self.protocol.schedule(c.id, async move {
-                let result = match client.get_action(&key).await {
-                    Ok(Some(p::ActionReply::Final { outcome })) => Some(Outcome::Action(*outcome)),
-                    _ => None,
-                };
-                Push::Reply(pid, Ok(result))
+                match client.get_action(&key).await {
+                    Ok(Some(p::ActionReply::Final { outcome })) => {
+                        Push::Found(Box::new(Outcome::Action(*outcome)))
+                    }
+                    _ => Push::Reply(pid, Ok(None)),
+                }
             });
         }
     }
@@ -704,7 +710,8 @@ pub(super) fn outcome(s: &mut State, id: Id, out: Outcome) -> Result<(), Code> {
     row.payload["wire"]["outcome"] = json!(out);
     // An agent that is at work has only seen what came before its turn.
     row.payload["wire"]["answered"] = json!(at);
-    if row.status == Status::Unknown {
+    // A late confirmation also corrects "Verified not sent", which can be tried again.
+    if row.status == Status::Unknown || row.failed_send() && reply.is_ok() {
         row.status = Status::Sending
     }
     let (target, item) = (row.target_event(), row.item.clone());

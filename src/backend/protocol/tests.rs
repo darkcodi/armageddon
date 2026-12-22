@@ -11,6 +11,7 @@ mod drafts;
 mod items;
 mod lab;
 mod lookups;
+mod notices;
 mod replies;
 
 struct Mock(Arc<AtomicUsize>);

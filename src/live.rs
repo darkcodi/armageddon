@@ -1,8 +1,8 @@
 //! Shared desktop UI. Both backends own their records and conversation drafts.
 use crate::art::*;
 use crate::domain::{
-    self, Change, Command, Connection, Id, ModelSettings, Policy, Proposal, Settings, Source,
-    State, Status,
+    self, Change, Command, Condition, Connection, Id, ModelSettings, Policy, Proposal, Settings,
+    Source, State, Status, Waiting,
 };
 use crate::ui::Theme;
 use crate::ui::*;
@@ -116,10 +116,6 @@ struct Desktop<'a> {
     v: &'a mut Live,
     s: &'a State,
     send: &'a mut dyn FnMut(Command),
-}
-
-fn needs_attention(q: &Proposal) -> bool {
-    pending(q) || q.status == Status::Unknown
 }
 
 fn pending(q: &Proposal) -> bool {
@@ -543,12 +539,15 @@ impl Desktop<'_> {
             self.v.small = !self.v.small;
         }
         let screen = self.v.screen;
-        let count = self
-            .s
-            .proposals
+        let state = self.s;
+        let waiting = state.waiting();
+        let count = waiting.len();
+        let troubles: Vec<_> = state
+            .connections
             .iter()
-            .filter(|q| needs_attention(q))
-            .count();
+            .filter(|c| state.troubled.contains(&c.id))
+            .filter_map(|c| Some((c, bridge::trouble(c)?)))
+            .collect();
         for (next, name, glyph, cy, selected) in [
             (
                 Queue,
@@ -606,7 +605,7 @@ impl Desktop<'_> {
         }
         let archive = self.s.streams.iter().any(|s| s.archived);
         let sections = [
-            (Bridges, "Bridges", "plug", false),
+            (Bridges, "Bridges", "plug", !troubles.is_empty()),
             (Tools, "MCP & Tools", "code", self.v.tools.is_some()),
             (
                 Models,
@@ -622,7 +621,14 @@ impl Desktop<'_> {
             self.s.streams.iter().filter(|s| !s.archived).count() + usize::from(archive)
         };
         let height = rows as f32 * 42.;
-        let floor = h - 64.;
+        let lines = if !full || section.is_some() {
+            0
+        } else if troubles.len() > 2 {
+            1
+        } else {
+            troubles.len()
+        };
+        let floor = h - 64. - 34. * lines as f32;
         let area = rect(0., 252., w, height.min(floor - 252.).max(1.));
         let mut list = ui.new_child(UiBuilder::new().max_rect(area).id_salt(heading));
         list.set_clip_rect(area);
@@ -660,12 +666,7 @@ impl Desktop<'_> {
                 ) {
                     self.v.go(Chat(id));
                 }
-                if self
-                    .s
-                    .proposals
-                    .iter()
-                    .any(|q| q.stream == id && needs_attention(q))
-                {
+                if waiting.iter().any(|item| item.stream() == id) {
                     ui.painter().circle_filled(pos2(w - 25., cy), 3.5, t.orange);
                 }
                 cy += 42.;
@@ -682,6 +683,43 @@ impl Desktop<'_> {
                 rect(0., 0., 1., 1.),
                 Color32::WHITE,
             );
+        }
+        for (i, (c, (before, after))) in troubles.iter().take(lines).enumerate() {
+            let cy = floor + 34. * i as f32 + 23.;
+            let all = lines < troubles.len();
+            let text = if all {
+                format!("{} bridges need attention", troubles.len())
+            } else {
+                format!("{before}{}{after}", c.name)
+            };
+            let r = rect(13., cy - 16., w - 26., 32.);
+            let line = ui
+                .interact(r, ui.scope_id().with(("trouble", i)), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if line.hovered() || line.has_focus() {
+                p.rect_filled(r, 9, t.hover);
+            }
+            p.circle_filled(pos2(34., cy), 3.5, t.orange);
+            // Cut a long name, never the problem.
+            let mut shown = text.clone();
+            let mut keep = c.name.chars().count();
+            while !all && keep > 0 {
+                let over = measure(p, &shown, 14., "R") - (w - 72.);
+                if over <= 0. {
+                    break;
+                }
+                keep = keep.saturating_sub((over / 14.).ceil() as usize);
+                let name: String = c.name.chars().take(keep).collect();
+                shown = format!("{before}{}…{after}", name.trim_end());
+            }
+            fit(p, 56., cy, &shown, w - 72., 14., "R", t.muted);
+            if line.on_hover_text(text).clicked() {
+                if all {
+                    self.v.go(Bridges);
+                } else {
+                    self.open_bridge(c);
+                }
+            }
         }
         let (glyph, name) = if section.is_some() {
             ("back", "Back to workspace")
@@ -703,6 +741,9 @@ impl Desktop<'_> {
             } else {
                 Bridges
             });
+        }
+        if !full && section.is_none() && !troubles.is_empty() {
+            p.circle_filled(pos2(47., h - 40.), 3., t.orange);
         }
         if full
             && t.button(
@@ -859,4 +900,4 @@ fn nav(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -612,14 +612,8 @@ impl Desktop<'_> {
                 a.y += 10.;
                 a.note(&task.activity.join(" · "));
             }
-            if task.role == "Subagent"
-                && (done || retry)
-                && let Some(session) = &task.session
-                && self.s.stream(task.stream).is_some_and(|w| !w.archived)
-                && !self.s.tasks.iter().any(|other| {
-                    other.id > task.id && other.session.as_ref().is_some_and(|s| s.id == session.id)
-                })
-            {
+            if self.s.can_follow_up(task) {
+                let top = a.y;
                 if let Some(q) = &task.question {
                     a.y += 10.;
                     a.note(q);
@@ -636,6 +630,15 @@ impl Desktop<'_> {
                     (self.send)(Command::Continue(task.id, std::mem::take(body)));
                 }
                 a.y += 52.;
+                if self.v.expanded == Some(task.id) {
+                    // Opened from Proposals. The task can be anywhere in this list.
+                    self.v.expanded = None;
+                    a.ui.scroll_to_rect_animation(
+                        rect(a.x, top, a.w, a.y - top),
+                        Some(Align::Center),
+                        style::ScrollAnimation::none(),
+                    );
+                }
             }
             self.evidence(a, &task.events);
             a.x = x;

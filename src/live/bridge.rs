@@ -234,18 +234,22 @@ impl Desktop<'_> {
             status,
             color,
         ) {
-            self.v.bridge = BridgeEdit::from_connection(c);
-            if reconnect
-                || c.wire.as_ref().is_some_and(|w| {
-                    w.hello
-                        .as_ref()
-                        .is_some_and(|h| h.state == armageddon_proto::BridgeState::NeedsSettings)
-                })
-            {
-                self.v.bridge.tab = Tab::Settings;
-            }
-            self.v.go(Bridge(c.id));
+            self.open_bridge(c);
         }
+    }
+
+    pub(super) fn open_bridge(&mut self, c: &Connection) {
+        self.v.bridge = BridgeEdit::from_connection(c);
+        if !self.s.demo && c.wire.is_none()
+            || c.wire.as_ref().is_some_and(|w| {
+                w.hello
+                    .as_ref()
+                    .is_some_and(|h| h.state == armageddon_proto::BridgeState::NeedsSettings)
+            })
+        {
+            self.v.bridge.tab = Tab::Settings;
+        }
+        self.v.go(Bridge(c.id));
     }
 
     pub(super) fn bridge(&mut self, a: &mut Page, id: Id) {
@@ -655,34 +659,42 @@ fn bridge_detail(c: &Connection) -> String {
     }
 }
 
+/// Only a bridge with its own token can have that refused. Slack depends on Claude Code,
+/// and a custom bridge can miss any setting.
+fn signs_in(c: &Connection) -> bool {
+    c.builtin().is_some_and(Source::needs_token)
+}
+
 fn connection_status(c: &Connection, t: &Theme) -> (&'static str, Color32) {
-    let now = domain::now();
-    let health = |h| {
-        c.watches
-            .iter()
-            .any(|(scope, w)| c.watch_health(scope, w, now) == h)
-    };
-    if !c.enabled {
-        ("Paused", t.subtle)
-    } else if c.status == "Starting bridge…" {
-        ("Starting…", t.muted)
-    } else if c.wire.as_ref().is_some_and(|w| !w.online) {
-        ("Offline", t.orange)
-    } else if health(Health::Broken) {
-        ("Failed", t.orange)
-    } else if health(Health::Stale) {
-        ("Behind schedule", t.orange)
-    } else if c.status.starts_with("Catching up") {
-        ("Catching up", t.muted)
-    } else if c.status.starts_with("Complete") {
-        ("Connected", t.green)
-    } else if c.status == "Scanning…" {
-        ("Scanning…", t.muted)
-    } else if c.wire.is_some() && matches!(c.status.as_str(), "Ready" | "Settings saved") {
-        ("Connected", t.green)
-    } else if c.status == "Ready" {
-        ("Ready", t.muted)
-    } else {
-        ("Needs attention", t.orange)
+    match c.condition(domain::now()) {
+        Condition::Paused => ("Paused", t.subtle),
+        Condition::Starting => ("Starting…", t.muted),
+        Condition::Offline => ("Offline", t.orange),
+        Condition::NeedsSettings if signs_in(c) => ("Can’t sign in", t.orange),
+        Condition::Failed => ("Failed", t.orange),
+        Condition::Behind => ("Behind schedule", t.orange),
+        Condition::CatchingUp => ("Catching up", t.muted),
+        Condition::Scanning => ("Scanning…", t.muted),
+        Condition::Connected => ("Connected", t.green),
+        Condition::Ready => ("Ready", t.muted),
+        Condition::Reconnect
+        | Condition::OtherAccount
+        | Condition::NeedsSettings
+        | Condition::Limited
+        | Condition::Attention => ("Needs attention", t.orange),
     }
+}
+
+/// The words around a bridge's name in the sidebar while something is wrong with it.
+pub(super) fn trouble(c: &Connection) -> Option<(&'static str, &'static str)> {
+    Some(match c.condition(domain::now()) {
+        Condition::Reconnect => ("Reconnect ", ""),
+        Condition::Offline => ("", " is offline"),
+        Condition::NeedsSettings if signs_in(c) => ("", " can’t sign in"),
+        Condition::Failed | Condition::Behind => ("", " is behind"),
+        Condition::OtherAccount | Condition::NeedsSettings | Condition::Attention => {
+            ("", " needs attention")
+        }
+        _ => return None,
+    })
 }

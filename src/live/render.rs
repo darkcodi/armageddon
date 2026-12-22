@@ -88,10 +88,21 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
             ("suggestion", review(Change::Create)?),
             ("guideline-update", review(Change::Guideline(guideline))?),
             ("reply-unlinked", Review(state.next + 1)),
+            ("waiting", Queue),
+            ("waiting-narrow", Queue),
+            ("undelivered", Review(reply.id)),
             ("edit", Chat(checkout)),
         ] {
             app.go(screen);
             let mut preview = state.clone();
+            app.small = name == "waiting-narrow";
+            if name.starts_with("waiting") || name == "undelivered" {
+                needs_you(&mut preview, checkout, reply.id);
+            }
+            if name == "undelivered" {
+                preview.connections.iter_mut().for_each(offline);
+                preview.troubled = preview.connections.iter().map(|c| c.id).collect();
+            }
             if name == "bridge-list" || screen == Bridge(0) {
                 preview.demo = false;
                 preview.connections.clear();
@@ -215,6 +226,58 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+fn offline(c: &mut Connection) {
+    c.wire = Some(Box::default());
+}
+
+/// Questions, a comment that didn't go through and two bridges with a problem.
+fn needs_you(s: &mut State, stream: Id, reply: Id) {
+    let mut ask = |stream, text: &str| {
+        s.next += 1;
+        s.messages.push(domain::Message {
+            id: s.next,
+            stream,
+            at: domain::now(),
+            author: "Question".into(),
+            text: text.into(),
+            events: vec![],
+            proposal: None,
+        });
+    };
+    ask(
+        stream,
+        "Should I reply in the thread now or wait for the fix to land?",
+    );
+    let question = "Which release branch should I compare against?";
+    ask(stream, &domain::subagent_question("Trace review", question));
+    s.tasks.push(domain::Task {
+        id: s.next,
+        stream,
+        role: "Subagent".into(),
+        label: "Trace review".into(),
+        status: "Completed".into(),
+        question: Some(question.into()),
+        session: Some(domain::LeadSession {
+            id: uuid::Uuid::nil(),
+            through: 0,
+        }),
+        ..Default::default()
+    });
+    for p in s.proposals.iter_mut().filter(|p| p.id == reply) {
+        p.status = Status::Failed;
+        p.undelivered = true;
+        p.note = "Bridge failed or refused this action".into();
+    }
+    for c in &mut s.connections {
+        match c.source {
+            Source::GitLab => offline(c),
+            Source::Jira => (c.enabled, c.status) = (false, "Reconnect".into()),
+            _ => continue,
+        }
+        s.troubled.insert(c.id);
+    }
 }
 
 fn paint(

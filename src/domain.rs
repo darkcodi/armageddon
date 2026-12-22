@@ -111,6 +111,82 @@ impl Connection {
             _ => None,
         }
     }
+
+    pub fn condition(&self, at: Time) -> Condition {
+        use crate::scans::Health;
+        use armageddon_proto::BridgeState;
+        let state = self
+            .wire
+            .as_ref()
+            .and_then(|w| w.hello.as_ref())
+            .map(|h| h.state);
+        let watched = |health| {
+            self.watches
+                .iter()
+                .any(|(scope, w)| self.watch_health(scope, w, at) == health)
+        };
+        let status = self.status.as_str();
+        if !self.enabled {
+            if status == OTHER_ACCOUNT {
+                Condition::OtherAccount
+            } else if self.wire.is_some() || status == "Paused" {
+                Condition::Paused
+            } else {
+                Condition::Reconnect
+            }
+        } else if status == "Starting bridge…" {
+            Condition::Starting
+        } else if self.wire.as_ref().is_some_and(|w| !w.online) {
+            Condition::Offline
+        } else if state == Some(BridgeState::NeedsSettings) {
+            Condition::NeedsSettings
+        } else if state == Some(BridgeState::Error) {
+            Condition::Offline
+        } else if watched(Health::Broken) {
+            Condition::Failed
+        } else if watched(Health::Stale) {
+            Condition::Behind
+        } else if state == Some(BridgeState::Degraded) {
+            Condition::Limited
+        } else if status.starts_with("Catching up") {
+            Condition::CatchingUp
+        } else if status.starts_with("Complete")
+            || self.wire.is_some() && matches!(status, "Ready" | "Settings saved")
+        {
+            Condition::Connected
+        } else if status == "Scanning…" {
+            Condition::Scanning
+        } else if status == "Ready" {
+            Condition::Ready
+        } else {
+            Condition::Attention
+        }
+    }
+}
+
+/// The status of a bridge that signed in as somebody else, which stops it.
+pub const OTHER_ACCOUNT: &str = "Account or system changed. Register a separate bridge.";
+
+/// How a bridge is doing. Its page and the sidebar both go by this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Condition {
+    Paused,
+    /// A connection from an earlier version, which the update paused.
+    Reconnect,
+    OtherAccount,
+    Starting,
+    Offline,
+    /// Usually a refused token.
+    NeedsSettings,
+    Failed,
+    Behind,
+    /// Works, but slowed down by the service.
+    Limited,
+    CatchingUp,
+    Scanning,
+    Connected,
+    Ready,
+    Attention,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -351,6 +427,8 @@ pub struct Proposal {
     pub original: String,
     pub payload: serde_json::Value,
     pub status: Status,
+    /// This send failed, and the person hasn't dealt with it yet.
+    pub undelivered: bool,
     pub note: String,
     pub revision: u64,
     pub base: u64,
@@ -359,6 +437,19 @@ impl Proposal {
     /// The event a bridge operation goes to.
     pub fn target_event(&self) -> Option<Id> {
         self.item.is_none().then(|| self.events.first().copied())?
+    }
+
+    /// Something that should have gone out but didn't. Lookups and tool runs are
+    /// the agent's business.
+    pub fn failed_send(&self) -> bool {
+        self.status == Status::Failed && matches!(self.change, Change::Action(_) | Change::Push)
+    }
+
+    pub fn waiting(&self) -> bool {
+        matches!(
+            self.status,
+            Status::Pending | Status::Countdown(_) | Status::Unknown
+        ) || self.undelivered && self.failed_send()
     }
 
     // These proposal kinds originate only from Lead turns. File consent,
@@ -537,6 +628,9 @@ pub struct State {
     pub sort_at: Option<Time>,
     #[serde(skip)]
     pub sorting: bool,
+    /// Bridges with a problem that has lasted. A retry or a restart isn't one.
+    #[serde(skip)]
+    pub troubled: std::collections::BTreeSet<Id>,
     #[serde(skip)]
     pub notice: String,
 }
@@ -561,6 +655,120 @@ impl State {
     }
     pub fn proposal(&self, id: Id) -> Option<&Proposal> {
         self.proposals.iter().find(|p| p.id == id)
+    }
+    /// The bridge of a lookup or action.
+    pub fn carrier(&self, p: &Proposal) -> Option<Id> {
+        match &p.item {
+            Some(item) => Some(item.connection),
+            None => Some(self.event(p.target_event()?)?.connection),
+        }
+    }
+
+    /// Everything that waits for the person. The count beside Proposals, the dots and
+    /// "All caught up" all come from here.
+    pub fn waiting(&self) -> Vec<Waiting<'_>> {
+        // What you last told each Lead answers everything asked before it.
+        let mut told = BTreeMap::new();
+        let mut asked = vec![];
+        for m in self.messages.iter().rev() {
+            if m.author == "Question" {
+                asked.push(m);
+            } else if m.author == "You" && !told.contains_key(&m.stream) && self.tells_lead(m) {
+                told.insert(m.stream, m.id);
+            }
+        }
+        let open = |stream, id| {
+            self.stream(stream).is_some_and(|w| !w.archived)
+                && told.get(&stream).is_none_or(|last| *last < id)
+        };
+        // A Lead that asks again has moved on from its earlier question.
+        let mut seen = std::collections::BTreeSet::new();
+        let leads = asked.iter().filter(|m| {
+            !m.text.ends_with(FROM_SUBAGENT) && seen.insert(m.stream) && open(m.stream, m.id)
+        });
+        let children = self.tasks.iter().rev().filter(|t| {
+            t.question.as_ref().is_some_and(|q| {
+                let text = subagent_question(&t.label, q);
+                let at = asked
+                    .iter()
+                    .find(|m| m.stream == t.stream && m.text == text)
+                    .map_or(t.id, |m| m.id);
+                open(t.stream, at) && self.can_follow_up(t)
+            })
+        });
+        leads
+            .map(|m| Waiting::Question(m))
+            .chain(children.map(Waiting::Subagent))
+            .chain(
+                self.proposals
+                    .iter()
+                    .filter(|p| p.waiting())
+                    .map(Waiting::Decision),
+            )
+            .collect()
+    }
+
+    /// Following up with a subagent or compacting the session tells the Lead nothing.
+    fn tells_lead(&self, m: &Message) -> bool {
+        // A message of yours is stored right before the task that it starts.
+        self.tasks
+            .binary_search_by_key(&(m.id + 1), |t| t.id)
+            .ok()
+            .and_then(|i| self.tasks.get(i))
+            .is_none_or(|t| t.role != "Subagent" && !t.compact)
+    }
+
+    /// A subagent can only go on from the last turn of its session.
+    pub fn can_follow_up(&self, t: &Task) -> bool {
+        t.role == "Subagent"
+            && matches!(
+                t.status.as_str(),
+                "Completed" | "Interrupted" | "Stopped" | "Failed"
+            )
+            && self.stream(t.stream).is_some_and(|w| !w.archived)
+            && t.session.as_ref().is_some_and(|session| {
+                !self.tasks.iter().any(|other| {
+                    other.id > t.id && other.session.as_ref().is_some_and(|s| s.id == session.id)
+                })
+            })
+    }
+
+    /// Whether a failed send can still reach its destination from here.
+    pub fn can_send_again(&self, p: &Proposal) -> bool {
+        p.failed_send()
+            && self.stream(p.stream).is_some_and(|w| !w.archived)
+            && (p.change == Change::Push
+                || self
+                    .carrier(p)
+                    .and_then(|id| self.connection(id))
+                    // One that the update paused can only be replaced, not resumed.
+                    .is_some_and(|c| c.wire.is_some() || c.enabled))
+    }
+}
+
+const FROM_SUBAGENT: &str = "\nReply from the Agents view.";
+/// How a subagent's question reads in its workstream's chat.
+pub fn subagent_question(label: &str, question: &str) -> String {
+    format!("{label} asks\n{question}{FROM_SUBAGENT}")
+}
+
+/// One thing that waits for the person.
+#[derive(Clone, Copy, Debug)]
+pub enum Waiting<'a> {
+    /// A question from a Lead, answered in its chat.
+    Question(&'a Message),
+    /// A question from a subagent, answered by following up with it.
+    Subagent(&'a Task),
+    /// A draft to decide on, or a send that failed or isn't confirmed.
+    Decision(&'a Proposal),
+}
+impl Waiting<'_> {
+    pub fn stream(&self) -> Id {
+        match self {
+            Self::Question(m) => m.stream,
+            Self::Subagent(t) => t.stream,
+            Self::Decision(p) => p.stream,
+        }
     }
 }
 

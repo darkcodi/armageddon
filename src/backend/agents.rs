@@ -249,7 +249,7 @@ impl State {
             let rows = self.proposals.iter().enumerate().rev();
             let failed = rows.filter(|(i, p)| {
                 p.stream == t.stream
-                    && p.status == Status::Failed
+                    && p.undelivered
                     && matches!(p.change, Change::Action(_))
                     && !self.proposals[i + 1..].iter().any(|q| {
                         q.stream == p.stream && q.change == p.change && self.same_target(p, q)
@@ -583,6 +583,7 @@ impl State {
                 } else {
                     Status::Failed
                 };
+                p.undelivered = p.failed_send();
                 p.note = error;
             }
         }

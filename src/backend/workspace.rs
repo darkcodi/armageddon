@@ -76,6 +76,7 @@ impl State {
             p.events.clone(),
             Some(id),
         );
+        self.replace_failed(&p);
         self.proposals.push(p);
         id
     }
@@ -181,6 +182,7 @@ impl State {
         }
         for p in &mut self.proposals {
             if p.stream == id {
+                p.undelivered = false;
                 stale(p, "Workstream archived")
             }
         }
@@ -422,6 +424,7 @@ impl State {
                 sorting,
             } => self.guideline(id, revision, text, sorting)?,
             Edit { id, revision, body } => {
+                self.reopen(id, revision)?;
                 let p = self
                     .proposals
                     .iter_mut()
@@ -660,6 +663,10 @@ impl State {
             };
             row.note = "Outcome verified manually".into();
             return Ok(());
+        }
+        if p.failed_send() {
+            row.undelivered = false;
+            return if approve { self.send_again(i) } else { Ok(()) };
         }
         current(matches!(p.status, Status::Pending | Status::Countdown(_)))?;
         if let Change::Tool(key) = &p.change

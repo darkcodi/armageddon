@@ -62,15 +62,18 @@ fn status(q: &Proposal, t: &Theme) -> (&'static str, Color32) {
         Status::Sent if matches!(q.change, Change::Tool(_)) => ("Completed", t.green),
         Status::Sent => ("Sent", t.green),
         Status::Unknown => ("Unconfirmed", t.orange),
-        Status::Failed => ("Failed", t.orange),
+        Status::Failed if q.waiting() => ("Failed", t.orange),
+        Status::Failed => ("Failed", t.muted),
     }
 }
 fn section(q: &Proposal) -> &'static str {
-    if q.status == Status::Unknown {
-        return "Check delivery";
-    }
-    if !pending(q) {
+    if !q.waiting() {
         return "Reviewed";
+    }
+    match q.status {
+        Status::Unknown => return "Check delivery",
+        Status::Failed => return "Didn’t go through",
+        _ => {}
     }
     match q.change {
         Change::Archive | Change::Create | Change::Route(_) => "Workstreams",
@@ -98,16 +101,14 @@ impl Desktop<'_> {
     }
 
     pub(super) fn queue(&mut self, a: &mut Page) {
-        if !self
-            .s
-            .proposals
-            .iter()
-            .any(|q| pending(q) || q.status == Status::Unknown)
-        {
+        let waiting = self.s.waiting();
+        if waiting.is_empty() {
             a.heading("All caught up", "No decisions waiting for review.");
         }
+        self.questions(a, &waiting);
         for name in [
             "Check delivery",
+            "Didn’t go through",
             "Workstreams",
             "Guidelines",
             "Actions",
@@ -151,6 +152,50 @@ impl Desktop<'_> {
                 }
                 a.y += 43.;
             }
+            a.y += 20.;
+        }
+    }
+
+    fn questions(&mut self, a: &mut Page, waiting: &[Waiting]) {
+        let mut first = true;
+        for item in waiting {
+            let (id, question, child) = match item {
+                Waiting::Question(m) => (m.id, m.text.as_str(), None),
+                Waiting::Subagent(t) => (t.id, t.question.as_deref().unwrap_or_default(), Some(t)),
+                Waiting::Decision(_) => continue,
+            };
+            if std::mem::take(&mut first) {
+                a.subhead("Questions");
+            }
+            let mut detail = self
+                .s
+                .stream(item.stream())
+                .map_or(String::new(), |s| s.name.clone());
+            if let Some(task) = child {
+                detail.push_str(&format!("   ·   {}", task.label));
+            }
+            if !a.row(
+                &format!("question-{id}"),
+                "agents",
+                question
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("Question"),
+                &detail,
+                "Needs answer",
+                a.t.orange,
+            ) {
+                continue;
+            }
+            if child.is_some() {
+                self.v.tasks.insert(id);
+                self.v.go(Agents(item.stream()));
+                self.v.expanded = Some(id);
+            } else {
+                self.v.go(Chat(item.stream()));
+            }
+        }
+        if !first {
             a.y += 20.;
         }
     }
@@ -337,7 +382,7 @@ impl Desktop<'_> {
         let editing = self.v.edits.get_mut(&q.id);
         if let Some(edit) = editing {
             b.field("Draft", &mut edit.body, "Draft", 120.);
-            let valid = edit.revision == q.revision && pending(q);
+            let valid = edit.revision == q.revision && (pending(q) || q.failed_send());
             if !valid {
                 b.note("This proposal changed. Copy your edits before closing this draft.");
                 b.y += 10.;
@@ -431,6 +476,38 @@ impl Desktop<'_> {
                         "edit",
                         "outline",
                     ) {
+                        self.v.edits.insert(
+                            q.id,
+                            TextEditState {
+                                revision: q.revision,
+                                body: q.body.clone(),
+                            },
+                        );
+                    }
+                }
+                b.y += 37.;
+            } else if q.waiting() || self.s.can_send_again(q) {
+                // A send that failed, until it is put aside.
+                if !q.waiting() {
+                    let made = format!("{}   ·   Proposal #{}", timestamp(q.at), q.id);
+                    fit(&p, b.x, b.y + 18., &made, b.w - 210., 15., "R", t.muted);
+                } else if t.button(b.ui, rect(b.x - 8., b.y, 94., 37.), "Put aside", "", "") {
+                    (self.send)(decide(false));
+                }
+                if self.s.can_send_again(q) {
+                    let style = if q.waiting() { "main" } else { "outline" };
+                    if b.action("Try again", "", style) {
+                        (self.send)(decide(true));
+                    }
+                    if matches!(q.change, Change::Action(_))
+                        && t.button(
+                            b.ui,
+                            rect(b.end() - 192., b.y, 80., 37.),
+                            "Edit",
+                            "edit",
+                            "outline",
+                        )
+                    {
                         self.v.edits.insert(
                             q.id,
                             TextEditState {

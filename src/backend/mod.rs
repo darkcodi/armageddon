@@ -15,6 +15,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 mod tools;
+mod undelivered;
 mod web;
 mod workspace;
 use crate::{domain::*, providers};
@@ -127,13 +128,14 @@ impl Drop for Backend {
         }
     }
 }
+const INTERRUPTED: &str = "Timer interrupted. Review before sending.";
 impl State {
     fn hold(&mut self) {
         for p in &mut self.proposals {
             if matches!(p.status, Status::Countdown(_)) {
                 p.status = Status::Pending;
                 p.revision += 1;
-                p.note = "Timer interrupted. Review before sending.".into();
+                p.note = INTERRUPTED.into();
             }
         }
     }
@@ -194,11 +196,13 @@ impl State {
                 }
             }
             if c.source == Source::Slack && !c.credential.is_empty() {
+                if c.enabled || c.status != "Paused" {
+                    c.status = providers::RECONNECT.into();
+                }
                 if c.enabled {
                     c.enabled = false;
                     c.revision += 1;
                 }
-                c.status = providers::RECONNECT.into();
                 retired.push(c.id);
             }
             c.prepare_scans(now(), false);
@@ -457,6 +461,7 @@ impl Engine {
     fn tick(&mut self) {
         self.settle_permissions();
         self.tick_bridges();
+        self.notice_bridges(std::time::Instant::now());
         let at = now();
         let elapsed = at - self.last_tick;
         self.last_tick = at;
@@ -508,13 +513,20 @@ impl Engine {
                     .collect();
                 for (id, rev) in due {
                     if let Err(e) = s.decide(id, rev, true) {
+                        let away = s.proposal(id).is_some_and(|p| s.away(p));
                         let p = s
                             .proposals
                             .iter_mut()
                             .find(|p| p.id == id)
                             .ok_or("Proposal missing")?;
-                        p.status = Status::Pending;
-                        p.note = e;
+                        if away {
+                            p.status = Status::Pending;
+                            p.note = INTERRUPTED.into();
+                        } else {
+                            // It was due and didn't go out, like any other failed send.
+                            p.status = Status::Sending;
+                            s.dispatched(id, Err(e));
+                        }
                     }
                 }
                 Ok(())

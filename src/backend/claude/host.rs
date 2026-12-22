@@ -217,6 +217,21 @@ impl Host {
     }
 }
 
+impl State {
+    pub(in crate::backend) fn ask(&mut self, t: &Task, mut body: String) -> Result<(), String> {
+        if t.role == "Subagent" {
+            let row = self
+                .tasks
+                .iter_mut()
+                .find(|r| r.id == t.id)
+                .ok_or("Missing task")?;
+            row.question = Some(body.clone());
+            body = subagent_question(&t.label, &body);
+        }
+        self.message(t.stream, "Question", body, vec![], None);
+        Ok(())
+    }
+}
 fn propose(s: &mut State, t: &Task, p: Proposal) -> Result<Value, String> {
     let id = s.propose(Proposal {
         stream: t.stream,
@@ -371,16 +386,7 @@ impl ToolHost for Host {
         for c in a.choices.unwrap_or_default() {
             body.push_str(&format!("\n• {} {}", c.title, c.detail.unwrap_or_default()));
         }
-        if t.role == "Subagent" {
-            let row = s
-                .tasks
-                .iter_mut()
-                .find(|r| r.id == t.id)
-                .ok_or("Missing task")?;
-            row.question = Some(body.clone());
-            body = format!("{} asks\n{body}\nReply from the Agents view.", t.label);
-        }
-        s.message(t.stream, "Question", body, vec![], None);
+        s.ask(t, body)?;
         Ok(Value::Null)
     });
     write_tool!(spawn_subagent, SpawnSubagent, SubagentSpawned, |s, t, a| {

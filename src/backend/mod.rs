@@ -139,7 +139,18 @@ impl State {
                 t.status = "Interrupted".into();
             }
         }
+        // Token-based Slack connections used a different team/account identity.
+        // Keep history and the old key reference until explicit disconnect.
+        let mut retired = vec![];
         for c in &mut self.connections {
+            if c.source == Source::Slack && !c.credential.is_empty() {
+                if c.enabled {
+                    c.enabled = false;
+                    c.revision += 1;
+                }
+                c.status = providers::RECONNECT.into();
+                retired.push(c.id);
+            }
             c.prepare_scans(now(), false);
             if c.status == SCANNING {
                 c.status = "Interrupted".into();
@@ -156,6 +167,9 @@ impl State {
                 p.revision += 1;
                 p.note = "Interrupted. Check the destination before taking further action.".into();
             }
+        }
+        for id in retired {
+            self.invalidate(id);
         }
         self.review_changes(None);
         self.refresh_deadline()

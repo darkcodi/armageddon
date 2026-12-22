@@ -1348,3 +1348,27 @@ fn failed_identification_and_late_scan_responses_cannot_advance_coverage() {
             .all(|(_, w)| w.from == 0 && w.to == 100)
     );
 }
+
+#[test]
+fn slack_connects_without_reading_or_storing_a_token() {
+    let mut state = State::default();
+    let connect = |secret: &str| Command::Connect {
+        connection: Box::new(Connection {
+            name: "Slack".into(),
+            source: Source::Slack,
+            mentions: true,
+            enabled: true,
+            interval: 5,
+            ..Default::default()
+        }),
+        secret: secret.into(),
+    };
+    assert!(state.command(connect("unexpected")).is_err());
+    state.command(connect("")).unwrap();
+    let c = &state.connections[0];
+    assert!(c.credential.is_empty());
+    assert!(bridges::secret(c).unwrap().is_empty());
+    assert_eq!(c.address, providers::SLACK_MCP);
+    assert!(c.watches.contains_key("@mentions"));
+    assert!(c.policies.is_empty());
+}

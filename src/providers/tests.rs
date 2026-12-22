@@ -17,7 +17,6 @@ fn config(source: Source, scopes: &[&str]) -> Connection {
         source,
         address: match source {
             Source::Sentry => "https://example.test/team",
-            Source::Slack => "https://slack.com",
             _ => "https://example.test",
         }
         .into(),
@@ -27,14 +26,7 @@ fn config(source: Source, scopes: &[&str]) -> Connection {
         interval: 5,
         ..Default::default()
     };
-    c.prepare_scans(
-        if source == Source::Slack {
-            13
-        } else {
-            scan_time()
-        },
-        false,
-    );
+    c.prepare_scans(scan_time(), false);
     c
 }
 fn api(c: &Connection) -> Api<'_> {
@@ -186,47 +178,6 @@ fn cancel_between_check_and_submission() {
 }
 
 #[test]
-fn slack_targets_the_parent_but_reacts_to_the_specific_message() {
-    let c = config(Source::Slack, &["C01234567"]);
-    let mut api = api(&c);
-    api.http.mock = Some(Box::new(|r| {
-        assert_eq!(r.headers()["authorization"], format!("Bearer {TOKEN}"));
-        match r.url().path() {
-            "/api/auth.test" => reply(
-                json!({"ok":true,"team_id":"T001","user_id":"U001","url":"https://team.slack.com/"}),
-            ),
-            "/api/conversations.history" | "/api/conversations.replies" => {
-                reply(json!({"ok":true,"messages":[
-                    {"thread_ts":"10.100000","ts":"12.200000","text":"<@U001> question","user":"U002"}
-                ]}))
-            }
-            "/api/chat.postMessage" => {
-                assert_eq!(
-                    body(&r),
-                    json!({"channel":"C01234567","thread_ts":"10.100000","text":"Exact reply","unfurl_links":false,"unfurl_media":false})
-                );
-                reply(json!({"ok":true,"ts":"13.100001"}))
-            }
-            "/api/reactions.add" => {
-                assert_eq!(
-                    body(&r),
-                    json!({"channel":"C01234567","timestamp":"12.200000","name":"eyes"})
-                );
-                reply(json!({"ok":true}))
-            }
-            _ => panic!(),
-        }
-    }));
-    let mut scan = api.scan(13).unwrap();
-    assert_eq!(scan.account, "T001/U001");
-    let e = scan.deliveries.remove(0);
-    assert!(e.urgent);
-    api.dispatch(&e, &action("message.reply", "Exact reply"))
-        .unwrap();
-    api.dispatch(&e, &action("message.react", "eyes")).unwrap();
-}
-
-#[test]
 fn jira_basic_auth_and_structured_comments() {
     let c = config(Source::Jira, &["PAY"]);
     let mut api = api(&c);
@@ -356,11 +307,11 @@ fn splunk_watch_limits_and_read_only_query_enforcement() {
 
 #[test]
 fn refuses_invalid_origin_identity_and_incomplete_pages() {
-    let mut c = config(Source::Slack, &["C01234567"]);
+    let mut c = config(Source::GitLab, &[]);
     for addr in [
-        "http://slack.com",
-        "https://slack.com.example.test",
-        "https://user:token@slack.com/",
+        "http://gitlab.com",
+        "https://gitlab.com/?token=abc",
+        "https://user:token@gitlab.com/",
     ] {
         c.address = addr.into();
         assert!(Api::new(&c, TOKEN, None).is_err());
@@ -475,30 +426,6 @@ fn saturated_splunk_watch_recovers_all_rows_and_does_not_rescan_healthy_neighbor
 }
 
 #[test]
-fn slack_channel_pagination_retries_with_a_tighter_upper_bound_and_filters_boundary() {
-    let mut c = config(Source::Slack, &["C12"]);
-    for end in [12, 6] {
-        let mut api = api(&c);
-        api.http.mock = Some(Box::new(move |r| {
-            if r.url().path().ends_with("auth.test") {
-                return reply(json!({"ok":true,"team_id":"T1","user_id":"U1"}));
-            }
-            let args: std::collections::HashMap<_, _> = r.url().query_pairs().collect();
-            assert_eq!(args["oldest"], "0");
-            assert_eq!(args["latest"], end.to_string());
-            reply(json!({"ok":true, "has_more":end==12, "messages":[
-                {"ts":"5.9900","text":"in range"}, {"ts":"6.0000","text":"at boundary"}
-            ]}))
-        }));
-        let scan = api.scan(12).unwrap();
-        assert_eq!(scan.deliveries.len(), if end == 12 { 2 } else { 1 });
-        assert_eq!(scan.coverage[0].partial, end == 12);
-        c.record_scans(scan.coverage, 12);
-    }
-    assert_eq!(c.scan_windows(12), [("C12", Window { from: 6, to: 12 })]);
-}
-
-#[test]
 fn size_limits_shrink_windows_but_rate_limits_wait_for_the_normal_interval() {
     let mut c = config(Source::GitLab, &[]);
     let mut api = api(&c);
@@ -537,33 +464,6 @@ fn size_limits_shrink_windows_but_rate_limits_wait_for_the_normal_interval() {
 }
 
 #[test]
-fn slack_search_reaches_a_split_window_beyond_five_newer_pages() {
-    let mut c = config(Source::Slack, &[]);
-    c.mentions = true;
-    c.prepare_scans(80, false);
-    let mut api = api(&c);
-    api.http.mock = Some(Box::new(|r| {
-        if r.url().path().ends_with("auth.test") {
-            return reply(json!({"ok":true,"team_id":"T1","user_id":"U1"}));
-        }
-        let args: std::collections::HashMap<_, _> = r.url().query_pairs().collect();
-        assert!(args["query"].contains("before:"));
-        let page = args["page"].parse::<i64>().unwrap();
-        reply(
-            json!({"ok":true,"messages":{"paging":{"pages":10},"matches":[
-                {"ts":format!("{}.100", 110 - 10*page),"text":"mention","channel":{"id":"C1"}}
-            ]}}),
-        )
-    }));
-    let scan = api.scan(40).unwrap();
-    assert_eq!(
-        scan.deliveries.iter().map(|d| d.at).collect::<Vec<_>>(),
-        [10, 20, 30]
-    );
-    assert!(scan.coverage[0].error.is_none());
-}
-
-#[test]
 fn later_gitlab_updates_do_not_hide_notes_from_an_earlier_split_window() {
     let mut c = config(Source::GitLab, &["group/sub/project"]);
     let end = scan_time();
@@ -593,52 +493,4 @@ fn later_gitlab_updates_do_not_hide_notes_from_an_earlier_split_window() {
     let scan = api.scan(end).unwrap();
     assert_eq!(scan.deliveries.len(), 2);
     assert_eq!(scan.deliveries[0].at, from + 1);
-}
-
-#[test]
-fn slack_preflight_rejects_intervening_activity_or_incomplete_threads_before_write() {
-    let c = config(Source::Slack, &["C1"]);
-    let mut api = api(&c);
-    let root = json!({"ts":"10.100000","user":"U2","text":"Question"});
-    api.http.mock = Some(Box::new({
-        let root = root.clone();
-        move |r| {
-            if r.url().path().ends_with("auth.test") {
-                reply(json!({"ok":true,"team_id":"T","user_id":"U1"}))
-            } else {
-                reply(json!({"ok":true,"messages":[root]}))
-            }
-        }
-    }));
-    let e = api.scan(13).unwrap().deliveries.remove(0);
-    for (messages, more, expected) in [
-        (
-            json!([root,{"ts":"10.100001","user":"U1"}]),
-            false,
-            "already replied",
-        ),
-        (
-            json!([root,{"ts":"10.100001","user":"U3"}]),
-            false,
-            "thread changed",
-        ),
-        (
-            json!([root,{"ts":"10.010000","user":"U3","edited":{"ts":"10.100001"}}]),
-            false,
-            "thread changed",
-        ),
-        (json!([]), false, "no longer exists"),
-        (json!([root]), true, "incomplete"),
-    ] {
-        api.http.mock = Some(Box::new(move |r| {
-            assert_eq!(r.method(), Method::GET);
-            assert_eq!(r.url().path(), "/api/conversations.replies");
-            reply(json!({"ok":true,"messages":messages,"has_more":more}))
-        }));
-        let err = api
-            .dispatch(&e, &action("message.reply", "Investigating"))
-            .unwrap_err();
-        assert!(err.contains(expected), "{err}");
-        assert_eq!(err.starts_with(OUTDATED), !more);
-    }
 }

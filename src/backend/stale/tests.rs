@@ -462,3 +462,36 @@ fn delegated_review_cannot_turn_into_an_automatic_write() {
     );
     assert_eq!(s.proposals.last().unwrap().status, Status::Pending);
 }
+
+#[test]
+fn slack_mcp_edit_supersedes_a_reaction_without_an_edit_timestamp() {
+    let mut s = setup();
+    s.events[0].data.target["state"]["content"] = json!("before");
+    let mut reaction = action("eyes");
+    reaction.kind = "message.react".into();
+    s.suggest_action(1, reaction, false, false).unwrap();
+    let mut edited = s.events[0].data.clone();
+    edited.target["state"]["content"] = json!("after");
+    ingest(&mut s, 2, edited.clone());
+    ingest(&mut s, 2, edited);
+    assert_eq!(s.events.len(), 2);
+    assert_eq!(s.events[0].revision, 2);
+    assert_eq!(s.proposals.last().unwrap().status, Status::Superseded);
+}
+
+#[test]
+fn recovery_pauses_token_slack_and_invalidates_unfinished_approvals() {
+    let mut s = setup();
+    let id = draft(&mut s, "Don't send");
+    s.connections[0].credential = "old-key".into();
+    s.connections[0].address = "https://slack.com".into();
+    s.recover();
+    s.recover();
+    assert_eq!(s.proposal(id).unwrap().status, Status::Superseded);
+    assert_eq!(s.connections[0].credential, "old-key");
+    assert!(!s.connections[0].enabled);
+    assert_eq!(s.connections[0].revision, 2);
+    assert!(s.command(Command::Enable(2, true)).is_err());
+    s.command(Command::Disconnect(2)).unwrap();
+    assert_eq!(s.events.len(), 2);
+}

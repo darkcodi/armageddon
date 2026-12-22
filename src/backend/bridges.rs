@@ -37,7 +37,7 @@ pub(super) fn forget(key: &str) -> Result<(), String> {
 }
 
 pub(super) fn secret(c: &Connection) -> Result<Zeroizing<String>, String> {
-    if c.source == Source::Custom {
+    if !c.source.needs_token() {
         return Ok(Zeroizing::new(String::new()));
     }
     let _guard = TOKEN_MOVE.lock().map_err(|_| LOCKED)?;
@@ -87,6 +87,14 @@ fn check(c: &Connection, demo: bool) -> Result<(), String> {
             );
         }
     }
+    if c.source == Source::Slack {
+        if c.scopes.is_empty() && !c.mentions && !c.dms {
+            return Err("Choose mentions, direct messages or a Slack channel.".into());
+        }
+        if c.scopes.iter().any(|s| !providers::is_conversation_id(s)) {
+            return Err("Enter channel IDs from Slack channel details.".into());
+        }
+    }
     let mut unique = HashSet::new();
     for scope in &c.scopes {
         let key = if c.source == Source::Splunk {
@@ -108,7 +116,7 @@ fn check(c: &Connection, demo: bool) -> Result<(), String> {
     Ok(())
 }
 impl State {
-    fn invalidate(&mut self, id: Id) {
+    pub(super) fn invalidate(&mut self, id: Id) {
         let events: HashSet<_> = self
             .events
             .iter()
@@ -128,6 +136,13 @@ impl State {
             Command::Connect { connection, secret } => {
                 let mut c = *connection;
                 let secret = Zeroizing::new(secret);
+                if c.source == Source::Slack {
+                    c.address = providers::SLACK_MCP.into();
+                    c.username.clear();
+                    if !secret.is_empty() {
+                        return Err("Slack uses your Claude Code connection.".into());
+                    }
+                }
                 check(&c, self.demo)?;
                 c.account.clear();
                 c.last_scan = 0;
@@ -163,7 +178,7 @@ impl State {
                         }
                     }
                 }
-                if !self.demo && c.source != Source::Custom {
+                if !self.demo && c.source.needs_token() {
                     if !secret.is_empty() {
                         if secret.len() > 16384 || secret.chars().any(char::is_control) {
                             return Err("Check the token for extra line breaks".into());
@@ -203,6 +218,9 @@ impl State {
                     .iter_mut()
                     .find(|c| c.id == id)
                     .ok_or("Connection removed")?;
+                if on && c.source == Source::Slack && !c.credential.is_empty() {
+                    return Err(providers::RECONNECT.into());
+                }
                 c.prepare_scans(now(), on && !c.enabled);
                 c.enabled = on;
                 c.revision += 1;

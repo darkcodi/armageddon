@@ -110,7 +110,7 @@ pub(super) fn seed(s: &mut State, at: Time) {
     );
     add(
         Slack,
-        "https://acme.slack.com",
+        providers::SLACK_MCP,
         2,
         &[
             History("@mentions", 12, &[]),

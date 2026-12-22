@@ -729,3 +729,18 @@ fn demo_bridge_form_connects_without_collecting_a_token() {
     assert!(saved.credential.is_empty());
     assert!(!saved.coverage.is_empty());
 }
+
+#[test]
+fn slack_setup_offers_claude_code_without_a_token() {
+    let mut h = Harness::new(State::default());
+    h.label("Connect bridge");
+    h.label("Slack");
+    let labels = h.frame(vec![]);
+    assert!(labels.iter().any(|(s, _)| s.contains("Claude Code")));
+    assert!(!labels.iter().any(|(s, _)| s.contains("token")));
+    h.label("Connect and scan");
+    assert!(
+        matches!(h.commands.last(),Some(Command::Connect{connection,secret})
+        if connection.source==Source::Slack && connection.enabled && connection.mentions && secret.is_empty())
+    );
+}

@@ -26,6 +26,10 @@ impl Source {
         Self::Splunk,
         Self::Custom,
     ];
+    pub fn needs_token(self) -> bool {
+        !matches!(self, Self::Slack | Self::Custom)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::GitLab => "GitLab",

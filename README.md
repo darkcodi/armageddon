@@ -17,7 +17,7 @@ With stable Rust on Linux or macOS, run the demo. No accounts needed.
 cargo run --locked -- --demo
 ```
 
-For your own workspace, run `cargo run --locked` and connect a source in **Settings → Bridges**.
+For your own workspace, run `cargo run --locked` and connect a source in **Settings → Bridges**. Slack uses your existing Claude Code MCP connection.
 
 ## Install
 

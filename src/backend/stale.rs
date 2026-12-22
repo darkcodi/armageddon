@@ -88,10 +88,13 @@ impl State {
             let Some(base) = crate::splunk::event(&self.events, id) else {
                 return Some((id, format!("Evidence event #{id} is unavailable.")));
             };
-            // Slack edits have a distinct delivery key. A replay of
-            // the same key only advances the thread's latest reply.
+            // MCP exposes message content without edit timestamps. An edit
+            // replaces the same delivery and invalidates every related draft.
             if base.changed > observed
-                && (i > 0 || kind == "message.reply" || base.source != Source::Slack)
+                && (i > 0
+                    || kind == "message.reply"
+                    || base.source != Source::Slack
+                    || base.data.target["state"]["content"].is_string())
             {
                 return Some((id, format!("{} updated event #{id}.", base.source.name())));
             }

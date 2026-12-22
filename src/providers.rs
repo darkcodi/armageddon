@@ -1,6 +1,4 @@
-//! Independent HTTPS adapters. Provider endpoints and field mappings informed by the
-//! GitLab, Jira, Sentry and Splunk bridge clients. Slack uses Web API directly.
-//! No bridge runtime, external project dependencies or executable discovery.
+//! Built-in HTTPS providers and the Claude Code Slack connector.
 use crate::domain::{Action, Connection, Coverage, Delivery, Scan, Source, Time, now};
 use crate::scans::Window;
 use chrono::DateTime;
@@ -14,11 +12,15 @@ mod http;
 mod jira;
 mod sentry;
 mod slack;
-pub(crate) use slack::slack_changed;
 mod splunk;
 #[cfg(test)]
 mod tests;
 use http::{Failure, Http, Reply};
+
+pub(crate) use slack::{is_conversation_id, slack_changed};
+pub(crate) const SLACK_MCP: &str = "https://mcp.slack.com";
+pub(crate) const RECONNECT: &str =
+    "Disconnect this token bridge and add Slack again through Claude Code.";
 
 pub fn capabilities(source: Source) -> (Vec<String>, Vec<String>) {
     let tickets = &["ticket.comment", "ticket.transition", "ticket.assign"];
@@ -40,6 +42,9 @@ pub fn capabilities(source: Source) -> (Vec<String>, Vec<String>) {
 }
 
 pub fn scan(c: &Connection, secret: &str, at: Time, cancel: &AtomicBool) -> Result<Scan, String> {
+    if c.source == Source::Slack {
+        return slack::Slack::connect(c, cancel)?.scan(c, at);
+    }
     let mut api = Api::new(c, secret, Some(cancel))?;
     api.scan(at)
 }
@@ -51,6 +56,9 @@ pub fn read(
     action: &Action,
     cancel: &AtomicBool,
 ) -> Result<String, String> {
+    if c.source == Source::Slack {
+        return slack::Slack::connect(c, cancel)?.read(event, action);
+    }
     let mut api = Api::new(c, secret, Some(cancel))?;
     api.identify()?;
     api.context(event, action)
@@ -63,6 +71,9 @@ pub fn execute(
     action: &Action,
     cancel: &AtomicBool,
 ) -> Result<String, String> {
+    if c.source == Source::Slack {
+        return slack::Slack::connect(c, cancel)?.execute(event, action);
+    }
     let mut api = Api::new(c, secret, Some(cancel))?;
     api.identify()?;
     api.dispatch(event, action)
@@ -75,7 +86,6 @@ struct Api<'a> {
     org: String,
     http: Http<'a>,
     user: String,
-    workspace: String,
 }
 
 impl<'a> Api<'a> {
@@ -116,13 +126,9 @@ impl<'a> Api<'a> {
                 format!("{}/api/0/", url.origin().ascii_serialization())
             }
             Source::Splunk => format!("{address}/"),
-            Source::Slack => {
-                if address != "https://slack.com" {
-                    return Err("Use https://slack.com for Slack".into());
-                }
-                format!("{address}/api/")
+            Source::Custom | Source::Slack => {
+                return Err("This bridge uses a separate interface".into());
             }
-            Source::Custom => return Err("Custom bridges use a separate interface".into()),
         };
         Ok(Self {
             c,
@@ -131,7 +137,6 @@ impl<'a> Api<'a> {
             org,
             http: Http::new(cancel)?,
             user: String::new(),
-            workspace: String::new(),
         })
     }
 
@@ -148,40 +153,22 @@ impl<'a> Api<'a> {
     }
 
     fn get(&self, path: &str, params: &[(&str, &str)]) -> Result<Reply, String> {
-        let response = self
+        Ok(self
             .http
-            .send(self.request(Method::GET, path).query(params))?;
-        self.check(&response.data)?;
-        Ok(response)
+            .send(self.request(Method::GET, path).query(params))?)
     }
 
-    fn check(&self, v: &Value) -> Result<(), String> {
-        if self.c.source == Source::Slack && v["ok"] != true {
-            let reason = match s(v, "error") {
-                "missing_scope" => "Token lacks this permission",
-                "ratelimited" => "Rate limited",
-                "invalid_auth" | "token_revoked" => "Check the token",
-                "not_in_channel" | "channel_not_found" => "Check channel access",
-                _ => "Request rejected or response incomplete",
-            };
-            return Err(format!("Slack. {reason}"));
-        }
-        Ok(())
-    }
-
-    // Re-establish the sending identity on every operation. Names can change, IDs
-    // cannot. For Slack the team is also part of the account identity.
+    // Re-establish the sending identity on every operation.
     fn identify(&mut self) -> Result<String, String> {
         let (path, field) = match self.c.source {
             Source::GitLab => ("user", "id"),
             Source::Jira => ("myself", "accountId"),
-            Source::Slack => ("auth.test", "user_id"),
             Source::Splunk => (
                 "services/authentication/current-context?output_mode=json",
                 "username",
             ),
             Source::Sentry => ("users/me/", "id"),
-            Source::Custom => return Err("Unsupported bridge".into()),
+            Source::Custom | Source::Slack => return Err("Unsupported bridge".into()),
         };
         let data = self.get(path, &[])?.data;
         let profile = if self.c.source == Source::Splunk {
@@ -190,12 +177,7 @@ impl<'a> Api<'a> {
             &data
         };
         self.user = id(profile, field)?;
-        let account = if self.c.source == Source::Slack {
-            self.workspace = s(&data, "url").trim_end_matches('/').into();
-            format!("{}/{}", id(&data, "team_id")?, self.user)
-        } else {
-            self.user.clone()
-        };
+        let account = self.user.clone();
         if !self.c.account.is_empty() && self.c.account != account {
             return Err("The connected account changed. Reconnect to confirm it".into());
         }
@@ -203,61 +185,20 @@ impl<'a> Api<'a> {
     }
 
     fn scan(&mut self, at: Time) -> Result<Scan, String> {
-        let mut scan = Scan {
-            account: self.identify()?,
-            ..Default::default()
-        };
-        let windows = self.c.scan_windows(at);
-        if windows.is_empty() {
-            return Err("Configure at least one watch".into());
-        }
-        for (scope, window) in windows {
-            // A previous watch must not consume this one's result budget.
-            // Defer a watch that won't fit, without recording a false partial.
-            let mut out = vec![];
-            let result = match self.c.source {
-                Source::GitLab => self.gitlab_scan(scope, window, &mut out),
-                Source::Slack => self.slack_scan(scope, window, &mut out),
-                Source::Jira => self.jira_scan(scope, window, &mut out),
-                Source::Sentry => self.sentry_scan(scope, window, &mut out),
-                Source::Splunk => self.splunk_scan(scope, window, &mut out),
-                Source::Custom => return Err("Unsupported bridge".into()),
-            };
-            if scan.deliveries.len() + out.len() > 1000 {
-                break;
-            }
-            for delivery in &mut out {
-                delivery.scope = scope.into();
-                if !Url::parse(&delivery.url).is_ok_and(|u| {
-                    u.scheme() == "https" && u.username().is_empty() && u.password().is_none()
-                }) {
-                    delivery.url.clear();
-                }
-            }
-            let error = result.err();
-            scan.coverage.push(Coverage {
-                scope: scope.into(),
-                at,
-                window: Some(window),
-                count: out.len(),
-                partial: match error.as_deref() {
-                    Some(PARTIAL | http::TOO_LARGE) => true,
-                    Some(http::TIMEOUT | http::DEADLINE) => !out.is_empty(),
-                    _ => false,
-                },
-                error,
-            });
-            scan.deliveries.extend(out);
-            if scan.deliveries.len() == 1000 || self.http.expired() {
-                break;
-            }
-        }
-        // A delivery can appear in several scopes. Keep the urgent flag if any match.
-        scan.deliveries.sort_by_key(|d| !d.urgent);
-        let mut seen = std::collections::HashSet::new();
-        scan.deliveries.retain(|d| seen.insert(d.key.clone()));
-        scan.deliveries.sort_by_key(|d| d.at);
-        Ok(scan)
+        let account = self.identify()?;
+        scan_scopes(
+            self.c,
+            at,
+            account,
+            |scope, window, out| match self.c.source {
+                Source::GitLab => self.gitlab_scan(scope, window, out),
+                Source::Jira => self.jira_scan(scope, window, out),
+                Source::Sentry => self.sentry_scan(scope, window, out),
+                Source::Splunk => self.splunk_scan(scope, window, out),
+                Source::Custom | Source::Slack => Err("Unsupported bridge".into()),
+            },
+            || self.http.expired(),
+        )
     }
 
     fn context(&self, e: &Delivery, a: &Action) -> Result<String, String> {
@@ -266,11 +207,10 @@ impl<'a> Api<'a> {
         }
         let mut data = match self.c.source {
             Source::GitLab => self.gitlab_read(e, a)?,
-            Source::Slack => self.slack_read(e, a)?,
             Source::Jira => self.jira_read(e, a)?,
             Source::Sentry => self.sentry_read(e, a)?,
             Source::Splunk => self.splunk_read(e, a)?,
-            Source::Custom => return Err("Unsupported bridge".into()),
+            Source::Custom | Source::Slack => return Err("Unsupported bridge".into()),
         };
         prune(&mut data);
         Ok(limit(
@@ -289,7 +229,6 @@ impl<'a> Api<'a> {
         // All validation and freshness reads finish before the single send.
         let (method, path, body) = match self.c.source {
             Source::GitLab => self.gitlab_action(e, a)?,
-            Source::Slack => self.slack_action(e, a)?,
             Source::Jira => self.jira_action(e, a)?,
             Source::Sentry => self.sentry_action(e, a)?,
             _ => return Err("Read-only bridge".into()),
@@ -302,12 +241,7 @@ impl<'a> Api<'a> {
                 Failure::Unconfirmed(s) => format!("Unknown: {s}"),
             })?
             .data;
-        if self.c.source == Source::Slack && response["ok"] == false {
-            self.check(&response)?;
-        }
         let receipt = match a.kind.as_str() {
-            "message.send" | "message.reply" if response["ok"] == true => id(&response, "ts"),
-            "message.react" if response["ok"] == true => Ok("Reaction added".into()),
             "change.comment" | "ticket.comment" => id(&response, "id"),
             "change.approve"
                 if response["approved_by"].is_array() || response["approved"].is_boolean() =>
@@ -324,6 +258,63 @@ impl<'a> Api<'a> {
         .map_err(|_| "Unknown: Provider did not confirm the action")?;
         Ok(format!("{} confirmed · {receipt}", self.c.source.name()))
     }
+}
+
+fn scan_scopes(
+    c: &Connection,
+    at: Time,
+    account: String,
+    mut scan_scope: impl FnMut(&str, Window, &mut Vec<Delivery>) -> Result<(), String>,
+    expired: impl Fn() -> bool,
+) -> Result<Scan, String> {
+    let mut scan = Scan {
+        account,
+        ..Default::default()
+    };
+    let windows = c.scan_windows(at);
+    if windows.is_empty() {
+        return Err("Configure at least one watch".into());
+    }
+    for (scope, window) in windows {
+        // A previous watch must not consume this one's result budget.
+        // Defer a watch that won't fit, without recording a false partial.
+        let mut out = vec![];
+        let result = scan_scope(scope, window, &mut out);
+        if scan.deliveries.len() + out.len() > 1000 {
+            break;
+        }
+        for delivery in &mut out {
+            delivery.scope = scope.into();
+            if !Url::parse(&delivery.url).is_ok_and(|u| {
+                u.scheme() == "https" && u.username().is_empty() && u.password().is_none()
+            }) {
+                delivery.url.clear();
+            }
+        }
+        let error = result.err();
+        scan.coverage.push(Coverage {
+            scope: scope.into(),
+            at,
+            window: Some(window),
+            count: out.len(),
+            partial: match error.as_deref() {
+                Some(PARTIAL | http::TOO_LARGE) => true,
+                Some(http::TIMEOUT | http::DEADLINE) => !out.is_empty(),
+                _ => false,
+            },
+            error,
+        });
+        scan.deliveries.extend(out);
+        if scan.deliveries.len() == 1000 || expired() {
+            break;
+        }
+    }
+    // A delivery can appear in several scopes. Keep the urgent flag if any match.
+    scan.deliveries.sort_by_key(|d| !d.urgent);
+    let mut seen = std::collections::HashSet::new();
+    scan.deliveries.retain(|d| seen.insert(d.key.clone()));
+    scan.deliveries.sort_by_key(|d| d.at);
+    Ok(scan)
 }
 
 type Write = Result<(Method, String, Value), String>;

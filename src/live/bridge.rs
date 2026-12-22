@@ -44,11 +44,12 @@ impl BridgeEdit {
             },
             address: match source {
                 Source::GitLab => "https://gitlab.com",
-                Source::Slack => "https://slack.com",
+                Source::Slack => crate::providers::SLACK_MCP,
                 _ => "",
             }
             .into(),
             enabled: source != Source::Custom,
+            mentions: source == Source::Slack,
             interval: 5,
             ..Default::default()
         });
@@ -103,8 +104,8 @@ impl BridgeEdit {
                 "Your merge requests and reviews are included across projects.",
             ),
             Source::Slack => (
-                "https://slack.com",
-                "User token",
+                "",
+                "",
                 "Channel IDs",
                 "C06NKSERR6V",
                 "Find channel IDs in Slack channel details.",
@@ -140,7 +141,18 @@ impl BridgeEdit {
         };
         a.field("Name", &mut c.name, c.source.name(), 46.);
         let custom = c.source == Source::Custom;
-        if fresh && c.source != Source::Slack {
+        if c.source == Source::Slack {
+            if !c.credential.is_empty() {
+                a.note(crate::providers::RECONNECT);
+                return None;
+            }
+            a.note(if demo {
+                "Demo mode simulates Slack without running Claude Code."
+            } else {
+                "Sign in to Claude Code and connect Slack in Claude.ai Settings → Connectors."
+            });
+            a.y += 12.;
+        } else if fresh {
             a.field(
                 if custom {
                     "Local executable"
@@ -158,7 +170,7 @@ impl BridgeEdit {
             a.note(&format!("{}   {}", c.address, c.username));
             a.y += 20.;
         }
-        if !custom {
+        if c.source.needs_token() {
             label(&p, a.x, a.y + 10., credential, 15., "M", t.text);
             right(
                 &p,
@@ -259,7 +271,7 @@ impl BridgeEdit {
         let ready = interval.is_some()
             && !c.address.trim().is_empty()
             && !c.name.trim().is_empty()
-            && (demo || !fresh || custom || !self.secret.trim().is_empty())
+            && (demo || !fresh || !c.source.needs_token() || !self.secret.trim().is_empty())
             && (c.source != Source::Jira || !c.username.trim().is_empty());
         if !fresh {
             a.note("Saving these settings invalidates pending approvals for this bridge.");
@@ -324,7 +336,7 @@ impl Desktop<'_> {
         for source in Source::ALL {
             let help = match source {
                 Source::GitLab => "Merge requests, reviews and project activity",
-                Source::Slack => "Channels, mentions and direct messages",
+                Source::Slack => "Channels, mentions and DMs via Claude Code",
                 Source::Jira => "Assigned and watched issues, projects",
                 Source::Sentry => "Assigned issues and project errors",
                 Source::Splunk => "Named searches and log records",
@@ -473,6 +485,8 @@ impl Desktop<'_> {
             if self.v.bridge.disconnect {
                 a.note(if self.s.demo {
                     "Remove this demo connection? Past deliveries remain in Events."
+                } else if self.v.bridge.connection.credential.is_empty() {
+                    "Remove this connection? Past deliveries remain in Events."
                 } else {
                     "Remove the connection and its stored credential? Past deliveries remain in Events."
                 });

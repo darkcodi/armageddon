@@ -1,5 +1,5 @@
 //! What GitLab refused, until the person has dealt with it.
-use super::gitlab::{Lab, NEXT, asked, mr};
+use super::gitlab::{DANA, Lab, NEXT, asked, mr};
 use super::reasons::push;
 use super::*;
 use crate::live::tests::notices::{press, proposals};
@@ -112,6 +112,32 @@ fn a_failure_that_you_put_aside_is_settled_for_the_lead_too() {
     rig.press(card, "Put aside");
     assert_eq!(rig.missed(), (0, false));
     assert_eq!(rig.told(asked), [0; 0]);
+}
+
+/// The same words under another comment are another answer.
+#[test]
+fn the_same_answer_to_two_comments_is_sent_to_both() {
+    let (mut rig, lab, asked) = asked();
+    lab.lock().unwrap().note(DANA, 100, "And at the tests?");
+    rig.scan();
+    let tests = rig.event("change.commented", "tests");
+    rig.link(&[tests]);
+    let cards = [asked, tests].map(|event| rig.lead("change.comment", "I will", &[event]));
+    lock(&lab, true);
+    for card in cards {
+        assert_eq!(rig.approve(card), Status::Failed);
+    }
+    assert_eq!(rig.told(asked), [cards[1], cards[0]]);
+    lock(&lab, false);
+    for (sent, card) in cards.into_iter().enumerate() {
+        assert_eq!(rig.missed(), (2 - sent, true));
+        rig.press(card, "Try again");
+        assert_eq!(rig.sent(card), Status::Sent, "{}", rig.card(card).note);
+    }
+    let writes = &lab.lock().unwrap().writes;
+    let threads: Vec<_> = writes.iter().map(|(path, _)| path.as_str()).collect();
+    let both = ["118/discussions/901/notes", "118/discussions/902/notes"];
+    assert_eq!(threads, both);
 }
 
 /// Said before, it isn't a repeat when it was drafted for the new commits.

@@ -620,6 +620,34 @@ fn what_a_lookup_remembers_has_a_limit() {
     assert_eq!((known(&w, 0), known(&w, 1)), (None, None));
 }
 
+/// Another bridge may know a lookup's ID, but it wasn't asked.
+#[test]
+fn a_bridge_cannot_answer_for_another_one() {
+    let rt = runtime().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut w = Waiting::new(tmp.path(), &rt);
+    w.events(&[(Some(0), 0..7)]);
+    let (mut event, key) = (found(8), w.key(0));
+    event["request_id"] = key.clone();
+    let outcome = json!({
+        "type":"request","request_id":key,"status":"completed",
+        "at":"2026-12-17T10:00:00Z","events":1
+    });
+    assert!(w.app.change(|s| {
+        let id = s.id();
+        let other = s.connections[0].clone();
+        s.connections.push(Connection { id, ..other });
+        for (what, sent) in [("events", &event), ("outcomes", &outcome)] {
+            let bytes = serde_json::to_vec(&json!({ what: [sent] })).unwrap();
+            let push = ingest::decode(&format!("/v1/{what}"), &bytes, 1234).unwrap();
+            let reply = ingest::apply(s, id, push).unwrap();
+            assert_eq!(reply["rejected"].as_array().unwrap().len(), 1, "{what}");
+        }
+        Ok(())
+    }));
+    whole(&w.outcome(0, 7), 0..7, "its own");
+}
+
 /// The bridge or the app can start anew between the events and the outcome.
 #[test]
 fn a_restart_before_the_outcome_loses_nothing() {

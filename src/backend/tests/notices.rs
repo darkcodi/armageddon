@@ -269,6 +269,17 @@ fn the_same_text_proposed_again_replaces_the_failed_card() {
         body: "Draft".into(),
         ..Default::default()
     };
+    // Another text doesn't, nor does another workstream.
+    for (stream, body) in [(1, "Shorter"), (2, "Draft")] {
+        let (mut s, body) = (s.clone(), body.into());
+        let other = Action {
+            body,
+            ..again.clone()
+        };
+        s.suggest_action(stream, other, false, false).unwrap();
+        assert_ne!(s.proposals.last().unwrap().id, old);
+        assert!(proposals(&s).group(MISSED).contains(&COMMENT));
+    }
     s.suggest_action(1, again, false, false).unwrap();
     let new = s.proposals.last().unwrap().id;
     let look = proposals(&s);

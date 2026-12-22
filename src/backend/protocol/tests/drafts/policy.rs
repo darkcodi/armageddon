@@ -64,6 +64,11 @@ fn an_agents_proposal_follows_the_permission() {
         elapse(&mut rig, card);
         assert_eq!(rig.sent(card), Status::Sent);
         assert_eq!(writes(), 2);
+
+        push(&mut rig, "/v1/status", json!({"state": "error"}));
+        let (card, said) = propose(&mut rig, Policy::Always, "Away");
+        assert_eq!(card, None, "{role}");
+        assert!(said.contains("is offline or signed out"), "{said}");
     }
 }
 

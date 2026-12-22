@@ -222,6 +222,27 @@ impl State {
         }
         Some(self.goes(kind(p), self.event(p.target_event()?)?))
     }
+    /// A lookup, as the agent that made it knows it.
+    pub(in crate::backend) fn request(&self, p: &Proposal) -> Value {
+        let kind = match &p.change {
+            Change::Tool(tool) => tool,
+            _ => kind(p),
+        };
+        let id = crate::backend::claude::proposal_id(p.id);
+        let mut request = json!({"proposal_id":id,"kind":kind});
+        let at = self.place(p);
+        if let Some(bridge) = at.as_ref().map(|(id, _)| format!("connection-{id}")) {
+            request["bridge"] = json!(bridge);
+        }
+        if let Some((_, item)) = at.filter(|(_, item)| !item.is_empty() && kind != "search") {
+            request["item"] = json!(item);
+        }
+        if !p.body.is_empty() {
+            let part = event::cut(&p.body, 512);
+            request["body"] = json!(part.as_deref().unwrap_or(&p.body));
+        }
+        request
+    }
     /// Whether two of a kind go to the same place and answer the same comment there.
     pub(in crate::backend) fn same_target(&self, a: &Proposal, b: &Proposal) -> bool {
         let reply = |p: &Proposal| p.reply.as_ref().map(|r| r.id.clone());
@@ -430,6 +451,19 @@ impl State {
         Ok(a)
     }
 
+    /// The same for a comment that a Lead without tools proposes in its reply. It knows only
+    /// events, and an answer to one of them belongs into its thread.
+    pub(in crate::backend) fn aim_comment(&self, t: &Task, a: Action) -> Result<Action, String> {
+        let c = self.event(a.event);
+        let c = c.and_then(|e| self.connection(e.connection));
+        let Some(c) = c.filter(|c| c.wire.is_some() && a.kind == "change.comment") else {
+            return Ok(a);
+        };
+        let call = json!({"event":a.event,"body":a.body,"depends_on":a.depends_on});
+        let observed = a.observed.unwrap_or(self.next);
+        self.aim(t, c, &Change::Action(a.kind), observed, call, vec![])
+    }
+
     fn named(&self, c: &Connection, kind: &str, v: &Value) -> Result<Named, String> {
         let number = |s: &str| {
             let digits = !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
@@ -463,10 +497,19 @@ impl State {
             .event(id)
             .ok_or_else(|| format!("There is no event #{id}. {NAME_IT}."))?;
         if e.connection != c.id {
-            return Err(format!(
-                "Event #{id} is from another bridge. Use the tools of connection-{}.",
-                e.connection
-            ));
+            let item = v1(e)["subject"].as_str();
+            let item = item.and_then(|item| p::Ref::try_from(item).ok());
+            return Err(match item {
+                _ if self.connection(e.connection).is_some_and(calls::ready) => format!(
+                    "Event #{id} is from another bridge. Use the tools of connection-{}.",
+                    e.connection
+                ),
+                // It can have been removed and added again since.
+                Some(item) if item.system() == system(c) => format!(
+                    "Event #{id} came from a bridge that isn't connected now. Name its item {item} instead."
+                ),
+                _ => format!("Event #{id} is from a bridge that isn't connected now."),
+            });
         }
         if deleted(e) {
             return Err(format!("Event #{id} was deleted at the source."));

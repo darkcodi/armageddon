@@ -437,3 +437,30 @@ fn an_answer_opens_and_closes_in_its_place() {
     click(&mut h, 1);
     assert_follows(&mut h);
 }
+
+/// A lookup of a ticket with a long history brings a lot that is old. The news stays on top.
+#[test]
+fn what_an_agent_looked_up_is_listed_by_its_own_time() {
+    let mut s = state();
+    let mut row = |id: Id, at: i64, received: i64, looked_up: bool| {
+        let mut e = event(id, None, CHANGE, "", json!({}));
+        (e.data.at, e.received) = (at, received);
+        e.data.target["requested"] = json!(looked_up);
+        e.links.clear();
+        s.events.push(e);
+    };
+    row(21, 900, 1000, false);
+    row(22, 100, 1100, true);
+    row(23, 950, 1100, true);
+    row(24, 0, 1100, true);
+    // A scan can bring old events too, and those are news.
+    row(25, 200, 1050, false);
+    let list = |s: &State| -> Vec<_> {
+        let all = crate::live::events::newest(s, |e| e.id > 20);
+        all.iter().map(|e| e.id).collect()
+    };
+    assert_eq!(list(&s), [24, 25, 21, 23, 22]);
+    // In a workstream it counts from when it came.
+    s.events.iter_mut().find(|e| e.id == 22).unwrap().links = vec![5];
+    assert_eq!(list(&s), [24, 22, 25, 21, 23]);
+}

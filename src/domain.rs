@@ -586,8 +586,12 @@ pub struct Task {
     pub asked: Option<String>,
     #[serde(default)]
     pub activity: Vec<String>,
+    /// The message with the answer of a lookup, for the agent that asked.
     #[serde(default)]
     pub bridge_reply: Option<Id>,
+    /// Those of its other lookups that were answered before this turn began.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more_replies: Vec<Id>,
     /// What this turn has told its agent, from when it has begun.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub told: Vec<Told>,
@@ -605,6 +609,10 @@ pub struct Task {
     pub at: Time,
 }
 impl Task {
+    /// The messages with all the answers that this turn is for.
+    pub fn replies(&self) -> impl Iterator<Item = Id> {
+        self.bridge_reply.iter().chain(&self.more_replies).copied()
+    }
     /// How a failed turn is told away from its row, which says why by itself.
     pub fn failure(&self) -> String {
         format!("{} failed · {}", self.role, self.result)
@@ -971,11 +979,18 @@ pub enum Command {
     ClearNotice,
 }
 
+/// What came of a lookup, for the agent that made it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Answer {
+    /// Which of its lookups this was.
+    pub request: serde_json::Value,
+    pub text: String,
+}
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentInput {
     #[serde(skip)]
-    pub bridge_reply: Option<String>,
+    pub answers: Vec<Answer>,
     #[serde(skip)]
     pub sources: Records<Connection>,
     #[serde(skip)]

@@ -563,13 +563,14 @@ impl State {
                     let recheck = t.recheck.clone();
                     let reports = t.reports.clone();
                     let session = t.session.clone();
-                    let reply = t.bridge_reply;
+                    let (reply, more) = (t.bridge_reply, t.more_replies.clone());
                     let compact = t.compact;
                     let model = t.model.clone();
                     current(self.active(stream))?;
                     let retry = self.queue(stream, &role, prompt, events);
                     retry.session = session;
                     retry.bridge_reply = reply;
+                    retry.more_replies = more;
                     retry.compact = compact;
                     retry.reported = compact;
                     retry.model = model;

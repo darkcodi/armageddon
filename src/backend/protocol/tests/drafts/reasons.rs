@@ -405,10 +405,11 @@ fn a_failed_lookup_tells_the_person_and_the_agent_why() {
 }
 /// The agent goes on with a turn that has the answer.
 fn told(rig: &Rig, role: &str, reason: &str) {
-    let next = rig.app.state.tasks.last().unwrap();
-    assert_eq!((next.role.as_str(), next.status.as_str()), (role, "Queued"));
-    let reply = rig.app.state.input(next).bridge_reply;
-    assert_eq!(reply, Some(format!("Read failed · {reason}")));
+    let mut tasks = rig.app.state.tasks.iter();
+    let next = tasks.rfind(|t| t.status == "Queued" && t.role == role);
+    let next = next.expect("It isn't told");
+    let answer = rig.app.state.input(next).answers.pop().unwrap();
+    assert_eq!(answer.text, format!("Read failed · {reason}"));
 }
 
 #[test]

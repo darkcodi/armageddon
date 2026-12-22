@@ -49,7 +49,7 @@ fn workspace() -> (State, Task) {
 }
 fn found(s: &State, t: &Task, args: Value) -> Vec<u64> {
     let rows = search(s, t, &serde_json::from_value(args).unwrap());
-    let rows = rows.as_array().unwrap().iter();
+    let rows = rows["events"].as_array().unwrap().iter();
     rows.map(|r| r["id"].as_u64().unwrap()).collect()
 }
 
@@ -79,7 +79,7 @@ fn a_match_is_short_and_a_whole_event_says_where_and_what_came_before() {
     let (s, t) = workspace();
     let args = json!({"query":"nit"});
     let rows = search(&s, &t, &serde_json::from_value(args).unwrap());
-    let short = &rows[0];
+    let short = &rows["events"][0];
     assert!(short["body"].as_str().unwrap().len() <= 1024);
     assert_eq!(short["shortened"], json!(["body"]));
     assert_eq!(short["actor"]["display_name"], "Dana Kim");
@@ -87,7 +87,7 @@ fn a_match_is_short_and_a_whole_event_says_where_and_what_came_before() {
 
     let args = json!({"events":[short["reference"]]});
     let rows = get(&s, &t, &serde_json::from_value(args).unwrap()).unwrap();
-    let whole = &rows[0];
+    let whole = &rows["events"][0];
     assert_eq!(whole["id"], 2);
     assert_eq!(whole["body"], s.events[1].data.body);
     assert_eq!(whole["ref"], "gitlab:note:pay/api!118:3");
@@ -115,7 +115,7 @@ fn many_long_events_fit_into_one_answer() {
     let args = json!({"events":all});
     let rows = get(&s, &t, &serde_json::from_value(args).unwrap()).unwrap();
     assert!(rows.to_string().len() < 52 * 1024);
-    let rows = rows.as_array().unwrap();
+    let rows = rows["events"].as_array().unwrap();
     assert_eq!(rows.len(), 20);
     for row in rows {
         assert!(row["body"].as_str().unwrap().len() > 1000);
@@ -124,7 +124,7 @@ fn many_long_events_fit_into_one_answer() {
     }
     let args = serde_json::from_value(json!({"query":"nit","limit":50})).unwrap();
     let rows = search(&s, &t, &args);
-    assert_eq!(rows.as_array().unwrap().len(), 21);
+    assert_eq!(rows["events"].as_array().unwrap().len(), 21);
     assert!(rows.to_string().len() < 52 * 1024);
 }
 

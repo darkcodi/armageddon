@@ -208,7 +208,7 @@ sid = args[args.index("--resume" if "--resume" in args else "--session-id") + 1]
 ask, out = data["task"], dict(text="Done", actions=[], reads=[], updates=[], guidelines=[], tasks=[], withdrawals=[], archive=False)
 event = data["events"][0]["id"]
 if ask.startswith("Review the outdated"): out["reads"] = [dict(event=event, kind="object", body="")]
-elif ask == "Approve" or "bridge_result" in data: out["actions"] = [dict(event=event, kind="change.approve", body="approve", depends_on=[])]
+elif ask == "Approve" or "bridge_results" in data: out["actions"] = [dict(event=event, kind="change.approve", body="approve", depends_on=[])]
 with open(pathlib.Path.home() / "notes", "a") as f:
     f.write(json.dumps(["turn", [sid, ask, [p["reason"] for p in data["proposals"]]]]) + "\n")
 print(json.dumps(dict(type="system", subtype="init", session_id=sid, tools=["StructuredOutput"], mcp_servers=[])), flush=True)

@@ -1,6 +1,6 @@
 //! How an agent is told about events, and that no event takes the room of the others.
 use super::*;
-use crate::domain::{Delivery, Source};
+use crate::domain::{Answer, Delivery, Source};
 
 /// An event as the coordinator stores it.
 fn event(id: Id, v1: Value) -> Event {
@@ -224,7 +224,11 @@ fn an_answer_and_every_event_fit_into_one_turn() {
         .map(|n| json!({"path":format!("src/{n}.rs"),"diff":"+ a line\n".repeat(900)}))
         .collect();
     let answer = json!({"result":{"files":files}});
-    input.bridge_reply = Some(answer.to_string());
+    let of = |text: String| {
+        let request = json!({"kind":"change.diff","item":"gitlab:mr:pay/api!118"});
+        vec![Answer { request, text }]
+    };
+    input.answers = of(answer.to_string());
     input.stream = 2;
     input.history = vec![Message {
         id: 9,
@@ -235,15 +239,20 @@ fn an_answer_and_every_event_fit_into_one_turn() {
     }];
     input.events = (1..=25).map(longest).collect();
     let (data, bytes) = told(&input);
-    assert_eq!(data["bridge_result"], answer);
+    let told_answer = &data["bridge_results"][0];
+    assert_eq!(told_answer["answer"], answer);
+    assert_eq!(told_answer["request"], input.answers[0].request);
     assert_eq!(data["history"], json!([]));
     assert_eq!(data["events"].as_array().unwrap().len(), 25);
+    assert!(data.get("older_linked_events").is_none());
+    input.older = 3;
+    assert_eq!(told(&input).0["older_linked_events"], 3);
     // The program without a session takes at most 512 KiB.
     assert!(bytes < 400 * 1024, "{bytes}");
     // What isn't JSON, like an error, stays a text.
-    input.bridge_reply = Some("Read failed · Bridge offline".into());
+    input.answers = of("Read failed · Bridge offline".into());
     assert_eq!(
-        told(&input).0["bridge_result"],
+        told(&input).0["bridge_results"][0]["answer"],
         "Read failed · Bridge offline"
     );
 }

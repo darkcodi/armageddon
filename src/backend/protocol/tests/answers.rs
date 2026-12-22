@@ -124,7 +124,7 @@ fn start(app: &mut Engine, event: Id, (kind, body): (&str, &str), role: Option<&
 }
 /// The answer as the session gets it.
 pub(super) fn answer(s: &State, task: &Task) -> Value {
-    let text = s.input(task).bridge_reply.expect("no answer");
+    let text = s.input(task).answers.pop().expect("no answer").text;
     assert!(text.len() <= LIMIT, "{} bytes", text.len());
     serde_json::from_str(&text).expect("cut in the middle")
 }
@@ -347,7 +347,7 @@ fn a_read_from_a_reply_comes_back_whole_and_once() {
     let (s, task) = look_up("change.diff", Answered::result(changes.clone()), None);
     let bytes = crate::runtime::context(&s.input(&task), None, None).unwrap();
     let data: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(data["bridge_result"]["result"], changes);
+    assert_eq!(data["bridge_results"][0]["answer"]["result"], changes);
     assert!(!data["history"].to_string().contains("budget_1 "));
 }
 
@@ -393,7 +393,7 @@ print(json.dumps(dict(type="result",subtype="success",is_error=False,session_id=
         let told = std::path::Path::new(&home).join(format!("{role}.json"));
         let told: Value = serde_json::from_slice(&std::fs::read(told).unwrap()).unwrap();
         let data = &told["data"];
-        assert_eq!(data["bridge_result"]["result"], changes);
+        assert_eq!(data["bridge_results"][0]["answer"]["result"], changes);
         assert!(!data["history"].to_string().contains("budget_1 "));
         let event = &data["events"][0];
         assert_eq!(event["actor"]["display_name"], "Dana Kim");

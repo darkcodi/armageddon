@@ -118,7 +118,7 @@ fn a_question_that_nobody_can_answer_any_more_holds_nothing_back() {
     let (mut s, id) = group("Which branch?");
     assert_eq!((proposals(&s).count(), reports(&s).len()), (1, 0));
     let t = task(&mut s, id).clone();
-    let next = s.queue(1, "Subagent", "Use the bridge_result".into(), vec![]);
+    let next = s.queue(1, "Subagent", "Use the bridge_results".into(), vec![]);
     (next.label, next.session, next.parent) = (t.label, t.session, t.parent);
     s.report_children();
     quiet(&s);

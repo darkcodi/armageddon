@@ -155,9 +155,6 @@ fn payload(
             r["reference"] = host::reference(e);
         }
     }
-    if input.older > 0 {
-        data["older_linked_events"] = json!(input.older);
-    }
     if let Some(rows) = data["proposals"].as_array_mut() {
         for r in rows {
             if let Some(id) = r["id"].as_u64() {

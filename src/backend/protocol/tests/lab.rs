@@ -21,7 +21,7 @@ if message == "/compact":
     for subtype in ("init", "compact_boundary"): send(type="system", subtype=subtype, session_id=sid)
     sys.exit(send(type="result", subtype="success", session_id=sid, is_error=False))
 data = json.loads(message.splitlines()[-2])
-role, first = data["role"], "bridge_result" not in data
+role, first = data["role"], "bridge_results" not in data
 
 # The test program runs the real hook and relay in place of the installed one.
 def helper(argv, **env):
@@ -76,7 +76,8 @@ def draft(bridge, kind, **payload): return call(tool("bridge_propose", bridge, k
 def propose(bridge, kind, sources, **payload):
     return call("propose_action", bridge="connection-%d" % bridge, kind=kind, payload=payload, why_now="Asked", sources=sources)
 def event(id): return next(e for e in data["events"] if e["id"] == id)
-def answered(): return data["bridge_result"]
+def answers(): return [row["answer"] for row in data["bridge_results"]]
+def answered(): return answers()[-1]
 
 said = "Done"
 try:

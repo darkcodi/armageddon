@@ -1,5 +1,6 @@
 //! What agents can look up, and which items they know about.
 use super::{lab::*, *};
+use crate::splunk::{Pattern, Rule, cluster::normalize_event};
 
 fn is_lookup(p: &Proposal) -> bool {
     matches!(p.change, Change::Read(_))
@@ -19,7 +20,7 @@ fn every_bridge_tool_works_for_the_lead_and_for_subagents() {
         lab.plan(&format!(
             r##"
 # An approval needs a look at the changes, if there is one.
-looked = role == "{role}" and not first and "base_sha" in answered().get("result", {{}})
+looked = role == "{role}" and not first and any("base_sha" in a.get("result", {{}}) for a in answers())
 if data["task"] != ("Check" if role == "Lead" else "Look it up") and not looked: return
 if role != "{role}": return note("spawned", call("spawn_subagent", label="Look", task="Look it up", capability="{capability}"))
 looks = any(name.startswith("bridge_read") for name in tools)
@@ -543,4 +544,161 @@ fn an_item_seen_by_a_lookup_first_is_sorted_when_a_scan_reports_it() {
         assert!(!of(&lab, key).pending, "{key} is already sorted");
     }
     assert!(lab.app.state.sort_at.is_some());
+}
+
+/// A lookup brings an event without the watched place that it was found in, and a log line without
+/// its search. What you correct is learned by them, and the rules for logs go by them.
+#[test]
+fn a_lookup_keeps_where_a_scan_found_an_event() {
+    if !child("lookups::a_lookup_keeps_where_a_scan_found_an_event") {
+        return;
+    }
+    const LINE: &str = "splunk:event:main~8~4E1F:8:31@1797328500123";
+    let line = |subject: &str, more: Value| {
+        let mut e = occurrence(LINE, "query.result", subject, more);
+        e["text"] = json!("ERROR charge failed");
+        e["fields"] = json!({"host":"pay-1","index":"main"});
+        e
+    };
+    // A line that is looked up is its own item, without a name.
+    let alone: p::Event = serde_json::from_value(line(LINE, json!({}))).unwrap();
+    let found = move |_: &p::RequestCall| Answered::events(vec![alone.clone()]);
+    let mut lab = Lab::new(World::review());
+    let (gl, real) = (lab.gitlab, splunk_bridge::SplunkBridge::new());
+    let (splunk, _) = lab.join(Source::Splunk, real, found);
+    let name = json!({"subject_title":"checkout-errors"});
+    let watched = line("splunk:query:checkout-errors", name);
+    lab.push(splunk, vec![watched]);
+    let (log, note) = (lab.link(LINE), lab.link("gitlab:note:pay/api!118:902"));
+    let stream = lab.stream;
+    lab.app.change(|s| {
+        let kind = normalize_event(s.event(log).unwrap());
+        s.log_rules.push(Rule {
+            pattern: Pattern {
+                bucket: kind.bucket,
+                tokens: kind.tokens,
+            },
+            links: vec![stream],
+            last_hit: now(),
+            hits: 1,
+            ..Default::default()
+        });
+        Ok(())
+    });
+    let places = |lab: &Lab| {
+        [log, note].map(|id| {
+            let e = lab.app.state.event(id).unwrap();
+            let item = e.data.target["v1"]["subject"].clone();
+            (e.data.scope.clone(), crate::event::headline(e), item)
+        })
+    };
+    let before = places(&lab);
+    assert_eq!(
+        (before[0].0.as_str(), before[0].1.as_str()),
+        ("all", "checkout-errors")
+    );
+    assert!(!before[1].0.is_empty());
+
+    lab.permit_lookups(Policy::Always);
+    lab.plan(&format!(
+        r##"
+if not first: return
+for b, e in [({splunk}, {log}), ({gl}, {note})]: note("look", read(b, "thread", event=e))
+"##
+    ));
+    lab.say("Look");
+    lab.settle(|_| None);
+    for id in [log, note] {
+        let e = lab.app.state.event(id).unwrap();
+        assert_eq!(e.data.target["requested"], true, "{:?}", lab.notes("look"));
+    }
+    assert_eq!(places(&lab), before);
+
+    // You take both out again.
+    for event in [log, note] {
+        let revision = lab.app.state.event(event).unwrap().revision;
+        let out = Command::Link {
+            event,
+            revision,
+            remove: Some(stream),
+            add: None,
+        };
+        assert!(lab.app.change(|s| s.command(out)));
+    }
+    let rules = &lab.app.state.log_rules;
+    assert!(rules.iter().all(|r| r.links.is_empty()), "{rules:?}");
+    let mut s = (*lab.app.state).clone();
+    let mut next = s.event(note).unwrap().clone();
+    next.id = s.id();
+    next.removed_links.clear();
+    next.pending = true;
+    let id = next.id;
+    s.events.push(next);
+    let sort = s.queue(0, "Sort", String::new(), vec![id]).clone();
+    assert_eq!(s.input(&sort).corrections.len(), 1);
+}
+
+/// Claude Code takes only so much from a tool, so an agent has to know when there is more.
+#[test]
+fn a_search_of_events_says_when_there_are_more() {
+    if !child("lookups::a_search_of_events_says_when_there_are_more") {
+        return;
+    }
+    let mut lab = Lab::new(World::review());
+    let nothing = |_: &p::RequestCall| Answered::events(vec![]);
+    let (slack, _) = lab.join(Source::Slack, slack_bridge::SlackBridge::new(), nothing);
+    // Every name is as long as a bridge may send it, also the reference.
+    let wide = "\u{1f680}".repeat(100);
+    let long = |n: u32| {
+        let refs = (0..50).map(|r| format!("slack:msg:C0{n}:{r}-{}", "y".repeat(480)));
+        let mut e = message(n, &"word ".repeat(2000));
+        e["title"] = json!(format!("Long {n} {wide}"));
+        e["actor"]["name"] = json!(wide);
+        e["refs"] = json!(refs.collect::<Vec<_>>());
+        e
+    };
+    let short = (10..15).map(|n| message(n, &format!("Status {n}")));
+    let rows: Vec<_> = short.chain((20..80).map(long)).collect();
+    let keys: Vec<_> = rows
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_owned())
+        .collect();
+    for part in rows.chunks(9) {
+        lab.push(slack, part.to_vec());
+    }
+    for key in &keys {
+        lab.link(key);
+    }
+    lab.plan(
+        r##"
+for query, limit in [("status", 3), ("status", 5), ("long", 50)]:
+    text = call("events_search", query=query, limit=limit)
+    found = json.loads(text)
+    note("found", [len(text.encode()), len(found["events"]), found.get("more", False)])
+    note("first", found["events"][0]["title" if query == "long" else "body"])
+got = call("events_get", events=[dict(bridge=e["reference"]["bridge"], id=e["reference"]["id"]) for e in found["events"][:20]])
+note("got", [len(got.encode()), len(json.loads(got)["events"])])
+"##,
+    );
+    lab.say("Look");
+    lab.settle(|_| None);
+    let rows = |key: &str| -> Vec<(usize, usize, bool)> {
+        let rows = lab.notes(key);
+        rows.iter()
+            .map(|r| serde_json::from_str(r).unwrap())
+            .collect()
+    };
+    let found = rows("found");
+    assert_eq!((found[0].1, found[0].2), (3, true));
+    assert_eq!((found[1].1, found[1].2), (5, false));
+    let first = lab.notes("first");
+    assert_eq!(first[0], "Status 14", "the newest");
+    assert!(first[2].starts_with("Long 79"), "{}", first[2]);
+    let (bytes, count, more) = found[2];
+    assert!(
+        bytes <= 50 * 1024 && (10..50).contains(&count) && more,
+        "{found:?}"
+    );
+    let (bytes, _): (usize, usize) = serde_json::from_str(&lab.last("got")).unwrap();
+    assert!(bytes <= 50 * 1024, "{bytes}");
 }

@@ -4,11 +4,12 @@ use crate::{
     domain::{Event, Id},
     splunk,
 };
+use armageddon_proto::text::is_escaped;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
 /// Explains the rows to every agent that gets them.
-pub const ABOUT: &str = "Of an event, actor says who did it (is_me marks the user), subject and subject_title are the item it belongs to, ref is its own reference and refs are other items it names. fields has details like path, line and resolved. context has what was said before it, oldest first. An entry with only a ref is elsewhere in this message. shortened and omitted say that something was left out: get it if it matters, or say that you have not seen it. A lookup's note says whether asking for a smaller part can help. ";
+pub const ABOUT: &str = "Of an event, actor says who did it (is_me marks the user), subject and subject_title are the item it belongs to, ref is its own reference and refs are other items it names. fields has details like path, line and resolved. context has what was said before it, oldest first. An entry with only a ref is elsewhere in this message. shortened, omitted and more say that something was left out: get it if it matters, or say that you have not seen it. A lookup's note says whether asking for a smaller part can help. ";
 
 const CUT: &str = "… [truncated]";
 /// No text gets less than this when many events share a turn.
@@ -16,16 +17,17 @@ const LEAST: usize = 256;
 
 pub type Row = Map<String, Value>;
 
-/// How much a byte of text takes in JSON.
-fn width(b: u8) -> usize {
-    match b {
-        b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 8 | 12 => 2,
-        0..32 => 6,
-        _ => 1,
+/// How much a character takes in the JSON for an agent. It spells out those that nobody sees.
+fn width(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        ' '..='~' => 1,
+        _ if is_escaped(c) => 6 * c.len_utf16(),
+        _ => c.len_utf8(),
     }
 }
-fn length(text: &str) -> usize {
-    text.bytes().map(width).sum()
+pub fn length(text: &str) -> usize {
+    text.chars().map(width).sum()
 }
 /// The length of a value's JSON.
 pub fn size(v: &Value) -> usize {
@@ -48,15 +50,13 @@ pub fn cut(text: &str, limit: usize) -> Option<String> {
     if text.len() <= limit && length(text) <= limit {
         return None;
     }
-    let (mut room, mut end) = (limit.saturating_sub(CUT.len()), 0);
-    for b in text.bytes() {
-        if width(b) > room {
-            break;
-        }
-        room -= width(b);
-        end += 1;
-    }
-    let kept = text.split_at(text.floor_char_boundary(end)).0;
+    let mut room = limit.saturating_sub(CUT.len());
+    let end = text.char_indices().find(|(_, c)| {
+        let fits = width(*c) <= room;
+        room = room.saturating_sub(width(*c));
+        !fits
+    });
+    let kept = text.split_at(end.map_or(text.len(), |(end, _)| end)).0;
     let line = kept.rfind('\n').map(|n| n + 1);
     let end = line.filter(|n| kept.len() - n <= kept.len() / 8);
     let kept = kept.split_at(end.unwrap_or(kept.len())).0;
@@ -510,9 +510,13 @@ fn person(actor: &Value) -> Option<String> {
     if actor["is_me"] == true {
         return Some("You".into());
     }
-    let names =
-        [&actor["display_name"], &actor["name"]].map(|v| line(v.as_str().unwrap_or(""), 60));
-    names.into_iter().find(|name| !name.is_empty())
+    let called = |key: &str| Some(line(actor[key].as_str()?, 60)).filter(|name| !name.is_empty());
+    let names = [called("display_name"), called("name")].into_iter();
+    let mut names = names.flatten().peekable();
+    names.peek()?;
+    // Only you are called that, whatever others call themselves.
+    let mut names = names.chain(called("id"));
+    names.find(|name| !name.eq_ignore_ascii_case("you"))
 }
 fn said(actor: &Value, text: &str, most: usize) -> String {
     let text = Some(line(text, most)).filter(|text| !text.is_empty());
@@ -600,7 +604,9 @@ pub fn digest(text: &str) -> String {
         lines.extend(rows.iter().map(|row| {
             let title = own_title(part(row, "title"), &row["kind"]);
             let title = titled(title.unwrap_or_default(), part(row, "subject_title"));
-            let text = Some(title.as_str()).filter(|title| !title.is_empty());
+            // A search for logs has the same name for each of its lines.
+            let text = Some(title.as_str());
+            let text = text.filter(|title| !title.is_empty() && row["kind"] != "query.result");
             said(&row["actor"], text.unwrap_or(text_of(row)), MOST)
         }));
     }

@@ -1,6 +1,7 @@
 use super::*;
 use std::time::Instant;
 
+mod answers;
 mod failures;
 mod notices;
 mod notifications;
@@ -1952,7 +1953,7 @@ fn late_bridge_results_resume_the_requesting_child_in_full() {
         let last = s.tasks.last().unwrap();
         assert_eq!(last.role, "Subagent");
         assert_eq!(last.session, s.tasks[0].session);
-        assert_eq!(s.input(last).bridge_reply, Some(body));
+        assert_eq!(s.input(last).answers.last().unwrap().text, body);
     }
 }
 

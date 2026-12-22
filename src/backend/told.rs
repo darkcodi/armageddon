@@ -137,8 +137,8 @@ impl State {
     /// outdated, the events, and what its subagents had looked at when they wrote their report.
     pub(super) fn tells(&self, t: &Task, input: &AgentInput) -> Vec<Told> {
         let answer = self.proposals.iter().filter(|p| {
-            let reply = p.payload["wire"]["reply"].as_u64();
-            reply.is_some() && reply == t.bridge_reply
+            let reply = p.payload["reply"].as_u64();
+            reply.is_some_and(|id| t.replies().any(|r| r == id))
         });
         let told = answer.chain(&input.proposals).flat_map(|p| p.told.clone());
         let done = |o: &&Task| o.status == "Completed" && t.reports.contains(&o.id);

@@ -368,7 +368,7 @@ fn the_chat_says_what_a_search_found_and_a_discussion_is_about_only_once() {
     let rt = runtime().unwrap();
     let begin = |app: &mut Engine, rx: &Receiver<Update>, event, read| {
         let task = answers::ask(app, rx, event, read, Some("Lead"));
-        crate::event::digest(&app.state.input(&task).bridge_reply.unwrap())
+        crate::event::digest(&app.state.input(&task).answers[0].text)
     };
 
     let dir = tempfile::tempdir().unwrap();

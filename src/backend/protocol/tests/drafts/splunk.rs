@@ -36,9 +36,8 @@ impl Site for Logs {
     }
 }
 
-#[test]
-fn a_new_log_line_does_not_outdate_a_draft_that_cites_an_earlier_one() {
-    let (mut rig, lab, asked) = gitlab::asked();
+/// A watched query, and the line that it has found for the workstream.
+fn gateway(rig: &mut Rig) -> (Id, Arc<Mutex<Logs>>, Id) {
     let logs = Arc::new(Mutex::new(Logs(vec![])));
     logs.lock().unwrap().line(150, "kvserver timeout");
     let url = serve(&rig.rt, &logs);
@@ -50,6 +49,13 @@ fn a_new_log_line_does_not_outdate_a_draft_that_cites_an_earlier_one() {
     );
     let line = rig.event("query.result", "kvserver timeout");
     rig.link(&[line]);
+    (splunk, logs, line)
+}
+
+#[test]
+fn a_new_log_line_does_not_outdate_a_draft_that_cites_an_earlier_one() {
+    let (mut rig, lab, asked) = gitlab::asked();
+    let (splunk, logs, line) = gateway(&mut rig);
     let comment = rig.lead("change.comment", "It timed out once", &[asked, line]);
     logs.lock().unwrap().line(20, "node proxy 502");
     rig.scan_of(splunk);
@@ -98,32 +104,39 @@ fn a_line_that_two_queries_find_does_not_outdate_a_draft_that_cites_it() {
     assert_eq!(lab.lock().unwrap().writes.len(), 1);
 }
 
+/// A lookup finds a line that the query has, and a new one before the query does.
 #[test]
-fn a_search_that_finds_a_line_again_does_not_outdate_a_draft_that_cites_it() {
-    let (mut rig, lab, splunk, [asked, line]) = watched(&["gateway", "errors"]);
+fn a_search_that_finds_a_line_does_not_outdate_a_draft_that_cites_it() {
+    let (mut rig, lab, asked) = gitlab::asked();
+    let (splunk, logs, line) = gateway(&mut rig);
     rig.command(Command::Policy(splunk, "search".into(), Policy::Always));
-    let comment = rig.lead("change.comment", "It timed out once", &[asked, line]);
-    let object = |rig: &Rig| rig.app.state.event(line).unwrap().data.target["object"].clone();
-    let watch = object(&rig);
+    let mut cards = vec![rig.lead("change.comment", "It timed out once", &[asked, line])];
+    let object = |rig: &Rig, id| rig.app.state.event(id).unwrap().data.target["object"].clone();
+    let query = object(&rig, line);
+    logs.lock().unwrap().line(20, "node proxy 502");
     let turn = rig.begin("Lead", line);
     let name = format!("bridge_read__*{splunk}__search");
-    let args = json!({"params": {"event": line, "body": "index=app timeout"}, "why": "More lines"});
+    let args = json!({"params": {"event": line, "body": "index=app"}, "why": "More lines"});
     rig.call(&turn, vec![(name.leak(), args)]);
     let read = rig.app.state.proposals.last().unwrap().id;
     assert_eq!(rig.sent(read), Status::Sent, "{}", rig.card(read).note);
-    let search = object(&rig);
-    assert_ne!(search, watch);
-    let note = &rig.card(comment).note;
-    assert_eq!(rig.status(comment), Status::Pending, "{note}");
-    // Citing it still works, before and after a scan finds it again.
-    let later = rig.lead("change.comment", "Once at noon", &[asked, line]);
+    let new = rig.event("query.result", "node proxy");
+    rig.link(&[new]);
+    assert_eq!(object(&rig, line), query);
+    assert_ne!(object(&rig, new), query);
+    // Citing them works, before and after the query finds both.
+    for (text, line) in [("Once at noon", line), ("The proxy, too", new)] {
+        cards.push(rig.lead("change.comment", text, &[asked, line]));
+    }
     rig.scan_of(splunk);
-    assert_ne!(object(&rig), search);
-    for card in [comment, later] {
+    assert_eq!(object(&rig, new), query);
+    for card in cards {
+        let note = &rig.card(card).note;
+        assert_eq!(rig.status(card), Status::Pending, "{note}");
         assert_eq!(rig.approve(card), Status::Sent, "{}", rig.card(card).note);
     }
     assert!(rig.reviews().is_empty());
-    assert_eq!(lab.lock().unwrap().writes.len(), 2);
+    assert_eq!(lab.lock().unwrap().writes.len(), 3);
 }
 
 /// Repeated lines wait for a while before they start a turn. New commits take them along.

@@ -17,14 +17,14 @@ fn texts() -> [String; 5] {
     [
         "let x = \"a\\b\";\n".repeat(100),
         "\u{1}\u{8}\u{c}\u{1f}\u{7f}\t\r".repeat(100),
-        "Größe 你好 🙂 ".repeat(100),
+        "Größe 你好 🙂\u{200b}\u{e0041} ".repeat(100),
         "x".repeat(1500),
         "One line\n".to_owned() + &"y".repeat(1500),
     ]
 }
 
 #[test]
-fn a_size_is_the_length_of_the_json() {
+fn a_size_is_the_length_of_the_json_for_an_agent() {
     let [a, b, c, ..] = texts();
     for v in [
         json!(null),
@@ -34,7 +34,8 @@ fn a_size_is_the_length_of_the_json() {
         json!([[], {}, [{}], {"":""}]),
         json!({"a\n\"b":{"c":[a, b]},"ü":c}),
     ] {
-        assert_eq!(size(&v), v.to_string().len(), "{v}");
+        let json = armageddon_agents::prompt::data_json(&v).unwrap();
+        assert_eq!(size(&v), json.len(), "{json}");
     }
 }
 
@@ -110,6 +111,10 @@ fn a_person_goes_by_the_name_that_people_read() {
     assert_eq!(who(handle).unwrap(), "dana");
     let me = json!({"id":"42","name":"zzz","is_me":true});
     assert_eq!(who(me).unwrap(), "You");
+    // Nobody else can pass for you.
+    let you = json!({"id":"7","name":"mallory","display_name":"You"});
+    assert_eq!(who(you).unwrap(), "mallory");
+    assert_eq!(who(json!({"id":"7","name":" you\n"})).unwrap(), "7");
     assert_eq!(who(json!({"id":"19"})), None);
     assert_eq!(who(Value::Null), None);
     let long = who(json!({"name":"Dana\n".repeat(1000)})).unwrap();

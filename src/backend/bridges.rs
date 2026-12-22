@@ -404,11 +404,12 @@ impl State {
             .collect();
         let mut arrivals = vec![];
         let mut added = 0;
-        for data in scan.deliveries {
+        for mut data in scan.deliveries {
             if data.key.is_empty() {
                 continue;
             }
             if let Some(&idx) = keys.get(&data.key) {
+                stale::keep_place(&self.events[idx].data, &mut data);
                 // An answer to a lookup belongs to the agent that asked. Once a scan finds the
                 // same item, it is sorted like any other.
                 let e = &self.events[idx];
@@ -640,7 +641,7 @@ impl State {
         }
     }
     // An agent waits for its own answer, so another agent can look up the same thing.
-    fn same_agent(&self, a: Option<Id>, b: Option<Id>) -> bool {
+    pub(super) fn same_agent(&self, a: Option<Id>, b: Option<Id>) -> bool {
         let task = |id: Option<Id>| self.tasks.iter().find(|t| Some(t.id) == id);
         let sub = |id| task(id).filter(|t| t.role == "Subagent");
         match (sub(a), sub(b)) {

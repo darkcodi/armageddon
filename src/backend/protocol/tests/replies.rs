@@ -407,3 +407,102 @@ note("draft", draft({gl}, "change.comment", item="gitlab:mr:pay/api!120", in_rep
         "gitlab:note:pay/api!120:870"
     );
 }
+
+/// A Lead that works on selected files has no tools. What it answers goes to the same place.
+#[test]
+fn an_answer_without_tools_lands_in_the_thread_too() {
+    if !child("replies::an_answer_without_tools_lands_in_the_thread_too") {
+        return;
+    }
+    let mut lab = lab();
+    let (stream, dana) = (lab.stream, lab.link("gitlab:note:pay/api!118:902"));
+    let to = |text: &str, id: &str| json!({"text":text,"in_reply_to":id}).to_string();
+    for (text, body) in [
+        ("Agreed", "Agreed".to_owned()),
+        ("Fixed", to("Fixed", "gitlab:note:pay/api!118:902")),
+        ("", to("Done", "gitlab:note:pay/api!120:950")),
+    ] {
+        let before = lab.app.state.proposals.len();
+        assert!(lab.app.change(|s| {
+            let t = s.queue(stream, "Lead", "Answer".into(), vec![dana]).clone();
+            let input = s.input(&t);
+            let answer = Action {
+                event: dana,
+                kind: "change.comment".into(),
+                body: body.clone(),
+                ..Default::default()
+            };
+            let turn = agents::Turn {
+                output: AgentOutput {
+                    actions: vec![answer],
+                    told: input.told,
+                    text: "Done".into(),
+                    ..Default::default()
+                },
+                patch: None,
+                allowed: input.capabilities,
+            };
+            s.complete(t.id, Ok(turn));
+            Ok(())
+        }));
+        let s = &lab.app.state;
+        assert_eq!(s.tasks.last().unwrap().status, "Completed");
+        let cards = s.proposals[before..].to_vec();
+        assert_eq!(cards.len(), usize::from(!text.is_empty()), "{body}");
+        if let [card] = &cards[..] {
+            assert_eq!(card.reply.as_ref().unwrap().title, TITLE);
+            assert_eq!(card.body, text);
+            lab.decide(card, true);
+            lab.settle(|_| None);
+            let there = ("118/discussions/d902/notes".into(), text.into());
+            assert_eq!(posts(&lab).last(), Some(&there));
+        } else {
+            let last = s.messages.last().unwrap();
+            assert_eq!(last.author, "System");
+            let why = "A comment was left out. That comment is on another merge request";
+            assert!(last.text.starts_with(why), "{}", last.text);
+        }
+    }
+    assert_eq!(posts(&lab).len(), 2);
+}
+
+/// You took this comment out of the workstream. Another one of the same merge request is still in
+/// it, but the permission doesn't cover what you took out, whatever the agent calls it.
+#[test]
+fn an_answer_to_a_comment_that_you_took_out_waits_for_you() {
+    if !child("replies::an_answer_to_a_comment_that_you_took_out_waits_for_you") {
+        return;
+    }
+    let mut world = World::review();
+    world.note(118, 903, 12, 50, "And who tests it?");
+    let mut lab = Lab::new(world);
+    let gl = lab.gitlab;
+    let kept = lab.link("gitlab:note:pay/api!118:902");
+    let gone = lab.link("gitlab:note:pay/api!118:903");
+    let out = Command::Link {
+        event: gone,
+        revision: lab.app.state.event(gone).unwrap().revision,
+        remove: Some(lab.stream),
+        add: None,
+    };
+    assert!(lab.app.change(|s| s.command(out)));
+    lab.permit(gl, "change.comment", Policy::Always);
+    let calls = [
+        format!("event={gone}"),
+        "item='gitlab:note:pay/api!118:903'".into(),
+        format!("event={kept}, in_reply_to={gone}"),
+        format!("event={kept}, in_reply_to='gitlab:note:pay/api!118:903'"),
+    ];
+    let draft = |(n, args): (usize, &String)| {
+        format!("note('draft', draft({gl}, 'change.comment', {args}, body='I do {n}'))")
+    };
+    let drafts: Vec<_> = calls.iter().enumerate().map(draft).collect();
+    lab.plan(&drafts.join("\n"));
+    lab.say("Answer what is open");
+    let cards = lab.settle(|_| None);
+    assert_eq!(cards.len(), calls.len(), "{:?}", lab.notes("draft"));
+    for card in &cards {
+        assert_eq!(card.note, "Not linked to this workstream.");
+    }
+    assert_eq!(posts(&lab), []);
+}

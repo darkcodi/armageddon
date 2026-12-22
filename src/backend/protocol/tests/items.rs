@@ -487,6 +487,16 @@ fn a_target_that_cannot_be_used_is_refused_with_a_reason() {
     lab.push(jira, vec![ticket("PAY-42", "Retry budget"), gone]);
     let (issue, gone) = (lab.link("jira:issue:PAY-42"), lab.link("jira:issue:PAY-43"));
     let review = lab.link("gitlab:note:pay/api!118:902");
+    // From before you removed these bridges. One of them is back as another connection.
+    let mut old = [review, issue].map(|id| lab.app.state.event(id).unwrap().clone());
+    lab.app.change(|s| {
+        for e in &mut old {
+            (e.id, e.connection) = (s.id(), 9999);
+            s.events.push(e.clone());
+        }
+        Ok(())
+    });
+    let [before, elsewhere] = old.map(|e| e.id);
     lab.permit(gl, "thread", Policy::Never);
     let mr = r#"item="gitlab:mr:pay/api!118""#;
     let rows = [
@@ -526,6 +536,14 @@ fn a_target_that_cannot_be_used_is_refused_with_a_reason() {
         (
             format!("read({gl}, 'object', event={issue})"),
             "is from another bridge. Use the tools of connection-",
+        ),
+        (
+            format!("read({gl}, 'object', event={before})"),
+            "came from a bridge that isn't connected now. Name its item gitlab:mr:pay/api!118 instead.",
+        ),
+        (
+            format!("read({gl}, 'object', event={elsewhere})"),
+            "is from a bridge that isn't connected now.",
         ),
         (
             format!("read({jira}, 'object', event={gone})"),
@@ -814,7 +832,9 @@ fn a_bridges_own_request_takes_the_json_it_declares() {
     let calls = rows.map(|(args, _)| format!("note('wrong', read({splunk}, table, {args}))"));
     lab.plan(&format!(
         r##"
-if not first: return note("answer", answered())
+if not first:
+    for answer in answers(): note("answer", answer)
+    return
 table, asks = "x.splunk.query", dict(query="index=main error | stats count by host", limit=10)
 offered = tools[tool("bridge_read", {splunk}, table)]["inputSchema"]["properties"]["params"]
 note("schema", offered["properties"]["body"]["required"])

@@ -128,6 +128,25 @@ fn is_older(e: &Event) -> bool {
     e.moved.iter().flatten().any(|(at, _)| *at == 0)
 }
 
+// A lookup brings an event without the watched place that it was found in, and a log line without
+// the search. Corrections and the rules for logs go by them, so what a scan has said stays.
+pub(super) fn keep_place(old: &Delivery, new: &mut Delivery) {
+    if new.target["requested"] != true || new.target["deleted"] == true || old.scope.is_empty() {
+        return;
+    }
+    if new.scope.is_empty() {
+        new.scope.clone_from(&old.scope);
+    }
+    let (was, is) = (&old.target, &mut new.target);
+    if is["v1"]["subject_title"].is_null() && was["v1"]["subject_title"].is_string() {
+        for key in ["subject", "subject_title", "title"] {
+            is["v1"][key] = was["v1"][key].clone();
+        }
+        is["object"] = was["object"].clone();
+        new.title.clone_from(&old.title);
+    }
+}
+
 // Takes over what a bridge says about an event by now. True if there is another commit.
 pub(super) fn refresh(event: &mut Event, data: Delivery, next: &mut Id) -> bool {
     let old = std::mem::replace(&mut event.data, data);

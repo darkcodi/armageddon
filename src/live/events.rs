@@ -2,10 +2,15 @@ use super::*;
 use crate::event;
 use domain::Event;
 
-/// Those that came over from v0.3.0 have later IDs than some newer ones.
+/// Those that came over from v0.3.0 have later IDs than some newer ones. What only an agent has
+/// looked up is no news, and goes by its own time.
 pub(super) fn newest(s: &State, matches: impl Fn(&&Event) -> bool) -> Vec<&Event> {
     let mut events: Vec<_> = s.events.iter().rev().filter(matches).collect();
-    events.sort_by_key(|e| std::cmp::Reverse(e.received));
+    events.sort_by_key(|e| {
+        let looked_up = e.data.target["requested"] == true && e.links.is_empty();
+        let own = Some(e.data.at).filter(|at| looked_up && *at > 0);
+        std::cmp::Reverse(own.map_or(e.received, |at| at.min(e.received)))
+    });
     events
 }
 

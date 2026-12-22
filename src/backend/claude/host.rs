@@ -51,14 +51,27 @@ fn source(s: &State, r: &EventRef) -> Result<Id, String> {
             format!("No stored event matches the source {id}. Use the reference of an event you were given.")
         })
 }
-/// Claude Code takes only so much from one answer of a tool.
-fn rows(events: &[&Event], limit: usize, full: bool) -> Value {
-    let rows = event::views(events, limit, 48 * 1024, full);
-    let rows = rows.into_iter().zip(events).map(|(mut row, e)| {
+/// Events as an answer of a tool, from which Claude Code takes only so much. With `more` there are
+/// others that are not in it.
+fn listed(events: &[&Event], limit: usize, full: bool, more: bool) -> Value {
+    const ROOM: usize = 48 * 1024;
+    let named = |e: &&Event| event::size(&reference(e)) + 16;
+    let taken: usize = events.iter().map(named).sum();
+    let rows = event::views(events, limit, ROOM.saturating_sub(taken), full);
+    let mut room = ROOM;
+    let mut answer = json!({"events":[]});
+    // A lot of long names can be too much even with short texts.
+    let rows = rows.into_iter().zip(events).map_while(|(mut row, e)| {
         row.insert("reference".into(), reference(e));
-        Value::Object(row)
+        room = room.checked_sub(event::row_size(&row) + 1)?;
+        Some(Value::Object(row))
     });
-    rows.collect()
+    let rows: Vec<_> = rows.collect();
+    if more || rows.len() < events.len() {
+        answer["more"] = json!(true);
+    }
+    answer["events"] = json!(rows);
+    answer
 }
 fn label(e: &Event) -> String {
     format!("#{} {}", e.id, event::headline(e))
@@ -81,15 +94,18 @@ fn search(s: &State, t: &Task, a: &EventsSearch) -> Value {
                 .is_none_or(|k| k.as_str() == "event" || e.data.target["v1"]["kind"] == k.as_str())
             && event::mentions(e, &q)
     });
-    let found: Vec<_> = found.take(a.limit.unwrap_or(20) as usize).collect();
-    rows(&found, 1024, false)
+    let limit = a.limit.unwrap_or(20) as usize;
+    let mut found: Vec<_> = found.take(limit + 1).collect();
+    let more = found.len() > limit;
+    found.truncate(limit);
+    listed(&found, 1024, false, more)
 }
 fn get(s: &State, t: &Task, a: &EventsGet) -> Result<Value, String> {
     let mut found = vec![];
     for r in &a.events {
         found.push(s.event(resolve(s, t, r)?).ok_or("Missing event")?)
     }
-    Ok(rows(&found, 64 * 1024, true))
+    Ok(listed(&found, 64 * 1024, true, false))
 }
 fn refused(reason: String) -> ToolError {
     ToolError::Refused(Data::from(json!(reason)))
@@ -154,12 +170,12 @@ impl Host {
         f: impl FnOnce(&State, &Task) -> Result<Value, String> + Send + 'static,
     ) -> BoxFuture<'_, ToolResult<Data>> {
         self.read(|s, t| {
-            let rows = f(s, t)?;
-            let ids = rows.as_array().into_iter().flatten();
-            let shown = ids.filter_map(|row| s.event(row["id"].as_u64()?));
+            let answer = f(s, t)?;
+            let rows = answer["events"].as_array().into_iter().flatten();
+            let shown = rows.filter_map(|row| s.event(row["id"].as_u64()?));
             let told: Vec<_> = shown.flat_map(told::says).collect();
             s.tell(t.id, told);
-            Ok(rows)
+            Ok(answer)
         })
     }
     fn write(

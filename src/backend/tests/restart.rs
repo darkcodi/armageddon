@@ -227,12 +227,17 @@ fn eventually(otherwise: &str, mut done: impl FnMut() -> bool) {
 fn every_bridge_works_again_after_the_app_was_killed() {
     token();
     let custom = BridgeMode::Command;
-    for mode in [custom, BridgeMode::Builtin(Source::GitLab)] {
+    let built_in = BridgeMode::Builtin(Source::GitLab);
+    for (mode, recorded) in [(custom, true), (custom, false), (built_in, true)] {
         let dir = profile(mode);
         let mut app = App::open(dir.path(), "");
         app.signal(Signal::KILL);
         app.ended();
         assert!(mode != custom || app.bridge_runs(), "nothing is left");
+        if !recorded {
+            // Earlier builds didn't write it down.
+            fs::remove_dir_all(dir.path().join("processes")).unwrap();
+        }
         let (backend, _) = Backend::open(Context::default(), dir.path()).unwrap();
         until(&backend, |s| {
             let status = &s.connections[0].status;

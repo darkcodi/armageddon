@@ -1,12 +1,12 @@
 //! A crash leaves the bridges running. They hold their folders, so no new copy can start. Every
 //! bridge that starts is written down, and the next start ends the ones that still run.
-use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
+use rustix::process::{Pid, Signal, getpgid, kill_process_group, test_kill_process_group};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
-    fs::{self, DirBuilder, File},
+    fs::{self, DirBuilder, File, Metadata, TryLockError},
     io::{self, Read},
-    os::unix::fs::DirBuilderExt,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Child,
     thread,
@@ -57,7 +57,7 @@ pub(super) fn record(bridges: &Path, bridge: &str, child: &Child) -> io::Result<
 /// The bridges that still run. All other records go: nothing proves whose the number is now.
 pub(super) fn find(bridges: &Path) -> Vec<Process> {
     let files = folder(bridges).and_then(fs::read_dir);
-    files
+    let mut left: Vec<_> = files
         .into_iter()
         .flatten()
         .flatten()
@@ -68,7 +68,49 @@ pub(super) fn find(bridges: &Path) -> Vec<Process> {
             }
             process
         })
-        .collect()
+        .collect();
+    for folder in fs::read_dir(bridges).into_iter().flatten().flatten() {
+        let holder = holder(bridges, &folder.path());
+        left.extend(holder.filter(|p| left.iter().all(|known| known.pid != p.pid)));
+    }
+    left
+}
+/// Earlier builds wrote nothing down. A bridge made with the SDK holds the lock of its folder for
+/// as long as it lives, and its number is in there.
+fn holder(bridges: &Path, bridge: &Path) -> Option<Process> {
+    let lock = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(bridge.join("lock"))
+        .ok()?;
+    let Err(TryLockError::WouldBlock) = lock.try_lock_shared() else {
+        return None;
+    };
+    let mut text = String::new();
+    (&lock).take(32).read_to_string(&mut text).ok()?;
+    let pid = text.trim().parse().ok().filter(|pid| *pid > 1)?;
+    let start = started(pid).ok()?;
+    let ours = holds(pid, start, &lock.metadata().ok()?)
+        && Pid::from_raw(pid).is_some_and(|p| getpgid(Some(p)) == Ok(p));
+    ours.then_some(Process {
+        pid,
+        start,
+        boot: boot().ok()?,
+        record: folder(bridges).ok()?.join(bridge.file_name()?).into(),
+    })
+}
+/// Whether the holder itself has this number, and not another process by now.
+#[cfg(target_os = "linux")]
+fn holds(pid: i32, _: u64, lock: &Metadata) -> bool {
+    let files = fs::read_dir(format!("/proc/{pid}/fd"));
+    let mut files = files.into_iter().flatten().flatten();
+    let is_lock = |m: Metadata| (m.dev(), m.ino()) == (lock.dev(), lock.ino());
+    files.any(|file| fs::metadata(file.path()).is_ok_and(is_lock))
+}
+/// Whoever had the number when it was written down has it for life.
+#[cfg(target_os = "macos")]
+fn holds(_: i32, start: u64, lock: &Metadata) -> bool {
+    u64::try_from(lock.mtime()).is_ok_and(|written| start / 1_000_000 <= written)
 }
 fn read(record: PathBuf) -> Option<Process> {
     let mut text = vec![];

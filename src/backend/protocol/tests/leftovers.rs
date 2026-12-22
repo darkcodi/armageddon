@@ -50,6 +50,79 @@ fn a_left_over_bridge_ends_with_everything_it_started() {
     assert_eq!(fs::read_dir(records(&bridges)).unwrap().count(), 0);
 }
 
+/// A bridge of an earlier build, which didn't write down what it started. The bridge holds its
+/// folder, with `number` or else its own number in the lock.
+fn unrecorded(bridges: &Path, number: Option<u32>) -> (Child, PathBuf) {
+    let folder = bridges.join("old");
+    fs::create_dir_all(&folder).unwrap();
+    let lock = folder.join("lock");
+    let script = "
+import fcntl, os, sys, time
+lock = open(sys.argv[1], 'w')
+fcntl.flock(lock, fcntl.LOCK_EX)
+print(sys.argv[2] or os.getpid(), file=lock, flush=True)
+print(flush=True)
+time.sleep(60)
+";
+    let mut child = Command::new("python3")
+        .args(["-I", "-c", script])
+        .arg(&lock)
+        .arg(number.map_or(String::new(), |n| n.to_string()))
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    (child, lock)
+}
+
+#[test]
+fn a_bridge_that_an_earlier_build_left_ends_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridges = dir.path().join("bridges");
+    let (mut bridge, _) = unrecorded(&bridges, None);
+    // One that is written down as well is still one.
+    record(&bridges, "old", &bridge).unwrap();
+    assert_eq!(find(&bridges).len(), 1);
+    fs::remove_dir_all(records(&bridges)).unwrap();
+    let left = find(&bridges);
+    assert_eq!(left.len(), 1);
+    let ended = thread::spawn(move || bridge.wait().unwrap());
+    end(left, Duration::from_secs(10));
+    assert_eq!(ended.join().unwrap().signal(), Some(libc::SIGTERM));
+    assert!(find(&bridges).is_empty());
+}
+
+#[test]
+fn a_number_in_a_lock_can_be_another_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridges = dir.path().join("bridges");
+    let (mut stranger, _) = start("echo; exec sleep 60");
+    // The bridge that had this number has ended, and its lock isn't held any more.
+    let (mut holder, lock) = unrecorded(&bridges, Some(stranger.id()));
+    let before = std::time::SystemTime::now() - Duration::from_secs(60);
+    let file = fs::File::options().write(true).open(&lock).unwrap();
+    file.set_modified(before).unwrap();
+    assert!(find(&bridges).is_empty());
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    fs::write(&lock, stranger.id().to_string()).unwrap();
+    assert!(find(&bridges).is_empty());
+    // A lock that is a link belongs to nobody here.
+    let (mut holder, elsewhere) = unrecorded(&dir.path().join("elsewhere"), None);
+    fs::remove_file(&lock).unwrap();
+    std::os::unix::fs::symlink(elsewhere, &lock).unwrap();
+    assert!(find(&bridges).is_empty());
+    for child in [&mut stranger, &mut holder] {
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+}
+
 #[test]
 fn a_bridge_that_does_not_stop_is_made_to() {
     let dir = tempfile::tempdir().unwrap();

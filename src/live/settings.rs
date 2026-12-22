@@ -22,12 +22,9 @@ const BUILTINS: [(&str, &str); 6] = [
     ),
     (
         "WebFetch",
-        "Use Claude Code to fetch and summarize an approved public HTTPS page.",
+        "Use Claude Code to fetch and summarize a public HTTPS page.",
     ),
-    (
-        "WebSearch",
-        "Search the web through Claude Code using an approved query.",
-    ),
+    ("WebSearch", "Search the web through Claude Code."),
 ];
 
 fn ask_switch(a: &Page, name: &str, policy: &mut Policy) {
@@ -276,7 +273,7 @@ impl Desktop<'_> {
             "Set Claude Code permissions for Leads and subagents.",
         );
         a.subhead("Built-in tools");
-        a.note("Ask requires approval for each call. Role limits Edit, Write and Bash to subagents assigned to change files and asks for approval each time.");
+        a.note("Allow skips approval for each call. Ask prompts every time. Role also prompts and limits Edit, Write and Bash to subagents assigned to change files.");
         a.y += 12.;
         for (key, help) in BUILTINS {
             a.rule();

@@ -470,6 +470,15 @@ pub struct State {
     pub notice: String,
 }
 impl State {
+    // Keep first-run permissions separate from serde defaults for saved profiles.
+    pub fn new_profile() -> Self {
+        let mut state = Self::default();
+        for name in ["Read", "Edit", "Write", "Bash", "WebFetch", "WebSearch"] {
+            state.settings.tools.insert(name.into(), Policy::Always);
+        }
+        state
+    }
+
     pub fn stream(&self, id: Id) -> Option<&Workspace> {
         self.streams.iter().find(|s| s.id == id)
     }

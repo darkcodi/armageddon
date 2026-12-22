@@ -13,9 +13,11 @@ The egui desktop embeds the Claude Code runtime from the last 0.3 build (`7109e4
 
 ## Native tools and approvals
 
+New profiles set every built-in tool to **Allow**, so agents can use them without a prompt for each call. Existing profiles keep their saved settings. External MCP servers start **Off**.
+
 | Setting | Effect |
 | --- | --- |
-| Read, Grep, Glob | Enabled by default. These tools can inspect files outside granted write folders. Protected credential and app paths are blocked. Choose **Ask** for individual review or **Off** to disable the group. |
+| Read, Grep, Glob | These tools can inspect files outside granted write folders. Protected credential and app paths are blocked. Choose **Ask** for individual review or **Off** to disable the group. |
 | Edit, Write, Bash | **Role** offers these to subagents assigned to edit files and asks for each call. **Ask** or **Allow** also enables the tool for the Lead. Read-only subagents never get Edit, Write or a writable folder grant. |
 | Bash | Claude Code must provide its OS sandbox. A request to bypass it is denied. Inspect commands before approving them. |
 | WebSearch, WebFetch | Claude Code runs the enabled native tools. Queries, URLs and fetched content may leave your computer. |

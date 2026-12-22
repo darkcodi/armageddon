@@ -209,16 +209,10 @@ impl Store {
             CREATE TABLE IF NOT EXISTS records (kind TEXT NOT NULL, id INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(kind,id));
             PRAGMA user_version=1; COMMIT;").map_err(err)?;
         let store = Self { db, _lock: lock };
-        let mut s: State = store.rows("metadata")?.pop().unwrap_or_else(|| State {
-            settings: Settings {
-                tools: ["Read", "Edit", "Write", "WebFetch", "WebSearch", "Bash"]
-                    .into_iter()
-                    .map(|name| (name.to_string(), Policy::Never))
-                    .collect(),
-                ..Default::default()
-            },
-            ..Default::default()
-        });
+        let mut s = store
+            .rows("metadata")?
+            .pop()
+            .unwrap_or_else(State::new_profile);
         macro_rules! load {($($field:ident),*)=>{$(s.$field=store.rows(stringify!($field))?.into();)*}}
         load!(
             streams,
@@ -317,6 +311,28 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_profiles_allow_all_builtins_and_reopening_preserves_tool_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, initial) = Store::open(dir.path()).unwrap();
+        let builtins = ["Read", "Edit", "Write", "Bash", "WebFetch", "WebSearch"];
+        assert_eq!(initial.settings.tools.len(), builtins.len());
+        for name in builtins {
+            assert_eq!(initial.settings.tools[name], Policy::Always, "{name}");
+        }
+
+        let mut saved = initial.clone();
+        let tools = &mut saved.settings.tools;
+        tools.insert("Read".into(), Policy::Ask);
+        tools.insert("WebFetch".into(), Policy::Never);
+        tools.remove("Bash"); // Role
+        store.commit(&initial, &saved).unwrap();
+        drop(store);
+
+        let (_, reopened) = Store::open(dir.path()).unwrap();
+        assert_eq!(reopened.settings.tools, saved.settings.tools);
+    }
 
     #[test]
     fn retired_bridges_are_removed_before_scanning_but_event_links_survive() {

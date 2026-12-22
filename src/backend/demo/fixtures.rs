@@ -36,24 +36,12 @@ fn time(start: Time, clock: &str) -> Result<Time, &'static str> {
 pub(super) fn seed(start: Time) -> Result<State, &'static str> {
     let mut s = State {
         demo: true,
-        settings: Settings {
-            tools: [
-                ("Read", Policy::Ask),
-                ("Edit", Policy::Ask),
-                ("Write", Policy::Never),
-                ("Bash", Policy::Ask),
-                ("WebFetch", Policy::Ask),
-                ("WebSearch", Policy::Ask),
-                ("mcp:github", Policy::Never),
-                ("mcp:linear", Policy::Ask),
-            ]
-            .into_iter()
-            .map(|(k, v)| (k.into(), v))
-            .collect(),
-            ..Default::default()
-        },
-        ..Default::default()
+        ..State::new_profile()
     };
+    s.settings.tools.extend([
+        ("mcp:github".into(), Policy::Never),
+        ("mcp:linear".into(), Policy::Ask),
+    ]);
     for (id, name) in [
         (CHECKOUT, "Checkout timeouts"),
         (HOOKS, "Webhook retries"),

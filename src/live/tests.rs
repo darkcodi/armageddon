@@ -247,6 +247,26 @@ fn agents_need_no_setup_and_sort_now_runs_directly() {
 }
 
 #[test]
+fn built_in_tools_appear_together_before_mcp_servers() {
+    let mut h = Harness::new(state());
+    h.label("Settings");
+    h.label("MCP & Tools");
+    let labels = h.frame(vec![]);
+    let y = |name: &str| labels.iter().find(|(s, _)| s == name).unwrap().1.y;
+    let section = y("Built-in tools")..y("MCP servers");
+    for name in [
+        "Read, Grep, Glob",
+        "Edit",
+        "Write",
+        "Bash",
+        "WebSearch",
+        "WebFetch",
+    ] {
+        assert!(section.contains(&y(name)), "{name} outside Built-in tools");
+    }
+}
+
+#[test]
 fn tool_changes_survive_metadata_refresh() {
     let mut h = Harness::new(state());
     h.label("Settings");

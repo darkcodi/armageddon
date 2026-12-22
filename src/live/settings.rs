@@ -9,7 +9,13 @@ pub(super) struct ToolEdit {
     children: usize,
 }
 
-const BUILTINS: [(&str, &str); 3] = [
+const BUILTINS: [(&str, &str); 6] = [
+    (
+        "Read",
+        "Inspect files outside granted folders too. Credential and app data paths are blocked.",
+    ),
+    ("Edit", "Modify existing files in granted folders."),
+    ("Write", "Create or replace files in granted folders."),
     (
         "Bash",
         "Run commands in Claude Code’s required sandbox. Commands can change granted folders.",
@@ -48,7 +54,7 @@ fn role_switch(a: &Page, name: &str, draft: &mut ToolEdit) {
         a.ui,
         name,
         a.end(),
-        a.y + 6.,
+        a.y + 9.,
         current,
         [
             (None, "Role", 60.),
@@ -267,58 +273,28 @@ impl Desktop<'_> {
         }
         a.heading(
             "MCP & Tools",
-            "Set permissions for Leads and delegated tasks.",
+            "Set Claude Code permissions for Leads and subagents.",
         );
-        a.subhead("Claude Code file tools");
-        for (key, name, help) in [
-            (
-                "Read",
-                "Read, Grep, Glob",
-                "Inspect local files, including outside granted write folders. Credential and app data paths are blocked.",
-            ),
-            (
-                "Edit",
-                "Edit",
-                "Leads and subagents with write access can edit real files in granted folders.",
-            ),
-        ] {
-            label(&p, a.x, a.y + 24., name, 16., "M", t.text);
-            if key == "Edit" {
-                role_switch(a, key, &mut draft);
+        a.subhead("Built-in tools");
+        a.note("Ask requires approval for each call. Role limits Edit, Write and Bash to subagents assigned to change files and asks for approval each time.");
+        a.y += 12.;
+        for (key, help) in BUILTINS {
+            a.rule();
+            let name = if key == "Read" {
+                "Read, Grep, Glob"
             } else {
-                let policy = draft
-                    .permissions
-                    .entry(key.into())
-                    .or_insert(Policy::Always);
-                if let Some(value) = t.segments(
-                    a.ui,
-                    key,
-                    a.end(),
-                    a.y,
-                    *policy,
-                    [
-                        (Policy::Never, "Off", 65.),
-                        (Policy::Ask, "Ask", 65.),
-                        (Policy::Always, "Allow", 80.),
-                    ]
-                    .into_iter(),
-                ) {
-                    *policy = value;
-                }
+                key
+            };
+            label(&p, a.x, a.y + 28., name, 16., "M", t.text);
+            if matches!(key, "Edit" | "Write" | "Bash") {
+                role_switch(a, key, &mut draft);
+            } else if let Some(policy) = draft.permissions.get_mut(key) {
+                ask_switch(a, key, policy);
             }
-            a.y += 52.;
+            a.y += 48.;
             a.note(help);
-            a.y += 20.;
+            a.y += 12.;
         }
-        a.note("Role enables Edit, Write and Bash only for subagents assigned to change files. Each call needs approval. Ask also enables the tool for Leads.");
-        a.y += 15.;
-        label(&p, a.x, a.y + 24., "Write", 16., "M", t.text);
-        role_switch(a, "Write", &mut draft);
-        a.y += 54.;
-        a.note(
-            "Create or replace files in granted folders. Read-only subagents cannot use Edit or Write.",
-        );
-        a.y += 24.;
         a.rule();
         a.y += 22.;
         if a.action("Refresh", "scan", "outline") {
@@ -351,19 +327,6 @@ impl Desktop<'_> {
             a.y += 56.;
         }
         a.y += 20.;
-        a.subhead("Other Claude Code tools");
-        a.note("Ask requires approval for each operation. Agents receive the results of approved calls.");
-        a.y += 17.;
-        for (name, detail) in BUILTINS {
-            a.rule();
-            label(&p, a.x, a.y + 24., name, 16., "M", t.text);
-            if name == "Bash" {
-                role_switch(a, name, &mut draft);
-            } else if let Some(policy) = draft.permissions.get_mut(name) {
-                ask_switch(a, name, policy);
-            }
-            a.y = para(&p, a.x, a.y + 42., a.w - 236., detail, 14., t.muted) + 17.;
-        }
         a.subhead("Models");
         for (role, name) in [
             ("Sort", "Sorting Hat"),

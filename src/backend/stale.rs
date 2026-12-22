@@ -90,7 +90,7 @@ fn detail(data: &Delivery, field: usize) -> Option<&str> {
     data.target["v1"]["fields"][BASIS[field]].as_str()
 }
 // What was known of it at `until`, and since when.
-fn known(e: &Event, field: usize, until: Id) -> Option<(Id, &str)> {
+pub(super) fn known(e: &Event, field: usize, until: Id) -> Option<(Id, &str)> {
     let (since, value) = match &e.moved[field] {
         Some((at, before)) if *at > until => (e.id, Some(before.as_str())),
         Some((at, _)) => (*at, detail(&e.data, field)),
@@ -195,7 +195,7 @@ fn conflict(
 
 impl State {
     // The last reading of a detail of the same item, as known at `until`, and an event that has it.
-    pub(super) fn latest(&self, e: &Event, field: usize, until: Id) -> Option<(&Event, &str)> {
+    fn latest(&self, e: &Event, field: usize, until: Id) -> Option<(&Event, &str)> {
         let of = item(&e.data)?;
         let same = |o: &&Event| o.connection == e.connection && item(&o.data) == Some(of);
         let (_, value, event) = newest(self.events.iter().filter(same), field, until)?;
@@ -231,6 +231,13 @@ impl State {
     // because any change has outdated them until now.
     pub(super) fn date_drafts(&mut self) {
         for i in 0..self.proposals.len() {
+            let p = &self.proposals[i];
+            if p.item.is_none() && p.reply.is_none() && p.payload["aim"].is_array() {
+                // An earlier build saved it without them. It would go to its first event.
+                let aim = serde_json::from_value(p.payload["aim"].clone()).unwrap_or_default();
+                let p = &mut self.proposals[i];
+                (p.item, p.reply) = aim;
+            }
             let p = &self.proposals[i];
             let binding = &p.payload["binding"];
             if p.status == Status::Pending

@@ -13,6 +13,8 @@ pub(super) struct Store {
     db: Database,
     _lock: ProfileLock,
 }
+/// What v0.3.0 had stored for a bridge, and for the one that it replaced.
+type OldBridge = (Option<Box<V03>>, Option<Box<V03>>);
 // Explicit unlock avoids a racing child inheriting the open file description
 // during fork, delaying a rapid close and reopen until exec.
 struct ProfileLock(File);
@@ -76,6 +78,7 @@ fn check_link(path: &Path) -> Result<(), String> {
 pub(super) const ARM3: i32 = 0x4152_4d33;
 fn is_v03(path: &Path) -> Result<bool, String> {
     check_link(path)?;
+    let err = cannot_open(path);
     let db = Database::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(err)?;
     let id: i32 = db
         .pragma_query_value(None, "application_id", |row| row.get(0))
@@ -93,18 +96,34 @@ fn check_destination(dir: &Path, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-// The profile lock excludes other writers. Fold any committed WAL pages
-// into the main file before changing its name.
+fn in_use(path: &Path) -> String {
+    let path = import::shown(path);
+    format!("Another program has {path} open. Close it, then try again.")
+}
+fn cannot_open(path: &Path) -> impl Fn(rusqlite::Error) -> String + Copy {
+    move |e| match e.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::DatabaseBusy) => in_use(path),
+        _ => format!("Cannot open {}: {e}", import::shown(path)),
+    }
+}
+
+// Fold any committed WAL pages into the main file before changing its name.
+// The profile lock excludes only other windows, not every program.
 fn checkpoint(source: &Path) -> Result<(), String> {
     check_link(source)?;
+    let err = cannot_open(source);
     let db = Database::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(err)?;
     let busy: i32 = db
         .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
         .map_err(err)?;
-    if busy != 0 {
-        return Err("Close the previous workspace before moving it.".into());
+    db.close().map_err(|(_, e)| err(e))?;
+    // The last program that closes the database removes its WAL.
+    let mut wal = source.as_os_str().to_owned();
+    wal.push("-wal");
+    if busy != 0 || Path::new(&wal).exists() {
+        return Err(in_use(source));
     }
-    db.close().map_err(|(_, e)| err(e))
+    Ok(())
 }
 
 fn default_profile(root: &Path) -> Result<PathBuf, String> {
@@ -240,6 +259,21 @@ impl Store {
             log_wakes,
             guidelines
         );
+        if let Some(mut bridges) = store.rows::<HashMap<Id, OldBridge>>("imported")?.pop() {
+            s.imported = true;
+            for c in &mut s.connections {
+                let own = dir.join("bridges").join(&c.credential);
+                let renewed = c.builtin().is_some() && own.join("settings.json").exists();
+                if let (Some(w), Some((v03, old))) = (&mut c.wire, bridges.remove(&c.id)) {
+                    // The person set it up again where an earlier build looks for its settings.
+                    (w.v03, w.replaced) = if renewed {
+                        (None, v03.or(old))
+                    } else {
+                        (v03, old)
+                    };
+                }
+            }
+        }
         Ok((store, s))
     }
     fn rows<T: DeserializeOwned>(&self, kind: &str) -> Result<Vec<T>, String> {
@@ -270,6 +304,14 @@ impl Store {
         let tx = self.db.transaction().map_err(err)?;
         // Record sets and transient indicators are skipped by State's serializer.
         write(&tx, "metadata", 0, s)?;
+        if s.imported {
+            // Earlier builds drop what they don't know from the records that they save, but
+            // leave rows of other kinds alone.
+            let wires = s.connections.iter();
+            let wires = wires.filter_map(|c| Some((c.id, c.wire.as_ref()?)));
+            let bridges: HashMap<_, _> = wires.map(|(id, w)| (id, (&w.v03, &w.replaced))).collect();
+            write(&tx, "imported", 0, &bridges)?;
+        }
         fn changes<T: Clone + PartialEq + Serialize>(
             tx: &rusqlite::Transaction,
             kind: &str,
@@ -324,6 +366,8 @@ impl Store {
 
 #[cfg(test)]
 mod links;
+#[cfg(test)]
+mod moves;
 #[cfg(test)]
 mod tests {
     use super::*;

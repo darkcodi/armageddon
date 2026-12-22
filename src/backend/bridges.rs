@@ -639,6 +639,10 @@ impl State {
         if a.aim.facts.is_object() {
             row.payload["facts"] = a.aim.facts.clone();
         }
+        if row.item.is_some() || row.reply.is_some() {
+            // For `date_drafts`. An earlier build that saves the draft keeps only its payload.
+            row.payload["aim"] = serde_json::json!([row.item, row.reply]);
+        }
         row
     }
     // An agent waits for its own answer, so another agent can look up the same thing.

@@ -1,5 +1,10 @@
 //! A workspace as v0.3.0 wrote it, opened by this version. Its bridges are in
 //! `protocol/tests/v03.rs`.
+mod decisions;
+mod older;
+pub(crate) mod once;
+mod questions;
+
 use crate::{
     backend::{Backend, bridges, import::shown, store::Store, tests::isolated_cli},
     domain::*,

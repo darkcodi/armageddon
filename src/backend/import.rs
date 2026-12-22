@@ -422,12 +422,15 @@ impl Reader<'_> {
     /// Decisions are history. An open one can't be approved here, because its
     /// checks were v0.3.0's.
     fn decisions(&mut self) -> Vec<Decision> {
+        // The person's own words have no context. The draft that they changed does.
         let sql = format!(
             "SELECT p.created_at, p.workstream_id, p.bridge_id, p.kind, p.suggestion, p.state,
                  p.about, p.place, p.target, r.payload,
                  (SELECT json_group_array(json_array(e.value->>'$.bridge',
                       e.value->>'$.event.id', e.value->>'$.event.subject'))
-                  FROM json_each(r.context, '$.events') e) AS events
+                  FROM json_each((SELECT d.context FROM revisions d
+                      WHERE d.proposal_id=p.id AND d.n<=p.revision AND d.context IS NOT NULL
+                      ORDER BY d.n DESC LIMIT 1), '$.events') e) AS events
              FROM proposals p LEFT JOIN revisions r ON r.proposal_id=p.id AND r.n=p.revision
              ORDER BY p.seq DESC LIMIT {}",
             DECISIONS + 1
@@ -689,9 +692,22 @@ impl Reader<'_> {
              ORDER BY e.at DESC, e.session_seq DESC, e.n DESC LIMIT {}",
             2 * MESSAGES
         );
-        // What Lead wrote in one go is one message, up to the next draft or turn.
+        // A question that still waited is history too, because the agent that asked is gone.
+        let asked = format!(
+            "SELECT s.workstream_id, a.session_seq, a.asked_at AS at, a.what, a.ended_at,
+                 coalesce(a.answer->>'$.text',
+                     a.what->>('$.choices['||(a.answer->>'$.index')||'].title')) AS answer
+             FROM agent_asks a JOIN agent_sessions s ON s.seq=a.session_seq
+             WHERE s.kind='lead' AND a.kind='question' AND a.state_name IN ('waiting','answered')
+             ORDER BY a.asked_at DESC, a.seq DESC LIMIT {MESSAGES}"
+        );
+        let mut rows = self.rows("questions", &asked);
+        rows.extend(self.rows("chats", &sql));
+        rows.reverse();
+        rows.sort_by_key(|row| n(&row["at"]));
+        // What Lead wrote in one go is one message, up to the next draft, question or turn.
         let mut open: BTreeMap<i64, (i64, Id, &str, String)> = BTreeMap::new();
-        for row in self.rows("chats", &sql).iter().rev() {
+        for row in &rows {
             let Some(&id) = self.streams.get(s(&row["workstream_id"])) else {
                 continue;
             };
@@ -710,6 +726,16 @@ impl Reader<'_> {
             said.extend(open.remove(&session));
             if entry["entry"] == "you" {
                 said.push((at, id, "You", text.into()));
+            }
+            let what = parsed(&row["what"]);
+            if let Some(question) = what["question"].as_str() {
+                let choices = what["choices"].as_array().into_iter().flatten();
+                let lines = std::iter::once(question).chain(choices.map(|c| s(&c["title"])));
+                let text = lines.collect::<Vec<_>>().join("\n• ");
+                said.push((at, id, "Lead", text));
+            }
+            if let Some(answer) = row["answer"].as_str() {
+                said.push((n(&row["ended_at"]), id, "You", answer.into()));
             }
         }
         said.extend(open.into_values());
@@ -1020,9 +1046,12 @@ impl State {
             }
             self.detach_from_suggestion(id);
         }
-        for e in &mut added {
-            for field in [stale::COMMIT, stale::STATUS] {
-                if self.latest(e, field, base).is_some() {
+        let item = |e: &Event| Some((e.connection, stale::item(&e.data)?.to_owned()));
+        for field in [stale::COMMIT, stale::STATUS] {
+            let read = |e: &&Event| stale::known(e, field, base).is_some();
+            let here: HashSet<_> = self.events.iter().filter(read).filter_map(item).collect();
+            for e in &mut added {
+                if item(e).is_some_and(|item| here.contains(&item)) {
                     stale::older(e, field);
                 }
             }

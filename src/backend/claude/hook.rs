@@ -128,13 +128,17 @@ pub fn run(args: Args) -> ExitCode {
         .and_then(|()| stdout.flush())
         .is_err()
     {
-        // Exit 2 blocks the call too; its reason goes on stderr.
+        // Exit 2 blocks the call too; its reason goes on stderr. `eprintln!` would end this with
+        // another code if nobody reads that either, and the call would go on.
         let reason = out
             .pointer("/hookSpecificOutput/permissionDecisionReason")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("refused");
-        eprintln!("{reason}");
+        let _ = writeln!(io::stderr(), "{reason}");
         return ExitCode::from(2);
     }
     ExitCode::SUCCESS
 }
+
+#[cfg(test)]
+mod tests;

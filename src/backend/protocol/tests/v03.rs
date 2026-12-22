@@ -146,6 +146,39 @@ fn a_built_in_bridge_goes_on_with_its_old_settings_and_token() {
 }
 
 #[test]
+fn a_resumed_bridge_finds_its_settings_again_after_an_earlier_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _rx, id, url, _) = back(dir.path(), "");
+    let c = app.state.connection(id).unwrap().clone();
+    drop(app);
+    // It started the bridge in a folder of its own, where nothing is set up.
+    let own = dir.path().join("bridges").join(&c.credential);
+    fs::create_dir(&own).unwrap();
+    import::tests::once::save_with_an_earlier_build(dir.path());
+    let address = |id| {
+        let (mut app, rx, _) = engine(dir.path());
+        app.tick_bridges();
+        let wire = |s: &State| s.connection(id).unwrap().wire.clone().unwrap();
+        pump(&mut app, &rx, |s| wire(s).settings.is_some());
+        let w = wire(&app.state);
+        (
+            w.settings.unwrap().values.get("base_url").cloned(),
+            w.v03,
+            w.replaced,
+        )
+    };
+    let v03 = c.wire.unwrap().v03;
+    assert!(v03.is_some());
+    assert_eq!(address(id), (Some(json!(url)), v03.clone(), None));
+
+    // What the person set up there since is newer. The rest only matters for a disconnect.
+    let settings = json!({"revision":1,"values":{"base_url":"http://127.0.0.1:9"}});
+    fs::write(own.join("settings.json"), settings.to_string()).unwrap();
+    import::tests::once::save_with_an_earlier_build(dir.path());
+    assert_eq!(address(id), (Some(json!("http://127.0.0.1:9")), None, v03));
+}
+
+#[test]
 fn a_resumed_bridge_goes_on_where_it_stopped_and_keeps_what_was_forbidden() {
     let dir = tempfile::tempdir().unwrap();
     let until = now() - 3 * 60 * 60;

@@ -8,6 +8,7 @@ use axum::{
 use std::sync::Mutex;
 
 mod again;
+mod detour;
 mod gitlab;
 mod jira;
 mod policy;

@@ -273,6 +273,33 @@ INSERT INTO agent_entries(session_seq,n,at,entry) VALUES(1,3,1796898720000000000
 INSERT INTO agent_entries(session_seq,n,at,entry) VALUES(1,4,1796898780000000000,'{"entry":"words","text":"I also drafted a reply to Dana."}');
 INSERT INTO agent_entries(session_seq,n,at,entry) VALUES(2,1,1796899260000000000,'{"entry":"words","text":"Three tests cover rounding."}');
 INSERT INTO agent_entries(session_seq,n,at,entry) VALUES(3,1,1796902320000000000,'{"entry":"words","text":"The retry loop has no upper bound."}');
+CREATE TABLE agent_asks (
+  seq         INTEGER PRIMARY KEY,
+  id          TEXT    NOT NULL UNIQUE,
+  session_seq INTEGER NOT NULL REFERENCES agent_sessions (seq),
+  run_seq     INTEGER NOT NULL REFERENCES agent_runs (seq),
+  ask_key     TEXT    NOT NULL CHECK (length(CAST(ask_key AS BLOB)) BETWEEN 1 AND 256),
+  kind        TEXT    NOT NULL CHECK (kind IN ('permission', 'question')),
+  what        TEXT    NOT NULL CHECK (json_valid(what) AND json_extract(what, '$.ask') IS kind),
+  rule        TEXT    CHECK (rule IS NULL OR json_valid(rule)),
+  asked_at    INTEGER NOT NULL,
+  state_name  TEXT    NOT NULL
+              CHECK (state_name IN ('waiting', 'answered', 'withdrawn', 'expired')),
+  answer      TEXT    CHECK (answer IS NULL OR json_valid(answer)),
+  answered_by TEXT    CHECK (answered_by IN ('you', 'rule')),
+  ended_at    INTEGER,
+  needs_you   INTEGER GENERATED ALWAYS AS (state_name = 'waiting') VIRTUAL,
+  UNIQUE (session_seq, ask_key),
+  CHECK ((rule IS NULL) = (json_extract(what, '$.always_allow') IS NULL)),
+  CHECK ((state_name = 'answered') = (answer IS NOT NULL)),
+  CHECK ((answer IS NULL) = (answered_by IS NULL)),
+  CHECK ((state_name = 'waiting') = (ended_at IS NULL)),
+  CHECK (ended_at IS NULL OR ended_at >= asked_at),
+  CHECK (answered_by IS NOT 'rule'
+         OR (kind = 'permission' AND json_extract(answer, '$.choice') IS 'allow_once')),
+  CHECK (state_name <> 'expired' OR kind = 'permission'),
+  CHECK (json_extract(answer, '$.choice') IS NOT 'always_allow' OR rule IS NOT NULL)
+) STRICT;
 CREATE TABLE agent_settings (
   singleton                        INTEGER PRIMARY KEY CHECK (singleton = 1),
   categorizer_model                TEXT    NOT NULL,

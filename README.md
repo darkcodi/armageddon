@@ -41,6 +41,6 @@ To use your own tools, sign in to [Claude Code](docs/claude-code.md), run `cargo
 
 ## Coming from v0.3.0
 
-The first start brings over your workstreams, events, decisions, guidelines and [bridges](docs/bridge-v1.md#existing-connections). Bridges stay paused until you resume them, and drafts that were still open need to be prepared again. If the old background service is running, Armageddon offers to stop it for good. If you stopped it yourself, run `armctl service uninstall`, or it starts again at the next login.
+The first start brings over your workstreams, events, decisions, guidelines and [bridges](docs/bridge-v1.md#existing-connections). Bridges stay paused until you resume them, and drafts that were still open need to be prepared again. If the old background service is running, Armageddon offers to stop it for good. If you stopped it yourself, run `armctl service uninstall`, or it starts again at the next login. If `data_dir` in v0.3.0's `config.toml` names another folder, always start Armageddon with `ARMAGEDDON_PROFILE` set to its full path.
 
 If you already use v0.4, select **Import from v0.3.0** in **Settings → Bridges** to add the old data to your workspace. The old database stays next to the new one as `armageddon-v0.3.db`. Delete it when you no longer need it.

@@ -2,7 +2,7 @@
 //! can say what keeps the workspace closed.
 use super::{service::Service, *};
 use crossbeam_channel::{Select, TryRecvError};
-use std::time::Instant;
+use std::{io::Write, time::Instant};
 
 type Opened = (Backend, Arc<State>);
 type Open = Arc<dyn Fn(Context) -> Result<Opened, String> + Send + Sync>;
@@ -107,7 +107,8 @@ impl Start {
             }
             Err(_) => return None,
         };
-        eprintln!("armageddon: {}", failed.text());
+        // `eprintln!` would end the app if nobody reads this.
+        let _ = writeln!(std::io::stderr(), "armageddon: {}", failed.text());
         self.phase = failed;
         None
     }

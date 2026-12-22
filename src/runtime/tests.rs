@@ -1,6 +1,7 @@
 use super::*;
 use crate::domain::{Event, Message, Workspace};
 use std::{fs, os::unix::fs::PermissionsExt, sync::atomic::Ordering};
+mod events;
 
 fn fixture(role: &str) -> AgentInput {
     AgentInput {

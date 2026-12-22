@@ -544,6 +544,7 @@ impl State {
                     let events = p.events.clone();
                     let recheck = p.recheck.clone();
                     self.message(stream, "Bridge", reply, events.clone(), None);
+                    let reply = self.messages.last().map(|m| m.id);
                     if self.stream(stream).is_some_and(|w| !w.archived) {
                         // Bound automatic continuations. An agent may ask for more
                         // context but cannot run an unbounded chain of lookups.
@@ -557,12 +558,14 @@ impl State {
                             .filter(|m| m.stream == stream && m.author == "Bridge")
                             .count();
                         if recent <= 3 {
-                            self.queue(
+                            let next = self.queue(
                                 stream,
                                 "Lead",
                                 "Use the latest bridge result to finish the investigation. Do not repeat the same read.".into(),
                                 events,
-                            ).recheck = recheck;
+                            );
+                            next.recheck = recheck;
+                            next.bridge_reply = reply;
                         }
                     }
                 } else {

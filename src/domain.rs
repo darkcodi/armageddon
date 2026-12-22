@@ -870,6 +870,10 @@ pub struct AgentInput {
     pub pending_streams: Vec<PendingStream>,
     pub corrections: Vec<Correction>,
     #[serde(skip)]
+    pub linked: BTreeMap<Id, Vec<serde_json::Value>>, // latest items by workstream
+    #[serde(skip)]
+    pub started: BTreeMap<Id, String>, // what the person asked for at its start
+    #[serde(skip)]
     pub log_groups: Vec<crate::splunk::Group>,
     pub events: Vec<Event>,
     pub history: Vec<Message>,

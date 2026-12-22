@@ -1,4 +1,5 @@
 use super::*;
+use crate::event;
 use domain::{Batch, Message, Task};
 
 fn draft<'a>(v: &'a mut Live, s: &State, id: Id) -> &'a mut Composer {
@@ -115,18 +116,18 @@ impl Desktop<'_> {
             let selected = d.events.contains(key);
             let e = self.s.event(*key);
             let valid = e.is_some_and(|e| id == 0 || e.links.contains(&id));
-            let title = e.map_or("Unavailable", |e| &e.data.title);
+            let title = e.map_or("Unavailable".into(), event::headline);
             let detail = if !valid {
-                "No longer linked"
+                "No longer linked".into()
             } else {
-                e.map_or("", |e| &e.data.body)
+                e.map_or(String::new(), |e| event::byline(e, &e.data.body))
             };
             let glyph = e.map_or("events", |e| events::source_icon(e.source));
             let click = a.row(
                 &format!("ref-{key}"),
                 glyph,
                 &format!("#{key}   {title}"),
-                detail,
+                &detail,
                 if selected { "Remove" } else { "Reference" },
                 if valid { a.t.muted } else { a.t.orange },
             );
@@ -354,6 +355,26 @@ impl Desktop<'_> {
             a.y = r.bottom() + 5.;
             self.evidence(a, &m.events);
         } else {
+            let (mut text, mut end) = (&m.text, a.end());
+            if m.author == "Bridge" {
+                let answer = self.v.answers.entry(m.id);
+                let (brief, open) = answer.or_insert_with(|| (event::digest(text), false));
+                if brief != text {
+                    let r = rect(x - 8., y - 4., w + 16., 36.);
+                    if t.hit(a.ui, r, &format!("answer-{}", m.id)) {
+                        *open = !*open;
+                        // A chat stays at its end. Leave it, to begin at the start of the text.
+                        let still = style::ScrollAnimation::none();
+                        a.ui.scroll_with_delta_animation(vec2(0., 1.), still);
+                    }
+                    let glyph = if *open { "down" } else { "arrow" };
+                    icon(&p, glyph, pos2(end - 8., y + 14.), 16., t.subtle);
+                    end -= 24.;
+                    if !*open {
+                        text = brief;
+                    }
+                }
+            }
             let at = pos2(x + 15., y + 14.);
             if m.stream == 0 {
                 sorting_hat(&p, at, 2.25, t.dark);
@@ -366,8 +387,8 @@ impl Desktop<'_> {
                 &m.author
             };
             fit(&p, x + 45., y + 14., name, w - 218., 16., "B", t.text);
-            right(&p, a.end(), y + 14., &timestamp(m.at), 13., t.subtle);
-            a.y = para(&p, x + 45., y + 37., w - 45., &m.text, 16., t.text);
+            right(&p, end, y + 14., &timestamp(m.at), 13., t.subtle);
+            a.y = para(&p, x + 45., y + 37., w - 45., text, 16., t.text);
             self.evidence(a, &m.events);
         }
         a.y += 25.;

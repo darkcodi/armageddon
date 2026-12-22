@@ -63,6 +63,8 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
             ("proposals", Queue),
             ("linked-events", Events(Some(checkout))),
             ("reference", Attach(checkout)),
+            ("answer", Chat(sdk)),
+            ("answer-events", Events(Some(sdk))),
             ("agents", Agents(checkout)),
             ("events", Events(None)),
             ("relink", Events(None)),
@@ -102,6 +104,9 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
             if name == "undelivered" {
                 preview.connections.iter_mut().for_each(offline);
                 preview.troubled = preview.connections.iter().map(|c| c.id).collect();
+            }
+            if name.starts_with("answer") {
+                app.expanded = Some(discussion(&mut preview, sdk));
             }
             if name == "bridge-list" || screen == Bridge(0) {
                 preview.demo = false;
@@ -278,6 +283,76 @@ fn needs_you(s: &mut State, stream: Id, reply: Id) {
         }
         s.troubled.insert(c.id);
     }
+}
+
+/// A merge request as the GitLab bridge reports it, and the answer to a lookup of its
+/// discussion. Returns the remark that this was about.
+fn discussion(s: &mut State, stream: Id) -> Id {
+    use serde_json::json;
+    let at = domain::now();
+    let mut add = |title: &str, item: &str, who: &str, body: &str| {
+        s.next += 1;
+        let v1 = json!({"subject":"gitlab:mr:pay/api!118","subject_title":item,
+            "actor":{"name":who},"location":{"label":"pay/api"},
+            "fields":if body.starts_with("nit") {json!({"path":"src/client.rs","line":118})} else {json!({})}});
+        s.events.push(domain::Event {
+            id: s.next,
+            source: Source::GitLab,
+            links: vec![stream],
+            received: at,
+            data: domain::Delivery {
+                title: title.into(),
+                body: body.into(),
+                at,
+                url: "https://gitlab.example.com/pay/api/-/merge_requests/118".into(),
+                target: json!({"v1":v1}),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        s.next
+    };
+    let item = "!118 Retry budget for the payment client";
+    add("Merged", "!121 Remove the old retry flag", "Sam Patel", "");
+    add(
+        "Pipeline failed: lint, test_proration",
+        "Pipeline #77 of !118 Retry budget for the payment client",
+        "",
+        "",
+    );
+    let mut ids = vec![];
+    for (who, text) in [
+        ("Dana Kim", "Can you look at this before the release?"),
+        (
+            "Priya Nair",
+            "Sure. Why does one budget cover all attempts, and what happens to a request that has used it up?",
+        ),
+        (
+            "Dana Kim",
+            "It fails at once and says so. Before this, five retries could take 25 seconds.",
+        ),
+        ("Priya Nair", "Makes sense."),
+        ("Dana Kim", "Added a test for a slow first attempt."),
+        ("Sam Patel", "Works on staging."),
+        ("Priya Nair", "nit: call it `budget`"),
+    ] {
+        ids.push(add(item, item, who, text));
+    }
+    let id = ids.last().copied().unwrap_or_default();
+    let events: Vec<_> = ids.iter().filter_map(|id| s.event(*id)).collect();
+    let rows = crate::event::views(&events, 4096, 65536, true);
+    s.next += 1;
+    let answer = domain::Message {
+        id: s.next,
+        stream,
+        at,
+        author: "Bridge".into(),
+        text: json!({"events":rows}).to_string(),
+        events: vec![id],
+        proposal: None,
+    };
+    s.messages.push(answer);
+    id
 }
 
 fn paint(

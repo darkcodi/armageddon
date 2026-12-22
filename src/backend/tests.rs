@@ -603,10 +603,12 @@ pub(super) fn isolated_cli(test: &str, script: &str, agent: &str) -> bool {
     // MCP configuration or shell startup files from the developer's account.
     use std::{fs, os::unix::fs::PermissionsExt};
     const MARKER: &str = "ARMAGEDDON_TEST_WORKFLOW_CHILD";
-    if std::env::var_os(MARKER).is_some() {
+    if let Some(ran) = std::env::var_os(MARKER) {
+        fs::write(ran, "").unwrap();
         return true;
     }
     let dir = tempfile::tempdir().unwrap();
+    let ran = dir.path().join("ran");
     let agent_path = dir.path().join("agent");
     fs::write(&agent_path, agent).unwrap();
     fs::set_permissions(&agent_path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -616,12 +618,14 @@ pub(super) fn isolated_cli(test: &str, script: &str, agent: &str) -> bool {
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .env_clear()
         .env("HOME", dir.path())
-        .env(MARKER, "1")
+        .env(MARKER, &ran)
         .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
         .args(["--exact", test, "--nocapture"])
         .status()
         .unwrap();
     assert!(status.success());
+    // A name that no test has would pass without running anything.
+    assert!(ran.exists(), "There is no test {test}");
     false
 }
 

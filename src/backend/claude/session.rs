@@ -142,9 +142,6 @@ fn payload(
             map.remove(k);
         }
     }
-    if let Some(body) = &input.bridge_reply {
-        data["bridge_result"] = json!(body);
-    }
     data["workstream"] = json!(host::ws(w.id));
     data["folders"] = json!(w.folders);
     data["write_folders"] = json!(spec.write_dirs);
@@ -243,6 +240,7 @@ async fn once(
     } else {
         agent::subagent::SYSTEM_PROMPT
     };
+    let system = format!("{system}\n\n{}", crate::event::ABOUT);
     let model = if task.model.is_empty() {
         input
             .settings

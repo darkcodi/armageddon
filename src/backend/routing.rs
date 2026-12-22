@@ -1,5 +1,6 @@
 //! The Hat groups evidence. Only the user can create or merge a workstream.
 use super::*;
+use crate::event;
 use std::collections::{BTreeMap, BTreeSet};
 use workspace::{current, stale, text};
 
@@ -19,12 +20,7 @@ impl State {
                     .rev()
                     .take(3)
                     .filter_map(|id| self.event(*id))
-                    .map(|e| {
-                        format!("{} · {} · {}", e.source.name(), e.data.title, e.data.body)
-                            .chars()
-                            .take(160)
-                            .collect()
-                    })
+                    .map(event::snippet)
                     .collect();
                 Some(PendingStream {
                     key,
@@ -49,11 +45,60 @@ impl State {
             .take(12)
             .map(|e| Correction {
                 source: e.source,
-                title: e.data.title.chars().take(200).collect(),
+                title: event::headline(e).chars().take(200).collect(),
                 removed: e.removed_links.clone(),
                 links: e.links.clone(),
             })
             .collect();
+        input.linked = self.items();
+        input.started = self.starts();
+    }
+
+    /// The words that the person began an active workstream with. A new one has nothing else.
+    fn starts(&self) -> BTreeMap<Id, String> {
+        let mut first = BTreeMap::new();
+        for m in &self.messages {
+            first.entry(m.stream).or_insert(m);
+        }
+        let active = self.streams.iter().rev().filter(|w| !w.archived).take(80);
+        let texts = active.filter_map(|w| {
+            let m = first.get(&w.id).filter(|m| m.author == "You")?;
+            Some((w.id, event::line(&m.text, 200)))
+        });
+        texts.collect()
+    }
+
+    /// What each active workstream is about: its latest items. They let the sorter recognize
+    /// news about them, whatever the workstream is called.
+    fn items(&self) -> BTreeMap<Id, Vec<serde_json::Value>> {
+        let active = self.streams.iter().filter(|w| !w.archived);
+        let mut places: BTreeMap<_, _> = active.map(|w| (w.id, None)).collect();
+        let mut streams = vec![]; // the most recently active one first
+        for e in self.events.iter().rev() {
+            for id in &e.links {
+                if let Some(place) = places.get_mut(id) {
+                    let at = *place.get_or_insert_with(|| {
+                        streams.push((*id, vec![]));
+                        streams.len() - 1
+                    });
+                    event::add_item(&mut streams[at].1, e);
+                }
+            }
+        }
+        // With many workstreams each gets its newest item before any gets a second one.
+        let mut room = 48 * 1024;
+        let mut items = BTreeMap::<_, Vec<_>>::new();
+        for n in 0..8 {
+            for (id, list) in &streams {
+                let Some(item) = list.get(n) else { continue };
+                let size = event::size(item) + 1;
+                if size <= room {
+                    room -= size;
+                    items.entry(*id).or_default().push(item.clone());
+                }
+            }
+        }
+        items
     }
 
     pub(super) fn resort(&mut self, event: Id, revision: u64) -> Result<(), String> {
@@ -86,7 +131,7 @@ impl State {
             .events
             .iter()
             .find(|e| e.id == p.events[0])
-            .map(|e| e.data.title.clone())
+            .map(event::headline)
             .unwrap_or_default();
         if let Some(m) = self.messages.iter_mut().find(|m| m.proposal == Some(p.id)) {
             m.events.clone_from(&p.events);
@@ -176,10 +221,8 @@ impl State {
                 let name = text(rows[first].propose.trim(), 200)?;
                 let target = self
                     .event(rows[first].event)
-                    .ok_or("Missing routing event")?
-                    .data
-                    .title
-                    .clone();
+                    .map(event::headline)
+                    .ok_or("Missing routing event")?;
                 let id = self.propose(Proposal {
                     events: ids,
                     target,
@@ -275,7 +318,7 @@ impl State {
                         change: Change::Route(r.links),
                         events: vec![r.event],
                         base: event.revision,
-                        target: event.data.title.clone(),
+                        target: event::headline(event),
                         ..Default::default()
                     });
                 }

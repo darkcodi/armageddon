@@ -1,4 +1,5 @@
 use super::*;
+use crate::event;
 use domain::Event;
 
 impl Desktop<'_> {
@@ -72,11 +73,17 @@ impl Desktop<'_> {
             let top = a.y;
             let mut height = 62_f32.max(slots as f32 * 34. + 14.);
             let details = if open {
-                let text = format!(
-                    "{}  ·  {}\n{}\n\n{}\n\nReceived {}  ·  #{}",
+                let mut text = format!(
+                    "{}  ·  {}\n{}",
                     e.source.name(),
-                    data.scope,
-                    data.title,
+                    event::place(e),
+                    event::headline(e)
+                );
+                if let Some(who) = event::who(e) {
+                    text = format!("{text}\n{who}");
+                }
+                let text = format!(
+                    "{text}\n\n{}\n\nReceived {}  ·  #{}",
                     data.body,
                     timestamp(e.received),
                     e.id
@@ -143,8 +150,9 @@ impl Desktop<'_> {
                     source_link(a, left, a.y - 42., width, &data.url);
                 }
             } else {
-                fit(&p, left, top + 21., &data.title, width, 14., "M", t.text);
-                fit(&p, left, top + 42., &data.body, width, 13., "R", t.muted);
+                let (title, text) = (event::headline(e), event::byline(e, &data.body));
+                fit(&p, left, top + 21., &title, width, 14., "M", t.text);
+                fit(&p, left, top + 42., &text, width, 13., "R", t.muted);
             }
             if let Some(id) = stream {
                 let r = rect(target, top + 13., 34., 34.);
@@ -397,7 +405,7 @@ impl Desktop<'_> {
                 &p,
                 a.x + 33.,
                 r.center().y,
-                &format!("#{id}   {}", e.data.title),
+                &format!("#{id}   {}", event::byline(e, &event::headline(e))),
                 a.w - 65.,
                 14.,
                 "M",
@@ -415,7 +423,7 @@ impl Desktop<'_> {
                 let text = format!(
                     "{}  ·  {}\n{}",
                     timestamp(e.received),
-                    e.data.scope,
+                    event::place(e),
                     e.data.body
                 );
                 a.y = para(&p, a.x + 33., a.y + 5., a.w - 43., &text, 14., a.t.muted) + 12.;

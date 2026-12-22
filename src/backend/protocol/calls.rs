@@ -2,6 +2,7 @@
 //! Persist the exact envelope before the first POST. Recovery only queries
 //! an existing key, never replays an interrupted write.
 use super::*;
+use crate::event;
 use armageddon_agents::prompt::mask_tokens;
 use armageddon_bridge::client::{
     CallError, PreparedAction, PreparedRequest, RequestDelivery, TokioPacer,
@@ -624,6 +625,45 @@ impl Engine {
     }
 }
 
+/// What the agent gets for its lookup: the newest events, oldest first, or the result. An agent
+/// takes what it reads for everything there is, so the answer says when something is missing.
+fn answer(r: &p::RequestOutcome, mut events: Vec<&Event>) -> String {
+    const LIMIT: usize = 240 * 1024;
+    let found = events.len().max(r.events as usize);
+    events.sort_by_key(|e| (e.data.at, e.id));
+    let events = events.split_off(events.len().saturating_sub(100));
+    let room = if r.result.is_some() { LIMIT / 2 } else { LIMIT };
+    let mut rows = event::views(&events, p::limits::MAX_TEXT_BYTES, room, true);
+    let mut size: usize = rows.iter().map(|row| event::row_size(row) + 1).sum();
+    // A hundred very long names and references can be too much even without any text.
+    while size > room && !rows.is_empty() {
+        size -= event::row_size(&rows.remove(0)) + 1;
+    }
+    let mut shortened = rows.iter().any(|row| row.contains_key("shortened"));
+    let mut omitted = found - rows.len();
+    let mut answer = event::Row::new();
+    if let Some(result) = &r.result {
+        let mut result = json!(result);
+        let (cut, gone) = event::fit(&mut result, LIMIT - size);
+        shortened |= cut;
+        omitted += gone;
+        answer.insert("result".into(), result);
+    }
+    if r.result.is_none() || !rows.is_empty() {
+        answer.insert("events".into(), json!(rows));
+    }
+    if omitted > 0 {
+        answer.insert("omitted".into(), json!(omitted));
+    }
+    if shortened {
+        answer.insert("shortened".into(), json!(true));
+    }
+    if omitted > 0 || shortened {
+        answer.insert("note".into(), json!("Not everything fits here. Ask for a smaller part if you need the rest, or say what you have not seen."));
+    }
+    Value::Object(answer).to_string()
+}
+
 pub(super) fn outcome(s: &mut State, id: Id, out: Outcome) -> Result<(), Code> {
     if !out.check().is_empty() {
         return Err(Code::InvalidField);
@@ -684,19 +724,11 @@ pub(super) fn outcome(s: &mut State, id: Id, out: Outcome) -> Result<(), Code> {
                     .and_then(|k| k.result_schema.as_ref());
                 validate(schema, v.as_value()).map_err(|_| Code::InvalidField)?;
             }
-            let results: Vec<_> = s
-                .events
-                .iter()
-                .filter(|e| e.connection == id && e.data.target["v1"]["request_id"] == key)
-                .take(30)
-                .map(|e| json!({"id":e.id,"title":e.data.title,"body":e.data.body}))
-                .collect();
             if r.status == p::requests::RequestStatus::Completed {
-                Ok(json!({"result":r.result,"events":results})
-                    .to_string()
-                    .chars()
-                    .take(16000)
-                    .collect())
+                let events = s.events.iter();
+                let events = events
+                    .filter(|e| e.connection == id && e.data.target["v1"]["request_id"] == key);
+                Ok(answer(r, events.collect()))
             } else {
                 Err(reason(r.error.as_ref(), LOOKUP_FAILED))
             }

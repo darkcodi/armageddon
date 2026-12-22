@@ -29,7 +29,7 @@ Armageddon supplies its own MCP tools for workstream context, event lookup, note
 
 ## Subagents and limits
 
-Ask the Lead to delegate a named task with read-only or editing access. Subagents have independent Claude sessions. Reply to a question or continue a saved task from **Agents**. The Lead receives the outcomes when the group finishes. A delayed bridge response returns to its requesting agent.
+Ask the Lead to delegate a named task with read-only or editing access. Subagents have independent Claude sessions. Reply to a question or continue a saved task from **Agents**. The Lead receives the outcomes when the group finishes. A delayed bridge response returns to its requesting agent. It can hold 100 entries and about 240 KiB, and tells the agent when something had to be left out.
 
 Send `/compact` by itself in a saved Lead or subagent session to compact the transcript manually. Claude Code also compacts automatically.
 

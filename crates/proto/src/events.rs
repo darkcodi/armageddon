@@ -12,7 +12,7 @@ use crate::ids::{EventId, Link, Name, OpaqueId, Ref, RequestId, ScanId, ScopeId}
 use crate::limits::{
     InvalidValue, MAX_ATTACHMENTS, MAX_CONTEXT_ITEMS, MAX_FIELD_LIST_ITEMS, MAX_FIELDS, MAX_REFS,
 };
-use crate::payloads::TextFormat;
+use crate::payloads::{Side, TextFormat};
 use crate::serde_util::{allow_null, is_default, or_default};
 use crate::text::{Bounded, ContextText, FieldString, Raw, Text};
 use crate::time::Timestamp;
@@ -478,6 +478,11 @@ impl Fields {
             approvals_required: self.count("approvals_required")?,
             path: self.string("path")?,
             line: self.count("line")?,
+            side: self.one_of(
+                "side",
+                "new or old",
+                &[("new", Side::New), ("old", Side::Old)],
+            )?,
             resolved: self.flag("resolved")?,
             pipeline_status: self.string("pipeline_status")?,
         })
@@ -570,6 +575,8 @@ pub struct ChangeFields {
     /// `change.commented`, for inline notes.
     pub path: Option<FieldString>,
     pub line: Option<u64>,
+    /// `old` for a removed line: `path` and `line` are those of the old file.
+    pub side: Option<Side>,
     pub resolved: Option<bool>,
     /// The head pipeline's status, in the source's own word, as a pipeline's `status` gives it
     /// (GitLab: `success`, `failed`, `running`…).
@@ -790,7 +797,7 @@ mod tests {
     fn well_known_fields_read_strictly() {
         let fields: Fields = serde_json::from_value(json!({
             "status": "Done", "labels": ["a", "b"], "from_status": "In Review", "to_status": "Done",
-            "state": "merged", "approvals": 2, "draft": false, "line": 118,
+            "state": "merged", "approvals": 2, "draft": false, "line": 118, "side": "old",
             "severity": "high", "value": 0.97, "threshold": 0.9, "count": 3
         }))
         .unwrap();
@@ -805,6 +812,7 @@ mod tests {
             (change.state, change.approvals, change.line, change.draft),
             (Some(ChangeState::Merged), Some(2), Some(118), Some(false))
         );
+        assert_eq!(change.side, Some(Side::Old));
         assert_eq!(fields.operations().unwrap().severity, Some(Severity::High));
 
         let wrong: Fields = serde_json::from_value(

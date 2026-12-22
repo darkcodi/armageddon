@@ -1,6 +1,7 @@
 //! Adapt the v0.3 MCP catalogue to coordinator transactions. A run owns its
 //! stream and account snapshot. Neither can be chosen by a tool argument.
 use super::*;
+use crate::event;
 use agent::{
     McpTool,
     mcp::{catalogue::*, host::ToolResult, *},
@@ -50,8 +51,45 @@ fn source(s: &State, r: &EventRef) -> Result<Id, String> {
             format!("No stored event matches the source {id}. Use the reference of an event you were given.")
         })
 }
-fn view(e: &Event) -> Value {
-    json!({"reference":reference(e),"event":e.id,"title":e.data.title,"body":e.data.body,"scope":e.data.scope,"at":e.data.at,"url":e.data.url})
+/// Claude Code takes only so much from one answer of a tool.
+fn rows(events: &[&Event], limit: usize, full: bool) -> Value {
+    let rows = event::views(events, limit, 48 * 1024, full);
+    let rows = rows.into_iter().zip(events).map(|(mut row, e)| {
+        row.insert("reference".into(), reference(e));
+        Value::Object(row)
+    });
+    rows.collect()
+}
+fn label(e: &Event) -> String {
+    format!("#{} {}", e.id, event::headline(e))
+}
+fn search(s: &State, t: &Task, a: &EventsSearch) -> Value {
+    let q = a.query.to_lowercase();
+    let found = s.events.iter().rev().filter(|e| {
+        e.links.contains(&t.stream)
+            && a.bridge
+                .as_ref()
+                .is_none_or(|b| b.as_str() == bridge(e.connection))
+            && a.from
+                .as_ref()
+                .is_none_or(|x| x.as_jiff().as_second() <= e.data.at)
+            && a.to
+                .as_ref()
+                .is_none_or(|x| x.as_jiff().as_second() > e.data.at)
+            && a.kind
+                .as_ref()
+                .is_none_or(|k| k.as_str() == "event" || e.data.target["v1"]["kind"] == k.as_str())
+            && event::mentions(e, &q)
+    });
+    let found: Vec<_> = found.take(a.limit.unwrap_or(20) as usize).collect();
+    rows(&found, 1024, false)
+}
+fn get(s: &State, t: &Task, a: &EventsGet) -> Result<Value, String> {
+    let mut found = vec![];
+    for r in &a.events {
+        found.push(s.event(resolve(s, t, r)?).ok_or("Missing event")?)
+    }
+    Ok(rows(&found, 64 * 1024, true))
 }
 fn refused(reason: String) -> ToolError {
     ToolError::Refused(Data::from(json!(reason)))
@@ -255,39 +293,10 @@ impl ToolHost for Host {
     }
     fn dropped(&self, _: &RunRef, _: McpTool, _: Option<CallKey>) {}
     fn events_search(&self, _: &RunRef, a: EventsSearch) -> BoxFuture<'_, ToolResult<Data>> {
-        self.read(move |s, t| {
-            let q = a.query.to_lowercase();
-            Ok(json!(
-                s.events
-                    .iter()
-                    .rev()
-                    .filter(|e| e.links.contains(&t.stream)
-                        && a.bridge
-                            .as_ref()
-                            .is_none_or(|b| b.as_str() == bridge(e.connection))
-                        && a.from
-                            .as_ref()
-                            .is_none_or(|x| x.as_jiff().as_second() <= e.data.at)
-                        && a.to
-                            .as_ref()
-                            .is_none_or(|x| x.as_jiff().as_second() > e.data.at)
-                        && a.kind.as_ref().is_none_or(|k| k.as_str() == "event")
-                        && (e.data.title.to_lowercase().contains(&q)
-                            || e.data.body.to_lowercase().contains(&q)))
-                    .take(a.limit.unwrap_or(20) as usize)
-                    .map(view)
-                    .collect::<Vec<_>>()
-            ))
-        })
+        self.read(move |s, t| Ok(search(s, t, &a)))
     }
     fn events_get(&self, _: &RunRef, a: EventsGet) -> BoxFuture<'_, ToolResult<Data>> {
-        self.read(move |s, t| {
-            let mut rows = vec![];
-            for r in a.events {
-                rows.push(view(s.event(resolve(s, t, &r)?).ok_or("Missing event")?))
-            }
-            Ok(json!(rows))
-        })
+        self.read(move |s, t| get(s, t, &a))
     }
     fn workstream_get(&self, _: &RunRef, a: WorkstreamGet) -> BoxFuture<'_, ToolResult<Data>> {
         self.read(move|s,t|{
@@ -543,7 +552,8 @@ impl ToolHost for Host {
                 let e = s.event(id).ok_or("Missing event")?;
                 events.push(id);
                 revisions.push(e.revision);
-                body.push_str(&format!("\n#{id} {}", e.data.title));
+                body.push('\n');
+                body.push_str(&label(e));
             }
             propose(
                 s,
@@ -559,3 +569,6 @@ impl ToolHost for Host {
         }
     );
 }
+
+#[cfg(test)]
+mod tests;

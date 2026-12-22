@@ -2,6 +2,7 @@
 //! a connected bridge by its reference. The payload, the checks and the card are all made from
 //! the v1 data that `State::destination` returns.
 use super::*;
+use crate::event;
 use p::text::{cleaned, is_escaped};
 use stale::changed as fresh;
 use std::borrow::Cow;
@@ -774,7 +775,7 @@ impl State {
                     || v1(e)["subject"] == data["subject"]
                     || e.data.key == to =>
             {
-                (cleaned(&e.data.title, 300), e.data.url.clone())
+                (cleaned(&event::headline(e), 640), e.data.url.clone())
             }
             (_, Some(e)) => self.heading(e.connection, to).unwrap_or_default(),
             _ => Default::default(),

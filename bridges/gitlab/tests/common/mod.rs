@@ -30,6 +30,8 @@ pub struct World {
     pub retry_after: Option<u64>,
     /// When true, `/118/versions` paginates forever so the client truncates it.
     pub truncate_versions: bool,
+    /// Where the remark 908 is, instead of line 118.
+    pub position: Option<Value>,
 }
 
 pub type Shared = Arc<Mutex<World>>;
@@ -234,14 +236,19 @@ pub async fn serve(
 ) -> (StatusCode, HeaderMap, String) {
     let path = uri.path().to_owned();
     let query = uri.query().unwrap_or_default().to_owned();
-    let (fail, retry_after, truncate_versions) = {
+    let (fail, retry_after, truncate_versions, position) = {
         let mut world = world.lock().unwrap();
         world.calls.push(format!("{method} {path}?{query}"));
         if method == Method::POST {
             let body = serde_json::from_str(&body).unwrap_or(Value::Null);
             world.posts.push((path.clone(), body));
         }
-        (world.fail, world.retry_after, world.truncate_versions)
+        (
+            world.fail,
+            world.retry_after,
+            world.truncate_versions,
+            world.position.clone(),
+        )
     };
     let mut headers = HeaderMap::new();
     if let Some((part, status)) = fail
@@ -286,7 +293,12 @@ pub async fn serve(
         };
     }
     match answer(&path, &query) {
-        Some((body, next)) => {
+        Some((mut body, next)) => {
+            if let Some(position) = position
+                && body[3]["id"] == "d908"
+            {
+                body[3]["notes"][0]["position"] = position;
+            }
             headers.insert("x-next-page", HeaderValue::from_static(next));
             (StatusCode::OK, headers, body.to_string())
         }

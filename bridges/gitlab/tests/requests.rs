@@ -201,6 +201,35 @@ async fn a_thread_is_every_event_of_the_mr() {
     assert_eq!(from_thread, from_scan);
 }
 
+/// A removed line exists only in the old file, so its remark names the side, line and path there.
+/// `change.comment` takes them like this.
+#[tokio::test]
+async fn a_remark_on_a_removed_line_says_which_side_it_is_on() {
+    let started = start().await;
+    let (old, new) = ("src/client.rs", "src/http/client.rs");
+    for (n, lines, expected) in [
+        (1, (Some(7), None), json!([old, 7, "old"])),
+        (2, (Some(7), Some(9)), json!([new, 9, null])),
+        (3, (None, Some(9)), json!([new, 9, null])),
+    ] {
+        started.world.lock().unwrap().position = Some(json!({
+            "old_path": old, "new_path": new, "old_line": lines.0, "new_line": lines.1
+        }));
+        let about = json!({"ref": "gitlab:mr:pay/api!118"});
+        completed(&started, n, "thread", about).await;
+        let events = answered(&started, n);
+        let remark = events
+            .iter()
+            .find(|e| e["id"] == "gitlab:note:pay/api!118:908")
+            .unwrap();
+        let fields = &remark["fields"];
+        assert_eq!(
+            json!([fields["path"], fields["line"], fields["side"]]),
+            expected
+        );
+    }
+}
+
 #[tokio::test]
 async fn search_gives_each_mr_once() {
     let started = start().await;

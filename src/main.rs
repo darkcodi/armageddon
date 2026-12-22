@@ -2,6 +2,7 @@
 mod art;
 mod backend;
 mod domain;
+mod event;
 mod live;
 mod providers;
 mod runtime;

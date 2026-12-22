@@ -1133,7 +1133,7 @@ GitLab's `success`, `failed`, `running`…).
 | --- | --- |
 | `change.opened` | Opened (in a watched project, or by the user) |
 | `change.review_requested` | The user was asked to review |
-| `change.commented` | A comment or discussion note. Fields: `path`, `line` (for inline notes), `resolved` |
+| `change.commented` | A comment or discussion note. Fields: `path`, `line` (for inline notes), `side` (`old` for a removed line, whose `path` and `line` are those of the old file; else `new` or absent), `resolved` |
 | `change.updated` | New commits (`head_sha`) or a changed description |
 | `change.approved` | An approval was given |
 | `change.unapproved` | An approval was withdrawn |

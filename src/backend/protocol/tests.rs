@@ -6,6 +6,8 @@ use armageddon_bridge::sdk::{
 };
 use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
+mod answers;
+mod events;
 
 mod away;
 mod drafts;

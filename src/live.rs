@@ -109,6 +109,8 @@ pub struct Live {
     batches: BTreeSet<Id>,
     latest_batch: Option<Id>,
     tasks: BTreeSet<Id>,
+    /// How each answer to a lookup begins, and whether all of it is open.
+    answers: BTreeMap<Id, (String, bool)>,
     limit: usize,
 }
 
@@ -150,6 +152,7 @@ impl Live {
             batches: BTreeSet::new(),
             latest_batch: None,
             tasks: BTreeSet::new(),
+            answers: BTreeMap::new(),
             limit: 100,
         }
     }

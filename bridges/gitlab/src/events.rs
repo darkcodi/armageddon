@@ -275,11 +275,21 @@ fn comment(view: &MrView<'_>, note: &Note, before: &[Note], at: Timestamp) -> Dr
         })
         .collect();
     if let Some(position) = &note.position {
-        if let Some(path) = position.new_path.as_ref().or(position.old_path.as_ref()) {
+        // A removed line has a number only in the old file, which can have another path.
+        let removed = position.new_line.is_none() && position.old_line.is_some();
+        let (path, other) = if removed {
+            (&position.old_path, &position.new_path)
+        } else {
+            (&position.new_path, &position.old_path)
+        };
+        if let Some(path) = path.as_ref().or(other.as_ref()) {
             draft.fields.insert("path".into(), json!(path));
         }
         if let Some(line) = position.new_line.or(position.old_line) {
             draft.fields.insert("line".into(), json!(line));
+        }
+        if removed {
+            draft.fields.insert("side".into(), json!("old"));
         }
     }
     if note.resolvable {

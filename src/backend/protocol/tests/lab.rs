@@ -73,7 +73,7 @@ def draft(bridge, kind, **payload): return call(tool("bridge_propose", bridge, k
 def propose(bridge, kind, sources, **payload):
     return call("propose_action", bridge="connection-%d" % bridge, kind=kind, payload=payload, why_now="Asked", sources=sources)
 def event(id): return next(e for e in data["events"] if e["id"] == id)
-def answered(): return json.loads(data["bridge_result"]) if isinstance(data["bridge_result"], str) else data["bridge_result"]
+def answered(): return data["bridge_result"]
 
 said = "Done"
 try:

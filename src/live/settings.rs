@@ -1,13 +1,5 @@
 use super::*;
 
-#[derive(Clone, PartialEq)]
-pub(super) struct ToolEdit {
-    permissions: BTreeMap<String, Policy>,
-    models: BTreeMap<String, String>,
-    concurrency: usize,
-    children: usize,
-}
-
 const BUILTINS: [(&str, &str); 6] = [
     (
         "Read",
@@ -53,14 +45,51 @@ fn tool_permissions(s: &Settings) -> BTreeMap<String, Policy> {
     permissions
 }
 
-impl ToolEdit {
-    fn from(s: &Settings) -> Self {
-        Self {
-            permissions: tool_permissions(s),
-            models: s.models.clone(),
-            concurrency: s.concurrency,
-            children: s.children,
+impl Live {
+    // A save can be confirmed after the user has switched pages.
+    pub(super) fn sync_settings(&mut self, s: &Settings) {
+        if let Some(tools) = &mut self.tools {
+            for (name, policy) in &s.tools {
+                if name.starts_with("mcp:") && !tools.contains_key(name) {
+                    tools.insert(name.clone(), *policy);
+                }
+            }
+            if *tools == s.tools {
+                self.tools = None;
+            }
         }
+        if self
+            .models
+            .as_ref()
+            .is_some_and(|draft| *draft == ModelSettings::from(s))
+        {
+            self.models = None;
+        }
+    }
+}
+
+pub(super) fn actions<T: Clone>(
+    bar: &Ui,
+    t: &Theme,
+    right: f32,
+    draft: &mut Option<T>,
+) -> Option<T> {
+    let dirty = draft.is_some();
+    let save = t.button(
+        bar,
+        rect(right - 142., 16., 142., 37.),
+        "Save changes",
+        "",
+        primary(dirty),
+    );
+    let shortcut = bar.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S));
+    if dirty && t.button(bar, rect(right - 235., 16., 88., 37.), "Discard", "", "") {
+        *draft = None;
+    }
+    if save || shortcut {
+        draft.clone()
+    } else {
+        None
     }
 }
 
@@ -193,13 +222,8 @@ impl Desktop<'_> {
     pub(super) fn tools(&mut self, a: &mut Page) {
         let p = a.ui.painter().clone();
         let t = a.t;
-        let current = ToolEdit::from(&self.s.settings);
-        let mut draft = self.v.tools.clone().unwrap_or_else(|| current.clone());
-        for (name, level) in &current.permissions {
-            if name.starts_with("mcp:") {
-                draft.permissions.entry(name.clone()).or_insert(*level);
-            }
-        }
+        let current = tool_permissions(&self.s.settings);
+        let mut draft = self.v.tools.take().unwrap_or_else(|| current.clone());
         a.heading(
             "MCP & Tools",
             "Set Claude Code permissions for Leads and subagents.",
@@ -213,7 +237,7 @@ impl Desktop<'_> {
                 key
             };
             label(&p, a.x, a.y + 28., name, 16., "M", t.text);
-            if let Some(policy) = draft.permissions.get_mut(key) {
+            if let Some(policy) = draft.get_mut(key) {
                 ask_switch(a, key, policy);
             }
             a.y += 48.;
@@ -232,7 +256,7 @@ impl Desktop<'_> {
             "Refresh reads server names from your Claude profile. Enabled servers start with each session and may run with your user permissions. Ask reviews each tool call. Enable only trusted servers."
         });
         a.y += 15.;
-        for (name, policy) in &mut draft.permissions {
+        for (name, policy) in &mut draft {
             let Some(server) = name.strip_prefix("mcp:") else {
                 continue;
             };
@@ -251,29 +275,36 @@ impl Desktop<'_> {
             ask_switch(a, name, policy);
             a.y += 56.;
         }
-        a.y += 20.;
+        self.v.tools = (draft != current).then_some(draft);
+    }
+
+    pub(super) fn models(&mut self, a: &mut Page) {
+        let p = a.ui.painter().clone();
+        let t = a.t;
+        let current = ModelSettings::from(&self.s.settings);
+        let mut draft = self.v.models.take().unwrap_or_else(|| current.clone());
+        a.heading(
+            "Models & Sessions",
+            "Choose a model for each role and set how many sessions can run at once.",
+        );
         a.subhead("Models");
-        for (role, name) in [
-            ("Sort", "Sorting Hat"),
-            ("Lead", "Lead"),
-            ("Subagent", "Subagents"),
+        for (role, name, default) in [
+            ("Sort", "Sorting Hat", "haiku"),
+            ("Lead", "Lead", "opus"),
+            ("Subagent", "Subagents", "sonnet"),
         ] {
             label(&p, a.x, a.y + 18., name, 16., "M", t.text);
-            let current = draft
+            let selected = draft
                 .models
                 .get(role)
                 .map(String::as_str)
-                .unwrap_or(match role {
-                    "Sort" => "haiku",
-                    "Subagent" => "sonnet",
-                    _ => "opus",
-                });
+                .unwrap_or(default);
             if let Some(model) = t.segments(
                 a.ui,
                 role,
                 a.end(),
                 a.y,
-                current,
+                selected,
                 [
                     ("haiku", "Haiku", 76.),
                     ("sonnet", "Sonnet", 82.),
@@ -281,11 +312,18 @@ impl Desktop<'_> {
                 ]
                 .into_iter(),
             ) {
-                draft.models.insert(role.into(), model.into());
+                if model == default && !current.models.contains_key(role) {
+                    draft.models.remove(role);
+                } else {
+                    draft.models.insert(role.into(), model.into());
+                }
             }
             a.y += 50.;
         }
+        a.y += 16.;
         a.subhead("Parallel sessions");
+        a.note("Subagents count toward the total. Set their limit to 0 to disable them.");
+        a.y += 16.;
         for (name, value, first, last) in [
             ("Total", &mut draft.concurrency, 1usize, 6usize),
             ("Subagents", &mut draft.children, 0, 4),
@@ -307,33 +345,7 @@ impl Desktop<'_> {
             }
             a.y += 50.;
         }
-        self.v.tools = (draft != current).then_some(draft);
-    }
-
-    pub(super) fn tool_actions(&mut self, bar: &Ui, t: &Theme, right: f32) {
-        let dirty = self.v.tools.is_some();
-        let save = t.button(
-            bar,
-            rect(right - 142., 16., 142., 37.),
-            "Save changes",
-            "",
-            primary(dirty),
-        );
-        let shortcut = bar.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S));
-        if (save || shortcut)
-            && let Some(draft) = &self.v.tools
-        {
-            let mut settings = self.s.settings.clone();
-            settings.tools.clone_from(&draft.permissions);
-            settings.models.clone_from(&draft.models);
-            settings.concurrency = draft.concurrency;
-            settings.children = draft.children;
-            (self.send)(Command::Configure(settings));
-        }
-        let discard = dirty && t.button(bar, rect(right - 235., 16., 88., 37.), "Discard", "", "");
-        if discard {
-            self.v.tools = None;
-        }
+        self.v.models = (draft != current).then_some(draft);
     }
 
     pub(super) fn guidelines(&mut self, a: &mut Page) {

@@ -224,7 +224,7 @@ fn bridge_setup_masks_and_clears_the_token() {
 #[test]
 fn agents_need_no_setup_and_sort_now_runs_directly() {
     let mut h = Harness::new(State::default());
-    for screen in [Home, New, Tools, Chat(0)] {
+    for screen in [Home, New, Tools, Models, Chat(0)] {
         h.live.go(screen);
         let labels = h.frame(vec![]);
         for (text, _) in labels {
@@ -247,24 +247,102 @@ fn agents_need_no_setup_and_sort_now_runs_directly() {
 }
 
 #[test]
-fn tools_settings_keep_parallel_sessions_without_spending_controls() {
+fn models_and_parallel_sessions_have_their_own_page_without_spending_controls() {
     let mut h = Harness::new(state());
-    h.size.y = 2200.;
-    h.live.go(Tools);
-    let labels = h.frame(vec![]);
+    h.label("Settings");
+    h.label("MCP & Tools");
+    h.size.y = 1800.;
+    let tools = h.frame(vec![]);
+    h.label("Models & Sessions");
+    assert_eq!(h.live.screen, Models);
+    let models = h.frame(vec![]);
     for name in ["Models", "Parallel sessions"] {
-        assert!(labels.iter().any(|(text, _)| text == name));
+        assert!(models.iter().any(|(text, _)| text == name));
+        assert!(!tools.iter().any(|(text, _)| text == name));
     }
-    for (text, _) in labels {
+    for name in ["Built-in tools", "MCP servers", "Refresh"] {
+        assert!(tools.iter().any(|(text, _)| text == name));
+        assert!(!models.iter().any(|(text, _)| text == name));
+    }
+    for (text, _) in tools.iter().chain(&models) {
         assert!(!matches!(
             text.as_str(),
             "Spending limits" | "Budget per turn" | "All agents per day"
         ));
         assert!(!text.contains("reserved or unconfirmed"));
     }
+    h.label("Back to workspace");
+    assert_eq!(h.live.screen, Chat(5));
+}
+
+#[test]
+fn settings_saves_are_independent_before_either_is_confirmed() {
+    let mut demo = crate::backend::demo::Demo::new().unwrap();
+    let mut h = Harness::new(demo.state().clone());
+    h.label("Settings");
+    h.label("MCP & Tools");
+    h.label("Ask");
+    h.label("Models & Sessions");
+    h.label("Sonnet");
+    h.label("5");
     h.label("0");
     h.label("Save changes");
-    assert!(matches!(h.commands.last(), Some(Command::Configure(s)) if s.children == 0));
+    h.label("MCP & Tools");
+    h.label("Save changes");
+    assert_eq!(h.commands.len(), 2);
+
+    demo.submit(h.commands.remove(0));
+    h.state = demo.state().clone();
+    h.frame(vec![]);
+    let s = &h.state.settings;
+    assert_eq!(s.models["Sort"], "sonnet");
+    assert_eq!((s.concurrency, s.children), (5, 0));
+    assert_eq!(s.tools["Read"], Policy::Always);
+    assert!(h.live.models.is_none() && h.live.tools.is_some());
+
+    demo.submit(h.commands.pop().unwrap());
+    h.state = demo.state().clone();
+    h.frame(vec![]);
+    let s = &h.state.settings;
+    assert_eq!(s.tools["Read"], Policy::Ask);
+    assert_eq!(s.models["Sort"], "sonnet");
+    assert_eq!((s.concurrency, s.children), (5, 0));
+    assert!(h.live.models.is_none() && h.live.tools.is_none());
+}
+
+#[test]
+fn discard_and_save_shortcut_only_affect_the_active_settings_page() {
+    let mut h = Harness::new(state());
+    h.label("Settings");
+    h.label("Models & Sessions");
+    h.label("Sonnet");
+    h.label("Haiku");
+    h.label("Save changes");
+    assert!(h.commands.is_empty());
+    h.label("0");
+    h.label("MCP & Tools");
+    h.label("Ask");
+    h.label("Discard");
+    assert!(h.live.tools.is_none() && h.live.models.is_some());
+    h.label("Ask");
+    h.label("Models & Sessions");
+    h.label("Discard");
+    assert!(h.live.models.is_none() && h.live.tools.is_some());
+    h.label("Save changes");
+    assert!(h.commands.is_empty());
+    h.label("5");
+    h.frame(vec![Event::Key {
+        key: Key::S,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    }]);
+    assert!(
+        matches!(h.commands.as_slice(), [Command::ConfigureModels(s)]
+        if s.concurrency == 5 && s.children == h.state.settings.children)
+    );
+    assert_eq!(h.live.tools.as_ref().unwrap()["Read"], Policy::Ask);
 }
 
 #[test]
@@ -329,7 +407,7 @@ fn tool_changes_survive_metadata_refresh() {
         .insert("mcp:sample".into(), Policy::Never);
     h.label("Save changes");
     assert!(
-        matches!(h.commands.last(),Some(Command::Configure(s)) if s.tools.get("Read")==Some(&Policy::Ask) && s.tools.get("mcp:sample")==Some(&Policy::Never))
+        matches!(h.commands.last(),Some(Command::ConfigureTools(tools)) if tools.get("Read")==Some(&Policy::Ask) && tools.get("mcp:sample")==Some(&Policy::Never))
     );
 }
 
@@ -357,6 +435,7 @@ fn empty_and_missing_records_render_in_both_themes_at_minimum_size() {
             Bridges,
             Bridge(3),
             Tools,
+            Models,
             Guidelines,
             Guideline(0),
         ] {
@@ -477,11 +556,11 @@ fn staged_builtin_tool_grants_save_in_one_command() {
     }
     assert!(h.commands.is_empty());
     h.label("Save changes");
-    let Some(Command::Configure(s)) = h.commands.pop() else {
+    let Some(Command::ConfigureTools(tools)) = h.commands.pop() else {
         panic!("missing staged configuration")
     };
     for key in expected {
-        assert_eq!(s.tools.get(key), Some(&Policy::Ask));
+        assert_eq!(tools.get(key), Some(&Policy::Ask));
     }
 }
 

@@ -319,7 +319,7 @@ impl State {
         use Command::*;
         let check_grants = matches!(
             &c,
-            Grant(..) | Override(..) | Files(..) | Configure(..) | Stop(_)
+            Grant(..) | Override(..) | Files(..) | ConfigureTools(..) | Stop(_)
         );
         match c {
             Create { name, first } => {
@@ -563,9 +563,15 @@ impl State {
                     retry.recheck = recheck;
                 }
             }
-            Configure(settings) => {
+            SetDark(dark) => self.settings.dark = dark,
+            ConfigureModels(settings) => {
                 current((1..=6).contains(&settings.concurrency) && settings.children <= 4)?;
-                if settings.tools != self.settings.tools {
+                self.settings.models = settings.models;
+                self.settings.concurrency = settings.concurrency;
+                self.settings.children = settings.children;
+            }
+            ConfigureTools(tools) => {
+                if tools != self.settings.tools {
                     for t in &mut self.tasks {
                         if matches!(t.role.as_str(), "Lead" | "Subagent")
                             && !terminal(&t.status)
@@ -574,13 +580,10 @@ impl State {
                                 .iter()
                                 .find(|w| w.id == t.stream)
                                 .is_some_and(|w| {
-                                    settings.tools.keys().chain(self.settings.tools.keys()).any(
-                                        |k| {
-                                            !w.overrides.contains_key(k)
-                                                && settings.tools.get(k)
-                                                    != self.settings.tools.get(k)
-                                        },
-                                    )
+                                    tools.iter().any(|(k, policy)| {
+                                        !w.overrides.contains_key(k)
+                                            && self.settings.tools.get(k) != Some(policy)
+                                    })
                                 })
                             && t.status != "Queued"
                             && t.status != "Awaiting approval"
@@ -589,7 +592,8 @@ impl State {
                         }
                     }
                 }
-                self.settings = settings;
+                // Discovery can add servers while the permission editor is open.
+                self.settings.tools.extend(tools);
             }
             Discover => {
                 let servers = if self.demo {

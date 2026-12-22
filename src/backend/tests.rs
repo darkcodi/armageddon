@@ -1643,7 +1643,8 @@ relay.wait()
     settings.tools.insert("mcp:example".into(), Policy::Ask);
     settings.tools.insert("WebFetch".into(), Policy::Always);
     settings.models.insert("Lead".into(), "sonnet".into());
-    submit(Command::Configure(settings));
+    submit(Command::ConfigureModels(ModelSettings::from(&settings)));
+    submit(Command::ConfigureTools(settings.tools));
     submit(Command::Override(1, "WebFetch".into(), Some(Policy::Never)));
     for f in [&folder, &other] {
         submit(Command::Grant(1, f.display().to_string(), true));
@@ -1717,14 +1718,39 @@ fn failed_and_retried_children_each_wake_once() {
 }
 
 #[test]
+fn only_permission_changes_stop_sessions_that_inherit_them() {
+    let mut s = seeded();
+    s.command(Command::Override(2, "Read".into(), Some(Policy::Never)))
+        .unwrap();
+    s.queue(1, "Lead", "Inspect".into(), vec![]).status = "Running".into();
+    s.queue(2, "Subagent", "Other".into(), vec![]).status = "Running".into();
+    let mut models = ModelSettings::from(&s.settings);
+    models.models.insert("Lead".into(), "sonnet".into());
+    models.concurrency = 3;
+    s.command(Command::ConfigureModels(models)).unwrap();
+    assert!(s.settings.tools.is_empty());
+    assert!(s.tasks.iter().all(|t| t.status == "Running"));
+
+    let tools = [("Read".into(), Policy::Ask)].into();
+    s.settings.tools.insert("mcp:new".into(), Policy::Never);
+    s.command(Command::ConfigureTools(tools)).unwrap();
+    assert_eq!(s.tasks[0].status, "Stopped");
+    assert_eq!(s.tasks[1].status, "Running");
+    assert_eq!(s.settings.tools["mcp:new"], Policy::Never);
+    assert_eq!(s.settings.models["Lead"], "sonnet");
+    assert_eq!(s.settings.concurrency, 3);
+}
+
+#[test]
 fn old_spending_settings_and_reservations_are_ignored_on_reload() {
     let mut s = seeded();
-    let settings = serde_json::from_value(serde_json::json!({
+    let settings: Settings = serde_json::from_value(serde_json::json!({
         "budget_usd": 0, "limits": {"Lead": 0, "Daily": 0},
         "models": {"Lead": "sonnet"}, "concurrency": 2, "children": 0
     }))
     .unwrap();
-    s.command(Command::Configure(settings)).unwrap();
+    s.command(Command::ConfigureModels(ModelSettings::from(&settings)))
+        .unwrap();
     assert_eq!(s.settings.models["Lead"], "sonnet");
     assert_eq!((s.settings.concurrency, s.settings.children), (2, 0));
     let saved = serde_json::to_value(&s.settings).unwrap();

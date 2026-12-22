@@ -382,6 +382,24 @@ impl Default for Settings {
         }
     }
 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelSettings {
+    pub models: BTreeMap<String, String>,
+    pub concurrency: usize,
+    pub children: usize,
+}
+
+impl From<&Settings> for ModelSettings {
+    fn from(s: &Settings) -> Self {
+        Self {
+            models: s.models.clone(),
+            concurrency: s.concurrency,
+            children: s.children,
+        }
+    }
+}
+
 // A new UI snapshot shares unchanged collections. In particular, typing a
 // draft and receiving agent progress never recopy the event archive.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -544,7 +562,9 @@ pub enum Command {
     Enable(Id, bool),
     Disconnect(Id),
     Policy(Id, String, Policy),
-    Configure(Settings),
+    ConfigureTools(BTreeMap<String, Policy>),
+    ConfigureModels(ModelSettings),
+    SetDark(bool),
     Discover,
     ClearNotice,
 }

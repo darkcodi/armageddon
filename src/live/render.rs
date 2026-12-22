@@ -70,6 +70,7 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
             ("bridges", Bridges),
             ("protocol", Bridge(0)),
             ("mcp-tools", Tools),
+            ("models-sessions", Models),
             ("bridge-coverage", connection(Source::GitLab)?),
             ("bridge-settings", connection(Source::Slack)?),
             ("bridge-projects", connection(Source::GitLab)?),

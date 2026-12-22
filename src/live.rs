@@ -1,7 +1,8 @@
 //! Shared desktop UI. Both backends own their records and conversation drafts.
 use crate::art::*;
 use crate::domain::{
-    self, Change, Command, Connection, Id, Policy, Proposal, Settings, Source, State, Status,
+    self, Change, Command, Connection, Id, ModelSettings, Policy, Proposal, Settings, Source,
+    State, Status,
 };
 use crate::ui::Theme;
 use crate::ui::*;
@@ -19,7 +20,6 @@ mod settings;
 
 use bridge::BridgeEdit;
 use layout::{Page, primary, timestamp};
-use settings::ToolEdit;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Screen {
@@ -37,6 +37,7 @@ enum Screen {
     Bridges,
     Bridge(Id),
     Tools,
+    Models,
     Guidelines,
     Guideline(Id),
 }
@@ -47,7 +48,7 @@ impl Screen {
     fn section(self) -> Option<Self> {
         match self {
             Bridges | Bridge(_) => Some(Bridges),
-            Tools => Some(Tools),
+            Tools | Models => Some(self),
             Guidelines | Guideline(_) => Some(Guidelines),
             _ => None,
         }
@@ -101,7 +102,8 @@ pub struct Live {
     rule: TextEditState,
     rule_scope: Option<bool>,
     followups: BTreeMap<Id, String>,
-    tools: Option<ToolEdit>,
+    tools: Option<BTreeMap<String, Policy>>,
+    models: Option<ModelSettings>,
     bridge: BridgeEdit,
     expanded: Option<Id>,
     batches: BTreeSet<Id>,
@@ -146,6 +148,7 @@ impl Live {
             rule_scope: None,
             followups: Default::default(),
             tools: None,
+            models: None,
             bridge: BridgeEdit::default(),
             expanded: None,
             batches: BTreeSet::new(),
@@ -206,6 +209,7 @@ impl Live {
             !s.proposal(*id)
                 .is_some_and(|q| q.revision != edit.revision && q.body == edit.body.trim())
         });
+        self.sync_settings(&s.settings);
         let Some(pending) = self.pending.take() else {
             return;
         };
@@ -372,6 +376,7 @@ impl Desktop<'_> {
                     Bridges => self.bridges(a),
                     Bridge(id) => self.bridge(a, id),
                     Tools => self.tools(a),
+                    Models => self.models(a),
                     Guidelines => self.guidelines(a),
                     Guideline(id) => self.guideline(a, id),
                 }
@@ -392,8 +397,16 @@ impl Desktop<'_> {
                 id,
             );
         }
-        if screen == Tools {
-            self.tool_actions(ui, &t, w - 28.);
+        let save =
+            match screen {
+                Tools => settings::actions(ui, &t, w - 28., &mut self.v.tools)
+                    .map(Command::ConfigureTools),
+                Models => settings::actions(ui, &t, w - 28., &mut self.v.models)
+                    .map(Command::ConfigureModels),
+                _ => None,
+            };
+        if let Some(command) = save {
+            (self.send)(command);
         }
         if self.v.screen != screen {
             ui.ctx().request_repaint();
@@ -592,8 +605,19 @@ impl Desktop<'_> {
             self.v.go(New);
         }
         let archive = self.s.streams.iter().any(|s| s.archived);
+        let sections = [
+            (Bridges, "Bridges", "plug", false),
+            (Tools, "MCP & Tools", "code", self.v.tools.is_some()),
+            (
+                Models,
+                "Models & Sessions",
+                "agents",
+                self.v.models.is_some(),
+            ),
+            (Guidelines, "Guidelines", "Guideline", false),
+        ];
         let rows = if section.is_some() {
-            3
+            sections.len()
         } else {
             self.s.streams.iter().filter(|s| !s.archived).count() + usize::from(archive)
         };
@@ -606,16 +630,17 @@ impl Desktop<'_> {
             let mut cy = ui.max_rect().top() + 21.;
             ui.set_min_height(height);
             if let Some(active) = section {
-                for (s, name, glyph) in [
-                    (Bridges, "Bridges", "plug"),
-                    (Tools, "MCP & Tools", "code"),
-                    (Guidelines, "Guidelines", "Guideline"),
-                ] {
+                for (s, name, glyph, dirty) in sections {
                     if nav(ui, t, w, cy, name, glyph, active == s, None) {
                         self.v.go(s);
                     }
-                    if s == Tools && self.v.tools.is_some() {
-                        ui.painter().circle_filled(pos2(w - 25., cy), 3.5, t.orange);
+                    if dirty {
+                        let at = if full {
+                            pos2(w - 25., cy)
+                        } else {
+                            pos2(47., cy - 9.)
+                        };
+                        ui.painter().circle_filled(at, 3.5, t.orange);
                     }
                     cy += 42.;
                 }
@@ -688,10 +713,7 @@ impl Desktop<'_> {
                 "",
             )
         {
-            (self.send)(Command::Configure(Settings {
-                dark: !t.dark,
-                ..self.s.settings.clone()
-            }));
+            (self.send)(Command::SetDark(!t.dark));
         }
         p.vline(w, 0.0..=h, (1., t.line));
     }

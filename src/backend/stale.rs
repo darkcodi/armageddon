@@ -93,7 +93,15 @@ fn is_push(e: &Event) -> bool {
 // The last time that it changed in a way that can outdate a draft.
 pub(super) fn changed(e: &Event) -> Id {
     let moved = e.moved[COMMIT].as_ref().map_or(0, |(at, _)| *at);
-    e.id.max(e.changed).max(moved)
+    let since = if is_older(e) { 0 } else { e.id };
+    since.max(e.changed).max(moved)
+}
+// An import adds what v0.3.0 knew after newer events of the same item.
+pub(super) fn older(e: &mut Event, field: usize) {
+    e.moved[field] = Some((0, String::new()));
+}
+fn is_older(e: &Event) -> bool {
+    e.moved.iter().flatten().any(|(at, _)| *at == 0)
 }
 
 // Takes over what a bridge says about an event by now. True if there is another commit.
@@ -150,7 +158,7 @@ fn conflict(
 
 impl State {
     // The last reading of a detail of the same item, as known at `until`, and an event that has it.
-    fn latest(&self, e: &Event, field: usize, until: Id) -> Option<(&Event, &str)> {
+    pub(super) fn latest(&self, e: &Event, field: usize, until: Id) -> Option<(&Event, &str)> {
         let of = item(&e.data)?;
         let same = |o: &&Event| o.connection == e.connection && item(&o.data) == Some(of);
         // A push tells the commit of its time, and an old one can arrive late. Everything else

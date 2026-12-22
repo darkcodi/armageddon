@@ -114,13 +114,10 @@ impl Desktop<'_> {
             "Actions",
             "Reviewed",
         ] {
-            let mut rows = self
-                .s
-                .proposals
-                .iter()
-                .rev()
-                .filter(|q| section(q) == name)
-                .peekable();
+            let rows = self.s.proposals.iter().rev();
+            let mut rows: Vec<_> = rows.filter(|q| section(q) == name).collect();
+            rows.sort_by_key(|q| std::cmp::Reverse(q.at));
+            let mut rows = rows.into_iter().peekable();
             if rows.peek().is_none() {
                 continue;
             }

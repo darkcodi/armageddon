@@ -4,7 +4,7 @@ use rustix::process::{Pid, Signal, kill_process, kill_process_group, test_kill_p
 use std::{
     fs::{self, File, TryLockError},
     io::{BufRead, BufReader, Lines},
-    os::unix::fs::PermissionsExt,
+    os::unix::{fs::PermissionsExt, process::ExitStatusExt},
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command as Program, ExitStatus, Stdio},
 };
@@ -89,7 +89,16 @@ fn app() {
         }
     }
     token();
-    let (backend, _) = Backend::start(Context::default()).unwrap();
+    let opened = Backend::start(Context::default());
+    if mode == "closed" {
+        // The window says why.
+        assert!(opened.is_err());
+        println!("ready");
+        loop {
+            thread::park();
+        }
+    }
+    let (backend, _) = opened.unwrap();
     until(&backend, online);
     if mode == "agent" {
         let work = Command::Create {
@@ -252,6 +261,18 @@ fn ctrl_c_a_closed_terminal_and_kill_end_the_app_like_closing_its_window() {
         app.signal(signal);
         app.ended_well(status);
     }
+}
+
+#[test]
+fn ctrl_c_also_ends_an_app_whose_workspace_does_not_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = File::create(dir.path().join("workspace.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let mut app = App::open(dir.path(), "closed");
+    app.signal(Signal::INT);
+    let status = app.ended();
+    let by_signal = status.signal() == Some(libc::SIGINT);
+    assert!(by_signal || status.code() == Some(130), "{status}");
 }
 
 #[test]

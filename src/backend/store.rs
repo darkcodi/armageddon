@@ -56,20 +56,31 @@ const PROFILE: &str = if cfg!(target_os = "macos") {
 };
 const DATABASE: &str = "armageddon.db";
 const PREVIOUS: &str = "workspace.sqlite3";
-const V03_BACKUP: &str = "armageddon-v0.3.db";
+pub(super) const V03_BACKUP: &str = "armageddon-v0.3.db";
+pub(super) const DAEMON: &str = "Stop the v0.3 daemon before opening this workspace.";
+
+// SQLite's own NOFOLLOW also refuses a link in the path to the folder, as a
+// home folder on another disk has. Only the database must not be one.
+fn check_link(path: &Path) -> Result<(), String> {
+    if path.is_symlink() {
+        let name = path.file_name().unwrap_or_default().display();
+        return Err(format!(
+            "{name} is a link. Put the database itself in its place."
+        ));
+    }
+    Ok(())
+}
 
 // Both schemas use user_version 1. Only the daemon stamped its SQLite
 // application_id with ARM3.
+pub(super) const ARM3: i32 = 0x4152_4d33;
 fn is_v03(path: &Path) -> Result<bool, String> {
-    let db = Database::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(err)?;
+    check_link(path)?;
+    let db = Database::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(err)?;
     let id: i32 = db
         .pragma_query_value(None, "application_id", |row| row.get(0))
         .map_err(err)?;
-    Ok(id == 0x4152_4d33)
+    Ok(id == ARM3)
 }
 
 fn check_destination(dir: &Path, name: &str) -> Result<(), String> {
@@ -85,11 +96,8 @@ fn check_destination(dir: &Path, name: &str) -> Result<(), String> {
 // The profile lock excludes other writers. Fold any committed WAL pages
 // into the main file before changing its name.
 fn checkpoint(source: &Path) -> Result<(), String> {
-    let db = Database::open_with_flags(
-        source,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(err)?;
+    check_link(source)?;
+    let db = Database::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(err)?;
     let busy: i32 = db
         .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
         .map_err(err)?;
@@ -156,6 +164,13 @@ fn open_private(file: PathBuf) -> Result<File, String> {
 }
 impl Store {
     pub fn open(dir: &Path) -> Result<(Self, State), String> {
+        // A trailing slash would hide that the folder is a link.
+        let dir = &dir.components().collect::<PathBuf>();
+        if dir.is_symlink() {
+            return Err(
+                "The data folder is a link. Set ARMAGEDDON_PROFILE to the folder itself.".into(),
+            );
+        }
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -164,13 +179,12 @@ impl Store {
         let lock = ProfileLock::acquire(dir)?;
         let path = dir.join(DATABASE);
         let previous = dir.join(PREVIOUS);
+        check_link(&path)?;
         let _daemon_lock;
         if path.try_exists().map_err(err)? && is_v03(&path)? {
             // The old daemon takes this lock for its entire lifetime.
             _daemon_lock = open_private(dir.join("daemon.lock"))?;
-            _daemon_lock
-                .try_lock()
-                .map_err(|_| "Stop the v0.3 daemon before opening this workspace.")?;
+            _daemon_lock.try_lock().map_err(|_| DAEMON)?;
             check_destination(dir, V03_BACKUP)?;
             checkpoint(&path)?;
             fs::rename(&path, dir.join(V03_BACKUP)).map_err(err)?;
@@ -308,6 +322,8 @@ impl Store {
     }
 }
 
+#[cfg(test)]
+mod links;
 #[cfg(test)]
 mod tests {
     use super::*;

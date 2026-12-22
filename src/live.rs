@@ -17,6 +17,7 @@ mod layout;
 pub(crate) mod render;
 mod review;
 mod settings;
+pub(crate) mod start;
 
 use bridge::BridgeEdit;
 use layout::{Page, primary, timestamp};

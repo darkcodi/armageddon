@@ -8,7 +8,7 @@ const HEIGHT: usize = 850;
 const SCALE: usize = 2;
 
 pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
-    use crate::backend::demo::Demo;
+    use crate::backend::{demo::Demo, start::Phase};
     use bridge::Tab;
     std::fs::create_dir_all("previews")?;
     let mut state = Demo::new()?.state().clone();
@@ -96,8 +96,17 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
             ("waiting-narrow", Queue),
             ("undelivered", Review(reply.id)),
             ("edit", Chat(checkout)),
+            ("start-error", Home),
+            ("start-service", Home),
         ] {
             app.go(screen);
+            let start = match name {
+                "start-error" => Some(Phase::Failed(
+                    "This workspace is already open. Close the other window first.".into(),
+                )),
+                "start-service" => Some(Phase::Service),
+                _ => None,
+            };
             let mut preview = state.clone();
             app.small = name == "waiting-narrow";
             if name.starts_with("waiting") || name == "undelivered" {
@@ -113,6 +122,7 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
             if name == "bridge-list" || screen == Bridge(0) {
                 preview.demo = false;
                 preview.connections.clear();
+                preview.old = domain::Old::Found;
             }
             if name == "failed-turn" {
                 let task = domain::Task {
@@ -223,7 +233,10 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
                         },
                     ];
                 }
-                let mut out = ctx.run_ui(input, |ui| app.show(ui, &preview, &mut |_| {}));
+                let mut out = ctx.run_ui(input, |ui| match &start {
+                    Some(phase) => _ = start::page(ui, phase, dark),
+                    None => app.show(ui, &preview, &mut |_| {}),
+                });
                 for (&id, deltas) in &out.textures_delta.set {
                     for delta in deltas {
                         let ImageData::Color(im) = &delta.image;

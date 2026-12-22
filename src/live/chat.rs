@@ -101,14 +101,10 @@ impl Desktop<'_> {
         let limit = self.v.limit;
         let d = draft(self.v, self.s, id);
         let mut choices: Vec<_> = d.events.clone();
-        choices.extend(
-            self.s
-                .events
-                .iter()
-                .rev()
-                .filter(|e| (id == 0 || e.links.contains(&id)) && !d.events.contains(&e.id))
-                .map(|e| e.id),
-        );
+        let more = events::newest(self.s, |e| {
+            (id == 0 || e.links.contains(&id)) && !d.events.contains(&e.id)
+        });
+        choices.extend(more.iter().map(|e| e.id));
         if choices.is_empty() {
             a.note("No events available yet.");
         }

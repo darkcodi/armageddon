@@ -740,9 +740,12 @@ pub(super) fn outcome(s: &mut State, id: Id, out: Outcome) -> Result<(), Code> {
         .iter_mut()
         .find(|p| p.id == pid)
         .ok_or(Code::NotFound)?;
+    let imported = row.imported();
     row.payload["wire"]["outcome"] = json!(out);
     // An agent that is at work has only seen what came before its turn.
-    row.payload["wire"]["answered"] = json!(at);
+    if !imported {
+        row.payload["wire"]["answered"] = json!(at);
+    }
     // A late confirmation also corrects "Verified not sent", which can be tried again.
     if row.status == Status::Unknown || row.failed_send() && reply.is_ok() {
         row.status = Status::Sending
@@ -750,6 +753,10 @@ pub(super) fn outcome(s: &mut State, id: Id, out: Outcome) -> Result<(), Code> {
     let (target, item) = (row.target_event(), row.item.clone());
     let asked = row.payload["wire"]["request"]["params"]["ref"].clone();
     s.dispatched(pid, reply);
+    // What the bridge saw back then is no news about the target.
+    if imported {
+        return Ok(());
+    }
     // There can be an event of a named item by now.
     let target = target.or_else(|| {
         let item = item.as_ref()?;

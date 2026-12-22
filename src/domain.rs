@@ -11,10 +11,24 @@ pub struct Registration {
     pub complete: BTreeMap<String, armageddon_proto::Timestamp>,
     /// The person saved settings since the bridge last signed in, so it may have no places left.
     pub edited: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub v03: Option<Box<V03>>,
     #[serde(skip)]
     pub settings: Option<armageddon_proto::SettingsGet>,
     #[serde(skip)]
     pub online: bool,
+}
+
+/// Where v0.3.0 kept a bridge's state, and how it started it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct V03 {
+    pub folder: String,
+    /// The keyring item with its token and secret variables.
+    pub key: String,
+    /// Without a value here, a variable is a secret in that item.
+    pub env: BTreeMap<String, Option<String>>,
+    pub cwd: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +126,12 @@ impl Connection {
             None if Source::BUILT_INS.contains(&self.source) => Some(self.source),
             _ => None,
         }
+    }
+
+    /// Its state folder, beside those of the other bridges.
+    pub fn folder(&self) -> &str {
+        let v03 = self.wire.as_ref().and_then(|w| w.v03.as_ref());
+        v03.map_or(&self.credential, |v| &v.folder)
     }
 
     pub fn condition(&self, at: Time) -> Condition {
@@ -447,6 +467,11 @@ impl Proposal {
         self.status == Status::Failed && matches!(self.change, Change::Action(_) | Change::Push)
     }
 
+    /// It came over from v0.3.0. Nothing sends it from here, and it is no news.
+    pub fn imported(&self) -> bool {
+        self.payload["v03"] == true
+    }
+
     pub fn waiting(&self) -> bool {
         matches!(
             self.status,
@@ -560,6 +585,15 @@ impl From<&Settings> for ModelSettings {
     }
 }
 
+/// The v0.3.0 workspace beside this one, as long as it didn't come over.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Old {
+    #[default]
+    None,
+    Found,
+    Reading,
+}
+
 // A new UI snapshot shares unchanged collections. In particular, typing a
 // draft and receiving agent progress never recopy the event archive.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -632,6 +666,10 @@ pub struct State {
     #[serde(skip)]
     pub log_wakes: Records<crate::splunk::Wake>,
     pub settings: Settings,
+    /// Whether a v0.3.0 workspace came over. It never does twice.
+    pub imported: bool,
+    #[serde(skip)]
+    pub old: Old,
     #[serde(skip)]
     pub sort_at: Option<Time>,
     #[serde(skip)]
@@ -744,6 +782,7 @@ impl State {
     /// Whether a failed send can still reach its destination from here.
     pub fn can_send_again(&self, p: &Proposal) -> bool {
         p.failed_send()
+            && !p.imported()
             && self.stream(p.stream).is_some_and(|w| !w.archived)
             && (p.change == Change::Push
                 || self
@@ -849,6 +888,7 @@ pub enum Command {
     ConfigureModels(ModelSettings),
     SetDark(bool),
     Discover,
+    Import,
     ClearNotice,
 }
 

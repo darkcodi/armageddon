@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- armageddon-service: written by `armctl service install`, which may rewrite or remove it. Settings go in config.toml. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>armageddon.daemon</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Applications/Armageddon.app/Contents/MacOS/armageddond</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>30</integer>
+	<key>StandardErrorPath</key>
+	<string>/Users/person/Library/Application Support/Armageddon/logs/armageddond.log</string>
+</dict>
+</plist>

@@ -2,6 +2,13 @@ use super::*;
 use crate::event;
 use domain::Event;
 
+/// Those that came over from v0.3.0 have later IDs than some newer ones.
+pub(super) fn newest(s: &State, matches: impl Fn(&&Event) -> bool) -> Vec<&Event> {
+    let mut events: Vec<_> = s.events.iter().rev().filter(matches).collect();
+    events.sort_by_key(|e| std::cmp::Reverse(e.received));
+    events
+}
+
 impl Desktop<'_> {
     pub(super) fn events(&mut self, a: &mut Page, stream: Option<Id>, wake: Option<Id>) {
         let (t, p, x, w) = (a.t, a.ui.painter().clone(), a.x, a.w);
@@ -15,7 +22,7 @@ impl Desktop<'_> {
             (Some(id), _) => e.links.contains(&id),
             _ => true,
         };
-        let mut events = self.s.events.iter().rev().filter(matches).peekable();
+        let mut events = newest(self.s, matches).into_iter().peekable();
         if events.peek().is_none() {
             a.y += 50.;
             if stream.is_none() {

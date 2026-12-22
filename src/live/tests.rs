@@ -5,7 +5,9 @@ mod away;
 mod characters;
 mod events;
 mod failures;
+mod import;
 pub(crate) mod notices;
+mod start;
 mod targets;
 
 struct Harness {

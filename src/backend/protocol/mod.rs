@@ -16,6 +16,7 @@ use armageddon_proto as p;
 pub(super) use calls::ready;
 use error::ApiError;
 use ingest::Push;
+pub(super) use ingest::{delivery, remembered};
 pub(super) use runner::PROVIDER_SERVICE;
 pub(crate) use runner::run_builtin;
 use serde_json::{Value, json};
@@ -165,8 +166,9 @@ impl Manager {
         }
         let srv = self.server.as_ref().ok_or("No bridge listener")?;
         let token = bridges::secret(c)?;
+        let run = bridges::with_variables(c)?;
         let session = srv.register(c.id, token)?;
-        let child = runner::launch(c, &self.root, srv.port, &session.token)
+        let child = runner::launch(&run, &self.root, srv.port, &session.token)
             .map_err(|_| "Could not start the bridge. Check its command.")?;
         if let Some(child) = &child {
             // The bridge works without it. Only a crash would leave it running for good.

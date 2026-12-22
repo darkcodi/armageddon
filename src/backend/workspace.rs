@@ -7,6 +7,35 @@ pub(super) fn text(input: &str, max: usize) -> Result<String, String> {
     }
     Ok(input.to_owned())
 }
+/// The real path of a folder that agents may be given.
+pub(super) fn folder(path: &str) -> Result<String, String> {
+    let dir = std::path::Path::new(path);
+    if !dir.is_absolute() || !dir.is_dir() || path.chars().any(char::is_control) {
+        return Err("Select an absolute path to an existing folder".into());
+    }
+    let dir = dir.canonicalize().map_err(|_| "Cannot resolve folder")?;
+    let home = crate::runtime::cli::home()?;
+    let mut denied: Vec<_> = crate::runtime::cli::profile()?.into_iter().collect();
+    // The home folder, or one of these, may be a link.
+    for home in [home.canonicalize().unwrap_or_default(), home] {
+        denied.extend(armageddon_agents::default_deny_read(
+            Some(&home),
+            None,
+            None,
+        ));
+    }
+    denied.extend(armageddon_agents::canonical_existing(&denied));
+    if dir.parent().is_none()
+        || denied
+            .iter()
+            .any(|d| dir.starts_with(d) || d.starts_with(&dir))
+    {
+        return Err("Choose a specific project folder outside credential directories".into());
+    }
+    dir.into_os_string()
+        .into_string()
+        .map_err(|_| "Choose a UTF-8 folder".into())
+}
 pub(super) fn current(valid: bool) -> Result<(), String> {
     valid
         .then_some(())
@@ -334,27 +363,7 @@ impl State {
             Grant(id, path, add) => {
                 current(id != 0 && self.active(id))?;
                 let path = if add && !self.demo {
-                    let dir = std::path::Path::new(&path);
-                    if !dir.is_absolute() || !dir.is_dir() || path.chars().any(char::is_control) {
-                        return Err("Select an absolute path to an existing folder".into());
-                    }
-                    let dir = dir.canonicalize().map_err(|_| "Cannot resolve folder")?;
-                    let home = crate::runtime::cli::home()?;
-                    let mut denied = armageddon_agents::default_deny_read(Some(&home), None, None);
-                    denied.extend(crate::runtime::cli::profile()?);
-                    if dir.parent().is_none()
-                        || denied
-                            .iter()
-                            .any(|d| dir.starts_with(d) || d.starts_with(&dir))
-                    {
-                        return Err(
-                            "Choose a specific project folder outside credential directories"
-                                .into(),
-                        );
-                    }
-                    dir.into_os_string()
-                        .into_string()
-                        .map_err(|_| "Choose a UTF-8 folder")?
+                    folder(&path)?
                 } else {
                     path
                 };

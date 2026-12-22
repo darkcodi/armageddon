@@ -50,7 +50,8 @@ impl State {
                     other.status,
                     Status::Rejected | Status::Failed | Status::Superseded | Status::Withdrawn
                 )
-                && !(other.status == Status::Sent && answered.is_some_and(|at| at < p.id))
+                && !(other.status == Status::Sent
+                    && (other.imported() || answered.is_some_and(|at| at < p.id)))
         });
         (!again)
             .then_some(())

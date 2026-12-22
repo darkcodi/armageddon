@@ -27,6 +27,7 @@ fn viewport() -> Result<ViewportBuilder, Box<dyn std::error::Error>> {
 }
 
 enum Session {
+    Opening(backend::start::Start),
     Live {
         backend: backend::Backend,
         state: Arc<State>,
@@ -35,24 +36,33 @@ enum Session {
 }
 
 impl Session {
-    fn poll(&mut self, ctx: &eframe::egui::Context) -> &State {
+    fn poll(&mut self, ui: &mut Ui) -> Option<&State> {
+        if let Self::Opening(start) = self {
+            if let Some((backend, state)) = start.poll() {
+                *self = Self::Live { backend, state };
+            } else {
+                live::start::show(ui, start);
+            }
+        }
         match self {
+            Self::Opening(_) => None,
             Self::Live { backend, state } => {
                 if let Some(next) = backend.poll() {
                     *state = next;
                 }
-                state
+                Some(state)
             }
             Self::Demo(demo) => {
-                ctx.request_repaint_after(Duration::from_secs(1));
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
                 demo.tick(domain::now());
-                demo.state()
+                Some(demo.state())
             }
         }
     }
 
     fn submit(&mut self, cmd: Command, ctx: &eframe::egui::Context) -> Result<(), Box<Command>> {
         match self {
+            Self::Opening(_) => Err(Box::new(cmd)),
             Self::Live { backend, .. } => backend.submit(cmd),
             Self::Demo(demo) => {
                 demo.submit(cmd);
@@ -71,7 +81,9 @@ struct DesktopApp {
 
 impl eframe::App for DesktopApp {
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
-        let state = self.session.poll(ui.ctx());
+        let Some(state) = self.session.poll(ui) else {
+            return;
+        };
         self.live
             .show(ui, state, &mut |cmd| self.pending.push_back(cmd));
         while let Some(cmd) = self.pending.pop_front() {
@@ -119,9 +131,7 @@ fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             let session = if demo {
                 Session::Demo(backend::demo::Demo::new()?)
             } else {
-                let (backend, state) =
-                    backend::Backend::start(cc.egui_ctx.clone()).map_err(std::io::Error::other)?;
-                Session::Live { backend, state }
+                Session::Opening(backend::start::Start::new(cc.egui_ctx.clone()))
             };
             Ok(Box::new(DesktopApp {
                 session,

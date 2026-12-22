@@ -38,3 +38,9 @@ cargo run --locked -- --demo
 ```
 
 To use your own tools, sign in to [Claude Code](docs/claude-code.md), run `cargo run --locked`, and open **Settings → Bridges**. See [data sharing and approvals](SECURITY.md).
+
+## Coming from v0.3.0
+
+The first start brings over your workstreams, events, decisions, guidelines and [bridges](docs/bridge-v1.md#existing-connections). Bridges stay paused until you resume them, and drafts that were still open need to be prepared again. If the old background service is running, Armageddon offers to stop it for good. If you stopped it yourself, run `armctl service uninstall`, or it starts again at the next login.
+
+If you already use v0.4, select **Import from v0.3.0** in **Settings → Bridges** to add the old data to your workspace. The old database stays next to the new one as `armageddon-v0.3.db`. Delete it when you no longer need it.

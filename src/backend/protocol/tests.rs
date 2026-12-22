@@ -18,6 +18,7 @@ mod leftovers;
 mod lookups;
 mod notices;
 mod replies;
+mod v03;
 
 struct Mock(Arc<AtomicUsize>);
 impl Bridge for Mock {

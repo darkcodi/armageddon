@@ -22,7 +22,11 @@ Previously registered bridges keep their settings. If you have several connectio
 
 Direct connections from earlier v0.4 builds start paused. Select **Reconnect** to review the existing settings, then **Reconnect and scan** to run the bridge in a separate process. Pause any other active bridge for that provider first. A saved provider token can carry over for the same destination. Slack uses Claude Code in place of old Slack tokens.
 
-The replacement starts with new scan coverage and **Ask** permissions. Previous events and their workstream links remain available as history. Pending approvals for the old connection are invalidated. The desktop does not import the old daemon database or reactivate archived commands.
+The replacement starts with new scan coverage and **Ask** permissions. Previous events and their workstream links remain available as history. Pending approvals for the old connection are invalidated.
+
+Bridges from v0.3.0 come over with the rest of its workspace, also paused. They keep their settings, program, variables and state directory, so **Resume bridge** continues where the last scan ended. Whatever was set to **Never** stays that way, and everything else asks again. If the same account is connected already, that connection takes over its events. Drafts from v0.3.0 can't be approved anymore. For an action without a known outcome, the bridge is asked when it is back.
+
+Tokens and secret variables from v0.3.0 stay in the OS credential store. Provider secrets of built-in bridges move there from the state directory. Disconnecting the bridge deletes both. The old database is only read. It stays in the data folder as `armageddon-v0.3.db`.
 
 ## Custom bridges
 

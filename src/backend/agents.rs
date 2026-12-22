@@ -569,6 +569,7 @@ impl State {
             }
             Err(error)
                 if matches!(p.change, Change::Action(_))
+                    && !p.imported()
                     && error.starts_with(providers::OUTDATED) =>
             {
                 p.status = Status::Superseded;
@@ -582,7 +583,7 @@ impl State {
                     Status::Failed
                 };
                 p.undelivered = p.failed_send();
-                p.note = error;
+                p.note = error.trim_prefix(providers::OUTDATED).into();
             }
         }
     }

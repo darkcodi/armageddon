@@ -1,7 +1,7 @@
 //! One local writer. Each committed command atomically updates changed records
 //! and the small workspace metadata document. The UI never sees half a command.
 use super::*;
-use rusqlite::{Connection as Database, params};
+use rusqlite::{Connection as Database, OpenFlags, params};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
@@ -54,19 +54,64 @@ const PROFILE: &str = if cfg!(target_os = "macos") {
 } else {
     "armageddon"
 };
-const DATABASE: &str = "workspace.sqlite3";
+const DATABASE: &str = "armageddon.db";
+const PREVIOUS: &str = "workspace.sqlite3";
+const V03_BACKUP: &str = "armageddon-v0.3.db";
 
-// Only the default profile from the rewrite needs moving. The v0.3 daemon's
-// armageddon.db and its configuration can coexist with the desktop workspace.
+// Both schemas use user_version 1. Only the daemon stamped its SQLite
+// application_id with ARM3.
+fn is_v03(path: &Path) -> Result<bool, String> {
+    let db = Database::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(err)?;
+    let id: i32 = db
+        .pragma_query_value(None, "application_id", |row| row.get(0))
+        .map_err(err)?;
+    Ok(id == 0x4152_4d33)
+}
+
+fn check_destination(dir: &Path, name: &str) -> Result<(), String> {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let target = dir.join(format!("{name}{suffix}"));
+        if target.is_symlink() || target.try_exists().map_err(err)? {
+            return Err(format!("Cannot move workspace over {}.", target.display()));
+        }
+    }
+    Ok(())
+}
+
+// The profile lock excludes other writers. Fold any committed WAL pages
+// into the main file before changing its name.
+fn checkpoint(source: &Path) -> Result<(), String> {
+    let db = Database::open_with_flags(
+        source,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(err)?;
+    let busy: i32 = db
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+        .map_err(err)?;
+    if busy != 0 {
+        return Err("Close the previous workspace before moving it.".into());
+    }
+    db.close().map_err(|(_, e)| err(e))
+}
+
 fn default_profile(root: &Path) -> Result<PathBuf, String> {
     let dir = root.join(PROFILE);
     let old = root.join("armageddon-new");
-    if dir.join(DATABASE).try_exists().map_err(err)?
-        || !old.join(DATABASE).try_exists().map_err(err)?
-    {
+    let source = old.join(PREVIOUS);
+    let has_workspace = || -> Result<bool, String> {
+        let current = dir.join(DATABASE);
+        Ok(dir.join(PREVIOUS).try_exists().map_err(err)?
+            || (current.try_exists().map_err(err)? && !is_v03(&current)?))
+    };
+    if !source.try_exists().map_err(err)? || has_workspace()? {
         return Ok(dir);
     }
-    if old.is_symlink() || dir.is_symlink() || old.join(DATABASE).is_symlink() {
+    if old.is_symlink() || dir.is_symlink() || source.is_symlink() {
         return Err(
             "Cannot move a linked workspace. Set ARMAGEDDON_PROFILE to its absolute path.".into(),
         );
@@ -79,35 +124,11 @@ fn default_profile(root: &Path) -> Result<PathBuf, String> {
     }
 
     let _lock = ProfileLock::acquire(&dir)?;
-    if dir.join(DATABASE).try_exists().map_err(err)? {
+    if has_workspace()? {
         return Ok(dir);
     }
-    for name in [
-        DATABASE,
-        "workspace.sqlite3-wal",
-        "workspace.sqlite3-shm",
-        "workspace.sqlite3-journal",
-    ] {
-        let target = dir.join(name);
-        if target.is_symlink() || target.try_exists().map_err(err)? {
-            return Err(format!("Cannot move workspace over {}.", target.display()));
-        }
-    }
-    // When a v0.3 directory already exists, checkpoint the old WAL before
-    // moving the database alone. Move the database last so a retry is safe.
-    let source = old.join(DATABASE);
-    let db = Database::open_with_flags(
-        &source,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(err)?;
-    let busy: i32 = db
-        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
-        .map_err(err)?;
-    if busy != 0 {
-        return Err("Close the previous workspace before moving it.".into());
-    }
-    db.close().map_err(|(_, e)| err(e))?;
+    check_destination(&dir, PREVIOUS)?;
+    checkpoint(&source)?;
     let sessions = old.join("lead-sessions");
     if sessions.try_exists().map_err(err)? {
         let target = dir.join("lead-sessions");
@@ -116,7 +137,7 @@ fn default_profile(root: &Path) -> Result<PathBuf, String> {
         }
         fs::rename(sessions, target).map_err(err)?;
     }
-    fs::rename(source, dir.join(DATABASE)).map_err(err)?;
+    fs::rename(source, dir.join(PREVIOUS)).map_err(err)?;
     Ok(dir)
 }
 fn err(e: impl std::fmt::Display) -> String {
@@ -142,13 +163,46 @@ impl Store {
             .map_err(err)?;
         let lock = ProfileLock::acquire(dir)?;
         let path = dir.join(DATABASE);
+        let previous = dir.join(PREVIOUS);
+        let _daemon_lock;
+        if path.try_exists().map_err(err)? && is_v03(&path)? {
+            // The old daemon takes this lock for its entire lifetime.
+            _daemon_lock = open_private(dir.join("daemon.lock"))?;
+            _daemon_lock
+                .try_lock()
+                .map_err(|_| "Stop the v0.3 daemon before opening this workspace.")?;
+            check_destination(dir, V03_BACKUP)?;
+            checkpoint(&path)?;
+            fs::rename(&path, dir.join(V03_BACKUP)).map_err(err)?;
+        }
+        if !path.try_exists().map_err(err)? {
+            check_destination(dir, DATABASE)?;
+            if previous.try_exists().map_err(err)? {
+                checkpoint(&previous)?;
+                fs::rename(previous, &path).map_err(err)?;
+            }
+        }
         open_private(path.clone())?;
         let db = Database::open(path).map_err(err)?;
+        let id: i32 = db
+            .pragma_query_value(None, "application_id", |row| row.get(0))
+            .map_err(err)?;
         let version: u32 = db
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(err)?;
         if version > 1 {
             return Err("This workspace requires a newer version of Armageddon.".into());
+        }
+        let foreign_tables: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table'
+                 AND name!='records' AND name NOT GLOB 'sqlite_*')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(err)?;
+        if id != 0 || foreign_tables {
+            return Err("Unrecognized Armageddon database. Check the profile directory.".into());
         }
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
             BEGIN IMMEDIATE;
@@ -329,6 +383,60 @@ mod tests {
     }
 
     #[test]
+    fn new_profiles_use_armageddon_db_and_existing_desktop_data_takes_priority() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, empty) = Store::open(dir.path()).unwrap();
+        assert!(dir.path().join("armageddon.db").is_file());
+        assert!(!dir.path().join(PREVIOUS).exists());
+        let mut state = empty.clone();
+        state.drafts.insert(0, "Current".into());
+        store.commit(&empty, &state).unwrap();
+        drop(store);
+        let previous = dir.path().join(PREVIOUS);
+        fs::write(&previous, "other copy").unwrap();
+        assert_eq!(Store::open(dir.path()).unwrap().1.drafts[&0], "Current");
+        assert_eq!(fs::read_to_string(previous).unwrap(), "other copy");
+    }
+
+    #[test]
+    fn unknown_database_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DATABASE);
+        Database::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE unrelated(id INTEGER);")
+            .unwrap();
+        let before = fs::read(&path).unwrap();
+        assert!(Store::open(dir.path()).is_err());
+        assert_eq!(fs::read(path).unwrap(), before);
+    }
+
+    #[test]
+    fn existing_profile_renames_only_after_lock_and_destination_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DATABASE);
+        let previous = dir.path().join(PREVIOUS);
+        let (mut store, empty) = Store::open(dir.path()).unwrap();
+        let mut state = empty.clone();
+        state.drafts.insert(0, "Previous".into());
+        store.commit(&empty, &state).unwrap();
+        drop(store);
+        fs::rename(&path, &previous).unwrap();
+        let lock = ProfileLock::acquire(dir.path()).unwrap();
+        assert!(Store::open(dir.path()).is_err());
+        assert!(previous.exists());
+        drop(lock);
+        let stray = dir.path().join("armageddon.db-wal");
+        fs::write(&stray, "unrelated").unwrap();
+        assert!(Store::open(dir.path()).is_err());
+        assert_eq!(fs::read_to_string(&stray).unwrap(), "unrelated");
+        fs::remove_file(stray).unwrap();
+        assert_eq!(Store::open(dir.path()).unwrap().1.drafts[&0], "Previous");
+        assert!(!previous.exists());
+        assert!(path.exists());
+    }
+
+    #[test]
     fn default_profile_moves_the_closed_workspace_once() {
         let root = tempfile::tempdir().unwrap();
         let current = root.path().join(PROFILE);
@@ -338,9 +446,12 @@ mod tests {
         let empty = state.clone();
         state.drafts.insert(0, "In progress".into());
         store.commit(&empty, &state).unwrap();
+        drop(store);
+        fs::rename(old.join(DATABASE), old.join(PREVIOUS)).unwrap();
+        let lock = ProfileLock::acquire(&old).unwrap();
         assert!(default_profile(root.path()).is_err());
         assert!(!current.exists());
-        drop(store);
+        drop(lock);
 
         assert_eq!(default_profile(root.path()).unwrap(), current);
         assert!(!old.exists());
@@ -348,8 +459,9 @@ mod tests {
 
         // Never overwrite an existing workspace with a second legacy copy.
         drop(Store::open(&old).unwrap());
+        fs::rename(old.join(DATABASE), old.join(PREVIOUS)).unwrap();
         assert_eq!(default_profile(root.path()).unwrap(), current);
-        assert!(old.join(DATABASE).exists());
+        assert!(old.join(PREVIOUS).exists());
         assert_eq!(Store::open(&current).unwrap().1.drafts[&0], "In progress");
     }
 
@@ -359,7 +471,13 @@ mod tests {
         let current = root.path().join(PROFILE);
         fs::create_dir(&current).unwrap();
         let daemon = current.join("armageddon.db");
-        fs::write(&daemon, "v0.3").unwrap();
+        Database::open(&daemon)
+            .unwrap()
+            .execute_batch(
+                "PRAGMA application_id=0x41524D33; PRAGMA user_version=1;
+             CREATE TABLE events(id INTEGER); INSERT INTO events VALUES(42);",
+            )
+            .unwrap();
         let old = root.path().join("armageddon-new");
         fs::create_dir_all(old.join("lead-sessions/1")).unwrap();
 
@@ -369,18 +487,40 @@ mod tests {
         let empty = state.clone();
         state.drafts.insert(1, "Latest edit".into());
         store.commit(&empty, &state).unwrap();
-        for name in [DATABASE, "workspace.sqlite3-wal"] {
-            fs::copy(source.path().join(name), old.join(name)).unwrap();
+        for suffix in ["", "-wal"] {
+            fs::copy(
+                source.path().join(format!("{DATABASE}{suffix}")),
+                old.join(format!("{PREVIOUS}{suffix}")),
+            )
+            .unwrap();
         }
         drop(store);
 
         fs::create_dir(current.join("lead-sessions")).unwrap();
         assert!(default_profile(root.path()).is_err());
-        assert!(old.join(DATABASE).exists());
+        assert!(old.join(PREVIOUS).exists());
         fs::remove_dir(current.join("lead-sessions")).unwrap();
         assert_eq!(default_profile(root.path()).unwrap(), current);
+        let lock = open_private(current.join("daemon.lock")).unwrap();
+        lock.try_lock().unwrap();
+        assert!(Store::open(&current).is_err());
+        drop(lock);
+        let backup = current.join(V03_BACKUP);
+        fs::write(&backup, "earlier backup").unwrap();
+        assert!(Store::open(&current).is_err());
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "earlier backup");
+        assert!(is_v03(&daemon).unwrap());
+        fs::remove_file(&backup).unwrap();
         assert_eq!(Store::open(&current).unwrap().1.drafts[&1], "Latest edit");
         assert!(current.join("lead-sessions/1").is_dir());
-        assert_eq!(fs::read_to_string(daemon).unwrap(), "v0.3");
+        assert!(!current.join(PREVIOUS).exists());
+        assert!(!is_v03(&daemon).unwrap());
+        let archived = Database::open(backup).unwrap();
+        assert_eq!(
+            archived
+                .query_row("SELECT id FROM events", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            42
+        );
     }
 }

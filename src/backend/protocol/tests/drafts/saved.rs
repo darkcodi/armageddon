@@ -65,7 +65,13 @@ fn a_reply_no_longer_wants_a_quiet_thread() {
     // As version 984aef8f computed it, with the condition for a quiet thread.
     let hash = "58771c56f38bc6657177a6c9068c725106d6bb85c99abcf5d3407b10a168b4ba";
     let reply = saved(&mut rig, &desk, "message.reply", hash);
-    let other = saved(&mut rig, &desk, "message.reply", &"0".repeat(64));
+    let other = saved(&mut rig, &desk, "message.reply", hash);
+    // After the hello, which would outdate it already.
+    assert!(rig.app.change(|s| {
+        let p = s.proposals.iter_mut().find(|p| p.id == other).unwrap();
+        p.payload["binding"]["hash"] = json!("0".repeat(64));
+        Ok(())
+    }));
     let (path, sent) = approved(&mut rig, &desk, reply);
     let names: Vec<_> = sent.as_object().unwrap().keys().collect();
     assert_eq!(path, "/v1/actions");

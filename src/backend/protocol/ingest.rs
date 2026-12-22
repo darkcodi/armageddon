@@ -107,14 +107,6 @@ fn hello(s: &mut State, id: Id, mut h: p::Hello) -> Result<Value, ApiError> {
         .as_ref()
         .map(|a| a.id.to_string())
         .unwrap_or_default();
-    let changed = w.hello.as_ref().is_some_and(|old| {
-        old.action_kinds != h.action_kinds
-            || old.request_kinds != h.request_kinds
-            || old.scopes != h.scopes
-            || old.account != h.account
-            || old.preconditions != h.preconditions
-            || old.settings_schema != h.settings_schema
-    });
     if w.hello.as_ref().is_some_and(|old| old.system != h.system)
         || (!account.is_empty() && !c.account.is_empty() && account != c.account)
     {
@@ -143,7 +135,7 @@ fn hello(s: &mut State, id: Id, mut h: p::Hello) -> Result<Value, ApiError> {
     let away = !matches!(h.state, p::BridgeState::Ok | p::BridgeState::Degraded)
         || account.is_empty() && !c.account.is_empty();
     let mut redeclared = HashSet::new();
-    let mut checks = false;
+    let mut changed = false;
     if let Some(old) = &w.hello {
         if away {
             keep(&mut h.action_kinds, &old.action_kinds, |a, b| {
@@ -151,6 +143,9 @@ fn hello(s: &mut State, id: Id, mut h: p::Hello) -> Result<Value, ApiError> {
             });
             keep(&mut h.request_kinds, &old.request_kinds, |a, b| {
                 a.kind == b.kind
+            });
+            keep(&mut h.preconditions, &old.preconditions, |a, b| {
+                a.name == b.name
             });
         }
         if away || h.scopes.is_empty() && !w.edited {
@@ -163,7 +158,13 @@ fn hello(s: &mut State, id: Id, mut h: p::Hello) -> Result<Value, ApiError> {
             .filter(|d| !(before.contains(d) && after.contains(d)))
             .map(|d| d.kind.to_string())
             .collect();
-        checks = !away && old.preconditions != h.preconditions;
+        // Compared as it is kept, or the same hello again would drop the settings every time.
+        changed = old.action_kinds != h.action_kinds
+            || old.request_kinds != h.request_kinds
+            || old.scopes != h.scopes
+            || old.account != h.account
+            || old.preconditions != h.preconditions
+            || old.settings_schema != h.settings_schema;
     }
     w.edited &= away;
     // Leave to act holds for the action as it was declared then. Never holds for its name.
@@ -231,7 +232,7 @@ fn hello(s: &mut State, id: Id, mut h: p::Hello) -> Result<Value, ApiError> {
                     Change::Action(kind) => {
                         let hash = |p| s.bridge_binding(p).map(|b| b["hash"].clone());
                         redeclared.contains(kind)
-                            || checks && hash(p).as_ref() != Ok(&p.payload["binding"]["hash"])
+                            || hash(p).as_ref() != Ok(&p.payload["binding"]["hash"])
                     }
                     Change::Read(kind) => !reads.contains(kind),
                     _ => false,

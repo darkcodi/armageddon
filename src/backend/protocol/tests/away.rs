@@ -35,7 +35,9 @@ fn offline() -> Value {
     h
 }
 fn push(s: &mut State, path: &str, body: &Value) -> Result<Value, ApiError> {
-    let id = s.connections[0].id;
+    push_to(s, s.connections[0].id, path, body)
+}
+fn push_to(s: &mut State, id: Id, path: &str, body: &Value) -> Result<Value, ApiError> {
     ingest::apply(
         s,
         id,
@@ -170,6 +172,23 @@ fn places_and_their_coverage_outlast_an_offline_start() {
         assert_eq!(c.interval, before.interval);
         let complete = |c: &Connection| c.wire.as_ref().unwrap().complete.clone();
         assert_eq!(complete(c), complete(&before));
+    }
+}
+
+#[test]
+fn the_settings_stay_open_while_a_bridge_says_the_same_again() {
+    for hello in [offline(), signed_in(&[])] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = watching(dir.path());
+        greet(&mut s, &hello);
+        // They are read after every hello.
+        let settings = json!({"revision":"r1","values":{"rooms":["one"]},"secrets_set":[]});
+        let settings = serde_json::from_value(settings).unwrap();
+        let (id, revision) = (s.connections[0].id, s.connections[0].revision);
+        ingest::apply(&mut s, id, Push::Settings(revision, Some(settings))).unwrap();
+        greet(&mut s, &hello);
+        let w = s.connections[0].wire.as_ref().unwrap();
+        assert!(w.settings.is_some(), "after {hello}");
     }
 }
 
@@ -322,6 +341,58 @@ fn a_draft_whose_action_or_checks_are_gone_is_outdated() {
         greet(&mut s, &h);
         assert_eq!(s.proposal(send).unwrap().status, Status::Superseded);
         assert_eq!(s.proposal(mark).unwrap().status, Status::Pending);
+    }
+}
+
+#[test]
+fn an_update_that_first_starts_offline_outdates_a_draft_too() {
+    let check = json!([{"name":"echo.quiet","for":["message.send"],"about":"The room is quiet","default":true}]);
+    let [mut offline, mut signed_in, _] = starts();
+    offline["preconditions"] = check.clone();
+    signed_in["preconditions"] = check;
+    let mut failed = signed_in.clone();
+    failed["state"] = json!("error");
+    for (first, path, then) in [
+        (offline, "/v1/hello", signed_in),
+        // A custom bridge may name its account all the time and work again without a new hello.
+        (failed, "/v1/status", json!({"state":"ok"})),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = watching(dir.path());
+        let send = draft(&mut s, "message.send", "hello");
+        let mark = draft(&mut s, "x.echo.mark", "{}");
+        s.recover();
+        greet(&mut s, &first);
+        push(&mut s, path, &then).unwrap();
+        let row = s.proposal(send).unwrap();
+        assert_eq!(row.status, Status::Superseded, "after {path}");
+        assert_eq!(row.note, "The bridge was updated");
+        s.check_dispatch(s.proposal(mark).unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn a_draft_outlasts_a_start_after_its_event_was_linked_elsewhere_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = watching(dir.path());
+    let id = draft(&mut s, "message.send", "hello");
+    s.command(Command::Create {
+        name: "Another".into(),
+        first: String::new(),
+    })
+    .unwrap();
+    s.command(Command::Link {
+        event: s.events[0].id,
+        revision: s.events[0].revision,
+        add: Some(s.streams[1].id),
+        remove: None,
+    })
+    .unwrap();
+    let waiting = s.proposal(id).unwrap().clone();
+    s.recover();
+    for hello in starts() {
+        greet(&mut s, &hello);
+        assert_eq!(s.proposal(id), Some(&waiting), "after {hello}");
     }
 }
 
@@ -512,6 +583,16 @@ fn next_second() -> Time {
     now()
 }
 
+/// Take in one update. The settings, which are there, must stay.
+fn says_hello(app: &mut Engine, rx: &Receiver<Update>) -> bool {
+    let update = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let hello = matches!(&update, Update::Wire(m) if matches!(m.push, Push::Hello(_)));
+    app.handle(update);
+    let w = app.state.connections[0].wire.as_ref().unwrap();
+    assert!(w.settings.is_some(), "the settings are gone");
+    hello
+}
+
 #[test]
 fn gitlab_goes_on_where_it_was_after_a_start_without_a_network() {
     let tmp = tempfile::tempdir().unwrap();
@@ -567,6 +648,11 @@ fn gitlab_goes_on_where_it_was_after_a_start_without_a_network() {
     let server = start(&env);
     pump(&mut app, &rx, |s| announced(s, p::BridgeState::Error));
     assert!(on(&app.state, 8).is_none());
+    // It tries again every minute. Whoever corrects its address meanwhile must not lose the form.
+    for _ in 0..3 {
+        server.ctx().reconfigure();
+        while !says_hello(&mut app, &rx) {}
+    }
     next_second();
     world.down.store(false, Ordering::SeqCst);
     server.ctx().reconfigure();
@@ -609,4 +695,272 @@ fn a_countdown_waits_for_a_bridge_that_is_away() {
     assert_eq!(row.status, Status::Pending);
     assert_eq!(row.note, "Timer interrupted. Review before sending.");
     assert_eq!(row.revision, before.revision + 1);
+}
+
+/// Two bridges that work, each with an event in the same workstream.
+fn two(dir: &Path) -> Engine {
+    let (mut app, _, _) = engine(dir);
+    let state = Arc::make_mut(&mut app.state);
+    add_bridge(state, &mut app.protocol, dir, "other");
+    for (i, name) in ["Chat", "Rooms"].into_iter().enumerate() {
+        state.connections[i].name = name.into();
+        let id = state.connections[i].id;
+        push_to(state, id, "/v1/hello", &signed_in(&[room("one", "One")])).unwrap();
+        let mut event = sample();
+        event["scope"] = json!("one");
+        event["location"] = json!({"label":"Room","ref":"echo:channel:one"});
+        push_to(state, id, "/v1/events", &json!({"events":[event]})).unwrap();
+        state.events[i].links.push(state.streams[0].id);
+    }
+    app
+}
+/// A message through the first bridge that cites an item of the second one.
+fn cite(s: &mut State) -> Result<(), String> {
+    let action = Action {
+        event: s.events[0].id,
+        kind: "message.send".into(),
+        body: "hello".into(),
+        depends_on: vec![s.events[1].id],
+        ..Default::default()
+    };
+    s.suggest_action(s.streams[0].id, action, false, false)
+}
+
+#[test]
+fn a_countdown_waits_for_a_bridge_that_the_draft_cites() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = two(dir.path());
+    assert!(app.change(|s| {
+        allow(s, "message.send", Policy::Countdown(60));
+        cite(s)?;
+        push_to(s, s.connections[1].id, "/v1/hello", &offline()).unwrap();
+        assert!(matches!(s.proposals[0].status, Status::Countdown(_)));
+        s.proposals[0].status = Status::Countdown(now() - 1);
+        Ok(())
+    }));
+    app.tick();
+    let row = &app.state.proposals[0];
+    assert_eq!(row.status, Status::Pending, "{}", row.note);
+    assert_eq!(row.note, "Timer interrupted. Review before sending.");
+}
+
+#[test]
+fn nothing_goes_out_by_itself_after_a_bridge_it_needs_was_away() {
+    for (away, name) in [(1, "Rooms"), (0, "Chat")] {
+        for level in [Policy::Always, Policy::Countdown(1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = two(dir.path());
+            let id = app.state.connections[away].id;
+            assert!(app.change(|s| {
+                allow(s, "message.send", level);
+                push_to(s, id, "/v1/hello", &offline()).unwrap();
+                cite(s)
+            }));
+            let waiting = app.state.proposals[0].clone();
+            assert_eq!(waiting.status, Status::Pending);
+            let note = format!("{name} was unavailable. Review before sending.");
+            assert_eq!(waiting.note, note);
+            assert!(app.change(|s| {
+                push_to(s, id, "/v1/hello", &signed_in(&[room("one", "One")])).unwrap();
+                Ok(())
+            }));
+            app.tick();
+            assert_eq!(app.state.proposals[0], waiting);
+            let (id, revision) = (waiting.id, waiting.revision);
+            assert!(app.change(|s| s.decide(id, revision, true)));
+        }
+    }
+}
+
+#[test]
+fn a_draft_can_be_changed_while_its_bridge_is_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _, _) = engine(dir.path());
+    let mut s = (*app.state).clone();
+    let mut works = signed_in(&[room("one", "One")]);
+    works["system"] = json!("slack");
+    works["preconditions"] = json!([{"name":"slack.exists","for":["message.send"],"about":"It is still there","default":true}]);
+    // A custom bridge may leave out its checks while it can't sign in.
+    let mut offline = offline();
+    offline["system"] = json!("slack");
+    greet(&mut s, &works);
+    deliver(&mut s, 1, "one", now());
+    s.events[0].links.push(s.streams[0].id);
+    let id = draft(&mut s, "message.send", "hello");
+    greet(&mut s, &offline);
+    s.command(Command::Edit {
+        id,
+        revision: 1,
+        body: "hello again".into(),
+    })
+    .unwrap();
+    let changed = s.proposal(id).unwrap().clone();
+    assert_eq!(
+        s.check_dispatch(&changed).unwrap_err(),
+        "Check the connected account before sending"
+    );
+    greet(&mut s, &works);
+    assert_eq!(s.proposal(id), Some(&changed));
+    s.check_dispatch(&changed).unwrap();
+}
+
+#[test]
+fn a_lookup_is_refused_at_once_while_its_bridge_is_away() {
+    for level in [Policy::Ask, Policy::Always] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = watching(dir.path());
+        allow(&mut s, "search", level);
+        greet(&mut s, &offline());
+        let action = Action {
+            event: s.events[0].id,
+            kind: "search".into(),
+            body: "hello".into(),
+            ..Default::default()
+        };
+        let refused = s.suggest_action(s.streams[0].id, action, true, false);
+        assert_eq!(
+            refused.unwrap_err(),
+            "Check the connected account before sending"
+        );
+        assert!(s.proposals.is_empty());
+    }
+}
+
+#[test]
+fn a_bridge_that_never_named_an_account_gets_no_drafts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _, _) = engine(dir.path());
+    let mut s = (*app.state).clone();
+    let mut hello = signed_in(&[room("one", "One")]);
+    hello["account"] = Value::Null;
+    greet(&mut s, &hello);
+    deliver(&mut s, 1, "one", now());
+    let (stream, event) = (s.streams[0].id, s.events[0].id);
+    s.events[0].links.push(stream);
+    let action = Action {
+        event,
+        kind: "message.send".into(),
+        body: "hello".into(),
+        ..Default::default()
+    };
+    let refused = s.suggest_action(stream, action, false, false).unwrap_err();
+    assert_eq!(refused, "Check the connected account before sending");
+    assert!(s.proposals.is_empty());
+}
+
+#[test]
+fn a_draft_that_cites_a_paused_bridge_is_refused_and_not_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = two(dir.path());
+    assert!(app.change(|s| {
+        s.command(Command::Enable(s.connections[1].id, false))?;
+        cite(s)
+    }));
+    let waiting = app.state.proposals[0].clone();
+    let approved = app.change(|s| s.decide(waiting.id, waiting.revision, true));
+    app.tick();
+    assert_eq!(app.state.proposals[0], waiting);
+    assert!(!approved);
+}
+
+#[test]
+fn a_draft_can_be_sent_once_every_bridge_it_needs_is_back() {
+    struct Cited(Arc<AtomicBool>);
+    impl Bridge for Cited {
+        fn describe(&self) -> Describe {
+            Describe::new("Cited", "1.0", "echo").event_kinds(["message.channel"])
+        }
+        async fn configure(&self, settings: &Settings, ctx: &Ctx) -> Configured {
+            if self.0.load(Ordering::SeqCst) {
+                Mock(Arc::default()).configure(settings, ctx).await
+            } else {
+                Configured::error("No network")
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, rx, env) = engine(tmp.path());
+    let state = Arc::make_mut(&mut app.state);
+    let other = add_bridge(state, &mut app.protocol, tmp.path(), "other");
+    state.connections[1].name = "Rooms".into();
+    let rt = runtime().unwrap();
+    let writes = Arc::new(AtomicUsize::new(0));
+    let up = Arc::new(AtomicBool::new(true));
+    let target = Sdk::new(Mock(writes.clone()), env);
+    let target = rt.block_on(target.start()).unwrap();
+    let cited = Sdk::new(Cited(up.clone()), other);
+    let cited = rt.block_on(cited.start()).unwrap();
+    let says = |s: &State, i: usize, state: p::BridgeState| {
+        let w = s.connections[i].wire.as_ref().unwrap();
+        w.online && w.hello.as_ref().is_some_and(|h| h.state == state)
+    };
+    let work = |s: &State| (0..2).all(|i| says(s, i, p::BridgeState::Ok));
+    pump(&mut app, &rx, work);
+    assert!(app.change(|s| {
+        for i in 0..2 {
+            let events = json!({"events":[sample()]});
+            push_to(s, s.connections[i].id, "/v1/events", &events).unwrap();
+            s.events[i].links.push(s.streams[0].id);
+        }
+        let action = Action {
+            event: s.events[0].id,
+            kind: "x.echo.mark".into(),
+            body: r#"{"name":"approved"}"#.into(),
+            depends_on: vec![s.events[1].id],
+            ..Default::default()
+        };
+        s.suggest_action(s.streams[0].id, action, false, false)
+    }));
+    let waiting = app.state.proposals[0].clone();
+    assert_eq!(waiting.status, Status::Pending);
+
+    // The bridge it writes through works all the time.
+    up.store(false, Ordering::SeqCst);
+    cited.ctx().reconfigure();
+    pump(&mut app, &rx, |s| says(s, 1, p::BridgeState::Error));
+    let approved = app.change(|s| s.decide(waiting.id, waiting.revision, true));
+    app.tick();
+    assert_eq!(app.state.proposals[0], waiting);
+    assert!(!approved);
+    assert_eq!(
+        app.state.notice,
+        "Check the Rooms bridge before sending. This draft cites one of its items."
+    );
+
+    up.store(true, Ordering::SeqCst);
+    cited.ctx().reconfigure();
+    pump(&mut app, &rx, work);
+    app.tick();
+    assert_eq!(app.state.proposals[0], waiting);
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+    assert!(app.change(|s| s.decide(waiting.id, waiting.revision, true)));
+    app.tick();
+    pump(&mut app, &rx, |s| s.proposals[0].status == Status::Sent);
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    rt.block_on(target.stop(Duration::from_millis(100)));
+    rt.block_on(cited.stop(Duration::from_millis(100)));
+}
+
+#[test]
+fn a_cited_pipeline_without_a_merge_request_needs_no_bridge() {
+    for (kind, subject, sent) in [
+        ("change.pipeline", "gitlab:pipeline:pay/api:77", true),
+        ("message.channel", "echo:msg:1", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = two(dir.path());
+        let id = app.state.connections[1].id;
+        assert!(app.change(|s| {
+            let cited = s.events.iter_mut().find(|e| e.connection == id).unwrap();
+            cited.data.target["v1"]["kind"] = json!(kind);
+            cited.data.target["v1"]["subject"] = json!(subject);
+            cite(s)?;
+            push_to(s, id, "/v1/hello", &offline()).unwrap();
+            Ok(())
+        }));
+        let p = app.state.proposals[0].clone();
+        let approved = app.change(|s| s.decide(p.id, p.revision, true));
+        assert_eq!(approved, sent, "{subject}: {}", app.state.notice);
+    }
 }

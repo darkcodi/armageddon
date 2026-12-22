@@ -229,18 +229,19 @@ fn what_v03_had_sent_doesnt_keep_the_same_words_from_another_try() {
     let mut rows = s.proposals.iter();
     let old = rows.find(|p| p.body == "Yes, I'm on PAY-42 now.").unwrap();
     assert_eq!(old.status, Status::Sent);
-    let new = Proposal {
+    let mut new = Proposal {
         status: Status::Failed,
         undelivered: true,
         payload: Value::Null,
         ..old.clone()
     };
+    new.payload["binding"] = s.bridge_binding(&new).unwrap();
     let id = s.propose(new);
     let revision = s.proposal(id).unwrap().revision;
     // Its bridge is still paused, and that is all that stops it.
     assert_eq!(
         s.decide(id, revision, true),
-        Err("Bridge is offline".into())
+        Err("Check the bridge settings and rescan".into())
     );
 }
 

@@ -258,10 +258,29 @@ pub(super) fn known(row: &Proposal, e: &Event) -> Value {
 // Bind the reviewed payload to the actual destination, sender and evidence.
 // A refresh can keep an event ID while changing its channel or MR head.
 impl State {
-    /// Nothing is wrong with this draft, only its bridge can't send anything right now.
-    pub(in crate::backend) fn away(&self, row: &Proposal) -> bool {
-        let c = self.carrier(row).and_then(|id| self.connection(id));
-        c.is_some_and(|c| c.enabled && c.wire.is_some() && live(c).is_err())
+    /// A bridge that this draft needs and that can't do its part right now, and what to check.
+    /// Its carrier sends the draft, and the bridges of the cited events confirm the evidence.
+    pub(in crate::backend) fn away(&self, row: &Proposal) -> Option<(&Connection, String)> {
+        let own = row.target_event();
+        let cited = row.events.iter().filter(|id| Some(**id) != own);
+        let cited = cited.filter_map(|id| {
+            let e = self.event(*id)?;
+            // `packet` has nothing to ask about the others.
+            target::aimed(None, &known(row, e)).ok()?;
+            Some((e.connection, true))
+        });
+        let carrier = self.carrier(row).map(|id| (id, false));
+        carrier.into_iter().chain(cited).find_map(|(id, cited)| {
+            let c = self.connection(id)?;
+            let mut why = c.wire.as_ref().and_then(|_| live(c).err())?;
+            if cited {
+                why = format!(
+                    "Check the {} bridge before sending. This draft cites one of its items.",
+                    c.name
+                );
+            }
+            Some((c, why))
+        })
     }
     pub(in crate::backend) fn bridge_binding(&self, row: &Proposal) -> Result<Value, String> {
         let kind = match &row.change {
@@ -270,10 +289,15 @@ impl State {
         };
         let id = self.carrier(row).ok_or("Missing bridge target")?;
         let c = self.connection(id).ok_or("Missing connection")?;
-        if c.wire.is_none() {
+        let Some(w) = &c.wire else {
             return Ok(Value::Null);
-        }
-        let h = live(c)?;
+        };
+        // A draft can also be written while the bridge is away, but only for a known account.
+        let h = w
+            .hello
+            .as_ref()
+            .filter(|_| !c.account.is_empty())
+            .ok_or("Check the connected account before sending")?;
         let data = self.destination(row)?;
         let payload = parameters(row, kind, &data)?;
         let preconditions = if matches!(row.change, Change::Action(_)) {

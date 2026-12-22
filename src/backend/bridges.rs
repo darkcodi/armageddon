@@ -606,7 +606,7 @@ impl State {
         {
             return Err("This operation is disabled".into());
         }
-        Ok(())
+        self.away(p).map_or(Ok(()), |(_, why)| Err(why))
     }
     /// Why a bridge doesn't offer this to agents.
     pub(super) fn withheld(c: &Connection, change: &Change) -> Option<String> {
@@ -805,6 +805,10 @@ impl State {
         if c.wire.is_some() {
             draft.payload["binding"] = self.bridge_binding(&draft)?;
         }
+        let away = self.away(&draft);
+        if read && let Some((_, why)) = away {
+            return Err(why);
+        }
         if let Some((event, why)) = self.outdated(&draft, observed, None) {
             draft.changed_by = Some(event);
             draft.status = Status::Superseded;
@@ -818,6 +822,12 @@ impl State {
         {
             draft.status = Status::Pending;
             draft.note = "The newest commits are not in this workstream.".into();
+        } else if draft.status != Status::Pending
+            && let Some((c, _)) = away
+        {
+            // It would fail now, and must not go out by itself whenever the bridge is back.
+            draft.status = Status::Pending;
+            draft.note = format!("{} was unavailable. Review before sending.", c.name);
         }
         if draft.status == Status::Pending && !read {
             draft.note = note(draft.outside, &draft.note, again);

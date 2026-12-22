@@ -14,7 +14,7 @@ Choose GitLab, Slack, Jira, Sentry or Splunk. Fill in the provider's settings, c
 
 Use **Coverage** to inspect scans and gaps. **Settings** edits the connection. Review **Actions** and **Requests** before changing permissions. Saving settings resets permissions and invalidates pending approvals. Pausing stops a managed process and blocks incoming deliveries.
 
-A bridge that cannot sign in, for example without a network, keeps its places, permissions and pending approvals. Once it signs in, it catches up on everything since its last complete scan. When an update changes what an action does, its pending approvals are invalidated, and it goes back to **Ask** unless you set it to **Never**.
+A bridge that cannot sign in, for example without a network, keeps its places, permissions and pending approvals. You can approve a draft that it would send, or that cites one of its items, once it is back. Until then, **Countdown** and **Always allow** leave such drafts for your review. Once it signs in, it catches up on everything since its last complete scan. When an update changes what an action does, its pending approvals are invalidated, and it goes back to **Ask** unless you set it to **Never**.
 
 ## Existing connections
 

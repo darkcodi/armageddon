@@ -3,6 +3,7 @@
 use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 use serde::{Deserialize, Serialize};
 use std::{
+    ffi::OsString,
     fs::{self, DirBuilder, File},
     io::{self, Read},
     os::unix::fs::DirBuilderExt,
@@ -21,13 +22,15 @@ pub(super) struct Process {
     pid: i32,
     start: u64,
     boot: String,
-    #[serde(skip)]
-    record: PathBuf,
+    /// Where this belongs. A copy of the profile holds it too, but not the bridge.
+    /// No `PathBuf`, because that can only be written down if it is valid text.
+    record: OsString,
 }
 
 // Beside the bridges' own folders, which are theirs to write.
 fn folder(bridges: &Path) -> io::Result<PathBuf> {
-    let dir = bridges.with_file_name("processes");
+    let profile = bridges.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let dir = profile.canonicalize()?.join("processes");
     if dir.is_symlink() {
         return Err(io::Error::other("Linked process folder"));
     }
@@ -42,7 +45,7 @@ pub(super) fn record(bridges: &Path, bridge: &str, child: &Child) -> io::Result<
         pid,
         start: started(pid)?,
         boot: boot()?,
-        record: dir.join(bridge),
+        record: dir.join(bridge).into(),
     };
     DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
@@ -70,12 +73,14 @@ pub(super) fn find(bridges: &Path) -> Vec<Process> {
 fn read(record: PathBuf) -> Option<Process> {
     let mut text = vec![];
     let file = File::open(&record).ok()?;
-    file.take(1024).read_to_end(&mut text).ok()?;
+    // Each byte of a path takes up to four here.
+    file.take(32 * 1024).read_to_end(&mut text).ok()?;
     let process = serde_json::from_slice::<Process>(&text).ok()?;
     let ours = process.pid > 1
+        && process.record == record
         && boot().is_ok_and(|boot| boot == process.boot)
         && started(process.pid).is_ok_and(|start| start == process.start);
-    ours.then_some(Process { record, ..process })
+    ours.then_some(process)
 }
 
 /// Asks them to stop, and makes the rest after `grace`.

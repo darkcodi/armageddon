@@ -2,9 +2,13 @@
 use super::super::leftovers::{Process, end, find, record, started};
 use serde_json::{Value, json};
 use std::{
+    ffi::OsStr,
     fs,
     io::{BufRead, BufReader},
-    os::unix::process::{CommandExt, ExitStatusExt},
+    os::unix::{
+        ffi::OsStrExt,
+        process::{CommandExt, ExitStatusExt},
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -103,6 +107,34 @@ fn no_other_process_is_ever_ended() {
     }
     stranger.wait().unwrap();
     assert!(started(pid).is_err());
+}
+
+#[test]
+fn a_copy_of_a_profile_does_not_own_the_bridges() {
+    let dir = tempfile::tempdir().unwrap();
+    // Linux also takes names that aren't valid text, and tells them apart.
+    let [first, copy]: [&[u8]; 2] = if cfg!(target_os = "linux") {
+        [b"profile \xfe", b"profile \xff"]
+    } else {
+        [b"profile", b"copy"]
+    };
+    let [first, copy] = [first, copy].map(|name| {
+        let bridges = dir.path().join(OsStr::from_bytes(name)).join("bridges");
+        fs::create_dir_all(&bridges).unwrap();
+        bridges
+    });
+    let (mut bridge, _) = start("echo; exec sleep 60");
+    record(&first, "mock", &bridge).unwrap();
+    fs::create_dir(records(&copy)).unwrap();
+    fs::copy(records(&first).join("mock"), records(&copy).join("mock")).unwrap();
+    assert!(find(&copy).is_empty());
+    assert_eq!(fs::read_dir(records(&copy)).unwrap().count(), 0);
+    // Another way to the same folder isn't a copy.
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(first.parent().unwrap(), &link).unwrap();
+    assert_eq!(find(&link.join("bridges")).len(), 1);
+    bridge.kill().unwrap();
+    bridge.wait().unwrap();
 }
 
 #[test]

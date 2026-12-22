@@ -580,7 +580,7 @@ impl Engine {
                     .collect();
                 for (id, rev) in due {
                     if let Err(e) = s.decide(id, rev, true) {
-                        let away = s.proposal(id).is_some_and(|p| s.away(p));
+                        let away = s.proposal(id).is_some_and(|p| s.away(p).is_some());
                         let p = s
                             .proposals
                             .iter_mut()

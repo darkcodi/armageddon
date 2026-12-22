@@ -243,6 +243,28 @@ fn every_bridge_works_again_after_the_app_was_killed() {
 }
 
 #[test]
+fn a_copy_of_a_profile_leaves_the_bridges_of_the_running_app_alone() {
+    token();
+    let dir = profile(BridgeMode::Command);
+    let app = App::open(dir.path(), "");
+    let bridge = fs::read_to_string(app.lock()).unwrap();
+    let copies = tempfile::tempdir().unwrap();
+    let copy = copies.path().join("profile");
+    // Nothing is half written while the app stands still.
+    app.signal(Signal::STOP);
+    let copied = Program::new("cp")
+        .arg("-R")
+        .args([dir.path(), &copy])
+        .status();
+    app.signal(Signal::CONT);
+    assert!(copied.unwrap().success());
+    let (backend, _) = Backend::open(Context::default(), &copy).unwrap();
+    until(&backend, online);
+    assert!(app.bridge_runs(), "the bridge was ended");
+    assert_eq!(fs::read_to_string(app.lock()).unwrap(), bridge);
+}
+
+#[test]
 fn a_built_in_bridge_ends_with_the_app() {
     let dir = profile(BridgeMode::Builtin(Source::GitLab));
     let mut app = App::open(dir.path(), "");

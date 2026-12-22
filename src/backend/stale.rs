@@ -1,6 +1,7 @@
 //! Invalidate a draft on a provider observation, before routing or approval.
-//! The first event is the write target. Further events are explicit references
-//! chosen from the Lead's own evidence, never identifiers parsed from free text.
+//! The first event is the write target, unless the draft names an item. Further
+//! events are explicit references chosen from the Lead's own evidence, never
+//! identifiers parsed from free text.
 use super::*;
 
 fn version(d: &Delivery) -> i64 {
@@ -51,16 +52,20 @@ pub(super) fn edited(old: &Event, new: &Delivery) -> bool {
 
 const NEW_COMMITS: &str = "The merge request has new commits.";
 
-// The merge request or ticket of an event. A pipeline runs for a merge request.
-pub(super) fn item(d: &Delivery) -> Option<&str> {
-    let object = d.target["object"].as_str()?;
-    if !object.starts_with("gitlab:pipeline:") {
-        return Some(object);
-    }
-    let refs = d.target["v1"]["refs"].as_array()?;
+// The merge request that a pipeline runs for, if there is one.
+pub(super) fn merge_request(v1: &serde_json::Value) -> Option<&str> {
+    let refs = v1["refs"].as_array()?;
     refs.iter()
         .filter_map(serde_json::Value::as_str)
         .find(|r| r.starts_with("gitlab:mr:"))
+}
+// The merge request or ticket of an event.
+pub(super) fn item(d: &Delivery) -> Option<&str> {
+    let object = d.target["object"].as_str()?;
+    if object.starts_with("gitlab:pipeline:") {
+        return merge_request(&d.target["v1"]);
+    }
+    Some(object)
 }
 
 // The details that a draft is written for, and that the service checks before it does anything.
@@ -86,9 +91,32 @@ fn known(e: &Event, field: usize, until: Id) -> Option<(Id, &str)> {
         .then_some(since)
         .zip(value.filter(|v| !v.is_empty()))
 }
-// The event of a commit itself.
-fn is_push(e: &Event) -> bool {
-    e.data.key.starts_with("gitlab:version:")
+// GitLab's number for a push, when this is the event of a commit itself.
+fn push(e: &Event) -> Option<u64> {
+    let id = e.data.key.strip_prefix("gitlab:version:")?;
+    id.rsplit_once(':')?.1.parse().ok()
+}
+// The last reading of a detail in the events of one item, as known at `until`: since when, what
+// it says, and an event that has it.
+pub(super) fn newest<'a>(
+    events: impl Iterator<Item = &'a Event> + Clone,
+    field: usize,
+    until: Id,
+) -> Option<(Id, &'a str, &'a Event)> {
+    // A push tells the commit of its time, and an old one can arrive late. Everything else
+    // tells the commit or status at the time of reading.
+    let pushes = events.clone().filter(|e| e.id <= until);
+    let last = pushes
+        .filter_map(|e| Some((push(e)?, e)))
+        .max_by_key(|(number, _)| *number)
+        .map(|(_, e)| e);
+    let (since, value, event) = events
+        .filter(|e| push(e).is_none())
+        .chain(last)
+        .filter_map(|e| known(e, field, until).map(|(since, value)| (since, value, e)))
+        .max_by_key(|(since, ..)| *since)?;
+    let last = last.filter(|e| detail(&e.data, field) == Some(value));
+    Some((since, value, last.unwrap_or(event)))
 }
 // The last time that it changed in a way that can outdate a draft.
 pub(super) fn changed(e: &Event) -> Id {
@@ -161,19 +189,8 @@ impl State {
     pub(super) fn latest(&self, e: &Event, field: usize, until: Id) -> Option<(&Event, &str)> {
         let of = item(&e.data)?;
         let same = |o: &&Event| o.connection == e.connection && item(&o.data) == Some(of);
-        // A push tells the commit of its time, and an old one can arrive late. Everything else
-        // tells the commit or status at the time of reading.
-        let pushes = self.events.iter().filter(same).filter(|o| is_push(o));
-        let push = pushes
-            .filter(|o| o.id <= until)
-            .max_by_key(|o| (o.data.at, o.id));
-        let rest = self.events.iter().filter(same).filter(|o| !is_push(o));
-        let (_, value, event) = rest
-            .chain(push)
-            .filter_map(|o| known(o, field, until).map(|(since, value)| (since, value, o)))
-            .max_by_key(|(since, ..)| *since)?;
-        let push = push.filter(|o| detail(&o.data, field) == Some(value));
-        Some((push.unwrap_or(event), value))
+        let (_, value, event) = newest(self.events.iter().filter(same), field, until)?;
+        Some((event, value))
     }
 
     // The commit and status that a draft is written for, for its target and what it cites: those
@@ -228,11 +245,11 @@ impl State {
                 && detail(&o.data, COMMIT) == head
         };
         let same: Vec<_> = self.events.iter().filter(same).collect();
-        let pushed = same.iter().any(|o| is_push(o));
+        let pushed = same.iter().any(|o| push(o).is_some());
         let mut linked = same.iter().filter(|o| o.links.contains(&stream));
         // Without its own event, the commit came with another one. What an event was only
         // updated with later doesn't count, because nobody was told.
-        linked.any(|o| o.moved[COMMIT].is_none() && (is_push(o) || !pushed))
+        linked.any(|o| o.moved[COMMIT].is_none() && (push(o).is_some() || !pushed))
     }
 
     // A refusal or a lookup can tell a newer commit or status than the last scan. The next draft
@@ -253,8 +270,8 @@ impl State {
         }
         // The event of a commit keeps its own.
         let other = |o: &Event| {
-            is_push(e)
-                && !is_push(o)
+            push(e).is_some()
+                && push(o).is_none()
                 && o.connection == e.connection
                 && item(&o.data) == item(&e.data)
         };
@@ -304,7 +321,7 @@ impl State {
         let Change::Action(kind) = &p.change else {
             return None;
         };
-        if let Some(id) = self.moved(p, observed) {
+        if let Some(id) = self.moved(p, observed, arrivals) {
             return Some((id, NEW_COMMITS.into()));
         }
         // A named item has no event of its own. Then all of them are evidence.

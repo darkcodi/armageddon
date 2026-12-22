@@ -310,19 +310,19 @@ impl State {
                     return Err("Unsupported permission".into());
                 }
                 c.policies.insert(kind.clone(), level);
-                for p in &mut self.proposals {
-                    if matches!(&p.change,Change::Action(k)|Change::Read(k) if *k==kind)
-                        && (p.item.as_ref().is_some_and(|i| i.connection == id)
-                            || p.target_event()
-                                .and_then(|event| crate::splunk::event(&self.events, event))
-                                .is_some_and(|e| e.connection == id))
-                    {
-                        if level == Policy::Never {
-                            stale(p, "Permission revoked")
-                        } else if matches!(p.status, Status::Countdown(_)) {
-                            p.status = Status::Pending;
-                            p.revision += 1;
-                        }
+                for i in 0..self.proposals.len() {
+                    let p = &self.proposals[i];
+                    let open = matches!(p.status, Status::Pending | Status::Countdown(_));
+                    let same = matches!(&p.change,Change::Action(k)|Change::Read(k) if *k==kind);
+                    if !open || !same || self.carrier(p) != Some(id) {
+                        continue;
+                    }
+                    let p = &mut self.proposals[i];
+                    if level == Policy::Never {
+                        stale(p, "Permission revoked")
+                    } else if p.status != Status::Pending {
+                        p.status = Status::Pending;
+                        p.revision += 1;
                     }
                 }
             }
@@ -490,10 +490,7 @@ impl State {
                                             && a.data.target["object"] == b.data.target["object"]))
                             })
                     }
-                    Change::Push => {
-                        p.payload["origin"] == other.payload["origin"]
-                            && p.payload["branch"] == other.payload["branch"]
-                    }
+                    Change::Push => code::branch(p) == code::branch(other),
                     Change::Tool(_) => p.payload == other.payload && p.body == other.body,
                     _ => false,
                 }

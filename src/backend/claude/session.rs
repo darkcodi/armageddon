@@ -162,13 +162,6 @@ fn payload(
         for r in rows {
             if let Some(id) = r["id"].as_u64() {
                 r["proposal_id"] = json!(host::proposal_id(id));
-                let p = input.proposals.iter().find(|p| p.id == id);
-                if let Some(item) = p.and_then(|p| p.item.as_ref()) {
-                    r["item"] = json!(item.id);
-                }
-                if let Some(reply) = p.and_then(|p| p.reply.as_ref()) {
-                    r["in_reply_to"] = json!(reply.id);
-                }
             }
         }
     }

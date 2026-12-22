@@ -402,7 +402,7 @@ fn splunk_wake_budget_measures_escaped_json() {
 
 #[test]
 fn only_leads_see_scoped_drafts_and_can_bind_supplied_evidence_or_withdraw_exact_revisions() {
-    use crate::domain::{Change, Proposal, Status};
+    use crate::domain::{Change, Item, Proposal, Reply, Status};
     let mut input = fixture("Lead");
     input.stream = 2;
     input.observed = 13;
@@ -432,12 +432,26 @@ fn only_leads_see_scoped_drafts_and_can_bind_supplied_evidence_or_withdraw_exact
         Proposal {
             id: 12,
             status: Status::Superseded,
+            item: Some(Item {
+                id: "gitlab:mr:pay/api!118".into(),
+                ..Default::default()
+            }),
+            reply: Some(Reply {
+                id: "gitlab:note:pay/api!118:902".into(),
+                ..Default::default()
+            }),
             ..p.clone()
         },
     ];
     let payload = String::from_utf8(context(&input, None, None).unwrap()).unwrap();
     assert!(payload.contains("Original draft"));
     assert!(!payload.contains("PRIVATE") && !payload.contains("Other stream"));
+    // A draft for a named item says where it was to go.
+    let rows: Value = serde_json::from_str(&payload).unwrap();
+    let rows = &rows["proposals"];
+    assert_eq!(rows[0].get("item"), None);
+    assert_eq!(rows[1]["item"], "gitlab:mr:pay/api!118");
+    assert_eq!(rows[1]["in_reply_to"], "gitlab:note:pay/api!118:902");
     let reply = json!({"text":"Corrected", "reads":[],"tasks":[],"updates":[],"guidelines":[],"archive":false,
         "actions":[{"event":1,"kind":"message.reply","body":"Updated","depends_on":[3]}],
         "withdrawals":[{"id":10,"revision":2,"reason":"Deployment recovered"}]});

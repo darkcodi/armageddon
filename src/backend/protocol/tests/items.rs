@@ -234,7 +234,7 @@ fn an_action_outside_the_workstream_always_waits_for_you() {
     lab.push(jira, tickets.to_vec());
     let linked = lab.link("jira:issue:PAY-42");
     // Not sorted yet, but about an issue that is linked.
-    lab.link("jira:issue:PAY-43");
+    let cited = lab.link("jira:issue:PAY-43");
     let mut comment = ticket("PAY-43", "Fees");
     comment["id"] = json!("jira:comment:PAY-43:10042");
     comment["kind"] = json!("ticket.commented");
@@ -299,20 +299,25 @@ fn an_action_outside_the_workstream_always_waits_for_you() {
         assert_eq!(*status == Status::Pending, waits, "{name}: {status:?}");
     }
 
-    // Unlinking the issue takes the permission back.
-    let mut s = (*lab.app.state).clone();
-    let draft = Action {
-        kind: "ticket.comment".into(),
-        body: "On it".into(),
-        ..on(linked)
-    };
-    s.suggest_action(stream, draft, false, false).unwrap();
-    let p = s.proposals.last().unwrap().clone();
-    assert_eq!(s.check_dispatch(&p), Ok(()));
-    let e = s.events.iter_mut().find(|e| e.id == linked).unwrap();
-    e.links.clear();
-    let checked = s.check_dispatch(&p);
-    assert_eq!(checked, Err("Event is no longer linked".into()));
+    // Unlinking the issue takes the permission back, and so does unlinking what the draft cites.
+    for (event, why) in [
+        (linked, "Event is no longer linked"),
+        (cited, "Supporting evidence is no longer linked"),
+    ] {
+        let mut s = (*lab.app.state).clone();
+        let draft = Action {
+            kind: "ticket.comment".into(),
+            body: "On it".into(),
+            depends_on: vec![cited],
+            ..on(linked)
+        };
+        s.suggest_action(stream, draft, false, false).unwrap();
+        let p = s.proposals.last().unwrap().clone();
+        assert_eq!(s.check_dispatch(&p), Ok(()));
+        let e = s.events.iter_mut().find(|e| e.id == event).unwrap();
+        e.links.clear();
+        assert_eq!(s.check_dispatch(&p), Err(why.into()));
+    }
 }
 
 /// An approval is for this item, account, permission and text, and for as long as they hold.

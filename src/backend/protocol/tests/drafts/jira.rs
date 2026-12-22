@@ -166,6 +166,27 @@ fn a_draft_for_a_ticket_that_moved_is_outdated_when_jira_says_so() {
     }
 }
 
+/// What Jira said counts for the ticket, whichever of its comments the agent answers.
+#[test]
+fn a_replacement_is_for_the_status_that_jira_gave_with_several_comments() {
+    for target in [0, 1] {
+        let mut board = Board::new();
+        board.comment("dana", 200, doc("Is half to even right here?"));
+        board.comment("sam", 100, doc("And for partial refunds?"));
+        let (mut rig, board) = boot(board);
+        let comments = ["half to even", "partial refunds"];
+        let comments = comments.map(|text| rig.event("ticket.commented", text));
+        rig.link(&comments);
+        let target = [comments[target]];
+        let comment = rig.lead("ticket.comment", "Yes, finance confirmed it", &target);
+        board.lock().unwrap().moved("sam", "Done");
+        assert_eq!(rig.approve(comment), Status::Superseded);
+        let again = rig.review("ticket.comment", "Yes, and it is done", &target);
+        assert!(rig.card(again).target.ends_with("Done"));
+        assert_eq!(rig.approve(again), Status::Sent, "{}", rig.card(again).note);
+    }
+}
+
 #[test]
 fn a_ticket_that_moves_during_a_turn_outdates_its_draft() {
     let (mut rig, board, asked) = asked();

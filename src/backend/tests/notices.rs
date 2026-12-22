@@ -187,6 +187,44 @@ fn a_push_that_failed_counts_and_can_only_be_sent_as_reviewed() {
     quiet(&s);
 }
 
+/// Nobody knows whether the first push arrived. Only its own branch has to wait for that.
+#[test]
+fn an_unconfirmed_push_holds_back_only_its_branch() {
+    let lead = |branch: &str| serde_json::json!({"commit_request":{"folder":"/work/app","remote":"https://example.com/a.git","branch":branch,"new":"decade","why_now":"Ready"}});
+    let reviewed = |branch: &str| serde_json::json!({"origin":"https://example.com/a.git","branch":branch,"additions":[]});
+    let push = |s: &mut State, payload| {
+        s.propose(Proposal {
+            stream: 1,
+            change: Change::Push,
+            payload,
+            ..Default::default()
+        })
+    };
+    for first in [lead("fix"), reviewed("fix")] {
+        let mut s = seeded();
+        s.streams[0].folders = vec!["/work/app".into()];
+        s.settings.tools.insert("Edit".into(), Policy::Ask);
+        let id = push(&mut s, first);
+        approve(&mut s, id);
+        s.dispatched(id, Err("Unknown: timeout".into()));
+        assert_eq!(s.proposal(id).unwrap().status, Status::Unknown);
+        for (payload, free) in [
+            (lead("fix"), false),
+            (reviewed("fix"), false),
+            (lead("docs"), true),
+            (reviewed("docs"), true),
+        ] {
+            let id = push(&mut s, payload.clone());
+            let revision = s.proposal(id).unwrap().revision;
+            assert_eq!(
+                s.clone().decide(id, revision, true).is_ok(),
+                free,
+                "{payload}"
+            );
+        }
+    }
+}
+
 #[test]
 fn the_same_text_proposed_again_replaces_the_failed_card() {
     let mut s = seeded();

@@ -302,10 +302,8 @@ fn a_read_from_a_reply_comes_back_whole_and_once() {
 /// To the end of the way: a stand-in for Claude Code keeps what it was started with and told.
 #[test]
 fn claude_code_gets_the_whole_answer_and_how_to_read_it() {
-    // By its real path: a name that matches no test would pass without a run.
-    let (_, module) = module_path!().split_once("::").unwrap();
     if !crate::backend::tests::isolated_cli(
-        &format!("{module}::claude_code_gets_the_whole_answer_and_how_to_read_it"),
+        "backend::protocol::tests::answers::claude_code_gets_the_whole_answer_and_how_to_read_it",
         r#"#!/usr/bin/env python3
 import json, os, pathlib, sys
 message=json.loads(sys.stdin.readline())["message"]["content"]

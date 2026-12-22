@@ -283,6 +283,53 @@ fn dispatch_precondition_failures_prompt_review_but_attempted_outcomes_are_prese
     assert_eq!(s.tasks.len(), 1);
 }
 
+/// A scan can bring thousands of events into a long history. Each is compared only with the
+/// drafts that it is about.
+#[test]
+fn an_arrival_costs_nothing_for_drafts_of_other_named_items() {
+    let mut s = setup();
+    let about = |id: Id, iid: u64, head: &str| Event {
+        id,
+        connection: 3,
+        source: Source::GitLab,
+        data: Delivery {
+            key: format!("gitlab:note:pay/api!{iid}:{id}"),
+            target: json!({"object":format!("gitlab:mr:pay/api!{iid}"),"v1":{
+                "subject":format!("gitlab:mr:pay/api!{iid}"),"fields":{"head_sha":head}}}),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let old = 7..20_007;
+    s.events
+        .extend(old.clone().map(|id| about(id, id % 100, "a")));
+    let drafts = old.end..old.end + 30;
+    s.proposals.extend(drafts.clone().map(|id| Proposal {
+        id,
+        stream: 1,
+        change: Change::Action("change.comment".into()),
+        item: Some(Item {
+            connection: 3,
+            id: "gitlab:mr:pay/api!118".into(),
+            ..Default::default()
+        }),
+        payload: json!({"facts":{"head_sha":"a"}}),
+        ..Default::default()
+    }));
+    let start = std::time::Instant::now();
+    for id in drafts.end..drafts.end + 100 {
+        s.events.push(about(id, 7, "b"));
+        s.review_changes(Some(&[s.events.len() - 1]));
+    }
+    let took = start.elapsed();
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    assert!(s.proposals.iter().all(|p| p.status == Status::Pending));
+
+    s.events.push(about(drafts.end + 100, 118, "b"));
+    s.review_changes(Some(&[s.events.len() - 1]));
+    assert!(s.proposals.iter().all(|p| p.status == Status::Superseded));
+}
+
 #[test]
 fn a_thread_summary_replay_cancels_a_reply_but_not_an_unrelated_reaction() {
     let mut s = setup();

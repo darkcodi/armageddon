@@ -42,6 +42,9 @@ fn kind(p: &Proposal) -> &str {
         _ => "",
     }
 }
+fn result(p: &Proposal) -> &Value {
+    &p.payload["wire"]["outcome"]["result"]
+}
 pub(in crate::backend) fn system(c: &Connection) -> &str {
     let hello = c.wire.as_ref().and_then(|w| w.hello.as_ref());
     hello.map_or("", |h| h.system.as_str())
@@ -84,23 +87,10 @@ fn subject<'a>(kind: Option<&str>, v1: &'a Value) -> Result<&'a str, String> {
         None | Some("thread" | "change.diff" | "change.comment" | "change.approve")
             if subject.starts_with("gitlab:pipeline:") =>
         {
-            let mut refs = v1["refs"].as_array().into_iter().flatten().map(text);
-            refs.find(|r| r.starts_with("gitlab:mr:")).ok_or_else(|| "This pipeline doesn't belong to a merge request. Name a merge request, such as gitlab:mr:group/project!123.".into())
+            stale::merge_request(v1).ok_or_else(|| "This pipeline doesn't belong to a merge request. Name a merge request, such as gitlab:mr:group/project!123.".into())
         }
         _ => Ok(subject),
     }
-}
-/// The event that shows the newest state of an item, from the events about it. Those of a merge
-/// request carry its head as it was read, except that a push carries its own. Pushes that came
-/// together are stored newest first, so go by GitLab's number for them.
-fn latest<'a>(events: impl Iterator<Item = &'a Event> + Clone) -> Option<&'a Event> {
-    let push = |e: &&Event| {
-        let id = e.data.key.strip_prefix("gitlab:version:")?;
-        id.rsplit_once(':')?.1.parse::<u64>().ok()
-    };
-    let last = events.clone().filter_map(|e| push(&e)).max();
-    let events = events.filter(|e| push(e).is_none_or(|n| Some(n) == last));
-    events.max_by_key(|e| fresh(e))
 }
 /// Whether `kind` has something to work with in this event.
 pub(in crate::backend) fn applies(kind: &str, e: &Event) -> bool {
@@ -657,7 +647,6 @@ impl State {
             let wire = &p.payload["wire"];
             wire["bridge"] == c.id && wire["request"]["params"]["ref"] == to
         });
-        let result = |p: &Proposal| p.payload["wire"]["outcome"]["result"].clone();
         if let Some(item) = &mut a.aim.item {
             let label = || {
                 let mut places = self.events.iter().rev().filter(|e| e.connection == c.id);
@@ -666,12 +655,8 @@ impl State {
                     place["label"].as_str().filter(|_| place["ref"] == to)
                 })
             };
-            let object = looked
-                .clone()
-                .filter(|p| kind(p) == "object")
-                .last()
-                .map(result);
-            if let Some(object) = object {
+            let object = looked.clone().filter(|p| kind(p) == "object").last();
+            if let Some(object) = object.map(result) {
                 item.title = cleaned(text(&object["title"]), 200);
                 item.url = text(&object["url"]).into();
             } else if a.kind == "message.send" {
@@ -685,55 +670,53 @@ impl State {
         }
         // Only what an agent of this workstream was shown: linked events, answers to its
         // lookups and the target itself.
-        let known = |f: &Value| f["head_sha"].is_string() || f["status"].is_string();
         let events = self.events.iter().filter(|e| {
             e.connection == c.id
-                && fresh(e) <= observed
                 && !deleted(e)
-                && known(&v1(e)["fields"])
                 && subject(Some(&a.kind), v1(e)) == Ok(to.as_str())
                 && (event.is_some_and(|t| t.id == e.id)
                     || e.links.contains(&stream)
                     || self.asked(stream, e))
         });
-        let event = latest(events).map(|e| (fresh(e), v1(e)["fields"].clone()));
-        let answers = looked.map(|p| {
-            let at = p.payload["wire"]["answered"].as_u64().unwrap_or(p.id);
-            let result = result(p);
-            (
-                at,
-                if kind(p) == "object" {
-                    result["fields"].clone()
-                } else {
-                    result
-                },
-            )
-        });
-        // A refusal says that this is no longer so.
+        // A refusal says that an earlier answer is no longer so.
         let refused = self.proposals.iter().filter(|p| {
             p.payload["wire"]["outcome"]["error"]["code"] == "precondition_failed"
                 && self.place(p).is_some_and(|at| at == (c.id, to.clone()))
         });
         let refused = refused.filter_map(|p| p.payload["wire"]["answered"].as_u64());
         let refused = refused.max();
-        let answers =
-            answers.filter(|(at, fields)| Some(*at) > refused && *at <= observed && known(fields));
-        let last = answers.chain(event).max_by_key(|(at, _)| *at);
-        let last = last.map(|(_, fields)| fields).unwrap_or_default();
-        let own = data.as_ref().map_or(&Value::Null, |d| &d["fields"]);
-        if by_number
-            && a.kind == "change.approve"
-            && last["head_sha"].is_string()
-            && last["head_sha"] != own["head_sha"]
-        {
+        let answers = looked.filter_map(|p| {
+            let at = p.payload["wire"]["answered"].as_u64().unwrap_or(p.id);
+            let of_item = kind(p) == "object";
+            let fields = if of_item {
+                &result(p)["fields"]
+            } else {
+                result(p)
+            };
+            (Some(at) > refused && at <= observed).then_some((at, fields))
+        });
+        let last = [("head_sha", stale::COMMIT), ("status", stale::STATUS)].map(|(key, field)| {
+            let event = stale::newest(events.clone(), field, observed);
+            let answers = answers.clone();
+            let last = answers
+                .filter_map(|(at, fields)| Some((at, fields[key].as_str()?)))
+                .chain(event.map(|(at, value, _)| (at, value)))
+                .max_by_key(|(at, _)| *at);
+            (key, last.map(|(_, value)| value))
+        });
+        // Its commit can be another one by now, if somebody has pushed during this turn.
+        let named = event.filter(|_| by_number && a.kind == "change.approve");
+        let named = named.and_then(|e| stale::newest([e].into_iter(), stale::COMMIT, observed));
+        if named.is_some_and(|(_, head, _)| last[0].1 != Some(head)) {
             return Err(format!(
                 "Event #{} is about an older commit. Look at the current one, then name the merge request itself, {to}.",
                 a.event
             ));
         }
-        for key in ["head_sha", "status"] {
-            if last[key].is_string() && last[key] != own[key] {
-                a.aim.facts[key] = last[key].clone();
+        let own = data.as_ref().map_or(&Value::Null, |d| &d["fields"]);
+        for (key, value) in last {
+            if let Some(value) = value.filter(|value| own[key] != *value) {
+                a.aim.facts[key] = json!(value);
             }
         }
         let has = |key: &str| own[key].is_string() || a.aim.facts[key].is_string();
@@ -792,16 +775,23 @@ impl State {
     }
 
     /// The newest stored event that shows another commit than the one a draft for a named item
-    /// was made for.
-    pub(in crate::backend) fn moved(&self, p: &Proposal, observed: Id) -> Option<Id> {
+    /// was made for. When events arrive, only one about that item can be it.
+    pub(in crate::backend) fn moved(
+        &self,
+        p: &Proposal,
+        observed: Id,
+        arrivals: Option<&[usize]>,
+    ) -> Option<Id> {
         let item = p.item.as_ref()?;
-        let head = p.payload["facts"]["head_sha"].as_str()?;
-        let newest = latest(self.events.iter().filter(|e| {
-            e.connection == item.connection
-                && v1(e)["fields"]["head_sha"].is_string()
-                && subject(Some(kind(p)), v1(e)) == Ok(item.id.as_str())
-        }));
-        let newest = newest.filter(|e| fresh(e) > observed)?;
-        (v1(newest)["fields"]["head_sha"] != head).then_some(newest.id)
+        let drafted = p.payload["facts"]["head_sha"].as_str()?;
+        let about = |e: &&Event| {
+            e.connection == item.connection && subject(Some(kind(p)), v1(e)) == Ok(item.id.as_str())
+        };
+        if arrivals.is_some_and(|new| !new.iter().any(|&idx| about(&&self.events[idx]))) {
+            return None;
+        }
+        let events = self.events.iter().filter(about);
+        let (since, head, newest) = stale::newest(events, stale::COMMIT, Id::MAX)?;
+        (since > observed && head != drafted).then_some(newest.id)
     }
 }

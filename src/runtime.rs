@@ -391,9 +391,16 @@ pub(crate) fn context(
                     Status::Failed => "failed",
                     _ => "outdated",
                 };
-                json!({"id":p.id,"revision":p.revision,"change":p.change,
+                let mut row = json!({"id":p.id,"revision":p.revision,"change":p.change,
                     "events":p.events,"body":clip(&p.body,1024),"status":status,
-                    "reason":if pending {String::new()} else {clip(&p.note,512)}})
+                    "reason":if pending {String::new()} else {clip(&p.note,512)}});
+                if let Some(item) = p.item.as_ref().filter(|i| !i.id.is_empty()) {
+                    row["item"] = json!(item.id);
+                }
+                if let Some(reply) = &p.reply {
+                    row["in_reply_to"] = json!(reply.id);
+                }
+                row
             })
             .collect();
         payload["proposals"] = json!(proposals);

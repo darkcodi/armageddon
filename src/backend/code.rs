@@ -3,6 +3,7 @@
 //! use a project's Git configuration, or write to its worktree or refs.
 use crate::domain::{Change, Proposal, Status, Workspace, now};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     env, fs,
@@ -274,6 +275,13 @@ struct Review {
     edits: Files,
     additions: Vec<String>,
     commit: String,
+}
+
+/// The remote and branch that a push goes to. One that the Lead prepared has them in its request.
+pub(super) fn branch(p: &Proposal) -> (Option<&Value>, Option<&Value>) {
+    let push = p.payload.get("commit_request").unwrap_or(&p.payload);
+    let remote = push.get("remote").or_else(|| push.get("origin"));
+    (remote, push.get("branch"))
 }
 
 // Fail closed on obsolete or malformed payloads. Rebuilding the commit

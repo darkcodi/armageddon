@@ -6,18 +6,13 @@ use workspace::current;
 impl State {
     /// The same text for the same place. Sending both would repeat it.
     fn same_send(&self, a: &Proposal, b: &Proposal) -> bool {
-        let branch = |p: &Proposal| {
-            let push = p.payload.get("commit_request").unwrap_or(&p.payload);
-            let remote = push.get("remote").or_else(|| push.get("origin"));
-            (remote.cloned(), push["branch"].clone())
-        };
         a.id != b.id
             && a.change == b.change
             && match &a.change {
                 Change::Action(_) => {
                     a.stream == b.stream && a.body == b.body && self.same_target(a, b)
                 }
-                Change::Push => branch(a) == branch(b),
+                Change::Push => code::branch(a) == code::branch(b),
                 _ => false,
             }
     }

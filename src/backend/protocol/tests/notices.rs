@@ -374,6 +374,73 @@ fn trying_again_keeps_every_check() {
     assert_eq!(w.tries().len(), 2);
 }
 
+/// The bridges are asked first whether everything still holds. That can take a while, so what
+/// has changed by then counts too.
+#[test]
+fn an_approval_is_checked_once_more_right_before_the_send() {
+    fn reword(w: &mut World, id: Id, hash: bool) {
+        assert!(w.app.change(|s| {
+            let row = s.proposals.iter_mut().find(|p| p.id == id).unwrap();
+            let wire = &mut row.payload["wire"];
+            wire["action"]["payload"]["name"] = "everything".into();
+            if hash {
+                let action = wire["action"].clone();
+                let action: p::ActionRequest = serde_json::from_value(action).unwrap();
+                wire["hash"] = json!(action.payload_hash().unwrap());
+            }
+            Ok(())
+        }));
+    }
+    type Change = fn(&mut World, Id);
+    let changes: [(&str, Change, Status); 6] = [
+        ("nothing", |_, _| (), Status::Sent),
+        (
+            "the message it answers",
+            |w, _| {
+                let mut edited = sample();
+                edited["text"] = json!("Never mind");
+                w.push("/v1/events", json!({"events":[edited]}));
+            },
+            Status::Superseded,
+        ),
+        (
+            "the permission",
+            |w, _| w.allow(Policy::Never),
+            Status::Failed,
+        ),
+        (
+            "the workstream",
+            |w, _| {
+                let (e, stream) = (&w.app.state.events[0], w.app.state.streams[0].id);
+                assert!(w.command(Command::Link {
+                    event: e.id,
+                    revision: e.revision,
+                    add: None,
+                    remove: Some(stream)
+                }));
+            },
+            Status::Failed,
+        ),
+        ("its text", |w, id| reword(w, id, false), Status::Failed),
+        (
+            "its text and hash",
+            |w, id| reword(w, id, true),
+            Status::Failed,
+        ),
+    ];
+    for (what, change, expected) in changes {
+        let mut w = World::new();
+        w.service.refuse.store(false, Ordering::SeqCst);
+        let id = w.draft();
+        assert!(w.command(press(&w.app.state, id, "Approve")));
+        w.app.tick();
+        assert!(w.app.state.proposal(id).unwrap().payload["wire"].is_object());
+        change(&mut w, id);
+        assert_eq!(w.send(id), expected, "{what}");
+        assert_eq!(w.tries().is_empty(), what != "nothing", "{what}");
+    }
+}
+
 // ---- Bridges ----
 
 fn hello(state: &str, account: &str) -> Value {

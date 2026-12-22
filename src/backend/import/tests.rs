@@ -739,7 +739,6 @@ fn another_account_or_server_is_another_bridge() {
     }
 }
 
-/// A program of its own, because its home folder is a link.
 #[test]
 fn a_second_bridge_of_one_account_stays_on_its_own() {
     let dir = tempfile::tempdir().unwrap();
@@ -770,6 +769,7 @@ fn a_second_bridge_of_one_account_stays_on_its_own() {
     drop(backend);
 }
 
+/// A program of its own, because its home folder is a link.
 #[test]
 fn a_linked_home_doesnt_open_its_credential_folders() {
     const DISK: &str = "ARMAGEDDON_TEST_DISK";

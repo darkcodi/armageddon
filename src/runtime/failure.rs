@@ -176,10 +176,12 @@ fn without_secrets(text: &str) -> String {
         if std::mem::replace(&mut expected, announces_secret(word)) && is_token {
             return "…".to_owned();
         }
-        if let Some((before, key)) = word.split_once("sk-")
-            && key.len() >= 8
-            && !before.ends_with(|c: char| c.is_ascii_alphanumeric())
-        {
+        // Not `task-list`, but a key after it in the same word.
+        let key = word.match_indices("sk-").map(|(at, _)| word.split_at(at));
+        let mut key = key.filter(|(before, key)| {
+            key.len() >= 11 && !before.ends_with(|c: char| c.is_ascii_alphanumeric())
+        });
+        if let Some((before, _)) = key.next() {
             return format!("{before}sk-…");
         }
         if let Some((name, value)) = word.split_once('=')
@@ -290,6 +292,14 @@ mod tests {
             (
                 "Key sk-ant-api03-PRIVATE, \"sk-ant-oat01-PRIVATE\"",
                 "Key sk-… \"sk-…",
+            ),
+            (
+                "https://proxy.example/ask-claude?key=sk-ant-api03-PRIVATE",
+                "https://proxy.example/ask-claude?key=sk-…",
+            ),
+            (
+                "{\"task-id\":7,\"api_key\":\"sk-ant-api03-PRIVATE\"}",
+                "{\"task-id\":7,\"api_key\":\"sk-…",
             ),
             (
                 "Authorization: Bearer eyJ0.PRIVATE rejected",

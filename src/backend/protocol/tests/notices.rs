@@ -1,6 +1,6 @@
 //! What the main window says when a bridge refuses a send or stops working.
 use super::*;
-use crate::live::tests::notices::{card, open, press, proposals};
+use crate::live::tests::notices::{card, open, press, proposals, reword};
 
 mod late;
 mod retry;
@@ -263,6 +263,32 @@ fn sends_by_permission_that_fail_wait_for_you_too() {
     w.service.refuse.store(false, Ordering::SeqCst);
     assert!(w.command(press(&w.app.state, id, "Try again")));
     assert_eq!(w.send(id), Status::Sent);
+}
+
+#[test]
+fn a_refused_text_that_you_change_waits_for_a_new_approval() {
+    for level in [Policy::Ask, Policy::Always, Policy::Countdown(10)] {
+        let mut w = World::new();
+        w.allow(level);
+        let id = w.draft();
+        match level {
+            Policy::Ask => assert!(w.command(press(&w.app.state, id, "Approve"))),
+            Policy::Countdown(_) => w.elapse(id),
+            _ => {}
+        }
+        assert_eq!(w.send(id), Status::Failed);
+        assert!(w.command(reword(&w.app.state, id, r#"{"name":"other"}"#)));
+        w.app.tick();
+        assert_eq!(w.status(id), Status::Pending, "{level:?}");
+        let look = proposals(&w.app.state);
+        assert_eq!(look.count(), 1);
+        assert!(look.dot("Mock") && !look.group("Actions").is_empty());
+        w.service.refuse.store(false, Ordering::SeqCst);
+        assert!(w.command(press(&w.app.state, id, "Approve")));
+        assert_eq!(w.send(id), Status::Sent);
+        let texts: Vec<_> = w.tries().into_iter().map(|(_, text)| text).collect();
+        assert_eq!(texts, [json!({"name":"release"}), json!({"name":"other"})]);
+    }
 }
 
 #[test]

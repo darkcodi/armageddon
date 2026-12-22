@@ -144,6 +144,20 @@ pub(crate) fn new_secret(s: &State, bridge: Id, field: &str, secret: &str) -> Co
     h.commands.remove(0)
 }
 
+/// Change the text of a card and save it.
+pub(crate) fn reword(s: &State, id: Id, text: &str) -> Command {
+    let mut h = Harness::new(s.clone());
+    h.live.go(Review(id));
+    h.label("Edit");
+    h.live.edits.get_mut(&id).unwrap().body = text.into();
+    let page = h.look();
+    let note = |s: &&str| s.starts_with("This proposal changed.");
+    assert!(!page.page().iter().any(note), "{:?}", page.page());
+    h.label("Save draft");
+    assert_eq!(h.commands.len(), 1);
+    h.commands.remove(0)
+}
+
 /// Click a text of the Proposals page or the sidebar and look at what opens.
 pub(crate) fn open(s: &State, label: &str) -> Look {
     let mut h = Harness::new(s.clone());
@@ -228,6 +242,45 @@ fn a_long_name_never_hides_the_problem() {
             assert!(end <= look.side - 15., "{text} ends at {end}");
             assert!(end > look.side - 45., "{text} is cut too early at {end}");
         }
+    }
+}
+
+/// It can only be replaced, not resumed.
+#[test]
+fn a_failed_send_through_a_connection_that_the_update_paused_can_only_be_put_aside() {
+    for (bridge, enabled) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut s = state();
+        s.connections.push(Connection {
+            id: 1,
+            source: Source::GitLab,
+            enabled,
+            wire: bridge.then(Default::default),
+            ..Default::default()
+        });
+        s.events.push(domain::Event {
+            id: 2,
+            connection: 1,
+            links: vec![5],
+            ..Default::default()
+        });
+        s.proposals.push(Proposal {
+            id: 6,
+            stream: 5,
+            events: vec![2],
+            change: Change::Action("change.comment".into()),
+            status: Status::Failed,
+            undelivered: true,
+            note: "Refused".into(),
+            body: "First".into(),
+            ..Default::default()
+        });
+        let look = card(&s, 6);
+        let page = look.page();
+        for button in ["Try again", "Edit"] {
+            let offered = page.contains(&button);
+            assert_eq!(offered, bridge || enabled, "{button}: {page:?}");
+        }
+        assert!(page.contains(&"Put aside"), "{page:?}");
     }
 }
 

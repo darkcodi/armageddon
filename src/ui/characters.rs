@@ -89,7 +89,6 @@ pub(super) fn missing(r: &GlyphRasterizerRequest<'_>) -> Option<RasterizedGlyph>
 /// space that only looks like one. A message may keep those, and what emoji and joined letters
 /// are made of.
 pub fn visible<'a>(p: &Painter, text: &'a str, exact: bool) -> Cow<'a, str> {
-    let space = |c: char| c.is_whitespace() && !is_escaped(c);
     let plain = |c: char| match c {
         '\n' | '\t' | ' ' => true,
         // Chinese and Korean, with too many different characters to check. All of them show.
@@ -99,6 +98,21 @@ pub fn visible<'a>(p: &Painter, text: &'a str, exact: bool) -> Cow<'a, str> {
     if text.chars().all(plain) {
         return text.into();
     }
+    // As in `place`, until there is another font.
+    type Kept = FramePublisher<(String, bool, [usize; 2]), Arc<str>>;
+    let fonts = p.fonts(|f| [f.definitions().font_data.len(), f.discovered_fonts().len()]);
+    let key = (text.to_owned(), exact, fonts);
+    let kept = |m: &mut Memory| m.caches.cache::<Kept>().get(&key).cloned();
+    let shown = p.ctx().memory_mut(kept);
+    let shown = shown.unwrap_or_else(|| spelled(p, text, exact, plain).into());
+    let copy = shown.to_string();
+    p.ctx()
+        .memory_mut(|m| m.caches.cache::<Kept>().set(key, shown));
+    copy.into()
+}
+
+fn spelled(p: &Painter, text: &str, exact: bool, plain: impl Fn(char) -> bool) -> String {
+    let space = |c: char| c.is_whitespace() && !is_escaped(c);
     let mut shown = String::with_capacity(text.len() + 32);
     let mut starts = text.grapheme_indices(true).map(|(i, _)| i).peekable();
     let mut drawn = HashMap::new();
@@ -170,7 +184,7 @@ pub fn visible<'a>(p: &Painter, text: &'a str, exact: bool) -> Cow<'a, str> {
         }
         last = (shows || boxed).then_some(c);
     }
-    shown.into()
+    shown
 }
 
 fn is_symbol(c: char) -> bool {

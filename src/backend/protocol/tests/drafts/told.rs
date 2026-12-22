@@ -519,7 +519,7 @@ fn pushed(rig: &mut Rig) {
 #[test]
 fn a_commit_during_a_lookup_leads_to_one_review() {
     for level in [Policy::Ask, Policy::Always] {
-        let (mut rig, opened) = slow(level.clone());
+        let (mut rig, opened) = slow(level);
         let turn = rig.begin("Lead", opened);
         let read = asks(&mut rig, &turn, &json!({"event": opened, "body": ""}));
         pushed(&mut rig);

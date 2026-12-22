@@ -498,6 +498,9 @@ pub struct Proposal {
     /// What the answer to this lookup says, or what has outdated this draft.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub told: Vec<Told>,
+    /// The message that brings the answer to the agent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answer: Option<Id>,
     pub change: Change,
     pub target: String,
     pub body: String,

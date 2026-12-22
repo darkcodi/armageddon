@@ -312,10 +312,10 @@ impl State {
                     && (!terminal(&t.status)
                         // Nobody sees or answers it once the session went on.
                         || t.question.is_some() && self.can_follow_up(t)
-                        || self.proposals.iter().any(|p| {
-                            p.requester == Some(t.id)
-                                && matches!(p.status, Status::Pending | Status::Sending)
-                        }))
+                        || self
+                            .proposals
+                            .iter()
+                            .any(|p| p.requester == Some(t.id) && self.awaited(p)))
             }) {
                 continue;
             }
@@ -515,8 +515,7 @@ impl State {
             return;
         }
         let events = p.events.clone();
-        self.message(t.stream, "Bridge", body, events.clone(), None);
-        let reply = self.replied(idx);
+        let reply = self.answered(idx, body);
         if self.join(&t, reply, &events, &t.recheck) {
             return;
         }
@@ -530,14 +529,25 @@ impl State {
         next.model = t.model;
     }
 
-    /// Notes that the last message is the answer to this lookup. Only the turn that gets it knows
-    /// what it says.
-    fn replied(&mut self, idx: usize) -> Option<Id> {
+    /// Keeps the answer to this. Only the turn that gets it knows what it says.
+    fn answered(&mut self, idx: usize, body: String) -> Option<Id> {
+        let p = &self.proposals[idx];
+        self.message(p.stream, "Bridge", body, p.events.clone(), None);
         let reply = self.messages.last().map(|m| m.id);
-        if let Some(payload) = self.proposals[idx].payload.as_object_mut() {
-            payload.insert("reply".into(), reply.into());
-        }
+        self.proposals[idx].answer = reply;
         reply
+    }
+    /// Whether an agent still waits for the answer to this. Nobody does once its turn was stopped.
+    pub(super) fn awaited(&self, p: &Proposal) -> bool {
+        let asked = match &p.change {
+            Change::Read(_) => true,
+            Change::Tool(tool) => !matches!(tool.as_str(), "Read" | "Edit"),
+            _ => false,
+        };
+        let stopped = |t: &Task| Some(t.id) == p.requester && t.status == "Stopped";
+        asked
+            && matches!(p.status, Status::Pending | Status::Sending)
+            && !self.tasks.iter().any(stopped)
     }
 
     /// Adds an answer to the next turn of the same agent, if one with answers waits and there is
@@ -575,7 +585,7 @@ impl State {
             let mut messages = self.messages.iter();
             let m =
                 messages.find(|m| m.stream == t.stream && m.id == id && m.author == "Bridge")?;
-            let p = self.proposals.iter().find(|p| p.payload["reply"] == id);
+            let p = self.proposals.iter().find(|p| p.answer == Some(id));
             Some(Answer {
                 request: p.map(|p| self.request(p)).unwrap_or_default(),
                 text: m.text.clone(),
@@ -584,20 +594,26 @@ impl State {
         t.replies().filter_map(answer).collect()
     }
 
-    /// Tells a turn with answers that it doesn't have all of them yet.
+    /// Tells a turn with answers that it doesn't have all of them. Others can have come without
+    /// room for them here.
     fn unanswered(&self, t: &Task) -> String {
+        if t.bridge_reply.is_none() {
+            return String::new();
+        }
+        let next = self
+            .tasks
+            .iter()
+            .filter(|o| o.id != t.id && o.status == "Queued");
+        let next: Vec<_> = next.flat_map(Task::replies).collect();
         let open = |p: &&Proposal| {
-            matches!(p.change, Change::Read(_))
-                && matches!(p.status, Status::Pending | Status::Sending)
-                && p.stream == t.stream
+            p.stream == t.stream
+                && (self.awaited(p) || p.answer.is_some_and(|id| next.contains(&id)))
                 && self.same_agent(p.requester, Some(t.id))
         };
-        let open = self.proposals.iter().filter(open);
-        match open.count() {
-            _ if t.bridge_reply.is_none() => String::new(),
+        match self.proposals.iter().filter(open).count() {
             0 => String::new(),
-            1 => " One of your lookups is still open. You get its answer later.".into(),
-            n => format!(" {n} of your lookups are still open. You get their answers later."),
+            1 => " One of your requests is still open.".into(),
+            n => format!(" {n} of your requests are still open."),
         }
     }
 
@@ -636,8 +652,7 @@ impl State {
                     let stream = p.stream;
                     let events = p.events.clone();
                     let recheck = p.recheck.clone();
-                    self.message(stream, "Bridge", reply, events.clone(), None);
-                    let reply = self.replied(idx);
+                    let reply = self.answered(idx, reply);
                     if self.stream(stream).is_some_and(|w| !w.archived) {
                         // Bound automatic continuations. An agent may ask for more
                         // context but cannot run an unbounded chain of lookups.

@@ -138,8 +138,7 @@ impl State {
     pub(super) fn tells(&self, t: &Task, input: &AgentInput) -> Vec<Told> {
         // One that came too late for its agent isn't in the message.
         let answer = self.proposals.iter().filter(|p| {
-            let reply = p.payload["reply"].as_u64();
-            p.status == Status::Sent && reply.is_some_and(|id| t.replies().any(|r| r == id))
+            p.status == Status::Sent && p.answer.is_some_and(|id| t.replies().any(|r| r == id))
         });
         let told = answer.chain(&input.proposals).flat_map(|p| p.told.clone());
         let done = |o: &&Task| o.status == "Completed" && t.reports.contains(&o.id);

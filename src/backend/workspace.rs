@@ -635,6 +635,15 @@ impl State {
         if !check_grants {
             return Ok(());
         }
+        for i in 0..self.proposals.len() {
+            let p = &self.proposals[i];
+            if matches!(p.change, Change::Read(_))
+                && p.status == Status::Pending
+                && !self.awaited(p)
+            {
+                stale(&mut self.proposals[i], "Its turn was stopped");
+            }
+        }
         for p in &mut self.proposals {
             if let Change::Tool(key) = &p.change
                 && p.status == Status::Pending

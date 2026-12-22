@@ -80,6 +80,7 @@ pub(super) fn finish(
 pub(super) fn reply(rig: &mut Rig, turn: Turn, kind: &str, body: &str, event: Id) -> Id {
     let before = rig.app.state.proposals.len();
     let output = AgentOutput {
+        text: "I have looked at it.".into(),
         actions: vec![Action {
             event,
             kind: kind.into(),

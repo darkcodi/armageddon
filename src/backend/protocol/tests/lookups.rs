@@ -169,6 +169,49 @@ fn an_agent_cannot_repeat_a_lookup_forever() {
     }
 }
 
+/// You stop the turn, or allow the folder that it asks for, which stops it as well. Then you try
+/// it again.
+#[test]
+fn what_a_stopped_turn_asked_for_can_be_asked_again() {
+    if !child("lookups::what_a_stopped_turn_asked_for_can_be_asked_again") {
+        return;
+    }
+    let code = home().join("code");
+    std::fs::create_dir(&code).unwrap();
+    for allow in [false, true] {
+        for file in ["notes", "again"] {
+            let _ = std::fs::remove_file(home().join(file));
+        }
+        let mut lab = Lab::new(World::review());
+        let event = lab.link("gitlab:note:pay/api!118:902");
+        lab.plan(&format!(
+            r##"
+if "bridge_results" in data: return note("answer", answers()[0]["result"]["title"])
+note("look", read({gitlab}, "object", event={event}))
+if (home / "again").exists(): return
+(home / "again").write_text("")
+note("folder", call("propose_add_folder", path={code:?}, reason="To read the code"))
+sys.stdin.read()
+"##,
+            gitlab = lab.gitlab
+        ));
+        lab.say("What is it about?");
+        lab.run_until("a folder", |lab| !lab.last("folder").is_empty());
+        let turn = lab.app.state.tasks.last().unwrap().id;
+        if allow {
+            let mut cards = lab.app.state.proposals.iter();
+            let card = cards.find(|p| p.change == Change::AddFolder).cloned();
+            lab.decide(&card.unwrap(), true);
+        } else {
+            assert!(lab.app.change(|s| s.command(Command::Stop(turn))));
+        }
+        assert!(lab.app.change(|s| s.command(Command::Retry(turn))));
+        let cards = lab.settle(|p| is_lookup(p).then_some(true));
+        assert_eq!(cards.iter().filter(|p| is_lookup(p)).count(), 1);
+        assert_eq!(lab.notes("answer").len(), 1, "{:?}", lab.notes("look"));
+    }
+}
+
 /// A lookup's answer reaches only the agent that asked.
 #[test]
 fn two_agents_can_look_up_the_same_item() {

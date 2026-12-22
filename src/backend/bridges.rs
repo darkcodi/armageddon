@@ -705,7 +705,7 @@ impl State {
         };
         let blocks = |p: &&Proposal| match p.status {
             Status::Pending | Status::Countdown(_) | Status::Approved | Status::Sending => {
-                !read || self.same_agent(p.requester, row.requester)
+                !read || self.awaited(p) && self.same_agent(p.requester, row.requester)
             }
             Status::Sent => sent(p) && !asked(p),
             Status::Unknown => !read,

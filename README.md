@@ -37,7 +37,7 @@ Run it offline with Rust. No sign-in required.
 cargo run --locked -- --demo
 ```
 
-To use your own tools, sign in to [Claude Code](docs/claude-code.md), run `cargo run --locked`, and open **Settings → Bridges**. See [data sharing and approvals](SECURITY.md).
+To use your own tools, sign in to [Claude Code](docs/claude-code.md), run `cargo run --locked`, and open **Settings → Bridges**. On macOS, notifications only work in the app that `cargo xtask bundle --release` builds. See [data sharing and approvals](SECURITY.md).
 
 ## Coming from v0.3.0
 
